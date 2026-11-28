@@ -1867,3 +1867,137 @@ async fn turn_report_is_fail_open() {
     }
     assert_eq!(outputs[0], outputs[1]);
 }
+
+// ---- The Claude Code inbox socket, copied for the bridge's wake adapter.
+
+const MSG_SOCKET: &str = "/tmp/cc-socks-test/inbox.sock";
+const MSG_TOKEN: &str = "cc-messaging-token-7f3a";
+
+fn messaging_env() -> [(&'static str, &'static str); 2] {
+    [
+        ("CLAUDE_CODE_MESSAGING_SOCKET", MSG_SOCKET),
+        ("CLAUDE_CODE_MESSAGING_TOKEN", MSG_TOKEN),
+    ]
+}
+
+fn wake_file(home: &Path) -> PathBuf {
+    axle::bridge::session_file::wake_path(home, std::process::id())
+}
+
+#[test]
+fn wake_file_is_written_0600_for_this_session() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = TempDir::new();
+    let session = SessionId::new();
+    write_session(&home.0, session, "http://127.0.0.1:9", "p");
+    let o = hook_envs(&home.0, &["session-start"], "{}", None, &messaging_env());
+    rules_only(&o, "SessionStart");
+    let path = wake_file(&home.0);
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let wake = axle::bridge::session_file::read_wake(&path).unwrap();
+    assert_eq!(wake.session_id, session);
+    assert_eq!(wake.socket, PathBuf::from(MSG_SOCKET));
+    assert_eq!(wake.token.as_deref(), Some(MSG_TOKEN));
+    assert!(!o.stdout.contains(MSG_TOKEN) && !o.stderr.contains(MSG_TOKEN));
+
+    // A later hook of a new bridge session (same pid) rebinds the file to it.
+    let next = SessionId::new();
+    write_session(&home.0, next, "http://127.0.0.1:9", "p");
+    hook_envs(&home.0, &["stop"], "{}", None, &messaging_env());
+    let wake = axle::bridge::session_file::read_wake(&path).unwrap();
+    assert_eq!(wake.session_id, next);
+}
+
+#[test]
+fn wake_file_needs_a_session_and_a_socket() {
+    let home = TempDir::new();
+    // No session file: nothing to bind the socket to.
+    hook_envs(&home.0, &["session-start"], "{}", None, &messaging_env());
+    assert!(!wake_file(&home.0).exists());
+    // A session but no socket in the environment.
+    write_session(&home.0, SessionId::new(), "http://127.0.0.1:9", "p");
+    hook(&home.0, "session-start", "{}", None);
+    assert!(!wake_file(&home.0).exists());
+    // A relative socket path is not trusted.
+    hook_envs(
+        &home.0,
+        &["session-start"],
+        "{}",
+        None,
+        &[("CLAUDE_CODE_MESSAGING_SOCKET", "inbox.sock")],
+    );
+    assert!(!wake_file(&home.0).exists());
+}
+
+#[test]
+fn codex_hooks_write_no_wake_file() {
+    let home = TempDir::new();
+    write_session_for(
+        &home.0,
+        SessionId::new(),
+        "http://127.0.0.1:9",
+        "p",
+        "codex",
+    );
+    hook_envs(
+        &home.0,
+        &["session-start", "--harness", "codex"],
+        "{}",
+        None,
+        &messaging_env(),
+    );
+    assert!(!wake_file(&home.0).exists());
+}
+
+#[tokio::test]
+async fn wake_token_is_never_sent_to_the_server() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // A server that records every request byte and answers each with an empty list.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let record = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                return;
+            };
+            let record = record.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                if let Ok(Ok(n)) =
+                    tokio::time::timeout(std::time::Duration::from_millis(500), s.read(&mut buf))
+                        .await
+                {
+                    record.lock().unwrap().extend_from_slice(&buf[..n]);
+                }
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n[]",
+                    )
+                    .await;
+            });
+        }
+    });
+    let home = TempDir::new();
+    write_session(&home.0, SessionId::new(), &server, "p");
+    for event in [
+        "session-start",
+        "user-prompt-submit",
+        "post-tool-use",
+        "stop",
+    ] {
+        let h = home.0.clone();
+        tokio::task::spawn_blocking(move || {
+            hook_envs(&h, &[event], "{}", Some("axl-tok"), &messaging_env())
+        })
+        .await
+        .unwrap();
+    }
+    assert!(wake_file(&home.0).exists());
+    let seen = String::from_utf8_lossy(&seen.lock().unwrap()).into_owned();
+    assert!(seen.contains("axl-tok"), "the server was asked: {seen}");
+    assert!(!seen.contains(MSG_TOKEN), "messaging token leaked: {seen}");
+    assert!(!seen.contains(MSG_SOCKET), "socket path leaked: {seen}");
+}

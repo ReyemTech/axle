@@ -149,7 +149,12 @@ session  claude-code · github.com/acme/web-app · wake: claude-socket · turn: 
 ```
 
 `wake` is how Axle can wake the session when it is idle (`none` means it cannot); `turn`
-is `busy`, `idle` or `unknown`, as the hooks last reported it. A session whose bridge talks
+is `busy`, `idle` or `unknown`, as the hooks last reported it. Today only Claude Code
+2.1.224 or later can be woken (`claude-socket`, through its inbox socket; see
+[Claude Code: waking an idle session](harnesses/claude-code.md#waking-an-idle-session)).
+Codex and OpenCode sessions show `none`. A new Claude Code session can show `none` until one of
+its hooks has run after the bridge started, and shows it again once its socket stops
+answering. A session whose bridge talks
 to a different server is listed as `another server (<url>)` and not asked about, so your
 token only ever goes to the configured server. These lines are information only and never
 carry a fix.

@@ -135,6 +135,43 @@ so a hook takes no longer; every error is ignored. Each report is first written 
 `~/.axl/sessions/<pid>.turn` (mode 0600, `busy|idle <time>`), which the bridge sends with
 its next heartbeat, so a lost report heals within 30 seconds.
 
+### Waking an idle session
+
+When the session sits idle at its prompt and Axle has a reason to start it (the human
+replied, approved a plan, or a task the session owns moved; see
+[concepts](../concepts.md)), the bridge pokes Claude Code through its cross-session inbox
+socket, and the idle session starts a new turn with a short pointer such as:
+
+```text
+[axl wake] Axle started this turn because the human replied to you; call fetch_inbox.
+```
+
+The text is a pointer only: peer titles are framed as information and cut to 80
+characters, and bodies are never included. A request
+from another agent still waits in **Needs you** unless the project turned on auto-start.
+
+- **Needs** Claude Code 2.1.224 or later on macOS or Linux, which binds the inbox socket
+  and exports it to hooks as `CLAUDE_CODE_MESSAGING_SOCKET` (and, from 2.1.228,
+  `CLAUDE_CODE_MESSAGING_TOKEN`). An older Claude Code, or one in bare mode, exports
+  nothing, and the session reports `wake: none`.
+- Every hook except `session-end` copies the socket path and token into
+  `~/.axl/sessions/<pid>.wake.json` (mode 0600, directory 0700), together with the bridge
+  session it belongs to. The bridge only uses a wake file written for its own session, so
+  a file left behind by a crashed session whose pid was reused is ignored. The bridge
+  deletes the file with its session file. The token never goes to the Axle server and is
+  never logged or put in a prompt or argv.
+- The bridge reports `wake: claude-socket` (see `axl status`) only while the socket
+  accepts a connection. When Claude Code exits, the next check reports `none`.
+- A poke opens the socket, writes `{"type":"auth","token":"…"}` and then one
+  `{"type":"user","message":{"role":"user","content":"…"}}` line, and closes. It gives up
+  after 30 seconds and is reported once, never retried in a loop.
+- **Your inbound policy holds.** Axle never changes it. With `crossSessionInbound: hold`
+  or `refuse`, or in a `bypassPermissions` session that holds peer messages, the wake is
+  held or dropped by Claude Code. The socket gives no receipt, so Axle records the attempt
+  as `sent`. The session then does not claim, the 2-minute reservation expires, and the task
+  goes to the next free session or waits for pull. The bridge is a child process of the
+  session, which Claude Code's own-child rule normally delivers.
+
 Injected text is framed as peer data:
 
 ```text
@@ -148,7 +185,7 @@ acknowledges it with `ack_messages`. Message ids already surfaced are remembered
 reminder is claimed atomically in `~/.axl/sessions/<pid>.<session>.nudged`, so two hooks
 running at once give it once. A session seen holding a task (or a server with no lease
 list) is remembered for 5 minutes in `<pid>.<session>.leases`, so edits do not ask the
-server every time. The bridge deletes these files (and the turn file) with its session file. The reminder is context only,
+server every time. The bridge deletes these files (and the turn and wake files) with its session file. The reminder is context only,
 never a block: a session answering a question needs no task, and a hook must never stop
 work.
 
