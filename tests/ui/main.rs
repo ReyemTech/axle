@@ -1,5 +1,8 @@
 //! Web UI (spec §12, §7): login, CSRF, overview, board and the live stream, against
 //! in-memory SQLite with oneshot requests and HTML assertions.
+//!
+//! One binary, one module per area (`board`, `tasks`, `plan_gate`, …). This file holds the
+//! test app and the helpers more than one area uses; each module starts with `use super::*`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -340,7 +343,7 @@ async fn open_live(app: &App, cookie: &str) -> impl futures_util::Stream<Item = 
         .map(|c| String::from_utf8(c.unwrap().to_vec()).unwrap())
 }
 
-// ---------------------------------------------------------------- task 10: task page, inbox, actions
+// ---------------------------------------------------------------- helpers several areas use
 
 /// The session's CSRF token, read from the overview.
 async fn csrf_for(app: &App, cookie: &str) -> String {
@@ -353,8 +356,6 @@ fn form(csrf: &str, fields: &[(&str, &str)]) -> String {
     all.extend_from_slice(fields);
     serde_urlencoded::to_string(&all).unwrap()
 }
-
-// ---------------------------------------------------------------- plan gate and needs-you
 
 const WEB_APP: &str = "github.com/acme/web-app";
 
@@ -462,8 +463,6 @@ async fn question(
         .await
         .unwrap()
 }
-
-// ---------------------------------------------------------------- blocked tasks explained
 
 /// Blocks `id` (claimed by `by`) with a reason, what it waits on and what unblocks it.
 async fn block(app: &App, by: &Resolved, id: TaskId, reason: &str, on: WaitingOn, unblock: &str) {
