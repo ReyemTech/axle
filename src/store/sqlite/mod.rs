@@ -13,17 +13,17 @@ use super::{
     AddProjectsRequest, AttemptQuery, CiWrite, CiWritten, ClaimAttempt, ClaimRequest,
     CompleteRequest, Completed, EditRequest, InFlight, InboxFilter, InsertParentRequest,
     LinkOutcome, LinkPrRequest, LinkedTransition, MessageReceipt, MoveRequest, Moved,
-    NewEnrollment, NewToken, PR_TITLE_MAX, ParentInserted, PollOutcome, PrSnapshot, Priced, Pricer,
+    NewEnrollment, NewToken, ParentInserted, PollOutcome, PrSnapshot, Priced, Pricer,
     ProjectsAdded, Recipient, RelateRequest, Related, RepriceRow, RequestAdmission, RequestInsert,
     Reservation, ReviewWrite, SignalInsert, StageMove, StageMoved, StagesApplied, Store,
     StoreError, StoreResult, StoredUsage, StoredWorkspace, TaskFilter, TaskInsert, TaskOrder,
     TaskScope, TransitionRequest, Transitioned, UnblockRule, UsageBatch, UsageCounts, UsageFilter,
-    UsageGroup, UsageRow, UsageWritten, WorkspaceWrite, cap_chars, ci_changed_event, claim_event,
-    edit_payload, eligible, like_pattern, options_from, parent_above_rows, projects_added_note,
-    projects_added_payload, related_payload, to_u32, workspace_change, workspace_payload,
+    UsageGroup, UsageRow, UsageWritten, WorkspaceWrite, claim_event, edit_payload, eligible,
+    like_pattern, options_from, parent_above_rows, projects_added_note, projects_added_payload,
+    related_payload, to_u32, workspace_change, workspace_payload,
 };
 use crate::domain::{
-    Actor, Address, Adoption, Agent, AgentId, CiState, DeliverySignal, Enrollment, EnrollmentId,
+    Actor, Address, Adoption, Agent, AgentId, DeliverySignal, Enrollment, EnrollmentId,
     GithubHealth, HealthState, Importance, InboxItem, Message, MessageId, Project, ProjectDelivery,
     ProjectId, ProjectWakeSettings, ServerSettings, Session, SessionId, Task, TaskEvent,
     TaskEventKind, TaskId, TaskLink, TaskPr, TaskStageRow, TaskStatus, TokenId, TokenInfo,
@@ -37,12 +37,12 @@ mod agents;
 mod auth;
 mod delivery;
 mod events;
+mod github;
 mod projects;
 use common::{
-    BEGIN_WRITE, agent_from, delivery_from, insert_event, insert_message, insert_task_row,
-    live_agent, live_project, live_task, materialize_for, opt_uuid, parse_text, pr_from, pr_of,
-    record_event, session_from, task_from, task_locked, transition_in, ts, uuid_of,
-    write_task_rows,
+    BEGIN_WRITE, agent_from, insert_event, insert_message, insert_task_row, live_agent,
+    live_project, live_task, materialize_for, opt_uuid, parse_text, record_event, session_from,
+    task_from, transition_in, ts, uuid_of, write_task_rows,
 };
 
 pub struct SqliteStore {
@@ -124,24 +124,6 @@ fn attempt_from(row: &SqliteRow) -> StoreResult<WakeAttempt> {
         pr_url: row.try_get("pr_url")?,
         at: ts::dec(row.try_get("created_at")?)?,
     })
-}
-
-/// The project's stored delivery settings.
-async fn delivery_of(
-    conn: &mut SqliteConnection,
-    project: ProjectId,
-) -> StoreResult<Option<ProjectDelivery>> {
-    sqlx::query(concat!(
-        "SELECT ",
-        delivery_cols!(),
-        " FROM project_delivery WHERE project_id = ?"
-    ))
-    .bind(project.to_string())
-    .fetch_optional(&mut *conn)
-    .await?
-    .as_ref()
-    .map(delivery_from)
-    .transpose()
 }
 
 fn event_from(row: &SqliteRow) -> StoreResult<TaskEvent> {
@@ -731,92 +713,19 @@ impl Store for SqliteStore {
     }
 
     async fn get_etag(&self, key: &str) -> StoreResult<Option<String>> {
-        Ok(
-            sqlx::query_scalar("SELECT etag FROM github_cache WHERE key = ?")
-                .bind(key)
-                .fetch_optional(&self.pool)
-                .await?,
-        )
+        SqliteStore::get_etag(self, key).await
     }
 
     async fn put_etag(&self, key: &str, etag: &str, now: OffsetDateTime) -> StoreResult<()> {
-        sqlx::query(
-            "INSERT INTO github_cache (key, etag, fetched_at) VALUES (?, ?, ?)
-             ON CONFLICT (key) DO UPDATE SET etag = excluded.etag,
-                                             fetched_at = excluded.fetched_at",
-        )
-        .bind(key)
-        .bind(etag)
-        .bind(ts::enc(now))
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        SqliteStore::put_etag(self, key, etag, now).await
     }
 
     async fn delivery_in_flight(&self) -> StoreResult<Vec<InFlight>> {
-        let mut conn = self.pool.acquire().await?;
-        let rows = sqlx::query(
-            "SELECT t.id AS id,
-                    (SELECT MAX(s.reached_at) FROM task_stages s WHERE s.task_id = t.id)
-                        AS waiting_since
-               FROM tasks t
-               JOIN task_prs p ON p.task_id = t.id
-               JOIN project_delivery d ON d.project_id = t.project_id
-              WHERE t.status NOT IN ('done', 'cancelled')
-                AND p.number IS NOT NULL
-                AND d.stages <> '[]' AND d.github_enabled = 1 AND d.repo IS NOT NULL",
-        )
-        .fetch_all(&mut *conn)
-        .await?;
-        let mut out = Vec::new();
-        for row in &rows {
-            let id: TaskId = uuid_of(row.try_get("id")?)?;
-            let waiting: Option<&str> = row.try_get("waiting_since")?;
-            let (Some(task), Some(pr)) = (
-                task_locked(&mut conn, id).await?,
-                pr_of(&mut conn, id).await?,
-            ) else {
-                continue;
-            };
-            let Some(delivery) = delivery_of(&mut conn, task.project_id).await? else {
-                continue;
-            };
-            let Some(last) = delivery.last_stage() else {
-                continue;
-            };
-            if task.delivery_stage.is_some_and(|s| s >= last) {
-                continue;
-            }
-            let waiting_since = waiting.map(ts::dec).transpose()?.unwrap_or(task.updated_at);
-            out.push(InFlight {
-                task,
-                pr,
-                delivery,
-                waiting_since,
-            });
-        }
-        out.sort_by_key(|f| (f.waiting_since, f.task.id));
-        Ok(out)
+        SqliteStore::delivery_in_flight(self).await
     }
 
     async fn fallback_candidates(&self, repo: &str) -> StoreResult<Vec<Task>> {
-        sqlx::query(concat!(
-            "SELECT ",
-            task_cols!(),
-            " FROM tasks
-             WHERE status NOT IN ('done', 'cancelled')
-               AND NOT EXISTS (SELECT 1 FROM task_prs p WHERE p.task_id = tasks.id)
-               AND EXISTS (SELECT 1 FROM project_delivery d
-                            WHERE d.project_id = tasks.project_id AND d.stages <> '[]'
-                              AND d.github_enabled = 1 AND d.repo = ?)
-             ORDER BY created_at, id"
-        ))
-        .bind(repo)
-        .fetch_all(&self.pool)
-        .await?
-        .iter()
-        .map(task_from)
-        .collect()
+        SqliteStore::fallback_candidates(self, repo).await
     }
 
     async fn update_pr_snapshot(
@@ -824,140 +733,15 @@ impl Store for SqliteStore {
         s: &PrSnapshot,
         now: OffsetDateTime,
     ) -> StoreResult<Option<TaskPr>> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
-        let previous = sqlx::query(concat!(
-            "SELECT ",
-            pr_cols!(),
-            " FROM task_prs WHERE repo = ? AND number = ?"
-        ))
-        .bind(&s.repo)
-        .bind(s.number)
-        .fetch_optional(&mut *tx)
-        .await?
-        .as_ref()
-        .map(pr_from)
-        .transpose()?;
-        let Some(previous) = previous else {
-            tx.rollback().await?;
-            return Ok(None);
-        };
-        sqlx::query(
-            "UPDATE task_prs
-                SET ci_state = CASE WHEN head_sha IS ?2 THEN ci_state ELSE 'none' END,
-                    ci_failing = CASE WHEN head_sha IS ?2 THEN ci_failing ELSE '[]' END,
-                    head_ref = ?1, head_sha = ?2, base_ref = ?3, title = ?4, state = ?5,
-                    merged_at = ?6, merge_commit_sha = ?7, mergeable = COALESCE(?8, mergeable),
-                    checked_at = ?9
-              WHERE task_id = ?10",
-        )
-        .bind(&s.head_ref)
-        .bind(&s.head_sha)
-        .bind(&s.base_ref)
-        .bind(cap_chars(&s.title, PR_TITLE_MAX))
-        .bind(s.state.as_str())
-        .bind(s.merged_at.map(ts::enc))
-        .bind(&s.merge_commit_sha)
-        .bind(&s.mergeable)
-        .bind(ts::enc(now))
-        .bind(previous.task_id.to_string())
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(Some(previous))
+        SqliteStore::update_pr_snapshot(self, s, now).await
     }
 
     async fn set_ci(&self, w: &CiWrite) -> StoreResult<Option<CiWritten>> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
-        let pr = match task_locked(&mut tx, w.task).await? {
-            Some(_) => pr_of(&mut tx, w.task).await?,
-            None => None,
-        };
-        let Some(pr) = pr.filter(|p| p.head_sha.as_deref() == Some(w.head_sha.as_str())) else {
-            tx.rollback().await?;
-            return Ok(None);
-        };
-        let previous = pr.ci_state;
-        if previous == w.state && pr.ci_failing == w.failing {
-            tx.rollback().await?;
-            return Ok(Some(CiWritten {
-                previous,
-                changed: false,
-                noted: false,
-            }));
-        }
-        sqlx::query(
-            "UPDATE task_prs SET ci_state = ?, ci_failing = ?, checked_at = ? WHERE task_id = ?",
-        )
-        .bind(w.state.as_str())
-        .bind(serde_json::to_string(&w.failing).expect("strings serialize"))
-        .bind(ts::enc(w.now))
-        .bind(w.task.to_string())
-        .execute(&mut *tx)
-        .await?;
-        let changed = previous != w.state;
-        let mut noted = false;
-        if changed {
-            if w.state == CiState::Failing
-                && let Some(note) = &w.note
-            {
-                let sent: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM task_events
-                      WHERE task_id = ? AND kind = 'ci_changed'
-                        AND json_extract(payload, '$.state') = 'failing'
-                        AND json_extract(payload, '$.head_sha') = ?",
-                )
-                .bind(w.task.to_string())
-                .bind(&w.head_sha)
-                .fetch_one(&mut *tx)
-                .await?;
-                if sent == 0 {
-                    insert_message(&mut tx, note, None).await?;
-                    noted = true;
-                }
-            }
-            insert_event(&mut tx, &ci_changed_event(w), None).await?;
-        }
-        tx.commit().await?;
-        Ok(Some(CiWritten {
-            previous,
-            changed,
-            noted,
-        }))
+        SqliteStore::set_ci(self, w).await
     }
 
     async fn record_review(&self, w: &ReviewWrite) -> StoreResult<bool> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
-        if task_locked(&mut tx, w.task).await?.is_none() {
-            tx.rollback().await?;
-            return Ok(false);
-        }
-        let done = sqlx::query(
-            "UPDATE task_prs
-                SET review_state = ?,
-                    review_comment_cursor = MAX(review_comment_cursor, ?),
-                    review_cursor = MAX(review_cursor, ?)
-              WHERE task_id = ? AND number = ?
-                AND (review_state <> ? OR review_comment_cursor < ? OR review_cursor < ?)",
-        )
-        .bind(w.review_state.as_str())
-        .bind(w.comment_cursor)
-        .bind(w.review_cursor)
-        .bind(w.task.to_string())
-        .bind(w.number)
-        .bind(w.review_state.as_str())
-        .bind(w.comment_cursor)
-        .bind(w.review_cursor)
-        .execute(&mut *tx)
-        .await?;
-        if done.rows_affected() == 0 {
-            tx.rollback().await?;
-            return Ok(false);
-        }
-        if let Some(note) = &w.note {
-            insert_message(&mut tx, note, None).await?;
-        }
-        tx.commit().await?;
-        Ok(true)
+        SqliteStore::record_review(self, w).await
     }
 
     async fn set_github_health(
@@ -967,60 +751,11 @@ impl Store for SqliteStore {
         until: Option<OffsetDateTime>,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
-        let current: Option<String> =
-            sqlx::query_scalar("SELECT state FROM github_health WHERE scope = ?")
-                .bind(scope)
-                .fetch_optional(&mut *tx)
-                .await?;
-        let ok = state == HealthState::Ok;
-        let changed = match current.as_deref() {
-            Some(c) => c != state.as_str(),
-            None => !ok,
-        };
-        sqlx::query(
-            "INSERT INTO github_health (scope, state, since, until, last_ok_at)
-             VALUES (?, ?, ?, ?, ?)
-             ON CONFLICT (scope) DO UPDATE
-                SET since = CASE WHEN github_health.state = excluded.state
-                                 THEN github_health.since ELSE excluded.since END,
-                    state = excluded.state,
-                    until = excluded.until,
-                    last_ok_at = COALESCE(excluded.last_ok_at, github_health.last_ok_at)",
-        )
-        .bind(scope)
-        .bind(state.as_str())
-        .bind(ts::enc(now))
-        .bind(until.map(ts::enc))
-        .bind(ok.then(|| ts::enc(now)))
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(changed)
+        SqliteStore::set_github_health(self, scope, state, until, now).await
     }
 
     async fn github_health(&self) -> StoreResult<Vec<GithubHealth>> {
-        sqlx::query(
-            "SELECT scope, state, since, until, last_ok_at FROM github_health ORDER BY scope",
-        )
-        .fetch_all(&self.pool)
-        .await?
-        .iter()
-        .map(|row| {
-            let opt = |col: &str| -> StoreResult<Option<OffsetDateTime>> {
-                row.try_get::<Option<&str>, _>(col)?
-                    .map(ts::dec)
-                    .transpose()
-            };
-            Ok(GithubHealth {
-                scope: row.try_get("scope")?,
-                state: parse_text(row.try_get("state")?)?,
-                since: ts::dec(row.try_get("since")?)?,
-                until: opt("until")?,
-                last_ok_at: opt("last_ok_at")?,
-            })
-        })
-        .collect()
+        SqliteStore::github_health(self).await
     }
 
     async fn upsert_agent(
