@@ -2443,7 +2443,7 @@ store_matrix!(task_list_delivering, |store: Arc<dyn Store>| async move {
 store_matrix!(tool_count_unchanged, |store: Arc<dyn Store>| async move {
     let server = start(store).await;
     let client = server.agent("mac", "claude-code").await;
-    assert_eq!(client.list_all_tools().await.unwrap().len(), 18);
+    assert_eq!(client.list_all_tools().await.unwrap().len(), 19);
     client.cancel().await.unwrap();
 });
 

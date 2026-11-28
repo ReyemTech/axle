@@ -1,0 +1,69 @@
+{% extends "base.html" %}
+{% block title %}Settings{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">Settings</h1>
+  <p class="muted">Your defaults apply everywhere. A project tab can override most of them for that project; anything it does not set is inherited. Changes take effect on the next page load. Agents can read these settings but never change them.</p>
+</div>
+<nav class="lines settings-tabs" aria-label="Settings scope">
+  {% for t in tabs %}<a href="{{ t.href }}"{% if let Some(k) = t.key %} title="{{ k }}"{% endif %}{% if t.current %} aria-current="page"{% endif %}>{% if let Some(line) = t.line %}<span class="line-swatch" data-line="{{ line }}" aria-hidden="true"></span>{% endif %}{{ t.label }}</a>{% endfor %}
+</nav>
+{% if let Some(name) = project %}<p class="settings-scope">Overrides for <strong>{{ name }}</strong>. Reset a value to inherit it from your defaults again.</p>
+<p class="settings-scope">Delivery stages (In PR, Merged, Released, Deployed) are set per project on the Projects page: <a class="settings-stages-link" href="/ui/projects#project-{{ scope }}">Delivery stages for {{ name }}</a>.</p>{% endif %}
+<ul class="rows settings">
+{% for r in rows %}
+  <li class="row setting" id="setting-{{ r.key }}" data-source="{{ r.source_kind }}" data-nav tabindex="-1">
+    <div class="setting-main">
+      <span class="row-title">{{ r.label }}</span>
+      <code class="row-key">{{ r.key }}</code>
+      <p class="setting-help">{{ r.help }}</p>
+      {% if r.later %}<p class="setting-later">Stored now; takes effect in a later release.</p>{% endif %}
+    </div>
+    <div class="setting-state">
+      <span class="setting-value">{{ r.value }}</span>
+      <span class="setting-source">{{ r.source }}</span>
+    </div>
+    {% if let Some(token) = csrf %}
+    <div class="setting-actions">
+      {% if r.editable %}
+      <form class="setting-form" method="post" action="/ui/settings/set">
+        <input type="hidden" name="csrf" value="{{ token }}">
+        <input type="hidden" name="scope" value="{{ scope }}">
+        <input type="hidden" name="key" value="{{ r.key }}">
+        {% for f in r.fields %}
+        {% if f.control == "check" %}
+        <label class="check"><input type="checkbox" name="{{ f.name }}" value="{{ f.value }}"{% if f.checked %} checked{% endif %}> {{ f.label }}</label>
+        {% else %}
+        <span class="field">
+          <label for="{{ r.key }}-{{ f.name }}">{{ f.label }}</label>
+          {% if f.control == "select" %}
+          <select id="{{ r.key }}-{{ f.name }}" name="{{ f.name }}">
+            {% for o in f.options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}
+          </select>
+          {% else if f.control == "number" %}
+          <input id="{{ r.key }}-{{ f.name }}" type="number" name="{{ f.name }}" value="{{ f.value }}" min="{{ f.min }}" max="{{ f.max }}" step="1" required>
+          {% else %}
+          <input id="{{ r.key }}-{{ f.name }}" type="text" name="{{ f.name }}" value="{{ f.value }}" placeholder="{{ f.placeholder }}">
+          {% endif %}
+        </span>
+        {% endif %}
+        {% endfor %}
+        <button type="submit" class="secondary">Save {{ r.label|lower }}</button>
+      </form>
+      {% if r.overridden %}
+      <form method="post" action="/ui/settings/reset">
+        <input type="hidden" name="csrf" value="{{ token }}">
+        <input type="hidden" name="scope" value="{{ scope }}">
+        <input type="hidden" name="key" value="{{ r.key }}">
+        <button type="submit" class="link">{{ r.reset_label }}</button>
+      </form>
+      {% endif %}
+      {% else %}
+      <a class="setting-defaults-link" href="/ui/settings#setting-{{ r.key }}">Change in your defaults</a>
+      {% endif %}
+    </div>
+    {% endif %}
+  </li>
+{% endfor %}
+</ul>
+{% endblock %}

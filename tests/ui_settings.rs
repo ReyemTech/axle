@@ -1,0 +1,547 @@
+//! The Settings page and the four `ui.*` keys it wires up (landing page, theme, board column
+//! cap, default layout), against in-memory SQLite.
+
+use std::sync::Arc;
+
+use axle::clock::TestClock;
+use axle::config::ServerConfig;
+use axle::domain::SessionId;
+use axle::http::{AppState, router};
+use axle::service::identity::{IdentityInput, IdentityService, Resolved};
+use axle::service::tasks::{Caller, NewTask};
+use axle::settings::SettingScope;
+use axle::store::sqlite::SqliteStore;
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use http_body_util::BodyExt;
+use scraper::{Html, Selector};
+use serde_json::json;
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use time::macros::datetime;
+use tower::ServiceExt;
+
+const SECRET: &str = "test-secret-0123456789";
+const INFRA: &str = "github.com/acme/platform-infra";
+
+struct App {
+    state: AppState,
+    router: Router,
+    cookie: String,
+    csrf: String,
+}
+
+struct Page {
+    status: StatusCode,
+    location: Option<String>,
+    body: String,
+}
+
+impl Page {
+    fn html(&self) -> Html {
+        Html::parse_document(&self.body)
+    }
+
+    fn texts(&self, css: &str) -> Vec<String> {
+        let sel = Selector::parse(css).unwrap();
+        self.html()
+            .select(&sel)
+            .map(|e| {
+                e.text()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect()
+    }
+
+    fn attr(&self, css: &str, name: &str) -> Option<String> {
+        let sel = Selector::parse(css).unwrap();
+        self.html()
+            .select(&sel)
+            .next()
+            .and_then(|e| e.value().attr(name).map(str::to_string))
+    }
+}
+
+async fn app() -> App {
+    let opts: SqliteConnectOptions = "sqlite::memory:".parse().unwrap();
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .min_connections(1)
+        .idle_timeout(None)
+        .max_lifetime(None)
+        .connect_with(opts.foreign_keys(true))
+        .await
+        .unwrap();
+    let store = Arc::new(SqliteStore::from_pool(pool).await.unwrap());
+    let clock = Arc::new(TestClock::new(datetime!(2026-11-28 9:00 UTC)));
+    let config = ServerConfig::from_lookup(|k| match k {
+        "DATABASE_URL" => Some("sqlite::memory:".into()),
+        "AXL_ADMIN_SECRET" => Some(SECRET.into()),
+        _ => None,
+    })
+    .unwrap();
+    let state = AppState::new(store, clock, config);
+    let mut app = App {
+        router: router(state.clone()),
+        state,
+        cookie: String::new(),
+        csrf: String::new(),
+    };
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::post("/ui/login")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("secret={SECRET}")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(res.headers()[header::LOCATION], "/ui");
+    let set_cookie = res.headers()[header::SET_COOKIE].to_str().unwrap();
+    app.cookie = set_cookie.split(';').next().unwrap().trim().to_string();
+    let overview = app.get("/ui/").await;
+    app.csrf = overview
+        .attr("meta[name=csrf-token]", "content")
+        .expect("csrf meta");
+    app
+}
+
+impl App {
+    async fn send(&self, req: Request<Body>) -> Page {
+        let res = self.router.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let location = res
+            .headers()
+            .get(header::LOCATION)
+            .map(|v| v.to_str().unwrap().to_string());
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        Page {
+            status,
+            location,
+            body: String::from_utf8(bytes.to_vec()).unwrap(),
+        }
+    }
+
+    async fn get(&self, path: &str) -> Page {
+        self.send(
+            Request::get(path)
+                .header(header::COOKIE, &self.cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+    }
+
+    /// Posts `fields` with the session's CSRF token (unless `csrf` is false).
+    async fn post(&self, path: &str, fields: &[(&str, &str)], csrf: bool) -> Page {
+        let mut all: Vec<(&str, &str)> = vec![];
+        if csrf {
+            all.push(("csrf", &self.csrf));
+        }
+        all.extend_from_slice(fields);
+        self.send(
+            Request::post(path)
+                .header(header::COOKIE, &self.cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(serde_urlencoded::to_string(&all).unwrap()))
+                .unwrap(),
+        )
+        .await
+    }
+
+    async fn agent(&self, project: &str) -> Resolved {
+        let (token, _) = self.state.auth.create("test").await.unwrap();
+        IdentityService::resolve(
+            &*self.state.store,
+            &*self.state.clock,
+            IdentityInput {
+                project_key: Some(project.into()),
+                folder: None,
+                host: "mac".into(),
+                harness: "claude-code".into(),
+                session: SessionId::new(),
+                token,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn tasks(&self, by: &Resolved, n: usize) {
+        for i in 0..n {
+            self.state
+                .tasks
+                .create(
+                    Caller::Agent(by),
+                    NewTask {
+                        project_id: by.agent.project_id.unwrap(),
+                        title: format!("Task {i}"),
+                        body: "body".into(),
+                        ..NewTask::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+    }
+}
+
+fn row(key: &str) -> String {
+    format!("li[id=\"setting-{key}\"]")
+}
+
+#[tokio::test]
+async fn the_page_lists_every_key_with_its_source() {
+    let app = app().await;
+    let agent = app.agent(INFRA).await;
+    let project = agent.agent.project_id.unwrap();
+    let page = app.get("/ui/settings").await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert_eq!(
+        page.texts("nav.tabs a[aria-current=page]"),
+        vec!["Settings"]
+    );
+    assert_eq!(page.texts("li.setting").len(), 13);
+    let tabs = page.texts("nav.settings-tabs a");
+    assert_eq!(tabs, vec!["Your defaults", "acme/platform-infra"]);
+    assert_eq!(
+        page.texts(&format!("{} .setting-source", row("ui.board_column_cap"))),
+        vec!["Built-in default"]
+    );
+    assert_eq!(
+        page.texts(&format!("{} .setting-value", row("ui.board_column_cap"))),
+        vec!["12 cards"]
+    );
+    // Keys not acted on yet say so in words; the wired ones do not.
+    assert_eq!(
+        page.texts(&format!("{} .setting-later", row("review.max_rounds"))),
+        vec!["Stored now; takes effect in a later release."]
+    );
+    assert!(
+        page.texts(&format!("{} .setting-later", row("ui.theme")))
+            .is_empty()
+    );
+    assert_eq!(page.texts(".setting-later").len(), 9);
+
+    let tab = app.get(&format!("/ui/settings?scope={project}")).await;
+    assert_eq!(tab.status, StatusCode::OK);
+    assert_eq!(
+        tab.texts("nav.settings-tabs a[aria-current=page]"),
+        vec!["acme/platform-infra"]
+    );
+    assert_eq!(
+        tab.texts(&format!("{} .setting-source", row("ui.board_column_cap"))),
+        vec!["Inherited: built-in default"]
+    );
+    // The theme and landing page are not per project: no form, a link to the defaults.
+    assert_eq!(
+        tab.texts(&format!("{} .setting-source", row("ui.theme"))),
+        vec!["Set in your defaults only"]
+    );
+    assert!(tab.texts(&format!("{} form", row("ui.theme"))).is_empty());
+    assert_eq!(
+        tab.texts(&format!("{} .setting-defaults-link", row("ui.theme"))),
+        vec!["Change in your defaults"]
+    );
+    // Delivery stages are not duplicated here: the tab links to the project's row on Projects.
+    assert_eq!(
+        tab.attr("a.settings-stages-link", "href").as_deref(),
+        Some(format!("/ui/projects#project-{project}").as_str())
+    );
+    assert!(
+        app.get("/ui/settings")
+            .await
+            .texts("a.settings-stages-link")
+            .is_empty()
+    );
+    assert_eq!(
+        app.get("/ui/settings?scope=nope").await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn saving_needs_csrf_validates_and_resets_to_inherit() {
+    let app = app().await;
+    let agent = app.agent(INFRA).await;
+    let project = agent.agent.project_id.unwrap().to_string();
+    let set = |scope: &'static str, key: &'static str, value: &'static str| {
+        [("scope", scope), ("key", key), ("value", value)]
+    };
+    let forged = app
+        .post(
+            "/ui/settings/set",
+            &set("user", "ui.board_column_cap", "20"),
+            false,
+        )
+        .await;
+    assert_eq!(forged.status, StatusCode::FORBIDDEN);
+
+    let saved = app
+        .post(
+            "/ui/settings/set",
+            &set("user", "ui.board_column_cap", "20"),
+            true,
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::SEE_OTHER, "{}", saved.body);
+    assert_eq!(
+        saved.location.as_deref(),
+        Some("/ui/settings#setting-ui.board_column_cap")
+    );
+    for (key, value) in [
+        ("ui.board_column_cap", "3"),
+        ("ui.board_column_cap", "lots"),
+        ("ui.theme", "blue"),
+        ("ui.nope", "1"),
+    ] {
+        let bad = app
+            .post(
+                "/ui/settings/set",
+                &[("scope", "user"), ("key", key), ("value", value)],
+                true,
+            )
+            .await;
+        assert_eq!(
+            bad.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{key}={value}"
+        );
+    }
+    let page = app.get("/ui/settings").await;
+    assert_eq!(
+        page.texts(&format!("{} .setting-source", row("ui.board_column_cap"))),
+        vec!["Your default"]
+    );
+    assert_eq!(
+        page.texts(&format!("{} button.link", row("ui.board_column_cap"))),
+        vec!["Reset to built-in default"]
+    );
+
+    // A project override, then reset back to inheriting the owner's 20.
+    let fields = [
+        ("scope", project.as_str()),
+        ("key", "ui.board_column_cap"),
+        ("value", "6"),
+    ];
+    let saved = app.post("/ui/settings/set", &fields, true).await;
+    assert_eq!(saved.status, StatusCode::SEE_OTHER, "{}", saved.body);
+    let theme = [
+        ("scope", project.as_str()),
+        ("key", "ui.theme"),
+        ("value", "dark"),
+    ];
+    let refused = app.post("/ui/settings/set", &theme, true).await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let tab = app.get(&format!("/ui/settings?scope={project}")).await;
+    assert_eq!(
+        tab.texts(&format!("{} .setting-source", row("ui.board_column_cap"))),
+        vec!["Overridden for this project"]
+    );
+    assert_eq!(
+        tab.texts(&format!("{} button.link", row("ui.board_column_cap"))),
+        vec!["Reset to inherit"]
+    );
+    let reset = [("scope", project.as_str()), ("key", "ui.board_column_cap")];
+    let done = app.post("/ui/settings/reset", &reset, true).await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER);
+    let tab = app.get(&format!("/ui/settings?scope={project}")).await;
+    assert_eq!(
+        tab.texts(&format!("{} .setting-source", row("ui.board_column_cap"))),
+        vec!["Inherited from your defaults"]
+    );
+    assert_eq!(
+        tab.texts(&format!("{} .setting-value", row("ui.board_column_cap"))),
+        vec!["20 cards"]
+    );
+    // Every write is in the change log.
+    let events = app
+        .state
+        .store
+        .setting_events(SettingScope::Project(agent.agent.project_id.unwrap()), 10)
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].value, None);
+    assert_eq!(events[0].previous, Some(json!(6)));
+    assert!(events.iter().all(|e| e.by == "human"));
+}
+
+#[tokio::test]
+async fn structured_values_save_from_their_fields() {
+    let app = app().await;
+    app.agent(INFRA).await;
+    let quiet = app
+        .post(
+            "/ui/settings/set",
+            &[
+                ("scope", "user"),
+                ("key", "work.quiet_hours"),
+                ("ranges", "22:00-07:00, 12:00-13:00"),
+                ("human_mail_only", "on"),
+            ],
+            true,
+        )
+        .await;
+    assert_eq!(quiet.status, StatusCode::SEE_OTHER, "{}", quiet.body);
+    let bad = app
+        .post(
+            "/ui/settings/set",
+            &[
+                ("scope", "user"),
+                ("key", "work.quiet_hours"),
+                ("ranges", "late"),
+            ],
+            true,
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let page = app.get("/ui/settings").await;
+    assert_eq!(
+        page.texts(&format!("{} .setting-value", row("work.quiet_hours"))),
+        vec!["22:00-07:00, 12:00-13:00 · your mail still wakes agents"]
+    );
+    assert_eq!(
+        page.attr(
+            &format!("{} input[name=ranges]", row("work.quiet_hours")),
+            "value"
+        )
+        .as_deref(),
+        Some("22:00-07:00, 12:00-13:00")
+    );
+}
+
+#[tokio::test]
+async fn the_ui_keys_take_effect_on_the_next_page() {
+    let app = app().await;
+    let agent = app.agent(INFRA).await;
+    let project = agent.agent.project_id.unwrap();
+    app.tasks(&agent, 7).await;
+
+    // Defaults: /ui lands on the board, 12 cards a column, system theme, full cards.
+    assert_eq!(app.get("/ui").await.location.as_deref(), Some("/ui/board"));
+    let board = app.get("/ui/board").await;
+    assert_eq!(board.attr("html", "data-theme").as_deref(), Some("system"));
+    assert_eq!(
+        board.texts("section[data-status=open] article.card").len(),
+        7
+    );
+    assert_eq!(
+        board.texts("nav.density a[aria-current=true]"),
+        vec!["Detailed"]
+    );
+
+    let set = |key: &'static str, value: &'static str| {
+        let app = &app;
+        async move {
+            let page = app
+                .post(
+                    "/ui/settings/set",
+                    &[("scope", "user"), ("key", key), ("value", value)],
+                    true,
+                )
+                .await;
+            assert_eq!(page.status, StatusCode::SEE_OTHER, "{}", page.body);
+        }
+    };
+    set("ui.theme", "dark").await;
+    set("ui.board_column_cap", "5").await;
+    let page = app
+        .post(
+            "/ui/settings/set",
+            &[
+                ("scope", "user"),
+                ("key", "ui.default_view"),
+                ("page", "tasks"),
+                ("layout", "compact"),
+                ("project", INFRA),
+            ],
+            true,
+        )
+        .await;
+    assert_eq!(page.status, StatusCode::SEE_OTHER, "{}", page.body);
+
+    assert_eq!(
+        app.get("/ui").await.location,
+        Some(format!("/ui/history?project={project}"))
+    );
+    let board = app.get("/ui/board").await;
+    assert_eq!(board.attr("html", "data-theme").as_deref(), Some("dark"));
+    assert_eq!(
+        board.texts("section[data-status=open] article.card").len(),
+        5
+    );
+    assert_eq!(
+        board.texts("section[data-status=open] a.show-more"),
+        vec!["Show 2 more"]
+    );
+    assert_eq!(
+        board.texts("nav.density a[aria-current=true]"),
+        vec!["Compact"]
+    );
+    let expanded = app.get("/ui/board?expand=open").await;
+    assert_eq!(
+        expanded.texts("section[data-status=open] a.show-fewer"),
+        vec!["Show top 5"]
+    );
+    // The density cookie still wins over the default layout.
+    let detailed = app
+        .send(
+            Request::get("/ui/board")
+                .header(
+                    header::COOKIE,
+                    format!("{}; axl_density=detailed", app.cookie),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(
+        detailed.texts("nav.density a[aria-current=true]"),
+        vec!["Detailed"]
+    );
+
+    // A project override applies on that project's board only.
+    let fields = [
+        ("scope", project.to_string()),
+        ("key", "ui.board_column_cap".to_string()),
+        ("value", "6".to_string()),
+    ];
+    let fields: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    app.post("/ui/settings/set", &fields, true).await;
+    let filtered = app.get(&format!("/ui/board?project={project}")).await;
+    assert_eq!(
+        filtered
+            .texts("section[data-status=open] article.card")
+            .len(),
+        6
+    );
+    let all = app.get("/ui/board").await;
+    assert_eq!(all.texts("section[data-status=open] article.card").len(), 5);
+
+    // Other landing pages.
+    for (page, to) in [("inbox", "/ui/inbox"), ("needs-you", "/ui/#needs-you")] {
+        let saved = app
+            .post(
+                "/ui/settings/set",
+                &[
+                    ("scope", "user"),
+                    ("key", "ui.default_view"),
+                    ("page", page),
+                    ("layout", "full"),
+                    ("project", "all"),
+                ],
+                true,
+            )
+            .await;
+        assert_eq!(saved.status, StatusCode::SEE_OTHER);
+        assert_eq!(app.get("/ui").await.location.as_deref(), Some(to));
+    }
+}

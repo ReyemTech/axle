@@ -35,7 +35,7 @@
   {% endif %}{% endif %}
   {% endfor %}
   {% if let Some(m) = col.more %}<a class="show-more" href="{{ m.href }}" hx-get="{{ m.hx }}" hx-target="#columns" hx-swap="innerHTML" hx-push-url="{{ m.href }}">Show {{ m.hidden }} more</a>{% endif %}
-  {% if let Some(m) = col.fewer %}<a class="show-fewer" href="{{ m.href }}" hx-get="{{ m.hx }}" hx-target="#columns" hx-swap="innerHTML" hx-push-url="{{ m.href }}">Show top 12</a>{% endif %}
+  {% if let Some(m) = col.fewer %}<a class="show-fewer" href="{{ m.href }}" hx-get="{{ m.hx }}" hx-target="#columns" hx-swap="innerHTML" hx-push-url="{{ m.href }}">Show top {{ col.cap }}</a>{% endif %}
   {% if col.cards.is_empty() && col.requested.is_empty() %}<p class="empty">{{ col.empty_text }}</p>{% endif %}
   </div>
 </section>

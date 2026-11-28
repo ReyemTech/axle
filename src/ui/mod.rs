@@ -20,6 +20,7 @@ pub mod history;
 pub mod inbox;
 pub mod markdown;
 pub mod needs;
+pub mod settings;
 pub mod task_page;
 pub mod usage;
 pub mod views;
@@ -181,6 +182,7 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 pub fn routes(state: AppState) -> Router<AppState> {
     let session_state = state.clone();
     let signed_in = Router::new()
+        .route("/ui", get(settings::landing))
         .route("/ui/", get(views::overview))
         .route("/ui/overview/panel", get(views::overview_panel))
         .route("/ui/pulse", get(views::pulse))
@@ -236,6 +238,9 @@ pub fn routes(state: AppState) -> Router<AppState> {
         )
         .route("/ui/projects/{id}/wake", post(actions::set_auto_start))
         .route("/ui/settings/wake-pause", post(actions::set_wake_paused))
+        .route("/ui/settings", get(settings::settings_page))
+        .route("/ui/settings/set", post(settings::set_setting))
+        .route("/ui/settings/reset", post(settings::reset_setting))
         .route("/ui/projects/{id}/adopt", post(actions::adopt_project))
         .route("/ui/tokens", get(admin::tokens))
         .route("/ui/tokens/{id}/revoke", post(actions::revoke_token))
@@ -253,7 +258,6 @@ pub fn routes(state: AppState) -> Router<AppState> {
             require_session,
         ));
     Router::new()
-        .route("/ui", get(|| async { Redirect::to("/ui/") }))
         .route("/ui/login", get(login_page).post(login))
         .route("/ui/static/{file}", get(asset))
         .merge(signed_in)
@@ -459,7 +463,7 @@ fn same_origin_back(headers: &HeaderMap, host: &str) -> Option<String> {
 /// (so a fragment swap does not paste the login page into the board).
 ///
 /// Only the device-approval page (`CONNECT_PATH`) is carried over as `?next=`, so signing in
-/// returns there; every other page lands on the overview.
+/// returns there; every other page lands on `/ui` (the default view).
 fn to_login(headers: &HeaderMap, path: &str) -> Response {
     let target = match safe_next(path) {
         Some(next) => format!("/ui/login?next={next}"),
@@ -531,7 +535,7 @@ async fn login_page(
     if state.config.ui_auth == UiAuth::None
         || session_cookie(&state, &headers).is_some_and(|id| state.ui.get(id, now).is_some())
     {
-        return Redirect::to(next.unwrap_or("/ui/")).into_response();
+        return Redirect::to(next.unwrap_or("/ui")).into_response();
     }
     views::login_page(StatusCode::OK, None, next)
 }
@@ -553,7 +557,7 @@ async fn login(
     let now = state.clock.now();
     let next = safe_next(&form.next);
     if state.config.ui_auth == UiAuth::None {
-        return Redirect::to(next.unwrap_or("/ui/")).into_response();
+        return Redirect::to(next.unwrap_or("/ui")).into_response();
     }
     let ip = client_ip(
         &headers,
@@ -581,7 +585,7 @@ async fn login(
         return views::login_page(StatusCode::UNAUTHORIZED, Some("Wrong admin secret."), next);
     }
     let ctx = state.ui.create(now);
-    let mut res = Redirect::to(next.unwrap_or("/ui/")).into_response();
+    let mut res = Redirect::to(next.unwrap_or("/ui")).into_response();
     res.headers_mut()
         .insert(header::SET_COOKIE, session_set_cookie(&state, &ctx.id));
     res

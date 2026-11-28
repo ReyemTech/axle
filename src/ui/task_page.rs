@@ -18,10 +18,11 @@ use super::views::{
 };
 use crate::delivery::stages::{acting_stage, next_enabled_after};
 use crate::domain::{
-    Actor, DeliveryStage, Message, MessageId, PlanState, Task, TaskEvent, TaskEventKind, TaskId,
-    TaskStatus, WaitingOn, short_id,
+    Actor, DeliveryStage, Message, MessageId, PlanState, ProjectId, Task, TaskEvent, TaskEventKind,
+    TaskId, TaskStatus, WaitingOn, short_id,
 };
 use crate::http::AppState;
+use crate::service::settings;
 use crate::service::tasks::plan_words;
 use crate::store::{StoreResult, TaskFilter, TaskScope, UsageFilter, UsageGroup};
 
@@ -305,7 +306,12 @@ pub struct UsageLine {
 }
 
 /// The usage line for `id` (its subtasks included when it has any); `None` without usage.
-async fn usage_line(state: &AppState, id: TaskId) -> StoreResult<Option<UsageLine>> {
+/// It shows tokens, cost or both, per `ui.usage_display` for the task's project.
+async fn usage_line(
+    state: &AppState,
+    id: TaskId,
+    project: ProjectId,
+) -> StoreResult<Option<UsageLine>> {
     let subtasks = state
         .store
         .count_tasks(&TaskFilter {
@@ -332,13 +338,22 @@ async fn usage_line(state: &AppState, id: TaskId) -> StoreResult<Option<UsageLin
             .unwrap_or(cost.len());
         cost.insert_str(at, " API-equivalent");
     }
-    let mut text = format!(
-        "Usage {} tokens \u{b7} {} \u{b7} {} session{}",
-        compact(tokens(&row)),
-        cost,
+    let show = settings::effective_or_defaults(&*state.store, Some(project))
+        .await
+        .usage_display();
+    let mut parts = Vec::with_capacity(3);
+    if show.tokens {
+        parts.push(format!("{} tokens", compact(tokens(&row))));
+    }
+    if show.cost {
+        parts.push(cost);
+    }
+    parts.push(format!(
+        "{} session{}",
         row.sessions,
-        if row.sessions == 1 { "" } else { "s" },
-    );
+        if row.sessions == 1 { "" } else { "s" }
+    ));
+    let mut text = format!("Usage {}", parts.join(" \u{b7} "));
     if subtasks {
         text.push_str(" \u{b7} incl. subtasks");
     }
@@ -667,7 +682,7 @@ pub(super) async fn render_task_page(
                 | TaskStatus::Delivering
         ),
         can_cancel: !matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled),
-        usage: usage_line(state, id).await?,
+        usage: usage_line(state, id, task.project_id).await?,
         workspace: store.task_workspace(id).await?.map(|w| WorkspaceView {
             host: w.host,
             path: w.path,

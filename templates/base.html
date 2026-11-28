@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en"{% if let Some(p) = pulse %} data-theme="{{ p.theme }}"{% endif %}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -15,7 +15,7 @@
 {% if let Some(token) = csrf %}
 <body hx-ext="sse" sse-connect="/ui/live">
 <header class="topbar">
-  <a class="brand" href="/ui/"><span class="brand-mark" aria-hidden="true"></span>axle</a>
+  <a class="brand" href="/ui"><span class="brand-mark" aria-hidden="true"></span>axle</a>
   <nav class="tabs" aria-label="Sections">
     <a href="/ui/"{% if nav == "overview" %} aria-current="page"{% endif %}>Overview</a>
     <a href="/ui/board"{% if nav == "board" %} aria-current="page"{% endif %}>Board</a>
@@ -24,6 +24,7 @@
     <a href="/ui/inbox"{% if nav == "inbox" %} aria-current="page"{% endif %}>Inbox</a>
     <a href="/ui/projects"{% if nav == "projects" %} aria-current="page"{% endif %}>Projects</a>
     <a href="/ui/tokens"{% if nav == "tokens" %} aria-current="page"{% endif %}>Tokens</a>
+    <a href="/ui/settings"{% if nav == "settings" %} aria-current="page"{% endif %}>Settings</a>
   </nav>
   <input id="search" class="search" type="search" placeholder="Filter this page  /" aria-label="Filter this page (press /)" autocomplete="off">
   <div id="pulse" class="pulse" hx-get="/ui/pulse" hx-trigger="sse:overview delay:300ms, every 30s" hx-swap="innerHTML" aria-live="polite">
