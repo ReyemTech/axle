@@ -474,7 +474,7 @@ async fn connect_page_redirects_to_login_with_next_and_back() {
                 &format!("secret={SECRET}&next={}", evil.replace('/', "%2F")),
             )
             .await;
-        assert_eq!(res.location.as_deref(), Some("/ui/"), "{evil}");
+        assert_eq!(res.location.as_deref(), Some("/ui"), "{evil}");
     }
     let hostile = app.get("/ui/login?next=https://evil.example", None).await;
     assert!(hostile.attrs("input[name=next]", "value").is_empty());

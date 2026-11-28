@@ -704,3 +704,58 @@ async fn unknown_model_line_says_no_price() {
         ["Usage 12.0k tokens \u{b7} no price \u{b7} 1 session"]
     );
 }
+
+#[tokio::test]
+async fn task_line_follows_the_usage_display_setting() {
+    use axle::service::settings;
+    use axle::settings::SettingScope;
+    let app = app().await;
+    let a = app
+        .agent("github.com/acme/infra", "mac", "claude-code")
+        .await;
+    let t = app.task(&a, "Rotate the certs").await;
+    app.claim(&a, &t).await;
+    app.report(
+        &a,
+        "k1",
+        "claude-opus-5-5",
+        "subscription",
+        (12, 845),
+        "2026-11-27T09:00:00Z",
+    )
+    .await;
+    let now = axle::clock::Clock::now(&*app.state.clock);
+    let line = || async {
+        app.get(&format!("/ui/tasks/{}", t.id))
+            .await
+            .texts(USAGE_CSS)
+    };
+    settings::set(
+        &*app.state.store,
+        now,
+        SettingScope::User,
+        "ui.usage_display",
+        &json!({"show": "tokens", "currency": "USD"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(line().await, vec!["Usage 857 tokens \u{b7} 1 session"]);
+    // A project override wins over the owner's default.
+    settings::set(
+        &*app.state.store,
+        now,
+        SettingScope::Project(t.project_id),
+        "ui.usage_display",
+        &json!({"show": "cost", "currency": "USD"}),
+    )
+    .await
+    .unwrap();
+    let text = line().await;
+    assert_eq!(text.len(), 1);
+    assert!(text[0].starts_with("Usage $"), "{text:?}");
+    assert!(!text[0].contains("tokens"), "{text:?}");
+    assert!(
+        text[0].ends_with("API-equivalent est. \u{b7} 1 session"),
+        "{text:?}"
+    );
+}

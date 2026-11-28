@@ -22,13 +22,12 @@ use crate::domain::{
 };
 use crate::events::Event;
 use crate::http::AppState;
+use crate::service::settings;
 use crate::service::tasks::Progress;
 use crate::store::{DoneFilter, Store, StoreError, StoreResult, TaskFilter, TaskOrder};
 
 /// The Done column shows at most this many cards (`Ack all` acks exactly these).
 pub const DONE_COLUMN_LIMIT: u32 = 50;
-/// The other columns show this many cards, most important first, until expanded.
-pub const COLUMN_CAP: usize = 12;
 /// The cookie holding the viewer's card density (`compact` or `detailed`).
 pub const DENSITY_COOKIE: &str = "axl_density";
 /// The overview shows agents seen within this window.
@@ -586,15 +585,31 @@ struct CardFragment {
     card: CardView,
 }
 
-/// Whether the request's density cookie asks for compact cards.
-pub(super) fn compact(headers: &HeaderMap) -> bool {
+/// The density cookie's choice: `Some(true)` for compact cards, `Some(false)` for detailed
+/// ones, `None` when the viewer has not picked one.
+fn density_cookie(headers: &HeaderMap) -> Option<bool> {
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
-        .any(|(name, value)| name == DENSITY_COOKIE && value == "compact")
+        .find(|(name, _)| *name == DENSITY_COOKIE)
+        .map(|(_, value)| value == "compact")
+}
+
+/// Whether the viewer sees compact cards: the density cookie when set, else the layout of
+/// the owner's `ui.default_view`.
+pub(super) async fn compact(state: &AppState, headers: &HeaderMap) -> bool {
+    match density_cookie(headers) {
+        Some(compact) => compact,
+        None => {
+            settings::effective_or_defaults(&*state.store, None)
+                .await
+                .default_view()
+                .compact
+        }
+    }
 }
 
 /// `GET /ui/tasks/{id}/card`: one card in the viewer's density. Compact cards re-fetch
@@ -613,7 +628,7 @@ pub async fn card_fragment(
         .ok_or(UiError::NotFound("No such task."))?;
     let mut labels = Labels::load(&*state.store).await?;
     let mut card = card(&mut labels, CardCtx::of(&state), &task).await?;
-    card.compact = compact(&headers);
+    card.compact = compact(&state, &headers).await;
     if card.compact {
         card.urgent = state.store.urgent_attention_tasks().await?.contains(&id);
         card.show_project = q.filtered.is_none();
@@ -695,11 +710,13 @@ pub struct ColumnView {
     pub cards: Vec<CardView>,
     /// Every task in the column, shown or not (the header's count).
     pub total: usize,
-    /// The viewer expanded this column (it renders uncapped, with "Show top 12").
+    /// The viewer expanded this column (it renders uncapped, with "Show top N").
     pub expanded: bool,
+    /// How many cards the column shows until expanded (`ui.board_column_cap`).
+    pub cap: usize,
     /// Cards beyond the cap are hidden: the "Show N more" link.
     pub more: Option<MoreLink>,
-    /// For an expanded column with more than the cap: the "Show top 12" link back.
+    /// For an expanded column with more than the cap: the "Show top N" link back.
     pub fewer: Option<MoreLink>,
     /// Work requests awaiting approval: a lane above the cards of the Open column (empty
     /// elsewhere).
@@ -920,8 +937,9 @@ pub(super) async fn board_filter(store: &dyn Store, q: &BoardQuery) -> UiResult<
 /// started). Done holds the top-level tasks you have not acked (at most `DONE_COLUMN_LIMIT`),
 /// newest first.
 ///
-/// The other columns show at most `COLUMN_CAP` cards, those asking for attention first (see
-/// `attention`; ties keep the column's order), unless `expand` names the column or is `all`.
+/// The other columns show at most `ui.board_column_cap` cards (the filtered project's, else
+/// the owner's), those asking for attention first (see `attention`; ties keep the column's
+/// order), unless `expand` names the column or is `all`.
 async fn columns(
     state: &AppState,
     labels: &mut Labels<'_>,
@@ -929,6 +947,9 @@ async fn columns(
     expand: &Expand,
     compact: bool,
 ) -> StoreResult<Vec<ColumnView>> {
+    let cap = settings::effective_or_defaults(&*state.store, project)
+        .await
+        .board_column_cap();
     let ctx = CardCtx::of(state);
     let since = ctx.now - state.config.done_auto_ack;
     // Tasks whose thread holds unarchived urgent mail for the human.
@@ -1055,12 +1076,12 @@ async fn columns(
                     hx: with_query("/ui/board/columns", project, &set),
                 }
             };
-            if total > COLUMN_CAP {
+            if total > cap {
                 if expanded {
-                    fewer = Some(link(false, total - COLUMN_CAP));
+                    fewer = Some(link(false, total - cap));
                 } else if !expand.all {
-                    cards.truncate(COLUMN_CAP);
-                    more = Some(link(true, total - COLUMN_CAP));
+                    cards.truncate(cap);
+                    more = Some(link(true, total - cap));
                 }
             }
         }
@@ -1096,6 +1117,7 @@ async fn columns(
             cards,
             total,
             expanded,
+            cap,
             more,
             fewer,
             requested,
@@ -1237,6 +1259,7 @@ impl StageBoard {
                 empty_text: stage_empty_text(*stage),
                 label: stage.label(),
                 total: cards.len(),
+                cap: cards.len(),
                 cards,
                 expanded: false,
                 more: None,
@@ -1288,7 +1311,7 @@ pub async fn board(
     let mut labels = Labels::load(&*state.store).await?;
     let filter_id = filter.as_ref().map(|p| p.id);
     let expand = Expand::parse(q.expand.as_deref());
-    let compact = compact(&headers);
+    let compact = compact(&state, &headers).await;
     let columns = columns(&state, &mut labels, filter_id, &expand, compact).await?;
     let density_href = |set: &str| {
         let base = with_query("/ui/board/density", filter_id, &expand.statuses);
@@ -1332,7 +1355,8 @@ pub async fn board_columns(
     let filter = board_filter(&*state.store, &q).await?.map(|p| p.id);
     let mut labels = Labels::load(&*state.store).await?;
     let expand = Expand::parse(q.expand.as_deref());
-    let columns = columns(&state, &mut labels, filter, &expand, compact(&headers)).await?;
+    let compact = compact(&state, &headers).await;
+    let columns = columns(&state, &mut labels, filter, &expand, compact).await?;
     html(&ColumnsFragment {
         csrf: Some(session.csrf),
         columns,
@@ -1580,6 +1604,9 @@ pub struct Pulse {
     pub need: usize,
     /// The wake-up kill switch is on.
     pub wake_paused: bool,
+    /// The owner's `ui.theme` (`light`, `dark` or `system`), set on every signed-in page
+    /// with the top bar.
+    pub theme: &'static str,
 }
 
 pub async fn pulse_counts(state: &AppState) -> StoreResult<Pulse> {
@@ -1607,6 +1634,9 @@ pub async fn pulse_counts(state: &AppState) -> StoreResult<Pulse> {
         blocked,
         need,
         wake_paused: state.store.server_settings().await?.wake_paused,
+        theme: settings::effective_or_defaults(&*state.store, None)
+            .await
+            .theme(),
     })
 }
 

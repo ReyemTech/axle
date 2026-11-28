@@ -130,7 +130,7 @@ impl App {
             .post_form("/ui/login", None, &format!("secret={SECRET}"))
             .await;
         assert_eq!(page.status, StatusCode::SEE_OTHER, "{}", page.body);
-        assert_eq!(page.location.as_deref(), Some("/ui/"));
+        assert_eq!(page.location.as_deref(), Some("/ui"));
         cookie_pair(page.set_cookie.as_deref().expect("session cookie"))
     }
 
@@ -274,9 +274,11 @@ async fn ui_requires_login() {
         app.get("/ui/board", Some(&cookie)).await.status,
         StatusCode::OK
     );
-    // `/ui` without the slash goes to the overview.
+    // `/ui` without the slash lands on the default view (the board), once signed in.
     let bare = app.get("/ui", None).await;
-    assert_eq!(bare.location.as_deref(), Some("/ui/"));
+    assert_eq!(bare.location.as_deref(), Some("/ui/login"));
+    let bare = app.get("/ui", Some(&cookie)).await;
+    assert_eq!(bare.location.as_deref(), Some("/ui/board"));
 
     // Sessions expire after 12 hours.
     app.clock
@@ -472,7 +474,7 @@ async fn no_auth_mode_serves_the_board_without_login_and_keeps_csrf() {
         .await,
     ] {
         assert_eq!(page.status, StatusCode::SEE_OTHER);
-        assert_eq!(page.location.as_deref(), Some("/ui/"));
+        assert_eq!(page.location.as_deref(), Some("/ui"));
     }
 
     // POSTs still need the session's CSRF token: none, a wrong one, or no cookie at all.

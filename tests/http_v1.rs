@@ -1398,3 +1398,80 @@ async fn heartbeat_accepts_turn_and_channel_and_old_shape() {
     assert_eq!(s.turn_state, TurnState::Idle);
     assert_eq!(s.wake_channel, WakeChannel::ClaudeMonitor);
 }
+
+#[tokio::test]
+async fn settings_are_readable_with_a_token_and_never_writable() {
+    use axle::service::settings;
+    use axle::settings::SettingScope;
+    let app = app().await;
+    let token = app.token().await;
+    app.register(&token, "github.com/acme/web").await;
+    let project = app.project_id("github.com/acme/web").await;
+    let now = axle::clock::Clock::now(&*app.clock);
+    settings::set(
+        &*app.state.store,
+        now,
+        SettingScope::User,
+        "done.auto_ack_days",
+        &json!(14),
+    )
+    .await
+    .unwrap();
+    settings::set(
+        &*app.state.store,
+        now,
+        SettingScope::Project(project),
+        "done.auto_ack_days",
+        &json!(2),
+    )
+    .await
+    .unwrap();
+    let get = |path: &'static str, token: Option<String>| {
+        let app = &app;
+        async move {
+            let mut req = Request::get(path);
+            if let Some(t) = token {
+                req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
+            }
+            let res = app.call(req.body(Body::empty()).unwrap()).await;
+            let status = res.status();
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            )
+        }
+    };
+    let (status, body) = get("/v1/settings", Some(token.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["project"], Value::Null);
+    assert_eq!(body["settings"]["done.auto_ack_days"]["value"], 14);
+    assert_eq!(body["settings"]["done.auto_ack_days"]["source"], "user");
+    let (status, body) = get(
+        "/v1/settings?project=github.com/acme/web",
+        Some(token.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["project"]["key"], "github.com/acme/web");
+    assert_eq!(body["settings"]["done.auto_ack_days"]["value"], 2);
+    assert_eq!(body["settings"]["done.auto_ack_days"]["source"], "project");
+    assert_eq!(body["settings"]["ui.theme"]["source"], "default");
+    let (status, _) = get(
+        "/v1/settings?project=github.com/acme/nope",
+        Some(token.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = get("/v1/settings", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // There is no write route.
+    let (status, _) = app
+        .post(
+            &token,
+            "/v1/settings",
+            json!({"key": "ui.theme", "value": "dark"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+}

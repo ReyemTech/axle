@@ -22,6 +22,7 @@ use crate::domain::{
 use crate::service::delivery::link_refused;
 use crate::service::identity::Resolved;
 use crate::service::messages::{InboxFilter, NewMessage, check_body, check_subject};
+use crate::service::settings;
 use crate::service::tasks::{
     BlockInput, Caller, ClaimOutcome, Completion, MoveContext, NewRequest, NewTask, PrChange,
     UNBLOCK_MAX, WorkspaceInput,
@@ -62,6 +63,13 @@ pub struct ProjectListParams {
     pub limit: Option<u32>,
     /// Page cursor: the `next` value of the previous page.
     pub after: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SettingsGetParams {
+    /// The project to read the settings of (key or display name). Default: your home
+    /// project; with neither, the owner's defaults.
+    pub project: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -391,12 +399,28 @@ pub struct TaskCompleteParams {
 #[tool_router(vis = "pub(super)")]
 impl AxleMcp {
     #[tool(description = described!(
-        "Who you are: project, agent, session, the tasks you hold and your unread count. \
-         Call it after a restart or compaction."
+        "Who you are: project, agent, session, the tasks you hold, your unread count and \
+         the settings that apply to your project. Call it after a restart or compaction."
     ))]
     async fn whoami(&self, Extension(parts): Extension<Parts>) -> CallToolResult {
         let me = me!(self, parts);
         render(self.whoami_impl(&me).await)
+    }
+
+    #[tool(description = described!(
+        "The owner's settings that apply to a project (default: yours): each key's value, \
+         its source (`default`, `user` for the owner's defaults, or `project` for an \
+         override) and whether this release enforces it. Read-only: only the human changes \
+         settings, in the UI. Respect `review.max_rounds`, `review.blocking_severity` and \
+         `work.max_parallel_builds` even where the server does not enforce them yet."
+    ))]
+    async fn settings_get(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<SettingsGetParams>,
+    ) -> CallToolResult {
+        let me = me!(self, parts);
+        render(self.settings_get_impl(&me, p).await)
     }
 
     #[tool(description = described!(
@@ -689,6 +713,22 @@ impl AxleMcp {
                 "channel": me.session.wake_channel,
                 "turn_state": me.session.turn_state,
             },
+            "settings": settings::effective(&*self.state.store, me.project.as_ref().map(|p| p.id))
+                .await?
+                .to_json(),
+        }))
+    }
+
+    async fn settings_get_impl(&self, me: &Resolved, p: SettingsGetParams) -> ToolResult {
+        let project = match p.project.as_deref().map(str::trim) {
+            Some(name) if !name.is_empty() => Some(self.project(name).await?),
+            _ => me.project.clone(),
+        };
+        let effective =
+            settings::effective(&*self.state.store, project.as_ref().map(|p| p.id)).await?;
+        Ok(json!({
+            "project": project.as_ref().map(project_view),
+            "settings": effective.to_json(),
         }))
     }
 

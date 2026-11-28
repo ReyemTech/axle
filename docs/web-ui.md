@@ -24,7 +24,7 @@ your current session is still refused with "Missing or invalid CSRF token."
 ## The top bar
 
 Every page shares a bar with the sections (**Overview**, **Board**, **History**, **Usage**, **Inbox**,
-**Projects**, **Tokens**), a **Filter this page** box, and live counts: sessions **live**, tasks
+**Projects**, **Tokens**, **Settings**), a **Filter this page** box, and live counts: sessions **live**, tasks
 **blocked**, and items that **need you**. The last links to the Needs you strip.
 
 The bar also has **Pause wake-ups**, a kill switch: while it is on the bar shows **wake-ups
@@ -62,7 +62,8 @@ nearest stage column at or below its own, keeping its own stage word, or in **Re
 the board has none. A card in a stage it has not reached yet reads "waiting for Released". Without stages
 the board is unchanged.
 
-Open, claimed, blocked and review each show at most **12 cards**, the ones asking for
+Open, claimed, blocked and review each show at most **12 cards** (the
+[`ui.board_column_cap` setting](#settings), per project on a filtered board), the ones asking for
 attention first: urgent mail in the task's thread, a plan awaiting you, blocked (the task or
 one of its subtasks), in review (likewise), a lease expired or under a fifth left; then the
 column's usual order. The header always counts every task in the column. **Show N more**
@@ -73,7 +74,7 @@ in **Filter this page**, the board fetches every card first, so the filter searc
 them, not only the 12 shown.
 
 **Detailed** / **Compact** beside the Key switches the card view for you (kept in a cookie
-for this browser). Compact shows each task as one row: the status glyph with its word, the
+for this browser; until you pick one, the layout of the `ui.default_view` setting applies). Compact shows each task as one row: the status glyph with its word, the
 title cut to one line (hover for the full title), the project (only on **All projects**), the
 holder (`harness@host`, or "open" when nobody holds it), the lease time left, and then only
 the chips that ask for attention: **urgent**, **plan awaiting you**, **blocked on you** (hover
@@ -350,6 +351,41 @@ has no `AXL_PUBLIC_URL` the form is replaced by a hint to set it.
 When someone runs `axl login` without a code, it prints a short code and opens `/ui/connect`.
 Sign in, enter or confirm the code, check the machine name, and **Approve** or **Deny**. The
 CLI then collects its token. Requests expire after 10 minutes.
+
+## Settings
+
+`/ui/settings` holds your preferences. **Your defaults** apply everywhere; each
+project has its own tab whose values override your defaults for that project. Anything a tab
+does not set is inherited: from your defaults, else from the built-in default. Every row says
+where its value comes from ("Built-in default", "Your default", "Inherited from your
+defaults", "Overridden for this project") and a value set on the tab has a **Reset to
+inherit** (on your defaults, **Reset to built-in default**). Saving is a normal form post and
+takes effect on the next page load; every change is kept in an append-only log. Agents can
+read the settings ([`settings_get`](mcp-tools.md#settings_get), `whoami`,
+[`GET /v1/settings`](http-api.md#get-v1settings)) but never change them.
+
+A project tab does not repeat the project's [delivery stages](delivery.md): it links to
+that project's row on **Projects**, where they are set.
+
+| Key | Values (built-in default first) | What it does |
+|---|---|---|
+| `ui.default_view` | page: board, needs you, inbox, tasks; layout: full, compact; project or all | Where `/ui` lands (tasks opens History, needs you the Overview's Needs you strip), on that project when it still exists, and the board's card layout until you pick one. Your defaults only. |
+| `ui.theme` | system, light, dark | The colour theme of every page. Your defaults only. |
+| `ui.board_column_cap` | 4 to 50, default 12 | Cards a board column shows before **Show N more** (not the Done column, which has its own limit, nor the delivery stage columns, which show every card). A project's value applies on its filtered board. |
+| `ui.usage_display` | both, tokens, cost; currency USD | What a task page's usage line shows. Prices are in US dollars, the only currency for now. |
+| `review.max_rounds` | 1 to 20, default 5 | Review rounds on one pull request before the task goes to Needs you. |
+| `review.blocking_severity` | P2, P1, P3 | Findings at this severity or worse block; the rest become follow-up subtasks. |
+| `delivery.allow_ui_merge` | off, on | Offer a Merge PR button once a pull request is merge-ready. |
+| `work.auto_start_peer_requests` | off, on | Peers' work requests start without your approval. |
+| `work.quiet_hours` | none; ranges like `22:00-07:00`, plus "still wake agents for your own mail" | No wake-ups inside the ranges (local time). |
+| `work.require_plan_default` | off, on | New tasks require a plan you approve. |
+| `work.max_parallel_builds` | 1 to 16, default 3 | Builds an agent should run at once on one machine (advisory). |
+| `done.auto_ack_days` | 0 to 90, default 7 (0 is off) | Days before finished work leaves the Done column on its own. |
+| `needs_you.min_importance` | high, normal, urgent | The least important mail that shows in Needs you. |
+
+The four `ui.*` keys work now. The others are stored and shown, marked "takes effect in a
+later release", and change nothing yet: until then the per-project **Wake-ups** panel on
+Projects still controls auto-start, and `AXL_DONE_AUTO_ACK_DAYS` the Done column.
 
 ## Keyboard
 

@@ -1,4 +1,4 @@
-/* axle web UI. Colour tokens switch with prefers-color-scheme.
+/* axle web UI. Colour tokens switch with prefers-color-scheme, or the owner's theme setting.
    Signal colours (--sig-*) mark state only: red occupied / blocked / urgent,
    green clear / done / live, amber caution / review / expiring. Text-safe
    variants of the same hues are --danger, --ok and --warn. Each project is a
@@ -44,8 +44,10 @@
   color-scheme: light dark;
 }
 
+/* The dark tokens apply with the system theme set to dark, unless the owner picked the
+   light theme (`ui.theme`, as `data-theme` on <html>), and always with the dark theme. */
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
     --bg: #16181a;
     --surface: #1c1f22;
     --surface-2: #24282c;
@@ -82,6 +84,46 @@
     --selection: #2f4a7a;
   }
 }
+
+:root[data-theme="dark"] {
+  --bg: #16181a;
+  --surface: #1c1f22;
+  --surface-2: #24282c;
+  --text: #e6e4dd;
+  --muted: #9da0a4;
+  --rule: #33373c;
+  --rule-strong: #50565c;
+  --accent: #e6e4dd;
+  --focus: #7aa7ff;
+  --ok: #4cc487;
+  --warn: #f0a202;
+  --danger: #ff6b78;
+  --danger-soft: #2e1d20;
+  --danger-border: #6a2b33;
+  --band: #1d2023;
+  --card: #272b2f;
+  --card-border: #383d42;
+  --warn-soft: #2c2516;
+  --sig-red: #e8475a;
+  --sig-green: #3bb273;
+  --sig-amber: #f0a202;
+  --line-0: #50565c;
+  --line-1: #6e9bf0;
+  --line-2: #a884e8;
+  --line-3: #3dbdb8;
+  --line-4: #d08b4e;
+  --line-5: #e07ab9;
+  --line-6: #8fa3b6;
+  --bar: #0e1011;
+  --bar-text: #e6e4dd;
+  --bar-muted: #9da0a4;
+  --bar-field: #1c1f22;
+  --bar-rule: #33373c;
+  --selection: #2f4a7a;
+  color-scheme: dark;
+}
+
+:root[data-theme="light"] { color-scheme: light; }
 
 *, *::before, *::after { box-sizing: border-box; }
 /* Components set `display`; search hides items with the `hidden` attribute. */
@@ -1066,6 +1108,29 @@ label.check:has(input:disabled) { color: var(--muted); cursor: default; }
 .token-state { display: inline-flex; gap: 6px; align-items: center; font-size: 12.5px; }
 .inline-form { display: flex; gap: 6px; align-items: center; flex: 1 1 240px; max-width: 420px; }
 .inline-form input { flex: 1; }
+
+/* ---------------------------------------------------------------- settings */
+.settings-tabs { margin-bottom: 12px; }
+.settings-scope { margin: 0 0 8px; font-size: 13px; color: var(--muted); }
+.setting { align-items: flex-start; }
+.setting-main { display: grid; gap: 2px; flex: 1 1 280px; min-width: 0; max-width: 60ch; }
+.setting-main .row-title { font-size: 14px; }
+.setting-main .row-key { font: 12px var(--mono); }
+.setting-help, .setting-later { margin: 0; font-size: 12.5px; color: var(--muted); }
+.setting-later { font-style: italic; }
+.setting-state { display: grid; gap: 2px; flex: 0 1 220px; min-width: 0; overflow-wrap: anywhere; }
+.setting-value { font-weight: 600; }
+.setting-source { font-size: 12.5px; color: var(--muted); }
+.setting[data-source="project"] .setting-source { color: var(--text); font-weight: 600; }
+.setting-actions { display: grid; gap: 4px; justify-items: start; flex: 1 1 320px; min-width: 0; }
+.setting-actions form { margin: 0; }
+.setting-form { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: flex-end; }
+.setting-form .field { display: grid; gap: 3px; min-width: 0; }
+.setting-form label:not(.check) { color: var(--muted); font-size: 12px; font-weight: 600; }
+.setting-form label.check { margin-top: 0; }
+.setting-form input[type=number] { width: 7em; }
+.setting-form input[type=text] { width: 16em; max-width: 100%; }
+.setting-defaults-link { font-size: 13px; }
 
 /* ---------------------------------------------------------------- history */
 .history-bar { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-bottom: 12px; }

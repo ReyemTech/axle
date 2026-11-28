@@ -34,6 +34,7 @@ use crate::domain::{
     SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskLink, TaskPr, TaskStageRow, TaskStatus,
     TokenId, TokenInfo, TurnState, UsageId, WaitingOn, WakeAttempt, WakeChannel, Workspace,
 };
+use crate::settings::{SettingEvent, SettingScope, StoredSetting};
 
 pub struct PostgresStore {
     pool: PgPool,
@@ -81,7 +82,12 @@ macro_rules! project_cols {
 /// sessions. Every write transaction takes `MERGE_LOCK` shared as its first statement (see
 /// `begin`), and an adoption takes it exclusively (then `TASK_LOCK`) before it reads
 /// anything, so a write's resolution and its insert never straddle a merge.
-async fn merge_project(c: &mut PgConnection, src: Uuid, dst: Uuid) -> StoreResult<()> {
+async fn merge_project(
+    c: &mut PgConnection,
+    src: Uuid,
+    dst: Uuid,
+    now: OffsetDateTime,
+) -> StoreResult<()> {
     // First, while every cursor still points at `src`, give each of its agents a recipient
     // row for every project or task message still due to it: once messages and cursors move
     // (or an agent is folded into one whose cursor is further on), `seq > acked_seq` would
@@ -180,6 +186,7 @@ async fn merge_project(c: &mut PgConnection, src: Uuid, dst: Uuid) -> StoreResul
         .execute(&mut *c)
         .await?;
     merge_delivery(&mut *c, src, dst).await?;
+    carry_settings(&mut *c, src, dst, now).await?;
     for sql in [
         "UPDATE project_aliases SET project_id = $2 WHERE project_id = $1",
         "UPDATE projects SET merged_into = $2 WHERE merged_into = $1",
@@ -195,6 +202,77 @@ async fn merge_project(c: &mut PgConnection, src: Uuid, dst: Uuid) -> StoreResul
     }
     Ok(())
 }
+
+/// Moves the folded project `src`'s settings to `dst` (both scopes are project ids): a key
+/// `dst` does not set takes `src`'s value, a key both set keeps `dst`'s. Each change is
+/// recorded (actor `merge`): every `src` row as cleared there, every carried row as set on
+/// `dst`. Runs inside the adoption, under `MERGE_LOCK` exclusive.
+async fn carry_settings(
+    c: &mut PgConnection,
+    src: Uuid,
+    dst: Uuid,
+    now: OffsetDateTime,
+) -> StoreResult<()> {
+    let (src, dst) = (src.to_string(), dst.to_string());
+    sqlx::query(
+        "INSERT INTO setting_events (scope, key, value, previous, at, actor)
+         SELECT $1, key, NULL::jsonb, value, $2, 'merge' FROM settings WHERE scope = $1 ORDER BY key",
+    )
+    .bind(&src)
+    .bind(now)
+    .execute(&mut *c)
+    .await?;
+    sqlx::query(
+        "INSERT INTO setting_events (scope, key, value, previous, at, actor)
+         SELECT $2, s.key, s.value, NULL::jsonb, $3, 'merge' FROM settings s
+          WHERE s.scope = $1
+            AND NOT EXISTS (SELECT 1 FROM settings d WHERE d.scope = $2 AND d.key = s.key)
+          ORDER BY s.key",
+    )
+    .bind(&src)
+    .bind(&dst)
+    .bind(now)
+    .execute(&mut *c)
+    .await?;
+    sqlx::query(
+        "UPDATE settings s SET scope = $2
+          WHERE s.scope = $1
+            AND NOT EXISTS (SELECT 1 FROM settings d WHERE d.scope = $2 AND d.key = s.key)",
+    )
+    .bind(&src)
+    .bind(&dst)
+    .execute(&mut *c)
+    .await?;
+    sqlx::query("DELETE FROM settings WHERE scope = $1")
+        .bind(&src)
+        .execute(&mut *c)
+        .await?;
+    Ok(())
+}
+
+/// The `scope` column value for `scope`, a project resolved to its survivor; `None` for an
+/// unknown project.
+async fn setting_scope(c: &mut PgConnection, scope: SettingScope) -> StoreResult<Option<String>> {
+    match scope {
+        SettingScope::User => Ok(Some(scope.db_key())),
+        SettingScope::Project(p) => {
+            let live: Option<Uuid> =
+                sqlx::query_scalar("SELECT COALESCE(merged_into, id) FROM projects WHERE id = $1")
+                    .bind(p.as_uuid())
+                    .fetch_optional(&mut *c)
+                    .await?;
+            Ok(live.map(|u| u.to_string()))
+        }
+    }
+}
+
+fn json_of(s: &str) -> StoreResult<serde_json::Value> {
+    serde_json::from_str(s).map_err(|e| StoreError::Corrupt(format!("setting value: {e}")))
+}
+
+/// Serialises settings writes with each other (taken after `MERGE_LOCK` shared), so the
+/// previous value each change records is exact even when two first writes of a key race.
+const SETTINGS_LOCK: i64 = 0x6178_6c5f_7365_7474; // "axl_sett"
 
 /// Reads agent columns, optionally prefixed (`a_id`, ...) for joined rows.
 fn agent_from(row: &PgRow, p: &str) -> StoreResult<Agent> {
@@ -2463,7 +2541,7 @@ impl Store for PostgresStore {
                 .ok_or(StoreError::NotFound("project"))?;
             return Ok(Adoption::Renamed(p));
         };
-        merge_project(&mut tx, src, dst).await?;
+        merge_project(&mut tx, src, dst, now).await?;
         tx.commit().await?;
         let p = self
             .get_project(dst.into())
@@ -3606,6 +3684,138 @@ impl Store for PostgresStore {
         .as_ref()
         .map(task_from)
         .transpose()
+    }
+
+    async fn list_settings(&self, scope: SettingScope) -> StoreResult<Vec<StoredSetting>> {
+        let mut c = self.pool.acquire().await?;
+        let Some(scope) = setting_scope(&mut c, scope).await? else {
+            return Ok(vec![]);
+        };
+        let rows = sqlx::query(
+            "SELECT key, value::text AS value, updated_at, updated_by FROM settings
+              WHERE scope = $1 ORDER BY key",
+        )
+        .bind(scope)
+        .fetch_all(&mut *c)
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(StoredSetting {
+                    key: r.try_get("key")?,
+                    value: json_of(r.try_get("value")?)?,
+                    updated_at: r.try_get("updated_at")?,
+                    updated_by: r.try_get("updated_by")?,
+                })
+            })
+            .collect()
+    }
+
+    async fn put_setting(
+        &self,
+        scope: SettingScope,
+        key: &str,
+        value: Option<&serde_json::Value>,
+        by: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        // `MERGE_LOCK` shared (in `begin`), then the settings lock: the project resolves
+        // to its survivor and no fold can land before this commits.
+        let mut tx = begin(&self.pool).await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(SETTINGS_LOCK)
+            .execute(&mut *tx)
+            .await?;
+        let scope = setting_scope(&mut tx, scope)
+            .await?
+            .ok_or(StoreError::NotFound("project"))?;
+        let previous: Option<String> =
+            sqlx::query_scalar("SELECT value::text FROM settings WHERE scope = $1 AND key = $2")
+                .bind(&scope)
+                .bind(key)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let before = previous.as_deref().map(json_of).transpose()?;
+        if before.as_ref() == value {
+            return Ok(false);
+        }
+        let text = value.map(serde_json::Value::to_string);
+        match &text {
+            Some(v) => {
+                sqlx::query(
+                    "INSERT INTO settings (scope, key, value, updated_at, updated_by)
+                     VALUES ($1, $2, $3::jsonb, $4, $5)
+                     ON CONFLICT (scope, key) DO UPDATE SET
+                         value = excluded.value,
+                         updated_at = excluded.updated_at,
+                         updated_by = excluded.updated_by",
+                )
+                .bind(&scope)
+                .bind(key)
+                .bind(v)
+                .bind(now)
+                .bind(by)
+                .execute(&mut *tx)
+                .await?;
+            }
+            None => {
+                sqlx::query("DELETE FROM settings WHERE scope = $1 AND key = $2")
+                    .bind(&scope)
+                    .bind(key)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        sqlx::query(
+            "INSERT INTO setting_events (scope, key, value, previous, at, actor)
+             VALUES ($1, $2, $3::jsonb, $4::jsonb, $5, $6)",
+        )
+        .bind(&scope)
+        .bind(key)
+        .bind(&text)
+        .bind(&previous)
+        .bind(now)
+        .bind(by)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn setting_events(
+        &self,
+        scope: SettingScope,
+        limit: u32,
+    ) -> StoreResult<Vec<SettingEvent>> {
+        let mut c = self.pool.acquire().await?;
+        let Some(scope) = setting_scope(&mut c, scope).await? else {
+            return Ok(vec![]);
+        };
+        let rows = sqlx::query(
+            "SELECT seq, scope, key, value::text AS value, previous::text AS previous, at, actor
+               FROM setting_events
+              WHERE scope = $1 ORDER BY seq DESC LIMIT $2",
+        )
+        .bind(scope)
+        .bind(i64::from(limit))
+        .fetch_all(&mut *c)
+        .await?;
+        rows.iter()
+            .map(|r| {
+                let opt = |col: &str| -> StoreResult<Option<serde_json::Value>> {
+                    r.try_get::<Option<&str>, _>(col)?.map(json_of).transpose()
+                };
+                Ok(SettingEvent {
+                    seq: r.try_get("seq")?,
+                    scope: SettingScope::from_db(r.try_get("scope")?)
+                        .map_err(StoreError::Corrupt)?,
+                    key: r.try_get("key")?,
+                    value: opt("value")?,
+                    previous: opt("previous")?,
+                    at: r.try_get("at")?,
+                    by: r.try_get("actor")?,
+                })
+            })
+            .collect()
     }
 
     async fn wake_settings(&self, project: ProjectId) -> StoreResult<ProjectWakeSettings> {

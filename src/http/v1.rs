@@ -50,6 +50,7 @@ pub fn routes() -> Router<AppState> {
         .route("/project", get(session_project))
         .route("/usage", post(usage))
         .route("/whoami", get(whoami))
+        .route("/settings", get(settings_get))
         .route("/token/revoke", post(revoke_self))
 }
 
@@ -71,6 +72,45 @@ async fn whoami(
             .into_response(),
     )
     .await)
+}
+
+// ---------------------------------------------------------------- settings
+
+#[derive(Debug, Deserialize)]
+pub struct SettingsQuery {
+    /// A project key; without one, the owner's defaults.
+    #[serde(default)]
+    pub project: Option<String>,
+}
+
+/// The effective settings for `?project=<key>` (or the owner's defaults): each key's value,
+/// source and whether this release enforces it. Read-only; only the UI writes settings.
+async fn settings_get(
+    State(state): State<AppState>,
+    Query(q): Query<SettingsQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let project = match q.project.as_deref().map(str::trim) {
+        Some(key) if !key.is_empty() => Some(
+            state
+                .store
+                .get_project_by_key(key)
+                .await
+                .map_err(ApiError::internal)?
+                .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown project"))?,
+        ),
+        _ => None,
+    };
+    let effective =
+        crate::service::settings::effective(&*state.store, project.as_ref().map(|p| p.id))
+            .await
+            .map_err(ApiError::internal)?;
+    Ok(Json(serde_json::json!({
+        "project": project.map(|p| ProjectView {
+            key: p.key,
+            display_name: p.display_name,
+        }),
+        "settings": effective.to_json(),
+    })))
 }
 
 /// Revokes the calling token (`axl logout --revoke`); no other token is touched.

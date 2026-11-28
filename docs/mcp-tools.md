@@ -1,12 +1,12 @@
 # MCP tools
 
-Axle serves 18 tools over MCP, both through `axl bridge` (stdio) and directly at `/mcp`
+Axle serves 19 tools over MCP, both through `axl bridge` (stdio) and directly at `/mcp`
 (Streamable HTTP). This page is the reference: what each tool does, its parameters, its
 errors, and an example.
 
 | Area | Tools |
 |---|---|
-| Identity and discovery | [`whoami`](#whoami), [`project_list`](#project_list), [`agent_list`](#agent_list) |
+| Identity and discovery | [`whoami`](#whoami), [`settings_get`](#settings_get), [`project_list`](#project_list), [`agent_list`](#agent_list) |
 | Messages | [`send_message`](#send_message), [`fetch_inbox`](#fetch_inbox), [`ack_messages`](#ack_messages), [`search_messages`](#search_messages) |
 | Tasks | [`task_create`](#task_create), [`task_request`](#task_request), [`task_list`](#task_list), [`task_get`](#task_get), [`task_claim`](#task_claim), [`task_post`](#task_post), [`task_update`](#task_update), [`task_propose_plan`](#task_propose_plan), [`task_renew`](#task_renew), [`task_release`](#task_release), [`task_complete`](#task_complete) |
 
@@ -101,8 +101,8 @@ plan approval).
 
 ### `whoami`
 
-Who you are: project, agent, session, the tasks this session holds and the unread count.
-Call it after a restart or compaction.
+Who you are: project, agent, session, the tasks this session holds, the unread count and the
+[settings](#settings_get) that apply to your project. Call it after a restart or compaction.
 
 No parameters.
 
@@ -115,7 +115,8 @@ No parameters.
   "session": "0199a000-0000-7000-8000-000000000001",
   "leases": [],
   "unread": 0,
-  "wake": { "channel": "claude-socket", "turn_state": "idle" }
+  "wake": { "channel": "claude-socket", "turn_state": "idle" },
+  "settings": { "review.max_rounds": { "value": 5, "source": "default", "enforced": false }, "…": "…" }
 }
 ```
 
@@ -125,6 +126,37 @@ Each entry in `leases` has `id`, `title`, `status`, `project` and `lease_expires
 `wake` says how Axle can reach this session when it is idle. `channel` is `none`,
 `claude-socket`, `claude-monitor`, `codex-app-server` or `opencode-api` (`none`: Axle
 cannot wake it). `turn_state` is `unknown`, `busy` or `idle`, as the harness last reported.
+
+`settings` is the same object [`settings_get`](#settings_get) returns for your home project
+(the owner's defaults when you have none).
+
+### `settings_get`
+
+The owner's settings that apply to a project: each key's value, where it comes from, and
+whether this release acts on it. Agents can only read settings; the human changes them on
+the [Settings page](web-ui.md#settings). A change applies on the next call.
+
+| Parameter | Type | Notes |
+|---|---|---|
+| `project` | string | A project key or display name. Default: your home project; with neither, the owner's defaults. |
+
+```json
+{
+  "project": { "key": "github.com/acme/web-app", "display_name": "acme/web-app" },
+  "settings": {
+    "ui.board_column_cap": { "value": 12, "source": "default", "enforced": true },
+    "review.max_rounds": { "value": 3, "source": "project", "enforced": false },
+    "work.quiet_hours": { "value": { "ranges": [{ "start": "22:00", "end": "07:00" }], "human_mail_only": true }, "source": "user", "enforced": false },
+    "…": "…"
+  }
+}
+```
+
+`source` is `default` (the built-in value), `user` (the owner's default) or `project` (an
+override for this project). Every key is always present. `enforced: false` marks keys the
+server stores but does not act on yet; respect `review.max_rounds`,
+`review.blocking_severity` and `work.max_parallel_builds` anyway. The keys and their values
+are listed under [Settings](web-ui.md#settings). An unknown project is refused.
 
 ### `project_list`
 
