@@ -209,13 +209,14 @@ store_matrix!(tool_schemas_have_no_identity_params, |store: Arc<
         "task_complete",
         "task_propose_plan",
         "task_request",
+        "settings_get",
     ] {
         assert!(
             names.contains(&expected),
             "missing tool {expected}: {names:?}"
         );
     }
-    assert_eq!(names.len(), 18, "unexpected tools: {names:?}");
+    assert_eq!(names.len(), 19, "unexpected tools: {names:?}");
     for tool in &tools {
         let description = tool.description.as_deref().unwrap_or_default();
         assert!(
@@ -2797,5 +2798,72 @@ store_matrix!(
         );
         assert_eq!(moved["workspace"]["set"], "explicit");
         agent.cancel().await.unwrap();
+    }
+);
+
+store_matrix!(
+    settings_get_and_whoami_show_effective_settings,
+    |store: Arc<dyn Store>| async move {
+        use axle::service::settings;
+        use axle::settings::SettingScope;
+        let server = start(store).await;
+        let agent = server.agent("mac", "claude-code").await;
+        let other = server
+            .agent_in("github.com/acme/other", "mac", "codex")
+            .await;
+        let me = ok(&agent, "whoami", json!({})).await;
+        assert_eq!(me["settings"]["review.max_rounds"]["value"], 5);
+        assert_eq!(me["settings"]["review.max_rounds"]["source"], "default");
+        assert_eq!(me["settings"]["review.max_rounds"]["enforced"], false);
+        assert_eq!(me["settings"]["ui.board_column_cap"]["enforced"], true);
+
+        let project = server
+            .store
+            .get_project_by_key(PROJECT)
+            .await
+            .unwrap()
+            .unwrap();
+        let now = server.clock.now();
+        settings::set(
+            &*server.store,
+            now,
+            SettingScope::User,
+            "review.max_rounds",
+            &json!(8),
+        )
+        .await
+        .unwrap();
+        settings::set(
+            &*server.store,
+            now,
+            SettingScope::Project(project.id),
+            "review.max_rounds",
+            &json!(3),
+        )
+        .await
+        .unwrap();
+        // Changes apply on the next call, with no restart.
+        let mine = ok(&agent, "settings_get", json!({})).await;
+        assert_eq!(mine["project"]["key"], PROJECT);
+        assert_eq!(mine["settings"]["review.max_rounds"]["value"], 3);
+        assert_eq!(mine["settings"]["review.max_rounds"]["source"], "project");
+        assert_eq!(mine["settings"].as_object().unwrap().len(), 13);
+        let theirs = ok(&other, "settings_get", json!({})).await;
+        assert_eq!(theirs["settings"]["review.max_rounds"]["value"], 8);
+        assert_eq!(theirs["settings"]["review.max_rounds"]["source"], "user");
+        let asked = ok(&other, "settings_get", json!({"project": PROJECT})).await;
+        assert_eq!(asked["settings"]["review.max_rounds"]["value"], 3);
+        let me = ok(&agent, "whoami", json!({})).await;
+        assert_eq!(me["settings"]["review.max_rounds"]["value"], 3);
+        let (is_error, text) = call(&agent, "settings_get", json!({"project": "nope"})).await;
+        assert!(is_error, "{text}");
+        // The tool has no way to write.
+        let tools = agent.list_all_tools().await.unwrap();
+        let tool = tools.iter().find(|t| t.name == "settings_get").unwrap();
+        let mut props = vec![];
+        property_names(&Value::Object((*tool.input_schema).clone()), &mut props);
+        assert_eq!(props, vec!["project".to_string()]);
+        agent.cancel().await.unwrap();
+        other.cancel().await.unwrap();
     }
 );
