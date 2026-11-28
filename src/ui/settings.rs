@@ -115,6 +115,8 @@ pub struct SettingRow {
 struct SettingsPage {
     csrf: Option<String>,
     logout: bool,
+    /// A one-line notice above the page (after a session refresh).
+    notice: Option<&'static str>,
     pulse: Option<Pulse>,
     nav: &'static str,
     tabs: Vec<ScopeTab>,
@@ -184,6 +186,7 @@ pub async fn settings_page(
         .collect();
     html(&SettingsPage {
         logout: session.logout,
+        notice: session.notice,
         csrf: Some(session.csrf),
         pulse: Some(pulse_counts(&state).await?),
         nav: "settings",
