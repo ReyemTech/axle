@@ -38,12 +38,13 @@ use crate::settings::{SettingEvent, SettingScope, StoredSetting};
 mod common;
 mod auth;
 mod events;
+mod projects;
 use common::{
-    MERGE_LOCK, agent_from, begin, child_states, delivery_from, follow_children, insert_event,
-    insert_message, insert_task_row, is_subtask, live_agent, live_project, live_task,
-    materialize_for, opt_id, own_stage, parse_text, pr_from, pr_of, project_stages, record_event,
-    record_event_into, session_from, task_from, task_lock, task_locked, transition_in,
-    unblock_done, upsert_delivery, write_task_rows,
+    agent_from, begin, child_states, delivery_from, follow_children, insert_event, insert_message,
+    insert_task_row, is_subtask, live_agent, live_project, live_task, materialize_for, opt_id,
+    own_stage, parse_text, pr_from, pr_of, project_stages, record_event, record_event_into,
+    session_from, task_from, task_lock, task_locked, transition_in, unblock_done, upsert_delivery,
+    write_task_rows,
 };
 
 pub struct PostgresStore {
@@ -61,203 +62,6 @@ impl PostgresStore {
         sqlx::migrate!("migrations/postgres").run(&pool).await?;
         Ok(Self { pool })
     }
-}
-
-fn project_from(row: &PgRow) -> StoreResult<Project> {
-    Ok(Project {
-        id: row.try_get::<Uuid, _>("id")?.into(),
-        key: row.try_get("key")?,
-        display_name: row.try_get("display_name")?,
-        created_at: row.try_get("created_at")?,
-        local_host: row.try_get("local_host")?,
-        adopt_key: row.try_get("adopt_key")?,
-    })
-}
-
-/// The columns `project_from` reads (a macro so queries can `concat!` it statically).
-macro_rules! project_cols {
-    () => {
-        "id, key, display_name, created_at, local_host, adopt_key"
-    };
-}
-
-/// Moves everything of project `src` into `dst` and leaves `src` as a redirect row
-/// (`merged_into`, key `merged/<id>`). An agent of `src` whose host and harness `dst`
-/// already has is folded into that agent; the others move with their cursors.
-///
-/// **Rule:** every write that stores a project or agent id resolves `merged_into` (the
-/// `live_*` helpers, or `COALESCE` in the statement) inside the transaction that stores it:
-/// messages (project, project and agent recipients, sender), tasks (project, participating
-/// projects, creator), claims and owners, event actors, agents' home projects and cursors,
-/// sessions. Every write transaction takes `MERGE_LOCK` shared as its first statement (see
-/// `begin`), and an adoption takes it exclusively (then `TASK_LOCK`) before it reads
-/// anything, so a write's resolution and its insert never straddle a merge.
-async fn merge_project(
-    c: &mut PgConnection,
-    src: Uuid,
-    dst: Uuid,
-    now: OffsetDateTime,
-) -> StoreResult<()> {
-    // First, while every cursor still points at `src`, give each of its agents a recipient
-    // row for every project or task message still due to it: once messages and cursors move
-    // (or an agent is folded into one whose cursor is further on), `seq > acked_seq` would
-    // no longer find them, and unread mail would vanish. The target's agents (the survivors
-    // of any fold) get theirs too, while each is still a separate recipient: "already has a
-    // receipt" is per original recipient, so one agent's acked copy never stands in for
-    // another's pending one.
-    let agents: Vec<Uuid> =
-        sqlx::query_scalar("SELECT id FROM agents WHERE project_id = $1 OR project_id = $2")
-            .bind(src)
-            .bind(dst)
-            .fetch_all(&mut *c)
-            .await?;
-    for agent in agents {
-        materialize_for(&mut *c, Some(agent)).await?;
-    }
-    for sql in [
-        "UPDATE tasks SET project_id = $2 WHERE project_id = $1",
-        "DELETE FROM task_projects WHERE project_id = $1
-           AND task_id IN (SELECT task_id FROM task_projects WHERE project_id = $2)",
-        "UPDATE task_projects SET project_id = $2 WHERE project_id = $1",
-        "UPDATE messages SET project_id = $2 WHERE project_id = $1",
-        "UPDATE messages SET to_id = $2 WHERE to_kind = 'project' AND to_id = $1",
-    ] {
-        sqlx::query(sql)
-            .bind(src)
-            .bind(dst)
-            .execute(&mut *c)
-            .await?;
-    }
-    // A participating project that is now the lead project is not listed twice.
-    sqlx::query(
-        "DELETE FROM task_projects tp USING tasks t
-         WHERE t.id = tp.task_id AND tp.project_id = t.project_id",
-    )
-    .execute(&mut *c)
-    .await?;
-
-    let pairs = sqlx::query(
-        "SELECT a.id AS from_id, b.id AS to_id FROM agents a
-           LEFT JOIN agents b ON b.project_id = $2 AND b.host = a.host AND b.harness = a.harness
-          WHERE a.project_id = $1",
-    )
-    .bind(src)
-    .bind(dst)
-    .fetch_all(&mut *c)
-    .await?;
-    for row in pairs {
-        let from: Uuid = row.try_get("from_id")?;
-        let to: Option<Uuid> = row.try_get("to_id")?;
-        let Some(to) = to else {
-            sqlx::query("UPDATE agents SET project_id = $2 WHERE id = $1")
-                .bind(from)
-                .bind(dst)
-                .execute(&mut *c)
-                .await?;
-            // Its due mail is materialised above; like a new agent of `dst`, it starts after
-            // the newest message rather than inheriting `dst`'s history.
-            sqlx::query(
-                "UPDATE agent_cursors
-                    SET project_id = $2,
-                        acked_seq = (SELECT COALESCE(MAX(seq), 0) FROM messages)
-                  WHERE agent_id = $1 AND project_id = $3",
-            )
-            .bind(from)
-            .bind(dst)
-            .bind(src)
-            .execute(&mut *c)
-            .await?;
-            continue;
-        };
-        for sql in [
-            // The folded id keeps resolving to the survivor (and so do ids folded into it).
-            "UPDATE agents SET merged_into = $2 WHERE id = $1 OR merged_into = $1",
-            // Live state follows the survivor: running sessions, and who holds or created a
-            // task (what claims and thread delivery check). History and mail are never
-            // rewritten: task events, messages and receipts keep the folded id, which reads
-            // resolve through `agents.merged_into` (labels, the survivor's inbox).
-            "UPDATE sessions SET agent_id = $2 WHERE agent_id = $1",
-            "UPDATE tasks SET owner_agent_id = $2 WHERE owner_agent_id = $1",
-            "UPDATE tasks SET created_by_agent_id = $2 WHERE created_by_agent_id = $1",
-        ] {
-            sqlx::query(sql)
-                .bind(from)
-                .bind(to)
-                .execute(&mut *c)
-                .await?;
-        }
-        sqlx::query("DELETE FROM agent_cursors WHERE agent_id = $1")
-            .bind(from)
-            .execute(&mut *c)
-            .await?;
-    }
-    sqlx::query("DELETE FROM agent_cursors WHERE project_id = $1")
-        .bind(src)
-        .execute(&mut *c)
-        .await?;
-    merge_delivery(&mut *c, src, dst).await?;
-    carry_settings(&mut *c, src, dst, now).await?;
-    for sql in [
-        "UPDATE project_aliases SET project_id = $2 WHERE project_id = $1",
-        "UPDATE projects SET merged_into = $2 WHERE merged_into = $1",
-        "UPDATE projects SET key = 'merged/' || id::text, merged_into = $2, local_host = NULL,
-                local_folder = NULL, adopt_key = NULL
-         WHERE id = $1",
-    ] {
-        sqlx::query(sql)
-            .bind(src)
-            .bind(dst)
-            .execute(&mut *c)
-            .await?;
-    }
-    Ok(())
-}
-
-/// Moves the folded project `src`'s settings to `dst` (both scopes are project ids): a key
-/// `dst` does not set takes `src`'s value, a key both set keeps `dst`'s. Each change is
-/// recorded (actor `merge`): every `src` row as cleared there, every carried row as set on
-/// `dst`. Runs inside the adoption, under `MERGE_LOCK` exclusive.
-async fn carry_settings(
-    c: &mut PgConnection,
-    src: Uuid,
-    dst: Uuid,
-    now: OffsetDateTime,
-) -> StoreResult<()> {
-    let (src, dst) = (src.to_string(), dst.to_string());
-    sqlx::query(
-        "INSERT INTO setting_events (scope, key, value, previous, at, actor)
-         SELECT $1, key, NULL::jsonb, value, $2, 'merge' FROM settings WHERE scope = $1 ORDER BY key",
-    )
-    .bind(&src)
-    .bind(now)
-    .execute(&mut *c)
-    .await?;
-    sqlx::query(
-        "INSERT INTO setting_events (scope, key, value, previous, at, actor)
-         SELECT $2, s.key, s.value, NULL::jsonb, $3, 'merge' FROM settings s
-          WHERE s.scope = $1
-            AND NOT EXISTS (SELECT 1 FROM settings d WHERE d.scope = $2 AND d.key = s.key)
-          ORDER BY s.key",
-    )
-    .bind(&src)
-    .bind(&dst)
-    .bind(now)
-    .execute(&mut *c)
-    .await?;
-    sqlx::query(
-        "UPDATE settings s SET scope = $2
-          WHERE s.scope = $1
-            AND NOT EXISTS (SELECT 1 FROM settings d WHERE d.scope = $2 AND d.key = s.key)",
-    )
-    .bind(&src)
-    .bind(&dst)
-    .execute(&mut *c)
-    .await?;
-    sqlx::query("DELETE FROM settings WHERE scope = $1")
-        .bind(&src)
-        .execute(&mut *c)
-        .await?;
-    Ok(())
 }
 
 /// The `scope` column value for `scope`, a project resolved to its survivor; `None` for an
@@ -299,72 +103,6 @@ fn attempt_from(row: &PgRow) -> StoreResult<WakeAttempt> {
         pr_url: row.try_get("pr_url")?,
         at: row.try_get("created_at")?,
     })
-}
-
-/// `merge_project`'s delivery part (see the SQLite store's `merge_delivery`): the survivor
-/// keeps its own stage settings, or takes the folded project's stages when it has none; PR
-/// links, signals, versions and the webhook follow, the survivor's own winning a clash.
-async fn merge_delivery(c: &mut PgConnection, src: Uuid, dst: Uuid) -> StoreResult<()> {
-    let folded = sqlx::query(concat!(
-        "SELECT ",
-        delivery_cols!(),
-        " FROM project_delivery WHERE project_id = $1"
-    ))
-    .bind(src)
-    .fetch_optional(&mut *c)
-    .await?
-    .as_ref()
-    .map(delivery_from)
-    .transpose()?;
-    let survivor_has: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM project_delivery WHERE project_id = $1)")
-            .bind(dst)
-            .fetch_one(&mut *c)
-            .await?;
-    if let Some(from) = folded
-        && !survivor_has
-    {
-        let project = sqlx::query(concat!(
-            "SELECT ",
-            project_cols!(),
-            " FROM projects WHERE id = $1"
-        ))
-        .bind(dst)
-        .fetch_one(&mut *c)
-        .await?;
-        let project = project_from(&project)?;
-        let d = ProjectDelivery {
-            stages: from.stages,
-            ..ProjectDelivery::defaults(&project, from.updated_at)
-        };
-        upsert_delivery(&mut *c, &d).await?;
-    }
-    for sql in [
-        "DELETE FROM project_delivery WHERE project_id = $1",
-        "UPDATE task_prs SET project_id = $2 WHERE project_id = $1",
-        "UPDATE delivery_signals
-            SET project_id = $2,
-                delivery_id = CASE WHEN delivery_id IN (SELECT d.delivery_id
-                                                          FROM delivery_signals d
-                                                         WHERE d.project_id = $2
-                                                           AND d.delivery_id IS NOT NULL)
-                                   THEN NULL ELSE delivery_id END
-          WHERE project_id = $1",
-        "DELETE FROM delivery_versions WHERE project_id = $1
-           AND version IN (SELECT version FROM delivery_versions WHERE project_id = $2)",
-        "UPDATE delivery_versions SET project_id = $2 WHERE project_id = $1",
-        "DELETE FROM delivery_hooks WHERE project_id = $1
-           AND EXISTS (SELECT 1 FROM delivery_hooks WHERE project_id = $2)",
-        "UPDATE delivery_hooks SET project_id = $2 WHERE project_id = $1",
-        "DELETE FROM github_health WHERE scope = $1::text",
-    ] {
-        sqlx::query(sql)
-            .bind(src)
-            .bind(dst)
-            .execute(&mut *c)
-            .await?;
-    }
-    Ok(())
 }
 
 /// The project's stored delivery settings.
@@ -1116,69 +854,19 @@ impl Store for PostgresStore {
         display_name: &str,
         now: OffsetDateTime,
     ) -> StoreResult<Project> {
-        if let Some(p) = self.get_project_by_key(key).await? {
-            return Ok(p);
-        }
-        sqlx::query(
-            "INSERT INTO projects (id, key, display_name, created_at) VALUES ($1, $2, $3, $4)
-             ON CONFLICT (key) DO NOTHING",
-        )
-        .bind(ProjectId::new().as_uuid())
-        .bind(key)
-        .bind(display_name)
-        .bind(now)
-        .execute(&self.pool)
-        .await?;
-        self.get_project_by_key(key)
-            .await?
-            .ok_or(StoreError::NotFound("project"))
+        PostgresStore::upsert_project(self, key, display_name, now).await
     }
 
     async fn get_project_by_key(&self, key: &str) -> StoreResult<Option<Project>> {
-        sqlx::query(concat!(
-            "SELECT ",
-            project_cols!(),
-            " FROM projects
-             WHERE id = COALESCE(
-                 (SELECT id FROM projects WHERE key = $1 AND merged_into IS NULL),
-                 (SELECT project_id FROM project_aliases WHERE key = $1
-                   ORDER BY created_at DESC, id DESC LIMIT 1))"
-        ))
-        .bind(key)
-        .fetch_optional(&self.pool)
-        .await?
-        .as_ref()
-        .map(project_from)
-        .transpose()
+        PostgresStore::get_project_by_key(self, key).await
     }
 
     async fn get_project(&self, id: ProjectId) -> StoreResult<Option<Project>> {
-        // A merged project's id resolves to the project it was merged into.
-        sqlx::query(concat!(
-            "SELECT ",
-            project_cols!(),
-            " FROM projects
-             WHERE id = COALESCE((SELECT merged_into FROM projects WHERE id = $1), $1)"
-        ))
-        .bind(id.as_uuid())
-        .fetch_optional(&self.pool)
-        .await?
-        .as_ref()
-        .map(project_from)
-        .transpose()
+        PostgresStore::get_project(self, id).await
     }
 
     async fn list_projects(&self) -> StoreResult<Vec<Project>> {
-        sqlx::query(concat!(
-            "SELECT ",
-            project_cols!(),
-            " FROM projects WHERE merged_into IS NULL ORDER BY key"
-        ))
-        .fetch_all(&self.pool)
-        .await?
-        .iter()
-        .map(project_from)
-        .collect()
+        PostgresStore::list_projects(self).await
     }
 
     async fn local_project(
@@ -1189,72 +877,15 @@ impl Store for PostgresStore {
         display_name: &str,
         now: OffsetDateTime,
     ) -> StoreResult<Project> {
-        if let Some(p) = self.find_local_project(host, folder).await? {
-            return Ok(p);
-        }
-        let adopted: Option<Uuid> = sqlx::query_scalar(
-            "SELECT project_id FROM project_aliases WHERE local_host = $1 AND local_folder = $2
-             ORDER BY created_at DESC, id DESC LIMIT 1",
-        )
-        .bind(host)
-        .bind(folder)
-        .fetch_optional(&self.pool)
-        .await?;
-        if let Some(id) = adopted {
-            return self
-                .get_project(id.into())
-                .await?
-                .ok_or(StoreError::NotFound("project"));
-        }
-        // The plain key first; if another project has it, the folder-suffixed one. Either
-        // insert may lose a race to the same folder, which the lookup below then finds.
-        for candidate in [key.to_string(), super::suffixed_local_key(key, folder)] {
-            sqlx::query(
-                "INSERT INTO projects (id, key, display_name, created_at, local_host, local_folder)
-                 VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
-            )
-            .bind(ProjectId::new().as_uuid())
-            .bind(&candidate)
-            .bind(display_name)
-            .bind(now)
-            .bind(host)
-            .bind(folder)
-            .execute(&self.pool)
-            .await?;
-            if let Some(p) = self.find_local_project(host, folder).await? {
-                return Ok(p);
-            }
-        }
-        Err(StoreError::NotFound("project"))
+        PostgresStore::local_project(self, host, folder, key, display_name, now).await
     }
 
     async fn find_local_project(&self, host: &str, folder: &str) -> StoreResult<Option<Project>> {
-        sqlx::query(concat!(
-            "SELECT ",
-            project_cols!(),
-            " FROM projects
-             WHERE local_host = $1 AND local_folder = $2 AND merged_into IS NULL"
-        ))
-        .bind(host)
-        .bind(folder)
-        .fetch_optional(&self.pool)
-        .await?
-        .as_ref()
-        .map(project_from)
-        .transpose()
+        PostgresStore::find_local_project(self, host, folder).await
     }
 
     async fn note_adoption(&self, id: ProjectId, key: &str) -> StoreResult<()> {
-        sqlx::query(
-            "UPDATE projects SET adopt_key = $1
-             WHERE id = $2 AND local_folder IS NOT NULL AND key <> $1
-               AND adopt_key IS DISTINCT FROM $1",
-        )
-        .bind(key)
-        .bind(id.as_uuid())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        PostgresStore::note_adoption(self, id, key).await
     }
 
     async fn adopt_project(
@@ -1263,85 +894,11 @@ impl Store for PostgresStore {
         display_name: &str,
         now: OffsetDateTime,
     ) -> StoreResult<Adoption> {
-        let src = id.as_uuid();
-        // Exclusive: no write is mid-transaction, none starts until this commits (the rule
-        // at `merge_project`); then the task lock order, as it moves many task rows.
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(MERGE_LOCK)
-            .execute(&mut *tx)
-            .await?;
-        task_lock(&mut tx).await?;
-        let row = sqlx::query(
-            "SELECT key, local_host, local_folder, adopt_key FROM projects
-             WHERE id = $1 AND merged_into IS NULL AND local_folder IS NOT NULL
-               AND adopt_key IS NOT NULL
-             FOR UPDATE",
-        )
-        .bind(src)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(StoreError::NotFound("project"))?;
-        let old_key: String = row.try_get("key")?;
-        let host: String = row.try_get("local_host")?;
-        let folder: String = row.try_get("local_folder")?;
-        let new_key: String = row.try_get("adopt_key")?;
-        let target: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM projects WHERE key = $1 AND merged_into IS NULL AND id <> $2",
-        )
-        .bind(&new_key)
-        .bind(src)
-        .fetch_optional(&mut *tx)
-        .await?;
-        sqlx::query(
-            "INSERT INTO project_aliases (id, key, project_id, local_host, local_folder, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6)",
-        )
-        .bind(ProjectId::new().as_uuid())
-        .bind(&old_key)
-        .bind(target.unwrap_or(src))
-        .bind(&host)
-        .bind(&folder)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
-        let Some(dst) = target else {
-            sqlx::query(
-                "UPDATE projects SET key = $1, display_name = $2, local_host = NULL,
-                        local_folder = NULL, adopt_key = NULL
-                 WHERE id = $3",
-            )
-            .bind(&new_key)
-            .bind(display_name)
-            .bind(src)
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            let p = self
-                .get_project(id)
-                .await?
-                .ok_or(StoreError::NotFound("project"))?;
-            return Ok(Adoption::Renamed(p));
-        };
-        merge_project(&mut tx, src, dst, now).await?;
-        tx.commit().await?;
-        let p = self
-            .get_project(dst.into())
-            .await?
-            .ok_or(StoreError::NotFound("project"))?;
-        Ok(Adoption::Merged(p))
+        PostgresStore::adopt_project(self, id, display_name, now).await
     }
 
     async fn rename_project(&self, id: ProjectId, display_name: &str) -> StoreResult<()> {
-        let done = sqlx::query("UPDATE projects SET display_name = $1 WHERE id = $2")
-            .bind(display_name)
-            .bind(id.as_uuid())
-            .execute(&self.pool)
-            .await?;
-        if done.rows_affected() == 0 {
-            return Err(StoreError::NotFound("project"));
-        }
-        Ok(())
+        PostgresStore::rename_project(self, id, display_name).await
     }
 
     async fn get_project_delivery(

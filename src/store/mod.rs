@@ -7,8 +7,10 @@ pub mod postgres;
 pub mod sqlite;
 
 mod auth;
+mod projects;
 
 pub use auth::*;
+pub use projects::*;
 
 use std::sync::Arc;
 
@@ -48,13 +50,6 @@ pub type StoreResult<T> = Result<T, StoreError>;
 /// A stored count or limit as `u32`.
 fn to_u32(n: i64) -> StoreResult<u32> {
     u32::try_from(n).map_err(|_| StoreError::Corrupt(format!("{n} out of range")))
-}
-
-/// The key a local project gets when another project already has `key`: `<key>-<first 6
-/// characters of the folder hash>`, so same-named folders on one host stay distinct.
-pub fn suffixed_local_key(key: &str, folder: &str) -> String {
-    let short: String = folder.chars().take(6).collect();
-    format!("{key}-{short}")
 }
 
 #[async_trait]
