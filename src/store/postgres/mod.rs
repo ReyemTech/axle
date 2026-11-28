@@ -13,11 +13,10 @@ use super::{
     NewEnrollment, NewToken, ParentInserted, PollOutcome, PrSnapshot, Priced, Pricer,
     ProjectsAdded, Recipient, RelateRequest, Related, RepriceRow, RequestAdmission, RequestInsert,
     Reservation, ReviewWrite, SignalInsert, StageMove, StageMoved, StagesApplied, Store,
-    StoreError, StoreResult, StoredUsage, StoredWorkspace, TaskFilter, TaskInsert, TaskOrder,
-    TaskScope, TransitionRequest, Transitioned, UnblockRule, UsageBatch, UsageCounts, UsageFilter,
-    UsageGroup, UsageRow, UsageWritten, WorkspaceWrite, claim_event, edit_payload, eligible,
-    like_pattern, options_from, parent_above_rows, projects_added_note, projects_added_payload,
-    related_payload, to_u32, workspace_change, workspace_payload,
+    StoreError, StoreResult, StoredUsage, StoredWorkspace, TaskFilter, TaskInsert, TaskScope,
+    TransitionRequest, Transitioned, UnblockRule, UsageBatch, UsageCounts, UsageFilter, UsageGroup,
+    UsageRow, UsageWritten, WorkspaceWrite, options_from, related_payload, to_u32,
+    workspace_change, workspace_payload,
 };
 use crate::domain::{
     Actor, Address, Adoption, Agent, AgentId, DeliverySignal, Enrollment, EnrollmentId,
@@ -36,10 +35,11 @@ mod delivery;
 mod events;
 mod github;
 mod projects;
+mod tasks;
 use common::{
-    agent_from, begin, insert_event, insert_message, insert_task_row, is_subtask, live_agent,
-    live_project, live_task, materialize_for, opt_id, parse_text, record_event, session_from,
-    task_from, task_lock, transition_in, write_task_rows,
+    agent_from, begin, insert_event, insert_message, live_agent, live_project, live_task,
+    materialize_for, opt_id, parse_text, session_from, task_from, task_lock, transition_in,
+    write_task_rows,
 };
 
 pub struct PostgresStore {
@@ -100,25 +100,6 @@ fn attempt_from(row: &PgRow) -> StoreResult<WakeAttempt> {
     })
 }
 
-fn event_from(row: &PgRow) -> StoreResult<TaskEvent> {
-    let payload: Option<&str> = row.try_get("payload")?;
-    Ok(TaskEvent {
-        id: row.try_get("id")?,
-        task_id: row.try_get::<Uuid, _>("task_id")?.into(),
-        at: row.try_get("created_at")?,
-        actor: Actor::from_ids(
-            opt_id(row, "actor_agent_id")?,
-            opt_id(row, "actor_session_id")?,
-        ),
-        kind: parse_text(row.try_get("kind")?)?,
-        note: row.try_get("note")?,
-        payload: payload
-            .map(serde_json::from_str)
-            .transpose()
-            .map_err(|e| StoreError::Corrupt(format!("event payload: {e}")))?,
-    })
-}
-
 /// The task's stored workspace, as `workspace_change` reads it (row-locked: the caller holds
 /// the task row, so this waits on no other task write).
 async fn stored_workspace(
@@ -142,180 +123,6 @@ async fn stored_workspace(
         })
     })
     .transpose()
-}
-
-/// The `WHERE` shared by `list_tasks` and `count_tasks` (everything but the `after` cursor).
-/// `$5` is top_level, `$6` the done mode (`any`/`unseen`/`auto`), `$7` its `since`, `$8` the
-/// title LIKE pattern (backslash escapes).
-macro_rules! task_where {
-    () => {
-        "($1::uuid IS NULL OR project_id = $1
-                    OR EXISTS (SELECT 1 FROM task_projects tp
-                               WHERE tp.task_id = tasks.id AND tp.project_id = $1))
-               AND ($2::text IS NULL OR status = $2)
-               AND ($3::uuid IS NULL OR owner_agent_id = $3)
-               AND ($4::uuid IS NULL OR parent_id = $4)
-               AND (NOT $5::bool OR parent_id IS NULL)
-               AND (status <> 'done' OR $6::text = 'any'
-                    OR (acked_at IS NULL
-                        AND (($6::text = 'unseen' AND done_at >= $7::timestamptz)
-                             OR ($6::text = 'auto' AND done_at < $7::timestamptz))))
-               AND ($8::text IS NULL OR title ILIKE $8 ESCAPE '\\')"
-    };
-}
-
-/// The rule under which the running task `t` takes a new parent above it for a new subtask
-/// (see `Store::insert_parent_above`), on top of being `claimed` or `blocked`: held, no
-/// subtasks, never moved under a new parent, and work of its own (a `message` post by its
-/// owning agent after that agent first claimed it, or a linked pull request).
-/// Message and event authors may be folded agents, so they resolve through `merged_into`.
-macro_rules! parent_above_rule {
-    () => {
-        "t.owner_session_id IS NOT NULL
-         AND NOT EXISTS (SELECT 1 FROM tasks c WHERE c.parent_id = t.id)
-         AND NOT EXISTS (SELECT 1 FROM task_events e
-                          WHERE e.task_id = t.id AND e.kind = 'moved_under_new_parent')
-         AND (EXISTS (SELECT 1 FROM messages m LEFT JOIN agents ma ON ma.id = m.from_agent_id
-                       WHERE m.task_id = t.id AND m.kind = 'message'
-                         AND COALESCE(ma.merged_into, m.from_agent_id) = t.owner_agent_id
-                         AND m.created_at > (
-                             SELECT MIN(e.created_at) FROM task_events e
-                               LEFT JOIN agents ea ON ea.id = e.actor_agent_id
-                              WHERE e.task_id = t.id
-                                AND e.kind IN ('claimed', 'lease_expired_takeover')
-                                AND COALESCE(ea.merged_into, e.actor_agent_id)
-                                    = t.owner_agent_id))
-              OR EXISTS (SELECT 1 FROM task_prs p WHERE p.task_id = t.id)
-              OR EXISTS (SELECT 1 FROM task_workspaces w
-                          WHERE w.task_id = t.id AND w.explicit = true
-                            AND w.pin_session = t.owner_session_id))"
-    };
-}
-
-/// `req` with its claimant's agent and home project resolved.
-async fn live_claim(c: &mut PgConnection, req: &ClaimRequest) -> StoreResult<ClaimRequest> {
-    let mut req = req.clone();
-    req.claimant.agent = live_agent(c, req.claimant.agent).await?;
-    if let Some(p) = req.claimant.project {
-        req.claimant.project = Some(live_project(c, p).await?);
-    }
-    Ok(req)
-}
-
-/// The task `id` as read inside a transaction.
-async fn task_in(conn: &mut PgConnection, id: TaskId) -> StoreResult<Task> {
-    let row = sqlx::query(concat!(
-        "SELECT ",
-        task_cols!(),
-        " FROM tasks WHERE id = $1"
-    ))
-    .bind(id.as_uuid())
-    .fetch_one(&mut *conn)
-    .await?;
-    task_from(&row)
-}
-
-/// `store::eligible` as SQL over the `tasks` row in scope, for picking a candidate in
-/// `claim_next_task` (the claim itself decides with `store::eligible`). Uses `$2` harness,
-/// `$3` host, `$4` home project.
-macro_rules! eligible {
-    () => {
-        "COALESCE((eligible_harness IS NULL OR eligible_harness = $2::text)
-                  AND (eligible_host IS NULL OR eligible_host = $3::text)
-                  AND (project_id = $4::uuid OR EXISTS (SELECT 1 FROM task_projects tp
-                                                        WHERE tp.task_id = tasks.id
-                                                          AND tp.project_id = $4::uuid)),
-                  false)"
-    };
-}
-
-/// The guarded claim inside an open transaction. A `requires_plan` task is claimed into
-/// `planning`; a planning task stays planning on a takeover, and a submitted plan (waiting
-/// on the human) keeps having no lease. Locks the row first so `previous` is
-/// exactly what the guarded update replaces (and the per-task TTL is read under the lock).
-async fn claim_locked(
-    conn: &mut PgConnection,
-    task: TaskId,
-    req: &ClaimRequest,
-) -> StoreResult<ClaimAttempt> {
-    let c = &req.claimant;
-    let Some(row) = sqlx::query(concat!(
-        "SELECT ",
-        task_cols!(),
-        " FROM tasks WHERE id = $1 FOR UPDATE OF tasks"
-    ))
-    .bind(task.as_uuid())
-    .fetch_optional(&mut *conn)
-    .await?
-    else {
-        return Ok(ClaimAttempt {
-            previous: None,
-            eligible: false,
-            claimed: None,
-        });
-    };
-    let previous = task_from(&row)?;
-    // Participating projects are only added under the same row lock, so this read is stable.
-    let extra: Vec<ProjectId> =
-        sqlx::query_scalar::<_, Uuid>("SELECT project_id FROM task_projects WHERE task_id = $1")
-            .bind(task.as_uuid())
-            .fetch_all(&mut *conn)
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect();
-    if !eligible(&previous, &extra, c) {
-        return Ok(ClaimAttempt {
-            previous: Some(previous),
-            eligible: false,
-            claimed: None,
-        });
-    }
-
-    let claimed = sqlx::query(concat!(
-        "UPDATE tasks
-            SET owner_session_id = $2, owner_agent_id = $3,
-                status = CASE WHEN status = 'open' AND requires_plan THEN 'planning'
-                              WHEN status = 'planning' THEN 'planning'
-                              ELSE 'claimed' END,
-                plan_state = CASE WHEN status = 'open' AND requires_plan THEN 'drafting'
-                                  ELSE plan_state END,
-                lease_expires_at = CASE WHEN status = 'planning' AND plan_state = 'submitted'
-                                        THEN NULL ELSE $4 END,
-                lease_epoch = lease_epoch + 1, version = version + 1, updated_at = $5, ",
-        clear_block!(),
-        "
-          WHERE id = $1
-            AND (status = 'open'
-                 OR (status IN ('claimed', 'planning') AND lease_expires_at < $5)
-                 OR (status IN ('claimed', 'planning', 'blocked', 'review') AND owner_agent_id = $3
-                     AND (owner_session_id = $2
-                          OR NOT EXISTS (SELECT 1 FROM sessions s
-                                          WHERE s.id = tasks.owner_session_id
-                                            AND s.last_heartbeat_at >= $6))))
-          RETURNING ",
-        task_cols!()
-    ))
-    .bind(task.as_uuid())
-    .bind(c.session.as_uuid())
-    .bind(c.agent.as_uuid())
-    .bind(req.lease_until(&previous))
-    .bind(req.now)
-    .bind(req.live_since)
-    .fetch_optional(&mut *conn)
-    .await?
-    .as_ref()
-    .map(task_from)
-    .transpose()?;
-
-    if let Some(task) = &claimed {
-        record_event(conn, task, &claim_event(&previous, req), Some(c.token)).await?;
-    }
-    Ok(ClaimAttempt {
-        previous: Some(previous),
-        eligible: true,
-        claimed,
-    })
 }
 
 /// Message columns (alias `m`) as a literal, so queries stay static SQL.
@@ -739,255 +546,30 @@ impl Store for PostgresStore {
         event: &TaskEvent,
         first_message: &Message,
     ) -> StoreResult<TaskInsert> {
-        let mut tx = begin(&self.pool).await?;
-        // Project, creator and chain ids resolve through merges here, under `MERGE_LOCK`.
-        let live = live_task(&mut tx, task).await?;
-        let task = &live;
-        let mut extras = Vec::with_capacity(extra_projects.len());
-        for p in extra_projects {
-            extras.push(live_project(&mut tx, *p).await?);
-        }
-        let extra_projects = extras.as_slice();
-        let mut sanctioned = task.sanctioned;
-        if let Some(parent) = task.parent_id {
-            // The lock order (see `TASK_LOCK`): `insert_parent_above` moves the parent and its
-            // participating projects under the same lock, so the placement and the project
-            // check below see it either before or after, whole. Then the parent's row:
-            // FOR SHARE holds off a concurrent claim moving the parent into `planning`, and a
-            // release, force-release or cancel that would end the covering rule.
-            task_lock(&mut tx).await?;
-            let row: Option<(String, bool)> = sqlx::query_as(
-                "SELECT status,
-                        COALESCE(sanctioned AND (NOT requires_plan OR plan_state = 'approved')
-                                   AND owner_session_id = $2
-                                   AND status IN ('planning', 'claimed', 'blocked', 'review'),
-                                 false)
-                   FROM tasks WHERE id = $1 FOR SHARE",
-            )
-            .bind(parent.as_uuid())
-            .bind(cover.map(|s| s.as_uuid()))
-            .fetch_optional(&mut *tx)
-            .await?;
-            if row.as_ref().is_some_and(|(status, _)| status == "planning") {
-                tx.commit().await?;
-                return Ok(TaskInsert::ParentPlanning);
-            }
-            // The placement, re-decided under the same row lock (which holds off claims,
-            // releases and `insert_parent_above`): a running parent that has its own work (or
-            // already had a parent put above it) takes the subtask beside it instead.
-            let running: Option<i32> = sqlx::query_scalar(concat!(
-                "SELECT 1 FROM tasks t
-                  WHERE t.id = $1 AND t.status IN ('claimed', 'blocked')
-                    AND (EXISTS (SELECT 1 FROM task_events e
-                                  WHERE e.task_id = t.id AND e.kind = 'moved_under_new_parent')
-                         OR (",
-                parent_above_rule!(),
-                "))"
-            ))
-            .bind(parent.as_uuid())
-            .fetch_optional(&mut *tx)
-            .await?;
-            if running.is_some() {
-                tx.commit().await?;
-                return Ok(TaskInsert::ParentRunning);
-            }
-            // The subtask's project, checked against the parent as it is now: its own or one
-            // it spans (both resolved through merges, under `MERGE_LOCK`).
-            let in_project: Option<i32> = sqlx::query_scalar(
-                "SELECT 1 FROM tasks t
-                  WHERE t.id = $1
-                    AND (t.project_id = $2
-                         OR EXISTS (SELECT 1 FROM task_projects p
-                                     WHERE p.task_id = t.id AND p.project_id = $2))",
-            )
-            .bind(parent.as_uuid())
-            .bind(task.project_id.as_uuid())
-            .fetch_optional(&mut *tx)
-            .await?;
-            if in_project.is_none() {
-                tx.commit().await?;
-                return Ok(TaskInsert::ProjectMismatch);
-            }
-            if cover.is_some() {
-                sanctioned &= row.is_some_and(|(_, covered)| covered);
-            }
-        } else if cover.is_some() {
-            sanctioned = false;
-        }
-        let task = Task {
-            sanctioned,
-            ..task.clone()
-        };
-        write_task_rows(&mut tx, &task, extra_projects, token, event, first_message).await?;
-        tx.commit().await?;
-        Ok(TaskInsert::Inserted { sanctioned })
+        PostgresStore::insert_task(
+            self,
+            task,
+            extra_projects,
+            cover,
+            token,
+            event,
+            first_message,
+        )
+        .await
     }
 
     async fn insert_parent_above(
         &self,
         req: &InsertParentRequest<'_>,
     ) -> StoreResult<Option<ParentInserted>> {
-        let id = req.task.as_uuid();
-        let mut tx = begin(&self.pool).await?;
-        // The lock order (see `TASK_LOCK`): this changes the hierarchy other checks walk and
-        // the new rows reference two tasks. Then the running task's row.
-        task_lock(&mut tx).await?;
-        sqlx::query("SELECT id FROM tasks WHERE id = $1 FOR UPDATE")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?;
-        // The placement, re-decided under the lock: still under the parent read, still
-        // running and held, no subtasks, never moved, and work of its own.
-        let guarded = sqlx::query(concat!(
-            "SELECT ",
-            task_cols!(),
-            " FROM tasks t
-              WHERE t.id = $1 AND t.parent_id IS NOT DISTINCT FROM $2::uuid
-                AND t.status IN ('claimed', 'blocked') AND ",
-            parent_above_rule!()
-        ))
-        .bind(id)
-        .bind(req.previous_parent.map(|p| p.as_uuid()))
-        .fetch_optional(&mut *tx)
-        .await?
-        .as_ref()
-        .map(task_from)
-        .transpose()?;
-        let Some(running) = guarded else {
-            tx.commit().await?;
-            return Ok(None);
-        };
-        // The new parent is held by the running task's holder, as read here; project, creator
-        // and chain ids resolve through merges, under `MERGE_LOCK`.
-        let (parent, child, claimed) = parent_above_rows(req, &running);
-        let parent = live_task(&mut tx, &parent).await?;
-        let child = live_task(&mut tx, &child).await?;
-        insert_task_row(&mut tx, &parent, req.token).await?;
-        // The running task's participating projects move up to the new parent (a subtask
-        // belongs to one project); the new subtask is in one of them or the parent's own.
-        sqlx::query(
-            "INSERT INTO task_projects (task_id, project_id)
-             SELECT $1, project_id FROM task_projects WHERE task_id = $2 AND project_id <> $3
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(parent.id.as_uuid())
-        .bind(id)
-        .bind(parent.project_id.as_uuid())
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query("DELETE FROM task_projects WHERE task_id = $1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query(
-            "UPDATE tasks SET parent_id = $1, version = version + 1, updated_at = $2
-              WHERE id = $3",
-        )
-        .bind(parent.id.as_uuid())
-        .bind(req.moved_event.at)
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-        insert_task_row(&mut tx, &child, req.token).await?;
-        insert_event(&mut tx, req.parent_event, req.token).await?;
-        insert_message(&mut tx, req.parent_first, req.token).await?;
-        insert_event(&mut tx, &claimed, req.token).await?;
-        insert_event(&mut tx, req.moved_event, req.token).await?;
-        insert_event(&mut tx, req.child_event, req.token).await?;
-        insert_message(&mut tx, req.child_first, req.token).await?;
-        let note = insert_message(&mut tx, req.note, req.token).await?;
-        let inserted = ParentInserted {
-            parent: task_in(&mut tx, parent.id).await?,
-            moved: task_in(&mut tx, req.task).await?,
-            child: task_in(&mut tx, child.id).await?,
-            note,
-        };
-        tx.commit().await?;
-        Ok(Some(inserted))
+        PostgresStore::insert_parent_above(self, req).await
     }
 
     async fn add_task_projects(
         &self,
         req: &AddProjectsRequest<'_>,
     ) -> StoreResult<Option<ProjectsAdded>> {
-        let (agent, session) = match req.editor {
-            Some((a, s)) => (Some(a.as_uuid()), Some(s.as_uuid())),
-            None => (None, None),
-        };
-        let mut tx = begin(&self.pool).await?;
-        // The guard, as a locking read (a no-op addition writes nothing).
-        let guarded = sqlx::query(concat!(
-            "SELECT ",
-            task_cols!(),
-            " FROM tasks
-             WHERE id = $1 AND parent_id IS NULL AND status NOT IN ('done', 'cancelled')
-               AND ($2::uuid IS NULL OR created_by_agent_id = $2
-                    OR (owner_session_id = $3::uuid
-                        AND status IN ('planning', 'claimed', 'blocked', 'review')))
-             FOR UPDATE"
-        ))
-        .bind(req.task.as_uuid())
-        .bind(agent)
-        .bind(session)
-        .fetch_optional(&mut *tx)
-        .await?
-        .as_ref()
-        .map(task_from)
-        .transpose()?;
-        let Some(mut task) = guarded else {
-            tx.commit().await?;
-            return Ok(None);
-        };
-        let mut added = Vec::new();
-        let mut names = Vec::new();
-        let mut live = Vec::with_capacity(req.projects.len());
-        for p in req.projects {
-            live.push(live_project(&mut tx, *p).await?);
-        }
-        for project in &live {
-            if *project == task.project_id || added.contains(project) {
-                continue;
-            }
-            let inserted = sqlx::query(
-                "INSERT INTO task_projects (task_id, project_id) VALUES ($1, $2)
-                 ON CONFLICT DO NOTHING",
-            )
-            .bind(req.task.as_uuid())
-            .bind(project.as_uuid())
-            .execute(&mut *tx)
-            .await?
-            .rows_affected()
-                == 1;
-            if inserted {
-                added.push(*project);
-                let name: String =
-                    sqlx::query_scalar("SELECT display_name FROM projects WHERE id = $1")
-                        .bind(project.as_uuid())
-                        .fetch_one(&mut *tx)
-                        .await?;
-                names.push(name);
-            }
-        }
-        if !added.is_empty() {
-            let row = sqlx::query(concat!(
-                "UPDATE tasks SET version = version + 1, updated_at = $1 WHERE id = $2
-                 RETURNING ",
-                task_cols!()
-            ))
-            .bind(req.event.at)
-            .bind(req.task.as_uuid())
-            .fetch_one(&mut *tx)
-            .await?;
-            task = task_from(&row)?;
-            let mut event = req.event.clone();
-            event.payload = Some(projects_added_payload(&added));
-            insert_event(&mut tx, &event, req.token).await?;
-            let mut note = req.note.clone();
-            note.body = projects_added_note(&names);
-            insert_message(&mut tx, &note, req.token).await?;
-        }
-        tx.commit().await?;
-        Ok(Some(ProjectsAdded { task, added }))
+        PostgresStore::add_task_projects(self, req).await
     }
 
     async fn relate_tasks(&self, req: &RelateRequest<'_>) -> StoreResult<Related> {
@@ -1140,98 +722,7 @@ impl Store for PostgresStore {
     }
 
     async fn move_task(&self, req: &MoveRequest) -> StoreResult<Moved> {
-        let (agent, session) = match req.editor {
-            Some((a, s)) => (Some(a.as_uuid()), Some(s.as_uuid())),
-            None => (None, None),
-        };
-        let id = req.task.as_uuid();
-        let parent = req.parent.as_uuid();
-        let mut tx = begin(&self.pool).await?;
-        // The lock order (see `TASK_LOCK`): a move changes the hierarchy every other check
-        // walks, so moves run one at a time and the guard below (read after the lock) sees
-        // every committed move. Then the moved row, then the parent.
-        task_lock(&mut tx).await?;
-        for row in [id, parent] {
-            sqlx::query("SELECT id FROM tasks WHERE id = $1 FOR UPDATE")
-                .bind(row)
-                .fetch_optional(&mut *tx)
-                .await?;
-        }
-        // The ancestor walk rules out cycles (the task is top-level, so it can only be the
-        // parent or an ancestor of it).
-        let allowed: Option<i32> = sqlx::query(
-            "WITH RECURSIVE ancestors(id, parent_id) AS (
-                 SELECT id, parent_id FROM tasks WHERE id = $4
-                 UNION
-                 SELECT t.id, t.parent_id FROM tasks t JOIN ancestors a ON t.id = a.parent_id
-             )
-             SELECT 1 AS ok FROM tasks t, tasks p
-             WHERE t.id = $1 AND p.id = $4 AND t.parent_id IS NULL
-               AND NOT EXISTS (SELECT 1 FROM task_projects x WHERE x.task_id = t.id)
-               AND ($2::uuid IS NULL OR t.created_by_agent_id = $2
-                    OR (t.owner_session_id = $3::uuid
-                        AND t.status IN ('planning', 'claimed', 'blocked', 'review')))
-               AND p.status NOT IN ('planning', 'done', 'cancelled')
-               AND (p.project_id = t.project_id
-                    OR EXISTS (SELECT 1 FROM task_projects x
-                               WHERE x.task_id = p.id AND x.project_id = t.project_id))
-               AND NOT EXISTS (SELECT 1 FROM ancestors a WHERE a.id = t.id)",
-        )
-        .bind(id)
-        .bind(agent)
-        .bind(session)
-        .bind(parent)
-        .fetch_optional(&mut *tx)
-        .await?
-        .map(|row| row.try_get("ok"))
-        .transpose()?;
-        if allowed.is_none() {
-            tx.commit().await?;
-            return Ok(Moved::Refused);
-        }
-        // The new ancestors of the moved subtree are the parent and its ancestors: no task in
-        // the subtree may be waiting on one of them.
-        let waiting: Option<String> = sqlx::query_scalar(
-            "WITH RECURSIVE
-                 up(id, parent_id) AS (
-                     SELECT id, parent_id FROM tasks WHERE id = $2
-                     UNION
-                     SELECT t.id, t.parent_id FROM tasks t JOIN up ON t.id = up.parent_id),
-                 down(id) AS (
-                     SELECT id FROM tasks WHERE id = $1
-                     UNION
-                     SELECT t.id FROM tasks t JOIN down ON t.parent_id = down.id)
-             SELECT CAST(w.id AS TEXT) FROM down d JOIN tasks w ON w.id = d.id
-              WHERE w.status = 'blocked' AND w.waiting_kind = 'task'
-                AND w.waiting_task_id IN (SELECT id FROM up)
-              ORDER BY w.created_at, w.id LIMIT 1",
-        )
-        .bind(id)
-        .bind(parent)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if let Some(w) = waiting {
-            tx.commit().await?;
-            let w: uuid::Uuid = w
-                .parse()
-                .map_err(|e| StoreError::Corrupt(format!("task id {w:?}: {e}")))?;
-            return Ok(Moved::WaitOnAncestor(w.into()));
-        }
-        let task = sqlx::query(concat!(
-            "UPDATE tasks SET parent_id = $1, version = version + 1, updated_at = $2
-             WHERE id = $3 RETURNING ",
-            task_cols!()
-        ))
-        .bind(parent)
-        .bind(req.event.at)
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(StoreError::from)
-        .and_then(|row| task_from(&row))?;
-        insert_event(&mut tx, &req.event, req.token).await?;
-        tx.commit().await?;
-        Ok(Moved::Moved(task))
+        PostgresStore::move_task(self, req).await
     }
 
     async fn task_links(&self, task: TaskId) -> StoreResult<Vec<TaskLink>> {
@@ -1255,17 +746,7 @@ impl Store for PostgresStore {
     }
 
     async fn get_task(&self, id: TaskId) -> StoreResult<Option<Task>> {
-        sqlx::query(concat!(
-            "SELECT ",
-            task_cols!(),
-            " FROM tasks WHERE id = $1"
-        ))
-        .bind(id.as_uuid())
-        .fetch_optional(&self.pool)
-        .await?
-        .as_ref()
-        .map(task_from)
-        .transpose()
+        PostgresStore::get_task(self, id).await
     }
 
     async fn list_settings(&self, scope: SettingScope) -> StoreResult<Vec<StoredSetting>> {
@@ -1655,15 +1136,7 @@ impl Store for PostgresStore {
     }
 
     async fn task_projects(&self, id: TaskId) -> StoreResult<Vec<ProjectId>> {
-        Ok(sqlx::query_scalar::<_, Uuid>(
-            "SELECT project_id FROM task_projects WHERE task_id = $1 ORDER BY project_id",
-        )
-        .bind(id.as_uuid())
-        .fetch_all(&self.pool)
-        .await?
-        .into_iter()
-        .map(Into::into)
-        .collect())
+        PostgresStore::task_projects(self, id).await
     }
 
     async fn report_turn_at(
@@ -1897,61 +1370,7 @@ impl Store for PostgresStore {
     }
 
     async fn list_tasks(&self, filter: &TaskFilter) -> StoreResult<Vec<Task>> {
-        let (mode, since) = filter.done.parts();
-        // A literal `status = 'done'` lets the planner use the partial index `tasks_done`;
-        // `DoneNewest` is only meaningful for done rows, so it always carries it.
-        macro_rules! list_sql {
-            ($done_only:literal, $tail:expr) => {
-                concat!(
-                    "SELECT ",
-                    task_cols!(),
-                    " FROM tasks WHERE ",
-                    $done_only,
-                    task_where!(),
-                    $tail
-                )
-            };
-        }
-        let done_only = filter.status == Some(TaskStatus::Done);
-        let sql = match (filter.order, done_only) {
-            (TaskOrder::Created, false) => list_sql!(
-                "",
-                " AND ($9::uuid IS NULL
-                    OR (created_at, id) > (SELECT created_at, id FROM tasks WHERE id = $9))
-                 ORDER BY created_at, id
-                 LIMIT $10"
-            ),
-            (TaskOrder::Created, true) => list_sql!(
-                "status = 'done' AND ",
-                " AND ($9::uuid IS NULL
-                    OR (created_at, id) > (SELECT created_at, id FROM tasks WHERE id = $9))
-                 ORDER BY created_at, id
-                 LIMIT $10"
-            ),
-            (TaskOrder::DoneNewest, _) => list_sql!(
-                "status = 'done' AND ",
-                " AND ($9::uuid IS NULL
-                    OR (done_at, id) < (SELECT done_at, id FROM tasks WHERE id = $9))
-                 ORDER BY done_at DESC, id DESC
-                 LIMIT $10"
-            ),
-        };
-        sqlx::query(sql)
-            .bind(filter.project.map(|p| p.as_uuid()))
-            .bind(filter.status.map(|s| s.as_str()))
-            .bind(filter.owner.map(|a| a.as_uuid()))
-            .bind(filter.parent.map(|p| p.as_uuid()))
-            .bind(filter.top_level)
-            .bind(mode)
-            .bind(since)
-            .bind(filter.title.as_deref().map(like_pattern))
-            .bind(filter.after.map(|t| t.as_uuid()))
-            .bind(filter.limit.map(i64::from))
-            .fetch_all(&self.pool)
-            .await?
-            .iter()
-            .map(task_from)
-            .collect()
+        PostgresStore::list_tasks(self, filter).await
     }
 
     async fn ack_done_tasks(
@@ -1984,46 +1403,15 @@ impl Store for PostgresStore {
     }
 
     async fn count_tasks(&self, filter: &TaskFilter) -> StoreResult<u64> {
-        let (mode, since) = filter.done.parts();
-        let sql = if filter.status == Some(TaskStatus::Done) {
-            concat!(
-                "SELECT COUNT(*) FROM tasks WHERE status = 'done' AND ",
-                task_where!()
-            )
-        } else {
-            concat!("SELECT COUNT(*) FROM tasks WHERE ", task_where!())
-        };
-        let n: i64 = sqlx::query_scalar(sql)
-            .bind(filter.project.map(|p| p.as_uuid()))
-            .bind(filter.status.map(|s| s.as_str()))
-            .bind(filter.owner.map(|a| a.as_uuid()))
-            .bind(filter.parent.map(|p| p.as_uuid()))
-            .bind(filter.top_level)
-            .bind(mode)
-            .bind(since)
-            .bind(filter.title.as_deref().map(like_pattern))
-            .fetch_one(&self.pool)
-            .await?;
-        Ok(n as u64)
+        PostgresStore::count_tasks(self, filter).await
     }
 
     async fn append_task_event(&self, event: &TaskEvent) -> StoreResult<()> {
-        let mut conn = self.pool.acquire().await?;
-        insert_event(&mut conn, event, None).await
+        PostgresStore::append_task_event(self, event).await
     }
 
     async fn task_events(&self, id: TaskId) -> StoreResult<Vec<TaskEvent>> {
-        sqlx::query(
-            "SELECT id, task_id, kind, actor_agent_id, actor_session_id, note,
-                    payload::text AS payload, created_at
-             FROM task_events WHERE task_id = $1 ORDER BY created_at, id",
-        )
-        .bind(id.as_uuid())
-        .fetch_all(&self.pool)
-        .await?
-        .iter()
-        .map(event_from)
-        .collect()
+        PostgresStore::task_events(self, id).await
     }
 
     async fn task_events_page(
@@ -2033,37 +1421,11 @@ impl Store for PostgresStore {
         before: Option<Uuid>,
         limit: u32,
     ) -> StoreResult<Vec<TaskEvent>> {
-        sqlx::query(
-            "SELECT id, task_id, kind, actor_agent_id, actor_session_id, note,
-                    payload::text AS payload, created_at
-             FROM task_events
-             WHERE task_id = $1 AND ($2::text IS NULL OR kind = $2)
-               AND ($3::uuid IS NULL
-                    OR (created_at, id) < (SELECT b.created_at, b.id FROM task_events b
-                                           WHERE b.id = $3))
-             ORDER BY created_at DESC, id DESC LIMIT $4",
-        )
-        .bind(id.as_uuid())
-        .bind(kind.map(|k| k.as_str()))
-        .bind(before)
-        .bind(i64::from(limit))
-        .fetch_all(&self.pool)
-        .await?
-        .iter()
-        .map(event_from)
-        .collect()
+        PostgresStore::task_events_page(self, id, kind, before, limit).await
     }
 
     async fn claim_task(&self, task: TaskId, req: &ClaimRequest) -> StoreResult<ClaimAttempt> {
-        let mut tx = begin(&self.pool).await?;
-        // The lock order (see `TASK_LOCK`): a subtask's claim locks its parent too.
-        if is_subtask(&mut tx, task).await? {
-            task_lock(&mut tx).await?;
-        }
-        let req = &live_claim(&mut tx, req).await?;
-        let attempt = claim_locked(&mut tx, task, req).await?;
-        tx.commit().await?;
-        Ok(attempt)
+        PostgresStore::claim_task(self, task, req).await
     }
 
     async fn claim_next_task(
@@ -2071,100 +1433,19 @@ impl Store for PostgresStore {
         project: ProjectId,
         req: &ClaimRequest,
     ) -> StoreResult<Option<Task>> {
-        let mut tx = begin(&self.pool).await?;
-        // The lock order (see `TASK_LOCK`): the row picked may be a subtask.
-        task_lock(&mut tx).await?;
-        let req = &live_claim(&mut tx, req).await?;
-        let project = live_project(&mut tx, project).await?;
-        let c = &req.claimant;
-        // Same reclaimable set as the claim guard minus same-agent takeover: open work and
-        // abandoned (expired) claims. Rows another claimer has locked are skipped, and
-        // `claim_locked` then applies the full guard to the row we locked.
-        let picked: Option<Uuid> = sqlx::query_scalar(concat!(
-            "SELECT id FROM tasks
-              WHERE project_id = $1
-                AND (status = 'open'
-                     OR (status IN ('claimed', 'planning') AND lease_expires_at < $5))
-                AND ",
-            eligible!(),
-            " ORDER BY created_at, id
-              LIMIT 1
-              FOR UPDATE SKIP LOCKED"
-        ))
-        .bind(project.as_uuid())
-        .bind(&c.harness)
-        .bind(&c.host)
-        .bind(c.project.map(|p| p.as_uuid()))
-        .bind(req.now)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let claimed = match picked {
-            Some(id) => claim_locked(&mut tx, id.into(), req).await?.claimed,
-            None => None,
-        };
-        tx.commit().await?;
-        Ok(claimed)
+        PostgresStore::claim_next_task(self, project, req).await
     }
 
     async fn transition_task(&self, req: &TransitionRequest) -> StoreResult<Option<Transitioned>> {
-        let mut tx = begin(&self.pool).await?;
-        let done = transition_in(&mut tx, req, None).await?;
-        tx.commit().await?;
-        Ok(done)
+        PostgresStore::transition_task(self, req).await
     }
 
     async fn edit_task(&self, req: &EditRequest<'_>) -> StoreResult<Option<Task>> {
-        let mut tx = begin(&self.pool).await?;
-        let previous: Option<(String, String)> =
-            sqlx::query_as("SELECT title, body FROM tasks WHERE id = $1 FOR UPDATE")
-                .bind(req.task.as_uuid())
-                .fetch_optional(&mut *tx)
-                .await?;
-        let Some((title, body)) = previous else {
-            return Ok(None);
-        };
-        let updated = sqlx::query(concat!(
-            "UPDATE tasks
-                SET title = COALESCE($1::text, title), body = COALESCE($2::text, body),
-                    version = version + 1, updated_at = $3
-              WHERE id = $4
-                AND status NOT IN ('done', 'cancelled')
-                AND (created_by_agent_id = $5
-                     OR (owner_session_id = $6
-                         AND status IN ('planning', 'claimed', 'blocked', 'review')))
-              RETURNING ",
-            task_cols!()
-        ))
-        .bind(req.title)
-        .bind(req.body)
-        .bind(req.event.at)
-        .bind(req.task.as_uuid())
-        .bind(req.agent.as_uuid())
-        .bind(req.session.as_uuid())
-        .fetch_optional(&mut *tx)
-        .await?
-        .as_ref()
-        .map(task_from)
-        .transpose()?;
-        if updated.is_some() {
-            let mut event = req.event.clone();
-            event.payload = Some(edit_payload(req, title, body));
-            insert_event(&mut tx, &event, req.token).await?;
-        }
-        tx.commit().await?;
-        Ok(updated)
+        PostgresStore::edit_task(self, req).await
     }
 
     async fn session_held_task(&self, task: TaskId, session: SessionId) -> StoreResult<bool> {
-        Ok(sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM task_events
-                            WHERE task_id = $1 AND actor_session_id = $2
-                              AND kind IN ('claimed', 'lease_expired_takeover'))",
-        )
-        .bind(task.as_uuid())
-        .bind(session.as_uuid())
-        .fetch_one(&self.pool)
-        .await?)
+        PostgresStore::session_held_task(self, task, session).await
     }
 
     async fn extend_session_leases(
@@ -2173,23 +1454,7 @@ impl Store for PostgresStore {
         now: OffsetDateTime,
         default_ttl: Duration,
     ) -> StoreResult<u64> {
-        let mut tx = begin(&self.pool).await?;
-        // The lock order (see `TASK_LOCK`): one statement, all the session's leases.
-        task_lock(&mut tx).await?;
-        let done = sqlx::query(
-            "UPDATE tasks
-                SET lease_expires_at = $1
-                    + make_interval(secs => COALESCE(lease_ttl_secs, $3)::double precision)
-              WHERE owner_session_id = $2 AND status IN ('claimed', 'planning')
-                AND lease_expires_at >= $1",
-        )
-        .bind(now)
-        .bind(session.as_uuid())
-        .bind(default_ttl.whole_seconds())
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(done.rows_affected())
+        PostgresStore::extend_session_leases(self, session, now, default_ttl).await
     }
 
     async fn record_workspace(&self, w: &WorkspaceWrite<'_>) -> StoreResult<Vec<Task>> {

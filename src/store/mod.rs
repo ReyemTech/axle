@@ -10,11 +10,13 @@ mod auth;
 mod delivery;
 mod github;
 mod projects;
+mod tasks;
 
 pub use auth::*;
 pub use delivery::*;
 pub use github::*;
 pub use projects::*;
+pub use tasks::*;
 
 use std::sync::Arc;
 
@@ -23,12 +25,11 @@ use time::{Duration, OffsetDateTime};
 
 use crate::config::Backend;
 use crate::domain::{
-    Actor, Address, Adoption, Agent, AgentId, Billing, BlockDetail, DeliverySignal, Enrollment,
-    EnrollmentId, GithubHealth, HealthState, Importance, InboxItem, LinkKind, Message, MessageId,
-    MessageKind, PlanState, Project, ProjectDelivery, ProjectId, ProjectWakeSettings,
-    ServerSettings, Session, SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskLink, TaskPr,
-    TaskStageRow, TaskStatus, TokenId, TokenInfo, TurnState, UsageId, WaitingOn, WakeAttempt,
-    WakeChannel, WakeKind, WakeOutcome, WakeTrigger, Workspace,
+    Actor, Address, Adoption, Agent, AgentId, Billing, DeliverySignal, Enrollment, EnrollmentId,
+    GithubHealth, HealthState, Importance, InboxItem, LinkKind, Message, MessageId, Project,
+    ProjectDelivery, ProjectId, ProjectWakeSettings, ServerSettings, Session, SessionId, Task,
+    TaskEvent, TaskEventKind, TaskId, TaskLink, TaskPr, TaskStageRow, TokenId, TokenInfo,
+    TurnState, UsageId, WakeAttempt, WakeChannel, WakeKind, WakeOutcome, WakeTrigger, Workspace,
 };
 use crate::settings::{SettingEvent, SettingScope, StoredSetting};
 
@@ -1026,33 +1027,6 @@ pub fn send_time_recipient(to: &Address) -> Option<(Option<AgentId>, Option<Sess
     }
 }
 
-/// Whether `claimant` may claim `task`, whose extra participating projects are
-/// `extra_projects`: the task's harness and host filters (when set) match exactly, and the
-/// claimant's home project is the task's home project or one of the extra ones. A claimant
-/// with no home project is never eligible. The claim (both stores) and the wake router use
-/// this one rule.
-pub fn eligible(task: &Task, extra_projects: &[ProjectId], claimant: &Claimant) -> bool {
-    let matches =
-        |filter: &Option<String>, value: &str| filter.as_deref().is_none_or(|f| f == value);
-    matches(&task.eligibility.harness, &claimant.harness)
-        && matches(&task.eligibility.host, &claimant.host)
-        && claimant
-            .project
-            .is_some_and(|p| p == task.project_id || extra_projects.contains(&p))
-}
-
-/// The caller of a claim, with everything the eligibility guard needs.
-#[derive(Debug, Clone)]
-pub struct Claimant {
-    pub agent: AgentId,
-    pub session: SessionId,
-    pub token: TokenId,
-    /// The agent's home project (`None` is never eligible for project-scoped claims).
-    pub project: Option<ProjectId>,
-    pub harness: String,
-    pub host: String,
-}
-
 /// The admission limits [`Store::insert_request`] applies.
 #[derive(Debug, Clone, Copy)]
 pub struct RequestAdmission {
@@ -1064,22 +1038,6 @@ pub struct RequestAdmission {
     pub per_hour: u32,
     /// `requested` tasks a project may hold.
     pub pending_cap: u32,
-}
-
-/// What [`Store::insert_task`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TaskInsert {
-    /// The task was written, with this `sanctioned` value.
-    Inserted { sanctioned: bool },
-    /// The parent is `planning`; nothing was written.
-    ParentPlanning,
-    /// The parent is running and has work of its own (or a parent was already put above it):
-    /// nothing was written; the subtask goes beside it instead (`insert_parent_above`).
-    ParentRunning,
-    /// The subtask's project is neither the parent's nor one it spans, as read under the
-    /// lock (the parent may have been moved under a new parent since the caller checked it);
-    /// nothing was written.
-    ProjectMismatch,
 }
 
 /// What [`Store::insert_request`] did.
@@ -1095,191 +1053,6 @@ pub enum RequestInsert {
     ProjectFull,
     /// The parent is `planning`; nothing was written.
     ParentPlanning,
-}
-
-#[derive(Debug, Clone)]
-pub struct ClaimRequest {
-    pub claimant: Claimant,
-    pub now: OffsetDateTime,
-    /// Sessions whose last heartbeat is at or after this are live. A same-agent takeover
-    /// needs the previous owner session to be stale (the `--resume` case); a live sibling
-    /// session of the same agent is refused like any other agent.
-    pub live_since: OffsetDateTime,
-    /// Lease length for tasks without their own TTL.
-    pub default_ttl: Duration,
-    /// Id for the event appended on success.
-    pub event_id: uuid::Uuid,
-}
-
-/// The row as it was (under lock) before the claim, and the row after a successful claim.
-#[derive(Debug, Clone)]
-pub struct ClaimAttempt {
-    /// `None`: no such task.
-    pub previous: Option<Task>,
-    /// Whether the claimant passed the eligibility filter (harness, host, project).
-    pub eligible: bool,
-    /// `Some` iff the guarded update matched.
-    pub claimed: Option<Task>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LeaseUpdate {
-    Keep,
-    Clear,
-    Set(OffsetDateTime),
-}
-
-#[derive(Debug, Clone)]
-pub struct TransitionRequest {
-    pub task: TaskId,
-    pub from: Vec<TaskStatus>,
-    /// `None` keeps the current status.
-    pub to: Option<TaskStatus>,
-    /// Required owner session; `None` skips the ownership guard.
-    pub owner: Option<SessionId>,
-    pub lease: LeaseUpdate,
-    pub clear_owner: bool,
-    pub now: OffsetDateTime,
-    pub token: Option<TokenId>,
-    pub event: TaskEvent,
-    /// Required plan states; `None` skips the plan guard.
-    pub plan_from: Option<Vec<PlanState>>,
-    /// `None` keeps the plan state.
-    pub plan_to: Option<PlanState>,
-    /// A message written with the transition (a submitted plan, an approval).
-    pub message: Option<Message>,
-    /// Required latest plan: applies only while this is the task's newest `plan` message.
-    pub latest_plan: Option<MessageId>,
-    /// Archives (acks for the human) the task's existing plan messages, before `message` is
-    /// written: a superseded or decided plan no longer waits on anyone.
-    pub archive_plans: bool,
-    /// The block detail to write when the task is (or stays) `blocked`; `None` keeps it.
-    /// Whenever the resulting status is not `blocked`, the detail is cleared regardless.
-    pub block: Option<BlockWrite>,
-    /// When the transition makes the task `done`: unblocks, in the same transaction, every
-    /// `blocked` task waiting on it (see `UnblockRule`), and likewise for every `delivering`
-    /// ancestor the parent rule finished. `None` leaves them alone.
-    pub unblock: Option<UnblockRule>,
-    /// Required version: applies only while the task's `version` equals this.
-    pub version: Option<i64>,
-    /// `None` keeps `sanctioned`.
-    pub sanctioned: Option<bool>,
-}
-
-/// Block detail written by a transition. Each `None` keeps the stored value (on entering
-/// `blocked` the stored values are already empty). `blocked_at` is set on entering `blocked`.
-///
-/// A `WaitingOn::Task(t)` is guarded in the store: the write applies only while `t` exists,
-/// is not `done` / `cancelled`, is not the task itself or one of its ancestors, and does not
-/// (through the tasks it waits on) wait on this task. A guard miss writes nothing.
-#[derive(Debug, Clone, Default)]
-pub struct BlockWrite {
-    pub reason: Option<String>,
-    pub waiting_on: Option<WaitingOn>,
-    pub unblock: Option<String>,
-    /// An update of a block: adds the replaced values (`previous_reason`,
-    /// `previous_waiting_on`, `previous_unblock`), read under the write's lock, to the
-    /// event's payload.
-    pub record_previous: bool,
-}
-
-/// `payload` (an object, or nothing) plus the `previous_*` values of `previous`.
-pub fn block_previous_payload(
-    payload: Option<&serde_json::Value>,
-    previous: Option<&BlockDetail>,
-) -> serde_json::Value {
-    let mut map = payload
-        .and_then(|p| p.as_object().cloned())
-        .unwrap_or_default();
-    let null = serde_json::Value::Null;
-    map.insert(
-        "previous_reason".into(),
-        previous.map_or(null.clone(), |b| b.reason.clone().into()),
-    );
-    map.insert(
-        "previous_waiting_on".into(),
-        previous
-            .and_then(|b| b.waiting_on.as_ref())
-            .map_or(null.clone(), WaitingOn::to_json),
-    );
-    map.insert(
-        "previous_unblock".into(),
-        previous
-            .and_then(|b| b.unblock.clone())
-            .map_or(null, Into::into),
-    );
-    map.into()
-}
-
-/// How a finished task unblocks the tasks waiting on it: a dependent whose owner session's
-/// last heartbeat is at or after `live_since` goes back to `claimed` with a fresh lease
-/// (`now` + its own TTL, else `default_ttl`); otherwise it goes back to `open` with no owner,
-/// as a release would. Either way its block detail is cleared, an `unblocked` event is
-/// appended and a system note posted in its thread (`unblocked_note`).
-#[derive(Debug, Clone, Copy)]
-pub struct UnblockRule {
-    pub live_since: OffsetDateTime,
-    pub default_ttl: Duration,
-}
-
-/// A task a finished task unblocked, with the note posted in its thread.
-#[derive(Debug, Clone)]
-pub struct Unblocked {
-    pub task: Task,
-    pub note: Message,
-}
-
-/// The system note an unblocked task gets in its thread.
-pub fn unblocked_note(done: &Task, reopened: bool) -> String {
-    let base = format!("unblocked: \"{}\" ({}) is done", done.title, done.id);
-    if reopened {
-        format!(
-            "{base}. The owner's session has ended, so the task is open again for any \
-             eligible agent."
-        )
-    } else {
-        format!("{base}. The task is claimed by its owner again, with a fresh lease.")
-    }
-}
-
-/// The `unblocked` event and thread note for `dependent`, which waited on `done`. The note is
-/// written by the server (no sending agent), so the owner's inbox shows it even when the owner
-/// also finished `done`.
-pub fn unblocked_records(
-    dependent: &Task,
-    done: &Task,
-    reopened: bool,
-    actor: Actor,
-    now: OffsetDateTime,
-) -> (TaskEvent, Message) {
-    let text = unblocked_note(done, reopened);
-    let event = TaskEvent {
-        id: uuid::Uuid::now_v7(),
-        task_id: dependent.id,
-        at: now,
-        actor,
-        kind: TaskEventKind::Unblocked,
-        note: Some(text.clone()),
-        payload: Some(serde_json::json!({
-            "waiting_task_id": done.id.to_string(),
-            "reopened": reopened,
-        })),
-    };
-    let note = Message {
-        id: MessageId::new(),
-        project_id: Some(dependent.project_id),
-        from: Actor::Human,
-        to: Address::Task(dependent.id),
-        subject: Some("unblocked".into()),
-        body: text,
-        importance: Importance::Normal,
-        task_id: Some(dependent.id),
-        reply_to: None,
-        created_at: now,
-        kind: MessageKind::System,
-        options: Vec::new(),
-    };
-    (event, note)
 }
 
 /// One guarded reservation of a session for a wake (`Store::reserve_session`). It applies
@@ -1311,120 +1084,6 @@ pub struct AttemptQuery {
     pub from_agent: Option<AgentId>,
     pub triggers: Option<Vec<WakeTrigger>>,
     pub since: OffsetDateTime,
-}
-
-/// A request to append participating projects to a task (see `Store::add_task_projects`).
-#[derive(Debug, Clone)]
-pub struct AddProjectsRequest<'a> {
-    pub task: TaskId,
-    pub projects: &'a [ProjectId],
-    /// `None`: the human; else the agent (allowed as creator) and its session (as holder).
-    pub editor: Option<(AgentId, SessionId)>,
-    pub token: Option<TokenId>,
-    /// Appended when something was added; its payload is filled in.
-    pub event: TaskEvent,
-    /// Posted to the thread when something was added; its body is filled in.
-    pub note: Message,
-}
-
-/// A request to put a new parent above a running task (see `Store::insert_parent_above`).
-#[derive(Debug, Clone)]
-pub struct InsertParentRequest<'a> {
-    /// The running task the new parent goes above.
-    pub task: TaskId,
-    /// The task's parent as the caller read it (part of the guard); the new parent's parent.
-    pub previous_parent: Option<TaskId>,
-    /// The new parent (`parent_id` = `previous_parent`). The store makes it `claimed` by the
-    /// task's holder (see [`parent_above_rows`]).
-    pub parent: &'a Task,
-    /// When the new parent's lease runs out.
-    pub parent_lease_until: OffsetDateTime,
-    /// The new subtask (`parent_id` = the new parent).
-    pub child: &'a Task,
-    /// The session the covering rule sanctions the subtask for, as in `insert_task`.
-    pub cover: Option<SessionId>,
-    pub token: Option<TokenId>,
-    /// The new parent's `created` event.
-    pub parent_event: &'a TaskEvent,
-    /// The new parent's `claimed` event (its actor becomes the task's holder).
-    pub parent_claimed: &'a TaskEvent,
-    /// The subtask's `created` event.
-    pub child_event: &'a TaskEvent,
-    /// The running task's `moved_under_new_parent` event (`at` is its new `updated_at`).
-    pub moved_event: &'a TaskEvent,
-    /// The first message of the new parent's thread.
-    pub parent_first: &'a Message,
-    /// The first message of the subtask's thread.
-    pub child_first: &'a Message,
-    /// The system note in the new parent's thread linking both subtasks.
-    pub note: &'a Message,
-}
-
-/// The new parent, the subtask and the parent's `claimed` event of `insert_parent_above`,
-/// completed from the running task `x` as read under the store's lock: the parent is held by
-/// `x`'s owner and session and sits where `x` sits in a request chain; so does the subtask,
-/// which keeps `sanctioned` only if the covering rule still holds for `req.cover`.
-pub(crate) fn parent_above_rows(
-    req: &InsertParentRequest<'_>,
-    x: &Task,
-) -> (Task, Task, TaskEvent) {
-    let mut parent = req.parent.clone();
-    parent.status = TaskStatus::Claimed;
-    parent.owner_agent_id = x.owner_agent_id;
-    parent.owner_session_id = x.owner_session_id;
-    parent.lease_expires_at = Some(req.parent_lease_until);
-    parent.lease_epoch = 1;
-    parent.sanctioned = x.sanctioned;
-    parent.request_depth = x.request_depth;
-    parent.request_chain = x.request_chain.clone();
-    let mut child = req.child.clone();
-    child.request_depth = x.request_depth;
-    child.request_chain = x.request_chain.clone();
-    if let Some(session) = req.cover {
-        child.sanctioned &= x.sanctioned
-            && (!x.requires_plan || x.plan_state == PlanState::Approved)
-            && x.owner_session_id == Some(session);
-    }
-    let mut claimed = req.parent_claimed.clone();
-    if let (Some(agent), Some(session)) = (x.owner_agent_id, x.owner_session_id) {
-        claimed.actor = Actor::Agent(agent, session);
-    }
-    (parent, child, claimed)
-}
-
-/// What `insert_parent_above` wrote, as stored.
-#[derive(Debug, Clone)]
-pub struct ParentInserted {
-    pub parent: Task,
-    /// The running task, now under `parent`.
-    pub moved: Task,
-    pub child: Task,
-    /// The note as stored.
-    pub note: Message,
-}
-
-/// What `move_task` did. Short-lived, so the large variant is not boxed.
-#[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone)]
-pub enum Moved {
-    Moved(Task),
-    /// The guard did not match (callers re-read to explain why).
-    Refused,
-    /// This task (the moved one or a subtask of it) waits on a task that would become its
-    /// ancestor.
-    WaitOnAncestor(TaskId),
-}
-
-/// A request to move a top-level task under a parent (see `Store::move_task`).
-#[derive(Debug, Clone)]
-pub struct MoveRequest {
-    pub task: TaskId,
-    pub parent: TaskId,
-    /// `None`: the human; else the agent (allowed as creator) and its session (as holder).
-    pub editor: Option<(AgentId, SessionId)>,
-    pub token: Option<TokenId>,
-    /// Appended on success (`at` is also the new `updated_at`).
-    pub event: TaskEvent,
 }
 
 /// A request to add and remove links of a task (see `Store::relate_tasks`).
@@ -1481,112 +1140,6 @@ pub fn related_payload(added: &[TaskLink], removed: &[TaskId]) -> serde_json::Va
             .collect::<Vec<_>>(),
         "removed": removed.iter().map(|t| t.to_string()).collect::<Vec<_>>(),
     })
-}
-
-/// What `add_task_projects` did.
-#[derive(Debug, Clone)]
-pub struct ProjectsAdded {
-    pub task: Task,
-    /// The projects that were new, in request order (empty: nothing changed).
-    pub added: Vec<ProjectId>,
-}
-
-/// The thread note for added projects, from their display names.
-pub fn projects_added_note(names: &[String]) -> String {
-    match names {
-        [one] => format!("Added project {one} to this task."),
-        many => format!("Added projects {} to this task.", many.join(", ")),
-    }
-}
-
-/// The event payload for added projects.
-pub fn projects_added_payload(added: &[ProjectId]) -> serde_json::Value {
-    serde_json::json!({
-        "added_projects": added.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
-    })
-}
-
-/// A transition that applied.
-#[derive(Debug, Clone)]
-pub struct Transitioned {
-    pub task: Task,
-    /// The task on which this transition recorded `children_complete` (it closed that
-    /// task's last open child, and a `claimed` one moved to `review`): the parent, or an
-    /// ancestor the parent rule finished its way up to.
-    pub children_complete: Option<TaskId>,
-    /// Tasks this transition unblocked (it made the task `done`; see `UnblockRule`).
-    pub unblocked: Vec<Unblocked>,
-    /// The ancestors the parent rule moved in this transition, as it left them (each once,
-    /// in the order of their last move).
-    pub ancestors: Vec<Task>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct TaskFilter {
-    pub project: Option<ProjectId>,
-    pub status: Option<TaskStatus>,
-    pub owner: Option<AgentId>,
-    pub parent: Option<TaskId>,
-    /// Page cursor: only tasks after this one in `(created_at, id)` order.
-    pub after: Option<TaskId>,
-    /// `None`: no limit.
-    pub limit: Option<u32>,
-    /// Only tasks with no parent.
-    pub top_level: bool,
-    /// How `done` rows are filtered; rows of any other status always pass.
-    pub done: DoneFilter,
-    /// Substring of the title; `%`, `_` and `\` match literally. The match ignores case for
-    /// ASCII letters on both backends (`LIKE` on SQLite); Postgres (`ILIKE`) folds other
-    /// letters too.
-    pub title: Option<String>,
-    /// Row order; also what `after` is a cursor into.
-    pub order: TaskOrder,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum DoneFilter {
-    #[default]
-    Any,
-    /// `acked_at IS NULL AND done_at >= since` (since = now - N).
-    Unseen { since: OffsetDateTime },
-    /// `acked_at IS NULL AND done_at < since`.
-    AutoAckedUnseen { since: OffsetDateTime },
-}
-
-impl DoneFilter {
-    /// The `(mode, since)` the stores bind: mode is `any`, `unseen` or `auto`.
-    pub(crate) fn parts(self) -> (&'static str, Option<OffsetDateTime>) {
-        match self {
-            DoneFilter::Any => ("any", None),
-            DoneFilter::Unseen { since } => ("unseen", Some(since)),
-            DoneFilter::AutoAckedUnseen { since } => ("auto", Some(since)),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum TaskOrder {
-    /// `(created_at, id)` ascending; `after` = rows after the cursor.
-    #[default]
-    Created,
-    /// `(done_at, id)` descending; `after` = rows older than the cursor. Only done rows are
-    /// returned, whatever `status` says (the stores add a literal `status = 'done'`, which
-    /// also lets them use the `tasks_done` index).
-    DoneNewest,
-}
-
-/// `q` as a LIKE pattern with `\` as the escape: `%q%` with `% _ \` escaped.
-pub fn like_pattern(q: &str) -> String {
-    let mut out = String::with_capacity(q.len() + 2);
-    out.push('%');
-    for c in q.chars() {
-        if matches!(c, '%' | '_' | '\\') {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out.push('%');
-    out
 }
 
 /// A workspace report.
@@ -1668,140 +1221,6 @@ pub fn workspace_payload(
         "previous": previous.map(value),
         "source": if explicit { "explicit" } else { "auto" },
     })
-}
-
-#[derive(Debug, Clone)]
-pub struct EditRequest<'a> {
-    pub task: TaskId,
-    pub title: Option<&'a str>,
-    pub body: Option<&'a str>,
-    /// The editor: allowed as the task's creator, or as the session holding it.
-    pub agent: AgentId,
-    pub session: SessionId,
-    pub token: Option<TokenId>,
-    /// Appended on success (`at` is also the new `updated_at`); its payload is filled in.
-    pub event: TaskEvent,
-}
-
-/// `previous_title` / `previous_body` for the fields an edit replaces.
-pub fn edit_payload(req: &EditRequest<'_>, title: String, body: String) -> serde_json::Value {
-    let mut previous = serde_json::Map::new();
-    if req.title.is_some() {
-        previous.insert("previous_title".into(), title.into());
-    }
-    if req.body.is_some() {
-        previous.insert("previous_body".into(), body.into());
-    }
-    previous.into()
-}
-
-impl ClaimRequest {
-    /// When a claim of `task` (as read under the lock) expires.
-    pub fn lease_until(&self, task: &Task) -> OffsetDateTime {
-        self.now + task.lease_ttl.unwrap_or(self.default_ttl)
-    }
-}
-
-/// The event a successful claim appends, given the row as it was before the claim.
-pub fn claim_event(previous: &Task, req: &ClaimRequest) -> TaskEvent {
-    let c = &req.claimant;
-    let previous_owner = || {
-        serde_json::json!({
-            "previous_agent_id": previous.owner_agent_id.map(|a| a.to_string()),
-            "previous_session_id": previous.owner_session_id.map(|s| s.to_string()),
-        })
-    };
-    let (kind, note, payload) = match (previous.status, previous.owner_agent_id) {
-        (TaskStatus::Open, _) | (_, None) => (TaskEventKind::Claimed, None, None),
-        (status, Some(agent)) if agent == c.agent => {
-            if previous.owner_session_id == Some(c.session) {
-                if matches!(status, TaskStatus::Claimed | TaskStatus::Planning) {
-                    (TaskEventKind::Renewed, None, None)
-                } else {
-                    (
-                        TaskEventKind::Claimed,
-                        Some(format!("resumed from {status}")),
-                        None,
-                    )
-                }
-            } else {
-                (
-                    TaskEventKind::Claimed,
-                    Some(format!(
-                        "same-agent takeover from session {}",
-                        previous
-                            .owner_session_id
-                            .map_or_else(|| "-".to_string(), |s| s.to_string())
-                    )),
-                    Some(previous_owner()),
-                )
-            }
-        }
-        (_, Some(agent)) => (
-            TaskEventKind::LeaseExpiredTakeover,
-            Some(format!("lease expired, previous owner {agent}")),
-            Some(previous_owner()),
-        ),
-    };
-    TaskEvent {
-        id: req.event_id,
-        task_id: previous.id,
-        at: req.now,
-        actor: Actor::Agent(c.agent, c.session),
-        kind,
-        note,
-        payload,
-    }
-}
-
-/// The parent-thread event a child's own event bubbles up as (spec §8), if it does.
-pub fn child_event(child: &Task, parent: TaskId, source: &TaskEvent) -> Option<TaskEvent> {
-    let kind = match source.kind {
-        TaskEventKind::Claimed | TaskEventKind::LeaseExpiredTakeover => TaskEventKind::ChildClaimed,
-        TaskEventKind::Blocked => TaskEventKind::ChildBlocked,
-        // A completion into `delivering` is not done yet: its later `delivered` bubbles once.
-        TaskEventKind::Done if completes_into_delivering(source) => return None,
-        TaskEventKind::Done | TaskEventKind::Delivered => TaskEventKind::ChildDone,
-        TaskEventKind::Cancelled | TaskEventKind::RequestDeclined => TaskEventKind::ChildCancelled,
-        _ => return None,
-    };
-    Some(TaskEvent {
-        id: uuid::Uuid::now_v7(),
-        task_id: parent,
-        at: source.at,
-        actor: source.actor,
-        kind,
-        note: source.note.clone(),
-        payload: Some(serde_json::json!({
-            "child_id": child.id.to_string(),
-            "child_title": child.title,
-        })),
-    })
-}
-
-/// Whether a child event can be the one that finishes the last open child (a `done` event
-/// may also have sent the child to `delivering`, which still counts as open).
-pub fn closes_child(source: &TaskEvent) -> bool {
-    matches!(
-        source.kind,
-        TaskEventKind::Done
-            | TaskEventKind::Cancelled
-            | TaskEventKind::Delivered
-            | TaskEventKind::RequestDeclined
-    )
-}
-
-/// The event recorded on a parent whose children are all `done` / `cancelled`.
-pub fn children_complete_event(parent: TaskId, source: &TaskEvent) -> TaskEvent {
-    TaskEvent {
-        id: uuid::Uuid::now_v7(),
-        task_id: parent,
-        at: source.at,
-        actor: source.actor,
-        kind: TaskEventKind::ChildrenComplete,
-        note: Some("all child tasks are done or cancelled".to_string()),
-        payload: None,
-    }
 }
 
 /// Connects to the configured backend and runs its migrations.
