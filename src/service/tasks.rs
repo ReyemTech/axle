@@ -1181,6 +1181,23 @@ impl TaskService {
         }
     }
 
+    /// Whether anyone but `task`'s creator replaced its title or body (an `edited` event
+    /// carrying the previous value, by a different author).
+    async fn rewritten_by_other(&self, task: &Task) -> Result<bool, TaskError> {
+        let same = |a: Actor, b: Actor| match (a, b) {
+            (Actor::Human, Actor::Human) => true,
+            (Actor::Agent(x, _), Actor::Agent(y, _)) => x == y,
+            _ => false,
+        };
+        Ok(self.store.task_events(task.id).await?.iter().any(|e| {
+            e.kind == TaskEventKind::Edited
+                && !same(e.actor, task.created_by)
+                && e.payload.as_ref().is_some_and(|p| {
+                    p.get("previous_title").is_some() || p.get("previous_body").is_some()
+                })
+        }))
+    }
+
     /// Puts a new parent above the running task `running` and creates `new` under it, beside
     /// `running` (see `create_placed`). The new parent is held by `running`'s owner and
     /// session, so the usual rule moves it to `review` once all its subtasks are done. `None`
@@ -1208,7 +1225,17 @@ impl TaskService {
             running.parent_id,
             None,
         );
-        parent.created_by = running.created_by;
+        // Credited to the running task's creator only while its title and body are that
+        // creator's own text; once someone else rewrote either, to the session that holds
+        // both (an agent), so copied text never reaches the human's trust frame.
+        parent.created_by = if self.rewritten_by_other(running).await? {
+            match (running.owner_agent_id, running.owner_session_id) {
+                (Some(a), Some(s)) => Actor::Agent(a, s),
+                _ => actor,
+            }
+        } else {
+            running.created_by
+        };
         let mut child = self.new_task(by, new, Some(parent.id), how.lease_ttl);
         child.sanctioned = how.trigger.is_some();
         let parent_event = self.event(
@@ -1268,7 +1295,26 @@ impl TaskService {
             kind: MessageKind::System,
             options: Vec::new(),
         };
-        let parent_first = first_message(&parent, None);
+        // Not `first_message`: that would post the copied body as a plain message from the
+        // parent's creator, which reads as human-typed when that is the human. A server note
+        // naming and linking the running task carries no copied text.
+        let parent_first = Message {
+            id: MessageId::new(),
+            project_id: Some(parent.project_id),
+            from: actor,
+            to: Address::Task(parent.id),
+            subject: Some(parent.title.clone()),
+            body: format!(
+                "Parent task for {} \"{}\". Its description is that task's; read it there.",
+                running.id, running.title
+            ),
+            importance: Importance::Normal,
+            task_id: Some(parent.id),
+            reply_to: None,
+            created_at: parent.created_at,
+            kind: MessageKind::System,
+            options: Vec::new(),
+        };
         let child_first = first_message(&child, how.reply_to);
         let req = InsertParentRequest {
             task: running.id,

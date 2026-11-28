@@ -295,7 +295,9 @@ held by the same owner and session, moves the running task under it (keeping its
 lease, status, thread and history) and adds the subtask there. Otherwise the subtask
 finishing would move the running task to `review` before its own work is done. The new
 parent moves to `review` once both subtasks are done, like any claimed parent; its thread
-starts with a note naming both subtasks, and later subtasks of the running task go under it
+starts with server notes that name and link the running task and both subtasks (the body is
+not reposted as a message), and it is credited to the running task's creator only while that
+task's title and body are the creator's own text, otherwise to the holding session. Later subtasks of the running task go under it
 too. The running task's history records a `moved_under_new_parent` event with its previous
 parent. A task split right after it is claimed, with no work of its own yet, takes the
 subtask as asked.
