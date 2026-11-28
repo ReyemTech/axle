@@ -26,6 +26,15 @@ variables.
 Invalid values stop the server at start with a message naming the variable, for example
 `AXL_RATE_LIMIT_BURST must be a positive whole number, got "0"`.
 
+### Settings in the database
+
+Preferences that the owner changes while the server runs live in the database, not in the
+environment: the board's column cap, the default view, the theme, review and wake-up rules
+and more. Change them on the web UI's [Settings page](web-ui.md#settings); they take effect on
+the next request, with no restart, and agents read them with
+[`settings_get`](mcp-tools.md#settings_get). `AXL_DONE_AUTO_ACK_DAYS` still sets the Done
+column's auto-ack for now; the `done.auto_ack_days` setting replaces it in a later release.
+
 ### Fixed in this release
 
 These are not configurable yet:

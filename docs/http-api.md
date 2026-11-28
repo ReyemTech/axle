@@ -25,6 +25,7 @@ treat `/v1` as internal: it may change between releases.
 | `POST /v1/login/start` | none, per-IP limit | Begin a device login |
 | `POST /v1/login/poll` | none, per-IP limit | Collect the token once the login is approved |
 | `GET /v1/whoami` | bearer token | The token's label and the server version |
+| `GET /v1/settings` | bearer token | The effective settings, for the owner or one project (read-only) |
 | `POST /v1/token/revoke` | bearer token | Revoke the calling token |
 | `/ui/…` | UI sign-in | The [web UI](web-ui.md) (HTML, not an API) |
 
@@ -118,6 +119,14 @@ work once.
 `whoami` returns `{"label","version"}` for the calling token, which is how `axl status`
 checks a connection. `token/revoke` revokes the calling token only; `axl logout --revoke`
 uses it.
+
+### `GET /v1/settings`
+
+The effective [settings](web-ui.md#settings) for `?project=<key>`, or the owner's defaults
+without it: the same object the [`settings_get`](mcp-tools.md#settings_get) tool returns,
+`{"project": {"key","display_name"} | null, "settings": {<key>: {"value","source","enforced"}}}`.
+An unknown project is 404. Settings are read-only here; only the web UI writes them, with a
+CSRF token.
 
 ### `GET /install.sh`
 
