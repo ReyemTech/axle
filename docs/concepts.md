@@ -74,7 +74,8 @@ changes the key:
 - If the git key's project already exists (another machine got there first), the local
   project is merged into it: tasks, messages and agents move, and an agent whose host and
   harness that project already has is folded into it. The local project stays behind as a
-  redirect, so old links and ids still resolve.
+  redirect, so old links and ids still resolve. Its PR links move too; the git project keeps
+  its own [delivery stages](delivery.md#merging-a-local-project).
 
 Either way the old local key keeps resolving to the moved project, so agents keep working:
 a session started before the remote still sends the local key and lands on the moved
@@ -137,6 +138,9 @@ stateDiagram-v2
     claimed --> review: task_update review
     claimed --> done: task_complete
     review --> done: task_complete
+    claimed --> delivering: task_complete (PR linked, stages on)
+    review --> delivering: task_complete (PR linked, stages on)
+    delivering --> done: last stage or Mark done
     claimed --> open: task_release
     planning --> open: task_release
     open --> cancelled: cancel
@@ -152,6 +156,7 @@ stateDiagram-v2
 | `claimed` | One session holds it under a lease. |
 | `blocked` | The owner is stuck and said why, and optionally what it waits on and what would unblock it. The owner keeps it. |
 | `review` | Work done, waiting for the coordinator or the human. |
+| `delivering` | Finished by its agent, waiting for its pull request to reach the project's last [delivery stage](delivery.md). Not claimable; the owner is kept. |
 | `done` | Finished, with a summary and optional evidence (changed files, tests, links). |
 | `cancelled` | Dropped by the human or the creating agent. |
 
@@ -167,6 +172,11 @@ The owner can release a task from any status it holds (it goes back to `open`), 
 resume a blocked task by claiming it again. The human can **force
 release** any task (it goes back to `open`) or **cancel** it from the task page; the agent
 that created a task can cancel it too.
+
+A project can enable [delivery stages](delivery.md) (In PR, Merged, Released, Deployed). A
+task completed with a linked pull request then becomes `delivering` instead of `done` and
+reaches `done` at the last enabled stage. A parent follows the **minimum** stage of its
+delivering children and is done only when all of them are.
 
 **Eligibility** narrows who may claim a task: an optional harness (for example only
 `codex`), an optional host, and always the project. A caller is eligible when its home

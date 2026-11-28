@@ -67,6 +67,7 @@ fn task_in(project: ProjectId, title: &str, now: OffsetDateTime) -> Task {
         origin_task_id: None,
         request_chain: Vec::new(),
         request_dedupe_key: None,
+        delivery_stage: None,
         block: None,
     }
 }

@@ -25,6 +25,7 @@ use crate::domain::TokenId;
 use crate::events::EventBus;
 use crate::http::rate_limit::RateLimiter;
 use crate::service::auth::AuthService;
+use crate::service::delivery::DeliveryService;
 use crate::service::enroll::EnrollService;
 use crate::service::messages::MessageService;
 use crate::service::tasks::TaskService;
@@ -44,6 +45,7 @@ pub struct AppState {
     pub auth: Arc<AuthService>,
     pub messages: Arc<MessageService>,
     pub tasks: Arc<TaskService>,
+    pub delivery: Arc<DeliveryService>,
     pub enroll: Arc<EnrollService>,
     /// The wake router; `serve` runs its ticker (`WakeService::spawn_ticker`).
     pub wake: Arc<WakeService>,
@@ -137,6 +139,11 @@ impl AppState {
                     .with_events(bus.clone())
                     .with_wake(wake.clone()),
             ),
+            delivery: Arc::new(
+                DeliveryService::from_config(store.clone(), clock.clone(), &config)
+                    .with_events(bus.clone())
+                    .with_wake(wake.clone()),
+            ),
             enroll: Arc::new(EnrollService::new(
                 store.clone(),
                 clock.clone(),
@@ -178,6 +185,11 @@ impl AppState {
                     into: into.id,
                 })
                 .await;
+            // The merge committed; a failed recompute is logged, and the next stage save,
+            // advance or Mark done settles those tasks.
+            if let Err(e) = self.delivery.refold(into).await {
+                eprintln!("axl: failed to recompute delivery after merging {id}: {e}");
+            }
         }
         Ok(out)
     }
