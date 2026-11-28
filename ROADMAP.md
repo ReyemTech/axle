@@ -69,6 +69,7 @@ Hooks already ship: `axl install` registers Claude Code and Codex hooks that sur
 - Team users and roles beyond a single owner.
 - File reservations, if they turn out to be needed.
 - Copilot and Gemini adapters.
+- Linux packages: `.deb` and `.rpm` (and optionally Alpine `.apk`) attached to each GitHub Release, built with `nfpm` in the release workflow if `dist` cannot. Each package ships the binary, a systemd unit for `axl serve` and shell completions, and CI smoke-installs the `.deb` in a container. A signed apt/yum repository (Cloudsmith OSS or GitHub Pages) comes only if people ask for it. Snap is out: strict confinement blocks `axl install` (it edits harness configs, writes systemd user units and talks to harness sockets), and classic confinement needs a manual Store review.
 
 ## Ongoing
 
