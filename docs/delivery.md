@@ -179,13 +179,17 @@ Every `AXL_GITHUB_POLL_SECS` (default 90 s), per repository:
 1. The 50 most recently updated PRs (state, merge, branch and title, for the fallback
    match), and each open linked PR on its own (it carries `mergeable`).
 2. Then, from what step 1 wrote, for each open linked PR: the check runs and combined
-   status of its head commit, its reviews and its review comments.
+   status of its head commit, its reviews (every page; GitHub lists them oldest first) and
+   its review comments.
 
 Every request is conditional (`If-None-Match` with the stored ETag); a `304` changes nothing
 and does not count against GitHub's rate limit. One cycle makes at most a tenth of GitHub's
-last reported remaining budget, never more than `AXL_GITHUB_MAX_REQUESTS_PER_CYCLE`; work
-is ordered oldest waiting first, one repository at a time in turn, and the rest rolls to
-the next cycle. A project without stages never causes a request.
+last reported remaining budget, never more than `AXL_GITHUB_MAX_REQUESTS_PER_CYCLE`, and
+every request counts, further review pages and CI re-reads included. Both steps' work is
+planned together: work not yet done goes first (oldest waiting first), then the work done
+longest ago, one repository at a time in turn; the rest rolls to the next cycle, where it
+goes ahead of what this cycle did. So a low cap slows the source down but starves neither
+step nor any PR. A project without stages never causes a request.
 
 ### What it does
 

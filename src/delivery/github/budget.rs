@@ -58,7 +58,7 @@ impl Backoff {
     }
 }
 
-/// One request the poller wants to make.
+/// One piece of work the poller wants to do (one request, or two for `Ci`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkItem {
     pub repo: RepoRef,
@@ -68,6 +68,20 @@ pub struct WorkItem {
     /// How long this has waited: the task's newest stage time, or the last time the repo's
     /// list was read.
     pub waiting_since: OffsetDateTime,
+    /// When the poller last did this work (`None`: not since the server started).
+    pub serviced: Option<OffsetDateTime>,
+}
+
+impl WorkItem {
+    /// The order work is done in: never done first, by how long it has waited; then by how
+    /// long ago it was last done. So work a cycle had no room for goes ahead of work the
+    /// cycle did, whichever phase it belongs to.
+    fn rank(&self) -> (bool, OffsetDateTime) {
+        match self.serviced {
+            None => (false, self.waiting_since),
+            Some(at) => (true, at),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -76,19 +90,29 @@ pub enum WorkKind {
     PullList,
     /// `GET /pulls/{n}` (state, merge, mergeable).
     Pull(i64),
-    /// `GET /commits/{sha}/check-runs`.
-    Checks(String),
-    /// `GET /commits/{sha}/status`.
-    Status(String),
-    /// `GET /pulls/{n}/reviews`.
+    /// `GET /commits/{sha}/check-runs` and `GET /commits/{sha}/status`: CI needs both, so
+    /// they are planned together.
+    Ci(String),
+    /// `GET /pulls/{n}/reviews` (and its further pages, budget permitting).
     Reviews(i64),
     /// `GET /pulls/{n}/comments`.
     ReviewComments(i64),
 }
 
-/// The items one cycle makes, at most `cap`, and how many roll over. Within a repo, the
-/// oldest waiting go first; across repos, one at a time in turn, the repo with the oldest
-/// item first.
+impl WorkKind {
+    /// The requests the work makes.
+    pub fn cost(&self) -> u32 {
+        match self {
+            WorkKind::Ci(_) => 2,
+            _ => 1,
+        }
+    }
+}
+
+/// The items one cycle does, costing at most `cap` requests, and how many roll over. Within
+/// a repo, the item that waited longest goes first (see `WorkItem::rank`); across repos, one
+/// at a time in turn, the repo with the longest-waiting item first. An item that does not
+/// fit in what is left rolls over and the next one is tried.
 pub fn plan(items: Vec<WorkItem>, cap: u32) -> (Vec<WorkItem>, u32) {
     let total = items.len();
     let mut by_repo: BTreeMap<String, Vec<WorkItem>> = BTreeMap::new();
@@ -98,18 +122,19 @@ pub fn plan(items: Vec<WorkItem>, cap: u32) -> (Vec<WorkItem>, u32) {
     let mut queues: Vec<std::collections::VecDeque<WorkItem>> = by_repo
         .into_values()
         .map(|mut v| {
-            v.sort_by_key(|i| i.waiting_since);
+            v.sort_by_key(WorkItem::rank);
             v.into()
         })
         .collect();
-    queues.sort_by_key(|q| q.front().map(|i| i.waiting_since));
+    queues.sort_by_key(|q| q.front().map(WorkItem::rank));
     let mut taken = Vec::new();
-    while (taken.len() as u32) < cap && queues.iter().any(|q| !q.is_empty()) {
+    let mut left = cap;
+    while queues.iter().any(|q| !q.is_empty()) {
         for q in queues.iter_mut() {
-            if (taken.len() as u32) >= cap {
-                break;
-            }
-            if let Some(item) = q.pop_front() {
+            if let Some(item) = q.pop_front()
+                && item.kind.cost() <= left
+            {
+                left -= item.kind.cost();
                 taken.push(item);
             }
         }
@@ -159,6 +184,7 @@ mod tests {
             task: None,
             kind: WorkKind::Pull(n),
             waiting_since: at,
+            serviced: None,
         };
         let (taken, deferred) = plan(vec![item(&a, t3, 3), item(&b, t2, 2), item(&a, t1, 1)], 2);
         assert_eq!(deferred, 1);
@@ -171,5 +197,46 @@ mod tests {
         let (zero, deferred) = plan(vec![item(&a, t1, 1)], 0);
         assert!(zero.is_empty());
         assert_eq!(deferred, 1);
+    }
+
+    #[test]
+    fn plan_puts_deferred_work_first_and_counts_cost() {
+        let a = RepoRef::parse("acme/a").unwrap();
+        let t1 = datetime!(2026-11-28 10:01 UTC);
+        let t9 = datetime!(2026-11-28 10:09 UTC);
+        let item = |kind, at, serviced| WorkItem {
+            repo: a.clone(),
+            task: None,
+            kind,
+            waiting_since: at,
+            serviced,
+        };
+        // Done last cycle (t9) goes after work that has waited since later (never done).
+        let (taken, deferred) = plan(
+            vec![
+                item(WorkKind::Pull(1), t1, Some(t9)),
+                item(WorkKind::Ci("aa1".into()), t9, None),
+                item(WorkKind::Reviews(1), t9, None),
+            ],
+            2,
+        );
+        assert_eq!(
+            taken.iter().map(|i| i.kind.clone()).collect::<Vec<_>>(),
+            [WorkKind::Ci("aa1".into())],
+            "CI costs both requests"
+        );
+        assert_eq!(deferred, 2);
+        // A two-request item that does not fit rolls over; a smaller one behind it runs.
+        let (taken, _) = plan(
+            vec![
+                item(WorkKind::Ci("aa1".into()), t1, None),
+                item(WorkKind::Reviews(1), t9, None),
+            ],
+            1,
+        );
+        assert_eq!(
+            taken.iter().map(|i| i.kind.clone()).collect::<Vec<_>>(),
+            [WorkKind::Reviews(1)]
+        );
     }
 }

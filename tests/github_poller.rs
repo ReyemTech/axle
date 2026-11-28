@@ -892,3 +892,121 @@ async fn review_activity_wakes_the_owner() {
         "a review comment wakes the owner"
     );
 }
+
+#[tokio::test]
+async fn deferred_work_advances_across_phases() {
+    let f = fx_with(
+        "t0k",
+        &[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", "2")],
+        &[DeliveryStage::InPr, DeliveryStage::Merged],
+    )
+    .await;
+    f.delivering(12).await;
+    f.delivering(13).await;
+    f.quiet(12, "aa1");
+    f.quiet(13, "bb1");
+    f.stub.get(
+        LIST,
+        vec![StubResponse::ok(json!([
+            pull(12, "feat/x", "aa1", None),
+            pull(13, "feat/y", "bb1", None)
+        ]))],
+    );
+    for _ in 0..8 {
+        let report = f.poller.cycle().await;
+        assert!(report.requests <= 2, "{report:?}");
+        f.clock.advance(time::Duration::minutes(2));
+    }
+    let paths = f.stub.paths();
+    for p in [
+        checks_path("aa1"),
+        status_path("aa1"),
+        checks_path("bb1"),
+        status_path("bb1"),
+        reviews_path(12),
+        reviews_path(13),
+        comments_path(12),
+        comments_path(13),
+    ] {
+        assert!(paths.contains(&p), "{p} never read: {paths:?}");
+    }
+}
+
+#[tokio::test]
+async fn reviews_follow_pagination() {
+    let f = fx(&[DeliveryStage::InPr, DeliveryStage::Merged]).await;
+    let t = f.delivering(12).await;
+    f.quiet(12, "aa1");
+    let first: Vec<Value> = (1..=100)
+        .map(|id| json!({ "id": id, "user": {"login": "carol"}, "state": "APPROVED", "body": "" }))
+        .collect();
+    let next = "<https://api.github.com/repositories/1/pulls/12/reviews?per_page=100&page=2>; \
+                rel=\"next\", <https://api.github.com/repositories/1/pulls/12/reviews?per_page=100&page=2>; \
+                rel=\"last\"";
+    f.stub.get(
+        &reviews_path(12),
+        vec![StubResponse::ok(json!(first)).header("link", next)],
+    );
+    f.stub.get(
+        &format!("{}&page=2", reviews_path(12)),
+        vec![StubResponse::ok(json!([
+            { "id": 101, "user": {"login": "carol"}, "state": "CHANGES_REQUESTED",
+              "body": "One more thing." }
+        ]))],
+    );
+    f.poller.cycle().await;
+    let pr = f.store.task_pr(t.id).await.unwrap().unwrap();
+    assert_eq!(pr.review_state, ReviewState::ChangesRequested);
+    assert_eq!(pr.review_cursor, 101);
+    assert!(
+        f.notes(&t)
+            .await
+            .iter()
+            .any(|m| m.subject.as_deref() == Some("Changes requested on PR #12"))
+    );
+}
+
+#[tokio::test]
+async fn ci_refetch_counts_against_the_cap() {
+    let f = fx_with(
+        "t0k",
+        &[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", "6")],
+        &[DeliveryStage::InPr, DeliveryStage::Merged],
+    )
+    .await;
+    let t = f.delivering(12).await;
+    f.quiet(12, "aa1");
+    let passing = StubResponse::ok(checks(&[("lint", "completed", Some("success"))]));
+    let failing = StubResponse::ok(checks(&[("lint", "completed", Some("failure"))]));
+    f.stub.get(
+        &checks_path("aa1"),
+        vec![passing.etag("\"c1\""), failing.etag("\"c2\"")],
+    );
+    f.stub.get(
+        &status_path("aa1"),
+        vec![
+            StubResponse::ok(no_status()).etag("\"s1\""),
+            StubResponse::not_modified(),
+            StubResponse::ok(no_status()).etag("\"s1\""),
+        ],
+    );
+    let first = f.poller.cycle().await;
+    assert_eq!(first.requests, 6, "{first:?}");
+    assert_eq!(
+        f.store.task_pr(t.id).await.unwrap().unwrap().ci_state,
+        CiState::Passing
+    );
+    for _ in 0..2 {
+        f.clock.advance(time::Duration::minutes(2));
+        f.stub.clear();
+        let report = f.poller.cycle().await;
+        let sent = f.stub.requests().len() as u32;
+        assert_eq!(report.requests, sent, "every request is counted");
+        assert!(sent <= 6, "{sent} requests over a cap of 6");
+    }
+    assert_eq!(
+        f.store.task_pr(t.id).await.unwrap().unwrap().ci_state,
+        CiState::Failing,
+        "the changed half is applied once the other is read again"
+    );
+}

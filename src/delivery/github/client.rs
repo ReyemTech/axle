@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use reqwest::StatusCode;
-use reqwest::header::{ACCEPT, AUTHORIZATION, ETAG, HeaderMap, IF_NONE_MATCH, USER_AGENT};
+use reqwest::header::{ACCEPT, AUTHORIZATION, ETAG, HeaderMap, IF_NONE_MATCH, LINK, USER_AGENT};
 use serde::de::DeserializeOwned;
 use time::OffsetDateTime;
 
@@ -24,11 +24,13 @@ const DEFAULT_PAUSE: time::Duration = time::Duration::minutes(1);
 /// What a conditional GET found.
 #[derive(Debug)]
 pub enum Fetched<T> {
-    /// A `200`: the body, the ETag to commit once the result is applied, and its cache key.
+    /// A `200`: the body, the ETag to commit once the result is applied, its cache key, and
+    /// the next page GitHub's `Link` header names (`rel="next"`), if any.
     Fresh {
         body: T,
         etag: Option<String>,
         key: String,
+        next_page: Option<u32>,
     },
     /// A `304`: nothing changed since the stored ETag.
     NotModified,
@@ -196,9 +198,19 @@ impl GithubClient {
             .get(ETAG)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
+        let next_page = resp
+            .headers()
+            .get(LINK)
+            .and_then(|v| v.to_str().ok())
+            .and_then(next_page);
         let bytes = resp.bytes().await.map_err(|_| GhError::Unreachable)?;
         let body = serde_json::from_slice(&bytes).map_err(|_| GhError::Decode)?;
-        Ok(Fetched::Fresh { body, etag, key })
+        Ok(Fetched::Fresh {
+            body,
+            etag,
+            key,
+            next_page,
+        })
     }
 
     /// Stores the ETag of a result the poller has applied.
@@ -222,6 +234,24 @@ impl GithubClient {
             rate.token_expires = Some(t);
         }
     }
+}
+
+/// The `page` of the `rel="next"` link in a `Link` header. Only the number is kept: GitHub's
+/// links may name the repository by id, so the caller builds the next request from its own
+/// path.
+fn next_page(link: &str) -> Option<u32> {
+    link.split(',').find_map(|part| {
+        let (url, params) = part.split_once(';')?;
+        if !params.split(';').any(|p| p.trim() == "rel=\"next\"") {
+            return None;
+        }
+        let url = url.trim().strip_prefix('<')?.strip_suffix('>')?;
+        let (_, query) = url.split_once('?')?;
+        query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("page="))
+            .and_then(|n| n.parse().ok())
+    })
 }
 
 fn unix_time(v: &str) -> Option<OffsetDateTime> {
@@ -280,6 +310,19 @@ fn classify(status: StatusCode, headers: &HeaderMap, now: OffsetDateTime) -> GhE
 mod tests {
     use super::*;
     use time::macros::datetime;
+
+    #[test]
+    fn next_page_from_link() {
+        let link = "<https://api.github.com/repositories/1/pulls/12/reviews?per_page=100&page=2>; \
+                    rel=\"next\", <https://api.github.com/repositories/1/pulls/12/reviews?per_page=100&page=4>; \
+                    rel=\"last\"";
+        assert_eq!(next_page(link), Some(2));
+        assert_eq!(
+            next_page("<https://api.github.com/x?page=1>; rel=\"prev\""),
+            None
+        );
+        assert_eq!(next_page("garbage"), None);
+    }
 
     #[test]
     fn expiry_header_forms() {
