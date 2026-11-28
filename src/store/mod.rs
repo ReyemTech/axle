@@ -1425,12 +1425,24 @@ pub struct StageMove {
 pub struct StagesApplied {
     /// The tasks moved to `done`, as updated, parents included.
     pub moved: Vec<Task>,
-    /// The tasks the stages finished themselves (not through the parent rule), as updated,
-    /// each with the task on which finishing it recorded `children_complete` (see
-    /// `Transitioned::children_complete`).
-    pub finished: Vec<(Task, Option<TaskId>)>,
+    /// The tasks the stages finished themselves (not through the parent rule), in the order
+    /// finished.
+    pub finished: Vec<Finished>,
     /// The tasks those unblocked.
     pub unblocked: Vec<Unblocked>,
+}
+
+/// A task a stage save finished itself (see `StagesApplied::finished`).
+#[derive(Debug, Clone)]
+pub struct Finished {
+    /// The task, as updated.
+    pub task: Task,
+    /// The task on which finishing it recorded `children_complete` (see
+    /// `Transitioned::children_complete`).
+    pub children_complete: Option<TaskId>,
+    /// The ancestors the parent rule moved because this task finished, as it left them. A
+    /// later sibling's finish can move one of them again; it is then in that list too.
+    pub ancestors: Vec<Task>,
 }
 
 /// A stage move that applied.
@@ -1445,6 +1457,8 @@ pub struct StageMoved {
     pub children_complete: Option<TaskId>,
     /// Tasks unblocked because the move made a task `done` (see `StageMove::unblock`).
     pub unblocked: Vec<Unblocked>,
+    /// The ancestors the parent rule moved, as it left them (see `Transitioned::ancestors`).
+    pub ancestors: Vec<Task>,
 }
 
 /// What `insert_signal` did.
@@ -1718,6 +1732,9 @@ pub struct Transitioned {
     pub children_complete: Option<TaskId>,
     /// Tasks this transition unblocked (it made the task `done`; see `UnblockRule`).
     pub unblocked: Vec<Unblocked>,
+    /// The ancestors the parent rule moved in this transition, as it left them (each once,
+    /// in the order of their last move).
+    pub ancestors: Vec<Task>,
 }
 
 #[derive(Debug, Clone, Default)]

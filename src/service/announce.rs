@@ -70,10 +70,12 @@ impl Notifier {
     /// it and, for a child, tells the coordinator (spec section 8). A child that is blocked,
     /// done (also through delivery) or cancelled posts a message into the parent's thread
     /// (delivered to the parent's owner and creator), as does the closing of the last open
-    /// child (`children_complete`: the task the store recorded it on). A parent the store
-    /// moved in the same change (to `review`, `delivering` or `done`) is published too, and a
-    /// parent it moved to `delivering` or `done` is announced to its own parent in turn, up
-    /// the tree as far as the change reached.
+    /// child (`children_complete`: the task the store recorded it on). `ancestors` are the
+    /// parents the store moved in the same change (to `review`, `delivering` or `done`), as
+    /// it left them: each is published, and one moved to `delivering` or `done` is announced
+    /// to its own parent in turn, up the tree as far as the change reached. A parent not in
+    /// `ancestors` did not move, whatever its timestamps say.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn announce(
         &self,
         task: &Task,
@@ -82,18 +84,24 @@ impl Notifier {
         actor: Actor,
         token: Option<TokenId>,
         children_complete: Option<TaskId>,
+        ancestors: &[Task],
     ) {
         self.changed(task, kind).await;
         let (mut child, mut kind, mut note) = (task.clone(), kind, note);
         while let Some(parent_id) = child.parent_id {
-            let parent = match self.store.get_task(parent_id).await {
-                Ok(Some(p)) => p,
-                Ok(None) => return,
-                Err(e) => {
-                    eprintln!("axl: failed to read parent task {parent_id}: {e}");
-                    return;
-                }
+            let moved = ancestors.iter().find(|a| a.id == parent_id);
+            let parent = match moved {
+                Some(p) => p.clone(),
+                None => match self.store.get_task(parent_id).await {
+                    Ok(Some(p)) => p,
+                    Ok(None) => return,
+                    Err(e) => {
+                        eprintln!("axl: failed to read parent task {parent_id}: {e}");
+                        return;
+                    }
+                },
             };
+            let moved = moved.is_some();
             if matches!(
                 kind,
                 TaskEventKind::Blocked
@@ -106,13 +114,12 @@ impl Notifier {
                     .await;
             }
             let closed = children_complete == Some(parent.id);
-            // A parent the store moved in this change carries the child's `updated_at`.
-            let moved = parent.updated_at >= child.updated_at;
+            // The store recorded `children_complete` on a parent in review, moved or not.
+            if closed && parent.status == TaskStatus::Review {
+                self.changed(&parent, TaskEventKind::ChildrenComplete).await;
+            }
             if moved {
                 match parent.status {
-                    TaskStatus::Review if closed => {
-                        self.changed(&parent, TaskEventKind::ChildrenComplete).await;
-                    }
                     TaskStatus::Delivering => {
                         self.changed(&parent, TaskEventKind::StageReached).await;
                     }

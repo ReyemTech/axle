@@ -2185,6 +2185,7 @@ impl TaskService {
                 event.actor,
                 token,
                 done.children_complete,
+                &done.ancestors,
             )
             .await;
     }

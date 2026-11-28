@@ -173,18 +173,31 @@ impl DeliveryService {
         self.publish_unblocked(&applied.unblocked).await;
         // Each task the stages finished is announced as `advance` and `mark_done` announce
         // theirs: its coordinator hears, and so does every ancestor the parent rule moved
-        // (whose moves `announce` publishes; those are the rest of `moved`).
+        // (whose moves `announce` publishes; those are the rest of `moved`). An ancestor that
+        // several finishes moved is announced once, with the last of them (its final state).
         let notifier = self.notifier();
         let note = delivered_note(&d.stages);
-        for (task, children_complete) in &applied.finished {
+        for (i, f) in applied.finished.iter().enumerate() {
+            let later = &applied.finished[i + 1..];
+            let ancestors: Vec<Task> = f
+                .ancestors
+                .iter()
+                .filter(|a| {
+                    !later
+                        .iter()
+                        .any(|l| l.ancestors.iter().any(|b| b.id == a.id))
+                })
+                .cloned()
+                .collect();
             notifier
                 .announce(
-                    task,
+                    &f.task,
                     TaskEventKind::Delivered,
                     Some(&note),
                     Actor::Human,
                     None,
-                    *children_complete,
+                    f.children_complete,
+                    &ancestors,
                 )
                 .await;
         }
@@ -386,6 +399,7 @@ impl DeliveryService {
                 Actor::Human,
                 None,
                 moved.children_complete,
+                &moved.ancestors,
             )
             .await;
         Ok(moved.task)
@@ -414,6 +428,7 @@ impl DeliveryService {
                 Actor::Human,
                 None,
                 done.children_complete,
+                &done.ancestors,
             )
             .await;
         Ok(done.task)

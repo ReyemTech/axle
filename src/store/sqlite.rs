@@ -12,7 +12,7 @@ use time::{Duration as TimeDuration, OffsetDateTime};
 
 use super::{
     AddProjectsRequest, AttemptQuery, ClaimAttempt, ClaimRequest, CompleteRequest, Completed,
-    DeliveringRow, EditRequest, InboxFilter, LeaseUpdate, LinkOutcome, LinkPrRequest,
+    DeliveringRow, EditRequest, Finished, InboxFilter, LeaseUpdate, LinkOutcome, LinkPrRequest,
     MessageReceipt, MoveRequest, Moved, NewEnrollment, NewTaskPr, NewToken, ParentMove,
     ParentState, ParentStep, PollOutcome, Priced, Pricer, ProjectsAdded, Recipient, RelateRequest,
     Related, RepriceRow, RequestAdmission, RequestInsert, Reservation, SignalInsert, StageMove,
@@ -1179,14 +1179,16 @@ async fn advance_locked(
             updated = p;
         }
     }
+    let ancestors: Vec<Task> = moved.into_iter().filter(|t| t.id != updated.id).collect();
     let mut finished = vec![updated.clone()];
-    finished.extend(moved.into_iter().filter(|t| t.id != updated.id));
+    finished.extend(ancestors.iter().cloned());
     let unblocked = unblock_done(conn, &finished, m.now, m.actor, m.token, m.unblock).await?;
     Ok(Some(StageMoved {
         delivered: updated.status == TaskStatus::Done,
         children_complete,
         task: updated,
         unblocked,
+        ancestors,
     }))
 }
 
@@ -1972,7 +1974,7 @@ async fn transition_in(
     if req.to == Some(TaskStatus::Done) && task.status == TaskStatus::Done {
         finished.push(task.clone());
     }
-    finished.extend(moved);
+    finished.extend(moved.iter().cloned());
     let unblocked = unblock_done(
         conn,
         &finished,
@@ -1986,6 +1988,7 @@ async fn transition_in(
         task,
         children_complete,
         unblocked,
+        ancestors: moved,
     }))
 }
 
@@ -2541,8 +2544,19 @@ impl Store for SqliteStore {
             if let Some(task) = done {
                 let event = stages_delivered_event(task.id, d);
                 push_moved(&mut moved, task.clone());
-                let closed = record_event_into(&mut tx, &task, &event, token, &mut moved).await?;
-                finished.push((task, closed));
+                // This task's own ancestor moves, so each is announced with the change that
+                // made it (siblings finished together share one `updated_at`).
+                let mut ancestors = Vec::new();
+                let closed =
+                    record_event_into(&mut tx, &task, &event, token, &mut ancestors).await?;
+                for a in &ancestors {
+                    push_moved(&mut moved, a.clone());
+                }
+                finished.push(Finished {
+                    task,
+                    children_complete: closed,
+                    ancestors,
+                });
             }
         }
         let unblocked =
@@ -2735,13 +2749,14 @@ impl Store for SqliteStore {
         let children_complete =
             record_event_into(&mut tx, &done, &event, token, &mut moved).await?;
         let mut finished = vec![done.clone()];
-        finished.extend(moved);
+        finished.extend(moved.iter().cloned());
         let unblocked = unblock_done(&mut tx, &finished, now, actor, token, unblock).await?;
         tx.commit().await?;
         Ok(Some(Transitioned {
             task: done,
             children_complete,
             unblocked,
+            ancestors: moved,
         }))
     }
 

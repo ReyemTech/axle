@@ -2683,6 +2683,59 @@ store_matrix!(cascade_stages_off_notifies_grandparent, |store: Arc<
     cascade_notifies_grandparent(store, LeafFinish::StagesOff).await
 });
 
+// One stage save that finishes two delivering siblings moves their delivering parent once:
+// its claimed parent hears "child task done" once, and the parent's move is published once.
+store_matrix!(
+    stage_save_finishing_siblings_announces_their_parent_once,
+    |store: Arc<dyn Store>| async move {
+        let clock = Arc::new(TestClock::new(T1));
+        let bus = axle::events::EventBus::new(store.clone(), clock.clone());
+        let mut rx = bus.subscribe();
+        let svc = DeliveryService::new(store.clone(), clock).with_events(bus);
+        let dx = Dx {
+            fx: Fx::new(store).await,
+            svc,
+        };
+        dx.stages(&[DeliveryStage::InPr, DeliveryStage::Merged])
+            .await;
+        let grandparent = dx.fx.claimed("grandparent", None).await;
+        let parent = dx.fx.claimed("parent", Some(grandparent.id)).await;
+        let a = dx.fx.delivering("a", Some(parent.id), 7).await;
+        let b = dx.fx.delivering("b", Some(parent.id), 8).await;
+        let (parent, _) = dx.fx.complete(parent.id, T1).await;
+        assert_eq!(parent.status, TaskStatus::Delivering);
+        while rx.try_recv().is_ok() {}
+
+        // Turning stages off finishes both siblings in one transaction (one `updated_at`).
+        dx.stages(&[]).await;
+        for id in [a.id, b.id, parent.id] {
+            assert_eq!(dx.fx.get(id).await.status, TaskStatus::Done);
+        }
+        let about_parent = dx
+            .fx
+            .store
+            .task_thread(grandparent.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| {
+                m.subject.as_deref() == Some("child task done") && m.body.contains("\"parent\"")
+            })
+            .count();
+        assert_eq!(about_parent, 1);
+        let mut parent_moves = 0;
+        while let Ok(e) = rx.try_recv() {
+            if let axle::events::Event::TaskChanged { id, kind, .. } = e
+                && id == parent.id
+                && kind == TaskEventKind::Delivered
+            {
+                parent_moves += 1;
+            }
+        }
+        assert_eq!(parent_moves, 1);
+    }
+);
+
 // A parent delivering only through its child stays delivering when that child is
 // force-released and the project's stages are saved again: it still has an open child.
 store_matrix!(
