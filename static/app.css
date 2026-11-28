@@ -380,6 +380,16 @@ input[type=checkbox] { width: 16px; height: 16px; padding: 0; margin: 0; accent-
   padding: 8px 10px;
   border-radius: 3px;
 }
+/* A one-line page notice, e.g. after a session refresh: soft amber bar, warn text. */
+.notice {
+  margin: 0 0 12px;
+  padding: 8px 10px;
+  color: var(--warn);
+  background: var(--warn-soft);
+  border: 1px solid var(--warn);
+  border-radius: 3px;
+  font-weight: 600;
+}
 
 /* ---------------------------------------------------------------- login */
 body.bare { display: grid; min-height: 100vh; align-content: center; }

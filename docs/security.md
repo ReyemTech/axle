@@ -105,13 +105,21 @@ network unencrypted. Put TLS in front of any server that leaves your machine.
 
 ## Web UI
 
-UI routes use a server-side session in an `axl_ui` cookie (`HttpOnly`, `SameSite=Strict`,
-`Path=/ui`, and `Secure` when `AXL_COOKIE_SECURE=true`), valid for 12 hours. Bearer tokens
+UI routes use a server-side session in an `axl_ui_<suffix>` cookie (`HttpOnly`,
+`SameSite=Strict`, `Path=/ui`, and `Secure` when `AXL_COOKIE_SECURE=true`), valid for 12
+hours. The suffix is 8 hex digits of a hash of the bind address and `AXL_PUBLIC_URL`, so
+servers on different ports of one host do not overwrite each other's session. Bearer tokens
 are not accepted on UI routes, and UI cookies are not accepted on `/mcp` or `/v1`.
 
 - **CSRF:** every POST must carry the session's CSRF token, as the `csrf` form field or the
   `X-CSRF-Token` header. Without sign-in, an anonymous session is issued on the first visit
   and carries a CSRF token just the same.
+- **Unknown session:** a POST with no session or one the server does not know (after a
+  restart, say) is never performed. Without sign-in, or with a trusted header, it starts a
+  fresh session and answers with a 303 back to the page it came from (only a same-origin
+  `Referer` under `/ui`, else `/ui/`) and a one-time notice, or for htmx a 409 with
+  `HX-Refresh: true`. With the secret sign-in it goes to the login page. A wrong token on a
+  live session is a 403.
 - **Login:** the secret is compared in constant time, and login attempts are limited to 10
   per minute per client IP.
 - **Destructive actions** (force release, cancel, revoke) ask for confirmation.

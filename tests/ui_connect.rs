@@ -643,7 +643,7 @@ async fn approve_needs_csrf_even_without_ui_sign_in() {
         }
         r.body(Body::from(form)).unwrap()
     };
-    // No session at all, no token: refused, nothing approved.
+    // No session at all, no token: sent back to retry with a fresh session, nothing approved.
     let res = app
         .send(post(
             format!("/ui/connect/{id}/approve"),
@@ -651,7 +651,7 @@ async fn approve_needs_csrf_even_without_ui_sign_in() {
             None,
         ))
         .await;
-    assert_eq!(res.status, StatusCode::FORBIDDEN);
+    assert_eq!(res.status, StatusCode::SEE_OTHER);
     assert_eq!(app.state.enroll.pending().await.unwrap().len(), 1);
     // With a session but no token: still refused.
     let page = app

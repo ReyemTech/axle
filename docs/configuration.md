@@ -39,6 +39,7 @@ These are not configurable yet:
 | Message or task body | 64 KB |
 | Subject or task title | 200 characters |
 | UI session lifetime | 12 hours |
+| UI session cookie name | `axl_ui_` plus 8 hex digits from `AXL_BIND` and `AXL_PUBLIC_URL` |
 | UI login attempts | 10 per minute per client IP |
 | Enrollment and device-login requests | 10 per minute per client IP |
 | One-time code lifetime | 15 minutes, single use |

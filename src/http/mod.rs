@@ -162,7 +162,10 @@ impl AppState {
                 config.rate_limit_burst,
             )),
             enroll_limit: Arc::new(RateLimiter::per_minute(enroll::ENROLL_PER_MINUTE)),
-            ui: Arc::new(UiState::new()),
+            ui: Arc::new(UiState::new(crate::ui::cookie_name(
+                config.bind,
+                config.public_url.as_deref(),
+            ))),
             config: Arc::new(config),
             store,
             clock,

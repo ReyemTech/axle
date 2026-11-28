@@ -326,6 +326,7 @@ The universal state mark: a 10px glyph followed by its word (`.state`, `.presenc
 - **Style:** 30px tall, 1px Rule Strong border, 3px radius, Surface fill, 5px 9px padding. Labels sit above in muted 12px/600.
 - **Hover / Focus:** border goes to ink on hover, to Focus blue with a 2px outline on focus.
 - **Error:** soft red bar with danger text, 8px 10px padding.
+- **Notice:** a one-line page notice at the top of the page (e.g. "Your session was refreshed, please try again."): Warn Soft fill, 1px warn border, 3px radius, warn 600 text, 8px 10px padding.
 
 ### Navigation
 Dark top bar, 44px: wordmark with a track-and-red-square mark, text tabs (active has a 2px bottom rule and 600 weight), a filter field, a live pulse of counts with glyphs, and Log out. On phones the tabs wrap to their own row. Board project filters are a row of "line swatch + project name" links; the current one gets a card fill and a thicker swatch. The Key button opens a popover explaining every glyph in words.

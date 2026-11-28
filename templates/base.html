@@ -39,6 +39,7 @@
   </form>{% endif %}
 </header>
 <main class="page">
+{% if let Some(n) = notice %}<p class="notice" role="status">{{ n }}</p>{% endif %}
 {% block content %}{% endblock %}
 </main>
 <footer class="keys" aria-hidden="true"><kbd>j</kbd> <kbd>k</kbd> move <span class="sep"></span> <kbd>Enter</kbd> expand <span class="sep"></span> <kbd>/</kbd> filter</footer>

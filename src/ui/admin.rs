@@ -85,6 +85,8 @@ pub struct StageBox {
 struct ProjectsPage {
     csrf: Option<String>,
     logout: bool,
+    /// A one-line notice above the page (after a session refresh).
+    notice: Option<&'static str>,
     /// The top bar's counts (`None` when signed out).
     pulse: Option<Pulse>,
     nav: &'static str,
@@ -132,6 +134,7 @@ pub async fn projects(
     projects.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.key.cmp(&b.key)));
     html(&ProjectsPage {
         logout: session.logout,
+        notice: session.notice,
         csrf: Some(session.csrf),
         pulse: Some(pulse_counts(&state).await?),
         nav: "projects",
@@ -153,6 +156,8 @@ pub struct TokenRow {
 struct TokensPage {
     csrf: Option<String>,
     logout: bool,
+    /// A one-line notice above the page (after a session refresh).
+    notice: Option<&'static str>,
     /// The top bar's counts (`None` when signed out).
     pulse: Option<Pulse>,
     nav: &'static str,
@@ -198,6 +203,7 @@ pub(super) async fn tokens_page(
     tokens.sort_by_key(|t| t.revoked.is_some());
     let mut res = html(&TokensPage {
         logout: session.logout,
+        notice: session.notice,
         csrf: Some(session.csrf),
         pulse: Some(pulse_counts(state).await?),
         nav: "tokens",

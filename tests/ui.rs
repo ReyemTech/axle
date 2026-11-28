@@ -203,7 +203,7 @@ impl App {
     }
 }
 
-/// `axl_ui=abc` from a `Set-Cookie` value.
+/// `axl_ui_<suffix>=abc` from a `Set-Cookie` value.
 fn cookie_pair(set_cookie: &str) -> String {
     set_cookie.split(';').next().unwrap().trim().to_string()
 }
@@ -237,7 +237,8 @@ async fn ui_requires_login() {
         assert_eq!(page.location.as_deref(), Some("/ui/login"), "{path}");
     }
     // A bogus cookie is no better than none.
-    let page = app.get("/ui/", Some("axl_ui=forged")).await;
+    let forged = format!("{}=forged", app.state.ui.cookie());
+    let page = app.get("/ui/", Some(&forged)).await;
     assert_eq!(page.location.as_deref(), Some("/ui/login"));
 
     let login = app.get("/ui/login", None).await;
@@ -258,7 +259,11 @@ async fn ui_requires_login() {
         .await;
     assert_eq!(page.status, StatusCode::SEE_OTHER);
     let set_cookie = page.set_cookie.unwrap();
-    assert!(set_cookie.starts_with("axl_ui="), "{set_cookie}");
+    assert!(set_cookie.starts_with("axl_ui_"), "{set_cookie}");
+    assert!(
+        set_cookie.starts_with(&format!("{}=", app.state.ui.cookie())),
+        "{set_cookie}"
+    );
     assert!(set_cookie.contains("HttpOnly"), "{set_cookie}");
     assert!(set_cookie.contains("SameSite=Strict"), "{set_cookie}");
     assert!(set_cookie.contains("Path=/ui"), "{set_cookie}");
@@ -480,14 +485,16 @@ async fn no_auth_mode_serves_the_board_without_login_and_keeps_csrf() {
         }
         req.body(Body::from(form.to_string())).unwrap()
     };
-    for (cookie, form) in [
-        (Some(cookie.as_str()), "to=x&body=hi".to_string()),
-        (Some(cookie.as_str()), "csrf=wrong&to=x&body=hi".to_string()),
-        (None, format!("csrf={csrf}&to=x&body=hi")),
-    ] {
-        let page = app.send(post(cookie, &form)).await;
-        assert_eq!(page.status, StatusCode::FORBIDDEN, "{cookie:?} {form}");
+    for form in ["to=x&body=hi", "csrf=wrong&to=x&body=hi"] {
+        let page = app.send(post(Some(&cookie), form)).await;
+        assert_eq!(page.status, StatusCode::FORBIDDEN, "{form}");
     }
+    // Without a cookie the POST is sent back to retry with a fresh session, not performed.
+    let page = app
+        .send(post(None, &format!("csrf={csrf}&to=x&body=hi")))
+        .await;
+    assert_eq!(page.status, StatusCode::SEE_OTHER, "{}", page.body);
+    assert_eq!(page.location.as_deref(), Some("/ui/"));
     // With the token the action runs (whatever it makes of the form, it is not a 403).
     let page = app
         .send(post(Some(&cookie), &format!("csrf={csrf}&to=x&body=hi")))
@@ -6558,4 +6565,211 @@ mod project_delivery {
             page.body
         );
     }
+}
+// ---------------------------------------------------------------- session refresh
+
+/// Every `Set-Cookie` of a response, as `name=value` pairs plus the whole header.
+fn set_cookies(res: &axum::response::Response) -> Vec<String> {
+    res.headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn two_servers_on_one_host_keep_separate_session_cookies() {
+    let a = open_app(&[("AXL_BIND", "127.0.0.1:7420")]).await;
+    let b = open_app(&[("AXL_BIND", "127.0.0.1:7421")]).await;
+    let (name_a, name_b) = (a.state.ui.cookie(), b.state.ui.cookie());
+    assert_ne!(name_a, name_b);
+    assert!(name_a.starts_with("axl_ui_") && name_b.starts_with("axl_ui_"));
+
+    let page_a = a.send(get_host("/ui/", "127.0.0.1:7420", None)).await;
+    let page_b = b.send(get_host("/ui/", "127.0.0.1:7421", None)).await;
+    let cookie_a = cookie_pair(page_a.set_cookie.as_deref().unwrap());
+    let cookie_b = cookie_pair(page_b.set_cookie.as_deref().unwrap());
+    assert!(cookie_a.starts_with(&format!("{name_a}=")), "{cookie_a}");
+    assert!(cookie_b.starts_with(&format!("{name_b}=")), "{cookie_b}");
+
+    // The browser keeps both (one host, different names) and sends both to each server;
+    // each finds its own session and keeps its token.
+    let jar = format!("{cookie_b}; {cookie_a}");
+    let again_a = a.send(get_host("/ui/", "127.0.0.1:7420", Some(&jar))).await;
+    assert!(again_a.set_cookie.is_none(), "server A kept its session");
+    assert_eq!(csrf_of(&again_a), csrf_of(&page_a));
+    let again_b = b.send(get_host("/ui/", "127.0.0.1:7421", Some(&jar))).await;
+    assert!(again_b.set_cookie.is_none(), "server B kept its session");
+    assert_eq!(csrf_of(&again_b), csrf_of(&page_b));
+
+    // Restarting a server keeps its cookie name.
+    let a2 = open_app(&[("AXL_BIND", "127.0.0.1:7420")]).await;
+    assert_eq!(a2.state.ui.cookie(), name_a);
+}
+
+#[tokio::test]
+async fn unknown_session_post_is_sent_back_with_a_notice_and_not_performed() {
+    let app = open_app(&[]).await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let task = app.task(&infra, "Keep me", None).await;
+    let page_path = format!("/ui/tasks/{}", task.id);
+    let name = app.state.ui.cookie().to_string();
+    let cancelled = || async {
+        app.state
+            .store
+            .get_task(task.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status
+            == TaskStatus::Cancelled
+    };
+    let post = |cookie: &str, csrf: &str, referer: &str| {
+        Request::post(format!("{page_path}/cancel"))
+            .header(header::HOST, "127.0.0.1:7420")
+            .header(header::COOKIE, cookie)
+            .header(header::REFERER, referer)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!("csrf={csrf}")))
+            .unwrap()
+    };
+
+    // A session the server does not know (another server overwrote it, or a restart).
+    let stale = format!("{name}=0000; other=1");
+    let res = app
+        .router
+        .clone()
+        .oneshot(post(
+            &stale,
+            "stale-token",
+            &format!("http://127.0.0.1:7420{page_path}?tab=plan#lease"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        res.headers()[header::LOCATION],
+        format!("{page_path}?tab=plan").as_str()
+    );
+    let cookies = set_cookies(&res);
+    assert_eq!(cookies.len(), 2, "{cookies:?}");
+    assert!(cookies[0].starts_with(&format!("{name}=")), "{cookies:?}");
+    assert!(cookies[0].contains("HttpOnly") && cookies[0].contains("SameSite=Strict"));
+    assert!(
+        cookies[1].starts_with(&format!("{name}_notice=1")),
+        "{cookies:?}"
+    );
+    assert!(!cancelled().await, "the unknown session's POST did nothing");
+
+    // The page it lands on shows the notice once and clears it.
+    let fresh = cookie_pair(&cookies[0]);
+    let notice = cookie_pair(&cookies[1]);
+    let jar = format!("{fresh}; {notice}");
+    let res = app
+        .router
+        .clone()
+        .oneshot(get_host(&page_path, "127.0.0.1:7420", Some(&jar)))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let cleared = set_cookies(&res);
+    assert!(
+        cleared
+            .iter()
+            .any(|c| c.starts_with(&format!("{name}_notice=;")) && c.contains("Max-Age=0")),
+        "{cleared:?}"
+    );
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let page = Page {
+        status: StatusCode::OK,
+        location: None,
+        set_cookie: None,
+        body: String::from_utf8(bytes.to_vec()).unwrap(),
+    };
+    assert_eq!(
+        select_texts(&page, ".notice"),
+        ["Your session was refreshed, please try again."]
+    );
+    let csrf = csrf_of(&page);
+    let plain = app
+        .send(get_host(&page_path, "127.0.0.1:7420", Some(&fresh)))
+        .await;
+    assert!(select_texts(&plain, ".notice").is_empty(), "shown once");
+
+    // A foreign or non-UI Referer is not followed: back to the overview.
+    for referer in [
+        format!("http://evil.example{page_path}"),
+        "http://127.0.0.1:7420/v1/tasks".to_string(),
+        "//evil.example/ui/".to_string(),
+    ] {
+        let page = app.send(post(&stale, "x", &referer)).await;
+        assert_eq!(page.status, StatusCode::SEE_OTHER, "{referer}");
+        assert_eq!(page.location.as_deref(), Some("/ui/"), "{referer}");
+    }
+    assert!(!cancelled().await);
+
+    // A live session with a wrong token is still a 403, and nothing happens.
+    let page = app.send(post(&fresh, "wrong", "")).await;
+    assert_eq!(page.status, StatusCode::FORBIDDEN);
+    assert!(page.text().contains("Missing or invalid CSRF token"));
+    assert!(!cancelled().await);
+
+    // The retry with the fresh session's token goes through.
+    let page = app.send(post(&fresh, &csrf, "")).await;
+    assert_eq!(page.status, StatusCode::SEE_OTHER);
+    assert!(cancelled().await);
+}
+
+#[tokio::test]
+async fn unknown_session_htmx_post_asks_for_a_refresh() {
+    let app = open_app(&[]).await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let task = app.task(&infra, "Keep me", None).await;
+    let name = app.state.ui.cookie().to_string();
+    let htmx = |cookie: &str, csrf: &str| {
+        Request::post(format!("/ui/tasks/{}/cancel", task.id))
+            .header(header::HOST, "127.0.0.1:7420")
+            .header(header::COOKIE, cookie)
+            .header("hx-request", "true")
+            .header("x-csrf-token", csrf)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let res = app
+        .router
+        .clone()
+        .oneshot(htmx(&format!("{name}=0000"), "stale-token"))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+    assert_eq!(res.headers()["hx-refresh"], "true");
+    let cookies = set_cookies(&res);
+    assert!(cookies[0].starts_with(&format!("{name}=")), "{cookies:?}");
+    let after = app.state.store.get_task(task.id).await.unwrap().unwrap();
+    assert_ne!(after.status, TaskStatus::Cancelled);
+
+    // On a live session a wrong htmx token is a 403, with no refresh.
+    let fresh = cookie_pair(&cookies[0]);
+    let res = app
+        .router
+        .clone()
+        .oneshot(htmx(&fresh, "wrong"))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert!(res.headers().get("hx-refresh").is_none());
+    let after = app.state.store.get_task(task.id).await.unwrap().unwrap();
+    assert_ne!(after.status, TaskStatus::Cancelled);
+}
+
+#[tokio::test]
+async fn secret_mode_unknown_session_post_still_goes_to_login() {
+    let app = app().await;
+    let forged = format!("{}=0000", app.state.ui.cookie());
+    let page = app
+        .post_form("/ui/messages", Some(&forged), "csrf=x&to=x&body=hi")
+        .await;
+    assert_eq!(page.status, StatusCode::SEE_OTHER);
+    assert_eq!(page.location.as_deref(), Some("/ui/login"));
+    assert!(page.set_cookie.is_none());
 }

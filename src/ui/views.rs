@@ -118,6 +118,8 @@ pub(super) fn html(t: &impl Template) -> UiResult<Response> {
 struct LoginPage<'a> {
     csrf: Option<String>,
     logout: bool,
+    /// A one-line notice above the page (after a session refresh).
+    notice: Option<&'static str>,
     /// The top bar's counts (`None` when signed out).
     pulse: Option<Pulse>,
     nav: &'static str,
@@ -131,6 +133,7 @@ pub fn login_page(status: StatusCode, error: Option<&str>, next: Option<&'static
         next,
         csrf: None,
         logout: false,
+        notice: None,
         pulse: None,
         nav: "",
         error,
@@ -837,6 +840,8 @@ pub struct ProjectOption {
 struct BoardPage {
     csrf: Option<String>,
     logout: bool,
+    /// A one-line notice above the page (after a session refresh).
+    notice: Option<&'static str>,
     /// The top bar's counts (`None` when signed out).
     pulse: Option<Pulse>,
     nav: &'static str,
@@ -1294,6 +1299,7 @@ pub async fn board(
     let needs = needs_you(&state, &mut labels).await?;
     html(&BoardPage {
         logout: session.logout,
+        notice: session.notice,
         csrf: Some(session.csrf),
         pulse: Some(pulse_counts(&state).await?),
         nav: "board",
@@ -1406,6 +1412,8 @@ pub struct AgentCard {
 struct OverviewPage {
     csrf: Option<String>,
     logout: bool,
+    /// A one-line notice above the page (after a session refresh).
+    notice: Option<&'static str>,
     /// The top bar's counts (`None` when signed out).
     pulse: Option<Pulse>,
     nav: &'static str,
@@ -1546,6 +1554,7 @@ pub async fn overview(
     let needs = needs_you(&state, &mut labels).await?;
     html(&OverviewPage {
         logout: session.logout,
+        notice: session.notice,
         csrf: Some(session.csrf),
         pulse: Some(pulse_counts(&state).await?),
         nav: "overview",

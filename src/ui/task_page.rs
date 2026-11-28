@@ -458,6 +458,8 @@ struct TaskPage {
     delivery: DeliveryPanel,
     csrf: Option<String>,
     logout: bool,
+    /// A one-line notice above the page (after a session refresh).
+    notice: Option<&'static str>,
     /// The top bar's counts (`None` when signed out).
     pulse: Option<Pulse>,
     nav: &'static str,
@@ -794,6 +796,7 @@ pub(super) async fn render_task_page(
         delivery: delivery_panel(state, &task, now, error).await?,
         refresh,
         logout: session.logout,
+        notice: session.notice,
         csrf: Some(session.csrf),
         pulse: Some(pulse_counts(state).await?),
         nav: "board",

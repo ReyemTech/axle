@@ -377,6 +377,8 @@ pub struct TimeRow {
 struct UsagePage {
     csrf: Option<String>,
     logout: bool,
+    /// A one-line notice above the page (after a session refresh).
+    notice: Option<&'static str>,
     pulse: Option<Pulse>,
     nav: &'static str,
     ranges: Vec<Opt>,
@@ -673,6 +675,7 @@ pub async fn usage_page(
 
     html(&UsagePage {
         logout: session.logout,
+        notice: session.notice,
         csrf: Some(session.csrf),
         pulse: Some(pulse_counts(&state).await?),
         nav: "usage",
