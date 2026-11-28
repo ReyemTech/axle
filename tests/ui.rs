@@ -5475,6 +5475,61 @@ mod delivery_panel {
             .await;
         assert!(!buttons(&page).contains(&unlink));
     }
+
+    #[tokio::test]
+    async fn unlink_follows_the_parents_own_stage() {
+        let (app, cookie, _csrf, web) = setup(&[InPr, Merged, Released]).await;
+        let parent = app.task(&web, "Parent", None).await;
+        app.claim(&web, parent.id).await;
+        let child = app.task(&web, "Child", Some(parent.id)).await;
+        app.claim(&web, child.id).await;
+        app.state
+            .delivery
+            .link_pr(Caller::Agent(&web), child.id, PR)
+            .await
+            .unwrap();
+        let done = Completion {
+            summary: "done".into(),
+            ..Completion::default()
+        };
+        let child = app
+            .state
+            .tasks
+            .complete(&web, child.id, done.clone())
+            .await
+            .unwrap();
+        move_to(&app, &child, Merged, vec![]).await;
+        let p = app
+            .state
+            .tasks
+            .complete(&web, parent.id, done)
+            .await
+            .unwrap();
+        assert_eq!(p.status, TaskStatus::Delivering);
+        assert_eq!(p.delivery_stage, Some(Merged));
+
+        // The parent's own PR is only In PR, while its shown stage stays the child's Merged.
+        app.state
+            .delivery
+            .link_pr(
+                Caller::Agent(&web),
+                parent.id,
+                "https://github.com/acme/web/pull/13",
+            )
+            .await
+            .unwrap();
+        app.state.tasks.force_release(parent.id).await.unwrap();
+        let t = app.state.store.get_task(parent.id).await.unwrap().unwrap();
+        assert_eq!(t.status, TaskStatus::Open);
+        assert_eq!(t.delivery_stage, Some(Merged));
+
+        // Its own PR is not merged, so Unlink PR is offered, and the store agrees.
+        let path = format!("/ui/tasks/{}", parent.id);
+        let page = app.get(&path, Some(&cookie)).await;
+        assert!(buttons(&page).contains(&"Unlink PR".to_string()));
+        app.state.delivery.unlink_pr(parent.id).await.unwrap();
+        assert!(app.state.store.task_pr(parent.id).await.unwrap().is_none());
+    }
 }
 
 // ---------------------------------------------------------------- project delivery stages

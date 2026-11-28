@@ -388,7 +388,12 @@ async fn delivery_panel(
     let (enabled, pr, timeline) = match view {
         Some(v) => (v.stages_enabled, v.pr, v.timeline),
         // No stages: the panel still shows a PR linked by hand (`task_update` / Link PR).
-        None => (Vec::new(), state.store.task_pr(task.id).await?, Vec::new()),
+        // The timeline is still read: it is the task's own stage for the unlink check.
+        None => (
+            Vec::new(),
+            state.store.task_pr(task.id).await?,
+            state.store.task_stages(task.id).await?,
+        ),
     };
     let rows = enabled
         .iter()
@@ -420,7 +425,9 @@ async fn delivery_panel(
         .collect();
     let open = !matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled);
     let delivering = task.status == TaskStatus::Delivering;
-    let merged = task.delivery_stage >= Some(DeliveryStage::Merged);
+    // The task's own PR stage (its `task_stages`), as the store's unlink guard reads it: a
+    // delivering parent shows its children's stage, which can be ahead of its own PR.
+    let merged = timeline.iter().any(|r| r.stage >= DeliveryStage::Merged);
     Ok(DeliveryPanel {
         short_id: short_id(task.id),
         rows,
