@@ -62,6 +62,8 @@ pub struct ProjectRow {
     /// The project's line colour (see `views::line_colours`).
     pub line: u8,
     pub created: Stamp,
+    /// Peers' work requests start here without asking the human.
+    pub auto_start: bool,
     /// The machine of a local project (a folder without a git remote).
     pub local_host: Option<String>,
     /// The git key this local project's folder now has, waiting to be adopted.
@@ -90,11 +92,12 @@ pub async fn projects(
     let all = state.store.list_projects().await?;
     let lines = line_colours(&all);
     let keys: std::collections::HashSet<String> = all.iter().map(|p| p.key.clone()).collect();
-    let mut projects: Vec<ProjectRow> = all
-        .into_iter()
-        .map(|p| ProjectRow {
+    let mut projects = Vec::with_capacity(all.len());
+    for p in all {
+        projects.push(ProjectRow {
             id: p.id.to_string(),
             line: lines.get(&p.id).copied().unwrap_or(0),
+            auto_start: state.store.wake_settings(p.id).await?.auto_start,
             name: p.display_name,
             repo_url: repo_url(&p.key),
             key: p.key,
@@ -102,8 +105,8 @@ pub async fn projects(
             adopt_exists: p.adopt_key.as_ref().is_some_and(|k| keys.contains(k)),
             local_host: p.local_host,
             adopt_key: p.adopt_key,
-        })
-        .collect();
+        });
+    }
     projects.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.key.cmp(&b.key)));
     html(&ProjectsPage {
         logout: session.logout,
