@@ -1,0 +1,246 @@
+//! Wake-up: turn state, session reservations and the queue.
+
+use sqlx::Row;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::domain::{Agent, Session, SessionId, Task, TaskId, TurnState, WakeChannel};
+use crate::store::{Reservation, StoreError, StoreResult};
+
+use super::PostgresStore;
+use super::common::{agent_from, begin, session_from, task_from, task_lock};
+
+impl PostgresStore {
+    pub(super) async fn report_turn_at(
+        &self,
+        session: SessionId,
+        state: Option<TurnState>,
+        channel: Option<WakeChannel>,
+        reported_at: Option<OffsetDateTime>,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<SessionId>> {
+        let mut tx = begin(&self.pool).await?;
+        let row =
+            sqlx::query("SELECT wake_task_id, wake_until FROM sessions WHERE id = $1 FOR UPDATE")
+                .bind(session.as_uuid())
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(StoreError::NotFound("session"))?;
+        let task: Option<Uuid> = row.try_get("wake_task_id")?;
+        let until: Option<OffsetDateTime> = row.try_get("wake_until")?;
+        if let Some(channel) = channel {
+            sqlx::query("UPDATE sessions SET wake_channel = $1 WHERE id = $2")
+                .bind(channel.as_str())
+                .bind(session.as_uuid())
+                .execute(&mut *tx)
+                .await?;
+        }
+        let mut cleared = false;
+        if let Some(state) = state {
+            let busy = state == TurnState::Busy && until.is_some() && task.is_none();
+            // The guard is the rule: a report older than the stored one changes nothing.
+            let applied = sqlx::query(
+                "UPDATE sessions
+                    SET turn_state_at = CASE WHEN $1 <> turn_state THEN $2 ELSE turn_state_at END,
+                        turn_state = $1,
+                        turn_reported_at = COALESCE($3, turn_reported_at),
+                        wake_until = CASE WHEN $4 THEN NULL ELSE wake_until END
+                  WHERE id = $5
+                    AND ($3::timestamptz IS NULL OR turn_reported_at IS NULL
+                         OR turn_reported_at <= $3)",
+            )
+            .bind(state.as_str())
+            .bind(now)
+            .bind(reported_at)
+            .bind(busy)
+            .bind(session.as_uuid())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+                == 1;
+            cleared = busy && applied;
+        }
+        tx.commit().await?;
+        Ok(cleared.then_some(session))
+    }
+
+    pub(super) async fn reserve_session(&self, r: &Reservation) -> StoreResult<bool> {
+        // The guarded UPDATE is the lock: a concurrent reserver waits on the row lock, then
+        // re-checks the guard against the committed row and finds it reserved. A new job's
+        // task must also still be routable by `list_queued`'s rule (sanctioned; open, or a
+        // lapsed claim; no other live reservation): under `TASK_LOCK`, its row is locked and
+        // re-read first, so a claim or cancel either commits before (and the task is not
+        // routable) or waits until this reservation commits (and then clears it).
+        let mut tx = begin(&self.pool).await?;
+        if let (Some(task), true) = (r.task, r.new_job) {
+            task_lock(&mut tx).await?;
+            let routable = sqlx::query_scalar::<_, i32>(
+                "SELECT 1 FROM tasks t
+                  WHERE t.id = $1
+                    AND t.sanctioned
+                    AND (t.status = 'open'
+                         OR (t.status IN ('claimed', 'planning') AND t.lease_expires_at <= $2))
+                    AND NOT EXISTS (SELECT 1 FROM sessions o
+                                     WHERE o.wake_task_id = t.id AND o.wake_until > $2
+                                       AND o.id <> $3)
+                  FOR UPDATE OF t",
+            )
+            .bind(task.as_uuid())
+            .bind(r.now)
+            .bind(r.session.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some();
+            if !routable {
+                return Ok(false);
+            }
+        }
+        let done = sqlx::query(
+            "UPDATE sessions
+                SET wake_task_id = $1, wake_until = $2, last_woken_at = $3
+              WHERE id = $4
+                AND wake_channel <> 'none'
+                AND turn_state = 'idle' AND turn_state_at <= $5
+                AND last_heartbeat_at >= $6
+                AND (wake_until IS NULL OR wake_until <= $3)
+                AND (NOT $7 OR NOT EXISTS (
+                        SELECT 1 FROM tasks t
+                         WHERE t.owner_session_id = sessions.id
+                           AND t.status IN ('planning', 'claimed', 'blocked', 'review')))",
+        )
+        .bind(r.task.map(|t| t.as_uuid()))
+        .bind(r.until)
+        .bind(r.now)
+        .bind(r.session.as_uuid())
+        .bind(r.idle_before)
+        .bind(r.live_since)
+        .bind(r.new_job)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    pub(super) async fn clear_session_reservation(
+        &self,
+        session: SessionId,
+        task: Option<TaskId>,
+    ) -> StoreResult<bool> {
+        let mut tx = begin(&self.pool).await?;
+        let done = sqlx::query(
+            "UPDATE sessions SET wake_task_id = NULL, wake_until = NULL
+              WHERE id = $1 AND wake_until IS NOT NULL
+                AND (wake_task_id IS NULL OR wake_task_id = $2)",
+        )
+        .bind(session.as_uuid())
+        .bind(task.map(|t| t.as_uuid()))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    pub(super) async fn clear_task_reservations(
+        &self,
+        task: TaskId,
+    ) -> StoreResult<Vec<SessionId>> {
+        let mut tx = begin(&self.pool).await?;
+        let mut ids: Vec<SessionId> = sqlx::query_scalar::<_, Uuid>(
+            "UPDATE sessions SET wake_task_id = NULL, wake_until = NULL
+              WHERE wake_task_id = $1 RETURNING id",
+        )
+        .bind(task.as_uuid())
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .map(Into::into)
+        .collect();
+        tx.commit().await?;
+        ids.sort_by_key(|s| s.as_uuid());
+        Ok(ids)
+    }
+
+    pub(super) async fn expire_reservations(
+        &self,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<(SessionId, Option<TaskId>)>> {
+        let mut tx = begin(&self.pool).await?;
+        let expired: Vec<(SessionId, Option<TaskId>)> = sqlx::query(
+            "SELECT id, wake_task_id FROM sessions WHERE wake_until <= $1
+              ORDER BY id FOR UPDATE",
+        )
+        .bind(now)
+        .fetch_all(&mut *tx)
+        .await?
+        .iter()
+        .map(|row| {
+            Ok((
+                row.try_get::<Uuid, _>("id")?.into(),
+                row.try_get::<Option<Uuid>, _>("wake_task_id")?
+                    .map(Into::into),
+            ))
+        })
+        .collect::<StoreResult<_>>()?;
+        let ids: Vec<Uuid> = expired.iter().map(|(s, _)| s.as_uuid()).collect();
+        sqlx::query(
+            "UPDATE sessions SET wake_task_id = NULL, wake_until = NULL WHERE id = ANY($1)",
+        )
+        .bind(&ids)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(expired)
+    }
+
+    pub(super) async fn wake_candidates(
+        &self,
+        live_since: OffsetDateTime,
+        idle_before: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<(Agent, Session)>> {
+        let sql = concat!(
+            "SELECT ",
+            session_cols!(),
+            ", a.id AS a_id, a.project_id AS a_project_id, a.host AS a_host,
+                    a.harness AS a_harness, a.created_at AS a_created_at
+             FROM sessions s JOIN agents a ON a.id = s.agent_id
+             WHERE s.last_heartbeat_at >= $1
+               AND s.turn_state = 'idle' AND s.turn_state_at <= $2
+               AND s.wake_channel <> 'none'
+               AND (s.wake_until IS NULL OR s.wake_until <= $3)
+             ORDER BY s.last_woken_at NULLS FIRST, s.turn_state_at, s.id"
+        );
+        sqlx::query(sql)
+            .bind(live_since)
+            .bind(idle_before)
+            .bind(now)
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(|row| Ok((agent_from(row, "a_")?, session_from(row)?)))
+            .collect()
+    }
+
+    pub(super) async fn list_queued(&self, now: OffsetDateTime) -> StoreResult<Vec<Task>> {
+        sqlx::query(concat!(
+            "SELECT ",
+            task_cols!(),
+            " FROM tasks
+               WHERE sanctioned
+                 AND (status = 'open'
+                      OR (status IN ('claimed', 'planning') AND lease_expires_at <= $1))
+                 AND NOT EXISTS (SELECT 1 FROM sessions s
+                                  WHERE s.wake_task_id = tasks.id AND s.wake_until > $1)
+               ORDER BY COALESCE((SELECT MAX(e.created_at) FROM task_events e
+                                   WHERE e.task_id = tasks.id AND e.kind = 'queued'),
+                                 tasks.lease_expires_at, tasks.created_at),
+                        tasks.id"
+        ))
+        .bind(now)
+        .fetch_all(&self.pool)
+        .await?
+        .iter()
+        .map(task_from)
+        .collect()
+    }
+}
