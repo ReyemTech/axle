@@ -36,6 +36,7 @@ use crate::domain::{
     SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskLink, TaskPr, TaskStageRow, TaskStatus,
     TokenId, TokenInfo, TurnState, UsageId, WaitingOn, WakeAttempt, WakeChannel, Workspace,
 };
+use crate::settings::{SettingEvent, SettingScope, StoredSetting};
 
 /// The columns `enrollment_from` reads (a macro so queries can `concat!` it statically).
 macro_rules! enrollment_cols {
@@ -212,7 +213,12 @@ async fn live_claim(c: &mut SqliteConnection, req: &ClaimRequest) -> StoreResult
 /// adoption can land between that resolution and the insert. A value that slipped past
 /// the services (an id resolved before the merge committed) therefore never lands on a
 /// retired row.
-async fn merge_project(c: &mut SqliteConnection, src: &str, dst: &str) -> StoreResult<()> {
+async fn merge_project(
+    c: &mut SqliteConnection,
+    src: &str,
+    dst: &str,
+    now: OffsetDateTime,
+) -> StoreResult<()> {
     let run = |sql: &'static str| sqlx::query(sql).bind(src).bind(dst);
     // First, while every cursor still points at `src`, give each of its agents a recipient
     // row for every project or task message still due to it: once messages and cursors move
@@ -310,6 +316,7 @@ async fn merge_project(c: &mut SqliteConnection, src: &str, dst: &str) -> StoreR
         .bind(src)
         .execute(&mut *c)
         .await?;
+    carry_settings(&mut *c, src, dst, now).await?;
     run("UPDATE project_aliases SET project_id = ?2 WHERE project_id = ?1")
         .execute(&mut *c)
         .await?;
@@ -325,6 +332,60 @@ async fn merge_project(c: &mut SqliteConnection, src: &str, dst: &str) -> StoreR
     .execute(&mut *c)
     .await?;
     Ok(())
+}
+
+/// Moves the folded project `src`'s settings to `dst` (both scopes are project ids): a key
+/// `dst` does not set takes `src`'s value, a key both set keeps `dst`'s. Each change is
+/// recorded (actor `merge`): every `src` row as cleared there, every carried row as set on
+/// `dst`.
+async fn carry_settings(
+    c: &mut SqliteConnection,
+    src: &str,
+    dst: &str,
+    now: OffsetDateTime,
+) -> StoreResult<()> {
+    for sql in [
+        "INSERT INTO setting_events (scope, key, value, previous, at, actor)
+         SELECT ?1, key, NULL, value, ?3, 'merge' FROM settings WHERE scope = ?1 ORDER BY key",
+        "INSERT INTO setting_events (scope, key, value, previous, at, actor)
+         SELECT ?2, s.key, s.value, NULL, ?3, 'merge' FROM settings s
+          WHERE s.scope = ?1
+            AND NOT EXISTS (SELECT 1 FROM settings d WHERE d.scope = ?2 AND d.key = s.key)
+          ORDER BY s.key",
+        "UPDATE settings SET scope = ?2
+          WHERE scope = ?1
+            AND NOT EXISTS (SELECT 1 FROM settings d WHERE d.scope = ?2 AND d.key = settings.key)",
+        "DELETE FROM settings WHERE scope = ?1",
+    ] {
+        sqlx::query(sql)
+            .bind(src)
+            .bind(dst)
+            .bind(ts::enc(now))
+            .execute(&mut *c)
+            .await?;
+    }
+    Ok(())
+}
+
+/// The `scope` column value for `scope`, a project resolved to its survivor; `None` for an
+/// unknown project.
+async fn setting_scope(
+    c: &mut SqliteConnection,
+    scope: SettingScope,
+) -> StoreResult<Option<String>> {
+    match scope {
+        SettingScope::User => Ok(Some(scope.db_key())),
+        SettingScope::Project(p) => Ok(sqlx::query_scalar(
+            "SELECT COALESCE(merged_into, id) FROM projects WHERE id = ?",
+        )
+        .bind(p.to_string())
+        .fetch_optional(&mut *c)
+        .await?),
+    }
+}
+
+fn json_of(s: &str) -> StoreResult<serde_json::Value> {
+    serde_json::from_str(s).map_err(|e| StoreError::Corrupt(format!("setting value: {e}")))
 }
 
 /// Reads agent columns, optionally prefixed (`a_id`, ...) for joined rows.
@@ -2506,7 +2567,7 @@ impl Store for SqliteStore {
                 .ok_or(StoreError::NotFound("project"))?;
             return Ok(Adoption::Renamed(p));
         };
-        merge_project(&mut tx, &src, &dst).await?;
+        merge_project(&mut tx, &src, &dst, now).await?;
         tx.commit().await?;
         let p = self
             .get_project(uuid_of(&dst)?)
@@ -3554,6 +3615,131 @@ impl Store for SqliteStore {
             .as_ref()
             .map(task_from)
             .transpose()
+    }
+
+    async fn list_settings(&self, scope: SettingScope) -> StoreResult<Vec<StoredSetting>> {
+        let mut c = self.pool.acquire().await?;
+        let Some(scope) = setting_scope(&mut c, scope).await? else {
+            return Ok(vec![]);
+        };
+        let rows = sqlx::query(
+            "SELECT key, value, updated_at, updated_by FROM settings
+              WHERE scope = ? ORDER BY key",
+        )
+        .bind(scope)
+        .fetch_all(&mut *c)
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(StoredSetting {
+                    key: r.try_get("key")?,
+                    value: json_of(r.try_get("value")?)?,
+                    updated_at: ts::dec(r.try_get("updated_at")?)?,
+                    updated_by: r.try_get("updated_by")?,
+                })
+            })
+            .collect()
+    }
+
+    async fn put_setting(
+        &self,
+        scope: SettingScope,
+        key: &str,
+        value: Option<&serde_json::Value>,
+        by: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let scope = setting_scope(&mut tx, scope)
+            .await?
+            .ok_or(StoreError::NotFound("project"))?;
+        let previous: Option<String> =
+            sqlx::query_scalar("SELECT value FROM settings WHERE scope = ? AND key = ?")
+                .bind(&scope)
+                .bind(key)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let before = previous.as_deref().map(json_of).transpose()?;
+        if before.as_ref() == value {
+            return Ok(false);
+        }
+        let text = value.map(serde_json::Value::to_string);
+        match &text {
+            Some(v) => {
+                sqlx::query(
+                    "INSERT INTO settings (scope, key, value, updated_at, updated_by)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT (scope, key) DO UPDATE SET
+                         value = excluded.value,
+                         updated_at = excluded.updated_at,
+                         updated_by = excluded.updated_by",
+                )
+                .bind(&scope)
+                .bind(key)
+                .bind(v)
+                .bind(ts::enc(now))
+                .bind(by)
+                .execute(&mut *tx)
+                .await?;
+            }
+            None => {
+                sqlx::query("DELETE FROM settings WHERE scope = ? AND key = ?")
+                    .bind(&scope)
+                    .bind(key)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        sqlx::query(
+            "INSERT INTO setting_events (scope, key, value, previous, at, actor)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&scope)
+        .bind(key)
+        .bind(&text)
+        .bind(&previous)
+        .bind(ts::enc(now))
+        .bind(by)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn setting_events(
+        &self,
+        scope: SettingScope,
+        limit: u32,
+    ) -> StoreResult<Vec<SettingEvent>> {
+        let mut c = self.pool.acquire().await?;
+        let Some(scope) = setting_scope(&mut c, scope).await? else {
+            return Ok(vec![]);
+        };
+        let rows = sqlx::query(
+            "SELECT seq, scope, key, value, previous, at, actor FROM setting_events
+              WHERE scope = ? ORDER BY seq DESC LIMIT ?",
+        )
+        .bind(scope)
+        .bind(i64::from(limit))
+        .fetch_all(&mut *c)
+        .await?;
+        rows.iter()
+            .map(|r| {
+                let opt = |col: &str| -> StoreResult<Option<serde_json::Value>> {
+                    r.try_get::<Option<&str>, _>(col)?.map(json_of).transpose()
+                };
+                Ok(SettingEvent {
+                    seq: r.try_get("seq")?,
+                    scope: SettingScope::from_db(r.try_get("scope")?)
+                        .map_err(StoreError::Corrupt)?,
+                    key: r.try_get("key")?,
+                    value: opt("value")?,
+                    previous: opt("previous")?,
+                    at: ts::dec(r.try_get("at")?)?,
+                    by: r.try_get("actor")?,
+                })
+            })
+            .collect()
     }
 
     async fn wake_settings(&self, project: ProjectId) -> StoreResult<ProjectWakeSettings> {

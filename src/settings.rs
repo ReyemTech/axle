@@ -1,0 +1,743 @@
+//! The settings registry: every key the server knows, with one type, a validator and a
+//! built-in default, and how stored values resolve into the effective settings.
+//!
+//! Two layers sit over the defaults: the owner's defaults (`SettingScope::User`) and
+//! per-project overrides (`SettingScope::Project`). A project override wins over the owner's
+//! default, which wins over the built-in default. Unknown keys are rejected on write and
+//! ignored on read, and so is a stored value the registry no longer accepts, so a tightened
+//! validator can never make a page fail.
+
+use std::fmt;
+
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+use time::OffsetDateTime;
+
+use crate::domain::ProjectId;
+
+/// Where a stored setting lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SettingScope {
+    /// The owner's defaults.
+    User,
+    /// One project's overrides (stored by id, which a fold resolves to the survivor).
+    Project(ProjectId),
+}
+
+impl SettingScope {
+    /// The `scope` column value: `user` or the project id.
+    pub fn db_key(&self) -> String {
+        match self {
+            Self::User => "user".to_string(),
+            Self::Project(p) => p.to_string(),
+        }
+    }
+
+    /// Reads a `scope` column value.
+    pub fn from_db(s: &str) -> Result<Self, String> {
+        if s == "user" {
+            return Ok(Self::User);
+        }
+        s.parse::<ProjectId>()
+            .map(Self::Project)
+            .map_err(|e| format!("setting scope {s:?}: {e}"))
+    }
+}
+
+impl fmt::Display for SettingScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.db_key())
+    }
+}
+
+/// A stored setting row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredSetting {
+    pub key: String,
+    pub value: Value,
+    pub updated_at: OffsetDateTime,
+    pub updated_by: String,
+}
+
+/// One recorded change. `value` `None` is a reset; `previous` `None` means the scope did not
+/// set the key before.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SettingEvent {
+    pub seq: i64,
+    pub scope: SettingScope,
+    pub key: String,
+    pub value: Option<Value>,
+    pub previous: Option<Value>,
+    pub at: OffsetDateTime,
+    pub by: String,
+}
+
+/// Which layer an effective value came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    Default,
+    User,
+    Project,
+}
+
+impl Source {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::User => "user",
+            Self::Project => "project",
+        }
+    }
+}
+
+/// A key's value type.
+#[derive(Debug, Clone, Copy)]
+pub enum Kind {
+    Bool,
+    /// An integer in `min..=max`.
+    Int {
+        min: i64,
+        max: i64,
+    },
+    /// One of these strings.
+    Choice(&'static [&'static str]),
+    /// `{"page", "layout", "project"}`.
+    DefaultView,
+    /// `{"show", "currency"}`.
+    UsageDisplay,
+    /// `{"ranges": [{"start", "end"}], "human_mail_only"}`.
+    QuietHours,
+}
+
+/// One registered key.
+pub struct KeySpec {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub help: &'static str,
+    pub kind: Kind,
+    /// Whether a project may override it. `false`: it is set in the owner's defaults only
+    /// (where `/ui` lands and the theme are not about one project).
+    pub per_project: bool,
+    /// Whether this release acts on the key. The others are stored and shown, and take
+    /// effect in a later release.
+    pub enforced: bool,
+    default: fn() -> Value,
+}
+
+impl fmt::Debug for KeySpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeySpec").field("key", &self.key).finish()
+    }
+}
+
+/// Keys are unique, so a key names its spec.
+impl PartialEq for KeySpec {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+
+impl KeySpec {
+    pub fn default_value(&self) -> Value {
+        (self.default)()
+    }
+
+    /// `v` in its canonical form, or why it is not a valid value for this key.
+    pub fn validate(&self, v: &Value) -> Result<Value, String> {
+        match self.kind {
+            Kind::Bool => v
+                .as_bool()
+                .map(Value::Bool)
+                .ok_or_else(|| "must be true or false".to_string()),
+            Kind::Int { min, max } => match v.as_i64() {
+                Some(n) if (min..=max).contains(&n) => Ok(json!(n)),
+                _ => Err(format!("must be a whole number from {min} to {max}")),
+            },
+            Kind::Choice(options) => choice(v, options),
+            Kind::DefaultView => default_view(v),
+            Kind::UsageDisplay => usage_display(v),
+            Kind::QuietHours => quiet_hours(v),
+        }
+    }
+}
+
+pub const PAGES: &[&str] = &["board", "needs-you", "inbox", "tasks"];
+pub const LAYOUTS: &[&str] = &["full", "compact"];
+pub const THEMES: &[&str] = &["light", "dark", "system"];
+pub const USAGE_SHOW: &[&str] = &["tokens", "cost", "both"];
+/// The currencies costs can be shown in. The price table is in US dollars and the server
+/// has no exchange rates, so this is only USD until it does.
+pub const CURRENCIES: &[&str] = &["USD"];
+pub const SEVERITIES: &[&str] = &["P1", "P2", "P3"];
+pub const IMPORTANCES: &[&str] = &["normal", "high", "urgent"];
+/// The most quiet-hours ranges a scope may set.
+pub const MAX_QUIET_RANGES: usize = 8;
+/// The longest project key `ui.default_view` may name.
+const MAX_PROJECT_KEY: usize = 300;
+
+/// Every key, in the order the Settings page lists them.
+pub static KEYS: [KeySpec; 13] = [
+    KeySpec {
+        key: "ui.default_view",
+        label: "Default view",
+        help: "Where /ui lands, the board's card layout when you have not picked one, and \
+               which project it opens on.",
+        kind: Kind::DefaultView,
+        per_project: false,
+        enforced: true,
+        default: || json!({"page": "board", "layout": "full", "project": "all"}),
+    },
+    KeySpec {
+        key: "ui.theme",
+        label: "Theme",
+        help: "Light, dark, or follow the system setting.",
+        kind: Kind::Choice(THEMES),
+        per_project: false,
+        enforced: true,
+        default: || json!("system"),
+    },
+    KeySpec {
+        key: "ui.board_column_cap",
+        label: "Board column cap",
+        help: "Cards each board column shows before \"Show N more\" (the Done column has its \
+               own limit; delivery stage columns show every card).",
+        kind: Kind::Int { min: 4, max: 50 },
+        per_project: true,
+        enforced: true,
+        default: || json!(12),
+    },
+    KeySpec {
+        key: "ui.usage_display",
+        label: "Usage display",
+        help: "What a task's usage line shows: tokens, API-equivalent cost, or both.",
+        kind: Kind::UsageDisplay,
+        per_project: true,
+        enforced: true,
+        default: || json!({"show": "both", "currency": "USD"}),
+    },
+    KeySpec {
+        key: "review.max_rounds",
+        label: "Review rounds cap",
+        help: "Most review rounds on one pull request before the task goes to Needs you.",
+        kind: Kind::Int { min: 1, max: 20 },
+        per_project: true,
+        enforced: false,
+        default: || json!(5),
+    },
+    KeySpec {
+        key: "review.blocking_severity",
+        label: "Blocking severity",
+        help: "Review findings at this severity or worse block; the rest become follow-up \
+               subtasks.",
+        kind: Kind::Choice(SEVERITIES),
+        per_project: true,
+        enforced: false,
+        default: || json!("P2"),
+    },
+    KeySpec {
+        key: "delivery.allow_ui_merge",
+        label: "Merge from the UI",
+        help: "Offer a Merge PR button once a pull request is merge-ready.",
+        kind: Kind::Bool,
+        per_project: true,
+        enforced: false,
+        default: || json!(false),
+    },
+    KeySpec {
+        key: "work.auto_start_peer_requests",
+        label: "Auto-start peer requests",
+        help: "Work requests from other agents start without waiting for your approval.",
+        kind: Kind::Bool,
+        per_project: true,
+        enforced: false,
+        default: || json!(false),
+    },
+    KeySpec {
+        key: "work.quiet_hours",
+        label: "Quiet hours",
+        help: "Local-time ranges with no wake-ups; optionally still wake for your own mail.",
+        kind: Kind::QuietHours,
+        per_project: true,
+        enforced: false,
+        default: || json!({"ranges": [], "human_mail_only": false}),
+    },
+    KeySpec {
+        key: "work.require_plan_default",
+        label: "Plan first by default",
+        help: "New tasks require a plan you approve before work starts.",
+        kind: Kind::Bool,
+        per_project: true,
+        enforced: false,
+        default: || json!(false),
+    },
+    KeySpec {
+        key: "work.max_parallel_builds",
+        label: "Parallel builds",
+        help: "Most builds an agent should run at once on one machine (advisory).",
+        kind: Kind::Int { min: 1, max: 16 },
+        per_project: true,
+        enforced: false,
+        default: || json!(3),
+    },
+    KeySpec {
+        key: "done.auto_ack_days",
+        label: "Auto-ack done after",
+        help: "Days before finished work leaves the Done column on its own; 0 turns it off.",
+        kind: Kind::Int { min: 0, max: 90 },
+        per_project: true,
+        enforced: false,
+        default: || json!(7),
+    },
+    KeySpec {
+        key: "needs_you.min_importance",
+        label: "Needs you threshold",
+        help: "The least important mail that shows in Needs you.",
+        kind: Kind::Choice(IMPORTANCES),
+        per_project: true,
+        enforced: false,
+        default: || json!("high"),
+    },
+];
+
+/// The registered key `key`.
+pub fn spec(key: &str) -> Option<&'static KeySpec> {
+    KEYS.iter().find(|s| s.key == key)
+}
+
+/// Why a setting write was refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SettingError {
+    #[error("unknown setting {0:?}")]
+    UnknownKey(String),
+    #[error("{key} {why}")]
+    Invalid { key: &'static str, why: String },
+    #[error("{0} is set in your defaults only, not per project")]
+    UserOnly(&'static str),
+}
+
+/// Checks `value` for `key` in `scope`; returns the registered key and the canonical value.
+pub fn check(
+    scope: SettingScope,
+    key: &str,
+    value: &Value,
+) -> Result<(&'static KeySpec, Value), SettingError> {
+    let spec = check_key(scope, key)?;
+    let value = spec
+        .validate(value)
+        .map_err(|why| SettingError::Invalid { key: spec.key, why })?;
+    Ok((spec, value))
+}
+
+/// Checks that `key` is registered and may be set in `scope`.
+pub fn check_key(scope: SettingScope, key: &str) -> Result<&'static KeySpec, SettingError> {
+    let spec = spec(key).ok_or_else(|| SettingError::UnknownKey(key.to_string()))?;
+    if matches!(scope, SettingScope::Project(_)) && !spec.per_project {
+        return Err(SettingError::UserOnly(spec.key));
+    }
+    Ok(spec)
+}
+
+fn choice(v: &Value, options: &[&str]) -> Result<Value, String> {
+    match v.as_str() {
+        Some(s) if options.contains(&s) => Ok(json!(s)),
+        _ => Err(format!("must be one of {}", options.join(", "))),
+    }
+}
+
+/// The object `v` with exactly the fields `fields`, else why not.
+fn object<'a>(v: &'a Value, fields: &[&str]) -> Result<&'a Map<String, Value>, String> {
+    let o = v
+        .as_object()
+        .ok_or_else(|| format!("must be an object with {}", fields.join(", ")))?;
+    if let Some(extra) = o.keys().find(|k| !fields.contains(&k.as_str())) {
+        return Err(format!("has an unknown field {extra:?}"));
+    }
+    if let Some(missing) = fields.iter().find(|f| !o.contains_key(**f)) {
+        return Err(format!("is missing the field {missing:?}"));
+    }
+    Ok(o)
+}
+
+fn field(o: &Map<String, Value>, name: &str, options: &[&str]) -> Result<Value, String> {
+    choice(&o[name], options).map_err(|why| format!("{name} {why}"))
+}
+
+fn default_view(v: &Value) -> Result<Value, String> {
+    let o = object(v, &["page", "layout", "project"])?;
+    let page = field(o, "page", PAGES)?;
+    let layout = field(o, "layout", LAYOUTS)?;
+    let project = match o["project"].as_str().map(str::trim) {
+        Some(p)
+            if !p.is_empty()
+                && p.chars().count() <= MAX_PROJECT_KEY
+                && !p.chars().any(char::is_control) =>
+        {
+            p.to_string()
+        }
+        _ => return Err("project must be \"all\" or a project key".to_string()),
+    };
+    Ok(json!({"page": page, "layout": layout, "project": project}))
+}
+
+fn usage_display(v: &Value) -> Result<Value, String> {
+    let o = object(v, &["show", "currency"])?;
+    let show = field(o, "show", USAGE_SHOW)?;
+    let currency = field(o, "currency", CURRENCIES)?;
+    Ok(json!({"show": show, "currency": currency}))
+}
+
+/// `HH:MM` (24-hour) as minutes after midnight.
+pub fn parse_clock(s: &str) -> Option<u16> {
+    let (h, m) = s.split_once(':')?;
+    if h.len() != 2 || m.len() != 2 {
+        return None;
+    }
+    let (h, m): (u16, u16) = (h.parse().ok()?, m.parse().ok()?);
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
+fn quiet_hours(v: &Value) -> Result<Value, String> {
+    let o = object(v, &["ranges", "human_mail_only"])?;
+    let human_mail_only = o["human_mail_only"]
+        .as_bool()
+        .ok_or_else(|| "human_mail_only must be true or false".to_string())?;
+    let ranges = o["ranges"]
+        .as_array()
+        .ok_or_else(|| "ranges must be a list".to_string())?;
+    if ranges.len() > MAX_QUIET_RANGES {
+        return Err(format!("ranges may hold at most {MAX_QUIET_RANGES} ranges"));
+    }
+    let mut out = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        let r = object(r, &["start", "end"]).map_err(|why| format!("range {why}"))?;
+        let at = |name: &str| {
+            r[name]
+                .as_str()
+                .filter(|s| parse_clock(s).is_some())
+                .ok_or_else(|| format!("range {name} must be a time like 22:00"))
+        };
+        let (start, end) = (at("start")?, at("end")?);
+        if start == end {
+            return Err(format!("range {start}-{end} is empty"));
+        }
+        out.push(json!({"start": start, "end": end}));
+    }
+    Ok(json!({"ranges": out, "human_mail_only": human_mail_only}))
+}
+
+// ---------------------------------------------------------------- resolution
+
+/// One key's effective value and where it came from.
+#[derive(Debug, Clone)]
+pub struct EffectiveSetting {
+    pub spec: &'static KeySpec,
+    pub value: Value,
+    pub source: Source,
+    /// The owner's own value, when set (what a project tab inherits).
+    pub user: Option<Value>,
+    /// The project's own value, when set.
+    pub project: Option<Value>,
+}
+
+/// Every registered key resolved for the owner, or for one project.
+#[derive(Debug, Clone)]
+pub struct Effective {
+    pub entries: Vec<EffectiveSetting>,
+}
+
+/// The card layout `ui.default_view` asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaultView {
+    pub page: String,
+    pub compact: bool,
+    /// The project key, or `None` for all projects.
+    pub project: Option<String>,
+}
+
+/// What the usage line shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsageDisplay {
+    pub tokens: bool,
+    pub cost: bool,
+}
+
+impl Effective {
+    /// Resolves the owner's rows and, for a project, its rows. Rows with unknown keys or
+    /// values the registry no longer accepts are ignored, and so is a project row for a key
+    /// that is set in the owner's defaults only.
+    pub fn resolve(user: &[StoredSetting], project: Option<&[StoredSetting]>) -> Self {
+        let valid = |rows: &[StoredSetting], spec: &KeySpec| {
+            rows.iter()
+                .find(|r| r.key == spec.key)
+                .and_then(|r| spec.validate(&r.value).ok())
+        };
+        let entries = KEYS
+            .iter()
+            .map(|spec| {
+                let user = valid(user, spec);
+                let project = project
+                    .filter(|_| spec.per_project)
+                    .and_then(|rows| valid(rows, spec));
+                let (value, source) = match (&project, &user) {
+                    (Some(v), _) => (v.clone(), Source::Project),
+                    (None, Some(v)) => (v.clone(), Source::User),
+                    (None, None) => (spec.default_value(), Source::Default),
+                };
+                EffectiveSetting {
+                    spec,
+                    value,
+                    source,
+                    user,
+                    project,
+                }
+            })
+            .collect();
+        Self { entries }
+    }
+
+    /// Every key at its built-in default.
+    pub fn defaults() -> Self {
+        Self::resolve(&[], None)
+    }
+
+    pub fn get(&self, key: &str) -> Option<&EffectiveSetting> {
+        self.entries.iter().find(|e| e.spec.key == key)
+    }
+
+    fn value(&self, key: &str) -> Value {
+        self.get(key)
+            .map(|e| e.value.clone())
+            .or_else(|| spec(key).map(KeySpec::default_value))
+            .unwrap_or(Value::Null)
+    }
+
+    /// `ui.board_column_cap`.
+    pub fn board_column_cap(&self) -> usize {
+        self.value("ui.board_column_cap").as_u64().unwrap_or(12) as usize
+    }
+
+    /// `ui.theme`: `light`, `dark` or `system`.
+    pub fn theme(&self) -> &'static str {
+        let v = self.value("ui.theme");
+        THEMES
+            .iter()
+            .copied()
+            .find(|t| v.as_str() == Some(*t))
+            .unwrap_or("system")
+    }
+
+    /// `ui.default_view`.
+    pub fn default_view(&self) -> DefaultView {
+        let v = self.value("ui.default_view");
+        let text = |name: &str, fallback: &str| {
+            v.get(name)
+                .and_then(Value::as_str)
+                .unwrap_or(fallback)
+                .to_string()
+        };
+        let project = text("project", "all");
+        DefaultView {
+            page: text("page", "board"),
+            compact: text("layout", "full") == "compact",
+            project: (project != "all").then_some(project),
+        }
+    }
+
+    /// `ui.usage_display`.
+    pub fn usage_display(&self) -> UsageDisplay {
+        let v = self.value("ui.usage_display");
+        let show = v.get("show").and_then(Value::as_str).unwrap_or("both");
+        UsageDisplay {
+            tokens: show != "cost",
+            cost: show != "tokens",
+        }
+    }
+
+    /// `{key: {"value", "source", "enforced"}}`, what agents read (`settings_get`,
+    /// `whoami`, `GET /v1/settings`).
+    pub fn to_json(&self) -> Value {
+        let mut out = Map::new();
+        for e in &self.entries {
+            out.insert(
+                e.spec.key.to_string(),
+                json!({
+                    "value": e.value,
+                    "source": e.source,
+                    "enforced": e.spec.enforced,
+                }),
+            );
+        }
+        Value::Object(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(key: &str, value: Value) -> StoredSetting {
+        StoredSetting {
+            key: key.into(),
+            value,
+            updated_at: time::macros::datetime!(2026-11-28 9:00 UTC),
+            updated_by: "human".into(),
+        }
+    }
+
+    #[test]
+    fn every_default_passes_its_own_validator() {
+        for spec in &KEYS {
+            assert_eq!(
+                spec.validate(&spec.default_value()),
+                Ok(spec.default_value()),
+                "{}",
+                spec.key
+            );
+        }
+        let mut keys: Vec<_> = KEYS.iter().map(|s| s.key).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), 13);
+    }
+
+    #[test]
+    fn unknown_keys_and_bad_values_are_refused() {
+        let user = SettingScope::User;
+        assert_eq!(
+            check(user, "ui.nope", &json!(1)),
+            Err(SettingError::UnknownKey("ui.nope".into()))
+        );
+        assert!(check(user, "ui.board_column_cap", &json!(3)).is_err());
+        assert!(check(user, "ui.board_column_cap", &json!(51)).is_err());
+        assert!(check(user, "ui.board_column_cap", &json!("12")).is_err());
+        assert_eq!(
+            check(user, "ui.board_column_cap", &json!(50)).unwrap().1,
+            json!(50)
+        );
+        assert!(check(user, "ui.theme", &json!("blue")).is_err());
+        assert!(check(user, "delivery.allow_ui_merge", &json!("yes")).is_err());
+        assert!(check(user, "done.auto_ack_days", &json!(0)).is_ok());
+        assert!(check(user, "ui.usage_display", &json!({"show": "cost"})).is_err());
+        assert!(
+            check(
+                user,
+                "ui.usage_display",
+                &json!({"show": "cost", "currency": "EUR"})
+            )
+            .is_err()
+        );
+        assert!(
+            check(
+                user,
+                "ui.default_view",
+                &json!({"page": "board", "layout": "full", "project": "all", "x": 1})
+            )
+            .is_err()
+        );
+        let project = SettingScope::Project(ProjectId::new());
+        assert_eq!(
+            check(project, "ui.theme", &json!("dark")),
+            Err(SettingError::UserOnly("ui.theme"))
+        );
+        assert!(check(project, "ui.board_column_cap", &json!(20)).is_ok());
+    }
+
+    #[test]
+    fn quiet_hours_take_valid_ranges_only() {
+        let ok = json!({"ranges": [{"start": "22:00", "end": "07:00"}], "human_mail_only": true});
+        assert_eq!(
+            check(SettingScope::User, "work.quiet_hours", &ok)
+                .unwrap()
+                .1,
+            ok
+        );
+        for bad in [
+            json!({"ranges": [{"start": "22:00", "end": "22:00"}], "human_mail_only": false}),
+            json!({"ranges": [{"start": "24:00", "end": "07:00"}], "human_mail_only": false}),
+            json!({"ranges": [{"start": "9:00", "end": "17:00"}], "human_mail_only": false}),
+            json!({"ranges": [], "human_mail_only": "no"}),
+            json!({"ranges": vec![json!({"start": "01:00", "end": "02:00"}); 9], "human_mail_only": false}),
+        ] {
+            assert!(
+                check(SettingScope::User, "work.quiet_hours", &bad).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_project_override_wins_then_the_user_then_the_default() {
+        let user = [
+            row("ui.board_column_cap", json!(20)),
+            row("ui.theme", json!("dark")),
+            row("review.max_rounds", json!(99)),
+            row("bogus", json!(1)),
+        ];
+        let project = [
+            row("ui.board_column_cap", json!(8)),
+            row("ui.theme", json!("light")),
+        ];
+        let e = Effective::resolve(&user, Some(&project));
+        let cap = e.get("ui.board_column_cap").unwrap();
+        assert_eq!((cap.source, cap.value.clone()), (Source::Project, json!(8)));
+        assert_eq!(cap.user, Some(json!(20)));
+        assert_eq!(e.board_column_cap(), 8);
+        // The theme is set in the owner's defaults only; the project row is ignored.
+        assert_eq!(e.theme(), "dark");
+        assert_eq!(e.get("ui.theme").unwrap().source, Source::User);
+        // An out-of-range stored value falls back to the default.
+        let rounds = e.get("review.max_rounds").unwrap();
+        assert_eq!(
+            (rounds.source, rounds.value.clone()),
+            (Source::Default, json!(5))
+        );
+        assert_eq!(Effective::resolve(&user, None).board_column_cap(), 20);
+        assert_eq!(Effective::defaults().board_column_cap(), 12);
+        assert_eq!(e.to_json()["ui.board_column_cap"]["source"], "project");
+        assert_eq!(e.to_json().as_object().unwrap().len(), 13);
+    }
+
+    #[test]
+    fn typed_views_of_the_ui_keys() {
+        let user = [
+            row(
+                "ui.default_view",
+                json!({"page": "inbox", "layout": "compact", "project": "github.com/a/b"}),
+            ),
+            row(
+                "ui.usage_display",
+                json!({"show": "tokens", "currency": "USD"}),
+            ),
+        ];
+        let e = Effective::resolve(&user, None);
+        assert_eq!(
+            e.default_view(),
+            DefaultView {
+                page: "inbox".into(),
+                compact: true,
+                project: Some("github.com/a/b".into()),
+            }
+        );
+        assert_eq!(
+            e.usage_display(),
+            UsageDisplay {
+                tokens: true,
+                cost: false
+            }
+        );
+        let d = Effective::defaults();
+        assert_eq!(d.default_view().project, None);
+        assert!(!d.default_view().compact);
+        assert_eq!(d.theme(), "system");
+    }
+
+    #[test]
+    fn scopes_round_trip_through_the_column() {
+        let p = ProjectId::new();
+        for s in [SettingScope::User, SettingScope::Project(p)] {
+            assert_eq!(SettingScope::from_db(&s.db_key()), Ok(s));
+        }
+        assert!(SettingScope::from_db("project:x").is_err());
+    }
+}

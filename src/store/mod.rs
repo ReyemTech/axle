@@ -23,6 +23,7 @@ use crate::domain::{
     TaskStageRow, TaskStatus, TokenId, TokenInfo, TurnState, UsageId, WaitingOn, WakeAttempt,
     WakeChannel, WakeKind, WakeOutcome, WakeTrigger, Workspace,
 };
+use crate::settings::{SettingEvent, SettingScope, StoredSetting};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -443,6 +444,32 @@ pub trait Store: Send + Sync {
     /// Every link of `task`, whichever way it points, oldest first.
     async fn task_links(&self, task: TaskId) -> StoreResult<Vec<TaskLink>>;
     async fn get_task(&self, id: TaskId) -> StoreResult<Option<Task>>;
+
+    // ---- settings: the owner's defaults and per-project overrides ----
+
+    /// The rows stored in `scope`, by key. A project scope resolves a folded project to its
+    /// survivor.
+    async fn list_settings(&self, scope: SettingScope) -> StoreResult<Vec<StoredSetting>>;
+    /// Sets (`Some`) or clears (`None`, back to inheriting) `key` in `scope`, in one
+    /// transaction that also appends a `SettingEvent` with the previous value. A project scope
+    /// resolves a folded project to its survivor (on Postgres under `MERGE_LOCK` shared).
+    /// Returns whether anything changed: writing the stored value again, or clearing a key
+    /// the scope does not set, writes nothing. `NotFound` for an unknown project. The value
+    /// is stored as given; the registry (`crate::settings`) validates it first.
+    async fn put_setting(
+        &self,
+        scope: SettingScope,
+        key: &str,
+        value: Option<&serde_json::Value>,
+        by: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// The newest `limit` changes recorded in `scope`, newest first.
+    async fn setting_events(
+        &self,
+        scope: SettingScope,
+        limit: u32,
+    ) -> StoreResult<Vec<SettingEvent>>;
 
     // ---- wake-up: requests, settings and the wake log ----
 
