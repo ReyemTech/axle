@@ -155,6 +155,18 @@ async fn live_actor(c: &mut SqliteConnection, actor: Actor) -> StoreResult<Actor
     })
 }
 
+/// `task` with every project and agent id it stores resolved (see `merge_project`'s rule):
+/// its project, its creator, and the projects of its request chain.
+async fn live_task(c: &mut SqliteConnection, task: &Task) -> StoreResult<Task> {
+    let mut live = task.clone();
+    live.project_id = live_project(c, task.project_id).await?;
+    live.created_by = live_actor(c, task.created_by).await?;
+    for p in &mut live.request_chain {
+        *p = live_project(c, *p).await?;
+    }
+    Ok(live)
+}
+
 /// `m` with every project and agent id it stores resolved (see `merge_project`'s rule).
 async fn live_message(c: &mut SqliteConnection, m: &Message) -> StoreResult<Message> {
     let mut m = m.clone();
@@ -1954,10 +1966,8 @@ impl Store for SqliteStore {
         first_message: &Message,
     ) -> StoreResult<TaskInsert> {
         let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
-        // Project and creator ids resolve through merges here, under the write lock.
-        let mut live = task.clone();
-        live.project_id = live_project(&mut tx, task.project_id).await?;
-        live.created_by = live_actor(&mut tx, task.created_by).await?;
+        // Project, creator and chain ids resolve through merges here, under the write lock.
+        let live = live_task(&mut tx, task).await?;
         let task = &live;
         let mut extras = Vec::with_capacity(extra_projects.len());
         for p in extra_projects {
@@ -2347,7 +2357,8 @@ impl Store for SqliteStore {
         let row = sqlx::query(
             "SELECT auto_start, headless_enabled, headless_harness, max_concurrent_runs,
                     daily_run_cap, max_run_minutes, max_budget_usd
-               FROM project_wake_settings WHERE project_id = ?",
+               FROM project_wake_settings
+              WHERE project_id = COALESCE((SELECT merged_into FROM projects WHERE id = ?1), ?1)",
         )
         .bind(project.to_string())
         .fetch_optional(&self.pool)
@@ -2377,7 +2388,8 @@ impl Store for SqliteStore {
                  (project_id, auto_start, headless_enabled, headless_harness,
                   max_concurrent_runs, daily_run_cap, max_run_minutes, max_budget_usd,
                   updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             VALUES (COALESCE((SELECT merged_into FROM projects WHERE id = ?1), ?1),
+                     ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT (project_id) DO UPDATE SET
                  auto_start = excluded.auto_start,
                  headless_enabled = excluded.headless_enabled,
@@ -2442,7 +2454,9 @@ impl Store for SqliteStore {
             "INSERT INTO wake_attempts
                  (id, kind, trigger, task_id, session_id, from_agent_id, runner_id, run_id,
                   outcome, detail, pr_url, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?1, ?2, ?3, ?4, ?5,
+                     COALESCE((SELECT merged_into FROM agents WHERE id = ?6), ?6),
+                     ?7, ?8, ?9, ?10, ?11, ?12)",
         )
         .bind(a.id.to_string())
         .bind(a.kind.as_str())
@@ -2495,7 +2509,10 @@ impl Store for SqliteStore {
               WHERE kind = ? AND outcome = ? AND created_at >= ?
                 AND (? IS NULL OR session_id = ?)
                 AND (? IS NULL OR task_id = ?)
-                AND (? IS NULL OR from_agent_id = ?)
+                AND (? IS NULL
+                     OR COALESCE((SELECT merged_into FROM agents WHERE id = from_agent_id),
+                                 from_agent_id)
+                        = COALESCE((SELECT merged_into FROM agents WHERE id = ?), ?))
                 AND (? IS NULL OR instr(?, ',' || trigger || ',') > 0)",
         )
         .bind(q.kind.as_str())
@@ -2505,6 +2522,7 @@ impl Store for SqliteStore {
         .bind(&session)
         .bind(&task)
         .bind(&task)
+        .bind(&from_agent)
         .bind(&from_agent)
         .bind(&from_agent)
         .bind(&triggers)
@@ -2548,15 +2566,19 @@ impl Store for SqliteStore {
         first_message: &Message,
         admit: &RequestAdmission,
     ) -> StoreResult<RequestInsert> {
-        let from = task.created_by.ids().0.ok_or_else(|| {
-            StoreError::Corrupt(format!("request {} has no creating agent", task.id))
-        })?;
         let key = task
             .request_dedupe_key
             .as_deref()
             .ok_or_else(|| StoreError::Corrupt(format!("request {} has no dedupe key", task.id)))?;
         let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
         // BEGIN IMMEDIATE takes the write lock first, so concurrent requests see one another.
+        // Project, sender and chain ids resolve through merges under it, so the caps count
+        // the surviving agent's and project's requests.
+        let live = live_task(&mut tx, task).await?;
+        let task = &live;
+        let from = task.created_by.ids().0.ok_or_else(|| {
+            StoreError::Corrupt(format!("request {} has no creating agent", task.id))
+        })?;
         if let Some(existing) =
             find_request_in(&mut *tx, from, task.project_id, key, admit.dedupe_since).await?
         {
@@ -3807,8 +3829,10 @@ async fn find_request_in<'e>(
         "SELECT ",
         task_cols!(),
         " FROM tasks
-           WHERE created_by_agent_id = ? AND project_id = ? AND request_dedupe_key = ?
-             AND created_at >= ?
+           WHERE created_by_agent_id = COALESCE((SELECT merged_into FROM agents WHERE id = ?1), ?1)
+             AND project_id = COALESCE((SELECT merged_into FROM projects WHERE id = ?2), ?2)
+             AND request_dedupe_key = ?3
+             AND created_at >= ?4
            ORDER BY created_at DESC, id DESC LIMIT 1"
     ))
     .bind(from.to_string())
@@ -3829,8 +3853,9 @@ async fn count_requests_in<'e>(
 ) -> StoreResult<u32> {
     let n: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM tasks
-          WHERE created_by_agent_id = ? AND request_dedupe_key IS NOT NULL
-            AND created_at >= ?",
+          WHERE created_by_agent_id = COALESCE((SELECT merged_into FROM agents WHERE id = ?1), ?1)
+            AND request_dedupe_key IS NOT NULL
+            AND created_at >= ?2",
     )
     .bind(from.to_string())
     .bind(ts::enc(since))
@@ -3846,8 +3871,9 @@ async fn oldest_request_in<'e>(
 ) -> StoreResult<Option<OffsetDateTime>> {
     let oldest: Option<String> = sqlx::query_scalar(
         "SELECT MIN(created_at) FROM tasks
-          WHERE created_by_agent_id = ? AND request_dedupe_key IS NOT NULL
-            AND created_at >= ?",
+          WHERE created_by_agent_id = COALESCE((SELECT merged_into FROM agents WHERE id = ?1), ?1)
+            AND request_dedupe_key IS NOT NULL
+            AND created_at >= ?2",
     )
     .bind(from.to_string())
     .bind(ts::enc(since))
@@ -3861,7 +3887,9 @@ async fn count_pending_in<'e>(
     project: ProjectId,
 ) -> StoreResult<u32> {
     let n: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM tasks WHERE project_id = ? AND status = 'requested'",
+        "SELECT COUNT(*) FROM tasks
+          WHERE project_id = COALESCE((SELECT merged_into FROM projects WHERE id = ?1), ?1)
+            AND status = 'requested'",
     )
     .bind(project.to_string())
     .fetch_one(ex)

@@ -507,6 +507,18 @@ async fn live_actor(c: &mut PgConnection, actor: Actor) -> StoreResult<Actor> {
     })
 }
 
+/// `task` with every project and agent id it stores resolved (see `merge_project`'s rule):
+/// its project, its creator, and the projects of its request chain.
+async fn live_task(c: &mut PgConnection, task: &Task) -> StoreResult<Task> {
+    let mut live = task.clone();
+    live.project_id = live_project(c, task.project_id).await?;
+    live.created_by = live_actor(c, task.created_by).await?;
+    for p in &mut live.request_chain {
+        *p = live_project(c, *p).await?;
+    }
+    Ok(live)
+}
+
 /// `m` with every project and agent id it stores resolved (see `merge_project`'s rule).
 async fn live_message(c: &mut PgConnection, m: &Message) -> StoreResult<Message> {
     let mut m = m.clone();
@@ -1873,10 +1885,8 @@ impl Store for PostgresStore {
         first_message: &Message,
     ) -> StoreResult<TaskInsert> {
         let mut tx = begin(&self.pool).await?;
-        // Project and creator ids resolve through merges here, under `MERGE_LOCK`.
-        let mut live = task.clone();
-        live.project_id = live_project(&mut tx, task.project_id).await?;
-        live.created_by = live_actor(&mut tx, task.created_by).await?;
+        // Project, creator and chain ids resolve through merges here, under `MERGE_LOCK`.
+        let live = live_task(&mut tx, task).await?;
         let task = &live;
         let mut extras = Vec::with_capacity(extra_projects.len());
         for p in extra_projects {
@@ -2285,7 +2295,8 @@ impl Store for PostgresStore {
         let row = sqlx::query(
             "SELECT auto_start, headless_enabled, headless_harness, max_concurrent_runs,
                     daily_run_cap, max_run_minutes, max_budget_usd
-               FROM project_wake_settings WHERE project_id = $1",
+               FROM project_wake_settings
+              WHERE project_id = COALESCE((SELECT merged_into FROM projects WHERE id = $1), $1)",
         )
         .bind(project.as_uuid())
         .fetch_optional(&self.pool)
@@ -2310,12 +2321,15 @@ impl Store for PostgresStore {
         s: &ProjectWakeSettings,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
+        // The project id resolves through merges in the statement, under `MERGE_LOCK`.
+        let mut tx = begin(&self.pool).await?;
         sqlx::query(
             "INSERT INTO project_wake_settings
                  (project_id, auto_start, headless_enabled, headless_harness,
                   max_concurrent_runs, daily_run_cap, max_run_minutes, max_budget_usd,
                   updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             VALUES (COALESCE((SELECT merged_into FROM projects WHERE id = $1), $1),
+                     $2, $3, $4, $5, $6, $7, $8, $9)
              ON CONFLICT (project_id) DO UPDATE SET
                  auto_start = excluded.auto_start,
                  headless_enabled = excluded.headless_enabled,
@@ -2335,8 +2349,9 @@ impl Store for PostgresStore {
         .bind(i64::from(s.max_run_minutes))
         .bind(s.max_budget_usd)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -2376,11 +2391,15 @@ impl Store for PostgresStore {
     }
 
     async fn insert_wake_attempt(&self, a: &WakeAttempt) -> StoreResult<()> {
+        // The sender resolves through merges in the statement, under `MERGE_LOCK`.
+        let mut tx = begin(&self.pool).await?;
         sqlx::query(
             "INSERT INTO wake_attempts
                  (id, kind, trigger, task_id, session_id, from_agent_id, runner_id, run_id,
                   outcome, detail, pr_url, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+             VALUES ($1, $2, $3, $4, $5,
+                     COALESCE((SELECT merged_into FROM agents WHERE id = $6), $6),
+                     $7, $8, $9, $10, $11, $12)",
         )
         .bind(a.id)
         .bind(a.kind.as_str())
@@ -2394,8 +2413,9 @@ impl Store for PostgresStore {
         .bind(&a.detail)
         .bind(&a.pr_url)
         .bind(a.at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -2425,7 +2445,10 @@ impl Store for PostgresStore {
               WHERE kind = $1 AND outcome = $2 AND created_at >= $3
                 AND ($4::uuid IS NULL OR session_id = $4)
                 AND ($5::uuid IS NULL OR task_id = $5)
-                AND ($6::uuid IS NULL OR from_agent_id = $6)
+                AND ($6::uuid IS NULL
+                     OR COALESCE((SELECT merged_into FROM agents WHERE id = from_agent_id),
+                                 from_agent_id)
+                        = COALESCE((SELECT merged_into FROM agents WHERE id = $6), $6))
                 AND ($7::text[] IS NULL OR trigger = ANY($7::text[]))",
         )
         .bind(q.kind.as_str())
@@ -2474,17 +2497,21 @@ impl Store for PostgresStore {
         first_message: &Message,
         admit: &RequestAdmission,
     ) -> StoreResult<RequestInsert> {
-        let from = task.created_by.ids().0.ok_or_else(|| {
-            StoreError::Corrupt(format!("request {} has no creating agent", task.id))
-        })?;
         let key = task
             .request_dedupe_key
             .as_deref()
             .ok_or_else(|| StoreError::Corrupt(format!("request {} has no dedupe key", task.id)))?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = begin(&self.pool).await?;
         // The lock order (see `TASK_LOCK`): it also serialises concurrent requests, so
         // the dedupe lookup, the caps and the insert see one another.
         task_lock(&mut tx).await?;
+        // Project, sender and chain ids resolve through merges here, under `MERGE_LOCK`, so
+        // the caps count the surviving agent's and project's requests.
+        let live = live_task(&mut tx, task).await?;
+        let task = &live;
+        let from = task.created_by.ids().0.ok_or_else(|| {
+            StoreError::Corrupt(format!("request {} has no creating agent", task.id))
+        })?;
         if let Some(existing) =
             find_request_in(&mut *tx, from, task.project_id, key, admit.dedupe_since).await?
         {
@@ -2538,7 +2565,7 @@ impl Store for PostgresStore {
         reported_at: Option<OffsetDateTime>,
         now: OffsetDateTime,
     ) -> StoreResult<Option<SessionId>> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = begin(&self.pool).await?;
         let row =
             sqlx::query("SELECT wake_task_id, wake_until FROM sessions WHERE id = $1 FOR UPDATE")
                 .bind(session.as_uuid())
@@ -2590,7 +2617,7 @@ impl Store for PostgresStore {
         // lapsed claim; no other live reservation): under `TASK_LOCK`, its row is locked and
         // re-read first, so a claim or cancel either commits before (and the task is not
         // routable) or waits until this reservation commits (and then clears it).
-        let mut tx = self.pool.begin().await?;
+        let mut tx = begin(&self.pool).await?;
         if let (Some(task), true) = (r.task, r.new_job) {
             task_lock(&mut tx).await?;
             let routable = sqlx::query_scalar::<_, i32>(
@@ -2645,6 +2672,7 @@ impl Store for PostgresStore {
         session: SessionId,
         task: Option<TaskId>,
     ) -> StoreResult<bool> {
+        let mut tx = begin(&self.pool).await?;
         let done = sqlx::query(
             "UPDATE sessions SET wake_task_id = NULL, wake_until = NULL
               WHERE id = $1 AND wake_until IS NOT NULL
@@ -2652,22 +2680,25 @@ impl Store for PostgresStore {
         )
         .bind(session.as_uuid())
         .bind(task.map(|t| t.as_uuid()))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(done.rows_affected() == 1)
     }
 
     async fn clear_task_reservations(&self, task: TaskId) -> StoreResult<Vec<SessionId>> {
+        let mut tx = begin(&self.pool).await?;
         let mut ids: Vec<SessionId> = sqlx::query_scalar::<_, Uuid>(
             "UPDATE sessions SET wake_task_id = NULL, wake_until = NULL
               WHERE wake_task_id = $1 RETURNING id",
         )
         .bind(task.as_uuid())
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?
         .into_iter()
         .map(Into::into)
         .collect();
+        tx.commit().await?;
         ids.sort_by_key(|s| s.as_uuid());
         Ok(ids)
     }
@@ -2676,7 +2707,7 @@ impl Store for PostgresStore {
         &self,
         now: OffsetDateTime,
     ) -> StoreResult<Vec<(SessionId, Option<TaskId>)>> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = begin(&self.pool).await?;
         let expired: Vec<(SessionId, Option<TaskId>)> = sqlx::query(
             "SELECT id, wake_task_id FROM sessions WHERE wake_until <= $1
               ORDER BY id FOR UPDATE",
@@ -3818,7 +3849,9 @@ async fn find_request_in<'e>(
         "SELECT ",
         task_cols!(),
         " FROM tasks
-           WHERE created_by_agent_id = $1 AND project_id = $2 AND request_dedupe_key = $3
+           WHERE created_by_agent_id = COALESCE((SELECT merged_into FROM agents WHERE id = $1), $1)
+             AND project_id = COALESCE((SELECT merged_into FROM projects WHERE id = $2), $2)
+             AND request_dedupe_key = $3
              AND created_at >= $4
            ORDER BY created_at DESC, id DESC LIMIT 1"
     ))
@@ -3840,7 +3873,8 @@ async fn count_requests_in<'e>(
 ) -> StoreResult<u32> {
     let n: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM tasks
-          WHERE created_by_agent_id = $1 AND request_dedupe_key IS NOT NULL
+          WHERE created_by_agent_id = COALESCE((SELECT merged_into FROM agents WHERE id = $1), $1)
+            AND request_dedupe_key IS NOT NULL
             AND created_at >= $2",
     )
     .bind(from.as_uuid())
@@ -3857,7 +3891,8 @@ async fn oldest_request_in<'e>(
 ) -> StoreResult<Option<OffsetDateTime>> {
     Ok(sqlx::query_scalar(
         "SELECT MIN(created_at) FROM tasks
-          WHERE created_by_agent_id = $1 AND request_dedupe_key IS NOT NULL
+          WHERE created_by_agent_id = COALESCE((SELECT merged_into FROM agents WHERE id = $1), $1)
+            AND request_dedupe_key IS NOT NULL
             AND created_at >= $2",
     )
     .bind(from.as_uuid())
@@ -3871,7 +3906,9 @@ async fn count_pending_in<'e>(
     project: ProjectId,
 ) -> StoreResult<u32> {
     let n: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM tasks WHERE project_id = $1 AND status = 'requested'",
+        "SELECT COUNT(*) FROM tasks
+          WHERE project_id = COALESCE((SELECT merged_into FROM projects WHERE id = $1), $1)
+            AND status = 'requested'",
     )
     .bind(project.as_uuid())
     .fetch_one(ex)
