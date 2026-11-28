@@ -12,6 +12,7 @@ mod github;
 mod links;
 mod projects;
 mod tasks;
+mod wake;
 mod workspace;
 
 pub use auth::*;
@@ -20,6 +21,7 @@ pub use github::*;
 pub use links::*;
 pub use projects::*;
 pub use tasks::*;
+pub use wake::*;
 pub use workspace::*;
 
 use std::sync::Arc;
@@ -33,7 +35,7 @@ use crate::domain::{
     GithubHealth, HealthState, Importance, InboxItem, Message, MessageId, Project, ProjectDelivery,
     ProjectId, ProjectWakeSettings, ServerSettings, Session, SessionId, Task, TaskEvent,
     TaskEventKind, TaskId, TaskLink, TaskPr, TaskStageRow, TokenId, TokenInfo, TurnState, UsageId,
-    WakeAttempt, WakeChannel, WakeKind, WakeOutcome, WakeTrigger, Workspace,
+    WakeAttempt, WakeChannel, Workspace,
 };
 use crate::settings::{SettingEvent, SettingScope, StoredSetting};
 
@@ -1031,34 +1033,6 @@ pub fn send_time_recipient(to: &Address) -> Option<(Option<AgentId>, Option<Sess
     }
 }
 
-/// The admission limits [`Store::insert_request`] applies.
-#[derive(Debug, Clone, Copy)]
-pub struct RequestAdmission {
-    /// A request with the same dedupe key created at or after this is returned instead.
-    pub dedupe_since: OffsetDateTime,
-    /// The start of the creator's rate window.
-    pub rate_since: OffsetDateTime,
-    /// Requests the creator may make per rate window.
-    pub per_hour: u32,
-    /// `requested` tasks a project may hold.
-    pub pending_cap: u32,
-}
-
-/// What [`Store::insert_request`] did.
-#[derive(Debug, Clone, PartialEq)]
-pub enum RequestInsert {
-    /// The request was written.
-    Inserted,
-    /// A request with the same dedupe key exists; nothing was written.
-    Existing(Box<Task>),
-    /// The creator is at its hourly rate; `oldest` is its oldest request in the window.
-    TooMany { oldest: OffsetDateTime },
-    /// The project holds `pending_cap` requests waiting for approval.
-    ProjectFull,
-    /// The parent is `planning`; nothing was written.
-    ParentPlanning,
-}
-
 /// One guarded reservation of a session for a wake (`Store::reserve_session`). It applies
 /// only while the session is wakeable, `idle` since at or before `idle_before`, heartbeating
 /// at or after `live_since` and unreserved at `now`; with `new_job` the session must also own
@@ -1075,19 +1049,6 @@ pub struct Reservation {
     pub idle_before: OffsetDateTime,
     /// A wake for work the session does not already hold.
     pub new_job: bool,
-}
-
-/// Which wake-log rows `Store::count_wake_attempts` counts: `kind` and `outcome` always, and
-/// every set field, from `since` (inclusive) on.
-#[derive(Debug, Clone)]
-pub struct AttemptQuery {
-    pub kind: WakeKind,
-    pub outcome: WakeOutcome,
-    pub session: Option<SessionId>,
-    pub task: Option<TaskId>,
-    pub from_agent: Option<AgentId>,
-    pub triggers: Option<Vec<WakeTrigger>>,
-    pub since: OffsetDateTime,
 }
 
 /// Connects to the configured backend and runs its migrations.
