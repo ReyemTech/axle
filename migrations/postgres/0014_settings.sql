@@ -1,6 +1,6 @@
 -- Settings: user defaults with per-project overrides
 -- (docs/superpowers/specs/2026-11-28-settings-design.md), Postgres flavour. Kept in step with
--- migrations/sqlite/0015_settings.sql.
+-- migrations/sqlite/0014_settings.sql.
 --
 -- `scope` is `user` (the owner's defaults) or a project id as text: a project's key changes
 -- when its folder is adopted, its id does not. A project fold moves the folded project's rows
