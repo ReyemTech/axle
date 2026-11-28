@@ -6,7 +6,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::domain::{Adoption, Project, ProjectDelivery, ProjectId};
-use crate::store::{Store, StoreError, StoreResult};
+use crate::store::{StoreError, StoreResult};
 
 use super::PostgresStore;
 use super::common::{MERGE_LOCK, delivery_from, materialize_for, task_lock, upsert_delivery};

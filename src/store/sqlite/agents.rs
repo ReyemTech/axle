@@ -3,7 +3,7 @@
 use time::OffsetDateTime;
 
 use crate::domain::{Agent, AgentId, ProjectId, Session, SessionId, TokenId};
-use crate::store::{Store, StoreError, StoreResult};
+use crate::store::{StoreError, StoreResult};
 
 use super::SqliteStore;
 use super::common::{BEGIN_WRITE, agent_from, live_project, session_from, ts};

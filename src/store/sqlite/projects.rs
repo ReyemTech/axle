@@ -5,7 +5,7 @@ use sqlx::{Row, SqliteConnection};
 use time::OffsetDateTime;
 
 use crate::domain::{Adoption, Project, ProjectDelivery, ProjectId};
-use crate::store::{Store, StoreError, StoreResult};
+use crate::store::{StoreError, StoreResult};
 
 use super::SqliteStore;
 use super::common::{BEGIN_WRITE, delivery_from, materialize_for, ts, upsert_delivery, uuid_of};

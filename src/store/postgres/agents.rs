@@ -3,7 +3,7 @@
 use time::OffsetDateTime;
 
 use crate::domain::{Agent, AgentId, ProjectId, Session, SessionId, TokenId};
-use crate::store::{Store, StoreError, StoreResult};
+use crate::store::{StoreError, StoreResult};
 
 use super::PostgresStore;
 use super::common::{agent_from, begin, live_project, session_from};
