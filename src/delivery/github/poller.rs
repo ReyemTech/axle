@@ -9,8 +9,9 @@
 //! round-robin across repos; what does not fit rolls to the next cycle, ahead of what this
 //! one did. Every request passes one gate and counts against the cap, further review pages
 //! and CI re-reads included; work the cap cuts short goes first next cycle. ETags are stored
-//! only after a result is applied, and a CI `304` is trusted only for the commit whose CI
-//! this PR already has. Failures pause the poller or
+//! only after a result is applied, and a `304` is trusted only for a row that already holds
+//! that result (CI for the same commit, a snapshot, reviews, review comments); otherwise
+//! the read goes out unconditionally. Reviews and check runs follow every page. Failures pause the poller or
 //! skip a repo (see `on_error`) and set the source's health, which drives the banner.
 //! Nothing outside this loop waits on GitHub.
 
@@ -139,9 +140,38 @@ struct PollState {
     /// so another PR on the same commit, a PR pushed back to an earlier commit, or a restart
     /// reads CI unconditionally first.
     ci_applied: HashMap<String, String>,
+    /// Per linked PR: the reads (`applied_key`, reviews and review comments) whose result
+    /// this server applied to its current row. The same rule as `ci_applied`: a `304` is
+    /// trusted only for a row that already holds the result, so a relinked PR (a new row,
+    /// the old ETags still stored) or a restart reads them unconditionally first.
+    reads_applied: HashSet<String>,
 }
 
 impl PollState {
+    /// Forgets everything applied to the rows of `in_flight` that hold no snapshot yet (a
+    /// new link, or a relink of a PR read before): their reads go out unconditionally.
+    fn forget_unfilled(&mut self, in_flight: &[InFlight]) {
+        for f in in_flight.iter().filter(|f| f.pr.head_sha.is_none()) {
+            let (Some(repo), Some(n)) = (RepoRef::parse(&f.pr.repo), f.pr.number) else {
+                continue;
+            };
+            let key = pr_key(&repo, n);
+            self.ci_applied.remove(&key);
+            self.reads_applied.remove(&applied_key(&key, READ_REVIEWS));
+            self.reads_applied.remove(&applied_key(&key, READ_COMMENTS));
+        }
+    }
+
+    /// Sends `path` without `If-None-Match` unless `read` was applied to this PR's row.
+    fn fresh_unless_applied(&mut self, repo: &RepoRef, n: i64, read: &str, path: &str) {
+        if !self
+            .reads_applied
+            .contains(&applied_key(&pr_key(repo, n), read))
+        {
+            self.fresh_next.insert(fresh_key(repo, path));
+        }
+    }
+
     /// Forgets the applied CI of `pr` when its head moved off that commit (the store has
     /// just cleared its CI).
     fn head_seen(&mut self, repo: &RepoRef, pr: &PullRequest) {
@@ -311,6 +341,7 @@ impl Poller {
         // Both phases' work is planned together, so neither can starve the other: what a
         // cycle had no room for goes first in the next (see `WorkItem::rank`).
         let in_flight = self.in_flight().await;
+        st.forget_unfilled(&in_flight);
         // Task items first: on a tie, a deferred PR goes before the repo's list again.
         let mut items = Vec::new();
         for f in &in_flight {
@@ -419,6 +450,13 @@ impl Poller {
                 }
                 WorkKind::Pull(n) => {
                     let path = format!("/pulls/{n}");
+                    if in_flight
+                        .iter()
+                        .any(|f| Some(f.task.id) == item.task && f.pr.head_sha.is_none())
+                    {
+                        // A row without a snapshot: a `304` would leave it empty.
+                        st.fresh_next.insert(fresh_key(&item.repo, &path));
+                    }
                     if let Some(Fetched::Fresh {
                         body, etag, key, ..
                     }) = self
@@ -465,6 +503,7 @@ impl Poller {
         now: OffsetDateTime,
     ) {
         let in_flight = self.in_flight().await;
+        st.forget_unfilled(&in_flight);
         let mut batch: Vec<WorkItem> = review_work(&in_flight, repos, &run.skip, &|_: &str, at| at)
             .into_iter()
             .filter(|i| chosen.contains(&work_key(i)))
@@ -513,9 +552,7 @@ impl Poller {
                         st.fresh_next
                             .insert(fresh_key(&item.repo, &status_path(sha)));
                     }
-                    let runs = self
-                        .request(st, run, &item.repo, projects, &checks_path(sha))
-                        .await;
+                    let runs = self.check_runs(st, run, &item.repo, projects, sha).await;
                     if run.stopped || run.skip.contains(&key) {
                         continue;
                     }
@@ -525,12 +562,14 @@ impl Poller {
                     checks.insert(task, (runs, status));
                 }
                 WorkKind::Reviews(n) => {
+                    st.fresh_unless_applied(&item.repo, *n, READ_REVIEWS, &reviews_path(*n));
                     let got = self.reviews(st, run, &item.repo, projects, *n).await;
                     reviews.entry(task).or_default().0 = got;
                 }
                 WorkKind::ReviewComments(n) => {
                     let path =
                         format!("/pulls/{n}/comments?sort=created&direction=desc&per_page=100");
+                    st.fresh_unless_applied(&item.repo, *n, READ_COMMENTS, &path);
                     let got = self.request(st, run, &item.repo, projects, &path).await;
                     reviews.entry(task).or_default().1 = got;
                 }
@@ -576,6 +615,17 @@ impl Poller {
                 .apply_reviews(&f.task, &f.pr, r_body.as_deref(), c_body.as_deref())
                 .await;
             if self.applied(applied) {
+                if let (Some(repo), Some(n)) = (RepoRef::parse(&f.pr.repo), f.pr.number) {
+                    let key = pr_key(&repo, n);
+                    for (read, got) in [
+                        (READ_REVIEWS, r_body.is_some()),
+                        (READ_COMMENTS, c_body.is_some()),
+                    ] {
+                        if got {
+                            st.reads_applied.insert(applied_key(&key, read));
+                        }
+                    }
+                }
                 for (key, etag) in [r_etag, c_etag].into_iter().flatten() {
                     self.commit(&key, Some(etag)).await;
                 }
@@ -595,7 +645,7 @@ impl Poller {
         projects: &[ProjectId],
         n: i64,
     ) -> Option<Fetched<Vec<Review>>> {
-        let path = format!("/pulls/{n}/reviews?per_page={REVIEW_PAGE}");
+        let path = reviews_path(n);
         let got = self
             .request::<Vec<Review>>(st, run, repo, projects, &path)
             .await?;
@@ -662,8 +712,11 @@ impl Poller {
         };
         let runs = match runs {
             Fetched::NotModified => {
-                self.refetch(st, run, &repo, projects, &checks_path(&sha))
-                    .await
+                st.fresh_next.insert(fresh_key(&repo, &checks_path(&sha)));
+                match self.check_runs(st, run, &repo, projects, &sha).await {
+                    Some(Fetched::NotModified) => None,
+                    fresh => fresh,
+                }
             }
             fresh => Some(fresh),
         };
@@ -703,6 +756,55 @@ impl Poller {
             self.commit(&k1, e1).await;
             self.commit(&k2, e2).await;
         }
+    }
+
+    /// A commit's check runs, every page (a matrix can run more than 100). Further pages
+    /// count against the cycle's cap; when it runs out CI is read again next cycle. A first
+    /// page with more after it keeps no ETag: its `304` would say nothing of the rest.
+    async fn check_runs(
+        &self,
+        st: &mut PollState,
+        run: &mut Run,
+        repo: &RepoRef,
+        projects: &[ProjectId],
+        sha: &str,
+    ) -> Option<Fetched<CheckRuns>> {
+        let path = checks_path(sha);
+        let got = self
+            .request::<CheckRuns>(st, run, repo, projects, &path)
+            .await?;
+        let Fetched::Fresh {
+            mut body,
+            mut etag,
+            key,
+            mut next_page,
+        } = got
+        else {
+            return Some(got);
+        };
+        if next_page.is_some() {
+            etag = None;
+        }
+        while let Some(page) = next_page {
+            let Some(Fetched::Fresh {
+                body: more,
+                next_page: after,
+                ..
+            }) = self
+                .request::<CheckRuns>(st, run, repo, projects, &format!("{path}&page={page}"))
+                .await
+            else {
+                return None;
+            };
+            body.check_runs.extend(more.check_runs);
+            next_page = after.filter(|p| *p > page);
+        }
+        Some(Fetched::Fresh {
+            body,
+            etag,
+            key,
+            next_page: None,
+        })
     }
 
     /// Reads `path` again without `If-None-Match`, within the cycle's cap; with the cap
@@ -865,6 +967,18 @@ fn split<T>(got: Option<Fetched<T>>) -> (Option<T>, Option<(String, String)>) {
 
 /// Reviews per page (GitHub's most).
 const REVIEW_PAGE: usize = 100;
+
+/// The reads `PollState::reads_applied` tracks.
+const READ_REVIEWS: &str = "reviews";
+const READ_COMMENTS: &str = "comments";
+
+fn applied_key(pr: &str, read: &str) -> String {
+    format!("{pr} {read}")
+}
+
+fn reviews_path(n: i64) -> String {
+    format!("/pulls/{n}/reviews?per_page={REVIEW_PAGE}")
+}
 
 fn checks_path(sha: &str) -> String {
     format!("/commits/{sha}/check-runs?per_page=100")

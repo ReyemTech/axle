@@ -1145,3 +1145,89 @@ async fn force_push_back_to_an_earlier_commit_reads_its_ci_again() {
         "the earlier commit's CI is read again, not taken as unchanged"
     );
 }
+
+#[tokio::test]
+async fn relinked_pr_is_read_again_despite_cached_etags() {
+    let f = fx(&[DeliveryStage::InPr, DeliveryStage::Merged]).await;
+    let t = f.linked(12).await;
+    f.quiet(12, "aa1");
+    let ok = |v: Value, tag: &str| StubResponse::ok(v).etag(tag).conditional();
+    f.stub.get(
+        LIST,
+        vec![ok(json!([pull(12, "feat/x", "aa1", None)]), "\"l1\"")],
+    );
+    f.stub.get(
+        &pull_path(12),
+        vec![ok(pull(12, "feat/x", "aa1", None), "\"p1\"")],
+    );
+    failing_ci(&f, "aa1");
+    let approved = json!({ "id": 3, "user": {"login": "carol"}, "state": "APPROVED", "body": "" });
+    f.stub
+        .get(&reviews_path(12), vec![ok(json!([approved]), "\"r1\"")]);
+    f.stub
+        .get(&comments_path(12), vec![ok(json!([]), "\"m1\"")]);
+    f.poller.cycle().await;
+    let first = f.store.task_pr(t.id).await.unwrap().unwrap();
+    assert_eq!(first.head_sha.as_deref(), Some("aa1"));
+    assert_eq!(first.review_state, ReviewState::Approved);
+
+    f.state.delivery.unlink_pr(t.id).await.unwrap();
+    f.state
+        .delivery
+        .link_pr(
+            Caller::Agent(&f.owner),
+            t.id,
+            "https://github.com/acme/web/pull/12",
+        )
+        .await
+        .unwrap();
+    assert!(
+        f.store
+            .task_pr(t.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .head_sha
+            .is_none()
+    );
+    for _ in 0..2 {
+        f.clock.advance(time::Duration::minutes(2));
+        f.poller.cycle().await;
+    }
+    let again = f.store.task_pr(t.id).await.unwrap().unwrap();
+    assert_eq!(
+        again.head_sha.as_deref(),
+        Some("aa1"),
+        "the new row is filled in"
+    );
+    assert_eq!(again.ci_state, CiState::Failing);
+    assert_eq!(again.review_state, ReviewState::Approved);
+}
+
+#[tokio::test]
+async fn check_runs_follow_pagination() {
+    let f = fx(&[DeliveryStage::InPr, DeliveryStage::Merged]).await;
+    let t = f.delivering(12).await;
+    f.quiet(12, "aa1");
+    let green: Vec<(&str, &str, Option<&str>)> = (0..100)
+        .map(|_| ("matrix", "completed", Some("success")))
+        .collect();
+    let next = "<https://api.github.com/repositories/1/commits/aa1/check-runs?per_page=100&page=2>; \
+                rel=\"next\"";
+    f.stub.get(
+        &checks_path("aa1"),
+        vec![StubResponse::ok(checks(&green)).header("link", next)],
+    );
+    f.stub.get(
+        &format!("{}&page=2", checks_path("aa1")),
+        vec![StubResponse::ok(checks(&[(
+            "matrix-42",
+            "completed",
+            Some("failure"),
+        )]))],
+    );
+    f.poller.cycle().await;
+    let pr = f.store.task_pr(t.id).await.unwrap().unwrap();
+    assert_eq!(pr.ci_state, CiState::Failing, "a failure on page 2 counts");
+    assert_eq!(pr.ci_failing, vec!["matrix-42".to_string()]);
+}

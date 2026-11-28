@@ -183,10 +183,11 @@ Every `AXL_GITHUB_POLL_SECS` (default 90 s), per repository:
    its review comments.
 
 Every request is conditional (`If-None-Match` with the stored ETag); a `304` changes nothing
-and does not count against GitHub's rate limit. CI is the exception: a commit's ETags are
-shared by every PR on it, so CI is read unconditionally until this PR has CI applied for
-its current head commit (a second PR on the same commit, a push back to an earlier commit,
-or a server restart). One cycle makes at most a tenth of GitHub's
+and does not count against GitHub's rate limit. A `304` is trusted only when the task's PR link already
+holds that result: until then the read goes out unconditionally. So a PR linked again
+after an unlink is read in full, CI is read in full for a second PR on the same commit or
+a push back to an earlier commit, and everything is read in full once after a server
+restart. Check runs, like reviews, are read page by page past 100. One cycle makes at most a tenth of GitHub's
 last reported remaining budget, never more than `AXL_GITHUB_MAX_REQUESTS_PER_CYCLE`, and
 every request counts, further review pages and CI re-reads included; a request the cap
 leaves no room for is not sent, and its work goes first next cycle. Both steps' work is
