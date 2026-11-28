@@ -18,25 +18,25 @@ use super::{
     StagesApplied, Store, StoreError, StoreResult, StoredUsage, StoredWorkspace, TaskFilter,
     TaskInsert, TaskOrder, TaskScope, TransitionRequest, Transitioned, UnblockRule, UsageBatch,
     UsageCounts, UsageFilter, UsageGroup, UsageRow, UsageWritten, WorkspaceWrite, cap_chars,
-    ci_changed_event, claim_event, completion_event, edit_payload, eligible,
-    enrollment_token_label, finished_by, like_pattern, link_applies, link_refusal,
-    marked_done_event, move_delivers, options_from, parent_above_rows, pr_linked_event,
-    pr_unlinked_event, projects_added_note, projects_added_payload, push_moved, related_payload,
-    stage_delivered_event, stage_reached_event, stages_delivered_event, to_u32, workspace_change,
-    workspace_payload,
+    ci_changed_event, claim_event, completion_event, edit_payload, eligible, finished_by,
+    like_pattern, link_applies, link_refusal, marked_done_event, move_delivers, options_from,
+    parent_above_rows, pr_linked_event, pr_unlinked_event, projects_added_note,
+    projects_added_payload, push_moved, related_payload, stage_delivered_event,
+    stage_reached_event, stages_delivered_event, to_u32, workspace_change, workspace_payload,
 };
 use crate::delivery::stages::{CompletionTarget, STAGE_RANK_SQL, completion_target};
 use crate::domain::{
     Actor, Address, Adoption, Agent, AgentId, CiState, DeliverySignal, DeliveryStage, Enrollment,
-    EnrollmentId, EnrollmentStatus, GithubHealth, HealthState, Importance, InboxItem, Message,
-    MessageId, Project, ProjectDelivery, ProjectId, ProjectWakeSettings, ServerSettings, Session,
-    SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskLink, TaskPr, TaskStageRow, TaskStatus,
-    TokenId, TokenInfo, TurnState, UsageId, WakeAttempt, WakeChannel, Workspace,
+    EnrollmentId, GithubHealth, HealthState, Importance, InboxItem, Message, MessageId, Project,
+    ProjectDelivery, ProjectId, ProjectWakeSettings, ServerSettings, Session, SessionId, Task,
+    TaskEvent, TaskEventKind, TaskId, TaskLink, TaskPr, TaskStageRow, TaskStatus, TokenId,
+    TokenInfo, TurnState, UsageId, WakeAttempt, WakeChannel, Workspace,
 };
 use crate::settings::{SettingEvent, SettingScope, StoredSetting};
 
 #[macro_use]
 mod common;
+mod auth;
 mod events;
 use common::{
     MERGE_LOCK, agent_from, begin, child_states, delivery_from, follow_children, insert_event,
@@ -1024,94 +1024,6 @@ async fn update_owned(
     Ok(changed)
 }
 
-fn token_from(row: &PgRow) -> StoreResult<TokenInfo> {
-    Ok(TokenInfo {
-        id: row.try_get::<Uuid, _>("id")?.into(),
-        label: row.try_get("label")?,
-        created_at: row.try_get("created_at")?,
-        last_used_at: row.try_get("last_used_at")?,
-        revoked_at: row.try_get("revoked_at")?,
-    })
-}
-
-/// The columns `enrollment_from` reads (a macro so queries can `concat!` it statically).
-macro_rules! enrollment_cols {
-    () => {
-        "id, kind, label, host, status, token_id, created_at, expires_at, approved_at, requester_ip"
-    };
-}
-
-fn enrollment_from(row: &PgRow) -> StoreResult<Enrollment> {
-    Ok(Enrollment {
-        id: row.try_get::<Uuid, _>("id")?.into(),
-        kind: parse_text(row.try_get("kind")?)?,
-        label: row.try_get("label")?,
-        host: row.try_get("host")?,
-        status: parse_text(row.try_get("status")?)?,
-        token_id: opt_id(row, "token_id")?,
-        created_at: row.try_get("created_at")?,
-        expires_at: row.try_get("expires_at")?,
-        approved_at: row.try_get("approved_at")?,
-        requester_ip: row.try_get("requester_ip")?,
-    })
-}
-
-/// Reports the state of a device enrollment that could not be consumed.
-fn poll_state(e: &Enrollment, now: OffsetDateTime) -> PollOutcome {
-    match e.status {
-        EnrollmentStatus::Consumed | EnrollmentStatus::Expired => PollOutcome::Expired,
-        _ if e.expires_at <= now => PollOutcome::Expired,
-        EnrollmentStatus::Denied => PollOutcome::Denied,
-        EnrollmentStatus::Pending | EnrollmentStatus::Approved => PollOutcome::Pending,
-    }
-}
-
-/// The guarded `from_status -> consumed` move shared by codes and device polls, inside the
-/// caller's transaction (the guarded UPDATE takes the row lock, so a racing request re-checks
-/// the guard after the winner commits and finds nothing). Only when it returns a row is the
-/// token inserted and linked (the label comes from that row), so a lost race creates nothing.
-async fn consume_row(
-    tx: &mut PgConnection,
-    kind: &str,
-    from_status: &str,
-    secret_hash: &str,
-    host: Option<&str>,
-    now: OffsetDateTime,
-    token: &NewToken<'_>,
-) -> StoreResult<Option<Enrollment>> {
-    let Some(row) = sqlx::query(concat!(
-        "UPDATE enrollments SET status = 'consumed', host = COALESCE($1, host)
-         WHERE secret_hash = $2 AND kind = $3 AND status = $4 AND expires_at > $5
-         RETURNING ",
-        enrollment_cols!()
-    ))
-    .bind(host)
-    .bind(secret_hash)
-    .bind(kind)
-    .bind(from_status)
-    .bind(now)
-    .fetch_optional(&mut *tx)
-    .await?
-    else {
-        return Ok(None);
-    };
-    let mut e = enrollment_from(&row)?;
-    sqlx::query("INSERT INTO tokens (id, label, hash, created_at) VALUES ($1, $2, $3, $4)")
-        .bind(token.id.as_uuid())
-        .bind(enrollment_token_label(&e))
-        .bind(token.hash)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("UPDATE enrollments SET token_id = $1 WHERE id = $2")
-        .bind(token.id.as_uuid())
-        .bind(e.id.as_uuid())
-        .execute(&mut *tx)
-        .await?;
-    e.token_id = Some(token.id);
-    Ok(Some(e))
-}
-
 #[async_trait]
 impl Store for PostgresStore {
     async fn ping(&self) -> StoreResult<()> {
@@ -1125,82 +1037,23 @@ impl Store for PostgresStore {
         hash: &str,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
-        sqlx::query("INSERT INTO tokens (id, label, hash, created_at) VALUES ($1, $2, $3, $4)")
-            .bind(id.as_uuid())
-            .bind(label)
-            .bind(hash)
-            .bind(now)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        PostgresStore::insert_token(self, id, label, hash, now).await
     }
 
     async fn use_token(&self, hash: &str, now: OffsetDateTime) -> StoreResult<Option<TokenId>> {
-        let id: Option<Uuid> = sqlx::query_scalar(
-            "UPDATE tokens SET last_used_at = $1 WHERE hash = $2 AND revoked_at IS NULL
-             RETURNING id",
-        )
-        .bind(now)
-        .bind(hash)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(id.map(Into::into))
+        PostgresStore::use_token(self, hash, now).await
     }
 
     async fn revoke_token(&self, id: TokenId, now: OffsetDateTime) -> StoreResult<()> {
-        let found: Option<Uuid> = sqlx::query_scalar(
-            "UPDATE tokens SET revoked_at = COALESCE(revoked_at, $1) WHERE id = $2 RETURNING id",
-        )
-        .bind(now)
-        .bind(id.as_uuid())
-        .fetch_optional(&self.pool)
-        .await?;
-        found.map(|_| ()).ok_or(StoreError::NotFound("token"))
+        PostgresStore::revoke_token(self, id, now).await
     }
 
     async fn list_tokens(&self) -> StoreResult<Vec<TokenInfo>> {
-        sqlx::query(
-            "SELECT id, label, created_at, last_used_at, revoked_at FROM tokens
-             ORDER BY created_at, id",
-        )
-        .fetch_all(&self.pool)
-        .await?
-        .iter()
-        .map(token_from)
-        .collect()
+        PostgresStore::list_tokens(self).await
     }
 
     async fn insert_enrollment(&self, e: &NewEnrollment<'_>) -> StoreResult<()> {
-        let mut tx = begin(&self.pool).await?;
-        sqlx::query(
-            "UPDATE enrollments SET status = 'expired'
-             WHERE status IN ('pending', 'approved') AND expires_at <= $1",
-        )
-        .bind(e.now)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query("DELETE FROM enrollments WHERE expires_at < $1")
-            .bind(e.now - Duration::days(1))
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query(
-            "INSERT INTO enrollments (id, kind, secret_hash, user_code_hash, label, host, status,
-                                      created_at, expires_at, requester_ip)
-             VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9)",
-        )
-        .bind(e.id.as_uuid())
-        .bind(e.kind.as_str())
-        .bind(e.secret_hash)
-        .bind(e.user_code_hash)
-        .bind(e.label)
-        .bind(e.host)
-        .bind(e.now)
-        .bind(e.expires_at)
-        .bind(e.requester_ip)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(())
+        PostgresStore::insert_enrollment(self, e).await
     }
 
     async fn consume_code(
@@ -1210,19 +1063,7 @@ impl Store for PostgresStore {
         now: OffsetDateTime,
         token: &NewToken<'_>,
     ) -> StoreResult<Option<Enrollment>> {
-        let mut tx = begin(&self.pool).await?;
-        let enrollment = consume_row(
-            &mut tx,
-            "code",
-            "pending",
-            secret_hash,
-            Some(host),
-            now,
-            token,
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(enrollment)
+        PostgresStore::consume_code(self, secret_hash, host, now, token).await
     }
 
     async fn device_by_user_code(
@@ -1230,20 +1071,7 @@ impl Store for PostgresStore {
         user_code_hash: &str,
         now: OffsetDateTime,
     ) -> StoreResult<Option<Enrollment>> {
-        sqlx::query(concat!(
-            "SELECT ",
-            enrollment_cols!(),
-            " FROM enrollments
-             WHERE user_code_hash = $1 AND kind = 'device' AND status = 'pending'
-               AND expires_at > $2"
-        ))
-        .bind(user_code_hash)
-        .bind(now)
-        .fetch_optional(&self.pool)
-        .await?
-        .as_ref()
-        .map(enrollment_from)
-        .transpose()
+        PostgresStore::device_by_user_code(self, user_code_hash, now).await
     }
 
     async fn decide_device(
@@ -1252,26 +1080,7 @@ impl Store for PostgresStore {
         approve: bool,
         now: OffsetDateTime,
     ) -> StoreResult<Option<Enrollment>> {
-        let (status, approved_at) = if approve {
-            ("approved", Some(now))
-        } else {
-            ("denied", None)
-        };
-        sqlx::query(concat!(
-            "UPDATE enrollments SET status = $1, approved_at = $2
-             WHERE id = $3 AND kind = 'device' AND status = 'pending' AND expires_at > $4
-             RETURNING ",
-            enrollment_cols!()
-        ))
-        .bind(status)
-        .bind(approved_at)
-        .bind(id.as_uuid())
-        .bind(now)
-        .fetch_optional(&self.pool)
-        .await?
-        .as_ref()
-        .map(enrollment_from)
-        .transpose()
+        PostgresStore::decide_device(self, id, approve, now).await
     }
 
     async fn poll_device(
@@ -1280,56 +1089,15 @@ impl Store for PostgresStore {
         now: OffsetDateTime,
         token: &NewToken<'_>,
     ) -> StoreResult<PollOutcome> {
-        let mut tx = begin(&self.pool).await?;
-        if let Some(e) =
-            consume_row(&mut tx, "device", "approved", secret_hash, None, now, token).await?
-        {
-            tx.commit().await?;
-            return Ok(PollOutcome::Consumed(e));
-        }
-        let row = sqlx::query(concat!(
-            "SELECT ",
-            enrollment_cols!(),
-            " FROM enrollments WHERE secret_hash = $1 AND kind = 'device'"
-        ))
-        .bind(secret_hash)
-        .fetch_optional(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        let Some(row) = row else {
-            return Ok(PollOutcome::Expired);
-        };
-        let e = enrollment_from(&row)?;
-        Ok(poll_state(&e, now))
+        PostgresStore::poll_device(self, secret_hash, now, token).await
     }
 
     async fn cancel_enrollment(&self, id: EnrollmentId, now: OffsetDateTime) -> StoreResult<bool> {
-        let found: Option<Uuid> = sqlx::query_scalar(
-            "UPDATE enrollments SET status = 'denied'
-             WHERE id = $1 AND status = 'pending' AND expires_at > $2
-             RETURNING id",
-        )
-        .bind(id.as_uuid())
-        .bind(now)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(found.is_some())
+        PostgresStore::cancel_enrollment(self, id, now).await
     }
 
     async fn list_pending_enrollments(&self, now: OffsetDateTime) -> StoreResult<Vec<Enrollment>> {
-        sqlx::query(concat!(
-            "SELECT ",
-            enrollment_cols!(),
-            " FROM enrollments
-             WHERE status = 'pending' AND expires_at > $1
-             ORDER BY created_at DESC, id DESC"
-        ))
-        .bind(now)
-        .fetch_all(&self.pool)
-        .await?
-        .iter()
-        .map(enrollment_from)
-        .collect()
+        PostgresStore::list_pending_enrollments(self, now).await
     }
 
     async fn insert_outbox(

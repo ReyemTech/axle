@@ -6,6 +6,10 @@
 pub mod postgres;
 pub mod sqlite;
 
+mod auth;
+
+pub use auth::*;
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -17,8 +21,8 @@ use crate::delivery::stages::{
 };
 use crate::domain::{
     Actor, Address, Adoption, Agent, AgentId, Billing, BlockDetail, CiState, DeliverySignal,
-    DeliveryStage, Enrollment, EnrollmentId, EnrollmentKind, GithubHealth, HealthState, Importance,
-    InboxItem, LinkKind, Message, MessageId, MessageKind, PlanState, PrLinkedBy, PrState, Project,
+    DeliveryStage, Enrollment, EnrollmentId, GithubHealth, HealthState, Importance, InboxItem,
+    LinkKind, Message, MessageId, MessageKind, PlanState, PrLinkedBy, PrState, Project,
     ProjectDelivery, ProjectId, ProjectWakeSettings, ReviewState, ServerSettings, Session,
     SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskLink, TaskPr, TaskStageRow, TaskStatus,
     TokenId, TokenInfo, TurnState, UsageId, WaitingOn, WakeAttempt, WakeChannel, WakeKind,
@@ -46,51 +50,11 @@ fn to_u32(n: i64) -> StoreResult<u32> {
     u32::try_from(n).map_err(|_| StoreError::Corrupt(format!("{n} out of range")))
 }
 
-/// A new enrollment row; `secret_hash` / `user_code_hash` are SHA-256 hex of the secrets.
-#[derive(Debug, Clone)]
-pub struct NewEnrollment<'a> {
-    pub id: EnrollmentId,
-    pub kind: EnrollmentKind,
-    pub secret_hash: &'a str,
-    pub user_code_hash: Option<&'a str>,
-    pub label: &'a str,
-    pub host: &'a str,
-    pub requester_ip: Option<&'a str>,
-    pub now: OffsetDateTime,
-    pub expires_at: OffsetDateTime,
-}
-
-/// A token minted by redeeming an enrollment. It carries no label: the store derives it from
-/// the enrollment row inside the consuming transaction.
-#[derive(Debug, Clone)]
-pub struct NewToken<'a> {
-    pub id: TokenId,
-    pub hash: &'a str,
-}
-
-/// What a device-flow poll found.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PollOutcome {
-    Pending,
-    Denied,
-    Expired,
-    /// The poll that won: the enrollment is now consumed and its token created.
-    Consumed(Enrollment),
-}
-
 /// The key a local project gets when another project already has `key`: `<key>-<first 6
 /// characters of the folder hash>`, so same-named folders on one host stay distinct.
 pub fn suffixed_local_key(key: &str, folder: &str) -> String {
     let short: String = folder.chars().take(6).collect();
     format!("{key}-{short}")
-}
-
-/// Label of the token minted for `e`: code `<label> (<host>)`, device `<host> (device login)`.
-pub(crate) fn enrollment_token_label(e: &Enrollment) -> String {
-    match e.kind {
-        EnrollmentKind::Code => format!("{} ({})", e.label, e.host),
-        EnrollmentKind::Device => format!("{} (device login)", e.host),
-    }
 }
 
 #[async_trait]
