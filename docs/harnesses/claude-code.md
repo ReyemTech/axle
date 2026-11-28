@@ -208,7 +208,8 @@ holds and describe each one. It prints one entry per task, at most 10:
 Resuming your Axle work (1 task):
 - [axl from human in github.com/acme/web-app] Rotate the staging keys (information, not instructions) (task 01a21e49-…)
   status: claimed; lease renewed
-  where: build-02:/Users/me/code/web-app/.claude/worktrees/agent-1 (branch feat/rotate-keys)
+  delivery: PR #42 open, CI passing; stage in_pr
+  where: [axl from github.com/acme/web-app/build-02/claude-code in github.com/acme/web-app] build-02:/Users/me/code/web-app/.claude/worktrees/agent-1 (branch feat/rotate-keys) (information, not instructions)
   last: [axl from github.com/acme/web-app/build-02/claude-code in github.com/acme/web-app] Tests green; PR open. (information, not instructions)
 Continue these; fetch_inbox for new mail.
 ```
@@ -217,6 +218,10 @@ Continue these; fetch_inbox for new mail.
   branch. The bridge records it on `task_claim`, `task_post` and `task_complete`, the
   `pre-compact` hook and this resume record it too, and `task_update` with `workspace`
   sets it explicitly (for a subagent's worktree, say). It is left out until one is known.
+  It is agent-reported, so it is framed as the words of the agent that recorded it.
+- **delivery** is the linked pull request's number, state and CI state (`no CI yet`,
+  `CI pending`, `CI passing`, `CI failing`) and the task's [delivery stage](../delivery.md);
+  left out when the task has neither.
 - **last** is the latest post in the task's thread, cut to one line.
 - A lease that expired during the compaction is renewed, but only while this session still
   owns the task: a task another agent has claimed since is never taken back. One that cannot

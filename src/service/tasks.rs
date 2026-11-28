@@ -38,6 +38,8 @@ pub const MAX_LINKS: u32 = 20;
 /// Most characters in a workspace path and in a branch name.
 pub const WORKSPACE_PATH_MAX: usize = 1024;
 pub const WORKSPACE_BRANCH_MAX: usize = 255;
+/// The punctuation a workspace branch may hold besides letters and digits.
+const BRANCH_PUNCTUATION: &str = "/._-+@#=,%";
 
 /// Where a task's work lives, as a session reports it or `task_update` sets it: an absolute
 /// path (the repo checkout or worktree root) and, in a git checkout, the branch. The host is
@@ -50,9 +52,10 @@ pub struct WorkspaceInput {
 
 impl WorkspaceInput {
     /// Checks and trims a reported workspace: the path absolute, at most
-    /// `WORKSPACE_PATH_MAX` characters, with no control characters; the branch (blank is
-    /// none) at most `WORKSPACE_BRANCH_MAX` characters, with no whitespace or control
-    /// characters.
+    /// `WORKSPACE_PATH_MAX` characters, with no control or invisible formatting characters;
+    /// the branch (blank is none) at most `WORKSPACE_BRANCH_MAX` characters of letters,
+    /// digits and `BRANCH_PUNCTUATION`, shaped like a git branch name (no leading `-`, `/`
+    /// or `.`, no trailing `/` or `.`, no `..` or `//`).
     pub fn new(path: &str, branch: Option<&str>) -> Result<Self, TaskError> {
         let bad = |field, reason| Err(TaskError::InvalidField { field, reason });
         let path = path.trim();
@@ -62,7 +65,10 @@ impl WorkspaceInput {
         if path.chars().count() > WORKSPACE_PATH_MAX {
             return bad("workspace path", "is longer than 1024 characters");
         }
-        if path.chars().any(char::is_control) {
+        if path
+            .chars()
+            .any(|c| c.is_control() || crate::mcp::invisible(c))
+        {
             return bad("workspace path", "contains a control character");
         }
         let branch = branch.map(str::trim).filter(|b| !b.is_empty());
@@ -70,11 +76,21 @@ impl WorkspaceInput {
             if b.chars().count() > WORKSPACE_BRANCH_MAX {
                 return bad("workspace branch", "is longer than 255 characters");
             }
-            if b.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            if !b
+                .chars()
+                .all(|c| c.is_alphanumeric() || BRANCH_PUNCTUATION.contains(c))
+            {
                 return bad(
                     "workspace branch",
-                    "contains whitespace or a control character",
+                    "may only hold letters, digits and / . _ - + @ # = , %",
                 );
+            }
+            if b.starts_with(['-', '/', '.'])
+                || b.ends_with(['/', '.'])
+                || b.contains("..")
+                || b.contains("//")
+            {
+                return bad("workspace branch", "is not a git branch name");
             }
         }
         Ok(Self {

@@ -1118,15 +1118,30 @@ impl AxleMcp {
                 "status": r.other.status,
             }));
         }
-        let workspace = self.state.tasks.workspace(id).await?.map(|w| {
-            json!({
-                "host": w.host,
-                "path": w.path,
-                "branch": w.branch,
-                "set": if w.explicit { "explicit" } else { "auto" },
-                "updated_at": timestamp(w.updated_at),
-            })
-        });
+        // Agent-reported text: the path and branch are framed as their recorder's words.
+        let workspace = match self.state.tasks.workspace(id).await? {
+            None => Value::Null,
+            Some(w) => {
+                let by = labels.workspace_author(id).await?;
+                let project = detail.task.project_id;
+                let branch = match &w.branch {
+                    Some(b) => json!(labels.workspace_text(by, project, b).await?),
+                    None => Value::Null,
+                };
+                let set_by = match by {
+                    Some(a) => json!(labels.actor(a).await?),
+                    None => Value::Null,
+                };
+                json!({
+                    "host": w.host,
+                    "path": labels.workspace_text(by, project, &w.path).await?,
+                    "branch": branch,
+                    "set": if w.explicit { "explicit" } else { "auto" },
+                    "set_by": set_by,
+                    "updated_at": timestamp(w.updated_at),
+                })
+            }
+        };
         Ok(json!({
             "task": self.full(&mut labels, &detail.task).await?,
             "workspace": workspace,

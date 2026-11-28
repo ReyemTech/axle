@@ -303,6 +303,37 @@ fn workspace_input_is_checked() {
     assert!(WorkspaceInput::new("/a\nb", None).is_err());
     assert!(WorkspaceInput::new("/a", Some("has space")).is_err());
     assert!(WorkspaceInput::new(&format!("/{}", "a".repeat(1100)), None).is_err());
+    // Invisible formatting characters (bidi overrides, zero-width) are refused like controls.
+    assert!(WorkspaceInput::new("/a\u{202E}b", None).is_err());
+    assert!(WorkspaceInput::new("/a\u{200B}b", None).is_err());
+    // A branch keeps to the characters git branch names use in practice.
+    for bad in [
+        "feat/[x]",
+        "feat..x",
+        "-x",
+        "/x",
+        "x/",
+        "x.",
+        "a//b",
+        "feat\u{202E}x",
+        "a:b",
+        "a~1",
+        "a^",
+        "a?",
+        "a*",
+        "a\\b",
+    ] {
+        assert!(WorkspaceInput::new("/a", Some(bad)).is_err(), "{bad}");
+    }
+    for good in [
+        "main",
+        "feat/axl-12ab_c.d+e@f",
+        "release/v1.2.3",
+        "fix#30",
+        "üñí/x",
+    ] {
+        assert!(WorkspaceInput::new("/a", Some(good)).is_ok(), "{good}");
+    }
     let w = WorkspaceInput::new("  /a  ", Some("  ")).unwrap();
     assert_eq!((w.path.as_str(), w.branch), ("/a", None));
 }

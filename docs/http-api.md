@@ -349,7 +349,9 @@ them all; the hook adds "and N more").
       "created_by": "human",
       "edited_by": null,
       "project": "github.com/acme/web-app",
-      "workspace": { "host": "build-02", "path": "/Users/me/code/web-app", "branch": "feat/rotate-keys" },
+      "workspace": { "host": "build-02", "path": "/Users/me/code/web-app", "branch": "feat/rotate-keys", "set_by": "github.com/acme/web-app/build-02/claude-code" },
+      "pr": { "number": 42, "state": "open", "ci": "passing" },
+      "stage": "in_pr",
       "last": { "from": "github.com/acme/web-app/build-02/claude-code", "from_human": false, "body": "Tests green; PR open.", "at": "2026-11-28T16:40:00Z" },
       "lease": "renewed",
       "lease_expires_at": "2026-11-28T17:05:00Z"
@@ -363,7 +365,9 @@ them all; the hook adds "and N more").
 `review`) or `expired` (it had expired and could not be renewed, because another session now
 owns the task). Live leases are extended like a heartbeat; an expired one is renewed only
 while this session still owns the task. `title`, `workspace` and `last.body` are
-peer-written and not framed. An unknown session is 404, another token's session 403.
+peer-written and not framed; `workspace.set_by` names who recorded the workspace, so a client
+can frame it. `pr` (the linked pull request's number, `state` and `ci`) and `stage` (the
+delivery stage) are `null` when there is none. An unknown session is 404, another token's session 403.
 
 ## `GET /v1/project`
 

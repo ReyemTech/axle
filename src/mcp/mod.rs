@@ -477,6 +477,39 @@ impl<'a> Labels<'a> {
         self.wrap_edited(from, None, project, text).await
     }
 
+    /// Who last recorded `task`'s workspace (its latest `workspace` event). Every workspace
+    /// is agent-reported, whether a session's bridge captured it or `task_update` set it.
+    pub async fn workspace_author(&mut self, task: TaskId) -> Result<Option<Actor>, ToolError> {
+        Ok(self
+            .store
+            .task_events(task)
+            .await?
+            .into_iter()
+            .rev()
+            .find(|e| e.kind == TaskEventKind::Workspace)
+            .map(|e| e.actor))
+    }
+
+    /// A workspace's path or branch framed as peer data from `by` (who recorded it), like a
+    /// title: forged frame markers in it are defused.
+    pub async fn workspace_text(
+        &mut self,
+        by: Option<Actor>,
+        project: ProjectId,
+        text: &str,
+    ) -> Result<String, ToolError> {
+        match by {
+            Some(by) => self.wrap(by, Some(project), text).await,
+            None => {
+                let project = self.project(project).await?;
+                Ok(format!(
+                    "{WRAP_HEAD} unknown in {project}] {} {WRAP_TAIL}",
+                    defuse(text)
+                ))
+            }
+        }
+    }
+
     /// Message text (the `body` or an option) framed by its sender: text the human
     /// typed in the UI is `[from the human owner, via the Axle UI] <text>` with no tail; any
     /// other text is peer data (`wrap`). Server-written notes (`System`, `Plan`) keep the peer

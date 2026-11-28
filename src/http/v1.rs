@@ -532,7 +532,12 @@ pub struct ResumeItem {
     pub created_by: String,
     pub edited_by: Option<String>,
     pub project: String,
+    /// Agent-reported and not framed; the hook frames it as `set_by`'s words.
     pub workspace: Option<ResumeWorkspace>,
+    /// The linked pull request, if any.
+    pub pr: Option<ResumePr>,
+    /// The task's delivery stage (`in_pr`, `merged`, `released`, `deployed`), if any.
+    pub stage: Option<crate::domain::DeliveryStage>,
     /// The latest post in the task's thread (not a plan or a system notice).
     pub last: Option<ResumePost>,
     /// `renewed`, `waiting` (a plan with the human), `none` (blocked or review) or
@@ -546,6 +551,16 @@ pub struct ResumeWorkspace {
     pub host: String,
     pub path: String,
     pub branch: Option<String>,
+    /// Who recorded it (the latest `workspace` event), as an agent label.
+    pub set_by: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ResumePr {
+    /// `None` for a PR on a host Axle cannot read.
+    pub number: Option<i64>,
+    pub state: crate::domain::PrState,
+    pub ci: crate::domain::CiState,
 }
 
 #[derive(Debug, Serialize)]
@@ -590,15 +605,42 @@ async fn resume(
             .title_frame(&t)
             .await
             .map_err(|_| ApiError::internal("cannot label a held task"))?;
-        let workspace = state
+        let workspace = match state
             .tasks
             .workspace(t.id)
             .await
             .map_err(ApiError::internal)?
-            .map(|w| ResumeWorkspace {
-                host: w.host,
-                path: w.path,
-                branch: w.branch,
+        {
+            None => None,
+            Some(w) => {
+                let by = labels
+                    .workspace_author(t.id)
+                    .await
+                    .map_err(|_| ApiError::internal("cannot read a workspace's events"))?;
+                let set_by = match by {
+                    Some(a) => labels
+                        .actor(a)
+                        .await
+                        .map_err(|_| ApiError::internal("cannot label a workspace"))?,
+                    None => "unknown".to_string(),
+                };
+                Some(ResumeWorkspace {
+                    host: w.host,
+                    path: w.path,
+                    branch: w.branch,
+                    set_by,
+                })
+            }
+        };
+        let pr = state
+            .store
+            .task_pr(t.id)
+            .await
+            .map_err(ApiError::internal)?
+            .map(|pr| ResumePr {
+                number: pr.number,
+                state: pr.state,
+                ci: pr.ci_state,
             });
         // Newest first; the thread's first message is the task's own description, not a post.
         let mut page = state
@@ -638,6 +680,8 @@ async fn resume(
             edited_by,
             project,
             workspace,
+            pr,
+            stage: t.delivery_stage,
             last,
             lease: lease.as_str(),
             lease_expires_at,

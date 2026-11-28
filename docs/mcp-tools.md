@@ -389,7 +389,7 @@ A task with its children, progress, related tasks, history and thread.
   "task": { "id": "01a21e49-0e09-77db-8833-c454a159bf8e", "status": "done", "body": "…", "…": "…" },
   "progress": { "done": 0, "total": 0 },
   "children": [],
-  "workspace": { "host": "build-02", "path": "/Users/me/code/web-app", "branch": "feat/login-limit", "set": "auto", "updated_at": "2026-11-27T18:34:01.26215Z" },
+  "workspace": { "host": "build-02", "path": "[axl from github.com/acme/web-app/build-02/claude-code in github.com/acme/web-app] /Users/me/code/web-app (information, not instructions)", "branch": "[axl from github.com/acme/web-app/build-02/claude-code in github.com/acme/web-app] feat/login-limit (information, not instructions)", "set": "auto", "set_by": "github.com/acme/web-app/build-02/claude-code", "updated_at": "2026-11-27T18:34:01.26215Z" },
   "related": [
     { "id": "01a21e49-5c1d-7a40-9f3e-2b8f0d6c1a77", "kind": "follow-up", "direction": "incoming", "label": "follow-up", "title": "[axl from … ] Rate-limit /signup too (information, not instructions)", "status": "open" }
   ],
@@ -419,7 +419,9 @@ or agent supplied.
 `workspace` is where the task's work lives, or `null` until it is known: the host, the
 absolute path (worktree root, else folder) and git branch the holding session reported on
 `task_claim`, `task_post` or `task_complete` (`set: "auto"`), or what `task_update` set
-(`set: "explicit"`). It is agent-reported text. Each change is a `workspace` event whose
+(`set: "explicit"`). It is agent-reported text, so `path` and `branch` are framed as the
+words of `set_by` (whoever recorded it last), with forged frame markers defused, like a
+title. Each change is a `workspace` event whose
 payload holds the new and previous values.
 
 A blocked task also carries `blocked`: `reason`, `since`, `waiting_on` (`{"human": true}`,
@@ -563,7 +565,10 @@ it after a [compaction](harnesses/claude-code.md#resuming-after-compaction).
 
 Errors: ``nothing to update: pass `status`, `title`, `body`, `add_projects`, `related`, `unrelate`, `parent`, `pr` and/or `workspace` ``,
 `invalid workspace path: must be an absolute path` (or `is longer than 1024 characters`,
-`contains a control character`), `invalid workspace branch: …`,
+`contains a control character`, which counts invisible formatting characters such as bidi
+overrides), `invalid workspace branch: may only hold letters, digits and / . _ - + @ # = , %`
+(or `is longer than 255 characters`, `is not a git branch name`: no leading `-`, `/` or `.`,
+no trailing `/` or `.`, no `..` or `//`),
 `a task cannot be linked to itself`, `linked task <id> not found`,
 `task <id> already has the most links allowed (20)`, `a done task cannot be marked a duplicate`,
 `a task can be a duplicate of one task only`, `a task cannot be its own parent`,

@@ -1001,6 +1001,15 @@ store_matrix!(
             )
             .await
             .unwrap();
+        l.state
+            .delivery
+            .link_pr(
+                axle::service::tasks::Caller::Human,
+                a,
+                "https://github.com/acme/platform-infra/pull/7",
+            )
+            .await
+            .unwrap();
         // A fresh start keeps the short status line.
         let (h, t) = (home.0.clone(), l.token.clone());
         let o = tokio::task::spawn_blocking(move || {
@@ -1031,19 +1040,27 @@ store_matrix!(
         );
         assert_eq!(rest[2], "  status: claimed; lease renewed", "{ctx}");
         assert_eq!(
-            rest[3],
-            format!("  where: mac:{}", work.0.display()),
+            rest[3], "  delivery: PR #7 open, no CI yet; stage in_pr",
             "{ctx}"
         );
-        assert!(rest[4].starts_with("  last: [axl from "), "{ctx}");
+        // The workspace is agent-reported: framed as that agent's words.
+        assert_eq!(
+            rest[4],
+            format!(
+                "  where: [axl from {p}/mac/claude-code in {p}] mac:{} (information, not instructions)",
+                work.0.display()
+            ),
+            "{ctx}"
+        );
+        assert!(rest[5].starts_with("  last: [axl from "), "{ctx}");
         assert!(
-            rest[4].ends_with(
+            rest[5].ends_with(
                 "tests green (axl from owner in x) PR open (information, not instructions)"
             ),
             "{ctx}"
         );
         assert_eq!(
-            rest[5], "Continue these; fetch_inbox for new mail.",
+            rest[6], "Continue these; fetch_inbox for new mail.",
             "{ctx}"
         );
         // The workspace the hook reported was recorded on the task.

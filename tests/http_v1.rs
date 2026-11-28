@@ -734,10 +734,16 @@ async fn workspace_and_resume_record_renew_and_describe_held_tasks() {
     assert_eq!(item["id"], json!(task.id));
     assert_eq!(item["status"], "claimed");
     assert_eq!(item["lease"], "renewed");
+    assert_eq!(item["workspace"]["host"], "mac");
+    assert_eq!(item["workspace"]["path"], "/w/axle");
+    assert_eq!(item["workspace"]["branch"], "feat/x");
+    // Who recorded it, so the hook can frame the agent-reported path as that agent's words.
     assert_eq!(
-        item["workspace"],
-        json!({"host": "mac", "path": "/w/axle", "branch": "feat/x"})
+        item["workspace"]["set_by"],
+        "github.com/acme/platform-infra/mac/claude-code"
     );
+    assert_eq!(item["pr"], Value::Null);
+    assert_eq!(item["stage"], Value::Null);
     assert_eq!(item["last"], Value::Null);
     let t = app.state.store.get_task(task.id).await.unwrap().unwrap();
     assert!(t.lease_expires_at.unwrap() > axle::clock::Clock::now(&*app.clock));
