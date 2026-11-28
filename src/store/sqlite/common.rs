@@ -1,0 +1,1106 @@
+//! Helpers more than one area uses: row mappers, column macros, the `live_*` guards, event recording and the shared transition and insert paths.
+
+use std::str::FromStr;
+use std::sync::LazyLock;
+
+use sqlx::sqlite::SqliteRow;
+use sqlx::{Row, SqliteConnection};
+use time::{Duration as TimeDuration, OffsetDateTime};
+
+use crate::delivery::stages::{ChildState, STAGE_RANK_SQL};
+use crate::domain::{
+    Actor, Address, Agent, AgentId, BlockDetail, DeliveryStage, Eligibility, Message,
+    ProjectDelivery, ProjectId, Session, Task, TaskEvent, TaskId, TaskPr, TaskStatus, TokenId,
+    WaitingOn,
+};
+use crate::store::{
+    LeaseUpdate, ParentMove, ParentState, ParentStep, StoreError, StoreResult, TransitionRequest,
+    Transitioned, UnblockRule, Unblocked, block_previous_payload, child_event,
+    children_complete_event, closes_child, options_to, parent_move_event, push_moved,
+    recompute_parent, send_time_recipient, stages_from_json, stages_to_json, unblocked_records,
+};
+
+/// Write transactions take the write lock up front, so a read-then-update inside one is
+/// serialised against every other writer (and waits on `busy_timeout` instead of failing
+/// with a lock-upgrade error).
+pub(super) const BEGIN_WRITE: &str = "BEGIN IMMEDIATE";
+
+/// Fixed-width timestamp text: `2026-11-27T09:00:00.000000Z`.
+pub(super) mod ts {
+    use time::format_description::well_known::Rfc3339;
+    use time::macros::format_description;
+    use time::{OffsetDateTime, UtcOffset};
+
+    use crate::store::StoreError;
+
+    pub fn enc(t: OffsetDateTime) -> String {
+        t.to_offset(UtcOffset::UTC)
+            .format(format_description!(
+                "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:6]Z"
+            ))
+            .expect("timestamp formats")
+    }
+
+    pub fn dec(s: &str) -> Result<OffsetDateTime, StoreError> {
+        OffsetDateTime::parse(s, &Rfc3339).map_err(|e| StoreError::Corrupt(format!("{s}: {e}")))
+    }
+}
+
+pub(super) fn uuid_of<T: From<uuid::Uuid>>(s: &str) -> StoreResult<T> {
+    uuid::Uuid::parse_str(s)
+        .map(T::from)
+        .map_err(|e| StoreError::Corrupt(format!("{s}: {e}")))
+}
+
+pub(super) fn opt_uuid<T: From<uuid::Uuid>>(row: &SqliteRow, col: &str) -> StoreResult<Option<T>> {
+    let v: Option<&str> = row.try_get(col)?;
+    v.map(uuid_of).transpose()
+}
+
+pub(super) fn parse_text<T: FromStr<Err = String>>(s: &str) -> StoreResult<T> {
+    s.parse().map_err(StoreError::Corrupt)
+}
+
+/// The project `id` now is: itself, or the project a merge folded it into.
+pub(super) async fn live_project(
+    c: &mut SqliteConnection,
+    id: ProjectId,
+) -> StoreResult<ProjectId> {
+    let live: String =
+        sqlx::query_scalar("SELECT COALESCE((SELECT merged_into FROM projects WHERE id = ?1), ?1)")
+            .bind(id.to_string())
+            .fetch_one(&mut *c)
+            .await?;
+    uuid_of(&live)
+}
+
+/// The agent `id` now is: itself, or the agent a merge folded it into.
+pub(super) async fn live_agent(c: &mut SqliteConnection, id: AgentId) -> StoreResult<AgentId> {
+    let live: String =
+        sqlx::query_scalar("SELECT COALESCE((SELECT merged_into FROM agents WHERE id = ?1), ?1)")
+            .bind(id.to_string())
+            .fetch_one(&mut *c)
+            .await?;
+    uuid_of(&live)
+}
+
+pub(super) async fn live_actor(c: &mut SqliteConnection, actor: Actor) -> StoreResult<Actor> {
+    Ok(match actor {
+        Actor::Agent(a, s) => Actor::Agent(live_agent(c, a).await?, s),
+        Actor::Human => Actor::Human,
+    })
+}
+
+/// `task` with every project and agent id it stores resolved (see `merge_project`'s rule):
+/// its project, its creator, and the projects of its request chain.
+pub(super) async fn live_task(c: &mut SqliteConnection, task: &Task) -> StoreResult<Task> {
+    let mut live = task.clone();
+    live.project_id = live_project(c, task.project_id).await?;
+    live.created_by = live_actor(c, task.created_by).await?;
+    for p in &mut live.request_chain {
+        *p = live_project(c, *p).await?;
+    }
+    Ok(live)
+}
+
+/// `m` with every project and agent id it stores resolved (see `merge_project`'s rule).
+pub(super) async fn live_message(c: &mut SqliteConnection, m: &Message) -> StoreResult<Message> {
+    let mut m = m.clone();
+    if let Some(p) = m.project_id {
+        m.project_id = Some(live_project(c, p).await?);
+    }
+    m.to = match m.to {
+        Address::Project(p) => Address::Project(live_project(c, p).await?),
+        Address::Agent(a) => Address::Agent(live_agent(c, a).await?),
+        other => other,
+    };
+    m.from = live_actor(c, m.from).await?;
+    Ok(m)
+}
+
+/// Reads agent columns, optionally prefixed (`a_id`, ...) for joined rows.
+pub(super) fn agent_from(row: &SqliteRow, p: &str) -> StoreResult<Agent> {
+    let project: Option<&str> = row.try_get(format!("{p}project_id").as_str())?;
+    Ok(Agent {
+        id: uuid_of(row.try_get(format!("{p}id").as_str())?)?,
+        project_id: project.map(uuid_of).transpose()?,
+        host: row.try_get(format!("{p}host").as_str())?,
+        harness: row.try_get(format!("{p}harness").as_str())?,
+        created_at: ts::dec(row.try_get(format!("{p}created_at").as_str())?)?,
+    })
+}
+
+pub(super) fn opt_ts(row: &SqliteRow, col: &str) -> StoreResult<Option<OffsetDateTime>> {
+    let text: Option<&str> = row.try_get(col)?;
+    text.map(ts::dec).transpose()
+}
+
+pub(super) fn session_from(row: &SqliteRow) -> StoreResult<Session> {
+    Ok(Session {
+        id: uuid_of(row.try_get("id")?)?,
+        agent_id: uuid_of(row.try_get("agent_id")?)?,
+        token_id: uuid_of(row.try_get("token_id")?)?,
+        started_at: ts::dec(row.try_get("started_at")?)?,
+        last_heartbeat_at: ts::dec(row.try_get("last_heartbeat_at")?)?,
+        last_tool_call_at: ts::dec(row.try_get("last_tool_call_at")?)?,
+        turn_state: parse_text(row.try_get("turn_state")?)?,
+        turn_state_at: opt_ts(row, "turn_state_at")?,
+        wake_channel: parse_text(row.try_get("wake_channel")?)?,
+        wake_task_id: opt_uuid(row, "wake_task_id")?,
+        wake_until: opt_ts(row, "wake_until")?,
+        last_woken_at: opt_ts(row, "last_woken_at")?,
+        run_id: row.try_get("run_id")?,
+    })
+}
+
+/// A request chain as a JSON array of project id strings.
+pub(super) fn request_chain_json(chain: &[ProjectId]) -> String {
+    serde_json::Value::from(chain.iter().map(ToString::to_string).collect::<Vec<_>>()).to_string()
+}
+
+pub(super) fn task_from(row: &SqliteRow) -> StoreResult<Task> {
+    let lease: Option<&str> = row.try_get("lease_expires_at")?;
+    let done: Option<&str> = row.try_get("done_at")?;
+    let acked: Option<&str> = row.try_get("acked_at")?;
+    Ok(Task {
+        id: uuid_of(row.try_get("id")?)?,
+        project_id: uuid_of(row.try_get("project_id")?)?,
+        parent_id: opt_uuid(row, "parent_id")?,
+        title: row.try_get("title")?,
+        body: row.try_get("body")?,
+        status: parse_text(row.try_get("status")?)?,
+        owner_session_id: opt_uuid(row, "owner_session_id")?,
+        owner_agent_id: opt_uuid(row, "owner_agent_id")?,
+        lease_expires_at: lease.map(ts::dec).transpose()?,
+        lease_epoch: row.try_get("lease_epoch")?,
+        lease_ttl: row
+            .try_get::<Option<i64>, _>("lease_ttl_secs")?
+            .map(TimeDuration::seconds),
+        eligibility: Eligibility {
+            harness: row.try_get("eligible_harness")?,
+            host: row.try_get("eligible_host")?,
+        },
+        created_by: Actor::from_ids(
+            opt_uuid(row, "created_by_agent_id")?,
+            opt_uuid(row, "created_by_session_id")?,
+        ),
+        created_at: ts::dec(row.try_get("created_at")?)?,
+        updated_at: ts::dec(row.try_get("updated_at")?)?,
+        done_at: done.map(ts::dec).transpose()?,
+        acked_at: acked.map(ts::dec).transpose()?,
+        version: row.try_get("version")?,
+        requires_plan: row.try_get("requires_plan")?,
+        plan_state: parse_text(row.try_get("plan_state")?)?,
+        block: block_from(row)?,
+        delivery_stage: row
+            .try_get::<Option<String>, _>("delivery_stage")?
+            .map(|s| parse_text(&s))
+            .transpose()?,
+        sanctioned: row.try_get("sanctioned")?,
+        request_depth: u32::try_from(row.try_get::<i64, _>("request_depth")?)
+            .map_err(|e| StoreError::Corrupt(format!("request_depth: {e}")))?,
+        origin_task_id: opt_uuid(row, "origin_task_id")?,
+        request_chain: {
+            let chain: Vec<String> = serde_json::from_str(row.try_get("request_chain")?)
+                .map_err(|e| StoreError::Corrupt(format!("request_chain: {e}")))?;
+            chain
+                .iter()
+                .map(|id| uuid_of(id))
+                .collect::<StoreResult<_>>()?
+        },
+        request_dedupe_key: row.try_get("request_dedupe_key")?,
+    })
+}
+
+pub(super) fn block_from(row: &SqliteRow) -> StoreResult<Option<BlockDetail>> {
+    let Some(reason) = row.try_get::<Option<String>, _>("block_reason")? else {
+        return Ok(None);
+    };
+    let since: Option<&str> = row.try_get("blocked_at")?;
+    Ok(Some(BlockDetail {
+        reason,
+        since: since.map(ts::dec).transpose()?,
+        waiting_on: WaitingOn::from_columns(
+            row.try_get("waiting_kind")?,
+            opt_uuid(row, "waiting_task_id")?,
+            row.try_get("waiting_text")?,
+        ),
+        unblock: row.try_get("unblock_text")?,
+    }))
+}
+
+/// The columns `delivery_from` reads.
+macro_rules! delivery_cols {
+    () => {
+        "project_id, stages, repo, github_enabled, release_source, tag_pattern, deploy_source,
+         required_environment, updated_at"
+    };
+}
+
+pub(super) fn delivery_from(row: &SqliteRow) -> StoreResult<ProjectDelivery> {
+    Ok(ProjectDelivery {
+        project_id: uuid_of(row.try_get("project_id")?)?,
+        stages: stages_from_json(row.try_get("stages")?)?,
+        repo: row.try_get("repo")?,
+        github_enabled: row.try_get("github_enabled")?,
+        release_source: parse_text(row.try_get("release_source")?)?,
+        tag_pattern: row.try_get("tag_pattern")?,
+        deploy_source: parse_text(row.try_get("deploy_source")?)?,
+        required_environment: row.try_get("required_environment")?,
+        updated_at: ts::dec(row.try_get("updated_at")?)?,
+    })
+}
+
+/// Writes the project's delivery settings row (insert or replace).
+pub(super) async fn upsert_delivery(
+    c: &mut SqliteConnection,
+    d: &ProjectDelivery,
+) -> StoreResult<()> {
+    sqlx::query(
+        "INSERT INTO project_delivery
+             (project_id, stages, repo, github_enabled, release_source, tag_pattern,
+              deploy_source, required_environment, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (project_id) DO UPDATE
+            SET stages = excluded.stages, repo = excluded.repo,
+                github_enabled = excluded.github_enabled,
+                release_source = excluded.release_source,
+                tag_pattern = excluded.tag_pattern,
+                deploy_source = excluded.deploy_source,
+                required_environment = excluded.required_environment,
+                updated_at = excluded.updated_at",
+    )
+    .bind(d.project_id.to_string())
+    .bind(stages_to_json(&d.stages))
+    .bind(&d.repo)
+    .bind(d.github_enabled)
+    .bind(d.release_source.as_str())
+    .bind(&d.tag_pattern)
+    .bind(d.deploy_source.as_str())
+    .bind(&d.required_environment)
+    .bind(ts::enc(d.updated_at))
+    .execute(&mut *c)
+    .await?;
+    Ok(())
+}
+
+/// A row's `delivery_stage`.
+pub(super) fn opt_stage(row: &SqliteRow) -> StoreResult<Option<DeliveryStage>> {
+    row.try_get::<Option<&str>, _>("delivery_stage")?
+        .map(parse_text)
+        .transpose()
+}
+
+/// Task columns as a literal, so queries stay static SQL.
+macro_rules! task_cols {
+    () => {
+        "id, project_id, parent_id, title, body, status, owner_session_id, owner_agent_id,
+         lease_expires_at, lease_epoch, lease_ttl_secs, eligible_harness, eligible_host,
+         created_by_agent_id, created_by_session_id, created_at, updated_at, version,
+         requires_plan, plan_state, done_at, acked_at, block_reason, blocked_at, waiting_kind,
+         waiting_task_id, waiting_text, unblock_text, sanctioned, request_depth,
+         origin_task_id, request_chain, request_dedupe_key, delivery_stage"
+    };
+}
+
+/// `SET` assignments that empty a task's block detail (a literal, so queries stay static).
+macro_rules! clear_block {
+    () => {
+        "block_reason = NULL, blocked_at = NULL, waiting_kind = NULL, waiting_task_id = NULL,
+         waiting_text = NULL, unblock_text = NULL"
+    };
+}
+
+pub(super) async fn insert_event(
+    conn: &mut SqliteConnection,
+    event: &TaskEvent,
+    token: Option<TokenId>,
+) -> StoreResult<()> {
+    let (agent, session) = live_actor(&mut *conn, event.actor).await?.ids();
+    sqlx::query(
+        "INSERT INTO task_events
+             (id, task_id, kind, actor_agent_id, actor_session_id, token_id, note, payload,
+              created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(event.id.to_string())
+    .bind(event.task_id.to_string())
+    .bind(event.kind.as_str())
+    .bind(agent.map(|a| a.to_string()))
+    .bind(session.map(|s| s.to_string()))
+    .bind(token.map(|t| t.to_string()))
+    .bind(&event.note)
+    .bind(event.payload.as_ref().map(|p| p.to_string()))
+    .bind(ts::enc(event.at))
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Appends `event` to the task's history, then runs the parent rule up the tree (see
+/// `parent_step`). Runs inside the write transaction of the task's change. Returns the task
+/// on which this change recorded `children_complete` (it closed that task's last open
+/// child): the parent, or an ancestor the parent rule finished its way up to.
+pub(super) async fn record_event(
+    conn: &mut SqliteConnection,
+    task: &Task,
+    event: &TaskEvent,
+    token: Option<TokenId>,
+) -> StoreResult<Option<TaskId>> {
+    record_event_into(conn, task, event, token, &mut Vec::new()).await
+}
+
+/// `record_event`, adding to `moved` every ancestor the parent rule changed. A parent the
+/// rule moved records its own event, which runs the rule for the grandparent in turn.
+pub(super) async fn record_event_into(
+    conn: &mut SqliteConnection,
+    task: &Task,
+    event: &TaskEvent,
+    token: Option<TokenId>,
+    moved: &mut Vec<Task>,
+) -> StoreResult<Option<TaskId>> {
+    insert_event(conn, event, token).await?;
+    let (mut child, mut source) = (task.clone(), event.clone());
+    while let Some(parent) = child.parent_id {
+        match parent_step(conn, &child, parent, &source, token).await? {
+            ParentStep::Unchanged => break,
+            ParentStep::ChildrenComplete(updated) => {
+                if let Some(p) = updated {
+                    push_moved(moved, p);
+                }
+                return Ok(Some(parent));
+            }
+            ParentStep::Moved(p, ev) => {
+                insert_event(conn, &ev, token).await?;
+                push_moved(moved, p.clone());
+                (child, source) = (p, ev);
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The parent rule for one change (`source`) of `child`: bubbles the event into the parent's
+/// thread; a `delivering` parent then follows its children (`recompute_parent`: forward to
+/// the minimum stage, or `done`); otherwise the last child closing records
+/// `children_complete` and moves a `claimed` parent to `review`. Under the write lock.
+pub(super) async fn parent_step(
+    conn: &mut SqliteConnection,
+    child: &Task,
+    parent: TaskId,
+    source: &TaskEvent,
+    token: Option<TokenId>,
+) -> StoreResult<ParentStep> {
+    let Some(row) =
+        sqlx::query("SELECT status, delivery_stage, project_id FROM tasks WHERE id = ?")
+            .bind(parent.to_string())
+            .fetch_optional(&mut *conn)
+            .await?
+    else {
+        return Ok(ParentStep::Unchanged);
+    };
+    if let Some(bubbled) = child_event(child, parent, source) {
+        insert_event(conn, &bubbled, token).await?;
+    }
+    let status: TaskStatus = parse_text(row.try_get("status")?)?;
+    if status == TaskStatus::Delivering {
+        let project = uuid_of(row.try_get("project_id")?)?;
+        let moved = follow_children(conn, parent, project, opt_stage(&row)?, source).await?;
+        return Ok(match moved {
+            Some((p, ev)) => ParentStep::Moved(p, ev),
+            None => ParentStep::Unchanged,
+        });
+    }
+    if !closes_child(source) {
+        return Ok(ParentStep::Unchanged);
+    }
+    let open: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM tasks WHERE parent_id = ? AND status NOT IN ('done', 'cancelled')",
+    )
+    .bind(parent.to_string())
+    .fetch_one(&mut *conn)
+    .await?;
+    if open > 0 {
+        return Ok(ParentStep::Unchanged);
+    }
+    let updated = match status {
+        // Never a `done` row, so `done_at` / `acked_at` need no handling here.
+        TaskStatus::Claimed => sqlx::query(concat!(
+            "UPDATE tasks SET status = 'review', lease_expires_at = NULL,
+                    version = version + 1, updated_at = ?
+              WHERE id = ?
+              RETURNING ",
+            task_cols!()
+        ))
+        .bind(ts::enc(source.at))
+        .bind(parent.to_string())
+        .fetch_optional(&mut *conn)
+        .await?
+        .as_ref()
+        .map(task_from)
+        .transpose()?,
+        TaskStatus::Open | TaskStatus::Planning | TaskStatus::Blocked | TaskStatus::Review => None,
+        _ => return Ok(ParentStep::Unchanged),
+    };
+    insert_event(conn, &children_complete_event(parent, source), token).await?;
+    Ok(ParentStep::ChildrenComplete(updated))
+}
+
+/// `recompute_parent` applied to the `delivering` task `parent` (shown at `stage`), for the
+/// change `source`: the row as moved and the event recording the move (not yet appended),
+/// or `None` when it stays. The own stage is read from `task_stages` (see `ParentState`).
+pub(super) async fn follow_children(
+    conn: &mut SqliteConnection,
+    parent: TaskId,
+    project: ProjectId,
+    stage: Option<DeliveryStage>,
+    source: &TaskEvent,
+) -> StoreResult<Option<(Task, TaskEvent)>> {
+    let has_pr = pr_of(conn, parent).await?.is_some();
+    let state = ParentState {
+        stage,
+        has_pr,
+        own: own_stage(conn, parent).await?,
+    };
+    let stages = project_stages(conn, project).await?;
+    let children = child_states(conn, parent).await?;
+    let Some(change) = recompute_parent(&stages, &state, &children) else {
+        return Ok(None);
+    };
+    let query = match change {
+        ParentMove::Done => sqlx::query(concat!(
+            "UPDATE tasks
+                SET status = 'done', done_at = ?1, version = version + 1, updated_at = ?1
+              WHERE id = ?2 AND status = 'delivering'
+              RETURNING ",
+            task_cols!()
+        ))
+        .bind(ts::enc(source.at))
+        .bind(parent.to_string()),
+        ParentMove::Stage(stage) => sqlx::query(PARENT_STAGE_SQL.as_str())
+            .bind(ts::enc(source.at))
+            .bind(parent.to_string())
+            .bind(stage.as_str())
+            .bind(i64::from(stage.rank())),
+    };
+    let updated = query
+        .fetch_optional(&mut *conn)
+        .await?
+        .as_ref()
+        .map(task_from)
+        .transpose()?;
+    Ok(updated.map(|p| (p, parent_move_event(parent, change, source))))
+}
+
+/// The parent rule's forward-only stage move. Binds: at, id, stage, stage rank.
+pub(super) static PARENT_STAGE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "UPDATE tasks SET delivery_stage = ?3, version = version + 1, updated_at = ?1
+          WHERE id = ?2 AND status = 'delivering' AND {STAGE_RANK_SQL} < ?4
+          RETURNING {}",
+        task_cols!()
+    )
+});
+
+/// The furthest stage the task's own PR reached (its `task_stages` rows).
+pub(super) async fn own_stage(
+    conn: &mut SqliteConnection,
+    task: TaskId,
+) -> StoreResult<Option<DeliveryStage>> {
+    let rows: Vec<String> = sqlx::query_scalar("SELECT stage FROM task_stages WHERE task_id = ?")
+        .bind(task.to_string())
+        .fetch_all(&mut *conn)
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|s| parse_text::<DeliveryStage>(s))
+        .collect::<StoreResult<Vec<_>>>()?
+        .into_iter()
+        .max())
+}
+
+/// The project's enabled stages (none without a settings row).
+pub(super) async fn project_stages(
+    conn: &mut SqliteConnection,
+    project: ProjectId,
+) -> StoreResult<Vec<DeliveryStage>> {
+    let stages: Option<String> =
+        sqlx::query_scalar("SELECT stages FROM project_delivery WHERE project_id = ?")
+            .bind(project.to_string())
+            .fetch_optional(&mut *conn)
+            .await?;
+    stages.map_or(Ok(Vec::new()), |s| stages_from_json(&s))
+}
+
+/// What the parent rule needs of each child of `parent`.
+pub(super) async fn child_states(
+    conn: &mut SqliteConnection,
+    parent: TaskId,
+) -> StoreResult<Vec<ChildState>> {
+    sqlx::query("SELECT status, delivery_stage FROM tasks WHERE parent_id = ?")
+        .bind(parent.to_string())
+        .fetch_all(&mut *conn)
+        .await?
+        .iter()
+        .map(|c| {
+            Ok(ChildState {
+                status: parse_text(c.try_get("status")?)?,
+                stage: opt_stage(c)?,
+            })
+        })
+        .collect()
+}
+
+/// The `task_prs` columns `pr_from` reads.
+macro_rules! pr_cols {
+    () => {
+        "task_id, project_id, repo, number, url, linked_by, head_ref, base_ref, head_sha, title,
+         state, merged_at, merge_commit_sha, ci_state, ci_failing, checked_at, mergeable,
+         review_state, review_comment_cursor, review_cursor"
+    };
+}
+
+pub(super) fn pr_from(row: &SqliteRow) -> StoreResult<TaskPr> {
+    let opt_ts = |col: &str| -> StoreResult<Option<OffsetDateTime>> {
+        row.try_get::<Option<&str>, _>(col)?
+            .map(ts::dec)
+            .transpose()
+    };
+    Ok(TaskPr {
+        task_id: uuid_of(row.try_get("task_id")?)?,
+        project_id: uuid_of(row.try_get("project_id")?)?,
+        repo: row.try_get("repo")?,
+        number: row.try_get("number")?,
+        url: row.try_get("url")?,
+        linked_by: parse_text(row.try_get("linked_by")?)?,
+        head_ref: row.try_get("head_ref")?,
+        base_ref: row.try_get("base_ref")?,
+        head_sha: row.try_get("head_sha")?,
+        title: row.try_get("title")?,
+        state: parse_text(row.try_get("state")?)?,
+        merged_at: opt_ts("merged_at")?,
+        merge_commit_sha: row.try_get("merge_commit_sha")?,
+        ci_state: parse_text(row.try_get("ci_state")?)?,
+        ci_failing: serde_json::from_str(row.try_get("ci_failing")?)
+            .map_err(|e| StoreError::Corrupt(format!("ci_failing: {e}")))?,
+        checked_at: opt_ts("checked_at")?,
+        mergeable: row.try_get("mergeable")?,
+        review_state: parse_text(row.try_get("review_state")?)?,
+        review_comment_cursor: row.try_get("review_comment_cursor")?,
+        review_cursor: row.try_get("review_cursor")?,
+    })
+}
+
+pub(super) async fn pr_of(
+    conn: &mut SqliteConnection,
+    task: TaskId,
+) -> StoreResult<Option<TaskPr>> {
+    sqlx::query(concat!(
+        "SELECT ",
+        pr_cols!(),
+        " FROM task_prs WHERE task_id = ?"
+    ))
+    .bind(task.to_string())
+    .fetch_optional(&mut *conn)
+    .await?
+    .as_ref()
+    .map(pr_from)
+    .transpose()
+}
+
+pub(super) async fn task_locked(
+    conn: &mut SqliteConnection,
+    id: TaskId,
+) -> StoreResult<Option<Task>> {
+    sqlx::query(concat!("SELECT ", task_cols!(), " FROM tasks WHERE id = ?"))
+        .bind(id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?
+        .as_ref()
+        .map(task_from)
+        .transpose()
+}
+
+/// Project / task messages (alias `m`) due to `?1` (agent, or NULL for the human) that it has
+/// no row for yet: broadcasts to its home project after its cursor, and posts in threads of
+/// tasks it owns or created. Never its own mail. A row of an agent folded into `?1` counts as
+/// its row: a fold moves task ownership and creation to the survivor, and a post the folded
+/// agent already acked must not come back unread. A delivery that was separately due to the
+/// survivor is not hidden: the merge gives it its own row before the fold.
+macro_rules! pending_messages {
+    () => {
+        "m.from_agent_id IS NOT ?1
+         AND ((m.to_kind = 'project'
+               AND EXISTS (SELECT 1 FROM agent_cursors c
+                           WHERE c.agent_id = ?1 AND c.project_id = m.to_id
+                             AND m.seq > c.acked_seq))
+              OR (m.to_kind = 'task'
+                  AND EXISTS (SELECT 1 FROM tasks t
+                              WHERE t.id = m.task_id
+                                AND (t.owner_agent_id = ?1 OR t.created_by_agent_id IS ?1))))
+         AND NOT EXISTS (SELECT 1 FROM message_recipients r
+                         WHERE r.message_id = m.id AND r.recipient_session_id IS NULL
+                           AND (r.recipient_agent_id IS ?1
+                                OR r.recipient_agent_id IN
+                                   (SELECT f.id FROM agents f WHERE f.merged_into = ?1)))"
+    };
+}
+
+pub(super) async fn insert_message(
+    conn: &mut SqliteConnection,
+    m: &Message,
+    token: Option<TokenId>,
+) -> StoreResult<Message> {
+    let live = live_message(&mut *conn, m).await?;
+    let m = &live;
+    let (from_agent, from_session) = m.from.ids();
+    let (to_kind, to_id) = m.to.columns();
+    sqlx::query(
+        "INSERT INTO messages
+             (id, project_id, from_agent_id, from_session_id, token_id, to_kind, to_id, task_id,
+              subject, body, importance, reply_to, created_at, kind, options)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(m.id.to_string())
+    .bind(m.project_id.map(|p| p.to_string()))
+    .bind(from_agent.map(|a| a.to_string()))
+    .bind(from_session.map(|s| s.to_string()))
+    .bind(token.map(|t| t.to_string()))
+    .bind(to_kind)
+    .bind(to_id.map(|i| i.to_string()))
+    .bind(m.task_id.map(|t| t.to_string()))
+    .bind(&m.subject)
+    .bind(&m.body)
+    .bind(m.importance.as_str())
+    .bind(m.reply_to.map(|r| r.to_string()))
+    .bind(ts::enc(m.created_at))
+    .bind(m.kind.as_str())
+    .bind(options_to(&m.options))
+    .execute(&mut *conn)
+    .await?;
+    if let Some((agent, session)) = send_time_recipient(&m.to) {
+        sqlx::query(
+            "INSERT INTO message_recipients (message_id, recipient_agent_id, recipient_session_id)
+             VALUES (?, ?, ?)",
+        )
+        .bind(m.id.to_string())
+        .bind(agent.map(|a| a.to_string()))
+        .bind(session.map(|s| s.to_string()))
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(live)
+}
+
+pub(super) async fn materialize_for(
+    conn: &mut SqliteConnection,
+    agent: Option<&str>,
+) -> StoreResult<()> {
+    sqlx::query(concat!(
+        "INSERT INTO message_recipients (message_id, recipient_agent_id)
+         SELECT m.id, ?1 FROM messages m WHERE ",
+        pending_messages!(),
+        " ON CONFLICT DO NOTHING"
+    ))
+    .bind(agent)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Whether `task` may wait on `target` (see `BlockWrite`): the target exists and is not
+/// closed, is neither the task nor one of its ancestors, and the chain of tasks the target
+/// waits on never reaches `task`.
+pub(super) async fn wait_allowed(
+    conn: &mut SqliteConnection,
+    task: TaskId,
+    target: TaskId,
+) -> StoreResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM tasks WHERE id = ?1
+                                              AND status NOT IN ('done', 'cancelled'))
+            AND ?1 <> ?2
+            AND ?1 NOT IN (WITH RECURSIVE anc(id) AS (
+                               SELECT parent_id FROM tasks WHERE id = ?2 AND parent_id IS NOT NULL
+                               UNION
+                               SELECT t.parent_id FROM tasks t JOIN anc ON t.id = anc.id
+                                WHERE t.parent_id IS NOT NULL)
+                           SELECT id FROM anc)
+            AND ?2 NOT IN (WITH RECURSIVE chain(id) AS (
+                               SELECT ?1
+                               UNION
+                               SELECT t.waiting_task_id FROM tasks t JOIN chain ON t.id = chain.id
+                                WHERE t.status = 'blocked' AND t.waiting_kind = 'task'
+                                  AND t.waiting_task_id IS NOT NULL)
+                           SELECT id FROM chain)",
+    )
+    .bind(target.to_string())
+    .bind(task.to_string())
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
+/// `done` just became done: applies `rule` to every blocked task waiting on it.
+pub(super) async fn unblock_waiting(
+    conn: &mut SqliteConnection,
+    done: &Task,
+    now: OffsetDateTime,
+    actor: Actor,
+    token: Option<TokenId>,
+    rule: UnblockRule,
+) -> StoreResult<Vec<Unblocked>> {
+    let waiting: Vec<Task> = sqlx::query(concat!(
+        "SELECT ",
+        task_cols!(),
+        " FROM tasks
+         WHERE status = 'blocked' AND waiting_kind = 'task' AND waiting_task_id = ?
+         ORDER BY created_at, id"
+    ))
+    .bind(done.id.to_string())
+    .fetch_all(&mut *conn)
+    .await?
+    .iter()
+    .map(task_from)
+    .collect::<StoreResult<_>>()?;
+    let at = ts::enc(now);
+    let mut out = Vec::with_capacity(waiting.len());
+    for dep in waiting {
+        let live: bool = match dep.owner_session_id {
+            Some(s) => {
+                sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM sessions
+                                     WHERE id = ? AND last_heartbeat_at >= ?)",
+                )
+                .bind(s.to_string())
+                .bind(ts::enc(rule.live_since))
+                .fetch_one(&mut *conn)
+                .await?
+            }
+            None => false,
+        };
+        let row = if live {
+            sqlx::query(concat!(
+                "UPDATE tasks SET status = 'claimed', lease_expires_at = ?, ",
+                clear_block!(),
+                ", version = version + 1, updated_at = ?
+                 WHERE id = ? AND status = 'blocked' RETURNING ",
+                task_cols!()
+            ))
+            .bind(ts::enc(now + dep.lease_ttl.unwrap_or(rule.default_ttl)))
+            .bind(&at)
+            .bind(dep.id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?
+        } else {
+            sqlx::query(concat!(
+                "UPDATE tasks SET status = 'open', owner_session_id = NULL, owner_agent_id = NULL,
+                        lease_expires_at = NULL, plan_state = 'none', ",
+                clear_block!(),
+                ", version = version + 1, updated_at = ?
+                 WHERE id = ? AND status = 'blocked' RETURNING ",
+                task_cols!()
+            ))
+            .bind(&at)
+            .bind(dep.id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?
+        };
+        let Some(row) = row else { continue };
+        let task = task_from(&row)?;
+        let (event, note) = unblocked_records(&task, done, !live, actor, now);
+        record_event(conn, &task, &event, token).await?;
+        insert_message(conn, &note, token).await?;
+        out.push(Unblocked { task, note });
+    }
+    Ok(out)
+}
+
+/// Applies `rule` (when given) to the waiting tasks of each task in `tasks` that is `done`:
+/// the tasks one write made `done` (the task itself, the `delivering` parents it finished).
+pub(super) async fn unblock_done(
+    conn: &mut SqliteConnection,
+    tasks: &[Task],
+    now: OffsetDateTime,
+    actor: Actor,
+    token: Option<TokenId>,
+    rule: Option<UnblockRule>,
+) -> StoreResult<Vec<Unblocked>> {
+    let Some(rule) = rule else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for done in tasks.iter().filter(|t| t.status == TaskStatus::Done) {
+        out.extend(unblock_waiting(&mut *conn, done, now, actor, token, rule).await?);
+    }
+    Ok(out)
+}
+
+/// Session columns (alias `s`) as a literal, so queries stay static SQL.
+macro_rules! session_cols {
+    () => {
+        "s.id, s.agent_id, s.token_id, s.started_at, s.last_heartbeat_at, s.last_tool_call_at,
+         s.turn_state, s.turn_state_at, s.wake_channel, s.wake_task_id, s.wake_until,
+         s.last_woken_at, s.run_id"
+    };
+}
+
+/// The guarded state change behind `Store::transition_task`, inside the caller's
+/// transaction (which commits it, also when the guard did not match).
+pub(super) async fn transition_in(
+    conn: &mut SqliteConnection,
+    req: &TransitionRequest,
+    stage: Option<DeliveryStage>,
+) -> StoreResult<Option<Transitioned>> {
+    let from = format!(
+        ",{},",
+        req.from
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let (keep_lease, lease) = match req.lease {
+        LeaseUpdate::Keep => (true, None),
+        LeaseUpdate::Clear => (false, None),
+        LeaseUpdate::Set(t) => (false, Some(ts::enc(t))),
+    };
+    let owner = req.owner.map(|s| s.to_string());
+    let plan_from = req.plan_from.as_ref().map(|states| {
+        format!(
+            ",{},",
+            states
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    });
+    let block = req.block.clone().unwrap_or_default();
+    let set_waiting = block.waiting_on.is_some();
+    let waiting = block.waiting_on.as_ref();
+    if let Some(target) = waiting.and_then(|w| w.task())
+        && !wait_allowed(conn, req.task, target).await?
+    {
+        return Ok(None);
+    }
+    // The values an update replaces, read under the write lock.
+    let mut event = req.event.clone();
+    if block.record_previous {
+        let previous = sqlx::query(concat!("SELECT ", task_cols!(), " FROM tasks WHERE id = ?"))
+            .bind(req.task.to_string())
+            .fetch_optional(&mut *conn)
+            .await?
+            .as_ref()
+            .map(task_from)
+            .transpose()?
+            .and_then(|t| t.block);
+        event.payload = Some(block_previous_payload(
+            event.payload.as_ref(),
+            previous.as_ref(),
+        ));
+    }
+    let to = req.to.map(|s| s.as_str());
+    let updated = sqlx::query(concat!(
+        "UPDATE tasks
+            SET status = COALESCE(?, status),
+                plan_state = COALESCE(?, plan_state),
+                sanctioned = COALESCE(?, sanctioned),
+                lease_expires_at = CASE WHEN ? THEN lease_expires_at ELSE ? END,
+                owner_session_id = CASE WHEN ? THEN NULL ELSE owner_session_id END,
+                owner_agent_id = CASE WHEN ? THEN NULL ELSE owner_agent_id END,
+                done_at = CASE WHEN COALESCE(?, status) = 'done' AND status <> 'done' THEN ?
+                               WHEN COALESCE(?, status) = 'done' THEN done_at
+                               ELSE NULL END,
+                acked_at = CASE WHEN COALESCE(?, status) = 'done' THEN acked_at
+                                ELSE NULL END,
+                block_reason = CASE WHEN COALESCE(?, status) <> 'blocked' THEN NULL
+                                    ELSE COALESCE(?, block_reason) END,
+                blocked_at = CASE WHEN COALESCE(?, status) <> 'blocked' THEN NULL
+                                  WHEN status <> 'blocked' THEN ?
+                                  ELSE blocked_at END,
+                waiting_kind = CASE WHEN COALESCE(?, status) <> 'blocked' THEN NULL
+                                    WHEN ? THEN ? ELSE waiting_kind END,
+                waiting_task_id = CASE WHEN COALESCE(?, status) <> 'blocked' THEN NULL
+                                       WHEN ? THEN ? ELSE waiting_task_id END,
+                waiting_text = CASE WHEN COALESCE(?, status) <> 'blocked' THEN NULL
+                                    WHEN ? THEN ? ELSE waiting_text END,
+                unblock_text = CASE WHEN COALESCE(?, status) <> 'blocked' THEN NULL
+                                    ELSE COALESCE(?, unblock_text) END,
+                delivery_stage = COALESCE(?, delivery_stage),
+                version = version + 1, updated_at = ?
+          WHERE id = ?
+            AND instr(?, ',' || status || ',') > 0
+            AND (? IS NULL OR instr(?, ',' || plan_state || ',') > 0)
+            AND (? IS NULL OR owner_session_id = ?)
+            AND (? IS NULL
+                 OR ? = (SELECT p.id FROM messages p
+                          WHERE p.task_id = tasks.id AND p.kind = 'plan'
+                          ORDER BY p.seq DESC LIMIT 1))
+            AND (? IS NULL OR version = ?)
+          RETURNING ",
+        task_cols!()
+    ))
+    .bind(req.to.map(|s| s.as_str()))
+    .bind(req.plan_to.map(|s| s.as_str()))
+    .bind(req.sanctioned)
+    .bind(keep_lease)
+    .bind(lease)
+    .bind(req.clear_owner)
+    .bind(req.clear_owner)
+    .bind(req.to.map(|s| s.as_str()))
+    .bind(ts::enc(req.now))
+    .bind(req.to.map(|s| s.as_str()))
+    .bind(req.to.map(|s| s.as_str()))
+    .bind(to)
+    .bind(&block.reason)
+    .bind(to)
+    .bind(ts::enc(req.now))
+    .bind(to)
+    .bind(set_waiting)
+    .bind(waiting.map(|w| w.kind()))
+    .bind(to)
+    .bind(set_waiting)
+    .bind(waiting.and_then(|w| w.task()).map(|t| t.to_string()))
+    .bind(to)
+    .bind(set_waiting)
+    .bind(waiting.and_then(|w| w.text()))
+    .bind(to)
+    .bind(&block.unblock)
+    .bind(stage.map(|st| st.as_str()))
+    .bind(ts::enc(req.now))
+    .bind(req.task.to_string())
+    .bind(from)
+    .bind(&plan_from)
+    .bind(&plan_from)
+    .bind(&owner)
+    .bind(&owner)
+    .bind(req.latest_plan.map(|m| m.to_string()))
+    .bind(req.latest_plan.map(|m| m.to_string()))
+    .bind(req.version)
+    .bind(req.version)
+    .fetch_optional(&mut *conn)
+    .await?
+    .as_ref()
+    .map(task_from)
+    .transpose()?;
+    let Some(task) = updated else {
+        return Ok(None);
+    };
+    let mut moved = Vec::new();
+    let children_complete = record_event_into(conn, &task, &event, req.token, &mut moved).await?;
+    if req.archive_plans {
+        sqlx::query(
+            "UPDATE message_recipients
+                SET acked_at = ?1, delivered_at = COALESCE(delivered_at, ?1)
+              WHERE recipient_agent_id IS NULL AND recipient_session_id IS NULL
+                AND acked_at IS NULL
+                AND message_id IN (SELECT id FROM messages
+                                    WHERE task_id = ?2 AND kind = 'plan')",
+        )
+        .bind(ts::enc(req.now))
+        .bind(req.task.to_string())
+        .execute(&mut *conn)
+        .await?;
+    }
+    if let Some(message) = &req.message {
+        insert_message(conn, message, req.token).await?;
+    }
+    // The task itself only when this transition finished it; then any `delivering` ancestor
+    // the parent rule finished.
+    let mut finished = Vec::new();
+    if req.to == Some(TaskStatus::Done) && task.status == TaskStatus::Done {
+        finished.push(task.clone());
+    }
+    finished.extend(moved.iter().cloned());
+    let unblocked = unblock_done(
+        conn,
+        &finished,
+        req.now,
+        req.event.actor,
+        req.token,
+        req.unblock,
+    )
+    .await?;
+    Ok(Some(Transitioned {
+        task,
+        children_complete,
+        unblocked,
+        ancestors: moved,
+    }))
+}
+
+/// Inserts the `tasks` row of `task` as given (ids already resolved through merges).
+pub(super) async fn insert_task_row(
+    tx: &mut SqliteConnection,
+    task: &Task,
+    token: Option<TokenId>,
+) -> StoreResult<()> {
+    let (by_agent, by_session) = task.created_by.ids();
+    sqlx::query(
+        "INSERT INTO tasks
+             (id, project_id, parent_id, title, body, status, owner_session_id,
+              owner_agent_id, lease_expires_at, lease_epoch, lease_ttl_secs,
+              eligible_harness, eligible_host, created_by_agent_id, created_by_session_id,
+              token_id, created_at, updated_at, version, requires_plan, plan_state,
+              sanctioned, request_depth, origin_task_id, request_chain,
+              request_dedupe_key, delivery_stage)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                 ?, ?)",
+    )
+    .bind(task.id.to_string())
+    .bind(task.project_id.to_string())
+    .bind(task.parent_id.map(|p| p.to_string()))
+    .bind(&task.title)
+    .bind(&task.body)
+    .bind(task.status.as_str())
+    .bind(task.owner_session_id.map(|s| s.to_string()))
+    .bind(task.owner_agent_id.map(|a| a.to_string()))
+    .bind(task.lease_expires_at.map(ts::enc))
+    .bind(task.lease_epoch)
+    .bind(task.lease_ttl.map(|d| d.whole_seconds()))
+    .bind(&task.eligibility.harness)
+    .bind(&task.eligibility.host)
+    .bind(by_agent.map(|a| a.to_string()))
+    .bind(by_session.map(|s| s.to_string()))
+    .bind(token.map(|t| t.to_string()))
+    .bind(ts::enc(task.created_at))
+    .bind(ts::enc(task.updated_at))
+    .bind(task.version)
+    .bind(task.requires_plan)
+    .bind(task.plan_state.as_str())
+    .bind(task.sanctioned)
+    .bind(i64::from(task.request_depth))
+    .bind(task.origin_task_id.map(|t| t.to_string()))
+    .bind(request_chain_json(&task.request_chain))
+    .bind(&task.request_dedupe_key)
+    .bind(task.delivery_stage.map(|s| s.as_str()))
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+/// Writes a new task's rows (the task, its extra projects, its first event and message)
+/// inside the caller's transaction.
+pub(super) async fn write_task_rows(
+    tx: &mut SqliteConnection,
+    task: &Task,
+    extra_projects: &[ProjectId],
+    token: Option<TokenId>,
+    event: &TaskEvent,
+    first_message: &Message,
+) -> StoreResult<()> {
+    insert_task_row(&mut *tx, task, token).await?;
+    for project in extra_projects {
+        sqlx::query(
+            "INSERT INTO task_projects (task_id, project_id) VALUES (?, ?)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(task.id.to_string())
+        .bind(project.to_string())
+        .execute(&mut *tx)
+        .await?;
+    }
+    insert_event(&mut *tx, event, token).await?;
+    insert_message(&mut *tx, first_message, token).await?;
+    Ok(())
+}
