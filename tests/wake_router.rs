@@ -81,6 +81,7 @@ impl Env {
                 harness: harness.into(),
                 session: SessionId::new(),
                 token: common::token(&*self.store).await,
+                folder: None,
             },
         )
         .await

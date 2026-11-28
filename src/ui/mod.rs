@@ -201,6 +201,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/projects/{id}/rename", post(actions::rename_project))
         .route("/ui/projects/{id}/wake", post(actions::set_auto_start))
         .route("/ui/settings/wake-pause", post(actions::set_wake_paused))
+        .route("/ui/projects/{id}/adopt", post(actions::adopt_project))
         .route("/ui/tokens", get(admin::tokens))
         .route("/ui/tokens/{id}/revoke", post(actions::revoke_token))
         .route("/ui/tokens/connect", post(connect::connect_machine))

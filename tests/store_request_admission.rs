@@ -39,6 +39,7 @@ async fn agent(store: &Arc<dyn Store>, clock: &TestClock, project: &str, host: &
             harness: "claude-code".into(),
             session: SessionId::new(),
             token: common::token(&**store).await,
+            folder: None,
         },
     )
     .await

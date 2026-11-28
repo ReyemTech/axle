@@ -8,6 +8,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use serde::Deserialize;
 
 use super::views::{UiError, UiResult};
+use crate::domain::Adoption;
 use crate::domain::{
     Actor, Address, Importance, LinkKind, Message, MessageId, MessageKind, ProjectId, TaskId,
     TokenId, WakeTrigger, clean_display_name,
@@ -769,7 +770,7 @@ async fn human_note(state: &AppState, project: Option<ProjectId>, body: String) 
         kind: MessageKind::System,
         options: Vec::new(),
     };
-    state.store.insert_message(&message, None).await?;
+    let message = state.store.insert_message(&message, None).await?;
     state
         .bus
         .emit(Event::MessageCreated {
@@ -856,6 +857,26 @@ pub async fn set_wake_paused(
         }
     }
     Ok(see_other("/ui/"))
+}
+
+/// "Move tasks and history to it": adopts the git remote a local project's folder now has
+/// (renames the project, or merges it into the existing one), then shows the Projects page.
+pub async fn adopt_project(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> UiResult<Response> {
+    let id: ProjectId = id
+        .parse()
+        .map_err(|_| UiError::NotFound("No such project."))?;
+    match state.adopt_project(id).await {
+        Ok(Adoption::Renamed(p) | Adoption::Merged(p)) => {
+            Ok(see_other(&format!("/ui/projects#project-{}", p.id)))
+        }
+        Err(StoreError::NotFound(_)) => Err(UiError::NotFound(
+            "No local project with a git remote to move to.",
+        )),
+        Err(e) => Err(e.into()),
+    }
 }
 
 pub async fn revoke_token(

@@ -68,6 +68,9 @@ pub enum Event {
         project_id: ProjectId,
         approved: bool,
     },
+    /// A local project was merged into `into` (adopting a git remote): its agents may now
+    /// have other ids, so subscribers re-resolve who they are.
+    ProjectMerged { from: ProjectId, into: ProjectId },
 }
 
 impl Event {
@@ -82,6 +85,7 @@ impl Event {
             Event::WakeResult { .. } => "WakeResult",
             Event::RequestCreated { .. } => "RequestCreated",
             Event::RequestDecided { .. } => "RequestDecided",
+            Event::ProjectMerged { .. } => "ProjectMerged",
         }
     }
 
@@ -92,6 +96,7 @@ impl Event {
             Event::RequestCreated { project_id, .. } | Event::RequestDecided { project_id, .. } => {
                 Some(project_id)
             }
+            Event::ProjectMerged { into, .. } => Some(into),
             Event::HumanArchived { .. }
             | Event::EnrollmentChanged { .. }
             | Event::WakeRequested { .. }

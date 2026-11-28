@@ -32,6 +32,7 @@ async fn session_on(store: &Arc<dyn Store>, host: &str) -> Resolved {
             harness: "claude-code".into(),
             session: SessionId::new(),
             token: common::token(&**store).await,
+            folder: None,
         },
     )
     .await
