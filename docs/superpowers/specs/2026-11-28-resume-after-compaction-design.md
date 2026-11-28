@@ -15,7 +15,7 @@ are recorded nowhere. Separately, a plan that asks "A, B or C?" could only be an
 
 ### Workspace on every task
 
-- **Storage.** Migration `0014_task_workspace` (the number may shift when other open PRs
+- **Storage.** Migration `0013_task_workspace` (the number may shift when other open PRs
   land) adds `task_workspaces`: one row per task with `host`, `path`, `branch`, `explicit`,
   `pin_session` and `updated_at`, in both stores. A separate table keeps `tasks` (which
   SQLite rebuilds when a CHECK changes) untouched. Every change also appends a `workspace`
