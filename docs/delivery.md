@@ -212,7 +212,10 @@ the next cycle. A project without stages never causes a request.
   linked posts the reviews it already has.
 
 Thread notes reach the task's owner and creator, so the agent hears of failing CI and
-review feedback without you relaying it.
+review feedback without you relaying it. A change request or new review comments also wake
+the owner, as your own post in the thread does: its session if it is idle (or, when no
+session holds the task, one idle session of the owner's agent), within the usual wake caps.
+The wake prompt only points at the task; the reviewers' words stay in the framed note.
 
 ### Fallback match by short id
 

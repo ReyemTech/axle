@@ -284,6 +284,8 @@ pub enum WakeTrigger {
     PeerPost,
     ChildClosed,
     Queue,
+    /// GitHub review feedback on the task's PR: a change request or new review comments.
+    ReviewActivity,
 }
 
 text_enum!(WakeTrigger {
@@ -297,6 +299,7 @@ text_enum!(WakeTrigger {
     PeerPost => "peer_post",
     ChildClosed => "child_closed",
     Queue => "queue",
+    ReviewActivity => "review_activity",
 });
 
 /// How an attempt turned out. Stored as unchecked text so later plans can add outcomes.
@@ -1456,6 +1459,7 @@ mod tests {
             WakeTrigger::PeerPost,
             WakeTrigger::ChildClosed,
             WakeTrigger::Queue,
+            WakeTrigger::ReviewActivity,
         ] {
             assert_eq!(t.as_str().parse::<WakeTrigger>().unwrap(), t);
         }

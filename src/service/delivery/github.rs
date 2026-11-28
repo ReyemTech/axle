@@ -12,7 +12,7 @@ use crate::delivery::stages::implied_between;
 use crate::domain::{
     Actor, Address, CiState, DeliverySignal, DeliveryStage, HealthState, Importance, Message,
     MessageId, MessageKind, PrLinkedBy, PrState, ReviewState, SignalOutcome, SignalSource, Task,
-    TaskEventKind, TaskId, TaskPr, TaskStatus, short_id,
+    TaskEventKind, TaskId, TaskPr, TaskStatus, WakeTrigger, short_id,
 };
 use crate::events::Event;
 use crate::mcp::defuse;
@@ -463,12 +463,46 @@ impl DeliveryService {
         if applied {
             if let Some(note) = &note {
                 self.notifier().message_created(note).await;
+                self.wake_for_review(task).await;
             }
             self.notifier()
                 .changed(task, TaskEventKind::CiChanged)
                 .await;
         }
         Ok(applied)
+    }
+
+    /// After review feedback was posted into `task`'s thread: wakes the owner's session
+    /// (`ReviewActivity`, as a human post does), or, when no session holds the task, one idle
+    /// session of the owner's agent to read its inbox. The note is Axle's own, outside the
+    /// peer-wake budget; the woken agent finds the reviewers' text framed as information.
+    /// Runs after the commit: a failure is logged, never returned.
+    async fn wake_for_review(&self, task: &Task) {
+        let Some(wake) = &self.wake else {
+            return;
+        };
+        let current = match self.store.get_task(task.id).await {
+            Ok(Some(t)) => t,
+            Ok(None) => return,
+            Err(e) => {
+                eprintln!("axl: failed to wake for review on task {}: {e}", task.id);
+                return;
+            }
+        };
+        let woken = match (current.owner_session_id, current.owner_agent_id) {
+            (Some(_), _) => wake
+                .wake_owner(&current, WakeTrigger::ReviewActivity, None)
+                .await
+                .map(|_| ()),
+            (None, Some(agent)) => wake
+                .wake_agent(agent, WakeTrigger::ReviewActivity)
+                .await
+                .map(|_| ()),
+            (None, None) => Ok(()),
+        };
+        if let Err(e) = woken {
+            eprintln!("axl: failed to wake for review on task {}: {e}", task.id);
+        }
     }
 
     /// The fallback match: links each candidate task in `repo` to the one PR of `pulls`
