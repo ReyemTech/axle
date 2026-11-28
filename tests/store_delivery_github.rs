@@ -1,0 +1,492 @@
+//! Store behaviour of the GitHub source, on both backends: what is in flight, fallback
+//! candidates, PR snapshots, CI writes and notes, review cursors and source health.
+
+#[macro_use]
+mod common;
+
+use std::sync::Arc;
+
+use axle::clock::TestClock;
+use axle::domain::{
+    Actor, Address, CiState, DeliveryStage, HealthState, Importance, Message, MessageId,
+    MessageKind, PrState, Project, ProjectDelivery, ReviewState, SessionId, Task, TaskEventKind,
+    TaskId,
+};
+use axle::service::delivery::DeliveryService;
+use axle::service::identity::{IdentityInput, IdentityService, Resolved};
+use axle::service::tasks::{Caller, Completion, NewTask, TaskService};
+use axle::store::{CiWrite, PrSnapshot, ReviewWrite, Store};
+use time::macros::datetime;
+
+const T0: time::OffsetDateTime = datetime!(2026-11-28 10:00 UTC);
+const T1: time::OffsetDateTime = datetime!(2026-11-28 10:02 UTC);
+const T2: time::OffsetDateTime = datetime!(2026-11-28 10:05 UTC);
+
+struct Gx {
+    store: Arc<dyn Store>,
+    tasks: TaskService,
+    delivery: DeliveryService,
+    owner: Resolved,
+    project: Project,
+}
+
+impl Gx {
+    async fn new(store: Arc<dyn Store>, key: &str) -> Self {
+        let clock = Arc::new(TestClock::new(T0));
+        let tasks = TaskService::new(
+            store.clone(),
+            clock.clone(),
+            time::Duration::minutes(15),
+            time::Duration::hours(2),
+            time::Duration::seconds(90),
+        );
+        let delivery = DeliveryService::new(store.clone(), clock.clone());
+        let owner = IdentityService::resolve(
+            &*store,
+            &*clock,
+            IdentityInput {
+                project_key: Some(key.into()),
+                host: "mac".into(),
+                harness: "claude-code".into(),
+                session: SessionId::new(),
+                token: common::token(&*store).await,
+                folder: None,
+            },
+        )
+        .await
+        .unwrap();
+        let project = owner.project.clone().unwrap();
+        Gx {
+            store,
+            tasks,
+            delivery,
+            owner,
+            project,
+        }
+    }
+
+    async fn stages(&self, project: &Project, stages: &[DeliveryStage]) {
+        self.delivery
+            .set_stages(project, stages.to_vec())
+            .await
+            .unwrap();
+    }
+
+    async fn claimed_in(&self, project: &Project, title: &str) -> Task {
+        let t = self
+            .tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: project.id,
+                    title: title.into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        if project.id == self.project.id {
+            self.tasks.claim(&self.owner, t.id).await.unwrap();
+        }
+        t
+    }
+
+    async fn linked(&self, n: i64) -> Task {
+        let t = self.claimed_in(&self.project, &format!("t{n}")).await;
+        let repo = axle::delivery::links::repo_of_key(&self.project.key).unwrap();
+        self.delivery
+            .link_pr(
+                Caller::Human,
+                t.id,
+                &format!("https://github.com/{repo}/pull/{n}"),
+            )
+            .await
+            .unwrap()
+    }
+
+    fn snap(&self, n: i64, sha: &str) -> PrSnapshot {
+        PrSnapshot {
+            repo: "acme/web".into(),
+            number: n,
+            state: PrState::Open,
+            title: "x".repeat(300),
+            head_ref: "feat/a".into(),
+            head_sha: sha.into(),
+            base_ref: "main".into(),
+            default_branch: Some("main".into()),
+            merged_at: None,
+            merge_commit_sha: None,
+            mergeable: Some("clean".into()),
+        }
+    }
+
+    fn note(&self, task: TaskId, body: &str) -> Message {
+        Message {
+            id: MessageId::new(),
+            project_id: Some(self.project.id),
+            from: Actor::Human,
+            to: Address::Task(task),
+            subject: Some("note".into()),
+            body: body.into(),
+            importance: Importance::High,
+            task_id: Some(task),
+            reply_to: None,
+            created_at: T1,
+            kind: MessageKind::System,
+            options: Vec::new(),
+        }
+    }
+
+    async fn system_notes(&self, task: TaskId) -> usize {
+        self.store
+            .task_thread(task)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|m| m.kind == MessageKind::System)
+            .count()
+    }
+}
+
+store_matrix!(in_flight_selection, |store: Arc<dyn Store>| async move {
+    let g = Gx::new(store.clone(), "github.com/acme/web").await;
+    g.stages(&g.project, &[DeliveryStage::InPr, DeliveryStage::Merged])
+        .await;
+    let review = g.linked(1).await;
+    let cancelled = g.linked(2).await;
+    g.tasks.cancel(Caller::Human, cancelled.id).await.unwrap();
+    let delivering = g.linked(3).await;
+    g.tasks
+        .complete(
+            &g.owner,
+            delivering.id,
+            Completion {
+                summary: "done".into(),
+                ..Completion::default()
+            },
+        )
+        .await
+        .unwrap();
+    let done = g.linked(4).await;
+    g.tasks
+        .complete(&g.owner, done.id, Completion::default())
+        .await
+        .unwrap();
+    g.delivery.mark_done(done.id).await.unwrap();
+
+    // A project without stages, and one with the GitHub source off.
+    let off = store
+        .upsert_project("github.com/acme/off", "off", T0)
+        .await
+        .unwrap();
+    let plain = store
+        .upsert_project("github.com/acme/plain", "plain", T0)
+        .await
+        .unwrap();
+    let mut d = ProjectDelivery::defaults(&off, T0);
+    d.stages = vec![DeliveryStage::InPr, DeliveryStage::Merged];
+    d.github_enabled = false;
+    store.set_project_delivery(&d, None, None).await.unwrap();
+    for (p, n) in [(&off, 5), (&plain, 6)] {
+        let t = g.claimed_in(p, "elsewhere").await;
+        let repo = axle::delivery::links::repo_of_key(&p.key).unwrap();
+        g.delivery
+            .link_pr(
+                Caller::Human,
+                t.id,
+                &format!("https://github.com/{repo}/pull/{n}"),
+            )
+            .await
+            .unwrap();
+    }
+
+    let ids: Vec<TaskId> = store
+        .delivery_in_flight()
+        .await
+        .unwrap()
+        .iter()
+        .map(|f| f.task.id)
+        .collect();
+    assert!(ids.contains(&review.id));
+    assert!(ids.contains(&delivering.id));
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    let f = store.delivery_in_flight().await.unwrap();
+    assert!(f.iter().all(|f| f.pr.number.is_some()));
+    assert!(f.iter().all(|f| f.waiting_since >= T0));
+});
+
+store_matrix!(
+    fallback_candidates_shared_repo,
+    |store: Arc<dyn Store>| async move {
+        let g = Gx::new(store.clone(), "github.com/acme/mono/web").await;
+        g.stages(&g.project, &[DeliveryStage::InPr, DeliveryStage::Merged])
+            .await;
+        let api = store
+            .upsert_project("github.com/acme/mono/api", "api", T0)
+            .await
+            .unwrap();
+        let web_task = g.claimed_in(&g.project, "web").await;
+        g.claimed_in(&api, "api").await;
+        let with_pr = g.claimed_in(&g.project, "has pr").await;
+        g.delivery
+            .link_pr(
+                Caller::Human,
+                with_pr.id,
+                "https://github.com/acme/mono/pull/9",
+            )
+            .await
+            .unwrap();
+        let ids: Vec<TaskId> = store
+            .fallback_candidates("acme/mono")
+            .await
+            .unwrap()
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(ids, [web_task.id]);
+        assert!(
+            store
+                .fallback_candidates("acme/other")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+);
+
+store_matrix!(snapshot_updates_row, |store: Arc<dyn Store>| async move {
+    let g = Gx::new(store.clone(), "github.com/acme/web").await;
+    let t = g.linked(12).await;
+    assert!(
+        store
+            .update_pr_snapshot(&g.snap(99, "aa1"), T1)
+            .await
+            .unwrap()
+            .is_none(),
+        "no task holds #99"
+    );
+    let previous = store
+        .update_pr_snapshot(&g.snap(12, "aa1"), T1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(previous.head_sha, None);
+    let pr = store.task_pr(t.id).await.unwrap().unwrap();
+    assert_eq!(pr.head_sha.as_deref(), Some("aa1"));
+    assert_eq!(pr.title.as_ref().unwrap().chars().count(), 200);
+    assert_eq!(pr.mergeable.as_deref(), Some("clean"));
+    assert_eq!(pr.checked_at, Some(T1));
+
+    // The list endpoint carries no mergeable word: the stored one is kept.
+    let mut list = g.snap(12, "aa1");
+    list.mergeable = None;
+    store.update_pr_snapshot(&list, T2).await.unwrap();
+    assert_eq!(
+        store
+            .task_pr(t.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .mergeable
+            .as_deref(),
+        Some("clean")
+    );
+
+    // A new head starts with no CI word.
+    store
+        .set_ci(&CiWrite {
+            task: t.id,
+            head_sha: "aa1".into(),
+            state: CiState::Passing,
+            failing: vec![],
+            note: None,
+            now: T2,
+        })
+        .await
+        .unwrap();
+    store
+        .update_pr_snapshot(&g.snap(12, "bb2"), T2)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.task_pr(t.id).await.unwrap().unwrap().ci_state,
+        CiState::None
+    );
+});
+
+store_matrix!(
+    ci_event_only_on_word_change,
+    |store: Arc<dyn Store>| async move {
+        let g = Gx::new(store.clone(), "github.com/acme/web").await;
+        let t = g.linked(12).await;
+        store
+            .update_pr_snapshot(&g.snap(12, "aa1"), T1)
+            .await
+            .unwrap();
+        let write = |state, failing: Vec<&str>, sha: &str| CiWrite {
+            task: t.id,
+            head_sha: sha.into(),
+            state,
+            failing: failing.into_iter().map(String::from).collect(),
+            note: Some(g.note(t.id, "CI failing")),
+            now: T1,
+        };
+        let ci_events = || async {
+            store
+                .task_events(t.id)
+                .await
+                .unwrap()
+                .iter()
+                .filter(|e| e.kind == TaskEventKind::CiChanged)
+                .count()
+        };
+        // A stale head is refused.
+        assert!(
+            store
+                .set_ci(&write(CiState::Pending, vec![], "zz9"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let w = store
+            .set_ci(&write(CiState::Pending, vec![], "aa1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(w.changed && !w.noted);
+        assert_eq!(ci_events().await, 1);
+        let w = store
+            .set_ci(&write(CiState::Pending, vec![], "aa1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!w.changed);
+        assert_eq!(ci_events().await, 1);
+
+        let w = store
+            .set_ci(&write(CiState::Failing, vec!["lint"], "aa1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(w.changed && w.noted);
+        // The failing list changes, the word does not: no event, no note.
+        let w = store
+            .set_ci(&write(CiState::Failing, vec!["lint", "test"], "aa1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!w.changed && !w.noted);
+        assert_eq!(
+            store.task_pr(t.id).await.unwrap().unwrap().ci_failing,
+            ["lint", "test"]
+        );
+        store
+            .set_ci(&write(CiState::Passing, vec![], "aa1"))
+            .await
+            .unwrap();
+        let w = store
+            .set_ci(&write(CiState::Failing, vec!["lint"], "aa1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(w.changed && !w.noted, "one note per head SHA");
+        assert_eq!(ci_events().await, 4);
+        assert_eq!(g.system_notes(t.id).await, 1);
+        let last = store.task_events(t.id).await.unwrap();
+        let last = last
+            .iter()
+            .rev()
+            .find(|e| e.kind == TaskEventKind::CiChanged)
+            .unwrap();
+        let payload = last.payload.clone().unwrap();
+        assert_eq!(payload["state"], "failing");
+        assert_eq!(payload["head_sha"], "aa1");
+        assert_eq!(payload["failing"], serde_json::json!(["lint"]));
+    }
+);
+
+store_matrix!(
+    review_cursors_move_forward,
+    |store: Arc<dyn Store>| async move {
+        let g = Gx::new(store.clone(), "github.com/acme/web").await;
+        let t = g.linked(12).await;
+        let write = |state, comments: i64, reviews: i64, note: bool| ReviewWrite {
+            task: t.id,
+            number: 12,
+            review_state: state,
+            comment_cursor: comments,
+            review_cursor: reviews,
+            note: note.then(|| g.note(t.id, "review")),
+            now: T1,
+        };
+        assert!(
+            store
+                .record_review(&write(ReviewState::ChangesRequested, 5, 9, true))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .record_review(&write(ReviewState::ChangesRequested, 5, 9, true))
+                .await
+                .unwrap(),
+            "the same reviews again write nothing"
+        );
+        assert!(
+            !store
+                .record_review(&ReviewWrite {
+                    number: 13,
+                    ..write(ReviewState::Approved, 6, 9, true)
+                })
+                .await
+                .unwrap(),
+            "another PR number"
+        );
+        assert!(
+            store
+                .record_review(&write(ReviewState::Approved, 3, 1, false))
+                .await
+                .unwrap()
+        );
+        let pr = store.task_pr(t.id).await.unwrap().unwrap();
+        assert_eq!(pr.review_state, ReviewState::Approved);
+        assert_eq!((pr.review_comment_cursor, pr.review_cursor), (5, 9));
+        assert_eq!(g.system_notes(t.id).await, 1);
+    }
+);
+
+store_matrix!(health_since_kept, |store: Arc<dyn Store>| async move {
+    assert!(
+        !store
+            .set_github_health("token", HealthState::Ok, None, T0)
+            .await
+            .unwrap(),
+        "a new scope starting ok is no change"
+    );
+    assert!(
+        store
+            .set_github_health("token", HealthState::Rejected, Some(T2), T1)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .set_github_health("token", HealthState::Rejected, None, T2)
+            .await
+            .unwrap()
+    );
+    let h = store.github_health().await.unwrap();
+    assert_eq!(h.len(), 1);
+    assert_eq!(h[0].state, HealthState::Rejected);
+    assert_eq!(h[0].since, T1);
+    assert_eq!(h[0].until, None);
+    assert_eq!(h[0].last_ok_at, Some(T0));
+    assert!(
+        store
+            .set_github_health("token", HealthState::Ok, None, T2)
+            .await
+            .unwrap()
+    );
+    let h = store.github_health().await.unwrap();
+    assert_eq!((h[0].since, h[0].last_ok_at), (T2, Some(T2)));
+});

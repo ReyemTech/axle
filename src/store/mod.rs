@@ -16,12 +16,13 @@ use crate::delivery::stages::{
     ChildState, CompletionTarget, completion_target, last_enabled, parent_stage,
 };
 use crate::domain::{
-    Actor, Address, Adoption, Agent, AgentId, Billing, BlockDetail, DeliverySignal, DeliveryStage,
-    Enrollment, EnrollmentId, EnrollmentKind, Importance, InboxItem, LinkKind, Message, MessageId,
-    MessageKind, PlanState, PrLinkedBy, Project, ProjectDelivery, ProjectId, ProjectWakeSettings,
-    ServerSettings, Session, SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskLink, TaskPr,
-    TaskStageRow, TaskStatus, TokenId, TokenInfo, TurnState, UsageId, WaitingOn, WakeAttempt,
-    WakeChannel, WakeKind, WakeOutcome, WakeTrigger, Workspace,
+    Actor, Address, Adoption, Agent, AgentId, Billing, BlockDetail, CiState, DeliverySignal,
+    DeliveryStage, Enrollment, EnrollmentId, EnrollmentKind, GithubHealth, HealthState, Importance,
+    InboxItem, LinkKind, Message, MessageId, MessageKind, PlanState, PrLinkedBy, PrState, Project,
+    ProjectDelivery, ProjectId, ProjectWakeSettings, ReviewState, ServerSettings, Session,
+    SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskLink, TaskPr, TaskStageRow, TaskStatus,
+    TokenId, TokenInfo, TurnState, UsageId, WaitingOn, WakeAttempt, WakeChannel, WakeKind,
+    WakeOutcome, WakeTrigger, Workspace,
 };
 use crate::settings::{SettingEvent, SettingScope, StoredSetting};
 
@@ -321,6 +322,57 @@ pub trait Store: Send + Sync {
         display_name: &str,
         now: OffsetDateTime,
     ) -> StoreResult<Adoption>;
+
+    // ---- delivery: the GitHub source ----
+
+    /// The stored ETag of a GitHub request (`key` is the method, path and query).
+    async fn get_etag(&self, key: &str) -> StoreResult<Option<String>>;
+    /// Upserts the ETag of a GitHub request whose result has been applied.
+    async fn put_etag(&self, key: &str, etag: &str, now: OffsetDateTime) -> StoreResult<()>;
+    /// What the poller follows: tasks that are not `done` / `cancelled` with a linked GitHub
+    /// PR (a number), in projects with enabled stages, `github_enabled` and a repo, whose
+    /// furthest stage is before the project's last enabled stage. Oldest waiting first:
+    /// `waiting_since` is the task's newest `task_stages.reached_at` (its `updated_at`
+    /// without one).
+    async fn delivery_in_flight(&self) -> StoreResult<Vec<InFlight>>;
+    /// Fallback-match candidates in `repo` (`owner/name`): tasks that are not `done` /
+    /// `cancelled` and have no PR, in projects mapped to `repo` with enabled stages and
+    /// `github_enabled`. Oldest first.
+    async fn fallback_candidates(&self, repo: &str) -> StoreResult<Vec<Task>>;
+    /// Writes what GitHub says of a PR onto the row linking it (`(repo, number)`): head and
+    /// base, title (capped at 200 characters), state, merge time and commit, `mergeable`
+    /// (kept when `s.mergeable` is `None`) and `checked_at = now`. A new head SHA starts with
+    /// no CI word (`none`, no failing names; no event): CI belongs to one head. Returns the row as it was
+    /// before; `None` (nothing written) when no task holds that PR.
+    async fn update_pr_snapshot(
+        &self,
+        s: &PrSnapshot,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<TaskPr>>;
+    /// Records the CI state of `w.task`'s PR at `w.head_sha`, in one transaction that locks
+    /// the task. Nothing is written (`None`) when the task has no PR or its stored head SHA
+    /// is another one (a stale read). The row changes only when the state word or the failing
+    /// list does; a change of the word appends `ci_changed` (payload `state`, `head_sha`,
+    /// `failing`). A change to `failing` also posts `w.note`, once per head SHA: not when a
+    /// `ci_changed` to `failing` at the same SHA is already in the history.
+    async fn set_ci(&self, w: &CiWrite) -> StoreResult<Option<CiWritten>>;
+    /// Records `w.task`'s PR reviews, in one transaction that locks the task: applies only
+    /// while the linked PR is number `w.number` and something moves (the review state
+    /// changes or a cursor grows; cursors never move back), then posts `w.note`. `false`
+    /// (nothing written) otherwise, so the same reviews are never posted twice.
+    async fn record_review(&self, w: &ReviewWrite) -> StoreResult<bool>;
+    /// Sets a scope's health. An unchanged state keeps `since` and only updates `until`;
+    /// `ok` stamps `last_ok_at = now`. Returns whether the state changed (a new scope counts
+    /// as changed unless it starts `ok`).
+    async fn set_github_health(
+        &self,
+        scope: &str,
+        state: HealthState,
+        until: Option<OffsetDateTime>,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// Every health row, by scope.
+    async fn github_health(&self) -> StoreResult<Vec<GithubHealth>>;
 
     // ---- agents ----
 
@@ -1639,6 +1691,95 @@ pub struct StageMoved {
     pub unblocked: Vec<Unblocked>,
     /// The ancestors the parent rule moved, as it left them (see `Transitioned::ancestors`).
     pub ancestors: Vec<Task>,
+}
+
+/// A task the GitHub poller follows (see `Store::delivery_in_flight`).
+#[derive(Debug, Clone)]
+pub struct InFlight {
+    pub task: Task,
+    pub pr: TaskPr,
+    pub delivery: ProjectDelivery,
+    pub waiting_since: OffsetDateTime,
+}
+
+/// The longest PR title stored.
+pub const PR_TITLE_MAX: usize = 200;
+
+/// `s` cut to at most `max` characters.
+pub fn cap_chars(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+
+/// What GitHub says of a PR (see `Store::update_pr_snapshot`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrSnapshot {
+    /// `owner/name`.
+    pub repo: String,
+    pub number: i64,
+    pub state: PrState,
+    pub title: String,
+    pub head_ref: String,
+    pub head_sha: String,
+    pub base_ref: String,
+    /// The repo's default branch, as GitHub reported it with the PR.
+    pub default_branch: Option<String>,
+    pub merged_at: Option<OffsetDateTime>,
+    pub merge_commit_sha: Option<String>,
+    /// `mergeable_state`, only from the single-PR endpoint (`None` keeps the stored word).
+    pub mergeable: Option<String>,
+}
+
+/// A CI reading to record (see `Store::set_ci`).
+#[derive(Debug, Clone)]
+pub struct CiWrite {
+    pub task: TaskId,
+    pub head_sha: String,
+    pub state: CiState,
+    /// Up to 5 failing check names.
+    pub failing: Vec<String>,
+    /// The thread note posted on a change to `failing` (once per head SHA).
+    pub note: Option<Message>,
+    pub now: OffsetDateTime,
+}
+
+/// What `set_ci` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CiWritten {
+    pub previous: CiState,
+    /// The state word changed (`ci_changed` was appended).
+    pub changed: bool,
+    /// The failing note was posted.
+    pub noted: bool,
+}
+
+/// Review state and the newest posted ids (see `Store::record_review`).
+#[derive(Debug, Clone)]
+pub struct ReviewWrite {
+    pub task: TaskId,
+    pub number: i64,
+    pub review_state: ReviewState,
+    pub comment_cursor: i64,
+    pub review_cursor: i64,
+    /// The thread note with the new reviews and comments, if there are any to tell.
+    pub note: Option<Message>,
+    pub now: OffsetDateTime,
+}
+
+/// The `ci_changed` event of a CI write.
+pub(crate) fn ci_changed_event(w: &CiWrite) -> TaskEvent {
+    TaskEvent {
+        id: uuid::Uuid::now_v7(),
+        task_id: w.task,
+        at: w.now,
+        actor: Actor::Human,
+        kind: TaskEventKind::CiChanged,
+        note: Some(format!("CI {} (from GitHub)", w.state.as_str())),
+        payload: Some(serde_json::json!({
+            "state": w.state.as_str(),
+            "head_sha": w.head_sha,
+            "failing": w.failing,
+        })),
+    }
 }
 
 /// What `insert_signal` did.
