@@ -131,11 +131,13 @@
       <button type="submit" class="secondary">Unlink PR</button>
     </form>
     {% endif %}
-    {% if delivery.can_move %}
+    {% if delivery.can_advance %}
     <form method="post" action="/ui/tasks/{{ task.id }}/advance">
       <input type="hidden" name="csrf" value="{{ token }}">
       <button type="submit" class="secondary">Advance stage</button>
     </form>
+    {% endif %}
+    {% if delivery.can_move %}
     <form method="post" action="/ui/tasks/{{ task.id }}/mark-done" data-confirm="Mark this task done and skip the remaining stages?">
       <input type="hidden" name="csrf" value="{{ token }}">
       <button type="submit">Mark done</button>

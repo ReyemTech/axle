@@ -16,6 +16,7 @@ use super::views::{
     Labels, LeaseView, ProjectLabel, ProjectOption, Pulse, UiError, UiResult, ago, html,
     lease_view, project_options, pulse_counts, state_mark,
 };
+use crate::delivery::stages::{acting_stage, next_enabled_after};
 use crate::domain::{
     Actor, DeliveryStage, Message, MessageId, PlanState, Task, TaskEvent, TaskEventKind, TaskId,
     TaskStatus, WaitingOn, short_id,
@@ -359,7 +360,9 @@ pub struct DeliveryPanel {
     pub pr: Option<PrLink>,
     pub can_link: bool,
     pub can_unlink: bool,
-    /// The task is `delivering`: Advance stage and Mark done apply.
+    /// The task is `delivering` and its own stage has an enabled stage after it.
+    pub can_advance: bool,
+    /// The task is `delivering`: Mark done applies.
     pub can_move: bool,
     /// Why the last action was refused.
     pub error: Option<String>,
@@ -425,9 +428,15 @@ async fn delivery_panel(
         .collect();
     let open = !matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled);
     let delivering = task.status == TaskStatus::Delivering;
-    // The task's own PR stage (its `task_stages`), as the store's unlink guard reads it: a
-    // delivering parent shows its children's stage, which can be ahead of its own PR.
-    let merged = timeline.iter().any(|r| r.stage >= DeliveryStage::Merged);
+    // The actions start from the task's own stage (`acting_stage`), as the service and the
+    // store's guards read it: a delivering parent shows its children's stage, which can be
+    // ahead of or behind its own PR.
+    let acting = acting_stage(
+        pr.is_some(),
+        timeline.iter().map(|r| r.stage).max(),
+        task.delivery_stage,
+    );
+    let merged = acting >= Some(DeliveryStage::Merged);
     Ok(DeliveryPanel {
         short_id: short_id(task.id),
         rows,
@@ -437,6 +446,7 @@ async fn delivery_panel(
             .filter(|_| !enabled.contains(&DeliveryStage::InPr))
             .map(pr_link),
         can_link: open,
+        can_advance: delivering && next_enabled_after(&enabled, acting).is_some(),
         can_move: delivering,
         error,
     })

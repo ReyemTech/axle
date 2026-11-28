@@ -109,6 +109,12 @@ The parent's thread gets one `child_done` per child, when that child reaches `do
 delivery, not when its agent completes it into `delivering`. **Mark done** on a parent
 finishes only the parent; its delivering children stay `delivering`.
 
+A parent with its own PR shows the minimum stage of that PR and its children, but its own
+actions follow its PR alone: **Advance stage** moves the PR one stage on from where the PR
+is, **Unlink PR** is refused only once the PR merged, and the task page offers **Advance
+stage** only while the PR has an enabled stage left. A parent without a PR acts from the
+stage it shows.
+
 This carries up the tree. When a child's delivery finishes its parent, the grandparent's
 thread hears that the parent is done, and if that closed the grandparent's last open child,
 its coordinator gets the high-importance "child tasks complete" note and a `claimed`

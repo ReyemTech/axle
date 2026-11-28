@@ -77,6 +77,20 @@ pub fn column(
     }
 }
 
+/// The stage a task's own actions (Advance stage, its implied stages, Unlink PR) start from.
+/// A task with its own PR acts from that PR's furthest stage (`own`, the greatest of its
+/// `task_stages`), never from the stage it shows: a delivering parent shows the minimum over
+/// its children, which can be ahead of or behind its own PR. Only a task without a PR acts
+/// from the shown stage (`shown`, `tasks.delivery_stage`), as a parent without one has
+/// nothing else. The board and the timeline still show `shown`.
+pub fn acting_stage(
+    has_pr: bool,
+    own: Option<DeliveryStage>,
+    shown: Option<DeliveryStage>,
+) -> Option<DeliveryStage> {
+    if has_pr { own } else { shown }
+}
+
 /// The stage **Advance stage** moves to: the first enabled stage past `furthest`.
 pub fn next_enabled_after(
     enabled: &[DeliveryStage],
@@ -102,6 +116,23 @@ pub fn implied_between(from: Option<DeliveryStage>, to: DeliveryStage) -> Vec<De
 mod tests {
     use super::*;
     use crate::domain::DeliveryStage::*;
+
+    #[test]
+    fn acting_stage_is_own_with_a_pr() {
+        // A parent shown at its child's Merged whose own PR is In PR acts from In PR.
+        assert_eq!(acting_stage(true, Some(InPr), Some(Merged)), Some(InPr));
+        // Its own PR ahead of the shown minimum: still its own.
+        assert_eq!(
+            acting_stage(true, Some(Released), Some(InPr)),
+            Some(Released)
+        );
+        // No PR of its own: the shown stage is all it has.
+        assert_eq!(acting_stage(false, None, Some(Merged)), Some(Merged));
+        assert_eq!(
+            acting_stage(false, Some(Released), Some(Merged)),
+            Some(Merged)
+        );
+    }
 
     fn delivering(stage: DeliveryStage) -> ChildState {
         ChildState {

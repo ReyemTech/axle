@@ -2992,3 +2992,86 @@ store_matrix!(advance_parent_follows_its_own_stage, |store: Arc<
     let err = dx.svc.advance(parent.id).await.unwrap_err();
     assert!(matches!(err, DeliveryError::NoNextStage), "{err}");
 });
+
+/// The parent's own `task_stages`, as `(stage, implied)`.
+async fn own_rows(dx: &Dx, task: TaskId) -> Vec<(DeliveryStage, bool)> {
+    dx.fx
+        .store
+        .task_stages(task)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|s| (s.stage, s.implied))
+        .collect()
+}
+
+store_matrix_raw!(
+    advance_linked_parent_from_its_own_stage,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        use DeliveryStage::*;
+        let dx = Dx::new(store).await;
+        dx.stages(&[InPr, Merged, Released]).await;
+        let parent = dx.fx.claimed("parent", None).await;
+        let child = dx.fx.claimed("child", Some(parent.id)).await;
+        dx.fx.link(child.id, 80).await;
+        set_stage(&raw, child.id, Merged).await;
+        dx.fx.complete(child.id, T1).await;
+        dx.fx.complete(parent.id, T1).await;
+        // Shown at the child's Merged; its own PR, linked now, is only In PR.
+        dx.fx.link(parent.id, 81).await;
+        assert_eq!(dx.fx.get(parent.id).await.delivery_stage, Some(Merged));
+        assert_eq!(own_rows(&dx, parent.id).await, vec![(InPr, false)]);
+
+        // Advance goes from its own In PR to Merged, not from the shown Merged to Released.
+        let p = dx.svc.advance(parent.id).await.unwrap();
+        assert_eq!(p.status, TaskStatus::Delivering);
+        assert_eq!(
+            own_rows(&dx, parent.id).await,
+            vec![(InPr, false), (Merged, false)]
+        );
+    }
+);
+
+store_matrix_raw!(
+    advance_linked_parent_past_inherited_last_stage,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        use DeliveryStage::*;
+        let dx = Dx::new(store).await;
+        dx.stages(&[InPr, Merged]).await;
+        let other = dx
+            .fx
+            .store
+            .upsert_project("github.com/reyemtech/other", "other", T0)
+            .await
+            .unwrap();
+        settings(&*dx.fx.store, &other, &DeliveryStage::ALL, T0).await;
+        let parent = dx.fx.claimed("parent", None).await;
+        let child = dx.fx.claimed("child", Some(parent.id)).await;
+        dx.fx.link(child.id, 82).await;
+        // The child lives in the other project, which delivers past Merged.
+        raw.execute(&format!(
+            "UPDATE tasks SET project_id = '{}' WHERE id = '{}'",
+            other.id, child.id
+        ))
+        .await;
+        set_stage(&raw, child.id, Merged).await;
+        dx.fx.complete(child.id, T1).await;
+        dx.fx.complete(parent.id, T1).await;
+        dx.fx.link(parent.id, 83).await;
+        // Shown at Merged, the parent project's last stage; its own PR is only In PR.
+        let p = dx.fx.get(parent.id).await;
+        assert_eq!(p.status, TaskStatus::Delivering);
+        assert_eq!(p.delivery_stage, Some(Merged));
+
+        // Its own PR still has Merged ahead: not NoNextStage.
+        let p = dx.svc.advance(parent.id).await.unwrap();
+        // The delivering child still holds it.
+        assert_eq!(p.status, TaskStatus::Delivering);
+        assert_eq!(
+            own_rows(&dx, parent.id).await,
+            vec![(InPr, false), (Merged, false)]
+        );
+        let err = dx.svc.advance(parent.id).await.unwrap_err();
+        assert!(matches!(err, DeliveryError::NoNextStage), "{err}");
+    }
+);

@@ -12,7 +12,7 @@ use time::Duration;
 use crate::clock::Clock;
 use crate::config::ServerConfig;
 use crate::delivery::links::{PrUrl, parse_pr_url};
-use crate::delivery::stages::{column, implied_between, next_enabled_after};
+use crate::delivery::stages::{acting_stage, column, implied_between, next_enabled_after};
 use crate::domain::{
     Actor, DeliverySignal, DeliveryStage, PrLinkedBy, Project, ProjectDelivery, SignalKind,
     SignalOutcome, SignalSource, Task, TaskEventKind, TaskId, TaskPr, TaskStageRow, TaskStatus,
@@ -374,17 +374,17 @@ impl DeliveryService {
             .await?
             .ok_or(TaskError::UnknownProject)?;
         let enabled = self.settings(&project).await?.stages;
-        // A delivering parent with its own PR shows the minimum of its own and its
-        // children's stages; move on from its own progress (its `task_stages`). The shown
-        // stage is never ahead of that, and is all a parent without a PR has.
-        let from = self
+        // A task with its own PR moves on from that PR's stage, not the one it shows
+        // (`acting_stage`).
+        let has_pr = self.store.task_pr(task).await?.is_some();
+        let own = self
             .store
             .task_stages(task)
             .await?
             .iter()
             .map(|s| s.stage)
-            .max()
-            .max(current.delivery_stage);
+            .max();
+        let from = acting_stage(has_pr, own, current.delivery_stage);
         let to = next_enabled_after(&enabled, from).ok_or(DeliveryError::NoNextStage)?;
         let now = self.clock.now();
         let signal_id = Uuid::now_v7();

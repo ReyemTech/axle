@@ -6311,6 +6311,63 @@ mod delivery_panel {
     }
 
     #[tokio::test]
+    async fn advance_follows_the_parents_own_stage() {
+        let (app, cookie, _csrf, web) = setup(&[InPr, Merged, Released]).await;
+        let parent = app.task(&web, "Parent", None).await;
+        app.claim(&web, parent.id).await;
+        let child = app.task(&web, "Child", Some(parent.id)).await;
+        app.claim(&web, child.id).await;
+        app.state
+            .delivery
+            .link_pr(Caller::Agent(&web), child.id, PR)
+            .await
+            .unwrap();
+        app.state
+            .delivery
+            .link_pr(
+                Caller::Agent(&web),
+                parent.id,
+                "https://github.com/acme/web/pull/13",
+            )
+            .await
+            .unwrap();
+        let done = Completion {
+            summary: "done".into(),
+            ..Completion::default()
+        };
+        app.state
+            .tasks
+            .complete(&web, child.id, done.clone())
+            .await
+            .unwrap();
+        let p = app
+            .state
+            .tasks
+            .complete(&web, parent.id, done)
+            .await
+            .unwrap();
+        assert_eq!(p.status, TaskStatus::Delivering);
+
+        // The parent's own PR reaches the last stage; the child holds its shown In PR.
+        move_to(&app, &p, Released, vec![Merged]).await;
+        let t = app.state.store.get_task(parent.id).await.unwrap().unwrap();
+        assert_eq!(t.status, TaskStatus::Delivering);
+        assert_eq!(t.delivery_stage, Some(InPr));
+
+        // Its own PR has no next stage: Advance stage is not offered, Mark done still is.
+        let path = format!("/ui/tasks/{}", parent.id);
+        let page = app.get(&path, Some(&cookie)).await;
+        let shown = buttons(&page);
+        assert!(!shown.contains(&"Advance stage".to_string()), "{shown:?}");
+        assert!(shown.contains(&"Mark done".to_string()), "{shown:?}");
+        // The child, at In PR, can still advance.
+        let page = app
+            .get(&format!("/ui/tasks/{}", child.id), Some(&cookie))
+            .await;
+        assert!(buttons(&page).contains(&"Advance stage".to_string()));
+    }
+
+    #[tokio::test]
     async fn unlink_follows_the_parents_own_stage() {
         let (app, cookie, _csrf, web) = setup(&[InPr, Merged, Released]).await;
         let parent = app.task(&web, "Parent", None).await;

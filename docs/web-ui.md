@@ -210,7 +210,7 @@ The task page shows, top to bottom:
   short id, the linked PR as a chip (on the In PR row, or above the stages when In PR is
   off), and the stages with where the task is. **Link PR** takes
   a pull request URL, **Unlink PR** removes it (not after a merge), **Advance stage** moves a
-  delivering task one stage forward and **Mark done** finishes it. These are human only.
+  delivering task one stage forward (offered while its own stage has one left) and **Mark done** finishes it. These are human only.
 - **Subtasks**: children with their status and progress.
 - **Related**: [linked tasks](concepts.md#related-tasks), each with the link in words
   (*follow-up of*, *duplicated by*, …), the other task's project, title and status, and
