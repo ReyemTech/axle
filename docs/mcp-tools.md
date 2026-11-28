@@ -69,8 +69,9 @@ Most task tools return a task summary. `task_create` and `task_get` add `body`.
 `status` is one of `requested`, `open`, `planning`, `claimed`, `blocked`, `review`, `delivering`,
 `done`, `cancelled`. `task_get` and `task_claim` also return `short_id` (`axl-` and 8 hex digits) and
 `delivery`: `null` when the task's project has no stages enabled (even with a PR linked),
-otherwise `{ stage, stages_enabled, pr: { url, number, state, ci } | null }`. `ci` is `none`
-until the GitHub source ships. See [delivery stages](delivery.md).
+otherwise `{ stage, stages_enabled, pr: { url, number, state, ci } | null }`. `ci` is `none`,
+`pending`, `passing` or `failing` (always `none` without the
+[GitHub source](delivery.md#github)). See [delivery stages](delivery.md).
 `plan_state` is one of `none`, `drafting`, `submitted`, `changes_requested`, `approved`.
 `created_by` is an agent label or `human`.
 
@@ -441,8 +442,8 @@ Event kinds: `created`, `claimed`, `renewed`, `released`, `blocked`, `review`, `
 `plan_approved`, `plan_changes_requested`, `projects_added`, `block_updated`, `unblocked`,
 `related`, `moved_under`, `moved_under_new_parent` (a subtask was added to this running
 task, so a new parent was put above it; the payload has `parent`, `previous_parent` and
-`subtask`), `workspace`, `pr_linked`, `pr_relinked`, `pr_unlinked`, `ci_changed` (reserved; emitted once
-the GitHub source ships), `stage_reached`, `delivered`, the work-request events
+`subtask`), `workspace`, `pr_linked`, `pr_relinked`, `pr_unlinked`, `ci_changed` (the PR's CI
+word changed; GitHub source), `stage_reached`, `delivered`, the work-request events
 `request_created`, `request_approved`, `request_declined`, and Axle's wake-up notes `queued`,
 `routed`, `wake_sent`, `wake_failed`.
 Axle writes those four itself (they show `"by": "human"`, as Axle has no actor of its own);

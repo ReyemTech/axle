@@ -36,6 +36,18 @@ pub enum ConfigError {
          run the UI without sign-in (only behind a VPN or a proxy that authenticates)"
     )]
     NoUiAuth(SocketAddr),
+    #[error("AXL_GITHUB_POLL_SECS must be a whole number of seconds, at least 30, got {0:?}")]
+    GithubPollSecs(String),
+    #[error(
+        "AXL_GITHUB_MAX_REQUESTS_PER_CYCLE must be a whole number from 2 to 100 (one CI read \
+         is two requests), got {0:?}"
+    )]
+    GithubMaxRequests(String),
+    #[error(
+        "AXL_GITHUB_API_URL must be an https address (http only for a loopback host), with no \
+         user, query or fragment, got {0:?}"
+    )]
+    GithubApiUrl(String),
 }
 
 /// The requested UI sign-in mode (`AXL_UI_AUTH`).
@@ -242,6 +254,8 @@ pub struct ServerConfig {
     pub trusted_proxy_header: Option<String>,
     /// Price overrides merged over the built-in table (`AXL_PRICES_FILE`; blank = none).
     pub prices_file: Option<std::path::PathBuf>,
+    /// The GitHub delivery source (`AXL_GITHUB_*`).
+    pub github: crate::delivery::github::GithubConfig,
 }
 
 /// The server cannot tell clients its own address: it is bound beyond loopback and
@@ -404,6 +418,7 @@ impl ServerConfig {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
                 .map(std::path::PathBuf::from),
+            github: crate::delivery::github::GithubConfig::from_lookup(&get)?,
         })
     }
 

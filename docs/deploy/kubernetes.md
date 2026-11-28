@@ -43,6 +43,7 @@ kubectl exec -n axle deploy/axle -- axl token create --label laptop
 | `trustedProxyHeader` | `null` | Header the enrollment rate limit reads the client address from (`AXL_TRUSTED_PROXY_HEADER`). `null` means `X-Forwarded-For` when `ingress.enabled` is true and unset otherwise; `""` never sets it. Use it only when your ingress overwrites the header. |
 | `service.type` / `service.port` | `ClusterIP` / `7420` | The service. |
 | `ingress.*` | disabled | Class, annotations, hosts, TLS. |
+| `github.tokenSecret.name` / `.key` | `""` / `token` | An existing Secret holding a read-only GitHub token, mounted as `AXL_GITHUB_TOKEN` for the [GitHub delivery source](../delivery.md#github). Empty name: the source is off. |
 | `extraEnv` | `[]` | Other server settings, such as `AXL_RATE_LIMIT_PER_SEC`. |
 | `resources`, `nodeSelector`, `tolerations`, `affinity`, `podAnnotations` | empty | Scheduling. |
 | `terminationGracePeriodSeconds` | `15` | The server drains for up to 5 s on SIGTERM. |

@@ -395,6 +395,19 @@ pub struct DeliveryPanel {
     pub can_move: bool,
     /// Why the last action was refused.
     pub error: Option<String>,
+    /// The open PR's review work: "Open PR to merge" and its status line.
+    pub review: Option<super::delivery::ReviewStatus>,
+    /// Several PRs mention the short id: "2 PRs mention axl-… — link one".
+    pub candidates: Vec<crate::service::delivery::github::CandidatePr>,
+    /// The GitHub source can be asked to read this task's PR now.
+    pub can_recheck: bool,
+    /// "Recheck requested" after Recheck now.
+    pub notice: Option<&'static str>,
+    /// The CI and merge links of the In PR and Merged rows.
+    pub checks_url: Option<String>,
+    pub merge_url: Option<String>,
+    /// What stalls the task in In PR ("PR closed unmerged").
+    pub stalled: Option<String>,
 }
 
 fn pr_link(pr: &crate::domain::TaskPr) -> PrLink {
@@ -411,6 +424,7 @@ async fn delivery_panel(
     task: &Task,
     now: OffsetDateTime,
     error: Option<String>,
+    rechecked: bool,
 ) -> UiResult<DeliveryPanel> {
     let view = state
         .delivery
@@ -466,7 +480,43 @@ async fn delivery_panel(
         task.delivery_stage,
     );
     let merged = acting >= Some(DeliveryStage::Merged);
+    let github = pr.as_ref().filter(|p| p.number.is_some());
+    let candidates = match (&state.poller, &pr) {
+        (Some(poller), None) => poller.candidates(task.id),
+        _ => Vec::new(),
+    };
+    let tracked = !enabled.is_empty();
     Ok(DeliveryPanel {
+        review: github
+            .filter(|_| open)
+            .and_then(super::delivery::review_status),
+        candidates,
+        can_recheck: tracked && open && github.is_some() && state.poller.is_some(),
+        notice: rechecked.then_some("Recheck requested: GitHub is read on the poller's next turn."),
+        checks_url: github
+            .filter(|p| p.checked_at.is_some())
+            .map(|p| format!("{}/checks", p.url)),
+        merge_url: github.and_then(|p| {
+            p.merge_commit_sha
+                .as_deref()
+                .filter(|s| {
+                    p.state == crate::domain::PrState::Merged
+                        && s.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+                .map(|sha| format!("https://github.com/{}/commit/{sha}", p.repo))
+        }),
+        stalled: github
+            .and_then(|p| crate::service::delivery::github::stall(p, task.delivery_stage))
+            .map(|s| match s {
+                crate::service::delivery::github::Stall::ClosedUnmerged => {
+                    "PR closed unmerged: link another PR, mark the task done or force release it."
+                        .to_string()
+                }
+                crate::service::delivery::github::Stall::MergedInto(b) => format!(
+                    "Merged into {b}, not the default branch: link another PR, mark the task \
+                     done or force release it."
+                ),
+            }),
         short_id: short_id(task.id),
         rows,
         can_unlink: pr.is_some() && open && !delivering && !merged,
@@ -529,6 +579,9 @@ pub struct TaskQuery {
     /// Set when a decision named a plan that had been replaced.
     #[serde(default)]
     pub plan_changed: Option<String>,
+    /// Set after **Recheck now**.
+    #[serde(default)]
+    pub rechecked: Option<String>,
 }
 
 fn lease_text(now: OffsetDateTime, task: &Task, owner: Option<&str>) -> String {
@@ -834,7 +887,7 @@ pub(super) async fn render_task_page(
     };
 
     html(&TaskPage {
-        delivery: delivery_panel(state, &task, now, error).await?,
+        delivery: delivery_panel(state, &task, now, error, q.rechecked.is_some()).await?,
         refresh,
         logout: session.logout,
         notice: session.notice,

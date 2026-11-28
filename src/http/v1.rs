@@ -811,12 +811,13 @@ impl Watcher {
             // A wake prompt goes to the one session it names.
             Event::WakeRequested { session, .. } => Ok(session == self.session),
             // The human's inbox, wake results and work-request hints are not an agent's
-            // business.
+            // business, nor is the GitHub source's health (it drives the UI banner only).
             Event::HumanArchived { .. }
             | Event::EnrollmentChanged { .. }
             | Event::WakeResult { .. }
             | Event::RequestCreated { .. }
-            | Event::RequestDecided { .. } => Ok(false),
+            | Event::RequestDecided { .. }
+            | Event::DeliveryHealthChanged { .. } => Ok(false),
             // This session's project was merged: its agent and project may have new ids.
             // Re-resolve them, and pass the event on so the client re-reads its inbox.
             Event::ProjectMerged { from, .. } if Some(from) == self.project => self.reload().await,

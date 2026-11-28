@@ -158,6 +158,14 @@ has "$(helm template t "$CHART" -f "$S" --set ui.auth.secret.value=sixteen-chars
   --set ui.auth.secret.existingSecret=mine 2>&1 || true)" "set either value or existingSecret, not both" \
   || fail "combo error message"
 
+# GitHub token: only from a named Secret, off by default
+expect "$(has_env AXL_GITHUB_TOKEN)" 0 "no GitHub token by default"
+expect "$(env_of --set github.tokenSecret.name=gh | yq '.[] | select(.name == "AXL_GITHUB_TOKEN") | .valueFrom.secretKeyRef | .name + "/" + .key')" \
+  gh/token "GitHub token secret ref"
+expect "$(env_of --set github.tokenSecret.name=gh --set github.tokenSecret.key=pat | yq '.[] | select(.name == "AXL_GITHUB_TOKEN") | .valueFrom.secretKeyRef.key')" \
+  pat "GitHub token secret key"
+rejects "an unknown github key" --set github.token=x
+
 # ingress is off by default and renders when enabled
 expect "$(count Ingress -f "$CHART/ci/sqlite-values.yaml")" 0 "ingress off by default"
 expect "$(count Ingress -f "$CHART/ci/sqlite-values.yaml" --set ingress.enabled=true --set 'ingress.hosts[0].host=axle.example.com')" 1 "ingress on"

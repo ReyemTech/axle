@@ -284,6 +284,8 @@ pub enum WakeTrigger {
     PeerPost,
     ChildClosed,
     Queue,
+    /// GitHub review feedback on the task's PR: a change request or new review comments.
+    ReviewActivity,
 }
 
 text_enum!(WakeTrigger {
@@ -297,6 +299,7 @@ text_enum!(WakeTrigger {
     PeerPost => "peer_post",
     ChildClosed => "child_closed",
     Queue => "queue",
+    ReviewActivity => "review_activity",
 });
 
 /// How an attempt turned out. Stored as unchecked text so later plans can add outcomes.
@@ -726,6 +729,60 @@ text_enum!(CiState {
     Failing => "failing",
 });
 
+/// Where a PR's reviews stand: each reviewer's latest decisive review counts, and one
+/// reviewer asking for changes outweighs any approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewState {
+    /// No reviews yet.
+    None,
+    /// Only comments, no decision.
+    Commented,
+    Approved,
+    ChangesRequested,
+}
+
+text_enum!(ReviewState {
+    None => "none",
+    Commented => "commented",
+    Approved => "approved",
+    ChangesRequested => "changes_requested",
+});
+
+/// The health of a GitHub source scope (`token`, or one project's repo access).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthState {
+    Ok,
+    Missing,
+    Rejected,
+    RateLimited,
+    NoAccess,
+    Unreachable,
+}
+
+text_enum!(HealthState {
+    Ok => "ok",
+    Missing => "missing",
+    Rejected => "rejected",
+    RateLimited => "rate_limited",
+    NoAccess => "no_access",
+    Unreachable => "unreachable",
+});
+
+/// One `github_health` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubHealth {
+    /// `token`, or a project id.
+    pub scope: String,
+    pub state: HealthState,
+    /// When the scope entered `state`.
+    pub since: OffsetDateTime,
+    /// The end of a pause (a rate-limit reset, the next retry).
+    pub until: Option<OffsetDateTime>,
+    pub last_ok_at: Option<OffsetDateTime>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReleaseSource {
@@ -878,6 +935,14 @@ pub struct TaskPr {
     /// Up to 5 failing check names.
     pub ci_failing: Vec<String>,
     pub checked_at: Option<OffsetDateTime>,
+    /// GitHub's `mergeable_state` word (`clean`, `dirty`, `blocked`, `behind`, `unstable`,
+    /// `draft`, `unknown`), read from the single-PR endpoint; `None` until read.
+    pub mergeable: Option<String>,
+    pub review_state: ReviewState,
+    /// The newest review comment id already posted to the task's thread.
+    pub review_comment_cursor: i64,
+    /// The newest review id already posted to the task's thread.
+    pub review_cursor: i64,
 }
 
 /// When a task reached a stage.
@@ -1394,6 +1459,7 @@ mod tests {
             WakeTrigger::PeerPost,
             WakeTrigger::ChildClosed,
             WakeTrigger::Queue,
+            WakeTrigger::ReviewActivity,
         ] {
             assert_eq!(t.as_str().parse::<WakeTrigger>().unwrap(), t);
         }

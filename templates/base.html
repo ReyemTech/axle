@@ -39,6 +39,7 @@
     <button type="submit" class="link">Log out</button>
   </form>{% endif %}
 </header>
+<div id="delivery-banner" hx-get="/ui/delivery/banner" hx-trigger="load, sse:delivery-health, every 60s" hx-swap="innerHTML" aria-live="polite"></div>
 <main class="page">
 {% if let Some(n) = notice %}<p class="notice" role="status">{{ n }}</p>{% endif %}
 {% block content %}{% endblock %}

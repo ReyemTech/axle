@@ -825,6 +825,61 @@ impl Store for PausingStore {
         self.inner.setting_events(scope, limit).await
     }
 
+    async fn get_etag(&self, key: &str) -> StoreResult<Option<String>> {
+        self.before("get_etag").await;
+        self.inner.get_etag(key).await
+    }
+
+    async fn put_etag(&self, key: &str, etag: &str, now: OffsetDateTime) -> StoreResult<()> {
+        self.before("put_etag").await;
+        self.inner.put_etag(key, etag, now).await
+    }
+
+    async fn delivery_in_flight(&self) -> StoreResult<Vec<InFlight>> {
+        self.before("delivery_in_flight").await;
+        self.inner.delivery_in_flight().await
+    }
+
+    async fn fallback_candidates(&self, repo: &str) -> StoreResult<Vec<Task>> {
+        self.before("fallback_candidates").await;
+        self.inner.fallback_candidates(repo).await
+    }
+
+    async fn update_pr_snapshot(
+        &self,
+        s: &PrSnapshot,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<TaskPr>> {
+        self.before("update_pr_snapshot").await;
+        self.inner.update_pr_snapshot(s, now).await
+    }
+
+    async fn set_ci(&self, w: &CiWrite) -> StoreResult<Option<CiWritten>> {
+        self.before("set_ci").await;
+        self.inner.set_ci(w).await
+    }
+
+    async fn record_review(&self, w: &ReviewWrite) -> StoreResult<bool> {
+        self.before("record_review").await;
+        self.inner.record_review(w).await
+    }
+
+    async fn set_github_health(
+        &self,
+        scope: &str,
+        state: HealthState,
+        until: Option<OffsetDateTime>,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.before("set_github_health").await;
+        self.inner.set_github_health(scope, state, until, now).await
+    }
+
+    async fn github_health(&self) -> StoreResult<Vec<GithubHealth>> {
+        self.before("github_health").await;
+        self.inner.github_health().await
+    }
+
     async fn task_pr(&self, task: TaskId) -> StoreResult<Option<TaskPr>> {
         self.before("task_pr").await;
         self.inner.task_pr(task).await

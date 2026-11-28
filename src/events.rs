@@ -71,6 +71,9 @@ pub enum Event {
     /// A local project was merged into `into` (adopting a git remote): its agents may now
     /// have other ids, so subscribers re-resolve who they are.
     ProjectMerged { from: ProjectId, into: ProjectId },
+    /// The GitHub source's health changed (`scope` is `token` or a project id). UI only: the
+    /// banner; never sent to agent sessions.
+    DeliveryHealthChanged { scope: String, state: String },
 }
 
 impl Event {
@@ -86,6 +89,7 @@ impl Event {
             Event::RequestCreated { .. } => "RequestCreated",
             Event::RequestDecided { .. } => "RequestDecided",
             Event::ProjectMerged { .. } => "ProjectMerged",
+            Event::DeliveryHealthChanged { .. } => "DeliveryHealthChanged",
         }
     }
 
@@ -100,7 +104,8 @@ impl Event {
             Event::HumanArchived { .. }
             | Event::EnrollmentChanged { .. }
             | Event::WakeRequested { .. }
-            | Event::WakeResult { .. } => None,
+            | Event::WakeResult { .. }
+            | Event::DeliveryHealthChanged { .. } => None,
         }
     }
 }

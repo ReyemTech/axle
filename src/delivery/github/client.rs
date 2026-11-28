@@ -1,0 +1,358 @@
+//! Conditional GETs to the GitHub REST API, with the rate-limit reading and our own error
+//! words. The token goes only to `AXL_GITHUB_API_URL`, in the `Authorization` header, for a
+//! repo path Axle built from a project key; redirects are not followed, so it never goes
+//! anywhere else. No error carries reqwest's error (which can hold a URL) or the token.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use reqwest::StatusCode;
+use reqwest::header::{ACCEPT, AUTHORIZATION, ETAG, HeaderMap, IF_NONE_MATCH, LINK, USER_AGENT};
+use serde::de::DeserializeOwned;
+use time::OffsetDateTime;
+
+use super::credentials::{GithubCredentials, TokenPurpose};
+use crate::clock::Clock;
+use crate::delivery::links::RepoRef;
+use crate::store::Store;
+
+/// How long one request may take.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// A rate limit without a usable reset time pauses this long.
+const DEFAULT_PAUSE: time::Duration = time::Duration::minutes(1);
+
+/// What a conditional GET found.
+#[derive(Debug)]
+pub enum Fetched<T> {
+    /// A `200`: the body, the ETag to commit once the result is applied, its cache key, and
+    /// the next page GitHub's `Link` header names (`rel="next"`), if any.
+    Fresh {
+        body: T,
+        etag: Option<String>,
+        key: String,
+        next_page: Option<u32>,
+    },
+    /// A `304`: nothing changed since the stored ETag.
+    NotModified,
+}
+
+/// GitHub's budget as last reported.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RateInfo {
+    /// `x-ratelimit-remaining`.
+    pub remaining: Option<u32>,
+    /// `x-ratelimit-reset`.
+    pub reset: Option<OffsetDateTime>,
+    /// `github-authentication-token-expiration` (fine-grained and classic tokens with an
+    /// expiry).
+    pub token_expires: Option<OffsetDateTime>,
+}
+
+/// A failed GitHub request, in our own words. Nothing here holds the token or a URL.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GhError {
+    #[error("GitHub token missing")]
+    NoToken,
+    #[error("GitHub credentials are unavailable")]
+    Credentials,
+    #[error("GitHub token rejected")]
+    Unauthorized,
+    #[error("GitHub: no access to the repository")]
+    NotFound,
+    #[error("GitHub rate limited until {}", hhmm(*.until))]
+    RateLimited { until: OffsetDateTime },
+    #[error("GitHub secondary rate limit")]
+    Secondary,
+    #[error("GitHub server error {0}")]
+    Server(u16),
+    #[error("GitHub answered {0}")]
+    Unexpected(u16),
+    #[error("GitHub unreachable")]
+    Unreachable,
+    #[error("GitHub sent a response Axle could not read")]
+    Decode,
+    #[error("storage error: {0}")]
+    Store(String),
+}
+
+/// `HH:MM` UTC, for error and banner words.
+pub fn hhmm(t: OffsetDateTime) -> String {
+    let t = t.to_offset(time::UtcOffset::UTC);
+    format!("{:02}:{:02}", t.hour(), t.minute())
+}
+
+pub struct GithubClient {
+    http: reqwest::Client,
+    api_url: String,
+    creds: Arc<dyn GithubCredentials>,
+    store: Arc<dyn Store>,
+    clock: Arc<dyn Clock>,
+    rate: Mutex<RateInfo>,
+}
+
+/// Whether `s` is a plain repo path segment (GitHub owners and names use only these).
+fn plain_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+impl GithubClient {
+    pub fn new(
+        api_url: String,
+        creds: Arc<dyn GithubCredentials>,
+        store: Arc<dyn Store>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .expect("the HTTP client builds");
+        Self {
+            http,
+            api_url: api_url.trim_end_matches('/').to_string(),
+            creds,
+            store,
+            clock,
+            rate: Mutex::new(RateInfo::default()),
+        }
+    }
+
+    /// The budget GitHub last reported.
+    pub fn rate(&self) -> RateInfo {
+        *self.rate.lock().expect("rate lock")
+    }
+
+    /// A conditional `GET /repos/{owner}/{name}{path_and_query}`. The stored ETag for the
+    /// same request goes in `If-None-Match`; a fresh ETag is not stored here (see
+    /// `commit_etag`), so a crash between fetch and apply reads the result again.
+    pub async fn get<T: DeserializeOwned>(
+        &self,
+        repo: &RepoRef,
+        path_and_query: &str,
+    ) -> Result<Fetched<T>, GhError> {
+        self.fetch(repo, path_and_query, true).await
+    }
+
+    /// `get` without `If-None-Match`: the body even when nothing changed (for one half of a
+    /// pair of reads whose other half changed).
+    pub async fn get_fresh<T: DeserializeOwned>(
+        &self,
+        repo: &RepoRef,
+        path_and_query: &str,
+    ) -> Result<Fetched<T>, GhError> {
+        self.fetch(repo, path_and_query, false).await
+    }
+
+    async fn fetch<T: DeserializeOwned>(
+        &self,
+        repo: &RepoRef,
+        path_and_query: &str,
+        conditional: bool,
+    ) -> Result<Fetched<T>, GhError> {
+        if !plain_segment(&repo.owner) || !plain_segment(&repo.name) {
+            return Err(GhError::NotFound);
+        }
+        let token = self
+            .creds
+            .token_for(repo, TokenPurpose::Read)
+            .await
+            .map_err(|_| GhError::Credentials)?
+            .ok_or(GhError::NoToken)?;
+        let path = format!("/repos/{}/{}{}", repo.owner, repo.name, path_and_query);
+        let key = format!("GET {path}");
+        let etag = if conditional {
+            self.store
+                .get_etag(&key)
+                .await
+                .map_err(|e| GhError::Store(e.to_string()))?
+        } else {
+            None
+        };
+        let mut req = self
+            .http
+            .get(format!("{}{path}", self.api_url))
+            .header(ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header(USER_AGENT, "axle")
+            .header(AUTHORIZATION, format!("Bearer {}", token.expose()));
+        if let Some(etag) = &etag {
+            req = req.header(IF_NONE_MATCH, etag);
+        }
+        drop(token);
+        let resp = req.send().await.map_err(|_| GhError::Unreachable)?;
+        let now = self.clock.now();
+        self.read_rate(resp.headers());
+        let status = resp.status();
+        if status == StatusCode::NOT_MODIFIED {
+            return Ok(Fetched::NotModified);
+        }
+        if !status.is_success() {
+            return Err(classify(status, resp.headers(), now));
+        }
+        let etag = resp
+            .headers()
+            .get(ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let next_page = resp
+            .headers()
+            .get(LINK)
+            .and_then(|v| v.to_str().ok())
+            .and_then(next_page);
+        let bytes = resp.bytes().await.map_err(|_| GhError::Unreachable)?;
+        let body = serde_json::from_slice(&bytes).map_err(|_| GhError::Decode)?;
+        Ok(Fetched::Fresh {
+            body,
+            etag,
+            key,
+            next_page,
+        })
+    }
+
+    /// Stores the ETag of a result the poller has applied.
+    pub async fn commit_etag(&self, key: &str, etag: &str) -> Result<(), GhError> {
+        self.store
+            .put_etag(key, etag, self.clock.now())
+            .await
+            .map_err(|e| GhError::Store(e.to_string()))
+    }
+
+    fn read_rate(&self, headers: &HeaderMap) {
+        let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+        let mut rate = self.rate.lock().expect("rate lock");
+        if let Some(n) = text("x-ratelimit-remaining").and_then(|v| v.trim().parse().ok()) {
+            rate.remaining = Some(n);
+        }
+        if let Some(t) = text("x-ratelimit-reset").and_then(unix_time) {
+            rate.reset = Some(t);
+        }
+        if let Some(t) = text("github-authentication-token-expiration").and_then(expiry_time) {
+            rate.token_expires = Some(t);
+        }
+    }
+}
+
+/// The `page` of the `rel="next"` link in a `Link` header. Only the number is kept: GitHub's
+/// links may name the repository by id, so the caller builds the next request from its own
+/// path.
+fn next_page(link: &str) -> Option<u32> {
+    link.split(',').find_map(|part| {
+        let (url, params) = part.split_once(';')?;
+        if !params.split(';').any(|p| p.trim() == "rel=\"next\"") {
+            return None;
+        }
+        let url = url.trim().strip_prefix('<')?.strip_suffix('>')?;
+        let (_, query) = url.split_once('?')?;
+        query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("page="))
+            .and_then(|n| n.parse().ok())
+    })
+}
+
+fn unix_time(v: &str) -> Option<OffsetDateTime> {
+    OffsetDateTime::from_unix_timestamp(v.trim().parse().ok()?).ok()
+}
+
+/// `2026-12-31 00:00:00 UTC` or `2026-12-31 00:00:00 +0200`.
+fn expiry_time(v: &str) -> Option<OffsetDateTime> {
+    let v = v.trim();
+    let date_time = time::PrimitiveDateTime::parse(
+        v.get(..19)?,
+        time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]:[second]"),
+    )
+    .ok()?;
+    let zone = v.get(19..).unwrap_or("").trim();
+    let offset = if zone.is_empty() || zone.eq_ignore_ascii_case("UTC") {
+        time::UtcOffset::UTC
+    } else {
+        time::UtcOffset::parse(
+            zone,
+            time::macros::format_description!("[offset_hour sign:mandatory][offset_minute]"),
+        )
+        .ok()?
+    };
+    Some(date_time.assume_offset(offset))
+}
+
+/// Our word for a failed status.
+fn classify(status: StatusCode, headers: &HeaderMap, now: OffsetDateTime) -> GhError {
+    let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    match status.as_u16() {
+        401 => GhError::Unauthorized,
+        404 => GhError::NotFound,
+        403 | 429 => {
+            let exhausted = text("x-ratelimit-remaining").is_some_and(|v| v.trim() == "0");
+            let retry_after = text("retry-after").and_then(|v| v.trim().parse::<i64>().ok());
+            if exhausted {
+                let until = text("x-ratelimit-reset")
+                    .and_then(unix_time)
+                    .unwrap_or(now + DEFAULT_PAUSE);
+                GhError::RateLimited { until }
+            } else if let Some(secs) = retry_after {
+                GhError::RateLimited {
+                    until: now + time::Duration::seconds(secs.max(1)),
+                }
+            } else {
+                GhError::Secondary
+            }
+        }
+        code @ 500..=599 => GhError::Server(code),
+        code => GhError::Unexpected(code),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use time::macros::datetime;
+
+    #[test]
+    fn next_page_from_link() {
+        let link = "<https://api.github.com/repositories/1/pulls/12/reviews?per_page=100&page=2>; \
+                    rel=\"next\", <https://api.github.com/repositories/1/pulls/12/reviews?per_page=100&page=4>; \
+                    rel=\"last\"";
+        assert_eq!(next_page(link), Some(2));
+        assert_eq!(
+            next_page("<https://api.github.com/x?page=1>; rel=\"prev\""),
+            None
+        );
+        assert_eq!(next_page("garbage"), None);
+    }
+
+    #[test]
+    fn expiry_header_forms() {
+        assert_eq!(
+            expiry_time("2026-12-31 00:00:00 UTC"),
+            Some(datetime!(2026-12-31 0:00 UTC))
+        );
+        assert_eq!(
+            expiry_time("2026-12-31 02:00:00 +0200"),
+            Some(datetime!(2026-12-31 0:00 UTC))
+        );
+        assert_eq!(expiry_time("soon"), None);
+    }
+
+    #[test]
+    fn segments_are_plain() {
+        assert!(plain_segment("acme-co"));
+        assert!(plain_segment("web.app_2"));
+        assert!(!plain_segment(".."));
+        assert!(!plain_segment("a?b"));
+        assert!(!plain_segment(""));
+    }
+
+    #[test]
+    fn error_words_have_no_detail() {
+        let until = datetime!(2026-11-28 10:40 UTC);
+        assert_eq!(
+            GhError::RateLimited { until }.to_string(),
+            "GitHub rate limited until 10:40"
+        );
+        assert_eq!(GhError::Unauthorized.to_string(), "GitHub token rejected");
+    }
+}

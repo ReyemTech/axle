@@ -57,6 +57,8 @@ pub struct AppState {
     pub enroll_limit: Arc<RateLimiter<std::net::IpAddr>>,
     /// Web UI sessions and login limits.
     pub ui: Arc<UiState>,
+    /// The GitHub poller's handle (Recheck now, link candidates); `None` without a token.
+    pub poller: Option<crate::delivery::github::poller::PollerHandle>,
 }
 
 /// A one-way "the server is stopping" flag that any number of tasks can wait on.
@@ -166,6 +168,11 @@ impl AppState {
                 config.bind,
                 config.public_url.as_deref(),
             ))),
+            poller: config
+                .github
+                .token
+                .is_some()
+                .then(crate::delivery::github::poller::PollerHandle::new),
             config: Arc::new(config),
             store,
             clock,

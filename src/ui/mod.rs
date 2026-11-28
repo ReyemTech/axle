@@ -16,6 +16,7 @@
 pub mod actions;
 pub mod admin;
 pub mod connect;
+pub mod delivery;
 pub mod history;
 pub mod inbox;
 pub mod markdown;
@@ -202,6 +203,8 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/tasks/{id}/pr/unlink", post(actions::unlink_pr))
         .route("/ui/tasks/{id}/advance", post(actions::advance_stage))
         .route("/ui/tasks/{id}/mark-done", post(actions::mark_done))
+        .route("/ui/tasks/{id}/recheck", post(actions::recheck))
+        .route("/ui/delivery/banner", get(delivery::banner))
         .route("/ui/tasks/{id}/ack", post(actions::ack_task))
         .route("/ui/done/ack", post(actions::ack_done))
         .route("/ui/tasks/{id}/plan/approve", post(actions::approve_plan))

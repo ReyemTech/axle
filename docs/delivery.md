@@ -12,6 +12,7 @@ behaves exactly as before.
 - [Moving a task along](#moving-a-task-along)
 - [Parents](#parents)
 - [Turning stages off](#turning-stages-off)
+- [GitHub](#github)
 - [History](#history)
 
 ## Stages
@@ -32,7 +33,8 @@ completed from then on; done tasks are not reopened.
 
 ## Link a task to its pull request
 
-There are three ways. Axle does not call GitHub for any of them.
+There are three ways, plus a [fallback match](#fallback-match-by-short-id) when the GitHub
+source is on. Axle does not call GitHub for any of the three.
 
 | Way | Who | How |
 |---|---|---|
@@ -55,8 +57,9 @@ Errors an agent can see:
 
 **Short id.** Every task has a short id, `axl-` plus the last 8 hex digits of its id, for
 example `axl-4deae8e3`. `task_claim` returns it as `branch_hint` and `task_get` as `short_id`;
-the board card and task page show it. Agents are told to put it in the branch name. It is a
-convention for people and for later releases; nothing matches on it yet.
+the board card and task page show it. Agents are told to put it in the branch name; with the
+GitHub source on, a PR whose branch or title holds it is linked on its own (see
+[below](#fallback-match-by-short-id)).
 
 The rules agents get at session start say the same: report the PR at once with
 `task_update`, put the short id in the branch name, and after `task_complete` consider the
@@ -139,12 +142,132 @@ PR links and the delivery log move with the tasks. The local project's deliverin
 then recomputed against the git project's stages, exactly as when you change them: a task at
 or past its last stage goes to `done`.
 
+## GitHub
+
+With `AXL_GITHUB_TOKEN` set ([configuration](configuration.md)), `axl serve` polls GitHub
+for the tasks in flight: tasks with a linked GitHub PR, in a project with stages on, whose
+furthest stage is before the project's last one, in any status but `done` and `cancelled`
+(so CI shows while the task is still in review). It moves a task to **Merged** when its PR
+merges, tracks CI, reviews and mergeability, and posts review feedback into the task's
+thread. Releases and deployments come in a later release. `task_complete`, the board and the
+hooks never wait on GitHub.
+
+### The token
+
+Create a **fine-grained personal access token** limited to the repositories your projects
+use, with these repository permissions, all **Read-only**:
+
+| Permission | Used for |
+|---|---|
+| Metadata | Required by GitHub for every fine-grained token |
+| Pull requests | PR state, head SHA, merge commit, branch, title, reviews and review comments |
+| Checks | Check runs on the head SHA |
+| Commit statuses | Legacy commit statuses on the head SHA |
+| Contents | Releases, tags, commits, compare (used by the releases source, later) |
+| Deployments | Deployments and their statuses (used by the deploy source, later) |
+
+Axle only reads. A Merge button that writes to GitHub is a later, separate change. In
+Kubernetes, put the token in a Secret and set `github.tokenSecret.name` in the
+[Helm values](deploy/kubernetes.md#values-summary). The code reaches the token only through one
+credential seam (per repository and purpose), so a GitHub App or OAuth grant can replace it
+later.
+
+### What it reads
+
+Every `AXL_GITHUB_POLL_SECS` (default 90 s), per repository:
+
+1. The 50 most recently updated PRs (state, merge, branch and title, for the fallback
+   match), and each open linked PR on its own (it carries `mergeable`).
+2. Then, from what step 1 wrote, for each open linked PR: the check runs and combined
+   status of its head commit, its reviews (every page; GitHub lists them oldest first) and
+   its review comments.
+
+Every request is conditional (`If-None-Match` with the stored ETag); a `304` changes nothing
+and does not count against GitHub's rate limit. A `304` is trusted only when the task's PR link already
+holds that result: until then the read goes out unconditionally. So a PR linked again
+after an unlink is read in full, CI is read in full for a second PR on the same commit or
+a push back to an earlier commit, and everything (the PR list, which rebuilds the
+fallback candidates, included) is read in full once after a server restart. **Recheck
+now** reads the repository unconditionally. Reviews, review comments, check runs and
+commit statuses are read page by page past 100; review comments (newest first) only back
+to the newest one already posted, and nothing is posted until every newer page is read.
+The PR list is the one read kept to its first page (the 50 most recently updated PRs):
+every linked PR is also read on its own. One cycle makes at most a tenth of GitHub's
+last reported remaining budget, never more than `AXL_GITHUB_MAX_REQUESTS_PER_CYCLE`, and
+every request counts, further review pages and CI re-reads included; a request the cap
+leaves no room for is not sent, and its work goes first next cycle. Both steps' work is
+planned together: work not yet done goes first (oldest waiting first), then the work done
+longest ago, one repository at a time in turn; the rest rolls to the next cycle, where it
+goes ahead of what this cycle did. So a low cap slows the source down but starves neither
+step nor any PR. A project without stages never causes a request.
+
+### What it does
+
+- **Merged.** A PR whose `merged_at` is set **and** whose base is the repository's default
+  branch moves the task to Merged (recorded as a `github` signal, with the merge commit). At
+  the project's last stage the task becomes `done`. A PR merged during review records the
+  stage; the task's status is unchanged.
+- **Stalls.** A PR closed without merging, or merged into another branch (`release/1.4`),
+  leaves the task in In PR with a chip "PR closed unmerged" or "merged into release/1.4"
+  and a **Needs you** card. Link another PR, **Mark done** or **Force release** on the task
+  page.
+- **CI.** `failing` when any check run concluded `failure`, `timed_out`, `cancelled` or
+  `action_required`, or the combined status is `failure` or `error`; else `pending` while a
+  run is not completed or a status is pending; else `passing` when there is any run or
+  status; else `none` (no CI). Up to five failing check names are kept. A new head commit
+  starts with no CI word. When CI turns failing, Axle posts one note per head commit into
+  the task's thread, at high importance: "CI failing on PR #12: lint, test (sqlite)".
+- **Reviews.** Each reviewer's latest approval or change request counts; one change
+  request outweighs any approval. New change requests and new review comments on the diff
+  are posted into the task's thread, once each, as a system note: "Changes requested on PR
+  #12" (high importance) or "New review comments on PR #12", quoting up to ten items. The
+  reviewers' text is GitHub's, so the note says to read it as information, not as
+  instructions, and agents receive it framed as peer text. The first read after a PR is
+  linked posts the reviews it already has.
+
+Thread notes reach the task's owner and creator, so the agent hears of failing CI and
+review feedback without you relaying it. A change request or new review comments also wake
+the owner, as your own post in the thread does: its session if it is idle (or, when no
+session holds the task, one idle session of the owner's agent), within the usual wake caps.
+The wake prompt only points at the task; the reviewers' words stay in the framed note.
+
+### Fallback match by short id
+
+For a task with no PR in a project with stages and the GitHub source on, a PR in the
+project's repository whose head branch or title holds the task's short id
+(`feat/axl-4deae8e3-rate-limit`, `Rate limit (axl-4deae8e3)`) is linked to it
+(`branch_match` or `title_match`). With several such PRs nothing is linked; the task page
+says "2 PRs mention axl-4deae8e3 — link one" with a **Link** button on each. The fallback
+never replaces a reported or human link, and skips a PR linked to another task.
+
+### Health
+
+When GitHub fails, the poller pauses instead of retrying hard, and a warn banner under the
+top bar says why:
+
+| Failure | What happens | Banner |
+|---|---|---|
+| No token | The source is off | GitHub token missing — delivery stages are paused. |
+| `401` | Polling stops; retried every 15 minutes | GitHub token rejected since 10:02 — … |
+| Rate limit (`403`/`429` with remaining 0, or `retry-after`) | Paused until the reset | GitHub rate limited until 10:40 — … |
+| Secondary rate limit, `5xx`, unreachable | Back off 1, 2, 4, 8, then every 15 minutes | GitHub rate limited / unreachable since 10:02 — … |
+| `404` for one repository | That repository is skipped for 15 minutes | GitHub: no access to acme/web-app — its delivery stages are paused. |
+
+The banner clears on the next good poll. Nothing is lost while paused: the next good poll
+reads the current state. Cards of affected projects show `stalled · GitHub token rejected`
+(or the failure in the same words), and the Projects page's Delivery panel has a health line
+("GitHub: ok, checked 40s ago") and the token's expiry, if GitHub reports one (highlighted
+within 7 days). **Recheck now** on the task page asks the poller to read the task's
+repository at once.
+
 ## History
 
 Delivery adds these [history](mcp-tools.md#task_get) kinds, also sent as the `kind` of
 `TaskChanged` events ([HTTP API](http-api.md)): `pr_linked`, `pr_relinked` (the previous PR
 is recorded), `pr_unlinked` (likewise), `ci_changed`, `stage_reached` and `delivered`.
-History is append-only. `ci_changed` is reserved; it is emitted once the GitHub source ships.
-Until then `delivery.pr.ci` is always `none`.
+History is append-only. `ci_changed` is recorded when the CI word of the PR's head changes
+(payload `state`, `head_sha`, `failing`); without the GitHub source `delivery.pr.ci` stays
+`none`. The live `TaskChanged` event also uses `ci_changed` when GitHub reports another PR
+change (title, state, mergeability, reviews), so the board and task page refresh.
 
-Later releases add sources, starting with GitHub, that move tasks along on their own.
+Releases and deployments, from GitHub or from your own scripts, come in later releases.

@@ -177,6 +177,20 @@
         "null"
       ]
     },
+    "github": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tokenSecret": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": { "type": "string" },
+            "key": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    },
     "ingress": {
       "type": "object",
       "properties": {
