@@ -74,7 +74,8 @@ changes the key:
 - If the git key's project already exists (another machine got there first), the local
   project is merged into it: tasks, messages and agents move, and an agent whose host and
   harness that project already has is folded into it. The local project stays behind as a
-  redirect, so old links and ids still resolve.
+  redirect, so old links and ids still resolve. Its PR links move too; the git project keeps
+  its own [delivery stages](delivery.md#merging-a-local-project).
 
 Either way the old local key keeps resolving to the moved project, so agents keep working:
 a session started before the remote still sends the local key and lands on the moved

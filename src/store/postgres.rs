@@ -177,6 +177,7 @@ async fn merge_project(c: &mut PgConnection, src: Uuid, dst: Uuid) -> StoreResul
         .bind(src)
         .execute(&mut *c)
         .await?;
+    merge_delivery(&mut *c, src, dst).await?;
     for sql in [
         "UPDATE project_aliases SET project_id = $2 WHERE project_id = $1",
         "UPDATE projects SET merged_into = $2 WHERE merged_into = $1",
@@ -334,6 +335,102 @@ fn delivery_from(row: &PgRow) -> StoreResult<ProjectDelivery> {
         required_environment: row.try_get("required_environment")?,
         updated_at: row.try_get("updated_at")?,
     })
+}
+
+/// `merge_project`'s delivery part (see the SQLite store's `merge_delivery`): the survivor
+/// keeps its own stage settings, or takes the folded project's stages when it has none; PR
+/// links, signals, versions and the webhook follow, the survivor's own winning a clash.
+async fn merge_delivery(c: &mut PgConnection, src: Uuid, dst: Uuid) -> StoreResult<()> {
+    let folded = sqlx::query(concat!(
+        "SELECT ",
+        delivery_cols!(),
+        " FROM project_delivery WHERE project_id = $1"
+    ))
+    .bind(src)
+    .fetch_optional(&mut *c)
+    .await?
+    .as_ref()
+    .map(delivery_from)
+    .transpose()?;
+    let survivor_has: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM project_delivery WHERE project_id = $1)")
+            .bind(dst)
+            .fetch_one(&mut *c)
+            .await?;
+    if let Some(from) = folded
+        && !survivor_has
+    {
+        let project = sqlx::query(concat!(
+            "SELECT ",
+            project_cols!(),
+            " FROM projects WHERE id = $1"
+        ))
+        .bind(dst)
+        .fetch_one(&mut *c)
+        .await?;
+        let project = project_from(&project)?;
+        let d = ProjectDelivery {
+            stages: from.stages,
+            ..ProjectDelivery::defaults(&project, from.updated_at)
+        };
+        upsert_delivery(&mut *c, &d).await?;
+    }
+    for sql in [
+        "DELETE FROM project_delivery WHERE project_id = $1",
+        "UPDATE task_prs SET project_id = $2 WHERE project_id = $1",
+        "UPDATE delivery_signals
+            SET project_id = $2,
+                delivery_id = CASE WHEN delivery_id IN (SELECT d.delivery_id
+                                                          FROM delivery_signals d
+                                                         WHERE d.project_id = $2
+                                                           AND d.delivery_id IS NOT NULL)
+                                   THEN NULL ELSE delivery_id END
+          WHERE project_id = $1",
+        "DELETE FROM delivery_versions WHERE project_id = $1
+           AND version IN (SELECT version FROM delivery_versions WHERE project_id = $2)",
+        "UPDATE delivery_versions SET project_id = $2 WHERE project_id = $1",
+        "DELETE FROM delivery_hooks WHERE project_id = $1
+           AND EXISTS (SELECT 1 FROM delivery_hooks WHERE project_id = $2)",
+        "UPDATE delivery_hooks SET project_id = $2 WHERE project_id = $1",
+        "DELETE FROM github_health WHERE scope = $1::text",
+    ] {
+        sqlx::query(sql)
+            .bind(src)
+            .bind(dst)
+            .execute(&mut *c)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Writes the project's delivery settings row (insert or replace).
+async fn upsert_delivery(c: &mut PgConnection, d: &ProjectDelivery) -> StoreResult<()> {
+    sqlx::query(
+        "INSERT INTO project_delivery
+             (project_id, stages, repo, github_enabled, release_source, tag_pattern,
+              deploy_source, required_environment, updated_at)
+         VALUES ($1, $2::jsonb, $3, $4, $5, $6, $7, $8, $9)
+         ON CONFLICT (project_id) DO UPDATE
+            SET stages = excluded.stages, repo = excluded.repo,
+                github_enabled = excluded.github_enabled,
+                release_source = excluded.release_source,
+                tag_pattern = excluded.tag_pattern,
+                deploy_source = excluded.deploy_source,
+                required_environment = excluded.required_environment,
+                updated_at = excluded.updated_at",
+    )
+    .bind(d.project_id.as_uuid())
+    .bind(stages_to_json(&d.stages))
+    .bind(&d.repo)
+    .bind(d.github_enabled)
+    .bind(d.release_source.as_str())
+    .bind(&d.tag_pattern)
+    .bind(d.deploy_source.as_str())
+    .bind(&d.required_environment)
+    .bind(d.updated_at)
+    .execute(&mut *c)
+    .await?;
+    Ok(())
 }
 
 /// A row's `delivery_stage`.
@@ -2323,7 +2420,8 @@ impl Store for PostgresStore {
         sqlx::query(concat!(
             "SELECT ",
             delivery_cols!(),
-            " FROM project_delivery WHERE project_id = $1"
+            " FROM project_delivery
+             WHERE project_id = COALESCE((SELECT merged_into FROM projects WHERE id = $1), $1)"
         ))
         .bind(project.as_uuid())
         .fetch_optional(&self.pool)
@@ -2352,36 +2450,17 @@ impl Store for PostgresStore {
         token: Option<TokenId>,
         unblock: Option<UnblockRule>,
     ) -> StoreResult<StagesApplied> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = begin(&self.pool).await?;
         // The lock order (see `TASK_LOCK`): finishing a task locks the tasks waiting on it.
         task_lock(&mut tx).await?;
+        // A project folded by a merge stores its settings on the project it moved into.
+        let d = &ProjectDelivery {
+            project_id: live_project(&mut tx, d.project_id).await?,
+            ..d.clone()
+        };
         // The upsert locks the settings row, so two saves for one project run one after the
         // other and each recomputes against its own stages.
-        sqlx::query(
-            "INSERT INTO project_delivery
-                 (project_id, stages, repo, github_enabled, release_source, tag_pattern,
-                  deploy_source, required_environment, updated_at)
-             VALUES ($1, $2::jsonb, $3, $4, $5, $6, $7, $8, $9)
-             ON CONFLICT (project_id) DO UPDATE
-                SET stages = excluded.stages, repo = excluded.repo,
-                    github_enabled = excluded.github_enabled,
-                    release_source = excluded.release_source,
-                    tag_pattern = excluded.tag_pattern,
-                    deploy_source = excluded.deploy_source,
-                    required_environment = excluded.required_environment,
-                    updated_at = excluded.updated_at",
-        )
-        .bind(d.project_id.as_uuid())
-        .bind(stages_to_json(&d.stages))
-        .bind(&d.repo)
-        .bind(d.github_enabled)
-        .bind(d.release_source.as_str())
-        .bind(&d.tag_pattern)
-        .bind(d.deploy_source.as_str())
-        .bind(&d.required_environment)
-        .bind(d.updated_at)
-        .execute(&mut *tx)
-        .await?;
+        upsert_delivery(&mut tx, d).await?;
 
         // Lock order: every child change locks the child, then its parent (`parent_step`).
         // Locking the delivering rows in one statement would take parents first and deadlock
@@ -2445,7 +2524,7 @@ impl Store for PostgresStore {
     }
 
     async fn link_pr(&self, req: &LinkPrRequest) -> StoreResult<LinkOutcome> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = begin(&self.pool).await?;
         // The lock order (see `TASK_LOCK`): a subtask's link locks its parent too, and a
         // delivering parent's link may move its own parent.
         task_lock(&mut tx).await?;
@@ -2468,7 +2547,7 @@ impl Store for PostgresStore {
         token: Option<TokenId>,
         now: OffsetDateTime,
     ) -> StoreResult<Option<TaskPr>> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = begin(&self.pool).await?;
         // The lock order (see `TASK_LOCK`): a subtask's unlink locks its parent too.
         task_lock(&mut tx).await?;
         // Then the row, so the PR read below is the one the guarded update applies to.
@@ -2539,7 +2618,7 @@ impl Store for PostgresStore {
 
     async fn complete_task(&self, req: &CompleteRequest) -> StoreResult<Option<Completed>> {
         let t = &req.transition;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = begin(&self.pool).await?;
         // The lock order (see `TASK_LOCK`): the wait lock before any row lock, since the
         // completion may unblock waiting tasks or lock a parent.
         task_lock(&mut tx).await?;
@@ -2620,7 +2699,7 @@ impl Store for PostgresStore {
     }
 
     async fn advance_stage(&self, m: &StageMove) -> StoreResult<Option<StageMoved>> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = begin(&self.pool).await?;
         // The lock order (see `TASK_LOCK`): finishing a task locks the tasks waiting on it.
         task_lock(&mut tx).await?;
         let moved = advance_locked(&mut tx, m).await?;
@@ -2640,7 +2719,7 @@ impl Store for PostgresStore {
         now: OffsetDateTime,
         unblock: Option<UnblockRule>,
     ) -> StoreResult<Option<Transitioned>> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = begin(&self.pool).await?;
         // The lock order (see `TASK_LOCK`): finishing a task locks the tasks waiting on it.
         task_lock(&mut tx).await?;
         // The guarded update locks the task row before the parent rule locks its parent.
@@ -2678,11 +2757,13 @@ impl Store for PostgresStore {
     }
 
     async fn insert_signal(&self, s: &DeliverySignal) -> StoreResult<SignalInsert> {
+        let mut tx = begin(&self.pool).await?;
         let done = sqlx::query(
             "INSERT INTO delivery_signals
                  (id, project_id, kind, source, version, sha, environment, url, delivery_id,
                   outcome, matched, received_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+             VALUES ($1, COALESCE((SELECT merged_into FROM projects WHERE id = $2), $2), $3, $4,
+                     $5, $6, $7, $8, $9, $10, $11, $12)
              ON CONFLICT (project_id, delivery_id) WHERE delivery_id IS NOT NULL DO NOTHING",
         )
         .bind(s.id)
@@ -2697,8 +2778,9 @@ impl Store for PostgresStore {
         .bind(s.outcome.as_str())
         .bind(i32::try_from(s.matched).unwrap_or(i32::MAX))
         .bind(s.received_at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(if done.rows_affected() == 1 {
             SignalInsert::Inserted
         } else {

@@ -311,6 +311,7 @@ async fn merge_project(c: &mut SqliteConnection, src: &str, dst: &str) -> StoreR
     run("UPDATE project_aliases SET project_id = ?2 WHERE project_id = ?1")
         .execute(&mut *c)
         .await?;
+    merge_delivery(&mut *c, src, dst).await?;
     run("UPDATE projects SET merged_into = ?2 WHERE merged_into = ?1")
         .execute(&mut *c)
         .await?;
@@ -472,6 +473,105 @@ fn delivery_from(row: &SqliteRow) -> StoreResult<ProjectDelivery> {
         required_environment: row.try_get("required_environment")?,
         updated_at: ts::dec(row.try_get("updated_at")?)?,
     })
+}
+
+/// `merge_project`'s delivery part. The surviving project keeps its own stage settings; one
+/// without any takes the folded project's stages (with its own repo and sources, derived
+/// from its key). PR links, the signal log, release versions and the webhook follow; where
+/// the survivor already has the same delivery id, version or a webhook, its own wins (the
+/// folded signal keeps its row without the delivery id). The caller recomputes the
+/// survivor's `delivering` tasks against its stages after the commit.
+async fn merge_delivery(c: &mut SqliteConnection, src: &str, dst: &str) -> StoreResult<()> {
+    let folded = sqlx::query(concat!(
+        "SELECT ",
+        delivery_cols!(),
+        " FROM project_delivery WHERE project_id = ?"
+    ))
+    .bind(src)
+    .fetch_optional(&mut *c)
+    .await?
+    .as_ref()
+    .map(delivery_from)
+    .transpose()?;
+    let survivor_has: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM project_delivery WHERE project_id = ?)")
+            .bind(dst)
+            .fetch_one(&mut *c)
+            .await?;
+    if let Some(from) = folded
+        && !survivor_has
+    {
+        let project = sqlx::query(concat!(
+            "SELECT ",
+            project_cols!(),
+            " FROM projects WHERE id = ?"
+        ))
+        .bind(dst)
+        .fetch_one(&mut *c)
+        .await?;
+        let project = project_from(&project)?;
+        let d = ProjectDelivery {
+            stages: from.stages,
+            ..ProjectDelivery::defaults(&project, from.updated_at)
+        };
+        upsert_delivery(&mut *c, &d).await?;
+    }
+    for sql in [
+        "DELETE FROM project_delivery WHERE project_id = ?1",
+        "UPDATE task_prs SET project_id = ?2 WHERE project_id = ?1",
+        "UPDATE delivery_signals
+            SET project_id = ?2,
+                delivery_id = CASE WHEN delivery_id IN (SELECT d.delivery_id
+                                                          FROM delivery_signals d
+                                                         WHERE d.project_id = ?2
+                                                           AND d.delivery_id IS NOT NULL)
+                                   THEN NULL ELSE delivery_id END
+          WHERE project_id = ?1",
+        "DELETE FROM delivery_versions WHERE project_id = ?1
+           AND version IN (SELECT version FROM delivery_versions WHERE project_id = ?2)",
+        "UPDATE delivery_versions SET project_id = ?2 WHERE project_id = ?1",
+        "DELETE FROM delivery_hooks WHERE project_id = ?1
+           AND EXISTS (SELECT 1 FROM delivery_hooks WHERE project_id = ?2)",
+        "UPDATE delivery_hooks SET project_id = ?2 WHERE project_id = ?1",
+        "DELETE FROM github_health WHERE scope = ?1",
+    ] {
+        sqlx::query(sql)
+            .bind(src)
+            .bind(dst)
+            .execute(&mut *c)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Writes the project's delivery settings row (insert or replace).
+async fn upsert_delivery(c: &mut SqliteConnection, d: &ProjectDelivery) -> StoreResult<()> {
+    sqlx::query(
+        "INSERT INTO project_delivery
+             (project_id, stages, repo, github_enabled, release_source, tag_pattern,
+              deploy_source, required_environment, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (project_id) DO UPDATE
+            SET stages = excluded.stages, repo = excluded.repo,
+                github_enabled = excluded.github_enabled,
+                release_source = excluded.release_source,
+                tag_pattern = excluded.tag_pattern,
+                deploy_source = excluded.deploy_source,
+                required_environment = excluded.required_environment,
+                updated_at = excluded.updated_at",
+    )
+    .bind(d.project_id.to_string())
+    .bind(stages_to_json(&d.stages))
+    .bind(&d.repo)
+    .bind(d.github_enabled)
+    .bind(d.release_source.as_str())
+    .bind(&d.tag_pattern)
+    .bind(d.deploy_source.as_str())
+    .bind(&d.required_environment)
+    .bind(ts::enc(d.updated_at))
+    .execute(&mut *c)
+    .await?;
+    Ok(())
 }
 
 /// A row's `delivery_stage`.
@@ -2369,7 +2469,8 @@ impl Store for SqliteStore {
         sqlx::query(concat!(
             "SELECT ",
             delivery_cols!(),
-            " FROM project_delivery WHERE project_id = ?"
+            " FROM project_delivery
+             WHERE project_id = COALESCE((SELECT merged_into FROM projects WHERE id = ?1), ?1)"
         ))
         .bind(project.to_string())
         .fetch_optional(&self.pool)
@@ -2399,31 +2500,12 @@ impl Store for SqliteStore {
         unblock: Option<UnblockRule>,
     ) -> StoreResult<StagesApplied> {
         let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
-        sqlx::query(
-            "INSERT INTO project_delivery
-                 (project_id, stages, repo, github_enabled, release_source, tag_pattern,
-                  deploy_source, required_environment, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT (project_id) DO UPDATE
-                SET stages = excluded.stages, repo = excluded.repo,
-                    github_enabled = excluded.github_enabled,
-                    release_source = excluded.release_source,
-                    tag_pattern = excluded.tag_pattern,
-                    deploy_source = excluded.deploy_source,
-                    required_environment = excluded.required_environment,
-                    updated_at = excluded.updated_at",
-        )
-        .bind(d.project_id.to_string())
-        .bind(stages_to_json(&d.stages))
-        .bind(&d.repo)
-        .bind(d.github_enabled)
-        .bind(d.release_source.as_str())
-        .bind(&d.tag_pattern)
-        .bind(d.deploy_source.as_str())
-        .bind(&d.required_environment)
-        .bind(ts::enc(d.updated_at))
-        .execute(&mut *tx)
-        .await?;
+        // A project folded by a merge stores its settings on the project it moved into.
+        let d = &ProjectDelivery {
+            project_id: live_project(&mut tx, d.project_id).await?,
+            ..d.clone()
+        };
+        upsert_delivery(&mut tx, d).await?;
 
         // Children before parents (the same order as the Postgres store, which locks in it).
         let delivering: Vec<String> = sqlx::query_scalar(DELIVERING_LEAF_FIRST_SQL)
@@ -2668,7 +2750,8 @@ impl Store for SqliteStore {
             "INSERT INTO delivery_signals
                  (id, project_id, kind, source, version, sha, environment, url, delivery_id,
                   outcome, matched, received_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             VALUES (?1, COALESCE((SELECT merged_into FROM projects WHERE id = ?2), ?2), ?3, ?4,
+                     ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT (project_id, delivery_id) WHERE delivery_id IS NOT NULL DO NOTHING",
         )
         .bind(s.id.to_string())

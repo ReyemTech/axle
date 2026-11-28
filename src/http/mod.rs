@@ -185,6 +185,11 @@ impl AppState {
                     into: into.id,
                 })
                 .await;
+            // The merge committed; a failed recompute is logged, and the next stage save,
+            // advance or Mark done settles those tasks.
+            if let Err(e) = self.delivery.refold(into).await {
+                eprintln!("axl: failed to recompute delivery after merging {id}: {e}");
+            }
         }
         Ok(out)
     }

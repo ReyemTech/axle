@@ -124,6 +124,15 @@ open again (a force-released child, say). A task the stage change finishes is an
 one finished by **Advance stage** or **Mark done**: its parent's thread gets `child_done`, and
 so on up the tree.
 
+## Merging a local project
+
+When a local project is merged into an existing git project
+([adopting a git remote](concepts.md#adopting-a-git-remote)), the git project keeps its own
+stages. If it has none, it takes the local project's ticked stages, with its own repository.
+PR links and the delivery log move with the tasks. The local project's delivering tasks are
+then recomputed against the git project's stages, exactly as when you change them: a task at
+or past its last stage goes to `done`.
+
 ## History
 
 Delivery adds these [history](mcp-tools.md#task_get) kinds, also sent as the `kind` of

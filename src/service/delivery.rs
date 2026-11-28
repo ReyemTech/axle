@@ -156,9 +156,11 @@ impl DeliveryService {
         project: &Project,
         mut stages: Vec<DeliveryStage>,
     ) -> Result<Vec<Task>, DeliveryError> {
-        if self.store.get_project(project.id).await?.is_none() {
+        // Reads resolve a project folded by a merge to the one it moved into.
+        let Some(project) = self.store.get_project(project.id).await? else {
             return Err(StoreError::NotFound("project").into());
-        }
+        };
+        let project = &project;
         stages.sort();
         stages.dedup();
         let mut d = self.settings(project).await?;
@@ -187,6 +189,17 @@ impl DeliveryService {
                 .await;
         }
         Ok(applied.moved)
+    }
+
+    /// After a merge folded another project into `project`: recomputes its `delivering`
+    /// tasks (the folded project's among them) against its own stages, exactly as saving
+    /// them again would. A project without stored settings is left alone (the merge gave it
+    /// the folded project's stages, or neither had any). Returns the tasks that moved.
+    pub async fn refold(&self, project: &Project) -> Result<Vec<Task>, DeliveryError> {
+        match self.store.get_project_delivery(project.id).await? {
+            Some(d) => self.set_stages(project, d.stages).await,
+            None => Ok(Vec::new()),
+        }
     }
 
     /// Links `raw_url` as the task's PR. Agents: the task's owner or creator; the human: any
