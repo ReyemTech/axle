@@ -104,6 +104,9 @@
       {% endif %}
       {% else if n.need.key() == "review" %}
         <a class="button-like" href="{{ n.href }}">Review the work</a>
+      {% else if n.need.key() == "ci-failing" || n.need.key() == "pr-closed" || n.need.key() == "merged-elsewhere" %}
+        <a class="button-like" href="{{ n.href }}">Open the task</a>
+        <span class="hint muted">Link another PR, mark it done or force release it there.</span>
       {% else %}
         {% if let Some(r) = n.reply %}{% if let Some(mid) = n.message_id %}
         <form class="stack quick-form" method="post" action="/ui/messages">

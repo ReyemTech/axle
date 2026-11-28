@@ -1239,3 +1239,24 @@ label.check:has(input:disabled) { color: var(--muted); cursor: default; }
 .stage-row { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; padding: 3px 0; }
 .stage-label { font-weight: 600; min-width: 5.5em; }
 .stage-row[data-state="waiting"] .stage-state { color: var(--muted); }
+
+/* GitHub delivery source: CI, merge and stall chips, the source banner, review status. */
+.chip[data-chip="ci-danger"] { border-color: var(--danger); background: var(--danger-soft); color: var(--danger); }
+.chip[data-chip="ci-ok"] { border-color: var(--ok); background: transparent; color: var(--ok); }
+.chip:is([data-chip="ci-quiet"], [data-chip="merged"]) { border-color: var(--rule); background: transparent; color: var(--muted); }
+a.chip { text-decoration: none; }
+a.chip:hover { text-decoration: underline; }
+.source-banner {
+  margin: 0;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--warn);
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 13px;
+}
+.source-banner .banner-label { font-weight: 600; }
+.review-status { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: baseline; }
+.review-status .review-line { font-size: 13px; }
+.candidates { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; }
+.candidates li { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }
+.notice { color: var(--ok); font-size: 13px; }

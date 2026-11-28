@@ -38,6 +38,12 @@ pub enum Need {
     Review,
     Reply,
     WorkRequest,
+    /// A delivering task's PR fails CI.
+    CiFailing,
+    /// A delivering task's PR was closed without merging.
+    PrClosedUnmerged,
+    /// A delivering task's PR was merged into a branch other than the default.
+    MergedElsewhere,
 }
 
 impl Need {
@@ -48,6 +54,9 @@ impl Need {
             Need::Review => "review",
             Need::Reply => "reply",
             Need::WorkRequest => "request",
+            Need::CiFailing => "ci-failing",
+            Need::PrClosedUnmerged => "pr-closed",
+            Need::MergedElsewhere => "merged-elsewhere",
         }
     }
 
@@ -58,6 +67,9 @@ impl Need {
             Need::Review => "Review",
             Need::Reply => "Reply",
             Need::WorkRequest => "Work request",
+            Need::CiFailing => "CI failing",
+            Need::PrClosedUnmerged => "PR closed unmerged",
+            Need::MergedElsewhere => "Merged elsewhere",
         }
     }
 }
@@ -293,6 +305,8 @@ pub(super) async fn needs_you(
         });
     }
 
+    cards.extend(delivery_needs(state, labels, now).await?);
+
     // A read-only peek: showing the strip must not mark anything delivered.
     let mut messages = state.store.human_attention(MESSAGE_LIMIT).await?;
     messages.sort_by_key(|m| m.created_at);
@@ -332,6 +346,81 @@ pub(super) async fn needs_you(
                 reply_target(&m)
             },
             options: m.options,
+            reply_task: None,
+            request_head: None,
+            request_version: None,
+        });
+    }
+    Ok(cards)
+}
+
+/// Delivery cards, only for `delivering` tasks: CI failing, PR closed unmerged, merged into
+/// another branch. Oldest first; the actions (Link another PR, Mark done, Force release) are
+/// on the task page.
+async fn delivery_needs(
+    state: &AppState,
+    labels: &mut Labels<'_>,
+    now: OffsetDateTime,
+) -> StoreResult<Vec<NeedCard>> {
+    use crate::domain::{CiState, PrState};
+    use crate::service::delivery::github::{Stall, stall};
+    let mut delivering = state
+        .store
+        .list_tasks(&TaskFilter {
+            status: Some(TaskStatus::Delivering),
+            ..TaskFilter::default()
+        })
+        .await?;
+    delivering.sort_by_key(|t| t.updated_at);
+    let ids: Vec<TaskId> = delivering.iter().map(|t| t.id).collect();
+    let prs: std::collections::HashMap<TaskId, crate::domain::TaskPr> = state
+        .store
+        .task_prs(&ids)
+        .await?
+        .into_iter()
+        .map(|p| (p.task_id, p))
+        .collect();
+    let mut cards = Vec::new();
+    for t in delivering {
+        let Some(pr) = prs.get(&t.id).filter(|p| p.number.is_some()) else {
+            continue;
+        };
+        let (need, preview) = match stall(pr, t.delivery_stage) {
+            Some(Stall::ClosedUnmerged) => (Need::PrClosedUnmerged, None),
+            Some(Stall::MergedInto(b)) => (Need::MergedElsewhere, Some(format!("Merged into {b}"))),
+            None if pr.state == PrState::Open && pr.ci_state == CiState::Failing => (
+                Need::CiFailing,
+                (!pr.ci_failing.is_empty())
+                    .then(|| format!("Failing: {}", pr.ci_failing.join(", "))),
+            ),
+            None => continue,
+        };
+        let at = pr.checked_at.unwrap_or(t.updated_at);
+        cards.push(NeedCard {
+            need,
+            aspect: if need == Need::CiFailing {
+                "blocked"
+            } else {
+                "review"
+            },
+            title: t.title.clone(),
+            href: format!("/ui/tasks/{}", t.id),
+            project: Some(labels.project(t.project_id)),
+            agent: match t.owner_agent_id {
+                Some(a) => Some(labels.agent_label(a).await?),
+                None => None,
+            },
+            task_title: pr.number.map(|n| format!("PR #{n}")),
+            preview,
+            plan_html: None,
+            waited: waited(now, at),
+            since: at.format(&Rfc3339).unwrap_or_default(),
+            task_id: None,
+            plan_id: None,
+            message_id: None,
+            importance: "high",
+            options: Vec::new(),
+            reply: None,
             reply_task: None,
             request_head: None,
             request_version: None,

@@ -307,6 +307,9 @@ pub struct CardView {
     /// `requested` (a work request awaiting the human) or `queued` (approved, waiting for a
     /// free session); shown as a word beside its glyph.
     pub badge: Option<&'static str>,
+    /// The task's furthest delivery stage and its project, for the PR chip.
+    pub delivery_stage: Option<DeliveryStage>,
+    pub project_id: ProjectId,
 }
 
 /// Characters of a blocked task's reason in a compact card's tooltip.
@@ -366,6 +369,14 @@ pub(super) fn first_line(reason: &str) -> Option<String> {
 pub struct PrChip {
     pub number: i64,
     pub url: String,
+    /// CI while the task is in PR or earlier, once GitHub has been read.
+    pub ci: Option<super::delivery::CiChip>,
+    /// "merged 2h ago" and the merge commit's link.
+    pub merged: Option<(String, Option<String>)>,
+    /// "PR closed unmerged" or "merged into release/1.4".
+    pub stalled: Option<String>,
+    /// What stalls the project's GitHub source ("GitHub token rejected").
+    pub source: Option<String>,
 }
 
 /// A running lease: seconds left out of its full length, and the same in words.
@@ -551,6 +562,8 @@ async fn card(labels: &mut Labels<'_>, ctx: CardCtx, task: &Task) -> StoreResult
         stage: None,
         waiting_for: None,
         badge: badge(labels.store, ctx.now, task).await?,
+        delivery_stage: task.delivery_stage,
+        project_id: task.project_id,
     })
 }
 
@@ -1130,13 +1143,14 @@ async fn columns(
 /// The delivery decoration of a single live card, as the board gives it: PR chip, and for a
 /// delivering task its stage word and "waiting for".
 async fn decorate_one(state: &AppState, card: &mut CardView, task: &Task) -> StoreResult<()> {
-    if let Some(pr) = state.store.task_pr(task.id).await?
-        && let Some(number) = pr.number
-    {
-        card.pr = Some(PrChip {
-            number,
-            url: pr.url,
-        });
+    if let Some(pr) = state.store.task_pr(task.id).await? {
+        let health = super::delivery::SourceHealth::of(state).await?;
+        card.pr = super::delivery::pr_chip(
+            &pr,
+            task.delivery_stage,
+            state.clock.now(),
+            health.problem(task.project_id),
+        );
     }
     if task.status == TaskStatus::Delivering {
         let enabled = state
@@ -1168,6 +1182,8 @@ fn stage_empty_text(stage: DeliveryStage) -> &'static str {
 /// the board's nearest stage column below it, keeping its own stage word, or in Review.
 struct StageBoard {
     store: std::sync::Arc<dyn Store>,
+    now: OffsetDateTime,
+    health: super::delivery::SourceHealth,
     /// The stage columns, in stage order: the project's enabled stages, or the union.
     stages: Vec<DeliveryStage>,
     /// Delivering tasks per stage column: the column, the task's own stage column, the task,
@@ -1222,6 +1238,8 @@ impl StageBoard {
         }
         Ok(Self {
             store: state.store.clone(),
+            now: state.clock.now(),
+            health: super::delivery::SourceHealth::of(state).await?,
             stages,
             placed,
             stranded,
@@ -1288,13 +1306,13 @@ impl StageBoard {
             let Ok(id) = c.id.parse::<TaskId>() else {
                 continue;
             };
-            if let Some(pr) = prs.get(&id)
-                && let Some(number) = pr.number
-            {
-                c.pr = Some(PrChip {
-                    number,
-                    url: pr.url.clone(),
-                });
+            if let Some(pr) = prs.get(&id) {
+                c.pr = super::delivery::pr_chip(
+                    pr,
+                    c.delivery_stage,
+                    self.now,
+                    self.health.problem(c.project_id),
+                );
             }
         }
         Ok(())
@@ -1722,9 +1740,15 @@ async fn task_frames(state: &AppState, event: &Event) -> UiResult<Frames> {
         }
         // Wake prompts and their results are for the bridge and the wake log, not a page.
         Event::WakeRequested { .. } | Event::WakeResult { .. } => return Ok(Vec::new()),
-        Event::DeliveryHealthChanged { .. } => return Ok(Vec::new()),
         // Tasks, messages and agents changed project: every view re-reads.
         Event::ProjectMerged { .. } => return Ok(refresh_frames()),
+        // The banner, the projects page's health line and the cards' stalled chips.
+        Event::DeliveryHealthChanged { .. } => {
+            return Ok(vec![
+                ("delivery-health".to_string(), PING.to_string()),
+                ("board".into(), PING.into()),
+            ]);
+        }
         Event::MessageCreated { id, to, .. } => {
             let mut frames = vec![("inbox".to_string(), PING.to_string())];
             if let Address::Task(t) = to {

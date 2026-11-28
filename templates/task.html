@@ -115,6 +115,23 @@
   <section class="panel delivery-panel" aria-label="Delivery">
     <h2 class="panel-title">Delivery <span class="short-id" title="Task id">{{ delivery.short_id }}</span></h2>
     {% if let Some(e) = delivery.error %}<p class="error" role="alert">{{ e }}</p>{% endif %}
+    {% if let Some(n) = delivery.notice %}<p class="notice" role="status">{{ n }}</p>{% endif %}
+    {% if let Some(r) = delivery.review %}
+    <div class="review-status">
+      <a class="button-like" href="{{ r.url }}" rel="noopener noreferrer">Open PR to merge</a>
+      <span class="review-line">{{ r.line }}</span>
+    </div>
+    {% endif %}
+    {% if let Some(st) = delivery.stalled %}<p class="error" role="status"><span class="chip" data-chip="stalled">stalled</span> {{ st }}</p>{% endif %}
+    {% if delivery.candidates.len() > 1 %}
+    <p>{{ delivery.candidates.len() }} PRs mention {{ delivery.short_id }} — link one</p>
+    <ul class="candidates">
+    {% for c in delivery.candidates %}
+      <li><a class="pr-chip" href="{{ c.url }}" rel="noopener noreferrer">PR #{{ c.number }}</a> <span class="peer-text">{{ c.title }}</span>
+      {% if let Some(token) = csrf %}<form method="post" action="/ui/tasks/{{ task.id }}/pr"><input type="hidden" name="csrf" value="{{ token }}"><input type="hidden" name="url" value="{{ c.url }}"><button type="submit" class="secondary">Link</button></form>{% endif %}</li>
+    {% endfor %}
+    </ul>
+    {% endif %}
     {% if let Some(pr) = delivery.pr %}<p><a class="pr-chip" href="{{ pr.url }}" rel="noopener noreferrer">{{ pr.text }}</a></p>{% endif %}
     {% if delivery.rows.is_empty() %}
     {% if delivery.pr.is_none() %}<p class="empty">No delivery stages for this project.</p>{% endif %}
@@ -126,7 +143,8 @@
         <span class="stage-state">{{ r.state }}</span>
         {% if let Some(at) = r.at %}<time class="muted" datetime="{{ at.iso }}" title="{{ at.text }}">{{ at.ago }}</time>{% endif %}
         {% if let Some(n) = r.note %}<span class="stage-note muted">{{ n }}</span>{% endif %}
-        {% if let Some(pr) = r.pr %}<a class="pr-chip" href="{{ pr.url }}" rel="noopener noreferrer">{{ pr.text }}</a>{% endif %}
+        {% if let Some(pr) = r.pr %}<a class="pr-chip" href="{{ pr.url }}" rel="noopener noreferrer">{{ pr.text }}</a>{% if let Some(c) = delivery.checks_url %} <a href="{{ c }}" rel="noopener noreferrer">checks</a>{% endif %}{% endif %}
+        {% if r.label == "Merged" %}{% if let Some(m) = delivery.merge_url %}<a href="{{ m }}" rel="noopener noreferrer">merge commit</a>{% endif %}{% endif %}
       </li>
     {% endfor %}
     </ol>
@@ -145,6 +163,12 @@
     <form method="post" action="/ui/tasks/{{ task.id }}/pr/unlink" data-confirm="Unlink the pull request from this task?">
       <input type="hidden" name="csrf" value="{{ token }}">
       <button type="submit" class="secondary">Unlink PR</button>
+    </form>
+    {% endif %}
+    {% if delivery.can_recheck %}
+    <form method="post" action="/ui/tasks/{{ task.id }}/recheck">
+      <input type="hidden" name="csrf" value="{{ token }}">
+      <button type="submit" class="secondary">Recheck now</button>
     </form>
     {% endif %}
     {% if delivery.can_advance %}

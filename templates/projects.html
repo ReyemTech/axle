@@ -36,6 +36,7 @@
         </fieldset>
         <button type="submit" class="secondary">Save stages</button>
       </form>
+      {% if let Some(h) = p.health %}<p class="source-health muted" data-source="github">{{ h }}{% if let Some((e, warn)) = token_expiry %}; {% if warn %}<span class="chip" data-chip="stalled">{{ e }}</span>{% else %}{{ e }}{% endif %}{% endif %}</p>{% endif %}
     </details>
     <details class="wake-panel">
       <summary>Wake-ups{% if p.auto_start %} · auto-start on{% else %} · auto-start off{% endif %}</summary>

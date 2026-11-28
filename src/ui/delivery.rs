@@ -1,0 +1,259 @@
+//! The GitHub source in the UI: the PR chips' CI, merge and stall words, the source health
+//! banner, and the task page's review status line. Every chip is labelled text (no glyph or
+//! colour alone); GitHub's text is rendered as text.
+
+use std::collections::{HashMap, HashSet};
+
+use askama::Template;
+use axum::extract::State;
+use axum::response::Response;
+use time::OffsetDateTime;
+
+use super::views::{PrChip, UiResult};
+use super::views::{ago, html};
+use crate::delivery::github::client::hhmm;
+use crate::delivery::github::poller::TOKEN_SCOPE;
+use crate::domain::{
+    CiState, DeliveryStage, GithubHealth, HealthState, ProjectId, ReviewState, TaskPr,
+};
+use crate::http::AppState;
+use crate::service::delivery::github::{Stall, stall};
+use crate::store::{Store, StoreResult};
+
+/// The GitHub source's health as the UI words it.
+pub struct SourceHealth {
+    token_configured: bool,
+    rows: HashMap<String, GithubHealth>,
+    /// Projects with enabled stages and the GitHub source on, with their repo.
+    projects: HashMap<ProjectId, String>,
+}
+
+impl SourceHealth {
+    pub async fn load(store: &dyn Store, token_configured: bool) -> StoreResult<Self> {
+        let rows = store
+            .github_health()
+            .await?
+            .into_iter()
+            .map(|h| (h.scope.clone(), h))
+            .collect();
+        let projects = store
+            .list_project_delivery()
+            .await?
+            .into_iter()
+            .filter(|d| !d.stages.is_empty() && d.github_enabled)
+            .filter_map(|d| d.repo.map(|r| (d.project_id, r)))
+            .collect();
+        Ok(Self {
+            token_configured,
+            rows,
+            projects,
+        })
+    }
+
+    pub async fn of(state: &AppState) -> StoreResult<Self> {
+        Self::load(&*state.store, state.config.github.token.is_some()).await
+    }
+
+    fn token_problem(&self) -> Option<&GithubHealth> {
+        self.rows
+            .get(TOKEN_SCOPE)
+            .filter(|h| h.state != HealthState::Ok)
+    }
+
+    /// What stalls `project`'s GitHub stages, in a few words ("GitHub token rejected");
+    /// `None` when its source is healthy or it does not use GitHub.
+    pub fn problem(&self, project: ProjectId) -> Option<String> {
+        self.projects.get(&project)?;
+        if !self.token_configured {
+            return Some("GitHub token missing".into());
+        }
+        if let Some(h) = self.token_problem() {
+            return Some(short_words(h.state).into());
+        }
+        self.rows
+            .get(&project.to_string())
+            .filter(|h| h.state != HealthState::Ok)
+            .map(|h| short_words(h.state).into())
+    }
+
+    /// The banner sentences: one per unhealthy scope used by a project with stages.
+    pub fn banner(&self) -> Vec<String> {
+        if self.projects.is_empty() {
+            return Vec::new();
+        }
+        if !self.token_configured {
+            return vec!["GitHub token missing — delivery stages are paused.".into()];
+        }
+        if let Some(h) = self.token_problem() {
+            return vec![token_sentence(h)];
+        }
+        let mut repos: Vec<&String> = self
+            .projects
+            .iter()
+            .filter(|(p, _)| {
+                self.rows
+                    .get(&p.to_string())
+                    .is_some_and(|h| h.state == HealthState::NoAccess)
+            })
+            .map(|(_, r)| r)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        repos.sort();
+        repos
+            .into_iter()
+            .map(|r| format!("GitHub: no access to {r} — its delivery stages are paused."))
+            .collect()
+    }
+
+    /// The projects page's health line for `project`, or `None` when it does not use GitHub.
+    pub fn line(&self, project: ProjectId, now: OffsetDateTime) -> Option<String> {
+        self.projects.get(&project)?;
+        if let Some(p) = self.problem(project) {
+            return Some(format!("GitHub: {}", p.trim_start_matches("GitHub ")));
+        }
+        let checked = self
+            .rows
+            .get(&project.to_string())
+            .and_then(|h| h.last_ok_at)
+            .or_else(|| self.rows.get(TOKEN_SCOPE).and_then(|h| h.last_ok_at));
+        Some(match checked {
+            Some(t) => format!("GitHub: ok, checked {}", ago(now, t)),
+            None => "GitHub: not checked yet".into(),
+        })
+    }
+}
+
+fn short_words(state: HealthState) -> &'static str {
+    match state {
+        HealthState::Ok => "GitHub ok",
+        HealthState::Missing => "GitHub token missing",
+        HealthState::Rejected => "GitHub token rejected",
+        HealthState::RateLimited => "GitHub rate limited",
+        HealthState::NoAccess => "no access to the repository",
+        HealthState::Unreachable => "GitHub unreachable",
+    }
+}
+
+fn token_sentence(h: &GithubHealth) -> String {
+    let tail = "— delivery stages are paused.";
+    match h.state {
+        HealthState::Rejected => format!("GitHub token rejected since {} {tail}", hhmm(h.since)),
+        HealthState::Missing => format!("GitHub token missing {tail}"),
+        HealthState::RateLimited => match h.until {
+            Some(u) => format!("GitHub rate limited until {} {tail}", hhmm(u)),
+            None => format!("GitHub rate limited {tail}"),
+        },
+        HealthState::Unreachable => {
+            format!("GitHub unreachable since {} {tail}", hhmm(h.since))
+        }
+        HealthState::NoAccess | HealthState::Ok => String::new(),
+    }
+}
+
+/// The CI chip: its word, its tone (`ok`, `danger`, `warn`, `quiet`) and the checks link.
+pub struct CiChip {
+    pub text: &'static str,
+    pub tone: &'static str,
+    pub href: String,
+}
+
+/// The PR chip of a card, with what GitHub said of it. `stage` is the task's furthest stage.
+pub fn pr_chip(
+    pr: &TaskPr,
+    stage: Option<DeliveryStage>,
+    now: OffsetDateTime,
+    problem: Option<String>,
+) -> Option<PrChip> {
+    let number = pr.number?;
+    let before_merge = stage.is_none_or(|s| s <= DeliveryStage::InPr);
+    // Only once GitHub has been read: without the source, "no CI" would be a guess.
+    let ci = (before_merge && pr.checked_at.is_some() && pr.state == crate::domain::PrState::Open)
+        .then(|| {
+            let (text, tone) = match pr.ci_state {
+                CiState::Passing => ("CI passing", "ok"),
+                CiState::Failing => ("CI failing", "danger"),
+                CiState::Pending => ("CI pending", "warn"),
+                CiState::None => ("no CI", "quiet"),
+            };
+            CiChip {
+                text,
+                tone,
+                href: format!("{}/checks", pr.url),
+            }
+        });
+    let merged = pr
+        .merged_at
+        .filter(|_| stage.is_some_and(|s| s >= DeliveryStage::Merged))
+        .map(|at| {
+            let href = pr
+                .merge_commit_sha
+                .as_deref()
+                .filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(|sha| format!("https://github.com/{}/commit/{sha}", pr.repo));
+            (format!("merged {}", ago(now, at)), href)
+        });
+    let stalled = stall(pr, stage).map(|s| match s {
+        Stall::ClosedUnmerged => "PR closed unmerged".to_string(),
+        Stall::MergedInto(b) => format!("merged into {b}"),
+    });
+    Some(PrChip {
+        number,
+        url: pr.url.clone(),
+        ci,
+        merged,
+        stalled,
+        source: problem.filter(|_| stage.is_none_or(|s| s < DeliveryStage::Deployed)),
+    })
+}
+
+/// The review work on the task page: where the open PR stands before merging.
+pub struct ReviewStatus {
+    pub url: String,
+    /// "CI passing · mergeable · approved".
+    pub line: String,
+}
+
+/// The status line of an open PR GitHub has read; `None` otherwise.
+pub fn review_status(pr: &TaskPr) -> Option<ReviewStatus> {
+    if pr.number.is_none() || pr.state != crate::domain::PrState::Open || pr.checked_at.is_none() {
+        return None;
+    }
+    let ci = match pr.ci_state {
+        CiState::Passing => "CI passing".to_string(),
+        CiState::Failing if pr.ci_failing.is_empty() => "CI failing".to_string(),
+        CiState::Failing => format!("CI failing ({})", pr.ci_failing.join(", ")),
+        CiState::Pending => "CI pending".to_string(),
+        CiState::None => "no CI".to_string(),
+    };
+    let merge = match pr.mergeable.as_deref() {
+        Some("clean" | "has_hooks" | "unstable") => "mergeable",
+        Some("dirty") => "merge conflicts",
+        Some("blocked") => "merge blocked by branch rules",
+        Some("behind") => "behind its base branch",
+        Some("draft") => "draft",
+        _ => "mergeability unknown",
+    };
+    let review = match pr.review_state {
+        ReviewState::Approved => "approved",
+        ReviewState::ChangesRequested => "changes requested",
+        ReviewState::Commented => "reviewed, no decision",
+        ReviewState::None => "no reviews yet",
+    };
+    Some(ReviewStatus {
+        url: pr.url.clone(),
+        line: format!("{ci} · {merge} · {review}"),
+    })
+}
+
+#[derive(Template)]
+#[template(path = "_delivery_banner.html")]
+struct BannerFragment {
+    lines: Vec<String>,
+}
+
+/// `GET /ui/delivery/banner`: the source health banner (empty when all is well).
+pub async fn banner(State(state): State<AppState>) -> UiResult<Response> {
+    let lines = SourceHealth::of(&state).await?.banner();
+    html(&BannerFragment { lines })
+}

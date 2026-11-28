@@ -653,6 +653,38 @@ pub async fn advance_stage(
     delivery_outcome(&state, session, id, result).await
 }
 
+/// **Recheck now**: asks the GitHub poller to read the task's repo at once.
+pub async fn recheck(
+    State(state): State<AppState>,
+    Extension(session): Extension<SessionCtx>,
+    Path(id): Path<String>,
+) -> UiResult<Response> {
+    let id = task_id(&id)?;
+    let repo = state
+        .store
+        .task_pr(id)
+        .await?
+        .filter(|pr| pr.number.is_some())
+        .and_then(|pr| crate::delivery::links::RepoRef::parse(&pr.repo));
+    let refusal = match (&state.poller, repo) {
+        (None, _) => "The GitHub source is off: set AXL_GITHUB_TOKEN and restart the server.",
+        (Some(_), None) => "This task has no GitHub pull request to recheck.",
+        (Some(poller), Some(repo)) => {
+            poller.nudge(repo);
+            return Ok(see_other(&format!("/ui/tasks/{id}?rechecked=1")));
+        }
+    };
+    let page = render_task_page(
+        &state,
+        session,
+        id,
+        TaskQuery::default(),
+        Some(refusal.to_string()),
+    )
+    .await?;
+    Ok((StatusCode::CONFLICT, page).into_response())
+}
+
 pub async fn mark_done(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,

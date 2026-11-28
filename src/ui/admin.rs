@@ -72,6 +72,8 @@ pub struct ProjectRow {
     pub adopt_key: Option<String>,
     /// Whether a project with `adopt_key` exists already (adopting merges into it).
     pub adopt_exists: bool,
+    /// "GitHub: ok, checked 40s ago" or the failure, for a project using the GitHub source.
+    pub health: Option<String>,
 }
 
 pub struct StageBox {
@@ -92,6 +94,8 @@ struct ProjectsPage {
     nav: &'static str,
     projects: Vec<ProjectRow>,
     max: usize,
+    /// "token expires 2026-12-31" and whether that is within 7 days.
+    token_expiry: Option<(String, bool)>,
 }
 
 pub async fn projects(
@@ -102,6 +106,17 @@ pub async fn projects(
     let all = state.store.list_projects().await?;
     let lines = line_colours(&all);
     let keys: std::collections::HashSet<String> = all.iter().map(|p| p.key.clone()).collect();
+    let health = crate::ui::delivery::SourceHealth::of(&state).await?;
+    let token_expiry = state
+        .poller
+        .as_ref()
+        .and_then(|p| p.token_expires())
+        .map(|t| {
+            (
+                format!("GitHub token expires {}", t.date()),
+                t - now < time::Duration::days(7),
+            )
+        });
     let mut projects: Vec<ProjectRow> = Vec::with_capacity(all.len());
     for p in all {
         let enabled = state
@@ -118,6 +133,7 @@ pub async fn projects(
             repo_url: repo_url(&p.key),
             key: p.key.clone(),
             created: Stamp::new(now, p.created_at),
+            health: health.line(p.id, now),
             stages: DeliveryStage::ALL
                 .iter()
                 .map(|s| StageBox {
@@ -140,6 +156,7 @@ pub async fn projects(
         nav: "projects",
         projects,
         max: DISPLAY_NAME_MAX,
+        token_expiry,
     })
 }
 
