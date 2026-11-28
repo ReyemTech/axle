@@ -394,8 +394,10 @@ pub trait Store: Send + Sync {
     /// takes a new parent. That rule: the task is `claimed` or `blocked`, held by a session,
     /// has no subtasks, never had a parent put above it, and has work of its own: a thread
     /// post (kind `message`) by its owning agent after that agent first claimed it, or a pull
-    /// request linked to it (a `task_prs` row). A task just claimed, with no own work yet,
-    /// takes a normal subtask.
+    /// request linked to it (a `task_prs` row), or a workspace set with `task_update` while
+    /// its current owner session held it (an explicit `task_workspaces` row pinned to that
+    /// session; automatic capture does not count, as every claim records one). A task just
+    /// claimed, with no own work yet, takes a normal subtask.
     ///
     /// Then it inserts `req.parent` under `req.previous_parent`, claimed by the task's owner
     /// and session with a lease until `req.parent_lease_until` and with the task's

@@ -291,8 +291,9 @@ Create an open task. Its body becomes the first message of its thread.
 
 **A subtask of a running task with work of its own goes beside it.** When `parent` names a
 task that is `claimed` or `blocked`, has no subtasks yet and already has work of its own (a
-progress post by its owner in its thread since claiming it, or a pull request linked to
-it), the new task is not put under it: when that subtask finished, the parent would move to
+progress post by its owner in its thread since claiming it, a pull request linked to it,
+or a `workspace` its holder set with `task_update`; the one recorded automatically at the
+claim does not count), the new task is not put under it: when that subtask finished, the parent would move to
 `review` before its own work is done. Instead, in one step, Axle creates a new parent task
 with the running task's title, body and projects, puts it where the running task was (under
 the running task's own parent, if any), moves the running task under it and adds the new

@@ -289,7 +289,9 @@ Work that spans repositories is a **parent** task with **children**:
 
 A subtask asked for under a task that is already running (`claimed` or `blocked`), has work
 of its own and no subtasks yet goes **beside** it instead. Own work means a progress post by
-the task's owner in its thread since claiming it, or a pull request linked to it. Axle puts
+the task's owner in its thread since claiming it, a pull request linked to it, or a
+workspace its owner set with `task_update` while holding it (the workspace Axle records by
+itself at every claim does not count). Axle puts
 a new parent with the running task's title, body and projects in the running task's place,
 held by the same owner and session, moves the running task under it (keeping its owner,
 lease, status, thread and history) and adds the subtask there. Otherwise the subtask

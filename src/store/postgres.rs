@@ -553,7 +553,10 @@ macro_rules! parent_above_rule {
                                 AND e.kind IN ('claimed', 'lease_expired_takeover')
                                 AND COALESCE(ea.merged_into, e.actor_agent_id)
                                     = t.owner_agent_id))
-              OR EXISTS (SELECT 1 FROM task_prs p WHERE p.task_id = t.id))"
+              OR EXISTS (SELECT 1 FROM task_prs p WHERE p.task_id = t.id)
+              OR EXISTS (SELECT 1 FROM task_workspaces w
+                          WHERE w.task_id = t.id AND w.explicit = true
+                            AND w.pin_session = t.owner_session_id))"
     };
 }
 

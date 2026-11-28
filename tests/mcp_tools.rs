@@ -2720,3 +2720,82 @@ store_matrix!(task_get_frames_a_peer_set_workspace, |store: Arc<
     me.cancel().await.unwrap();
     peer.cancel().await.unwrap();
 });
+
+store_matrix!(
+    x_with_an_explicit_workspace_gets_p_inserted,
+    |store: Arc<dyn Store>| async move {
+        let server = start(store).await;
+        let session = uuid::Uuid::now_v7().to_string();
+        let agent = server
+            .connect(&[
+                ("x-axl-project", PROJECT),
+                ("x-axl-host", "mac"),
+                ("x-axl-harness", "claude-code"),
+                ("x-axl-session", &session),
+                ("x-axl-cwd", "/Users/me/axle"),
+                ("x-axl-branch", "main"),
+            ])
+            .await;
+
+        // The workspace captured automatically at the claim is not work of its own.
+        let early = ok(
+            &agent,
+            "task_create",
+            json!({"title": "Split", "body": "x"}),
+        )
+        .await;
+        ok(&agent, "task_claim", json!({"id": early["id"]})).await;
+        let got = ok(&agent, "task_get", json!({"id": early["id"]})).await;
+        assert_eq!(got["workspace"]["set"], "auto", "{got}");
+        let normal = ok(
+            &agent,
+            "task_create",
+            json!({"title": "Part", "body": "x", "parent": early["id"]}),
+        )
+        .await;
+        assert_eq!(normal["parent"], early["id"]);
+        assert!(normal.get("added_under").is_none(), "{normal}");
+
+        // A workspace its holder set with `task_update` is, with no post and no PR.
+        let x = ok(
+            &agent,
+            "task_create",
+            json!({"title": "Build", "body": "x"}),
+        )
+        .await;
+        let x_id = x["id"].as_str().unwrap().to_string();
+        ok(&agent, "task_claim", json!({"id": x_id})).await;
+        ok(
+            &agent,
+            "task_update",
+            json!({"id": x_id, "workspace": {"path": "/Users/me/wt/agent-1", "branch": "feat/x"}}),
+        )
+        .await;
+        let child = ok(
+            &agent,
+            "task_create",
+            json!({"title": "Write the docs", "body": "For it.", "parent": x_id}),
+        )
+        .await;
+        let p_id = child["added_under"]
+            .as_str()
+            .expect("P was inserted")
+            .to_string();
+        assert_ne!(p_id, x_id);
+        assert_eq!(child["parent"], json!(p_id));
+
+        // X keeps its workspace under P.
+        let moved = ok(&agent, "task_get", json!({"id": x_id})).await;
+        assert_eq!(moved["task"]["parent"], json!(p_id));
+        assert_eq!(moved["task"]["status"], "claimed");
+        assert!(
+            moved["workspace"]["path"]
+                .as_str()
+                .unwrap()
+                .contains("/Users/me/wt/agent-1"),
+            "{moved}"
+        );
+        assert_eq!(moved["workspace"]["set"], "explicit");
+        agent.cancel().await.unwrap();
+    }
+);
