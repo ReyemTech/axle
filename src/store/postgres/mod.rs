@@ -1,4 +1,7 @@
 //! `Store` on Postgres (native `uuid` and `timestamptz`).
+//!
+//! `impl Store` below only delegates: each method lives with its area in `<area>.rs` as an
+//! inherent method of the same name, and helpers more than one area uses are in `common.rs`.
 
 use async_trait::async_trait;
 use sqlx::PgPool;

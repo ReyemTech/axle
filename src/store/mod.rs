@@ -2,6 +2,13 @@
 //!
 //! Every timestamp written is supplied by the caller (computed from a `Clock`); queries
 //! never call `now()` / `CURRENT_TIMESTAMP`.
+//!
+//! Layout, one module per area (`tasks`, `messages`, `delivery`, `wake`, …): the `Store`
+//! trait lives here; the request and outcome types and the rules both backends share live in
+//! `store/<area>.rs`, re-exported from here, so callers name them `store::X` as before. Each
+//! backend directory has the same areas as inherent methods (`sqlite/<area>.rs`,
+//! `postgres/<area>.rs`), helpers several areas use in its `common.rs`, and a `mod.rs` whose
+//! `impl Store` only delegates to those methods.
 
 pub mod postgres;
 pub mod sqlite;

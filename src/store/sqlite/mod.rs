@@ -1,5 +1,8 @@
 //! `Store` on SQLite. Ids are stored as hyphenated UUID text and timestamps as fixed-width
 //! UTC RFC3339 text (see `ts`), so both compare correctly in SQL.
+//!
+//! `impl Store` below only delegates: each method lives with its area in `<area>.rs` as an
+//! inherent method of the same name, and helpers more than one area uses are in `common.rs`.
 
 use std::str::FromStr;
 use std::time::Duration;
@@ -45,8 +48,8 @@ mod usage;
 mod wake;
 mod wake_queue;
 mod workspace;
-pub use tasks::count_tasks_sql;
-pub use tasks::list_tasks_sql;
+
+pub use tasks::{count_tasks_sql, list_tasks_sql};
 
 pub struct SqliteStore {
     pool: SqlitePool,
