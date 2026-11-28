@@ -177,6 +177,16 @@ kbd {
   border-color: var(--sig-amber);
   background: radial-gradient(circle, var(--sig-amber) 0 30%, transparent 34%);
 }
+/* Requested: a dashed amber ring (waiting on you). Queued: a dashed ink ring (approved,
+   waiting for a session). Both always sit beside their word. */
+.aspect[data-aspect="requested"] { border-style: dashed; border-color: var(--sig-amber); }
+.aspect[data-aspect="queued"] { border-style: dashed; border-color: var(--text); }
+.badge-state { display: inline-flex; gap: 5px; align-items: center; font-weight: 600; white-space: nowrap; }
+.badge-state[data-badge="requested"] { color: var(--warn); }
+.lane { margin-bottom: 12px; padding-bottom: 8px; border-bottom: 1px dashed var(--rule-strong); }
+.lane-head { display: flex; gap: 6px; align-items: center; margin: 4px 0; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--warn); }
+.lane-note { margin: 0 0 6px; font-size: 12.5px; color: var(--muted); }
+.agent-woken { color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
 :is(.aspect[data-aspect="cancelled"], .station[data-status="cancelled"]) {
   border-color: var(--rule-strong);
   background: linear-gradient(135deg, transparent 44%, var(--rule-strong) 44% 56%, transparent 56%);
@@ -286,7 +296,7 @@ a.pulse-item:hover { color: var(--bar-text); }
 .topbar .aspect[data-aspect="blocked"] { border-color: var(--sig-red); }
 .topbar .aspect[data-aspect="plan-submitted"] { border-color: var(--sig-amber); }
 .pulse-item[href*="needs-you"].is-alert { color: var(--sig-amber); font-weight: 600; }
-.logout { margin: 0; }
+.logout, .wake-pause { margin: 0; }
 .topbar button.link { color: var(--bar-muted); }
 .topbar button.link:hover { color: var(--bar-text); }
 
@@ -1023,6 +1033,22 @@ label.check:has(input:disabled) { color: var(--muted); cursor: default; }
 .row-title { display: inline-flex; gap: 8px; align-items: center; font-weight: 600; }
 .row-key { color: var(--muted); }
 .row-main .muted { font-size: 12.5px; }
+.row-local { font-weight: 400; color: var(--muted); }
+/* A local project whose folder gained a git remote: waits on the human, so it takes the
+   Needs-you treatment (warn soft fill, amber border). */
+.adopt {
+  flex: 1 1 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  align-items: center;
+  padding: 8px 10px;
+  background: var(--warn-soft);
+  border: 1px solid var(--sig-amber);
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+}
+.adopt-label { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: var(--warn); }
 .row.is-revoked .row-title { color: var(--muted); text-decoration: line-through; text-decoration-thickness: 1px; }
 .token-state { display: inline-flex; gap: 6px; align-items: center; font-size: 12.5px; }
 .inline-form { display: flex; gap: 6px; align-items: center; flex: 1 1 240px; max-width: 420px; }

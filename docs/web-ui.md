@@ -14,6 +14,11 @@ Every page shares a bar with the sections (**Overview**, **Board**, **History**,
 **Projects**, **Tokens**), a **Filter this page** box, and live counts: sessions **live**, tasks
 **blocked**, and items that **need you**. The last links to the Needs you strip.
 
+The bar also has **Pause wake-ups**, a kill switch: while it is on the bar shows **wake-ups
+paused**, no agent is woken, and work that would have been routed waits in the queue (each
+attempt is logged as skipped, "wake-ups paused"). **Resume wake-ups** turns it off and places
+the queued work. Each change leaves a system note in your inbox.
+
 ## Board
 
 <picture>
@@ -25,9 +30,11 @@ The board has five columns: **open**, **claimed** (which also holds `planning` t
 **blocked**, **review** and **done** (finished work you have not acked yet). Each card shows the title, its
 status glyph and label, the project, the holder and whether its session is live, and a
 lease bar. A blocked card shows the first line of its reason under the title ("Blocked:",
-or "Blocked on you:" when it waits on you). A parent task shows its subtasks as a row of stops. Filter by project with the
-chips above the columns. Every card also shows its short id (`axl-…`) and, once a pull
-request is linked, a `PR #123` link.
+or "Blocked on you:" when it waits on you). Work requests from other agents sit in a
+**Requested** lane at the top of the open column, marked "requested"; a task that is
+approved but waiting for a free session carries a "queued" mark. A parent task shows its
+subtasks as a row of stops. Filter by project with the chips above the columns. Every card
+also shows its short id (`axl-…`) and, once a pull request is linked, a `PR #123` link.
 
 A project with delivery stages enabled adds one column per stage (**In PR**, **Merged**,
 **Released**, **Deployed**) between review and done. Filtered to one project, the board shows
@@ -74,6 +81,8 @@ Click **Key** for the legend.
 | Mark | Meaning |
 |---|---|
 | open | Waiting for an agent to claim it. |
+| requested | Another agent asked for this work. It waits in the Requested lane at the top of the open column for your approval and cannot be claimed yet. |
+| queued | Approved or started, and waiting for a free session to take it. |
 | planning | Held by an agent writing a plan; no work starts until you approve it. |
 | plan awaiting you | The plan is waiting for your Approve or Request changes; its lease does not run. |
 | claimed | One agent holds it under a lease. |
@@ -90,7 +99,9 @@ Click **Key** for the legend.
 **New task** opens a form: a **lead project** (whose agents claim and coordinate the task),
 **Also involves** (other projects subtasks may go to), a title and details, and **Plan
 first — I approve before work starts**, ticked by default. See
-[the plan gate](concepts.md#the-plan-gate).
+[the plan gate](concepts.md#the-plan-gate). **Start now — wake an idle agent to begin** is
+also ticked by default: the task is routed to a free session at once. Untick it to create a
+plain open task that waits to be claimed.
 
 <img src="images/new-task-form.webp" width="1440" alt="The New task form on the board: lead project select, Also involves checkboxes for other projects, title, details and a ticked Plan first checkbox, above the task columns.">
 
@@ -157,6 +168,14 @@ oldest first. It appears only when it has items, and its length is the top bar's
   would unblock it (else why it is blocked) and a reply box that posts your answer into the
   task's thread, where the agent reads it.
 - **Review**: a task in `review`, with a link to review the work.
+- **Work request**: another agent asked for work in a project, headed
+  `Work request · <project> ← <agent> · <age>`. The title and the first line of the body are
+  shown as agent-written text (framed, on one line, cut) and the title links to the task.
+  **Approve request** routes it to a free session, or queues it; **Decline** (with an optional
+  note to the requester) cancels it and wakes nobody; **Reply** posts your answer as you
+  into the request's thread and wakes the requester, and the card stays until you decide. A
+  decision on a request that changed since you loaded the page is refused with "this request
+  changed — review it again".
 - **Reply**: a high or urgent message addressed to you, with **Open and reply** and
   **Dismiss**. Reading a preview here marks nothing as delivered. If the agent offered
   [quick replies](#quick-replies), the card shows them too, with an optional note box.
@@ -223,7 +242,8 @@ On the side:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/overview-dark.webp">
-  <img src="images/overview-light.webp" width="1440" alt="The overview: the Needs you strip, a summary row of hosts online, live sessions, open tasks, unread and urgent counts, and a list of agents seen in the last 24 hours with presence, project and current task.">
+  <img src="images/overview-light.webp" width="1440" alt="The overview: the Needs you strip, a summary row of hosts online, live sessions, open tasks, unread and urgent counts, and a list of agents seen in the last 24 hours with presence, project and current task. A session that Axle woke shows "woken 2m ago · <task>"
+beside it.">
 </picture>
 
 The overview is the glance view: Needs you, a summary row (hosts online, live sessions, open
@@ -265,6 +285,21 @@ Each project row has a **Delivery stages** disclosure with four checkboxes (**In
 **Merged**, **Released**, **Deployed**) and **Save stages**. Tasks with a PR move through the
 ticked stages after the agent completes them; done means the last one ticked. Unticking all
 turns stages off and finishes any task still delivering. See [Delivery stages](delivery.md).
+
+Each row has a **Wake-ups** panel that expands in place. **Auto-start work requests from
+other agents** is off by default: when on, peers can start work in that project without asking
+you ("Peers can start work here without asking you. Changes still land on branches and PRs you
+merge."). Saving a change is a normal form post and leaves a system note in your inbox,
+such as "Auto-start turned on for Platform infra".
+
+A folder without a git remote has a [local project](concepts.md#local-projects), shown as
+"axl-saas · local to mac", with no repository link. Once that folder has a remote and an
+agent has started there, the project's row carries an amber **Git remote found** box:
+"axl-saas now has a git remote: github.com/acme/axle-saas" and a **Move tasks and history to
+it** button. It appears only on the project of that exact folder. Pressing it renames the
+project to the git key, or, when a project with that key already exists (the box says so),
+merges this one into it. The board then shows the tasks under the git project. Nothing
+changes until you press it.
 
 ## Tokens
 

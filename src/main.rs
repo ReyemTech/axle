@@ -42,7 +42,7 @@ enum Command {
     /// Always exits 0 (fail-open); problems are one line on stderr. Codex's commands add
     /// `--harness codex`.
     Hook {
-        /// session-start | user-prompt-submit | post-tool-use | stop | session-end (anything
+        /// session-start | user-prompt-submit | post-tool-use | stop | session-end | notification (anything
         /// else is ignored)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -125,8 +125,11 @@ enum Command {
     Status,
     /// Run database migrations (needs DATABASE_URL)
     Migrate,
-    /// Manage projects
-    Project,
+    /// Manage this folder's project
+    Project {
+        #[command(subcommand)]
+        command: ProjectCommand,
+    },
     /// Manage agent bearer tokens (needs DATABASE_URL)
     Token {
         #[command(subcommand)]
@@ -149,6 +152,19 @@ enum UsageCommand {
         /// Only records that have no price yet
         #[arg(long)]
         unpriced: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProjectCommand {
+    /// Pin this folder to a project key: writes `.axl` in the git top level (else here)
+    Pin {
+        /// The project key, e.g. github.com/acme/web-app
+        #[arg(required_unless_present = "show", conflicts_with = "show")]
+        key: Option<String>,
+        /// Print the key a session started here would use, and where it comes from
+        #[arg(long)]
+        show: bool,
     },
 }
 
@@ -275,8 +291,8 @@ async fn main() -> ExitCode {
         Command::Service { command } => service(command),
         Command::Migrate => migrate().await,
         Command::Token { command } => token(command).await,
+        Command::Project { command } => project(command),
         Command::Usage { command } => usage(command).await,
-        Command::Project => Err("not implemented".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -354,6 +370,7 @@ async fn serve(bind: Option<SocketAddr>, trusted_header: Option<String>) -> CliR
     let store = open_store(&config.backend).await?;
     let addr = config.bind;
     let state = AppState::new(store, Arc::new(SystemClock), config).with_prices(prices);
+    state.wake.clone().spawn_ticker(state.shutdown.clone());
     let listener = tokio::net::TcpListener::bind(addr).await?;
     eprintln!("axl: listening on http://{}", listener.local_addr()?);
     axle::http::serve(listener, state, stop_signal()).await?;
@@ -517,6 +534,21 @@ fn service(command: ServiceCommand) -> CliResult {
         action,
         &mut std::io::stdout(),
     )
+}
+
+fn project(command: ProjectCommand) -> CliResult {
+    use axle::bridge::project::{Env, describe, pin};
+    let ProjectCommand::Pin { key, show } = command;
+    let cwd = std::env::current_dir()?;
+    if show {
+        let host = axle::bridge::sanitize_label(&axle::bridge::short_hostname());
+        println!("{}", describe(&cwd, &Env::from_process(), &host));
+        return Ok(());
+    }
+    let key = key.unwrap_or_default();
+    let file = pin(&cwd, &key)?;
+    println!("pinned {} to {}", file.display(), key.trim());
+    Ok(())
 }
 
 async fn migrate() -> CliResult {

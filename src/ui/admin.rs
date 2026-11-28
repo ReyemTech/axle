@@ -17,6 +17,10 @@ use crate::http::AppState;
 /// Keys are agent-supplied, so this is the security boundary for the link: a strict
 /// allow-list of host and path characters, no scheme, userinfo, query, fragment or `..`.
 pub fn repo_url(key: &str) -> Option<String> {
+    // Local projects (`local/<host>/<folder>`) have no repository to link to.
+    if key.starts_with(crate::service::identity::LOCAL_PREFIX) {
+        return None;
+    }
     let (host, path) = key.split_once('/')?;
     let (name, port) = match host.split_once(':') {
         Some((n, p)) => (n, Some(p)),
@@ -60,6 +64,14 @@ pub struct ProjectRow {
     pub created: Stamp,
     /// The four delivery stages with whether each is ticked.
     pub stages: Vec<StageBox>,
+    /// Peers' work requests start here without asking the human.
+    pub auto_start: bool,
+    /// The machine of a local project (a folder without a git remote).
+    pub local_host: Option<String>,
+    /// The git key this local project's folder now has, waiting to be adopted.
+    pub adopt_key: Option<String>,
+    /// Whether a project with `adopt_key` exists already (adopting merges into it).
+    pub adopt_exists: bool,
 }
 
 pub struct StageBox {
@@ -87,6 +99,7 @@ pub async fn projects(
     let now = state.clock.now();
     let all = state.store.list_projects().await?;
     let lines = line_colours(&all);
+    let keys: std::collections::HashSet<String> = all.iter().map(|p| p.key.clone()).collect();
     let mut projects: Vec<ProjectRow> = Vec::with_capacity(all.len());
     for p in all {
         let enabled = state
@@ -98,6 +111,7 @@ pub async fn projects(
         projects.push(ProjectRow {
             id: p.id.to_string(),
             line: lines.get(&p.id).copied().unwrap_or(0),
+            auto_start: state.store.wake_settings(p.id).await?.auto_start,
             name: p.display_name.clone(),
             repo_url: repo_url(&p.key),
             key: p.key.clone(),
@@ -110,6 +124,9 @@ pub async fn projects(
                     on: enabled.contains(s),
                 })
                 .collect(),
+            adopt_exists: p.adopt_key.as_ref().is_some_and(|k| keys.contains(k)),
+            local_host: p.local_host,
+            adopt_key: p.adopt_key,
         });
     }
     projects.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.key.cmp(&b.key)));
@@ -228,6 +245,8 @@ mod tests {
             "github.com:/a",
             "github.com:80a/a",
             "https://github.com/a",
+            "local/mac/axl-saas",
+            "local/build.example.com/web",
         ] {
             assert_eq!(repo_url(k), None, "{k}");
         }

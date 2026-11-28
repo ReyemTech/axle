@@ -20,6 +20,7 @@ use crate::domain::{
 use crate::events::EventBus;
 use crate::service::announce::Notifier;
 use crate::service::tasks::{Caller, TaskError};
+use crate::service::wake::WakeService;
 use crate::store::{
     LinkOutcome, LinkPrRequest, NewTaskPr, StageMove, Store, StoreError, UnblockRule, Unblocked,
     delivered_note,
@@ -76,6 +77,7 @@ pub struct DeliveryService {
     store: Arc<dyn Store>,
     clock: Arc<dyn Clock>,
     events: Option<EventBus>,
+    wake: Option<Arc<WakeService>>,
     /// The lease an unblocked task's owner gets back (as `TaskService`).
     lease_ttl: Duration,
     /// A session this long without a heartbeat no longer gets its unblocked task back.
@@ -89,6 +91,7 @@ impl DeliveryService {
             store,
             clock,
             events: None,
+            wake: None,
             lease_ttl: Duration::minutes(15),
             presence_stale: Duration::seconds(90),
         }
@@ -127,8 +130,15 @@ impl DeliveryService {
         self
     }
 
+    /// Wakes a parent task's owner when delivery posts a child note to its thread.
+    pub fn with_wake(mut self, wake: Arc<WakeService>) -> Self {
+        self.wake = Some(wake);
+        self
+    }
+
     fn notifier(&self) -> Notifier {
         Notifier::new(self.store.clone(), self.clock.clone(), self.events.clone())
+            .with_wake(self.wake.clone())
     }
 
     /// The project's settings: its stored row, or the defaults (no stages).

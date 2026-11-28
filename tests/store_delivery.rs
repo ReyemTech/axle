@@ -19,7 +19,7 @@ use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{Caller, Completion, NewTask, TaskError, TaskService};
 use axle::store::{
     CompleteRequest, DoneFilter, LeaseUpdate, LinkOutcome, LinkPrRequest, NewTaskPr, SignalInsert,
-    StageMove, StageMoved, Store, StoreError, TaskFilter, TransitionRequest,
+    StageMove, StageMoved, Store, StoreError, TaskFilter, TaskInsert, TransitionRequest,
 };
 use time::macros::datetime;
 use uuid::Uuid;
@@ -72,6 +72,11 @@ store_matrix!(delivering_round_trips, |store: Arc<dyn Store>| async move {
         requires_plan: false,
         plan_state: PlanState::None,
         block: None,
+        sanctioned: false,
+        request_depth: 0,
+        origin_task_id: None,
+        request_chain: Vec::new(),
+        request_dedupe_key: None,
         delivery_stage: Some(DeliveryStage::Merged),
     };
     let event = TaskEvent {
@@ -97,11 +102,12 @@ store_matrix!(delivering_round_trips, |store: Arc<dyn Store>| async move {
         kind: MessageKind::Message,
         options: Vec::new(),
     };
-    assert!(
+    assert_eq!(
         store
-            .insert_task(&task, &[], None, &event, &first)
+            .insert_task(&task, &[], None, None, &event, &first)
             .await
-            .unwrap()
+            .unwrap(),
+        TaskInsert::Inserted { sanctioned: false }
     );
     let read = store.get_task(task.id).await.unwrap().unwrap();
     assert_eq!(read, task);
@@ -109,9 +115,9 @@ store_matrix!(delivering_round_trips, |store: Arc<dyn Store>| async move {
     assert_eq!(read.delivery_stage, Some(DeliveryStage::Merged));
 });
 
-/// Copies the migrations of `backend` numbered up to and including 0007 into a fresh
-/// directory, so a database can be built at the state before the delivery migration.
-fn migrations_through_0007(backend: &str) -> std::path::PathBuf {
+/// Copies the migrations of `backend` numbered before 0012 (the delivery migration) into a
+/// fresh directory, so a database can be built at the state before it.
+fn migrations_before_delivery(backend: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("axle-mig-{}", Uuid::now_v7()));
     std::fs::create_dir_all(&dir).unwrap();
     let src = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -120,12 +126,8 @@ fn migrations_through_0007(backend: &str) -> std::path::PathBuf {
     for entry in std::fs::read_dir(src).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name().into_string().unwrap();
-        if [
-            "0001_", "0002_", "0003_", "0004_", "0005_", "0006_", "0007_",
-        ]
-        .iter()
-        .any(|p| name.starts_with(p))
-        {
+        let number: u32 = name[..4].parse().unwrap();
+        if number < 12 {
             std::fs::copy(entry.path(), dir.join(&name)).unwrap();
         }
     }
@@ -133,8 +135,8 @@ fn migrations_through_0007(backend: &str) -> std::path::PathBuf {
 }
 
 /// The delivery migration rebuilds `tasks` on SQLite: a done task keeps `done_at` and
-/// `acked_at`, a blocked task keeps its 0006 block detail, a 0007 link survives, and every
-/// earlier index survives next to the new one.
+/// `acked_at`, a blocked task keeps its 0006 block detail, a 0007 link survives, a work
+/// request keeps its 0010 columns, and every earlier index survives next to the new one.
 #[tokio::test]
 async fn migration_keeps_earlier_columns_sqlite() {
     use axle::store::sqlite::SqliteStore;
@@ -147,7 +149,7 @@ async fn migration_keeps_earlier_columns_sqlite() {
         .connect(&format!("sqlite://{}?mode=rwc", path.display()))
         .await
         .unwrap();
-    let dir = migrations_through_0007("sqlite");
+    let dir = migrations_before_delivery("sqlite");
     sqlx::migrate::Migrator::new(dir.as_path())
         .await
         .unwrap()
@@ -213,6 +215,22 @@ async fn migration_keeps_earlier_columns_sqlite() {
     .await
     .unwrap();
 
+    // A work request (0010): its status and request columns must survive the rebuild.
+    let request_id = TaskId::new();
+    sqlx::query(
+        "INSERT INTO tasks (id, project_id, title, status, created_at, updated_at, sanctioned,
+                            request_depth, origin_task_id, request_chain, request_dedupe_key)
+         VALUES (?, ?, 'r', 'requested', '2026-11-20T00:00:00.000000Z',
+                 '2026-11-26T11:00:00.000000Z', 1, 2, ?, ?, 'dedupe')",
+    )
+    .bind(request_id.to_string())
+    .bind(&project)
+    .bind(done_id.to_string())
+    .bind(format!("[\"{project}\"]"))
+    .execute(&pool)
+    .await
+    .unwrap();
+
     let mut before: Vec<String> = sqlx::query("SELECT name FROM pragma_index_list('tasks')")
         .fetch_all(&pool)
         .await
@@ -221,7 +239,7 @@ async fn migration_keeps_earlier_columns_sqlite() {
         .map(|r| r.get::<String, _>("name"))
         .collect();
 
-    // Opening the store runs 0009.
+    // Opening the store runs 0012.
     let store = SqliteStore::from_pool(pool.clone()).await.unwrap();
     let events = store.task_events(done_id).await.unwrap();
     assert_eq!(events.len(), 1);
@@ -257,6 +275,13 @@ async fn migration_keeps_earlier_columns_sqlite() {
     assert_eq!(block.since, Some(datetime!(2026-11-26 10:00 UTC)));
     assert_eq!(block.waiting_on, Some(WaitingOn::Task(done_id)));
     assert_eq!(block.unblock.as_deref(), Some("the API task ships"));
+    let request = store.get_task(request_id).await.unwrap().unwrap();
+    assert_eq!(request.status, TaskStatus::Requested);
+    assert!(request.sanctioned);
+    assert_eq!(request.request_depth, 2);
+    assert_eq!(request.origin_task_id, Some(done_id));
+    assert_eq!(request.request_chain.len(), 1);
+    assert_eq!(request.request_dedupe_key.as_deref(), Some("dedupe"));
     let links: Vec<(String, String, String)> =
         sqlx::query_as("SELECT task_id, target_id, kind FROM task_links")
             .fetch_all(&pool)
@@ -300,7 +325,7 @@ async fn migration_keeps_earlier_columns_sqlite() {
     before.push("tasks_delivery".to_string());
     before.sort();
     assert_eq!(indexes, before, "the rebuild keeps every index on tasks");
-    // Every index on `tasks` after 0007 (plus the primary key's), and the new one.
+    // Every index on `tasks` after 0011 (plus the primary key's), and the new one.
     assert_eq!(
         indexes,
         [
@@ -310,6 +335,7 @@ async fn migration_keeps_earlier_columns_sqlite() {
             "tasks_owner_session",
             "tasks_parent",
             "tasks_project_status",
+            "tasks_request_dedupe",
             "tasks_waiting_task",
         ]
     );
@@ -342,7 +368,7 @@ async fn migration_keeps_earlier_columns_postgres() {
 
     let schema = common::pg_bare_schema().await;
     let pool = schema.pool().await;
-    let dir = migrations_through_0007("postgres");
+    let dir = migrations_before_delivery("postgres");
     let outcome = common::catch_body({
         let pool = pool.clone();
         let dir = dir.clone();
@@ -450,6 +476,11 @@ async fn delivering_task(
         requires_plan: false,
         plan_state: PlanState::None,
         block: None,
+        sanctioned: false,
+        request_depth: 0,
+        origin_task_id: None,
+        request_chain: Vec::new(),
+        request_dedupe_key: None,
         delivery_stage: Some(stage),
     };
     let event = TaskEvent {
@@ -475,11 +506,12 @@ async fn delivering_task(
         kind: MessageKind::Message,
         options: Vec::new(),
     };
-    assert!(
+    assert_eq!(
         store
-            .insert_task(&task, &[], None, &event, &first)
+            .insert_task(&task, &[], None, None, &event, &first)
             .await
-            .unwrap()
+            .unwrap(),
+        TaskInsert::Inserted { sanctioned: false }
     );
     if let Some(n) = pr {
         raw.execute(&format!(
@@ -701,6 +733,7 @@ impl Fx {
                 harness: "claude-code".into(),
                 session: SessionId::new(),
                 token: common::token(&*store).await,
+                folder: None,
             },
         )
         .await
@@ -788,6 +821,8 @@ impl Fx {
                 archive_plans: false,
                 block: None,
                 unblock: None,
+                version: None,
+                sanctioned: None,
             },
             link,
         }
@@ -831,6 +866,8 @@ impl Fx {
                 archive_plans: false,
                 block: None,
                 unblock: None,
+                version: None,
+                sanctioned: None,
             })
             .await
             .unwrap()
@@ -2084,6 +2121,7 @@ impl Dx {
                 harness: "claude-code".into(),
                 session: SessionId::new(),
                 token: common::token(&*self.fx.store).await,
+                folder: None,
             },
         )
         .await
@@ -2410,6 +2448,8 @@ store_matrix!(
             key: "github.com/ghost/none".into(),
             display_name: "ghost".into(),
             created_at: T0,
+            local_host: None,
+            adopt_key: None,
         };
         let err = svc
             .set_stages(&ghost, vec![DeliveryStage::InPr])

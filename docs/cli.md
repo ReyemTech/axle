@@ -12,6 +12,7 @@ set up a machine. This page covers the setup commands and the server and token c
 | [`axl uninstall`](#axl-uninstall) | Undo `axl install` |
 | [`axl status`](#axl-status) | Show what is connected and what is not |
 | [`axl service`](#axl-service) | Run the server in the background on this machine |
+| [`axl project`](#axl-project) | Pin this folder to a project, or show which one it uses |
 | [`axl serve`](#server-and-tokens) | Run the server in the foreground |
 | [`axl token`](#server-and-tokens) | Create, list and revoke tokens by hand |
 
@@ -116,12 +117,42 @@ Prints one line each for the server, the token, the local service (when there is
 every harness, with a `fix:` line under anything that needs attention. It is the first
 thing to run when an agent cannot reach Axle.
 
+## `axl project`
+
+```sh
+axl project pin <key>
+axl project pin --show
+```
+
+`pin` writes `project = "<key>"` to the `.axl` file of the git top level, or of the current
+directory outside a repository, so every session in that tree uses `<key>` whatever its
+remote. An existing `.axl` keeps its other lines and comments; only `project` changes. The
+key must use letters, digits and `. _ : @ - /`, up to 200 bytes.
+
+`--show` prints the key a session started here would use and where it comes from:
+`AXL_PROJECT`, the `.axl` file (with its path), the git `origin` remote, or a local project
+for a folder with no remote. See [projects and identity](concepts.md#projects-and-identity).
+Neither form needs the server.
+
 Three more lines cover token usage: `usage` (`on`, or `off (AXL_USAGE=off)` /
 `off ([usage] enabled = false)`; `off (config.toml unreadable: …)` with a fix when the file
 does not parse, since the collector then sends nothing), `usage billing` (the billing kind per
 harness, `(from config)` when `[usage.billing]` set it, `(not a billing kind; ignored)` for
 a value it does not know, or `not reported yet`) and
 `usage report` (`last sent <time>` or `none sent yet`).
+
+When the server is reachable, each live session on this machine (a bridge whose harness is
+still running) gets a `session` line with what the server knows about it:
+
+```text
+session  claude-code · github.com/acme/web-app · wake: claude-socket · turn: idle
+```
+
+`wake` is how Axle can wake the session when it is idle (`none` means it cannot); `turn`
+is `busy`, `idle` or `unknown`, as the hooks last reported it. A session whose bridge talks
+to a different server is listed as `another server (<url>)` and not asked about, so your
+token only ever goes to the configured server. These lines are information only and never
+carry a fix.
 
 ## `axl service`
 
@@ -156,8 +187,7 @@ axl usage reprice [--since DATE] [--unpriced]
 also needs `DATABASE_URL`. It is the manual and admin path: `create` prints a token once
 (redirect it into `~/.axl/token` with mode 0600), `list` shows id, label, creation, last use
 and revocation, and `revoke` cuts one off by id. For normal onboarding use `axl install` or
-**Tokens → Connect a machine** instead. `axl project` and `axl migrate` have their own
-`--help`.
+**Tokens → Connect a machine** instead. `axl migrate` has its own `--help`.
 
 `axl usage reprice` recomputes the stored cost of token usage records with the current price
 table: the built-in one plus `AXL_PRICES_FILE` if set (see

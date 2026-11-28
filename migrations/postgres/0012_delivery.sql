@@ -1,11 +1,11 @@
 -- Delivery stages (docs/superpowers/specs/2026-11-28-delivery-status-design.md), Postgres
--- flavour. Kept in step with migrations/sqlite/0008_delivery.sql. It follows
--- 0006_blocked_detail and 0007_related_links.
+-- flavour. Kept in step with migrations/sqlite/0012_delivery.sql. It follows
+-- 0010_wake_up, which added the `requested` status.
 
 ALTER TABLE tasks DROP CONSTRAINT tasks_status_check;
 ALTER TABLE tasks ADD CONSTRAINT tasks_status_check
-    CHECK (status IN ('open', 'planning', 'claimed', 'blocked', 'review', 'delivering', 'done',
-                      'cancelled'));
+    CHECK (status IN ('requested', 'open', 'planning', 'claimed', 'blocked', 'review',
+                      'delivering', 'done', 'cancelled'));
 
 -- The furthest delivery stage reached; NULL until `in_pr` is reached.
 ALTER TABLE tasks ADD COLUMN delivery_stage text

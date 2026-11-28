@@ -50,6 +50,7 @@ impl Env {
             &*self.clock,
             IdentityInput {
                 project_key: Some(PROJECT.into()),
+                folder: None,
                 host: host.into(),
                 harness: "claude-code".into(),
                 session: SessionId::new(),
@@ -338,6 +339,8 @@ store_matrix!(waits_that_could_never_end_are_refused, |store: Arc<
                 record_previous: false,
             }),
             unblock: None,
+            version: None,
+            sanctioned: None,
         })
         .await
         .unwrap();

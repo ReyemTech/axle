@@ -20,6 +20,7 @@ use tokio::sync::broadcast::error::RecvError;
 use super::{ApiError, AppState, AuthToken};
 use crate::domain::{
     Actor, Address, AgentId, Importance, MessageId, ProjectId, SessionId, TaskId, TaskStatus,
+    TurnState, WakeChannel, WakeOutcome,
 };
 use crate::events::Event;
 use crate::service::identity::{IdentityError, IdentityInput, IdentityService, Resolved};
@@ -38,9 +39,13 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/register", post(register))
         .route("/heartbeat", post(heartbeat))
+        .route("/turn", post(turn))
+        .route("/wake/result", post(wake_result))
+        .route("/session", get(session_state))
         .route("/events", get(events))
         .route("/inbox/summary", get(inbox_summary))
         .route("/leases", get(leases))
+        .route("/project", get(session_project))
         .route("/usage", post(usage))
         .route("/whoami", get(whoami))
         .route("/token/revoke", post(revoke_self))
@@ -84,6 +89,9 @@ pub struct RegisterRequest {
     pub harness: String,
     #[serde(default)]
     pub project_key: Option<String>,
+    /// The bridge's folder hash (see `bridge::project::folder_hash`).
+    #[serde(default)]
+    pub folder: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -109,6 +117,7 @@ async fn register(
         &*state.clock,
         IdentityInput {
             project_key: req.project_key,
+            folder: req.folder,
             host: req.host,
             harness: req.harness,
             session: req.session_id,
@@ -160,6 +169,33 @@ async fn session_for(
     Ok(r)
 }
 
+// ---------------------------------------------------------------- project
+
+/// The session's home project, for the SessionStart hook: `null` with no project.
+#[derive(Debug, Serialize)]
+pub struct SessionProject {
+    pub key: String,
+    pub display_name: String,
+    /// The machine, for a local project (a folder without a git remote).
+    pub local_host: Option<String>,
+    /// The git key the folder now has, until the human moves the project to it.
+    pub adopt_key: Option<String>,
+}
+
+async fn session_project(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    Query(q): Query<SessionQuery>,
+) -> Result<Json<Option<SessionProject>>, ApiError> {
+    let r = session_for(&state, token, q.session).await?;
+    Ok(Json(r.project.map(|p| SessionProject {
+        key: p.key,
+        display_name: p.display_name,
+        local_host: p.local_host,
+        adopt_key: p.adopt_key,
+    })))
+}
+
 // ---------------------------------------------------------------- usage
 
 /// Stores a session's token-usage records. The body is read by hand so an oversize one is a
@@ -193,6 +229,16 @@ async fn usage(
 #[derive(Debug, Deserialize)]
 pub struct HeartbeatRequest {
     pub session_id: SessionId,
+    /// The bridge's view of the turn (from the hooks' turn file); older bridges omit it.
+    #[serde(default)]
+    pub turn_state: Option<TurnState>,
+    /// When the hooks wrote that turn state (RFC 3339, the agent machine's clock), so an old
+    /// one cannot undo a newer report; older bridges omit it, and a malformed one is ignored.
+    #[serde(default)]
+    pub turn_state_at: Option<String>,
+    /// How Axle can wake this session, as the bridge last checked; older bridges omit it.
+    #[serde(default)]
+    pub wake_channel: Option<WakeChannel>,
 }
 
 #[derive(Debug, Serialize)]
@@ -218,6 +264,20 @@ async fn heartbeat(
         .renew_by_heartbeat(r.session.id)
         .await
         .map_err(ApiError::internal)?;
+    // After the touch, so an idle report can place queued work on this (now live) session.
+    // The heartbeat has already committed: a routing error is logged, never a failed beat.
+    if let Err(e) = state
+        .wake
+        .on_turn_report(
+            r.session.id,
+            req.turn_state,
+            req.wake_channel,
+            report_time(req.turn_state_at.as_deref()),
+        )
+        .await
+    {
+        eprintln!("axl: wake routing after a heartbeat failed: {e}");
+    }
     let unread = state
         .messages
         .unread_count(&r)
@@ -225,6 +285,113 @@ async fn heartbeat(
         .map_err(ApiError::internal)?;
     let leases = held(&state, &r).await?.into_iter().map(|t| t.id).collect();
     Ok(Json(HeartbeatResponse { unread, leases }))
+}
+
+// ---------------------------------------------------------------- turn
+
+#[derive(Debug, Deserialize)]
+pub struct TurnRequest {
+    pub session_id: SessionId,
+    pub state: TurnState,
+    /// When the hook made the report (RFC 3339, the agent machine's clock); older hooks omit
+    /// it, and a malformed one is ignored.
+    #[serde(default)]
+    pub at: Option<String>,
+}
+
+/// A client's report time, RFC 3339; anything else is treated as absent.
+fn report_time(at: Option<&str>) -> Option<time::OffsetDateTime> {
+    time::OffsetDateTime::parse(at?, &time::format_description::well_known::Rfc3339).ok()
+}
+
+/// A hook's turn report: records the state and, going idle, tries to place queued work
+/// (going busy marks a delivered wake). `204` with no body.
+async fn turn(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    Json(req): Json<TurnRequest>,
+) -> Result<StatusCode, ApiError> {
+    let r = session_for(&state, token, req.session_id).await?;
+    state
+        .wake
+        .on_turn_report(
+            r.session.id,
+            Some(req.state),
+            None,
+            report_time(req.at.as_deref()),
+        )
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WakeResultRequest {
+    pub session_id: SessionId,
+    #[serde(default)]
+    pub task_id: Option<TaskId>,
+    pub outcome: WakeOutcome,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+/// Longest outcome detail kept, in characters.
+const WAKE_DETAIL_MAX: usize = 500;
+
+/// A bridge's report of what its adapter did with a wake. Only the named session's own
+/// token may report for it, and only what a bridge can observe (`sent`, `held`, `refused`,
+/// `failed`). `204` with no body.
+async fn wake_result(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    Json(req): Json<WakeResultRequest>,
+) -> Result<StatusCode, ApiError> {
+    let r = session_for(&state, token, req.session_id).await?;
+    if !matches!(
+        req.outcome,
+        WakeOutcome::Sent | WakeOutcome::Held | WakeOutcome::Refused | WakeOutcome::Failed
+    ) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "a bridge reports sent, held, refused or failed",
+        ));
+    }
+    let detail = req
+        .detail
+        .map(|d| d.chars().take(WAKE_DETAIL_MAX).collect::<String>());
+    let accepted = state
+        .wake
+        .report(r.session.id, req.task_id, req.outcome, detail)
+        .await
+        .map_err(ApiError::internal)?;
+    if !accepted {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "this session was not woken for that task",
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Serialize)]
+pub struct SessionState {
+    pub session_id: SessionId,
+    pub wake_channel: WakeChannel,
+    pub turn_state: TurnState,
+}
+
+/// One session's wake channel and turn state, for `axl status`.
+async fn session_state(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    Query(q): Query<SessionQuery>,
+) -> Result<Json<SessionState>, ApiError> {
+    let r = session_for(&state, token, q.session).await?;
+    Ok(Json(SessionState {
+        session_id: r.session.id,
+        wake_channel: r.session.wake_channel,
+        turn_state: r.session.turn_state,
+    }))
 }
 
 /// The tasks this session holds (`planning`, `claimed`, `blocked` or `review`).
@@ -304,7 +471,8 @@ pub struct SessionQuery {
 
 /// SSE stream of the events relevant to one session. Event name = `Event` variant, data =
 /// its JSON. A subscriber that falls behind gets a `Lagged` event (data: how many were
-/// dropped) and should re-read its inbox. The stream ends when the server shuts down.
+/// dropped) and should re-read its inbox; the server re-resolves the session's agent and
+/// project at that point, in case a dropped event was a merge. The stream ends when the server shuts down.
 async fn events(
     State(state): State<AppState>,
     Extension(AuthToken(token)): Extension<AuthToken>,
@@ -320,7 +488,7 @@ async fn events(
         project: r.agent.project_id,
     };
     let shutdown = state.shutdown.clone();
-    let stream = futures_util::stream::unfold((rx, watcher), move |(mut rx, w)| {
+    let stream = futures_util::stream::unfold((rx, watcher), move |(mut rx, mut w)| {
         let shutdown = shutdown.clone();
         async move {
             loop {
@@ -338,6 +506,11 @@ async fn events(
                         }
                     }
                     Err(RecvError::Lagged(n)) => {
+                        // A dropped `ProjectMerged` would leave the watcher on retired ids, so
+                        // re-resolve the session rather than rely on having seen the hint.
+                        if let Err(e) = w.reload().await {
+                            eprintln!("axl: reloading session {} after lag: {e}", w.session);
+                        }
                         let sse = SseEvent::default().event("Lagged").data(n.to_string());
                         return Some((Ok(sse), (rx, w)));
                     }
@@ -363,17 +536,42 @@ impl Watcher {
     /// itself. Task changes for tasks in its home project (or spanning it) or that the agent
     /// owns or created. A lookup failure drops the event (they are hints; the inbox is the
     /// record).
-    async fn wants(&self, event: &Event) -> bool {
+    async fn wants(&mut self, event: &Event) -> bool {
         let result = match *event {
             Event::MessageCreated { id, to, .. } => self.wants_message(id, to).await,
             Event::TaskChanged { id, project_id, .. } => self.wants_task(id, project_id).await,
-            // The human's inbox is not an agent's business.
-            Event::HumanArchived { .. } | Event::EnrollmentChanged { .. } => Ok(false),
+            // A wake prompt goes to the one session it names.
+            Event::WakeRequested { session, .. } => Ok(session == self.session),
+            // The human's inbox, wake results and work-request hints are not an agent's
+            // business.
+            Event::HumanArchived { .. }
+            | Event::EnrollmentChanged { .. }
+            | Event::WakeResult { .. }
+            | Event::RequestCreated { .. }
+            | Event::RequestDecided { .. } => Ok(false),
+            // This session's project was merged: its agent and project may have new ids.
+            // Re-resolve them, and pass the event on so the client re-reads its inbox.
+            Event::ProjectMerged { from, .. } if Some(from) == self.project => self.reload().await,
+            Event::ProjectMerged { .. } => Ok(false),
         };
         result.unwrap_or_else(|e| {
             eprintln!("axl: dropping event for session {}: {e}", self.session);
             false
         })
+    }
+
+    /// Re-reads the session's agent and home project (after a merge folded or moved them).
+    async fn reload(&mut self) -> crate::store::StoreResult<bool> {
+        match IdentityService::load(&*self.store, self.session).await {
+            Ok(Some(r)) => {
+                self.agent = r.agent.id;
+                self.project = r.agent.project_id;
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(IdentityError::Store(e)) => Err(e),
+            Err(e) => Err(crate::store::StoreError::Corrupt(e.to_string())),
+        }
     }
 
     async fn wants_message(&self, id: MessageId, to: Address) -> crate::store::StoreResult<bool> {
@@ -438,6 +636,12 @@ pub struct InboxSummaryItem {
     pub id: MessageId,
     /// `human`, or the sending agent as `<project> · <host> · <harness>`.
     pub from: String,
+    /// The human typed it in the UI: hooks frame its body as the human's, not as peer data.
+    pub from_human: bool,
+    /// For a human message with a subject, who wrote that subject (`human`, or the
+    /// replied-to agent's label): hooks frame the subject as that author's peer text, never
+    /// as the human's.
+    pub subject_from: Option<String>,
     pub subject: Option<String>,
     /// The message's project key (where it was sent), for the `in <project>` label.
     pub project: Option<String>,
@@ -472,6 +676,24 @@ async fn inbox_summary(
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         let m = item.message;
+        // A human reply's subject is the original's: name that author for the subject.
+        let subject_from = match crate::mcp::subject_author(&*state.store, &m)
+            .await
+            .map_err(ApiError::internal)?
+        {
+            _ if !crate::mcp::is_human_typed(&m) || m.subject.is_none() => None,
+            Actor::Human => Some("human".to_string()),
+            Actor::Agent(a, _) => Some(match labels.get(&a) {
+                Some(l) => l.clone(),
+                None => {
+                    let l = agent_label(&*state.store, a)
+                        .await
+                        .map_err(ApiError::internal)?;
+                    labels.insert(a, l.clone());
+                    l
+                }
+            }),
+        };
         let from = match m.from {
             Actor::Human => "human".to_string(),
             Actor::Agent(a, _) => match labels.get(&a) {
@@ -504,6 +726,8 @@ async fn inbox_summary(
         out.push(InboxSummaryItem {
             id: m.id,
             from,
+            from_human: crate::mcp::is_human_typed(&m),
+            subject_from,
             subject: m.subject,
             project,
             importance: m.importance,

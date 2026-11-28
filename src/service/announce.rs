@@ -6,9 +6,10 @@ use std::sync::Arc;
 use crate::clock::Clock;
 use crate::domain::{
     Actor, Address, Importance, Message, MessageId, MessageKind, Task, TaskEventKind, TaskId,
-    TaskStatus, TokenId,
+    TaskStatus, TokenId, WakeTrigger,
 };
 use crate::events::{Event, EventBus};
+use crate::service::wake::WakeService;
 use crate::store::Store;
 
 /// Publishes events and posts the automatic parent-thread messages. Every failure is logged:
@@ -18,6 +19,8 @@ pub(crate) struct Notifier {
     store: Arc<dyn Store>,
     clock: Arc<dyn Clock>,
     events: Option<EventBus>,
+    /// Wakes a parent's owner after its thread gets a child note.
+    wake: Option<Arc<WakeService>>,
 }
 
 impl Notifier {
@@ -30,7 +33,14 @@ impl Notifier {
             store,
             clock,
             events,
+            wake: None,
         }
+    }
+
+    /// Wakes the session holding a parent task after each child note posted to its thread.
+    pub(crate) fn with_wake(mut self, wake: Option<Arc<WakeService>>) -> Self {
+        self.wake = wake;
+        self
     }
 
     pub(crate) async fn changed(&self, task: &Task, kind: TaskEventKind) {
@@ -90,6 +100,7 @@ impl Notifier {
                     | TaskEventKind::Done
                     | TaskEventKind::Delivered
                     | TaskEventKind::Cancelled
+                    | TaskEventKind::RequestDeclined
             ) {
                 self.child_status(&child, &parent, kind, note, actor, token)
                     .await;
@@ -159,7 +170,10 @@ impl Notifier {
             }
             _ => "cancelled",
         };
-        let detail = if kind == TaskEventKind::Cancelled {
+        let detail = if matches!(
+            kind,
+            TaskEventKind::Cancelled | TaskEventKind::RequestDeclined
+        ) {
             None
         } else {
             note
@@ -211,10 +225,20 @@ impl Notifier {
             kind: MessageKind::System,
             options: Vec::new(),
         };
-        if let Err(e) = self.store.insert_message(&message, token).await {
-            eprintln!("axl: failed to notify parent task {}: {e}", parent.id);
-            return;
+        match self.store.insert_message(&message, token).await {
+            Ok(stored) => self.message_created(&stored).await,
+            Err(e) => {
+                eprintln!("axl: failed to notify parent task {}: {e}", parent.id);
+                return;
+            }
         }
-        self.message_created(&message).await;
+        // Axle's own note, not a peer's post: outside the peer-wake budget.
+        if let Some(wake) = &self.wake
+            && let Err(e) = wake
+                .wake_owner(parent, WakeTrigger::ChildClosed, None)
+                .await
+        {
+            eprintln!("axl: failed to wake the owner of task {}: {e}", parent.id);
+        }
     }
 }

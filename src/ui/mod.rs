@@ -180,6 +180,15 @@ pub fn routes(state: AppState) -> Router<AppState> {
             "/ui/tasks/{id}/plan/changes",
             post(actions::request_plan_changes),
         )
+        .route(
+            "/ui/tasks/{id}/request/approve",
+            post(actions::approve_request),
+        )
+        .route(
+            "/ui/tasks/{id}/request/decline",
+            post(actions::decline_request),
+        )
+        .route("/ui/tasks/{id}/request/reply", post(actions::reply_request))
         .route("/ui/tasks/{id}/projects", post(actions::add_project))
         .route("/ui/tasks/{id}/related", post(actions::add_related))
         .route("/ui/tasks/{id}/parent", post(actions::move_under))
@@ -198,6 +207,9 @@ pub fn routes(state: AppState) -> Router<AppState> {
             "/ui/projects/{id}/delivery",
             post(actions::set_project_delivery),
         )
+        .route("/ui/projects/{id}/wake", post(actions::set_auto_start))
+        .route("/ui/settings/wake-pause", post(actions::set_wake_paused))
+        .route("/ui/projects/{id}/adopt", post(actions::adopt_project))
         .route("/ui/tokens", get(admin::tokens))
         .route("/ui/tokens/{id}/revoke", post(actions::revoke_token))
         .route("/ui/tokens/connect", post(connect::connect_machine))

@@ -1,15 +1,15 @@
 -- no-transaction
 -- Delivery stages (docs/superpowers/specs/2026-11-28-delivery-status-design.md), SQLite
--- flavour. Kept in step with migrations/postgres/0008_delivery.sql. It follows
--- 0006_blocked_detail and 0007_related_links.
+-- flavour. Kept in step with migrations/postgres/0012_delivery.sql. It follows
+-- 0010_wake_up, whose rebuilt `tasks` it rebuilds again.
 --
 -- SQLite cannot change a CHECK constraint in place, so `tasks` is rebuilt (the documented
 -- create-copy-drop-rename procedure, as 0002 did). Foreign keys must be off while the old
 -- table is dropped, and `PRAGMA foreign_keys` is a no-op inside a transaction, so this
 -- migration runs outside sqlx's transaction and opens its own around the rebuild. The new
--- table carries every column of 0001-0007 (0006's block detail included) and every index
--- on `tasks`; `task_links`, `waiting_task_id` and the other references to `tasks(id)` name
--- the table, so they follow the rename.
+-- table carries every column of 0001-0010 (0006's block detail, 0010's request columns) and
+-- every index on `tasks`; `task_links`, `waiting_task_id` and the other references to
+-- `tasks(id)` name the table, so they follow the rename.
 
 PRAGMA foreign_keys = OFF;
 
@@ -22,8 +22,8 @@ CREATE TABLE tasks_new (
     title                  TEXT NOT NULL,
     body                   TEXT NOT NULL DEFAULT '',
     status                 TEXT NOT NULL DEFAULT 'open'
-                           CHECK (status IN ('open', 'planning', 'claimed', 'blocked', 'review',
-                                             'delivering', 'done', 'cancelled')),
+                           CHECK (status IN ('requested', 'open', 'planning', 'claimed', 'blocked',
+                                             'review', 'delivering', 'done', 'cancelled')),
     owner_session_id       TEXT REFERENCES sessions(id),
     owner_agent_id         TEXT REFERENCES agents(id),
     lease_expires_at       TEXT,
@@ -37,19 +37,30 @@ CREATE TABLE tasks_new (
     created_at             TEXT NOT NULL,
     updated_at             TEXT NOT NULL,
     version                INTEGER NOT NULL DEFAULT 0,
+    -- The human approves a plan before the work starts (opt-in per task).
     requires_plan          INTEGER NOT NULL DEFAULT 0 CHECK (requires_plan IN (0, 1)),
     plan_state             TEXT NOT NULL DEFAULT 'none'
                            CHECK (plan_state IN ('none', 'drafting', 'submitted',
                                                  'changes_requested', 'approved')),
     done_at                TEXT,
     acked_at               TEXT,
+    -- Why a blocked task is blocked and what would unblock it (0006).
     block_reason           TEXT,
     blocked_at             TEXT,
     waiting_kind           TEXT
-                           CHECK (waiting_kind IS NULL OR waiting_kind IN ('human', 'task', 'external')),
+                           CHECK (waiting_kind IS NULL
+                                  OR waiting_kind IN ('human', 'task', 'external')),
     waiting_task_id        TEXT REFERENCES tasks(id),
     waiting_text           TEXT,
     unblock_text           TEXT,
+    -- The human (or a task they sanctioned) approved waking agents for this task.
+    sanctioned             INTEGER NOT NULL DEFAULT 0 CHECK (sanctioned IN (0, 1)),
+    -- Cross-project requests: how deep the chain is, where it started, the projects it has
+    -- passed through (JSON array of project ids) and the key that collapses duplicates.
+    request_depth          INTEGER NOT NULL DEFAULT 0,
+    origin_task_id         TEXT REFERENCES tasks(id),
+    request_chain          TEXT NOT NULL DEFAULT '[]',
+    request_dedupe_key     TEXT,
     -- The furthest delivery stage reached; NULL until `in_pr` is reached.
     delivery_stage         TEXT
                            CHECK (delivery_stage IN ('in_pr', 'merged', 'released', 'deployed'))
@@ -60,12 +71,14 @@ INSERT INTO tasks_new
      lease_expires_at, lease_ttl_secs, lease_epoch, eligible_harness, eligible_host,
      created_by_agent_id, created_by_session_id, token_id, created_at, updated_at, version,
      requires_plan, plan_state, done_at, acked_at, block_reason, blocked_at, waiting_kind,
-     waiting_task_id, waiting_text, unblock_text)
+     waiting_task_id, waiting_text, unblock_text, sanctioned, request_depth, origin_task_id,
+     request_chain, request_dedupe_key)
 SELECT id, project_id, parent_id, title, body, status, owner_session_id, owner_agent_id,
        lease_expires_at, lease_ttl_secs, lease_epoch, eligible_harness, eligible_host,
        created_by_agent_id, created_by_session_id, token_id, created_at, updated_at, version,
        requires_plan, plan_state, done_at, acked_at, block_reason, blocked_at, waiting_kind,
-       waiting_task_id, waiting_text, unblock_text
+       waiting_task_id, waiting_text, unblock_text, sanctioned, request_depth, origin_task_id,
+       request_chain, request_dedupe_key
   FROM tasks;
 
 DROP TABLE tasks;
@@ -75,6 +88,7 @@ CREATE INDEX tasks_project_status ON tasks (project_id, status, created_at);
 CREATE INDEX tasks_parent ON tasks (parent_id);
 CREATE INDEX tasks_owner_session ON tasks (owner_session_id);
 CREATE INDEX tasks_done ON tasks (done_at, id) WHERE status = 'done';
+CREATE INDEX tasks_request_dedupe ON tasks (request_dedupe_key, created_at);
 CREATE INDEX tasks_waiting_task ON tasks (waiting_task_id) WHERE waiting_task_id IS NOT NULL;
 CREATE INDEX tasks_delivery ON tasks (project_id, status, delivery_stage);
 

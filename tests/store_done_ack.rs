@@ -44,6 +44,7 @@ impl Env {
             &*clock,
             IdentityInput {
                 project_key: Some(PROJECT.into()),
+                folder: None,
                 host: "host".into(),
                 harness: "claude-code".into(),
                 session: SessionId::new(),
@@ -214,6 +215,8 @@ async fn reopen(env: &Env, id: TaskId, now: OffsetDateTime) -> Transitioned {
             archive_plans: false,
             block: None,
             unblock: None,
+            version: None,
+            sanctioned: None,
         })
         .await
         .unwrap()

@@ -529,6 +529,9 @@ fn lease_text(now: OffsetDateTime, task: &Task, owner: Option<&str>) -> String {
             format!("Finished by {owner}; the lease does not expire while delivery is tracked.")
         }
         TaskStatus::Done => format!("Finished by {owner}."),
+        TaskStatus::Requested => {
+            "Asked of this project; waiting for the human to approve it.".into()
+        }
         TaskStatus::Cancelled => "Cancelled.".into(),
     }
 }
