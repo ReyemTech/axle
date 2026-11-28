@@ -63,10 +63,30 @@ pub async fn held_origin(
             ..TaskFilter::default()
         })
         .await?;
-    Ok(held
+    let Some(mut origin) = held
         .into_iter()
         .filter(|t| t.owner_session_id == Some(session) && HELD.contains(&t.status))
-        .max_by_key(|t| t.request_depth))
+        .max_by_key(|t| t.request_depth)
+    else {
+        return Ok(None);
+    };
+    origin.request_chain = live_projects(store, &origin.request_chain).await?;
+    Ok(Some(origin))
+}
+
+/// The agent `id` now is: itself, or the survivor a project merge folded it into.
+pub async fn survivor(store: &dyn Store, id: AgentId) -> StoreResult<AgentId> {
+    Ok(store.get_agent(id).await?.map_or(id, |a| a.id))
+}
+
+/// `ids` with each project a merge folded away replaced by the project it went into, so a
+/// request chain recorded before a merge still compares against live project ids.
+pub async fn live_projects(store: &dyn Store, ids: &[ProjectId]) -> StoreResult<Vec<ProjectId>> {
+    let mut live = Vec::with_capacity(ids.len());
+    for id in ids {
+        live.push(store.get_project(*id).await?.map_or(*id, |p| p.id));
+    }
+    Ok(live)
 }
 
 /// What `WakeService::route` did with a task.
@@ -129,6 +149,11 @@ impl WakeService {
         trigger: WakeTrigger,
         requester: Option<AgentId>,
     ) -> StoreResult<RouteOutcome> {
+        // Exclusions compare survivors: the requester may be an agent a merge folded away.
+        let requester = match requester {
+            Some(a) => Some(survivor(&*self.store, a).await?),
+            None => None,
+        };
         let _routing = self.routing.lock().await;
         let now = self.clock.now();
         if let Some((session, agent)) = self.reserved_for(task.id, now).await? {
@@ -219,7 +244,9 @@ impl WakeService {
         let (Some(session), Some(owner)) = (task.owner_session_id, task.owner_agent_id) else {
             return Ok(None);
         };
-        if from == Some(owner) {
+        if let Some(from) = from
+            && survivor(&*self.store, from).await? == survivor(&*self.store, owner).await?
+        {
             return Ok(None);
         }
         let _routing = self.routing.lock().await;
@@ -243,6 +270,9 @@ impl WakeService {
         let (Some(session), Some(owner)) = (task.owner_session_id, task.owner_agent_id) else {
             return Ok(None);
         };
+        // Compare survivors: either may be an agent a project merge folded away.
+        let poster = survivor(&*self.store, poster).await?;
+        let owner = survivor(&*self.store, owner).await?;
         if poster == owner {
             return Ok(None);
         }
@@ -253,10 +283,11 @@ impl WakeService {
             .get_agent(poster)
             .await?
             .and_then(|a| a.project_id);
+        let chain = live_projects(&*self.store, &task.request_chain).await?;
         let mut refusal = None;
         if lineage.depth > self.max_depth {
             refusal = Some(GuardError::DepthLimit(self.max_depth).to_string());
-        } else if let Some(p) = poster_project.filter(|p| task.request_chain.contains(p)) {
+        } else if let Some(p) = poster_project.filter(|p| chain.contains(p)) {
             let key = self.project_key(Some(p)).await?;
             refusal = Some(GuardError::Loop(key).to_string());
         }
@@ -366,6 +397,7 @@ impl WakeService {
         agent: AgentId,
         trigger: WakeTrigger,
     ) -> StoreResult<Option<SessionId>> {
+        let agent = survivor(&*self.store, agent).await?;
         let _routing = self.routing.lock().await;
         let now = self.clock.now();
         if self.paused(trigger, None, None, None, now).await? {

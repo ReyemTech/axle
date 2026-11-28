@@ -582,7 +582,7 @@ impl TaskService {
             .ok_or(TaskError::UnknownProject)?;
         let from = caller.agent.id;
         let now = self.clock.now();
-        let key = guards::dedupe_key(from, project.id, &new.title);
+        let key = guards::dedupe_key(&new.title);
         // A fast path: `insert_request` re-runs the dedupe lookup and both caps with the
         // insert, under the store's write lock, so overlapping requests cannot pass them.
         if let Some(task) = self

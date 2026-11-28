@@ -6,7 +6,7 @@ use std::fmt;
 use sha2::{Digest, Sha256};
 use time::Duration;
 
-use crate::domain::{AgentId, ProjectId, Task, TaskId};
+use crate::domain::{ProjectId, Task, TaskId};
 
 /// An identical request (same sender, project and normalised title) inside this window is
 /// folded into the existing one.
@@ -39,10 +39,11 @@ pub fn normalise_title(t: &str) -> String {
         .to_string()
 }
 
-/// SHA-256 hex of `"{from}\n{project}\n{normalised title}"`.
-pub fn dedupe_key(from: AgentId, project: ProjectId, title: &str) -> String {
-    let input = format!("{from}\n{project}\n{}", normalise_title(title));
-    Sha256::digest(input.as_bytes())
+/// SHA-256 hex of the normalised title. The sender and target project are matched by the
+/// task's own columns, not the key, so a request still dedupes against one its agent or
+/// project filed before a project merge folded it into another.
+pub fn dedupe_key(title: &str) -> String {
+    Sha256::digest(normalise_title(title).as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
@@ -180,12 +181,10 @@ mod tests {
     }
 
     #[test]
-    fn dedupe_keys_ignore_case_and_spacing_but_not_project() {
-        let (a, p, q) = (AgentId::new(), ProjectId::new(), ProjectId::new());
-        let k = dedupe_key(a, p, "Roll the CNPG users.");
-        assert_eq!(k, dedupe_key(a, p, "  roll  the cnpg   users "));
-        assert_ne!(k, dedupe_key(a, q, "Roll the CNPG users."));
-        assert_ne!(k, dedupe_key(AgentId::new(), p, "Roll the CNPG users."));
+    fn dedupe_keys_ignore_case_and_spacing() {
+        let k = dedupe_key("Roll the CNPG users.");
+        assert_eq!(k, dedupe_key("  roll  the cnpg   users "));
+        assert_ne!(k, dedupe_key("Roll the CNPG admins."));
         assert_eq!(k.len(), 64);
     }
 
