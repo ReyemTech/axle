@@ -61,6 +61,8 @@ pub struct AgentOption {
 struct InboxPage {
     csrf: Option<String>,
     logout: bool,
+    /// A one-line notice above the page (after a session refresh).
+    notice: Option<&'static str>,
     /// The top bar's counts (`None` when signed out).
     pulse: Option<Pulse>,
     nav: &'static str,
@@ -253,6 +255,7 @@ pub async fn inbox(
 
     html(&InboxPage {
         logout: session.logout,
+        notice: session.notice,
         csrf: Some(session.csrf),
         pulse: Some(pulse_counts(&state).await?),
         nav: "inbox",

@@ -8,6 +8,19 @@ glyph, a colour and a text label, so nothing relies on colour alone.
 Sign-in depends on [`AXL_UI_AUTH`](configuration.md#ui-sign-in); on a loopback bind there is
 none.
 
+### Sessions
+
+The UI keeps you signed in with a session cookie named `axl_ui_` plus 8 hex digits derived
+from the server's bind address and `AXL_PUBLIC_URL`. Browsers share cookies between ports of
+one host, so two servers on one machine (say `:7420` and `:7421`) each need their own name, or
+using one would sign you out of the other. The name stays the same across restarts.
+
+Sessions live in the server's memory, so a restart forgets them. If you then press a button
+or send a form with a session the server does not know, nothing is done: the page reloads
+with a fresh session and shows **Your session was refreshed, please try again.** Send it
+again. (With a sign-in, you go to the login page instead.) A form whose token does not match
+your current session is still refused with "Missing or invalid CSRF token."
+
 ## The top bar
 
 Every page shares a bar with the sections (**Overview**, **Board**, **History**, **Usage**, **Inbox**,

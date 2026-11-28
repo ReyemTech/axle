@@ -55,6 +55,8 @@ pub struct HistoryRow {
 struct HistoryPage {
     csrf: Option<String>,
     logout: bool,
+    /// A one-line notice above the page (after a session refresh).
+    notice: Option<&'static str>,
     pulse: Option<Pulse>,
     nav: &'static str,
     projects: Vec<ProjectOption>,
@@ -194,6 +196,7 @@ pub async fn history(
 
     html(&HistoryPage {
         logout: session.logout,
+        notice: session.notice,
         csrf: Some(session.csrf),
         pulse: Some(pulse_counts(&state).await?),
         nav: "history",

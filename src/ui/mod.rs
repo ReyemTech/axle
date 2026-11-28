@@ -3,11 +3,15 @@
 //! every POST, the overview, the board, task pages, the unified inbox, projects and tokens,
 //! the human's actions, and a live SSE stream that re-renders changed cards.
 //!
-//! UI routes do not use bearer tokens. A request is signed in by the `axl_ui` cookie (an
-//! in-memory session; the MVP runs one replica) or, in trusted-header mode, by the header an
+//! UI routes do not use bearer tokens. A request is signed in by the `axl_ui_<suffix>` cookie
+//! (an in-memory session; the MVP runs one replica; the suffix is per server, see
+//! [`cookie_name`]) or, in trusted-header mode, by the header an
 //! auth proxy sets, or, with no sign-in, by an anonymous session started on first visit (which
 //! only serves allowlisted `Host` headers, against DNS rebinding). Every non-GET request must carry the session's CSRF token, as the form
-//! field `csrf` or the `X-CSRF-Token` header (what htmx requests send).
+//! field `csrf` or the `X-CSRF-Token` header (what htmx requests send). A non-GET request
+//! whose session this server does not know (another server on the same host overwrote the
+//! cookie, or this one restarted) is not performed: it is sent back to retry with a fresh
+//! session (see [`session_refreshed`]).
 
 pub mod actions;
 pub mod admin;
@@ -22,6 +26,7 @@ pub mod views;
 
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::sync::Mutex;
 
 use axum::body::Body;
@@ -43,8 +48,10 @@ use crate::http::AppState;
 use crate::http::enroll::client_ip;
 use crate::http::rate_limit::RateLimiter;
 
-/// The session cookie.
-pub const COOKIE: &str = "axl_ui";
+/// The session cookie's name prefix; each server appends its own suffix ([`cookie_name`]).
+pub const COOKIE_PREFIX: &str = "axl_ui";
+/// Shown after a form was sent back because its session was unknown.
+pub const SESSION_REFRESHED: &str = "Your session was refreshed, please try again.";
 /// How long a UI session lasts after login.
 pub const SESSION_TTL: Duration = Duration::hours(12);
 /// Login attempts allowed per client IP per minute.
@@ -58,6 +65,10 @@ const FORM_LIMIT: usize = 256 * 1024;
 pub struct UiState {
     sessions: Mutex<HashMap<String, UiSession>>,
     login_limit: RateLimiter<std::net::IpAddr>,
+    /// This server's session cookie name.
+    cookie: String,
+    /// The one-shot cookie that shows `SESSION_REFRESHED` on the next page.
+    notice_cookie: String,
 }
 
 #[derive(Debug, Clone)]
@@ -73,20 +84,34 @@ pub struct SessionCtx {
     pub csrf: String,
     /// Whether the page offers "Log out" (not when the UI has no sign-in).
     pub logout: bool,
+    /// A one-line notice for the top of the page (after a session refresh).
+    pub notice: Option<&'static str>,
 }
 
-impl Default for UiState {
-    fn default() -> Self {
-        Self::new()
-    }
+/// The session cookie name for a server bound to `bind` and reached at `public_url`:
+/// `axl_ui_` plus 8 hex digits of a hash of both. Browsers key cookies by host, not port, so
+/// two servers on one host (say :7420 and :7421) need different names or each overwrites the
+/// other's session. The name is stable across restarts of the same server.
+pub fn cookie_name(bind: SocketAddr, public_url: Option<&str>) -> String {
+    let digest = Sha256::digest(format!("{bind}|{}", public_url.unwrap_or("")).as_bytes());
+    let suffix: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{COOKIE_PREFIX}_{suffix}")
 }
 
 impl UiState {
-    pub fn new() -> Self {
+    /// Sessions under the cookie `cookie` (see [`cookie_name`]).
+    pub fn new(cookie: String) -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
             login_limit: RateLimiter::per_minute(LOGIN_PER_MINUTE),
+            notice_cookie: format!("{cookie}_notice"),
+            cookie,
         }
+    }
+
+    /// This server's session cookie name.
+    pub fn cookie(&self) -> &str {
+        &self.cookie
     }
 
     fn sessions(&self) -> std::sync::MutexGuard<'_, HashMap<String, UiSession>> {
@@ -99,6 +124,7 @@ impl UiState {
             id: random_hex(),
             csrf: random_hex(),
             logout: true,
+            notice: None,
         };
         let mut sessions = self.sessions();
         sessions.retain(|_, s| s.expires_at > now);
@@ -120,6 +146,7 @@ impl UiState {
                 id: id.to_string(),
                 csrf: s.csrf.clone(),
                 logout: true,
+                notice: None,
             }),
             Some(_) => {
                 sessions.remove(id);
@@ -279,41 +306,43 @@ async fn security_headers(req: Request, next: Next) -> Response {
 
 // ---------------------------------------------------------------- session middleware
 
-/// The `axl_ui` cookie's value, if sent.
-fn session_cookie(headers: &HeaderMap) -> Option<&str> {
+/// The value of the cookie `name`, if sent.
+fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
-        .find(|(name, _)| *name == COOKIE)
+        .find(|(n, _)| *n == name)
         .map(|(_, value)| value)
 }
 
-fn session_set_cookie(state: &AppState, id: &str) -> HeaderValue {
-    let secure = if state.config.cookie_secure {
-        "; Secure"
-    } else {
-        ""
-    };
-    let value = format!(
-        "{COOKIE}={id}; Path=/ui; HttpOnly; SameSite=Strict; Max-Age={}{secure}",
-        SESSION_TTL.whole_seconds()
-    );
-    HeaderValue::from_str(&value).expect("hex session ids are valid header values")
+/// This server's session cookie's value, if sent.
+fn session_cookie<'a>(state: &AppState, headers: &'a HeaderMap) -> Option<&'a str> {
+    cookie_value(headers, state.ui.cookie())
 }
 
-fn clear_cookie(state: &AppState) -> HeaderValue {
+/// A `Set-Cookie` for `name=value` under `/ui` (`HttpOnly`, `SameSite=Strict`, and `Secure`
+/// when configured) lasting `max_age` seconds; 0 clears it.
+fn ui_cookie(state: &AppState, name: &str, value: &str, max_age: i64) -> HeaderValue {
     let secure = if state.config.cookie_secure {
         "; Secure"
     } else {
         ""
     };
     HeaderValue::from_str(&format!(
-        "{COOKIE}=; Path=/ui; HttpOnly; SameSite=Strict; Max-Age=0{secure}"
+        "{name}={value}; Path=/ui; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}"
     ))
-    .expect("static cookie is a valid header value")
+    .expect("cookie names and hex values are valid header values")
+}
+
+fn session_set_cookie(state: &AppState, id: &str) -> HeaderValue {
+    ui_cookie(state, state.ui.cookie(), id, SESSION_TTL.whole_seconds())
+}
+
+fn clear_cookie(state: &AppState) -> HeaderValue {
+    ui_cookie(state, state.ui.cookie(), "", 0)
 }
 
 /// Whether the request carries the trusted-header-mode header (non-empty).
@@ -329,10 +358,12 @@ fn trusted(state: &AppState, headers: &HeaderMap) -> bool {
 /// Signed-in routes: loads the session (or starts one for a trusted-header request, or for
 /// anyone when the UI has no sign-in), sends
 /// anyone else to the login page, and rejects a non-GET request without the session's CSRF
-/// token with 403.
+/// token with 403. A non-GET request that just started a session (its own was unknown) is not
+/// performed but sent back to retry ([`session_refreshed`]); a token that does not match a
+/// live session is still a 403.
 async fn require_session(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let now = state.clock.now();
-    let mut session = session_cookie(req.headers()).and_then(|id| state.ui.get(id, now));
+    let mut session = session_cookie(&state, req.headers()).and_then(|id| state.ui.get(id, now));
     let mut new_cookie = None;
     let open = state.config.ui_auth == UiAuth::None;
     if session.is_none() && (open || trusted(&state, req.headers())) {
@@ -345,19 +376,83 @@ async fn require_session(State(state): State<AppState>, req: Request, next: Next
     };
     session.logout = !open;
     let mut req = req;
+    let mut clear_notice = None;
     if !matches!(*req.method(), Method::GET | Method::HEAD) {
+        if let Some(cookie) = new_cookie {
+            // Its token belongs to a session this server does not know, so it cannot match:
+            // nothing is done, and the browser retries with the fresh session.
+            return session_refreshed(&state, req.headers(), req.uri(), cookie);
+        }
         let (ok, rebuilt) = csrf_ok(req, &session.csrf).await;
         if !ok {
             return views::error_page(StatusCode::FORBIDDEN, "Missing or invalid CSRF token.");
         }
         req = rebuilt;
+    } else if !req.headers().contains_key("hx-request")
+        && req.uri().path() != "/ui/live"
+        && cookie_value(req.headers(), &state.ui.notice_cookie).is_some()
+    {
+        // The page after a refresh shows the notice once.
+        session.notice = Some(SESSION_REFRESHED);
+        clear_notice = Some(ui_cookie(&state, &state.ui.notice_cookie, "", 0));
     }
     req.extensions_mut().insert(session);
     let mut res = next.run(req).await;
-    if let Some(cookie) = new_cookie {
+    for cookie in [new_cookie, clear_notice].into_iter().flatten() {
         res.headers_mut().append(header::SET_COOKIE, cookie);
     }
     res
+}
+
+/// A non-GET request whose session was unknown (a fresh one was just started): a 303 back to
+/// the page it came from (a same-origin `Referer` under `/ui`, else the overview) with a
+/// one-shot notice, or for htmx a 409 with `HX-Refresh: true` so the page reloads with the new
+/// session's token. Either way the fresh session's cookie is set and nothing is performed.
+fn session_refreshed(
+    state: &AppState,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+    session_cookie: HeaderValue,
+) -> Response {
+    let mut res = if headers.contains_key("hx-request") {
+        let mut res = StatusCode::CONFLICT.into_response();
+        res.headers_mut()
+            .insert("hx-refresh", HeaderValue::from_static("true"));
+        res
+    } else {
+        let host = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+            .or_else(|| uri.authority().map(|a| a.to_string()));
+        let back = host
+            .and_then(|host| same_origin_back(headers, &host))
+            .unwrap_or_else(|| "/ui/".to_string());
+        Redirect::to(&back).into_response()
+    };
+    let notice = ui_cookie(state, &state.ui.notice_cookie, "1", 60);
+    res.headers_mut().append(header::SET_COOKIE, session_cookie);
+    res.headers_mut().append(header::SET_COOKIE, notice);
+    res
+}
+
+/// The path and query of the request's `Referer` when it is an http(s) URL on `host` (the
+/// request's own `Host`) under `/ui`; `None` otherwise, so it cannot be an open redirect.
+fn same_origin_back(headers: &HeaderMap, host: &str) -> Option<String> {
+    let referer = headers.get(header::REFERER)?.to_str().ok()?;
+    let rest = referer
+        .strip_prefix("https://")
+        .or_else(|| referer.strip_prefix("http://"))?;
+    let slash = rest.find('/')?;
+    let (authority, target) = rest.split_at(slash);
+    if !authority.eq_ignore_ascii_case(host) {
+        return None;
+    }
+    let target = target.split('#').next().unwrap_or_default();
+    let path = target.split('?').next().unwrap_or_default();
+    let under_ui = path == "/ui" || path.starts_with("/ui/");
+    let clean = !target.chars().any(|c| c == '\\' || c.is_control());
+    (under_ui && clean).then(|| target.to_string())
 }
 
 /// Not signed in: a 303 to the login page, or for htmx requests a 401 with `HX-Redirect`
@@ -434,7 +529,7 @@ async fn login_page(
     let now = state.clock.now();
     let next = safe_next(&query.next);
     if state.config.ui_auth == UiAuth::None
-        || session_cookie(&headers).is_some_and(|id| state.ui.get(id, now).is_some())
+        || session_cookie(&state, &headers).is_some_and(|id| state.ui.get(id, now).is_some())
     {
         return Redirect::to(next.unwrap_or("/ui/")).into_response();
     }
@@ -612,20 +707,66 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_session_cookie() {
+    fn reads_a_named_cookie() {
         let mut h = HeaderMap::new();
         h.insert(
             header::COOKIE,
-            HeaderValue::from_static("a=1; axl_ui=abc; b=2"),
+            HeaderValue::from_static("a=1; axl_ui_0a1b2c3d=abc; b=2"),
         );
-        assert_eq!(session_cookie(&h), Some("abc"));
-        h.insert(header::COOKIE, HeaderValue::from_static("axl_uix=abc"));
-        assert_eq!(session_cookie(&h), None);
+        assert_eq!(cookie_value(&h, "axl_ui_0a1b2c3d"), Some("abc"));
+        assert_eq!(cookie_value(&h, "axl_ui"), None);
+        h.insert(
+            header::COOKIE,
+            HeaderValue::from_static("axl_ui_0a1b2c3dx=abc"),
+        );
+        assert_eq!(cookie_value(&h, "axl_ui_0a1b2c3d"), None);
+    }
+
+    #[test]
+    fn cookie_names_are_per_server_and_stable() {
+        let a = cookie_name("127.0.0.1:7420".parse().unwrap(), None);
+        let b = cookie_name("127.0.0.1:7421".parse().unwrap(), None);
+        assert_ne!(a, b);
+        assert_eq!(a, cookie_name("127.0.0.1:7420".parse().unwrap(), None));
+        assert_ne!(
+            a,
+            cookie_name(
+                "127.0.0.1:7420".parse().unwrap(),
+                Some("https://axle.example")
+            )
+        );
+        assert!(
+            a.starts_with("axl_ui_") && a.len() == "axl_ui_".len() + 8,
+            "{a}"
+        );
+    }
+
+    #[test]
+    fn sends_back_only_to_same_origin_ui_paths() {
+        let back = |referer: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(header::REFERER, HeaderValue::from_str(referer).unwrap());
+            same_origin_back(&h, "127.0.0.1:7420")
+        };
+        assert_eq!(
+            back("http://127.0.0.1:7420/ui/tasks/abc?x=1#plan").as_deref(),
+            Some("/ui/tasks/abc?x=1")
+        );
+        assert_eq!(back("https://127.0.0.1:7420/ui").as_deref(), Some("/ui"));
+        assert_eq!(back("http://127.0.0.1:7421/ui/board"), None, "another port");
+        assert_eq!(back("http://evil.example/ui/board"), None);
+        assert_eq!(back("http://user@127.0.0.1:7420/ui/"), None);
+        assert_eq!(back("http://127.0.0.1:7420/v1/tasks"), None, "outside /ui");
+        assert_eq!(back("http://127.0.0.1:7420/uix"), None);
+        assert_eq!(back("http://127.0.0.1:7420"), None);
+        assert_eq!(back("/ui/board"), None, "not absolute");
+        assert_eq!(back("javascript:alert(1)"), None);
+        assert_eq!(back("http://127.0.0.1:7420/ui/\\evil.example"), None);
     }
 
     #[test]
     fn sessions_expire() {
-        let ui = UiState::new();
+        let ui = UiState::new("axl_ui_test".into());
         let t0 = time::macros::datetime!(2026-11-27 9:00 UTC);
         let ctx = ui.create(t0);
         assert_eq!(ctx.id.len(), 64);
