@@ -91,6 +91,64 @@ pub fn read_turn_at(path: &Path) -> Option<(TurnState, Option<time::OffsetDateTi
     Some((state, at))
 }
 
+/// `<home>/.axl/sessions/<harness_pid>.wake.json`: how the bridge reaches this pid's Claude
+/// Code inbox socket. The hooks write it from `CLAUDE_CODE_MESSAGING_SOCKET` / `_TOKEN`; it is
+/// never sent to the server.
+pub fn wake_path(home: &Path, harness_pid: u32) -> PathBuf {
+    path(home, harness_pid).with_extension("wake.json")
+}
+
+/// What `<pid>.wake.json` holds. `session_id` is the bridge session the hook found for this
+/// pid, so a file left by a crashed session whose pid was reused is never used by another.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeFile {
+    pub session_id: SessionId,
+    pub socket: PathBuf,
+    /// `CLAUDE_CODE_MESSAGING_TOKEN`, when the harness exported one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+impl std::fmt::Debug for WakeFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The token never reaches a log line.
+        f.debug_struct("WakeFile")
+            .field("session_id", &self.session_id)
+            .field("socket", &self.socket)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+/// Replaces the wake file at `path` (mode 0600, parent directory 0700) atomically.
+pub fn write_wake(path: &Path, wake: &WakeFile) -> std::io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("wake file path has no parent"))?;
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    let tmp = dir.join(format!(
+        ".{}.{}.wake.tmp",
+        wake.session_id,
+        std::process::id()
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.write_all(&serde_json::to_vec(wake).map_err(std::io::Error::other)?)?;
+    drop(file);
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// The wake file at `path`; missing, unreadable or malformed is `None`.
+pub fn read_wake(path: &Path) -> Option<WakeFile> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
 /// A written session file; `remove` (or drop) deletes it, and the hooks' files for it, if
 /// it is still ours.
 #[derive(Debug)]
@@ -140,6 +198,7 @@ impl SessionFile {
             nudged_path(&self.path, self.session_id),
             lease_cache_path(&self.path, self.session_id),
             self.path.with_extension("turn"),
+            self.path.with_extension("wake.json"),
         ] {
             // Absent is the common case; a leftover is harmless, so no line for it.
             let _ = std::fs::remove_file(companion);

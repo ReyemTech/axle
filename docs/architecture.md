@@ -49,7 +49,7 @@ flowchart TB
 | Store | `src/store/` | A `Store` trait with `sqlite.rs` and `postgres.rs` implementations and migrations in `migrations/`. |
 | Event bus | `src/events.rs` | Publishes changes after each commit. |
 | Web UI | `src/ui/`, `templates/`, `static/` | Server-rendered pages and fragments, embedded in the binary. |
-| Bridge | `src/bridge/` | Stdio MCP proxy, project detection, presence loop, session file. |
+| Bridge | `src/bridge/` | Stdio MCP proxy, project detection, presence loop, session file, wake listener and per-harness wake adapters (`adapters/`). |
 | Hook | `src/hook/` | Claude Code and Codex hooks; strictly fail-open. |
 | Token usage | `src/usage/`, `src/service/usage.rs` | `src/usage/` runs on agent machines (log parsers, cursor, billing detection, report) and holds the price table; `src/service/usage.rs` validates and stores what `POST /v1/usage` receives. |
 | Install | `src/install/`, `src/service/` (service units) | Edits each harness's config with backups and a manifest; writes the launchd or systemd unit. |

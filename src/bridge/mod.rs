@@ -7,6 +7,7 @@
 //! while it retries registration every 30 s. Logs go to stderr only (stdout is the MCP
 //! channel), each distinct problem once; the token is never logged.
 
+pub mod adapters;
 pub mod project;
 pub mod session_file;
 pub mod sse;
@@ -503,7 +504,11 @@ pub async fn run(harness: &str, stop: impl Future<Output = ()>) {
             }
         }
     };
-    let adapter: Arc<dyn wake::WakeAdapter> = Arc::from(wake::select_adapter(&config));
+    let adapter: Arc<dyn wake::WakeAdapter> = Arc::from(wake::select_adapter(
+        &config,
+        &env,
+        std::os::unix::process::parent_id(),
+    ));
     let bridge = Bridge::new(config);
     let presence = tokio::spawn(bridge.clone().presence_loop());
     let wakes = tokio::spawn(wake::wake_loop(bridge.clone(), adapter));

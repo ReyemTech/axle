@@ -241,6 +241,9 @@ pub async fn run(
 ) -> Output {
     let env_token = env("AXL_TOKEN");
     let env_token = env_token.as_deref();
+    if harness == Harness::ClaudeCode && event != Event::SessionEnd {
+        remember_wake_socket(home, env);
+    }
     match event {
         Event::SessionStart => session_start(harness, home, env_token).await,
         Event::Notification => {
@@ -287,6 +290,37 @@ pub async fn run(
                 },
             }
         }
+    }
+}
+
+/// Copies Claude Code's inbox socket (`CLAUDE_CODE_MESSAGING_SOCKET`, and the token when
+/// exported) into `<harness-pid>.wake.json` (0600) for the bridge session this hook belongs
+/// to, so the bridge can wake the session. Only rewrites when the content changed; any
+/// problem is silent, since a missing wake file only means the session is not wakeable.
+/// Every Claude Code hook but SessionEnd runs it, so a SessionStart that ran before the
+/// bridge wrote its session file is made good by the next hook.
+fn remember_wake_socket(home: Option<&Path>, env: &(dyn Fn(&str) -> Option<String> + Sync)) {
+    use crate::bridge::adapters::claude::{SOCKET_ENV, TOKEN_ENV};
+    let Some(home) = home else { return };
+    let Some(socket) = env(SOCKET_ENV)
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|s| s.is_absolute())
+    else {
+        return;
+    };
+    let Some((pid, info)) = find_session(home, Harness::ClaudeCode) else {
+        return;
+    };
+    let wake = session_file::WakeFile {
+        session_id: info.session_id,
+        socket,
+        token: env(TOKEN_ENV)
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty()),
+    };
+    let path = session_file::wake_path(home, pid);
+    if session_file::read_wake(&path).as_ref() != Some(&wake) {
+        let _ = session_file::write_wake(&path, &wake);
     }
 }
 

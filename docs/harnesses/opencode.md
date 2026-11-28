@@ -53,7 +53,14 @@ follow its MCP documentation and keep the command `axl bridge --harness opencode
 Add the same short instructions as for Codex to your `AGENTS.md`; see
 [Codex: manual setup](codex.md#manual-setup).
 
+## Waking an idle session: not yet
+
+An OpenCode session reports `wake: none` (see `axl status`) and is never reserved for a
+wake; work routed while it is idle waits for a free session or for pull. Live wake through
+OpenCode's shared server (`/api/session/{id}/prompt`, paired once by `axl install`) waits
+on a test of the server's discovery, pairing and session mapping against a real OpenCode.
+
 ## On the roadmap
 
-An OpenCode wake adapter (`axl opencode`), plus `axl adapters install | status | doctor`.
+An OpenCode wake adapter, plus `axl adapters install | status | doctor`.
 See [roadmap: wake adapters](../../ROADMAP.md#4-wake-adapters).

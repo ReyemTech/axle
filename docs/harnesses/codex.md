@@ -46,6 +46,15 @@ Start Codex in a repository and ask it to call `whoami`. The agent shows up as
   payloads; other tools never trigger it.
 - Token usage, reported on `Stop` and `SessionEnd` (below).
 
+## Waking an idle session: not yet
+
+A plain `codex` TUI keeps its thread inside its own process, so nothing outside it can
+start a turn. A Codex session reports `wake: none` (see `axl status`) and is never reserved
+for a wake; it still gets mail through the hooks at its next turn, and work routed while
+it is idle waits for a free session or for pull. Live wake for Codex (`axl codex
+--experimental-wake` over a shared `codex app-server`) waits on a test of app-server
+thread sharing that must be run against a signed-in Codex.
+
 ## Token usage
 
 `axl hook stop --harness codex` and `axl hook session-end --harness codex` report the

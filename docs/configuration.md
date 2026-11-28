@@ -48,6 +48,14 @@ These are not configurable yet:
 | A woken session's reservation (time to claim) | 2 minutes |
 | A session counts as idle after reporting idle for | 5 seconds |
 | Wake ticker (expire reservations, place queued work) | every 15 seconds |
+| One wake delivered to a harness by the bridge (reported once, never retried) | 30 seconds |
+| Bridge re-checks its wake channel (Claude Code inbox socket) | every heartbeat while not wakeable, and on each reconnect |
+
+The bridge reads Claude Code's `CLAUDE_CODE_MESSAGING_SOCKET` and
+`CLAUDE_CODE_MESSAGING_TOKEN` through the hooks, which copy them to
+`~/.axl/sessions/<pid>.wake.json` (0600). There is nothing to configure, and Axle never
+changes Claude Code's `crossSessionInbound` setting; see
+[Claude Code: waking an idle session](harnesses/claude-code.md#waking-an-idle-session).
 
 ### Prices
 

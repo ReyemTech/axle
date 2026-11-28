@@ -15,6 +15,7 @@ use futures_util::FutureExt;
 use serde::Deserialize;
 use serde_json::json;
 
+use super::project::Env;
 use super::sse::SseParser;
 use super::{Bridge, Config, HTTP_TIMEOUT, Rejected};
 use crate::domain::{TaskId, TurnState, WakeChannel};
@@ -77,9 +78,10 @@ impl WakeAdapter for NoneAdapter {
     }
 }
 
-/// The adapter for this bridge's harness. Only `NoneAdapter` exists so far.
-pub fn select_adapter(_config: &Config) -> Box<dyn WakeAdapter> {
-    Box::new(NoneAdapter)
+/// The adapter for this bridge's harness (`adapters::select_adapter`): Claude Code's inbox
+/// socket, otherwise `NoneAdapter`.
+pub fn select_adapter(config: &Config, env: &Env, harness_pid: u32) -> Box<dyn WakeAdapter> {
+    super::adapters::select_adapter(config, env, harness_pid)
 }
 
 /// What a `WakeRequested` event carries that the bridge uses.

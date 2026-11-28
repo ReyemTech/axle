@@ -77,6 +77,23 @@ Common causes otherwise:
 - The messages were already shown once; see `~/.axl/sessions/<pid>.seen`.
 - `post-tool-use` only surfaces `high` and `urgent` mail; `stop` only `urgent`.
 
+## An idle Claude Code session is not woken
+
+`axl status` lists each live session with its `wake` channel. When a Claude Code session
+shows `wake: none`:
+
+- Claude Code is older than 2.1.224, runs in bare mode, or could not bind its inbox socket.
+  `/status` in Claude Code shows `Peer address: unavailable` and the reason.
+- No hook has run since the bridge started, so `~/.axl/sessions/<pid>.wake.json` is
+  missing or names an older session. Send any prompt; the next hook writes it.
+- Codex and OpenCode sessions always show `none`: live wake is not available for them yet.
+
+When it shows `wake: claude-socket` but the woken turn never starts, the session's own
+inbound policy held or dropped the message: `crossSessionInbound` is `hold` or `refuse`, or
+the session runs in `bypassPermissions` and holds peer messages for your approval. Axle
+does not change that setting. The wake is recorded, its reservation expires after 2
+minutes, and the task goes to another free session or waits for pull.
+
 ## The UI answers 421
 
 `421 Misdirected Request` comes from the DNS-rebinding guard: with no UI sign-in, only
