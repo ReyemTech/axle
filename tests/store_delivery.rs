@@ -18,8 +18,9 @@ use axle::service::delivery::{DeliveryError, DeliveryService};
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{Caller, Completion, NewTask, TaskError, TaskService};
 use axle::store::{
-    CompleteRequest, DoneFilter, LeaseUpdate, LinkOutcome, LinkPrRequest, NewTaskPr, SignalInsert,
-    StageMove, StageMoved, Store, StoreError, TaskFilter, TaskInsert, TransitionRequest,
+    CompleteRequest, DoneFilter, LeaseUpdate, LinkOutcome, LinkPrRequest, LinkedTransition,
+    NewTaskPr, SignalInsert, StageMove, StageMoved, Store, StoreError, TaskFilter, TaskInsert,
+    TransitionRequest,
 };
 use time::macros::datetime;
 use uuid::Uuid;
@@ -1019,6 +1020,68 @@ store_matrix!(link_uniqueness, |store: Arc<dyn Store>| async move {
         LinkOutcome::Closed(TaskStatus::Done)
     );
     assert_eq!(fx.link(TaskId::new(), 15).await, LinkOutcome::NotFound);
+});
+
+store_matrix!(link_and_transition_apply_together, |store: Arc<
+    dyn Store,
+>| async move {
+    let fx = Fx::new(store).await;
+    let a = fx.claimed("a", None).await;
+    let b = fx.claimed("b", None).await;
+    // `claimed → review` by the owner, written with a link.
+    let review = |task: TaskId, from: Vec<TaskStatus>| {
+        let mut t = fx.complete_req(task, T2, None).transition;
+        t.from = from;
+        t.to = Some(TaskStatus::Review);
+        t.event.kind = TaskEventKind::Review;
+        t.event.payload = None;
+        t
+    };
+
+    // The transition's guard misses: the link is rolled back with it.
+    let missed = fx
+        .store
+        .link_pr_and_transition(
+            &fx.link_req(a.id, 12, true),
+            &review(a.id, vec![TaskStatus::Blocked]),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(missed, LinkedTransition::Missed), "{missed:?}");
+    assert_eq!(fx.store.task_pr(a.id).await.unwrap(), None);
+    assert_eq!(fx.get(a.id).await, a);
+
+    // Both apply: the PR is linked and the task is in review.
+    let applied = fx
+        .store
+        .link_pr_and_transition(
+            &fx.link_req(a.id, 12, true),
+            &review(a.id, vec![TaskStatus::Claimed]),
+        )
+        .await
+        .unwrap();
+    let LinkedTransition::Applied { link, transitioned } = applied else {
+        panic!("{applied:?}");
+    };
+    assert!(matches!(link, LinkOutcome::Linked(_)), "{link:?}");
+    assert_eq!(transitioned.task.status, TaskStatus::Review);
+    assert_eq!(transitioned.task.delivery_stage, Some(DeliveryStage::InPr));
+    assert_eq!(fx.get(a.id).await, transitioned.task);
+
+    // A refused link changes no status.
+    let refused = fx
+        .store
+        .link_pr_and_transition(
+            &fx.link_req(b.id, 12, true),
+            &review(b.id, vec![TaskStatus::Claimed]),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(refused, LinkedTransition::LinkRefused(LinkOutcome::TakenBy(t)) if t == a.id),
+        "{refused:?}"
+    );
+    assert_eq!(fx.get(b.id).await, b);
 });
 
 store_matrix!(

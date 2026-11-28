@@ -13,18 +13,19 @@ use time::{Duration as TimeDuration, OffsetDateTime};
 use super::{
     AddProjectsRequest, AttemptQuery, ClaimAttempt, ClaimRequest, CompleteRequest, Completed,
     DeliveringRow, EditRequest, Finished, InboxFilter, LeaseUpdate, LinkOutcome, LinkPrRequest,
-    MessageReceipt, MoveRequest, Moved, NewEnrollment, NewTaskPr, NewToken, ParentMove,
-    ParentState, ParentStep, PollOutcome, Priced, Pricer, ProjectsAdded, Recipient, RelateRequest,
-    Related, RepriceRow, RequestAdmission, RequestInsert, Reservation, SignalInsert, StageMove,
-    StageMoved, StagesApplied, Store, StoreError, StoreResult, StoredUsage, TaskFilter, TaskInsert,
-    TaskOrder, TaskScope, TransitionRequest, Transitioned, UnblockRule, Unblocked, UsageBatch,
-    UsageCounts, UsageFilter, UsageGroup, UsageRow, UsageWritten, block_previous_payload,
-    child_event, children_complete_event, claim_event, closes_child, completion_event,
-    edit_payload, eligible, enrollment_token_label, finished_by, like_pattern, link_refusal,
-    marked_done_event, move_delivers, options_from, options_to, parent_move_event, pr_linked_event,
-    pr_unlinked_event, projects_added_note, projects_added_payload, push_moved, recompute_parent,
-    related_payload, send_time_recipient, stage_delivered_event, stage_reached_event,
-    stages_delivered_event, stages_from_json, stages_to_json, to_u32, unblocked_records,
+    LinkedTransition, MessageReceipt, MoveRequest, Moved, NewEnrollment, NewTaskPr, NewToken,
+    ParentMove, ParentState, ParentStep, PollOutcome, Priced, Pricer, ProjectsAdded, Recipient,
+    RelateRequest, Related, RepriceRow, RequestAdmission, RequestInsert, Reservation, SignalInsert,
+    StageMove, StageMoved, StagesApplied, Store, StoreError, StoreResult, StoredUsage, TaskFilter,
+    TaskInsert, TaskOrder, TaskScope, TransitionRequest, Transitioned, UnblockRule, Unblocked,
+    UsageBatch, UsageCounts, UsageFilter, UsageGroup, UsageRow, UsageWritten,
+    block_previous_payload, child_event, children_complete_event, claim_event, closes_child,
+    completion_event, edit_payload, eligible, enrollment_token_label, finished_by, like_pattern,
+    link_applies, link_refusal, marked_done_event, move_delivers, options_from, options_to,
+    parent_move_event, pr_linked_event, pr_unlinked_event, projects_added_note,
+    projects_added_payload, push_moved, recompute_parent, related_payload, send_time_recipient,
+    stage_delivered_event, stage_reached_event, stages_delivered_event, stages_from_json,
+    stages_to_json, to_u32, unblocked_records,
 };
 use crate::delivery::stages::{ChildState, CompletionTarget, STAGE_RANK_SQL, completion_target};
 use crate::domain::{
@@ -2581,6 +2582,29 @@ impl Store for SqliteStore {
             tx.rollback().await?;
         }
         Ok(outcome)
+    }
+
+    async fn link_pr_and_transition(
+        &self,
+        link: &LinkPrRequest,
+        req: &TransitionRequest,
+    ) -> StoreResult<LinkedTransition> {
+        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let outcome = link_locked(&mut tx, link).await?;
+        if !link_applies(&outcome) {
+            tx.rollback().await?;
+            return Ok(LinkedTransition::LinkRefused(outcome));
+        }
+        let Some(transitioned) = transition_in(&mut tx, req, None).await? else {
+            // The link is rolled back with the transition that did not apply.
+            tx.rollback().await?;
+            return Ok(LinkedTransition::Missed);
+        };
+        tx.commit().await?;
+        Ok(LinkedTransition::Applied {
+            link: outcome,
+            transitioned,
+        })
     }
 
     async fn unlink_pr(

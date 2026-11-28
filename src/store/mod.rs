@@ -224,6 +224,15 @@ pub trait Store: Send + Sync {
     /// `task_stages(in_pr)` if absent, bumps `version` / `updated_at = now`, and appends
     /// `pr_linked` (payload `url`) or `pr_relinked` (payload `url`, `previous_url`).
     async fn link_pr(&self, req: &LinkPrRequest) -> StoreResult<LinkOutcome>;
+    /// `task_update` with a PR and a status change: `link_pr` of `link`, then the guarded
+    /// transition `req`, in one transaction (the task row is locked first). Both apply or
+    /// neither does: a refused link (any outcome but `Linked`, `Relinked` or `Unchanged`)
+    /// gives `LinkRefused`, a transition whose guard did not match gives `Missed`.
+    async fn link_pr_and_transition(
+        &self,
+        link: &LinkPrRequest,
+        req: &TransitionRequest,
+    ) -> StoreResult<LinkedTransition>;
     /// Removes the task's PR link, guarded: the task is not `done` / `cancelled` /
     /// `delivering` and its stage is before `merged`. Sets `delivery_stage = NULL`, bumps
     /// `version`, appends `pr_unlinked` (payload `previous_url`). Returns the removed link;
@@ -1385,6 +1394,30 @@ pub enum LinkOutcome {
     HasLink,
     Closed(TaskStatus),
     NotFound,
+}
+
+/// What `link_pr_and_transition` did.
+// Outcomes carry whole rows by design and are short-lived values (as for `LinkOutcome`).
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone)]
+pub enum LinkedTransition {
+    /// Both applied; `link` is `Linked`, `Relinked` or `Unchanged`.
+    Applied {
+        link: LinkOutcome,
+        transitioned: Transitioned,
+    },
+    /// The link was refused; nothing was written.
+    LinkRefused(LinkOutcome),
+    /// The transition's guard did not match; nothing was written.
+    Missed,
+}
+
+/// Whether a `link_pr` outcome lets the rest of its write go ahead.
+pub(crate) fn link_applies(outcome: &LinkOutcome) -> bool {
+    matches!(
+        outcome,
+        LinkOutcome::Linked(_) | LinkOutcome::Relinked { .. } | LinkOutcome::Unchanged(_)
+    )
 }
 
 /// `task_complete`'s write (see `Store::complete_task`).

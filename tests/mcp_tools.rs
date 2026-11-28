@@ -2247,6 +2247,79 @@ store_matrix!(task_update_bad_pr_changes_nothing, |store: Arc<
     client.cancel().await.unwrap();
 });
 
+store_matrix!(task_update_refused_status_links_no_pr, |store: Arc<
+    dyn Store,
+>| async move {
+    let server = start(store).await;
+    let client = delivering_agent(&server, &[DeliveryStage::InPr]).await;
+    let pr = "https://github.com/acme/web-app/pull/12";
+
+    // The creator may link a PR to an unclaimed task, but not move it to review.
+    let open = ok(
+        &client,
+        "task_create",
+        json!({"title": "Open one", "body": "b"}),
+    )
+    .await;
+    let before = ok(&client, "task_get", json!({"id": open["id"]})).await;
+    let (is_error, text) = call(
+        &client,
+        "task_update",
+        json!({"id": open["id"], "status": "review", "pr": pr}),
+    )
+    .await;
+    assert!(is_error, "{text}");
+    let after = ok(&client, "task_get", json!({"id": open["id"]})).await;
+    assert_eq!(after, before, "a refused review linked the PR");
+
+    // Blocking a claimed task needs a reason: refused before the PR is linked.
+    let task = claimed_task(&client).await;
+    let before = ok(&client, "task_get", json!({"id": task["id"]})).await;
+    let (is_error, text) = call(
+        &client,
+        "task_update",
+        json!({"id": task["id"], "status": "blocked", "pr": pr}),
+    )
+    .await;
+    assert!(is_error && text.contains("reason"), "{text}");
+    let after = ok(&client, "task_get", json!({"id": task["id"]})).await;
+    assert_eq!(after, before, "a refused block linked the PR");
+
+    // The same PR with a valid status change applies both.
+    let both = ok(
+        &client,
+        "task_update",
+        json!({"id": task["id"], "status": "blocked", "reason": "waiting on CI", "pr": pr}),
+    )
+    .await;
+    assert_eq!(both["status"], "blocked");
+    assert_eq!(both["delivery"]["pr"]["number"], 12);
+    let review = ok(
+        &client,
+        "task_update",
+        json!({"id": task["id"], "status": "review",
+               "pr": "https://github.com/acme/web-app/pull/13"}),
+    )
+    .await;
+    assert_eq!(review["status"], "review");
+    assert_eq!(review["delivery"]["pr"]["number"], 13);
+
+    // A PR another task holds changes no status.
+    let other = claimed_task(&client).await;
+    let before = ok(&client, "task_get", json!({"id": other["id"]})).await;
+    let (is_error, text) = call(
+        &client,
+        "task_update",
+        json!({"id": other["id"], "status": "review",
+               "pr": "https://github.com/acme/web-app/pull/13"}),
+    )
+    .await;
+    assert!(is_error && text.contains("already linked"), "{text}");
+    let after = ok(&client, "task_get", json!({"id": other["id"]})).await;
+    assert_eq!(after, before, "a refused link moved the task");
+    client.cancel().await.unwrap();
+});
+
 store_matrix!(
     task_complete_next_step,
     |store: Arc<dyn Store>| async move {

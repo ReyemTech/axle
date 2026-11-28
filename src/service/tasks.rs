@@ -26,9 +26,9 @@ use crate::service::wake::guards::{
 use crate::service::wake::{HELD, RouteOutcome, WakeService, held_origin};
 use crate::store::{
     AddProjectsRequest, BlockWrite, ClaimRequest, Claimant, CompleteRequest, EditRequest,
-    LeaseUpdate, MoveRequest, Moved, NewTaskPr, RelateRequest, Related, RequestAdmission,
-    RequestInsert, Store, StoreError, TaskFilter, TaskInsert, TransitionRequest, Transitioned,
-    UnblockRule, claim_event,
+    LeaseUpdate, LinkOutcome, LinkPrRequest, LinkedTransition, MoveRequest, Moved, NewTaskPr,
+    RelateRequest, Related, RequestAdmission, RequestInsert, Store, StoreError, TaskFilter,
+    TaskInsert, TransitionRequest, Transitioned, UnblockRule, claim_event,
 };
 
 /// The most links one task may have (both directions count).
@@ -1244,6 +1244,31 @@ impl TaskService {
         id: TaskId,
         input: BlockInput,
     ) -> Result<Task, TaskError> {
+        match self.block_inner(caller, id, input, None).await? {
+            PrChange::Applied { task, .. } => Ok(task),
+            PrChange::LinkRefused(_) => unreachable!("no link was asked for"),
+        }
+    }
+
+    /// `block_with` and `link` (prepared by `DeliveryService::prepare_link`) in one store
+    /// transaction: both apply or neither does.
+    pub async fn block_with_pr(
+        &self,
+        caller: &Resolved,
+        id: TaskId,
+        input: BlockInput,
+        link: &LinkPrRequest,
+    ) -> Result<PrChange, TaskError> {
+        self.block_inner(caller, id, input, Some(link)).await
+    }
+
+    async fn block_inner(
+        &self,
+        caller: &Resolved,
+        id: TaskId,
+        input: BlockInput,
+        link: Option<&LinkPrRequest>,
+    ) -> Result<PrChange, TaskError> {
         let reason = input
             .reason
             .as_deref()
@@ -1316,7 +1341,7 @@ impl TaskService {
             )
         };
         let result = self
-            .guarded(
+            .guarded_with(
                 caller,
                 id,
                 Guarded {
@@ -1338,6 +1363,7 @@ impl TaskService {
                     }),
                     ..Guarded::new(kind)
                 },
+                link,
             )
             .await;
         match result {
@@ -1414,6 +1440,31 @@ impl TaskService {
             TaskEventKind::Review,
             note,
             None,
+        )
+        .await
+    }
+
+    /// `to_review` and `link` (prepared by `DeliveryService::prepare_link`) in one store
+    /// transaction: both apply or neither does.
+    pub async fn to_review_with_pr(
+        &self,
+        caller: &Resolved,
+        id: TaskId,
+        note: Option<String>,
+        link: &LinkPrRequest,
+    ) -> Result<PrChange, TaskError> {
+        self.guarded_with(
+            caller,
+            id,
+            Guarded {
+                from: &[TaskStatus::Claimed, TaskStatus::Blocked],
+                target: TaskStatus::Review,
+                to: Some(TaskStatus::Review),
+                lease: LeaseUpdate::Clear,
+                note,
+                ..Guarded::new(TaskEventKind::Review)
+            },
+            Some(link),
         )
         .await
     }
@@ -1530,6 +1581,35 @@ impl TaskService {
         let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
         if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
             return Err(TaskError::Closed(task.status));
+        }
+        Err(
+            if self.store.session_held_task(id, caller.session.id).await? {
+                TaskError::LeaseLost
+            } else {
+                TaskError::NotOwner
+            },
+        )
+    }
+
+    /// Whether `edit` would be refused for who may edit (the store's guard: not closed, and
+    /// the caller created the task or its session holds it), without writing: a request
+    /// that edits after other writes checks this first.
+    pub async fn check_edit(&self, caller: &Resolved, id: TaskId) -> Result<(), TaskError> {
+        let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
+        if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
+            return Err(TaskError::Closed(task.status));
+        }
+        let creator = matches!(task.created_by, Actor::Agent(a, _) if a == caller.agent.id);
+        let holder = task.owner_session_id == Some(caller.session.id)
+            && matches!(
+                task.status,
+                TaskStatus::Planning
+                    | TaskStatus::Claimed
+                    | TaskStatus::Blocked
+                    | TaskStatus::Review
+            );
+        if creator || holder {
+            return Ok(());
         }
         Err(
             if self.store.session_held_task(id, caller.session.id).await? {
@@ -2276,6 +2356,21 @@ impl TaskService {
         id: TaskId,
         g: Guarded<'_>,
     ) -> Result<Task, TaskError> {
+        match self.guarded_with(caller, id, g, None).await? {
+            PrChange::Applied { task, .. } => Ok(task),
+            PrChange::LinkRefused(_) => unreachable!("no link was asked for"),
+        }
+    }
+
+    /// `guarded`, with `link` written in the same transaction when given (a refused link
+    /// writes nothing and is returned as `LinkRefused`).
+    async fn guarded_with(
+        &self,
+        caller: &Resolved,
+        id: TaskId,
+        g: Guarded<'_>,
+        link: Option<&LinkPrRequest>,
+    ) -> Result<PrChange, TaskError> {
         let session = caller.session.id;
         for _ in 0..MAX_GUARD_RETRIES {
             let req = TransitionRequest {
@@ -2305,11 +2400,36 @@ impl TaskService {
                 version: None,
                 sanctioned: None,
             };
-            if let Some(done) = self.store.transition_task(&req).await? {
+            let applied = match link {
+                None => self
+                    .store
+                    .transition_task(&req)
+                    .await?
+                    .map(|done| (done, None)),
+                Some(link) => {
+                    let link = LinkPrRequest {
+                        now: req.now,
+                        ..link.clone()
+                    };
+                    match self.store.link_pr_and_transition(&link, &req).await? {
+                        LinkedTransition::Applied { link, transitioned } => {
+                            Some((transitioned, Some(link)))
+                        }
+                        LinkedTransition::LinkRefused(outcome) => {
+                            return Ok(PrChange::LinkRefused(outcome));
+                        }
+                        LinkedTransition::Missed => None,
+                    }
+                }
+            };
+            if let Some((done, link)) = applied {
                 if g.kind != TaskEventKind::Renewed {
                     self.after_transition(&done, &req.event, req.token).await;
                 }
-                return Ok(done.task);
+                return Ok(PrChange::Applied {
+                    task: done.task,
+                    link,
+                });
             }
             self.explain_miss(id, session, g.from, g.target, g.plan_from)
                 .await?;
@@ -2563,6 +2683,20 @@ fn check_eligibility(e: &Eligibility) -> Result<(), TaskError> {
 }
 
 /// The options of an owner-guarded transition (see `TaskService::guarded`).
+/// A status change made with a PR link (`block_with_pr`, `to_review_with_pr`).
+// Outcomes carry whole rows by design (as for `LinkOutcome`).
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone)]
+pub enum PrChange {
+    /// Both applied; `link` is the link's outcome (`None` when none was asked for).
+    Applied {
+        task: Task,
+        link: Option<LinkOutcome>,
+    },
+    /// The link was refused (`TakenBy`, `AlreadyMerged`, …); nothing was written.
+    LinkRefused(LinkOutcome),
+}
+
 struct Guarded<'a> {
     from: &'a [TaskStatus],
     /// The destination named in `InvalidTransition` errors.

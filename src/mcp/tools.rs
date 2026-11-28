@@ -19,10 +19,12 @@ use crate::domain::{
     Address, Agent, DeliveryStage, Eligibility, Importance, LinkKind, MessageId, Project,
     ProjectId, Session, SessionId, Task, TaskId, TaskStatus, WaitingOn, short_id,
 };
+use crate::service::delivery::link_refused;
 use crate::service::identity::Resolved;
 use crate::service::messages::{InboxFilter, NewMessage, check_body, check_subject};
 use crate::service::tasks::{
-    BlockInput, Caller, ClaimOutcome, Completion, MoveContext, NewRequest, NewTask, UNBLOCK_MAX,
+    BlockInput, Caller, ClaimOutcome, Completion, MoveContext, NewRequest, NewTask, PrChange,
+    UNBLOCK_MAX,
 };
 use crate::store::{DoneFilter, TaskFilter};
 
@@ -1287,37 +1289,75 @@ impl AxleMcp {
                 .check_move(Caller::Agent(me), id, parent, &ctx)
                 .await?;
         }
-        // The PR link is the one write with refusals the checks above cannot predict (wrong
-        // repo, taken by another task, already merged), so it is the first write: a refusal
-        // leaves the task untouched.
-        let mut task = match &p.pr {
+        // An edit runs after the writes below, so who may edit is checked before them.
+        if (p.title.is_some() || p.body.is_some()) && (p.pr.is_some() || p.status.is_some()) {
+            self.state.tasks.check_edit(me, id).await?;
+        }
+        // The PR link's checks (repo, who may link, closed task) write nothing; what only the
+        // store can refuse (taken by another task, already merged) is decided under its lock.
+        let link = match &p.pr {
             Some(url) => Some(
                 self.state
                     .delivery
-                    .link_pr(Caller::Agent(me), id, url)
+                    .prepare_link(Caller::Agent(me), id, url)
                     .await?,
             ),
             None => None,
         };
-        task = match p.status {
-            Some(UpdateStatusParam::Blocked) => Some(
-                self.state
-                    .tasks
-                    .block_with(
-                        me,
-                        id,
-                        BlockInput {
+        // A status change and the PR link are one store transaction, so a refused transition
+        // (an unclaimed task to review, a block without a reason) links nothing, and a
+        // refused link changes no status. Both are the first writes: everything after them
+        // was checked above.
+        let mut task = match (p.status, &link) {
+            (None, Some(link)) => Some(self.state.delivery.link_prepared(link).await?),
+            (None, None) => None,
+            (Some(status), link) => {
+                let change = match (status, link) {
+                    (UpdateStatusParam::Blocked, link) => {
+                        let input = BlockInput {
                             reason,
                             waiting_on,
                             unblock: p.unblock,
-                        },
-                    )
-                    .await?,
-            ),
-            Some(UpdateStatusParam::Review) => {
-                Some(self.state.tasks.to_review(me, id, reason).await?)
+                        };
+                        match link {
+                            Some(link) => {
+                                self.state.tasks.block_with_pr(me, id, input, link).await?
+                            }
+                            None => PrChange::Applied {
+                                task: self.state.tasks.block_with(me, id, input).await?,
+                                link: None,
+                            },
+                        }
+                    }
+                    (UpdateStatusParam::Review, Some(link)) => {
+                        self.state
+                            .tasks
+                            .to_review_with_pr(me, id, reason, link)
+                            .await?
+                    }
+                    (UpdateStatusParam::Review, None) => PrChange::Applied {
+                        task: self.state.tasks.to_review(me, id, reason).await?,
+                        link: None,
+                    },
+                };
+                match change {
+                    // The task as both writes left it (the link ran first); `linked` announces
+                    // the link, the service already announced the status change.
+                    PrChange::Applied {
+                        task,
+                        link: outcome,
+                    } => {
+                        if let (Some(outcome), Some(link)) = (outcome, link) {
+                            self.state.delivery.linked(outcome, link.pr.number).await?;
+                        }
+                        Some(task)
+                    }
+                    PrChange::LinkRefused(outcome) => {
+                        let number = link.as_ref().and_then(|l| l.pr.number);
+                        return Err(ToolError::from(link_refused(outcome, number)));
+                    }
+                }
             }
-            None => task,
         };
         if p.title.is_some() || p.body.is_some() {
             task = Some(self.state.tasks.edit(me, id, p.title, p.body).await?);

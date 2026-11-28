@@ -26,6 +26,24 @@ use crate::store::{
     delivered_note,
 };
 
+/// The error for a link the store refused (`number` is the refused PR's).
+pub fn link_refused(outcome: LinkOutcome, number: Option<i64>) -> DeliveryError {
+    match outcome {
+        LinkOutcome::TakenBy(other) => DeliveryError::TakenBy {
+            number,
+            task: other,
+        },
+        LinkOutcome::AlreadyMerged { number } => DeliveryError::AlreadyMerged { number },
+        LinkOutcome::Closed(s) => TaskError::Closed(s).into(),
+        LinkOutcome::NotFound => TaskError::NotFound.into(),
+        // `replace` is true, so the store never refuses for an existing link.
+        LinkOutcome::HasLink => StoreError::Corrupt("unexpected HasLink".into()).into(),
+        LinkOutcome::Linked(_) | LinkOutcome::Relinked { .. } | LinkOutcome::Unchanged(_) => {
+            StoreError::Corrupt("a link that applied reported as refused".into()).into()
+        }
+    }
+}
+
 /// What went wrong with a delivery operation; `Display` is the message shown to the caller.
 #[derive(Debug, thiserror::Error)]
 pub enum DeliveryError {
@@ -223,6 +241,25 @@ impl DeliveryService {
         task: TaskId,
         raw_url: &str,
     ) -> Result<Task, DeliveryError> {
+        let req = self.prepare_link(by, task, raw_url).await?;
+        self.link_prepared(&req).await
+    }
+
+    /// Writes a link `prepare_link` made, alone.
+    pub async fn link_prepared(&self, req: &LinkPrRequest) -> Result<Task, DeliveryError> {
+        let outcome = self.store.link_pr(req).await?;
+        self.linked(outcome, req.pr.number).await
+    }
+
+    /// `link_pr`'s checks without a write: the store request that links `raw_url`, for a
+    /// caller that writes it together with another change (`Store::link_pr_and_transition`)
+    /// and then hands the outcome to `linked`.
+    pub async fn prepare_link(
+        &self,
+        by: Caller<'_>,
+        task: TaskId,
+        raw_url: &str,
+    ) -> Result<LinkPrRequest, DeliveryError> {
         let current = self
             .store
             .get_task(task)
@@ -265,18 +302,23 @@ impl DeliveryService {
                 linked_by,
             },
         };
-        let number = pr.number;
-        let outcome = self
-            .store
-            .link_pr(&LinkPrRequest {
-                task,
-                pr,
-                actor,
-                token,
-                now: self.clock.now(),
-                replace: true,
-            })
-            .await?;
+        Ok(LinkPrRequest {
+            task,
+            pr,
+            actor,
+            token,
+            now: self.clock.now(),
+            replace: true,
+        })
+    }
+
+    /// Announces a link the store made (`number` is the linked PR's) and turns a refusal
+    /// into its error.
+    pub async fn linked(
+        &self,
+        outcome: LinkOutcome,
+        number: Option<i64>,
+    ) -> Result<Task, DeliveryError> {
         let notifier = self.notifier();
         match outcome {
             LinkOutcome::Linked(t) => {
@@ -288,15 +330,7 @@ impl DeliveryService {
                 Ok(t)
             }
             LinkOutcome::Unchanged(t) => Ok(t),
-            LinkOutcome::TakenBy(other) => Err(DeliveryError::TakenBy {
-                number,
-                task: other,
-            }),
-            LinkOutcome::AlreadyMerged { number } => Err(DeliveryError::AlreadyMerged { number }),
-            LinkOutcome::Closed(s) => Err(TaskError::Closed(s).into()),
-            LinkOutcome::NotFound => Err(TaskError::NotFound.into()),
-            // `replace` is true, so the store never refuses for an existing link.
-            LinkOutcome::HasLink => Err(StoreError::Corrupt("unexpected HasLink".into()).into()),
+            refused => Err(link_refused(refused, number)),
         }
     }
 

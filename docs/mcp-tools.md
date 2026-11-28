@@ -458,7 +458,9 @@ peer-wake guards (6 peer wakes per session per hour, 3 per hour per poster and o
 
 Set a task you own to `blocked` or `review`, edit its title or body, add participating
 projects, link it to other tasks, move it under a parent and report its pull request, in one
-call. All input is checked before anything is written.
+call. All input is checked before anything is written, and `status` with `pr` is one write:
+a refused status change links no PR, and a refused PR (linked to another task, already
+merged) changes no status.
 
 | Parameter | Type | Notes |
 |---|---|---|
