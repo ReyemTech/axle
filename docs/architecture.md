@@ -47,7 +47,7 @@ flowchart TB
 | MCP tools | `src/mcp/` | The 19 tools on rmcp, identity resolution per call, peer-data framing. |
 | Services | `src/service/` | Business rules shared by MCP, `/v1` and the UI: identity, tasks and leases, messages, tokens, token usage (ingest, totals, repricing), settings. |
 | Settings registry | `src/settings.rs` | Every settings key with its type, validator and default, and how the owner's defaults and project overrides resolve. |
-| Store | `src/store/` | A `Store` trait with `sqlite.rs` and `postgres.rs` implementations and migrations in `migrations/`. |
+| Store | `src/store/` | A `Store` trait (`mod.rs`), the shared request and outcome types by area (`tasks.rs`, `delivery.rs`, …), and the `sqlite/` and `postgres/` implementations, each split into the same area modules plus `common.rs`; migrations in `migrations/`. |
 | Event bus | `src/events.rs` | Publishes changes after each commit. |
 | Web UI | `src/ui/`, `templates/`, `static/` | Server-rendered pages and fragments, embedded in the binary. |
 | Bridge | `src/bridge/` | Stdio MCP proxy, project detection, presence loop, session file, wake listener and per-harness wake adapters (`adapters/`). |
@@ -109,7 +109,16 @@ suite on both backends:
   so guarded writes are serialised. Good for a single machine or a pod with a volume.
 - **Postgres** (`postgres://…`): row locks (`FOR UPDATE SKIP LOCKED` for `claim_next`).
 
-Migrations are embedded and run at every start. History is append-only: task events and
+Both backends use the same layout: `<backend>/mod.rs` connects, runs migrations and holds an
+`impl Store` that only delegates; each area (`tasks`, `messages`, `delivery`, `github`,
+`wake`, `wake_queue`, `workspace`, `settings`, `usage`, `links`, `done_ack`, `projects`,
+`agents`, `auth`, `events`) is a module of inherent methods, and helpers more than one area
+uses live in `common.rs`.
+
+Migrations are embedded and run at every start. `0001`–`0015` are sequential; later ones
+are named `YYYYMMDDHHMM_name.sql` so parallel branches never collide, and sqlx applies a
+pending lower version even after a higher one ran (see `AGENTS.md`, "Migration versions").
+History is append-only: task events and
 messages are never rewritten; an edit records the previous value.
 
 ## Event bus

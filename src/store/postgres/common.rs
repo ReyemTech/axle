@@ -1,4 +1,5 @@
-//! Helpers more than one area uses: row mappers, column macros, the `live_*` guards, event recording and the shared transition and insert paths.
+//! Helpers more than one area uses: row mappers, column macros, the `live_*` guards, event
+//! recording and the shared transition and insert paths.
 
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, PgPool, Row};

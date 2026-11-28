@@ -39,8 +39,25 @@ with `--features pg-tests`, a fresh schema per test). New store behaviour gets a
 
 - **Layers:** `src/http/` (axum router: probes, `/v1`, `/mcp`, `/ui`, bearer auth, rate
   limits) → `src/mcp/` (the 19 MCP tools on rmcp) and `src/ui/` → `src/service/` (business
-  rules shared by MCP, `/v1` and the UI) → `src/store/` (`Store` trait with `sqlite.rs` and
-  `postgres.rs`). Rules live in services and in the store's guarded SQL, not in handlers.
+  rules shared by MCP, `/v1` and the UI) → `src/store/` (`Store` trait with `sqlite/` and
+  `postgres/` backends). Rules live in services and in the store's guarded SQL, not in handlers.
+- **Files by area, so parallel work touches different files.** The store, its backends and
+  the UI tests are split along the same areas (`tasks`, `messages`, `delivery`, `github`,
+  `wake`, `wake_queue`, `workspace`, `settings`, `usage`, `links`, `done_ack`, `projects`,
+  `agents`, `auth`, `events`):
+  - `src/store/mod.rs` holds the one `Store` trait, `StoreError` and `open_store`; the
+    request and outcome types and rules both backends share are in `src/store/<area>.rs`,
+    re-exported from `store`, so callers keep writing `store::ClaimRequest`.
+  - `src/store/{sqlite,postgres}/<area>.rs` hold that area's methods as inherent methods of
+    `SqliteStore` / `PostgresStore`; `common.rs` holds helpers more than one area uses (row
+    mappers, column macros, `live_*` guards, event recording, locks); `mod.rs` connects, runs
+    migrations and has an `impl Store` that only delegates. A new store method is: the
+    trait method in `mod.rs`, the shared types in `store/<area>.rs`, the body in each
+    backend's `<area>.rs`, and a one-line delegate in each backend's `mod.rs` (plus
+    `tests/common/pausing_store.rs`).
+  - `tests/ui/main.rs` is one test binary (`cargo test --test ui`) with the test app and
+    shared helpers; each area is a module (`tests/ui/board.rs`, `tests/ui/tasks.rs`, …) that
+    starts with `use super::*`. Add UI tests to the area's module, not to `main.rs`.
 - **Two stores, one behaviour.** Every store method exists in both backends with identical
   semantics. Guarded changes (claims, status transitions) are a single statement or
   transaction whose `WHERE` clause is the rule, so a race has exactly one winner. The current
