@@ -1,5 +1,5 @@
 -- The GitHub delivery source (docs/superpowers/plans/2026-11-28-delivery-status-github.md),
--- Postgres flavour. Kept in step with migrations/sqlite/0013_delivery_github.sql.
+-- Postgres flavour. Kept in step with migrations/sqlite/0015_delivery_github.sql.
 --
 -- A linked PR also records whether it can merge and where its reviews stand, for the task
 -- page's status line, and how far its reviews and review comments have been posted into the
