@@ -1482,7 +1482,7 @@ async fn live_stream_ends_when_the_session_expires() {
 fn stylesheet_hides_hidden_elements() {
     // Search hides items with the `hidden` attribute; `display: grid` on cards and agent
     // cards would otherwise override the browser's own `[hidden]` rule.
-    let css = include_str!("../static/app.css");
+    let css = include_str!("../../static/app.css");
     assert!(
         css.contains("[hidden] { display: none !important; }"),
         "app.css must force [hidden] to display: none"
@@ -1527,7 +1527,7 @@ fn light_token(css: &str, name: &str) -> String {
 
 #[test]
 fn stylesheet_polish() {
-    let css = include_str!("../static/app.css");
+    let css = include_str!("../../static/app.css");
     // Light-theme status colours are readable small text on every surface.
     for token in ["ok", "warn", "danger", "muted", "accent"] {
         let fg = light_token(css, token);
@@ -1553,7 +1553,7 @@ fn stylesheet_polish() {
 
 #[test]
 fn live_updates_keep_subtasks_open() {
-    let js = include_str!("../static/app.js");
+    let js = include_str!("../../static/app.js");
     assert!(js.contains("openCards") && js.contains("restoreOpen"));
     assert!(js.contains("htmx:afterSettle") && js.contains("htmx:sseMessage"));
 }
@@ -3122,7 +3122,7 @@ async fn live_refreshes_keep_drafts_and_leases_fresh() {
         1,
         "the plan form inside the live section keeps its draft"
     );
-    let js = include_str!("../static/app.js");
+    let js = include_str!("../../static/app.js");
     assert!(js.contains("[data-keep-drafts]") || js.contains("keepDrafts"));
     assert!(js.contains("hasDraft") && js.contains("axl:refresh"));
 }
@@ -3226,7 +3226,7 @@ async fn live_refresh_updates_task_actions() {
         select_texts(&page, "#task-live[data-drafts-also='#task-actions']").len() == 1,
         "sidebar drafts defer the refresh"
     );
-    let js = include_str!("../static/app.js");
+    let js = include_str!("../../static/app.js");
     assert!(js.contains("data-drafts-also") || js.contains("draftsAlso"));
     let actions = |p: &Page| select_texts(p, "#task-actions").join(" ");
     assert!(!actions(&page).contains("Force release"), "open task");
@@ -3680,7 +3680,7 @@ async fn per_card_ack_forms_link_to_their_card_for_the_filter() {
 
 #[test]
 fn app_js_hides_per_card_ack_with_its_card_and_reapplies_on_swap() {
-    let js = include_str!("../static/app.js");
+    let js = include_str!("../../static/app.js");
     assert!(js.contains("form.ack[data-ack-for]"));
     assert!(js.contains("form.hidden = "));
     assert!(js.contains("htmx:afterSwap"));
@@ -3689,7 +3689,7 @@ fn app_js_hides_per_card_ack_with_its_card_and_reapplies_on_swap() {
 
 #[test]
 fn app_js_filters_bulk_ack_ids() {
-    let js = include_str!("../static/app.js");
+    let js = include_str!("../../static/app.js");
     assert!(js.contains("form[data-bulk-ack]"));
     assert!(js.contains("input[data-ack-for]"));
     assert!(js.contains("addEventListener(\"submit\""));
