@@ -1,0 +1,698 @@
+//! The GitHub poller: one loop in `axl serve` that reads the PRs of tasks in flight and hands
+//! the results to `DeliveryService`.
+//!
+//! Each cycle has two phases under one cap (`budget::cycle_cap`): first the PR state (each
+//! repo's recently updated list, which also feeds the fallback match, and each open linked
+//! PR on its own for `mergeable`), then, from the state just written, CI (check runs and
+//! combined status of each open PR's head) and reviews. Work is ordered oldest waiting first,
+//! round-robin across repos; what does not fit rolls to the next cycle. ETags are stored only
+//! after a result is applied. Failures pause the poller or skip a repo (see `on_error`) and
+//! set the source's health, which drives the banner. Nothing outside this loop waits on
+//! GitHub.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use time::OffsetDateTime;
+
+use super::api::{CheckRuns, CombinedStatus, PullRequest, Review, ReviewComment};
+use super::budget::{Backoff, WorkItem, WorkKind, cycle_cap, plan};
+use super::client::{Fetched, GhError, GithubClient};
+use crate::clock::Clock;
+use crate::delivery::links::RepoRef;
+use crate::domain::{HealthState, PrState, ProjectId, TaskId};
+use crate::http::{AppState, Shutdown};
+use crate::service::delivery::DeliveryService;
+use crate::service::delivery::github::{CandidatePr, ci_state};
+use crate::store::{InFlight, Store};
+
+/// Where the poller's log lines go (stderr in `axl serve`; tests capture them). Lines never
+/// hold the token: they are built from `GhError`'s own words.
+pub type LogSink = Arc<dyn Fn(String) + Send + Sync>;
+
+/// The default sink: `axl: github: …` on stderr.
+pub fn stderr_log() -> LogSink {
+    Arc::new(|line| eprintln!("axl: github: {line}"))
+}
+
+/// How long a rejected token, or a repo GitHub does not show, waits before the next try.
+const RETRY: time::Duration = time::Duration::minutes(15);
+/// The health scope of the token (project scopes are project ids).
+pub const TOKEN_SCOPE: &str = "token";
+
+/// The tasks several PRs mention, with those PRs.
+type Candidates = Vec<(TaskId, Vec<CandidatePr>)>;
+
+#[derive(Default)]
+struct HandleInner {
+    nudged: Mutex<HashSet<String>>,
+    wake: tokio::sync::Notify,
+    /// Per repo: the tasks several PRs mention, with those PRs (from the last list read).
+    candidates: Mutex<HashMap<String, Candidates>>,
+    /// The token's expiry, as GitHub last reported it.
+    token_expires: Mutex<Option<OffsetDateTime>>,
+}
+
+/// What the rest of the server may ask of the poller; cheap to clone.
+#[derive(Clone, Default)]
+pub struct PollerHandle(Arc<HandleInner>);
+
+impl PollerHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Polls `repo` on the next loop turn, at once, ahead of other work (the hook point a
+    /// future GitHub webhook calls).
+    pub fn nudge(&self, repo: RepoRef) {
+        self.0
+            .nudged
+            .lock()
+            .expect("nudge lock")
+            .insert(repo.to_string());
+        self.0.wake.notify_one();
+    }
+
+    /// The PRs that mention `task`'s short id when more than one does (kept in memory and
+    /// refreshed by each list read; empty after a restart until then).
+    pub fn candidates(&self, task: TaskId) -> Vec<CandidatePr> {
+        self.0
+            .candidates
+            .lock()
+            .expect("candidates lock")
+            .values()
+            .flatten()
+            .find(|(t, _)| *t == task)
+            .map(|(_, c)| c.clone())
+            .unwrap_or_default()
+    }
+
+    /// When the token expires, as GitHub last reported it (`None`: no expiry, or not read
+    /// yet).
+    pub fn token_expires(&self) -> Option<OffsetDateTime> {
+        *self.0.token_expires.lock().expect("expiry lock")
+    }
+
+    fn take_nudged(&self) -> HashSet<String> {
+        std::mem::take(&mut *self.0.nudged.lock().expect("nudge lock"))
+    }
+
+    fn set_candidates(&self, repo: &RepoRef, found: Vec<(TaskId, Vec<CandidatePr>)>) {
+        self.0
+            .candidates
+            .lock()
+            .expect("candidates lock")
+            .insert(repo.to_string(), found);
+    }
+}
+
+/// What one cycle did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CycleReport {
+    /// Requests sent (`304`s included).
+    pub requests: u32,
+    pub not_modified: u32,
+    /// Planned requests left for the next cycle.
+    pub deferred: u32,
+}
+
+#[derive(Default)]
+struct PollState {
+    backoff: Backoff,
+    /// Repos skipped until the time given (a `404`).
+    repo_skip: HashMap<String, OffsetDateTime>,
+    /// When each repo's PR list was last read.
+    last_list: HashMap<String, OffsetDateTime>,
+}
+
+/// What to do after a failed request.
+enum Flow {
+    /// End the cycle (the token or GitHub itself is the problem).
+    Stop,
+    /// Skip the rest of this repo's work.
+    SkipRepo,
+    /// Skip only this request.
+    Next,
+}
+
+/// One cycle's bookkeeping.
+struct Run {
+    report: CycleReport,
+    cap: u32,
+    stopped: bool,
+    ok_repos: HashSet<String>,
+    skip: HashSet<String>,
+}
+
+impl Run {
+    fn left(&self) -> u32 {
+        self.cap.saturating_sub(self.report.requests)
+    }
+}
+
+/// A qualifying repo: its projects with stages and the GitHub source on.
+struct RepoWork {
+    repo: RepoRef,
+    projects: Vec<ProjectId>,
+}
+
+pub struct Poller {
+    store: Arc<dyn Store>,
+    clock: Arc<dyn Clock>,
+    delivery: Arc<DeliveryService>,
+    client: GithubClient,
+    ceiling: u32,
+    poll: Duration,
+    log: LogSink,
+    handle: PollerHandle,
+    state: tokio::sync::Mutex<PollState>,
+}
+
+fn hex(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+impl Poller {
+    pub fn new(state: &AppState, client: GithubClient, log: LogSink) -> Self {
+        Self {
+            store: state.store.clone(),
+            clock: state.clock.clone(),
+            delivery: state.delivery.clone(),
+            client,
+            ceiling: state.config.github.max_requests,
+            poll: state.config.github.poll,
+            log,
+            handle: state.poller.clone().unwrap_or_default(),
+            state: tokio::sync::Mutex::new(PollState::default()),
+        }
+    }
+
+    pub fn handle(&self) -> PollerHandle {
+        self.handle.clone()
+    }
+
+    /// Polls until `shutdown`: a cycle, then the interval (or a nudge). Each cycle runs in
+    /// its own task, so a panic is logged and the loop goes on.
+    pub async fn run(self: Arc<Self>, shutdown: Shutdown) {
+        loop {
+            let me = self.clone();
+            if let Err(e) = tokio::spawn(async move { me.cycle().await }).await
+                && e.is_panic()
+            {
+                (self.log)("GitHub poller cycle panicked; restarting".into());
+            }
+            tokio::select! {
+                () = tokio::time::sleep(self.poll) => {}
+                () = self.handle.0.wake.notified() => {}
+                () = shutdown.wait() => return,
+            }
+        }
+    }
+
+    /// The repos to poll: those of projects with enabled stages, the GitHub source on and a
+    /// repo. Projects without stages never cause a request.
+    async fn repos(&self) -> Result<BTreeMap<String, RepoWork>, String> {
+        let mut repos: BTreeMap<String, RepoWork> = BTreeMap::new();
+        for d in self
+            .store
+            .list_project_delivery()
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            if d.stages.is_empty() || !d.github_enabled {
+                continue;
+            }
+            let Some(repo) = d.repo.as_deref().and_then(RepoRef::parse) else {
+                continue;
+            };
+            repos
+                .entry(repo.to_string())
+                .or_insert_with(|| RepoWork {
+                    repo,
+                    projects: Vec::new(),
+                })
+                .projects
+                .push(d.project_id);
+        }
+        Ok(repos)
+    }
+
+    /// One cycle (see the module comment).
+    pub async fn cycle(&self) -> CycleReport {
+        let mut st = self.state.lock().await;
+        let now = self.clock.now();
+        if !st.backoff.ready(now) {
+            return CycleReport::default();
+        }
+        let repos = match self.repos().await {
+            Ok(r) => r,
+            Err(e) => {
+                (self.log)(format!("cannot read delivery settings: {e}"));
+                return CycleReport::default();
+            }
+        };
+        if repos.is_empty() {
+            return CycleReport::default();
+        }
+        let nudged = self.handle.take_nudged();
+        let mut run = Run {
+            report: CycleReport::default(),
+            cap: {
+                // A reading from before the last reset says nothing about the budget now.
+                let rate = self.client.rate();
+                let remaining = rate
+                    .remaining
+                    .filter(|_| rate.reset.is_none_or(|r| r > now));
+                cycle_cap(remaining, self.ceiling)
+            },
+            stopped: false,
+            ok_repos: HashSet::new(),
+            skip: repos
+                .keys()
+                .filter(|r| st.repo_skip.get(*r).is_some_and(|until| now < *until))
+                .cloned()
+                .collect(),
+        };
+        let first = |repo: &str, at: OffsetDateTime| {
+            if nudged.contains(repo) {
+                OffsetDateTime::UNIX_EPOCH
+            } else {
+                at
+            }
+        };
+
+        // Phase 1: PR state.
+        let in_flight = self.in_flight().await;
+        // Task items first: on a tie, a deferred PR goes before the repo's list again.
+        let mut items = Vec::new();
+        for f in &in_flight {
+            let (Some(repo), Some(n)) = (RepoRef::parse(&f.pr.repo), f.pr.number) else {
+                continue;
+            };
+            if f.pr.state == PrState::Open
+                && repos.contains_key(&f.pr.repo)
+                && !run.skip.contains(&f.pr.repo)
+            {
+                items.push(WorkItem {
+                    waiting_since: first(&f.pr.repo, f.waiting_since),
+                    repo,
+                    task: Some(f.task.id),
+                    kind: WorkKind::Pull(n),
+                });
+            }
+        }
+        for (key, w) in &repos {
+            if run.skip.contains(key) {
+                continue;
+            }
+            items.push(WorkItem {
+                repo: w.repo.clone(),
+                task: None,
+                kind: WorkKind::PullList,
+                waiting_since: first(
+                    key,
+                    st.last_list
+                        .get(key)
+                        .copied()
+                        .unwrap_or(OffsetDateTime::UNIX_EPOCH),
+                ),
+            });
+        }
+        let (batch, deferred) = plan(items, run.left());
+        run.report.deferred += deferred;
+        for item in batch {
+            if run.stopped {
+                break;
+            }
+            let key = item.repo.to_string();
+            if run.skip.contains(&key) {
+                continue;
+            }
+            let projects = &repos[&key].projects;
+            match item.kind {
+                WorkKind::PullList => {
+                    let path = "/pulls?state=all&sort=updated&direction=desc&per_page=50";
+                    let Some(got) = self
+                        .request::<Vec<PullRequest>>(&mut st, &mut run, &item.repo, projects, path)
+                        .await
+                    else {
+                        continue;
+                    };
+                    st.last_list.insert(key.clone(), now);
+                    if let Fetched::Fresh { body, etag, key } = got {
+                        let linked: HashSet<i64> = in_flight
+                            .iter()
+                            .filter(|f| f.pr.repo == item.repo.to_string())
+                            .filter_map(|f| f.pr.number)
+                            .collect();
+                        let mut ok = true;
+                        for pr in body.iter().filter(|p| linked.contains(&p.number)) {
+                            ok &= self.applied(self.delivery.apply_pr(&item.repo, pr, false).await);
+                        }
+                        match self.delivery.link_fallback(&item.repo, &body).await {
+                            Ok(found) => self.handle.set_candidates(&item.repo, found),
+                            Err(e) => {
+                                ok = false;
+                                (self.log)(format!("fallback match failed: {e}"));
+                            }
+                        }
+                        if ok {
+                            self.commit(&key, etag).await;
+                        }
+                    }
+                }
+                WorkKind::Pull(n) => {
+                    let path = format!("/pulls/{n}");
+                    if let Some(Fetched::Fresh { body, etag, key }) = self
+                        .request::<PullRequest>(&mut st, &mut run, &item.repo, projects, &path)
+                        .await
+                        && self.applied(self.delivery.apply_pr(&item.repo, &body, true).await)
+                    {
+                        self.commit(&key, etag).await;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Phase 2: CI and reviews, from the state phase 1 wrote.
+        if !run.stopped {
+            self.checks_and_reviews(&mut st, &mut run, &repos).await;
+        }
+
+        if let Some(t) = self.client.rate().token_expires {
+            *self.handle.0.token_expires.lock().expect("expiry lock") = Some(t);
+        }
+        if !run.stopped && run.report.requests > 0 {
+            st.backoff.on_success();
+            self.health(TOKEN_SCOPE, HealthState::Ok, None).await;
+            for key in &run.ok_repos {
+                st.repo_skip.remove(key);
+                for p in &repos[key].projects {
+                    self.health(&p.to_string(), HealthState::Ok, None).await;
+                }
+            }
+        }
+        run.report
+    }
+
+    async fn checks_and_reviews(
+        &self,
+        st: &mut PollState,
+        run: &mut Run,
+        repos: &BTreeMap<String, RepoWork>,
+    ) {
+        let in_flight = self.in_flight().await;
+        let mut items = Vec::new();
+        for f in &in_flight {
+            let (Some(repo), Some(n)) = (RepoRef::parse(&f.pr.repo), f.pr.number) else {
+                continue;
+            };
+            if f.pr.state != PrState::Open
+                || !repos.contains_key(&f.pr.repo)
+                || run.skip.contains(&f.pr.repo)
+            {
+                continue;
+            }
+            let item = |kind| WorkItem {
+                repo: repo.clone(),
+                task: Some(f.task.id),
+                kind,
+                waiting_since: f.waiting_since,
+            };
+            if let Some(sha) = f.pr.head_sha.as_deref().filter(|s| hex(s)) {
+                items.push(item(WorkKind::Checks(sha.to_string())));
+                items.push(item(WorkKind::Status(sha.to_string())));
+            }
+            items.push(item(WorkKind::Reviews(n)));
+            items.push(item(WorkKind::ReviewComments(n)));
+        }
+        let (batch, deferred) = plan(items, run.left());
+        run.report.deferred += deferred;
+
+        type Got<T> = Option<Fetched<T>>;
+        type ReviewPair = (Got<Vec<Review>>, Got<Vec<ReviewComment>>);
+        let mut checks: HashMap<TaskId, (Got<CheckRuns>, Got<CombinedStatus>)> = HashMap::new();
+        let mut reviews: HashMap<TaskId, ReviewPair> = HashMap::new();
+        for item in batch {
+            if run.stopped {
+                return;
+            }
+            let key = item.repo.to_string();
+            if run.skip.contains(&key) {
+                continue;
+            }
+            let Some(task) = item.task else { continue };
+            let projects = &repos[&key].projects;
+            match &item.kind {
+                WorkKind::Checks(sha) => {
+                    let path = format!("/commits/{sha}/check-runs?per_page=100");
+                    let got = self.request(st, run, &item.repo, projects, &path).await;
+                    checks.entry(task).or_default().0 = got;
+                }
+                WorkKind::Status(sha) => {
+                    let path = format!("/commits/{sha}/status");
+                    let got = self.request(st, run, &item.repo, projects, &path).await;
+                    checks.entry(task).or_default().1 = got;
+                }
+                WorkKind::Reviews(n) => {
+                    let path = format!("/pulls/{n}/reviews?per_page=100");
+                    let got = self.request(st, run, &item.repo, projects, &path).await;
+                    reviews.entry(task).or_default().0 = got;
+                }
+                WorkKind::ReviewComments(n) => {
+                    let path =
+                        format!("/pulls/{n}/comments?sort=created&direction=desc&per_page=100");
+                    let got = self.request(st, run, &item.repo, projects, &path).await;
+                    reviews.entry(task).or_default().1 = got;
+                }
+                _ => {}
+            }
+        }
+        if run.stopped {
+            return;
+        }
+        let by_task: HashMap<TaskId, &InFlight> =
+            in_flight.iter().map(|f| (f.task.id, f)).collect();
+        for (task, pair) in checks {
+            let Some(f) = by_task.get(&task) else {
+                continue;
+            };
+            self.apply_checks(f, pair).await;
+        }
+        for (task, (r, c)) in reviews {
+            let Some(f) = by_task.get(&task) else {
+                continue;
+            };
+            let (r_body, r_etag) = split(r);
+            let (c_body, c_etag) = split(c);
+            if r_body.is_none() && c_body.is_none() {
+                continue;
+            }
+            let applied = self
+                .delivery
+                .apply_reviews(&f.task, &f.pr, r_body.as_deref(), c_body.as_deref())
+                .await;
+            if self.applied(applied) {
+                for (key, etag) in [r_etag, c_etag].into_iter().flatten() {
+                    self.commit(&key, Some(etag)).await;
+                }
+            }
+        }
+    }
+
+    /// CI needs both halves; one that did not change is read again in full.
+    async fn apply_checks(
+        &self,
+        f: &InFlight,
+        pair: (Option<Fetched<CheckRuns>>, Option<Fetched<CombinedStatus>>),
+    ) {
+        let (Some(runs), Some(status)) = pair else {
+            return;
+        };
+        if matches!(
+            (&runs, &status),
+            (Fetched::NotModified, Fetched::NotModified)
+        ) {
+            return;
+        }
+        let Some(repo) = RepoRef::parse(&f.pr.repo) else {
+            return;
+        };
+        let Some(sha) = f.pr.head_sha.clone() else {
+            return;
+        };
+        let runs = match runs {
+            Fetched::NotModified => {
+                self.client
+                    .get_fresh::<CheckRuns>(
+                        &repo,
+                        &format!("/commits/{sha}/check-runs?per_page=100"),
+                    )
+                    .await
+            }
+            fresh => Ok(fresh),
+        };
+        let status = match status {
+            Fetched::NotModified => {
+                self.client
+                    .get_fresh::<CombinedStatus>(&repo, &format!("/commits/{sha}/status"))
+                    .await
+            }
+            fresh => Ok(fresh),
+        };
+        let (
+            Ok(Fetched::Fresh {
+                body: runs,
+                etag: e1,
+                key: k1,
+            }),
+            Ok(Fetched::Fresh {
+                body: status,
+                etag: e2,
+                key: k2,
+            }),
+        ) = (runs, status)
+        else {
+            (self.log)("could not read CI for a pull request; trying again next cycle".into());
+            return;
+        };
+        let (state, failing) = ci_state(&runs, &status);
+        let applied = self
+            .delivery
+            .apply_ci(&f.task, &f.pr, &sha, state, failing)
+            .await;
+        if self.applied(applied) {
+            self.commit(&k1, e1).await;
+            self.commit(&k2, e2).await;
+        }
+    }
+
+    async fn in_flight(&self) -> Vec<InFlight> {
+        match self.store.delivery_in_flight().await {
+            Ok(v) => v,
+            Err(e) => {
+                (self.log)(format!("cannot read tasks in flight: {e}"));
+                Vec::new()
+            }
+        }
+    }
+
+    /// One GET, with its failure handled. `None` after a failure (or for a skipped repo).
+    async fn request<T: serde::de::DeserializeOwned>(
+        &self,
+        st: &mut PollState,
+        run: &mut Run,
+        repo: &RepoRef,
+        projects: &[ProjectId],
+        path: &str,
+    ) -> Option<Fetched<T>> {
+        run.report.requests += 1;
+        match self.client.get::<T>(repo, path).await {
+            Ok(got) => {
+                if matches!(got, Fetched::NotModified) {
+                    run.report.not_modified += 1;
+                }
+                run.ok_repos.insert(repo.to_string());
+                Some(got)
+            }
+            Err(e) => {
+                match self.on_error(st, repo, projects, e).await {
+                    Flow::Stop => run.stopped = true,
+                    Flow::SkipRepo => {
+                        run.skip.insert(repo.to_string());
+                        run.ok_repos.remove(&repo.to_string());
+                    }
+                    Flow::Next => {}
+                }
+                None
+            }
+        }
+    }
+
+    async fn on_error(
+        &self,
+        st: &mut PollState,
+        repo: &RepoRef,
+        projects: &[ProjectId],
+        e: GhError,
+    ) -> Flow {
+        let now = self.clock.now();
+        (self.log)(e.to_string());
+        match e {
+            GhError::NoToken => {
+                st.backoff.on_until(now + RETRY);
+                self.health(TOKEN_SCOPE, HealthState::Missing, None).await;
+                Flow::Stop
+            }
+            GhError::Unauthorized => {
+                st.backoff.on_until(now + RETRY);
+                self.health(TOKEN_SCOPE, HealthState::Rejected, Some(now + RETRY))
+                    .await;
+                Flow::Stop
+            }
+            GhError::RateLimited { until } => {
+                st.backoff.on_until(until);
+                self.health(TOKEN_SCOPE, HealthState::RateLimited, Some(until))
+                    .await;
+                Flow::Stop
+            }
+            GhError::Secondary => {
+                let until = st.backoff.on_transient(now);
+                self.health(TOKEN_SCOPE, HealthState::RateLimited, Some(until))
+                    .await;
+                Flow::Stop
+            }
+            GhError::Server(_) | GhError::Unreachable | GhError::Credentials => {
+                let until = st.backoff.on_transient(now);
+                self.health(TOKEN_SCOPE, HealthState::Unreachable, Some(until))
+                    .await;
+                Flow::Stop
+            }
+            GhError::NotFound => {
+                st.repo_skip.insert(repo.to_string(), now + RETRY);
+                for p in projects {
+                    self.health(&p.to_string(), HealthState::NoAccess, Some(now + RETRY))
+                        .await;
+                }
+                Flow::SkipRepo
+            }
+            GhError::Unexpected(_) | GhError::Decode | GhError::Store(_) => Flow::Next,
+        }
+    }
+
+    async fn health(&self, scope: &str, state: HealthState, until: Option<OffsetDateTime>) {
+        if let Err(e) = self.delivery.set_health(scope, state, until).await {
+            (self.log)(format!("cannot record source health: {e}"));
+        }
+    }
+
+    /// Whether applying a result worked (a failure is logged; its ETag is then not stored,
+    /// so the next cycle reads it again).
+    fn applied<T>(&self, r: Result<T, crate::service::delivery::DeliveryError>) -> bool {
+        match r {
+            Ok(_) => true,
+            Err(e) => {
+                (self.log)(format!("cannot apply a GitHub result: {e}"));
+                false
+            }
+        }
+    }
+
+    async fn commit(&self, key: &str, etag: Option<String>) {
+        if let Some(etag) = etag
+            && let Err(e) = self.client.commit_etag(key, &etag).await
+        {
+            (self.log)(e.to_string());
+        }
+    }
+}
+
+/// The body of a fresh read, and its `(key, etag)` to commit.
+fn split<T>(got: Option<Fetched<T>>) -> (Option<T>, Option<(String, String)>) {
+    match got {
+        Some(Fetched::Fresh { body, etag, key }) => (Some(body), etag.map(|e| (key, e))),
+        _ => (None, None),
+    }
+}

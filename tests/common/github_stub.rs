@@ -1,0 +1,169 @@
+//! A scripted stub of the GitHub REST API on a loopback port, for `AXL_GITHUB_API_URL`.
+//! Tests never reach the real API.
+//!
+//! `on(method, path_and_query, responses)` serves the responses in order, the last one
+//! repeating; an unscripted request gets a `404`. Every request is recorded.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use axum::body::Body;
+use axum::http::{Request, Response, StatusCode};
+
+#[derive(Debug, Clone)]
+pub struct StubResponse {
+    status: u16,
+    body: Option<serde_json::Value>,
+    headers: Vec<(String, String)>,
+}
+
+impl StubResponse {
+    pub fn json(status: u16, value: serde_json::Value) -> Self {
+        Self {
+            status,
+            body: Some(value),
+            headers: Vec::new(),
+        }
+    }
+
+    pub fn ok(value: serde_json::Value) -> Self {
+        Self::json(200, value)
+    }
+
+    pub fn etag(self, etag: &str) -> Self {
+        self.header("etag", etag)
+    }
+
+    pub fn header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    pub fn not_modified() -> Self {
+        Self::status(304)
+    }
+
+    /// A primary rate limit: `403` with `x-ratelimit-remaining: 0` and the reset time.
+    pub fn rate_limited(reset_unix: i64) -> Self {
+        Self::json(
+            403,
+            serde_json::json!({ "message": "API rate limit exceeded" }),
+        )
+        .header("x-ratelimit-remaining", "0")
+        .header("x-ratelimit-reset", &reset_unix.to_string())
+    }
+
+    pub fn retry_after(secs: u64) -> Self {
+        Self::json(429, serde_json::json!({ "message": "slow down" }))
+            .header("retry-after", &secs.to_string())
+    }
+
+    pub fn status(code: u16) -> Self {
+        Self {
+            status: code,
+            body: None,
+            headers: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedRequest {
+    pub method: String,
+    pub path_and_query: String,
+    pub if_none_match: Option<String>,
+    pub authorization: Option<String>,
+}
+
+type Routes = Arc<Mutex<HashMap<(String, String), (Vec<StubResponse>, usize)>>>;
+
+pub struct GithubStub {
+    pub url: String,
+    routes: Routes,
+    requests: Arc<Mutex<Vec<RecordedRequest>>>,
+}
+
+impl GithubStub {
+    pub async fn start() -> Self {
+        let routes: Routes = Arc::default();
+        let requests: Arc<Mutex<Vec<RecordedRequest>>> = Arc::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (r, q) = (routes.clone(), requests.clone());
+        let app = axum::Router::new().fallback(move |req: Request<Body>| {
+            let (routes, requests) = (r.clone(), q.clone());
+            async move {
+                let header = |n: &str| {
+                    req.headers()
+                        .get(n)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string)
+                };
+                let path = req
+                    .uri()
+                    .path_and_query()
+                    .map(|p| p.as_str().to_string())
+                    .unwrap_or_default();
+                let method = req.method().as_str().to_string();
+                requests.lock().unwrap().push(RecordedRequest {
+                    method: method.clone(),
+                    path_and_query: path.clone(),
+                    if_none_match: header("if-none-match"),
+                    authorization: header("authorization"),
+                });
+                let scripted = {
+                    let mut routes = routes.lock().unwrap();
+                    routes.get_mut(&(method, path)).map(|(list, at)| {
+                        let r = list[(*at).min(list.len() - 1)].clone();
+                        *at += 1;
+                        r
+                    })
+                };
+                let r = scripted.unwrap_or_else(|| StubResponse::status(404));
+                let mut res = Response::builder().status(StatusCode::from_u16(r.status).unwrap());
+                for (n, v) in &r.headers {
+                    res = res.header(n, v);
+                }
+                let body = r.body.map(|b| b.to_string()).unwrap_or_default();
+                res.header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap()
+            }
+        });
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        Self {
+            url,
+            routes,
+            requests,
+        }
+    }
+
+    pub fn on(&self, method: &str, path_and_query: &str, responses: Vec<StubResponse>) {
+        assert!(!responses.is_empty());
+        self.routes.lock().unwrap().insert(
+            (method.to_string(), path_and_query.to_string()),
+            (responses, 0),
+        );
+    }
+
+    pub fn get(&self, path_and_query: &str, responses: Vec<StubResponse>) {
+        self.on("GET", path_and_query, responses);
+    }
+
+    pub fn requests(&self) -> Vec<RecordedRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    pub fn paths(&self) -> Vec<String> {
+        self.requests()
+            .into_iter()
+            .map(|r| r.path_and_query)
+            .collect()
+    }
+
+    pub fn clear(&self) {
+        self.requests.lock().unwrap().clear();
+    }
+}
