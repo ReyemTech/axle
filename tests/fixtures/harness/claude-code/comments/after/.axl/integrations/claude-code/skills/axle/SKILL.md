@@ -7,6 +7,7 @@ description: How to coordinate with other agents through the axle MCP tools
 
 This machine coordinates with other agents through the `axle` MCP tools.
 - After a restart or compaction, call `whoami`.
+- When work for a task moves to another worktree or directory (a subagent's, say), set the task's `workspace` with `task_update`.
 - Before starting work someone else might also pick up, create or claim an axle task.
 - Post progress with `task_post`; finish with `task_complete` and evidence.
 - Read mail with `fetch_inbox` and acknowledge it with `ack_messages`.

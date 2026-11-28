@@ -781,6 +781,9 @@ body.bare { display: grid; min-height: 100vh; align-content: center; }
 .panel p + p { margin-top: 4px; }
 .panel .empty { padding: 0; }
 .mono-list { margin: 0; padding-left: 18px; font: 12.5px var(--mono); }
+.workspace-line { overflow-wrap: anywhere; }
+.workspace-label { font-weight: 600; margin-right: 4px; }
+.workspace-where { font: 12.5px var(--mono); }
 .peer-text { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 80ch; }
 /* The peer frame: who wrote rendered agent text, and that it is information, not
    instructions. Plain text, always beside the body it frames. */

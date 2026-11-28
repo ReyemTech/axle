@@ -178,6 +178,8 @@ pub struct PlanView {
     pub from: String,
     pub at: Stamp,
     pub body: String,
+    /// The lettered options the plan offers, as quick replies that approve it.
+    pub options: Vec<String>,
 }
 
 impl PlanView {
@@ -282,6 +284,18 @@ pub struct TaskView {
     pub can_cancel: bool,
     /// What the task's sessions used, when anything was reported.
     pub usage: Option<UsageLine>,
+    /// Where the task's work lives, when a session reported it or it was set.
+    pub workspace: Option<WorkspaceView>,
+}
+
+/// The task page's Workspace line (display only). Path and branch are agent-reported text.
+pub struct WorkspaceView {
+    pub host: String,
+    pub path: String,
+    pub branch: Option<String>,
+    /// How it was recorded, in words.
+    pub source: &'static str,
+    pub updated: Stamp,
 }
 
 /// The task page's one-line usage summary and where it links.
@@ -654,6 +668,17 @@ pub(super) async fn render_task_page(
         ),
         can_cancel: !matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled),
         usage: usage_line(state, id).await?,
+        workspace: store.task_workspace(id).await?.map(|w| WorkspaceView {
+            host: w.host,
+            path: w.path,
+            branch: w.branch,
+            source: if w.explicit {
+                "set with task_update"
+            } else {
+                "reported by the session"
+            },
+            updated: Stamp::new(now, w.updated_at),
+        }),
     };
 
     // The newest page of the thread (one extra tells whether an earlier page exists),
@@ -753,6 +778,7 @@ pub(super) async fn render_task_page(
             from: labels.actor_label(m.from).await?,
             at: Stamp::new(now, m.created_at),
             body: m.body,
+            options: m.options,
         }),
         None => None,
     };

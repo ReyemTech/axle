@@ -124,6 +124,90 @@ pub fn check_options(options: &[String]) -> Result<Vec<String>, MessageError> {
     Ok(out)
 }
 
+/// The lettered options a plan offers the human (`A`, `B`, … each starting a line, as in
+/// `- **A** — Do all four parts`), as quick replies: `A — Do all four parts`, cut to
+/// `OPTION_MAX` characters. The last run of consecutive letters from `A` counts (a plan's
+/// questions usually come last); fewer than `OPTIONS_MIN` or more than `OPTIONS_MAX` give
+/// none, and so does anything `check_options` would refuse.
+pub fn plan_options(plan: &str) -> Vec<String> {
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    for line in plan.lines() {
+        let Some((letter, text)) = lettered(line) else {
+            continue;
+        };
+        let expected = groups
+            .last()
+            .map_or(b'A', |g| b'A' + u8::try_from(g.len()).unwrap_or(u8::MAX));
+        let option = option_text(letter, text);
+        if letter == b'A' {
+            groups.push(vec![option]);
+        } else if letter == expected
+            && let Some(g) = groups.last_mut()
+        {
+            g.push(option);
+        }
+    }
+    let Some(group) = groups
+        .into_iter()
+        .rev()
+        .find(|g| (OPTIONS_MIN..=OPTIONS_MAX).contains(&g.len()))
+    else {
+        return Vec::new();
+    };
+    check_options(&group).unwrap_or_default()
+}
+
+/// `(letter, rest)` for a line that starts (after a list marker, quote or emphasis) with a
+/// single capital letter and a separator: `A)`, `A.`, `A:`, `A —`, `A -`, `**A**`, `(A)`.
+fn lettered(line: &str) -> Option<(u8, &str)> {
+    let mut s = line.trim_start();
+    for marker in ["> ", "- ", "* ", "+ "] {
+        if let Some(rest) = s.strip_prefix(marker) {
+            s = rest.trim_start();
+        }
+    }
+    let s = s.trim_start_matches(['*', '_', '(']);
+    let c = *s.as_bytes().first()?;
+    if !c.is_ascii_uppercase() {
+        return None;
+    }
+    // The letter stands alone: emphasis or a closing parenthesis right after it, or a
+    // separator. "A plan", "Approve" and "A.B" do not count.
+    let after = &s[1..];
+    let rest = after.trim_start_matches(['*', '_', ')']);
+    let closed = rest.len() < after.len();
+    let sep = rest.trim_start();
+    let body = if let Some(b) = sep
+        .strip_prefix(['.', ':', '—', '–'])
+        .or_else(|| sep.strip_prefix("- "))
+    {
+        if b.starts_with(char::is_alphanumeric) {
+            return None;
+        }
+        b
+    } else if closed && rest.starts_with(char::is_whitespace) {
+        sep
+    } else {
+        return None;
+    };
+    let body = body.trim_start_matches(['*', '_']).trim();
+    if body.is_empty() {
+        return None;
+    }
+    Some((c, body))
+}
+
+/// `A — <text>` with emphasis markers dropped, cut to `OPTION_MAX` characters.
+fn option_text(letter: u8, text: &str) -> String {
+    let text: String = text.replace("**", "").replace("__", "").replace('`', "");
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let full = format!("{} — {text}", letter as char);
+    match full.char_indices().nth(OPTION_MAX - 1) {
+        Some((cut, _)) => format!("{}…", &full[..cut]),
+        None => full,
+    }
+}
+
 /// Rejects bodies over `BODY_LIMIT` bytes.
 pub fn check_body(body: &str) -> Result<(), MessageError> {
     if body.len() > BODY_LIMIT {
@@ -507,5 +591,47 @@ fn caller_recipient(caller: Caller<'_>) -> Recipient {
     match caller {
         Caller::Agent(r) => recipient(r),
         Caller::Human => Recipient::Human,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plan_options;
+
+    #[test]
+    fn plan_options_reads_lettered_lists() {
+        let plan = "# Plan\n\nA plan line that is not an option.\n\n## Questions for you\n\
+                    - **A** — Do all four parts, with automatic capture. ← recommended\n\
+                    - **B** — Explicit `task_update workspace` only.\n\
+                    - **C** — Resume block only.\n";
+        assert_eq!(
+            plan_options(plan),
+            vec![
+                "A — Do all four parts, with automatic capture. ← recommended",
+                "B — Explicit task_update workspace only.",
+                "C — Resume block only.",
+            ]
+        );
+        for (text, want) in [
+            ("A) yes\nB) no", vec!["A — yes", "B — no"]),
+            ("A. one\nB: two", vec!["A — one", "B — two"]),
+            ("(A) one\n(B) two", vec!["A — one", "B — two"]),
+        ] {
+            assert_eq!(plan_options(text), want, "{text}");
+        }
+        // Not options: one alone, words that start with a capital, a skipped letter, too many.
+        assert!(plan_options("A) only one").is_empty());
+        assert!(plan_options("Approve this\nBuild that").is_empty());
+        assert!(plan_options("A) one\nC) three").is_empty());
+        assert!(plan_options("A) 1\nB) 2\nC) 3\nD) 4\nE) 5").is_empty());
+        // The last run wins.
+        assert_eq!(
+            plan_options("A) x\nB) y\n\nLater:\nA) p\nB) q"),
+            vec!["A — p", "B — q"]
+        );
+        // Long options are cut to 80 characters.
+        let long = plan_options(&format!("A) {}\nB) b", "word ".repeat(40)));
+        assert_eq!(long[0].chars().count(), 80);
+        assert!(long[0].ends_with('…'));
     }
 }

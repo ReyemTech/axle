@@ -128,6 +128,9 @@
     var form = t.form;
     e.preventDefault();
     var submit = form.querySelector('button[type="submit"]:not(.quick-reply), input[type="submit"]');
+    // A plan's quick-reply form approves only with a chosen option: the shortcut cannot pick
+    // one, so it does nothing there (the server refuses such a submission too).
+    if (!submit && form.querySelector('input[name="choose"]')) return;
     if (submit && submit.disabled) return;
     if (sending.has(form) || form.classList.contains("htmx-request")) return;
     sending.add(form);

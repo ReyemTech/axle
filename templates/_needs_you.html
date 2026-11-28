@@ -56,6 +56,20 @@
         <a class="need-open" href="{{ n.href }}">Read the request</a>
       {% endif %}{% endif %}
       {% else if let Some(tid) = n.task_id %}{% if let Some(pid) = n.plan_id %}
+        {% if !n.options.is_empty() %}
+        <form class="stack quick-form plan-quick" method="post" action="/ui/tasks/{{ tid }}/plan/approve">
+          <input type="hidden" name="choose" value="1">
+          <input type="hidden" name="csrf" value="{{ token }}">
+          <input type="hidden" name="back" value="{{ back }}">
+          <input type="hidden" name="plan" value="{{ pid }}">
+          <div class="quick-replies" role="group" aria-labelledby="plan-quick-{{ tid }}">
+            <span id="plan-quick-{{ tid }}" class="quick-label">Approve with:</span>
+            {% for o in n.options %}<button type="submit" class="secondary quick-reply" name="option" value="{{ o }}">{{ o }}</button>{% endfor %}
+          </div>
+          <label for="plan-quick-note-{{ tid }}">Add a note <span class="muted">(optional, sent with your choice)</span></label>
+          <textarea id="plan-quick-note-{{ tid }}" name="note" rows="2"></textarea>
+        </form>
+        {% endif %}
         <form method="post" action="/ui/tasks/{{ tid }}/plan/approve">
           <input type="hidden" name="csrf" value="{{ token }}">
           <input type="hidden" name="back" value="{{ back }}">
@@ -68,7 +82,6 @@
             <input type="hidden" name="csrf" value="{{ token }}">
             <input type="hidden" name="back" value="{{ back }}">
             <input type="hidden" name="plan" value="{{ pid }}">
-          <input type="hidden" name="plan" value="{{ pid }}">
             <label for="changes-{{ tid }}">What should change</label>
             <textarea id="changes-{{ tid }}" name="note" rows="3" required></textarea>
             <button type="submit" class="secondary">Send to the agent</button>

@@ -45,6 +45,8 @@ pub fn routes() -> Router<AppState> {
         .route("/events", get(events))
         .route("/inbox/summary", get(inbox_summary))
         .route("/leases", get(leases))
+        .route("/workspace", post(workspace))
+        .route("/resume", post(resume))
         .route("/project", get(session_project))
         .route("/usage", post(usage))
         .route("/whoami", get(whoami))
@@ -460,6 +462,188 @@ async fn leases(
         });
     }
     Ok(Json(out))
+}
+
+// ---------------------------------------------------------------- workspace and resume
+
+/// At most this many held tasks get a resume entry; the rest are counted.
+pub const RESUME_MAX: usize = 10;
+/// Thread messages read (newest first) when looking for a task's last progress post.
+const LAST_POST_PAGE: u32 = 20;
+/// Longest last-post body returned, in characters.
+const LAST_POST_CHARS: usize = 300;
+
+#[derive(Debug, Deserialize)]
+pub struct WorkspaceRequest {
+    pub session_id: SessionId,
+    #[serde(flatten)]
+    pub workspace: crate::bridge::workspace::Detected,
+}
+
+/// The session's workspace as its hook reports it (the PreCompact hook), recorded on the
+/// tasks it holds like the bridge's headers. Not a heartbeat. `204`; a bad path is a 400.
+async fn workspace(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    Json(req): Json<WorkspaceRequest>,
+) -> Result<StatusCode, ApiError> {
+    let r = session_for(&state, token, req.session_id).await?;
+    record_workspace(&state, &r, &req.workspace).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn record_workspace(
+    state: &AppState,
+    r: &Resolved,
+    ws: &crate::bridge::workspace::Detected,
+) -> Result<(), ApiError> {
+    let input = crate::service::tasks::WorkspaceInput::new(ws.path(), ws.branch.as_deref())
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    state
+        .tasks
+        .capture_workspace(r, &input)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ResumeRequest {
+    pub session_id: SessionId,
+    /// Where the session works now; recorded first, like `POST /v1/workspace`.
+    #[serde(default)]
+    pub workspace: Option<crate::bridge::workspace::Detected>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ResumeResponse {
+    /// The first `RESUME_MAX` held tasks, oldest claim first.
+    pub tasks: Vec<ResumeItem>,
+    /// How many tasks the session holds in all.
+    pub total: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ResumeItem {
+    pub id: TaskId,
+    /// Peer-written and not framed, like `LeaseItem::title`.
+    pub title: String,
+    pub status: TaskStatus,
+    pub created_by: String,
+    pub edited_by: Option<String>,
+    pub project: String,
+    pub workspace: Option<ResumeWorkspace>,
+    /// The latest post in the task's thread (not a plan or a system notice).
+    pub last: Option<ResumePost>,
+    /// `renewed`, `waiting` (a plan with the human), `none` (blocked or review) or
+    /// `expired` (could not be renewed).
+    pub lease: &'static str,
+    pub lease_expires_at: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ResumeWorkspace {
+    pub host: String,
+    pub path: String,
+    pub branch: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ResumePost {
+    pub from: String,
+    /// The human typed it in the UI.
+    pub from_human: bool,
+    /// Peer-written and not framed; at most 300 characters.
+    pub body: String,
+    pub at: String,
+}
+
+/// After a compaction, a cleared context or a restart (the SessionStart hook): records the
+/// reported workspace, renews the leases of the tasks the session holds (an expired one only
+/// while the session still owns it) and returns, per task, where its work lives and its
+/// last post.
+async fn resume(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    Json(req): Json<ResumeRequest>,
+) -> Result<Json<ResumeResponse>, ApiError> {
+    let r = session_for(&state, token, req.session_id).await?;
+    if let Some(ws) = &req.workspace {
+        // A bad report only skips the recording; the resume still answers.
+        let _ = record_workspace(&state, &r, ws).await;
+    }
+    let mut held = held(&state, &r).await?;
+    held.sort_by_key(|t| (t.created_at, t.id));
+    let total = held.len();
+    // Every held lease is renewed; only the response is capped, so a session holding more
+    // than `RESUME_MAX` tasks loses none of them to an expired lease.
+    let mut renewed = state
+        .tasks
+        .renew_for_resume(&r, &held)
+        .await
+        .map_err(ApiError::internal)?;
+    renewed.truncate(RESUME_MAX);
+    let mut labels = crate::mcp::Labels::new(&*state.store);
+    let mut tasks = Vec::with_capacity(renewed.len());
+    for (t, lease) in renewed {
+        let (created_by, edited_by, project) = labels
+            .title_frame(&t)
+            .await
+            .map_err(|_| ApiError::internal("cannot label a held task"))?;
+        let workspace = state
+            .tasks
+            .workspace(t.id)
+            .await
+            .map_err(ApiError::internal)?
+            .map(|w| ResumeWorkspace {
+                host: w.host,
+                path: w.path,
+                branch: w.branch,
+            });
+        // Newest first; the thread's first message is the task's own description, not a post.
+        let mut page = state
+            .store
+            .task_thread_page(t.id, None, LAST_POST_PAGE + 1)
+            .await
+            .map_err(ApiError::internal)?;
+        if page.len() <= LAST_POST_PAGE as usize {
+            page.pop();
+        }
+        let last = page
+            .into_iter()
+            .find(|m| m.kind == crate::domain::MessageKind::Message);
+        let last = match last {
+            Some(m) => Some(ResumePost {
+                from: labels
+                    .actor(m.from)
+                    .await
+                    .map_err(|_| ApiError::internal("cannot label a post"))?,
+                from_human: m.from == Actor::Human,
+                body: m.body.chars().take(LAST_POST_CHARS).collect(),
+                at: crate::mcp::timestamp(m.created_at),
+            }),
+            None => None,
+        };
+        let lease_expires_at = match lease {
+            crate::service::tasks::ResumeLease::Renewed(until) => {
+                Some(crate::mcp::timestamp(until))
+            }
+            _ => None,
+        };
+        tasks.push(ResumeItem {
+            id: t.id,
+            title: t.title,
+            status: t.status,
+            created_by,
+            edited_by,
+            project,
+            workspace,
+            last,
+            lease: lease.as_str(),
+            lease_expires_at,
+        });
+    }
+    Ok(Json(ResumeResponse { tasks, total }))
 }
 
 // ---------------------------------------------------------------- events

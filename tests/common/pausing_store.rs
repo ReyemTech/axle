@@ -788,6 +788,16 @@ impl Store for PausingStore {
         self.inner.unlink_pr(task, actor, token, now).await
     }
 
+    async fn record_workspace(&self, w: &WorkspaceWrite<'_>) -> StoreResult<Vec<Task>> {
+        self.before("record_workspace").await;
+        self.inner.record_workspace(w).await
+    }
+
+    async fn task_workspace(&self, task: TaskId) -> StoreResult<Option<Workspace>> {
+        self.before("task_workspace").await;
+        self.inner.task_workspace(task).await
+    }
+
     async fn task_pr(&self, task: TaskId) -> StoreResult<Option<TaskPr>> {
         self.before("task_pr").await;
         self.inner.task_pr(task).await

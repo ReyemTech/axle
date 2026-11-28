@@ -24,7 +24,7 @@ use crate::service::identity::Resolved;
 use crate::service::messages::{InboxFilter, NewMessage, check_body, check_subject};
 use crate::service::tasks::{
     BlockInput, Caller, ClaimOutcome, Completion, MoveContext, NewRequest, NewTask, PrChange,
-    UNBLOCK_MAX,
+    UNBLOCK_MAX, WorkspaceInput,
 };
 use crate::store::{DoneFilter, TaskFilter};
 
@@ -315,6 +315,20 @@ pub struct TaskUpdateParams {
     /// URL of the pull request you opened for this task (creator or owner). Report it as
     /// soon as it exists; reporting another PR replaces the link until the task is merged.
     pub pr: Option<String>,
+    /// Where this task's work lives, when it is not where you run: `{"path": "<absolute
+    /// worktree or checkout path>", "branch": "<git branch>"}` (creator or owner only; the
+    /// host is yours). Set it when the work moves to another worktree or directory, such as
+    /// a subagent's; it then wins over the folder your session reports until the task
+    /// changes owner.
+    pub workspace: Option<WorkspaceParam>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct WorkspaceParam {
+    /// Absolute path of the repo checkout or worktree root.
+    pub path: String,
+    /// The git branch checked out there.
+    pub branch: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -534,7 +548,12 @@ impl AxleMcp {
         Parameters(p): Parameters<TaskClaimParams>,
     ) -> CallToolResult {
         let me = me!(self, parts);
-        render(self.task_claim_impl(&me, p).await)
+        let result = self.task_claim_impl(&me, p).await;
+        // After the claim, so the task just claimed records where its work lives.
+        if result.is_ok() {
+            self.capture_workspace(&me, &parts).await;
+        }
+        render(result)
     }
 
     #[tool(description = described!("Post a reply in a task's thread."))]
@@ -544,6 +563,7 @@ impl AxleMcp {
         Parameters(p): Parameters<TaskPostParams>,
     ) -> CallToolResult {
         let me = me!(self, parts);
+        self.capture_workspace(&me, &parts).await;
         render(self.task_post_impl(&me, p).await)
     }
 
@@ -613,6 +633,8 @@ impl AxleMcp {
         Parameters(p): Parameters<TaskCompleteParams>,
     ) -> CallToolResult {
         let me = me!(self, parts);
+        // Before completing: a done task is no longer held, so it would not be recorded.
+        self.capture_workspace(&me, &parts).await;
         render(self.task_complete_impl(&me, p).await)
     }
 }
@@ -1096,8 +1118,18 @@ impl AxleMcp {
                 "status": r.other.status,
             }));
         }
+        let workspace = self.state.tasks.workspace(id).await?.map(|w| {
+            json!({
+                "host": w.host,
+                "path": w.path,
+                "branch": w.branch,
+                "set": if w.explicit { "explicit" } else { "auto" },
+                "updated_at": timestamp(w.updated_at),
+            })
+        });
         Ok(json!({
             "task": self.full(&mut labels, &detail.task).await?,
+            "workspace": workspace,
             "progress": { "done": detail.progress.done, "total": detail.progress.total },
             "children": children,
             "related": related,
@@ -1197,6 +1229,10 @@ impl AxleMcp {
             Some(raw) => Some(parse_id::<TaskId>("parent task", raw)?),
             None => None,
         };
+        let workspace = match &p.workspace {
+            Some(w) => Some(WorkspaceInput::new(&w.path, w.branch.as_deref())?),
+            None => None,
+        };
         if p.status.is_none()
             && p.title.is_none()
             && p.body.is_none()
@@ -1205,10 +1241,11 @@ impl AxleMcp {
             && unrelate.is_empty()
             && parent.is_none()
             && p.pr.is_none()
+            && workspace.is_none()
         {
             return Err(ToolError::invalid(
                 "nothing to update: pass `status`, `title`, `body`, `add_projects`, `related`, \
-                 `unrelate`, `parent` and/or `pr`",
+                 `unrelate`, `parent`, `pr` and/or `workspace`",
             ));
         }
         if parent == Some(id) {
@@ -1397,6 +1434,9 @@ impl AxleMcp {
                     .relate(Caller::Agent(me), id, &related, &unrelate)
                     .await?,
             );
+        }
+        if let Some(ws) = &workspace {
+            task = Some(self.state.tasks.set_workspace(me, id, ws).await?);
         }
         let task = task.expect("at least one update ran");
         self.summary(&mut self.labels(), &task).await

@@ -55,6 +55,19 @@
     {% endif %}
     {% if task.can_decide %}{% if let Some(token) = csrf %}{% if let Some(p) = plan %}
     <div class="plan-actions">
+      {% if !p.options.is_empty() %}
+      <form class="stack quick-form plan-quick" method="post" action="/ui/tasks/{{ task.id }}/plan/approve">
+        <input type="hidden" name="choose" value="1">
+        <input type="hidden" name="csrf" value="{{ token }}">
+        <input type="hidden" name="plan" value="{{ p.id }}">
+        <div class="quick-replies" role="group" aria-labelledby="plan-quick-label">
+          <span id="plan-quick-label" class="quick-label">Approve with:</span>
+          {% for o in p.options %}<button type="submit" class="secondary quick-reply" name="option" value="{{ o }}">{{ o }}</button>{% endfor %}
+        </div>
+        <label for="plan-quick-note">Add a note <span class="muted">(optional, sent with your choice)</span></label>
+        <textarea id="plan-quick-note" name="note" rows="2"></textarea>
+      </form>
+      {% endif %}
       <form method="post" action="/ui/tasks/{{ task.id }}/plan/approve">
         <input type="hidden" name="csrf" value="{{ token }}">
         <input type="hidden" name="plan" value="{{ p.id }}">
@@ -84,6 +97,9 @@
     <p>{{ task.lease }}</p>
     {% if let Some(u) = task.usage %}<p class="usage-line"><a href="{{ u.href }}">{{ u.text }}</a></p>{% endif %}
     {% if let Some(e) = task.eligibility %}<p class="muted">Only for {{ e }}.</p>{% endif %}
+    {% if let Some(w) = task.workspace %}
+    <p class="workspace-line"><span class="workspace-label">Workspace</span> <span class="workspace-where peer-text">{{ w.host }}:{{ w.path }}</span>{% if let Some(b) = w.branch %} <span class="muted">branch</span> <span class="workspace-where peer-text">{{ b }}</span>{% endif %} <span class="muted">· {{ w.source }} <time datetime="{{ w.updated.iso }}" title="{{ w.updated.text }}">{{ w.updated.ago }}</time></span></p>
+    {% endif %}
   </section>
 
   {% if let Some(ev) = evidence %}

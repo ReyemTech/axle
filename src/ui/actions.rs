@@ -222,6 +222,12 @@ pub struct DecisionForm {
     /// The plan message the human read; the decision applies only while it is the latest.
     #[serde(default)]
     plan: String,
+    /// A quick reply to the plan's lettered options: approves with it as the note.
+    #[serde(default)]
+    option: String,
+    /// Set by the quick-reply form: it approves only with one of the options chosen.
+    #[serde(default)]
+    choose: String,
     /// The page to return to: the board or the overview (anything else: the task page).
     #[serde(default)]
     back: String,
@@ -264,7 +270,37 @@ pub async fn approve_plan(
 ) -> UiResult<Response> {
     let id = task_id(&id)?;
     let plan = plan_id(&form.plan)?;
-    decided(state.tasks.approve_plan(id, plan).await, &form.back, id)
+    let option = form.option.trim();
+    let note = form.note.trim();
+    // An approval from the quick-reply form, or one carrying a note on a plan that offers
+    // options, names its option; without one it is refused rather than approved
+    // unconditionally with the note dropped. A plan without options approves with the note.
+    if option.is_empty() && (!form.choose.is_empty() || !note.is_empty()) {
+        let offers_options = state
+            .store
+            .get_message(plan)
+            .await?
+            .is_some_and(|m| !m.options.is_empty());
+        if !form.choose.is_empty() || offers_options {
+            return Err(UiError::Invalid(
+                "Nothing was approved: pick one of the options, or ask for changes.".into(),
+            ));
+        }
+    }
+    let choice = match (option.is_empty(), note) {
+        (true, "") => None,
+        (true, note) => Some(note.to_string()),
+        (false, "") => Some(option.to_string()),
+        (false, note) => Some(format!("{option}\n\n{note}")),
+    };
+    decided(
+        state
+            .tasks
+            .approve_plan_with(id, plan, choice.as_deref())
+            .await,
+        &form.back,
+        id,
+    )
 }
 
 /// The human asks for changes to the submitted plan (a note is required).

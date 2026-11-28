@@ -2595,3 +2595,65 @@ store_matrix!(x_with_a_linked_pr_gets_p_inserted, |store: Arc<
     assert_eq!(stored.url, pr);
     client.cancel().await.unwrap();
 });
+
+store_matrix!(workspace_headers_and_task_update_workspace, |store: Arc<
+    dyn Store,
+>| async move {
+    let server = start(store).await;
+    let session = uuid::Uuid::now_v7().to_string();
+    // What the bridge sends: the folder, the worktree root and the branch, percent-encoded.
+    let worktree = axle::bridge::workspace::encode("/Users/me/Área/axle");
+    let agent = server
+        .connect(&[
+            ("x-axl-project", PROJECT),
+            ("x-axl-host", "mac"),
+            ("x-axl-harness", "claude-code"),
+            ("x-axl-session", &session),
+            ("x-axl-cwd", "/Users/me/Area/axle/src"),
+            ("x-axl-worktree", &worktree),
+            ("x-axl-branch", "feat/resume"),
+        ])
+        .await;
+    let task = ok(
+        &agent,
+        "task_create",
+        json!({"title": "Resume", "body": "b"}),
+    )
+    .await;
+    let id = task["id"].as_str().unwrap();
+    ok(&agent, "task_claim", json!({"id": id})).await;
+    let got = ok(&agent, "task_get", json!({"id": id})).await;
+    assert_eq!(got["workspace"]["host"], "mac");
+    assert_eq!(got["workspace"]["path"], "/Users/me/Área/axle");
+    assert_eq!(got["workspace"]["branch"], "feat/resume");
+    assert_eq!(got["workspace"]["set"], "auto");
+
+    // A coordinator points the task at a subagent's worktree.
+    ok(
+        &agent,
+        "task_update",
+        json!({"id": id, "workspace": {"path": "/Users/me/wt/agent-1", "branch": "feat/sub"}}),
+    )
+    .await;
+    // Its own folder, reported again by a post, does not overwrite that.
+    ok(&agent, "task_post", json!({"id": id, "body": "progress"})).await;
+    let got = ok(&agent, "task_get", json!({"id": id})).await;
+    assert_eq!(got["workspace"]["path"], "/Users/me/wt/agent-1");
+    assert_eq!(got["workspace"]["set"], "explicit");
+    let workspace_events = got["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "workspace")
+        .count();
+    assert_eq!(workspace_events, 2);
+
+    let (is_error, text) = call(
+        &agent,
+        "task_update",
+        json!({"id": id, "workspace": {"path": "relative"}}),
+    )
+    .await;
+    assert!(is_error && text.contains("absolute"), "{text}");
+    agent.cancel().await.unwrap();
+});

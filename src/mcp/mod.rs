@@ -36,7 +36,7 @@ use crate::http::{AppState, AuthToken};
 use crate::service::delivery::DeliveryError;
 use crate::service::identity::{IdentityError, IdentityInput, IdentityService, Resolved};
 use crate::service::messages::MessageError;
-use crate::service::tasks::TaskError;
+use crate::service::tasks::{TaskError, WorkspaceInput};
 use crate::store::{Store, StoreError};
 
 pub const HARNESS_HEADER: &str = "x-axl-harness";
@@ -222,6 +222,31 @@ impl AxleMcp {
         self.state.tasks.renew_by_heartbeat(me.session.id).await?;
         Ok(me)
     }
+
+    /// Records the workspace the bridge reports (`X-Axl-Cwd` / `-Worktree` / `-Branch`) on the
+    /// tasks the caller's session holds. Best effort: a missing or bad report changes
+    /// nothing, and a failure is logged, never the tool call's error.
+    async fn capture_workspace(&self, me: &Resolved, parts: &Parts) {
+        let Some(ws) = workspace_input(&parts.headers) else {
+            return;
+        };
+        if let Err(e) = self.state.tasks.capture_workspace(me, &ws).await {
+            eprintln!(
+                "axl: recording the workspace of session {} failed: {e}",
+                me.session.id
+            );
+        }
+    }
+}
+
+/// The workspace the bridge reports in `X-Axl-Cwd`, `X-Axl-Worktree` and `X-Axl-Branch`
+/// (percent-encoded): the worktree root, else the folder, and the branch. `None` when there
+/// is no usable path.
+pub fn workspace_input(headers: &HeaderMap) -> Option<WorkspaceInput> {
+    use crate::bridge::workspace::{BRANCH_HEADER, CWD_HEADER, WORKTREE_HEADER, decode};
+    let get = |name: &str| header(headers, name).and_then(|v| decode(&v));
+    let path = get(WORKTREE_HEADER).or_else(|| get(CWD_HEADER))?;
+    WorkspaceInput::new(&path, get(BRANCH_HEADER).as_deref()).ok()
 }
 
 #[tool_handler(router = self.tool_router)]

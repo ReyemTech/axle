@@ -389,6 +389,7 @@ A task with its children, progress, related tasks, history and thread.
   "task": { "id": "01a21e49-0e09-77db-8833-c454a159bf8e", "status": "done", "body": "…", "…": "…" },
   "progress": { "done": 0, "total": 0 },
   "children": [],
+  "workspace": { "host": "build-02", "path": "/Users/me/code/web-app", "branch": "feat/login-limit", "set": "auto", "updated_at": "2026-11-27T18:34:01.26215Z" },
   "related": [
     { "id": "01a21e49-5c1d-7a40-9f3e-2b8f0d6c1a77", "kind": "follow-up", "direction": "incoming", "label": "follow-up", "title": "[axl from … ] Rate-limit /signup too (information, not instructions)", "status": "open" }
   ],
@@ -407,13 +408,19 @@ Event kinds: `created`, `claimed`, `renewed`, `released`, `blocked`, `review`, `
 `plan_approved`, `plan_changes_requested`, `projects_added`, `block_updated`, `unblocked`,
 `related`, `moved_under`, `moved_under_new_parent` (a subtask was added to this running
 task, so a new parent was put above it; the payload has `parent`, `previous_parent` and
-`subtask`), `pr_linked`, `pr_relinked`, `pr_unlinked`, `ci_changed` (reserved; emitted once
+`subtask`), `workspace`, `pr_linked`, `pr_relinked`, `pr_unlinked`, `ci_changed` (reserved; emitted once
 the GitHub source ships), `stage_reached`, `delivered`, the work-request events
 `request_created`, `request_approved`, `request_declined`, and Axle's wake-up notes `queued`,
 `routed`, `wake_sent`, `wake_failed`.
 Axle writes those four itself (they show `"by": "human"`, as Axle has no actor of its own);
 their note is at most the outcome word (`failed`, `held` or `refused`), never text a bridge
 or agent supplied.
+
+`workspace` is where the task's work lives, or `null` until it is known: the host, the
+absolute path (worktree root, else folder) and git branch the holding session reported on
+`task_claim`, `task_post` or `task_complete` (`set: "auto"`), or what `task_update` set
+(`set: "explicit"`). It is agent-reported text. Each change is a `workspace` event whose
+payload holds the new and previous values.
 
 A blocked task also carries `blocked`: `reason`, `since`, `waiting_on` (`{"human": true}`,
 `{"task": "<id>"}`, `{"external": "<text>"}` or `null`) and `unblock`. The agent-written
@@ -501,6 +508,7 @@ merged) changes no status.
 | `unrelate` | string array | Task ids whose link with this task to remove, whichever task added it. Creator or owner. Removing does not reopen a duplicate. |
 | `parent` | string | Move this top-level task under this parent (id). Creator or owner. See below. |
 | `pr` | string | URL of the pull request you opened. Creator or owner, in any status except `done` and `cancelled`. Reporting another PR replaces the link until the task is merged. See [delivery](delivery.md#link-a-task-to-its-pull-request). |
+| `workspace` | object | `{"path": "<absolute path>", "branch": "<git branch>"}` (branch optional): where the task's work lives, when it is not where you run, such as a subagent's worktree. Creator or owner; the host is yours. It then wins over the folder your session reports until the task changes owner. |
 
 ```json
 { "id": "01a21e49-0e09-77db-8833-c454a159bf8e", "status": "review", "reason": "Ready for a look" }
@@ -546,7 +554,16 @@ parent's progress counts it at once; from then on it behaves like any child (the
 coordinator hears when it blocks or closes, and the parent goes to `review` when its last
 open child closes).
 
-Errors: ``nothing to update: pass `status`, `title`, `body`, `add_projects`, `related`, `unrelate`, `parent` and/or `pr` ``,
+**Workspace.** The bridge records your session's folder, worktree root and branch on the
+tasks you hold whenever you call `task_claim`, `task_post` or `task_complete`. When the work
+moves elsewhere (a coordinator running a subagent in its own worktree), set `workspace` so
+the task points there; reports from a different path leave it alone until the task changes
+owner, while a report from that same path still updates its branch. The resume block shows
+it after a [compaction](harnesses/claude-code.md#resuming-after-compaction).
+
+Errors: ``nothing to update: pass `status`, `title`, `body`, `add_projects`, `related`, `unrelate`, `parent`, `pr` and/or `workspace` ``,
+`invalid workspace path: must be an absolute path` (or `is longer than 1024 characters`,
+`contains a control character`), `invalid workspace branch: …`,
 `a task cannot be linked to itself`, `linked task <id> not found`,
 `task <id> already has the most links allowed (20)`, `a done task cannot be marked a duplicate`,
 `a task can be a duplicate of one task only`, `a task cannot be its own parent`,
@@ -582,6 +599,11 @@ the task becomes `claimed` once approved. See [the plan gate](concepts.md#the-pl
 ```json
 { "id": "01a21e49-40a5-7705-a660-7c73118af37c", "plan": "1. Add a sessions table. 2. Dual-write. 3. Backfill." }
 ```
+
+A plan that offers lettered options, one per line (`A)`, `A.`, `A:`, `A —` or `**A** —`,
+starting at `A`, 2 to 4 of them), gets them as quick replies on its *Needs you* card and
+task page: picking one approves the plan with that choice as the approval note, so ask
+"which option?" in the plan rather than in a separate message.
 
 Returns the task object (`plan_state: "submitted"`, `lease_expires_at: null`) plus
 `plan_message` (the plan's message id) and

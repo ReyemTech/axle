@@ -46,7 +46,7 @@ What it changes, per harness:
 
 | Harness | Bridge | Hooks | Where |
 |---|---|---|---|
-| Claude Code | yes | yes | An Axle-owned plugin under `~/.axl/integrations/claude-code/`, linked into `~/.claude/skills/axle` (user-scope entries in `~/.claude.json` and `~/.claude/settings.json` as the fallback), and the rules block in `~/.claude/CLAUDE.md` |
+| Claude Code | yes | yes: SessionStart, UserPromptSubmit, PostToolUse, Stop, Notification, SessionEnd, PreCompact | An Axle-owned plugin under `~/.axl/integrations/claude-code/`, linked into `~/.claude/skills/axle` (user-scope entries in `~/.claude.json` and `~/.claude/settings.json` as the fallback), and the rules block in `~/.claude/CLAUDE.md` |
 | Codex | yes | yes: SessionStart, PostToolUse, Stop | `~/.codex/config.toml` |
 | OpenCode | yes | none: OpenCode has no shell hooks | `~/.config/opencode/` |
 
@@ -55,7 +55,10 @@ tools, between `# >>> axle >>>` and `# <<< axle <<<` markers: `~/.claude/CLAUDE.
 Claude Code (created if missing) and `AGENTS.md` for Codex and OpenCode. `axl uninstall`
 removes exactly that block. Codex hooks run `axl hook <event> --harness codex`.
 Codex asks you to trust new hooks the next time it starts; review them with `/hooks`.
-Existing hand-made `axle` entries are adopted rather than duplicated.
+Existing hand-made `axle` entries are adopted rather than duplicated. An install made
+before the PreCompact hook gets it the next time you run `axl install`; until then a
+compaction still resumes with the [resume block](harnesses/claude-code.md#resuming-after-compaction),
+with the workspace last reported by a tool call.
 
 Before it edits a file, `axl install` saves a copy as `<file>.axl-backup-<UTC timestamp>`
 and records every change in `~/.axl/install-manifest.json`, which `axl uninstall` reads.

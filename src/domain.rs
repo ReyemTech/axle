@@ -987,6 +987,9 @@ pub enum TaskEventKind {
     RequestApproved,
     /// The human declined the work request: it is cancelled.
     RequestDeclined,
+    /// Where the task's work lives changed (payload: `workspace`, `previous` and `source`,
+    /// `auto` or `explicit`).
+    Workspace,
 }
 
 text_enum!(TaskEventKind {
@@ -1029,7 +1032,20 @@ text_enum!(TaskEventKind {
     RequestCreated => "request_created",
     RequestApproved => "request_approved",
     RequestDeclined => "request_declined",
+    Workspace => "workspace",
 });
+
+/// Where a task's work lives: the host, the absolute path (repo checkout or worktree root)
+/// and the git branch, as the session holding it last reported or as set with `task_update`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Workspace {
+    pub host: String,
+    pub path: String,
+    pub branch: Option<String>,
+    /// Set with `task_update` rather than captured from the session.
+    pub explicit: bool,
+    pub updated_at: OffsetDateTime,
+}
 
 /// Where a done task stands with the human.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
