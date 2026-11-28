@@ -289,6 +289,29 @@ Create an open task. Its body becomes the first message of its thread.
 { "title": "Add rate limiting to /login", "body": "Return 429 after 10 failed attempts per minute." }
 ```
 
+**A subtask of a running task with work of its own goes beside it.** When `parent` names a
+task that is `claimed` or `blocked`, has no subtasks yet and already has work of its own (a
+progress post by its owner in its thread since claiming it, or a pull request linked to
+it), the new task is not put under it: when that subtask finished, the parent would move to
+`review` before its own work is done. Instead, in one step, Axle creates a new parent task
+with the running task's title, body and projects, puts it where the running task was (under
+the running task's own parent, if any), moves the running task under it and adds the new
+subtask there too. The new parent is claimed by the running task's owner and session, so it
+moves to `review` once both subtasks are done. Its thread starts with server notes linking
+the running task, never with a copy of its body framed as the human's. The running task keeps its id, owner, lease,
+status, thread and history, so keep working on it and finish it as usual. Later subtasks
+asked for under it go under the new parent as well. The response then also carries:
+
+| Field | Notes |
+|---|---|
+| `added_under` | The id of the parent the subtask was actually put under. |
+| `placement` | What happened, for example `Task <X> was already in progress, so the new subtask <C> was added under a new parent task <P>, next to <X>. …` |
+
+A task just claimed, with no work of its own yet, a running task that already has subtasks
+and any open or `review` task take the subtask as asked; a `planning` task refuses it (the
+plan gate). The subtask's project must be the running task's or one it spans; when the
+running task itself has a parent, it must be the running task's own project.
+
 Returns the task object with `body`. `task_create` never wakes anyone, with one exception:
 when `parent` is a sanctioned task already past its plan gate and your session holds it, the
 child is routed to a free session of its project at once (no approval card). A child of a
@@ -382,8 +405,10 @@ Event kinds: `created`, `claimed`, `renewed`, `released`, `blocked`, `review`, `
 `cancelled`, `lease_expired_takeover`, `force_released`, `child_claimed`, `child_blocked`,
 `child_done`, `child_cancelled`, `children_complete`, `edited`, `plan_submitted`,
 `plan_approved`, `plan_changes_requested`, `projects_added`, `block_updated`, `unblocked`,
-`related`, `moved_under`, `pr_linked`, `pr_relinked`, `pr_unlinked`, `ci_changed` (reserved;
-emitted once the GitHub source ships), `stage_reached`, `delivered`, the work-request events
+`related`, `moved_under`, `moved_under_new_parent` (a subtask was added to this running
+task, so a new parent was put above it; the payload has `parent`, `previous_parent` and
+`subtask`), `pr_linked`, `pr_relinked`, `pr_unlinked`, `ci_changed` (reserved; emitted once
+the GitHub source ships), `stage_reached`, `delivered`, the work-request events
 `request_created`, `request_approved`, `request_declined`, and Axle's wake-up notes `queued`,
 `routed`, `wake_sent`, `wake_failed`.
 Axle writes those four itself (they show `"by": "human"`, as Axle has no actor of its own);

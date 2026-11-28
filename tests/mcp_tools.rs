@@ -2458,3 +2458,140 @@ fn instructions_mention_pr_report() {
     .unwrap();
     assert!(skill.contains(rule));
 }
+
+store_matrix!(subtask_of_running_task_says_where_it_went, |store: Arc<
+    dyn Store,
+>| async move {
+    let server = start(store).await;
+    let lead = server.agent("mac", "claude-code").await;
+    let x = ok(
+        &lead,
+        "task_create",
+        json!({"title": "Build the api", "body": "All of it."}),
+    )
+    .await;
+    let x_id = x["id"].as_str().unwrap().to_string();
+    ok(&lead, "task_claim", json!({"id": x_id})).await;
+
+    // Just claimed, with no work of its own: a subtask goes under it as asked.
+    let early = ok(&lead, "task_create", json!({"title": "Split", "body": "x"})).await;
+    ok(&lead, "task_claim", json!({"id": early["id"]})).await;
+    let normal = ok(
+        &lead,
+        "task_create",
+        json!({"title": "Part", "body": "x", "parent": early["id"]}),
+    )
+    .await;
+    assert_eq!(normal["parent"], early["id"]);
+    assert!(normal.get("placement").is_none(), "{normal}");
+
+    // Once it has progress of its own, a subtask goes beside it.
+    server.clock.advance(time::Duration::seconds(1));
+    ok(
+        &lead,
+        "task_post",
+        json!({"id": x_id, "body": "Endpoints half done."}),
+    )
+    .await;
+    let child = ok(
+        &lead,
+        "task_create",
+        json!({"title": "Write the docs", "body": "For the api.", "parent": x_id}),
+    )
+    .await;
+    let p_id = child["added_under"].as_str().unwrap().to_string();
+    assert_ne!(p_id, x_id);
+    assert_eq!(child["parent"], json!(p_id));
+    let placement = child["placement"].as_str().unwrap();
+    assert!(
+        placement.contains(&format!(
+            "Task {x_id} was already in progress, so the new subtask {} was added under a new \
+             parent task {p_id}, next to {x_id}.",
+            child["id"].as_str().unwrap()
+        )),
+        "{placement}"
+    );
+    assert!(placement.contains("keeps its owner, lease, status and thread"));
+    assert!(
+        placement.contains("held by your session too"),
+        "{placement}"
+    );
+
+    // The running task now shows its new parent; the parent shows both subtasks.
+    let moved = ok(&lead, "task_get", json!({"id": x_id})).await;
+    assert_eq!(moved["task"]["parent"], json!(p_id));
+    assert_eq!(moved["task"]["status"], "claimed");
+    let p = ok(&lead, "task_get", json!({"id": p_id})).await;
+    assert_eq!(p["children"].as_array().unwrap().len(), 2, "{p}");
+    assert_eq!(p["task"]["status"], "claimed", "{p}");
+
+    // A later subtask goes beside it too, and says so.
+    let second = ok(
+        &lead,
+        "task_create",
+        json!({"title": "Add examples", "body": "", "parent": x_id}),
+    )
+    .await;
+    assert_eq!(second["added_under"], json!(p_id));
+    assert!(
+        second["placement"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("was added under {p_id}, next to {x_id}")),
+        "{second}"
+    );
+
+    // A subtask of an open task carries no placement.
+    let open = ok(&lead, "task_create", json!({"title": "Open", "body": "x"})).await;
+    let normal = ok(
+        &lead,
+        "task_create",
+        json!({"title": "Child", "body": "x", "parent": open["id"]}),
+    )
+    .await;
+    assert_eq!(normal["parent"], open["id"]);
+    assert!(normal.get("added_under").is_none(), "{normal}");
+    assert!(normal.get("placement").is_none(), "{normal}");
+});
+
+store_matrix!(x_with_a_linked_pr_gets_p_inserted, |store: Arc<
+    dyn Store,
+>| async move {
+    let server = start(store).await;
+    let client = delivering_agent(&server, &[DeliveryStage::InPr, DeliveryStage::Merged]).await;
+    let x = claimed_task(&client).await;
+    let x_id = x["id"].as_str().unwrap().to_string();
+    let pr = "https://github.com/acme/web-app/pull/12";
+    // A linked PR is work of its own, with no progress post.
+    let linked = ok(&client, "task_update", json!({"id": x_id, "pr": pr})).await;
+    assert_eq!(linked["delivery"]["pr"]["number"], 12);
+
+    let child = ok(
+        &client,
+        "task_create",
+        json!({"title": "Write the docs", "body": "For it.", "parent": x_id}),
+    )
+    .await;
+    let p_id = child["added_under"]
+        .as_str()
+        .expect("P was inserted")
+        .to_string();
+    assert_ne!(p_id, x_id);
+    assert_eq!(child["parent"], json!(p_id));
+
+    // X keeps its PR and delivery data under P.
+    let moved = ok(&client, "task_get", json!({"id": x_id})).await;
+    assert_eq!(moved["task"]["parent"], json!(p_id));
+    assert_eq!(moved["task"]["status"], "claimed");
+    assert_eq!(moved["task"]["delivery"]["pr"]["url"], pr, "{moved}");
+    assert_eq!(moved["task"]["delivery"]["pr"]["number"], 12);
+    let x_task: TaskId = x_id.parse().unwrap();
+    let stored = server
+        .store
+        .task_pr(x_task)
+        .await
+        .unwrap()
+        .expect("PR kept");
+    assert_eq!(stored.url, pr);
+    client.cancel().await.unwrap();
+});

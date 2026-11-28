@@ -19,6 +19,8 @@ use axle::store::Store;
 use axle::store::sqlite::SqliteStore;
 use tokio::task::JoinError;
 
+pub mod pausing_store;
+
 macro_rules! store_matrix {
     ($name:ident, $body:expr) => {
         mod $name {

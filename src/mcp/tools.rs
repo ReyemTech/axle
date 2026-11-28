@@ -467,7 +467,9 @@ impl AxleMcp {
     #[tool(description = described!(
         "Create an open task; its body is the first message of its thread. Optional parent \
          (child task), participating projects (parent spanning repos), eligibility \
-         (harness / host) and from_message (promote a message)."
+         (harness / host) and from_message (promote a message). A subtask of a running task \
+         that has work of its own goes beside it under a new parent (`added_under`, \
+         `placement`)."
     ))]
     async fn task_create(
         &self,
@@ -947,22 +949,32 @@ impl AxleMcp {
             // `task_create` never wakes anyone by itself.
             start_now: false,
         };
-        let task = match p.from_message {
+        let created = match p.from_message {
             Some(m) => {
                 let source = parse_id("message", &m)?;
                 self.state
                     .tasks
-                    .create_from_message(Caller::Agent(me), source, new)
+                    .create_from_message_placed(Caller::Agent(me), source, new)
                     .await?
             }
             None => {
                 if new.title.trim().is_empty() {
                     return Err(ToolError::invalid("a task needs a title"));
                 }
-                self.state.tasks.create(Caller::Agent(me), new).await?
+                self.state
+                    .tasks
+                    .create_placed(Caller::Agent(me), new)
+                    .await?
             }
         };
-        self.full(&mut self.labels(), &task).await
+        let mut v = self.full(&mut self.labels(), &created.task).await?;
+        // A subtask of a running task went beside it, under a new parent: say so, so the
+        // caller keeps working on its own task (ids only, no peer text).
+        if let (Some(parent), Some(notice)) = (created.placed_under(), created.notice()) {
+            v["added_under"] = json!(parent.to_string());
+            v["placement"] = json!(notice);
+        }
+        Ok(v)
     }
 
     async fn task_request_impl(&self, me: &Resolved, p: TaskRequestParams) -> ToolResult {

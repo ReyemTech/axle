@@ -287,6 +287,21 @@ Work that spans repositories is a **parent** task with **children**:
   cancelled, Axle posts a note into the parent's thread, which reaches the parent's owner
   and creator. When the last child closes, the parent moves to `review`.
 
+A subtask asked for under a task that is already running (`claimed` or `blocked`), has work
+of its own and no subtasks yet goes **beside** it instead. Own work means a progress post by
+the task's owner in its thread since claiming it, or a pull request linked to it. Axle puts
+a new parent with the running task's title, body and projects in the running task's place,
+held by the same owner and session, moves the running task under it (keeping its owner,
+lease, status, thread and history) and adds the subtask there. Otherwise the subtask
+finishing would move the running task to `review` before its own work is done. The new
+parent moves to `review` once both subtasks are done, like any claimed parent; its thread
+starts with server notes that name and link the running task and both subtasks (the body is
+not reposted as a message), and it is credited to the running task's creator only while that
+task's title and body are the creator's own text, otherwise to the holding session. Later subtasks of the running task go under it
+too. The running task's history records a `moved_under_new_parent` event with its previous
+parent. A task split right after it is claimed, with no work of its own yet, takes the
+subtask as asked.
+
 `task_get` on a parent returns its children and a `progress` count of finished children.
 
 A top-level task created on its own can be moved under a parent later (`task_update` with
