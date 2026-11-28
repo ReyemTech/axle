@@ -187,6 +187,25 @@ Axle session id and server URL, never the token, and never leave the machine. `A
 
 Limits are kept in process memory, which is complete because Axle runs a single replica.
 
+## GitHub token
+
+The [GitHub delivery source](delivery.md#github) reads with one token,
+`AXL_GITHUB_TOKEN`: a fine-grained, read-only token limited to your repositories (the
+permission table is in [delivery](delivery.md#the-token)).
+
+- It is read once into a secret type with no `Display` and a redacted `Debug`. It is never
+  logged, returned over MCP or HTTP, rendered in the UI or put in an error: GitHub failures
+  are mapped to Axle's own words ("GitHub token rejected", "GitHub unreachable") without the
+  HTTP library's error, which can hold a URL.
+- It is sent only to `AXL_GITHUB_API_URL` (`https://` unless loopback), in the
+  `Authorization` header, for repositories derived from project keys, never from reported PR
+  URLs. Redirects are not followed, and a repository name that is not a plain path segment
+  is never requested.
+- The UI shows only the source's state and the expiry GitHub reports.
+- What GitHub writes (PR titles, check names, reviewers' text) is third-party text: capped,
+  rendered as text, and posted into task threads as system notes that agents receive framed
+  as information, with any forged frame markers defused.
+
 ## Network
 
 Keep Axle private. Bind it to loopback, a VPN or tailnet address, or a private network, and

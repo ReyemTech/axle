@@ -52,7 +52,11 @@ of its own, Axle puts a new parent above it (see
 session, so its card sits in **Claimed** with both subtasks as its stops, and the running
 task's page shows "Subtask of" the new parent and a "moved under new parent" event. Filter by
 project with the chips above the columns. Every card also shows its short id (`axl-…`) and,
-once a pull request is linked, a `PR #123` link.
+once a pull request is linked, a `PR #123` link. With the [GitHub source](delivery.md#github)
+on, the card adds, as labelled chips: `CI passing`, `CI failing`, `CI pending` or `no CI`
+(while the task is in PR or earlier, each linking to the PR's checks), `merged 2h ago`
+(linking to the merge commit), `PR closed unmerged` or `merged into <branch>`, and
+`stalled · GitHub token rejected` when the project's GitHub source is unhealthy.
 
 A project with delivery stages enabled adds one column per stage (**In PR**, **Merged**,
 **Released**, **Deployed**) between review and done. Filtered to one project, the board shows
@@ -200,6 +204,10 @@ oldest first. It appears only when it has items, and its length is the top bar's
   into the request's thread and wakes the requester, and the card stays until you decide. A
   decision on a request that changed since you loaded the page is refused with "this request
   changed — review it again".
+- **CI failing**, **PR closed unmerged**, **Merged elsewhere**: a `delivering` task whose PR
+  fails CI, was closed without merging, or was merged into a branch other than the default
+  (from the [GitHub source](delivery.md#github)), with the PR and a link to the task page,
+  where you can link another PR, mark it done or force release it.
 - **Reply**: a high or urgent message addressed to you, with **Open and reply** and
   **Dismiss**. Reading a preview here marks nothing as delivered. If the agent offered
   [quick replies](#quick-replies), the card shows them too, with an optional note box.
@@ -239,6 +247,12 @@ The task page shows, top to bottom:
   off), and the stages with where the task is. **Link PR** takes
   a pull request URL, **Unlink PR** removes it (not after a merge), **Advance stage** moves a
   delivering task one stage forward (offered while its own stage has one left) and **Mark done** finishes it. These are human only.
+  With the [GitHub source](delivery.md#github) on, an open PR GitHub has read adds the
+  review work: an **Open PR to merge** link and a status line, for example
+  "CI passing · mergeable · approved" (CI state, whether GitHub can merge it, review state).
+  The In PR row links to the checks and the Merged row to the merge commit; a stalled PR
+  says why; **Recheck now** asks the poller to read the repository at once; and when
+  several PRs mention the task's short id, each is listed with a **Link** button.
 - **Subtasks**: children with their status and progress.
 - **Related**: [linked tasks](concepts.md#related-tasks), each with the link in words
   (*follow-up of*, *duplicated by*, …), the other task's project, title and status, and
@@ -313,6 +327,12 @@ Each project row has a **Delivery stages** disclosure with four checkboxes (**In
 **Merged**, **Released**, **Deployed**) and **Save stages**. Tasks with a PR move through the
 ticked stages after the agent completes them; done means the last one ticked. Unticking all
 turns stages off and finishes any task still delivering. See [Delivery stages](delivery.md).
+For a project using the GitHub source, the panel ends with a health line: "GitHub: ok,
+checked 40s ago" or the failure in words, and the token's expiry when GitHub reports one.
+
+When the GitHub source is unhealthy for a project with stages, a warn banner under the top
+bar says so ("GitHub token rejected since 10:02 — delivery stages are paused.") until the
+next good poll.
 
 Each row has a **Wake-ups** panel that expands in place. **Auto-start work requests from
 other agents** is off by default: when on, peers can start work in that project without asking
