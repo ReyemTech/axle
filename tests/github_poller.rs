@@ -1010,3 +1010,138 @@ async fn ci_refetch_counts_against_the_cap() {
         "the changed half is applied once the other is read again"
     );
 }
+
+#[tokio::test]
+async fn review_pages_never_push_planned_work_over_the_cap() {
+    let f = fx_with(
+        "t0k",
+        &[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", "6")],
+        &[DeliveryStage::InPr, DeliveryStage::Merged],
+    )
+    .await;
+    f.delivering(12).await;
+    f.quiet(12, "aa1");
+    let next = "<https://api.github.com/repositories/1/pulls/12/reviews?per_page=100&page=2>; \
+                rel=\"next\"";
+    let first: Vec<Value> = (1..=100)
+        .map(|id| json!({ "id": id, "user": {"login": "carol"}, "state": "APPROVED", "body": "" }))
+        .collect();
+    f.stub.get(
+        &reviews_path(12),
+        vec![StubResponse::ok(json!(first)).header("link", next)],
+    );
+    f.stub.get(
+        &format!("{}&page=2", reviews_path(12)),
+        vec![StubResponse::ok(json!([]))],
+    );
+    let first = f.poller.cycle().await;
+    let sent = f.stub.requests().len() as u32;
+    assert_eq!(first.requests, sent, "every request is counted");
+    assert!(sent <= 6, "{sent} requests over a cap of 6");
+    assert!(first.deferred >= 1, "{first:?}");
+    assert!(!f.stub.paths().contains(&comments_path(12)));
+    f.clock.advance(time::Duration::minutes(2));
+    f.stub.clear();
+    let second = f.poller.cycle().await;
+    assert!(second.requests <= 6, "{second:?}");
+    assert!(
+        f.stub.paths().contains(&comments_path(12)),
+        "the deferred review comments go first next cycle: {:?}",
+        f.stub.paths()
+    );
+}
+
+/// CI of `sha`, failing, with ETags GitHub honours.
+fn failing_ci(f: &Fx, sha: &str) {
+    f.stub.get(
+        &checks_path(sha),
+        vec![
+            StubResponse::ok(checks(&[("lint", "completed", Some("failure"))]))
+                .etag(&format!("\"c-{sha}\""))
+                .conditional(),
+        ],
+    );
+    f.stub.get(
+        &status_path(sha),
+        vec![
+            StubResponse::ok(no_status())
+                .etag(&format!("\"s-{sha}\""))
+                .conditional(),
+        ],
+    );
+}
+
+#[tokio::test]
+async fn second_pr_on_the_same_commit_reads_its_own_ci() {
+    let f = fx(&[DeliveryStage::InPr, DeliveryStage::Merged]).await;
+    let a = f.delivering(12).await;
+    f.quiet(12, "aa1");
+    failing_ci(&f, "aa1");
+    f.poller.cycle().await;
+    assert_eq!(
+        f.store.task_pr(a.id).await.unwrap().unwrap().ci_state,
+        CiState::Failing
+    );
+
+    let b = f.delivering(13).await;
+    f.quiet(13, "aa1");
+    failing_ci(&f, "aa1");
+    f.stub.get(
+        LIST,
+        vec![StubResponse::ok(json!([
+            pull(12, "feat/x", "aa1", None),
+            pull(13, "feat/y", "aa1", None)
+        ]))],
+    );
+    f.clock.advance(time::Duration::minutes(2));
+    f.poller.cycle().await;
+    assert_eq!(
+        f.store.task_pr(b.id).await.unwrap().unwrap().ci_state,
+        CiState::Failing,
+        "a 304 from another PR's read fills in nothing"
+    );
+    assert_eq!(
+        f.store.task_pr(a.id).await.unwrap().unwrap().ci_state,
+        CiState::Failing
+    );
+}
+
+#[tokio::test]
+async fn force_push_back_to_an_earlier_commit_reads_its_ci_again() {
+    let f = fx(&[DeliveryStage::InPr, DeliveryStage::Merged]).await;
+    let t = f.delivering(12).await;
+    let head = |sha: &str| {
+        f.stub.get(
+            LIST,
+            vec![StubResponse::ok(json!([pull(12, "feat/x", sha, None)]))],
+        );
+        f.stub.get(
+            &pull_path(12),
+            vec![StubResponse::ok(pull(12, "feat/x", sha, None))],
+        );
+    };
+    f.quiet(12, "aa1");
+    failing_ci(&f, "aa1");
+    f.poller.cycle().await;
+    assert_eq!(
+        f.store.task_pr(t.id).await.unwrap().unwrap().ci_state,
+        CiState::Failing
+    );
+
+    head("bb2");
+    f.stub
+        .get(&checks_path("bb2"), vec![StubResponse::ok(checks(&[]))]);
+    f.stub
+        .get(&status_path("bb2"), vec![StubResponse::ok(no_status())]);
+    f.clock.advance(time::Duration::minutes(2));
+    f.poller.cycle().await;
+
+    head("aa1");
+    f.clock.advance(time::Duration::minutes(2));
+    f.poller.cycle().await;
+    assert_eq!(
+        f.store.task_pr(t.id).await.unwrap().unwrap().ci_state,
+        CiState::Failing,
+        "the earlier commit's CI is read again, not taken as unchanged"
+    );
+}

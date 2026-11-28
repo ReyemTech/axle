@@ -15,6 +15,8 @@ pub struct StubResponse {
     status: u16,
     body: Option<serde_json::Value>,
     headers: Vec<(String, String)>,
+    /// Answers `304` when the request's `If-None-Match` is this response's ETag.
+    conditional: bool,
 }
 
 impl StubResponse {
@@ -23,6 +25,7 @@ impl StubResponse {
             status,
             body: Some(value),
             headers: Vec::new(),
+            conditional: false,
         }
     }
 
@@ -32,6 +35,12 @@ impl StubResponse {
 
     pub fn etag(self, etag: &str) -> Self {
         self.header("etag", etag)
+    }
+
+    /// Like GitHub: a `304` when the request already holds this response's ETag.
+    pub fn conditional(mut self) -> Self {
+        self.conditional = true;
+        self
     }
 
     pub fn header(mut self, name: &str, value: &str) -> Self {
@@ -63,6 +72,7 @@ impl StubResponse {
             status: code,
             body: None,
             headers: Vec::new(),
+            conditional: false,
         }
     }
 }
@@ -119,7 +129,16 @@ impl GithubStub {
                         r
                     })
                 };
-                let r = scripted.unwrap_or_else(|| StubResponse::status(404));
+                let mut r = scripted.unwrap_or_else(|| StubResponse::status(404));
+                let inm = header("if-none-match");
+                if r.conditional
+                    && inm.is_some()
+                    && r.headers
+                        .iter()
+                        .any(|(n, v)| n == "etag" && Some(v) == inm.as_ref())
+                {
+                    r = StubResponse::not_modified();
+                }
                 let mut res = Response::builder().status(StatusCode::from_u16(r.status).unwrap());
                 for (n, v) in &r.headers {
                     res = res.header(n, v);

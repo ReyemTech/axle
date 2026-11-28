@@ -7,8 +7,10 @@
 //! combined status of each open PR's head) and reviews. Both phases' work is planned
 //! together (`budget::plan`): work not done yet goes first, then the work done longest ago,
 //! round-robin across repos; what does not fit rolls to the next cycle, ahead of what this
-//! one did. Every request counts against the cap, further review pages and CI re-reads
-//! included. ETags are stored only after a result is applied. Failures pause the poller or
+//! one did. Every request passes one gate and counts against the cap, further review pages
+//! and CI re-reads included; work the cap cuts short goes first next cycle. ETags are stored
+//! only after a result is applied, and a CI `304` is trusted only for the commit whose CI
+//! this PR already has. Failures pause the poller or
 //! skip a repo (see `on_error`) and set the source's health, which drives the banner.
 //! Nothing outside this loop waits on GitHub.
 
@@ -132,6 +134,22 @@ struct PollState {
     /// Reads (`fresh_key`) the next request sends without `If-None-Match`: the unchanged
     /// half of a CI pair whose other half changed in a cycle without room to read it again.
     fresh_next: HashSet<String>,
+    /// Per linked PR (`pr_key`): the head commit whose CI this server applied to it. A `304`
+    /// on a commit's CI is trusted only for that commit: ETags are kept per commit endpoint,
+    /// so another PR on the same commit, a PR pushed back to an earlier commit, or a restart
+    /// reads CI unconditionally first.
+    ci_applied: HashMap<String, String>,
+}
+
+impl PollState {
+    /// Forgets the applied CI of `pr` when its head moved off that commit (the store has
+    /// just cleared its CI).
+    fn head_seen(&mut self, repo: &RepoRef, pr: &PullRequest) {
+        let key = pr_key(repo, pr.number);
+        if self.ci_applied.get(&key) != Some(&pr.head.sha) {
+            self.ci_applied.remove(&key);
+        }
+    }
 }
 
 /// What to do after a failed request.
@@ -353,6 +371,10 @@ impl Poller {
             if run.skip.contains(&key) {
                 continue;
             }
+            if run.left() < item.kind.cost() {
+                run.report.deferred += 1;
+                continue;
+            }
             st.serviced.insert(work_key(item), now);
             let projects = &repos[&key].projects;
             match item.kind {
@@ -376,7 +398,12 @@ impl Poller {
                             .collect();
                         let mut ok = true;
                         for pr in body.iter().filter(|p| linked.contains(&p.number)) {
-                            ok &= self.applied(self.delivery.apply_pr(&item.repo, pr, false).await);
+                            let done =
+                                self.applied(self.delivery.apply_pr(&item.repo, pr, false).await);
+                            if done {
+                                st.head_seen(&item.repo, pr);
+                            }
+                            ok &= done;
                         }
                         match self.delivery.link_fallback(&item.repo, &body).await {
                             Ok(found) => self.handle.set_candidates(&item.repo, found),
@@ -399,6 +426,7 @@ impl Poller {
                         .await
                         && self.applied(self.delivery.apply_pr(&item.repo, &body, true).await)
                     {
+                        st.head_seen(&item.repo, &body);
                         self.commit(&key, etag).await;
                     }
                 }
@@ -437,10 +465,16 @@ impl Poller {
         now: OffsetDateTime,
     ) {
         let in_flight = self.in_flight().await;
-        let batch: Vec<WorkItem> = review_work(&in_flight, repos, &run.skip, &|_: &str, at| at)
+        let mut batch: Vec<WorkItem> = review_work(&in_flight, repos, &run.skip, &|_: &str, at| at)
             .into_iter()
             .filter(|i| chosen.contains(&work_key(i)))
             .collect();
+        // In the plan's order, so work a cycle cut short (a further review page took its
+        // room) goes first in the next.
+        for item in &mut batch {
+            item.serviced = st.serviced.get(&work_key(item)).copied();
+        }
+        batch.sort_by_key(WorkItem::rank);
 
         type Got<T> = Option<Fetched<T>>;
         type ReviewPair = (Got<Vec<Review>>, Got<Vec<ReviewComment>>);
@@ -458,10 +492,27 @@ impl Poller {
             if matches!(&item.kind, WorkKind::Ci(sha) if !hex(sha)) {
                 continue;
             }
-            st.serviced.insert(work_key(&item), now);
+            if run.left() < item.kind.cost() {
+                run.report.deferred += 1;
+                continue;
+            }
+            let deferred = run.report.deferred;
+            let previous = st.serviced.insert(work_key(&item), now);
             let projects = &repos[&key].projects;
             match &item.kind {
                 WorkKind::Ci(sha) if hex(sha) => {
+                    if let Some(n) = in_flight
+                        .iter()
+                        .find(|f| f.task.id == task)
+                        .and_then(|f| f.pr.number)
+                        && st.ci_applied.get(&pr_key(&item.repo, n)) != Some(sha)
+                    {
+                        // Nothing applied for this commit yet: a `304` would say nothing.
+                        st.fresh_next
+                            .insert(fresh_key(&item.repo, &checks_path(sha)));
+                        st.fresh_next
+                            .insert(fresh_key(&item.repo, &status_path(sha)));
+                    }
                     let runs = self
                         .request(st, run, &item.repo, projects, &checks_path(sha))
                         .await;
@@ -484,6 +535,14 @@ impl Poller {
                     reviews.entry(task).or_default().1 = got;
                 }
                 _ => {}
+            }
+            // Cut short by the cap (a further review page): it goes first next cycle.
+            if run.report.deferred > deferred {
+                let k = work_key(&item);
+                match previous {
+                    Some(at) => st.serviced.insert(k, at),
+                    None => st.serviced.remove(&k),
+                };
             }
         }
         if run.stopped {
@@ -553,10 +612,6 @@ impl Poller {
             etag = None;
         }
         while let Some(page) = next_page {
-            if run.left() == 0 {
-                run.report.deferred += 1;
-                return None;
-            }
             let more = self
                 .request::<Vec<Review>>(st, run, repo, projects, &format!("{path}&page={page}"))
                 .await;
@@ -642,6 +697,9 @@ impl Poller {
             .apply_ci(&f.task, &f.pr, &sha, state, failing)
             .await;
         if self.applied(applied) {
+            if let Some(n) = f.pr.number {
+                st.ci_applied.insert(pr_key(&repo, n), sha);
+            }
             self.commit(&k1, e1).await;
             self.commit(&k2, e2).await;
         }
@@ -658,10 +716,6 @@ impl Poller {
         path: &str,
     ) -> Option<Fetched<T>> {
         st.fresh_next.insert(fresh_key(repo, path));
-        if run.left() == 0 {
-            run.report.deferred += 1;
-            return None;
-        }
         match self.request::<T>(st, run, repo, projects, path).await? {
             Fetched::NotModified => None,
             fresh => Some(fresh),
@@ -678,7 +732,9 @@ impl Poller {
         }
     }
 
-    /// One GET, with its failure handled. `None` after a failure (or for a skipped repo).
+    /// One GET, with its failure handled: the one gate every request passes. `None` after a
+    /// failure, or with the cycle's cap spent (the work is then counted as deferred and done
+    /// next cycle; a pending unconditional read stays pending).
     async fn request<T: serde::de::DeserializeOwned>(
         &self,
         st: &mut PollState,
@@ -687,6 +743,10 @@ impl Poller {
         projects: &[ProjectId],
         path: &str,
     ) -> Option<Fetched<T>> {
+        if run.left() == 0 {
+            run.report.deferred += 1;
+            return None;
+        }
         run.report.requests += 1;
         let got = if st.fresh_next.remove(&fresh_key(repo, path)) {
             self.client.get_fresh::<T>(repo, path).await
@@ -812,6 +872,11 @@ fn checks_path(sha: &str) -> String {
 
 fn status_path(sha: &str) -> String {
     format!("/commits/{sha}/status")
+}
+
+/// A linked PR's identity for `PollState::ci_applied`.
+fn pr_key(repo: &RepoRef, n: i64) -> String {
+    format!("{repo}#{n}")
 }
 
 /// A read's identity for `PollState::fresh_next`.

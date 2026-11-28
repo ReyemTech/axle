@@ -76,7 +76,7 @@ impl WorkItem {
     /// The order work is done in: never done first, by how long it has waited; then by how
     /// long ago it was last done. So work a cycle had no room for goes ahead of work the
     /// cycle did, whichever phase it belongs to.
-    fn rank(&self) -> (bool, OffsetDateTime) {
+    pub fn rank(&self) -> (bool, OffsetDateTime) {
         match self.serviced {
             None => (false, self.waiting_since),
             Some(at) => (true, at),
