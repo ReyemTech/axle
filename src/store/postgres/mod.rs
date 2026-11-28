@@ -37,6 +37,7 @@ use crate::settings::{SettingEvent, SettingScope, StoredSetting};
 
 #[macro_use]
 mod common;
+mod events;
 use common::{
     MERGE_LOCK, agent_from, begin, child_states, delivery_from, follow_children, insert_event,
     insert_message, insert_task_row, is_subtask, live_agent, live_project, live_task,
@@ -1114,8 +1115,7 @@ async fn consume_row(
 #[async_trait]
 impl Store for PostgresStore {
     async fn ping(&self) -> StoreResult<()> {
-        sqlx::query("SELECT 1").execute(&self.pool).await?;
-        Ok(())
+        PostgresStore::ping(self).await
     }
 
     async fn insert_token(
@@ -1339,17 +1339,7 @@ impl Store for PostgresStore {
         payload: &serde_json::Value,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
-        sqlx::query(
-            "INSERT INTO outbox (kind, project_id, payload, created_at, published_at)
-             VALUES ($1, $2, $3::jsonb, $4, $4)",
-        )
-        .bind(kind)
-        .bind(project.map(|p| p.as_uuid()))
-        .bind(payload.to_string())
-        .bind(now)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        PostgresStore::insert_outbox(self, kind, project, payload, now).await
     }
 
     async fn upsert_project(

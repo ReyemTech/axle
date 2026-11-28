@@ -39,6 +39,7 @@ use crate::settings::{SettingEvent, SettingScope, StoredSetting};
 
 #[macro_use]
 mod common;
+mod events;
 use common::{
     BEGIN_WRITE, agent_from, child_states, delivery_from, follow_children, insert_event,
     insert_message, insert_task_row, live_agent, live_project, live_task, materialize_for,
@@ -1159,8 +1160,7 @@ fn enrollment_from(row: &SqliteRow) -> StoreResult<Enrollment> {
 #[async_trait]
 impl Store for SqliteStore {
     async fn ping(&self) -> StoreResult<()> {
-        sqlx::query("SELECT 1").execute(&self.pool).await?;
-        Ok(())
+        SqliteStore::ping(self).await
     }
 
     async fn insert_token(
@@ -1386,19 +1386,7 @@ impl Store for SqliteStore {
         payload: &serde_json::Value,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
-        let now = ts::enc(now);
-        sqlx::query(
-            "INSERT INTO outbox (kind, project_id, payload, created_at, published_at)
-             VALUES (?, ?, ?, ?, ?)",
-        )
-        .bind(kind)
-        .bind(project.map(|p| p.to_string()))
-        .bind(payload.to_string())
-        .bind(&now)
-        .bind(&now)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        SqliteStore::insert_outbox(self, kind, project, payload, now).await
     }
 
     async fn upsert_project(
