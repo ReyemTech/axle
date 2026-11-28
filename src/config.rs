@@ -38,7 +38,10 @@ pub enum ConfigError {
     NoUiAuth(SocketAddr),
     #[error("AXL_GITHUB_POLL_SECS must be a whole number of seconds, at least 30, got {0:?}")]
     GithubPollSecs(String),
-    #[error("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE must be a whole number from 1 to 100, got {0:?}")]
+    #[error(
+        "AXL_GITHUB_MAX_REQUESTS_PER_CYCLE must be a whole number from 2 to 100 (one CI read \
+         is two requests), got {0:?}"
+    )]
     GithubMaxRequests(String),
     #[error(
         "AXL_GITHUB_API_URL must be an https address (http only for a loopback host), with no \

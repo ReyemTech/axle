@@ -11,7 +11,9 @@
 //! and CI re-reads included; work the cap cuts short goes first next cycle. ETags are stored
 //! only after a result is applied, and a `304` is trusted only for a row that already holds
 //! that result (CI for the same commit, a snapshot, reviews, review comments); otherwise
-//! the read goes out unconditionally. Reviews and check runs follow every page. Failures pause the poller or
+//! the read goes out unconditionally (the PR list too, until this process has rebuilt its
+//! fallback candidates; a recheck always). Every list read follows its pages (`paged`)
+//! except the PR list, whose linked PRs are each read on their own. Failures pause the poller or
 //! skip a repo (see `on_error`) and set the source's health, which drives the banner.
 //! Nothing outside this loop waits on GitHub.
 
@@ -145,6 +147,9 @@ struct PollState {
     /// trusted only for a row that already holds the result, so a relinked PR (a new row,
     /// the old ETags still stored) or a restart reads them unconditionally first.
     reads_applied: HashSet<String>,
+    /// Repos whose PR list this process has applied (the fallback candidates live only in
+    /// memory): until then, and after a restart, the list is read unconditionally.
+    lists_applied: HashSet<String>,
 }
 
 impl PollState {
@@ -199,6 +204,8 @@ struct Run {
     stopped: bool,
     ok_repos: HashSet<String>,
     skip: HashSet<String>,
+    /// Repos rechecked this cycle (a nudge): every read goes out unconditionally.
+    fresh_repos: HashSet<String>,
 }
 
 impl Run {
@@ -324,6 +331,7 @@ impl Poller {
             },
             stopped: false,
             ok_repos: HashSet::new(),
+            fresh_repos: nudged.clone(),
             skip: repos
                 .keys()
                 .filter(|r| st.repo_skip.get(*r).is_some_and(|until| now < *until))
@@ -411,6 +419,9 @@ impl Poller {
             match item.kind {
                 WorkKind::PullList => {
                     let path = "/pulls?state=all&sort=updated&direction=desc&per_page=50";
+                    if !st.lists_applied.contains(&key) {
+                        st.fresh_next.insert(fresh_key(&item.repo, path));
+                    }
                     let Some(got) = self
                         .request::<Vec<PullRequest>>(&mut st, &mut run, &item.repo, projects, path)
                         .await
@@ -444,6 +455,7 @@ impl Poller {
                             }
                         }
                         if ok {
+                            st.lists_applied.insert(item.repo.to_string());
                             self.commit(&key, etag).await;
                         }
                     }
@@ -552,25 +564,39 @@ impl Poller {
                         st.fresh_next
                             .insert(fresh_key(&item.repo, &status_path(sha)));
                     }
-                    let runs = self.check_runs(st, run, &item.repo, projects, sha).await;
+                    let runs = self
+                        .paged(st, run, &item.repo, projects, &checks_path(sha), &|_| false)
+                        .await;
                     if run.stopped || run.skip.contains(&key) {
                         continue;
                     }
                     let status = self
-                        .request(st, run, &item.repo, projects, &status_path(sha))
+                        .paged(st, run, &item.repo, projects, &status_path(sha), &|_| false)
                         .await;
                     checks.insert(task, (runs, status));
                 }
                 WorkKind::Reviews(n) => {
                     st.fresh_unless_applied(&item.repo, *n, READ_REVIEWS, &reviews_path(*n));
-                    let got = self.reviews(st, run, &item.repo, projects, *n).await;
+                    // Oldest first: the newest decisions are on the last page.
+                    let got = self
+                        .paged(st, run, &item.repo, projects, &reviews_path(*n), &|_| false)
+                        .await;
                     reviews.entry(task).or_default().0 = got;
                 }
                 WorkKind::ReviewComments(n) => {
-                    let path =
-                        format!("/pulls/{n}/comments?sort=created&direction=desc&per_page=100");
+                    let path = comments_path(*n);
                     st.fresh_unless_applied(&item.repo, *n, READ_COMMENTS, &path);
-                    let got = self.request(st, run, &item.repo, projects, &path).await;
+                    // Newest first: page back until a page reaches what is already posted,
+                    // so the cursor moves only once every newer comment is in hand.
+                    let cursor = in_flight
+                        .iter()
+                        .find(|f| f.task.id == task)
+                        .map_or(0, |f| f.pr.review_comment_cursor);
+                    let reached =
+                        move |page: &Vec<ReviewComment>| page.iter().any(|c| c.id <= cursor);
+                    let got = self
+                        .paged(st, run, &item.repo, projects, &path, &reached)
+                        .await;
                     reviews.entry(task).or_default().1 = got;
                 }
                 _ => {}
@@ -633,57 +659,6 @@ impl Poller {
         }
     }
 
-    /// A PR's reviews, every page (GitHub lists them oldest first, so the newest decisions
-    /// are on the last page). Further pages count against the cycle's cap; when it runs out
-    /// the reviews are read again next cycle. A full first page keeps no ETag: its `304`
-    /// would say nothing of the pages after it.
-    async fn reviews(
-        &self,
-        st: &mut PollState,
-        run: &mut Run,
-        repo: &RepoRef,
-        projects: &[ProjectId],
-        n: i64,
-    ) -> Option<Fetched<Vec<Review>>> {
-        let path = reviews_path(n);
-        let got = self
-            .request::<Vec<Review>>(st, run, repo, projects, &path)
-            .await?;
-        let Fetched::Fresh {
-            mut body,
-            mut etag,
-            key,
-            mut next_page,
-        } = got
-        else {
-            return Some(got);
-        };
-        if body.len() >= REVIEW_PAGE {
-            etag = None;
-        }
-        while let Some(page) = next_page {
-            let more = self
-                .request::<Vec<Review>>(st, run, repo, projects, &format!("{path}&page={page}"))
-                .await;
-            let Some(Fetched::Fresh {
-                body: more,
-                next_page: after,
-                ..
-            }) = more
-            else {
-                return None;
-            };
-            body.extend(more);
-            next_page = after.filter(|p| *p > page);
-        }
-        Some(Fetched::Fresh {
-            body,
-            etag,
-            key,
-            next_page: None,
-        })
-    }
-
     /// CI needs both halves. When one changed and the other answered `304`, the unchanged
     /// half is read again in full, as one more request under the cycle's cap; with the cap
     /// spent, it is read in full next cycle instead (and nothing is applied now).
@@ -712,11 +687,8 @@ impl Poller {
         };
         let runs = match runs {
             Fetched::NotModified => {
-                st.fresh_next.insert(fresh_key(&repo, &checks_path(&sha)));
-                match self.check_runs(st, run, &repo, projects, &sha).await {
-                    Some(Fetched::NotModified) => None,
-                    fresh => fresh,
-                }
+                self.refetch(st, run, &repo, projects, &checks_path(&sha))
+                    .await
             }
             fresh => Some(fresh),
         };
@@ -758,21 +730,21 @@ impl Poller {
         }
     }
 
-    /// A commit's check runs, every page (a matrix can run more than 100). Further pages
-    /// count against the cycle's cap; when it runs out CI is read again next cycle. A first
-    /// page with more after it keeps no ETag: its `304` would say nothing of the rest.
-    async fn check_runs(
+    /// Every page of `path` (GitHub's `Link: rel="next"`), merged, stopping early once
+    /// `enough` holds for a page read. Each page passes the budget gate; when the cap runs
+    /// out part way, nothing is returned (and nothing applied), so the work is read again
+    /// next cycle from page 1. A full first page keeps no ETag: its `304` would say nothing
+    /// of later pages, where new entries can land.
+    async fn paged<T: Pages>(
         &self,
         st: &mut PollState,
         run: &mut Run,
         repo: &RepoRef,
         projects: &[ProjectId],
-        sha: &str,
-    ) -> Option<Fetched<CheckRuns>> {
-        let path = checks_path(sha);
-        let got = self
-            .request::<CheckRuns>(st, run, repo, projects, &path)
-            .await?;
+        path: &str,
+        enough: &(dyn Fn(&T) -> bool + Sync),
+    ) -> Option<Fetched<T>> {
+        let got = self.request::<T>(st, run, repo, projects, path).await?;
         let Fetched::Fresh {
             mut body,
             mut etag,
@@ -782,8 +754,11 @@ impl Poller {
         else {
             return Some(got);
         };
-        if next_page.is_some() {
+        if next_page.is_some() || body.entries() >= PAGE {
             etag = None;
+        }
+        if enough(&body) {
+            next_page = None;
         }
         while let Some(page) = next_page {
             let Some(Fetched::Fresh {
@@ -791,13 +766,14 @@ impl Poller {
                 next_page: after,
                 ..
             }) = self
-                .request::<CheckRuns>(st, run, repo, projects, &format!("{path}&page={page}"))
+                .request::<T>(st, run, repo, projects, &format!("{path}&page={page}"))
                 .await
             else {
                 return None;
             };
-            body.check_runs.extend(more.check_runs);
-            next_page = after.filter(|p| *p > page);
+            let stop = enough(&more);
+            body.append(more);
+            next_page = after.filter(|p| *p > page && !stop);
         }
         Some(Fetched::Fresh {
             body,
@@ -807,9 +783,9 @@ impl Poller {
         })
     }
 
-    /// Reads `path` again without `If-None-Match`, within the cycle's cap; with the cap
-    /// spent, marks it to be read so next cycle and returns `None`.
-    async fn refetch<T: serde::de::DeserializeOwned>(
+    /// `paged` without `If-None-Match` on its first page, within the cycle's cap; a `304`
+    /// (none is expected) gives `None`.
+    async fn refetch<T: Pages>(
         &self,
         st: &mut PollState,
         run: &mut Run,
@@ -818,7 +794,10 @@ impl Poller {
         path: &str,
     ) -> Option<Fetched<T>> {
         st.fresh_next.insert(fresh_key(repo, path));
-        match self.request::<T>(st, run, repo, projects, path).await? {
+        match self
+            .paged::<T>(st, run, repo, projects, path, &|_| false)
+            .await?
+        {
             Fetched::NotModified => None,
             fresh => Some(fresh),
         }
@@ -850,7 +829,8 @@ impl Poller {
             return None;
         }
         run.report.requests += 1;
-        let got = if st.fresh_next.remove(&fresh_key(repo, path)) {
+        let pending = st.fresh_next.remove(&fresh_key(repo, path));
+        let got = if pending || run.fresh_repos.contains(&repo.to_string()) {
             self.client.get_fresh::<T>(repo, path).await
         } else {
             self.client.get::<T>(repo, path).await
@@ -965,8 +945,42 @@ fn split<T>(got: Option<Fetched<T>>) -> (Option<T>, Option<(String, String)>) {
     }
 }
 
-/// Reviews per page (GitHub's most).
-const REVIEW_PAGE: usize = 100;
+/// Entries per page on every list read but the PR list (GitHub's most).
+const PAGE: usize = 100;
+
+/// A paged GitHub response: its entries, and how a further page joins it.
+trait Pages: serde::de::DeserializeOwned + Send {
+    fn entries(&self) -> usize;
+    fn append(&mut self, more: Self);
+}
+
+impl<T: serde::de::DeserializeOwned + Send> Pages for Vec<T> {
+    fn entries(&self) -> usize {
+        self.len()
+    }
+    fn append(&mut self, more: Self) {
+        self.extend(more);
+    }
+}
+
+impl Pages for CheckRuns {
+    fn entries(&self) -> usize {
+        self.check_runs.len()
+    }
+    fn append(&mut self, more: Self) {
+        self.check_runs.extend(more.check_runs);
+    }
+}
+
+/// The combined `state` covers every context; only the list of statuses is paged.
+impl Pages for CombinedStatus {
+    fn entries(&self) -> usize {
+        self.statuses.len()
+    }
+    fn append(&mut self, more: Self) {
+        self.statuses.extend(more.statuses);
+    }
+}
 
 /// The reads `PollState::reads_applied` tracks.
 const READ_REVIEWS: &str = "reviews";
@@ -977,15 +991,19 @@ fn applied_key(pr: &str, read: &str) -> String {
 }
 
 fn reviews_path(n: i64) -> String {
-    format!("/pulls/{n}/reviews?per_page={REVIEW_PAGE}")
+    format!("/pulls/{n}/reviews?per_page={PAGE}")
+}
+
+fn comments_path(n: i64) -> String {
+    format!("/pulls/{n}/comments?sort=created&direction=desc&per_page={PAGE}")
 }
 
 fn checks_path(sha: &str) -> String {
-    format!("/commits/{sha}/check-runs?per_page=100")
+    format!("/commits/{sha}/check-runs?per_page={PAGE}")
 }
 
 fn status_path(sha: &str) -> String {
-    format!("/commits/{sha}/status")
+    format!("/commits/{sha}/status?per_page={PAGE}")
 }
 
 /// A linked PR's identity for `PollState::ci_applied`.

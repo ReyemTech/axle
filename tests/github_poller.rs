@@ -35,7 +35,7 @@ fn checks_path(sha: &str) -> String {
     format!("/repos/acme/web/commits/{sha}/check-runs?per_page=100")
 }
 fn status_path(sha: &str) -> String {
-    format!("/repos/acme/web/commits/{sha}/status")
+    format!("/repos/acme/web/commits/{sha}/status?per_page=100")
 }
 fn reviews_path(n: i64) -> String {
     format!("/repos/acme/web/pulls/{n}/reviews?per_page=100")
@@ -680,7 +680,7 @@ async fn not_found_marks_no_access() {
 async fn nudge_puts_the_repo_first() {
     let f = fx_with(
         "t0k",
-        &[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", "1")],
+        &[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", "2")],
         &[DeliveryStage::InPr, DeliveryStage::Merged],
     )
     .await;
@@ -690,7 +690,7 @@ async fn nudge_puts_the_repo_first() {
         .handle()
         .nudge(axle::delivery::links::RepoRef::parse("acme/web").unwrap());
     let report = f.poller.cycle().await;
-    assert_eq!(report.requests, 1);
+    assert_eq!(report.requests, 2);
 }
 
 #[tokio::test]
@@ -1230,4 +1230,157 @@ async fn check_runs_follow_pagination() {
     let pr = f.store.task_pr(t.id).await.unwrap().unwrap();
     assert_eq!(pr.ci_state, CiState::Failing, "a failure on page 2 counts");
     assert_eq!(pr.ci_failing, vec!["matrix-42".to_string()]);
+}
+
+/// Review comments `ids`, newest first, as GitHub lists them with `direction=desc`.
+fn review_comments(ids: impl Iterator<Item = i64>) -> Value {
+    json!(
+        ids.map(
+            |id| json!({ "id": id, "user": {"login": "bob"}, "body": format!("c{id}"),
+                          "path": "src/a.rs", "line": 1 })
+        )
+        .collect::<Vec<_>>()
+    )
+}
+
+#[tokio::test]
+async fn review_comments_page_back_to_the_cursor() {
+    let f = fx_with(
+        "t0k",
+        &[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", "6")],
+        &[DeliveryStage::InPr, DeliveryStage::Merged],
+    )
+    .await;
+    let t = f.delivering(12).await;
+    f.quiet(12, "aa1");
+    f.stub.get(
+        &comments_path(12),
+        vec![StubResponse::ok(review_comments([1].into_iter()))],
+    );
+    f.poller.cycle().await;
+    f.clock.advance(time::Duration::minutes(2));
+    f.poller.cycle().await;
+    assert_eq!(
+        f.store
+            .task_pr(t.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .review_comment_cursor,
+        1
+    );
+
+    // 150 new comments arrive: page 1 holds the newest 100, page 2 the rest and the old one.
+    let next = "<https://api.github.com/repositories/1/pulls/12/comments?page=2>; rel=\"next\"";
+    f.stub.get(
+        &comments_path(12),
+        vec![StubResponse::ok(review_comments((52..=151).rev())).header("link", next)],
+    );
+    f.stub.get(
+        &format!("{}&page=2", comments_path(12)),
+        vec![StubResponse::ok(review_comments((1..=51).rev()))],
+    );
+    // A cap that leaves no room for page 2 keeps the cursor where it is.
+    let mut cursors = Vec::new();
+    for _ in 0..4 {
+        f.clock.advance(time::Duration::minutes(2));
+        let report = f.poller.cycle().await;
+        assert!(report.requests <= 6, "{report:?}");
+        cursors.push(
+            f.store
+                .task_pr(t.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .review_comment_cursor,
+        );
+    }
+    assert!(
+        cursors.iter().all(|c| *c == 1 || *c == 151),
+        "the cursor never moves past unread comments: {cursors:?}"
+    );
+    assert_eq!(*cursors.last().unwrap(), 151, "{cursors:?}");
+    assert!(
+        f.stub
+            .paths()
+            .contains(&format!("{}&page=2", comments_path(12)))
+    );
+}
+
+#[tokio::test]
+async fn combined_status_follows_pagination() {
+    let f = fx(&[DeliveryStage::InPr, DeliveryStage::Merged]).await;
+    let t = f.delivering(12).await;
+    f.quiet(12, "aa1");
+    let ok: Vec<Value> = (0..100)
+        .map(|i| json!({ "context": format!("ci/{i}"), "state": "success" }))
+        .collect();
+    let next = "<https://api.github.com/repositories/1/commits/aa1/status?per_page=100&page=2>; \
+                rel=\"next\"";
+    f.stub.get(
+        &status_path("aa1"),
+        vec![StubResponse::ok(json!({ "state": "failure", "statuses": ok })).header("link", next)],
+    );
+    f.stub.get(
+        &format!("{}&page=2", status_path("aa1")),
+        vec![StubResponse::ok(json!({ "state": "failure",
+            "statuses": [{ "context": "ci/deploy-check", "state": "failure" }] }))],
+    );
+    f.poller.cycle().await;
+    let pr = f.store.task_pr(t.id).await.unwrap().unwrap();
+    assert_eq!(pr.ci_state, CiState::Failing);
+    assert_eq!(pr.ci_failing, vec!["ci/deploy-check".to_string()]);
+}
+
+#[tokio::test]
+async fn candidates_come_back_after_a_restart() {
+    let f = fx(&[DeliveryStage::InPr, DeliveryStage::Merged]).await;
+    let t = f.claimed("rate limit").await;
+    let sid = short_id(t.id);
+    f.stub.get(
+        LIST,
+        vec![
+            StubResponse::ok(json!([
+                pull(41, &format!("feat/{sid}"), "aa1", None),
+                pull(42, &format!("fix/{sid}"), "bb2", None)
+            ]))
+            .etag("\"l1\"")
+            .conditional(),
+        ],
+    );
+    f.poller.cycle().await;
+    assert_eq!(f.poller.handle().candidates(t.id).len(), 2);
+
+    // A restart: a new server state and poller over the same database (ETags kept).
+    let state = AppState::new(f.store.clone(), f.clock.clone(), (*f.state.config).clone());
+    let client = GithubClient::new(
+        f.stub.url.clone(),
+        Arc::new(StaticToken(Some(SecretToken::new("t0k".into())))),
+        f.store.clone(),
+        f.clock.clone(),
+    );
+    let poller = Poller::new(&state, client, Arc::new(|_| {}));
+    assert!(poller.handle().candidates(t.id).is_empty());
+    f.stub.clear();
+    poller.cycle().await;
+    assert_eq!(
+        poller.handle().candidates(t.id).len(),
+        2,
+        "the list is read in full once after a restart"
+    );
+
+    // Recheck now reads the list unconditionally, even with the candidates in hand.
+    f.stub.clear();
+    f.clock.advance(time::Duration::minutes(2));
+    poller
+        .handle()
+        .nudge(axle::delivery::links::RepoRef::parse("acme/web").unwrap());
+    poller.cycle().await;
+    let list = f
+        .stub
+        .requests()
+        .into_iter()
+        .find(|r| r.path_and_query == LIST)
+        .expect("the list is read");
+    assert_eq!(list.if_none_match, None, "a recheck is unconditional");
 }

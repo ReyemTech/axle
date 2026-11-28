@@ -22,6 +22,9 @@ pub const DEFAULT_POLL_SECS: u64 = 90;
 pub const MIN_POLL_SECS: u64 = 30;
 /// `AXL_GITHUB_MAX_REQUESTS_PER_CYCLE` default, which is also the highest value allowed.
 pub const MAX_REQUESTS_CEILING: u32 = 100;
+/// The lowest `AXL_GITHUB_MAX_REQUESTS_PER_CYCLE`: one CI read (check runs and combined
+/// status, planned together), which a lower ceiling could never fit.
+pub const MIN_REQUESTS_PER_CYCLE: u32 = 2;
 
 /// The GitHub source's settings (`ServerConfig.github`).
 #[derive(Debug, Clone)]
@@ -64,7 +67,7 @@ impl GithubConfig {
         let max_requests = match get("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE") {
             None => MAX_REQUESTS_CEILING,
             Some(raw) => match raw.trim().parse::<u32>() {
-                Ok(n) if (1..=MAX_REQUESTS_CEILING).contains(&n) => n,
+                Ok(n) if (MIN_REQUESTS_PER_CYCLE..=MAX_REQUESTS_CEILING).contains(&n) => n,
                 _ => return Err(ConfigError::GithubMaxRequests(raw)),
             },
         };
@@ -149,12 +152,26 @@ mod tests {
 
     #[test]
     fn github_max_requests_range() {
-        for bad in ["0", "101", "-1", "x"] {
+        for bad in ["0", "1", "101", "-1", "x"] {
             let e = cfg(&[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", bad)]).unwrap_err();
             assert!(e.to_string().contains("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE"));
         }
         let c = cfg(&[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", "25")]).unwrap();
         assert_eq!(c.max_requests, 25);
+    }
+
+    #[test]
+    fn github_max_requests_fits_one_ci_read() {
+        // CI is two requests (check runs and combined status); a ceiling of one never fits.
+        let e = cfg(&[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", "1")]).unwrap_err();
+        let words = e.to_string();
+        assert!(
+            words.contains("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE"),
+            "{words}"
+        );
+        assert!(words.contains("2 to 100"), "{words}");
+        let c = cfg(&[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", "2")]).unwrap();
+        assert_eq!(c.max_requests, 2);
     }
 
     #[test]

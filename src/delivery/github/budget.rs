@@ -103,7 +103,7 @@ impl WorkKind {
     /// The requests the work makes.
     pub fn cost(&self) -> u32 {
         match self {
-            WorkKind::Ci(_) => 2,
+            WorkKind::Ci(_) => super::MIN_REQUESTS_PER_CYCLE,
             _ => 1,
         }
     }

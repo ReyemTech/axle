@@ -24,7 +24,7 @@ variables.
 | `AXL_PRICES_FILE` | unset | A TOML file of API prices merged over the built-in table (see [Prices](#prices)). A file that cannot be read or parsed stops the server at start. Blank means unset. |
 | `AXL_GITHUB_TOKEN` | unset | A read-only, fine-grained GitHub token for the [GitHub delivery source](delivery.md#github). Unset or blank: the source is off, and projects with delivery stages show "GitHub token missing". It is never logged, returned or shown. A new token needs a restart. |
 | `AXL_GITHUB_POLL_SECS` | `90` | Seconds between GitHub poll cycles. At least `30`. |
-| `AXL_GITHUB_MAX_REQUESTS_PER_CYCLE` | `100` | The most GitHub requests one cycle makes, `1` to `100`. The poller also stays under a tenth of GitHub's last reported remaining budget; this only lowers the ceiling. |
+| `AXL_GITHUB_MAX_REQUESTS_PER_CYCLE` | `100` | The most GitHub requests one cycle makes, `2` to `100` (one CI read is two requests, so a lower value would never read CI; startup refuses it). The poller also stays under a tenth of GitHub's last reported remaining budget; this only lowers the ceiling. |
 | `AXL_GITHUB_API_URL` | `https://api.github.com` | The GitHub API base. Must be `https://`, except for a loopback host (a test stub). The token is sent only here. |
 
 Invalid values stop the server at start with a message naming the variable, for example

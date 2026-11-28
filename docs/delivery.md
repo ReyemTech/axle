@@ -186,8 +186,13 @@ Every request is conditional (`If-None-Match` with the stored ETag); a `304` cha
 and does not count against GitHub's rate limit. A `304` is trusted only when the task's PR link already
 holds that result: until then the read goes out unconditionally. So a PR linked again
 after an unlink is read in full, CI is read in full for a second PR on the same commit or
-a push back to an earlier commit, and everything is read in full once after a server
-restart. Check runs, like reviews, are read page by page past 100. One cycle makes at most a tenth of GitHub's
+a push back to an earlier commit, and everything (the PR list, which rebuilds the
+fallback candidates, included) is read in full once after a server restart. **Recheck
+now** reads the repository unconditionally. Reviews, review comments, check runs and
+commit statuses are read page by page past 100; review comments (newest first) only back
+to the newest one already posted, and nothing is posted until every newer page is read.
+The PR list is the one read kept to its first page (the 50 most recently updated PRs):
+every linked PR is also read on its own. One cycle makes at most a tenth of GitHub's
 last reported remaining budget, never more than `AXL_GITHUB_MAX_REQUESTS_PER_CYCLE`, and
 every request counts, further review pages and CI re-reads included; a request the cap
 leaves no room for is not sent, and its work goes first next cycle. Both steps' work is
