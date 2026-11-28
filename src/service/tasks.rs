@@ -1697,11 +1697,10 @@ impl TaskService {
             kind: MessageKind::System,
             options: Vec::new(),
         };
-        if let Err(e) = self.store.insert_message(&message, token).await {
-            eprintln!("axl: failed to notify parent task {}: {e}", parent.id);
-            return;
+        match self.store.insert_message(&message, token).await {
+            Ok(stored) => self.message_created(&stored).await,
+            Err(e) => eprintln!("axl: failed to notify parent task {}: {e}", parent.id),
         }
-        self.message_created(&message).await;
     }
 
     fn claim_request(&self, caller: &Resolved) -> ClaimRequest {

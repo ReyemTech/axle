@@ -237,13 +237,15 @@ impl MessageService {
             kind: crate::domain::MessageKind::Message,
             options,
         };
-        if archive_original {
+        // Publish and return the message as stored: an adoption that committed after `place`
+        // resolved the recipient has the store redirect it to the survivor.
+        let message = if archive_original {
             self.store
                 .insert_human_reply(&message, self.clock.now())
-                .await?;
+                .await?
         } else {
-            self.store.insert_message(&message, token).await?;
-        }
+            self.store.insert_message(&message, token).await?
+        };
         if let Some(bus) = &self.events {
             bus.emit(Event::MessageCreated {
                 id: message.id,

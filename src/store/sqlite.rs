@@ -770,8 +770,9 @@ async fn insert_message(
     conn: &mut SqliteConnection,
     m: &Message,
     token: Option<TokenId>,
-) -> StoreResult<()> {
-    let m = &live_message(&mut *conn, m).await?;
+) -> StoreResult<Message> {
+    let live = live_message(&mut *conn, m).await?;
+    let m = &live;
     let (from_agent, from_session) = m.from.ids();
     let (to_kind, to_id) = m.to.columns();
     sqlx::query(
@@ -808,7 +809,7 @@ async fn insert_message(
         .execute(&mut *conn)
         .await?;
     }
-    Ok(())
+    Ok(live)
 }
 
 /// `(agent, session)` bind values of a recipient.
@@ -2567,16 +2568,24 @@ impl Store for SqliteStore {
         Ok(live.len() as u64)
     }
 
-    async fn insert_message(&self, message: &Message, token: Option<TokenId>) -> StoreResult<()> {
+    async fn insert_message(
+        &self,
+        message: &Message,
+        token: Option<TokenId>,
+    ) -> StoreResult<Message> {
         let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
-        insert_message(&mut tx, message, token).await?;
+        let stored = insert_message(&mut tx, message, token).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(stored)
     }
 
-    async fn insert_human_reply(&self, message: &Message, now: OffsetDateTime) -> StoreResult<()> {
+    async fn insert_human_reply(
+        &self,
+        message: &Message,
+        now: OffsetDateTime,
+    ) -> StoreResult<Message> {
         let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
-        insert_message(&mut tx, message, None).await?;
+        let stored = insert_message(&mut tx, message, None).await?;
         if let Some(original) = message.reply_to {
             sqlx::query(
                 "UPDATE message_recipients
@@ -2591,7 +2600,7 @@ impl Store for SqliteStore {
             .await?;
         }
         tx.commit().await?;
-        Ok(())
+        Ok(stored)
     }
 
     async fn get_message(&self, id: MessageId) -> StoreResult<Option<Message>> {

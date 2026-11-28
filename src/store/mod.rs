@@ -352,11 +352,22 @@ pub trait Store: Send + Sync {
     // ---- messages ----
 
     /// Inserts the message and, for agent-, session- and human-addressed messages, its
-    /// recipient row. Project and task messages get recipient rows when read.
-    async fn insert_message(&self, message: &Message, token: Option<TokenId>) -> StoreResult<()>;
+    /// recipient row. Project and task messages get recipient rows when read. Returns the
+    /// message as stored: an id retired by an adoption that committed after the caller
+    /// resolved it is the survivor's, so events published from it reach the live recipient.
+    async fn insert_message(
+        &self,
+        message: &Message,
+        token: Option<TokenId>,
+    ) -> StoreResult<Message>;
     /// Inserts the human's reply `message` and, in the same transaction, archives (acks) the
-    /// human's copy of the message it answers (`message.reply_to`).
-    async fn insert_human_reply(&self, message: &Message, now: OffsetDateTime) -> StoreResult<()>;
+    /// human's copy of the message it answers (`message.reply_to`). Returns the message as
+    /// stored, as `insert_message` does.
+    async fn insert_human_reply(
+        &self,
+        message: &Message,
+        now: OffsetDateTime,
+    ) -> StoreResult<Message>;
     async fn get_message(&self, id: MessageId) -> StoreResult<Option<Message>>;
     /// The recipient's unacked messages matching `filter`, oldest first. In one write
     /// transaction: first gives the recipient a row for every project / task message now

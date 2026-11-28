@@ -741,8 +741,13 @@ store_matrix!(
             kind: axle::domain::MessageKind::Message,
             options: Vec::new(),
         };
-        env.store.insert_message(&m, None).await.unwrap();
+        let returned = env.store.insert_message(&m, None).await.unwrap();
         let stored = env.store.get_message(m.id).await.unwrap().unwrap();
+        // The insert hands back the message as stored, so the service publishes its event
+        // with the survivor's ids, not the retired ones it was given.
+        assert_eq!(returned.project_id, Some(target));
+        assert_eq!(returned.to, stored.to);
+        assert_eq!(returned.from, stored.from);
         assert_eq!(stored.project_id, Some(target));
         assert_eq!(stored.to, Address::Project(target));
         assert_eq!(stored.from, Actor::Agent(twin.agent.id, a.session.id));
@@ -753,7 +758,8 @@ store_matrix!(
             body: "late direct".into(),
             ..m.clone()
         };
-        env.store.insert_message(&to_agent, None).await.unwrap();
+        let returned = env.store.insert_message(&to_agent, None).await.unwrap();
+        assert_eq!(returned.to, Address::Agent(twin.agent.id));
         let stored = env.store.get_message(to_agent.id).await.unwrap().unwrap();
         assert_eq!(stored.to, Address::Agent(twin.agent.id));
         let mail = env.inbox_bodies(&twin).await;
