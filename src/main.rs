@@ -42,7 +42,8 @@ enum Command {
     /// Always exits 0 (fail-open); problems are one line on stderr. Codex's commands add
     /// `--harness codex`.
     Hook {
-        /// session-start | user-prompt-submit | post-tool-use | stop | session-end | notification (anything
+        /// session-start | user-prompt-submit | post-tool-use | stop | session-end | notification |
+        /// pre-compact (anything
         /// else is ignored)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -307,17 +308,21 @@ async fn main() -> ExitCode {
 async fn hook(event: axle::hook::Event, harness: axle::hook::Harness) {
     use std::io::{Read, Write};
     let work = async move {
-        // SessionStart needs nothing from its input, so it never waits on stdin.
+        let read = tokio::task::spawn_blocking(|| {
+            let mut buf = String::new();
+            let _ = std::io::stdin().take(1 << 20).read_to_string(&mut buf);
+            buf
+        });
+        // SessionStart must still print the rules, so it waits on stdin (for `source` and
+        // `cwd`) only briefly; without them it is a fresh start.
         let stdin = if event == axle::hook::Event::SessionStart {
-            String::new()
+            tokio::time::timeout(axle::hook::START_STDIN, read)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default()
         } else {
-            tokio::task::spawn_blocking(|| {
-                let mut buf = String::new();
-                let _ = std::io::stdin().take(1 << 20).read_to_string(&mut buf);
-                buf
-            })
-            .await
-            .unwrap_or_default()
+            read.await.unwrap_or_default()
         };
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
         let env = |k: &str| std::env::var(k).ok();

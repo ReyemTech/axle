@@ -14,7 +14,7 @@ use crate::delivery::links::{PrUrl, parse_pr_url};
 use crate::domain::{
     Actor, Address, AgentId, Eligibility, Importance, LinkKind, Message, MessageId, MessageKind,
     PlanState, PrLinkedBy, ProjectId, RequestState, SessionId, Task, TaskEvent, TaskEventKind,
-    TaskId, TaskLink, TaskStatus, TokenId, WaitingOn, WakeTrigger,
+    TaskId, TaskLink, TaskStatus, TokenId, WaitingOn, WakeTrigger, Workspace,
 };
 use crate::events::{Event, EventBus};
 use crate::service::announce::Notifier;
@@ -29,11 +29,100 @@ use crate::store::{
     InsertParentRequest, LeaseUpdate, LinkOutcome, LinkPrRequest, LinkedTransition, MoveRequest,
     Moved, NewTaskPr, ParentInserted, RelateRequest, Related, RequestAdmission, RequestInsert,
     Store, StoreError, TaskFilter, TaskInsert, TransitionRequest, Transitioned, UnblockRule,
-    claim_event,
+    WorkspaceWrite, claim_event,
 };
 
 /// The most links one task may have (both directions count).
 pub const MAX_LINKS: u32 = 20;
+
+/// Most characters in a workspace path and in a branch name.
+pub const WORKSPACE_PATH_MAX: usize = 1024;
+pub const WORKSPACE_BRANCH_MAX: usize = 255;
+/// The punctuation a workspace branch may hold besides letters and digits.
+const BRANCH_PUNCTUATION: &str = "/._-+@#=,%";
+
+/// Where a task's work lives, as a session reports it or `task_update` sets it: an absolute
+/// path (the repo checkout or worktree root) and, in a git checkout, the branch. The host is
+/// always the reporting agent's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceInput {
+    pub path: String,
+    pub branch: Option<String>,
+}
+
+impl WorkspaceInput {
+    /// Checks and trims a reported workspace: the path absolute, at most
+    /// `WORKSPACE_PATH_MAX` characters, with no control or invisible formatting characters;
+    /// the branch (blank is none) at most `WORKSPACE_BRANCH_MAX` characters of letters,
+    /// digits and `BRANCH_PUNCTUATION`, shaped like a git branch name (no leading `-`, `/`
+    /// or `.`, no trailing `/` or `.`, no `..` or `//`).
+    pub fn new(path: &str, branch: Option<&str>) -> Result<Self, TaskError> {
+        let bad = |field, reason| Err(TaskError::InvalidField { field, reason });
+        let path = path.trim();
+        if !path.starts_with('/') {
+            return bad("workspace path", "must be an absolute path");
+        }
+        if path.chars().count() > WORKSPACE_PATH_MAX {
+            return bad("workspace path", "is longer than 1024 characters");
+        }
+        if path
+            .chars()
+            .any(|c| c.is_control() || crate::mcp::invisible(c))
+        {
+            return bad("workspace path", "contains a control character");
+        }
+        let branch = branch.map(str::trim).filter(|b| !b.is_empty());
+        if let Some(b) = branch {
+            if b.chars().count() > WORKSPACE_BRANCH_MAX {
+                return bad("workspace branch", "is longer than 255 characters");
+            }
+            if !b
+                .chars()
+                .all(|c| c.is_alphanumeric() || BRANCH_PUNCTUATION.contains(c))
+            {
+                return bad(
+                    "workspace branch",
+                    "may only hold letters, digits and / . _ - + @ # = , %",
+                );
+            }
+            if b.starts_with(['-', '/', '.'])
+                || b.ends_with(['/', '.'])
+                || b.contains("..")
+                || b.contains("//")
+            {
+                return bad("workspace branch", "is not a git branch name");
+            }
+        }
+        Ok(Self {
+            path: path.to_string(),
+            branch: branch.map(str::to_string),
+        })
+    }
+}
+
+/// What resuming did to one held task's lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeLease {
+    /// The lease runs until this time.
+    Renewed(time::OffsetDateTime),
+    /// The plan waits on the human; no lease runs.
+    Waiting,
+    /// `blocked` or `review`: these hold no lease.
+    NotLeased,
+    /// The lease had expired and could not be renewed.
+    Expired,
+}
+
+impl ResumeLease {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ResumeLease::Renewed(_) => "renewed",
+            ResumeLease::Waiting => "waiting",
+            ResumeLease::NotLeased => "none",
+            ResumeLease::Expired => "expired",
+        }
+    }
+}
 
 /// Most characters in a block's "what unblocks it" and in an external `waiting_on`.
 pub const UNBLOCK_MAX: usize = 500;
@@ -1458,6 +1547,8 @@ impl TaskService {
         }
         check_body(&plan)?;
         let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
+        // A plan that offers lettered options gets them as quick replies on its card.
+        let options = crate::service::messages::plan_options(&plan);
         let message = Message {
             id: MessageId::new(),
             project_id: Some(task.project_id),
@@ -1470,7 +1561,7 @@ impl TaskService {
             reply_to: None,
             created_at: self.clock.now(),
             kind: MessageKind::Plan,
-            options: Vec::new(),
+            options,
         };
         let done = self
             .guarded(
@@ -1502,13 +1593,31 @@ impl TaskService {
     /// with a fresh lease, and a system message tells the owner's session to go ahead. Refused
     /// with `PlanChanged` when a newer plan has been submitted since.
     pub async fn approve_plan(&self, id: TaskId, plan: MessageId) -> Result<Task, TaskError> {
+        self.approve_plan_with(id, plan, None).await
+    }
+
+    /// `approve_plan`, recording the human's `choice` (a quick reply to the plan's options,
+    /// with any note) as the approval's note and telling the owner which it was.
+    pub async fn approve_plan_with(
+        &self,
+        id: TaskId,
+        plan: MessageId,
+        choice: Option<&str>,
+    ) -> Result<Task, TaskError> {
+        let choice = choice.map(str::trim).filter(|c| !c.is_empty());
+        if let Some(c) = choice {
+            check_body(c)?;
+        }
         let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
         let until = self.clock.now() + task.lease_ttl.unwrap_or(self.lease_ttl);
-        let body = format!(
+        let mut body = format!(
             "The human approved your plan for \"{}\". The task is claimed by you now: go ahead \
              with the work as planned.",
             task.title
         );
+        if let Some(c) = choice {
+            body.push_str(&format!("\n\nTheir choice: {c}"));
+        }
         let task = self
             .decide_plan(
                 &task,
@@ -1516,7 +1625,7 @@ impl TaskService {
                 PlanState::Approved,
                 LeaseUpdate::Set(until),
                 TaskEventKind::PlanApproved,
-                None,
+                choice.map(str::to_string),
                 plan,
                 ("plan approved", body, MessageKind::System),
             )
@@ -2465,6 +2574,132 @@ impl TaskService {
             .store
             .extend_session_leases(session, now, self.lease_ttl)
             .await?)
+    }
+
+    /// Records the caller's workspace on every task its session holds (automatic capture, on
+    /// `task_claim`, `task_post`, `task_complete`, the PreCompact hook and resuming). A value
+    /// set with `task_update` for the same owner and a different path is kept. Returns how
+    /// many tasks changed.
+    pub async fn capture_workspace(
+        &self,
+        caller: &Resolved,
+        ws: &WorkspaceInput,
+    ) -> Result<usize, TaskError> {
+        let changed = self
+            .store
+            .record_workspace(&self.workspace_write(caller, ws, None))
+            .await?;
+        for t in &changed {
+            self.changed(t, TaskEventKind::Workspace).await;
+        }
+        Ok(changed.len())
+    }
+
+    /// Sets a task's workspace explicitly (`task_update workspace`), for its creator or the
+    /// session holding it. It then wins over automatic capture from a different path until
+    /// the task's owner changes. Setting the value it already has is a no-op.
+    pub async fn set_workspace(
+        &self,
+        caller: &Resolved,
+        id: TaskId,
+        ws: &WorkspaceInput,
+    ) -> Result<Task, TaskError> {
+        let changed = self
+            .store
+            .record_workspace(&self.workspace_write(caller, ws, Some(id)))
+            .await?;
+        if let Some(task) = changed.into_iter().next() {
+            self.changed(&task, TaskEventKind::Workspace).await;
+            return Ok(task);
+        }
+        let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
+        if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
+            return Err(TaskError::Closed(task.status));
+        }
+        let creator = task.created_by.ids().0 == Some(caller.agent.id);
+        let holder =
+            task.owner_session_id == Some(caller.session.id) && HELD.contains(&task.status);
+        if creator || holder {
+            // Allowed, and the value was already this one.
+            return Ok(task);
+        }
+        Err(
+            if self.store.session_held_task(id, caller.session.id).await? {
+                TaskError::LeaseLost
+            } else {
+                TaskError::NotOwner
+            },
+        )
+    }
+
+    /// The task's recorded workspace.
+    pub async fn workspace(&self, id: TaskId) -> Result<Option<Workspace>, TaskError> {
+        Ok(self.store.task_workspace(id).await?)
+    }
+
+    fn workspace_write<'a>(
+        &self,
+        caller: &'a Resolved,
+        ws: &'a WorkspaceInput,
+        explicit: Option<TaskId>,
+    ) -> WorkspaceWrite<'a> {
+        WorkspaceWrite {
+            session: caller.session.id,
+            actor: actor_of(caller),
+            host: &caller.agent.host,
+            path: &ws.path,
+            branch: ws.branch.as_deref(),
+            now: self.clock.now(),
+            token: Some(caller.session.token_id),
+            explicit: explicit.map(|t| (t, caller.agent.id)),
+        }
+    }
+
+    /// Resuming after a compaction, a cleared context or a restart: renews the leases of
+    /// `held` (tasks the caller's session holds). Live leases are extended like a heartbeat
+    /// (whatever the idle cap says: the session is active again). A lease that has already
+    /// expired is renewed explicitly, guarded on the session still owning the task, so a task
+    /// another agent has claimed since is never taken back; one that cannot be renewed is
+    /// reported `Expired`.
+    pub async fn renew_for_resume(
+        &self,
+        caller: &Resolved,
+        held: &[Task],
+    ) -> Result<Vec<(Task, ResumeLease)>, TaskError> {
+        let now = self.clock.now();
+        self.store
+            .extend_session_leases(caller.session.id, now, self.lease_ttl)
+            .await?;
+        let mut out = Vec::with_capacity(held.len());
+        for t in held {
+            let current = self
+                .store
+                .get_task(t.id)
+                .await?
+                .unwrap_or_else(|| t.clone());
+            let lease = match current.status {
+                TaskStatus::Planning if current.plan_state == PlanState::Submitted => {
+                    ResumeLease::Waiting
+                }
+                TaskStatus::Claimed | TaskStatus::Planning
+                    if current.owner_session_id == Some(caller.session.id) =>
+                {
+                    match current.lease_expires_at {
+                        Some(until) if until >= now => ResumeLease::Renewed(until),
+                        _ => match self.renew(caller, current.id).await {
+                            Ok(renewed) => {
+                                ResumeLease::Renewed(renewed.lease_expires_at.unwrap_or(now))
+                            }
+                            Err(_) => ResumeLease::Expired,
+                        },
+                    }
+                }
+                TaskStatus::Blocked | TaskStatus::Review => ResumeLease::NotLeased,
+                _ => ResumeLease::Expired,
+            };
+            out.push((current, lease));
+        }
+        Ok(out)
     }
 
     pub async fn get(&self, id: TaskId) -> Result<TaskDetail, TaskError> {

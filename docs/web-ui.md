@@ -181,7 +181,12 @@ oldest first. It appears only when it has items, and its length is the top bar's
 "need you" count. A card is one of:
 
 - **Approve plan**: a planning task whose plan was submitted, with **Approve plan** and
-  **Request changes** inline and a link to the full plan.
+  **Request changes** inline and a link to the full plan. When the plan offers lettered
+  options (`A)`, `B)`, … or `**A** —`, 2 to 4 of them), the card shows them as **Approve
+  with:** quick replies, with an optional note box: picking one approves the plan and sends
+  your choice (and note) to the agent as the approval note. `Cmd+Enter` in that note box
+  does nothing until you pick an option, and the server refuses an approval from it that
+  names none. Free text under **Request changes** still asks for changes.
 - **Blocked on you**: a blocked task whose agent said it waits on you. The card shows what
   would unblock it (else why it is blocked) and a reply box that posts your answer into the
   task's thread, where the agent reads it.
@@ -217,13 +222,17 @@ The task page shows, top to bottom:
   **Blocked on you** and has a reply box for the thread. A task waiting on another task is
   unblocked when that task is done; one waiting on a cancelled task says so, since it will
   never be unblocked that way.
-- **Plan awaiting your approval** (when there is one): the latest plan as written, **Approve
-  plan**, and **Request changes** with a required note. Earlier plans stay in the thread.
+- **Plan awaiting your approval** (when there is one): the latest plan as written, its
+  **Approve with:** quick replies when it offers lettered options, **Approve plan**, and
+  **Request changes** with a required note. Earlier plans stay in the thread.
 - **Lease**: who holds it and for how long, or why it does not expire. Below it, once
   agents have reported token usage on the task, a **Usage** line (tokens, API-equivalent
   cost, sessions) linking to the Usage page for that task, grouped by agent over all time
   (`range=all`, so older usage is not cut off by the default range); a parent adds *incl. subtasks* and
-  sums its descendants. No usage, no line.
+  sums its descendants. No usage, no line. Then, once known, a **Workspace** line: where
+  the task's work lives, as `host:path` and the git branch, whether the holding session
+  reported it or an agent set it with `task_update`, and when. It is display only and
+  agent-reported text.
 - **Delivery** (when the project has [stages](delivery.md) on, or a PR is linked): the
   short id, the linked PR as a chip (on the In PR row, or above the stages when In PR is
   off), and the stages with where the task is. **Link PR** takes

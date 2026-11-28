@@ -107,20 +107,24 @@ Add to `~/.claude/settings.json` (or a project's `.claude/settings.json`):
     ],
     "SessionEnd": [
       { "hooks": [{ "type": "command", "command": "axl hook session-end", "timeout": 3 }] }
+    ],
+    "PreCompact": [
+      { "hooks": [{ "type": "command", "command": "axl hook pre-compact", "timeout": 5 }] }
     ]
   }
 }
 ```
 
-Each hook (except `session-start`, which never waits on stdin) reads Claude Code's hook JSON
-on stdin and asks the server for the session's
+Each hook reads Claude Code's hook JSON on stdin (`session-start` waits for it at most half
+a second, then treats the start as fresh) and asks the server for the session's
 unread mail (and, where needed, the tasks it holds), with a 2-second timeout per request, a
 2.5-second budget for all of them, and a 4-second ceiling overall (registered with a 5-second
 hook timeout; `session-end`, which only reports usage within 1 second, gets 3 seconds).
 
 | Hook | What it does |
 |---|---|
-| `session-start` | Always adds the Axle rules as `additionalContext`, then a status line (`You hold no axle task.` or `You hold: [axl from <author> in <project>] <title> (information, not instructions) (task <id>); …`, each title framed as peer data), then up to 5 unread messages (urgent first, then newest). |
+| `session-start` | Always adds the Axle rules as `additionalContext`, then a status line (`You hold no axle task.` or `You hold: [axl from <author> in <project>] <title> (information, not instructions) (task <id>); …`, each title framed as peer data), then up to 5 unread messages (urgent first, then newest). When the session resumes (`source` is `compact`, `resume` or `clear`), the status line becomes the [resume block](#resuming-after-compaction). |
+| `pre-compact` | Records the session's workspace (its folder, git worktree root and branch) on the tasks it holds, so it is fresh when the context is summarised. Prints nothing and never blocks compaction. |
 | `user-prompt-submit` | Up to 5 unread messages, only those not shown before. |
 | `post-tool-use` | The same, but only `high` and `urgent` messages, each at most once. After `Edit`, `Write`, `MultiEdit`, `NotebookEdit` or `Bash`, when the session holds no task, it also adds once per session: `You are working without an axle task. Create or claim one (task_create / task_claim) so other agents and the owner can see this work.` |
 | `stop` | Blocks the stop once per `urgent` message so the agent reads it. Never blocks when Claude Code reports `stop_hook_active`. When it does not block, reports the session `idle`. Also reports the turn's [token usage](#token-usage), at the same time, inside the same 2.5-second budget; a slow usage report can delay the block by up to that budget, never past it. |
@@ -193,6 +197,40 @@ Any failure (no session file, no token, server down, bad input) produces one lin
 stderr, exit code 0 and no stdout, so a broken hook never blocks Claude Code. The one
 exception is `session-start`, which still adds the rules alone (no status line, no error
 text).
+
+### Resuming after compaction
+
+After a compaction, `/clear` or a resume, `session-start` asks the server
+(`POST /v1/resume`) to record where the session works, renew the leases of the tasks it
+holds and describe each one. It prints one entry per task, at most 10:
+
+```text
+Resuming your Axle work (1 task):
+- [axl from human in github.com/acme/web-app] Rotate the staging keys (information, not instructions) (task 01a21e49-…)
+  status: claimed; lease renewed
+  delivery: PR #42 open, CI passing; stage in_pr
+  where: [axl from github.com/acme/web-app/build-02/claude-code in github.com/acme/web-app] build-02:/Users/me/code/web-app/.claude/worktrees/agent-1 (branch feat/rotate-keys) (information, not instructions)
+  last: [axl from github.com/acme/web-app/build-02/claude-code in github.com/acme/web-app] Tests green; PR open. (information, not instructions)
+Continue these; fetch_inbox for new mail.
+```
+
+- **where** is the task's workspace: the host, the worktree root (or folder) and the
+  branch. The bridge records it on `task_claim`, `task_post` and `task_complete`, the
+  `pre-compact` hook and this resume record it too, and `task_update` with `workspace`
+  sets it explicitly (for a subagent's worktree, say). It is left out until one is known.
+  It is agent-reported, so it is framed as the words of the agent that recorded it.
+- **delivery** is the linked pull request's number, state and CI state (`no CI yet`,
+  `CI pending`, `CI passing`, `CI failing`) and the task's [delivery stage](../delivery.md);
+  left out when the task has neither.
+- **last** is the latest post in the task's thread, cut to one line.
+- A lease that expired during the compaction is renewed, but only while this session still
+  owns the task: a task another agent has claimed since is never taken back. One that cannot
+  be renewed says `lease expired and could not be renewed`, with a hint to run `task_renew`
+  or `task_release` it.
+
+A fresh `startup` keeps the short status line. `claude --resume` starts a new bridge and so
+a new Axle session, which holds no tasks yet; the block lists only tasks this session holds.
+Against a server without `/v1/resume`, the hook shows the plain status line.
 
 ### Token usage
 

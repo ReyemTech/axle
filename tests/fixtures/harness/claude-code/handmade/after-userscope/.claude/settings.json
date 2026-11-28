@@ -67,6 +67,17 @@
           }
         ]
       }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "{{AXL}} hook pre-compact",
+            "timeout": 5
+          }
+        ]
+      }
     ]
   }
 }

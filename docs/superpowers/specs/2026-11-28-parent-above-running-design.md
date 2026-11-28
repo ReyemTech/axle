@@ -21,8 +21,10 @@ of its own. All of these hold:
 - X has own work: a post (kind `message`) in X's thread by X's owning agent after that agent
   first claimed X, or a pull request linked to X (delivery's `task_prs` row, as
   `task_update { pr }` or a branch match writes it). Folded agents
-  resolve through `merged_into`. This branch has no workspace column, so that signal is not
-  used.
+  resolve through `merged_into`. Since resume-after-compaction landed, a workspace set with
+  `task_update` while X's current owner session held it (an explicit `task_workspaces` row
+  pinned to that session) counts too; automatic capture does not, as every claim records
+  one.
 
 Splitting a task right after claiming it, with no own work yet, gives a normal subtask: the
 coordinator flow "claim a parent, then add its subtasks" is unchanged.

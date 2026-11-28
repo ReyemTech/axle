@@ -12,6 +12,7 @@ pub mod project;
 pub mod session_file;
 pub mod sse;
 pub mod wake;
+pub mod workspace;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -73,6 +74,8 @@ pub struct Config {
     /// a token written after startup is picked up by the next retry.
     env_token: Option<String>,
     pub home: Option<PathBuf>,
+    /// The session's folder, where the workspace (`workspace::detect`) is looked up.
+    pub cwd: PathBuf,
 }
 
 impl Config {
@@ -106,6 +109,7 @@ impl Config {
                 .map_or(HEARTBEAT, Duration::from_millis),
             env_token: env.get("AXL_TOKEN").map(str::to_string),
             home: env.get("HOME").map(PathBuf::from),
+            cwd: cwd.to_path_buf(),
         }
     }
 
@@ -169,6 +173,10 @@ pub fn short_hostname() -> String {
 
 type Upstream = RunningService<RoleClient, ClientConfig>;
 
+/// The tools whose calls record a task's workspace: the bridge sends the workspace headers
+/// with them (reconnecting when the workspace changed since the connection was made).
+const WORKSPACE_TOOLS: [&str; 3] = ["task_claim", "task_post", "task_complete"];
+
 /// The stdio MCP server; cheap to clone.
 #[derive(Clone)]
 pub struct Bridge {
@@ -177,7 +185,8 @@ pub struct Bridge {
 
 struct Inner {
     config: Config,
-    upstream: Mutex<Option<Arc<Upstream>>>,
+    /// The live connection and the workspace its headers carry (`None`: none sent).
+    upstream: Mutex<Option<(Arc<Upstream>, Option<workspace::Detected>)>>,
     /// The last problem logged, so each distinct one is logged once.
     last_problem: StdMutex<Option<String>>,
     /// Where this harness's hooks record their last turn report (`<harness-pid>.turn`).
@@ -224,6 +233,26 @@ impl Bridge {
         }
     }
 
+    /// The identity headers plus, when given, the workspace headers (percent-encoded).
+    fn headers(&self, ws: Option<&workspace::Detected>) -> HashMap<HeaderName, HeaderValue> {
+        let mut headers = self.identity_headers();
+        if let Some(ws) = ws {
+            let mut put = |name: &'static str, value: &str| {
+                if let Ok(v) = HeaderValue::from_str(&workspace::encode(value)) {
+                    headers.insert(HeaderName::from_static(name), v);
+                }
+            };
+            put(workspace::CWD_HEADER, &ws.cwd);
+            if let Some(w) = &ws.worktree {
+                put(workspace::WORKTREE_HEADER, w);
+            }
+            if let Some(b) = &ws.branch {
+                put(workspace::BRANCH_HEADER, b);
+            }
+        }
+        headers
+    }
+
     fn identity_headers(&self) -> HashMap<HeaderName, HeaderValue> {
         let c = &self.inner.config;
         let mut headers = HashMap::new();
@@ -244,18 +273,33 @@ impl Bridge {
         headers
     }
 
-    /// The live MCP client to `/mcp`, connecting first if there is none.
-    async fn upstream(&self) -> Result<Arc<Upstream>, String> {
+    /// The live MCP client to `/mcp`, connecting first if there is none. With `ws`, the
+    /// connection must carry that workspace in its headers: one made with another (or none)
+    /// is replaced. Headers are fixed per connection, so a changed branch costs one
+    /// reconnect; the session stays the same (`X-Axl-Session`).
+    async fn upstream(&self, ws: Option<workspace::Detected>) -> Result<Arc<Upstream>, String> {
         let token = self.inner.config.token()?;
         let mut slot = self.inner.upstream.lock().await;
-        if let Some(c) = slot.as_ref().filter(|c| !c.is_closed()) {
+        if let Some((c, sent)) = slot.as_ref().filter(|(c, _)| !c.is_closed())
+            && (ws.is_none() || ws == *sent)
+        {
             return Ok(c.clone());
+        }
+        // Keep sending the last workspace on a plain reconnect.
+        let ws = ws.or_else(|| slot.as_ref().and_then(|(_, sent)| sent.clone()));
+        if let Some((old, _)) = slot.take() {
+            // Replaced, not failed: close the old session in the background.
+            tokio::spawn(async move {
+                if let Ok(old) = Arc::try_unwrap(old) {
+                    let _ = old.cancel().await;
+                }
+            });
         }
         let url = format!("{}/mcp", self.inner.config.server_url);
         let transport = StreamableHttpClientTransport::from_config(
             StreamableHttpClientTransportConfig::with_uri(url.as_str())
                 .auth_header(token)
-                .custom_headers(self.identity_headers()),
+                .custom_headers(self.headers(ws.as_ref())),
         );
         let client = ClientConfig::new(
             ClientCapabilities::default(),
@@ -266,14 +310,14 @@ impl Bridge {
             .map_err(|_| format!("server at {url} did not answer within 10 s"))?
             .map_err(|e| format!("cannot reach the server at {url}: {e}"))?;
         let connected = Arc::new(connected);
-        *slot = Some(connected.clone());
+        *slot = Some((connected.clone(), ws));
         Ok(connected)
     }
 
     /// Drops `client` as the cached connection (the next call reconnects).
     async fn discard(&self, client: &Arc<Upstream>) {
         let mut slot = self.inner.upstream.lock().await;
-        if slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, client)) {
+        if slot.as_ref().is_some_and(|(c, _)| Arc::ptr_eq(c, client)) {
             *slot = None;
         }
     }
@@ -281,7 +325,12 @@ impl Bridge {
     /// Forwards one call. `Err` (the server is unusable) only for transport failures and
     /// timeouts, which also drop the connection.
     async fn forward(&self, request: CallToolRequestParams) -> Result<CallToolResult, String> {
-        let client = self.upstream().await?;
+        let ws = if WORKSPACE_TOOLS.contains(&request.name.as_ref()) {
+            Some(workspace::detect(&self.inner.config.cwd).await)
+        } else {
+            None
+        };
+        let client = self.upstream(ws).await?;
         match tokio::time::timeout(CALL_TIMEOUT, client.call_tool(request)).await {
             Ok(Ok(result)) => Ok(result),
             // The server answered with a JSON-RPC error (an unknown tool, say): that is its
@@ -443,7 +492,7 @@ impl ServerHandler for Bridge {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let remote = match self.upstream().await {
+        let remote = match self.upstream(None).await {
             Ok(client) => match tokio::time::timeout(CALL_TIMEOUT, client.list_all_tools()).await {
                 Ok(Ok(tools)) => Some(tools),
                 _ => {

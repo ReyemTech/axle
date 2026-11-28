@@ -21,7 +21,7 @@ use crate::domain::{
     MessageKind, PlanState, PrLinkedBy, Project, ProjectDelivery, ProjectId, ProjectWakeSettings,
     ServerSettings, Session, SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskLink, TaskPr,
     TaskStageRow, TaskStatus, TokenId, TokenInfo, TurnState, UsageId, WaitingOn, WakeAttempt,
-    WakeChannel, WakeKind, WakeOutcome, WakeTrigger,
+    WakeChannel, WakeKind, WakeOutcome, WakeTrigger, Workspace,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -394,8 +394,10 @@ pub trait Store: Send + Sync {
     /// takes a new parent. That rule: the task is `claimed` or `blocked`, held by a session,
     /// has no subtasks, never had a parent put above it, and has work of its own: a thread
     /// post (kind `message`) by its owning agent after that agent first claimed it, or a pull
-    /// request linked to it (a `task_prs` row). A task just claimed, with no own work yet,
-    /// takes a normal subtask.
+    /// request linked to it (a `task_prs` row), or a workspace set with `task_update` while
+    /// its current owner session held it (an explicit `task_workspaces` row pinned to that
+    /// session; automatic capture does not count, as every claim records one). A task just
+    /// claimed, with no own work yet, takes a normal subtask.
     ///
     /// Then it inserts `req.parent` under `req.previous_parent`, claimed by the task's owner
     /// and session with a lease until `req.parent_lease_until` and with the task's
@@ -626,6 +628,13 @@ pub trait Store: Send + Sync {
         now: OffsetDateTime,
         default_ttl: Duration,
     ) -> StoreResult<u64>;
+    /// Records where work lives (see `WorkspaceWrite` and `workspace_change` for the rule),
+    /// in one transaction: each task whose workspace changes gets its row replaced and a
+    /// `workspace` event appended (payload: `workspace_payload`). Returns the tasks that
+    /// changed; an explicit write the guard refuses changes nothing and returns none.
+    async fn record_workspace(&self, w: &WorkspaceWrite<'_>) -> StoreResult<Vec<Task>>;
+    /// The task's recorded workspace, if any.
+    async fn task_workspace(&self, task: TaskId) -> StoreResult<Option<Workspace>>;
 
     // ---- messages ----
 
@@ -1947,6 +1956,87 @@ pub fn like_pattern(q: &str) -> String {
     }
     out.push('%');
     out
+}
+
+/// A workspace report.
+#[derive(Debug, Clone)]
+pub struct WorkspaceWrite<'a> {
+    /// The reporting session.
+    pub session: SessionId,
+    /// Who the `workspace` events name (its agent is resolved inside the transaction).
+    pub actor: Actor,
+    pub host: &'a str,
+    pub path: &'a str,
+    pub branch: Option<&'a str>,
+    pub now: OffsetDateTime,
+    pub token: Option<TokenId>,
+    /// `None`: automatic capture onto every task `session` holds (`planning`, `claimed`,
+    /// `blocked` or `review`). `Some((task, agent))`: an explicit `task_update`, allowed while
+    /// the task is not `done` / `cancelled` for its creator `agent` or the session holding it.
+    pub explicit: Option<(TaskId, AgentId)>,
+}
+
+/// The stored side of a workspace, as the rule reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredWorkspace {
+    pub host: String,
+    pub path: String,
+    pub branch: Option<String>,
+    pub explicit: bool,
+    pub pin_session: Option<SessionId>,
+}
+
+/// What a workspace write stores on one task (`None`: nothing changes), given the stored row
+/// and the task's owner session now. An explicit write always applies (pinned to the owner);
+/// automatic capture never overwrites a value pinned to the current owner from a different
+/// path, keeps the pin when the path matches, and is a no-op when nothing differs.
+pub fn workspace_change(
+    stored: Option<&StoredWorkspace>,
+    w: &WorkspaceWrite<'_>,
+    owner: Option<SessionId>,
+) -> Option<StoredWorkspace> {
+    let same = |s: &StoredWorkspace| {
+        s.host == w.host && s.path == w.path && s.branch.as_deref() == w.branch
+    };
+    let next = |explicit: bool, pin_session: Option<SessionId>| StoredWorkspace {
+        host: w.host.to_string(),
+        path: w.path.to_string(),
+        branch: w.branch.map(str::to_string),
+        explicit,
+        pin_session,
+    };
+    if w.explicit.is_some() {
+        let want = next(true, owner);
+        return (stored != Some(&want)).then_some(want);
+    }
+    match stored {
+        None => Some(next(false, None)),
+        Some(s) => {
+            let pinned = s.explicit && s.pin_session.is_some() && s.pin_session == owner;
+            if (pinned && s.path != w.path) || same(s) {
+                return None;
+            }
+            Some(if pinned {
+                next(true, s.pin_session)
+            } else {
+                next(false, None)
+            })
+        }
+    }
+}
+
+/// The `workspace` event's payload: the new value, the one it replaced and how it was set.
+pub fn workspace_payload(
+    next: &StoredWorkspace,
+    previous: Option<&StoredWorkspace>,
+    explicit: bool,
+) -> serde_json::Value {
+    let value = |s: &StoredWorkspace| serde_json::json!({"host": s.host, "path": s.path, "branch": s.branch});
+    serde_json::json!({
+        "workspace": value(next),
+        "previous": previous.map(value),
+        "source": if explicit { "explicit" } else { "auto" },
+    })
 }
 
 #[derive(Debug, Clone)]

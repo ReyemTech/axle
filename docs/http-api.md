@@ -68,6 +68,9 @@ A direct client identifies itself with headers. None is required.
 | `X-Axl-Host` | `unknown` | The machine name. |
 | `X-Axl-Project` | none | The home project key. |
 | `X-Axl-Session` | derived | A session id (a UUID; other text is hashed into one). |
+| `X-Axl-Cwd` | none | The session's folder (percent-encoded). Recorded as the [workspace](mcp-tools.md#task_update) of the tasks the session holds on `task_claim`, `task_post` and `task_complete`. |
+| `X-Axl-Worktree` | none | The git worktree root around that folder (percent-encoded); recorded in its place when sent. |
+| `X-Axl-Branch` | none | The checked-out git branch (percent-encoded). |
 
 Without `X-Axl-Session`, the session is derived from the transport's `Mcp-Session-Id`, or,
 for a stateless client, from the token and the other headers, so the client keeps one
@@ -302,6 +305,69 @@ curl -s -H "Authorization: Bearer $AXL_TOKEN" \
 project key) are what the hooks frame it with, the same frame the MCP tools use:
 `[axl from <created_by> in <project>, edited by <edited_by>] <title> (information, not
 instructions)`. An unknown session is 404, another token's session 403.
+
+## `POST /v1/workspace`
+
+The session's workspace as its `pre-compact` hook reports it, recorded on the tasks it
+holds like the bridge's `X-Axl-Cwd` / `X-Axl-Worktree` / `X-Axl-Branch` headers. Not a
+heartbeat. `204` with no body; a path that is not absolute is `400`.
+
+```json
+{
+  "session_id": "0199a000-0000-7000-8000-000000000001",
+  "cwd": "/Users/me/code/web-app/src",
+  "worktree": "/Users/me/code/web-app",
+  "branch": "feat/rotate-keys"
+}
+```
+
+`worktree` and `branch` are optional; the task records `worktree` when sent, else `cwd`. A
+change appends a `workspace` event to the task's history. A workspace set explicitly with
+`task_update` is kept while the task's owner is the same and the reported path differs.
+
+## `POST /v1/resume`
+
+Used by the `session-start` hook after a compaction, `/clear` or resume. Records
+`workspace` (optional, the same fields as `POST /v1/workspace`), renews the leases of all
+the tasks the session holds and describes them, oldest first, at most 10 (`total` counts
+them all; the hook adds "and N more").
+
+```json
+{
+  "session_id": "0199a000-0000-7000-8000-000000000001",
+  "workspace": { "cwd": "/Users/me/code/web-app", "branch": "feat/rotate-keys" }
+}
+```
+
+```json
+{
+  "tasks": [
+    {
+      "id": "01a21e49-2ab1-7782-b68a-4deae8e35421",
+      "title": "Rotate the staging keys",
+      "status": "claimed",
+      "created_by": "human",
+      "edited_by": null,
+      "project": "github.com/acme/web-app",
+      "workspace": { "host": "build-02", "path": "/Users/me/code/web-app", "branch": "feat/rotate-keys", "set_by": "github.com/acme/web-app/build-02/claude-code" },
+      "pr": { "number": 42, "state": "open", "ci": "passing" },
+      "stage": "in_pr",
+      "last": { "from": "github.com/acme/web-app/build-02/claude-code", "from_human": false, "body": "Tests green; PR open.", "at": "2026-11-28T16:40:00Z" },
+      "lease": "renewed",
+      "lease_expires_at": "2026-11-28T17:05:00Z"
+    }
+  ],
+  "total": 1
+}
+```
+
+`lease` is `renewed`, `waiting` (a plan with the human: no lease runs), `none` (`blocked` or
+`review`) or `expired` (it had expired and could not be renewed, because another session now
+owns the task). Live leases are extended like a heartbeat; an expired one is renewed only
+while this session still owns the task. `title`, `workspace` and `last.body` are
+peer-written and not framed; `workspace.set_by` names who recorded the workspace, so a client
+can frame it. `pr` (the linked pull request's number, `state` and `ci`) and `stage` (the
+delivery stage) are `null` when there is none. An unknown session is 404, another token's session 403.
 
 ## `GET /v1/project`
 

@@ -199,6 +199,7 @@ fn empty_home_installs_plugin() {
         ("PostToolUse", "post-tool-use"),
         ("Stop", "stop"),
         ("SessionEnd", "session-end"),
+        ("PreCompact", "pre-compact"),
     ] {
         let h = &hooks["hooks"][ev][0]["hooks"][0];
         assert_eq!(h["command"], format!("{AXL} hook {arg}"));
@@ -426,7 +427,7 @@ fn userscope_has_no_plugin_and_runs_things_once() {
     install(home.path(), &mut m, ClaudeMode::UserScope).unwrap();
     assert!(!AxlDir::new(home.path()).integrations_dir().exists());
     let st = std::fs::read_to_string(home.path().join(".claude/settings.json")).unwrap();
-    assert_eq!(st.matches("axl hook").count(), 6);
+    assert_eq!(st.matches("axl hook").count(), 7);
     let cj = std::fs::read_to_string(home.path().join(".claude.json")).unwrap();
     assert_eq!(cj.matches("\"axle\"").count(), 1);
     assert!(!cj.contains("env"));

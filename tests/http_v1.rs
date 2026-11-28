@@ -677,6 +677,137 @@ async fn leases_lists_held_tasks_with_titles_and_renews_nothing() {
 }
 
 #[tokio::test]
+async fn workspace_and_resume_record_renew_and_describe_held_tasks() {
+    let app = app().await;
+    let token = app.token().await;
+    let (session, _) = app.register(&token, "github.com/acme/platform-infra").await;
+    let project = app.project_id("github.com/acme/platform-infra").await;
+    let task = app
+        .state
+        .tasks
+        .create(
+            axle::service::tasks::Caller::Human,
+            axle::service::tasks::NewTask {
+                project_id: project,
+                title: "rotate the keys".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let resolved = axle::service::identity::IdentityService::load(&*app.state.store, session)
+        .await
+        .unwrap()
+        .expect("registered session");
+    app.state.tasks.claim(&resolved, task.id).await.unwrap();
+
+    // A relative path is refused; an absolute one is recorded on the held task.
+    let (status, _) = app
+        .post(
+            &token,
+            "/v1/workspace",
+            json!({"session_id": session, "cwd": "relative"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = app
+        .post(
+            &token,
+            "/v1/workspace",
+            json!({"session_id": session, "cwd": "/w/axle/src", "worktree": "/w/axle", "branch": "main"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // The lease expires (no tool calls for 20 minutes); resuming renews it.
+    app.clock.advance(time::Duration::minutes(20));
+    let (status, body) = app
+        .post(
+            &token,
+            "/v1/resume",
+            json!({"session_id": session, "workspace": {"cwd": "/w/axle", "branch": "feat/x"}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total"], 1);
+    let item = &body["tasks"][0];
+    assert_eq!(item["id"], json!(task.id));
+    assert_eq!(item["status"], "claimed");
+    assert_eq!(item["lease"], "renewed");
+    assert_eq!(item["workspace"]["host"], "mac");
+    assert_eq!(item["workspace"]["path"], "/w/axle");
+    assert_eq!(item["workspace"]["branch"], "feat/x");
+    // Who recorded it, so the hook can frame the agent-reported path as that agent's words.
+    assert_eq!(
+        item["workspace"]["set_by"],
+        "github.com/acme/platform-infra/mac/claude-code"
+    );
+    assert_eq!(item["pr"], Value::Null);
+    assert_eq!(item["stage"], Value::Null);
+    assert_eq!(item["last"], Value::Null);
+    let t = app.state.store.get_task(task.id).await.unwrap().unwrap();
+    assert!(t.lease_expires_at.unwrap() > axle::clock::Clock::now(&*app.clock));
+
+    // Another token cannot resume this session.
+    let other = app.token().await;
+    let (status, _) = app
+        .post(&other, "/v1/resume", json!({"session_id": session}))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// A session holding more than `RESUME_MAX` tasks gets every expired lease renewed; only the
+/// listed tasks are capped, and `total` counts the rest.
+#[tokio::test]
+async fn resume_renews_every_held_task_beyond_the_listed_ten() {
+    let app = app().await;
+    let token = app.token().await;
+    let (session, _) = app.register(&token, "github.com/acme/platform-infra").await;
+    let project = app.project_id("github.com/acme/platform-infra").await;
+    let resolved = axle::service::identity::IdentityService::load(&*app.state.store, session)
+        .await
+        .unwrap()
+        .expect("registered session");
+    let mut ids = Vec::new();
+    for i in 0..12 {
+        let task = app
+            .state
+            .tasks
+            .create(
+                axle::service::tasks::Caller::Human,
+                axle::service::tasks::NewTask {
+                    project_id: project,
+                    title: format!("task {i}"),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        app.state.tasks.claim(&resolved, task.id).await.unwrap();
+        ids.push(task.id);
+        app.clock.advance(time::Duration::seconds(1));
+    }
+
+    app.clock.advance(time::Duration::minutes(20));
+    let (status, body) = app
+        .post(&token, "/v1/resume", json!({"session_id": session}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total"], 12);
+    let listed = body["tasks"].as_array().unwrap();
+    assert_eq!(listed.len(), axle::http::v1::RESUME_MAX);
+    assert_eq!(listed[0]["id"], json!(ids[0]));
+    let now = axle::clock::Clock::now(&*app.clock);
+    for id in ids {
+        let t = app.state.store.get_task(id).await.unwrap().unwrap();
+        assert!(
+            t.lease_expires_at.unwrap() > now,
+            "task {id} was not renewed"
+        );
+    }
+}
+
+#[tokio::test]
 async fn events_stream_delivers_message() {
     let app = app().await;
     let token = app.token().await;

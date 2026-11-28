@@ -6846,3 +6846,178 @@ async fn secret_mode_unknown_session_post_still_goes_to_login() {
     assert_eq!(page.location.as_deref(), Some("/ui/login"));
     assert!(page.set_cookie.is_none());
 }
+
+/// A plan with lettered options: quick replies on its Needs-you card and on the task page
+/// approve it, recording the choice (and any note) as the approval note.
+#[tokio::test]
+async fn plan_options_are_quick_replies_that_approve() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let task = submitted_plan(&app, &infra, "Gated work").await;
+    app.state
+        .tasks
+        .propose_plan(
+            &infra,
+            task.id,
+            "Do it.\n\n## Questions\n- **A** — Do it all ← recommended\n- **B** — Only the core\n"
+                .into(),
+        )
+        .await
+        .unwrap();
+    let path = format!("/ui/tasks/{}", task.id);
+    let page = app.get(&path, Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, "#plan .plan-quick button"),
+        ["A — Do it all ← recommended", "B — Only the core"]
+    );
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&board, ".need-card[data-need=plan] .plan-quick button"),
+        ["A — Do it all ← recommended", "B — Only the core"]
+    );
+    let csrf = csrf_of(&board);
+    let plan = input_value(&board, ".need-card .plan-quick input[name=plan]");
+    assert_eq!(
+        input_value(&board, ".need-card .plan-quick input[name=choose]"),
+        "1"
+    );
+    // The quick-reply form without a chosen option (Cmd/Ctrl+Enter in its note) approves
+    // nothing, with or without a note; a note alone never approves either.
+    for fields in [
+        vec![("choose", "1"), ("note", "skip the UI")],
+        vec![("choose", "1")],
+        vec![("note", "skip the UI")],
+    ] {
+        let mut fields = fields;
+        fields.extend([("back", "/ui/board"), ("plan", plan.as_str())]);
+        let refused = app
+            .post_form(
+                &format!("{path}/plan/approve"),
+                Some(&cookie),
+                &form(&csrf, &fields),
+            )
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{fields:?}"
+        );
+        assert_eq!(
+            app.state.tasks.get(task.id).await.unwrap().task.status,
+            TaskStatus::Planning
+        );
+    }
+    let done = app
+        .post_form(
+            &format!("{path}/plan/approve"),
+            Some(&cookie),
+            &form(
+                &csrf,
+                &[
+                    ("back", "/ui/board"),
+                    ("plan", &plan),
+                    ("option", "B — Only the core"),
+                    ("note", "skip the UI"),
+                ],
+            ),
+        )
+        .await;
+    assert_eq!(done.location.as_deref(), Some("/ui/board#needs-you"));
+    let detail = app.state.tasks.get(task.id).await.unwrap();
+    assert_eq!(detail.task.status, TaskStatus::Claimed);
+    let approved = detail
+        .events
+        .iter()
+        .rev()
+        .find(|e| e.kind == axle::domain::TaskEventKind::PlanApproved)
+        .unwrap();
+    assert_eq!(
+        approved.note.as_deref(),
+        Some("B — Only the core\n\nskip the UI")
+    );
+    let thread = app.state.store.task_thread(task.id).await.unwrap();
+    assert!(
+        thread
+            .last()
+            .unwrap()
+            .body
+            .ends_with("Their choice: B — Only the core\n\nskip the UI"),
+        "{:?}",
+        thread.last()
+    );
+}
+
+/// Only a plan that offers options needs one chosen: a plain approval of a plan without
+/// options approves, with or without a note, and keeps the note.
+#[tokio::test]
+async fn plain_approval_with_a_note_works_on_a_plan_without_options() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let task = submitted_plan(&app, &infra, "Plain work").await;
+    let path = format!("/ui/tasks/{}", task.id);
+    let page = app.get(&path, Some(&cookie)).await;
+    assert!(select_texts(&page, "#plan .plan-quick button").is_empty());
+    let csrf = csrf_of(&page);
+    let plan = input_value(&page, "#plan input[name=plan]");
+    let done = app
+        .post_form(
+            &format!("{path}/plan/approve"),
+            Some(&cookie),
+            &form(&csrf, &[("plan", &plan), ("note", "go ahead")]),
+        )
+        .await;
+    assert_eq!(done.location.as_deref(), Some(path.as_str()));
+    let detail = app.state.tasks.get(task.id).await.unwrap();
+    assert_eq!(detail.task.status, TaskStatus::Claimed);
+    let approved = detail
+        .events
+        .iter()
+        .rev()
+        .find(|e| e.kind == axle::domain::TaskEventKind::PlanApproved)
+        .unwrap();
+    assert_eq!(approved.note.as_deref(), Some("go ahead"));
+
+    // Without a note it approves too, recording no choice.
+    let bare = submitted_plan(&app, &infra, "Bare work").await;
+    let path = format!("/ui/tasks/{}", bare.id);
+    let page = app.get(&path, Some(&cookie)).await;
+    let plan = input_value(&page, "#plan input[name=plan]");
+    app.post_form(
+        &format!("{path}/plan/approve"),
+        Some(&cookie),
+        &form(&csrf_of(&page), &[("plan", &plan)]),
+    )
+    .await;
+    let detail = app.state.tasks.get(bare.id).await.unwrap();
+    assert_eq!(detail.task.status, TaskStatus::Claimed);
+}
+
+/// The task page shows where the work lives once the session has reported it.
+#[tokio::test]
+async fn task_page_shows_the_workspace() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let task = app.task(&infra, "Resume me", None).await;
+    let path = format!("/ui/tasks/{}", task.id);
+    let page = app.get(&path, Some(&cookie)).await;
+    assert!(select_texts(&page, ".workspace-line").is_empty());
+    app.claim(&infra, task.id).await;
+    app.state
+        .tasks
+        .capture_workspace(
+            &infra,
+            &axle::service::tasks::WorkspaceInput::new("/Users/me/axle", Some("feat/x")).unwrap(),
+        )
+        .await
+        .unwrap();
+    let page = app.get(&path, Some(&cookie)).await;
+    let line = select_texts(&page, ".workspace-line").join(" ");
+    assert!(
+        line.starts_with("Workspace mac:/Users/me/axle branch feat/x"),
+        "{line}"
+    );
+    assert!(line.contains("reported by the session"), "{line}");
+}

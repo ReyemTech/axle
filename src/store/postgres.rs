@@ -15,16 +15,16 @@ use super::{
     NewEnrollment, NewTaskPr, NewToken, ParentInserted, ParentMove, ParentState, ParentStep,
     PollOutcome, Priced, Pricer, ProjectsAdded, Recipient, RelateRequest, Related, RepriceRow,
     RequestAdmission, RequestInsert, Reservation, SignalInsert, StageMove, StageMoved,
-    StagesApplied, Store, StoreError, StoreResult, StoredUsage, TaskFilter, TaskInsert, TaskOrder,
-    TaskScope, TransitionRequest, Transitioned, UnblockRule, Unblocked, UsageBatch, UsageCounts,
-    UsageFilter, UsageGroup, UsageRow, UsageWritten, block_previous_payload, child_event,
-    children_complete_event, claim_event, closes_child, completion_event, edit_payload, eligible,
-    enrollment_token_label, finished_by, like_pattern, link_applies, link_refusal,
-    marked_done_event, move_delivers, options_from, options_to, parent_above_rows,
-    parent_move_event, pr_linked_event, pr_unlinked_event, projects_added_note,
+    StagesApplied, Store, StoreError, StoreResult, StoredUsage, StoredWorkspace, TaskFilter,
+    TaskInsert, TaskOrder, TaskScope, TransitionRequest, Transitioned, UnblockRule, Unblocked,
+    UsageBatch, UsageCounts, UsageFilter, UsageGroup, UsageRow, UsageWritten, WorkspaceWrite,
+    block_previous_payload, child_event, children_complete_event, claim_event, closes_child,
+    completion_event, edit_payload, eligible, enrollment_token_label, finished_by, like_pattern,
+    link_applies, link_refusal, marked_done_event, move_delivers, options_from, options_to,
+    parent_above_rows, parent_move_event, pr_linked_event, pr_unlinked_event, projects_added_note,
     projects_added_payload, push_moved, recompute_parent, related_payload, send_time_recipient,
     stage_delivered_event, stage_reached_event, stages_delivered_event, stages_from_json,
-    stages_to_json, to_u32, unblocked_records,
+    stages_to_json, to_u32, unblocked_records, workspace_change, workspace_payload,
 };
 use crate::delivery::stages::{ChildState, CompletionTarget, STAGE_RANK_SQL, completion_target};
 use crate::domain::{
@@ -32,7 +32,7 @@ use crate::domain::{
     Eligibility, Enrollment, EnrollmentId, EnrollmentStatus, Importance, InboxItem, Message,
     MessageId, Project, ProjectDelivery, ProjectId, ProjectWakeSettings, ServerSettings, Session,
     SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskLink, TaskPr, TaskStageRow, TaskStatus,
-    TokenId, TokenInfo, TurnState, UsageId, WaitingOn, WakeAttempt, WakeChannel,
+    TokenId, TokenInfo, TurnState, UsageId, WaitingOn, WakeAttempt, WakeChannel, Workspace,
 };
 
 pub struct PostgresStore {
@@ -461,6 +461,31 @@ fn event_from(row: &PgRow) -> StoreResult<TaskEvent> {
     })
 }
 
+/// The task's stored workspace, as `workspace_change` reads it (row-locked: the caller holds
+/// the task row, so this waits on no other task write).
+async fn stored_workspace(
+    c: &mut PgConnection,
+    task: TaskId,
+) -> StoreResult<Option<StoredWorkspace>> {
+    let row = sqlx::query(
+        "SELECT host, path, branch, explicit, pin_session FROM task_workspaces
+          WHERE task_id = $1 FOR UPDATE",
+    )
+    .bind(task.as_uuid())
+    .fetch_optional(&mut *c)
+    .await?;
+    row.map(|r| {
+        Ok(StoredWorkspace {
+            host: r.try_get("host")?,
+            path: r.try_get("path")?,
+            branch: r.try_get("branch")?,
+            explicit: r.try_get("explicit")?,
+            pin_session: r.try_get::<Option<Uuid>, _>("pin_session")?.map(Into::into),
+        })
+    })
+    .transpose()
+}
+
 async fn insert_event(
     conn: &mut PgConnection,
     event: &TaskEvent,
@@ -528,7 +553,10 @@ macro_rules! parent_above_rule {
                                 AND e.kind IN ('claimed', 'lease_expired_takeover')
                                 AND COALESCE(ea.merged_into, e.actor_agent_id)
                                     = t.owner_agent_id))
-              OR EXISTS (SELECT 1 FROM task_prs p WHERE p.task_id = t.id))"
+              OR EXISTS (SELECT 1 FROM task_prs p WHERE p.task_id = t.id)
+              OR EXISTS (SELECT 1 FROM task_workspaces w
+                          WHERE w.task_id = t.id AND w.explicit = true
+                            AND w.pin_session = t.owner_session_id))"
     };
 }
 
@@ -4370,6 +4398,111 @@ impl Store for PostgresStore {
         .await?;
         tx.commit().await?;
         Ok(done.rows_affected())
+    }
+
+    async fn record_workspace(&self, w: &WorkspaceWrite<'_>) -> StoreResult<Vec<Task>> {
+        // MERGE_LOCK shared first (`begin`), so a merge cannot fold the caller's agent between
+        // its resolution here and the commit.
+        let mut tx = begin(&self.pool).await?;
+        let rows = match w.explicit {
+            // One task row: no `TASK_LOCK` needed.
+            Some((task, agent)) => {
+                let agent = live_agent(&mut tx, agent).await?;
+                sqlx::query(concat!(
+                    "SELECT ",
+                    task_cols!(),
+                    " FROM tasks
+                     WHERE id = $1 AND status NOT IN ('done', 'cancelled')
+                       AND (created_by_agent_id = $2
+                            OR (owner_session_id = $3
+                                AND status IN ('planning', 'claimed', 'blocked', 'review')))
+                     FOR UPDATE"
+                ))
+                .bind(task.as_uuid())
+                .bind(agent.as_uuid())
+                .bind(w.session.as_uuid())
+                .fetch_all(&mut *tx)
+                .await?
+            }
+            // Every task the session holds: several rows, so `TASK_LOCK` before any row lock.
+            None => {
+                task_lock(&mut tx).await?;
+                sqlx::query(concat!(
+                    "SELECT ",
+                    task_cols!(),
+                    " FROM tasks
+                     WHERE owner_session_id = $1
+                       AND status IN ('planning', 'claimed', 'blocked', 'review')
+                     ORDER BY id FOR UPDATE"
+                ))
+                .bind(w.session.as_uuid())
+                .fetch_all(&mut *tx)
+                .await?
+            }
+        };
+        let tasks: Vec<Task> = rows.iter().map(task_from).collect::<StoreResult<_>>()?;
+        let mut changed = Vec::new();
+        for task in tasks {
+            let stored = stored_workspace(&mut tx, task.id).await?;
+            let Some(next) = workspace_change(stored.as_ref(), w, task.owner_session_id) else {
+                continue;
+            };
+            sqlx::query(
+                "INSERT INTO task_workspaces
+                     (task_id, host, path, branch, explicit, pin_session, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)
+                 ON CONFLICT (task_id) DO UPDATE
+                    SET host = excluded.host, path = excluded.path, branch = excluded.branch,
+                        explicit = excluded.explicit, pin_session = excluded.pin_session,
+                        updated_at = excluded.updated_at",
+            )
+            .bind(task.id.as_uuid())
+            .bind(&next.host)
+            .bind(&next.path)
+            .bind(&next.branch)
+            .bind(next.explicit)
+            .bind(next.pin_session.map(|s| s.as_uuid()))
+            .bind(w.now)
+            .execute(&mut *tx)
+            .await?;
+            let event = TaskEvent {
+                id: Uuid::now_v7(),
+                task_id: task.id,
+                at: w.now,
+                actor: w.actor,
+                kind: TaskEventKind::Workspace,
+                note: None,
+                payload: Some(workspace_payload(
+                    &next,
+                    stored.as_ref(),
+                    w.explicit.is_some(),
+                )),
+            };
+            insert_event(&mut tx, &event, w.token).await?;
+            changed.push(live_task(&mut tx, &task).await?);
+        }
+        tx.commit().await?;
+        Ok(changed)
+    }
+
+    async fn task_workspace(&self, task: TaskId) -> StoreResult<Option<Workspace>> {
+        let row = sqlx::query(
+            "SELECT host, path, branch, explicit, updated_at FROM task_workspaces
+              WHERE task_id = $1",
+        )
+        .bind(task.as_uuid())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|r| {
+            Ok(Workspace {
+                host: r.try_get("host")?,
+                path: r.try_get("path")?,
+                branch: r.try_get("branch")?,
+                explicit: r.try_get("explicit")?,
+                updated_at: r.try_get("updated_at")?,
+            })
+        })
+        .transpose()
     }
 
     async fn insert_message(
