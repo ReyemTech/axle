@@ -4,15 +4,20 @@ mod common;
 use std::sync::Arc;
 
 use axle::clock::{Clock, TestClock};
+use axle::domain::PrLinkedBy;
 use axle::domain::{
-    Actor, Address, Eligibility, Importance, ProjectId, SessionId, Task, TaskEventKind, TaskId,
-    TaskStatus,
+    Actor, Address, Eligibility, Importance, Message, MessageId, MessageKind, ProjectId, SessionId,
+    Task, TaskEvent, TaskEventKind, TaskId, TaskStatus, WakeAttempt, WakeKind, WakeOutcome,
+    WakeTrigger,
 };
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{
     Caller, ClaimOutcome, Completion, NewRequest, NewTask, Progress, TaskError, TaskService,
 };
-use axle::store::{InboxFilter, Recipient, Store, TaskFilter};
+use axle::store::{
+    InboxFilter, LinkOutcome, LinkPrRequest, NewTaskPr, Recipient, Store, TaskFilter, TaskInsert,
+};
+use common::pausing_store::PausingStore;
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
 
@@ -1509,5 +1514,789 @@ store_matrix!(
         let mut paged: Vec<_> = first.into_iter().chain(rest).collect();
         paged.reverse();
         assert_eq!(paged, all);
+    }
+);
+
+// ---------------------------------------------------------------- a parent above a running task
+
+/// `by` creates and claims a task, with no work of its own yet.
+async fn just_claimed(env: &Env, by: &Resolved) -> Task {
+    let t = env
+        .svc
+        .create(
+            Caller::Agent(by),
+            NewTask {
+                project_id: project_of(by),
+                title: "build the api".into(),
+                body: "the whole api".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    claimed(env.svc.claim(by, t.id).await.unwrap())
+}
+
+/// `by` posts progress in `task`'s thread a second from now.
+async fn post(env: &Env, by: &Resolved, task: &Task) {
+    env.clock.advance(Duration::seconds(1));
+    env.store
+        .insert_message(
+            &Message {
+                id: MessageId::new(),
+                project_id: Some(task.project_id),
+                from: Actor::Agent(by.agent.id, by.session.id),
+                to: Address::Task(task.id),
+                subject: None,
+                body: "progress: the endpoints are half done".into(),
+                importance: Importance::Normal,
+                task_id: Some(task.id),
+                reply_to: None,
+                created_at: env.clock.now(),
+                kind: MessageKind::Message,
+                options: Vec::new(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+}
+
+/// `by` creates and claims a task and posts progress on it: it has work of its own.
+async fn running(env: &Env, by: &Resolved) -> Task {
+    let x = just_claimed(env, by).await;
+    post(env, by, &x).await;
+    task_of(env, x.id).await
+}
+
+/// A subtask `by` asks for under `parent`, in the parent's project.
+async fn subtask(env: &Env, by: &Resolved, parent: &Task) -> Task {
+    env.svc
+        .create(
+            Caller::Agent(by),
+            NewTask {
+                project_id: parent.project_id,
+                parent_id: Some(parent.id),
+                title: "write the docs".into(),
+                body: "docs for the api".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap()
+}
+
+async fn task_of(env: &Env, id: TaskId) -> Task {
+    env.store.get_task(id).await.unwrap().unwrap()
+}
+
+fn sorted(mut ids: Vec<TaskId>) -> Vec<TaskId> {
+    ids.sort();
+    ids
+}
+
+/// `store.insert_task` of a new open subtask of `parent`, as the service would write it.
+async fn raw_child(env: &Env, by: &Resolved, parent: &Task) -> (Task, TaskInsert) {
+    raw_child_in(env, by, parent, parent.project_id).await
+}
+
+/// `raw_child` in `project`.
+async fn raw_child_in(
+    env: &Env,
+    by: &Resolved,
+    parent: &Task,
+    project: ProjectId,
+) -> (Task, TaskInsert) {
+    let now = env.clock.now();
+    let mut child = task_of(env, parent.id).await;
+    child.id = TaskId::new();
+    child.project_id = project;
+    child.parent_id = Some(parent.id);
+    child.title = "raw child".into();
+    child.status = TaskStatus::Open;
+    child.owner_agent_id = None;
+    child.owner_session_id = None;
+    child.lease_expires_at = None;
+    child.lease_epoch = 0;
+    child.created_by = Actor::Agent(by.agent.id, by.session.id);
+    child.created_at = now;
+    child.updated_at = now;
+    child.version = 0;
+    child.done_at = None;
+    let event = TaskEvent {
+        id: uuid::Uuid::now_v7(),
+        task_id: child.id,
+        at: now,
+        actor: child.created_by,
+        kind: TaskEventKind::Created,
+        note: None,
+        payload: None,
+    };
+    let first = Message {
+        id: MessageId::new(),
+        project_id: Some(child.project_id),
+        from: child.created_by,
+        to: Address::Task(child.id),
+        subject: Some(child.title.clone()),
+        body: String::new(),
+        importance: Importance::Normal,
+        task_id: Some(child.id),
+        reply_to: None,
+        created_at: now,
+        kind: MessageKind::Message,
+        options: Vec::new(),
+    };
+    let outcome = env
+        .store
+        .insert_task(&child, &[], None, None, &event, &first)
+        .await
+        .unwrap();
+    (child, outcome)
+}
+
+async fn children_of(env: &Env, id: TaskId) -> u64 {
+    env.store
+        .count_tasks(&TaskFilter {
+            parent: Some(id),
+            ..TaskFilter::default()
+        })
+        .await
+        .unwrap()
+}
+
+store_matrix!(store_rechecks_placement_under_its_lock, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session("mac", "claude-code").await;
+    let b = env.session("linux", "codex").await;
+
+    // Just claimed, no work of its own: the subtask goes under it.
+    let fresh = just_claimed(&env, &a).await;
+    let (child, outcome) = raw_child(&env, &a, &fresh).await;
+    assert_eq!(outcome, TaskInsert::Inserted { sanctioned: false });
+    assert_eq!(task_of(&env, child.id).await.parent_id, Some(fresh.id));
+
+    // Read while open (normal placement), then claimed and worked on before the insert: the
+    // store sees the running task with its own work and refuses, writing nothing.
+    let x = env.task(&a, Eligibility::default()).await;
+    assert_eq!(x.status, TaskStatus::Open);
+    claimed(env.svc.claim(&a, x.id).await.unwrap());
+    post(&env, &a, &x).await;
+    let (child, outcome) = raw_child(&env, &a, &x).await;
+    assert_eq!(outcome, TaskInsert::ParentRunning);
+    assert!(env.store.get_task(child.id).await.unwrap().is_none());
+    assert_eq!(children_of(&env, x.id).await, 0);
+
+    // Blocked counts as running too.
+    let blocked = running(&env, &a).await;
+    env.svc.block(&a, blocked.id, "stuck").await.unwrap();
+    assert_eq!(
+        raw_child(&env, &a, &blocked).await.1,
+        TaskInsert::ParentRunning
+    );
+
+    // Once a parent was put above it, a subtask asked for under it is refused too (it goes
+    // to the new parent), even if the store is called directly.
+    let placed = subtask(&env, &a, &x).await;
+    assert_ne!(placed.parent_id, Some(x.id));
+    assert_eq!(raw_child(&env, &a, &x).await.1, TaskInsert::ParentRunning);
+    assert_eq!(children_of(&env, x.id).await, 0);
+
+    // A post by someone else, or one from before the claim, is not the owner's own work.
+    let y = env.task(&a, Eligibility::default()).await;
+    post(&env, &a, &y).await;
+    claimed(env.svc.claim(&a, y.id).await.unwrap());
+    let z = just_claimed(&env, &a).await;
+    post(&env, &b, &z).await;
+    for t in [&y, &z] {
+        let (_, outcome) = raw_child(&env, &a, t).await;
+        assert_eq!(outcome, TaskInsert::Inserted { sanctioned: false });
+    }
+});
+
+store_matrix!(insert_parent_above_guard_rereads_own_work, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session("mac", "claude-code").await;
+    // A wake attempt's `pr_url` is not a linked PR: alone it is no work of its own.
+    let x = just_claimed(&env, &a).await;
+    env.store
+        .insert_wake_attempt(&WakeAttempt {
+            id: uuid::Uuid::now_v7(),
+            kind: WakeKind::Headless,
+            trigger: WakeTrigger::StartNow,
+            task_id: Some(x.id),
+            session_id: None,
+            from_agent_id: None,
+            runner_id: None,
+            run_id: None,
+            outcome: WakeOutcome::Delivered,
+            detail: None,
+            pr_url: Some("https://github.com/reyemtech/axle/pull/1".into()),
+            at: env.clock.now(),
+        })
+        .await
+        .unwrap();
+    let normal = subtask(&env, &a, &x).await;
+    assert_eq!(normal.parent_id, Some(x.id));
+
+    // A PR linked to the task counts as its own work.
+    let x = just_claimed(&env, &a).await;
+    link_pr(&env, &a, &x, 1).await;
+    let child = subtask(&env, &a, &x).await;
+    let p = task_of(&env, child.parent_id.unwrap()).await;
+    assert_ne!(p.id, x.id);
+    assert_eq!(task_of(&env, x.id).await.parent_id, Some(p.id));
+
+    // Without own work the service puts the subtask under the task itself.
+    let fresh = just_claimed(&env, &a).await;
+    let normal = subtask(&env, &a, &fresh).await;
+    assert_eq!(normal.parent_id, Some(fresh.id));
+    assert_eq!(task_of(&env, fresh.id).await.parent_id, None);
+});
+
+/// Links PR `#n` to `task` as `by` (the real link `task_update { pr }` writes).
+async fn link_pr(env: &Env, by: &Resolved, task: &Task, n: i64) {
+    let out = env
+        .store
+        .link_pr(&LinkPrRequest {
+            task: task.id,
+            pr: NewTaskPr {
+                repo: "reyemtech/axle".into(),
+                number: Some(n),
+                url: format!("https://github.com/reyemtech/axle/pull/{n}"),
+                linked_by: PrLinkedBy::Agent,
+            },
+            actor: Actor::Agent(by.agent.id, by.session.id),
+            token: Some(by.session.token_id),
+            now: env.clock.now(),
+            replace: true,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(out, LinkOutcome::Linked(_)), "{out:?}");
+}
+
+store_matrix!(x_with_a_linked_pr_gets_p_inserted, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session("mac", "claude-code").await;
+    let x = just_claimed(&env, &a).await;
+    link_pr(&env, &a, &x, 7).await;
+    let before = env.store.task_pr(x.id).await.unwrap().expect("linked");
+    let linked = task_of(&env, x.id).await;
+
+    let child = subtask(&env, &a, &x).await;
+    let p = task_of(&env, child.parent_id.unwrap()).await;
+    assert_ne!(p.id, x.id);
+    assert_eq!(p.status, TaskStatus::Claimed);
+    let moved = task_of(&env, x.id).await;
+    assert_eq!(moved.parent_id, Some(p.id));
+    assert_eq!(moved.status, TaskStatus::Claimed);
+
+    // X keeps its delivery data: the same PR row and stage; P has no PR of its own.
+    assert_eq!(env.store.task_pr(x.id).await.unwrap(), Some(before));
+    assert_eq!(moved.delivery_stage, linked.delivery_stage);
+    assert_eq!(env.store.task_pr(p.id).await.unwrap(), None);
+});
+
+store_matrix!(parent_inserted_above_running_tasks, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session("mac", "claude-code").await;
+    let claimed_x = running(&env, &a).await;
+    let blocked_x = running(&env, &a).await;
+    let blocked_x = env.svc.block(&a, blocked_x.id, "stuck").await.unwrap();
+    assert_eq!(blocked_x.status, TaskStatus::Blocked);
+    for x in [claimed_x, blocked_x] {
+        let created = env
+            .svc
+            .create_placed(
+                Caller::Agent(&a),
+                NewTask {
+                    project_id: x.project_id,
+                    parent_id: Some(x.id),
+                    title: "write the docs".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        let child = &created.task;
+        let p_id = child.parent_id.expect("a subtask");
+        assert_ne!(p_id, x.id, "{:?} task", x.status);
+        assert_eq!(created.placed_under(), Some(p_id));
+        assert!(created.notice().unwrap().contains(&p_id.to_string()));
+
+        // The new parent is held by the running task's owner and session, with a lease.
+        let p = env.svc.get(p_id).await.unwrap();
+        assert_eq!(p.task.title, x.title);
+        assert_eq!(p.task.body, x.body);
+        assert_eq!(p.task.project_id, x.project_id);
+        assert_eq!(p.task.status, TaskStatus::Claimed);
+        assert_eq!(p.task.owner_agent_id, Some(a.agent.id));
+        assert_eq!(p.task.owner_session_id, Some(a.session.id));
+        assert_eq!(
+            p.task.lease_expires_at,
+            Some(env.clock.now() + Duration::minutes(15))
+        );
+        assert_eq!(p.task.parent_id, None);
+        assert!(!p.task.requires_plan);
+        assert_eq!(p.task.created_by, x.created_by);
+        assert!(p.events.iter().any(|e| e.kind == TaskEventKind::Claimed
+            && e.actor == Actor::Agent(a.agent.id, a.session.id)));
+        assert_eq!(
+            sorted(p.children.iter().map(|c| c.id).collect()),
+            sorted(vec![x.id, child.id])
+        );
+
+        let moved = env.svc.get(x.id).await.unwrap();
+        assert_eq!(moved.task.parent_id, Some(p_id));
+        assert_eq!(moved.task.status, x.status);
+        let last = moved.events.last().unwrap();
+        assert_eq!(last.kind, TaskEventKind::MovedUnderNewParent);
+        let payload = last.payload.as_ref().unwrap();
+        assert_eq!(payload["parent"], p_id.to_string());
+        assert_eq!(payload["previous_parent"], serde_json::Value::Null);
+        assert_eq!(payload["subtask"], child.id.to_string());
+
+        // The new parent's thread: its body, then the note linking both subtasks.
+        let thread = env.store.task_thread(p_id).await.unwrap();
+        assert_eq!(thread.len(), 2);
+        let note = &thread[1];
+        assert_eq!(note.kind, MessageKind::System);
+        assert!(note.body.contains(&x.id.to_string()), "{}", note.body);
+        assert!(note.body.contains(&child.id.to_string()), "{}", note.body);
+    }
+});
+
+store_matrix!(
+    splitting_a_task_just_claimed_gives_a_normal_subtask,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac", "claude-code").await;
+        let x = just_claimed(&env, &a).await;
+        let created = env
+            .svc
+            .create_placed(
+                Caller::Agent(&a),
+                NewTask {
+                    project_id: x.project_id,
+                    parent_id: Some(x.id),
+                    title: "child".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.task.parent_id, Some(x.id));
+        assert_eq!(created.placed_under(), None);
+        assert_eq!(created.notice(), None);
+        assert_eq!(task_of(&env, x.id).await.parent_id, None);
+        // Work posted afterwards changes nothing: it already has a subtask.
+        post(&env, &a, &x).await;
+        let second = subtask(&env, &a, &x).await;
+        assert_eq!(second.parent_id, Some(x.id));
+    }
+);
+
+store_matrix!(
+    open_task_gets_a_normal_subtask,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac", "claude-code").await;
+        let x = env.task(&a, Eligibility::default()).await;
+        let created = env
+            .svc
+            .create_placed(
+                Caller::Agent(&a),
+                NewTask {
+                    project_id: x.project_id,
+                    parent_id: Some(x.id),
+                    title: "child".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.task.parent_id, Some(x.id));
+        assert_eq!(created.placed_under(), None);
+        assert_eq!(created.notice(), None);
+        assert_eq!(task_of(&env, x.id).await.parent_id, None);
+    }
+);
+
+store_matrix!(task_with_subtasks_gets_a_normal_subtask, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session("mac", "claude-code").await;
+    let x = env.task(&a, Eligibility::default()).await;
+    let first = child_of(&env, &x).await;
+    claimed(env.svc.claim(&a, x.id).await.unwrap());
+    post(&env, &a, &x).await;
+    let second = subtask(&env, &a, &x).await;
+    assert_eq!(first.parent_id, Some(x.id));
+    assert_eq!(second.parent_id, Some(x.id));
+    assert_eq!(task_of(&env, x.id).await.parent_id, None);
+});
+
+store_matrix!(running_task_keeps_its_owner_and_lease, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session("mac", "claude-code").await;
+    let x = running(&env, &a).await;
+    let thread_before = env.store.task_thread(x.id).await.unwrap();
+    env.clock.advance(Duration::minutes(1));
+    let child = subtask(&env, &a, &x).await;
+
+    let after = task_of(&env, x.id).await;
+    assert_eq!(after.status, TaskStatus::Claimed);
+    assert_eq!(after.owner_agent_id, Some(a.agent.id));
+    assert_eq!(after.owner_session_id, Some(a.session.id));
+    assert_eq!(after.lease_expires_at, x.lease_expires_at);
+    assert_eq!(after.lease_epoch, x.lease_epoch);
+    assert_eq!(after.title, x.title);
+    assert_eq!(after.body, x.body);
+    assert_eq!(after.created_by, x.created_by);
+    assert_eq!(after.parent_id, child.parent_id);
+    assert_eq!(env.store.task_thread(x.id).await.unwrap(), thread_before);
+    // The harness keeps reporting to the same id.
+    let renewed = env.svc.renew(&a, x.id).await.unwrap();
+    assert_eq!(renewed.owner_session_id, Some(a.session.id));
+    let done = env.svc.complete(&a, x.id, done("api built")).await.unwrap();
+    assert_eq!(done.status, TaskStatus::Done);
+});
+
+store_matrix!(new_parent_takes_the_old_parents_place, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session("mac", "claude-code").await;
+    let g = env.task(&a, Eligibility::default()).await;
+    let x = child_of(&env, &g).await;
+    claimed(env.svc.claim(&a, x.id).await.unwrap());
+    post(&env, &a, &x).await;
+    let child = subtask(&env, &a, &x).await;
+    let p_id = child.parent_id.unwrap();
+
+    let p = task_of(&env, p_id).await;
+    assert_eq!(p.parent_id, Some(g.id));
+    assert_eq!(task_of(&env, x.id).await.parent_id, Some(p_id));
+    let g_children = env.svc.get(g.id).await.unwrap().children;
+    assert_eq!(
+        g_children.iter().map(|c| c.id).collect::<Vec<_>>(),
+        vec![p_id]
+    );
+    let events = env.svc.get(x.id).await.unwrap().events;
+    let moved = events.last().unwrap();
+    assert_eq!(moved.kind, TaskEventKind::MovedUnderNewParent);
+    assert_eq!(
+        moved.payload.as_ref().unwrap()["previous_parent"],
+        g.id.to_string()
+    );
+    // Under a parent, the subtask must be in the running task's project.
+    let other = env
+        .session_in(Some("github.com/reyemtech/other"), "mac", "codex")
+        .await;
+    let y = child_of(&env, &g).await;
+    claimed(env.svc.claim(&a, y.id).await.unwrap());
+    post(&env, &a, &y).await;
+    let refused = child_in(&env, &y, project_of(&other)).await;
+    assert!(matches!(refused, Err(TaskError::ChildProjectMismatch)));
+    assert_eq!(task_of(&env, y.id).await.parent_id, Some(g.id));
+});
+
+store_matrix!(
+    finishing_the_subtask_does_not_review_the_running_task,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac", "claude-code").await;
+        let b = env.session("linux", "codex").await;
+        let x = running(&env, &a).await;
+        let child = subtask(&env, &a, &x).await;
+        claimed(env.svc.claim(&b, child.id).await.unwrap());
+        env.svc
+            .complete(&b, child.id, done("docs written"))
+            .await
+            .unwrap();
+        let after = task_of(&env, x.id).await;
+        assert_eq!(after.status, TaskStatus::Claimed);
+        assert_eq!(after.owner_session_id, Some(a.session.id));
+        assert!(
+            !env.svc
+                .get(x.id)
+                .await
+                .unwrap()
+                .events
+                .iter()
+                .any(|e| e.kind == TaskEventKind::ChildrenComplete)
+        );
+        // The new parent waits on the running task, its other subtask.
+        let p = task_of(&env, child.parent_id.unwrap()).await;
+        assert_eq!(p.status, TaskStatus::Claimed);
+    }
+);
+
+store_matrix!(
+    new_parent_reviews_once_both_subtasks_are_done,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac", "claude-code").await;
+        let b = env.session("linux", "codex").await;
+        let x = running(&env, &a).await;
+        let child = subtask(&env, &a, &x).await;
+        let p_id = child.parent_id.unwrap();
+        // Nobody claims the new parent: it is already held by the running task's session.
+        claimed(env.svc.claim(&b, child.id).await.unwrap());
+        env.svc.complete(&b, child.id, done("docs")).await.unwrap();
+        assert_eq!(task_of(&env, p_id).await.status, TaskStatus::Claimed);
+
+        env.svc.complete(&a, x.id, done("api")).await.unwrap();
+        let p = env.svc.get(p_id).await.unwrap();
+        assert_eq!(p.task.status, TaskStatus::Review);
+        assert_eq!(p.task.owner_session_id, Some(a.session.id));
+        assert_eq!(p.progress.done, 2);
+        assert_eq!(
+            p.events.last().map(|e| e.kind),
+            Some(TaskEventKind::ChildrenComplete)
+        );
+    }
+);
+
+store_matrix!(later_subtasks_go_beside_the_running_task, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session("mac", "claude-code").await;
+    let x = running(&env, &a).await;
+    let first = subtask(&env, &a, &x).await;
+    let p_id = first.parent_id.unwrap();
+    let created = env
+        .svc
+        .create_placed(
+            Caller::Agent(&a),
+            NewTask {
+                project_id: x.project_id,
+                parent_id: Some(x.id),
+                title: "second".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.task.parent_id, Some(p_id));
+    assert_eq!(created.placed_under(), Some(p_id));
+    assert_eq!(task_of(&env, x.id).await.parent_id, Some(p_id));
+    assert_eq!(env.svc.get(p_id).await.unwrap().children.len(), 3);
+    assert_eq!(
+        task_of(&env, p_id).await.parent_id,
+        None,
+        "no second parent"
+    );
+});
+
+store_matrix!(new_parent_spans_the_running_tasks_projects, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session("mac", "claude-code").await;
+    let other = env
+        .session_in(Some("github.com/reyemtech/other"), "mac", "codex")
+        .await;
+    let x = env
+        .svc
+        .create(
+            Caller::Agent(&a),
+            NewTask {
+                project_id: project_of(&a),
+                title: "span".into(),
+                extra_projects: vec![project_of(&other)],
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    claimed(env.svc.claim(&a, x.id).await.unwrap());
+    post(&env, &a, &x).await;
+    // A subtask in a project the running task spans: the new parent spans it now.
+    let child = child_in(&env, &x, project_of(&other)).await.unwrap();
+    let p_id = child.parent_id.unwrap();
+    assert_ne!(p_id, x.id);
+    assert_eq!(
+        env.store.task_projects(p_id).await.unwrap(),
+        vec![project_of(&other)]
+    );
+    // The running task is a subtask now, in one project.
+    assert!(env.store.task_projects(x.id).await.unwrap().is_empty());
+});
+
+store_matrix!(
+    concurrent_subtasks_of_a_spanning_running_task,
+    |store: Arc<dyn Store>| async move {
+        // Callers add subtasks to the same running top-level task at once, in its home project
+        // and in a project it spans. One puts a new parent above it; the rest, whatever they read
+        // before that, go under that parent beside it, and none fails.
+        let env = Env::new(store);
+        let a = env.session("mac", "claude-code").await;
+        let other = env
+            .session_in(Some("github.com/reyemtech/other"), "mac", "codex")
+            .await;
+        for round in 0..8 {
+            let x = env
+                .svc
+                .create(
+                    Caller::Agent(&a),
+                    NewTask {
+                        project_id: project_of(&a),
+                        title: format!("span {round}"),
+                        extra_projects: vec![project_of(&other)],
+                        ..NewTask::default()
+                    },
+                )
+                .await
+                .unwrap();
+            claimed(env.svc.claim(&a, x.id).await.unwrap());
+            post(&env, &a, &x).await;
+            let handles: Vec<_> = (0..6)
+                .map(|i| {
+                    let svc = env.svc.clone();
+                    let project = if i % 2 == 0 {
+                        project_of(&a)
+                    } else {
+                        project_of(&other)
+                    };
+                    tokio::spawn(async move {
+                        svc.create(
+                            Caller::Human,
+                            NewTask {
+                                project_id: project,
+                                parent_id: Some(x.id),
+                                title: format!("sub {i}"),
+                                ..NewTask::default()
+                            },
+                        )
+                        .await
+                    })
+                })
+                .collect();
+            let mut subs = vec![];
+            for h in handles {
+                subs.push(h.await.unwrap().expect("a concurrent valid subtask"));
+            }
+            let p_id = task_of(&env, x.id).await.parent_id.expect("moved under P");
+            for s in &subs {
+                assert_eq!(
+                    s.parent_id,
+                    Some(p_id),
+                    "round {round}: beside the running task"
+                );
+            }
+            assert_eq!(
+                task_of(&env, p_id).await.parent_id,
+                None,
+                "no second parent"
+            );
+            assert_eq!(env.svc.get(p_id).await.unwrap().children.len(), 7);
+            assert_eq!(
+                env.store.task_projects(p_id).await.unwrap(),
+                vec![project_of(&other)]
+            );
+        }
+    }
+);
+
+store_matrix!(
+    a_subtask_read_before_its_parent_moved_is_placed_again,
+    |store: Arc<dyn Store>| async move {
+        // Caller A reads the running task X before it has a parent, then reads X's projects
+        // after caller B put a new parent P above X (which moved X's projects up to P). A
+        // must place its subtask again, under P beside X, not refuse it as a project mismatch.
+        let paused = PausingStore::new(store);
+        let env = Env::new(paused.clone());
+        let a = env.session("mac", "claude-code").await;
+        let other = env
+            .session_in(Some("github.com/reyemtech/other"), "mac", "codex")
+            .await;
+        let x = env
+            .svc
+            .create(
+                Caller::Agent(&a),
+                NewTask {
+                    project_id: project_of(&a),
+                    title: "span".into(),
+                    extra_projects: vec![project_of(&other)],
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        claimed(env.svc.claim(&a, x.id).await.unwrap());
+        post(&env, &a, &x).await;
+        let mut hold = paused.pause_at("task_projects");
+        let first = {
+            let svc = env.svc.clone();
+            let x = x.clone();
+            let project = project_of(&other);
+            tokio::spawn(async move {
+                svc.create(
+                    Caller::Human,
+                    NewTask {
+                        project_id: project,
+                        parent_id: Some(x.id),
+                        title: "read before the move".into(),
+                        ..NewTask::default()
+                    },
+                )
+                .await
+            })
+        };
+        hold.reached().await;
+        let second = child_in(&env, &x, project_of(&a)).await.unwrap();
+        let p_id = task_of(&env, x.id).await.parent_id.expect("moved under P");
+        assert_eq!(second.parent_id, Some(p_id));
+        hold.resume();
+        let late = first.await.unwrap().expect("placed again, not refused");
+        assert_eq!(late.parent_id, Some(p_id));
+        assert_eq!(env.svc.get(p_id).await.unwrap().children.len(), 3);
+    }
+);
+
+store_matrix!(
+    store_rechecks_the_subtask_project_under_its_lock,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac", "claude-code").await;
+        let other = env
+            .session_in(Some("github.com/reyemtech/other"), "mac", "codex")
+            .await;
+        let third = env
+            .session_in(Some("github.com/reyemtech/third"), "mac", "codex")
+            .await;
+        let y = env
+            .svc
+            .create(
+                Caller::Agent(&a),
+                NewTask {
+                    project_id: project_of(&a),
+                    title: "span".into(),
+                    extra_projects: vec![project_of(&other)],
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        // A project the parent spans is accepted; one it does not is refused, writing nothing.
+        let (_, outcome) = raw_child_in(&env, &a, &y, project_of(&other)).await;
+        assert_eq!(outcome, TaskInsert::Inserted { sanctioned: false });
+        let (child, outcome) = raw_child_in(&env, &a, &y, project_of(&third)).await;
+        assert_eq!(outcome, TaskInsert::ProjectMismatch);
+        assert!(env.store.get_task(child.id).await.unwrap().is_none());
+        assert_eq!(children_of(&env, y.id).await, 1);
     }
 );

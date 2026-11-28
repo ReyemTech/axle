@@ -10,16 +10,17 @@ use std::sync::LazyLock;
 
 use super::{
     AddProjectsRequest, AttemptQuery, ClaimAttempt, ClaimRequest, CompleteRequest, Completed,
-    DeliveringRow, EditRequest, Finished, InboxFilter, LeaseUpdate, LinkOutcome, LinkPrRequest,
-    LinkedTransition, MessageReceipt, MoveRequest, Moved, NewEnrollment, NewTaskPr, NewToken,
-    ParentMove, ParentState, ParentStep, PollOutcome, Priced, Pricer, ProjectsAdded, Recipient,
-    RelateRequest, Related, RepriceRow, RequestAdmission, RequestInsert, Reservation, SignalInsert,
-    StageMove, StageMoved, StagesApplied, Store, StoreError, StoreResult, StoredUsage, TaskFilter,
-    TaskInsert, TaskOrder, TaskScope, TransitionRequest, Transitioned, UnblockRule, Unblocked,
-    UsageBatch, UsageCounts, UsageFilter, UsageGroup, UsageRow, UsageWritten,
-    block_previous_payload, child_event, children_complete_event, claim_event, closes_child,
-    completion_event, edit_payload, eligible, enrollment_token_label, finished_by, like_pattern,
-    link_applies, link_refusal, marked_done_event, move_delivers, options_from, options_to,
+    DeliveringRow, EditRequest, Finished, InboxFilter, InsertParentRequest, LeaseUpdate,
+    LinkOutcome, LinkPrRequest, LinkedTransition, MessageReceipt, MoveRequest, Moved,
+    NewEnrollment, NewTaskPr, NewToken, ParentInserted, ParentMove, ParentState, ParentStep,
+    PollOutcome, Priced, Pricer, ProjectsAdded, Recipient, RelateRequest, Related, RepriceRow,
+    RequestAdmission, RequestInsert, Reservation, SignalInsert, StageMove, StageMoved,
+    StagesApplied, Store, StoreError, StoreResult, StoredUsage, TaskFilter, TaskInsert, TaskOrder,
+    TaskScope, TransitionRequest, Transitioned, UnblockRule, Unblocked, UsageBatch, UsageCounts,
+    UsageFilter, UsageGroup, UsageRow, UsageWritten, block_previous_payload, child_event,
+    children_complete_event, claim_event, closes_child, completion_event, edit_payload, eligible,
+    enrollment_token_label, finished_by, like_pattern, link_applies, link_refusal,
+    marked_done_event, move_delivers, options_from, options_to, parent_above_rows,
     parent_move_event, pr_linked_event, pr_unlinked_event, projects_added_note,
     projects_added_payload, push_moved, recompute_parent, related_payload, send_time_recipient,
     stage_delivered_event, stage_reached_event, stages_delivered_event, stages_from_json,
@@ -506,6 +507,31 @@ macro_rules! task_where {
     };
 }
 
+/// The rule under which the running task `t` takes a new parent above it for a new subtask
+/// (see `Store::insert_parent_above`), on top of being `claimed` or `blocked`: held, no
+/// subtasks, never moved under a new parent, and work of its own (a `message` post by its
+/// owning agent after that agent first claimed it, or a linked pull request).
+/// Message and event authors may be folded agents, so they resolve through `merged_into`.
+macro_rules! parent_above_rule {
+    () => {
+        "t.owner_session_id IS NOT NULL
+         AND NOT EXISTS (SELECT 1 FROM tasks c WHERE c.parent_id = t.id)
+         AND NOT EXISTS (SELECT 1 FROM task_events e
+                          WHERE e.task_id = t.id AND e.kind = 'moved_under_new_parent')
+         AND (EXISTS (SELECT 1 FROM messages m LEFT JOIN agents ma ON ma.id = m.from_agent_id
+                       WHERE m.task_id = t.id AND m.kind = 'message'
+                         AND COALESCE(ma.merged_into, m.from_agent_id) = t.owner_agent_id
+                         AND m.created_at > (
+                             SELECT MIN(e.created_at) FROM task_events e
+                               LEFT JOIN agents ea ON ea.id = e.actor_agent_id
+                              WHERE e.task_id = t.id
+                                AND e.kind IN ('claimed', 'lease_expired_takeover')
+                                AND COALESCE(ea.merged_into, e.actor_agent_id)
+                                    = t.owner_agent_id))
+              OR EXISTS (SELECT 1 FROM task_prs p WHERE p.task_id = t.id))"
+    };
+}
+
 /// Task columns as a literal, so queries stay static SQL.
 macro_rules! task_cols {
     () => {
@@ -623,6 +649,19 @@ async fn live_claim(c: &mut PgConnection, req: &ClaimRequest) -> StoreResult<Cla
         req.claimant.project = Some(live_project(c, p).await?);
     }
     Ok(req)
+}
+
+/// The task `id` as read inside a transaction.
+async fn task_in(conn: &mut PgConnection, id: TaskId) -> StoreResult<Task> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        task_cols!(),
+        " FROM tasks WHERE id = $1"
+    ))
+    .bind(id.as_uuid())
+    .fetch_one(&mut *conn)
+    .await?;
+    task_from(&row)
 }
 
 async fn task_lock(conn: &mut PgConnection) -> StoreResult<()> {
@@ -3023,9 +3062,12 @@ impl Store for PostgresStore {
         let extra_projects = extras.as_slice();
         let mut sanctioned = task.sanctioned;
         if let Some(parent) = task.parent_id {
+            // The lock order (see `TASK_LOCK`): `insert_parent_above` moves the parent and its
+            // participating projects under the same lock, so the placement and the project
+            // check below see it either before or after, whole. Then the parent's row:
             // FOR SHARE holds off a concurrent claim moving the parent into `planning`, and a
-            // release, force-release or cancel that would end the covering rule. It is the
-            // only `tasks` row this write locks, so it needs no `TASK_LOCK`.
+            // release, force-release or cancel that would end the covering rule.
+            task_lock(&mut tx).await?;
             let row: Option<(String, bool)> = sqlx::query_as(
                 "SELECT status,
                         COALESCE(sanctioned AND (NOT requires_plan OR plan_state = 'approved')
@@ -3042,6 +3084,42 @@ impl Store for PostgresStore {
                 tx.commit().await?;
                 return Ok(TaskInsert::ParentPlanning);
             }
+            // The placement, re-decided under the same row lock (which holds off claims,
+            // releases and `insert_parent_above`): a running parent that has its own work (or
+            // already had a parent put above it) takes the subtask beside it instead.
+            let running: Option<i32> = sqlx::query_scalar(concat!(
+                "SELECT 1 FROM tasks t
+                  WHERE t.id = $1 AND t.status IN ('claimed', 'blocked')
+                    AND (EXISTS (SELECT 1 FROM task_events e
+                                  WHERE e.task_id = t.id AND e.kind = 'moved_under_new_parent')
+                         OR (",
+                parent_above_rule!(),
+                "))"
+            ))
+            .bind(parent.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await?;
+            if running.is_some() {
+                tx.commit().await?;
+                return Ok(TaskInsert::ParentRunning);
+            }
+            // The subtask's project, checked against the parent as it is now: its own or one
+            // it spans (both resolved through merges, under `MERGE_LOCK`).
+            let in_project: Option<i32> = sqlx::query_scalar(
+                "SELECT 1 FROM tasks t
+                  WHERE t.id = $1
+                    AND (t.project_id = $2
+                         OR EXISTS (SELECT 1 FROM task_projects p
+                                     WHERE p.task_id = t.id AND p.project_id = $2))",
+            )
+            .bind(parent.as_uuid())
+            .bind(task.project_id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await?;
+            if in_project.is_none() {
+                tx.commit().await?;
+                return Ok(TaskInsert::ProjectMismatch);
+            }
             if cover.is_some() {
                 sanctioned &= row.is_some_and(|(_, covered)| covered);
             }
@@ -3055,6 +3133,89 @@ impl Store for PostgresStore {
         write_task_rows(&mut tx, &task, extra_projects, token, event, first_message).await?;
         tx.commit().await?;
         Ok(TaskInsert::Inserted { sanctioned })
+    }
+
+    async fn insert_parent_above(
+        &self,
+        req: &InsertParentRequest<'_>,
+    ) -> StoreResult<Option<ParentInserted>> {
+        let id = req.task.as_uuid();
+        let mut tx = begin(&self.pool).await?;
+        // The lock order (see `TASK_LOCK`): this changes the hierarchy other checks walk and
+        // the new rows reference two tasks. Then the running task's row.
+        task_lock(&mut tx).await?;
+        sqlx::query("SELECT id FROM tasks WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        // The placement, re-decided under the lock: still under the parent read, still
+        // running and held, no subtasks, never moved, and work of its own.
+        let guarded = sqlx::query(concat!(
+            "SELECT ",
+            task_cols!(),
+            " FROM tasks t
+              WHERE t.id = $1 AND t.parent_id IS NOT DISTINCT FROM $2::uuid
+                AND t.status IN ('claimed', 'blocked') AND ",
+            parent_above_rule!()
+        ))
+        .bind(id)
+        .bind(req.previous_parent.map(|p| p.as_uuid()))
+        .fetch_optional(&mut *tx)
+        .await?
+        .as_ref()
+        .map(task_from)
+        .transpose()?;
+        let Some(running) = guarded else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        // The new parent is held by the running task's holder, as read here; project, creator
+        // and chain ids resolve through merges, under `MERGE_LOCK`.
+        let (parent, child, claimed) = parent_above_rows(req, &running);
+        let parent = live_task(&mut tx, &parent).await?;
+        let child = live_task(&mut tx, &child).await?;
+        insert_task_row(&mut tx, &parent, req.token).await?;
+        // The running task's participating projects move up to the new parent (a subtask
+        // belongs to one project); the new subtask is in one of them or the parent's own.
+        sqlx::query(
+            "INSERT INTO task_projects (task_id, project_id)
+             SELECT $1, project_id FROM task_projects WHERE task_id = $2 AND project_id <> $3
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(parent.id.as_uuid())
+        .bind(id)
+        .bind(parent.project_id.as_uuid())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM task_projects WHERE task_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE tasks SET parent_id = $1, version = version + 1, updated_at = $2
+              WHERE id = $3",
+        )
+        .bind(parent.id.as_uuid())
+        .bind(req.moved_event.at)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        insert_task_row(&mut tx, &child, req.token).await?;
+        insert_event(&mut tx, req.parent_event, req.token).await?;
+        insert_message(&mut tx, req.parent_first, req.token).await?;
+        insert_event(&mut tx, &claimed, req.token).await?;
+        insert_event(&mut tx, req.moved_event, req.token).await?;
+        insert_event(&mut tx, req.child_event, req.token).await?;
+        insert_message(&mut tx, req.child_first, req.token).await?;
+        let note = insert_message(&mut tx, req.note, req.token).await?;
+        let inserted = ParentInserted {
+            parent: task_in(&mut tx, parent.id).await?,
+            moved: task_in(&mut tx, req.task).await?,
+            child: task_in(&mut tx, child.id).await?,
+            note,
+        };
+        tx.commit().await?;
+        Ok(Some(inserted))
     }
 
     async fn add_task_projects(
@@ -4896,15 +5057,11 @@ fn count(n: i64) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
-/// Writes a new task's rows (the task, its extra projects, its first event and message)
-/// inside the caller's transaction.
-async fn write_task_rows(
+/// Inserts the `tasks` row of `task` as given (ids already resolved through merges).
+async fn insert_task_row(
     tx: &mut PgConnection,
     task: &Task,
-    extra_projects: &[ProjectId],
     token: Option<TokenId>,
-    event: &TaskEvent,
-    first_message: &Message,
 ) -> StoreResult<()> {
     let (by_agent, by_session) = task.created_by.ids();
     sqlx::query(
@@ -4952,6 +5109,20 @@ async fn write_task_rows(
     .bind(task.delivery_stage.map(|s| s.as_str()))
     .execute(&mut *tx)
     .await?;
+    Ok(())
+}
+
+/// Writes a new task's rows (the task, its extra projects, its first event and message)
+/// inside the caller's transaction.
+async fn write_task_rows(
+    tx: &mut PgConnection,
+    task: &Task,
+    extra_projects: &[ProjectId],
+    token: Option<TokenId>,
+    event: &TaskEvent,
+    first_message: &Message,
+) -> StoreResult<()> {
+    insert_task_row(&mut *tx, task, token).await?;
     for project in extra_projects {
         sqlx::query(
             "INSERT INTO task_projects (task_id, project_id) VALUES ($1, $2)

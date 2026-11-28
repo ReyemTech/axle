@@ -954,6 +954,9 @@ pub enum TaskEventKind {
     Related,
     /// A top-level task was moved under a parent (in the payload; the note names it).
     MovedUnder,
+    /// A subtask was added to this running task, so a new parent was put above it and the
+    /// subtask went beside it (the payload names the new and the previous parent).
+    MovedUnderNewParent,
     /// No session was free when the task became routable, so it waits in the wake queue.
     Queued,
     /// Axle reserved a free session for the task and asked it to wake (payload: the session
@@ -1011,6 +1014,7 @@ text_enum!(TaskEventKind {
     Unblocked => "unblocked",
     Related => "related",
     MovedUnder => "moved_under",
+    MovedUnderNewParent => "moved_under_new_parent",
     Queued => "queued",
     Routed => "routed",
     WakeSent => "wake_sent",

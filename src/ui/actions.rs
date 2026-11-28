@@ -58,7 +58,8 @@ fn task_error(e: TaskError) -> UiError {
         | TaskError::PlanChanged
         | TaskError::DuplicateOfDone
         | TaskError::TooManyLinks(_)
-        | TaskError::RequestChanged) => UiError::Conflict(capitalise(&e.to_string())),
+        | TaskError::RequestChanged
+        | TaskError::ParentChanged) => UiError::Conflict(capitalise(&e.to_string())),
         e @ (TaskError::SelfLink
         | TaskError::UnknownLinkTarget(_)
         | TaskError::DuplicateTwice

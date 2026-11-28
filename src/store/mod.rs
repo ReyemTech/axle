@@ -372,6 +372,13 @@ pub trait Store: Send + Sync {
     /// past its plan gate and held by that session (`planning`, `claimed`, `blocked` or
     /// `review`); otherwise it is written pull-only (`sanctioned = false`). The outcome says
     /// which was written.
+    ///
+    /// A child is also refused (`ParentRunning`, nothing written) when, under the same lock,
+    /// its parent is `claimed` or `blocked` and either already had a new parent put above it
+    /// or takes one now (the rule in `insert_parent_above`): the caller places it again. And
+    /// it is refused (`ProjectMismatch`, nothing written) when, under the same lock, its
+    /// project is neither the parent's nor one of the parent's participating projects. On
+    /// Postgres a child insert takes `MERGE_LOCK` shared, `TASK_LOCK`, then the parent's row.
     async fn insert_task(
         &self,
         task: &Task,
@@ -381,6 +388,27 @@ pub trait Store: Send + Sync {
         event: &TaskEvent,
         first_message: &Message,
     ) -> StoreResult<TaskInsert>;
+    /// Puts a new parent above a running task and adds a subtask beside it, in one transaction
+    /// (on Postgres: `MERGE_LOCK` shared, `TASK_LOCK`, then the task's row). Applies only if,
+    /// under that lock, `req.task`'s parent is still `req.previous_parent` and the task still
+    /// takes a new parent. That rule: the task is `claimed` or `blocked`, held by a session,
+    /// has no subtasks, never had a parent put above it, and has work of its own: a thread
+    /// post (kind `message`) by its owning agent after that agent first claimed it, or a pull
+    /// request linked to it (a `task_prs` row). A task just claimed, with no own work yet,
+    /// takes a normal subtask.
+    ///
+    /// Then it inserts `req.parent` under `req.previous_parent`, claimed by the task's owner
+    /// and session with a lease until `req.parent_lease_until` and with the task's
+    /// `sanctioned` and request chain; moves the task's extra participating projects to the
+    /// new parent; sets the task's `parent_id` to the new parent (bumping `version` /
+    /// `updated_at`, nothing else); inserts `req.child` under the new parent (sanctioned as
+    /// `insert_task` would, for `req.cover`); and appends the four events and three messages.
+    /// Project and agent ids resolve through merges inside the transaction. `None` when the
+    /// guard did not match (nothing written).
+    async fn insert_parent_above(
+        &self,
+        req: &InsertParentRequest<'_>,
+    ) -> StoreResult<Option<ParentInserted>>;
     /// Appends participating projects to a top-level task, in one transaction: locks the task,
     /// applies only if it has no parent, is not `done` / `cancelled` and `req.editor` is `None`
     /// (the human), its creator or the session holding it. Projects already listed are skipped;
@@ -998,6 +1026,13 @@ pub enum TaskInsert {
     Inserted { sanctioned: bool },
     /// The parent is `planning`; nothing was written.
     ParentPlanning,
+    /// The parent is running and has work of its own (or a parent was already put above it):
+    /// nothing was written; the subtask goes beside it instead (`insert_parent_above`).
+    ParentRunning,
+    /// The subtask's project is neither the parent's nor one it spans, as read under the
+    /// lock (the parent may have been moved under a new parent since the caller checked it);
+    /// nothing was written.
+    ProjectMismatch,
 }
 
 /// What [`Store::insert_request`] did.
@@ -1242,6 +1277,82 @@ pub struct AddProjectsRequest<'a> {
     /// Appended when something was added; its payload is filled in.
     pub event: TaskEvent,
     /// Posted to the thread when something was added; its body is filled in.
+    pub note: Message,
+}
+
+/// A request to put a new parent above a running task (see `Store::insert_parent_above`).
+#[derive(Debug, Clone)]
+pub struct InsertParentRequest<'a> {
+    /// The running task the new parent goes above.
+    pub task: TaskId,
+    /// The task's parent as the caller read it (part of the guard); the new parent's parent.
+    pub previous_parent: Option<TaskId>,
+    /// The new parent (`parent_id` = `previous_parent`). The store makes it `claimed` by the
+    /// task's holder (see [`parent_above_rows`]).
+    pub parent: &'a Task,
+    /// When the new parent's lease runs out.
+    pub parent_lease_until: OffsetDateTime,
+    /// The new subtask (`parent_id` = the new parent).
+    pub child: &'a Task,
+    /// The session the covering rule sanctions the subtask for, as in `insert_task`.
+    pub cover: Option<SessionId>,
+    pub token: Option<TokenId>,
+    /// The new parent's `created` event.
+    pub parent_event: &'a TaskEvent,
+    /// The new parent's `claimed` event (its actor becomes the task's holder).
+    pub parent_claimed: &'a TaskEvent,
+    /// The subtask's `created` event.
+    pub child_event: &'a TaskEvent,
+    /// The running task's `moved_under_new_parent` event (`at` is its new `updated_at`).
+    pub moved_event: &'a TaskEvent,
+    /// The first message of the new parent's thread.
+    pub parent_first: &'a Message,
+    /// The first message of the subtask's thread.
+    pub child_first: &'a Message,
+    /// The system note in the new parent's thread linking both subtasks.
+    pub note: &'a Message,
+}
+
+/// The new parent, the subtask and the parent's `claimed` event of `insert_parent_above`,
+/// completed from the running task `x` as read under the store's lock: the parent is held by
+/// `x`'s owner and session and sits where `x` sits in a request chain; so does the subtask,
+/// which keeps `sanctioned` only if the covering rule still holds for `req.cover`.
+pub(crate) fn parent_above_rows(
+    req: &InsertParentRequest<'_>,
+    x: &Task,
+) -> (Task, Task, TaskEvent) {
+    let mut parent = req.parent.clone();
+    parent.status = TaskStatus::Claimed;
+    parent.owner_agent_id = x.owner_agent_id;
+    parent.owner_session_id = x.owner_session_id;
+    parent.lease_expires_at = Some(req.parent_lease_until);
+    parent.lease_epoch = 1;
+    parent.sanctioned = x.sanctioned;
+    parent.request_depth = x.request_depth;
+    parent.request_chain = x.request_chain.clone();
+    let mut child = req.child.clone();
+    child.request_depth = x.request_depth;
+    child.request_chain = x.request_chain.clone();
+    if let Some(session) = req.cover {
+        child.sanctioned &= x.sanctioned
+            && (!x.requires_plan || x.plan_state == PlanState::Approved)
+            && x.owner_session_id == Some(session);
+    }
+    let mut claimed = req.parent_claimed.clone();
+    if let (Some(agent), Some(session)) = (x.owner_agent_id, x.owner_session_id) {
+        claimed.actor = Actor::Agent(agent, session);
+    }
+    (parent, child, claimed)
+}
+
+/// What `insert_parent_above` wrote, as stored.
+#[derive(Debug, Clone)]
+pub struct ParentInserted {
+    pub parent: Task,
+    /// The running task, now under `parent`.
+    pub moved: Task,
+    pub child: Task,
+    /// The note as stored.
     pub note: Message,
 }
 

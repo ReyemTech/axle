@@ -1,0 +1,834 @@
+//! A `Store` that delegates every call to another and can hold one call at a named method,
+//! so a test can run another caller's writes in the window between two of a service's
+//! reads (a race that real concurrency hits too rarely to test).
+//!
+//! `pause_at("task_projects")` arms it: the next call to that method waits, before reaching
+//! the inner store, until the test calls `Paused::resume`. It holds one call only.
+#![allow(dead_code)]
+
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use axle::domain::*;
+use axle::store::*;
+use time::{Duration, OffsetDateTime};
+use tokio::sync::oneshot;
+
+/// Delegates to `inner`, holding the armed call.
+pub struct PausingStore {
+    inner: Arc<dyn Store>,
+    armed: Mutex<Option<Armed>>,
+}
+
+struct Armed {
+    method: &'static str,
+    reached: oneshot::Sender<()>,
+    resume: oneshot::Receiver<()>,
+}
+
+/// A held call: `reached` once it is waiting, `resume` to let it through.
+pub struct Paused {
+    reached: oneshot::Receiver<()>,
+    resume: oneshot::Sender<()>,
+}
+
+impl Paused {
+    /// Waits until the armed call is being held.
+    pub async fn reached(&mut self) {
+        (&mut self.reached)
+            .await
+            .expect("the armed call was reached");
+    }
+
+    /// Lets the held call reach the inner store.
+    pub fn resume(self) {
+        let _ = self.resume.send(());
+    }
+}
+
+impl PausingStore {
+    pub fn new(inner: Arc<dyn Store>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            armed: Mutex::new(None),
+        })
+    }
+
+    /// Holds the next call to `method` until the returned handle resumes it.
+    pub fn pause_at(&self, method: &'static str) -> Paused {
+        let (reached_tx, reached_rx) = oneshot::channel();
+        let (resume_tx, resume_rx) = oneshot::channel();
+        *self.armed.lock().unwrap() = Some(Armed {
+            method,
+            reached: reached_tx,
+            resume: resume_rx,
+        });
+        Paused {
+            reached: reached_rx,
+            resume: resume_tx,
+        }
+    }
+
+    async fn before(&self, method: &'static str) {
+        let hit = {
+            let mut armed = self.armed.lock().unwrap();
+            if armed.as_ref().is_some_and(|a| a.method == method) {
+                armed.take()
+            } else {
+                None
+            }
+        };
+        if let Some(a) = hit {
+            let _ = a.reached.send(());
+            let _ = a.resume.await;
+        }
+    }
+}
+
+#[async_trait]
+impl Store for PausingStore {
+    async fn ping(&self) -> StoreResult<()> {
+        self.before("ping").await;
+        self.inner.ping().await
+    }
+
+    async fn insert_token(
+        &self,
+        id: TokenId,
+        label: &str,
+        hash: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        self.before("insert_token").await;
+        self.inner.insert_token(id, label, hash, now).await
+    }
+
+    async fn use_token(&self, hash: &str, now: OffsetDateTime) -> StoreResult<Option<TokenId>> {
+        self.before("use_token").await;
+        self.inner.use_token(hash, now).await
+    }
+
+    async fn revoke_token(&self, id: TokenId, now: OffsetDateTime) -> StoreResult<()> {
+        self.before("revoke_token").await;
+        self.inner.revoke_token(id, now).await
+    }
+
+    async fn list_tokens(&self) -> StoreResult<Vec<TokenInfo>> {
+        self.before("list_tokens").await;
+        self.inner.list_tokens().await
+    }
+
+    async fn insert_enrollment(&self, e: &NewEnrollment<'_>) -> StoreResult<()> {
+        self.before("insert_enrollment").await;
+        self.inner.insert_enrollment(e).await
+    }
+
+    async fn consume_code(
+        &self,
+        secret_hash: &str,
+        host: &str,
+        now: OffsetDateTime,
+        token: &NewToken<'_>,
+    ) -> StoreResult<Option<Enrollment>> {
+        self.before("consume_code").await;
+        self.inner.consume_code(secret_hash, host, now, token).await
+    }
+
+    async fn device_by_user_code(
+        &self,
+        user_code_hash: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<Enrollment>> {
+        self.before("device_by_user_code").await;
+        self.inner.device_by_user_code(user_code_hash, now).await
+    }
+
+    async fn decide_device(
+        &self,
+        id: EnrollmentId,
+        approve: bool,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<Enrollment>> {
+        self.before("decide_device").await;
+        self.inner.decide_device(id, approve, now).await
+    }
+
+    async fn poll_device(
+        &self,
+        secret_hash: &str,
+        now: OffsetDateTime,
+        token: &NewToken<'_>,
+    ) -> StoreResult<PollOutcome> {
+        self.before("poll_device").await;
+        self.inner.poll_device(secret_hash, now, token).await
+    }
+
+    async fn cancel_enrollment(&self, id: EnrollmentId, now: OffsetDateTime) -> StoreResult<bool> {
+        self.before("cancel_enrollment").await;
+        self.inner.cancel_enrollment(id, now).await
+    }
+
+    async fn list_pending_enrollments(&self, now: OffsetDateTime) -> StoreResult<Vec<Enrollment>> {
+        self.before("list_pending_enrollments").await;
+        self.inner.list_pending_enrollments(now).await
+    }
+
+    async fn insert_outbox(
+        &self,
+        kind: &str,
+        project: Option<ProjectId>,
+        payload: &serde_json::Value,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        self.before("insert_outbox").await;
+        self.inner.insert_outbox(kind, project, payload, now).await
+    }
+
+    async fn upsert_project(
+        &self,
+        key: &str,
+        display_name: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Project> {
+        self.before("upsert_project").await;
+        self.inner.upsert_project(key, display_name, now).await
+    }
+
+    async fn get_project_by_key(&self, key: &str) -> StoreResult<Option<Project>> {
+        self.before("get_project_by_key").await;
+        self.inner.get_project_by_key(key).await
+    }
+
+    async fn get_project(&self, id: ProjectId) -> StoreResult<Option<Project>> {
+        self.before("get_project").await;
+        self.inner.get_project(id).await
+    }
+
+    async fn list_projects(&self) -> StoreResult<Vec<Project>> {
+        self.before("list_projects").await;
+        self.inner.list_projects().await
+    }
+
+    async fn rename_project(&self, id: ProjectId, display_name: &str) -> StoreResult<()> {
+        self.before("rename_project").await;
+        self.inner.rename_project(id, display_name).await
+    }
+
+    async fn local_project(
+        &self,
+        host: &str,
+        folder: &str,
+        key: &str,
+        display_name: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Project> {
+        self.before("local_project").await;
+        self.inner
+            .local_project(host, folder, key, display_name, now)
+            .await
+    }
+
+    async fn find_local_project(&self, host: &str, folder: &str) -> StoreResult<Option<Project>> {
+        self.before("find_local_project").await;
+        self.inner.find_local_project(host, folder).await
+    }
+
+    async fn note_adoption(&self, id: ProjectId, key: &str) -> StoreResult<()> {
+        self.before("note_adoption").await;
+        self.inner.note_adoption(id, key).await
+    }
+
+    async fn adopt_project(
+        &self,
+        id: ProjectId,
+        display_name: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Adoption> {
+        self.before("adopt_project").await;
+        self.inner.adopt_project(id, display_name, now).await
+    }
+
+    async fn upsert_agent(
+        &self,
+        project: Option<ProjectId>,
+        host: &str,
+        harness: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Agent> {
+        self.before("upsert_agent").await;
+        self.inner.upsert_agent(project, host, harness, now).await
+    }
+
+    async fn get_agent(&self, id: AgentId) -> StoreResult<Option<Agent>> {
+        self.before("get_agent").await;
+        self.inner.get_agent(id).await
+    }
+
+    async fn list_agents(&self, limit: u32) -> StoreResult<Vec<Agent>> {
+        self.before("list_agents").await;
+        self.inner.list_agents(limit).await
+    }
+
+    async fn create_session(
+        &self,
+        id: SessionId,
+        agent: AgentId,
+        token: TokenId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Session> {
+        self.before("create_session").await;
+        self.inner.create_session(id, agent, token, now).await
+    }
+
+    async fn touch_heartbeat(&self, id: SessionId, now: OffsetDateTime) -> StoreResult<()> {
+        self.before("touch_heartbeat").await;
+        self.inner.touch_heartbeat(id, now).await
+    }
+
+    async fn touch_tool_call(&self, id: SessionId, now: OffsetDateTime) -> StoreResult<()> {
+        self.before("touch_tool_call").await;
+        self.inner.touch_tool_call(id, now).await
+    }
+
+    async fn get_session(&self, id: SessionId) -> StoreResult<Option<Session>> {
+        self.before("get_session").await;
+        self.inner.get_session(id).await
+    }
+
+    async fn list_sessions(
+        &self,
+        project: Option<ProjectId>,
+    ) -> StoreResult<Vec<(Agent, Session)>> {
+        self.before("list_sessions").await;
+        self.inner.list_sessions(project).await
+    }
+
+    async fn insert_task(
+        &self,
+        task: &Task,
+        extra_projects: &[ProjectId],
+        cover: Option<SessionId>,
+        token: Option<TokenId>,
+        event: &TaskEvent,
+        first_message: &Message,
+    ) -> StoreResult<TaskInsert> {
+        self.before("insert_task").await;
+        self.inner
+            .insert_task(task, extra_projects, cover, token, event, first_message)
+            .await
+    }
+
+    async fn insert_parent_above(
+        &self,
+        req: &InsertParentRequest<'_>,
+    ) -> StoreResult<Option<ParentInserted>> {
+        self.before("insert_parent_above").await;
+        self.inner.insert_parent_above(req).await
+    }
+
+    async fn add_task_projects(
+        &self,
+        req: &AddProjectsRequest<'_>,
+    ) -> StoreResult<Option<ProjectsAdded>> {
+        self.before("add_task_projects").await;
+        self.inner.add_task_projects(req).await
+    }
+
+    async fn relate_tasks(&self, req: &RelateRequest<'_>) -> StoreResult<Related> {
+        self.before("relate_tasks").await;
+        self.inner.relate_tasks(req).await
+    }
+
+    async fn move_task(&self, req: &MoveRequest) -> StoreResult<Moved> {
+        self.before("move_task").await;
+        self.inner.move_task(req).await
+    }
+
+    async fn task_links(&self, task: TaskId) -> StoreResult<Vec<TaskLink>> {
+        self.before("task_links").await;
+        self.inner.task_links(task).await
+    }
+
+    async fn get_task(&self, id: TaskId) -> StoreResult<Option<Task>> {
+        self.before("get_task").await;
+        self.inner.get_task(id).await
+    }
+
+    async fn wake_settings(&self, project: ProjectId) -> StoreResult<ProjectWakeSettings> {
+        self.before("wake_settings").await;
+        self.inner.wake_settings(project).await
+    }
+
+    async fn put_wake_settings(
+        &self,
+        s: &ProjectWakeSettings,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        self.before("put_wake_settings").await;
+        self.inner.put_wake_settings(s, now).await
+    }
+
+    async fn server_settings(&self) -> StoreResult<ServerSettings> {
+        self.before("server_settings").await;
+        self.inner.server_settings().await
+    }
+
+    async fn put_server_settings(
+        &self,
+        s: &ServerSettings,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        self.before("put_server_settings").await;
+        self.inner.put_server_settings(s, now).await
+    }
+
+    async fn insert_wake_attempt(&self, a: &WakeAttempt) -> StoreResult<()> {
+        self.before("insert_wake_attempt").await;
+        self.inner.insert_wake_attempt(a).await
+    }
+
+    async fn last_wake_sent(&self, session: SessionId) -> StoreResult<Option<WakeAttempt>> {
+        self.before("last_wake_sent").await;
+        self.inner.last_wake_sent(session).await
+    }
+
+    async fn count_wake_attempts(&self, q: &AttemptQuery) -> StoreResult<u32> {
+        self.before("count_wake_attempts").await;
+        self.inner.count_wake_attempts(q).await
+    }
+
+    async fn find_request(
+        &self,
+        from: AgentId,
+        project: ProjectId,
+        dedupe_key: &str,
+        since: OffsetDateTime,
+    ) -> StoreResult<Option<Task>> {
+        self.before("find_request").await;
+        self.inner
+            .find_request(from, project, dedupe_key, since)
+            .await
+    }
+
+    async fn count_requests_by(&self, from: AgentId, since: OffsetDateTime) -> StoreResult<u32> {
+        self.before("count_requests_by").await;
+        self.inner.count_requests_by(from, since).await
+    }
+
+    async fn oldest_request_by(
+        &self,
+        from: AgentId,
+        since: OffsetDateTime,
+    ) -> StoreResult<Option<OffsetDateTime>> {
+        self.before("oldest_request_by").await;
+        self.inner.oldest_request_by(from, since).await
+    }
+
+    async fn count_pending_requests(&self, project: ProjectId) -> StoreResult<u32> {
+        self.before("count_pending_requests").await;
+        self.inner.count_pending_requests(project).await
+    }
+
+    async fn insert_request(
+        &self,
+        task: &Task,
+        token: Option<TokenId>,
+        event: &TaskEvent,
+        first_message: &Message,
+        admit: &RequestAdmission,
+    ) -> StoreResult<RequestInsert> {
+        self.before("insert_request").await;
+        self.inner
+            .insert_request(task, token, event, first_message, admit)
+            .await
+    }
+
+    async fn report_turn_at(
+        &self,
+        session: SessionId,
+        state: Option<TurnState>,
+        channel: Option<WakeChannel>,
+        reported_at: Option<OffsetDateTime>,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<SessionId>> {
+        self.before("report_turn_at").await;
+        self.inner
+            .report_turn_at(session, state, channel, reported_at, now)
+            .await
+    }
+
+    async fn reserve_session(&self, r: &Reservation) -> StoreResult<bool> {
+        self.before("reserve_session").await;
+        self.inner.reserve_session(r).await
+    }
+
+    async fn clear_task_reservations(&self, task: TaskId) -> StoreResult<Vec<SessionId>> {
+        self.before("clear_task_reservations").await;
+        self.inner.clear_task_reservations(task).await
+    }
+
+    async fn clear_session_reservation(
+        &self,
+        session: SessionId,
+        task: Option<TaskId>,
+    ) -> StoreResult<bool> {
+        self.before("clear_session_reservation").await;
+        self.inner.clear_session_reservation(session, task).await
+    }
+
+    async fn expire_reservations(
+        &self,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<(SessionId, Option<TaskId>)>> {
+        self.before("expire_reservations").await;
+        self.inner.expire_reservations(now).await
+    }
+
+    async fn wake_candidates(
+        &self,
+        live_since: OffsetDateTime,
+        idle_before: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<(Agent, Session)>> {
+        self.before("wake_candidates").await;
+        self.inner
+            .wake_candidates(live_since, idle_before, now)
+            .await
+    }
+
+    async fn list_queued(&self, now: OffsetDateTime) -> StoreResult<Vec<Task>> {
+        self.before("list_queued").await;
+        self.inner.list_queued(now).await
+    }
+
+    async fn task_projects(&self, id: TaskId) -> StoreResult<Vec<ProjectId>> {
+        self.before("task_projects").await;
+        self.inner.task_projects(id).await
+    }
+
+    async fn list_tasks(&self, filter: &TaskFilter) -> StoreResult<Vec<Task>> {
+        self.before("list_tasks").await;
+        self.inner.list_tasks(filter).await
+    }
+
+    async fn count_tasks(&self, filter: &TaskFilter) -> StoreResult<u64> {
+        self.before("count_tasks").await;
+        self.inner.count_tasks(filter).await
+    }
+
+    async fn ack_done_tasks(
+        &self,
+        ids: &[TaskId],
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<TaskId>> {
+        self.before("ack_done_tasks").await;
+        self.inner.ack_done_tasks(ids, now).await
+    }
+
+    async fn append_task_event(&self, event: &TaskEvent) -> StoreResult<()> {
+        self.before("append_task_event").await;
+        self.inner.append_task_event(event).await
+    }
+
+    async fn task_events(&self, id: TaskId) -> StoreResult<Vec<TaskEvent>> {
+        self.before("task_events").await;
+        self.inner.task_events(id).await
+    }
+
+    async fn task_events_page(
+        &self,
+        id: TaskId,
+        kind: Option<TaskEventKind>,
+        before: Option<uuid::Uuid>,
+        limit: u32,
+    ) -> StoreResult<Vec<TaskEvent>> {
+        self.before("task_events_page").await;
+        self.inner.task_events_page(id, kind, before, limit).await
+    }
+
+    async fn claim_task(&self, task: TaskId, req: &ClaimRequest) -> StoreResult<ClaimAttempt> {
+        self.before("claim_task").await;
+        self.inner.claim_task(task, req).await
+    }
+
+    async fn claim_next_task(
+        &self,
+        project: ProjectId,
+        req: &ClaimRequest,
+    ) -> StoreResult<Option<Task>> {
+        self.before("claim_next_task").await;
+        self.inner.claim_next_task(project, req).await
+    }
+
+    async fn transition_task(&self, req: &TransitionRequest) -> StoreResult<Option<Transitioned>> {
+        self.before("transition_task").await;
+        self.inner.transition_task(req).await
+    }
+
+    async fn edit_task(&self, req: &EditRequest<'_>) -> StoreResult<Option<Task>> {
+        self.before("edit_task").await;
+        self.inner.edit_task(req).await
+    }
+
+    async fn session_held_task(&self, task: TaskId, session: SessionId) -> StoreResult<bool> {
+        self.before("session_held_task").await;
+        self.inner.session_held_task(task, session).await
+    }
+
+    async fn extend_session_leases(
+        &self,
+        session: SessionId,
+        now: OffsetDateTime,
+        default_ttl: Duration,
+    ) -> StoreResult<u64> {
+        self.before("extend_session_leases").await;
+        self.inner
+            .extend_session_leases(session, now, default_ttl)
+            .await
+    }
+
+    async fn insert_message(
+        &self,
+        message: &Message,
+        token: Option<TokenId>,
+    ) -> StoreResult<Message> {
+        self.before("insert_message").await;
+        self.inner.insert_message(message, token).await
+    }
+
+    async fn insert_human_reply(
+        &self,
+        message: &Message,
+        now: OffsetDateTime,
+    ) -> StoreResult<Message> {
+        self.before("insert_human_reply").await;
+        self.inner.insert_human_reply(message, now).await
+    }
+
+    async fn get_message(&self, id: MessageId) -> StoreResult<Option<Message>> {
+        self.before("get_message").await;
+        self.inner.get_message(id).await
+    }
+
+    async fn inbox(
+        &self,
+        to: Recipient,
+        filter: &InboxFilter,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<InboxItem>> {
+        self.before("inbox").await;
+        self.inner.inbox(to, filter, now).await
+    }
+
+    async fn ack_messages(
+        &self,
+        to: Recipient,
+        ids: &[MessageId],
+        now: OffsetDateTime,
+    ) -> StoreResult<u64> {
+        self.before("ack_messages").await;
+        self.inner.ack_messages(to, ids, now).await
+    }
+
+    async fn mark_read(
+        &self,
+        to: Recipient,
+        ids: &[MessageId],
+        now: OffsetDateTime,
+    ) -> StoreResult<u64> {
+        self.before("mark_read").await;
+        self.inner.mark_read(to, ids, now).await
+    }
+
+    async fn unread_count(
+        &self,
+        to: Recipient,
+        importance: Option<Importance>,
+    ) -> StoreResult<u64> {
+        self.before("unread_count").await;
+        self.inner.unread_count(to, importance).await
+    }
+
+    async fn search_messages(
+        &self,
+        query: &str,
+        project: Option<ProjectId>,
+        limit: u32,
+    ) -> StoreResult<Vec<Message>> {
+        self.before("search_messages").await;
+        self.inner.search_messages(query, project, limit).await
+    }
+
+    async fn task_thread(&self, task: TaskId) -> StoreResult<Vec<Message>> {
+        self.before("task_thread").await;
+        self.inner.task_thread(task).await
+    }
+
+    async fn task_thread_page(
+        &self,
+        task: TaskId,
+        before: Option<MessageId>,
+        limit: u32,
+    ) -> StoreResult<Vec<Message>> {
+        self.before("task_thread_page").await;
+        self.inner.task_thread_page(task, before, limit).await
+    }
+
+    async fn list_messages(
+        &self,
+        project: Option<ProjectId>,
+        before: Option<MessageId>,
+        limit: u32,
+    ) -> StoreResult<Vec<Message>> {
+        self.before("list_messages").await;
+        self.inner.list_messages(project, before, limit).await
+    }
+
+    async fn message_receipts(&self, ids: &[MessageId]) -> StoreResult<Vec<MessageReceipt>> {
+        self.before("message_receipts").await;
+        self.inner.message_receipts(ids).await
+    }
+
+    async fn human_attention(&self, limit: u32) -> StoreResult<Vec<Message>> {
+        self.before("human_attention").await;
+        self.inner.human_attention(limit).await
+    }
+
+    async fn urgent_attention_tasks(&self) -> StoreResult<Vec<TaskId>> {
+        self.before("urgent_attention_tasks").await;
+        self.inner.urgent_attention_tasks().await
+    }
+
+    async fn insert_usage(
+        &self,
+        batch: &UsageBatch<'_>,
+        pricer: &dyn Pricer,
+    ) -> StoreResult<UsageWritten> {
+        self.before("insert_usage").await;
+        self.inner.insert_usage(batch, pricer).await
+    }
+
+    async fn get_usage(&self, harness: &str, key: &str) -> StoreResult<Option<StoredUsage>> {
+        self.before("get_usage").await;
+        self.inner.get_usage(harness, key).await
+    }
+
+    async fn usage_summary(
+        &self,
+        filter: &UsageFilter,
+        group: UsageGroup,
+    ) -> StoreResult<Vec<UsageRow>> {
+        self.before("usage_summary").await;
+        self.inner.usage_summary(filter, group).await
+    }
+
+    async fn usage_to_reprice(
+        &self,
+        since: Option<OffsetDateTime>,
+        unpriced_only: bool,
+        after: Option<UsageId>,
+        limit: u32,
+    ) -> StoreResult<Vec<RepriceRow>> {
+        self.before("usage_to_reprice").await;
+        self.inner
+            .usage_to_reprice(since, unpriced_only, after, limit)
+            .await
+    }
+
+    async fn set_usage_costs(&self, costs: &[(UsageId, Option<Priced>)]) -> StoreResult<()> {
+        self.before("set_usage_costs").await;
+        self.inner.set_usage_costs(costs).await
+    }
+
+    async fn get_project_delivery(
+        &self,
+        project: ProjectId,
+    ) -> StoreResult<Option<ProjectDelivery>> {
+        self.before("get_project_delivery").await;
+        self.inner.get_project_delivery(project).await
+    }
+
+    async fn list_project_delivery(&self) -> StoreResult<Vec<ProjectDelivery>> {
+        self.before("list_project_delivery").await;
+        self.inner.list_project_delivery().await
+    }
+
+    async fn set_project_delivery(
+        &self,
+        d: &ProjectDelivery,
+        token: Option<TokenId>,
+        unblock: Option<UnblockRule>,
+    ) -> StoreResult<StagesApplied> {
+        self.before("set_project_delivery").await;
+        self.inner.set_project_delivery(d, token, unblock).await
+    }
+
+    async fn link_pr(&self, req: &LinkPrRequest) -> StoreResult<LinkOutcome> {
+        self.before("link_pr").await;
+        self.inner.link_pr(req).await
+    }
+
+    async fn link_pr_and_transition(
+        &self,
+        link: &LinkPrRequest,
+        req: &TransitionRequest,
+    ) -> StoreResult<LinkedTransition> {
+        self.before("link_pr_and_transition").await;
+        self.inner.link_pr_and_transition(link, req).await
+    }
+
+    async fn unlink_pr(
+        &self,
+        task: TaskId,
+        actor: Actor,
+        token: Option<TokenId>,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<TaskPr>> {
+        self.before("unlink_pr").await;
+        self.inner.unlink_pr(task, actor, token, now).await
+    }
+
+    async fn task_pr(&self, task: TaskId) -> StoreResult<Option<TaskPr>> {
+        self.before("task_pr").await;
+        self.inner.task_pr(task).await
+    }
+
+    async fn task_prs(&self, tasks: &[TaskId]) -> StoreResult<Vec<TaskPr>> {
+        self.before("task_prs").await;
+        self.inner.task_prs(tasks).await
+    }
+
+    async fn task_stages(&self, task: TaskId) -> StoreResult<Vec<TaskStageRow>> {
+        self.before("task_stages").await;
+        self.inner.task_stages(task).await
+    }
+
+    async fn complete_task(&self, req: &CompleteRequest) -> StoreResult<Option<Completed>> {
+        self.before("complete_task").await;
+        self.inner.complete_task(req).await
+    }
+
+    async fn advance_stage(&self, m: &StageMove) -> StoreResult<Option<StageMoved>> {
+        self.before("advance_stage").await;
+        self.inner.advance_stage(m).await
+    }
+
+    async fn mark_delivered(
+        &self,
+        task: TaskId,
+        actor: Actor,
+        token: Option<TokenId>,
+        now: OffsetDateTime,
+        unblock: Option<UnblockRule>,
+    ) -> StoreResult<Option<Transitioned>> {
+        self.before("mark_delivered").await;
+        self.inner
+            .mark_delivered(task, actor, token, now, unblock)
+            .await
+    }
+
+    async fn insert_signal(&self, s: &DeliverySignal) -> StoreResult<SignalInsert> {
+        self.before("insert_signal").await;
+        self.inner.insert_signal(s).await
+    }
+}

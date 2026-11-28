@@ -46,8 +46,13 @@ lease bar. A blocked card shows the first line of its reason under the title ("B
 or "Blocked on you:" when it waits on you). Work requests from other agents sit in a
 **Requested** lane at the top of the open column, marked "requested"; a task that is
 approved but waiting for a free session carries a "queued" mark. A parent task shows its
-subtasks as a row of stops. Filter by project with the chips above the columns. Every card
-also shows its short id (`axl-…`) and, once a pull request is linked, a `PR #123` link.
+subtasks as a row of stops. When a subtask is added to a running task that already has work
+of its own, Axle puts a new parent above it (see
+[subtasks](concepts.md#subtasks-across-projects)): the new parent is held by the same
+session, so its card sits in **Claimed** with both subtasks as its stops, and the running
+task's page shows "Subtask of" the new parent and a "moved under new parent" event. Filter by
+project with the chips above the columns. Every card also shows its short id (`axl-…`) and,
+once a pull request is linked, a `PR #123` link.
 
 A project with delivery stages enabled adds one column per stage (**In PR**, **Merged**,
 **Released**, **Deployed**) between review and done. Filtered to one project, the board shows

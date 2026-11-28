@@ -2029,8 +2029,13 @@ store_matrix!(
         let fx = Fx::new(store).await;
         fx.stages(&[InPr, Merged, Released]).await;
         let parent = fx.claimed("parent", None).await;
+        // The child first: a subtask asked for under a running task with its own PR goes
+        // beside it, under a new parent.
+        let child = fx.claimed("child", Some(parent.id)).await;
         fx.link(parent.id, 70).await;
-        let child = fx.delivering("child", Some(parent.id), 71).await;
+        fx.link(child.id, 71).await;
+        let (child, target) = fx.complete(child.id, T1).await;
+        assert!(matches!(target, CompletionTarget::Delivering(_)));
         let (p, target) = fx.complete(parent.id, T1).await;
         assert_eq!(target, CompletionTarget::Delivering(InPr));
         assert_eq!(p.delivery_stage, Some(InPr));

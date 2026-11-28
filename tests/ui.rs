@@ -5040,6 +5040,79 @@ async fn human_moves_a_task_under_a_parent() {
     assert_eq!(page.status, StatusCode::CONFLICT, "{}", page.body);
 }
 
+#[tokio::test]
+async fn parent_above_a_running_task_shows_both_subtasks() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let x = app.task(&infra, "Build the api", None).await;
+    app.claim(&infra, x.id).await;
+    // Progress of its own, then a subtask: it goes beside the running task.
+    app.clock.advance(time::Duration::seconds(1));
+    app.state
+        .messages
+        .send(
+            &Actor::Agent(infra.agent.id, infra.session.id),
+            NewMessage {
+                to: Address::Task(x.id),
+                subject: None,
+                body: "Endpoints half done.".into(),
+                importance: Importance::Normal,
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+    let child = app.task(&infra, "Write the docs", Some(x.id)).await;
+    let p = child.parent_id.expect("a subtask");
+    assert_ne!(p, x.id);
+
+    // The board: the new parent, held by the same session, is a claimed card whose stations
+    // are both subtasks; like any running subtask, the moved task is not a card of its own.
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&board, ".column[data-status=claimed] .card-title"),
+        ["Build the api"]
+    );
+    assert_eq!(
+        select_texts(
+            &board,
+            ".column[data-status=claimed] .card .stations .station"
+        ),
+        ["claimed", "open"]
+    );
+    assert!(select_texts(&board, ".column[data-status=open] .card").is_empty());
+
+    // The new parent's page lists both subtasks.
+    let children = app
+        .get(&format!("/ui/tasks/{p}/children"), Some(&cookie))
+        .await;
+    let rows = select_texts(&children, ".child");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(
+        rows.iter()
+            .any(|r| r.contains("Build the api") && r.contains("claimed"))
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r.contains("Write the docs") && r.contains("open"))
+    );
+
+    // The running task's page shows its new parent and the move in its history.
+    let page = app.get(&format!("/ui/tasks/{}", x.id), Some(&cookie)).await;
+    assert!(
+        select_texts(&page, ".crumb")[0].contains("Subtask of Build the api"),
+        "{:?}",
+        select_texts(&page, ".crumb")
+    );
+    assert!(
+        select_texts(&page, ".event-kind")
+            .iter()
+            .any(|k| k == "moved under new parent"),
+        "{:?}",
+        select_texts(&page, ".event-kind")
+    );
+}
 // ---------------------------------------------------------------- work requests
 
 mod requests {
