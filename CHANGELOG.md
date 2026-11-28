@@ -7,6 +7,184 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.1.3](https://github.com/ReyemTech/axle/compare/v0.1.2...v0.1.3) - 2026-11-28
+
+### Added
+
+- *(delivery)* wake the task owner on GitHub review activity
+- *(ui)* CI and merge chips, review status line, source banner, Recheck now
+- *(delivery)* GitHub poller for PR state, merges, CI and reviews
+- *(store)* PR snapshots, CI state, review cursors and GitHub source health
+- *(ui)* Settings page and the ui.* settings
+- *(mcp)* settings_get tool, settings in whoami and GET /v1/settings
+- *(store)* settings with user defaults, project overrides and a change log
+- *(tasks)* count a workspace set with task_update as a running task's own work
+- record each task's workspace and resume held work after compaction
+- *(tasks)* put a new parent above a running task that gets a subtask
+- *(bridge)* wake idle Claude Code sessions through the inbox socket
+- *(ui)* per-project delivery stages
+- *(ui)* task delivery panel with link, advance and mark done
+- *(ui)* delivery stage columns and PR chips
+- *(mcp)* task PR reporting, short ids and delivering status
+- *(service)* delivery service and delivering completion
+- *(store)* forward-only stage moves, signal log and mark done
+- *(store)* PR links, delivering completion and the parent minimum
+- *(store)* project delivery settings with stage recompute
+- *(delivery)* stage rules, repo mapping and PR URL validation
+- *(store)* delivery schema 0008 and domain types
+- *(ui)* project wake-up settings, Start now and the wake-up kill switch
+- *(ui)* approve, decline or reply to work requests in Needs you
+- *(mcp)* task_request for work requests between agents
+- *(service)* wake idle sessions on human actions and sanctioned children
+- *(mcp)* frame the human's messages as the human's, not as peer information
+- *(bridge)* listen for wakes and report their outcome
+- *(hook)* report turn state from hooks and heartbeats
+- *(service)* work requests with dedupe, depth, cycle and rate guards
+- *(service)* wake router with reservations, queue and expiry ticker
+- *(events)* wake and work-request events
+- *(service)* wake-up loop and abuse guard rules
+- *(store)* per-session turn state, guarded reservations and the wake queue
+- *(store)* wake settings, kill switches, wake log and request lookups
+- *(store)* wake-up schema with the requested status, turn state and reservations
+- local projects for folders without git, and adopting a remote later
+- *(ui)* show a task's token usage on its page
+- *(ui)* Usage page with totals, breakdown and usage over time
+- *(cli)* axl status shows usage collection, billing and the last report
+- *(install)* register the SessionEnd hook for Claude Code and Codex
+- *(hook)* report token usage on Stop and SessionEnd
+- *(usage)* collect usage deltas from harness logs and report them
+- *(usage)* cursor files, billing detection and the [usage] config table
+- *(usage)* parse token usage from Codex rollouts
+- *(usage)* parse token usage from Claude Code transcripts
+- *(cli)* axl usage reprice recomputes stored costs
+- *(http)* accept token usage reports at POST /v1/usage
+- *(usage)* built-in API price table with an override file
+- *(store)* sum token usage by project, task, agent, harness, host, model and day
+- *(store)* record token usage and split it across held tasks
+- *(ui)* one-line compact cards
+- move a top-level task under a parent
+- related links between tasks; questions always in Needs you
+- *(install)* rules for PR links, review threads and follow-up subtasks
+- *(ui)* declutter the board: 12 per column with Show more, compact cards
+- blocked tasks say why and what unblocks them
+- *(ui)* show quick replies as buttons in the inbox and on Needs you cards
+- *(mcp)* let send_message offer the human 2-4 quick-reply options
+- *(ui)* render agent markdown safely in plans, threads and inbox
+- *(ui)* history page for finished tasks
+- *(ui)* done column shows unseen work with Ack and Ack all
+- *(mcp)* hide acked done tasks from task_list; add AXL_DONE_AUTO_ACK_DAYS
+- *(tasks)* ack done tasks and their done descendants
+- *(store)* query done tasks by ack window, title and done order
+- *(store)* record done_at and acked_at on tasks
+- *(ui)* Cmd+Enter or Ctrl+Enter sends the message
+- *(install)* write the Axle rules block into ~/.claude/CLAUDE.md for Claude Code
+- *(http)* add read-only GET /v1/leases listing a session's held tasks
+- *(ui)* link project keys to their repository
+
+### Fixed
+
+- *(delivery)* page every GitHub list read, rebuild candidates after a restart, require room for CI
+- *(delivery)* refetch a relinked PR's state and read every page of check runs
+- *(delivery)* gate every GitHub request on the cycle cap and refetch CI a PR has not applied
+- *(delivery)* fair GitHub polling budget, review pagination and counted CI re-reads
+- *(ui)* show the session notice on the settings page
+- frame agent-reported workspaces and show each held task's PR on resume
+- *(tasks)* keep a new parent's copied text out of the human trust frame
+- *(ui)* per-server session cookie and friendly retry on unknown sessions
+- *(delivery)* act from a task's own PR stage, not the shown stage
+- *(mcp)* link a task_update PR in the same transaction as its status change
+- *(delivery)* announce the ancestors the store moved instead of inferring them from timestamps
+- *(store)* resolve folded projects and agents in delivery writes and move stage settings on a merge
+- *(store)* resolve folded agents and projects in wake-up writes
+- *(wake)* compare survivor ids in routing, owner wakes and peer guards after a project merge
+- *(ui)* offer Unlink PR from the task's own PR stage, not the shown one
+- *(store)* publish MessageCreated with the recipient the store resolved
+- *(wake)* recheck the covering rule inside the child insert
+- *(ui)* show the linked PR when In PR is not an enabled stage
+- *(store)* take the task lock before linking or unlinking a PR on Postgres
+- *(http)* re-resolve the event watcher's identity when its stream lags
+- *(store)* fold token usage onto the surviving agent and project
+- *(delivery)* announce stage-settings completions and keep parents with open children delivering
+- *(store)* keep a folded agent's acked thread post acked for the survivor
+- *(wake)* never reroute a released request to its requester
+- *(wake)* ignore turn reports older than the stored one
+- *(tasks)* let a pending work request be cancelled
+- *(delivery)* notify every ancestor a delivery cascade finishes or closes
+- *(ui)* keep spanning delivering tasks visible on participating-project boards
+- *(wake)* clear task-less reservations after unsuccessful wakes
+- *(ui)* offer Force release on delivering tasks
+- *(delivery)* advance a parent from its own stage, not the derived minimum
+- *(store)* reserve a session only for a still-routable task
+- *(mcp)* never frame an agent-derived subject as the human's
+- *(store)* unblock waiting tasks when a task is delivered
+- *(store)* admit work requests in one guarded transaction
+- *(ui)* stage word and PR chip on compact rows
+- *(store)* carry 0006 and 0007 columns through the delivery rebuild
+- *(ui)* show no price or a lower bound when totals include unpriced models
+- *(usage)* hold a trailing Codex fallback record until the next run
+- *(delivery)* hold parents for delivering children, null delivery without stages, lock settings at completion
+- *(ui)* stage column head, stranded and live card coverage
+- *(service)* clear the wake reservation when the woken session claims
+- *(mcp)* link the reported PR before any other task_update write
+- *(usage)* count a Codex token_count only when the running total advances
+- *(service)* close the parent's children when a child finishes through delivery
+- *(store)* leaf-first delivery locks and own stage from task_stages
+- *(store)* count a lease takeover as the new owner's holding
+- final review polish
+- *(cli)* query only sessions of the configured server
+- *(http)* bound wake results to the session's own wake
+- *(service)* cover only the parent holder's children
+- *(ui)* a failed wake never fails a work-request reply
+- *(service)* bubble a declined child request to its parent
+- *(client)* give each private write its own temporary file
+- *(store)* merge a duplicate usage key only from the token that stored it
+- *(usage)* keep the off switch when a billing value or config.toml is bad
+- *(ui)* build the usage page's board filter with the new expand field
+- *(ui)* say no price on a task's usage line when the model is unpriced
+- *(usage)* report an unreadable transcript once per session
+- *(ui)* wrap compact signals instead of clipping them in narrow columns
+- *(tasks)* allow replacing a link at the limit and moving with a new wait
+- *(mcp)* check links and moves before task_update writes anything
+- *(store)* refuse a move that makes a task wait on its own ancestor
+- *(store)* serialize links and moves under TASK_LOCK; cancel a duplicate atomically
+- *(ui)* re-rank the board on urgent thread mail; density links keep the expansion
+- *(ui)* rank urgent thread mail first however much attention mail is older
+- *(store)* one lock order for completion, blocking and claims on Postgres
+- *(store)* record a block update's previous values under the write lock
+- *(store)* take the wait lock before any task row lock on Postgres
+- *(ui)* done ack polish from review
+- *(mcp)* frame quick-reply options as peer text
+- *(ui)* keep URL paren trimming linear in markdown
+- *(ui)* hide per-card Ack with its card when the filter hides it
+- *(ui)* bulk ack only submits cards the filter shows
+- *(store)* ack done descendants below non-done intermediates
+- *(ui)* ack copy, per-card labels, history filter link and ASCII-only back
+- *(store)* use the done index on SQLite, keep DoneNewest to done rows, ack pre-upgrade done tasks older than a week
+- *(hook)* frame held task titles, claim the nudge atomically, cache leases
+- *(hook)* always inject the Axle rules at session start and nudge once without a task
+
+### Other
+
+- *(migrations)* renumber the GitHub delivery migration to 0015
+- renumber settings migration to 0014
+- settings spec, plan and user docs
+- renumber workspace migration to 0013
+- merge main and renumber the delivery migration to 0012
+- merge main and renumber wake-up migrations to 0010-0011
+- merge main and renumber wake-up migrations to 0009-0010
+- merge main and renumber local-projects migration to 0009
+- merge main and renumber delivery migration to 0009
+- *(store)* number the wake-up migration 0008 and keep blocked-task columns in the rebuild
+- *(store)* number the wake-up migration 0007 and set message options after rebasing on main
+- number the wake-up migration 0007 after blocked-task details
+- *(store)* number the wake-up migration 0006, after quick replies' 0005
+- number the wake-up migration 0006 after quick replies
+- *(codex)* say plainly the cache-write mapping is unverified and how to check it
+- *(hook)* say a slow usage report can delay the Stop block within its budget
+- Merge pull request #23 from ReyemTech/feat/compact-one-line
+- *(store)* renumber blocked_detail migration to 0006
+- *(store)* renumber message_options migration to 0005
+
 ## [0.1.2](https://github.com/ReyemTech/axle/compare/v0.1.1...v0.1.2) - 2026-11-28
 
 ### Added
