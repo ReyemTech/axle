@@ -1,0 +1,192 @@
+//! Agents and their sessions.
+
+use time::OffsetDateTime;
+
+use crate::domain::{Agent, AgentId, ProjectId, Session, SessionId, TokenId};
+use crate::store::{Store, StoreError, StoreResult};
+
+use super::PostgresStore;
+use super::common::{agent_from, begin, live_project, session_from};
+
+impl PostgresStore {
+    pub(super) async fn upsert_agent(
+        &self,
+        project: Option<ProjectId>,
+        host: &str,
+        harness: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Agent> {
+        let id = AgentId::new().as_uuid();
+        let mut tx = begin(&self.pool).await?;
+        // A home project retired by a merge resolves to the project it moved into.
+        let project = match project {
+            Some(p) => Some(live_project(&mut tx, p).await?.as_uuid()),
+            None => None,
+        };
+        let inserted = sqlx::query(
+            "INSERT INTO agents (id, project_id, host, harness, created_at)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT ON CONSTRAINT agents_identity DO NOTHING",
+        )
+        .bind(id)
+        .bind(project)
+        .bind(host)
+        .bind(harness)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        if inserted && project.is_some() {
+            sqlx::query(
+                "INSERT INTO agent_cursors (agent_id, project_id, acked_seq, updated_at)
+                 VALUES ($1, $2, (SELECT COALESCE(MAX(seq), 0) FROM messages), $3)",
+            )
+            .bind(id)
+            .bind(project)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let row = sqlx::query(
+            "SELECT id, project_id, host, harness, created_at FROM agents
+             WHERE project_id IS NOT DISTINCT FROM $1 AND host = $2 AND harness = $3",
+        )
+        .bind(project)
+        .bind(host)
+        .bind(harness)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        agent_from(&row, "")
+    }
+
+    pub(super) async fn get_agent(&self, id: AgentId) -> StoreResult<Option<Agent>> {
+        // An agent folded away by a project merge resolves to the one it was folded into.
+        sqlx::query(
+            "SELECT id, project_id, host, harness, created_at FROM agents
+             WHERE id = COALESCE((SELECT merged_into FROM agents WHERE id = $1), $1)",
+        )
+        .bind(id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await?
+        .as_ref()
+        .map(|row| agent_from(row, ""))
+        .transpose()
+    }
+
+    pub(super) async fn list_agents(&self, limit: u32) -> StoreResult<Vec<Agent>> {
+        sqlx::query(
+            "SELECT id, project_id, host, harness, created_at FROM agents
+             WHERE merged_into IS NULL
+             ORDER BY created_at DESC, id DESC LIMIT $1",
+        )
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await?
+        .iter()
+        .map(|row| agent_from(row, ""))
+        .collect()
+    }
+
+    pub(super) async fn create_session(
+        &self,
+        id: SessionId,
+        agent: AgentId,
+        token: TokenId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Session> {
+        // Under `MERGE_LOCK` shared, so a merge cannot commit between the resolution and
+        // the insert (it would not see this row to move it).
+        let mut tx = begin(&self.pool).await?;
+        sqlx::query(
+            // An agent folded away by a merge (between the caller's lookup and this
+            // insert) never gets a new session: it goes to the agent it was folded into.
+            "INSERT INTO sessions
+                 (id, agent_id, token_id, started_at, last_heartbeat_at, last_tool_call_at)
+             VALUES ($1, COALESCE((SELECT merged_into FROM agents WHERE id = $2), $2),
+                     $3, $4, $4, $4)
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(id.as_uuid())
+        .bind(agent.as_uuid())
+        .bind(token.as_uuid())
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        self.get_session(id)
+            .await?
+            .ok_or(StoreError::NotFound("session"))
+    }
+
+    pub(super) async fn touch_heartbeat(
+        &self,
+        id: SessionId,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        let done = sqlx::query("UPDATE sessions SET last_heartbeat_at = $1 WHERE id = $2")
+            .bind(now)
+            .bind(id.as_uuid())
+            .execute(&self.pool)
+            .await?;
+        if done.rows_affected() == 0 {
+            return Err(StoreError::NotFound("session"));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn touch_tool_call(
+        &self,
+        id: SessionId,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        let done = sqlx::query(
+            "UPDATE sessions SET last_tool_call_at = $1, last_heartbeat_at = $1 WHERE id = $2",
+        )
+        .bind(now)
+        .bind(id.as_uuid())
+        .execute(&self.pool)
+        .await?;
+        if done.rows_affected() == 0 {
+            return Err(StoreError::NotFound("session"));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn get_session(&self, id: SessionId) -> StoreResult<Option<Session>> {
+        sqlx::query(concat!(
+            "SELECT ",
+            session_cols!(),
+            " FROM sessions s WHERE s.id = $1"
+        ))
+        .bind(id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await?
+        .as_ref()
+        .map(session_from)
+        .transpose()
+    }
+
+    pub(super) async fn list_sessions(
+        &self,
+        project: Option<ProjectId>,
+    ) -> StoreResult<Vec<(Agent, Session)>> {
+        let sql = concat!(
+            "SELECT ",
+            session_cols!(),
+            ", a.id AS a_id, a.project_id AS a_project_id, a.host AS a_host,
+                    a.harness AS a_harness, a.created_at AS a_created_at
+             FROM sessions s JOIN agents a ON a.id = s.agent_id
+             WHERE ($1::uuid IS NULL OR a.project_id = $1) AND a.merged_into IS NULL
+             ORDER BY s.started_at, s.id"
+        );
+        sqlx::query(sql)
+            .bind(project.map(|p| p.as_uuid()))
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(|row| Ok((agent_from(row, "a_")?, session_from(row)?)))
+            .collect()
+    }
+}
