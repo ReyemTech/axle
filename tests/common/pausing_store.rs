@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use axle::domain::*;
+use axle::settings::{SettingEvent, SettingScope, StoredSetting};
 use axle::store::*;
 use time::{Duration, OffsetDateTime};
 use tokio::sync::oneshot;
@@ -796,6 +797,32 @@ impl Store for PausingStore {
     async fn task_workspace(&self, task: TaskId) -> StoreResult<Option<Workspace>> {
         self.before("task_workspace").await;
         self.inner.task_workspace(task).await
+    }
+
+    async fn list_settings(&self, scope: SettingScope) -> StoreResult<Vec<StoredSetting>> {
+        self.before("list_settings").await;
+        self.inner.list_settings(scope).await
+    }
+
+    async fn put_setting(
+        &self,
+        scope: SettingScope,
+        key: &str,
+        value: Option<&serde_json::Value>,
+        by: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.before("put_setting").await;
+        self.inner.put_setting(scope, key, value, by, now).await
+    }
+
+    async fn setting_events(
+        &self,
+        scope: SettingScope,
+        limit: u32,
+    ) -> StoreResult<Vec<SettingEvent>> {
+        self.before("setting_events").await;
+        self.inner.setting_events(scope, limit).await
     }
 
     async fn task_pr(&self, task: TaskId) -> StoreResult<Option<TaskPr>> {
