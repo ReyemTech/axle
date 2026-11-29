@@ -7,6 +7,76 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.1.4](https://github.com/ReyemTech/axle/compare/v0.1.3...v0.1.4) - 2026-11-29
+
+### Added
+
+- *(mcp)* list claimable tasks in fetch_inbox
+- *(cli)* send the client version, warn or fail on mismatch, add axl upgrade
+- *(http)* advertise server version and min client, refuse too-old clients with 426
+- *(move)* export stall_dismissals in the archive
+- *(delegations)* show stalled work in Needs you
+- *(cli)* name each machine, ask at install and login, and add axl host rename
+- *(http)* refuse a host another machine uses and rename machines as the owner
+- *(store)* report which token uses which host and rename a machine's agents
+- *(store)* move delegations and review findings with the archive
+- *(cli)* axl move moves all data between servers
+- *(http)* owner-only admin export and import routes with owner grants
+- *(store)* export and import every durable table as a logical archive
+- *(ui)* add the Merge PR button to the task page
+- *(delivery)* merge a ready PR through a separate merge token
+- *(delegations)* show delegations in the resume block, task page and MCP
+- *(delegations)* record subagent dispatches, liveness and session heartbeats
+- *(install)* add the settings, review and milestone rules to the agent instructions
+- *(settings)* enforce review.max_rounds and review.blocking_severity
+- *(delivery)* count review rounds and record review findings from the GitHub poller
+- *(settings)* wire work.*, done.* and needs_you.* settings
+
+### Fixed
+
+- *(upgrade)* fail when the installer download or any upgrade command fails
+- *(cli)* take version notices from the server each command talks to
+- *(move)* check the versions of the move's source and target, not the configured server
+- *(hosts)* find projects by the bridge's own host, follow renames only for the agent
+- *(hosts)* keep aliases on the current name across chained renames
+- *(hosts)* rename the whole machine, its local folders and its delegations
+- *(hosts)* keep running sessions, re-logins and renamed names working after a rename
+- *(cli)* decide where a saved token may go from the parsed URL
+- move session_tools and return to the grant page after sign-in
+- *(cli)* keep a saved token the new server accepts when switching
+- *(cli)* verify moved counts before the import commits
+- *(store)* serialise an archive import with every other write
+- *(delivery)* read merge methods with the merge token and never guess one
+- *(delegations)* move the done state with a corrected subagent id
+- *(delegations)* one delegation per subagent id, and pair id-less launches with it
+- *(delivery)* refresh open findings in a round-robin that cannot starve
+- *(delivery)* settle review findings only from their own fresh reads
+- *(store)* apply each project's Needs you threshold before the attention limit
+
+### Other
+
+- Merge pull request #45 from ReyemTech/feat/axl-9b842e67-ui-merge
+- describe delegations in the resume block, UI and MCP, and add the delegations plan
+- describe the by-area layout of the store and UI tests
+- *(store)* document the area layout in the store's module docs
+- *(store)* move token usage into usage modules
+- *(store)* move messages, inboxes and receipts into messages modules
+- *(store)* move turn state, session reservations and the wake queue into wake_queue modules
+- *(store)* move wake requests, wake settings and the wake log into wake modules
+- *(store)* move owner and project settings into settings modules
+- *(store)* move a task's recorded workspace into workspace modules
+- *(store)* move the done-task acknowledgement into done_ack modules
+- *(store)* move related links between tasks into links modules
+- *(store)* move tasks (insert, list, claim, transition, edit, events, leases) into tasks modules
+- *(store)* move the GitHub delivery source into github modules
+- *(store)* move delivery settings, PR links, completion and stage moves into delivery modules
+- *(store)* move agents and sessions into agents modules
+- *(store)* move projects, local projects and the project fold into projects modules
+- *(store)* move tokens and enrollments into auth modules
+- *(store)* move the readiness probe and outbox into an events module
+- *(store)* move the helpers several areas share into a common module per backend
+- *(store)* move each backend into a directory module
+
 ## [0.1.3](https://github.com/ReyemTech/axle/compare/v0.1.2...v0.1.3) - 2026-11-28
 
 ### Added
