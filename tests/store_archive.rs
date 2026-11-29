@@ -831,6 +831,116 @@ async fn truncated_rolls_back_postgres() {
     with_two(Kind::Sqlite, Kind::Postgres, truncated_rolls_back).await;
 }
 
+// ---------------------------------------------------------------- races
+
+/// A one-project archive row with id and key of its own.
+fn project_row(n: u32) -> (String, ArchiveRow) {
+    let row = serde_json::json!({
+        "id": format!("01900000-0000-7000-8000-0000000d{n:04}"),
+        "key": format!("github.com/acme/race-{n}"),
+        "display_name": format!("Race {n}"),
+        "created_at": "2026-11-27T09:00:00.000000Z",
+        "local_host": null, "local_folder": null, "adopt_key": null, "merged_into": null,
+    });
+    let serde_json::Value::Object(row) = row else {
+        unreachable!()
+    };
+    ("projects".to_string(), row)
+}
+
+/// Yields its rows, says so once the first is out (the import holds its locks by then),
+/// then waits `hold` before reporting the end, keeping the import's transaction open.
+struct SlowSource {
+    rows: std::vec::IntoIter<(String, ArchiveRow)>,
+    started: Option<tokio::sync::oneshot::Sender<()>>,
+    hold: std::time::Duration,
+}
+
+#[async_trait]
+impl ArchiveSource for SlowSource {
+    async fn next_row(&mut self) -> StoreResult<Option<(String, ArchiveRow)>> {
+        if let Some(row) = self.rows.next() {
+            return Ok(Some(row));
+        }
+        if let Some(tx) = self.started.take() {
+            let _ = tx.send(());
+        }
+        tokio::time::sleep(self.hold).await;
+        Ok(None)
+    }
+}
+
+fn slow(n: u32, hold_ms: u64) -> (SlowSource, tokio::sync::oneshot::Receiver<()>) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    (
+        SlowSource {
+            rows: vec![project_row(n)].into_iter(),
+            started: Some(tx),
+            hold: std::time::Duration::from_millis(hold_ms),
+        },
+        rx,
+    )
+}
+
+// Two imports with disjoint keys into one empty target: the second waits for the first to
+// commit, then finds the target not empty. They never both land.
+store_matrix!(
+    concurrent_imports_one_wins,
+    |store: Arc<dyn Store>| async move {
+        let (mut first, started) = slow(1, 400);
+        let a = store.clone();
+        let one = tokio::spawn(async move { a.archive_import(&plan(0), &mut first).await });
+        started.await.unwrap();
+        let (mut second, _started) = slow(2, 0);
+        let two = store.archive_import(&plan(0), &mut second).await.unwrap();
+        let one = one.await.unwrap().unwrap();
+        assert!(matches!(one, ImportOutcome::Imported(_)), "{one:?}");
+        assert_eq!(
+            two,
+            ImportOutcome::NotEmpty(BTreeMap::from([("projects".to_string(), 1)]))
+        );
+        let projects = store.list_projects().await.unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].key, "github.com/acme/race-1");
+    }
+);
+
+// A normal write racing an import waits until the import commits, so it lands after it
+// (a write that commits before the import's locks makes the import refuse; see
+// `refuses_non_empty`).
+store_matrix!(
+    write_during_import_lands_after,
+    |store: Arc<dyn Store>| async move {
+        let (mut source, started) = slow(1, 400);
+        let a = store.clone();
+        let import = tokio::spawn(async move { a.archive_import(&plan(0), &mut source).await });
+        started.await.unwrap();
+        let b = store.clone();
+        let write = tokio::spawn(async move {
+            b.upsert_project(
+                "github.com/acme/late",
+                "Late",
+                datetime!(2026-11-27 9:00 UTC),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(!write.is_finished(), "the write must wait for the import");
+        assert!(!import.is_finished());
+        let outcome = import.await.unwrap().unwrap();
+        assert!(matches!(outcome, ImportOutcome::Imported(_)), "{outcome:?}");
+        write.await.unwrap().unwrap();
+        let keys: Vec<String> = store
+            .list_projects()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| p.key)
+            .collect();
+        assert_eq!(keys, ["github.com/acme/late", "github.com/acme/race-1"]);
+    }
+);
+
 /// An empty server exports a manifest whose counts are all zero, and imports into another.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn empty_round_trip() {

@@ -117,6 +117,44 @@ async fn counts(c: &mut PgConnection) -> StoreResult<BTreeMap<String, u64>> {
     Ok(out)
 }
 
+/// The archive-import lock, a two-key advisory lock (its own class, apart from the one-key
+/// `MERGE_LOCK` / `TASK_LOCK` space): concurrent imports queue behind each other.
+const IMPORT_LOCK: (i32, i32) = (0x6178_6c5f, 0x696d_7074); // "axl_", "impt"
+
+/// Serialises an import with every other write, before its emptiness check:
+/// 1. `IMPORT_LOCK`, so a second import waits for the first to commit, then finds the target
+///    not empty;
+/// 2. `MERGE_LOCK` exclusive, which waits out (and then blocks) every write transaction, as
+///    they all take it shared first;
+/// 3. every exported table and the outbox `IN EXCLUSIVE MODE`, which also blocks the
+///    single-statement writes that take no advisory lock, while reads go on.
+///
+/// The check that follows runs in the same transaction under READ COMMITTED, so it sees every
+/// write that committed before the locks, and no write can commit after it until the import
+/// does: a racing write lands either before the import (which is then refused) or after it.
+async fn lock_for_import(c: &mut PgConnection) -> StoreResult<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+        .bind(IMPORT_LOCK.0)
+        .bind(IMPORT_LOCK.1)
+        .execute(&mut *c)
+        .await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(super::common::MERGE_LOCK)
+        .execute(&mut *c)
+        .await?;
+    let tables: Vec<String> = exported_tables()
+        .map(|(t, _)| format!("\"{t}\""))
+        .chain(std::iter::once("outbox".to_string()))
+        .collect();
+    sqlx::query(AssertSqlSafe(format!(
+        "LOCK TABLE {} IN EXCLUSIVE MODE",
+        tables.join(", ")
+    )))
+    .execute(&mut *c)
+    .await?;
+    Ok(())
+}
+
 async fn migrations(c: &mut PgConnection) -> StoreResult<Vec<i64>> {
     Ok(
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success ORDER BY version")
@@ -183,6 +221,7 @@ impl PostgresStore {
         source: &mut dyn ArchiveSource,
     ) -> StoreResult<ImportOutcome> {
         let mut tx = self.pool.begin().await?;
+        lock_for_import(&mut tx).await?;
         if plan.require_empty {
             let blocking = blocking_rows(&counts(&mut tx).await?);
             if !blocking.is_empty() {

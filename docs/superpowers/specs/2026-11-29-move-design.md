@@ -62,8 +62,20 @@ never a short valid one.
 
 One transaction on both backends (SQLite `BEGIN IMMEDIATE`, Postgres `BEGIN`):
 
+0. **Serialise with every other write first**, so the emptiness check and the inserts are
+   one atomic step. Postgres takes, in this order: the archive-import advisory lock (two-key
+   form, its own class: `(0x61786c5f, 0x696d7074)`, "axl_impt"), so concurrent imports
+   queue; `MERGE_LOCK` **exclusive**, which waits out and then blocks every write transaction
+   (they all take it shared first); and `LOCK TABLE <every exported table>, outbox IN
+   EXCLUSIVE MODE`, which also blocks single-statement writes that take no advisory lock
+   while reads go on. SQLite's `BEGIN IMMEDIATE` holds the database's one write lock from the
+   start. Either way a racing write lands before the import (which then refuses) or after it,
+   and of two concurrent imports into one empty target exactly one commits; the other is
+   refused as not empty. Tested on both backends (`concurrent_imports_one_wins`,
+   `write_during_import_lands_after`).
 1. With `require_empty` (always, over HTTP), count the exported tables inside the
-   transaction; any blocking rows → `NotEmpty`, nothing written (409 `not_empty`).
+   transaction, after those locks; any blocking rows → `NotEmpty`, nothing written (409
+   `not_empty`).
 2. For each row: the table must be exported and not come before the previous row's table in
    dependency order; unknown columns are refused; then **one plain `INSERT`**. No
    `ON CONFLICT`, no upsert, no skip. A unique or primary-key violation (a uuid, a natural key
@@ -233,6 +245,13 @@ sessions and CSRF state (all in memory or configuration).
     hold an empty database (only this machine's token).
 11. Records written to the source after the export snapshot stay on the source; the CLI
     reports how many. Stop agents' work first for a clean cut-over.
+12. **An import is serialised with every write** (review P1 on #41): on Postgres the import
+    lock, `MERGE_LOCK` exclusive and `EXCLUSIVE` table locks come before the emptiness
+    check, in the import's transaction; on SQLite `BEGIN IMMEDIATE` does it. Without this,
+    two imports with disjoint keys could both see an empty target and both commit, merging
+    two servers' data. A deadlock with a single-statement write that waits on a table the
+    import already locked is possible only while something writes to a target that should be
+    idle; Postgres aborts one side and nothing partial is committed.
 
 ## Left out
 

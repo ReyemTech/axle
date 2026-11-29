@@ -146,6 +146,9 @@ impl SqliteStore {
         plan: &ImportPlan,
         source: &mut dyn ArchiveSource,
     ) -> StoreResult<ImportOutcome> {
+        // `BEGIN IMMEDIATE` takes the database's one write lock before the emptiness check, so
+        // the check and every insert run with no other writer (or import) in between: a
+        // racing write lands before the import (which is then refused) or after it.
         let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
         if plan.require_empty {
             let blocking = blocking_rows(&counts(&mut tx).await?);
