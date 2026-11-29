@@ -141,6 +141,25 @@ enum Command {
         #[command(subcommand)]
         command: UsageCommand,
     },
+    /// Move all Axle data to another server: this machine's local server to a server URL, a
+    /// server URL to this machine's local service, or server to server. The source is kept.
+    Move {
+        /// Where the data is now: `local` (this machine's local server) or a server URL
+        #[arg(long, value_name = "local|URL")]
+        from: Option<String>,
+        /// Where it goes: a server URL, or `local` (this machine's local service)
+        #[arg(long, value_name = "URL|local")]
+        to: Option<String>,
+        /// Ask nothing: move, then point this machine at the target
+        #[arg(long)]
+        yes: bool,
+        /// With --from local: stop the local service after the move (its database is kept)
+        #[arg(long)]
+        stop_source: bool,
+        /// Print the owner-approval URL instead of opening a browser
+        #[arg(long)]
+        no_browser: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -294,6 +313,22 @@ async fn main() -> ExitCode {
         Command::Token { command } => token(command).await,
         Command::Project { command } => project(command),
         Command::Usage { command } => usage(command).await,
+        Command::Move {
+            from,
+            to,
+            yes,
+            stop_source,
+            no_browser,
+        } => {
+            return move_data(axle::cli::move_cmd::MoveArgs {
+                from,
+                to,
+                yes,
+                stop_source,
+                no_browser,
+            })
+            .await;
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -485,6 +520,55 @@ async fn install(args: axle::cli::InstallArgs) -> ExitCode {
             eprintln!("axl: {}", axle::cli::install::redact(&e.to_string()));
             ExitCode::FAILURE
         }
+    }
+}
+
+async fn move_data(args: axle::cli::move_cmd::MoveArgs) -> ExitCode {
+    use std::io::IsTerminal;
+    let run = async {
+        let home = home_dir()?;
+        let exe = std::env::current_exe()?;
+        let hooks = axle::cli::move_cmd::SystemMoveHooks {
+            home: home.clone(),
+            axl: axle::install::axl_path(&exe, std::env::var_os("PATH").as_deref()),
+        };
+        let mut stdout = std::io::stdout();
+        let mut env = axle::cli::move_cmd::MoveEnv {
+            home,
+            interactive: std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+            prompt: &axle::cli::TerminalPrompt,
+            out: &mut stdout,
+            hooks: &hooks,
+        };
+        let report = axle::cli::move_cmd::run_move(&mut env, args).await?;
+        Ok::<_, Box<dyn std::error::Error>>(report)
+    };
+    let report = match run.await {
+        Ok(report) => report,
+        Err(e) => {
+            eprintln!("axl: {}", axle::cli::install::redact(&e.to_string()));
+            return ExitCode::FAILURE;
+        }
+    };
+    // Step 4: what `axl install --server <url> --force` does. The config already names the
+    // target and this machine's token moved with the data, so install finds it accepted and
+    // only (re)configures the harnesses.
+    match report.repoint {
+        Some(url) => {
+            println!("Pointing this machine at {url}");
+            install(axle::cli::InstallArgs {
+                server: Some(url),
+                code: None,
+                harness: Vec::new(),
+                local: false,
+                dry_run: false,
+                yes: true,
+                force: true,
+                port: None,
+            })
+            .await
+        }
+        None => ExitCode::SUCCESS,
     }
 }
 

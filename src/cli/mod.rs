@@ -3,6 +3,7 @@
 
 pub mod install;
 pub mod login;
+pub mod move_cmd;
 pub mod service;
 pub mod status;
 pub mod uninstall;
