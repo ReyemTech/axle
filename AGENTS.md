@@ -39,15 +39,32 @@ with `--features pg-tests`, a fresh schema per test). New store behaviour gets a
 
 - **Layers:** `src/http/` (axum router: probes, `/v1`, `/mcp`, `/ui`, bearer auth, rate
   limits) → `src/mcp/` (the 19 MCP tools on rmcp) and `src/ui/` → `src/service/` (business
-  rules shared by MCP, `/v1` and the UI) → `src/store/` (`Store` trait with `sqlite.rs` and
-  `postgres.rs`). Rules live in services and in the store's guarded SQL, not in handlers.
+  rules shared by MCP, `/v1` and the UI) → `src/store/` (`Store` trait with `sqlite/` and
+  `postgres/` backends). Rules live in services and in the store's guarded SQL, not in handlers.
+- **Files by area, so parallel work touches different files.** The store, its backends and
+  the UI tests are split along the same areas (`tasks`, `messages`, `delivery`, `github`,
+  `wake`, `wake_queue`, `workspace`, `settings`, `usage`, `links`, `done_ack`, `projects`,
+  `agents`, `auth`, `events`):
+  - `src/store/mod.rs` holds the one `Store` trait, `StoreError` and `open_store`; the
+    request and outcome types and rules both backends share are in `src/store/<area>.rs`,
+    re-exported from `store`, so callers keep writing `store::ClaimRequest`.
+  - `src/store/{sqlite,postgres}/<area>.rs` hold that area's methods as inherent methods of
+    `SqliteStore` / `PostgresStore`; `common.rs` holds helpers more than one area uses (row
+    mappers, column macros, `live_*` guards, event recording, locks); `mod.rs` connects, runs
+    migrations and has an `impl Store` that only delegates. A new store method is: the
+    trait method in `mod.rs`, the shared types in `store/<area>.rs`, the body in each
+    backend's `<area>.rs`, and a one-line delegate in each backend's `mod.rs` (plus
+    `tests/common/pausing_store.rs`).
+  - `tests/ui/main.rs` is one test binary (`cargo test --test ui`) with the test app and
+    shared helpers; each area is a module (`tests/ui/board.rs`, `tests/ui/tasks.rs`, …) that
+    starts with `use super::*`. Add UI tests to the area's module, not to `main.rs`.
 - **Two stores, one behaviour.** Every store method exists in both backends with identical
   semantics. Guarded changes (claims, status transitions) are a single statement or
   transaction whose `WHERE` clause is the rule, so a race has exactly one winner. The current
   time is computed in Rust (`src/clock.rs`) and passed in, never `now()` in SQL.
-- **Migrations** live in `migrations/sqlite/` and `migrations/postgres/`, numbered in step
-  (`0001_…`, `0002_…`). They are embedded and run at every start. Add a new numbered file to
-  both; never edit an existing migration.
+- **Migrations** live in `migrations/sqlite/` and `migrations/postgres/`, the same versions in
+  both. They are embedded and run at every start; never edit, rename or delete one that has
+  shipped. See "Migration versions" below.
 - **History is append-only:** task events and messages are never rewritten; an edit records
   the previous value. "Archive"/"ack" hides, it does not delete.
 - **Event bus** (`src/events.rs`): after each commit an outbox row is written, then broadcast
@@ -64,6 +81,27 @@ with `--features pg-tests`, a fresh schema per test). New store behaviour gets a
 - **Web UI** is server-rendered askama templates (`templates/`) plus htmx and its SSE
   extension, vendored in `static/` and embedded in the binary. No JS framework, no build step,
   strict CSP (no external fonts, scripts or styles), CSRF on every POST.
+
+## Migration versions
+
+sqlx 0.9 (`sqlx::migrate!`) takes a migration's version from the integer before the first `_`
+in its file name; `0015_x.sql` is version 15. On every start it applies each pending migration
+in ascending version order, including one whose version is lower than a version already
+applied: it does not skip it and does not error. It does error when a version recorded as
+applied is missing from the source, or when an applied file's checksum changed.
+`tests/migrations.rs` pins this behaviour.
+
+- `0001`–`0015` are the historical sequential versions. Never rename them: a new name is a
+  new version, and every deployed database would fail to start.
+- Every new migration is named `YYYYMMDDHHMM_name.sql` (UTC, when you write it), with the
+  same file name in `migrations/sqlite/` and `migrations/postgres/`. Two branches then never
+  claim the same number.
+- If two PRs merge in a different order than their timestamps, a database that already ran
+  the later-stamped one applies the earlier-stamped one on its next start, after it. So a
+  migration must not depend on another pending migration from a parallel branch; if it does,
+  re-stamp it (rename the file) before it merges, never after.
+- `cargo test --test migrations` fails if the two directories hold different versions or
+  names, or if a migration after `0015` uses a short sequential number.
 
 ## Rules
 

@@ -1,0 +1,38 @@
+//! The readiness probe and the event outbox.
+
+use time::OffsetDateTime;
+
+use crate::domain::ProjectId;
+use crate::store::StoreResult;
+
+use super::SqliteStore;
+use super::common::ts;
+
+impl SqliteStore {
+    pub(super) async fn ping(&self) -> StoreResult<()> {
+        sqlx::query("SELECT 1").execute(&self.pool).await?;
+        Ok(())
+    }
+
+    pub(super) async fn insert_outbox(
+        &self,
+        kind: &str,
+        project: Option<ProjectId>,
+        payload: &serde_json::Value,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        let now = ts::enc(now);
+        sqlx::query(
+            "INSERT INTO outbox (kind, project_id, payload, created_at, published_at)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(kind)
+        .bind(project.map(|p| p.to_string()))
+        .bind(payload.to_string())
+        .bind(&now)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+}

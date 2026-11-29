@@ -1,0 +1,779 @@
+//! `Store` on Postgres (native `uuid` and `timestamptz`).
+//!
+//! `impl Store` below only delegates: each method lives with its area in `<area>.rs` as an
+//! inherent method of the same name, and helpers more than one area uses are in `common.rs`.
+
+use async_trait::async_trait;
+use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
+use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
+
+use super::{
+    AddProjectsRequest, AttemptQuery, CiWrite, CiWritten, ClaimAttempt, ClaimRequest,
+    CompleteRequest, Completed, EditRequest, InFlight, InboxFilter, InsertParentRequest,
+    LinkOutcome, LinkPrRequest, LinkedTransition, MessageReceipt, MoveRequest, Moved,
+    NewEnrollment, NewToken, ParentInserted, PollOutcome, PrSnapshot, Priced, Pricer,
+    ProjectsAdded, Recipient, RelateRequest, Related, RepriceRow, RequestAdmission, RequestInsert,
+    Reservation, ReviewWrite, SignalInsert, StageMove, StageMoved, StagesApplied, Store,
+    StoreResult, StoredUsage, TaskFilter, TaskInsert, TransitionRequest, Transitioned, UnblockRule,
+    UsageBatch, UsageFilter, UsageGroup, UsageRow, UsageWritten, WorkspaceWrite,
+};
+use crate::domain::{
+    Actor, Adoption, Agent, AgentId, DeliverySignal, Enrollment, EnrollmentId, GithubHealth,
+    HealthState, Importance, InboxItem, Message, MessageId, Project, ProjectDelivery, ProjectId,
+    ProjectWakeSettings, ServerSettings, Session, SessionId, Task, TaskEvent, TaskEventKind,
+    TaskId, TaskLink, TaskPr, TaskStageRow, TokenId, TokenInfo, TurnState, UsageId, WakeAttempt,
+    WakeChannel, Workspace,
+};
+use crate::settings::{SettingEvent, SettingScope, StoredSetting};
+
+#[macro_use]
+mod common;
+mod agents;
+mod auth;
+mod delivery;
+mod done_ack;
+mod events;
+mod github;
+mod links;
+mod messages;
+mod projects;
+mod settings;
+mod tasks;
+mod usage;
+mod wake;
+mod wake_queue;
+mod workspace;
+
+pub struct PostgresStore {
+    pool: PgPool,
+}
+
+impl PostgresStore {
+    /// Connects to `url` and runs migrations.
+    pub async fn connect(url: &str) -> StoreResult<Self> {
+        Self::from_pool(PgPoolOptions::new().connect(url).await?).await
+    }
+
+    /// Wraps an existing pool (e.g. one with a test `search_path`) and runs migrations.
+    pub async fn from_pool(pool: PgPool) -> StoreResult<Self> {
+        sqlx::migrate!("migrations/postgres").run(&pool).await?;
+        Ok(Self { pool })
+    }
+}
+
+#[async_trait]
+impl Store for PostgresStore {
+    async fn ping(&self) -> StoreResult<()> {
+        PostgresStore::ping(self).await
+    }
+
+    async fn insert_token(
+        &self,
+        id: TokenId,
+        label: &str,
+        hash: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        PostgresStore::insert_token(self, id, label, hash, now).await
+    }
+
+    async fn use_token(&self, hash: &str, now: OffsetDateTime) -> StoreResult<Option<TokenId>> {
+        PostgresStore::use_token(self, hash, now).await
+    }
+
+    async fn revoke_token(&self, id: TokenId, now: OffsetDateTime) -> StoreResult<()> {
+        PostgresStore::revoke_token(self, id, now).await
+    }
+
+    async fn list_tokens(&self) -> StoreResult<Vec<TokenInfo>> {
+        PostgresStore::list_tokens(self).await
+    }
+
+    async fn insert_enrollment(&self, e: &NewEnrollment<'_>) -> StoreResult<()> {
+        PostgresStore::insert_enrollment(self, e).await
+    }
+
+    async fn consume_code(
+        &self,
+        secret_hash: &str,
+        host: &str,
+        now: OffsetDateTime,
+        token: &NewToken<'_>,
+    ) -> StoreResult<Option<Enrollment>> {
+        PostgresStore::consume_code(self, secret_hash, host, now, token).await
+    }
+
+    async fn device_by_user_code(
+        &self,
+        user_code_hash: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<Enrollment>> {
+        PostgresStore::device_by_user_code(self, user_code_hash, now).await
+    }
+
+    async fn decide_device(
+        &self,
+        id: EnrollmentId,
+        approve: bool,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<Enrollment>> {
+        PostgresStore::decide_device(self, id, approve, now).await
+    }
+
+    async fn poll_device(
+        &self,
+        secret_hash: &str,
+        now: OffsetDateTime,
+        token: &NewToken<'_>,
+    ) -> StoreResult<PollOutcome> {
+        PostgresStore::poll_device(self, secret_hash, now, token).await
+    }
+
+    async fn cancel_enrollment(&self, id: EnrollmentId, now: OffsetDateTime) -> StoreResult<bool> {
+        PostgresStore::cancel_enrollment(self, id, now).await
+    }
+
+    async fn list_pending_enrollments(&self, now: OffsetDateTime) -> StoreResult<Vec<Enrollment>> {
+        PostgresStore::list_pending_enrollments(self, now).await
+    }
+
+    async fn insert_outbox(
+        &self,
+        kind: &str,
+        project: Option<ProjectId>,
+        payload: &serde_json::Value,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        PostgresStore::insert_outbox(self, kind, project, payload, now).await
+    }
+
+    async fn upsert_project(
+        &self,
+        key: &str,
+        display_name: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Project> {
+        PostgresStore::upsert_project(self, key, display_name, now).await
+    }
+
+    async fn get_project_by_key(&self, key: &str) -> StoreResult<Option<Project>> {
+        PostgresStore::get_project_by_key(self, key).await
+    }
+
+    async fn get_project(&self, id: ProjectId) -> StoreResult<Option<Project>> {
+        PostgresStore::get_project(self, id).await
+    }
+
+    async fn list_projects(&self) -> StoreResult<Vec<Project>> {
+        PostgresStore::list_projects(self).await
+    }
+
+    async fn local_project(
+        &self,
+        host: &str,
+        folder: &str,
+        key: &str,
+        display_name: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Project> {
+        PostgresStore::local_project(self, host, folder, key, display_name, now).await
+    }
+
+    async fn find_local_project(&self, host: &str, folder: &str) -> StoreResult<Option<Project>> {
+        PostgresStore::find_local_project(self, host, folder).await
+    }
+
+    async fn note_adoption(&self, id: ProjectId, key: &str) -> StoreResult<()> {
+        PostgresStore::note_adoption(self, id, key).await
+    }
+
+    async fn adopt_project(
+        &self,
+        id: ProjectId,
+        display_name: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Adoption> {
+        PostgresStore::adopt_project(self, id, display_name, now).await
+    }
+
+    async fn rename_project(&self, id: ProjectId, display_name: &str) -> StoreResult<()> {
+        PostgresStore::rename_project(self, id, display_name).await
+    }
+
+    async fn get_project_delivery(
+        &self,
+        project: ProjectId,
+    ) -> StoreResult<Option<ProjectDelivery>> {
+        PostgresStore::get_project_delivery(self, project).await
+    }
+
+    async fn list_project_delivery(&self) -> StoreResult<Vec<ProjectDelivery>> {
+        PostgresStore::list_project_delivery(self).await
+    }
+
+    async fn set_project_delivery(
+        &self,
+        d: &ProjectDelivery,
+        token: Option<TokenId>,
+        unblock: Option<UnblockRule>,
+    ) -> StoreResult<StagesApplied> {
+        PostgresStore::set_project_delivery(self, d, token, unblock).await
+    }
+
+    async fn link_pr(&self, req: &LinkPrRequest) -> StoreResult<LinkOutcome> {
+        PostgresStore::link_pr(self, req).await
+    }
+
+    async fn link_pr_and_transition(
+        &self,
+        link: &LinkPrRequest,
+        req: &TransitionRequest,
+    ) -> StoreResult<LinkedTransition> {
+        PostgresStore::link_pr_and_transition(self, link, req).await
+    }
+
+    async fn unlink_pr(
+        &self,
+        task: TaskId,
+        actor: Actor,
+        token: Option<TokenId>,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<TaskPr>> {
+        PostgresStore::unlink_pr(self, task, actor, token, now).await
+    }
+
+    async fn task_pr(&self, task: TaskId) -> StoreResult<Option<TaskPr>> {
+        PostgresStore::task_pr(self, task).await
+    }
+
+    async fn task_prs(&self, tasks: &[TaskId]) -> StoreResult<Vec<TaskPr>> {
+        PostgresStore::task_prs(self, tasks).await
+    }
+
+    async fn task_stages(&self, task: TaskId) -> StoreResult<Vec<TaskStageRow>> {
+        PostgresStore::task_stages(self, task).await
+    }
+
+    async fn complete_task(&self, req: &CompleteRequest) -> StoreResult<Option<Completed>> {
+        PostgresStore::complete_task(self, req).await
+    }
+
+    async fn advance_stage(&self, m: &StageMove) -> StoreResult<Option<StageMoved>> {
+        PostgresStore::advance_stage(self, m).await
+    }
+
+    async fn mark_delivered(
+        &self,
+        task: TaskId,
+        actor: Actor,
+        token: Option<TokenId>,
+        now: OffsetDateTime,
+        unblock: Option<UnblockRule>,
+    ) -> StoreResult<Option<Transitioned>> {
+        PostgresStore::mark_delivered(self, task, actor, token, now, unblock).await
+    }
+
+    async fn insert_signal(&self, s: &DeliverySignal) -> StoreResult<SignalInsert> {
+        PostgresStore::insert_signal(self, s).await
+    }
+
+    async fn get_etag(&self, key: &str) -> StoreResult<Option<String>> {
+        PostgresStore::get_etag(self, key).await
+    }
+
+    async fn put_etag(&self, key: &str, etag: &str, now: OffsetDateTime) -> StoreResult<()> {
+        PostgresStore::put_etag(self, key, etag, now).await
+    }
+
+    async fn delivery_in_flight(&self) -> StoreResult<Vec<InFlight>> {
+        PostgresStore::delivery_in_flight(self).await
+    }
+
+    async fn fallback_candidates(&self, repo: &str) -> StoreResult<Vec<Task>> {
+        PostgresStore::fallback_candidates(self, repo).await
+    }
+
+    async fn update_pr_snapshot(
+        &self,
+        s: &PrSnapshot,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<TaskPr>> {
+        PostgresStore::update_pr_snapshot(self, s, now).await
+    }
+
+    async fn set_ci(&self, w: &CiWrite) -> StoreResult<Option<CiWritten>> {
+        PostgresStore::set_ci(self, w).await
+    }
+
+    async fn record_review(&self, w: &ReviewWrite) -> StoreResult<bool> {
+        PostgresStore::record_review(self, w).await
+    }
+
+    async fn set_github_health(
+        &self,
+        scope: &str,
+        state: HealthState,
+        until: Option<OffsetDateTime>,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        PostgresStore::set_github_health(self, scope, state, until, now).await
+    }
+
+    async fn github_health(&self) -> StoreResult<Vec<GithubHealth>> {
+        PostgresStore::github_health(self).await
+    }
+
+    async fn upsert_agent(
+        &self,
+        project: Option<ProjectId>,
+        host: &str,
+        harness: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Agent> {
+        PostgresStore::upsert_agent(self, project, host, harness, now).await
+    }
+
+    async fn get_agent(&self, id: AgentId) -> StoreResult<Option<Agent>> {
+        PostgresStore::get_agent(self, id).await
+    }
+
+    async fn list_agents(&self, limit: u32) -> StoreResult<Vec<Agent>> {
+        PostgresStore::list_agents(self, limit).await
+    }
+
+    async fn create_session(
+        &self,
+        id: SessionId,
+        agent: AgentId,
+        token: TokenId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Session> {
+        PostgresStore::create_session(self, id, agent, token, now).await
+    }
+
+    async fn touch_heartbeat(&self, id: SessionId, now: OffsetDateTime) -> StoreResult<()> {
+        PostgresStore::touch_heartbeat(self, id, now).await
+    }
+
+    async fn touch_tool_call(&self, id: SessionId, now: OffsetDateTime) -> StoreResult<()> {
+        PostgresStore::touch_tool_call(self, id, now).await
+    }
+
+    async fn get_session(&self, id: SessionId) -> StoreResult<Option<Session>> {
+        PostgresStore::get_session(self, id).await
+    }
+
+    async fn list_sessions(
+        &self,
+        project: Option<ProjectId>,
+    ) -> StoreResult<Vec<(Agent, Session)>> {
+        PostgresStore::list_sessions(self, project).await
+    }
+
+    async fn insert_task(
+        &self,
+        task: &Task,
+        extra_projects: &[ProjectId],
+        cover: Option<SessionId>,
+        token: Option<TokenId>,
+        event: &TaskEvent,
+        first_message: &Message,
+    ) -> StoreResult<TaskInsert> {
+        PostgresStore::insert_task(
+            self,
+            task,
+            extra_projects,
+            cover,
+            token,
+            event,
+            first_message,
+        )
+        .await
+    }
+
+    async fn insert_parent_above(
+        &self,
+        req: &InsertParentRequest<'_>,
+    ) -> StoreResult<Option<ParentInserted>> {
+        PostgresStore::insert_parent_above(self, req).await
+    }
+
+    async fn add_task_projects(
+        &self,
+        req: &AddProjectsRequest<'_>,
+    ) -> StoreResult<Option<ProjectsAdded>> {
+        PostgresStore::add_task_projects(self, req).await
+    }
+
+    async fn relate_tasks(&self, req: &RelateRequest<'_>) -> StoreResult<Related> {
+        PostgresStore::relate_tasks(self, req).await
+    }
+
+    async fn move_task(&self, req: &MoveRequest) -> StoreResult<Moved> {
+        PostgresStore::move_task(self, req).await
+    }
+
+    async fn task_links(&self, task: TaskId) -> StoreResult<Vec<TaskLink>> {
+        PostgresStore::task_links(self, task).await
+    }
+
+    async fn get_task(&self, id: TaskId) -> StoreResult<Option<Task>> {
+        PostgresStore::get_task(self, id).await
+    }
+
+    async fn list_settings(&self, scope: SettingScope) -> StoreResult<Vec<StoredSetting>> {
+        PostgresStore::list_settings(self, scope).await
+    }
+
+    async fn put_setting(
+        &self,
+        scope: SettingScope,
+        key: &str,
+        value: Option<&serde_json::Value>,
+        by: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        PostgresStore::put_setting(self, scope, key, value, by, now).await
+    }
+
+    async fn setting_events(
+        &self,
+        scope: SettingScope,
+        limit: u32,
+    ) -> StoreResult<Vec<SettingEvent>> {
+        PostgresStore::setting_events(self, scope, limit).await
+    }
+
+    async fn wake_settings(&self, project: ProjectId) -> StoreResult<ProjectWakeSettings> {
+        PostgresStore::wake_settings(self, project).await
+    }
+
+    async fn put_wake_settings(
+        &self,
+        s: &ProjectWakeSettings,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        PostgresStore::put_wake_settings(self, s, now).await
+    }
+
+    async fn server_settings(&self) -> StoreResult<ServerSettings> {
+        PostgresStore::server_settings(self).await
+    }
+
+    async fn put_server_settings(
+        &self,
+        s: &ServerSettings,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        PostgresStore::put_server_settings(self, s, now).await
+    }
+
+    async fn insert_wake_attempt(&self, a: &WakeAttempt) -> StoreResult<()> {
+        PostgresStore::insert_wake_attempt(self, a).await
+    }
+
+    async fn last_wake_sent(&self, session: SessionId) -> StoreResult<Option<WakeAttempt>> {
+        PostgresStore::last_wake_sent(self, session).await
+    }
+
+    async fn count_wake_attempts(&self, q: &AttemptQuery) -> StoreResult<u32> {
+        PostgresStore::count_wake_attempts(self, q).await
+    }
+
+    async fn find_request(
+        &self,
+        from: AgentId,
+        project: ProjectId,
+        dedupe_key: &str,
+        since: OffsetDateTime,
+    ) -> StoreResult<Option<Task>> {
+        PostgresStore::find_request(self, from, project, dedupe_key, since).await
+    }
+
+    async fn count_requests_by(&self, from: AgentId, since: OffsetDateTime) -> StoreResult<u32> {
+        PostgresStore::count_requests_by(self, from, since).await
+    }
+
+    async fn oldest_request_by(
+        &self,
+        from: AgentId,
+        since: OffsetDateTime,
+    ) -> StoreResult<Option<OffsetDateTime>> {
+        PostgresStore::oldest_request_by(self, from, since).await
+    }
+
+    async fn count_pending_requests(&self, project: ProjectId) -> StoreResult<u32> {
+        PostgresStore::count_pending_requests(self, project).await
+    }
+
+    async fn insert_request(
+        &self,
+        task: &Task,
+        token: Option<TokenId>,
+        event: &TaskEvent,
+        first_message: &Message,
+        admit: &RequestAdmission,
+    ) -> StoreResult<RequestInsert> {
+        PostgresStore::insert_request(self, task, token, event, first_message, admit).await
+    }
+
+    async fn task_projects(&self, id: TaskId) -> StoreResult<Vec<ProjectId>> {
+        PostgresStore::task_projects(self, id).await
+    }
+
+    async fn report_turn_at(
+        &self,
+        session: SessionId,
+        state: Option<TurnState>,
+        channel: Option<WakeChannel>,
+        reported_at: Option<OffsetDateTime>,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<SessionId>> {
+        PostgresStore::report_turn_at(self, session, state, channel, reported_at, now).await
+    }
+
+    async fn reserve_session(&self, r: &Reservation) -> StoreResult<bool> {
+        PostgresStore::reserve_session(self, r).await
+    }
+
+    async fn clear_session_reservation(
+        &self,
+        session: SessionId,
+        task: Option<TaskId>,
+    ) -> StoreResult<bool> {
+        PostgresStore::clear_session_reservation(self, session, task).await
+    }
+
+    async fn clear_task_reservations(&self, task: TaskId) -> StoreResult<Vec<SessionId>> {
+        PostgresStore::clear_task_reservations(self, task).await
+    }
+
+    async fn expire_reservations(
+        &self,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<(SessionId, Option<TaskId>)>> {
+        PostgresStore::expire_reservations(self, now).await
+    }
+
+    async fn wake_candidates(
+        &self,
+        live_since: OffsetDateTime,
+        idle_before: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<(Agent, Session)>> {
+        PostgresStore::wake_candidates(self, live_since, idle_before, now).await
+    }
+
+    async fn list_queued(&self, now: OffsetDateTime) -> StoreResult<Vec<Task>> {
+        PostgresStore::list_queued(self, now).await
+    }
+
+    async fn list_tasks(&self, filter: &TaskFilter) -> StoreResult<Vec<Task>> {
+        PostgresStore::list_tasks(self, filter).await
+    }
+
+    async fn ack_done_tasks(
+        &self,
+        ids: &[TaskId],
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<TaskId>> {
+        PostgresStore::ack_done_tasks(self, ids, now).await
+    }
+
+    async fn count_tasks(&self, filter: &TaskFilter) -> StoreResult<u64> {
+        PostgresStore::count_tasks(self, filter).await
+    }
+
+    async fn append_task_event(&self, event: &TaskEvent) -> StoreResult<()> {
+        PostgresStore::append_task_event(self, event).await
+    }
+
+    async fn task_events(&self, id: TaskId) -> StoreResult<Vec<TaskEvent>> {
+        PostgresStore::task_events(self, id).await
+    }
+
+    async fn task_events_page(
+        &self,
+        id: TaskId,
+        kind: Option<TaskEventKind>,
+        before: Option<Uuid>,
+        limit: u32,
+    ) -> StoreResult<Vec<TaskEvent>> {
+        PostgresStore::task_events_page(self, id, kind, before, limit).await
+    }
+
+    async fn claim_task(&self, task: TaskId, req: &ClaimRequest) -> StoreResult<ClaimAttempt> {
+        PostgresStore::claim_task(self, task, req).await
+    }
+
+    async fn claim_next_task(
+        &self,
+        project: ProjectId,
+        req: &ClaimRequest,
+    ) -> StoreResult<Option<Task>> {
+        PostgresStore::claim_next_task(self, project, req).await
+    }
+
+    async fn transition_task(&self, req: &TransitionRequest) -> StoreResult<Option<Transitioned>> {
+        PostgresStore::transition_task(self, req).await
+    }
+
+    async fn edit_task(&self, req: &EditRequest<'_>) -> StoreResult<Option<Task>> {
+        PostgresStore::edit_task(self, req).await
+    }
+
+    async fn session_held_task(&self, task: TaskId, session: SessionId) -> StoreResult<bool> {
+        PostgresStore::session_held_task(self, task, session).await
+    }
+
+    async fn extend_session_leases(
+        &self,
+        session: SessionId,
+        now: OffsetDateTime,
+        default_ttl: Duration,
+    ) -> StoreResult<u64> {
+        PostgresStore::extend_session_leases(self, session, now, default_ttl).await
+    }
+
+    async fn record_workspace(&self, w: &WorkspaceWrite<'_>) -> StoreResult<Vec<Task>> {
+        PostgresStore::record_workspace(self, w).await
+    }
+
+    async fn task_workspace(&self, task: TaskId) -> StoreResult<Option<Workspace>> {
+        PostgresStore::task_workspace(self, task).await
+    }
+
+    async fn insert_message(
+        &self,
+        message: &Message,
+        token: Option<TokenId>,
+    ) -> StoreResult<Message> {
+        PostgresStore::insert_message(self, message, token).await
+    }
+
+    async fn insert_human_reply(
+        &self,
+        message: &Message,
+        now: OffsetDateTime,
+    ) -> StoreResult<Message> {
+        PostgresStore::insert_human_reply(self, message, now).await
+    }
+
+    async fn get_message(&self, id: MessageId) -> StoreResult<Option<Message>> {
+        PostgresStore::get_message(self, id).await
+    }
+
+    async fn inbox(
+        &self,
+        to: Recipient,
+        filter: &InboxFilter,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<InboxItem>> {
+        PostgresStore::inbox(self, to, filter, now).await
+    }
+
+    async fn ack_messages(
+        &self,
+        to: Recipient,
+        ids: &[MessageId],
+        now: OffsetDateTime,
+    ) -> StoreResult<u64> {
+        PostgresStore::ack_messages(self, to, ids, now).await
+    }
+
+    async fn mark_read(
+        &self,
+        to: Recipient,
+        ids: &[MessageId],
+        now: OffsetDateTime,
+    ) -> StoreResult<u64> {
+        PostgresStore::mark_read(self, to, ids, now).await
+    }
+
+    async fn unread_count(
+        &self,
+        to: Recipient,
+        importance: Option<Importance>,
+    ) -> StoreResult<u64> {
+        PostgresStore::unread_count(self, to, importance).await
+    }
+
+    async fn search_messages(
+        &self,
+        query: &str,
+        project: Option<ProjectId>,
+        limit: u32,
+    ) -> StoreResult<Vec<Message>> {
+        PostgresStore::search_messages(self, query, project, limit).await
+    }
+
+    async fn task_thread(&self, task: TaskId) -> StoreResult<Vec<Message>> {
+        PostgresStore::task_thread(self, task).await
+    }
+
+    async fn task_thread_page(
+        &self,
+        task: TaskId,
+        before: Option<MessageId>,
+        limit: u32,
+    ) -> StoreResult<Vec<Message>> {
+        PostgresStore::task_thread_page(self, task, before, limit).await
+    }
+
+    async fn list_messages(
+        &self,
+        project: Option<ProjectId>,
+        before: Option<MessageId>,
+        limit: u32,
+    ) -> StoreResult<Vec<Message>> {
+        PostgresStore::list_messages(self, project, before, limit).await
+    }
+
+    async fn human_attention(&self, limit: u32) -> StoreResult<Vec<Message>> {
+        PostgresStore::human_attention(self, limit).await
+    }
+
+    async fn urgent_attention_tasks(&self) -> StoreResult<Vec<TaskId>> {
+        PostgresStore::urgent_attention_tasks(self).await
+    }
+
+    async fn message_receipts(&self, ids: &[MessageId]) -> StoreResult<Vec<MessageReceipt>> {
+        PostgresStore::message_receipts(self, ids).await
+    }
+
+    async fn insert_usage(
+        &self,
+        batch: &UsageBatch<'_>,
+        pricer: &dyn Pricer,
+    ) -> StoreResult<UsageWritten> {
+        PostgresStore::insert_usage(self, batch, pricer).await
+    }
+
+    async fn get_usage(&self, harness: &str, key: &str) -> StoreResult<Option<StoredUsage>> {
+        PostgresStore::get_usage(self, harness, key).await
+    }
+
+    async fn usage_summary(
+        &self,
+        filter: &UsageFilter,
+        group: UsageGroup,
+    ) -> StoreResult<Vec<UsageRow>> {
+        PostgresStore::usage_summary(self, filter, group).await
+    }
+
+    async fn usage_to_reprice(
+        &self,
+        since: Option<OffsetDateTime>,
+        unpriced_only: bool,
+        after: Option<UsageId>,
+        limit: u32,
+    ) -> StoreResult<Vec<RepriceRow>> {
+        PostgresStore::usage_to_reprice(self, since, unpriced_only, after, limit).await
+    }
+
+    async fn set_usage_costs(&self, costs: &[(UsageId, Option<Priced>)]) -> StoreResult<()> {
+        PostgresStore::set_usage_costs(self, costs).await
+    }
+}

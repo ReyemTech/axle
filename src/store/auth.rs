@@ -1,0 +1,45 @@
+//! Request and outcome types for tokens and enrollments.
+
+use time::OffsetDateTime;
+
+use crate::domain::{Enrollment, EnrollmentId, EnrollmentKind, TokenId};
+
+/// A new enrollment row; `secret_hash` / `user_code_hash` are SHA-256 hex of the secrets.
+#[derive(Debug, Clone)]
+pub struct NewEnrollment<'a> {
+    pub id: EnrollmentId,
+    pub kind: EnrollmentKind,
+    pub secret_hash: &'a str,
+    pub user_code_hash: Option<&'a str>,
+    pub label: &'a str,
+    pub host: &'a str,
+    pub requester_ip: Option<&'a str>,
+    pub now: OffsetDateTime,
+    pub expires_at: OffsetDateTime,
+}
+
+/// A token minted by redeeming an enrollment. It carries no label: the store derives it from
+/// the enrollment row inside the consuming transaction.
+#[derive(Debug, Clone)]
+pub struct NewToken<'a> {
+    pub id: TokenId,
+    pub hash: &'a str,
+}
+
+/// What a device-flow poll found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PollOutcome {
+    Pending,
+    Denied,
+    Expired,
+    /// The poll that won: the enrollment is now consumed and its token created.
+    Consumed(Enrollment),
+}
+
+/// Label of the token minted for `e`: code `<label> (<host>)`, device `<host> (device login)`.
+pub(crate) fn enrollment_token_label(e: &Enrollment) -> String {
+    match e.kind {
+        EnrollmentKind::Code => format!("{} ({})", e.label, e.host),
+        EnrollmentKind::Device => format!("{} (device login)", e.host),
+    }
+}
