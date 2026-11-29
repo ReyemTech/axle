@@ -1,0 +1,215 @@
+# `axl move --merge`: import into a server that already holds data
+
+Status: approved by the owner (Axle task `axl-77d13bc1`), built in
+`feat/axl-77d13bc1-move-merge`, stacked on the file reservations PR (#52). Implementation
+plan: [`docs/superpowers/plans/2026-11-29-move-merge.md`](../plans/2026-11-29-move-merge.md).
+Extends [`axl move`](2026-11-29-move-design.md).
+
+## Why
+
+`axl move` refuses a target that holds rows. The owner moved their local server to a real
+server that already held a little data (1 project, 1 agent, 1 session, its cursors, 3
+settings with 3 setting events, 97 usage records with their allocations) and the move was
+refused. Ids are UUIDv7, so ids never collide between two servers; natural keys (a project's
+`key`, a token's hash, an agent's project, host and harness) and integer sequence numbers
+(`messages.seq`, `setting_events.seq`) do.
+
+## The approved design
+
+- `axl move --merge [--dry-run]` imports into a target that already holds data. Without
+  `--merge` a non-empty target is still refused, and the error now suggests `--merge` (and
+  `--merge --dry-run` to preview). In interactive mode, when the target is not empty, the
+  CLI offers the merge: it shows the dry-run summary first, then asks to confirm.
+- **Match on natural keys and remap.** A source row whose natural key matches a target row is
+  the same thing: it is not inserted, and its id is rewritten to the target's id in every
+  reference of every later row. Unmatched rows import with their own id.
+- **Sequence numbers.** `messages.seq` and `setting_events.seq` are shifted past the
+  target's highest; `agent_cursors.acked_seq` moves by the messages offset; for a cursor on
+  both sides the higher one wins. The outbox counter (and SQLite's `sqlite_sequence`) moves
+  past the new maximum, as a fresh import already does.
+- **Settings.** When both sides set the same `(scope, key)`, the newer `updated_at` wins.
+  History is append-only, so the merge records its decision as a `setting_events` row.
+- **Everything else** (tasks, events, messages, usage, delegations, reservations, …) imports
+  as it is, with remapped references.
+- **One transaction.** All or nothing.
+- **Dry run** is the same import, rolled back instead of committed, so it cannot drift from
+  the real path. It reports the remaps, the settings that would be overwritten, the seq
+  offsets and the row counts, and writes nothing.
+- **Wire format.** `POST /v1/admin/import?merge=true[&dry_run=true]`. The archive format is
+  unchanged (`format_version` stays 1). `/v1/admin/info` lists `import_modes`
+  (`["fresh","merge"]`); the CLI refuses `--merge` against a target that does not list
+  `merge`, so an older server can never silently run a plain import (or commit a "dry run").
+
+## Natural keys: every UNIQUE constraint
+
+Every unique constraint in both schemas, and what a merge does when a source row hits it.
+"Fold" means: the source row is dropped and its id is remapped to the target row's id.
+
+| Table | Unique key | On a match |
+|---|---|---|
+| `projects` | `key`; `(local_host, local_folder)` when `local_folder` is set | **Fold.** The key is also looked up in the target's `project_aliases` (a renamed or adopted project keeps resolving its old key), and a target project folded into another (`merged_into`) resolves to the project it was folded into. |
+| `tokens` | `hash` | **Fold.** The target's row (label, revocation) is kept. |
+| `host_aliases` | `(token_id, host)` after the token remap | The target's alias is kept (its `to_host` is what that machine is called there). |
+| `agents` | `(project_id, host, harness)` after the project remap, NULL project equal to NULL | **Fold.** |
+| `agent_cursors` | `(agent_id, project_id)` after both remaps | The higher `acked_seq` (the source's after its shift) wins. |
+| `settings` | `(scope, key)` after the project remap of `scope` | Newer `updated_at` wins; a `setting_events` row records the decision. Equal values: nothing changes. |
+| `project_wake_settings`, `project_delivery`, `server_settings` | the project (or the single row) | Newer `updated_at` wins (the whole row). These keep no history. |
+| `usage_records` | `(harness, dedupe_key)` | **Fold**: the same usage line reported to both servers. The source's allocations of a folded record are dropped (the target's allocation stands, so its cost is not counted twice). |
+| `usage_allocations` | `(usage_id, task_id)` | Dropped with their folded usage record (above). |
+| `delivery_signals` | `(project_id, delivery_id)` when `delivery_id` is set | **Fold** (`task_stages.signal_id` follows). |
+| `delivery_versions` | `(project_id, version)` | The target's row is kept. |
+| `task_prs` | `(repo, number)`; `url` | The target's link is kept: the PR is already tracked by a target task. The source task keeps everything else. |
+| `messages` | `seq` (`id` is a UUID) | Shifted (below). |
+| `setting_events` | `seq` | Shifted (below). |
+| every other table | a UUID primary key, or a key made of UUIDs that only the source has | Imported as is. |
+
+Not exported, so no merge rule: `enrollments` (`secret_hash`, `user_code_hash`),
+`delivery_hooks` (`hook_id`), `github_cache`, `github_health`.
+
+### Remapping references
+
+The remap is one map from source id to target id, filled as matched rows arrive (the archive
+is in dependency order, so a row's references come before it). Every UUID-typed column of
+every later row goes through it, and so do two other places ids live:
+
+- text columns whose whole value is a remapped id: `settings.scope` and
+  `setting_events.scope` hold a project id as text;
+- JSON columns, where any string equal to a remapped id is rewritten: `tasks.request_chain`
+  and `runners.projects` hold project ids, `task_events.payload` may hold any id.
+
+Because UUIDv7 ids never repeat across tables or servers, a value equal to a remapped id can
+only be that id. Self-references (`projects.merged_into`, `agents.merged_into`,
+`tokens.replaced_by`, the task references) are set after every row is in, through the same
+map, so a row may point at a later row that folds.
+
+### Sequence numbers
+
+- `messages.seq` += the target's highest `messages.seq` (0 when it has none), and
+  `setting_events.seq` += the target's highest `setting_events.seq`. Every source row lands
+  after every target row, in its own order.
+- `agent_cursors.acked_seq` += the messages offset. The source's cursor then means what it
+  meant before: everything up to its last acked source message, and every target message
+  before the merge, is seen. That matches what a brand-new agent gets (its cursor starts at
+  the current maximum), so an agent that only existed on the source is not flooded with the
+  target's old broadcasts. For a cursor on both sides the higher value wins.
+- The identity counters (`messages.seq`, `setting_events.seq`, SQLite `sqlite_sequence`) and
+  the outbox counter are moved past the new maximum, exactly as a fresh import does.
+
+### Settings: newer wins, history kept
+
+For a `(scope, key)` set on both sides, the newer `updated_at` wins (a tie keeps the
+target's). The source's `setting_events` are imported either way (shifted), so both sides'
+history survives. When the values differ the merge appends one `setting_events` row,
+`actor = "axl move --merge"`, `at` = the merge time:
+
+- source wins: `value` = the source's value, `previous` = the target's (overwritten) value;
+- target wins: `value` = the target's value, `previous` = the source's (discarded) value.
+
+Either way the last event for the key matches the value it now has.
+
+## Server side
+
+`POST /v1/admin/import?merge=true[&dry_run=true]`. `dry_run=true` without `merge=true` is a
+400. The import runs exactly as before (same locks, same order checks, same count checks),
+with three differences when merging:
+
+1. the emptiness check is skipped;
+2. each row goes through the merge step first (rewrite, shift, match): a matched row is not
+   inserted;
+3. the merge's own rows (the settings decisions) are inserted last, before the counters move.
+
+The count check before COMMIT becomes: every exported table holds what it held before, plus
+the archive rows inserted, plus the rows the merge added. Then a dry run rolls back and a
+real merge commits.
+
+The reply (200):
+
+```json
+{
+  "mode": "merge",
+  "dry_run": false,
+  "imported": {"projects": 2, …},
+  "matched": {"projects": 1, "usage_records": 97, …},
+  "added": {"setting_events": 1},
+  "manifest_counts": {…},
+  "verified": "before_commit",
+  "message_seq_offset": 12,
+  "setting_seq_offset": 3,
+  "notes": [{"table": "projects", "key": "github.com/acme/web", "action": "matched",
+             "detail": "→ existing 0193…"}],
+  "notes_truncated": 0
+}
+```
+
+`imported[t] + matched[t]` equals the manifest's count for every table; the CLI checks that.
+`notes` name every matched project, token, agent, host alias, setting, per-project setting,
+PR link and release version (capped at 500; `notes_truncated` counts the rest). Matched
+usage records, delivery signals and cursors are counted, not listed.
+
+`GET /v1/admin/info` adds `"import_modes": ["fresh", "merge"]`.
+
+## CLI
+
+```text
+axl move --from URL|local --to URL|local [--merge [--dry-run]] [--yes] …
+```
+
+- **Target empty**, no `--merge`: as before.
+- **Target not empty**, no `--merge`:
+  - interactive (and no `--yes`): it says what the target holds, runs the dry run, prints
+    its summary and asks `Merge all of it into URL? [y/N]`;
+  - otherwise it fails: `… pass --merge to merge into it (preview with --merge --dry-run)`.
+- `--merge --dry-run`: runs the dry run, prints the summary, writes nothing anywhere, and
+  stops (no repoint, no stop prompt). It needs no `--yes`.
+- `--merge` interactive: the dry run first, then the confirmation.
+- `--merge --yes`: merges without asking.
+- `--dry-run` alone is a usage error (it previews a merge).
+- A target whose `/v1/admin/info` does not list `merge` refuses `--merge` before anything is
+  sent: `the target … cannot merge; upgrade it`.
+
+The summary:
+
+```text
+Merge preview, nothing was written:
+  project github.com/acme/web → existing
+  agent mac/claude-code in github.com/acme/web → existing
+  token "mac" → existing
+  setting user done.auto_ack_days: the source's newer value replaces the target's
+  setting 0193… work.auto_start_peer_requests: the target's newer value is kept
+  messages renumbered after the target's: seq + 12; setting history: seq + 3
+  new: 2 projects, 4 agents, 30 tasks, …
+  already on the target: 1 projects, 1 agents, 97 usage_records, …
+```
+
+## Rulings
+
+1. **Query parameters, not a header,** carry `merge` and `dry_run`: they are visible in logs
+   and need no new header in the admin CORS-free path. Compatibility is checked through
+   `import_modes` in `/v1/admin/info`, never by hoping an old server rejects an unknown
+   parameter (it would ignore it).
+2. **The archive format does not change.** Merging is the importer's decision; any
+   format-1 archive merges.
+3. **An id already on the target that no natural key matches is a conflict**, as before:
+   the merge aborts and names the table and key. That only happens when the target already
+   holds a copy of some source rows (say, an earlier `axl move` of the same source); merging
+   the same source twice is not supported.
+4. **Folded rows are not updated.** A matched project, agent or token keeps the target's
+   columns (display name, label, revocation). Only the settings-like tables (`settings`,
+   `project_wake_settings`, `project_delivery`, `server_settings`) and cursors compare and
+   update.
+5. **A matched usage record drops its source allocations**, so its cost is never allocated
+   twice.
+6. **A PR link already on the target wins**; the source task is imported without its
+   `task_prs` row (its review findings and stages, keyed by the task, still import).
+7. **The dry run is the real import rolled back**: on SQLite it holds the write lock for its
+   duration, on Postgres the import locks, as a real import does. It records nothing.
+8. **The interactive offer runs two exports** (the dry run, then the real merge). The real
+   merge reports its own numbers; if the source changed in between, those are the ones that
+   count.
+
+## Left out
+
+- Merging the same source twice (re-running a merge), see ruling 3.
+- Folding two different projects into one; a project matches only on its own key, alias or
+  local folder.
+- A UI for the merge.
