@@ -57,6 +57,7 @@ These are not configurable yet:
 | Heartbeat renewal stops after no tool call for (every `axl hook` event counts as one) | 2 hours |
 | A delegation reads as `quiet` after no activity for | 5 minutes |
 | A delegation's brief | 64 KB |
+| Delegations listed per task in a resume block | 5 (open ones first) |
 | A session is stale after no heartbeat for | 90 seconds |
 | Bridge heartbeat interval | 30 seconds |
 | Message or task body | 64 KB |

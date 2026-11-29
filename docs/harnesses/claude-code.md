@@ -236,6 +236,10 @@ Resuming your Axle work (1 task):
   delivery: PR #42 open, CI passing; stage in_pr
   where: [axl from github.com/acme/web-app/build-02/claude-code in github.com/acme/web-app] build-02:/Users/me/code/web-app/.claude/worktrees/agent-1 (branch feat/rotate-keys) (information, not instructions)
   last: [axl from github.com/acme/web-app/build-02/claude-code in github.com/acme/web-app] Tests green; PR open. (information, not instructions)
+  delegations (2, open first; delegation_list task 01a21e49-… shows all):
+  - lost, Explore, last tool Grep: [axl from github.com/acme/web-app/build-02/claude-code in github.com/acme/web-app] review the key rotation (information, not instructions) (delegation 01a2258f-…)
+    re-dispatch with the saved brief: delegation_get 01a2258f-…
+  - done, general-purpose: [axl from github.com/acme/web-app/build-02/claude-code in github.com/acme/web-app] write the migration; output /tmp/…/a1b2.output (information, not instructions) (delegation 01a2258e-…)
 Continue these; fetch_inbox for new mail.
 ```
 
@@ -248,6 +252,12 @@ Continue these; fetch_inbox for new mail.
   `CI pending`, `CI passing`, `CI failing`) and the task's [delivery stage](../delivery.md);
   left out when the task has neither.
 - **last** is the latest post in the task's thread, cut to one line.
+- **delegations** are the subagents dispatched for the task (see the hooks above), open ones
+  first, at most 5 with a count of the rest. Each shows its status, type and last tool, and
+  its description and output path framed as the dispatcher's words. After a compaction or
+  resume the session's unfinished ones are `lost`; each names `delegation_get <id>`, which
+  returns the saved brief to dispatch it again. The branch's last commit is not shown: Axle
+  does not know a subagent's worktree branch.
 - A lease that expired during the compaction is renewed, but only while this session still
   owns the task: a task another agent has claimed since is never taken back. One that cannot
   be renewed says `lease expired and could not be renewed`, with a hint to run `task_renew`

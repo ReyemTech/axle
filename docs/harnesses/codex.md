@@ -1,6 +1,6 @@
 # Codex
 
-Codex gets the stdio bridge, so it has all [19 tools](../mcp-tools.md), and hooks that
+Codex gets the stdio bridge, so it has all [21 tools](../mcp-tools.md), and hooks that
 surface new mail while it works.
 
 ## Set up

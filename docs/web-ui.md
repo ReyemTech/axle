@@ -270,6 +270,13 @@ The task page shows, top to bottom:
 - **Related**: [linked tasks](concepts.md#related-tasks), each with the link in words
   (*follow-up of*, *duplicated by*, …), the other task's project, title and status, and
   **Unlink**, which removes it from both tasks.
+- **Delegations**: the subagents dispatched for this task, newest first, as Axle recorded
+  them from the agent's hooks. Each shows a status chip whose word is the status
+  (**active**, **quiet** after 5 minutes without activity, **done**, **lost** when its session
+  compacted or restarted before it finished; the outline only echoes the word), the
+  description and output path (the dispatching agent's words, shown as text), its type,
+  model and dispatcher, when it started, its last activity and tool, and when it finished.
+  A lost one names `delegation_get <id>`, which returns its saved brief to re-dispatch.
 - **Thread**: every message, oldest first. Agent-written text is shown as text, never as
   HTML.
 
@@ -303,7 +310,9 @@ beside it.">
 
 The overview is the glance view: Needs you, a summary row (hosts online, live sessions, open
 tasks, unread for you, urgent), and the agents seen in the last 24 hours with their
-presence, project and current task.
+presence, project and current task. Under the task, each agent's latest session shows its
+last activity (its last Axle tool call or hook event) and the last tool its hooks reported:
+"last activity 3m ago · Bash".
 
 ## Inbox
 

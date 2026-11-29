@@ -44,7 +44,7 @@ flowchart TB
 |---|---|---|
 | CLI | `src/main.rs`, `src/cli/` | Subcommands `serve`, `bridge`, `hook`, `migrate`, `project`, `token`, and the onboarding set `install`, `uninstall`, `login`, `logout`, `status`, `service`. |
 | HTTP server | `src/http/` | axum router: probes, `/v1`, `/mcp`, `/ui`; bearer-token middleware and rate limit. |
-| MCP tools | `src/mcp/` | The 19 tools on rmcp, identity resolution per call, peer-data framing. |
+| MCP tools | `src/mcp/` | The 21 tools on rmcp, identity resolution per call, peer-data framing. |
 | Services | `src/service/` | Business rules shared by MCP, `/v1` and the UI: identity, tasks and leases, messages, tokens, token usage (ingest, totals, repricing), settings. |
 | Settings registry | `src/settings.rs` | Every settings key with its type, validator and default, and how the owner's defaults and project overrides resolve. |
 | Store | `src/store/` | A `Store` trait (`mod.rs`), the shared request and outcome types by area (`tasks.rs`, `delivery.rs`, …), and the `sqlite/` and `postgres/` implementations, each split into the same area modules plus `common.rs`; migrations in `migrations/`. |
@@ -84,7 +84,10 @@ or restart that kills them. `axl hook` sees every step and sends it in its activ
 Stored status is `active`, `done` or `lost`; an `active` one with no activity for 5 minutes
 reads as `quiet`. Every activity report also counts as the session's activity (like an MCP
 tool call), which renews its `claimed` and `planning` leases while it works without calling
-an Axle tool. The design note is
+an Axle tool. Delegations show in the resume block (per held task, `lost` ones with a
+`delegation_get` hint), on the task page, and through the read-only MCP tools
+`delegation_list` and `delegation_get`; each agent's last activity and tool show on the
+Overview. The design note is
 [2026-11-29-delegations-design.md](superpowers/specs/2026-11-29-delegations-design.md).
 
 ## A tool call, end to end
