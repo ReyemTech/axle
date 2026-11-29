@@ -590,6 +590,10 @@ async fn record_workspace(
 #[derive(Debug, Deserialize)]
 pub struct ResumeRequest {
     pub session_id: SessionId,
+    /// SessionStart's `source`; `compact` or `resume` marks the session's open delegations
+    /// `lost` before they are listed (the hook's activity report does the same, racing).
+    #[serde(default)]
+    pub source: Option<String>,
     /// Where the session works now; recorded first, like `POST /v1/workspace`.
     #[serde(default)]
     pub workspace: Option<crate::bridge::workspace::Detected>,
@@ -624,6 +628,26 @@ pub struct ResumeItem {
     /// `expired` (could not be renewed).
     pub lease: &'static str,
     pub lease_expires_at: Option<String>,
+    /// The task's delegations, open ones first, at most
+    /// `service::delegations::RESUME_DELEGATIONS`.
+    pub delegations: Vec<ResumeDelegation>,
+    /// How many delegations the task has in all.
+    pub delegations_total: usize,
+}
+
+/// One delegation in a resume entry. `description` and `output_path` are agent-written and
+/// not framed: the hook frames them as `by`'s words.
+#[derive(Debug, Serialize)]
+pub struct ResumeDelegation {
+    pub id: crate::domain::DelegationId,
+    pub status: crate::store::DelegationStatus,
+    /// The dispatching agent, as a label.
+    pub by: String,
+    pub description: String,
+    pub subagent_type: Option<String>,
+    pub output_path: Option<String>,
+    pub last_tool: Option<String>,
+    pub last_activity_at: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -666,6 +690,13 @@ async fn resume(
     if let Some(ws) = &req.workspace {
         // A bad report only skips the recording; the resume still answers.
         let _ = record_workspace(&state, &r, ws).await;
+    }
+    if crate::service::delegations::resumed(req.source.as_deref()) {
+        state
+            .store
+            .mark_delegations_lost(r.session.id, state.clock.now())
+            .await
+            .map_err(ApiError::internal)?;
     }
     let mut held = held(&state, &r).await?;
     held.sort_by_key(|t| (t.created_at, t.id));
@@ -752,6 +783,26 @@ async fn resume(
             }
             _ => None,
         };
+        let (listed, delegations_total) =
+            crate::service::delegations::for_resume(&*state.store, &*state.clock, t.id)
+                .await
+                .map_err(ApiError::internal)?;
+        let mut delegations = Vec::with_capacity(listed.len());
+        for d in listed {
+            delegations.push(ResumeDelegation {
+                id: d.id,
+                status: d.status,
+                by: labels
+                    .agent(d.agent_id)
+                    .await
+                    .map_err(|_| ApiError::internal("cannot label a delegation"))?,
+                description: d.description,
+                subagent_type: d.subagent_type,
+                output_path: d.output_path,
+                last_tool: d.last_tool,
+                last_activity_at: crate::mcp::timestamp(d.last_activity_at),
+            });
+        }
         tasks.push(ResumeItem {
             id: t.id,
             title: t.title,
@@ -765,6 +816,8 @@ async fn resume(
             last,
             lease: lease.as_str(),
             lease_expires_at,
+            delegations,
+            delegations_total,
         });
     }
     Ok(Json(ResumeResponse { tasks, total }))

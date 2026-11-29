@@ -1446,6 +1446,9 @@ pub struct AgentCard {
     pub last_seen_at: String,
     /// `woken 2m ago · <task>` from the session's latest wake that was sent.
     pub woken: Option<String>,
+    /// `last activity 3m ago · Bash`: the latest session's last tool call (an MCP call or
+    /// a hook event) and the last tool its hooks reported.
+    pub activity: String,
 }
 
 #[derive(Template)]
@@ -1519,8 +1522,10 @@ async fn overview_data(state: &AppState) -> UiResult<(Counters, Vec<AgentCard>)>
 
     // One card per agent: its most recently seen session, if seen within the window.
     let mut latest: HashMap<AgentId, (&Agent, OffsetDateTime, SessionId)> = HashMap::new();
+    let mut active_at: HashMap<SessionId, OffsetDateTime> = HashMap::new();
     for (agent, session) in &sessions {
         let seen = session.last_heartbeat_at;
+        active_at.insert(session.id, session.last_tool_call_at);
         let entry = latest.entry(agent.id).or_insert((agent, seen, session.id));
         if seen > entry.1 {
             entry.1 = seen;
@@ -1537,8 +1542,21 @@ async fn overview_data(state: &AppState) -> UiResult<(Counters, Vec<AgentCard>)>
             .then_with(|| a.0.host.cmp(&b.0.host))
     });
     let mut labels = Labels::load(&*state.store).await?;
+    let ids: Vec<SessionId> = recent.iter().map(|(_, _, s)| *s).collect();
+    let tools: HashMap<SessionId, String> = state
+        .store
+        .session_tools(&ids)
+        .await?
+        .into_iter()
+        .map(|t| (t.session, t.tool))
+        .collect();
     let mut agents = Vec::with_capacity(recent.len());
     for (agent, seen, session) in recent {
+        let activity = match (active_at.get(&session), tools.get(&session)) {
+            (Some(at), Some(tool)) => format!("last activity {} · {tool}", ago(now, *at)),
+            (Some(at), None) => format!("last activity {}", ago(now, *at)),
+            (None, _) => String::new(),
+        };
         let woken = match state.store.last_wake_sent(session).await? {
             Some(w) => {
                 let task = match w.task_id {
@@ -1581,6 +1599,7 @@ async fn overview_data(state: &AppState) -> UiResult<(Counters, Vec<AgentCard>)>
             last_seen: ago(now, seen),
             last_seen_at: seen.format(&Rfc3339).unwrap_or_default(),
             woken,
+            activity,
         });
     }
     Ok((counters, agents))

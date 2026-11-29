@@ -46,11 +46,11 @@ use time::{Duration, OffsetDateTime};
 
 use crate::config::Backend;
 use crate::domain::{
-    Actor, Adoption, Agent, AgentId, DeliverySignal, Enrollment, EnrollmentId, GithubHealth,
-    HealthState, Importance, InboxItem, Message, MessageId, Project, ProjectDelivery, ProjectId,
-    ProjectWakeSettings, ServerSettings, Session, SessionId, Task, TaskEvent, TaskEventKind,
-    TaskId, TaskLink, TaskPr, TaskStageRow, TokenId, TokenInfo, TurnState, UsageId, WakeAttempt,
-    WakeChannel, Workspace,
+    Actor, Adoption, Agent, AgentId, DelegationId, DeliverySignal, Enrollment, EnrollmentId,
+    GithubHealth, HealthState, Importance, InboxItem, Message, MessageId, Project, ProjectDelivery,
+    ProjectId, ProjectWakeSettings, ServerSettings, Session, SessionId, Task, TaskEvent,
+    TaskEventKind, TaskId, TaskLink, TaskPr, TaskStageRow, TokenId, TokenInfo, TurnState, UsageId,
+    WakeAttempt, WakeChannel, Workspace,
 };
 use crate::settings::{SettingEvent, SettingScope, StoredSetting};
 
@@ -729,12 +729,31 @@ pub trait Store: Send + Sync {
         now: OffsetDateTime,
     ) -> StoreResult<u64>;
 
-    /// A task's or a session's delegations, oldest first, with their status as of `now`.
+    /// The delegations matching `q` (by task, session and/or agent), oldest first, with their
+    /// status as of `now`.
     async fn list_delegations(
         &self,
         q: &DelegationQuery,
         now: OffsetDateTime,
     ) -> StoreResult<Vec<Delegation>>;
+
+    /// One delegation, with its status as of `now`.
+    async fn get_delegation(
+        &self,
+        id: DelegationId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<Delegation>>;
+
+    /// Records the last tool a session's hooks reported (one row per session).
+    async fn record_session_tool(
+        &self,
+        session: SessionId,
+        tool: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<()>;
+
+    /// The last reported tool of each of `sessions` that has one.
+    async fn session_tools(&self, sessions: &[SessionId]) -> StoreResult<Vec<SessionTool>>;
 
     // ---- messages ----
 

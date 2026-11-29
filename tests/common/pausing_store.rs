@@ -834,6 +834,30 @@ impl Store for PausingStore {
         self.inner.list_delegations(q, now).await
     }
 
+    async fn get_delegation(
+        &self,
+        id: DelegationId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<Delegation>> {
+        self.before("get_delegation").await;
+        self.inner.get_delegation(id, now).await
+    }
+
+    async fn record_session_tool(
+        &self,
+        session: SessionId,
+        tool: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        self.before("record_session_tool").await;
+        self.inner.record_session_tool(session, tool, now).await
+    }
+
+    async fn session_tools(&self, sessions: &[SessionId]) -> StoreResult<Vec<SessionTool>> {
+        self.before("session_tools").await;
+        self.inner.session_tools(sessions).await
+    }
+
     async fn list_settings(&self, scope: SettingScope) -> StoreResult<Vec<StoredSetting>> {
         self.before("list_settings").await;
         self.inner.list_settings(scope).await

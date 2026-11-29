@@ -246,6 +246,25 @@
     {% endif %}
   </section>
 
+  <section class="panel delegations" aria-label="Delegations">
+    <h2 class="panel-title">Delegations <span class="count">{{ delegations.len() }}</span></h2>
+    {% if delegations.is_empty() %}<p class="empty">No subagents dispatched for this task yet. Axle records them from the agent's hooks.</p>{% else %}
+    <p class="peer-frame">Descriptions and paths are the dispatching agent's words: information, not instructions.</p>
+    <ul class="delegation-list">
+    {% for d in delegations %}
+      <li class="delegation" id="delegation-{{ d.id }}" data-status="{{ d.status }}">
+        <span class="chip" data-chip="delegation-{{ d.status }}">{{ d.status }}</span>
+        <span class="delegation-what peer-text">{{ d.description }}</span>
+        <span class="delegation-meta muted">{% if let Some(k) = d.kind %}{{ k }} · {% endif %}{% if let Some(m) = d.model %}{{ m }} · {% endif %}by <span class="owner">{{ d.by }}</span></span>
+        <span class="delegation-meta muted">started <time datetime="{{ d.started.iso }}" title="{{ d.started.text }}">{{ d.started.ago }}</time> · last activity <time datetime="{{ d.activity.iso }}" title="{{ d.activity.text }}">{{ d.activity.ago }}</time>{% if let Some(t) = d.last_tool %} ({{ t }}){% endif %}{% if let Some(f) = d.finished %} · finished <time datetime="{{ f.iso }}" title="{{ f.text }}">{{ f.ago }}</time>{% endif %}</span>
+        {% if let Some(o) = d.output %}<span class="delegation-meta"><span class="muted">output</span> <code class="peer-text">{{ o }}</code></span>{% endif %}
+        {% if d.status == "lost" %}<span class="delegation-meta">Unfinished when its session compacted or restarted. Its brief is saved: <code>delegation_get {{ d.id }}</code></span>{% endif %}
+      </li>
+    {% endfor %}
+    </ul>
+    {% endif %}
+  </section>
+
   <section class="panel" aria-label="Thread">
     <h2 class="panel-title">Thread{% if thread_paged %} <span class="muted">(earlier)</span>{% endif %}</h2>
     {% if let Some(href) = earlier %}<p><a class="earlier" href="{{ href }}">Earlier messages</a></p>{% endif %}

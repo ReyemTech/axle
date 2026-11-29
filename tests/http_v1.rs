@@ -1579,6 +1579,7 @@ async fn activity_keeps_leases_and_records_delegations() {
                     &DelegationQuery {
                         session: Some(session),
                         task: None,
+                        ..DelegationQuery::default()
                     },
                     axle::clock::Clock::now(&*app.clock),
                 )
@@ -1639,4 +1640,79 @@ async fn activity_keeps_leases_and_records_delegations() {
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// `POST /v1/resume` lists each held task's delegations (open ones first, at most five),
+/// after marking the session's open ones lost when it says it was compacted.
+#[tokio::test]
+async fn resume_lists_delegations_lost_first() {
+    let app = app().await;
+    let token = app.token().await;
+    let (session, _) = app.register(&token, "github.com/acme/platform-infra").await;
+    let project = app.project_id("github.com/acme/platform-infra").await;
+    let task = app
+        .state
+        .tasks
+        .create(
+            axle::service::tasks::Caller::Human,
+            axle::service::tasks::NewTask {
+                project_id: project,
+                title: "rotate the keys".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let resolved = axle::service::identity::IdentityService::load(&*app.state.store, session)
+        .await
+        .unwrap()
+        .expect("registered session");
+    app.state.tasks.claim(&resolved, task.id).await.unwrap();
+    // Seven dispatches, each linked to the only held task; the first six finish.
+    for n in 0..7 {
+        app.clock.advance(time::Duration::seconds(1));
+        for body in [
+            json!({"session_id": session, "event": "pre_tool_use", "tool_name": "Agent",
+                   "tool_use_id": format!("toolu_{n}"),
+                   "dispatch": {"description": format!("step {n}"), "prompt": "go"}}),
+            json!({"session_id": session, "event": "subagent_start",
+                   "agent_id": format!("ag-{n}"), "agent_type": "general-purpose"}),
+        ] {
+            let (status, _) = app.post(&token, "/v1/activity", body).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+        }
+        if n < 6 {
+            let (status, _) = app
+                .post(
+                    &token,
+                    "/v1/activity",
+                    json!({"session_id": session, "event": "subagent_stop",
+                           "agent_id": format!("ag-{n}")}),
+                )
+                .await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+        }
+    }
+    let (status, body) = app
+        .post(
+            &token,
+            "/v1/resume",
+            json!({"session_id": session, "source": "compact"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let item = &body["tasks"][0];
+    assert_eq!(item["delegations_total"], 7);
+    let listed = item["delegations"].as_array().unwrap();
+    assert_eq!(listed.len(), 5);
+    assert_eq!(listed[0]["status"], "lost");
+    assert_eq!(listed[0]["description"], "step 6");
+    assert_eq!(
+        listed[0]["by"],
+        "github.com/acme/platform-infra/mac/claude-code"
+    );
+    // Then the finished ones, newest first.
+    assert_eq!(listed[1]["status"], "done");
+    assert_eq!(listed[1]["description"], "step 5");
+    assert_eq!(listed[4]["description"], "step 2");
 }

@@ -8,7 +8,7 @@ use uuid::Uuid;
 use crate::domain::{DelegationId, SessionId, TaskId};
 use crate::store::{
     DEFAULT_SUBAGENT_TYPE, Delegation, DelegationActivity, DelegationDispatch, DelegationLaunch,
-    DelegationQuery, StoreError, StoreResult, TaskHint, delegation_status,
+    DelegationQuery, SessionTool, StoreError, StoreResult, TaskHint, delegation_status,
 };
 
 use super::PostgresStore;
@@ -442,20 +442,87 @@ impl PostgresStore {
         q: &DelegationQuery,
         now: OffsetDateTime,
     ) -> StoreResult<Vec<Delegation>> {
-        if q.task.is_none() && q.session.is_none() {
+        if q.task.is_none() && q.session.is_none() && q.agent.is_none() {
             return Ok(Vec::new());
         }
+        // Newest first under the limit, then turned around: oldest first.
         let rows = sqlx::query(concat!(
             "SELECT ",
             cols!(),
             " FROM delegations
               WHERE ($1::uuid IS NULL OR task_id = $1) AND ($2::uuid IS NULL OR session_id = $2)
-              ORDER BY created_at, id"
+                AND ($3::uuid IS NULL OR agent_id = $3)
+              ORDER BY created_at DESC, id DESC LIMIT $4"
         ))
         .bind(q.task.map(|t| t.as_uuid()))
         .bind(q.session.map(|s| s.as_uuid()))
+        .bind(q.agent.map(|a| a.as_uuid()))
+        .bind(q.newest.map(i64::from))
         .fetch_all(&self.pool)
         .await?;
-        rows.iter().map(|r| delegation_from(r, now)).collect()
+        let mut out = rows
+            .iter()
+            .map(|r| delegation_from(r, now))
+            .collect::<StoreResult<Vec<_>>>()?;
+        out.reverse();
+        Ok(out)
+    }
+
+    pub(super) async fn get_delegation(
+        &self,
+        id: DelegationId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<Delegation>> {
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            cols!(),
+            " FROM delegations WHERE id = $1"
+        ))
+        .bind(id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|r| delegation_from(&r, now)).transpose()
+    }
+
+    pub(super) async fn record_session_tool(
+        &self,
+        session: SessionId,
+        tool: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        // One row, no project, agent or task id: neither lock (like `touch_tool_call`).
+        sqlx::query(
+            "INSERT INTO session_tools (session_id, tool, at) VALUES ($1, $2, $3)
+             ON CONFLICT (session_id) DO UPDATE SET tool = excluded.tool, at = excluded.at
+              WHERE excluded.at >= session_tools.at",
+        )
+        .bind(session.as_uuid())
+        .bind(tool)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub(super) async fn session_tools(
+        &self,
+        sessions: &[SessionId],
+    ) -> StoreResult<Vec<SessionTool>> {
+        let ids: Vec<Uuid> = sessions.iter().map(|s| s.as_uuid()).collect();
+        let rows = sqlx::query(
+            "SELECT session_id, tool, at FROM session_tools WHERE session_id = ANY($1)",
+        )
+        .bind(&ids)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(SessionTool {
+                    session: r.try_get::<Uuid, _>("session_id")?.into(),
+                    tool: r.try_get("tool")?,
+                    at: r.try_get("at")?,
+                })
+            })
+            .collect()
     }
 }

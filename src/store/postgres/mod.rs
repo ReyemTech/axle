@@ -691,6 +691,27 @@ impl Store for PostgresStore {
         PostgresStore::list_delegations(self, q, now).await
     }
 
+    async fn get_delegation(
+        &self,
+        id: crate::domain::DelegationId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<super::Delegation>> {
+        PostgresStore::get_delegation(self, id, now).await
+    }
+
+    async fn record_session_tool(
+        &self,
+        session: SessionId,
+        tool: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        PostgresStore::record_session_tool(self, session, tool, now).await
+    }
+
+    async fn session_tools(&self, sessions: &[SessionId]) -> StoreResult<Vec<super::SessionTool>> {
+        PostgresStore::session_tools(self, sessions).await
+    }
+
     async fn insert_message(
         &self,
         message: &Message,

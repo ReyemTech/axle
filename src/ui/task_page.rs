@@ -568,6 +568,7 @@ struct TaskPage {
     thread_paged: bool,
     children: Vec<ChildLink>,
     related: Vec<RelatedLink>,
+    delegations: Vec<DelegationRow>,
     evidence: Option<Evidence>,
     plan: Option<PlanView>,
     /// A decision was refused because the plan changed.
@@ -577,6 +578,23 @@ struct TaskPage {
     addable: Vec<ProjectOption>,
     /// Projects a subtask may be created in.
     child_projects: Vec<ProjectOption>,
+}
+
+/// One delegation (a subagent dispatched for this task) in the Delegations section.
+/// `description` and `output` are agent-written: the template marks them as peer text.
+pub struct DelegationRow {
+    pub id: String,
+    /// `active`, `quiet`, `done` or `lost`: shown as the chip's word, never colour alone.
+    pub status: &'static str,
+    pub by: String,
+    pub description: String,
+    pub kind: Option<String>,
+    pub model: Option<String>,
+    pub output: Option<String>,
+    pub last_tool: Option<String>,
+    pub started: Stamp,
+    pub activity: Stamp,
+    pub finished: Option<Stamp>,
 }
 
 #[derive(Deserialize, Default)]
@@ -851,6 +869,34 @@ pub(super) async fn render_task_page(
         })
         .collect();
 
+    let mut delegations = Vec::new();
+    let rows = state
+        .store
+        .list_delegations(
+            &crate::store::DelegationQuery {
+                task: Some(id),
+                ..Default::default()
+            },
+            now,
+        )
+        .await?;
+    // Newest first, like the thread's latest messages.
+    for d in rows.into_iter().rev() {
+        delegations.push(DelegationRow {
+            id: d.id.to_string(),
+            status: d.status.as_str(),
+            by: labels.agent_label(d.agent_id).await?,
+            description: d.description,
+            kind: d.subagent_type,
+            model: d.model,
+            output: d.output_path,
+            last_tool: d.last_tool,
+            started: Stamp::new(now, d.created_at),
+            activity: Stamp::new(now, d.last_activity_at),
+            finished: d.finished_at.map(|f| Stamp::new(now, f)),
+        });
+    }
+
     let plan = match latest_plan(state, id).await? {
         Some(m) => Some(PlanView {
             id: m.id.to_string(),
@@ -914,6 +960,7 @@ pub(super) async fn render_task_page(
         thread_paged: thread_before.is_some(),
         children,
         related,
+        delegations,
         evidence,
         child_projects,
         plan,

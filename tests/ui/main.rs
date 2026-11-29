@@ -29,6 +29,7 @@ mod auth;
 mod blocked;
 mod board;
 mod declutter;
+mod delegations;
 mod delivery_panel;
 mod github_source;
 mod history;

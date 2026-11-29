@@ -7,7 +7,7 @@ use time::OffsetDateTime;
 use crate::domain::{DelegationId, SessionId, TaskId};
 use crate::store::{
     DEFAULT_SUBAGENT_TYPE, Delegation, DelegationActivity, DelegationDispatch, DelegationLaunch,
-    DelegationQuery, StoreError, StoreResult, TaskHint, delegation_status,
+    DelegationQuery, SessionTool, StoreError, StoreResult, TaskHint, delegation_status,
 };
 
 use super::SqliteStore;
@@ -404,20 +404,86 @@ impl SqliteStore {
         q: &DelegationQuery,
         now: OffsetDateTime,
     ) -> StoreResult<Vec<Delegation>> {
-        if q.task.is_none() && q.session.is_none() {
+        if q.task.is_none() && q.session.is_none() && q.agent.is_none() {
             return Ok(Vec::new());
         }
+        // Newest first under the limit, then turned around: oldest first.
         let rows = sqlx::query(concat!(
             "SELECT ",
             cols!(),
             " FROM delegations
               WHERE (?1 IS NULL OR task_id = ?1) AND (?2 IS NULL OR session_id = ?2)
-              ORDER BY created_at, id"
+                AND (?3 IS NULL OR agent_id = ?3)
+              ORDER BY created_at DESC, id DESC LIMIT ?4"
         ))
         .bind(q.task.map(|t| t.to_string()))
         .bind(q.session.map(|s| s.to_string()))
+        .bind(q.agent.map(|a| a.to_string()))
+        .bind(q.newest.map_or(-1, i64::from))
         .fetch_all(&self.pool)
         .await?;
-        rows.iter().map(|r| delegation_from(r, now)).collect()
+        let mut out = rows
+            .iter()
+            .map(|r| delegation_from(r, now))
+            .collect::<StoreResult<Vec<_>>>()?;
+        out.reverse();
+        Ok(out)
+    }
+
+    pub(super) async fn get_delegation(
+        &self,
+        id: DelegationId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<Delegation>> {
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            cols!(),
+            " FROM delegations WHERE id = ?"
+        ))
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|r| delegation_from(&r, now)).transpose()
+    }
+
+    pub(super) async fn record_session_tool(
+        &self,
+        session: SessionId,
+        tool: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "INSERT INTO session_tools (session_id, tool, at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (session_id) DO UPDATE SET tool = excluded.tool, at = excluded.at
+              WHERE excluded.at >= session_tools.at",
+        )
+        .bind(session.to_string())
+        .bind(tool)
+        .bind(ts::enc(now))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub(super) async fn session_tools(
+        &self,
+        sessions: &[SessionId],
+    ) -> StoreResult<Vec<SessionTool>> {
+        let mut out = Vec::new();
+        for s in sessions {
+            let row = sqlx::query("SELECT tool, at FROM session_tools WHERE session_id = ?")
+                .bind(s.to_string())
+                .fetch_optional(&self.pool)
+                .await?;
+            if let Some(r) = row {
+                let at: String = r.try_get("at")?;
+                out.push(SessionTool {
+                    session: *s,
+                    tool: r.try_get("tool")?,
+                    at: ts::dec(&at)?,
+                });
+            }
+        }
+        Ok(out)
     }
 }
