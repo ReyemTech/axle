@@ -353,6 +353,88 @@ async fn export_imports_into_an_empty_server_and_not_twice() {
     );
 }
 
+/// `?merge=true` imports into a server that already holds data, `&dry_run=true` previews it
+/// and writes nothing; info lists the mode so a client can tell an older server apart.
+#[tokio::test]
+async fn merge_imports_into_a_non_empty_server() {
+    let (src, dst) = (app().await, app().await);
+    let token = src.seed().await;
+    dst.state
+        .store
+        .upsert_project("github.com/acme/web", "Web", datetime!(2026-11-27 9:00 UTC))
+        .await
+        .unwrap();
+    dst.state
+        .store
+        .upsert_project("github.com/acme/api", "Api", datetime!(2026-11-27 9:00 UTC))
+        .await
+        .unwrap();
+    let info = dst
+        .call("GET", "/v1/admin/info", Auth::Secret(SECRET), Body::empty())
+        .await
+        .json();
+    assert_eq!(info["import_modes"], json!(["fresh", "merge"]));
+    let archive = src.export().await;
+
+    let post = |query: &'static str, archive: Vec<u8>| {
+        let dst = &dst;
+        async move {
+            dst.call(
+                "POST",
+                &format!("/v1/admin/import{query}"),
+                Auth::Secret(SECRET),
+                Body::from(archive),
+            )
+            .await
+        }
+    };
+    for bad in ["?dry_run=true", "?merge=yes", "?merge=true&force=true"] {
+        let r = post(bad, archive.clone()).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}: {}", r.text());
+    }
+    let refused = post("", archive.clone()).await;
+    assert_eq!(refused.json()["error"], "not_empty");
+    assert!(
+        refused.json()["detail"]
+            .as_str()
+            .unwrap()
+            .contains("--merge"),
+        "{}",
+        refused.text()
+    );
+
+    let preview = post("?merge=true&dry_run=true", archive.clone()).await;
+    assert_eq!(preview.status, StatusCode::OK, "{}", preview.text());
+    let p = preview.json();
+    assert_eq!(p["mode"], "merge");
+    assert_eq!(p["dry_run"], true);
+    assert_eq!(p["matched"]["projects"], 1);
+    assert_eq!(p["imported"]["tokens"], 1);
+    assert_eq!(p["notes"][0]["table"], "projects");
+    assert_eq!(p["notes"][0]["key"], "github.com/acme/web");
+    assert_eq!(p["notes"][0]["action"], "matched");
+    let whoami = dst
+        .call("GET", "/v1/whoami", Auth::Bearer(&token), Body::empty())
+        .await;
+    assert_eq!(
+        whoami.status,
+        StatusCode::UNAUTHORIZED,
+        "a dry run wrote nothing"
+    );
+
+    let merged = post("?merge=true", archive).await;
+    assert_eq!(merged.status, StatusCode::OK, "{}", merged.text());
+    let m = merged.json();
+    assert_eq!(m["dry_run"], false);
+    assert_eq!(m["verified"], "before_commit");
+    assert_eq!(m["manifest_counts"]["projects"], 1);
+    assert_eq!(dst.state.store.list_projects().await.unwrap().len(), 2);
+    let whoami = dst
+        .call("GET", "/v1/whoami", Auth::Bearer(&token), Body::empty())
+        .await;
+    assert_eq!(whoami.status, StatusCode::OK, "{}", whoami.text());
+}
+
 fn edit_manifest(archive: &[u8], f: impl FnOnce(&mut Value)) -> Vec<u8> {
     let text = String::from_utf8(archive.to_vec()).unwrap();
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();

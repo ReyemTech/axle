@@ -41,7 +41,7 @@ use super::{ApiError, AppState};
 use crate::archive::{ArchiveReader, ChannelSink, LineReader};
 use crate::config::Backend;
 use crate::store::StoreError;
-use crate::store::archive::{ArchiveFault, ImportOutcome, ImportPlan, blocking_rows};
+use crate::store::archive::{ArchiveFault, ImportOutcome, ImportPlan, MergeOptions, blocking_rows};
 
 /// The header that carries the admin secret.
 pub const SECRET_HEADER: &str = "x-axl-admin-secret";
@@ -428,6 +428,7 @@ async fn info(State(state): State<AppState>, Extension(_): Extension<Owner>) -> 
         "counts": counts,
         "empty": blocking.is_empty(),
         "blocking": blocking,
+        "import_modes": IMPORT_MODES,
     }))
     .into_response()
 }
@@ -451,11 +452,41 @@ async fn export(State(state): State<AppState>, Extension(_): Extension<Owner>) -
     ([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response()
 }
 
+/// The ways `POST /v1/admin/import` can load an archive, listed by `/v1/admin/info` so a
+/// client never asks an older server for a merge it would silently ignore.
+pub const IMPORT_MODES: &[&str] = &["fresh", "merge"];
+
+/// `?merge=true&dry_run=true`: a flag is `true`/`1` or `false`/`0`; anything else is an error.
+fn import_flags(query: Option<&str>) -> Result<(bool, bool), String> {
+    let (mut merge, mut dry_run) = (false, false);
+    for pair in query.unwrap_or("").split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, "true"));
+        let on = match v {
+            "true" | "1" => true,
+            "false" | "0" => false,
+            _ => return Err(format!("{k}={v}: expected true or false")),
+        };
+        match k {
+            "merge" => merge = on,
+            "dry_run" => dry_run = on,
+            _ => return Err(format!("unknown import parameter {k:?}")),
+        }
+    }
+    if dry_run && !merge {
+        return Err("dry_run=true previews a merge; pass merge=true with it".into());
+    }
+    Ok((merge, dry_run))
+}
+
 async fn import(
     State(state): State<AppState>,
     Extension(_): Extension<Owner>,
     req: Request,
 ) -> Response {
+    let (merge, dry_run) = match import_flags(req.uri().query()) {
+        Ok(f) => f,
+        Err(e) => return ApiError::new(StatusCode::BAD_REQUEST, e).into_response(),
+    };
     let stream = req.into_body().into_data_stream();
     let mut lines = LineReader::new(stream);
     let manifest = match lines.manifest().await {
@@ -476,9 +507,40 @@ async fn import(
     let plan = ImportPlan {
         outbox_seq: manifest.outbox_seq,
         require_empty: true,
+        merge: merge.then(|| MergeOptions {
+            dry_run,
+            now: state.clock.now(),
+        }),
     };
     let mut source = ArchiveReader::new(lines, manifest);
     match state.store.archive_import(&plan, &mut source).await {
+        Ok(ImportOutcome::Merged(report)) => {
+            if !report.dry_run {
+                eprintln!(
+                    "axl: merged an archive from Axle {} ({} rows new, {} matched)",
+                    source.manifest().axle_version,
+                    report.imported.values().sum::<u64>(),
+                    report.matched.values().sum::<u64>()
+                );
+            }
+            // As for a fresh import, the counts were verified before COMMIT (or the
+            // rollback, for a dry run): imported + added on the tables, imported + matched
+            // against the manifest by the reader's end check and the client.
+            Json(json!({
+                "mode": "merge",
+                "dry_run": report.dry_run,
+                "imported": report.imported,
+                "matched": report.matched,
+                "added": report.added,
+                "manifest_counts": source.manifest().counts,
+                "verified": "before_commit",
+                "message_seq_offset": report.message_seq_offset,
+                "setting_seq_offset": report.setting_seq_offset,
+                "notes": report.notes,
+                "notes_truncated": report.notes_truncated,
+            }))
+            .into_response()
+        }
         Ok(ImportOutcome::Imported(counts)) => {
             eprintln!(
                 "axl: imported an archive from Axle {} ({} rows)",
@@ -488,6 +550,7 @@ async fn import(
             // `imported` was verified against the archive's manifest (by the reader) and against
             // the tables' row counts (by the store), both before COMMIT.
             Json(json!({
+                "mode": "fresh",
                 "imported": counts,
                 "manifest_counts": source.manifest().counts,
                 "verified": "before_commit",
@@ -521,8 +584,9 @@ async fn import(
 pub fn not_empty_text(blocking: &std::collections::BTreeMap<String, u64>) -> String {
     let what: Vec<String> = blocking.iter().map(|(t, n)| format!("{n} {t}")).collect();
     format!(
-        "this server already holds {}; axl move only imports into a fresh server (a new \
-         database), so nothing was written",
+        "this server already holds {}, so nothing was written. axl move imports into a fresh \
+         server (a new database) unless you pass --merge to merge into it (preview with \
+         --merge --dry-run)",
         what.join(", ")
     )
 }
