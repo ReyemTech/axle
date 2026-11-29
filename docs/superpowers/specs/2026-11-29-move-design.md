@@ -1,7 +1,8 @@
 # `axl move`: move all data between servers
 
 Status: approved by the owner (task `01a2254d-cc0b-7422-b959-6442204d4579`), built in
-`feat/axl-204d4579-move`.
+`feat/axl-204d4579-move`. Implementation plan:
+[`docs/superpowers/plans/2026-11-29-move.md`](../plans/2026-11-29-move.md).
 
 ## The approved design
 
