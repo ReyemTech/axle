@@ -184,6 +184,12 @@ pub const TABLES: &[TableSpec] = &[
         "isolation" => Text, "output_path" => Text, "status" => Text, "created_at" => Ts,
         "last_activity_at" => Ts, "last_tool" => Text, "finished_at" => Ts,
     ]),
+    // The human's dismissed stalls: `target_id` names a delegation or a task (no foreign key),
+    // so it travels after both.
+    export!("stall_dismissals", key: ["kind", "target_id"], order: "kind, target_id",
+        deferred: [], identity: None, columns: [
+        "kind" => Text, "target_id" => Uuid, "dismissed_at" => Ts,
+    ]),
     TableSpec {
         name: "messages",
         decision: Decision::Export(&Exported {
