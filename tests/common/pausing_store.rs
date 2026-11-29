@@ -304,6 +304,21 @@ impl Store for PausingStore {
         self.inner.list_sessions(project).await
     }
 
+    async fn host_uses(&self, since: OffsetDateTime) -> StoreResult<Vec<axle::store::HostUse>> {
+        self.before("host_uses").await;
+        self.inner.host_uses(since).await
+    }
+
+    async fn rename_host(
+        &self,
+        token: TokenId,
+        to: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<axle::store::HostRename> {
+        self.before("rename_host").await;
+        self.inner.rename_host(token, to, now).await
+    }
+
     async fn insert_task(
         &self,
         task: &Task,

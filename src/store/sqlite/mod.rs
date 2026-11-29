@@ -41,6 +41,7 @@ mod delivery;
 mod done_ack;
 mod events;
 mod github;
+mod hosts;
 mod links;
 mod messages;
 mod projects;
@@ -404,6 +405,19 @@ impl Store for SqliteStore {
         project: Option<ProjectId>,
     ) -> StoreResult<Vec<(Agent, Session)>> {
         SqliteStore::list_sessions(self, project).await
+    }
+
+    async fn host_uses(&self, since: OffsetDateTime) -> StoreResult<Vec<crate::store::HostUse>> {
+        SqliteStore::host_uses(self, since).await
+    }
+
+    async fn rename_host(
+        &self,
+        token: TokenId,
+        to: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<crate::store::HostRename> {
+        SqliteStore::rename_host(self, token, to, now).await
     }
 
     async fn insert_task(
