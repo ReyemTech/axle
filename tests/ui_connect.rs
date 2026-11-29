@@ -507,7 +507,7 @@ async fn move_grant_page_redirects_to_login_with_next_and_back() {
     let cookie = cookie_pair(back.set_cookie.as_deref().expect("session cookie"));
     let page = app.get("/ui/move-grant", Some(&cookie)).await;
     assert_eq!(page.status, StatusCode::OK);
-    assert!(page.text().contains("Approve a move"), "{}", page.text());
+    assert!(page.text().contains("Approve an owner request"), "{}", page.text());
 
     // Still no open redirect: lookalikes, suffixes and queries are dropped.
     for evil in [
