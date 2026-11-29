@@ -1,6 +1,7 @@
 # Machine names
 
-Status: built (Axle task `01a2255f`, approved by the owner on 2026-11-29).
+Status: built (Axle task `01a2255f`, approved by the owner on 2026-11-29). Plan:
+[`docs/superpowers/plans/2026-11-29-machine-names.md`](../plans/2026-11-29-machine-names.md).
 
 ## Problem
 
