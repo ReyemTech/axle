@@ -81,56 +81,85 @@ pub fn normalize_paths(raw: &[String]) -> Result<Vec<String>, PathError> {
     Ok(out.into_iter().collect())
 }
 
+/// One path: normalised first (`normalize`), then every check runs on the normalised form
+/// (`validate`), so what passes is exactly what is stored, and passing it in again stores the
+/// same thing. The MCP pre-check and `declare_paths` both go through here.
 fn normalize_one(raw: &str) -> Result<String, PathError> {
     let p = raw.trim();
-    let refuse = |why: &str| Err(PathError(format!("path {p:?}: {why}")));
     if p.is_empty() {
         return Err(PathError("a path cannot be empty".into()));
     }
-    // A cheap guard before any work; the limit itself applies to the stored (normalised)
-    // glob below, which a leading `./` shortens and a trailing `/` lengthens.
+    // A cheap guard before any work; the limit itself applies to the normalised glob.
     if p.chars().count() > 4 * MAX_PATH_LEN {
-        return refuse(&format!("longer than {MAX_PATH_LEN} characters"));
+        return Err(PathError(format!(
+            "path {p:?}: longer than {MAX_PATH_LEN} characters"
+        )));
     }
-    if p.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return refuse("contains whitespace or a control character; use `?` or `*` for a space");
-    }
-    if p.contains('\\') {
-        return refuse("use `/` as the separator (no backslashes)");
-    }
-    let b = p.as_bytes();
-    if p.starts_with('/') || p.starts_with('~') || (b.len() > 1 && b[1] == b':') {
-        return refuse("must be relative to the repository root, not absolute");
-    }
-    let dir = p.ends_with('/');
+    let path = normalize(p);
+    validate(&path).map_err(|why| {
+        if path == p {
+            PathError(format!("path {p:?}: {why}"))
+        } else {
+            PathError(format!("path {p:?} (normalised to {path:?}): {why}"))
+        }
+    })?;
+    Ok(path)
+}
+
+/// The path's normal form: empty and `.` segments dropped (so a leading `./` goes), and a
+/// trailing `/` read as `/**`. A leading `/` is kept, so `validate` still sees an absolute
+/// path. Idempotent.
+fn normalize(p: &str) -> String {
     let mut segments: Vec<&str> = p
         .split('/')
         .filter(|s| !s.is_empty() && *s != ".")
         .collect();
-    if segments.contains(&"..") {
-        return refuse("`..` segments are not allowed: name the path from the repository root");
-    }
-    if segments.is_empty() {
-        return refuse("names no path");
-    }
-    if dir && segments.last() != Some(&"**") {
+    if p.ends_with('/') && !segments.is_empty() && segments.last() != Some(&"**") {
         segments.push("**");
     }
-    let path = segments.join("/");
-    if path.chars().count() > MAX_PATH_LEN {
-        return refuse(&format!(
-            "longer than {MAX_PATH_LEN} characters once normalised"
-        ));
+    let joined = segments.join("/");
+    if p.starts_with('/') {
+        format!("/{joined}")
+    } else {
+        joined
     }
-    if expand(&path).len() > MAX_ALTERNATIVES {
-        return refuse(&format!(
+}
+
+/// Every rule a stored glob meets, checked on its normal form; `Err` says why in words.
+fn validate(path: &str) -> Result<(), String> {
+    if path.is_empty() {
+        return Err("names no path".into());
+    }
+    if path.chars().count() > MAX_PATH_LEN {
+        return Err(format!("longer than {MAX_PATH_LEN} characters"));
+    }
+    if path.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(
+            "contains whitespace or a control character; use `?` or `*` for a space".into(),
+        );
+    }
+    if path.contains('\\') {
+        return Err("use `/` as the separator (no backslashes)".into());
+    }
+    let b = path.as_bytes();
+    if path.starts_with('/')
+        || path.starts_with('~')
+        || (b.len() > 1 && b[0].is_ascii_alphabetic() && b[1] == b':')
+    {
+        return Err("must be relative to the repository root, not absolute".into());
+    }
+    if path.split('/').any(|s| s == "..") {
+        return Err("`..` segments are not allowed: name the path from the repository root".into());
+    }
+    if expand(path).len() > MAX_ALTERNATIVES {
+        return Err(format!(
             "expands to more than {MAX_ALTERNATIVES} alternatives"
         ));
     }
-    if let Err(e) = GlobBuilder::new(&path).literal_separator(true).build() {
-        return refuse(&format!("not a valid glob ({})", e.kind()));
+    if let Err(e) = GlobBuilder::new(path).literal_separator(true).build() {
+        return Err(format!("not a valid glob ({})", e.kind()));
     }
-    Ok(path)
+    Ok(())
 }
 
 /// Expands `{a,b}` alternatives (nested ones too), stopping once past `MAX_ALTERNATIVES`.
@@ -436,7 +465,7 @@ mod tests {
         // A trailing `/` becomes `/**`: 198 + 1 typed characters store as 201.
         let dir = format!("{}/", "a".repeat(MAX_PATH_LEN - 2));
         let err = norm(&[&dir]).unwrap_err();
-        assert!(err.0.contains("once normalised"), "{err}");
+        assert!(err.0.contains("normalised to"), "{err}");
         // `dir/` storing exactly at the limit is accepted (197 + `/**`).
         let fits = format!("{}/", "a".repeat(MAX_PATH_LEN - 3));
         assert_eq!(norm(&[&fits]).unwrap()[0].chars().count(), MAX_PATH_LEN);
@@ -457,6 +486,59 @@ mod tests {
         let err = norm(&["src/ok.rs", "/abs"]).unwrap_err();
         assert!(err.0.contains("\"/abs\""), "{err}");
         assert!(err.0.contains("relative"), "{err}");
+    }
+
+    #[test]
+    fn checks_run_on_the_normalised_path() {
+        // Normalising can reveal what the raw text hid: these are refused.
+        for bad in [
+            "./C:/x", ".//C:/x", "./../x", "a/./../b", "/abs", "\\x", "./~/x",
+        ] {
+            let err = norm(&[bad]).unwrap_err();
+            assert!(err.0.contains(&format!("{bad:?}")), "{bad:?}: {err}");
+        }
+        let err = norm(&["./C:/x"]).unwrap_err();
+        assert!(err.0.contains("normalised to \"C:/x\""), "{err}");
+        assert!(err.0.contains("relative"), "{err}");
+    }
+
+    #[test]
+    fn normalising_is_idempotent() {
+        let long = format!("./{}", "a".repeat(MAX_PATH_LEN));
+        let inputs = [
+            "./C:/x",
+            ".//a",
+            "a/./b",
+            "./../x",
+            "dir/",
+            "/abs",
+            "\\x",
+            "a//b/",
+            "./src/**/",
+            "**/",
+            "./x/./",
+            "c:",
+            "a:b",
+            long.as_str(),
+        ];
+        for raw in inputs {
+            match normalize_one(raw) {
+                // Refused raw: its normal form is refused too.
+                Err(_) => assert!(
+                    validate(&normalize(raw.trim())).is_err(),
+                    "{raw:?} refused, yet its normal form passes"
+                ),
+                Ok(once) => {
+                    assert_eq!(normalize(&once), once, "{raw:?}");
+                    assert_eq!(
+                        normalize_one(&once).as_deref(),
+                        Ok(once.as_str()),
+                        "{raw:?}"
+                    );
+                    assert!(validate(&once).is_ok(), "{raw:?}");
+                }
+            }
+        }
     }
 
     #[test]

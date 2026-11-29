@@ -3157,6 +3157,14 @@ store_matrix!(claim_with_paths_reports_overlaps, |store: Arc<
     assert!(is_error && text.contains("relative"), "{text}");
     let (is_error, text) = call(&a, "task_claim", json!({"id": first_id, "paths": ["../x"]})).await;
     assert!(is_error && text.contains(".."), "{text}");
+    // Absolute only once normalised: still refused before the claim.
+    let (is_error, text) = call(
+        &a,
+        "task_claim",
+        json!({"id": first_id, "paths": ["./C:/x"]}),
+    )
+    .await;
+    assert!(is_error && text.contains("relative"), "{text}");
     let task = ok(&a, "task_get", json!({"id": first_id})).await;
     assert_eq!(task["task"]["status"], "open");
 
@@ -3273,6 +3281,19 @@ store_matrix!(update_with_paths_replaces_the_set, |store: Arc<
     let many: Vec<String> = (0..51).map(|i| format!("f{i}.rs")).collect();
     let (is_error, text) = call(&a, "task_update", json!({"id": mine_id, "paths": many})).await;
     assert!(is_error && text.contains("at most 50"), "{text}");
+    // A path that is absolute once normalised is refused before the title edit runs.
+    let (is_error, text) = call(
+        &a,
+        "task_update",
+        json!({"id": mine_id, "paths": ["./C:/x"], "title": "Renamed"}),
+    )
+    .await;
+    assert!(is_error && text.contains("relative"), "{text}");
+    let task = ok(&a, "task_get", json!({"id": mine_id})).await;
+    assert!(
+        !task["task"]["title"].as_str().unwrap().contains("Renamed"),
+        "{task}"
+    );
     a.cancel().await.unwrap();
     b.cancel().await.unwrap();
 });

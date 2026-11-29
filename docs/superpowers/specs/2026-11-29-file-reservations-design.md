@@ -22,7 +22,7 @@ line-level overlap.
    usual "not the owner" / "lease lost" error. There is no `/v1` claim or update route, so
    only the MCP tools change.
 2. **Validation** (before any write; a refused list changes nothing): at most **50** globs per
-   task, each at most 200 characters once normalised; after trimming it must be non-empty, repo-relative (no
+   task, each at most 200 characters; every check runs on the normalised path (so `./C:/x` is refused like `C:/x`); after trimming it must be non-empty, repo-relative (no
    leading `/` or `\`, no drive letter like `C:`), with no `..` segment, no whitespace and no
    control characters (paths are returned to other agents; keeping them to one token means
    they cannot carry sentences — use `?` or `*` for a space), and it must compile with
