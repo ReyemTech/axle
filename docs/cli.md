@@ -33,7 +33,7 @@ adds the bridge, hooks and a short instructions block to each harness it finds.
 | `--harness NAME` | Only configure this harness: `claude-code`, `codex` or `opencode`. Repeat for several. |
 | `--local` | Run the server on this machine as a [background service](#axl-service). |
 | `--port PORT` | Port for the local service (implies `--local`; default 7420). |
-| `--force` | With `--server`: switch even if this machine is connected to another server. A `--code` counts as consent already. |
+| `--force` | With `--server`: switch even if this machine is connected to another server. A `--code` counts as consent already. Without a code, a saved token the new server already accepts is kept (see [`axl login`](#axl-login)). |
 | `--dry-run` | Print the planned changes as a diff and write nothing. |
 | `--yes` | Ask nothing. With no configured server and no `--server`, use local mode. |
 
@@ -82,8 +82,14 @@ without configuring harnesses; `axl install` calls it for you.
 | `--no-browser` | Print the approval URL instead of opening a browser. |
 | `--force` | Switch to a different server than the one this machine is already connected to. |
 
-Without `--code`, login uses the device flow: the CLI prints a short code and opens the
-server's approval page; you approve it in the web UI and the CLI picks the token up. See
+When switching servers without `--code` and this machine already has a token, login first
+asks the new server whether that token works there (as it does after
+[`axl move`](#moving-to-another-server)); if so it keeps the token and only repoints. The
+token is offered only over `https://`, to loopback, or over `http://` to the same host as
+before.
+
+Otherwise, without `--code`, login uses the device flow: the CLI prints a short code and
+opens the server's approval page; you approve it in the web UI and the CLI picks the token up. See
 [enrollment](security.md#enrollment) for how both paths work.
 
 ## `axl logout`
@@ -232,8 +238,16 @@ never as an agent token. For scripts, set `AXL_MOVE_FROM_SECRET` and `AXL_MOVE_T
 the servers' `AXL_ADMIN_SECRET` instead.
 
 **Token hashes move too.** The archive holds each token's SHA-256 hash (never the token
-itself), so every machine keeps working once it points at the target. Re-point other
-machines with `axl install --server URL --force`; they need no new code.
+itself), so every machine keeps working once it points at the target. On each other
+machine run `axl install --server URL --force` (or `axl login URL --force`): it first asks
+the new server whether the machine's saved token works there, and if it does, it keeps the
+token and only repoints, with no code and no browser approval. If the server does not
+accept the token, it falls back to the usual login.
+
+The saved token is only offered over a safe path: to an `https://` URL, to a loopback
+`http://` address, or over `http://` to the same host the machine already used over
+`http://`. Any other plain-`http` server gets the normal login instead, so the token never
+crosses a new network path in clear text.
 
 Subagent delegations that were still running arrive as `lost`, since their subagents
 ran against the old server; their history is kept.

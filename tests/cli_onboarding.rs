@@ -583,6 +583,51 @@ async fn force_flag_switches_servers() {
     assert!(out.contains("Switching from"), "{out}");
 }
 
+/// `axl install --server <new> --force` after `axl move`: the new server already knows this
+/// machine's token (its hash moved), so the machine is repointed with no login.
+#[tokio::test]
+async fn force_switch_keeps_a_token_the_new_server_accepts() {
+    let srv = server().await;
+    let other = server().await;
+    let home = TempHome::new();
+    home.mkdir(".claude");
+    connect(&home, &srv).await;
+    let dir = AxlDir::new(home.path());
+    let token = std::fs::read_to_string(dir.token_path()).unwrap();
+    other
+        .state
+        .store
+        .insert_token(
+            axle::domain::TokenId::new(),
+            "moved",
+            &axle::service::auth::hash(token.trim()),
+            T1,
+        )
+        .await
+        .unwrap();
+    let (report, out) = run(
+        &home,
+        InstallArgs {
+            server: Some(other.base.clone()),
+            force: true,
+            ..args()
+        },
+        &NoPrompt,
+        false,
+        &FakeService::default(),
+        T1,
+    )
+    .await;
+    report.unwrap();
+    assert!(out.contains("with this machine's existing token"), "{out}");
+    assert_eq!(std::fs::read_to_string(dir.token_path()).unwrap(), token);
+    assert_eq!(
+        load_config(&dir).unwrap().server_url.as_deref(),
+        Some(other.base.as_str())
+    );
+    assert!(other.state.enroll.pending().await.unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn install_port_goes_to_the_service_and_busy_port_is_reported() {
     let home = TempHome::new();

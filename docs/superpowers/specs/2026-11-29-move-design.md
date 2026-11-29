@@ -275,6 +275,14 @@ sessions and CSRF state (all in memory or configuration).
     `harness_agent_id`, `output_path` and every other column are kept as history. This is
     the only change an import makes to a row (`adjust_on_import`); the round-trip test checks
     it on both backends.
+15. **Other machines repoint without logging in again** (review P2 on #41, round 4): when
+    `axl login <url> --force` or `axl install --server <url> --force` switches servers with
+    no `--code` and the machine has a saved token, it first calls `/v1/whoami` on the new
+    server with that token; if accepted it keeps the token and only rewrites the config,
+    otherwise it falls back to the normal login. The token is offered only over `https`, to
+    a loopback `http` host, or over `http` to the same host the machine already used over
+    `http`; never to another host in clear text (`may_send_token`, unit-tested; accepted
+    and rejected paths tested in `tests/cli_login.rs` and `tests/cli_onboarding.rs`).
 
 ## Left out
 

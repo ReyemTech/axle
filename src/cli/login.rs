@@ -115,6 +115,43 @@ pub(crate) fn normalise_url(raw: &str) -> Result<String, ClientError> {
     }
 }
 
+/// `(scheme, host)` of an http(s) URL, lowercased, without port or path.
+fn scheme_host(url: &str) -> Option<(String, String)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    Some((
+        scheme.to_ascii_lowercase(),
+        crate::config::host_without_port(authority),
+    ))
+}
+
+fn is_loopback(host: &str) -> bool {
+    host == "localhost"
+        || host == "[::1]"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Whether this machine's saved token may be offered to `new` (when switching from
+/// `current`) to see if it already works there. Over https always; over plain http only to a
+/// loopback host, or to the same host the machine already used over http (the token has
+/// crossed that path before). Never to some other host in clear text.
+pub(crate) fn may_send_token(current: &str, new: &str) -> bool {
+    let Some((scheme, host)) = scheme_host(new) else {
+        return false;
+    };
+    match scheme.as_str() {
+        "https" => true,
+        "http" => {
+            is_loopback(&host)
+                || scheme_host(current).is_some_and(|(s, h)| s == "http" && h == host)
+        }
+        _ => false,
+    }
+}
+
 pub async fn login_with(
     home: &Path,
     args: LoginArgs,
@@ -147,6 +184,31 @@ pub async fn login_with(
     let host = short_hostname();
     let api = Api::new(&url);
     api.readyz().await?;
+
+    // Switching servers with a saved token and no code: the token may already work there
+    // (`axl move` carries token hashes). Ask the new server first; keep the token and only
+    // repoint when it accepts it, otherwise log in as usual.
+    if args.code.is_none()
+        && let Ok(saved) = read_token(None, &dir)
+    {
+        let (current, _) = resolve_server_url_with_warning(None, &dir);
+        if current != url && may_send_token(&current, &url) && api.whoami(&saved).await.is_ok() {
+            let cfg = ClientConfig {
+                server_url: Some(url.clone()),
+                port: old.port,
+                usage: old.usage.clone(),
+            };
+            save_config(&dir, &cfg)?;
+            let _ = writeln!(
+                out,
+                "Connected to {url} as {host}, with this machine's existing token"
+            );
+            return Ok(LoginOutcome {
+                server_url: url,
+                host,
+            });
+        }
+    }
 
     let token = match args.code.as_deref() {
         Some(code) => api.enroll(code.trim(), &host).await?,
@@ -269,5 +331,37 @@ mod tests {
         assert_eq!(clamp_expires(u64::MAX), MAX_EXPIRES);
         // Adding a clamped value to Instant::now() cannot overflow.
         let _ = Instant::now() + clamp_expires(u64::MAX);
+    }
+
+    #[test]
+    fn saved_token_is_offered_only_over_a_safe_path() {
+        let old_http = "http://10.0.0.5:7420";
+        // https: always.
+        assert!(may_send_token(old_http, "https://axle.example.com"));
+        assert!(may_send_token("https://a.example", "HTTPS://b.example/"));
+        // Plain http to loopback: yes.
+        assert!(may_send_token(
+            "https://axle.example.com",
+            "http://127.0.0.1:7420"
+        ));
+        assert!(may_send_token(
+            "https://axle.example.com",
+            "http://localhost:7421"
+        ));
+        assert!(may_send_token(
+            "https://axle.example.com",
+            "http://[::1]:7420"
+        ));
+        // Plain http to the same host the machine already used over http: yes.
+        assert!(may_send_token(old_http, "http://10.0.0.5:8000"));
+        // Plain http anywhere else: never.
+        assert!(!may_send_token(old_http, "http://10.0.0.6:7420"));
+        assert!(!may_send_token("https://10.0.0.5", "http://10.0.0.5:7420"));
+        assert!(!may_send_token(
+            "https://axle.example.com",
+            "http://axle.example.com"
+        ));
+        assert!(!may_send_token(old_http, "http://user@10.0.0.6:7420"));
+        assert!(!may_send_token(old_http, "ftp://10.0.0.5"));
     }
 }
