@@ -8,7 +8,9 @@ mod common;
 use std::sync::Arc;
 
 use axle::clock::{Clock, TestClock};
-use axle::domain::{Actor, Adoption, ProjectId, SessionId, Task, TaskEvent, TaskEventKind, TaskId};
+use axle::domain::{
+    Actor, Adoption, ProjectId, SessionId, Task, TaskEvent, TaskEventKind, TaskId, TokenId,
+};
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{Caller, ClaimOutcome, Completion, NewTask, TaskService};
 use axle::store::{LiveReservation, PathsDeclaration, PathsDeclared, ReservationSource, Store};
@@ -40,6 +42,18 @@ impl Env {
     }
 
     async fn session_in(&self, key: &str, folder: Option<&str>, host: &str) -> Resolved {
+        let token = common::token(&*self.store).await;
+        self.session_with(token, key, folder, host).await
+    }
+
+    /// A session of `(key, host, claude-code)` on the machine with `token`.
+    async fn session_with(
+        &self,
+        token: TokenId,
+        key: &str,
+        folder: Option<&str>,
+        host: &str,
+    ) -> Resolved {
         IdentityService::resolve(
             &*self.store,
             &*self.clock,
@@ -49,7 +63,7 @@ impl Env {
                 host: host.into(),
                 harness: "claude-code".into(),
                 session: SessionId::new(),
-                token: common::token(&*self.store).await,
+                token,
             },
         )
         .await
@@ -397,5 +411,71 @@ store_matrix!(
         let out = env.declare(&local, t.id, &["src/b.rs"]).await.unwrap();
         assert_eq!(out.removed, strings(&["src/**"]));
         assert_eq!(out.task.project_id, git);
+    }
+);
+
+store_matrix!(reservations_follow_a_renamed_host, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let machine = common::token(&*env.store).await;
+    let a = env.session_with(machine, PROJECT, None, "Mac").await;
+    let t = env.claimed(&a, "work").await;
+    env.declare(&a, t.id, &["src/**"]).await.unwrap();
+
+    env.store
+        .rename_host(machine, "MacMini", env.clock.now())
+        .await
+        .unwrap();
+    let task = env.store.get_task(t.id).await.unwrap().unwrap();
+    assert_ne!(task.owner_agent_id, Some(a.agent.id), "the claim moved");
+    // The reservation moved with the claim: still live, still the holder's.
+    assert_eq!(
+        env.live_paths(None).await,
+        vec![(t.id, strings(&["src/**"]))]
+    );
+    // The running session keeps declaring, with nothing reported as stale.
+    let out = env.declare(&a, t.id, &["src/**", "x.rs"]).await.unwrap();
+    assert_eq!(out.added, strings(&["x.rs"]));
+    assert!(out.removed.is_empty());
+});
+
+store_matrix!(
+    reservations_follow_only_the_renamed_machines_claims,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let first = common::token(&*env.store).await;
+        let second = common::token(&*env.store).await;
+        // Two machines both called "Mac": one agent, sessions from two tokens at once.
+        let a = env.session_with(first, PROJECT, None, "Mac").await;
+        env.clock.advance(Duration::seconds(5));
+        let b = env.session_with(second, PROJECT, None, "Mac").await;
+        assert_eq!(a.agent.id, b.agent.id);
+        let ta = env.claimed(&a, "first machine").await;
+        let tb = env.claimed(&b, "second machine").await;
+        env.declare(&a, ta.id, &["a/**"]).await.unwrap();
+        env.declare(&b, tb.id, &["b/**"]).await.unwrap();
+        env.clock.advance(Duration::seconds(5));
+        env.store
+            .touch_heartbeat(a.session.id, env.clock.now())
+            .await
+            .unwrap();
+
+        let done = env
+            .store
+            .rename_host(second, "MacMini", env.clock.now())
+            .await
+            .unwrap();
+        assert!(done.agents[0].shared, "{done:?}");
+        let moved = env.store.get_task(tb.id).await.unwrap().unwrap();
+        assert_ne!(moved.owner_agent_id, Some(a.agent.id));
+        let kept = env.store.get_task(ta.id).await.unwrap().unwrap();
+        assert_eq!(kept.owner_agent_id, Some(a.agent.id));
+        // Both reservations stay live, each with its own holder.
+        let mut live = env.live_paths(None).await;
+        live.sort();
+        let mut want = vec![(ta.id, strings(&["a/**"])), (tb.id, strings(&["b/**"]))];
+        want.sort();
+        assert_eq!(live, want);
     }
 );
