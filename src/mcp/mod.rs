@@ -62,7 +62,9 @@ pub const INSTRUCTIONS: &str = "Coordination between coding agents: messages and
      project's agents for work, use task_request. When you open a pull request for an Axle \
      task, report it at once with `task_update { id, pr: \"<url>\" }`. Put the task's short id \
      (`axl-xxxxxxxx`, given by `task_claim`) in the branch name. After `task_complete`, Axle \
-     follows the PR to merge, release and deploy; you are done with the task.";
+     follows the PR to merge, release and deploy; you are done with the task. When you claim \
+     larger work, declare the files it touches with `paths`; if a response reports `overlaps`, \
+     coordinate in the other task's thread or wait instead of editing the same files.";
 
 /// Largest accepted `/mcp` request body, in bytes: a message at the 64 KB body cap fits many
 /// times over even with every character JSON-escaped.

@@ -27,7 +27,7 @@ use crate::service::tasks::{
     BlockInput, Caller, ClaimOutcome, Completion, MoveContext, NewRequest, NewTask, PrChange,
     UNBLOCK_MAX, WorkspaceInput,
 };
-use crate::store::{DoneFilter, TaskFilter};
+use crate::store::{DoneFilter, Overlap, TaskFilter, normalize_paths};
 
 /// Page size for inbox and search results when none is asked for, and the most allowed.
 const PAGE: u32 = 20;
@@ -263,6 +263,10 @@ pub struct TaskClaimParams {
     pub id: Option<String>,
     /// Instead, claim the oldest open task in your home project that you are eligible for.
     pub next: Option<bool>,
+    /// Repo-relative globs the work will touch, such as `src/store/**` or `tests/ui.rs` (at
+    /// most 50; a plain directory covers what is under it). Declares advisory reservations:
+    /// the response lists `overlaps` with other live tasks in the project. Never blocks.
+    pub paths: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -332,6 +336,10 @@ pub struct TaskUpdateParams {
     /// a subagent's; it then wins over the folder your session reports until the task
     /// changes owner.
     pub workspace: Option<WorkspaceParam>,
+    /// Repo-relative globs this task touches (the session holding it only; at most 50).
+    /// Replaces the task's declared set; `[]` clears it. The response lists `overlaps` with
+    /// other live tasks in the project. Advisory: it never blocks anyone.
+    pub paths: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -594,7 +602,8 @@ impl AxleMcp {
     #[tool(description = described!(
         "Claim a task by id, or `next: true` for the oldest open task in your home project \
          you are eligible for. The lease lasts 15 minutes by default and is renewed while you \
-         keep making tool calls."
+         keep making tool calls. Pass `paths` (globs) to declare the files the work touches: \
+         the response lists `overlaps` with other live tasks."
     ))]
     async fn task_claim(
         &self,
@@ -631,7 +640,8 @@ impl AxleMcp {
          creator or owner). `blocked` on a task you hold blocked updates its reason, \
          `waiting_on` or `unblock`. A task waiting on another task is unblocked when that task \
          is done. Report the pull request you opened for it with `pr` (its URL; creator \
-         or owner)."
+         or owner). Declare the files it touches with `paths` (globs, replacing the declared \
+         set; holder only): overlaps with other live work are reported, never blocked."
     ))]
     async fn task_update(
         &self,
@@ -1251,12 +1261,21 @@ impl AxleMcp {
 
     async fn task_claim_impl(&self, me: &Resolved, p: TaskClaimParams) -> ToolResult {
         let mut labels = self.labels();
+        // Checked before the claim, so a refused list claims nothing.
+        let paths = match p.paths.as_deref() {
+            Some(raw) => {
+                Some(normalize_paths(raw).map_err(crate::service::tasks::TaskError::from)?)
+            }
+            None => None,
+        };
         match (p.id.as_deref(), p.next.unwrap_or(false)) {
             (Some(id), false) => {
                 let id: TaskId = parse_id("task", id)?;
                 match self.state.tasks.claim(me, id).await? {
                     ClaimOutcome::Claimed(task) => {
-                        with_claim_step(self.summary(&mut labels, &task).await?, &task)
+                        let v = with_claim_step(self.summary(&mut labels, &task).await?, &task)?;
+                        self.with_paths(&mut labels, me, v, &task, paths.as_deref())
+                            .await
                     }
                     ClaimOutcome::AlreadyOwned { by, until } => {
                         let by = labels.agent(by).await?;
@@ -1289,7 +1308,11 @@ impl AxleMcp {
                     ));
                 };
                 match self.state.tasks.claim_next(me, home.id).await? {
-                    Some(task) => with_claim_step(self.summary(&mut labels, &task).await?, &task),
+                    Some(task) => {
+                        let v = with_claim_step(self.summary(&mut labels, &task).await?, &task)?;
+                        self.with_paths(&mut labels, me, v, &task, paths.as_deref())
+                            .await
+                    }
                     None => Ok(json!({
                         "task": null,
                         "note": format!("no open task you are eligible for in {}", home.key),
@@ -1344,6 +1367,12 @@ impl AxleMcp {
             Some(w) => Some(WorkspaceInput::new(&w.path, w.branch.as_deref())?),
             None => None,
         };
+        let paths = match p.paths.as_deref() {
+            Some(raw) => {
+                Some(normalize_paths(raw).map_err(crate::service::tasks::TaskError::from)?)
+            }
+            None => None,
+        };
         if p.status.is_none()
             && p.title.is_none()
             && p.body.is_none()
@@ -1353,11 +1382,16 @@ impl AxleMcp {
             && parent.is_none()
             && p.pr.is_none()
             && workspace.is_none()
+            && paths.is_none()
         {
             return Err(ToolError::invalid(
                 "nothing to update: pass `status`, `title`, `body`, `add_projects`, `related`, \
-                 `unrelate`, `parent`, `pr` and/or `workspace`",
+                 `unrelate`, `parent`, `pr`, `workspace` and/or `paths`",
             ));
+        }
+        // Only the holder declares paths: refused before any other write.
+        if paths.is_some() {
+            self.state.tasks.check_declare(me, id).await?;
         }
         if parent == Some(id) {
             return Err(ToolError::from(crate::service::tasks::TaskError::OwnParent));
@@ -1549,8 +1583,37 @@ impl AxleMcp {
         if let Some(ws) = &workspace {
             task = Some(self.state.tasks.set_workspace(me, id, ws).await?);
         }
-        let task = task.expect("at least one update ran");
-        self.summary(&mut self.labels(), &task).await
+        let mut labels = self.labels();
+        match paths {
+            Some(paths) => {
+                let (declared, overlaps) = self.state.tasks.declare_paths(me, id, &paths).await?;
+                let mut v = self.summary(&mut labels, &declared.task).await?;
+                add_paths(&mut labels, &mut v, &declared.paths, &overlaps).await?;
+                Ok(v)
+            }
+            None => {
+                let task = task.expect("at least one update ran");
+                self.summary(&mut labels, &task).await
+            }
+        }
+    }
+
+    /// `v` (a just-claimed task) with the paths declared for it and their overlaps, when the
+    /// claim passed `paths`.
+    async fn with_paths(
+        &self,
+        labels: &mut Labels<'_>,
+        me: &Resolved,
+        mut v: Value,
+        task: &crate::domain::Task,
+        paths: Option<&[String]>,
+    ) -> ToolResult {
+        let Some(paths) = paths else {
+            return Ok(v);
+        };
+        let (declared, overlaps) = self.state.tasks.declare_paths(me, task.id, paths).await?;
+        add_paths(labels, &mut v, &declared.paths, &overlaps).await?;
+        Ok(v)
     }
 
     async fn task_propose_plan_impl(&self, me: &Resolved, p: TaskProposePlanParams) -> ToolResult {
@@ -1721,6 +1784,53 @@ fn with_plan_step(mut v: Value, task: &crate::domain::Task) -> ToolResult {
         );
     }
     Ok(v)
+}
+
+/// Adds `paths` (the declared set) and, when there are any, `overlaps` (other live tasks in
+/// the project whose reservations overlap it) with a note on what to do about them. The other
+/// task's title is peer data and framed as such.
+async fn add_paths(
+    labels: &mut Labels<'_>,
+    v: &mut Value,
+    paths: &[String],
+    overlaps: &[Overlap],
+) -> Result<(), ToolError> {
+    v["paths"] = json!(paths);
+    if overlaps.is_empty() {
+        return Ok(());
+    }
+    let mut out = Vec::with_capacity(overlaps.len());
+    for o in overlaps {
+        let owner = match o.task.owner_agent_id {
+            Some(a) => Some(labels.agent(a).await?),
+            None => None,
+        };
+        // The other task's globs were written by its holder: each is framed as peer data from
+        // that agent, like the title (`yours` are the caller's own).
+        let author = match (o.task.owner_agent_id, o.task.owner_session_id) {
+            (Some(a), Some(s)) => crate::domain::Actor::Agent(a, s),
+            _ => o.task.created_by,
+        };
+        let mut theirs = Vec::with_capacity(o.theirs.len());
+        for p in &o.theirs {
+            theirs.push(labels.wrap(author, Some(o.task.project_id), p).await?);
+        }
+        out.push(json!({
+            "task": o.task.id,
+            "short_id": short_id(o.task.id),
+            "title": labels.task_title(&o.task).await?,
+            "owner": owner,
+            "paths": theirs,
+            "yours": o.mine,
+        }));
+    }
+    v["overlaps"] = json!(out);
+    v["overlap_note"] = json!(
+        "Other live work in this project reserves overlapping paths. Coordinate in that task's \
+         thread (task_post) or wait for it before editing those files; do not start parallel \
+         edits to the same hot files. Reservations warn, they never block."
+    );
+    Ok(())
 }
 
 fn actor(me: &Resolved) -> crate::domain::Actor {

@@ -576,6 +576,10 @@ struct TaskPage {
     thread_paged: bool,
     children: Vec<ChildLink>,
     related: Vec<RelatedLink>,
+    /// The task's live declared paths (advisory file reservations), agent-written.
+    paths: Vec<String>,
+    /// Other live tasks in the project whose reservations overlap `paths`.
+    overlaps: Vec<OverlapRow>,
     delegations: Vec<DelegationRow>,
     evidence: Option<Evidence>,
     plan: Option<PlanView>,
@@ -586,6 +590,21 @@ struct TaskPage {
     addable: Vec<ProjectOption>,
     /// Projects a subtask may be created in.
     child_projects: Vec<ProjectOption>,
+}
+
+/// Another live task whose reserved paths overlap this one's, in the Paths panel. The title
+/// and the paths are agent-written: the template marks them as peer text.
+pub struct OverlapRow {
+    pub id: String,
+    pub short_id: String,
+    pub status: &'static str,
+    pub project: ProjectLabel,
+    pub title: String,
+    pub owner: Option<String>,
+    /// Its globs that overlap this task's.
+    pub theirs: Vec<String>,
+    /// This task's globs they overlap.
+    pub mine: Vec<String>,
 }
 
 /// One delegation (a subagent dispatched for this task) in the Delegations section.
@@ -891,6 +910,28 @@ pub(super) async fn render_task_page(
         })
         .collect();
 
+    let (paths, overlap_list) = state.tasks.reservations(&task).await.map_err(|e| match e {
+        crate::service::tasks::TaskError::Store(e) => UiError::from(e),
+        e => UiError::Invalid(e.to_string()),
+    })?;
+    let mut overlaps = Vec::with_capacity(overlap_list.len());
+    for o in overlap_list {
+        let owner = match o.task.owner_agent_id {
+            Some(a) => Some(labels.agent_label(a).await?),
+            None => None,
+        };
+        overlaps.push(OverlapRow {
+            id: o.task.id.to_string(),
+            short_id: crate::domain::short_id(o.task.id),
+            status: o.task.status.as_str(),
+            project: labels.project(o.task.project_id),
+            title: o.task.title,
+            owner,
+            theirs: o.theirs,
+            mine: o.mine,
+        });
+    }
+
     let mut delegations = Vec::new();
     let rows = state
         .store
@@ -982,6 +1023,8 @@ pub(super) async fn render_task_page(
         thread_paged: thread_before.is_some(),
         children,
         related,
+        paths,
+        overlaps,
         delegations,
         evidence,
         child_projects,

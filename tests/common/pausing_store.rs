@@ -865,6 +865,20 @@ impl Store for PausingStore {
         self.inner.task_workspace(task).await
     }
 
+    async fn declare_paths(&self, d: &PathsDeclaration<'_>) -> StoreResult<Option<PathsDeclared>> {
+        self.before("declare_paths").await;
+        self.inner.declare_paths(d).await
+    }
+
+    async fn live_reservations(
+        &self,
+        project: Option<ProjectId>,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<LiveReservation>> {
+        self.before("live_reservations").await;
+        self.inner.live_reservations(project, now).await
+    }
+
     async fn record_delegation(&self, d: &DelegationDispatch<'_>) -> StoreResult<Delegation> {
         self.before("record_delegation").await;
         self.inner.record_delegation(d).await

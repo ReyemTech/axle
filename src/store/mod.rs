@@ -22,6 +22,7 @@ mod hosts;
 mod links;
 mod messages;
 mod projects;
+mod reservations;
 mod tasks;
 mod usage;
 mod wake;
@@ -36,6 +37,7 @@ pub use hosts::*;
 pub use links::*;
 pub use messages::*;
 pub use projects::*;
+pub use reservations::*;
 pub use tasks::*;
 pub use usage::*;
 pub use wake::*;
@@ -749,6 +751,24 @@ pub trait Store: Send + Sync {
     async fn record_workspace(&self, w: &WorkspaceWrite<'_>) -> StoreResult<Vec<Task>>;
     /// The task's recorded workspace, if any.
     async fn task_workspace(&self, task: TaskId) -> StoreResult<Option<Workspace>>;
+
+    // ---- file reservations ----
+
+    /// Replaces `d.task`'s declared paths with `d.paths`, in one transaction, if `d.session`
+    /// holds the task (`planning`, `claimed`, `blocked` or `review`, its lease not expired at
+    /// `d.now`). Declared rows of an earlier holder are dropped; a changed set appends a
+    /// `paths_declared` event (payload: `paths_payload`, note: `paths_note`), an unchanged one
+    /// records nothing. `None` when the session does not hold the task.
+    async fn declare_paths(&self, d: &PathsDeclaration<'_>) -> StoreResult<Option<PathsDeclared>>;
+    /// The live reservations at `now`, in `project` (the task's home project) or every project:
+    /// one entry per task and source, ordered by task id. Live: the task is `planning`,
+    /// `claimed`, `blocked` or `review`, its lease has not expired, and it is held by the
+    /// agent that declared the paths.
+    async fn live_reservations(
+        &self,
+        project: Option<ProjectId>,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<LiveReservation>>;
 
     // ---- delegations ----
 

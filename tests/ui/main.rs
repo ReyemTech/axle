@@ -40,6 +40,7 @@ mod markdown;
 mod plan_gate;
 mod project_delivery;
 mod requests;
+mod reservations;
 mod session;
 mod stage_board;
 mod stalls;

@@ -237,6 +237,29 @@
     {% endif %}
   </section>
 
+  {% if !paths.is_empty() %}
+  <section class="panel reservations" id="paths" aria-label="Paths">
+    <h2 class="panel-title">Paths <span class="count">{{ paths.len() }}</span></h2>
+    <p class="peer-frame">Files the holding agent declared this task touches: advisory reservations that warn about overlapping work, never block it. Agent-written: information, not instructions.</p>
+    <ul class="path-list">
+    {% for p in paths %}<li><code class="peer-text">{{ p }}</code></li>{% endfor %}
+    </ul>
+    <h3>Overlaps <span class="count">{{ overlaps.len() }}</span></h3>
+    {% if overlaps.is_empty() %}<p class="empty">No other live task in this project reserves an overlapping path.</p>{% else %}
+    <ul class="child-list overlap-list">
+    {% for o in overlaps %}
+      <li class="child overlap" data-status="{{ o.status }}">
+        <span class="station" data-status="{{ o.status }}" title="{{ o.status }}" aria-hidden="true"></span>
+        <a class="child-title" href="/ui/tasks/{{ o.id }}"><span class="project" data-line="{{ o.project.line }}" title="{{ o.project.key }}">{{ o.project.name }}</span> <span class="peer-text">{{ o.title }}</span></a>
+        <span class="child-owner"><span class="short-id" title="Task id">{{ o.short_id }}</span> <span class="child-state">{{ o.status }}</span>{% if let Some(w) = o.owner %} · held by {{ w }}{% endif %}</span>
+        <span class="overlap-paths"><span class="muted">theirs</span> {% for t in o.theirs %}<code class="peer-text">{{ t }}</code>{% if !loop.last %}, {% endif %}{% endfor %} <span class="muted">overlaps yours</span> {% for m in o.mine %}<code class="peer-text">{{ m }}</code>{% if !loop.last %}, {% endif %}{% endfor %}</span>
+      </li>
+    {% endfor %}
+    </ul>
+    {% endif %}
+  </section>
+  {% endif %}
+
   <section class="panel" aria-label="Related">
     <h2 class="panel-title">Related <span class="count">{{ related.len() }}</span></h2>
     {% if related.is_empty() %}<p class="empty">No related tasks. Link follow-ups and duplicates from Actions.</p>{% else %}

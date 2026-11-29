@@ -240,6 +240,14 @@ impl SqliteStore {
                 // Only this machine's live state moves: the claims and delegations of its
                 // sessions, then the sessions (`?3`: the machine's tokens).
                 for sql in [
+                    // Before the tasks move: the reservations of the tasks that move.
+                    "UPDATE file_reservations SET agent_id = ?2
+                      WHERE agent_id = ?1
+                        AND task_id IN (SELECT t.id FROM tasks t
+                                         WHERE t.owner_agent_id = ?1
+                                           AND t.owner_session_id IN (SELECT id FROM sessions
+                                                  WHERE agent_id = ?1
+                                                    AND token_id IN (SELECT value FROM json_each(?3))))",
                     "UPDATE tasks SET owner_agent_id = ?2
                       WHERE owner_agent_id = ?1
                         AND owner_session_id IN (SELECT id FROM sessions
@@ -274,6 +282,7 @@ impl SqliteStore {
                       WHERE (id = ?1 OR merged_into = ?1) AND id <> ?2",
                     "UPDATE sessions SET agent_id = ?2 WHERE agent_id = ?1",
                     "UPDATE delegations SET agent_id = ?2 WHERE agent_id = ?1",
+                    "UPDATE file_reservations SET agent_id = ?2 WHERE agent_id = ?1",
                     "UPDATE tasks SET owner_agent_id = ?2 WHERE owner_agent_id = ?1",
                     "UPDATE tasks SET created_by_agent_id = ?2 WHERE created_by_agent_id = ?1",
                     "DELETE FROM agent_cursors WHERE agent_id = ?1",

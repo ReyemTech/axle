@@ -318,6 +318,14 @@ async fn seed(raw: &RawDb) {
              updated_at) VALUES ('{K1}', 'mac', '/src/web', 'feat/x', TRUE, '{S1}', {})",
             ts(6)
         ),
+        // Declared file reservations on the claimed task.
+        format!(
+            "INSERT INTO file_reservations (task_id, source, glob, agent_id, declared_at) VALUES \
+             ('{K1}', 'declared', 'src/web/**', '{A1}', {}), \
+             ('{K1}', 'declared', 'tests/web.rs', '{A1}', {})",
+            ts(6),
+            ts(6)
+        ),
         format!(
             "INSERT INTO messages (id, project_id, from_agent_id, from_session_id, token_id, \
              to_kind, to_id, task_id, subject, body, importance, reply_to, archived_at, \

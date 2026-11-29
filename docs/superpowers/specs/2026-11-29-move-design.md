@@ -186,7 +186,7 @@ migrated schema on both backends and **fails when a table has no decision**, and
 exported table's columns differ from the spec (so a new column cannot be silently left out).
 A new table therefore needs a line here and in `TABLES`; whichever of two parallel PRs
 adding tables merges second adds its decision (the delegations work added `delegations`; settings step 3 added `review_findings` and
-`task_prs.review_rounds`; delegations step 2 added `session_tools`; delegations step 3 added `stall_dismissals`).
+`task_prs.review_rounds`; delegations step 2 added `session_tools`; delegations step 3 added `stall_dismissals`; file reservations step 1 added `file_reservations`).
 
 | Table | Decision | Why |
 |---|---|---|
@@ -203,6 +203,7 @@ adding tables merges second adds its decision (the delegations work added `deleg
 | `task_links` | exported | related links |
 | `task_events` | exported | append-only history |
 | `task_workspaces` | exported | where work lives |
+| `file_reservations` | exported | declared paths (advisory reservations); liveness is read from the task, so they need no adjustment |
 | `delegations` | exported | subagent dispatches with the brief, `harness_agent_id` and paths (history); a stored `active` row arrives `lost` (ruling 14) |
 | `stall_dismissals` | exported | stalls the human dismissed from Needs you (`kind`, `target_id`, `dismissed_at`), so they stay hidden on the target until new activity |
 | `messages` | exported | with `seq` preserved; Postgres `search` is generated, SQLite FTS is rebuilt |
