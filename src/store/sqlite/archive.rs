@@ -15,8 +15,8 @@ use crate::store::archive::{
     ArchiveFault, ArchiveRow, ArchiveSchema, ArchiveSink, ArchiveSnapshot, ArchiveSource, Col,
     Deferred, Exported, ImportOutcome, ImportPlan, MergeDb, Merger, Step, adjust_on_import,
     blocking_rows, check_order, exported_tables, field_bool, field_f64, field_i64, field_json,
-    field_str, field_ts, field_uuid, insert_fault, is_null, json_value, setting_events_spec,
-    ts_text, verify_counts,
+    field_str, field_ts, field_uuid, insert_fault, is_null, json_value, replace_values,
+    setting_events_spec, ts_text, verify_counts,
 };
 use crate::store::{StoreError, StoreResult};
 
@@ -154,6 +154,26 @@ impl MergeDb for MergeConn<'_> {
         }
         if let Err(e) = q.execute(&mut *self.0).await {
             return Err(ArchiveFault::Invalid(format!("merging into {table}: {e}")).into());
+        }
+        Ok(())
+    }
+
+    async fn replace(
+        &mut self,
+        table: &'static str,
+        col: &'static str,
+        ty: Col,
+        from: &str,
+        to: &str,
+    ) -> StoreResult<()> {
+        let values = replace_values(from, to);
+        let q = sqlx::query(AssertSqlSafe(format!(
+            "UPDATE \"{table}\" SET \"{col}\" = ? WHERE \"{col}\" = ?"
+        )));
+        let q = bind(q, &values, table, "to", ty)?;
+        let q = bind(q, &values, table, "from", ty)?;
+        if let Err(e) = q.execute(&mut *self.0).await {
+            return Err(ArchiveFault::Invalid(format!("relinking {table}.{col}: {e}")).into());
         }
         Ok(())
     }
@@ -327,6 +347,10 @@ impl SqliteStore {
                     ArchiveFault::Invalid(format!("{table} {key}={id}: {col}: {e}")).into(),
                 );
             }
+        }
+        // Remaps decided after a referencing row went in (`task_stages.signal_id`) reach it.
+        if let Some(m) = merger.as_ref() {
+            m.relink(&mut MergeConn(&mut tx)).await?;
         }
         // A merge's own rows (its settings decisions) go in last, numbered after every event.
         let mut added: BTreeMap<String, u64> =

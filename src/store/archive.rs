@@ -22,7 +22,10 @@ use super::StoreResult;
 
 pub mod merge;
 
-pub use merge::{MergeAction, MergeDb, MergeNote, MergeOptions, MergeReport, Merger, Step};
+pub use merge::{
+    MergeAction, MergeDb, MergeNote, MergeOptions, MergeReport, Merger, NOT_REFERENCES, REFERENCES,
+    REMAPPABLE, RefKind, Step, late_references, redirect,
+};
 
 /// How one column travels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -400,6 +403,14 @@ pub fn setting_events_spec() -> (&'static str, &'static Exported) {
     exported_tables()
         .find(|(t, _)| *t == "setting_events")
         .expect("setting_events is exported")
+}
+
+/// `{"from": from, "to": to}`: the values of a [`MergeDb::replace`], bound like a row's.
+pub fn replace_values(from: &str, to: &str) -> ArchiveRow {
+    let mut r = ArchiveRow::new();
+    r.insert("from".into(), serde_json::Value::String(from.into()));
+    r.insert("to".into(), serde_json::Value::String(to.into()));
+    r
 }
 
 /// Whether a record's `col` is NULL (or missing).

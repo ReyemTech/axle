@@ -97,6 +97,176 @@ pub trait MergeDb: Send {
     ) -> StoreResult<()>;
     /// `MAX(col)` of `table`, 0 when it is empty.
     async fn max_of(&mut self, table: &'static str, col: &'static str) -> StoreResult<i64>;
+    /// Sets `col` (a `ty` column) of `table` to `to` wherever it is `from`.
+    async fn replace(
+        &mut self,
+        table: &'static str,
+        col: &'static str,
+        ty: Col,
+        from: &str,
+        to: &str,
+    ) -> StoreResult<()>;
+}
+
+/// The tables whose rows can fold into a target row, so their ids can be remapped.
+pub const REMAPPABLE: &[&str] = &[
+    "projects",
+    "tokens",
+    "agents",
+    "usage_records",
+    "delivery_signals",
+];
+
+/// How a reference is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefKind {
+    /// The column's whole value is the id (a UUID column, or text such as `settings.scope`).
+    Column,
+    /// Ids anywhere inside a JSON column.
+    Json,
+}
+
+/// Every column of an exported table that refers to a row of another (or the same) table,
+/// foreign key or not, with the tables it may name. `tests/store_archive_merge.rs` checks
+/// that every UUID column of every exported table is either a row's own `id`, listed here,
+/// or in [`NOT_REFERENCES`], and that every foreign key in the schema is listed here: a new
+/// reference cannot miss a remap.
+pub const REFERENCES: &[(&str, &str, &[&str], RefKind)] = {
+    use RefKind::{Column as C, Json as J};
+    &[
+        ("projects", "merged_into", &["projects"], C),
+        ("project_aliases", "project_id", &["projects"], C),
+        ("tokens", "replaced_by", &["tokens"], C),
+        ("host_aliases", "token_id", &["tokens"], C),
+        ("agents", "project_id", &["projects"], C),
+        ("agents", "merged_into", &["agents"], C),
+        ("agent_cursors", "agent_id", &["agents"], C),
+        ("agent_cursors", "project_id", &["projects"], C),
+        ("sessions", "agent_id", &["agents"], C),
+        ("sessions", "token_id", &["tokens"], C),
+        ("sessions", "wake_task_id", &["tasks"], C),
+        ("session_tools", "session_id", &["sessions"], C),
+        ("tasks", "project_id", &["projects"], C),
+        ("tasks", "parent_id", &["tasks"], C),
+        ("tasks", "owner_session_id", &["sessions"], C),
+        ("tasks", "owner_agent_id", &["agents"], C),
+        ("tasks", "created_by_agent_id", &["agents"], C),
+        ("tasks", "created_by_session_id", &["sessions"], C),
+        ("tasks", "token_id", &["tokens"], C),
+        ("tasks", "waiting_task_id", &["tasks"], C),
+        ("tasks", "origin_task_id", &["tasks"], C),
+        ("tasks", "request_chain", &["projects"], J),
+        ("task_projects", "task_id", &["tasks"], C),
+        ("task_projects", "project_id", &["projects"], C),
+        ("task_links", "task_id", &["tasks"], C),
+        ("task_links", "target_id", &["tasks"], C),
+        ("task_events", "task_id", &["tasks"], C),
+        ("task_events", "actor_agent_id", &["agents"], C),
+        ("task_events", "actor_session_id", &["sessions"], C),
+        ("task_events", "token_id", &["tokens"], C),
+        // Payloads name tasks, projects and agents of the time.
+        (
+            "task_events",
+            "payload",
+            &["tasks", "projects", "agents"],
+            J,
+        ),
+        ("task_workspaces", "task_id", &["tasks"], C),
+        ("task_workspaces", "pin_session", &["sessions"], C),
+        ("file_reservations", "task_id", &["tasks"], C),
+        ("file_reservations", "agent_id", &["agents"], C),
+        ("delegations", "session_id", &["sessions"], C),
+        ("delegations", "agent_id", &["agents"], C),
+        ("delegations", "project_id", &["projects"], C),
+        ("delegations", "task_id", &["tasks"], C),
+        (
+            "stall_dismissals",
+            "target_id",
+            &["delegations", "tasks"],
+            C,
+        ),
+        ("messages", "project_id", &["projects"], C),
+        ("messages", "from_agent_id", &["agents"], C),
+        ("messages", "from_session_id", &["sessions"], C),
+        ("messages", "token_id", &["tokens"], C),
+        (
+            "messages",
+            "to_id",
+            &["agents", "projects", "sessions", "tasks"],
+            C,
+        ),
+        ("messages", "task_id", &["tasks"], C),
+        ("messages", "reply_to", &["messages"], C),
+        ("message_recipients", "message_id", &["messages"], C),
+        ("message_recipients", "recipient_agent_id", &["agents"], C),
+        (
+            "message_recipients",
+            "recipient_session_id",
+            &["sessions"],
+            C,
+        ),
+        (
+            "message_recipients",
+            "acked_by_session_id",
+            &["sessions"],
+            C,
+        ),
+        ("settings", "scope", &["projects"], C),
+        ("setting_events", "scope", &["projects"], C),
+        ("usage_records", "session_id", &["sessions"], C),
+        ("usage_records", "agent_id", &["agents"], C),
+        ("usage_records", "project_id", &["projects"], C),
+        ("usage_records", "token_id", &["tokens"], C),
+        ("usage_allocations", "usage_id", &["usage_records"], C),
+        ("usage_allocations", "task_id", &["tasks"], C),
+        ("project_wake_settings", "project_id", &["projects"], C),
+        ("runners", "projects", &["projects"], J),
+        ("wake_attempts", "task_id", &["tasks"], C),
+        ("wake_attempts", "session_id", &["sessions"], C),
+        ("wake_attempts", "from_agent_id", &["agents"], C),
+        ("wake_attempts", "runner_id", &["runners"], C),
+        ("project_delivery", "project_id", &["projects"], C),
+        ("task_prs", "task_id", &["tasks"], C),
+        ("task_prs", "project_id", &["projects"], C),
+        ("review_findings", "task_id", &["tasks"], C),
+        ("task_stages", "task_id", &["tasks"], C),
+        ("task_stages", "signal_id", &["delivery_signals"], C),
+        ("delivery_signals", "project_id", &["projects"], C),
+        ("delivery_versions", "project_id", &["projects"], C),
+        ("delivery_versions", "task_ids", &["tasks"], J),
+    ]
+};
+
+/// UUID columns that name no row of an exported table, with why.
+pub const NOT_REFERENCES: &[(&str, &str, &str)] = &[(
+    "wake_attempts",
+    "run_id",
+    "the headless run's own id, which no table holds",
+)];
+
+fn position(table: &str) -> usize {
+    exported_tables()
+        .position(|(t, _)| t == table)
+        .unwrap_or(usize::MAX)
+}
+
+/// The column references a row's own rewrite cannot reach: they point at a remappable table
+/// that is imported at the same point or later (a self-reference, or `task_stages.signal_id`
+/// before `delivery_signals`), so the row is in before the match that remaps the id is made.
+/// After every row is in, each remap is applied to these with an UPDATE.
+pub fn late_references() -> Vec<(&'static str, &'static str, &'static str)> {
+    let mut out = Vec::new();
+    for (table, col, targets, kind) in REFERENCES {
+        if *kind != RefKind::Column {
+            continue;
+        }
+        for target in *targets {
+            if REMAPPABLE.contains(target) && position(table) <= position(target) {
+                out.push((*table, *col, *target));
+            }
+        }
+    }
+    out
 }
 
 /// What the backend does with a row after [`Merger::row`].
@@ -108,13 +278,49 @@ pub enum Step {
 }
 
 const ID: &[(&str, Col)] = &[("id", Col::Uuid)];
-const PROJECT_LINK: &[(&str, Col)] = &[("id", Col::Uuid), ("merged_into", Col::Uuid)];
+const LINK: &[(&str, Col)] = &[("id", Col::Uuid), ("merged_into", Col::Uuid)];
+
+/// The column through which a retired row of `table` names the row that replaced it: a
+/// project folded into another, an agent folded by a merge or a host rename. A match on a
+/// retired row resolves to its survivor, the row the target's own reads resolve to.
+/// (A token's `replaced_by` is no such redirect: a hash names exactly one token.)
+pub fn redirect(table: &str) -> Option<&'static str> {
+    match table {
+        "projects" | "agents" => Some("merged_into"),
+        _ => None,
+    }
+}
+
+/// The id of the live row `found` (selected with [`LINK`]) resolves to.
+async fn survivor(
+    db: &mut dyn MergeDb,
+    table: &'static str,
+    mut found: ArchiveRow,
+) -> StoreResult<String> {
+    if redirect(table).is_some() {
+        for _ in 0..32 {
+            let Some(next) = s(&found, "merged_into").map(str::to_string) else {
+                break;
+            };
+            match db
+                .find(table, LINK, ID, &one("id", &next), false, "")
+                .await?
+            {
+                Some(t) => found = t,
+                None => break,
+            }
+        }
+    }
+    Ok(s(&found, "id").unwrap_or_default().to_string())
+}
 
 /// The state of one merge.
 pub struct Merger {
     opts: MergeOptions,
     /// Source id → target id, for every row that folded into a target row.
     remap: HashMap<String, String>,
+    /// The same remaps with the table each was made in, in order.
+    remapped: Vec<(&'static str, String, String)>,
     message_offset: i64,
     setting_offset: i64,
     max_setting_seq: i64,
@@ -160,6 +366,7 @@ impl Merger {
         Ok(Self {
             opts,
             remap: HashMap::new(),
+            remapped: Vec::new(),
             message_offset,
             setting_offset,
             max_setting_seq: setting_offset,
@@ -413,14 +620,34 @@ impl Merger {
         row: &ArchiveRow,
         nulls_match: bool,
     ) -> StoreResult<Option<String>> {
-        let Some(found) = db.find(table, ID, by, row, nulls_match, "").await? else {
+        let cols = if redirect(table).is_some() { LINK } else { ID };
+        let Some(found) = db.find(table, cols, by, row, nulls_match, "").await? else {
             return Ok(None);
         };
-        let to = s(&found, "id").unwrap_or_default().to_string();
+        let to = survivor(db, table, found).await?;
         if let Some(from) = s(row, "id") {
-            self.remap.insert(from.to_string(), to.clone());
+            self.remap_id(table, from, &to);
         }
         Ok(Some(to))
+    }
+
+    fn remap_id(&mut self, table: &'static str, from: &str, to: &str) {
+        self.remap.insert(from.to_string(), to.to_string());
+        self.remapped
+            .push((table, from.to_string(), to.to_string()));
+    }
+
+    /// After every row is in: each remap reaches the references imported before the match
+    /// was made ([`late_references`]), such as `task_stages.signal_id`.
+    pub async fn relink(&self, db: &mut dyn MergeDb) -> StoreResult<()> {
+        for (table, col, target) in late_references() {
+            for (t, from, to) in &self.remapped {
+                if *t == target {
+                    db.replace(table, col, Col::Uuid, from, to).await?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// A project matches by key, then by one of the target's aliases (a renamed or adopted
@@ -433,7 +660,7 @@ impl Merger {
             self.project_keys.insert(id.to_string(), key.clone());
         }
         let by_key: &[(&str, Col)] = &[("key", Col::Text)];
-        let mut found = db.find(table, PROJECT_LINK, by_key, row, false, "").await?;
+        let mut found = db.find(table, LINK, by_key, row, false, "").await?;
         let mut how = "";
         if found.is_none() {
             let cols: &[(&str, Col)] = &[("project_id", Col::Uuid)];
@@ -449,36 +676,21 @@ impl Merger {
                 .await?
                 && let Some(pid) = s(&alias, "project_id")
             {
-                found = db
-                    .find(table, PROJECT_LINK, ID, &one("id", pid), false, "")
-                    .await?;
+                found = db.find(table, LINK, ID, &one("id", pid), false, "").await?;
                 how = " (through its alias)";
             }
         }
         if found.is_none() && s(row, "local_folder").is_some() {
             let by: &[(&str, Col)] = &[("local_host", Col::Text), ("local_folder", Col::Text)];
-            found = db.find(table, PROJECT_LINK, by, row, false, "").await?;
+            found = db.find(table, LINK, by, row, false, "").await?;
             how = " (the same local folder)";
         }
-        let Some(mut target) = found else {
+        let Some(target) = found else {
             return Ok(Step::Insert);
         };
-        // Follow the target's folds to the project that holds them now.
-        for _ in 0..32 {
-            let Some(next) = s(&target, "merged_into").map(str::to_string) else {
-                break;
-            };
-            match db
-                .find(table, PROJECT_LINK, ID, &one("id", &next), false, "")
-                .await?
-            {
-                Some(t) => target = t,
-                None => break,
-            }
-        }
-        let to = s(&target, "id").unwrap_or_default().to_string();
+        let to = survivor(db, table, target).await?;
         if let Some(from) = s(row, "id") {
-            self.remap.insert(from.to_string(), to.clone());
+            self.remap_id(table, from, &to);
         }
         self.project_keys.insert(to.clone(), key.clone());
         self.note(

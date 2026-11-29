@@ -78,7 +78,20 @@ every later row goes through it, and so do two other places ids live:
   and `runners.projects` hold project ids, `task_events.payload` may hold any id.
 
 Because UUIDv7 ids never repeat across tables or servers, a value equal to a remapped id can
-only be that id. Self-references (`projects.merged_into`, `agents.merged_into`,
+only be that id.
+
+A match on a **retired** target row resolves to its survivor first: a project or agent with
+`merged_into` set (a fold, or an agent kept under its old name by a host rename) remaps to the
+row it was folded into, the one the target's own reads resolve to (review round 1 on #53).
+
+A remap can be decided **after** a row that refers to it is in: `task_stages` is imported
+before `delivery_signals`, and self-references point at rows of their own table. Every
+reference is listed in `merge::REFERENCES` (table, column, the tables it may name, column or
+JSON); after the rows are in, each remap is applied with an UPDATE to every column reference
+to a remappable table imported at the same point or later (`late_references`).
+`every_reference_is_inventoried` fails when a UUID column of an exported table is neither a
+row's own `id`, listed in `REFERENCES`, nor in `NOT_REFERENCES`, when a foreign key in either
+schema is not listed, or when a JSON reference names a remappable table imported after it. Self-references (`projects.merged_into`, `agents.merged_into`,
 `tokens.replaced_by`, the task references) are set after every row is in, through the same
 map, so a row may point at a later row that folds.
 

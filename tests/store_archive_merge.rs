@@ -862,3 +862,215 @@ store_matrix_raw!(
         );
     }
 );
+
+// ---------------------------------------------------------------- retired rows
+
+// The target renamed its machine: the old agent `(project, mac, claude-code)` is kept,
+// folded into the agent of the new name. A source agent of the old name resolves to the
+// survivor, the agent the target's own reads (and ownership checks) use.
+store_matrix_raw!(
+    a_matched_agent_resolves_to_its_survivor_after_a_host_rename,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        seed(
+            &raw,
+            &[
+                project(TP, "github.com/acme/web", 0),
+                token(TTK, "mac", "hash-t"),
+                agent(TA, Some(TP), "mac", "claude-code"),
+                session(TS, TA, TTK),
+            ],
+        )
+        .await;
+        let token_id = axle::domain::TokenId::from(uuid::Uuid::parse_str(TTK).unwrap());
+        dst.rename_host(token_id, "macbook", NOW).await.unwrap();
+        let survivor = row(&*dst, "agents", "host", "macbook").await;
+        let survivor = s(&survivor, "id").unwrap().to_string();
+        assert_eq!(
+            s(&row(&*dst, "agents", "id", TA).await, "merged_into"),
+            Some(survivor.as_str()),
+            "the rename keeps the old agent, folded into the new one"
+        );
+        let archive = archive_of(&[
+            project(SP, "github.com/acme/web", 5),
+            token(STK, "laptop", "hash-s"),
+            agent(SA, Some(SP), "mac", "claude-code"),
+            session(SS, SA, STK),
+            task(SK, SP, "[]"),
+            format!("UPDATE tasks SET owner_agent_id = '{SA}' WHERE id = '{SK}'"),
+        ])
+        .await;
+        let report = merge(&*dst, &archive).await;
+        assert_eq!(report.matched["agents"], 1);
+        assert_eq!(
+            s(&row(&*dst, "sessions", "id", SS).await, "agent_id"),
+            Some(survivor.as_str())
+        );
+        assert_eq!(
+            s(&row(&*dst, "tasks", "id", SK).await, "owner_agent_id"),
+            Some(survivor.as_str())
+        );
+        assert!(
+            note(&report, "agents")
+                .iter()
+                .any(|n| n.detail.contains(&survivor)),
+            "{:?}",
+            report.notes
+        );
+    }
+);
+
+// ---------------------------------------------------------------- late references
+
+// `task_stages` is imported before `delivery_signals`: a stage's signal that folds into the
+// target's (same project and delivery id) is matched after the stage is in, and still
+// reaches it.
+store_matrix_raw!(
+    a_signal_remap_reaches_stages_imported_before_it,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        let (tsig, ssig) = (
+            "01900000-0000-7000-8000-000000002a01",
+            "01900000-0000-7000-8000-000000001a01",
+        );
+        let signal = |id: &str, project: &str| {
+            format!(
+                "INSERT INTO delivery_signals (id, project_id, kind, source, sha, delivery_id, \
+                 outcome, matched, received_at) VALUES ('{id}', '{project}', 'merged', 'github', \
+                 'def', 'gh-1', 'applied', 1, {})",
+                at(7)
+            )
+        };
+        seed(
+            &raw,
+            &[project(TP, "github.com/acme/web", 0), signal(tsig, TP)],
+        )
+        .await;
+        let archive = archive_of(&[
+            project(SP, "github.com/acme/web", 5),
+            task(SK, SP, "[]"),
+            signal(ssig, SP),
+            format!(
+                "INSERT INTO task_stages (task_id, stage, reached_at, implied, signal_id) VALUES \
+                 ('{SK}', 'merged', {}, FALSE, '{ssig}')",
+                at(7)
+            ),
+        ])
+        .await;
+        let report = merge(&*dst, &archive).await;
+        assert_eq!(report.matched["delivery_signals"], 1);
+        assert_eq!(rows(&*dst, "delivery_signals").await.len(), 1);
+        assert_eq!(
+            s(&row(&*dst, "task_stages", "task_id", SK).await, "signal_id"),
+            Some(tsig)
+        );
+    }
+);
+
+/// `(table, column, referenced table)` for every foreign key in the migrated schema.
+async fn foreign_keys(raw: &RawDb) -> Vec<(String, String, String)> {
+    match raw {
+        RawDb::Sqlite(pool) => sqlx::query_as(
+            "SELECT m.name, p.\"from\", p.\"table\" FROM sqlite_master m, \
+             pragma_foreign_key_list(m.name) p WHERE m.type = 'table'",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap(),
+        #[cfg(feature = "pg-tests")]
+        RawDb::Postgres(pool) => sqlx::query_as(
+            "SELECT tc.table_name::text, kcu.column_name::text, ccu.table_name::text
+               FROM information_schema.table_constraints tc
+               JOIN information_schema.key_column_usage kcu
+                 ON kcu.constraint_name = tc.constraint_name
+                AND kcu.table_schema = tc.table_schema
+               JOIN information_schema.constraint_column_usage ccu
+                 ON ccu.constraint_name = tc.constraint_name
+                AND ccu.table_schema = tc.table_schema
+              WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = current_schema()",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap(),
+    }
+}
+
+// The reference inventory a merge remaps through is complete, so a new table or column
+// cannot miss a remap: every UUID column of every exported table is its row's own `id`, a
+// listed reference or listed as not one; every foreign key in the schema is a listed
+// reference to that table; and every column reference to a remappable table imported no
+// later than the table it names is relinked after the rows are in.
+store_matrix_raw!(
+    every_reference_is_inventoried,
+    |_dst: Arc<dyn Store>, raw: RawDb| async move {
+        use axle::store::archive::{
+            Col, NOT_REFERENCES, REFERENCES, REMAPPABLE, RefKind, exported_tables, late_references,
+        };
+        let listed = |t: &str, c: &str| {
+            REFERENCES
+                .iter()
+                .find(|(rt, rc, _, _)| *rt == t && *rc == c)
+        };
+        for (table, spec) in exported_tables() {
+            for (col, ty) in spec.columns {
+                if *ty != Col::Uuid || *col == "id" {
+                    continue;
+                }
+                assert!(
+                    listed(table, col).is_some()
+                        || NOT_REFERENCES
+                            .iter()
+                            .any(|(t, c, _)| *t == table && c == col),
+                    "{table}.{col} is a UUID column with no entry in merge::REFERENCES (or \
+                     NOT_REFERENCES)"
+                );
+            }
+        }
+        for (table, col, targets, _) in REFERENCES {
+            let spec = exported_tables()
+                .find(|(t, _)| t == table)
+                .unwrap_or_else(|| panic!("{table} is not exported"))
+                .1;
+            assert!(
+                spec.columns.iter().any(|(c, _)| c == col),
+                "{table}.{col} is listed but not exported"
+            );
+            for t in *targets {
+                assert!(
+                    exported_tables().any(|(e, _)| e == *t),
+                    "{table}.{col} → {t}"
+                );
+            }
+        }
+        let fks = foreign_keys(&raw).await;
+        assert!(fks.len() > 20, "{fks:?}");
+        for (table, col, target) in &fks {
+            if exported_tables().all(|(t, _)| t != table) {
+                continue;
+            }
+            let entry = listed(table, col)
+                .unwrap_or_else(|| panic!("foreign key {table}.{col} → {target} is not listed"));
+            assert!(
+                entry.2.contains(&target.as_str()),
+                "{table}.{col} → {target}"
+            );
+        }
+        let pos = |t: &str| exported_tables().position(|(e, _)| e == t).unwrap();
+        let late = late_references();
+        for (table, col, targets, kind) in REFERENCES {
+            for target in targets.iter().filter(|t| REMAPPABLE.contains(t)) {
+                if pos(table) > pos(target) {
+                    continue; // rewritten as the row arrives
+                }
+                assert_eq!(
+                    *kind,
+                    RefKind::Column,
+                    "{table}.{col} (JSON) names {target}, imported later: it cannot be relinked"
+                );
+                assert!(
+                    late.contains(&(*table, *col, *target)),
+                    "{table}.{col} → {target}"
+                );
+            }
+        }
+        assert!(late.contains(&("task_stages", "signal_id", "delivery_signals")));
+    }
+);
