@@ -117,7 +117,7 @@ No parameters.
   "leases": [],
   "unread": 0,
   "wake": { "channel": "claude-socket", "turn_state": "idle" },
-  "settings": { "review.max_rounds": { "value": 5, "source": "default", "enforced": false }, "…": "…" }
+  "settings": { "review.max_rounds": { "value": 5, "source": "default", "enforced": true }, "…": "…" }
 }
 ```
 
@@ -146,7 +146,7 @@ the [Settings page](web-ui.md#settings). A change applies on the next call.
   "project": { "key": "github.com/acme/web-app", "display_name": "acme/web-app" },
   "settings": {
     "ui.board_column_cap": { "value": 12, "source": "default", "enforced": true },
-    "review.max_rounds": { "value": 3, "source": "project", "enforced": false },
+    "review.max_rounds": { "value": 3, "source": "project", "enforced": true },
     "work.quiet_hours": { "value": { "ranges": [{ "start": "22:00", "end": "07:00" }], "human_mail_only": true }, "source": "user", "enforced": true },
     "…": "…"
   }
@@ -155,8 +155,12 @@ the [Settings page](web-ui.md#settings). A change applies on the next call.
 
 `source` is `default` (the built-in value), `user` (the owner's default) or `project` (an
 override for this project). Every key is always present. `enforced: false` marks keys the
-server stores but does not act on yet; respect `review.max_rounds`,
-`review.blocking_severity`, `work.max_parallel_builds` and `work.stall_minutes` anyway. The keys and their values
+server stores but does not act on yet. Read the settings at session start. Some keys are
+applied by agents: stop requesting reviews at `review.max_rounds` (each `@codex review`
+comment is a round) and tell the human; fix findings at or above `review.blocking_severity`
+before merge and file the rest as follow-up subtasks; run at most `work.max_parallel_builds`
+builds at once. The server counts the rounds and sorts the findings for the human
+([review rounds and findings](delivery.md#review-rounds-and-findings)). The keys and their values
 are listed under [Settings](web-ui.md#settings). An unknown project is refused.
 
 ### `project_list`
