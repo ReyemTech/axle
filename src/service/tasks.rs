@@ -27,9 +27,10 @@ use crate::service::wake::{HELD, RouteOutcome, WakeService, held_origin};
 use crate::store::{
     AddProjectsRequest, BlockWrite, ClaimRequest, Claimant, CompleteRequest, EditRequest,
     InsertParentRequest, LeaseUpdate, LinkOutcome, LinkPrRequest, LinkedTransition, MoveRequest,
-    Moved, NewTaskPr, ParentInserted, RelateRequest, Related, RequestAdmission, RequestInsert,
-    Store, StoreError, TaskFilter, TaskInsert, TransitionRequest, Transitioned, UnblockRule,
-    WorkspaceWrite, claim_event,
+    Moved, NewTaskPr, Overlap, ParentInserted, PathError, PathsDeclaration, PathsDeclared,
+    RelateRequest, Related, RequestAdmission, RequestInsert, Store, StoreError, TaskFilter,
+    TaskInsert, TransitionRequest, Transitioned, UnblockRule, WorkspaceWrite, claim_event,
+    normalize_paths, overlaps_with, paths_of,
 };
 
 /// The most links one task may have (both directions count).
@@ -514,6 +515,9 @@ pub enum TaskError {
     /// The task body is over the message cap, or a promoted message does not exist.
     #[error(transparent)]
     Message(#[from] MessageError),
+    /// A declared `paths` list was refused.
+    #[error(transparent)]
+    Paths(#[from] PathError),
     #[error(transparent)]
     Store(#[from] StoreError),
 }
@@ -2653,6 +2657,92 @@ impl TaskService {
                 TaskError::NotOwner
             },
         )
+    }
+
+    /// Replaces the paths task `id` declares it touches (advisory file reservations; see
+    /// `store::normalize_paths` for what is accepted), for the session holding it, and returns
+    /// the declaration with the other live tasks in its project whose reservations overlap.
+    /// Warns, never blocks. A changed set records a `paths_declared` event; the task and each
+    /// overlapping task are published so open boards refresh their overlap chips.
+    pub async fn declare_paths(
+        &self,
+        caller: &Resolved,
+        id: TaskId,
+        paths: &[String],
+    ) -> Result<(PathsDeclared, Vec<Overlap>), TaskError> {
+        let paths = normalize_paths(paths)?;
+        let now = self.clock.now();
+        let declared = self
+            .store
+            .declare_paths(&PathsDeclaration {
+                task: id,
+                session: caller.session.id,
+                actor: actor_of(caller),
+                paths: &paths,
+                now,
+                token: Some(caller.session.token_id),
+            })
+            .await?;
+        let Some(declared) = declared else {
+            self.check_declare(caller, id).await?;
+            // Held a moment ago but not now: the lease lapsed in between.
+            return Err(TaskError::LeaseLost);
+        };
+        let live = self
+            .store
+            .live_reservations(Some(declared.task.project_id), now)
+            .await?;
+        let overlaps = overlaps_with(
+            declared.task.id,
+            declared.task.project_id,
+            &declared.paths,
+            &live,
+        );
+        if declared.changed() {
+            self.changed(&declared.task, TaskEventKind::PathsDeclared)
+                .await;
+            for o in &overlaps {
+                self.changed(&o.task, TaskEventKind::PathsDeclared).await;
+            }
+        }
+        Ok((declared, overlaps))
+    }
+
+    /// Whether `caller` may declare paths on `id` now (it holds the task with a live lease),
+    /// as the error `declare_paths` would give. Writes nothing.
+    pub async fn check_declare(&self, caller: &Resolved, id: TaskId) -> Result<(), TaskError> {
+        let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
+        if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
+            return Err(TaskError::Closed(task.status));
+        }
+        let now = self.clock.now();
+        let holds = task.owner_session_id == Some(caller.session.id)
+            && HELD.contains(&task.status)
+            && task.lease_expires_at.is_none_or(|t| t > now);
+        if holds {
+            return Ok(());
+        }
+        Err(
+            if self.store.session_held_task(id, caller.session.id).await? {
+                TaskError::LeaseLost
+            } else {
+                TaskError::NotOwner
+            },
+        )
+    }
+
+    /// `task`'s live reservations and the other live tasks in its project they overlap.
+    pub async fn reservations(
+        &self,
+        task: &Task,
+    ) -> Result<(Vec<String>, Vec<Overlap>), TaskError> {
+        let live = self
+            .store
+            .live_reservations(Some(task.project_id), self.clock.now())
+            .await?;
+        let mine = paths_of(task.id, &live);
+        let overlaps = overlaps_with(task.id, task.project_id, &mine, &live);
+        Ok((mine, overlaps))
     }
 
     /// The task's recorded workspace.

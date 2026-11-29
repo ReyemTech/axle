@@ -3123,3 +3123,149 @@ store_matrix!(delegation_tools_list_and_get_with_framing, |store: Arc<
     client.cancel().await.unwrap();
     other.cancel().await.unwrap();
 });
+
+// ---------------------------------------------------------------- file reservations
+
+store_matrix!(claim_with_paths_reports_overlaps, |store: Arc<
+    dyn Store,
+>| async move {
+    let server = start(store).await;
+    let a = server.agent("mac", "claude-code").await;
+    let b = server.agent("linux", "codex").await;
+    let first = ok(
+        &a,
+        "task_create",
+        json!({"title": "Store rework", "body": ""}),
+    )
+    .await;
+    let second = ok(
+        &b,
+        "task_create",
+        json!({"title": "Sqlite fix", "body": ""}),
+    )
+    .await;
+    let first_id = first["id"].as_str().unwrap();
+    let second_id = second["id"].as_str().unwrap();
+
+    // A refused list claims nothing.
+    let (is_error, text) = call(
+        &a,
+        "task_claim",
+        json!({"id": first_id, "paths": ["/etc/passwd"]}),
+    )
+    .await;
+    assert!(is_error && text.contains("relative"), "{text}");
+    let (is_error, text) = call(&a, "task_claim", json!({"id": first_id, "paths": ["../x"]})).await;
+    assert!(is_error && text.contains(".."), "{text}");
+    let task = ok(&a, "task_get", json!({"id": first_id})).await;
+    assert_eq!(task["task"]["status"], "open");
+
+    // No overlap yet: `paths` is echoed, `overlaps` is absent.
+    let claimed = ok(
+        &a,
+        "task_claim",
+        json!({"id": first_id, "paths": ["./src/store/**", "tests/ui.rs"]}),
+    )
+    .await;
+    assert_eq!(claimed["status"], "claimed");
+    assert_eq!(claimed["paths"], json!(["src/store/**", "tests/ui.rs"]));
+    assert!(claimed.get("overlaps").is_none(), "{claimed}");
+
+    // The second claim overlaps the first.
+    let claimed = ok(
+        &b,
+        "task_claim",
+        json!({"id": second_id, "paths": ["src/store/sqlite/tasks.rs", "docs/**"]}),
+    )
+    .await;
+    let overlaps = claimed["overlaps"].as_array().expect("overlaps listed");
+    assert_eq!(overlaps.len(), 1, "{claimed}");
+    let o = &overlaps[0];
+    assert_eq!(o["task"], first_id);
+    assert_eq!(o["owner"], format!("{PROJECT}/mac/claude-code"));
+    assert_eq!(o["paths"], json!(["src/store/**"]));
+    assert_eq!(o["yours"], json!(["src/store/sqlite/tasks.rs"]));
+    // The other task's title is peer data, framed.
+    let title = o["title"].as_str().unwrap();
+    assert!(
+        title.contains("Store rework") && title.ends_with(WRAP_TAIL),
+        "{title}"
+    );
+    assert!(o["short_id"].as_str().unwrap().starts_with("axl-"));
+    assert!(claimed["overlap_note"].as_str().unwrap().contains("thread"));
+    a.cancel().await.unwrap();
+    b.cancel().await.unwrap();
+});
+
+store_matrix!(update_with_paths_replaces_the_set, |store: Arc<
+    dyn Store,
+>| async move {
+    let server = start(store).await;
+    let a = server.agent("mac", "claude-code").await;
+    let b = server.agent("linux", "codex").await;
+    let mine = ok(&a, "task_create", json!({"title": "Mine", "body": ""})).await;
+    let theirs = ok(&b, "task_create", json!({"title": "Theirs", "body": ""})).await;
+    let mine_id = mine["id"].as_str().unwrap();
+    let theirs_id = theirs["id"].as_str().unwrap();
+    ok(&a, "task_claim", json!({"id": mine_id})).await;
+    ok(
+        &b,
+        "task_claim",
+        json!({"id": theirs_id, "paths": ["tests/*.rs"]}),
+    )
+    .await;
+
+    // `tests/*.rs` does not reach into `tests/ui/`.
+    let v = ok(
+        &a,
+        "task_update",
+        json!({"id": mine_id, "paths": ["tests/ui/main.rs"]}),
+    )
+    .await;
+    assert_eq!(v["paths"], json!(["tests/ui/main.rs"]));
+    assert!(v.get("overlaps").is_none(), "{v}");
+    // Replacing the set with an overlapping glob reports it.
+    let v = ok(
+        &a,
+        "task_update",
+        json!({"id": mine_id, "paths": ["tests/ui.rs"]}),
+    )
+    .await;
+    assert_eq!(v["paths"], json!(["tests/ui.rs"]));
+    assert_eq!(v["overlaps"][0]["task"], theirs_id);
+    // Clearing.
+    let v = ok(&a, "task_update", json!({"id": mine_id, "paths": []})).await;
+    assert_eq!(v["paths"], json!([]));
+    assert!(v.get("overlaps").is_none(), "{v}");
+
+    // Each change is a `paths_declared` event; the history keeps all of them.
+    let events: Vec<_> = server
+        .store
+        .task_events(mine_id.parse().unwrap())
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == TaskEventKind::PathsDeclared)
+        .collect();
+    assert_eq!(events.len(), 3);
+
+    // Only the holder declares, and a refusal writes nothing else in the same call.
+    let (is_error, text) = call(
+        &b,
+        "task_update",
+        json!({"id": mine_id, "paths": ["x.rs"], "title": "Hijack"}),
+    )
+    .await;
+    assert!(is_error && text.contains("owner"), "{text}");
+    let task = ok(&a, "task_get", json!({"id": mine_id})).await;
+    assert!(
+        task["task"]["title"].as_str().unwrap().contains("Mine"),
+        "{task}"
+    );
+    // Over the limit.
+    let many: Vec<String> = (0..51).map(|i| format!("f{i}.rs")).collect();
+    let (is_error, text) = call(&a, "task_update", json!({"id": mine_id, "paths": many})).await;
+    assert!(is_error && text.contains("at most 50"), "{text}");
+    a.cancel().await.unwrap();
+    b.cancel().await.unwrap();
+});
