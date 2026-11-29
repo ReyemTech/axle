@@ -586,6 +586,19 @@ impl Store for PausingStore {
         self.inner.claim_next_task(project, req).await
     }
 
+    async fn claimable_tasks(
+        &self,
+        project: ProjectId,
+        claimant: &Claimant,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> StoreResult<Claimable> {
+        self.before("claimable_tasks").await;
+        self.inner
+            .claimable_tasks(project, claimant, now, limit)
+            .await
+    }
+
     async fn transition_task(&self, req: &TransitionRequest) -> StoreResult<Option<Transitioned>> {
         self.before("transition_task").await;
         self.inner.transition_task(req).await

@@ -707,6 +707,15 @@ pub trait Store: Send + Sync {
         project: ProjectId,
         req: &ClaimRequest,
     ) -> StoreResult<Option<Task>>;
+    /// The tasks `claim_next_task` picks from (same `WHERE`, same order), read only: the
+    /// oldest `limit` and the total. Claims and locks nothing.
+    async fn claimable_tasks(
+        &self,
+        project: ProjectId,
+        claimant: &Claimant,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> StoreResult<Claimable>;
     /// A guarded state change: applies only if the task's status is in `from`, (when
     /// `plan_from` is set) its plan state is in `plan_from` and (when `owner` is set)
     /// `owner_session_id = owner`. Appends `event`, and `message` when set, in the same

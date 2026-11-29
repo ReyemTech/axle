@@ -1512,6 +1512,21 @@ impl TaskService {
         Ok(task)
     }
 
+    /// The tasks `claim_next` would choose from in `project`, oldest first (at most
+    /// `limit`), and how many there are. Read only: claims and wakes nothing.
+    pub async fn claimable(
+        &self,
+        caller: &Resolved,
+        project: ProjectId,
+        limit: u32,
+    ) -> Result<crate::store::Claimable, TaskError> {
+        let req = self.claim_request(caller);
+        Ok(self
+            .store
+            .claimable_tasks(project, &req.claimant, req.now, limit)
+            .await?)
+    }
+
     /// Explicitly extends the caller's lease on a `claimed` task to `now + ttl` (the task's
     /// own TTL, else the server's).
     /// A `planning` task renews too, except while its plan waits on the human: that lease

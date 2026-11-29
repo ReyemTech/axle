@@ -9,10 +9,11 @@ use crate::domain::{
     TokenId,
 };
 use crate::store::{
-    AddProjectsRequest, ClaimAttempt, ClaimRequest, EditRequest, InsertParentRequest, MoveRequest,
-    Moved, ParentInserted, ProjectsAdded, StoreError, StoreResult, TaskFilter, TaskInsert,
-    TaskOrder, TransitionRequest, Transitioned, claim_event, edit_payload, eligible, like_pattern,
-    parent_above_rows, projects_added_note, projects_added_payload,
+    AddProjectsRequest, ClaimAttempt, ClaimRequest, Claimable, Claimant, EditRequest,
+    InsertParentRequest, MoveRequest, Moved, ParentInserted, ProjectsAdded, StoreError,
+    StoreResult, TaskFilter, TaskInsert, TaskOrder, TransitionRequest, Transitioned, claim_event,
+    edit_payload, eligible, like_pattern, parent_above_rows, projects_added_note,
+    projects_added_payload,
 };
 
 use super::SqliteStore;
@@ -165,6 +166,21 @@ macro_rules! eligible {
                   AND (project_id = ? OR EXISTS (SELECT 1 FROM task_projects tp
                                                  WHERE tp.task_id = tasks.id
                                                    AND tp.project_id = ?)), 0)"
+    };
+}
+
+/// The tasks `claim_next_task` picks from: the project's open work and abandoned (expired)
+/// claims the claimant is eligible for. Binds, in order: project, now, then `eligible!`'s
+/// harness, host, home project, home project. `claimable_tasks` lists the same set.
+macro_rules! claimable {
+    () => {
+        concat!(
+            "project_id = ?
+             AND (status = 'open'
+                  OR (status IN ('claimed', 'planning') AND lease_expires_at < ?))
+             AND ",
+            eligible!()
+        )
     };
 }
 
@@ -729,12 +745,8 @@ impl SqliteStore {
         // Same reclaimable set as the claim guard minus same-agent takeover: open work and
         // abandoned (expired) claims. `claim_locked` then applies the full guard.
         let picked: Option<String> = sqlx::query_scalar(concat!(
-            "SELECT id FROM tasks
-              WHERE project_id = ?
-                AND (status = 'open'
-                     OR (status IN ('claimed', 'planning') AND lease_expires_at < ?))
-                AND ",
-            eligible!(),
+            "SELECT id FROM tasks WHERE ",
+            claimable!(),
             " ORDER BY created_at, id LIMIT 1"
         ))
         .bind(project.to_string())
@@ -751,6 +763,46 @@ impl SqliteStore {
         };
         tx.commit().await?;
         Ok(claimed)
+    }
+
+    pub(super) async fn claimable_tasks(
+        &self,
+        project: ProjectId,
+        claimant: &Claimant,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> StoreResult<Claimable> {
+        let mut conn = self.pool.acquire().await?;
+        let project = live_project(&mut conn, project).await?;
+        let home = match claimant.project {
+            Some(p) => Some(live_project(&mut conn, p).await?.to_string()),
+            None => None,
+        };
+        // One statement, so the total and the page agree.
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            task_cols!(),
+            ", COUNT(*) OVER () AS claimable_total FROM tasks WHERE ",
+            claimable!(),
+            " ORDER BY created_at, id LIMIT ?"
+        ))
+        .bind(project.to_string())
+        .bind(ts::enc(now))
+        .bind(&claimant.harness)
+        .bind(&claimant.host)
+        .bind(&home)
+        .bind(&home)
+        .bind(i64::from(limit))
+        .fetch_all(&mut *conn)
+        .await?;
+        let total = match rows.first() {
+            Some(r) => u64::try_from(r.try_get::<i64, _>("claimable_total")?).unwrap_or(0),
+            None => 0,
+        };
+        Ok(Claimable {
+            tasks: rows.iter().map(task_from).collect::<StoreResult<_>>()?,
+            total,
+        })
     }
 
     pub(super) async fn transition_task(

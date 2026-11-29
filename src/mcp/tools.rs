@@ -32,6 +32,8 @@ use crate::store::{DoneFilter, TaskFilter};
 /// Page size for inbox and search results when none is asked for, and the most allowed.
 const PAGE: u32 = 20;
 const PAGE_MAX: u32 = 100;
+/// How many claimable tasks `fetch_inbox` lists (it also gives the total).
+const AVAILABLE_TASKS: u32 = 5;
 /// Sessions shown per agent in `agent_list` (most recent first).
 const SESSIONS_PER_AGENT: usize = 10;
 
@@ -471,7 +473,9 @@ impl AxleMcp {
     #[tool(description = described!(
         "Your unacknowledged messages, oldest first; they come back until you ack them. \
          Agent mail is acked once for all your sessions. Messages you sent yourself are not \
-         shown, not even to your own other sessions."
+         shown, not even to your own other sessions. Also lists `available_tasks`: the oldest \
+         open tasks in your home project you could claim (`task_claim`; nothing is claimed \
+         for you), with `available_total`. Left out when `task` is set."
     ))]
     async fn fetch_inbox(
         &self,
@@ -926,7 +930,33 @@ impl AxleMcp {
         for item in &items {
             out.push(labels.message(&item.message).await?);
         }
-        Ok(json!({ "messages": out }))
+        let mut reply = json!({ "messages": out });
+        // Reading one thread is not the moment to offer new work.
+        if p.task.is_none() {
+            let available = match &me.project {
+                Some(home) => {
+                    self.state
+                        .tasks
+                        .claimable(me, home.id, AVAILABLE_TASKS)
+                        .await?
+                }
+                None => crate::store::Claimable::default(),
+            };
+            let mut tasks = Vec::with_capacity(available.tasks.len());
+            for t in &available.tasks {
+                tasks.push(json!({
+                    "id": t.id,
+                    "short_id": short_id(t.id),
+                    "title": labels.task_title(t).await?,
+                    "created_at": timestamp(t.created_at),
+                    "requires_plan": t.requires_plan,
+                    "parent": t.parent_id,
+                }));
+            }
+            reply["available_tasks"] = json!(tasks);
+            reply["available_total"] = json!(available.total);
+        }
+        Ok(reply)
     }
 
     async fn ack_impl(&self, me: &Resolved, p: AckParams) -> ToolResult {
