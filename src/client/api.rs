@@ -136,28 +136,40 @@ impl Api {
         }
     }
 
-    /// Redeems a one-time code; the token.
-    pub async fn enroll(&self, code: &str, host: &str) -> Result<String, ClientError> {
-        let res = self
-            .send(
-                self.client
-                    .post(self.url("/v1/enroll"))
-                    .json(&json!({ "code": code, "host": host })),
-            )
-            .await?;
-        let body = ok_body(res).await?;
+    /// Redeems a one-time code; the token. `current` is this machine's existing token, if
+    /// any, so its own use of `host` does not count as a clash.
+    pub async fn enroll(
+        &self,
+        code: &str,
+        host: &str,
+        current: Option<&str>,
+    ) -> Result<String, ClientError> {
+        let mut req = self
+            .client
+            .post(self.url("/v1/enroll"))
+            .json(&json!({ "code": code, "host": host }));
+        if let Some(t) = current {
+            req = req.bearer_auth(t);
+        }
+        let res = self.send(req).await?;
+        let body = host_checked(res).await?;
         token_of(&body)
     }
 
-    pub async fn login_start(&self, host: &str) -> Result<DeviceStartReply, ClientError> {
-        let res = self
-            .send(
-                self.client
-                    .post(self.url("/v1/login/start"))
-                    .json(&json!({ "host": host })),
-            )
-            .await?;
-        let body = ok_body(res).await?;
+    pub async fn login_start(
+        &self,
+        host: &str,
+        current: Option<&str>,
+    ) -> Result<DeviceStartReply, ClientError> {
+        let mut req = self
+            .client
+            .post(self.url("/v1/login/start"))
+            .json(&json!({ "host": host }));
+        if let Some(t) = current {
+            req = req.bearer_auth(t);
+        }
+        let res = self.send(req).await?;
+        let body = host_checked(res).await?;
         serde_json::from_value(body)
             .map_err(|_| ClientError::Server("malformed login/start reply".into()))
     }
@@ -235,6 +247,25 @@ impl Api {
 
 async fn body_json(res: reqwest::Response) -> Value {
     res.json().await.unwrap_or(Value::Null)
+}
+
+/// As `ok_body`, but a refused machine name (`host_taken`, `invalid_host`) is
+/// `ClientError::HostTaken` with the server's explanation.
+async fn host_checked(res: reqwest::Response) -> Result<Value, ClientError> {
+    let status = res.status();
+    let body = body_json(res).await;
+    if status.is_success() {
+        return Ok(body);
+    }
+    let error = error_text(&body, status);
+    if error == "host_taken" || error == "invalid_host" {
+        let detail = body
+            .get("detail")
+            .and_then(Value::as_str)
+            .unwrap_or("the server refused this machine name");
+        return Err(ClientError::HostTaken(detail.to_string()));
+    }
+    Err(ClientError::Server(error))
 }
 
 /// The JSON body of a success reply; the server's `error` text otherwise.

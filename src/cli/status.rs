@@ -8,8 +8,9 @@ use std::process::ExitCode;
 
 use super::install::{InstallEnv, display_name, redact};
 use crate::bridge::session_file::SessionInfo;
+use crate::bridge::{default_hostname, is_generic_host};
 use crate::client::{
-    Api, AxlDir, ClientConfig, ClientError, load_config, read_token,
+    Api, AxlDir, ClientConfig, ClientError, load_config, read_token, resolve_host,
     resolve_server_url_with_warning, usage_off,
 };
 use crate::daemon::ServiceState;
@@ -56,6 +57,27 @@ impl StatusReport {
         }
         redact(&out)
     }
+}
+
+/// This machine's name and where it comes from, with a rename suggestion (not a failure)
+/// when the name is one many machines share.
+fn host_line(dir: &AxlDir) -> StatusLine {
+    let env_host = std::env::var("AXL_HOST").ok();
+    let (host, source) = resolve_host(env_host.as_deref(), Some(dir));
+    let mut value = format!("{host} ({})", source.describe());
+    if is_generic_host(&host) {
+        let better = default_hostname();
+        let example = if is_generic_host(&better) {
+            "office-mac".to_string()
+        } else {
+            better
+        };
+        value.push_str(&format!(
+            "; a generic name another machine may share (two machines with one name are one \
+             agent): rename with `axl host rename {example}`"
+        ));
+    }
+    line("host", value, None)
 }
 
 fn line(label: &str, value: impl Into<String>, fix: Option<String>) -> StatusLine {
@@ -107,6 +129,7 @@ pub async fn status_with(
         ));
     }
     lines.push(line("server", url.clone(), None));
+    lines.push(host_line(&dir));
     let service = service_line(env);
     let stopped = service.as_ref().is_some_and(|l| l.fix.is_some());
     let token = read_token(env_token, &dir);

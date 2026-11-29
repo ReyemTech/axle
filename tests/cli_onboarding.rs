@@ -11,7 +11,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axle::bridge::short_hostname;
+use axle::bridge::default_hostname;
 use axle::cli::{
     HarnessRow, InstallArgs, InstallEnv, InstallReport, LoginArgs, LoginHooks, Outcome, Prompt,
     StatusReport, UninstallArgs, install, login, status, uninstall,
@@ -225,6 +225,7 @@ fn args() -> InstallArgs {
         yes: true,
         force: false,
         port: None,
+        host: None,
     }
 }
 
@@ -301,6 +302,7 @@ async fn connect(home: &TempHome, srv: &Server) {
             code: Some(issued.code),
             no_browser: true,
             force: false,
+            ..LoginArgs::default()
         },
         &mut Vec::new(),
     )
@@ -741,7 +743,9 @@ async fn no_server_non_interactive_goes_local() {
     let token = std::fs::read_to_string(dir.token_path()).unwrap();
     assert!(!out.contains(token.trim()), "token leaked: {out}");
     let who = Api::new(&url).whoami(token.trim()).await.unwrap();
-    assert_eq!(who.label, format!("{} (local)", short_hostname()));
+    // A fresh machine gets the better default name, and it is saved.
+    assert_eq!(who.label, format!("{} (local)", default_hostname()));
+    assert_eq!(cfg.host.as_deref(), Some(default_hostname().as_str()));
     assert_eq!(
         row(&report, Harness::ClaudeCode).outcome,
         Outcome::Configured
@@ -817,7 +821,9 @@ async fn interactive_prompt_server_branch_runs_device_login() {
         "{asked:?}"
     );
     assert!(asked[0].contains("This machine") && asked[0].contains("A server"));
-    assert_eq!(asked.len(), 2, "{asked:?}");
+    // The server URL, then the machine's name (suggested, editable).
+    assert_eq!(asked.len(), 3, "{asked:?}");
+    assert!(asked[2].starts_with("Name this machine ["), "{asked:?}");
     assert_eq!(
         opened.lock().unwrap().as_slice(),
         [format!("{}/ui/connect", srv.base)]

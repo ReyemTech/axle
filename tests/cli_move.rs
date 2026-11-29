@@ -135,6 +135,7 @@ async fn moves_server_to_server_and_repoints_this_machine() {
     save_config(
         &dir,
         &ClientConfig {
+            host: None,
             server_url: Some(src.url.clone()),
             port: None,
             usage: None,
@@ -190,6 +191,7 @@ async fn moves_from_local_with_an_owner_grant_and_stops_it() {
     save_config(
         &dir,
         &ClientConfig {
+            host: None,
             server_url: None,
             port: Some(src.port),
             usage: None,

@@ -4,11 +4,17 @@ use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::bridge::short_hostname;
+use super::install::Prompt;
+use crate::bridge::{default_hostname, sanitize_label, short_hostname};
 use crate::client::{
-    Api, AxlDir, ClientConfig, ClientError, PollStatus, load_config, read_token, remove_token,
-    resolve_server_url, resolve_server_url_with_warning, save_config, write_token,
+    Api, AxlDir, ClientConfig, ClientError, HostSource, PollStatus, load_config, read_token,
+    remove_token, resolve_host, resolve_server_url, resolve_server_url_with_warning, save_config,
+    write_token,
 };
+use crate::mcp::UNKNOWN;
+
+/// How many names a person may try before login gives up.
+const HOST_ATTEMPTS: usize = 5;
 
 /// Added to the poll interval each time the server says `slow_down` (RFC 8628).
 const SLOW_DOWN_STEP: Duration = Duration::from_secs(5);
@@ -37,11 +43,16 @@ fn clamp_expires(secs: u64) -> Duration {
 /// Consecutive transport failures tolerated while polling.
 const POLL_FAILURES: u32 = 5;
 
+#[derive(Default)]
 pub struct LoginArgs {
     pub url: Option<String>,
     pub code: Option<String>,
     pub no_browser: bool,
     pub force: bool,
+    /// This machine's name (`--host`); otherwise the suggestion, which a person may edit.
+    pub host: Option<String>,
+    /// Take the suggested name without asking (`--yes`).
+    pub yes: bool,
 }
 
 #[derive(Debug)]
@@ -137,11 +148,63 @@ pub(crate) fn token_probe_url(current: &str, new: &str) -> Option<reqwest::Url> 
     allowed.then_some(target)
 }
 
+/// The name login suggests for this machine (`--host` aside): `AXL_HOST` or the configured
+/// `host`; else, on a machine that already has a token (an install from before machine
+/// names), the system host name it has used so far, so its agents keep their identity; else
+/// the better default (`default_hostname`).
+pub fn suggested_host(dir: &AxlDir, env_host: Option<&str>) -> String {
+    match resolve_host(env_host, Some(dir)) {
+        (h, HostSource::Env | HostSource::Config) => h,
+        (_, HostSource::System) if read_token(None, dir).is_ok() => {
+            sanitize_label(&short_hostname())
+        }
+        _ => default_hostname(),
+    }
+}
+
+/// A name as typed, or `None` when it cannot be one.
+fn typed_host(raw: &str) -> Option<String> {
+    let h = sanitize_label(raw);
+    (!raw.trim().is_empty() && h != UNKNOWN).then_some(h)
+}
+
+/// Asks for this machine's name, offering `suggested`; empty takes it.
+pub(crate) fn ask_host(
+    prompt: &dyn Prompt,
+    question: &str,
+    suggested: &str,
+) -> Result<String, ClientError> {
+    loop {
+        let answer = prompt
+            .ask(&format!("{question} [{suggested}]:"))
+            .map_err(ClientError::Io)?;
+        if answer.trim().is_empty() {
+            return Ok(suggested.to_string());
+        }
+        if let Some(h) = typed_host(&answer) {
+            return Ok(h);
+        }
+    }
+}
+
 pub async fn login_with(
     home: &Path,
     args: LoginArgs,
     out: &mut dyn Write,
     hooks: LoginHooks,
+) -> Result<LoginOutcome, ClientError> {
+    login_with_prompt(home, args, out, hooks, None).await
+}
+
+/// `login_with`, asking on `prompt` (an interactive terminal) for the machine name, and for
+/// another one when the server says another machine already uses it. Without a prompt, or
+/// with `--yes`, the suggested name (or `--host`) is used and a clash is an error.
+pub async fn login_with_prompt(
+    home: &Path,
+    args: LoginArgs,
+    out: &mut dyn Write,
+    hooks: LoginHooks,
+    prompt: Option<&dyn Prompt>,
 ) -> Result<LoginOutcome, ClientError> {
     let dir = AxlDir::new(home);
     let url = match &args.url {
@@ -166,13 +229,13 @@ pub async fn login_with(
             dir.config_path().display()
         ))
     })?;
-    let host = short_hostname();
     let api = Api::new(&url);
     api.readyz().await?;
 
     // Switching servers with a saved token and no code: the token may already work there
     // (`axl move` carries token hashes). Ask the new server first; keep the token and only
     // repoint when it accepts it, otherwise log in as usual.
+    let env_host = std::env::var("AXL_HOST").ok();
     if args.code.is_none()
         && let Ok(saved) = read_token(None, &dir)
     {
@@ -184,9 +247,17 @@ pub async fn login_with(
             _ => false,
         };
         if accepted {
+            // The machine keeps its name: `--host`, else the one it has.
+            let host = match &args.host {
+                Some(h) => {
+                    typed_host(h).ok_or_else(|| usage(format!("{h:?} cannot name a machine")))?
+                }
+                None => suggested_host(&dir, env_host.as_deref()),
+            };
             let cfg = ClientConfig {
                 server_url: Some(url.clone()),
                 port: old.port,
+                host: Some(host.clone()),
                 usage: old.usage.clone(),
             };
             save_config(&dir, &cfg)?;
@@ -201,15 +272,58 @@ pub async fn login_with(
         }
     }
 
-    let token = match args.code.as_deref() {
-        Some(code) => api.enroll(code.trim(), &host).await?,
-        None => device_flow(&api, &host, args.no_browser, out, &hooks).await?,
+    // This machine's current token proves a re-login on the same machine, so its own use of
+    // the name is no clash. Only ever sent to the server it belongs to.
+    let (current_url, _) = resolve_server_url_with_warning(None, &dir);
+    let current = read_token(None, &dir).ok().filter(|_| current_url == url);
+    let ask = prompt.filter(|_| !args.yes);
+    let mut host = match &args.host {
+        Some(h) => typed_host(h).ok_or_else(|| usage(format!("{h:?} cannot name a machine")))?,
+        None => {
+            let suggested = suggested_host(&dir, env_host.as_deref());
+            match ask {
+                Some(p) => ask_host(p, "Name this machine", &suggested)?,
+                None => suggested,
+            }
+        }
+    };
+    let mut attempts = 0;
+    let token = loop {
+        attempts += 1;
+        let got = match args.code.as_deref() {
+            Some(code) => api.enroll(code.trim(), &host, current.as_deref()).await,
+            None => {
+                device_flow(
+                    &api,
+                    &host,
+                    current.as_deref(),
+                    args.no_browser,
+                    out,
+                    &hooks,
+                )
+                .await
+            }
+        };
+        match got {
+            Ok(token) => break token,
+            Err(ClientError::HostTaken(why)) => match ask {
+                Some(p) if attempts < HOST_ATTEMPTS => {
+                    let _ = writeln!(out, "{why}");
+                    host = ask_host(p, "Another name for this machine", &format!("{host}-2"))?;
+                }
+                _ => {
+                    return Err(usage(format!("{why}. Run again with --host <name>.")));
+                }
+            },
+            Err(e) => return Err(e),
+        }
     };
 
     // The URL the user typed is what we saved, not whatever the server advertises.
     let cfg = ClientConfig {
         server_url: Some(url.clone()),
         port: old.port,
+        host: Some(host.clone()),
         usage: old.usage.clone(),
     };
     save_config(&dir, &cfg)?;
@@ -227,11 +341,12 @@ pub async fn login_with(
 async fn device_flow(
     api: &Api,
     host: &str,
+    current: Option<&str>,
     no_browser: bool,
     out: &mut dyn Write,
     hooks: &LoginHooks,
 ) -> Result<String, ClientError> {
-    let start = api.login_start(host).await?;
+    let start = api.login_start(host, current).await?;
     let _ = writeln!(
         out,
         "To connect this machine, open {} and enter the code {}",

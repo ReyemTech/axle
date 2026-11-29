@@ -11,11 +11,13 @@ use std::time::{Duration, Instant};
 
 use time::OffsetDateTime;
 
-use super::login::{LoginArgs, LoginHooks, login_with, normalise_url};
-use crate::bridge::short_hostname;
+use super::login::{
+    LoginArgs, LoginHooks, ask_host, login_with_prompt, normalise_url, suggested_host,
+};
+use crate::bridge::sanitize_label;
 use crate::client::{
-    Api, AxlDir, ClientError, load_config, read_token, resolve_server_url_with_warning,
-    save_config, write_token,
+    Api, AxlDir, ClientError, load_config, read_token, resolve_host,
+    resolve_server_url_with_warning, save_config, write_token,
 };
 use crate::clock::{Clock, SystemClock};
 use crate::daemon::{DEFAULT_PORT, NoServiceManager, ServiceControl, UnitSpec, install_unit};
@@ -99,6 +101,8 @@ pub struct InstallArgs {
     pub force: bool,
     /// Port for the local service (implies local mode).
     pub port: Option<u16>,
+    /// This machine's name (`--host`); otherwise the suggested one, which a person may edit.
+    pub host: Option<String>,
 }
 
 /// Builds the service manager on demand, so runs that never need local mode never probe
@@ -197,6 +201,16 @@ pub async fn install(
     })?;
 
     let server_warning = ensure_server(env, &dir, &args).await?;
+    if let Some(wanted) = args.host.as_deref().map(sanitize_label) {
+        let (named, _) = resolve_host(std::env::var("AXL_HOST").ok().as_deref(), Some(&dir));
+        if named != wanted && !args.dry_run {
+            let _ = writeln!(
+                env.out,
+                "This machine is already connected as {named}; run `axl host rename {wanted}` \
+                 to rename it."
+            );
+        }
+    }
 
     let axl = axl_path(&env.current_exe, env.path_env.as_deref());
     let rows = configure_harnesses(env, &dir, &axl, &args, &mut manifest)?;
@@ -214,9 +228,7 @@ async fn ensure_server(
     args: &InstallArgs,
 ) -> Result<Option<String>, ClientError> {
     if args.local || args.port.is_some() {
-        return local_mode(env, dir, args.dry_run, args.port)
-            .await
-            .map(|()| None);
+        return local_mode(env, dir, args, args.port).await.map(|()| None);
     }
     let has_token = read_token(None, dir).is_ok();
     let configured_url = load_config(dir)?.server_url;
@@ -253,7 +265,7 @@ async fn ensure_server(
                 }
                 Err(_) => {}
             }
-            return log_in(env, url, args.code.clone(), args.dry_run, false)
+            return log_in(env, url, args.code.clone(), args, false)
                 .await
                 .map(|()| None);
         }
@@ -285,7 +297,7 @@ async fn ensure_server(
                 )));
             }
         }
-        return log_in(env, url, args.code.clone(), args.dry_run, force)
+        return log_in(env, url, args.code.clone(), args, force)
             .await
             .map(|()| None);
     }
@@ -314,14 +326,10 @@ async fn ensure_server(
                 .ask("Server URL (for example https://axle.example.com):")
                 .map_err(ClientError::Io)?;
             let url = normalise_url(&raw)?;
-            return log_in(env, url, None, args.dry_run, false)
-                .await
-                .map(|()| None);
+            return log_in(env, url, None, args, false).await.map(|()| None);
         }
     }
-    local_mode(env, dir, args.dry_run, None)
-        .await
-        .map(|()| None)
+    local_mode(env, dir, args, None).await.map(|()| None)
 }
 
 async fn check_server(url: &str) -> Option<String> {
@@ -337,27 +345,48 @@ async fn log_in(
     env: &mut InstallEnv<'_>,
     url: String,
     code: Option<String>,
-    dry_run: bool,
+    args: &InstallArgs,
     force: bool,
 ) -> Result<(), ClientError> {
-    if dry_run {
+    if args.dry_run {
         let _ = writeln!(env.out, "would log in to {url}");
         return Ok(());
     }
     let hooks = std::mem::take(&mut env.login_hooks);
-    login_with(
+    let prompt = env.interactive.then_some(env.prompt);
+    login_with_prompt(
         &env.home,
         LoginArgs {
             url: Some(url),
             code,
             no_browser: false,
             force,
+            host: args.host.clone(),
+            yes: args.yes,
         },
         env.out,
         hooks,
+        prompt,
     )
     .await
     .map(|_| ())
+}
+
+/// The name local mode gives this machine: `--host`, else the suggestion, asked about on an
+/// interactive terminal unless `--yes`.
+fn local_host(
+    env: &InstallEnv<'_>,
+    dir: &AxlDir,
+    args: &InstallArgs,
+) -> Result<String, ClientError> {
+    if let Some(h) = &args.host {
+        return Ok(sanitize_label(h));
+    }
+    let suggested = suggested_host(dir, std::env::var("AXL_HOST").ok().as_deref());
+    if env.interactive && !args.yes {
+        return ask_host(env.prompt, "Name this machine", &suggested);
+    }
+    Ok(suggested)
 }
 
 /// Installs the background service, waits for it, and connects this machine to it with a
@@ -365,9 +394,10 @@ async fn log_in(
 async fn local_mode(
     env: &mut InstallEnv<'_>,
     dir: &AxlDir,
-    dry_run: bool,
+    args: &InstallArgs,
     port: Option<u16>,
 ) -> Result<(), ClientError> {
+    let dry_run = args.dry_run;
     let cfg = load_config(dir)?;
     let port = port.or(cfg.port).unwrap_or(DEFAULT_PORT);
     let url = format!("http://127.0.0.1:{port}");
@@ -410,7 +440,7 @@ async fn local_mode(
             }
         }
     }
-    let host = short_hostname();
+    let host = local_host(env, dir, args)?;
     let db = format!("sqlite://{}", dir.db_path().display());
     let store: Arc<dyn Store> = Arc::new(SqliteStore::connect(&db).await.map_err(|e| {
         usage(format!(
@@ -427,6 +457,7 @@ async fn local_mode(
     // Load, modify, save: the port install_unit recorded stays.
     let mut cfg = load_config(dir)?;
     cfg.server_url = Some(url.clone());
+    cfg.host = Some(host.clone());
     save_config(dir, &cfg)?;
     let _ = writeln!(env.out, "Connected to {url} as {host}");
     Ok(())
