@@ -79,6 +79,28 @@ for a stateless client, from the token and the other headers, so the client keep
 session per agent and token. Direct clients get presence from their tool calls but no
 hooks.
 
+## Moving data: `/v1/admin/*`
+
+The routes `axl move` uses ([moving to another server](cli.md#moving-to-another-server)).
+They never accept an agent token (403 `owner required: an agent token cannot export or
+import…`). A request is the owner's when it carries `X-Axl-Admin-Secret: <AXL_ADMIN_SECRET>`
+(only when the secret is set) or `Authorization: Bearer axlo_…`, an owner grant. Responses
+are `Cache-Control: no-store`.
+
+| Route | What it does |
+|---|---|
+| `POST /v1/admin/grant/start` `{"host"}` | No auth, per-IP limited like enrollment. Returns `device_code`, `user_code`, `verify_url` (`/ui/move-grant`), `interval`, `expires_in` (600). |
+| `POST /v1/admin/grant/poll` `{"device_code"}` | `{"grant":"axlo_…"}` once the owner approved at `verify_url` (handed out once, valid one hour); otherwise 400 `authorization_pending`, `denied` or `expired`. |
+| `GET /v1/admin/info` | `axle_version`, `format_version`, `backend`, `migrations`, `counts` per table, `empty`, and `blocking` (the tables that make it not empty). |
+| `GET /v1/admin/export` | The whole server as `application/x-ndjson`, streamed from one snapshot. |
+| `POST /v1/admin/import` | Loads an export into an empty server in one transaction: 200 `{"imported":{table: n}}`; 409 `not_empty`, `version_mismatch` or `conflict` (a row clashes on a key; the table and key are named); 400 `invalid_archive` (malformed or truncated). On any error nothing is written. |
+
+The archive is newline-delimited JSON: a `manifest` line (format version, Axle version,
+migration versions, record counts, `created_at`, the source's highest outbox seq,
+`token_hashes_included` and the tables left out), one `row` line per record
+(`{"type":"row","table":"tasks","row":{…}}`) in dependency order, and an `end` line with
+the row total. See `docs/superpowers/specs/2026-11-29-move-design.md` for the format.
+
 ## Enrollment and install
 
 These endpoints need no token. `/v1/enroll` and `/v1/login/*` share a limit of 10 requests

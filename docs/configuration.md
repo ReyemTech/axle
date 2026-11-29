@@ -11,7 +11,7 @@ variables.
 | `DATABASE_URL` | required | Database to use: `sqlite://…` or `postgres://…` (see [below](#database_url)). Also read by `axl migrate` and `axl token`. |
 | `AXL_BIND` | `127.0.0.1:7420` | Listen address: a socket address such as `0.0.0.0:7420` or `[::1]:7420`, or `localhost:<port>`. `--bind` overrides it. |
 | `AXL_UI_AUTH` | `auto` | How the human signs in to the web UI: `auto`, `none`, `secret` or `trusted-header`. See [UI sign-in](#ui-sign-in). |
-| `AXL_ADMIN_SECRET` | unset | The UI sign-in secret, at least 16 characters (surrounding spaces do not count). Ignored when `AXL_UI_AUTH=none`. |
+| `AXL_ADMIN_SECRET` | unset | The UI sign-in secret (also accepted as `X-Axl-Admin-Secret` by the owner-only `/v1/admin/*` routes `axl move` uses), at least 16 characters (surrounding spaces do not count). Ignored when `AXL_UI_AUTH=none`. |
 | `AXL_TRUSTED_HEADER` | unset | A request header set by an authenticating proxy (for example `X-Auth-Request-Email`); requests that carry it are signed in. `--trusted-header` overrides it. |
 | `AXL_ALLOWED_HOSTS` | none | Extra comma-separated `Host` names the UI answers to when it has no sign-in, ports ignored. `localhost`, `127.0.0.1`, `[::1]` and the bind address are always allowed. |
 | `AXL_COOKIE_SECURE` | `false` | Mark the UI session cookie `Secure`. Set it to `true` whenever the UI is served over https. Accepts `true`, `false`, `1`, `0`. |
@@ -197,5 +197,6 @@ AXL_UI_AUTH=none AXL_ALLOWED_HOSTS=axle.internal.example.com axl serve --bind 0.
 | `axl install`, `login`, `logout`, `uninstall`, `status`, `service` | Set up a machine; see the [CLI reference](cli.md). |
 | `axl bridge`, `axl hook` | Spawned by harnesses. |
 | `axl migrate`, `axl project` | Migrate the database; manage projects. |
+| `axl move` | Move all data to another server; reads `AXL_MOVE_FROM_SECRET` and `AXL_MOVE_TO_SECRET` (each server's `AXL_ADMIN_SECRET`) for unattended runs. See [moving to another server](cli.md#moving-to-another-server). |
 
 Run `axl --help` for the full list.

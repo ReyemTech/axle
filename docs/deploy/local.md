@@ -75,6 +75,20 @@ Other machines then set `AXL_SERVER_URL=http://100.64.0.10:7420` and use their o
 For anything longer-lived, prefer [Docker](docker.md) or [Kubernetes](kubernetes.md), and
 read [security](../security.md).
 
+## Moving to a shared server
+
+When one machine is not enough, move the local SQLite data to a Postgres deployment
+([Docker](docker.md#postgres) or [Kubernetes](kubernetes.md#database)) with an empty
+database:
+
+```sh
+axl move --from local --to https://axle.example.com
+```
+
+Every project, task, message, setting and token hash moves in one transaction; the local
+database stays as it was, as a rollback. `axl move --from https://axle.example.com --to local`
+goes the other way. See [moving to another server](../cli.md#moving-to-another-server).
+
 ## Back up
 
 SQLite runs in WAL mode. Back up with the `sqlite3` online backup, which is safe while the

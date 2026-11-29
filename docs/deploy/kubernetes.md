@@ -75,6 +75,19 @@ kubectl create secret generic axle-db -n axle \
   --from-literal=DATABASE_URL='postgres://axle:password@db.example.com:5432/axle'
 ```
 
+### Moving an existing server here
+
+To bring the data of a server you already run (say, the local SQLite one from `axl install`)
+into this deployment, start it with an empty database, then run on the old server's machine:
+
+```sh
+axl move --from local --to https://axle.example.com
+```
+
+It checks both run the same version, copies every record in one transaction, verifies the
+counts and offers to point the machine at the new server. The old server is left untouched
+as a rollback. See [moving to another server](../cli.md#moving-to-another-server).
+
 ## UI sign-in, one example per mode
 
 ### `secret` with your own Secret (GitOps, Pulumi, Argo CD)
