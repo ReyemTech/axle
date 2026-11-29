@@ -46,6 +46,9 @@ fn comments_path(n: i64) -> String {
 fn conversation_path(n: i64) -> String {
     format!("/repos/acme/web/issues/{n}/comments?per_page=100")
 }
+fn finding_path(id: i64) -> String {
+    format!("/repos/acme/web/pulls/comments/{id}")
+}
 
 /// A PR as GitHub returns it; `merged_into` merges it into that base.
 fn pull(n: i64, head_ref: &str, sha: &str, merged_into: Option<&str>) -> Value {
@@ -1427,9 +1430,13 @@ async fn review_rounds_and_findings_are_counted_from_what_is_read() {
         &comments_path(12),
         vec![
             StubResponse::ok(json!([c6.clone(), c5.clone()])),
-            StubResponse::ok(json!([reply, c6, c5])),
+            StubResponse::ok(json!([reply, c6.clone(), c5.clone()])),
         ],
     );
+    // Open findings are read again by id from the second cycle on; both still have a line.
+    f.stub
+        .get(&finding_path(5), vec![StubResponse::ok(c5.clone())]);
+    f.stub.get(&finding_path(6), vec![StubResponse::ok(c6)]);
     f.poller.cycle().await;
     let pr = f.store.task_pr(t.id).await.unwrap().unwrap();
     assert_eq!(
@@ -1455,4 +1462,87 @@ async fn review_rounds_and_findings_are_counted_from_what_is_read() {
     let found = f.store.review_findings(t.id).await.unwrap();
     assert_eq!(found[0].state, FindingState::Answered, "the agent replied");
     assert_eq!(found[1].state, FindingState::Open);
+}
+
+#[tokio::test]
+async fn older_findings_settle_from_their_own_reads_past_a_full_page() {
+    use axle::domain::{FindingState, Severity};
+    let f = fx(&[DeliveryStage::InPr, DeliveryStage::Merged]).await;
+    let t = f.linked(12).await;
+    f.quiet(12, "aa1");
+    let bot = "chatgpt-codex-connector[bot]";
+    let finding = |id: i64, p: &str, line: Option<i64>| {
+        json!({ "id": id, "user": {"login": bot},
+                "body": format!("![{p} Badge](https://img.shields.io/badge/{p}-red) Fix {id}"),
+                "path": "src/a.rs", "line": line, "original_line": 3 })
+    };
+    // Cycle 1 records three findings; by cycle 2 more than a page of newer comments sits on
+    // top, so the list read stops at its first page and none of the three is in it.
+    let newer: Vec<Value> = (1000..1100)
+        .map(|id| json!({ "id": id, "user": {"login": "mario"}, "body": "nit", "path": "src/b.rs", "line": 1 }))
+        .collect();
+    f.stub.get(
+        &comments_path(12),
+        vec![
+            StubResponse::ok(json!([
+                finding(3, "P2", Some(3)),
+                finding(2, "P2", Some(3)),
+                finding(1, "P1", Some(3))
+            ])),
+            StubResponse::ok(json!(newer)),
+        ],
+    );
+    f.poller.cycle().await;
+    let open = |found: &[axle::domain::ReviewFinding]| {
+        found
+            .iter()
+            .map(|x| (x.comment_id, x.severity, x.state))
+            .collect::<Vec<_>>()
+    };
+    let found = f.store.review_findings(t.id).await.unwrap();
+    assert_eq!(found.len(), 3);
+    assert!(found.iter().all(|x| x.state == FindingState::Open));
+
+    // Read by id: 1 is outdated now, 2 still sits on its line, 3 was deleted.
+    f.stub.get(
+        &finding_path(1),
+        vec![StubResponse::ok(finding(1, "P1", None))],
+    );
+    f.stub.get(
+        &finding_path(2),
+        vec![StubResponse::ok(finding(2, "P2", Some(3)))],
+    );
+    f.poller.cycle().await;
+    let found = f.store.review_findings(t.id).await.unwrap();
+    assert_eq!(
+        open(&found),
+        [
+            (1, Severity::P1, FindingState::Outdated),
+            (2, Severity::P2, FindingState::Open),
+            (3, Severity::P2, FindingState::Outdated)
+        ],
+        "only each finding's own fresh read settles it"
+    );
+    assert_eq!(
+        f.store
+            .task_pr(t.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .review_comment_cursor,
+        1099
+    );
+    // The deleted comment's 404 is not lost access to the repo.
+    let health = f.health(&f.project.id.to_string()).await;
+    assert!(
+        health.as_ref().is_none_or(|h| h.state == HealthState::Ok),
+        "{health:?}"
+    );
+    assert!(
+        f.stub
+            .requests()
+            .iter()
+            .any(|r| r.path_and_query == finding_path(2)),
+        "open findings are read again by id"
+    );
 }

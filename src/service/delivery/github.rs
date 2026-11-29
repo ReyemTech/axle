@@ -511,6 +511,66 @@ impl DeliveryService {
         Ok(applied)
     }
 
+    /// Settles stored open findings from their own fresh copies: `fresh` are review comments
+    /// read again by id (outdated once GitHub no longer places one on a line), `gone` the ids
+    /// GitHub no longer has (deleted, settled as outdated). Only findings these reads cover
+    /// move; a finding missing from a partial comment list is never settled for that.
+    /// Reads the PR row again, so the review state and cursors written just before stay.
+    pub async fn apply_finding_reads(
+        &self,
+        task: &Task,
+        fresh: &[ReviewComment],
+        gone: &[i64],
+    ) -> Result<bool, DeliveryError> {
+        let Some(pr) = self.store.task_pr(task.id).await? else {
+            return Ok(false);
+        };
+        let Some(number) = pr.number else {
+            return Ok(false);
+        };
+        let open: Vec<i64> = self
+            .store
+            .review_findings(task.id)
+            .await?
+            .iter()
+            .filter(|f| f.state == FindingState::Open)
+            .map(|f| f.comment_id)
+            .collect();
+        let settled: Vec<(i64, FindingState)> = fresh
+            .iter()
+            .filter(|c| c.line.is_none() && c.original_line.is_some())
+            .map(|c| c.id)
+            .chain(gone.iter().copied())
+            .filter(|id| open.contains(id))
+            .map(|id| (id, FindingState::Outdated))
+            .collect();
+        if settled.is_empty() {
+            return Ok(false);
+        }
+        let applied = self
+            .store
+            .record_review(&ReviewWrite {
+                task: task.id,
+                number,
+                review_state: pr.review_state,
+                comment_cursor: pr.review_comment_cursor,
+                review_cursor: pr.review_cursor,
+                rounds: None,
+                repo: pr.repo.clone(),
+                findings: Vec::new(),
+                settled,
+                note: None,
+                now: self.clock.now(),
+            })
+            .await?;
+        if applied {
+            self.notifier()
+                .changed(task, TaskEventKind::CiChanged)
+                .await;
+        }
+        Ok(applied)
+    }
+
     /// After review feedback was posted into `task`'s thread: wakes the owner's session
     /// (`ReviewActivity`, as a human post does), or, when no session holds the task, one idle
     /// session of the owner's agent to read its inbox. The note is Axle's own, outside the

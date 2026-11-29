@@ -250,8 +250,14 @@ installed rules; the server counts and shows what they act on.
   (`![P1 Badge](…)`, P0 to P3) is a finding, kept with its severity, title, file and line.
   It stays open until someone other than its author replies in its thread (answered) or
   GitHub no longer places it on a line of the diff (outdated). GitHub's REST API does not say
-  whether a thread is resolved, so a reply stands in for that; outdated is noticed only for
-  comments among the newest hundred. The task page lists the open findings as **Blocking**
+  whether a thread is resolved, so a reply stands in for that (replies are new comments, so
+  the review comment read sees them). The review comment list is read only back to what was
+  already posted, so each open finding is also read again on its own
+  (`GET /pulls/comments/{id}`, up to five per PR each cycle, the ones checked longest ago
+  first, within the request cap): outdated when that copy has no line, outdated too when it
+  answers `404` (deleted) while the repository otherwise answers. A finding is settled only
+  from its own fresh copy or a reply, never because a partial list leaves it out. The task
+  page lists the open findings as **Blocking**
   (at or above `review.blocking_severity`; P0 always blocks) and **Not blocking**.
 - The server creates no subtasks for findings below the cutoff: filing them as follow-up
   subtasks is the agents' rule.

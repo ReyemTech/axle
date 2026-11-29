@@ -151,8 +151,19 @@ set; where both set a key, B's value wins and A's is dropped. Each move is logge
    - **Open** means not settled. GitHub's REST API does not expose thread resolution, so a
      finding is **answered** once someone other than its author replies in its thread (the
      install rules have agents reply with the fixing commit), and **outdated** once a read
-     shows it with `line` null and `original_line` set. Only open findings move; only the
-     comments a read returns are checked, so outdated is noticed for the newest hundred.
+     shows it with `line` null and `original_line` set. Only open findings move.
+   - **Ruling: findings settle only from complete data** (Codex review on #39). The review
+     comment list is read newest first only back to `review_comment_cursor`, so it is a
+     partial snapshot (more than 100 comments, or a cursor advanced before step 3) and is
+     never used to judge a finding it leaves out. Each stored open finding is read again by
+     id (`GET /pulls/comments/{id}`, `WorkKind::Finding`), at most five per PR per cycle,
+     least recently checked first, under the cycle's request cap and always unconditional
+     (no ETag is kept). Its fresh copy settles it as outdated when it has no line; a `404`
+     settles it as outdated (deleted) only when the repo answered another request that
+     cycle, so lost access never settles anything (and a `404` here never marks the repo
+     unreachable). Answered still comes from replies, which are new comments the cursor read
+     always sees. The settle write re-reads the PR row so it never rolls back the review
+     state or cursors written in the same cycle.
    - **Blocking** is `severity <= review.blocking_severity` (P0 is most severe and always
      blocks; the setting stays P1 to P3). The task page lists open findings as Blocking and
      Not blocking and counts the settled ones; the status line adds "N of M review rounds"

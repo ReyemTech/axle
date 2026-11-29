@@ -28,7 +28,7 @@ use super::budget::{Backoff, WorkItem, WorkKind, cycle_cap, plan};
 use super::client::{Fetched, GhError, GithubClient};
 use crate::clock::Clock;
 use crate::delivery::links::RepoRef;
-use crate::domain::{HealthState, PrState, ProjectId, TaskId};
+use crate::domain::{FindingState, HealthState, PrState, ProjectId, TaskId};
 use crate::http::{AppState, Shutdown};
 use crate::service::delivery::DeliveryService;
 use crate::service::delivery::github::{CandidatePr, ci_state};
@@ -390,7 +390,15 @@ impl Poller {
             });
         }
         // Phase 2's work as it stands now; phase 2 rebuilds it from what phase 1 writes.
-        items.extend(review_work(&in_flight, &repos, &run.skip, &first));
+        let open = self.open_findings(&in_flight).await;
+        items.extend(review_work(
+            &in_flight,
+            &repos,
+            &run.skip,
+            &first,
+            &open,
+            &st.serviced,
+        ));
         for item in &mut items {
             item.serviced = st.serviced.get(&work_key(item)).copied();
         }
@@ -518,10 +526,18 @@ impl Poller {
     ) {
         let in_flight = self.in_flight().await;
         st.forget_unfilled(&in_flight);
-        let mut batch: Vec<WorkItem> = review_work(&in_flight, repos, &run.skip, &|_: &str, at| at)
-            .into_iter()
-            .filter(|i| chosen.contains(&work_key(i)))
-            .collect();
+        let open = self.open_findings(&in_flight).await;
+        let mut batch: Vec<WorkItem> = review_work(
+            &in_flight,
+            repos,
+            &run.skip,
+            &|_: &str, at| at,
+            &open,
+            &st.serviced,
+        )
+        .into_iter()
+        .filter(|i| chosen.contains(&work_key(i)))
+        .collect();
         // In the plan's order, so work a cycle cut short (a further review page took its
         // room) goes first in the next.
         for item in &mut batch {
@@ -537,6 +553,8 @@ impl Poller {
         );
         let mut checks: HashMap<TaskId, (Got<CheckRuns>, Got<CombinedStatus>)> = HashMap::new();
         let mut reviews: HashMap<TaskId, ReviewReads> = HashMap::new();
+        // Per task: the open findings read again (fresh), and those GitHub no longer has.
+        let mut refreshed: HashMap<TaskId, FindingReads> = HashMap::new();
         for item in batch {
             if run.stopped {
                 return;
@@ -614,6 +632,24 @@ impl Poller {
                         .await;
                     reviews.entry(task).or_default().2 = got;
                 }
+                WorkKind::Finding(id) => {
+                    // Read in full: the answer settles a finding only from its own fresh copy.
+                    let path = finding_path(*id);
+                    st.fresh_next.insert(fresh_key(&item.repo, &path));
+                    match self
+                        .send::<ReviewComment>(st, run, &item.repo, projects, &path, true)
+                        .await
+                    {
+                        Some(Some(Fetched::Fresh { body, .. })) => {
+                            refreshed.entry(task).or_default().fresh.push(body);
+                        }
+                        // A `404` while the repo answers otherwise: the comment was deleted.
+                        Some(None) if run.ok_repos.contains(&key) => {
+                            refreshed.entry(task).or_default().gone.push(*id);
+                        }
+                        _ => {}
+                    }
+                }
                 _ => {}
             }
             // Cut short by the cap (a further review page): it goes first next cycle.
@@ -679,6 +715,17 @@ impl Poller {
                     self.commit(&key, Some(etag)).await;
                 }
             }
+        }
+        // After the reviews: the service re-reads the PR row they may have just moved.
+        for (task, reads) in refreshed {
+            let Some(f) = by_task.get(&task) else {
+                continue;
+            };
+            self.applied(
+                self.delivery
+                    .apply_finding_reads(&f.task, &reads.fresh, &reads.gone)
+                    .await,
+            );
         }
     }
 
@@ -826,6 +873,28 @@ impl Poller {
         }
     }
 
+    /// The stored open findings of each open linked PR in `in_flight`, by task (a read
+    /// failure is logged and reads as none).
+    async fn open_findings(&self, in_flight: &[InFlight]) -> HashMap<TaskId, Vec<i64>> {
+        let mut open = HashMap::new();
+        for f in in_flight.iter().filter(|f| f.pr.state == PrState::Open) {
+            match self.store.review_findings(f.task.id).await {
+                Ok(found) => {
+                    let ids: Vec<i64> = found
+                        .iter()
+                        .filter(|x| x.state == FindingState::Open)
+                        .map(|x| x.comment_id)
+                        .collect();
+                    if !ids.is_empty() {
+                        open.insert(f.task.id, ids);
+                    }
+                }
+                Err(e) => (self.log)(format!("cannot read review findings: {e}")),
+            }
+        }
+        open
+    }
+
     async fn in_flight(&self) -> Vec<InFlight> {
         match self.store.delivery_in_flight().await {
             Ok(v) => v,
@@ -847,6 +916,22 @@ impl Poller {
         projects: &[ProjectId],
         path: &str,
     ) -> Option<Fetched<T>> {
+        self.send(st, run, repo, projects, path, false)
+            .await
+            .flatten()
+    }
+
+    /// `request`, where `missing_ok` reads a `404` as "this one thing is gone" (`Some(None)`)
+    /// rather than as lost access to the repo.
+    async fn send<T: serde::de::DeserializeOwned>(
+        &self,
+        st: &mut PollState,
+        run: &mut Run,
+        repo: &RepoRef,
+        projects: &[ProjectId],
+        path: &str,
+        missing_ok: bool,
+    ) -> Option<Option<Fetched<T>>> {
         if run.left() == 0 {
             run.report.deferred += 1;
             return None;
@@ -864,8 +949,9 @@ impl Poller {
                     run.report.not_modified += 1;
                 }
                 run.ok_repos.insert(repo.to_string());
-                Some(got)
+                Some(Some(got))
             }
+            Err(GhError::NotFound) if missing_ok => Some(None),
             Err(e) => {
                 match self.on_error(st, repo, projects, e).await {
                     Flow::Stop => run.stopped = true,
@@ -1022,6 +1108,25 @@ fn comments_path(n: i64) -> String {
     format!("/pulls/{n}/comments?sort=created&direction=desc&per_page={PAGE}")
 }
 
+/// Open findings read again by id per PR and cycle.
+const FINDING_CHECKS: usize = 5;
+
+fn finding_path(id: i64) -> String {
+    format!("/pulls/comments/{id}")
+}
+
+fn finding_key(repo: &RepoRef, id: i64) -> String {
+    format!("finding {repo} {id}")
+}
+
+/// What the by-id reads of a PR's open findings returned.
+#[derive(Default)]
+struct FindingReads {
+    fresh: Vec<ReviewComment>,
+    /// Answered `404`: deleted on GitHub.
+    gone: Vec<i64>,
+}
+
 fn conversation_path(n: i64) -> String {
     format!("/issues/{n}/comments?per_page={PAGE}")
 }
@@ -1058,6 +1163,7 @@ fn work_key(item: &WorkItem) -> String {
         WorkKind::Reviews(n) => format!("reviews {repo}#{n}"),
         WorkKind::ReviewComments(n) => format!("comments {repo}#{n}"),
         WorkKind::Conversation(n) => format!("conversation {repo}#{n}"),
+        WorkKind::Finding(id) => finding_key(repo, *id),
     }
 }
 
@@ -1068,6 +1174,8 @@ fn review_work(
     repos: &BTreeMap<String, RepoWork>,
     skip: &HashSet<String>,
     first: &dyn Fn(&str, OffsetDateTime) -> OffsetDateTime,
+    open_findings: &HashMap<TaskId, Vec<i64>>,
+    serviced: &HashMap<String, OffsetDateTime>,
 ) -> Vec<WorkItem> {
     let mut items = Vec::new();
     for f in in_flight {
@@ -1098,6 +1206,13 @@ fn review_work(
         items.push(item(WorkKind::Reviews(n)));
         items.push(item(WorkKind::ReviewComments(n)));
         items.push(item(WorkKind::Conversation(n)));
+        // The stored open findings, read again by id: at most `FINDING_CHECKS` a PR, those
+        // checked longest ago first.
+        let mut ids: Vec<i64> = open_findings.get(&f.task.id).cloned().unwrap_or_default();
+        ids.sort_by_key(|id| (serviced.get(&finding_key(&repo, *id)).copied(), *id));
+        for id in ids.into_iter().take(FINDING_CHECKS) {
+            items.push(item(WorkKind::Finding(id)));
+        }
     }
     items
 }
