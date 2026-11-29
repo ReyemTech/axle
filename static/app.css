@@ -1257,6 +1257,9 @@ a.chip:hover { text-decoration: underline; }
 .source-banner .banner-label { font-weight: 600; }
 .review-status { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: baseline; }
 .review-status .review-line { font-size: 13px; }
+.review-findings h3 { font-size: 13px; margin: 8px 0 4px; }
+.review-findings .findings { list-style: none; padding: 0; margin: 0; display: grid; gap: 4px; font-size: 13px; }
+.review-findings .findings code { font-size: 12px; }
 .candidates { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; }
 .candidates li { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }
 .notice { color: var(--ok); font-size: 13px; }

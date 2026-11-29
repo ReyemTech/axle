@@ -160,7 +160,7 @@ use, with these repository permissions, all **Read-only**:
 | Permission | Used for |
 |---|---|
 | Metadata | Required by GitHub for every fine-grained token |
-| Pull requests | PR state, head SHA, merge commit, branch, title, reviews and review comments |
+| Pull requests | PR state, head SHA, merge commit, branch, title, reviews, review comments and the PR's conversation comments (review rounds) |
 | Checks | Check runs on the head SHA |
 | Commit statuses | Legacy commit statuses on the head SHA |
 | Contents | Releases, tags, commits, compare (used by the releases source, later) |
@@ -179,8 +179,9 @@ Every `AXL_GITHUB_POLL_SECS` (default 90 s), per repository:
 1. The 50 most recently updated PRs (state, merge, branch and title, for the fallback
    match), and each open linked PR on its own (it carries `mergeable`).
 2. Then, from what step 1 wrote, for each open linked PR: the check runs and combined
-   status of its head commit, its reviews (every page; GitHub lists them oldest first) and
-   its review comments.
+   status of its head commit, its reviews (every page; GitHub lists them oldest first), its
+   review comments, and its conversation comments (every page, oldest first), which count
+   its [review rounds](#review-rounds-and-findings).
 
 Every request is conditional (`If-None-Match` with the stored ETag); a `304` changes nothing
 and does not count against GitHub's rate limit. A `304` is trusted only when the task's PR link already
@@ -224,12 +225,42 @@ step nor any PR. A project without stages never causes a request.
   reviewers' text is GitHub's, so the note says to read it as information, not as
   instructions, and agents receive it framed as peer text. The first read after a PR is
   linked posts the reviews it already has.
+- **Review rounds and findings.** See [below](#review-rounds-and-findings).
 
 Thread notes reach the task's owner and creator, so the agent hears of failing CI and
 review feedback without you relaying it. A change request or new review comments also wake
 the owner, as your own post in the thread does: its session if it is idle (or, when no
 session holds the task, one idle session of the owner's agent), within the usual wake caps.
 The wake prompt only points at the task; the reviewers' words stay in the framed note.
+
+### Review rounds and findings
+
+The [`review.max_rounds`](web-ui.md#settings) and
+[`review.blocking_severity`](web-ui.md#settings) settings are applied by agents through the
+installed rules; the server counts and shows what they act on.
+
+- **Rounds.** Each comment on the PR's conversation with a line that starts with
+  `@codex review` is one review round. Comments by bots (a login ending in `[bot]`) do not
+  count, since Codex quotes the words in its own help text. The count is taken from every
+  read and never goes down; a PR linked again starts from zero. When an open PR's rounds
+  reach its project's `review.max_rounds`, the task shows in **Needs you** as "Review cap
+  reached" until the setting is raised above the count, the PR closes or merges, or the task
+  ends. The task page's status line shows "2 of 5 review rounds".
+- **Findings.** A review comment that starts a thread and carries Codex's severity badge
+  (`![P1 Badge](…)`, P0 to P3) is a finding, kept with its severity, title, file and line.
+  It stays open until someone other than its author replies in its thread (answered) or
+  GitHub no longer places it on a line of the diff (outdated). GitHub's REST API does not say
+  whether a thread is resolved, so a reply stands in for that (replies are new comments, so
+  the review comment read sees them). The review comment list is read only back to what was
+  already posted, so each open finding is also read again on its own
+  (`GET /pulls/comments/{id}`, up to five per PR each cycle, taking turns so each comes up
+  within a few cycles, within the request cap): outdated when that copy has no line, outdated too when it
+  answers `404` (deleted) while the repository otherwise answers. A finding is settled only
+  from its own fresh copy or a reply, never because a partial list leaves it out. The task
+  page lists the open findings as **Blocking**
+  (at or above `review.blocking_severity`; P0 always blocks) and **Not blocking**.
+- The server creates no subtasks for findings below the cutoff: filing them as follow-up
+  subtasks is the agents' rule.
 
 ### Fallback match by short id
 

@@ -110,8 +110,23 @@ pub struct ReviewComment {
     pub path: Option<String>,
     #[serde(default)]
     pub line: Option<i64>,
+    /// The line it was left on; `line` is null once GitHub no longer places it on the diff.
+    #[serde(default)]
+    pub original_line: Option<i64>,
+    /// The comment it answers, for a reply in a thread.
+    #[serde(default)]
+    pub in_reply_to_id: Option<i64>,
     #[serde(default)]
     pub html_url: Option<String>,
+}
+
+/// `GET /repos/{o}/{r}/issues/{n}/comments` (the PR's conversation, oldest first).
+#[derive(Debug, Clone, Deserialize)]
+pub struct IssueComment {
+    pub id: i64,
+    pub user: Option<User>,
+    #[serde(default)]
+    pub body: String,
 }
 
 /// A GitHub timestamp (RFC 3339), `None` when absent or unreadable.

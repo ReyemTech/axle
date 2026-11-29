@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 
-use crate::domain::{Importance, ProjectId};
+use crate::domain::{Importance, ProjectId, Severity};
 
 /// Where a stored setting lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -222,20 +222,21 @@ pub static KEYS: [KeySpec; 14] = [
     KeySpec {
         key: "review.max_rounds",
         label: "Review rounds cap",
-        help: "Most review rounds on one pull request before the task goes to Needs you.",
+        help: "Most review rounds (@codex review requests) on one pull request; at the cap \
+               agents stop asking and the task goes to Needs you.",
         kind: Kind::Int { min: 1, max: 20 },
         per_project: true,
-        enforced: false,
+        enforced: true,
         default: || json!(5),
     },
     KeySpec {
         key: "review.blocking_severity",
         label: "Blocking severity",
-        help: "Review findings at this severity or worse block; the rest become follow-up \
-               subtasks.",
+        help: "Review findings at this severity or worse must be fixed before merge; agents file \
+               the rest as follow-up subtasks.",
         kind: Kind::Choice(SEVERITIES),
         per_project: true,
-        enforced: false,
+        enforced: true,
         default: || json!("P2"),
     },
     KeySpec {
@@ -666,6 +667,20 @@ impl Effective {
             .as_u64()
             .map_or(DEFAULT_AUTO_ACK_DAYS, |n| n as u32);
         (days > 0).then_some(days)
+    }
+
+    /// `review.max_rounds`.
+    pub fn review_max_rounds(&self) -> i64 {
+        self.value("review.max_rounds").as_i64().unwrap_or(5)
+    }
+
+    /// `review.blocking_severity`: findings at it or more severe block a merge.
+    pub fn blocking_severity(&self) -> Severity {
+        self.value("review.blocking_severity")
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .filter(|s| *s != Severity::P0)
+            .unwrap_or(Severity::P2)
     }
 
     /// `needs_you.min_importance`.

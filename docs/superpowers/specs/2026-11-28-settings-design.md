@@ -126,11 +126,61 @@ set; where both set a key, B's value wins and A's is dropped. Each move is logge
      with quick replies still shows whatever its importance.
    - **`work.stall_minutes`** (5–240, default 30) is stored and shown now, not enforced:
      delegation tracking will act on it.
-3. `review.*`, with the delivery poller.
+3. **Done.** `review.*`, with the delivery poller. Both keys are `enforced: true`: the
+   server counts and shows, the agents act through the installed rules. Decisions made
+   while building it:
+   - **A round** is one comment on the PR's conversation (`GET /issues/{n}/comments`, a new
+     poller read per open linked PR, every page) with a line that starts with
+     `@codex review` (any case, not followed by a word character). Bots (`[bot]` logins) do
+     not count: Codex quotes the words in its own help text. The count is recomputed from
+     each read and stored as `task_prs.review_rounds`, which never goes down
+     (`MAX`/`GREATEST`); a relink re-inserts the row, so a new PR starts from zero.
+   - **Review cap reached** is derived on each read of Needs you, not stored: an open task
+     whose open PR has `review_rounds >= review.max_rounds` of the task's project
+     (`Store::reviewed_open_prs` lists the candidates). So it shows once per PR, needs no
+     dismissal, and goes away when the setting is raised above the count, the PR closes or
+     merges, or the task ends. It is not limited to `delivering` tasks: reviews happen while
+     the task is still claimed. No thread note is posted at the cap; the agents' rule is to
+     stop and tell the human.
+   - **Findings** are review comments that start a thread (`in_reply_to_id` null) and carry
+     Codex's badge (`![P1 Badge](…)` or a `badge/P1-` shield URL; P0 to P3, the first one
+     wins), recorded in `review_findings` (by task, repo and PR number, so a relinked task
+     shows only its current PR's) with a title taken from the first line without the badge,
+     HTML and bold markers. Any author's badge counts. A recorded finding is never
+     rewritten.
+   - **Open** means not settled. GitHub's REST API does not expose thread resolution, so a
+     finding is **answered** once someone other than its author replies in its thread (the
+     install rules have agents reply with the fixing commit), and **outdated** once a read
+     shows it with `line` null and `original_line` set. Only open findings move.
+   - **Ruling: findings settle only from complete data** (Codex review on #39). The review
+     comment list is read newest first only back to `review_comment_cursor`, so it is a
+     partial snapshot (more than 100 comments, or a cursor advanced before step 3) and is
+     never used to judge a finding it leaves out. Each stored open finding is read again by
+     id (`GET /pulls/comments/{id}`, `WorkKind::Finding`), at most five per PR per cycle, in
+     a round-robin by comment id that resumes after the last finding read
+     (`PollState::finding_cursor`, kept while the PR has open findings), so ten open
+     findings are all read within two cycles whatever the clock says (Codex re-review on
+     #39: refresh times pruned with the planned batch starved all but the first five), under the cycle's request cap and always unconditional
+     (no ETag is kept). Its fresh copy settles it as outdated when it has no line; a `404`
+     settles it as outdated (deleted) only when the repo answered another request that
+     cycle, so lost access never settles anything (and a `404` here never marks the repo
+     unreachable). Answered still comes from replies, which are new comments the cursor read
+     always sees. The settle write re-reads the PR row so it never rolls back the review
+     state or cursors written in the same cycle.
+   - **Blocking** is `severity <= review.blocking_severity` (P0 is most severe and always
+     blocks; the setting stays P1 to P3). The task page lists open findings as Blocking and
+     Not blocking and counts the settled ones; the status line adds "N of M review rounds"
+     or "review cap reached".
+   - **Ruling: no server-side subtasks.** The server never files follow-up subtasks for
+     findings below the cutoff; that stays an agent rule in `src/install/instructions.md`.
+   - **Instructions.** The install rules now say to read the settings at session start
+     (`whoami.settings` or `settings_get`), to respect `review.max_rounds`,
+     `review.blocking_severity` and `work.max_parallel_builds`, and to post `task_post`
+     milestones only at start, branch push or PR open, blocked and done (a delegation-plan
+     rule, carried here so one change edits the file).
 4. `delivery.allow_ui_merge` and the Merge button.
 
-Also later: the install instructions rule to read settings at session start, and the
-settings in the SessionStart resume block.
+Also later: the settings in the SessionStart resume block.
 
 ## Not included
 

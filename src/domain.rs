@@ -747,6 +747,47 @@ text_enum!(ReviewState {
     ChangesRequested => "changes_requested",
 });
 
+/// A review finding's severity, from the `P0`–`P3` badge Codex puts on a review comment.
+/// `P0` is the most severe; the order is most severe first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Severity {
+    P0,
+    P1,
+    P2,
+    P3,
+}
+
+text_enum!(Severity {
+    P0 => "P0",
+    P1 => "P1",
+    P2 => "P2",
+    P3 => "P3",
+});
+
+impl Severity {
+    /// Whether a finding of this severity blocks a merge under `cutoff`
+    /// (`review.blocking_severity`): at the cutoff or more severe.
+    pub fn blocks(self, cutoff: Severity) -> bool {
+        self <= cutoff
+    }
+}
+
+/// Where a review finding stands. `Answered`: someone other than its author replied in its
+/// thread; `Outdated`: GitHub no longer places it on a line of the diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingState {
+    Open,
+    Answered,
+    Outdated,
+}
+
+text_enum!(FindingState {
+    Open => "open",
+    Answered => "answered",
+    Outdated => "outdated",
+});
+
 /// The health of a GitHub source scope (`token`, or one project's repo access).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -941,6 +982,29 @@ pub struct TaskPr {
     pub review_comment_cursor: i64,
     /// The newest review id already posted to the task's thread.
     pub review_cursor: i64,
+    /// Review rounds requested on the PR: its `@codex review` comments.
+    pub review_rounds: i64,
+}
+
+/// A review comment on a linked PR that carries a severity badge (see `Severity`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewFinding {
+    pub task_id: TaskId,
+    /// `owner/name` and number of the PR it was left on.
+    pub repo: String,
+    pub number: i64,
+    /// GitHub's review comment id.
+    pub comment_id: i64,
+    pub severity: Severity,
+    pub state: FindingState,
+    /// Third-party text: the reviewer's login and the finding's title, capped.
+    pub author: String,
+    pub title: String,
+    pub path: Option<String>,
+    pub line: Option<i64>,
+    pub url: Option<String>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
 }
 
 /// When a task reached a stage.

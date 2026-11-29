@@ -43,6 +43,12 @@ fn reviews_path(n: i64) -> String {
 fn comments_path(n: i64) -> String {
     format!("/repos/acme/web/pulls/{n}/comments?sort=created&direction=desc&per_page=100")
 }
+fn conversation_path(n: i64) -> String {
+    format!("/repos/acme/web/issues/{n}/comments?per_page=100")
+}
+fn finding_path(id: i64) -> String {
+    format!("/repos/acme/web/pulls/comments/{id}")
+}
 
 /// A PR as GitHub returns it; `merged_into` merges it into that base.
 fn pull(n: i64, head_ref: &str, sha: &str, merged_into: Option<&str>) -> Value {
@@ -230,6 +236,8 @@ impl Fx {
             .get(&reviews_path(n), vec![StubResponse::ok(json!([]))]);
         self.stub
             .get(&comments_path(n), vec![StubResponse::ok(json!([]))]);
+        self.stub
+            .get(&conversation_path(n), vec![StubResponse::ok(json!([]))]);
     }
 
     async fn task(&self, t: &Task) -> Task {
@@ -1383,4 +1391,206 @@ async fn candidates_come_back_after_a_restart() {
         .find(|r| r.path_and_query == LIST)
         .expect("the list is read");
     assert_eq!(list.if_none_match, None, "a recheck is unconditional");
+}
+
+#[tokio::test]
+async fn review_rounds_and_findings_are_counted_from_what_is_read() {
+    use axle::domain::{FindingState, Severity};
+    let f = fx(&[DeliveryStage::InPr, DeliveryStage::Merged]).await;
+    let t = f.linked(12).await;
+    f.quiet(12, "aa1");
+    let ask = |id: i64, login: &str, body: &str| json!({ "id": id, "user": {"login": login}, "body": body });
+    let badge = |p: &str| {
+        format!(
+            "**<sub><sub>![{p} Badge](https://img.shields.io/badge/{p}-orange?style=flat)\
+             </sub></sub>  Fix {p}**\n\nDetails."
+        )
+    };
+    let bot = "chatgpt-codex-connector[bot]";
+    let c5 = json!({ "id": 5, "user": {"login": bot}, "body": badge("P1"),
+                     "path": "src/a.rs", "line": 3, "original_line": 3,
+                     "html_url": "https://github.com/acme/web/pull/12#discussion_r5" });
+    let c6 = json!({ "id": 6, "user": {"login": bot}, "body": badge("P3"),
+                     "path": "src/b.rs", "line": 9, "original_line": 9 });
+    let reply = json!({ "id": 8, "user": {"login": "agent"}, "body": "Fixed in abc123",
+                        "path": "src/a.rs", "line": 3, "in_reply_to_id": 5 });
+    let quoted = ask(2, bot, "Try \"@codex review\" again.");
+    f.stub.get(
+        &conversation_path(12),
+        vec![
+            StubResponse::ok(json!([ask(1, "agent", "@codex review"), quoted.clone()])),
+            StubResponse::ok(json!([
+                ask(1, "agent", "@codex review"),
+                quoted,
+                ask(3, "agent", "Fixed both.\n@codex review"),
+            ])),
+        ],
+    );
+    f.stub.get(
+        &comments_path(12),
+        vec![
+            StubResponse::ok(json!([c6.clone(), c5.clone()])),
+            StubResponse::ok(json!([reply, c6.clone(), c5.clone()])),
+        ],
+    );
+    // Open findings are read again by id from the second cycle on; both still have a line.
+    f.stub
+        .get(&finding_path(5), vec![StubResponse::ok(c5.clone())]);
+    f.stub.get(&finding_path(6), vec![StubResponse::ok(c6)]);
+    f.poller.cycle().await;
+    let pr = f.store.task_pr(t.id).await.unwrap().unwrap();
+    assert_eq!(
+        pr.review_rounds, 1,
+        "a bot quoting the words is not a round"
+    );
+    let found = f.store.review_findings(t.id).await.unwrap();
+    assert_eq!(
+        found
+            .iter()
+            .map(|x| (x.comment_id, x.severity, x.state))
+            .collect::<Vec<_>>(),
+        [
+            (5, Severity::P1, FindingState::Open),
+            (6, Severity::P3, FindingState::Open)
+        ]
+    );
+    assert_eq!(found[0].title, "Fix P1");
+
+    f.poller.cycle().await;
+    let pr = f.store.task_pr(t.id).await.unwrap().unwrap();
+    assert_eq!(pr.review_rounds, 2);
+    let found = f.store.review_findings(t.id).await.unwrap();
+    assert_eq!(found[0].state, FindingState::Answered, "the agent replied");
+    assert_eq!(found[1].state, FindingState::Open);
+}
+
+#[tokio::test]
+async fn older_findings_settle_from_their_own_reads_past_a_full_page() {
+    use axle::domain::{FindingState, Severity};
+    let f = fx(&[DeliveryStage::InPr, DeliveryStage::Merged]).await;
+    let t = f.linked(12).await;
+    f.quiet(12, "aa1");
+    let bot = "chatgpt-codex-connector[bot]";
+    let finding = |id: i64, p: &str, line: Option<i64>| {
+        json!({ "id": id, "user": {"login": bot},
+                "body": format!("![{p} Badge](https://img.shields.io/badge/{p}-red) Fix {id}"),
+                "path": "src/a.rs", "line": line, "original_line": 3 })
+    };
+    // Cycle 1 records three findings; by cycle 2 more than a page of newer comments sits on
+    // top, so the list read stops at its first page and none of the three is in it.
+    let newer: Vec<Value> = (1000..1100)
+        .map(|id| json!({ "id": id, "user": {"login": "mario"}, "body": "nit", "path": "src/b.rs", "line": 1 }))
+        .collect();
+    f.stub.get(
+        &comments_path(12),
+        vec![
+            StubResponse::ok(json!([
+                finding(3, "P2", Some(3)),
+                finding(2, "P2", Some(3)),
+                finding(1, "P1", Some(3))
+            ])),
+            StubResponse::ok(json!(newer)),
+        ],
+    );
+    f.poller.cycle().await;
+    let open = |found: &[axle::domain::ReviewFinding]| {
+        found
+            .iter()
+            .map(|x| (x.comment_id, x.severity, x.state))
+            .collect::<Vec<_>>()
+    };
+    let found = f.store.review_findings(t.id).await.unwrap();
+    assert_eq!(found.len(), 3);
+    assert!(found.iter().all(|x| x.state == FindingState::Open));
+
+    // Read by id: 1 is outdated now, 2 still sits on its line, 3 was deleted.
+    f.stub.get(
+        &finding_path(1),
+        vec![StubResponse::ok(finding(1, "P1", None))],
+    );
+    f.stub.get(
+        &finding_path(2),
+        vec![StubResponse::ok(finding(2, "P2", Some(3)))],
+    );
+    f.poller.cycle().await;
+    let found = f.store.review_findings(t.id).await.unwrap();
+    assert_eq!(
+        open(&found),
+        [
+            (1, Severity::P1, FindingState::Outdated),
+            (2, Severity::P2, FindingState::Open),
+            (3, Severity::P2, FindingState::Outdated)
+        ],
+        "only each finding's own fresh read settles it"
+    );
+    assert_eq!(
+        f.store
+            .task_pr(t.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .review_comment_cursor,
+        1099
+    );
+    // The deleted comment's 404 is not lost access to the repo.
+    let health = f.health(&f.project.id.to_string()).await;
+    assert!(
+        health.as_ref().is_none_or(|h| h.state == HealthState::Ok),
+        "{health:?}"
+    );
+    assert!(
+        f.stub
+            .requests()
+            .iter()
+            .any(|r| r.path_and_query == finding_path(2)),
+        "open findings are read again by id"
+    );
+}
+
+#[tokio::test]
+async fn open_findings_are_refreshed_in_turn_without_starving() {
+    let f = fx(&[DeliveryStage::InPr, DeliveryStage::Merged]).await;
+    let t = f.linked(12).await;
+    f.quiet(12, "aa1");
+    let bot = "chatgpt-codex-connector[bot]";
+    let finding = |id: i64| {
+        json!({ "id": id, "user": {"login": bot},
+                "body": format!("![P2 Badge](https://img.shields.io/badge/P2-yellow) Fix {id}"),
+                "path": "src/a.rs", "line": id, "original_line": id })
+    };
+    let all: Vec<Value> = (1..=10).rev().map(finding).collect();
+    f.stub
+        .get(&comments_path(12), vec![StubResponse::ok(json!(all))]);
+    for id in 1..=10 {
+        f.stub
+            .get(&finding_path(id), vec![StubResponse::ok(finding(id))]);
+    }
+    f.poller.cycle().await;
+    assert_eq!(f.store.review_findings(t.id).await.unwrap().len(), 10);
+    let reads = |id: i64| {
+        f.stub
+            .requests()
+            .iter()
+            .filter(|r| r.path_and_query == finding_path(id))
+            .count()
+    };
+    // Five a cycle (the clock does not move, so turns cannot lean on refresh times).
+    f.poller.cycle().await;
+    assert_eq!(
+        (1..=10).map(reads).collect::<Vec<_>>(),
+        [1, 1, 1, 1, 1, 0, 0, 0, 0, 0]
+    );
+    f.poller.cycle().await;
+    assert!(
+        (1..=10).all(|id| reads(id) == 1),
+        "all ten within two cycles: {:?}",
+        (1..=10).map(reads).collect::<Vec<_>>()
+    );
+    f.poller.cycle().await;
+    f.poller.cycle().await;
+    assert_eq!(
+        (1..=10).map(reads).collect::<Vec<_>>(),
+        [2; 10],
+        "four cycles, each finding twice, none starved"
+    );
 }

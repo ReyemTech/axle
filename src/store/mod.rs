@@ -337,9 +337,18 @@ pub trait Store: Send + Sync {
     async fn set_ci(&self, w: &CiWrite) -> StoreResult<Option<CiWritten>>;
     /// Records `w.task`'s PR reviews, in one transaction that locks the task: applies only
     /// while the linked PR is number `w.number` and something moves (the review state
-    /// changes or a cursor grows; cursors never move back), then posts `w.note`. `false`
-    /// (nothing written) otherwise, so the same reviews are never posted twice.
+    /// changes, a cursor or the round count grows, a new finding is recorded or an open one
+    /// settles; cursors and the count never move back, a recorded finding is never
+    /// rewritten), then posts `w.note`. `false` (nothing written) otherwise, so the same
+    /// reviews are never posted twice.
     async fn record_review(&self, w: &ReviewWrite) -> StoreResult<bool>;
+    /// The review findings of `task`'s linked PR (those left on another PR it was linked to
+    /// before are not), oldest first.
+    async fn review_findings(&self, task: TaskId)
+    -> StoreResult<Vec<crate::domain::ReviewFinding>>;
+    /// The open GitHub PRs with at least one review round whose task is not `done` /
+    /// `cancelled`, by task id (for the review cap in Needs you).
+    async fn reviewed_open_prs(&self) -> StoreResult<Vec<TaskPr>>;
     /// Sets a scope's health. An unchanged state keeps `since` and only updates `until`;
     /// `ok` stamps `last_ok_at = now`. Returns whether the state changed (a new scope counts
     /// as changed unless it starts `ok`).

@@ -8,6 +8,9 @@
 //! - a task blocked waiting on the human ("Blocked on you"), with what would unblock it and a
 //!   reply box that posts into the task's thread;
 //! - a task in `review` (awaiting the coordinator or the human), whoever created it;
+//! - a delivering task whose PR fails CI, closed unmerged or merged elsewhere;
+//! - an open task whose open PR reached its project's `review.max_rounds` ("Review cap
+//!   reached", with a link to the PR);
 //! - an unarchived human-due message at or above its project's `needs_you.min_importance`
 //!   (high by default; the owner's setting for mail with no project), or one asking a
 //!   question with quick replies whatever its importance (plans excluded: they have their own
@@ -47,6 +50,8 @@ pub enum Need {
     PrClosedUnmerged,
     /// A delivering task's PR was merged into a branch other than the default.
     MergedElsewhere,
+    /// An open PR reached its project's `review.max_rounds`.
+    ReviewCap,
 }
 
 impl Need {
@@ -60,6 +65,7 @@ impl Need {
             Need::CiFailing => "ci-failing",
             Need::PrClosedUnmerged => "pr-closed",
             Need::MergedElsewhere => "merged-elsewhere",
+            Need::ReviewCap => "review-cap",
         }
     }
 
@@ -73,6 +79,7 @@ impl Need {
             Need::CiFailing => "CI failing",
             Need::PrClosedUnmerged => "PR closed unmerged",
             Need::MergedElsewhere => "Merged elsewhere",
+            Need::ReviewCap => "Review cap reached",
         }
     }
 }
@@ -112,6 +119,8 @@ pub struct NeedCard {
     /// version the decision applies to.
     pub request_head: Option<String>,
     pub request_version: Option<i64>,
+    /// For review-cap cards: the PR.
+    pub pr_url: Option<String>,
 }
 
 /// Characters of a request's title shown on its card.
@@ -215,6 +224,7 @@ pub(super) async fn needs_you(
             reply_task: None,
             request_head: Some(head),
             request_version: Some(t.version),
+            pr_url: None,
         });
     }
 
@@ -266,6 +276,7 @@ pub(super) async fn needs_you(
             reply_task: None,
             request_head: None,
             request_version: None,
+            pr_url: None,
         });
     }
 
@@ -305,16 +316,17 @@ pub(super) async fn needs_you(
             reply_task: None,
             request_head: None,
             request_version: None,
+            pr_url: None,
         });
     }
 
     cards.extend(delivery_needs(state, labels, now).await?);
+    let all = settings::all_effective(&*state.store).await?;
+    cards.extend(review_cap_needs(state, labels, &all, now).await?);
 
     // A read-only peek: showing the strip must not mark anything delivered. Each message
     // meets its own project's `needs_you.min_importance`, in the store, before the limit.
-    let thresholds = settings::all_effective(&*state.store)
-        .await?
-        .attention_thresholds();
+    let thresholds = all.attention_thresholds();
     let mut messages = state
         .store
         .human_attention(MESSAGE_LIMIT, &thresholds)
@@ -359,6 +371,7 @@ pub(super) async fn needs_you(
             reply_task: None,
             request_head: None,
             request_version: None,
+            pr_url: None,
         });
     }
     Ok(cards)
@@ -434,6 +447,68 @@ async fn delivery_needs(
             reply_task: None,
             request_head: None,
             request_version: None,
+            pr_url: None,
+        });
+    }
+    Ok(cards)
+}
+
+/// "Review cap reached" cards: open tasks whose open PR has as many review rounds as its
+/// project's `review.max_rounds`, or more. Derived on each read, so a card shows once per PR
+/// and goes away when the cap is raised above the count, the PR closes or merges, or the
+/// task ends. Oldest first.
+async fn review_cap_needs(
+    state: &AppState,
+    labels: &mut Labels<'_>,
+    all: &settings::AllEffective,
+    now: OffsetDateTime,
+) -> StoreResult<Vec<NeedCard>> {
+    let mut capped = Vec::new();
+    for pr in state.store.reviewed_open_prs().await? {
+        let Some(task) = state.store.get_task(pr.task_id).await? else {
+            continue;
+        };
+        if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
+            continue;
+        }
+        let cap = all.get(Some(task.project_id)).review_max_rounds();
+        if pr.review_rounds >= cap {
+            let at = pr.checked_at.unwrap_or(task.updated_at);
+            capped.push((task, pr, cap, at));
+        }
+    }
+    capped.sort_by_key(|(t, _, _, at)| (*at, t.id));
+    let mut cards = Vec::with_capacity(capped.len());
+    for (t, pr, cap, at) in capped {
+        let number = pr.number.unwrap_or_default();
+        cards.push(NeedCard {
+            need: Need::ReviewCap,
+            aspect: "review",
+            title: t.title.clone(),
+            href: format!("/ui/tasks/{}", t.id),
+            project: Some(labels.project(t.project_id)),
+            agent: match t.owner_agent_id {
+                Some(a) => Some(labels.agent_label(a).await?),
+                None => None,
+            },
+            task_title: None,
+            preview: Some(format!(
+                "{} of {cap} review rounds on PR #{number}",
+                pr.review_rounds
+            )),
+            plan_html: None,
+            waited: waited(now, at),
+            since: at.format(&Rfc3339).unwrap_or_default(),
+            task_id: None,
+            plan_id: None,
+            message_id: None,
+            importance: "high",
+            options: Vec::new(),
+            reply: None,
+            reply_task: None,
+            request_head: None,
+            request_version: None,
+            pr_url: Some(pr.url.clone()),
         });
     }
     Ok(cards)
@@ -497,6 +572,7 @@ async fn blocked_on_you(
             reply_task: Some(t.id.to_string()),
             request_head: None,
             request_version: None,
+            pr_url: None,
         });
     }
     Ok(cards)

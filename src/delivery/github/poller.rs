@@ -23,12 +23,12 @@ use std::time::Duration;
 
 use time::OffsetDateTime;
 
-use super::api::{CheckRuns, CombinedStatus, PullRequest, Review, ReviewComment};
+use super::api::{CheckRuns, CombinedStatus, IssueComment, PullRequest, Review, ReviewComment};
 use super::budget::{Backoff, WorkItem, WorkKind, cycle_cap, plan};
 use super::client::{Fetched, GhError, GithubClient};
 use crate::clock::Clock;
 use crate::delivery::links::RepoRef;
-use crate::domain::{HealthState, PrState, ProjectId, TaskId};
+use crate::domain::{FindingState, HealthState, PrState, ProjectId, TaskId};
 use crate::http::{AppState, Shutdown};
 use crate::service::delivery::DeliveryService;
 use crate::service::delivery::github::{CandidatePr, ci_state};
@@ -150,6 +150,8 @@ struct PollState {
     /// Repos whose PR list this process has applied (the fallback candidates live only in
     /// memory): until then, and after a restart, the list is read unconditionally.
     lists_applied: HashSet<String>,
+    /// Per task: the open finding read again by id last, where its round-robin goes on.
+    finding_cursor: HashMap<TaskId, i64>,
 }
 
 impl PollState {
@@ -164,6 +166,8 @@ impl PollState {
             self.ci_applied.remove(&key);
             self.reads_applied.remove(&applied_key(&key, READ_REVIEWS));
             self.reads_applied.remove(&applied_key(&key, READ_COMMENTS));
+            self.reads_applied
+                .remove(&applied_key(&key, READ_CONVERSATION));
         }
     }
 
@@ -388,12 +392,29 @@ impl Poller {
             });
         }
         // Phase 2's work as it stands now; phase 2 rebuilds it from what phase 1 writes.
-        items.extend(review_work(&in_flight, &repos, &run.skip, &first));
+        let open = self.open_findings(&in_flight).await;
+        items.extend(review_work(
+            &in_flight,
+            &repos,
+            &run.skip,
+            &first,
+            &open,
+            &st.finding_cursor,
+        ));
         for item in &mut items {
             item.serviced = st.serviced.get(&work_key(item)).copied();
         }
-        let wanted: HashSet<String> = items.iter().map(work_key).collect();
+        // Work no longer wanted is forgotten, except the refresh times of findings still open
+        // on a PR in flight: at most `FINDING_CHECKS` of them are planned a cycle, and the
+        // others must keep their place in the round-robin (oldest refreshed first).
+        let mut wanted: HashSet<String> = items.iter().map(work_key).collect();
+        for f in &in_flight {
+            if let (Some(repo), Some(ids)) = (RepoRef::parse(&f.pr.repo), open.get(&f.task.id)) {
+                wanted.extend(ids.iter().map(|id| finding_key(&repo, *id)));
+            }
+        }
         st.serviced.retain(|k, _| wanted.contains(k));
+        st.finding_cursor.retain(|t, _| open.contains_key(t));
         let (batch, deferred) = plan(items, run.left());
         run.report.deferred += deferred;
         let chosen: HashSet<String> = batch.iter().map(work_key).collect();
@@ -516,10 +537,18 @@ impl Poller {
     ) {
         let in_flight = self.in_flight().await;
         st.forget_unfilled(&in_flight);
-        let mut batch: Vec<WorkItem> = review_work(&in_flight, repos, &run.skip, &|_: &str, at| at)
-            .into_iter()
-            .filter(|i| chosen.contains(&work_key(i)))
-            .collect();
+        let open = self.open_findings(&in_flight).await;
+        let mut batch: Vec<WorkItem> = review_work(
+            &in_flight,
+            repos,
+            &run.skip,
+            &|_: &str, at| at,
+            &open,
+            &st.finding_cursor,
+        )
+        .into_iter()
+        .filter(|i| chosen.contains(&work_key(i)))
+        .collect();
         // In the plan's order, so work a cycle cut short (a further review page took its
         // room) goes first in the next.
         for item in &mut batch {
@@ -528,9 +557,17 @@ impl Poller {
         batch.sort_by_key(WorkItem::rank);
 
         type Got<T> = Option<Fetched<T>>;
-        type ReviewPair = (Got<Vec<Review>>, Got<Vec<ReviewComment>>);
+        type ReviewReads = (
+            Got<Vec<Review>>,
+            Got<Vec<ReviewComment>>,
+            Got<Vec<IssueComment>>,
+        );
         let mut checks: HashMap<TaskId, (Got<CheckRuns>, Got<CombinedStatus>)> = HashMap::new();
-        let mut reviews: HashMap<TaskId, ReviewPair> = HashMap::new();
+        let mut reviews: HashMap<TaskId, ReviewReads> = HashMap::new();
+        // Per task: the open findings read again (fresh), and those GitHub no longer has.
+        let mut refreshed: HashMap<TaskId, FindingReads> = HashMap::new();
+        // Per task: the findings whose by-id read was answered this cycle.
+        let mut read_findings: HashMap<TaskId, HashSet<i64>> = HashMap::new();
         for item in batch {
             if run.stopped {
                 return;
@@ -599,6 +636,36 @@ impl Poller {
                         .await;
                     reviews.entry(task).or_default().1 = got;
                 }
+                WorkKind::Conversation(n) => {
+                    let path = conversation_path(*n);
+                    st.fresh_unless_applied(&item.repo, *n, READ_CONVERSATION, &path);
+                    // Oldest first, every page: the rounds are counted from all of it.
+                    let got = self
+                        .paged(st, run, &item.repo, projects, &path, &|_| false)
+                        .await;
+                    reviews.entry(task).or_default().2 = got;
+                }
+                WorkKind::Finding(id) => {
+                    // Read in full: the answer settles a finding only from its own fresh copy.
+                    let path = finding_path(*id);
+                    st.fresh_next.insert(fresh_key(&item.repo, &path));
+                    let got = self
+                        .send::<ReviewComment>(st, run, &item.repo, projects, &path, true)
+                        .await;
+                    if got.is_some() {
+                        read_findings.entry(task).or_default().insert(*id);
+                    }
+                    match got {
+                        Some(Some(Fetched::Fresh { body, .. })) => {
+                            refreshed.entry(task).or_default().fresh.push(body);
+                        }
+                        // A `404` while the repo answers otherwise: the comment was deleted.
+                        Some(None) if run.ok_repos.contains(&key) => {
+                            refreshed.entry(task).or_default().gone.push(*id);
+                        }
+                        _ => {}
+                    }
+                }
                 _ => {}
             }
             // Cut short by the cap (a further review page): it goes first next cycle.
@@ -608,6 +675,14 @@ impl Poller {
                     Some(at) => st.serviced.insert(k, at),
                     None => st.serviced.remove(&k),
                 };
+            }
+        }
+        // Each PR's round-robin goes on after the last finding of its turn that was read.
+        for (task, read) in &read_findings {
+            let ids = open.get(task).map_or(&[][..], Vec::as_slice);
+            let turn = finding_turn(ids, st.finding_cursor.get(task).copied());
+            if let Some(last) = turn.iter().rev().find(|id| read.contains(id)) {
+                st.finding_cursor.insert(*task, *last);
             }
         }
         if run.stopped {
@@ -627,18 +702,25 @@ impl Poller {
                 return;
             }
         }
-        for (task, (r, c)) in reviews {
+        for (task, (r, c, i)) in reviews {
             let Some(f) = by_task.get(&task) else {
                 continue;
             };
             let (r_body, r_etag) = split(r);
             let (c_body, c_etag) = split(c);
-            if r_body.is_none() && c_body.is_none() {
+            let (i_body, i_etag) = split(i);
+            if r_body.is_none() && c_body.is_none() && i_body.is_none() {
                 continue;
             }
             let applied = self
                 .delivery
-                .apply_reviews(&f.task, &f.pr, r_body.as_deref(), c_body.as_deref())
+                .apply_reviews(
+                    &f.task,
+                    &f.pr,
+                    r_body.as_deref(),
+                    c_body.as_deref(),
+                    i_body.as_deref(),
+                )
                 .await;
             if self.applied(applied) {
                 if let (Some(repo), Some(n)) = (RepoRef::parse(&f.pr.repo), f.pr.number) {
@@ -646,16 +728,28 @@ impl Poller {
                     for (read, got) in [
                         (READ_REVIEWS, r_body.is_some()),
                         (READ_COMMENTS, c_body.is_some()),
+                        (READ_CONVERSATION, i_body.is_some()),
                     ] {
                         if got {
                             st.reads_applied.insert(applied_key(&key, read));
                         }
                     }
                 }
-                for (key, etag) in [r_etag, c_etag].into_iter().flatten() {
+                for (key, etag) in [r_etag, c_etag, i_etag].into_iter().flatten() {
                     self.commit(&key, Some(etag)).await;
                 }
             }
+        }
+        // After the reviews: the service re-reads the PR row they may have just moved.
+        for (task, reads) in refreshed {
+            let Some(f) = by_task.get(&task) else {
+                continue;
+            };
+            self.applied(
+                self.delivery
+                    .apply_finding_reads(&f.task, &reads.fresh, &reads.gone)
+                    .await,
+            );
         }
     }
 
@@ -803,6 +897,28 @@ impl Poller {
         }
     }
 
+    /// The stored open findings of each open linked PR in `in_flight`, by task (a read
+    /// failure is logged and reads as none).
+    async fn open_findings(&self, in_flight: &[InFlight]) -> HashMap<TaskId, Vec<i64>> {
+        let mut open = HashMap::new();
+        for f in in_flight.iter().filter(|f| f.pr.state == PrState::Open) {
+            match self.store.review_findings(f.task.id).await {
+                Ok(found) => {
+                    let ids: Vec<i64> = found
+                        .iter()
+                        .filter(|x| x.state == FindingState::Open)
+                        .map(|x| x.comment_id)
+                        .collect();
+                    if !ids.is_empty() {
+                        open.insert(f.task.id, ids);
+                    }
+                }
+                Err(e) => (self.log)(format!("cannot read review findings: {e}")),
+            }
+        }
+        open
+    }
+
     async fn in_flight(&self) -> Vec<InFlight> {
         match self.store.delivery_in_flight().await {
             Ok(v) => v,
@@ -824,6 +940,22 @@ impl Poller {
         projects: &[ProjectId],
         path: &str,
     ) -> Option<Fetched<T>> {
+        self.send(st, run, repo, projects, path, false)
+            .await
+            .flatten()
+    }
+
+    /// `request`, where `missing_ok` reads a `404` as "this one thing is gone" (`Some(None)`)
+    /// rather than as lost access to the repo.
+    async fn send<T: serde::de::DeserializeOwned>(
+        &self,
+        st: &mut PollState,
+        run: &mut Run,
+        repo: &RepoRef,
+        projects: &[ProjectId],
+        path: &str,
+        missing_ok: bool,
+    ) -> Option<Option<Fetched<T>>> {
         if run.left() == 0 {
             run.report.deferred += 1;
             return None;
@@ -841,8 +973,9 @@ impl Poller {
                     run.report.not_modified += 1;
                 }
                 run.ok_repos.insert(repo.to_string());
-                Some(got)
+                Some(Some(got))
             }
+            Err(GhError::NotFound) if missing_ok => Some(None),
             Err(e) => {
                 match self.on_error(st, repo, projects, e).await {
                     Flow::Stop => run.stopped = true,
@@ -985,6 +1118,7 @@ impl Pages for CombinedStatus {
 /// The reads `PollState::reads_applied` tracks.
 const READ_REVIEWS: &str = "reviews";
 const READ_COMMENTS: &str = "comments";
+const READ_CONVERSATION: &str = "conversation";
 
 fn applied_key(pr: &str, read: &str) -> String {
     format!("{pr} {read}")
@@ -996,6 +1130,29 @@ fn reviews_path(n: i64) -> String {
 
 fn comments_path(n: i64) -> String {
     format!("/pulls/{n}/comments?sort=created&direction=desc&per_page={PAGE}")
+}
+
+/// Open findings read again by id per PR and cycle.
+const FINDING_CHECKS: usize = 5;
+
+fn finding_path(id: i64) -> String {
+    format!("/pulls/comments/{id}")
+}
+
+fn finding_key(repo: &RepoRef, id: i64) -> String {
+    format!("finding {repo} {id}")
+}
+
+/// What the by-id reads of a PR's open findings returned.
+#[derive(Default)]
+struct FindingReads {
+    fresh: Vec<ReviewComment>,
+    /// Answered `404`: deleted on GitHub.
+    gone: Vec<i64>,
+}
+
+fn conversation_path(n: i64) -> String {
+    format!("/issues/{n}/comments?per_page={PAGE}")
 }
 
 fn checks_path(sha: &str) -> String {
@@ -1029,16 +1186,20 @@ fn work_key(item: &WorkItem) -> String {
         },
         WorkKind::Reviews(n) => format!("reviews {repo}#{n}"),
         WorkKind::ReviewComments(n) => format!("comments {repo}#{n}"),
+        WorkKind::Conversation(n) => format!("conversation {repo}#{n}"),
+        WorkKind::Finding(id) => finding_key(repo, *id),
     }
 }
 
-/// Phase 2's work for the open linked PRs of `in_flight`: CI of the head commit, reviews and
-/// review comments.
+/// Phase 2's work for the open linked PRs of `in_flight`: CI of the head commit, reviews,
+/// review comments and the conversation (review rounds).
 fn review_work(
     in_flight: &[InFlight],
     repos: &BTreeMap<String, RepoWork>,
     skip: &HashSet<String>,
     first: &dyn Fn(&str, OffsetDateTime) -> OffsetDateTime,
+    open_findings: &HashMap<TaskId, Vec<i64>>,
+    cursor: &HashMap<TaskId, i64>,
 ) -> Vec<WorkItem> {
     let mut items = Vec::new();
     for f in in_flight {
@@ -1068,6 +1229,41 @@ fn review_work(
         items.push(item(WorkKind::Ci(sha.to_string())));
         items.push(item(WorkKind::Reviews(n)));
         items.push(item(WorkKind::ReviewComments(n)));
+        items.push(item(WorkKind::Conversation(n)));
+        // The stored open findings, read again by id: this PR's turn of the round-robin.
+        let ids = open_findings.get(&f.task.id).map_or(&[][..], Vec::as_slice);
+        for id in finding_turn(ids, cursor.get(&f.task.id).copied()) {
+            items.push(item(WorkKind::Finding(id)));
+        }
     }
     items
+}
+
+/// The open findings (`ids`) to read again this cycle: at most `FINDING_CHECKS`, in id order
+/// starting after `cursor` (the last one read) and wrapping round, so every open finding
+/// comes up in turn, oldest refreshed first, whatever the clock says.
+fn finding_turn(ids: &[i64], cursor: Option<i64>) -> Vec<i64> {
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    let start = cursor.map_or(0, |c| ids.partition_point(|id| *id <= c));
+    let n = ids.len().min(FINDING_CHECKS);
+    ids.iter().cycle().skip(start).take(n).copied().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finding_turns_go_round_every_open_finding() {
+        let ids: Vec<i64> = (1..=12).collect();
+        assert_eq!(finding_turn(&ids, None), [1, 2, 3, 4, 5]);
+        assert_eq!(finding_turn(&ids, Some(5)), [6, 7, 8, 9, 10]);
+        assert_eq!(finding_turn(&ids, Some(10)), [11, 12, 1, 2, 3]);
+        // A cursor whose finding has since settled goes on from the next one.
+        assert_eq!(finding_turn(&[2, 4, 9], Some(5)), [9, 2, 4]);
+        assert_eq!(finding_turn(&[3, 1, 3], Some(99)), [1, 3]);
+        assert!(finding_turn(&[], Some(1)).is_empty());
+    }
 }

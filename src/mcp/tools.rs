@@ -412,8 +412,9 @@ impl AxleMcp {
         "The owner's settings that apply to a project (default: yours): each key's value, \
          its source (`default`, `user` for the owner's defaults, or `project` for an \
          override) and whether this release enforces it. Read-only: only the human changes \
-         settings, in the UI. Respect `review.max_rounds`, `review.blocking_severity` and \
-         `work.max_parallel_builds` even where the server does not enforce them yet."
+         settings, in the UI. Read them at session start. Respect `review.max_rounds` (stop \
+         requesting reviews at the cap), `review.blocking_severity` (fix findings at or above \
+         it before merge) and `work.max_parallel_builds`: agents apply them."
     ))]
     async fn settings_get(
         &self,

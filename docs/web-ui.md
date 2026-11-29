@@ -208,6 +208,12 @@ oldest first. It appears only when it has items, and its length is the top bar's
   fails CI, was closed without merging, or was merged into a branch other than the default
   (from the [GitHub source](delivery.md#github)), with the PR and a link to the task page,
   where you can link another PR, mark it done or force release it.
+- **Review cap reached**: an open task whose open PR has as many review rounds (`@codex review`
+  comments, counted by the [GitHub source](delivery.md#review-rounds-and-findings)) as its
+  project's [`review.max_rounds`](#settings), or more: "5 of 5 review rounds on PR #12", with
+  **Open the PR** and a link to the task. Agents stop requesting reviews at the cap. The card
+  shows once per PR and goes away when you raise the setting above the count, the PR closes
+  or merges, or the task ends.
 - **Reply**: a message addressed to you at or above the [`needs_you.min_importance`](#settings)
   setting (high or urgent by default), with **Open and reply** and
   **Dismiss**. Reading a preview here marks nothing as delivered. If the agent offered
@@ -250,7 +256,13 @@ The task page shows, top to bottom:
   delivering task one stage forward (offered while its own stage has one left) and **Mark done** finishes it. These are human only.
   With the [GitHub source](delivery.md#github) on, an open PR GitHub has read adds the
   review work: an **Open PR to merge** link and a status line, for example
-  "CI passing · mergeable · approved" (CI state, whether GitHub can merge it, review state).
+  "CI passing · mergeable · approved · 2 of 5 review rounds" (CI state, whether GitHub can
+  merge it, review state, review rounds against [`review.max_rounds`](#settings), or "review
+  cap reached"). Under it, the PR's open review findings (Codex comments with a P0 to P3
+  badge) in two lists: **Blocking** (at or above the project's
+  [`review.blocking_severity`](#settings), most severe first) and **Not blocking**, each with
+  its severity, title, file and line, linking to the comment; findings answered in their
+  thread or outdated are counted below.
   The In PR row links to the checks and the Merged row to the merge commit; a stalled PR
   says why; **Recheck now** asks the poller to read the repository at once; and when
   several PRs mention the task's short id, each is listed with a **Link** button.
@@ -395,8 +407,8 @@ that project's row on **Projects**, where they are set.
 | `ui.theme` | system, light, dark | The colour theme of every page. Your defaults only. |
 | `ui.board_column_cap` | 4 to 50, default 12 | Cards a board column shows before **Show N more** (not the Done column, which has its own limit, nor the delivery stage columns, which show every card). A project's value applies on its filtered board. |
 | `ui.usage_display` | both, tokens, cost; currency USD | What a task page's usage line shows. Prices are in US dollars, the only currency for now. |
-| `review.max_rounds` | 1 to 20, default 5 | Review rounds on one pull request before the task goes to Needs you. |
-| `review.blocking_severity` | P2, P1, P3 | Findings at this severity or worse block; the rest become follow-up subtasks. |
+| `review.max_rounds` | 1 to 20, default 5 | Review rounds (`@codex review` comments) on one pull request. At the cap agents stop requesting reviews and tell you, and the task shows in Needs you as "Review cap reached" until you raise it above the count. |
+| `review.blocking_severity` | P2, P1, P3 | Review findings at this severity or worse (P1 is worse than P2) must be fixed before merge; agents file the rest as follow-up subtasks. The task page splits a PR's open findings into blocking and not blocking by it. |
 | `delivery.allow_ui_merge` | off, on | Offer a Merge PR button once a pull request is merge-ready. |
 | `work.auto_start_peer_requests` | off, on | Peers' work requests start without your approval and are routed at once. The **Wake-ups** panel on Projects shows it and links here. |
 | `work.quiet_hours` | none; ranges like `22:00-07:00` (at most 8), plus "still wake agents for your own mail" | No wake-ups inside the ranges, in the server's local time (see [configuration](configuration.md#settings-in-the-database)). Work that would have been routed waits in the queue and is placed when the hours end. With "your own mail" on, your posts, replies, plan decisions, **Start now** and approved requests still wake agents. |
@@ -406,9 +418,11 @@ that project's row on **Projects**, where they are set.
 | `done.auto_ack_days` | 0 to 90, default 7 (0 is off) | Days before finished work leaves the Done column on its own, by each task's own project. Replaces `AXL_DONE_AUTO_ACK_DAYS`. |
 | `needs_you.min_importance` | high, normal, urgent | The least important mail that makes a Needs you card, by the sending project (your default for mail with no project). A question with quick replies shows whatever its importance. |
 
-The `ui.*`, `work.auto_start_peer_requests`, `work.quiet_hours`, `work.require_plan_default`,
-`done.auto_ack_days` and `needs_you.min_importance` keys work now. The others are stored and
-shown, marked "takes effect in a later release", and change nothing yet.
+The `ui.*`, `review.*`, `work.auto_start_peer_requests`, `work.quiet_hours`,
+`work.require_plan_default`, `done.auto_ack_days` and `needs_you.min_importance` keys work now
+(the review keys partly through the agents' rules: the server counts rounds and sorts findings,
+agents stop at the cap and fix or file findings). The others are stored and shown, marked
+"takes effect in a later release", and change nothing yet.
 
 ## Keyboard
 

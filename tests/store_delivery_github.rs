@@ -8,14 +8,14 @@ use std::sync::Arc;
 
 use axle::clock::TestClock;
 use axle::domain::{
-    Actor, Address, CiState, DeliveryStage, HealthState, Importance, Message, MessageId,
-    MessageKind, PrState, Project, ProjectDelivery, ReviewState, SessionId, Task, TaskEventKind,
-    TaskId,
+    Actor, Address, CiState, DeliveryStage, FindingState, HealthState, Importance, Message,
+    MessageId, MessageKind, PrState, Project, ProjectDelivery, ReviewState, SessionId, Severity,
+    Task, TaskEventKind, TaskId,
 };
 use axle::service::delivery::DeliveryService;
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{Caller, Completion, NewTask, TaskService};
-use axle::store::{CiWrite, PrSnapshot, ReviewWrite, Store};
+use axle::store::{CiWrite, NewFinding, PrSnapshot, ReviewWrite, Store};
 use time::macros::datetime;
 
 const T0: time::OffsetDateTime = datetime!(2026-11-28 10:00 UTC);
@@ -416,6 +416,10 @@ store_matrix!(
             review_state: state,
             comment_cursor: comments,
             review_cursor: reviews,
+            rounds: None,
+            repo: "acme/web".into(),
+            findings: Vec::new(),
+            settled: Vec::new(),
             note: note.then(|| g.note(t.id, "review")),
             now: T1,
         };
@@ -452,6 +456,204 @@ store_matrix!(
         assert_eq!(pr.review_state, ReviewState::Approved);
         assert_eq!((pr.review_comment_cursor, pr.review_cursor), (5, 9));
         assert_eq!(g.system_notes(t.id).await, 1);
+    }
+);
+
+fn finding(id: i64, severity: Severity) -> NewFinding {
+    NewFinding {
+        comment_id: id,
+        severity,
+        author: "chatgpt-codex-connector[bot]".into(),
+        title: format!("finding {id} {}", "x".repeat(300)),
+        path: Some("src/a.rs".into()),
+        line: Some(id),
+        url: Some(format!(
+            "https://github.com/acme/web/pull/12#discussion_r{id}"
+        )),
+    }
+}
+
+store_matrix!(
+    review_rounds_and_findings_move_forward_once,
+    |store: Arc<dyn Store>| async move {
+        let g = Gx::new(store.clone(), "github.com/acme/web").await;
+        let t = g.linked(12).await;
+        let write = |rounds: Option<i64>, findings: Vec<NewFinding>, settled| ReviewWrite {
+            task: t.id,
+            number: 12,
+            review_state: ReviewState::None,
+            comment_cursor: 0,
+            review_cursor: 0,
+            rounds,
+            repo: "acme/web".into(),
+            findings,
+            settled,
+            note: None,
+            now: T1,
+        };
+        assert!(
+            store
+                .record_review(&write(Some(2), vec![finding(7, Severity::P1)], vec![]))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .record_review(&write(Some(2), vec![finding(7, Severity::P3)], vec![]))
+                .await
+                .unwrap(),
+            "the same count and a finding already recorded write nothing"
+        );
+        assert!(
+            !store
+                .record_review(&write(Some(1), vec![], vec![]))
+                .await
+                .unwrap(),
+            "the count never goes down"
+        );
+        assert!(
+            !store
+                .record_review(&ReviewWrite {
+                    repo: "acme/other".into(),
+                    ..write(Some(5), vec![finding(8, Severity::P2)], vec![])
+                })
+                .await
+                .unwrap(),
+            "another repo's PR 12"
+        );
+        assert!(
+            store
+                .record_review(&write(
+                    None,
+                    vec![finding(8, Severity::P3)],
+                    vec![(7, FindingState::Answered)]
+                ))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .record_review(&write(None, vec![], vec![(7, FindingState::Outdated)]))
+                .await
+                .unwrap(),
+            "a settled finding stays settled"
+        );
+        assert!(
+            store
+                .record_review(&write(Some(3), vec![], vec![]))
+                .await
+                .unwrap()
+        );
+        let pr = store.task_pr(t.id).await.unwrap().unwrap();
+        assert_eq!(pr.review_rounds, 3);
+        let found = store.review_findings(t.id).await.unwrap();
+        assert_eq!(
+            found
+                .iter()
+                .map(|f| (f.comment_id, f.severity, f.state))
+                .collect::<Vec<_>>(),
+            [
+                (7, Severity::P1, FindingState::Answered),
+                (8, Severity::P3, FindingState::Open)
+            ]
+        );
+        assert_eq!(found[0].title.chars().count(), 200, "titles are capped");
+        assert_eq!((found[0].repo.as_str(), found[0].number), ("acme/web", 12));
+        assert_eq!(found[0].line, Some(7));
+        assert_eq!(found[0].updated_at, T1);
+    }
+);
+
+store_matrix!(findings_and_rounds_follow_the_linked_pr, |store: Arc<
+    dyn Store,
+>| async move {
+    let g = Gx::new(store.clone(), "github.com/acme/web").await;
+    let t = g.linked(12).await;
+    let quiet = g.linked(13).await;
+    assert!(
+        store
+            .record_review(&ReviewWrite {
+                task: t.id,
+                number: 12,
+                review_state: ReviewState::None,
+                comment_cursor: 0,
+                review_cursor: 0,
+                rounds: Some(4),
+                repo: "acme/web".into(),
+                findings: vec![finding(7, Severity::P2)],
+                settled: Vec::new(),
+                note: None,
+                now: T1,
+            })
+            .await
+            .unwrap()
+    );
+    let listed = store.reviewed_open_prs().await.unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .map(|p| (p.task_id, p.review_rounds))
+            .collect::<Vec<_>>(),
+        [(t.id, 4)],
+        "only PRs with review rounds"
+    );
+    assert!(store.reviewed_open_prs().await.unwrap()[0].task_id != quiet.id);
+    assert_eq!(store.review_findings(t.id).await.unwrap().len(), 1);
+
+    // A relink starts the new PR from zero: no rounds, none of the old PR's findings.
+    g.delivery
+        .link_pr(Caller::Human, t.id, "https://github.com/acme/web/pull/14")
+        .await
+        .unwrap();
+    assert_eq!(store.task_pr(t.id).await.unwrap().unwrap().review_rounds, 0);
+    assert!(store.review_findings(t.id).await.unwrap().is_empty());
+    assert!(store.reviewed_open_prs().await.unwrap().is_empty());
+});
+
+store_matrix!(
+    reviewed_open_prs_skip_closed_prs_and_finished_tasks,
+    |store: Arc<dyn Store>| async move {
+        let g = Gx::new(store.clone(), "github.com/acme/web").await;
+        let rounds = |task: TaskId, n: i64| ReviewWrite {
+            task,
+            number: n,
+            review_state: ReviewState::None,
+            comment_cursor: 0,
+            review_cursor: 0,
+            rounds: Some(1),
+            repo: "acme/web".into(),
+            findings: Vec::new(),
+            settled: Vec::new(),
+            note: None,
+            now: T1,
+        };
+        let open = g.linked(12).await;
+        let closed = g.linked(13).await;
+        assert!(store.record_review(&rounds(open.id, 12)).await.unwrap());
+        assert!(store.record_review(&rounds(closed.id, 13)).await.unwrap());
+        store
+            .update_pr_snapshot(
+                &PrSnapshot {
+                    state: PrState::Closed,
+                    ..g.snap(13, "aa1")
+                },
+                T2,
+            )
+            .await
+            .unwrap();
+        let listed: Vec<TaskId> = store
+            .reviewed_open_prs()
+            .await
+            .unwrap()
+            .iter()
+            .map(|p| p.task_id)
+            .collect();
+        assert_eq!(listed, [open.id]);
+        g.tasks.cancel(Caller::Human, open.id).await.unwrap();
+        assert!(
+            store.reviewed_open_prs().await.unwrap().is_empty(),
+            "a cancelled task's PR is not listed"
+        );
     }
 );
 

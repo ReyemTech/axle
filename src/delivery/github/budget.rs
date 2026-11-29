@@ -97,6 +97,12 @@ pub enum WorkKind {
     Reviews(i64),
     /// `GET /pulls/{n}/comments`.
     ReviewComments(i64),
+    /// `GET /issues/{n}/comments` (the PR's conversation, for its review rounds; every page,
+    /// budget permitting).
+    Conversation(i64),
+    /// `GET /pulls/comments/{id}`: one stored open finding, read again to see whether it is
+    /// outdated or gone (the review comment list is read only back to the posted cursor).
+    Finding(i64),
 }
 
 impl WorkKind {

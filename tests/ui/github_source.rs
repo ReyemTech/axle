@@ -210,3 +210,184 @@ async fn recheck_requires_csrf_and_nudges() {
     assert_eq!(r.status, StatusCode::CONFLICT);
     assert!(r.text().contains("AXL_GITHUB_TOKEN"));
 }
+
+/// The text of each element `sel` matches, whitespace folded.
+fn texts(page: &Page, sel: &str) -> Vec<String> {
+    let sel = Selector::parse(sel).unwrap();
+    page.html()
+        .select(&sel)
+        .map(|e| {
+            e.text()
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect()
+}
+
+/// Folded page text, for phrases that span elements.
+fn flat(page: &Page) -> String {
+    page.text().split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Records `rounds` review rounds and `findings` (comment id, severity) on PR #12.
+async fn reviewed(
+    app: &App,
+    task: &Task,
+    rounds: i64,
+    findings: &[(i64, axle::domain::Severity)],
+    settled: Vec<(i64, axle::domain::FindingState)>,
+) {
+    use axle::store::{NewFinding, ReviewWrite};
+    assert!(
+        app.state
+            .store
+            .record_review(&ReviewWrite {
+                task: task.id,
+                number: 12,
+                review_state: axle::domain::ReviewState::Commented,
+                comment_cursor: 0,
+                review_cursor: 0,
+                rounds: Some(rounds),
+                repo: "acme/web".into(),
+                findings: findings
+                    .iter()
+                    .map(|(id, s)| NewFinding {
+                        comment_id: *id,
+                        severity: *s,
+                        author: "codex".into(),
+                        title: format!("Finding {id} <b>bold</b>"),
+                        path: Some("src/a.rs".into()),
+                        line: Some(*id),
+                        url: Some(format!("{PR}#discussion_r{id}")),
+                    })
+                    .collect(),
+                settled,
+                note: None,
+                now: app.clock.now(),
+            })
+            .await
+            .unwrap()
+    );
+}
+
+async fn set_setting(app: &App, agent: &Resolved, key: &str, value: serde_json::Value) {
+    use axle::settings::SettingScope;
+    axle::service::settings::set(
+        &*app.state.store,
+        app.clock.now(),
+        SettingScope::Project(agent.agent.project_id.unwrap()),
+        key,
+        &value,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn task_page_shows_review_rounds_and_findings_by_blocking_severity() {
+    use axle::domain::{FindingState, Severity};
+    let app = with_token().await;
+    let cookie = app.login().await;
+    let (agent, task) = linked(&app).await;
+    read_by_github(&app, &task, "change", CiState::Passing).await;
+    let path = format!("/ui/tasks/{}", task.id);
+    let page = app.get(&path, Some(&cookie)).await;
+    assert!(
+        flat(&page).contains("no reviews yet · 0 of 5 review rounds"),
+        "{}",
+        page.body
+    );
+    assert!(
+        texts(&page, ".review-findings").is_empty(),
+        "no findings yet"
+    );
+
+    reviewed(
+        &app,
+        &task,
+        2,
+        &[
+            (5, Severity::P3),
+            (6, Severity::P1),
+            (7, Severity::P2),
+            (8, Severity::P1),
+        ],
+        vec![(8, FindingState::Answered)],
+    )
+    .await;
+    let page = app.get(&path, Some(&cookie)).await;
+    let text = flat(&page);
+    assert!(text.contains("2 of 5 review rounds"), "{}", page.body);
+    let blocking = texts(&page, "ul[data-findings=blocking] li");
+    assert_eq!(blocking.len(), 2, "{blocking:?}");
+    assert!(blocking[0].starts_with("P1 Finding 6"), "{blocking:?}");
+    assert!(blocking[1].starts_with("P2 Finding 7"), "{blocking:?}");
+    let other = texts(&page, "ul[data-findings=other] li");
+    assert_eq!(other.len(), 1);
+    assert!(other[0].contains("Finding 5"));
+    assert!(other[0].contains("src/a.rs:5"));
+    assert!(text.contains("1 more answered in their thread or outdated."));
+    assert!(text.contains("Blocking means P2 or more severe"));
+    assert!(
+        !page.body.contains("<b>bold</b>"),
+        "finding text is escaped"
+    );
+
+    // A stricter cutoff moves P2 out of the blocking list.
+    set_setting(
+        &app,
+        &agent,
+        "review.blocking_severity",
+        serde_json::json!("P1"),
+    )
+    .await;
+    let page = app.get(&path, Some(&cookie)).await;
+    assert_eq!(texts(&page, "ul[data-findings=blocking] li").len(), 1);
+    assert_eq!(texts(&page, "ul[data-findings=other] li").len(), 2);
+}
+
+#[tokio::test]
+async fn review_cap_shows_in_needs_you_until_the_cap_is_raised() {
+    let app = with_token().await;
+    let cookie = app.login().await;
+    let (agent, task) = linked(&app).await;
+    read_by_github(&app, &task, "change", CiState::Passing).await;
+    let needs = |page: &Page| texts(page, "article[data-need=review-cap]");
+
+    reviewed(&app, &task, 4, &[], vec![]).await;
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert!(needs(&board).is_empty(), "4 of 5 is under the cap");
+
+    reviewed(&app, &task, 5, &[], vec![]).await;
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    let cards = needs(&board);
+    assert_eq!(cards.len(), 1, "{}", board.body);
+    assert!(cards[0].contains("Review cap reached"));
+    assert!(cards[0].contains("5 of 5 review rounds on PR #12"));
+    let html = board.html();
+    let link = Selector::parse("article[data-need=review-cap] a.button-like").unwrap();
+    assert_eq!(
+        html.select(&link)
+            .next()
+            .and_then(|a| a.value().attr("href")),
+        Some(PR)
+    );
+    // Shown once, however often it is read.
+    let again = app.get("/ui/needs-you", Some(&cookie)).await;
+    assert_eq!(needs(&again).len(), 1);
+    let page = app
+        .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
+        .await;
+    assert!(flat(&page).contains("review cap reached (5 of 5 rounds)"));
+
+    // Raising the cap above the count clears it; lowering it again brings it back.
+    set_setting(&app, &agent, "review.max_rounds", serde_json::json!(6)).await;
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert!(needs(&board).is_empty(), "{}", board.body);
+    set_setting(&app, &agent, "review.max_rounds", serde_json::json!(3)).await;
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(needs(&board).len(), 1);
+    assert!(needs(&board)[0].contains("5 of 3 review rounds"));
+}
