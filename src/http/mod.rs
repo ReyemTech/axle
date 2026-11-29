@@ -59,6 +59,9 @@ pub struct AppState {
     pub ui: Arc<UiState>,
     /// The GitHub poller's handle (Recheck now, link candidates); `None` without a token.
     pub poller: Option<crate::delivery::github::poller::PollerHandle>,
+    /// The client the task page's **Merge PR** uses: set only with both `AXL_GITHUB_TOKEN`
+    /// (it reads the PR again first) and `AXL_GITHUB_MERGE_TOKEN`.
+    pub merger: Option<Arc<crate::delivery::github::client::GithubClient>>,
 }
 
 /// A one-way "the server is stopping" flag that any number of tasks can wait on.
@@ -173,6 +176,20 @@ impl AppState {
                 .token
                 .is_some()
                 .then(crate::delivery::github::poller::PollerHandle::new),
+            merger: match (&config.github.token, &config.github.merge_token) {
+                (Some(read), Some(merge)) => Some(Arc::new(
+                    crate::delivery::github::client::GithubClient::new(
+                        config.github.api_url.clone(),
+                        Arc::new(crate::delivery::github::credentials::PurposeTokens {
+                            read: Some(read.clone()),
+                            merge: Some(merge.clone()),
+                        }),
+                        store.clone(),
+                        clock.clone(),
+                    ),
+                )),
+                _ => None,
+            },
             config: Arc::new(config),
             store,
             clock,

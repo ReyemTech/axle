@@ -11,6 +11,7 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, ETAG, HeaderMap, IF_NONE_MATCH, LIN
 use serde::de::DeserializeOwned;
 use time::OffsetDateTime;
 
+use super::api::MergeResult;
 use super::credentials::{GithubCredentials, TokenPurpose};
 use crate::clock::Clock;
 use crate::delivery::links::RepoRef;
@@ -73,6 +74,54 @@ pub enum GhError {
     Decode,
     #[error("storage error: {0}")]
     Store(String),
+}
+
+/// How a PR is merged, in GitHub's words (`merge_method`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeMethod {
+    Merge,
+    Squash,
+    Rebase,
+}
+
+impl MergeMethod {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::Squash => "squash",
+            Self::Rebase => "rebase",
+        }
+    }
+
+    /// The first method the repository allows: a merge commit, then squash, then rebase.
+    pub fn first_allowed(repo: &super::api::Repository) -> Option<Self> {
+        [
+            (repo.allow_merge_commit, Self::Merge),
+            (repo.allow_squash_merge, Self::Squash),
+            (repo.allow_rebase_merge, Self::Rebase),
+        ]
+        .into_iter()
+        .find_map(|(allowed, m)| allowed.then_some(m))
+    }
+}
+
+/// Why GitHub did not merge, in our own words (GitHub's message is not passed on).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum MergeRefused {
+    #[error("no merge token is configured (AXL_GITHUB_MERGE_TOKEN)")]
+    NoMergeToken,
+    #[error("GitHub refused the merge (405): the pull request cannot be merged as it stands")]
+    NotMergeable,
+    #[error("GitHub refused the merge (409): the pull request's head moved since Axle read it")]
+    HeadMoved,
+    #[error("GitHub refused the merge (422): it did not accept the request")]
+    Invalid,
+    #[error("GitHub refused the merge (403): the merge token may not merge in this repository")]
+    Forbidden,
+    #[error("GitHub: no access to the repository or pull request")]
+    NoAccess,
+    #[error("{0}")]
+    Gh(GhError),
 }
 
 /// `HH:MM` UTC, for error and banner words.
@@ -210,6 +259,73 @@ impl GithubClient {
             etag,
             key,
             next_page,
+        })
+    }
+
+    /// Whether a merge token is configured for `repo` (it is not checked against GitHub until
+    /// a merge is sent).
+    pub async fn can_merge(&self, repo: &RepoRef) -> bool {
+        matches!(
+            self.creds.token_for(repo, TokenPurpose::Merge).await,
+            Ok(Some(_))
+        )
+    }
+
+    /// `PUT /repos/{o}/{r}/pulls/{number}/merge` with the merge token, merging only while the
+    /// head is still `sha`. Nothing is retried; a refusal comes back in our own words.
+    pub async fn merge(
+        &self,
+        repo: &RepoRef,
+        number: i64,
+        sha: &str,
+        method: MergeMethod,
+    ) -> Result<MergeResult, MergeRefused> {
+        if !plain_segment(&repo.owner) || !plain_segment(&repo.name) {
+            return Err(MergeRefused::NoAccess);
+        }
+        let token = self
+            .creds
+            .token_for(repo, TokenPurpose::Merge)
+            .await
+            .map_err(|_| MergeRefused::Gh(GhError::Credentials))?
+            .ok_or(MergeRefused::NoMergeToken)?;
+        let path = format!("/repos/{}/{}/pulls/{number}/merge", repo.owner, repo.name);
+        let req = self
+            .http
+            .put(format!("{}{path}", self.api_url))
+            .header(ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header(USER_AGENT, "axle")
+            .header(AUTHORIZATION, format!("Bearer {}", token.expose()))
+            .json(&serde_json::json!({ "sha": sha, "merge_method": method.as_str() }));
+        drop(token);
+        let resp = req
+            .send()
+            .await
+            .map_err(|_| MergeRefused::Gh(GhError::Unreachable))?;
+        let now = self.clock.now();
+        self.read_rate(resp.headers());
+        let status = resp.status();
+        if status.is_success() {
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|_| MergeRefused::Gh(GhError::Unreachable))?;
+            return serde_json::from_slice(&bytes).map_err(|_| MergeRefused::Gh(GhError::Decode));
+        }
+        Err(match status.as_u16() {
+            405 => MergeRefused::NotMergeable,
+            409 => MergeRefused::HeadMoved,
+            422 => MergeRefused::Invalid,
+            403 if !resp
+                .headers()
+                .get("x-ratelimit-remaining")
+                .is_some_and(|v| v.as_bytes() == b"0") =>
+            {
+                MergeRefused::Forbidden
+            }
+            404 => MergeRefused::NoAccess,
+            _ => MergeRefused::Gh(classify(status, resp.headers(), now)),
         })
     }
 

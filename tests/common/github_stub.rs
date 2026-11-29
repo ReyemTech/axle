@@ -83,6 +83,8 @@ pub struct RecordedRequest {
     pub path_and_query: String,
     pub if_none_match: Option<String>,
     pub authorization: Option<String>,
+    /// The request body as text (empty for a GET).
+    pub body: String,
 }
 
 type Routes = Arc<Mutex<HashMap<(String, String), (Vec<StubResponse>, usize)>>>;
@@ -103,23 +105,32 @@ impl GithubStub {
         let app = axum::Router::new().fallback(move |req: Request<Body>| {
             let (routes, requests) = (r.clone(), q.clone());
             async move {
+                let (parts, body) = req.into_parts();
                 let header = |n: &str| {
-                    req.headers()
+                    parts
+                        .headers
                         .get(n)
                         .and_then(|v| v.to_str().ok())
                         .map(str::to_string)
                 };
-                let path = req
-                    .uri()
+                let path = parts
+                    .uri
                     .path_and_query()
                     .map(|p| p.as_str().to_string())
                     .unwrap_or_default();
-                let method = req.method().as_str().to_string();
+                let method = parts.method.as_str().to_string();
+                let inm = header("if-none-match");
+                let authorization = header("authorization");
+                let sent = axum::body::to_bytes(body, 1 << 20)
+                    .await
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default();
                 requests.lock().unwrap().push(RecordedRequest {
                     method: method.clone(),
                     path_and_query: path.clone(),
-                    if_none_match: header("if-none-match"),
-                    authorization: header("authorization"),
+                    if_none_match: inm.clone(),
+                    authorization,
+                    body: sent,
                 });
                 let scripted = {
                     let mut routes = routes.lock().unwrap();
@@ -130,7 +141,6 @@ impl GithubStub {
                     })
                 };
                 let mut r = scripted.unwrap_or_else(|| StubResponse::status(404));
-                let inm = header("if-none-match");
                 if r.conditional
                     && inm.is_some()
                     && r.headers

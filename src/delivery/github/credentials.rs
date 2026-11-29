@@ -33,12 +33,14 @@ impl fmt::Debug for SecretToken {
     }
 }
 
-/// What a token is wanted for. v1 only ever reads; a later Merge button asks for `Write`
-/// (a provider may then hand out a different, narrower or broader, credential).
+/// What a token is wanted for. The poller only reads; the task page's **Merge PR** asks for
+/// `Merge`, which a provider may answer with a different (write-capable) credential or none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TokenPurpose {
     /// Pull requests, reviews, review comments, check runs and commit statuses.
     Read,
+    /// Merging a pull request (`PUT /pulls/{n}/merge`): contents and pull requests write.
+    Merge,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -56,6 +58,29 @@ pub trait GithubCredentials: Send + Sync {
         repo: &RepoRef,
         purpose: TokenPurpose,
     ) -> Result<Option<SecretToken>, CredentialError>;
+}
+
+/// One token per purpose, the same for every repo: `AXL_GITHUB_TOKEN` reads,
+/// `AXL_GITHUB_MERGE_TOKEN` merges. With no merge token nothing can merge, so the read token
+/// can stay read-only.
+#[derive(Debug, Clone)]
+pub struct PurposeTokens {
+    pub read: Option<SecretToken>,
+    pub merge: Option<SecretToken>,
+}
+
+#[async_trait]
+impl GithubCredentials for PurposeTokens {
+    async fn token_for(
+        &self,
+        _repo: &RepoRef,
+        purpose: TokenPurpose,
+    ) -> Result<Option<SecretToken>, CredentialError> {
+        Ok(match purpose {
+            TokenPurpose::Read => self.read.clone(),
+            TokenPurpose::Merge => self.merge.clone(),
+        })
+    }
 }
 
 /// The same token (or none) for every repo and purpose.
@@ -99,5 +124,32 @@ mod tests {
             .await
             .unwrap();
         assert!(none.is_none());
+    }
+
+    #[tokio::test]
+    async fn purpose_tokens_keep_merging_apart() {
+        let repo = RepoRef::parse("acme/web").unwrap();
+        let read_only = PurposeTokens {
+            read: Some(SecretToken::new("r".into())),
+            merge: None,
+        };
+        let r = read_only
+            .token_for(&repo, TokenPurpose::Read)
+            .await
+            .unwrap();
+        assert_eq!(r.unwrap().expose(), "r");
+        assert!(
+            read_only
+                .token_for(&repo, TokenPurpose::Merge)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let both = PurposeTokens {
+            merge: Some(SecretToken::new("w".into())),
+            ..read_only
+        };
+        let w = both.token_for(&repo, TokenPurpose::Merge).await.unwrap();
+        assert_eq!(w.unwrap().expose(), "w");
     }
 }

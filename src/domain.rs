@@ -1118,6 +1118,9 @@ pub enum TaskEventKind {
     /// Where the task's work lives changed (payload: `workspace`, `previous` and `source`,
     /// `auto` or `explicit`).
     Workspace,
+    /// The human merged the linked PR from the task page (payload: `number`, `head_sha`,
+    /// `method` and the merge commit `sha`); the poller then records the Merged stage.
+    MergedFromUi,
 }
 
 text_enum!(TaskEventKind {
@@ -1161,6 +1164,7 @@ text_enum!(TaskEventKind {
     RequestApproved => "request_approved",
     RequestDeclined => "request_declined",
     Workspace => "workspace",
+    MergedFromUi => "merged_from_ui",
 });
 
 /// Where a task's work lives: the host, the absolute path (repo checkout or worktree root)

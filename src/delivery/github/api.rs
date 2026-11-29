@@ -129,6 +129,27 @@ pub struct IssueComment {
     pub body: String,
 }
 
+/// `GET /repos/{o}/{r}`: the merge methods the repository allows.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Repository {
+    #[serde(default)]
+    pub allow_merge_commit: bool,
+    #[serde(default)]
+    pub allow_squash_merge: bool,
+    #[serde(default)]
+    pub allow_rebase_merge: bool,
+}
+
+/// `PUT /repos/{o}/{r}/pulls/{n}/merge`, answered `200`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct MergeResult {
+    #[serde(default)]
+    pub merged: bool,
+    /// The merge commit.
+    #[serde(default)]
+    pub sha: Option<String>,
+}
+
 /// A GitHub timestamp (RFC 3339), `None` when absent or unreadable.
 pub fn parse_time(s: Option<&str>) -> Option<OffsetDateTime> {
     s.and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
