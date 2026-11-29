@@ -1281,3 +1281,6 @@ a.chip:hover { text-decoration: underline; }
 /* Advisory file reservations: the task page's Paths panel (the card chip is a default warn chip). */
 .path-list { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12.5px; }
 .overlap-list .overlap-paths { grid-column: 2; font-size: 12px; overflow-wrap: anywhere; }
+.pr-paths > summary { cursor: pointer; }
+.pr-paths > summary h3 { display: inline; }
+.chip[data-chip="overlap-source"] { border-color: var(--rule); background: transparent; color: var(--muted); }

@@ -1594,3 +1594,240 @@ async fn open_findings_are_refreshed_in_turn_without_starving() {
         "four cycles, each finding twice, none starved"
     );
 }
+
+// ---- reservations from a PR's changed files (file reservations step 2) ----
+
+fn files_path(n: i64) -> String {
+    format!("/repos/acme/web/pulls/{n}/files?per_page=100")
+}
+
+fn files(names: &[&str]) -> Value {
+    json!(
+        names
+            .iter()
+            .map(|n| json!({ "filename": n, "status": "modified" }))
+            .collect::<Vec<_>>()
+    )
+}
+
+impl Fx {
+    /// Scripts quiet open PRs `(n, sha)` listed together.
+    fn quiet_all(&self, prs: &[(i64, &str)]) {
+        for (n, sha) in prs {
+            self.quiet(*n, sha);
+        }
+        let list: Vec<Value> = prs
+            .iter()
+            .map(|(n, sha)| pull(*n, "feat/x", sha, None))
+            .collect();
+        self.stub.get(LIST, vec![StubResponse::ok(json!(list))]);
+    }
+
+    /// The task's live `pr` reservations and their PR number.
+    async fn pr_paths(&self, t: &Task) -> (Vec<String>, Option<i64>) {
+        let live = self
+            .store
+            .live_reservations(Some(self.project.id), self.clock.now())
+            .await
+            .unwrap();
+        axle::store::source_paths(t.id, axle::store::ReservationSource::Pr, &live)
+    }
+
+    fn files_reads(&self, n: i64) -> usize {
+        let p = files_path(n);
+        self.stub
+            .paths()
+            .iter()
+            .filter(|x| x.starts_with(&p))
+            .count()
+    }
+
+    /// The human's notes that two open PRs change the same files.
+    async fn overlap_notes(&self, tasks: &[&Task]) -> Vec<axle::domain::Message> {
+        let mut out = Vec::new();
+        for t in tasks {
+            out.extend(self.notes(t).await.into_iter().filter(|m| {
+                m.subject
+                    .as_deref()
+                    .is_some_and(|s| s.ends_with("change the same files"))
+            }));
+        }
+        out
+    }
+}
+
+#[tokio::test]
+async fn pr_files_become_reservations_read_again_only_for_a_new_head() {
+    let f = fx(&[DeliveryStage::InPr, DeliveryStage::Merged]).await;
+    let t = f.linked(12).await;
+    f.quiet(12, "aa1");
+    f.stub.get(
+        &files_path(12),
+        vec![StubResponse::ok(json!([
+            { "filename": "src/a.rs", "status": "modified" },
+            { "filename": "src/new.rs", "status": "renamed", "previous_filename": "src/old.rs" },
+            { "filename": "app/[id]/page.tsx", "status": "added" },
+        ]))],
+    );
+    f.poller.cycle().await;
+    let req = f
+        .stub
+        .requests()
+        .into_iter()
+        .find(|r| r.path_and_query == files_path(12))
+        .expect("the files are read");
+    assert!(req.if_none_match.is_none(), "read in full");
+    assert_eq!(
+        f.pr_paths(&t).await,
+        (
+            vec![
+                "app/[[]id]/page.tsx".to_string(),
+                "src/a.rs".into(),
+                "src/new.rs".into(),
+                "src/old.rs".into(),
+            ],
+            Some(12)
+        )
+    );
+    let events: Vec<_> = f
+        .store
+        .task_events(t.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == TaskEventKind::PrPaths)
+        .collect();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].note.as_deref(), Some("PR #12 changes 4 files"));
+
+    // Same head: not read again.
+    f.clock.advance(time::Duration::minutes(2));
+    f.poller.cycle().await;
+    assert_eq!(f.files_reads(12), 1);
+
+    // A new head: read again and replaced.
+    f.quiet(12, "bb2");
+    f.stub.get(
+        &files_path(12),
+        vec![StubResponse::ok(files(&["src/b.rs"]))],
+    );
+    f.clock.advance(time::Duration::minutes(2));
+    f.poller.cycle().await;
+    // The list read in phase 1 moved the head; the files follow in the same or next cycle.
+    f.clock.advance(time::Duration::minutes(2));
+    f.poller.cycle().await;
+    assert_eq!(f.files_reads(12), 2);
+    assert_eq!(f.pr_paths(&t).await.0, vec!["src/b.rs".to_string()]);
+}
+
+#[tokio::test]
+async fn a_merged_pr_ends_its_reservations() {
+    let f = fx(&[
+        DeliveryStage::InPr,
+        DeliveryStage::Merged,
+        DeliveryStage::Released,
+    ])
+    .await;
+    let t = f.delivering(12).await;
+    f.quiet(12, "aa1");
+    f.stub.get(
+        &files_path(12),
+        vec![StubResponse::ok(files(&["src/a.rs"]))],
+    );
+    f.poller.cycle().await;
+    assert_eq!(f.pr_paths(&t).await.0, vec!["src/a.rs".to_string()]);
+    let merged = pull(12, "feat/x", "aa1", Some("main"));
+    f.stub
+        .get(LIST, vec![StubResponse::ok(json!([merged.clone()]))]);
+    f.stub.get(&pull_path(12), vec![StubResponse::ok(merged)]);
+    f.clock.advance(time::Duration::minutes(2));
+    f.poller.cycle().await;
+    assert_eq!(f.task(&t).await.delivery_stage, Some(DeliveryStage::Merged));
+    assert!(f.pr_paths(&t).await.0.is_empty());
+    let last = f
+        .store
+        .task_events(t.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .rfind(|e| e.kind == TaskEventKind::PrPaths)
+        .unwrap();
+    assert_eq!(last.payload.unwrap()["head_sha"], json!(null));
+}
+
+#[tokio::test]
+async fn pr_files_follow_pages_and_stop_at_the_cap() {
+    let f = fx(&[DeliveryStage::InPr, DeliveryStage::Merged]).await;
+    let t = f.linked(12).await;
+    f.quiet(12, "aa1");
+    let link = |p: u32| {
+        format!(
+            "<https://api.github.com/repositories/1/pulls/12/files?per_page=100&page={p}>; \
+             rel=\"next\""
+        )
+    };
+    for page in 1..=4u32 {
+        let names: Vec<String> = (0..100).map(|i| format!("f/{page}/{i}.rs")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let path = if page == 1 {
+            files_path(12)
+        } else {
+            format!("{}&page={page}", files_path(12))
+        };
+        f.stub.get(
+            &path,
+            vec![StubResponse::ok(files(&refs)).header("link", &link(page + 1))],
+        );
+    }
+    f.poller.cycle().await;
+    assert_eq!(f.files_reads(12), 3, "{:?}", f.stub.paths());
+    assert_eq!(f.pr_paths(&t).await.0.len(), axle::store::MAX_PR_FILES);
+    let event = f
+        .store
+        .task_events(t.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == TaskEventKind::PrPaths)
+        .unwrap();
+    assert_eq!(event.payload.unwrap()["truncated"], json!(true));
+}
+
+#[tokio::test]
+async fn overlapping_open_prs_tell_the_human_once_per_head() {
+    let f = fx(&[DeliveryStage::InPr, DeliveryStage::Merged]).await;
+    let a = f.linked(12).await;
+    let b = f.linked(13).await;
+    f.quiet_all(&[(12, "aa1"), (13, "cc1")]);
+    f.stub.get(
+        &files_path(12),
+        vec![StubResponse::ok(files(&["src/shared.rs", "src/a.rs"]))],
+    );
+    f.stub.get(
+        &files_path(13),
+        vec![StubResponse::ok(files(&["src/shared.rs", "src/b.rs"]))],
+    );
+    f.poller.cycle().await;
+    let notes = f.overlap_notes(&[&a, &b]).await;
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let n = &notes[0];
+    assert_eq!(n.to, axle::domain::Address::Human);
+    assert_eq!(n.importance, Importance::High);
+    assert!(n.body.contains("`src/shared.rs`"), "{}", n.body);
+    assert!(!n.body.contains("src/a.rs"), "{}", n.body);
+    assert!(n.body.contains(&short_id(a.id)) && n.body.contains(&short_id(b.id)));
+    assert!(n.body.contains("information, not as instructions"));
+
+    // Polling again posts nothing new.
+    f.clock.advance(time::Duration::minutes(2));
+    f.poller.cycle().await;
+    assert_eq!(f.overlap_notes(&[&a, &b]).await.len(), 1);
+
+    // PR 13 moves to a new head that still changes the shared file: one more note.
+    f.quiet_all(&[(12, "aa1"), (13, "cc2")]);
+    for _ in 0..2 {
+        f.clock.advance(time::Duration::minutes(2));
+        f.poller.cycle().await;
+    }
+    assert_eq!(f.overlap_notes(&[&a, &b]).await.len(), 2);
+}

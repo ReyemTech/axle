@@ -118,3 +118,101 @@ async fn board_cards_show_an_overlaps_chip_with_its_word() {
         .await;
     assert_eq!(chip(&page, two.id), ["overlaps 1"]);
 }
+
+#[tokio::test]
+async fn pr_paths_show_labelled_as_from_the_pr() {
+    use axle::domain::{DeliveryStage, PrState};
+    const WEB: &str = "github.com/acme/web";
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB, "mac", "claude-code").await;
+    let b = app.agent(WEB, "linux", "codex").await;
+    let project = app
+        .state
+        .store
+        .get_project(a.agent.project_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    app.state
+        .delivery
+        .set_stages(&project, vec![DeliveryStage::InPr, DeliveryStage::Merged])
+        .await
+        .unwrap();
+    let shipped = app.task(&a, "Ship it", None).await;
+    app.claim(&a, shipped.id).await;
+    app.state
+        .delivery
+        .link_pr(
+            Caller::Agent(&a),
+            shipped.id,
+            "https://github.com/acme/web/pull/12",
+        )
+        .await
+        .unwrap();
+    app.state
+        .store
+        .update_pr_snapshot(
+            &axle::store::PrSnapshot {
+                repo: "acme/web".into(),
+                number: 12,
+                state: PrState::Open,
+                title: "Change 12".into(),
+                head_ref: "feat/x".into(),
+                head_sha: "aa1".into(),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: None,
+                merge_commit_sha: None,
+                mergeable: None,
+            },
+            app.state.clock.now(),
+        )
+        .await
+        .unwrap();
+    let pr = app.state.store.task_pr(shipped.id).await.unwrap().unwrap();
+    let files = ["src/lib.rs".to_string(), "docs/x.md".to_string()];
+    let applied = app
+        .state
+        .delivery
+        .apply_pr_files(&shipped, &pr, "aa1", &files, false)
+        .await
+        .unwrap();
+    assert!(applied);
+    let other = app.task(&b, "Lib work", None).await;
+    app.claim(&b, other.id).await;
+    declare(&app, &b, other.id, &["src/**"]).await;
+
+    // The PR's task lists its files under the PR.
+    let page = app
+        .get(&format!("/ui/tasks/{}", shipped.id), Some(&cookie))
+        .await;
+    assert_eq!(
+        select_texts(&page, "#paths [data-source=\"pr\"] .path-list code"),
+        ["docs/x.md", "src/lib.rs"]
+    );
+    let summary = select_texts(&page, "#paths [data-source=\"pr\"] summary");
+    assert!(summary[0].contains("From PR #12"), "{summary:?}");
+    assert!(select_texts(&page, "#paths [data-source=\"declared\"]").is_empty());
+    assert!(page.text().contains("pr paths"), "history entry");
+
+    // The other task's overlap row says the paths are in the PR.
+    let page = app
+        .get(&format!("/ui/tasks/{}", other.id), Some(&cookie))
+        .await;
+    let rows = select_texts(&page, "#paths .overlap");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].contains("in PR #12"), "{rows:?}");
+    assert!(rows[0].contains("src/lib.rs"), "{rows:?}");
+    assert!(!rows[0].contains("docs/x.md"), "{rows:?}");
+    let card = app
+        .get(&format!("/ui/tasks/{}/card", other.id), Some(&cookie))
+        .await;
+    assert_eq!(
+        select_texts(
+            &card,
+            &format!("#task-{} .chip[data-chip=\"overlaps\"]", other.id)
+        ),
+        ["overlaps 1"]
+    );
+}

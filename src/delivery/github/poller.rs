@@ -23,7 +23,9 @@ use std::time::Duration;
 
 use time::OffsetDateTime;
 
-use super::api::{CheckRuns, CombinedStatus, IssueComment, PullRequest, Review, ReviewComment};
+use super::api::{
+    CheckRuns, CombinedStatus, IssueComment, PrFile, PullRequest, Review, ReviewComment,
+};
 use super::budget::{Backoff, WorkItem, WorkKind, cycle_cap, plan};
 use super::client::{Fetched, GhError, GithubClient};
 use crate::clock::Clock;
@@ -32,7 +34,7 @@ use crate::domain::{FindingState, HealthState, PrState, ProjectId, TaskId};
 use crate::http::{AppState, Shutdown};
 use crate::service::delivery::DeliveryService;
 use crate::service::delivery::github::{CandidatePr, ci_state};
-use crate::store::{InFlight, Store};
+use crate::store::{InFlight, MAX_PR_FILES, Store};
 
 /// Where the poller's log lines go (stderr in `axl serve`; tests capture them). Lines never
 /// hold the token: they are built from `GhError`'s own words.
@@ -152,6 +154,10 @@ struct PollState {
     lists_applied: HashSet<String>,
     /// Per task: the open finding read again by id last, where its round-robin goes on.
     finding_cursor: HashMap<TaskId, i64>,
+    /// Per linked PR (`pr_key`): the head commit whose changed files this server applied as
+    /// `pr` reservations. The files are read again only when the head moves (and once after a
+    /// restart; the store then writes nothing for an unchanged head and set).
+    files_applied: HashMap<String, String>,
 }
 
 impl PollState {
@@ -164,6 +170,7 @@ impl PollState {
             };
             let key = pr_key(&repo, n);
             self.ci_applied.remove(&key);
+            self.files_applied.remove(&key);
             self.reads_applied.remove(&applied_key(&key, READ_REVIEWS));
             self.reads_applied.remove(&applied_key(&key, READ_COMMENTS));
             self.reads_applied
@@ -183,10 +190,15 @@ impl PollState {
 
     /// Forgets the applied CI of `pr` when its head moved off that commit (the store has
     /// just cleared its CI).
+    /// Also forgets its applied files once it is no longer open (the store has just cleared
+    /// them), so a reopened PR's files are read again.
     fn head_seen(&mut self, repo: &RepoRef, pr: &PullRequest) {
         let key = pr_key(repo, pr.number);
         if self.ci_applied.get(&key) != Some(&pr.head.sha) {
             self.ci_applied.remove(&key);
+        }
+        if pr.state != "open" {
+            self.files_applied.remove(&key);
         }
     }
 }
@@ -400,6 +412,7 @@ impl Poller {
             &first,
             &open,
             &st.finding_cursor,
+            &st.files_applied,
         ));
         for item in &mut items {
             item.serviced = st.serviced.get(&work_key(item)).copied();
@@ -545,6 +558,7 @@ impl Poller {
             &|_: &str, at| at,
             &open,
             &st.finding_cursor,
+            &st.files_applied,
         )
         .into_iter()
         .filter(|i| chosen.contains(&work_key(i)))
@@ -568,6 +582,8 @@ impl Poller {
         let mut refreshed: HashMap<TaskId, FindingReads> = HashMap::new();
         // Per task: the findings whose by-id read was answered this cycle.
         let mut read_findings: HashMap<TaskId, HashSet<i64>> = HashMap::new();
+        // Per task: the head commit and the changed files read at it (cut short or not).
+        let mut files: HashMap<TaskId, (String, Vec<String>, bool)> = HashMap::new();
         for item in batch {
             if run.stopped {
                 return;
@@ -666,6 +682,20 @@ impl Poller {
                         _ => {}
                     }
                 }
+                WorkKind::Files(n) => {
+                    let sha = in_flight
+                        .iter()
+                        .find(|f| f.task.id == task)
+                        .and_then(|f| f.pr.head_sha.clone())
+                        .filter(|s| hex(s));
+                    if let Some(sha) = sha
+                        && st.files_applied.get(&pr_key(&item.repo, *n)) != Some(&sha)
+                        && let Some((names, cut)) =
+                            self.pr_files(st, run, &item.repo, projects, *n).await
+                    {
+                        files.insert(task, (sha, names, cut));
+                    }
+                }
                 _ => {}
             }
             // Cut short by the cap (a further review page): it goes first next cycle.
@@ -738,6 +768,25 @@ impl Poller {
                 for (key, etag) in [r_etag, c_etag, i_etag].into_iter().flatten() {
                     self.commit(&key, Some(etag)).await;
                 }
+            }
+        }
+        for (task, (sha, names, cut)) in files {
+            let Some(f) = by_task.get(&task) else {
+                continue;
+            };
+            match self
+                .delivery
+                .apply_pr_files(&f.task, &f.pr, &sha, &names, cut)
+                .await
+            {
+                Ok(true) => {
+                    if let (Some(repo), Some(n)) = (RepoRef::parse(&f.pr.repo), f.pr.number) {
+                        st.files_applied.insert(pr_key(&repo, n), sha);
+                    }
+                }
+                // The head moved since: read again for the new one.
+                Ok(false) => {}
+                Err(e) => (self.log)(format!("cannot apply a GitHub result: {e}")),
             }
         }
         // After the reviews: the service re-reads the PR row they may have just moved.
@@ -894,6 +943,52 @@ impl Poller {
         {
             Fetched::NotModified => None,
             fresh => Some(fresh),
+        }
+    }
+
+    /// The changed files of PR `n` (a renamed file names its old path too), page by page, each
+    /// page under the cycle's cap, at most `MAX_PR_FILES` names; `true` with them when the list
+    /// was cut there. Read in full: it is read only for a head not applied yet. `None` when a
+    /// page fails or answers `404` (only this read is skipped), or the cap runs out part way
+    /// (read again from page 1 next cycle).
+    async fn pr_files(
+        &self,
+        st: &mut PollState,
+        run: &mut Run,
+        repo: &RepoRef,
+        projects: &[ProjectId],
+        n: i64,
+    ) -> Option<(Vec<String>, bool)> {
+        let base = files_path(n);
+        let mut names = Vec::new();
+        let mut page: Option<u32> = None;
+        loop {
+            let path = match page {
+                None => base.clone(),
+                Some(p) => format!("{base}&page={p}"),
+            };
+            st.fresh_next.insert(fresh_key(repo, &path));
+            let Some(Some(Fetched::Fresh {
+                body, next_page, ..
+            })) = self
+                .send::<Vec<PrFile>>(st, run, repo, projects, &path, true)
+                .await
+            else {
+                return None;
+            };
+            for f in body {
+                names.push(f.filename);
+                names.extend(f.previous_filename);
+            }
+            let more = next_page.filter(|p| page.is_none_or(|c| *p > c));
+            if names.len() > MAX_PR_FILES || (names.len() == MAX_PR_FILES && more.is_some()) {
+                names.truncate(MAX_PR_FILES);
+                return Some((names, true));
+            }
+            match more {
+                Some(p) => page = Some(p),
+                None => return Some((names, false)),
+            }
         }
     }
 
@@ -1151,6 +1246,10 @@ struct FindingReads {
     gone: Vec<i64>,
 }
 
+fn files_path(n: i64) -> String {
+    format!("/pulls/{n}/files?per_page={PAGE}")
+}
+
 fn conversation_path(n: i64) -> String {
     format!("/issues/{n}/comments?per_page={PAGE}")
 }
@@ -1188,11 +1287,13 @@ fn work_key(item: &WorkItem) -> String {
         WorkKind::ReviewComments(n) => format!("comments {repo}#{n}"),
         WorkKind::Conversation(n) => format!("conversation {repo}#{n}"),
         WorkKind::Finding(id) => finding_key(repo, *id),
+        WorkKind::Files(n) => format!("files {repo}#{n}"),
     }
 }
 
 /// Phase 2's work for the open linked PRs of `in_flight`: CI of the head commit, reviews,
-/// review comments and the conversation (review rounds).
+/// review comments, the conversation (review rounds) and, for a head not applied yet, the
+/// changed files.
 fn review_work(
     in_flight: &[InFlight],
     repos: &BTreeMap<String, RepoWork>,
@@ -1200,6 +1301,7 @@ fn review_work(
     first: &dyn Fn(&str, OffsetDateTime) -> OffsetDateTime,
     open_findings: &HashMap<TaskId, Vec<i64>>,
     cursor: &HashMap<TaskId, i64>,
+    files_applied: &HashMap<String, String>,
 ) -> Vec<WorkItem> {
     let mut items = Vec::new();
     for f in in_flight {
@@ -1230,6 +1332,11 @@ fn review_work(
         items.push(item(WorkKind::Reviews(n)));
         items.push(item(WorkKind::ReviewComments(n)));
         items.push(item(WorkKind::Conversation(n)));
+        // The changed files, while the head they were applied for is not the current one.
+        let applied = files_applied.get(&pr_key(&repo, n)).map(String::as_str);
+        if f.pr.head_sha.is_none() || f.pr.head_sha.as_deref() != applied {
+            items.push(item(WorkKind::Files(n)));
+        }
         // The stored open findings, read again by id: this PR's turn of the round-robin.
         let ids = open_findings.get(&f.task.id).map_or(&[][..], Vec::as_slice);
         for id in finding_turn(ids, cursor.get(&f.task.id).copied()) {

@@ -1822,13 +1822,19 @@ async fn add_paths(
             "owner": owner,
             "paths": theirs,
             "yours": o.mine,
+            // Where their overlapping paths come from: declared by its holder, or the files
+            // its open PR changes (`pr`, the number).
+            "sources": o.sources(),
+            "pr": o.pr,
         }));
     }
     v["overlaps"] = json!(out);
     v["overlap_note"] = json!(
-        "Other live work in this project reserves overlapping paths. Coordinate in that task's \
-         thread (task_post) or wait for it before editing those files; do not start parallel \
-         edits to the same hot files. Reservations warn, they never block."
+        "Other live work in this project reserves overlapping paths: declared by its holder \
+         (`sources` has `declared`) or changed in its open PR (`pr`, the PR number). Coordinate \
+         in that task's thread (task_post) or wait for it before editing those files (for a PR, \
+         until it merges, then rebase); do not start parallel edits to the same hot files. \
+         Reservations warn, they never block."
     );
     Ok(())
 }

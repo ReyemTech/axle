@@ -28,10 +28,22 @@ use crate::store::{
     AddProjectsRequest, BlockWrite, ClaimRequest, Claimant, CompleteRequest, EditRequest,
     InsertParentRequest, LeaseUpdate, LinkOutcome, LinkPrRequest, LinkedTransition, MoveRequest,
     Moved, NewTaskPr, Overlap, ParentInserted, PathError, PathsDeclaration, PathsDeclared,
-    RelateRequest, Related, RequestAdmission, RequestInsert, Store, StoreError, TaskFilter,
-    TaskInsert, TransitionRequest, Transitioned, UnblockRule, WorkspaceWrite, claim_event,
-    normalize_paths, overlaps_with, paths_of,
+    RelateRequest, Related, RequestAdmission, RequestInsert, ReservationSource, Store, StoreError,
+    TaskFilter, TaskInsert, TransitionRequest, Transitioned, UnblockRule, WorkspaceWrite,
+    claim_event, normalize_paths, overlaps_with, paths_of, source_paths,
 };
+
+/// A task's live reservations (see `TaskService::reservations`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskReservations {
+    /// Declared by its holder.
+    pub declared: Vec<String>,
+    /// The files its open PR changes, as globs.
+    pub pr_paths: Vec<String>,
+    /// That PR's number (with `pr_paths`).
+    pub pr: Option<i64>,
+    pub overlaps: Vec<Overlap>,
+}
 
 /// The most links one task may have (both directions count).
 pub const MAX_LINKS: u32 = 20;
@@ -2731,18 +2743,23 @@ impl TaskService {
         )
     }
 
-    /// `task`'s live reservations and the other live tasks in its project they overlap.
-    pub async fn reservations(
-        &self,
-        task: &Task,
-    ) -> Result<(Vec<String>, Vec<Overlap>), TaskError> {
+    /// `task`'s live reservations, by source, and the other live tasks in its project they
+    /// overlap (all sources on both sides).
+    pub async fn reservations(&self, task: &Task) -> Result<TaskReservations, TaskError> {
         let live = self
             .store
             .live_reservations(Some(task.project_id), self.clock.now())
             .await?;
         let mine = paths_of(task.id, &live);
         let overlaps = overlaps_with(task.id, task.project_id, &mine, &live);
-        Ok((mine, overlaps))
+        let (declared, _) = source_paths(task.id, ReservationSource::Declared, &live);
+        let (pr_paths, pr) = source_paths(task.id, ReservationSource::Pr, &live);
+        Ok(TaskReservations {
+            declared,
+            pr_paths,
+            pr,
+            overlaps,
+        })
     }
 
     /// The task's recorded workspace.

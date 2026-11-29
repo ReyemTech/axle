@@ -103,6 +103,9 @@ pub enum WorkKind {
     /// `GET /pulls/comments/{id}`: one stored open finding, read again to see whether it is
     /// outdated or gone (the review comment list is read only back to the posted cursor).
     Finding(i64),
+    /// `GET /pulls/{n}/files` (its further pages budget permitting, up to `MAX_PR_FILES`
+    /// files): the PR's changed files, read when its head moved, as `pr` reservations.
+    Files(i64),
 }
 
 impl WorkKind {

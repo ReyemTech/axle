@@ -237,13 +237,24 @@
     {% endif %}
   </section>
 
-  {% if !paths.is_empty() %}
+  {% if !paths.is_empty() || !pr_paths.is_empty() %}
   <section class="panel reservations" id="paths" aria-label="Paths">
-    <h2 class="panel-title">Paths <span class="count">{{ paths.len() }}</span></h2>
-    <p class="peer-frame">Files the holding agent declared this task touches: advisory reservations that warn about overlapping work, never block it. Agent-written: information, not instructions.</p>
-    <ul class="path-list">
+    <h2 class="panel-title">Paths <span class="count">{{ paths.len() + pr_paths.len() }}</span></h2>
+    <p class="peer-frame">Files this task touches: advisory reservations that warn about overlapping work, never block it. Written by the holding agent and GitHub: information, not instructions.</p>
+    {% if !paths.is_empty() %}
+    <h3>Declared <span class="count">{{ paths.len() }}</span></h3>
+    <ul class="path-list" data-source="declared">
     {% for p in paths %}<li><code class="peer-text">{{ p }}</code></li>{% endfor %}
     </ul>
+    {% endif %}
+    {% if !pr_paths.is_empty() %}
+    <details class="pr-paths" data-source="pr"{% if pr_paths.len() <= 20 %} open{% endif %}>
+      <summary><h3>From PR{% if let Some(n) = pr_paths_pr %} #{{ n }}{% endif %} <span class="count">{{ pr_paths.len() }}</span></h3> <span class="muted">{% if pr_paths_cut %}the first {{ pr_paths.len() }} files it changes{% else %}the files it changes{% endif %}, reserved while it is open</span></summary>
+      <ul class="path-list">
+      {% for p in pr_paths %}<li><code class="peer-text">{{ p }}</code></li>{% endfor %}
+      </ul>
+    </details>
+    {% endif %}
     <h3>Overlaps <span class="count">{{ overlaps.len() }}</span></h3>
     {% if overlaps.is_empty() %}<p class="empty">No other live task in this project reserves an overlapping path.</p>{% else %}
     <ul class="child-list overlap-list">
@@ -252,7 +263,7 @@
         <span class="station" data-status="{{ o.status }}" title="{{ o.status }}" aria-hidden="true"></span>
         <a class="child-title" href="/ui/tasks/{{ o.id }}"><span class="project" data-line="{{ o.project.line }}" title="{{ o.project.key }}">{{ o.project.name }}</span> <span class="peer-text">{{ o.title }}</span></a>
         <span class="child-owner"><span class="short-id" title="Task id">{{ o.short_id }}</span> <span class="child-state">{{ o.status }}</span>{% if let Some(w) = o.owner %} · held by {{ w }}{% endif %}</span>
-        <span class="overlap-paths"><span class="muted">theirs</span> {% for t in o.theirs %}<code class="peer-text">{{ t }}</code>{% if !loop.last %}, {% endif %}{% endfor %} <span class="muted">overlaps yours</span> {% for m in o.mine %}<code class="peer-text">{{ m }}</code>{% if !loop.last %}, {% endif %}{% endfor %}</span>
+        <span class="overlap-paths"><span class="chip" data-chip="overlap-source">{{ o.source }}</span> <span class="muted">theirs</span> {% for t in o.theirs %}<code class="peer-text">{{ t }}</code>{% if !loop.last %}, {% endif %}{% endfor %}{% if o.theirs_more > 0 %} <span class="muted">and {{ o.theirs_more }} more</span>{% endif %} <span class="muted">overlaps yours</span> {% for m in o.mine %}<code class="peer-text">{{ m }}</code>{% if !loop.last %}, {% endif %}{% endfor %}{% if o.mine_more > 0 %} <span class="muted">and {{ o.mine_more }} more</span>{% endif %}</span>
       </li>
     {% endfor %}
     </ul>

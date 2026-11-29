@@ -578,6 +578,11 @@ struct TaskPage {
     related: Vec<RelatedLink>,
     /// The task's live declared paths (advisory file reservations), agent-written.
     paths: Vec<String>,
+    /// The files its open PR changes (`pr` reservations), as globs; `pr_paths_pr` is the PR.
+    pr_paths: Vec<String>,
+    pr_paths_pr: Option<i64>,
+    /// The PR's list was cut at `MAX_PR_FILES`.
+    pr_paths_cut: bool,
     /// Other live tasks in the project whose reservations overlap `paths`.
     overlaps: Vec<OverlapRow>,
     delegations: Vec<DelegationRow>,
@@ -592,6 +597,9 @@ struct TaskPage {
     child_projects: Vec<ProjectOption>,
 }
 
+/// Globs of each side an overlap row lists (a PR can reserve hundreds).
+const OVERLAP_SHOWN: usize = 10;
+
 /// Another live task whose reserved paths overlap this one's, in the Paths panel. The title
 /// and the paths are agent-written: the template marks them as peer text.
 pub struct OverlapRow {
@@ -605,6 +613,11 @@ pub struct OverlapRow {
     pub theirs: Vec<String>,
     /// This task's globs they overlap.
     pub mine: Vec<String>,
+    /// Where their overlapping globs come from: "declared", "in PR #12" or both.
+    pub source: String,
+    /// Globs past `OVERLAP_SHOWN` left out of `theirs` and `mine`.
+    pub theirs_more: usize,
+    pub mine_more: usize,
 }
 
 /// One delegation (a subagent dispatched for this task) in the Delegations section.
@@ -910,16 +923,18 @@ pub(super) async fn render_task_page(
         })
         .collect();
 
-    let (paths, overlap_list) = state.tasks.reservations(&task).await.map_err(|e| match e {
+    let reserved = state.tasks.reservations(&task).await.map_err(|e| match e {
         crate::service::tasks::TaskError::Store(e) => UiError::from(e),
         e => UiError::Invalid(e.to_string()),
     })?;
-    let mut overlaps = Vec::with_capacity(overlap_list.len());
-    for o in overlap_list {
+    let pr_paths_cut = reserved.pr_paths.len() >= crate::store::MAX_PR_FILES;
+    let mut overlaps = Vec::with_capacity(reserved.overlaps.len());
+    for o in reserved.overlaps {
         let owner = match o.task.owner_agent_id {
             Some(a) => Some(labels.agent_label(a).await?),
             None => None,
         };
+        let source = o.source_label();
         overlaps.push(OverlapRow {
             id: o.task.id.to_string(),
             short_id: crate::domain::short_id(o.task.id),
@@ -927,8 +942,11 @@ pub(super) async fn render_task_page(
             project: labels.project(o.task.project_id),
             title: o.task.title,
             owner,
-            theirs: o.theirs,
-            mine: o.mine,
+            source,
+            theirs_more: o.theirs.len().saturating_sub(OVERLAP_SHOWN),
+            mine_more: o.mine.len().saturating_sub(OVERLAP_SHOWN),
+            theirs: o.theirs.into_iter().take(OVERLAP_SHOWN).collect(),
+            mine: o.mine.into_iter().take(OVERLAP_SHOWN).collect(),
         });
     }
 
@@ -1023,7 +1041,10 @@ pub(super) async fn render_task_page(
         thread_paged: thread_before.is_some(),
         children,
         related,
-        paths,
+        paths: reserved.declared,
+        pr_paths: reserved.pr_paths,
+        pr_paths_pr: reserved.pr,
+        pr_paths_cut,
         overlaps,
         delegations,
         evidence,
