@@ -259,14 +259,26 @@ store_matrix!(wake_settings_follow_a_merged_project, |store: Arc<
     let env = Env::new(store).await;
     let m = env.merged().await;
     let mut settings = ProjectWakeSettings::defaults(m.local);
-    settings.auto_start = true;
+    settings.headless_enabled = true;
     env.store
         .put_wake_settings(&settings, env.now())
         .await
         .unwrap();
     // Written against the old id, the settings belong to the surviving project.
-    assert!(env.store.wake_settings(m.target).await.unwrap().auto_start);
-    assert!(env.store.wake_settings(m.local).await.unwrap().auto_start);
+    assert!(
+        env.store
+            .wake_settings(m.target)
+            .await
+            .unwrap()
+            .headless_enabled
+    );
+    assert!(
+        env.store
+            .wake_settings(m.local)
+            .await
+            .unwrap()
+            .headless_enabled
+    );
 });
 
 store_matrix!(wake_attempts_count_for_the_surviving_agent, |store: Arc<

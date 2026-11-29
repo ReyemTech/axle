@@ -8,7 +8,10 @@ use uuid::Uuid;
 use crate::domain::{
     Actor, Address, Importance, InboxItem, Message, MessageId, ProjectId, TaskId, TokenId,
 };
-use crate::store::{InboxFilter, MessageReceipt, Recipient, StoreError, StoreResult, options_from};
+use crate::store::{
+    AttentionThresholds, InboxFilter, MessageReceipt, Recipient, StoreError, StoreResult,
+    options_from,
+};
 
 use super::PostgresStore;
 use super::common::{begin, insert_message, materialize_for, opt_id, parse_text};
@@ -382,12 +385,22 @@ impl PostgresStore {
         .collect()
     }
 
-    pub(super) async fn human_attention(&self, limit: u32) -> StoreResult<Vec<Message>> {
+    pub(super) async fn human_attention(
+        &self,
+        limit: u32,
+        min: &AttentionThresholds,
+    ) -> StoreResult<Vec<Message>> {
+        // `$3` is `AttentionThresholds::to_json`: the message's (live) project's rank, else `*`.
         sqlx::query(concat!(
             "SELECT ",
             message_cols!(),
             " FROM messages m
-             WHERE (m.importance IN ('high', 'urgent') OR m.options IS NOT NULL)
+             WHERE ((CASE m.importance WHEN 'urgent' THEN 2 WHEN 'high' THEN 1 ELSE 0 END)
+                      >= COALESCE(
+                          ($3::jsonb ->> (SELECT COALESCE(p.merged_into, p.id)::text
+                                            FROM projects p WHERE p.id = m.project_id))::bigint,
+                          ($3::jsonb ->> '*')::bigint)
+                    OR m.options IS NOT NULL)
                AND m.kind <> 'plan'
                AND (EXISTS (SELECT 1 FROM message_recipients r
                             WHERE r.message_id = m.id AND r.recipient_agent_id IS NULL
@@ -399,6 +412,7 @@ impl PostgresStore {
         ))
         .bind(Option::<Uuid>::None)
         .bind(i64::from(limit))
+        .bind(min.to_json())
         .fetch_all(&self.pool)
         .await?
         .iter()

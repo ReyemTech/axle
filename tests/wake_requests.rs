@@ -10,9 +10,8 @@ use std::sync::Arc;
 use axle::clock::{Clock, TestClock};
 use axle::config::ServerConfig;
 use axle::domain::{
-    Actor, Eligibility, Importance, MessageKind, ProjectId, ProjectWakeSettings, RequestState,
-    SessionId, Task, TaskEventKind, TaskId, TaskStatus, TurnState, WakeChannel, WakeKind,
-    WakeOutcome,
+    Actor, Eligibility, Importance, MessageKind, ProjectId, RequestState, SessionId, Task,
+    TaskEventKind, TaskId, TaskStatus, TurnState, WakeChannel, WakeKind, WakeOutcome,
 };
 use axle::events::{Event, EventBus};
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
@@ -122,14 +121,15 @@ impl Env {
 
     async fn auto_start(&self, key: &str) {
         let project = self.project(key).await;
-        let settings = ProjectWakeSettings {
-            auto_start: true,
-            ..ProjectWakeSettings::defaults(project)
-        };
-        self.store
-            .put_wake_settings(&settings, self.now())
-            .await
-            .unwrap();
+        axle::service::settings::set(
+            &*self.store,
+            self.now(),
+            axle::settings::SettingScope::Project(project),
+            "work.auto_start_peer_requests",
+            &serde_json::json!(true),
+        )
+        .await
+        .unwrap();
     }
 
     async fn request(

@@ -690,9 +690,13 @@ impl Store for PausingStore {
         self.inner.message_receipts(ids).await
     }
 
-    async fn human_attention(&self, limit: u32) -> StoreResult<Vec<Message>> {
+    async fn human_attention(
+        &self,
+        limit: u32,
+        min: &AttentionThresholds,
+    ) -> StoreResult<Vec<Message>> {
         self.before("human_attention").await;
-        self.inner.human_attention(limit).await
+        self.inner.human_attention(limit, min).await
     }
 
     async fn urgent_attention_tasks(&self) -> StoreResult<Vec<TaskId>> {
@@ -802,6 +806,11 @@ impl Store for PausingStore {
     async fn list_settings(&self, scope: SettingScope) -> StoreResult<Vec<StoredSetting>> {
         self.before("list_settings").await;
         self.inner.list_settings(scope).await
+    }
+
+    async fn all_settings(&self) -> StoreResult<Vec<(SettingScope, StoredSetting)>> {
+        self.before("all_settings").await;
+        self.inner.all_settings().await
     }
 
     async fn put_setting(

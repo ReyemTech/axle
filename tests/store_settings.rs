@@ -308,3 +308,350 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(
+    all_settings_lists_every_scope,
+    |store: Arc<dyn Store>| async move {
+        let clock = TestClock::new(datetime!(2026-11-28 9:00 UTC));
+        assert!(store.all_settings().await.unwrap().is_empty());
+        let a = project(&*store, &clock, "github.com/acme/a", None).await;
+        let b = project(&*store, &clock, "github.com/acme/b", None).await;
+        let now = clock.now();
+        for (scope, key, value) in [
+            (SettingScope::User, "done.auto_ack_days", json!(3)),
+            (SettingScope::Project(a), "done.auto_ack_days", json!(0)),
+            (
+                SettingScope::Project(a),
+                "needs_you.min_importance",
+                json!("urgent"),
+            ),
+            (
+                SettingScope::Project(b),
+                "work.quiet_hours",
+                json!({"ranges": [], "human_mail_only": true}),
+            ),
+        ] {
+            store
+                .put_setting(scope, key, Some(&value), "human", now)
+                .await
+                .unwrap();
+        }
+        let all = store.all_settings().await.unwrap();
+        let mut got: Vec<(String, String, serde_json::Value)> = all
+            .iter()
+            .map(|(s, r)| (s.db_key(), r.key.clone(), r.value.clone()))
+            .collect();
+        got.sort_by(|x, y| (&x.0, &x.1).cmp(&(&y.0, &y.1)));
+        let mut want = vec![
+            (
+                "user".to_string(),
+                "done.auto_ack_days".to_string(),
+                json!(3),
+            ),
+            (a.to_string(), "done.auto_ack_days".to_string(), json!(0)),
+            (
+                a.to_string(),
+                "needs_you.min_importance".to_string(),
+                json!("urgent"),
+            ),
+            (
+                b.to_string(),
+                "work.quiet_hours".to_string(),
+                json!({"ranges": [], "human_mail_only": true}),
+            ),
+        ];
+        want.sort_by(|x, y| (&x.0, &x.1).cmp(&(&y.0, &y.1)));
+        assert_eq!(got, want);
+        assert!(
+            all.iter()
+                .all(|(_, r)| r.updated_by == "human" && r.updated_at == now)
+        );
+
+        // Resolved for every project at once: a project goes by its own rows over the owner's.
+        let every = settings::all_effective(&*store).await.unwrap();
+        assert_eq!(every.get(None).auto_ack_days(), Some(3));
+        assert_eq!(every.get(Some(a)).auto_ack_days(), None);
+        assert_eq!(every.get(Some(b)).auto_ack_days(), Some(3));
+        assert_eq!(
+            every.get(Some(a)).needs_you_min_importance(),
+            axle::domain::Importance::Urgent
+        );
+        assert_eq!(every.done_cutoff(Some(b), now), now - Duration::days(3));
+        assert_eq!(
+            every.done_cutoff(Some(a), now),
+            time::OffsetDateTime::UNIX_EPOCH
+        );
+    }
+);
+
+/// The migrations before step 2's, copied into a fresh directory.
+fn migrations_before_step2(backend: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("axle-mig-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("migrations")
+        .join(backend);
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().into_string().unwrap();
+        let version: i64 = name.split_once('_').unwrap().0.parse().unwrap();
+        if version < 202611281200 {
+            std::fs::copy(entry.path(), dir.join(&name)).unwrap();
+        }
+    }
+    dir
+}
+
+/// Four projects before the migration: `on` (auto-start on), `off` (a row with it off),
+/// `folded` (on, but merged into `on`), `kept` (off in its row, but already set on in
+/// `settings`), and `none` (no row).
+struct Before {
+    on: uuid::Uuid,
+    off: uuid::Uuid,
+    folded: uuid::Uuid,
+    kept: uuid::Uuid,
+    none: uuid::Uuid,
+}
+
+impl Before {
+    fn new() -> Self {
+        Self {
+            on: uuid::Uuid::now_v7(),
+            off: uuid::Uuid::now_v7(),
+            folded: uuid::Uuid::now_v7(),
+            kept: uuid::Uuid::now_v7(),
+            none: uuid::Uuid::now_v7(),
+        }
+    }
+
+    /// What every store must read once the migration ran.
+    async fn check(&self, store: &dyn Store) {
+        const KEY: &str = "work.auto_start_peer_requests";
+        let rows = |p: uuid::Uuid| async move {
+            store
+                .list_settings(SettingScope::Project(p.into()))
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|r| r.key == KEY)
+                .map(|r| (r.value, r.updated_by))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(self.on).await, [(json!(true), "migration".into())]);
+        assert_eq!(rows(self.off).await, [(json!(false), "migration".into())]);
+        assert_eq!(rows(self.kept).await, [(json!(true), "human".into())]);
+        assert!(rows(self.none).await.is_empty());
+        // The folded project's row was never in effect: nothing is stored under its id, and
+        // it reads its survivor's value.
+        assert!(
+            store
+                .all_settings()
+                .await
+                .unwrap()
+                .iter()
+                .all(|(s, _)| s.db_key() != self.folded.to_string())
+        );
+        assert_eq!(rows(self.folded).await, [(json!(true), "migration".into())]);
+        let e = settings::effective(store, Some(self.on.into()))
+            .await
+            .unwrap();
+        assert!(e.auto_start_peer_requests());
+        assert_eq!(e.get(KEY).unwrap().source, Source::Project);
+        // Each copy is in the change log.
+        let events = store
+            .setting_events(SettingScope::Project(self.on.into()), 10)
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            (
+                events[0].key.as_str(),
+                events[0].value.clone(),
+                events[0].previous.clone(),
+                events[0].by.as_str(),
+                events[0].at
+            ),
+            (
+                KEY,
+                Some(json!(true)),
+                None,
+                "migration",
+                datetime!(2026-11-20 8:00 UTC)
+            )
+        );
+        assert!(
+            store
+                .setting_events(SettingScope::Project(self.kept.into()), 10)
+                .await
+                .unwrap()
+                .iter()
+                .all(|e| e.by != "migration")
+        );
+        // The wake settings still read, without the column.
+        let wake = store.wake_settings(self.on.into()).await.unwrap();
+        assert!(wake.headless_enabled);
+    }
+}
+
+#[tokio::test]
+async fn auto_start_moves_into_settings_sqlite() {
+    use axle::store::sqlite::SqliteStore;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    let path = std::env::temp_dir().join(format!("axle-test-{}.db", uuid::Uuid::now_v7()));
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite://{}?mode=rwc", path.display()))
+        .await
+        .unwrap();
+    let dir = migrations_before_step2("sqlite");
+    sqlx::migrate::Migrator::new(dir.as_path())
+        .await
+        .unwrap()
+        .run(&pool)
+        .await
+        .unwrap();
+
+    let b = Before::new();
+    for (id, key) in [
+        (b.on, "on"),
+        (b.off, "off"),
+        (b.folded, "folded"),
+        (b.kept, "kept"),
+        (b.none, "none"),
+    ] {
+        sqlx::query(
+            "INSERT INTO projects (id, key, display_name, created_at)
+             VALUES (?, ?, ?, '2026-11-01T00:00:00.000000Z')",
+        )
+        .bind(id.to_string())
+        .bind(key)
+        .bind(key)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query("UPDATE projects SET merged_into = ? WHERE id = ?")
+        .bind(b.on.to_string())
+        .bind(b.folded.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (id, on, headless) in [
+        (b.on, 1, 1),
+        (b.off, 0, 0),
+        (b.folded, 1, 0),
+        (b.kept, 0, 0),
+    ] {
+        sqlx::query(
+            "INSERT INTO project_wake_settings (project_id, auto_start, headless_enabled,
+                                                updated_at)
+             VALUES (?, ?, ?, '2026-11-20T08:00:00.000000Z')",
+        )
+        .bind(id.to_string())
+        .bind(on)
+        .bind(headless)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO settings (scope, key, value, updated_at, updated_by)
+         VALUES (?, 'work.auto_start_peer_requests', 'true', '2026-11-28T09:00:00.000000Z',
+                 'human')",
+    )
+    .bind(b.kept.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let store = SqliteStore::from_pool(pool).await.unwrap();
+    b.check(&store).await;
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(dir);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+}
+
+#[cfg(feature = "pg-tests")]
+#[tokio::test]
+async fn auto_start_moves_into_settings_postgres() {
+    use axle::store::postgres::PostgresStore;
+
+    let schema = common::pg_bare_schema().await;
+    let pool = schema.pool().await;
+    let dir = migrations_before_step2("postgres");
+    let outcome = common::catch_body({
+        let pool = pool.clone();
+        let dir = dir.clone();
+        async move {
+            sqlx::migrate::Migrator::new(dir.as_path())
+                .await
+                .unwrap()
+                .run(&pool)
+                .await
+                .unwrap();
+            let b = Before::new();
+            for (id, key) in [
+                (b.on, "on"),
+                (b.off, "off"),
+                (b.folded, "folded"),
+                (b.kept, "kept"),
+                (b.none, "none"),
+            ] {
+                sqlx::query(
+                    "INSERT INTO projects (id, key, display_name, created_at)
+                     VALUES ($1, $2, $2, '2026-11-01T00:00:00Z')",
+                )
+                .bind(id)
+                .bind(key)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            sqlx::query("UPDATE projects SET merged_into = $1 WHERE id = $2")
+                .bind(b.on)
+                .bind(b.folded)
+                .execute(&pool)
+                .await
+                .unwrap();
+            for (id, on, headless) in [
+                (b.on, true, true),
+                (b.off, false, false),
+                (b.folded, true, false),
+                (b.kept, false, false),
+            ] {
+                sqlx::query(
+                    "INSERT INTO project_wake_settings (project_id, auto_start,
+                                                        headless_enabled, updated_at)
+                     VALUES ($1, $2, $3, '2026-11-20T08:00:00Z')",
+                )
+                .bind(id)
+                .bind(on)
+                .bind(headless)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            sqlx::query(
+                "INSERT INTO settings (scope, key, value, updated_at, updated_by)
+                 VALUES ($1, 'work.auto_start_peer_requests', 'true'::jsonb,
+                         '2026-11-28T09:00:00Z', 'human')",
+            )
+            .bind(b.kept.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            let store = PostgresStore::from_pool(pool).await.unwrap();
+            b.check(&store).await;
+        }
+    })
+    .await;
+    pool.close().await;
+    let _ = std::fs::remove_dir_all(dir);
+    schema.drop().await;
+    common::resume(outcome);
+}

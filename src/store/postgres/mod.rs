@@ -427,6 +427,10 @@ impl Store for PostgresStore {
         PostgresStore::list_settings(self, scope).await
     }
 
+    async fn all_settings(&self) -> StoreResult<Vec<(SettingScope, StoredSetting)>> {
+        PostgresStore::all_settings(self).await
+    }
+
     async fn put_setting(
         &self,
         scope: SettingScope,
@@ -731,8 +735,12 @@ impl Store for PostgresStore {
         PostgresStore::list_messages(self, project, before, limit).await
     }
 
-    async fn human_attention(&self, limit: u32) -> StoreResult<Vec<Message>> {
-        PostgresStore::human_attention(self, limit).await
+    async fn human_attention(
+        &self,
+        limit: u32,
+        min: &crate::store::AttentionThresholds,
+    ) -> StoreResult<Vec<Message>> {
+        PostgresStore::human_attention(self, limit, min).await
     }
 
     async fn urgent_attention_tasks(&self) -> StoreResult<Vec<TaskId>> {

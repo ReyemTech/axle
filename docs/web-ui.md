@@ -91,8 +91,8 @@ has not reached, and its `PR #123` link.
 The done column holds finished top-level tasks you have not seen, newest first, at most 50.
 Its head reads "N unseen". **Ack** under a card hides that task from the board; **Ack all**
 hides exactly the cards shown (it reads "Ack 50 shown" when more are unseen than fit). Acking a parent also acks its done subtasks. Acking changes nothing about the task: it stays done and
-stays in [History](#history). Work finished more than `AXL_DONE_AUTO_ACK_DAYS`
-days ago (default 7) leaves the column by itself; a muted line, "N auto-acked, unseen",
+stays in [History](#history). Work finished more than its project's
+[`done.auto_ack_days`](#settings) days ago (default 7; 0 never) leaves the column by itself; a muted line, "N auto-acked, unseen",
 links to the History list of those tasks. Acking is a human action: agents cannot ack.
 
 ### Key
@@ -136,8 +136,8 @@ when it finished, and its state in words:
 
 - **unseen**: finished recently and not acked yet; it is on the board.
 - **acked**: you acked it.
-- **auto-acked**: it finished more than `AXL_DONE_AUTO_ACK_DAYS` days ago without an ack, so
-  it left the board by itself.
+- **auto-acked**: it finished more than its project's `done.auto_ack_days` days ago without
+  an ack, so it left the board by itself.
 
 Filter by project, or search titles (case-insensitive for ASCII letters, and Postgres folds other letters too; `%` and `_` match literally), then
 press **Show**. **Show only auto-acked, unseen** lists the tasks behind the board's
@@ -208,7 +208,8 @@ oldest first. It appears only when it has items, and its length is the top bar's
   fails CI, was closed without merging, or was merged into a branch other than the default
   (from the [GitHub source](delivery.md#github)), with the PR and a link to the task page,
   where you can link another PR, mark it done or force release it.
-- **Reply**: a high or urgent message addressed to you, with **Open and reply** and
+- **Reply**: a message addressed to you at or above the [`needs_you.min_importance`](#settings)
+  setting (high or urgent by default), with **Open and reply** and
   **Dismiss**. Reading a preview here marks nothing as delivered. If the agent offered
   [quick replies](#quick-replies), the card shows them too, with an optional note box.
   A question with quick replies is here whatever its importance, until you answer or
@@ -334,11 +335,12 @@ When the GitHub source is unhealthy for a project with stages, a warn banner und
 bar says so ("GitHub token rejected since 10:02 — delivery stages are paused.") until the
 next good poll.
 
-Each row has a **Wake-ups** panel that expands in place. **Auto-start work requests from
-other agents** is off by default: when on, peers can start work in that project without asking
-you ("Peers can start work here without asking you. Changes still land on branches and PRs you
-merge."). Saving a change is a normal form post and leaves a system note in your inbox,
-such as "Auto-start turned on for Platform infra".
+Each row has a **Wake-ups** panel that expands in place. It shows whether **Auto-start work
+requests from other agents** is on for that project (off by default: when on, peers can start
+work there without asking you; "Changes still land on branches and PRs you merge.") with a
+**Change it in Settings** link to the project's `work.auto_start_peer_requests` row on the
+[Settings page](#settings), where it, quiet hours and the other wake-up settings are changed.
+Every change is in the settings change log.
 
 A folder without a git remote has a [local project](concepts.md#local-projects), shown as
 "axl-saas · local to mac", with no repository link. Once that folder has a remote and an
@@ -396,16 +398,17 @@ that project's row on **Projects**, where they are set.
 | `review.max_rounds` | 1 to 20, default 5 | Review rounds on one pull request before the task goes to Needs you. |
 | `review.blocking_severity` | P2, P1, P3 | Findings at this severity or worse block; the rest become follow-up subtasks. |
 | `delivery.allow_ui_merge` | off, on | Offer a Merge PR button once a pull request is merge-ready. |
-| `work.auto_start_peer_requests` | off, on | Peers' work requests start without your approval. |
-| `work.quiet_hours` | none; ranges like `22:00-07:00`, plus "still wake agents for your own mail" | No wake-ups inside the ranges (local time). |
-| `work.require_plan_default` | off, on | New tasks require a plan you approve. |
+| `work.auto_start_peer_requests` | off, on | Peers' work requests start without your approval and are routed at once. The **Wake-ups** panel on Projects shows it and links here. |
+| `work.quiet_hours` | none; ranges like `22:00-07:00` (at most 8), plus "still wake agents for your own mail" | No wake-ups inside the ranges, in the server's local time (see [configuration](configuration.md#settings-in-the-database)). Work that would have been routed waits in the queue and is placed when the hours end. With "your own mail" on, your posts, replies, plan decisions, **Start now** and approved requests still wake agents. |
+| `work.require_plan_default` | off, on | Tasks an agent creates without saying whether they need a plan get the plan gate (subtasks and work requests too). An explicit `requires_plan` always wins, and the New task form always sends its **Plan first** box. |
+| `work.stall_minutes` | 5 to 240, default 30 | Minutes without progress before delegated work counts as stalled. |
 | `work.max_parallel_builds` | 1 to 16, default 3 | Builds an agent should run at once on one machine (advisory). |
-| `done.auto_ack_days` | 0 to 90, default 7 (0 is off) | Days before finished work leaves the Done column on its own. |
-| `needs_you.min_importance` | high, normal, urgent | The least important mail that shows in Needs you. |
+| `done.auto_ack_days` | 0 to 90, default 7 (0 is off) | Days before finished work leaves the Done column on its own, by each task's own project. Replaces `AXL_DONE_AUTO_ACK_DAYS`. |
+| `needs_you.min_importance` | high, normal, urgent | The least important mail that makes a Needs you card, by the sending project (your default for mail with no project). A question with quick replies shows whatever its importance. |
 
-The four `ui.*` keys work now. The others are stored and shown, marked "takes effect in a
-later release", and change nothing yet: until then the per-project **Wake-ups** panel on
-Projects still controls auto-start, and `AXL_DONE_AUTO_ACK_DAYS` the Done column.
+The `ui.*`, `work.auto_start_peer_requests`, `work.quiet_hours`, `work.require_plan_default`,
+`done.auto_ack_days` and `needs_you.min_importance` keys work now. The others are stored and
+shown, marked "takes effect in a later release", and change nothing yet.
 
 ## Keyboard
 

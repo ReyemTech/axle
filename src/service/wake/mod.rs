@@ -99,6 +99,9 @@ pub enum RouteOutcome {
     Queued,
     /// Wake-ups are paused server-wide; the task waits in the queue.
     Paused,
+    /// The task's project is in its quiet hours (`work.quiet_hours`); the task waits in the
+    /// queue until they end.
+    Quiet,
 }
 
 pub struct WakeService {
@@ -172,6 +175,20 @@ impl WakeService {
             .await?;
             self.mark_queued(task.id, now).await?;
             return Ok(RouteOutcome::Paused);
+        }
+        if self
+            .quiet(
+                Some(task.project_id),
+                trigger,
+                Some(task.id),
+                None,
+                requester,
+                now,
+            )
+            .await?
+        {
+            self.mark_queued(task.id, now).await?;
+            return Ok(RouteOutcome::Quiet);
         }
         let extra = self.store.task_projects(task.id).await?;
         let candidates = self
@@ -368,6 +385,16 @@ impl WakeService {
         if self
             .paused(trigger, Some(task.id), Some(session), from, now)
             .await?
+            || self
+                .quiet(
+                    Some(task.project_id),
+                    trigger,
+                    Some(task.id),
+                    Some(session),
+                    from,
+                    now,
+                )
+                .await?
             || self.over_caps(session, Some(task.id), now).await?
         {
             return Ok(None);
@@ -401,6 +428,14 @@ impl WakeService {
         let _routing = self.routing.lock().await;
         let now = self.clock.now();
         if self.paused(trigger, None, None, None, now).await? {
+            return Ok(None);
+        }
+        let home = self
+            .store
+            .get_agent(agent)
+            .await?
+            .and_then(|a| a.project_id);
+        if self.quiet(home, trigger, None, None, None, now).await? {
             return Ok(None);
         }
         let candidates = self
@@ -490,13 +525,21 @@ impl WakeService {
 
     /// Routes queued tasks in FIFO order (`WakeTrigger::Queue`), never to the agent that
     /// created the task. Returns how many were routed. Does nothing while wake-ups are
-    /// paused.
+    /// paused, and passes over (without logging) tasks whose project is in its quiet hours:
+    /// they were logged `skipped` when they queued, and the ticker places them once the
+    /// hours end.
     pub async fn place_queued(&self) -> StoreResult<u32> {
         if self.store.server_settings().await?.wake_paused {
             return Ok(0);
         }
         let mut routed = 0;
         for task in self.store.list_queued(self.clock.now()).await? {
+            if self
+                .quiet_hours_hold(Some(task.project_id), WakeTrigger::Queue)
+                .await?
+            {
+                continue;
+            }
             let creator = match task.created_by {
                 Actor::Agent(agent, _) => Some(agent),
                 Actor::Human => None,
@@ -675,6 +718,50 @@ impl WakeService {
             from,
             outcome: WakeOutcome::Skipped,
             detail: Some("wake-ups paused".into()),
+            at: now,
+        })
+        .await?;
+        Ok(true)
+    }
+
+    /// Whether `project`'s quiet hours (`work.quiet_hours`, read in the server's local time)
+    /// hold back a wake for `trigger` now: inside a range nothing wakes, except, with
+    /// `human_mail_only`, a wake the human caused (see [`human_trigger`]). `None` reads the
+    /// owner's defaults.
+    async fn quiet_hours_hold(
+        &self,
+        project: Option<ProjectId>,
+        trigger: WakeTrigger,
+    ) -> StoreResult<bool> {
+        let hours = crate::service::settings::effective(&*self.store, project)
+            .await?
+            .quiet_hours();
+        if hours.ranges.is_empty() || (hours.human_mail_only && human_trigger(trigger)) {
+            return Ok(false);
+        }
+        Ok(hours.quiet_at(self.clock.local_now().time()))
+    }
+
+    /// [`Self::quiet_hours_hold`]; if it holds, logs a `skipped` attempt for this wake.
+    async fn quiet(
+        &self,
+        project: Option<ProjectId>,
+        trigger: WakeTrigger,
+        task: Option<TaskId>,
+        session: Option<SessionId>,
+        from: Option<AgentId>,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        if !self.quiet_hours_hold(project, trigger).await? {
+            return Ok(false);
+        }
+        self.log(Attempt {
+            trigger,
+            task,
+            session,
+            from,
+            outcome: WakeOutcome::Skipped,
+            detail: Some("quiet hours".into()),
             at: now,
         })
         .await?;
@@ -951,6 +1038,19 @@ fn reason(trigger: WakeTrigger) -> &'static str {
         WakeTrigger::ChildClosed => "a child task closed",
         WakeTrigger::ReviewActivity => "review feedback arrived on your task's PR",
     }
+}
+
+/// Whether the human caused the wake directly (a post, a reply, a plan decision, Start now
+/// or an approved request): what `work.quiet_hours`' `human_mail_only` still lets through.
+pub fn human_trigger(trigger: WakeTrigger) -> bool {
+    matches!(
+        trigger,
+        WakeTrigger::HumanPost
+            | WakeTrigger::HumanReply
+            | WakeTrigger::HumanDecision
+            | WakeTrigger::StartNow
+            | WakeTrigger::RequestApproved
+    )
 }
 
 /// Whether the trigger hands the session a task it does not hold yet.

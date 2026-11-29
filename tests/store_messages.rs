@@ -8,7 +8,7 @@ use axle::domain::{Actor, Address, Importance, MessageId, ProjectId, SessionId};
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::messages::{InboxFilter, MessageError, MessageService, NewMessage};
 use axle::service::tasks::{Caller, ClaimOutcome, NewTask, TaskError, TaskService};
-use axle::store::Store;
+use axle::store::{AttentionThresholds, Store};
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
 
@@ -817,7 +817,11 @@ store_matrix!(
         assert_eq!(got.options, want);
         let inbox = env.msgs.human_inbox(InboxFilter::default()).await.unwrap();
         assert_eq!(inbox[0].message.options, want);
-        let attention = env.store.human_attention(10).await.unwrap();
+        let attention = env
+            .store
+            .human_attention(10, &AttentionThresholds::all(Importance::High))
+            .await
+            .unwrap();
         assert_eq!(attention[0].options, want);
         let found = env.msgs.search("ship", None, 10).await.unwrap();
         assert_eq!(found[0].options, want);
@@ -876,7 +880,12 @@ store_matrix!(
         // Plain normal mail still waits in the inbox only.
         env.send(&agent, Address::Human, "fyi").await;
         let attention = |v: Vec<axle::domain::Message>| v.into_iter().map(|m| m.id).collect();
-        let got: Vec<MessageId> = attention(env.store.human_attention(10).await.unwrap());
+        let got: Vec<MessageId> = attention(
+            env.store
+                .human_attention(10, &AttentionThresholds::all(Importance::High))
+                .await
+                .unwrap(),
+        );
         assert_eq!(got, asked, "a normal-importance question needs the human");
 
         // Answered or acked, it leaves.
@@ -887,9 +896,136 @@ store_matrix!(
             })
             .await
             .unwrap();
-        let got: Vec<MessageId> = attention(env.store.human_attention(10).await.unwrap());
+        let got: Vec<MessageId> = attention(
+            env.store
+                .human_attention(10, &AttentionThresholds::all(Importance::High))
+                .await
+                .unwrap(),
+        );
         assert_eq!(got, vec![asked[1]]);
         env.msgs.ack(Caller::Human, &[asked[1]]).await.unwrap();
-        assert!(env.store.human_attention(10).await.unwrap().is_empty());
+        assert!(
+            env.store
+                .human_attention(10, &AttentionThresholds::all(Importance::High))
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 );
+
+store_matrix!(human_attention_takes_a_minimum_importance, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let agent = env.session(INFRA, "mac").await;
+    let mut ids = Vec::new();
+    for importance in [Importance::Normal, Importance::High, Importance::Urgent] {
+        env.clock.advance(Duration::seconds(1));
+        let m = env
+            .msgs
+            .send(
+                &actor(&agent),
+                NewMessage {
+                    importance,
+                    ..msg(Address::Human, importance.as_str())
+                },
+            )
+            .await
+            .unwrap();
+        ids.push(m.id);
+    }
+    env.clock.advance(Duration::seconds(1));
+    let question = env
+        .msgs
+        .send_with_options(
+            &actor(&agent),
+            msg(Address::Human, "Merge now?"),
+            &["Yes".into(), "No".into()],
+        )
+        .await
+        .unwrap()
+        .id;
+    let at = |min: Importance| {
+        let store = env.store.clone();
+        async move {
+            store
+                .human_attention(10, &AttentionThresholds::all(min))
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|m| m.id)
+                .collect::<Vec<MessageId>>()
+        }
+    };
+    assert_eq!(
+        at(Importance::Normal).await,
+        vec![ids[0], ids[1], ids[2], question]
+    );
+    assert_eq!(at(Importance::High).await, vec![ids[1], ids[2], question]);
+    // A question needs the human whatever the threshold.
+    assert_eq!(at(Importance::Urgent).await, vec![ids[2], question]);
+});
+
+// Regression: the thresholds apply before the limit. Old normal mail from a project whose
+// threshold is high must not fill the page and push out newer mail that qualifies.
+store_matrix!(attention_thresholds_apply_before_the_limit, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let strict = env.session(INFRA, "mac").await;
+    let lax = env.session(WEB_APP, "mac").await;
+    let say = |who: &axle::service::identity::Resolved, importance: Importance, body: &str| {
+        let (msgs, from) = (&env.msgs, actor(who));
+        let new = NewMessage {
+            importance,
+            ..msg(Address::Human, body)
+        };
+        async move { msgs.send(&from, new).await.unwrap().id }
+    };
+    for i in 0..12 {
+        env.clock.advance(Duration::seconds(1));
+        say(&strict, Importance::Normal, &format!("old fyi {i}")).await;
+    }
+    env.clock.advance(Duration::seconds(1));
+    let lax_normal = say(&lax, Importance::Normal, "lax fyi").await;
+    env.clock.advance(Duration::seconds(1));
+    let urgent = say(&strict, Importance::Urgent, "prod is down").await;
+    env.clock.advance(Duration::seconds(1));
+    let question = env
+        .msgs
+        .send_with_options(
+            &actor(&strict),
+            msg(Address::Human, "Merge now?"),
+            &["Yes".into(), "No".into()],
+        )
+        .await
+        .unwrap()
+        .id;
+    let thresholds = AttentionThresholds {
+        default: Importance::High,
+        projects: vec![
+            (strict.project.as_ref().unwrap().id, Importance::High),
+            (lax.project.as_ref().unwrap().id, Importance::Normal),
+        ],
+    };
+    let got: Vec<MessageId> = env
+        .store
+        .human_attention(10, &thresholds)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(got, vec![lax_normal, urgent, question]);
+    // Mail with no listed project goes by the default.
+    let got = env
+        .store
+        .human_attention(10, &AttentionThresholds::all(Importance::Urgent))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.id)
+        .collect::<Vec<_>>();
+    assert_eq!(got, vec![urgent, question]);
+});

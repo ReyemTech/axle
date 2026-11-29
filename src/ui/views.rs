@@ -24,7 +24,7 @@ use crate::events::Event;
 use crate::http::AppState;
 use crate::service::settings;
 use crate::service::tasks::Progress;
-use crate::store::{DoneFilter, Store, StoreError, StoreResult, TaskFilter, TaskOrder};
+use crate::store::{Store, StoreError, StoreResult, TaskFilter, TaskOrder};
 
 /// The Done column shows at most this many cards (`Ack all` acks exactly these).
 pub const DONE_COLUMN_LIMIT: u32 = 50;
@@ -964,7 +964,8 @@ async fn columns(
         .await
         .board_column_cap();
     let ctx = CardCtx::of(state);
-    let since = ctx.now - state.config.done_auto_ack;
+    // Each done task's auto-ack window is its own project's `done.auto_ack_days`.
+    let all_settings = settings::all_effective(&*state.store).await?;
     // Tasks whose thread holds unarchived urgent mail for the human.
     let urgent: HashSet<TaskId> = state
         .store
@@ -984,23 +985,21 @@ async fn columns(
         }
         let mut done = None;
         let mut tasks: Vec<Task> = if status == TaskStatus::Done {
-            let unseen = TaskFilter {
+            let mut unseen = TaskFilter {
                 project,
                 status: Some(TaskStatus::Done),
                 top_level: true,
-                done: DoneFilter::Unseen { since },
                 order: TaskOrder::DoneNewest,
                 ..TaskFilter::default()
             };
-            let auto_unseen = state
-                .store
-                .count_tasks(&TaskFilter {
-                    project,
-                    status: Some(TaskStatus::Done),
-                    done: DoneFilter::AutoAckedUnseen { since },
-                    ..TaskFilter::default()
-                })
-                .await?;
+            all_settings.done_filter(&mut unseen, false, ctx.now);
+            let mut auto = TaskFilter {
+                project,
+                status: Some(TaskStatus::Done),
+                ..TaskFilter::default()
+            };
+            all_settings.done_filter(&mut auto, true, ctx.now);
+            let auto_unseen = state.store.count_tasks(&auto).await?;
             done = Some(DoneHead {
                 unseen: state.store.count_tasks(&unseen).await?,
                 auto_unseen,

@@ -47,7 +47,7 @@ async fn markdown_renders_in_plan_thread_inbox_and_needs_you() {
                 project_id: infra.agent.project_id.unwrap(),
                 title: "Gated".into(),
                 body: "do it".into(),
-                requires_plan: true,
+                requires_plan: Some(true),
                 ..NewTask::default()
             },
         )

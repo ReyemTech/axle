@@ -208,7 +208,7 @@ async fn the_page_lists_every_key_with_its_source() {
         page.texts("nav.tabs a[aria-current=page]"),
         vec!["Settings"]
     );
-    assert_eq!(page.texts("li.setting").len(), 13);
+    assert_eq!(page.texts("li.setting").len(), 14);
     let tabs = page.texts("nav.settings-tabs a");
     assert_eq!(tabs, vec!["Your defaults", "acme/platform-infra"]);
     assert_eq!(
@@ -228,7 +228,30 @@ async fn the_page_lists_every_key_with_its_source() {
         page.texts(&format!("{} .setting-later", row("ui.theme")))
             .is_empty()
     );
-    assert_eq!(page.texts(".setting-later").len(), 9);
+    // Step 2 wired the work, done and needs-you keys; the stall threshold waits for
+    // delegation tracking.
+    for wired in [
+        "work.auto_start_peer_requests",
+        "work.quiet_hours",
+        "work.require_plan_default",
+        "done.auto_ack_days",
+        "needs_you.min_importance",
+    ] {
+        assert!(
+            page.texts(&format!("{} .setting-later", row(wired)))
+                .is_empty(),
+            "{wired}"
+        );
+    }
+    assert_eq!(
+        page.texts(&format!("{} .setting-later", row("work.stall_minutes"))),
+        vec!["Stored now; takes effect in a later release."]
+    );
+    assert_eq!(
+        page.texts(&format!("{} .setting-value", row("work.stall_minutes"))),
+        vec!["30 minutes"]
+    );
+    assert_eq!(page.texts(".setting-later").len(), 5);
 
     let tab = app.get(&format!("/ui/settings?scope={project}")).await;
     assert_eq!(tab.status, StatusCode::OK);

@@ -280,6 +280,7 @@ fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
             ("done.auto_ack_days", Some(0)) => "Off (never auto-ack)".into(),
             ("done.auto_ack_days", Some(n)) => format!("{n} day{}", if n == 1 { "" } else { "s" }),
             ("ui.board_column_cap", Some(n)) => format!("{n} cards"),
+            ("work.stall_minutes", Some(n)) => format!("{n} minutes"),
             (_, Some(n)) => n.to_string(),
             _ => v.to_string(),
         },

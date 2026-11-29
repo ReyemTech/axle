@@ -448,6 +448,10 @@ impl Store for SqliteStore {
         SqliteStore::list_settings(self, scope).await
     }
 
+    async fn all_settings(&self) -> StoreResult<Vec<(SettingScope, StoredSetting)>> {
+        SqliteStore::all_settings(self).await
+    }
+
     async fn put_setting(
         &self,
         scope: SettingScope,
@@ -752,8 +756,12 @@ impl Store for SqliteStore {
         SqliteStore::list_messages(self, project, before, limit).await
     }
 
-    async fn human_attention(&self, limit: u32) -> StoreResult<Vec<Message>> {
-        SqliteStore::human_attention(self, limit).await
+    async fn human_attention(
+        &self,
+        limit: u32,
+        min: &crate::store::AttentionThresholds,
+    ) -> StoreResult<Vec<Message>> {
+        SqliteStore::human_attention(self, limit, min).await
     }
 
     async fn urgent_attention_tasks(&self) -> StoreResult<Vec<TaskId>> {

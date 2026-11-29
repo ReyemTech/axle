@@ -8,8 +8,10 @@
 //! - a task blocked waiting on the human ("Blocked on you"), with what would unblock it and a
 //!   reply box that posts into the task's thread;
 //! - a task in `review` (awaiting the coordinator or the human), whoever created it;
-//! - an unarchived human-due message of high or urgent importance (plans excluded: they have
-//!   their own card), read with a peek that marks nothing delivered.
+//! - an unarchived human-due message at or above its project's `needs_you.min_importance`
+//!   (high by default; the owner's setting for mail with no project), or one asking a
+//!   question with quick replies whatever its importance (plans excluded: they have their own
+//!   card), read with a peek that marks nothing delivered.
 
 use askama::Template;
 use axum::Extension;
@@ -23,6 +25,7 @@ use super::inbox::{ReplyTarget, reply_target};
 use super::views::{Labels, ProjectLabel, UiResult, html};
 use crate::domain::{Actor, Message, MessageKind, PlanState, Task, TaskId, TaskStatus, WaitingOn};
 use crate::http::AppState;
+use crate::service::settings;
 use crate::store::{StoreResult, TaskFilter};
 
 /// Most messages of each importance the strip looks at.
@@ -307,8 +310,15 @@ pub(super) async fn needs_you(
 
     cards.extend(delivery_needs(state, labels, now).await?);
 
-    // A read-only peek: showing the strip must not mark anything delivered.
-    let mut messages = state.store.human_attention(MESSAGE_LIMIT).await?;
+    // A read-only peek: showing the strip must not mark anything delivered. Each message
+    // meets its own project's `needs_you.min_importance`, in the store, before the limit.
+    let thresholds = settings::all_effective(&*state.store)
+        .await?
+        .attention_thresholds();
+    let mut messages = state
+        .store
+        .human_attention(MESSAGE_LIMIT, &thresholds)
+        .await?;
     messages.sort_by_key(|m| m.created_at);
     for m in messages {
         let agent = match m.from {

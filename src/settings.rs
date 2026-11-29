@@ -8,12 +8,13 @@
 //! validator can never make a page fail.
 
 use std::fmt;
+use std::sync::OnceLock;
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 
-use crate::domain::ProjectId;
+use crate::domain::{Importance, ProjectId};
 
 /// Where a stored setting lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -173,11 +174,13 @@ pub const SEVERITIES: &[&str] = &["P1", "P2", "P3"];
 pub const IMPORTANCES: &[&str] = &["normal", "high", "urgent"];
 /// The most quiet-hours ranges a scope may set.
 pub const MAX_QUIET_RANGES: usize = 8;
+/// `done.auto_ack_days` when nothing sets it and `AXL_DONE_AUTO_ACK_DAYS` is unset.
+pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 /// The longest project key `ui.default_view` may name.
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 13] = [
+pub static KEYS: [KeySpec; 14] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -250,26 +253,37 @@ pub static KEYS: [KeySpec; 13] = [
         help: "Work requests from other agents start without waiting for your approval.",
         kind: Kind::Bool,
         per_project: true,
-        enforced: false,
+        enforced: true,
         default: || json!(false),
     },
     KeySpec {
         key: "work.quiet_hours",
         label: "Quiet hours",
-        help: "Local-time ranges with no wake-ups; optionally still wake for your own mail.",
+        help: "Ranges in the server's local time with no wake-ups; optionally your own posts, \
+               replies and decisions still wake agents.",
         kind: Kind::QuietHours,
         per_project: true,
-        enforced: false,
+        enforced: true,
         default: || json!({"ranges": [], "human_mail_only": false}),
     },
     KeySpec {
         key: "work.require_plan_default",
         label: "Plan first by default",
-        help: "New tasks require a plan you approve before work starts.",
+        help: "Tasks agents create without saying otherwise require a plan you approve before \
+               work starts.",
         kind: Kind::Bool,
         per_project: true,
-        enforced: false,
+        enforced: true,
         default: || json!(false),
+    },
+    KeySpec {
+        key: "work.stall_minutes",
+        label: "Stall after",
+        help: "Minutes without progress before delegated work counts as stalled.",
+        kind: Kind::Int { min: 5, max: 240 },
+        per_project: true,
+        enforced: false,
+        default: || json!(30),
     },
     KeySpec {
         key: "work.max_parallel_builds",
@@ -286,8 +300,8 @@ pub static KEYS: [KeySpec; 13] = [
         help: "Days before finished work leaves the Done column on its own; 0 turns it off.",
         kind: Kind::Int { min: 0, max: 90 },
         per_project: true,
-        enforced: false,
-        default: || json!(7),
+        enforced: true,
+        default: || json!(auto_ack_fallback().unwrap_or(DEFAULT_AUTO_ACK_DAYS)),
     },
     KeySpec {
         key: "needs_you.min_importance",
@@ -295,7 +309,7 @@ pub static KEYS: [KeySpec; 13] = [
         help: "The least important mail that shows in Needs you.",
         kind: Kind::Choice(IMPORTANCES),
         per_project: true,
-        enforced: false,
+        enforced: true,
         default: || json!("high"),
     },
 ];
@@ -303,6 +317,55 @@ pub static KEYS: [KeySpec; 13] = [
 /// The registered key `key`.
 pub fn spec(key: &str) -> Option<&'static KeySpec> {
     KEYS.iter().find(|s| s.key == key)
+}
+
+/// The deprecated `AXL_DONE_AUTO_ACK_DAYS`, set once at server start.
+static AUTO_ACK_FALLBACK: OnceLock<u32> = OnceLock::new();
+
+/// Makes `days` (the deprecated `AXL_DONE_AUTO_ACK_DAYS`, already clamped to 1–90) the
+/// built-in default of `done.auto_ack_days`. Only the first call counts; `axl serve` makes
+/// it once, before serving.
+pub fn set_auto_ack_fallback(days: u32) {
+    let _ = AUTO_ACK_FALLBACK.set(days.clamp(1, 90));
+}
+
+fn auto_ack_fallback() -> Option<u32> {
+    AUTO_ACK_FALLBACK.get().copied()
+}
+
+/// One quiet range, in minutes after midnight; `end` before `start` wraps past midnight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuietRange {
+    pub start: u16,
+    pub end: u16,
+}
+
+impl QuietRange {
+    /// Whether `minute` (after midnight) falls in the range: from `start` (inclusive) to
+    /// `end` (exclusive).
+    pub fn contains(&self, minute: u16) -> bool {
+        if self.start < self.end {
+            (self.start..self.end).contains(&minute)
+        } else {
+            minute >= self.start || minute < self.end
+        }
+    }
+}
+
+/// `work.quiet_hours`, read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuietHours {
+    pub ranges: Vec<QuietRange>,
+    /// The human's own posts, replies and decisions still wake agents.
+    pub human_mail_only: bool,
+}
+
+impl QuietHours {
+    /// Whether `local` (a time of day) is inside any range.
+    pub fn quiet_at(&self, local: time::Time) -> bool {
+        let minute = u16::from(local.hour()) * 60 + u16::from(local.minute());
+        self.ranges.iter().any(|r| r.contains(minute))
+    }
 }
 
 /// Why a setting write was refused.
@@ -554,6 +617,66 @@ impl Effective {
         }
     }
 
+    /// `work.auto_start_peer_requests`.
+    pub fn auto_start_peer_requests(&self) -> bool {
+        self.value("work.auto_start_peer_requests")
+            .as_bool()
+            .unwrap_or(false)
+    }
+
+    /// `work.require_plan_default`.
+    pub fn require_plan_default(&self) -> bool {
+        self.value("work.require_plan_default")
+            .as_bool()
+            .unwrap_or(false)
+    }
+
+    /// `work.quiet_hours`.
+    pub fn quiet_hours(&self) -> QuietHours {
+        let v = self.value("work.quiet_hours");
+        let ranges = v
+            .get("ranges")
+            .and_then(Value::as_array)
+            .map(|rs| {
+                rs.iter()
+                    .filter_map(|r| {
+                        let at =
+                            |name: &str| r.get(name).and_then(Value::as_str).and_then(parse_clock);
+                        Some(QuietRange {
+                            start: at("start")?,
+                            end: at("end")?,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        QuietHours {
+            ranges,
+            human_mail_only: v
+                .get("human_mail_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        }
+    }
+
+    /// `done.auto_ack_days`: `None` when it is 0 (never auto-ack).
+    pub fn auto_ack_days(&self) -> Option<u32> {
+        let days = self
+            .value("done.auto_ack_days")
+            .as_u64()
+            .map_or(DEFAULT_AUTO_ACK_DAYS, |n| n as u32);
+        (days > 0).then_some(days)
+    }
+
+    /// `needs_you.min_importance`.
+    pub fn needs_you_min_importance(&self) -> Importance {
+        match self.value("needs_you.min_importance").as_str() {
+            Some("normal") => Importance::Normal,
+            Some("urgent") => Importance::Urgent,
+            _ => Importance::High,
+        }
+    }
+
     /// `{key: {"value", "source", "enforced"}}`, what agents read (`settings_get`,
     /// `whoami`, `GET /v1/settings`).
     pub fn to_json(&self) -> Value {
@@ -598,7 +721,7 @@ mod tests {
         let mut keys: Vec<_> = KEYS.iter().map(|s| s.key).collect();
         keys.sort_unstable();
         keys.dedup();
-        assert_eq!(keys.len(), 13);
+        assert_eq!(keys.len(), 14);
     }
 
     #[test]
@@ -695,7 +818,7 @@ mod tests {
         assert_eq!(Effective::resolve(&user, None).board_column_cap(), 20);
         assert_eq!(Effective::defaults().board_column_cap(), 12);
         assert_eq!(e.to_json()["ui.board_column_cap"]["source"], "project");
-        assert_eq!(e.to_json().as_object().unwrap().len(), 13);
+        assert_eq!(e.to_json().as_object().unwrap().len(), 14);
     }
 
     #[test]
@@ -730,6 +853,71 @@ mod tests {
         assert_eq!(d.default_view().project, None);
         assert!(!d.default_view().compact);
         assert_eq!(d.theme(), "system");
+    }
+
+    #[test]
+    fn typed_views_of_the_work_done_and_needs_you_keys() {
+        let d = Effective::defaults();
+        assert!(!d.auto_start_peer_requests());
+        assert!(!d.require_plan_default());
+        assert_eq!(d.quiet_hours(), QuietHours::default());
+        assert_eq!(d.auto_ack_days(), Some(DEFAULT_AUTO_ACK_DAYS));
+        assert_eq!(d.needs_you_min_importance(), Importance::High);
+        assert_eq!(d.get("work.stall_minutes").unwrap().value, json!(30));
+        assert!(!d.get("work.stall_minutes").unwrap().spec.enforced);
+        let user = [
+            row("work.auto_start_peer_requests", json!(true)),
+            row("work.require_plan_default", json!(true)),
+            row("done.auto_ack_days", json!(0)),
+            row("needs_you.min_importance", json!("normal")),
+            row(
+                "work.quiet_hours",
+                json!({"ranges": [{"start": "22:30", "end": "07:00"}], "human_mail_only": true}),
+            ),
+        ];
+        let e = Effective::resolve(&user, None);
+        assert!(e.auto_start_peer_requests());
+        assert!(e.require_plan_default());
+        assert_eq!(e.auto_ack_days(), None);
+        assert_eq!(e.needs_you_min_importance(), Importance::Normal);
+        let q = e.quiet_hours();
+        assert!(q.human_mail_only);
+        assert_eq!(
+            q.ranges,
+            vec![QuietRange {
+                start: 22 * 60 + 30,
+                end: 7 * 60
+            }]
+        );
+    }
+
+    #[test]
+    fn quiet_ranges_include_the_start_exclude_the_end_and_may_wrap() {
+        let at = |h: u8, m: u8| time::Time::from_hms(h, m, 0).unwrap();
+        let night = QuietHours {
+            ranges: vec![QuietRange {
+                start: 22 * 60,
+                end: 7 * 60,
+            }],
+            human_mail_only: false,
+        };
+        assert!(night.quiet_at(at(22, 0)));
+        assert!(night.quiet_at(at(23, 59)));
+        assert!(night.quiet_at(at(0, 0)));
+        assert!(night.quiet_at(at(6, 59)));
+        assert!(!night.quiet_at(at(7, 0)));
+        assert!(!night.quiet_at(at(21, 59)));
+        let lunch = QuietHours {
+            ranges: vec![QuietRange {
+                start: 12 * 60,
+                end: 13 * 60,
+            }],
+            human_mail_only: false,
+        };
+        assert!(lunch.quiet_at(at(12, 30)));
+        assert!(!lunch.quiet_at(at(13, 0)));
+        assert!(!lunch.quiet_at(at(11, 59)));
+        assert!(!QuietHours::default().quiet_at(at(3, 0)));
     }
 
     #[test]

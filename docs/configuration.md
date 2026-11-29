@@ -19,7 +19,7 @@ variables.
 | `AXL_TRUSTED_PROXY_HEADER` | unset | A header your reverse proxy sets to the client IP, such as `X-Forwarded-For`. Its right-most entry (which must parse as an IP) keys the 10-per-minute limit on `/v1/enroll` and `/v1/login/*`. Unset: the socket address is used. |
 | `AXL_RATE_LIMIT_PER_SEC` | `20` | Sustained requests per second, per agent token. Must be a positive whole number. |
 | `AXL_RATE_LIMIT_BURST` | `100` | Burst size, per agent token. Must be a positive whole number. |
-| `AXL_DONE_AUTO_ACK_DAYS` | `7` | Days a finished task stays on the board's Done column before it counts as auto-acked. A positive whole number. |
+| `AXL_DONE_AUTO_ACK_DAYS` | unset | **Deprecated.** Use the `done.auto_ack_days` setting instead. When set, it is only the built-in default of that setting (used where neither your defaults nor the project set it), capped at 90; the server logs a deprecation line at start. A positive whole number. |
 | `AXL_WAKE_MAX_DEPTH` | `2` | Longest chain of work requests: a request raised while working on a request counts one deeper. A request past the limit, or one that would loop back to a project already in its chain, is refused. A positive whole number. |
 | `AXL_PRICES_FILE` | unset | A TOML file of API prices merged over the built-in table (see [Prices](#prices)). A file that cannot be read or parsed stops the server at start. Blank means unset. |
 | `AXL_GITHUB_TOKEN` | unset | A read-only, fine-grained GitHub token for the [GitHub delivery source](delivery.md#github). Unset or blank: the source is off, and projects with delivery stages show "GitHub token missing". It is never logged, returned or shown. A new token needs a restart. |
@@ -36,8 +36,16 @@ Preferences that the owner changes while the server runs live in the database, n
 environment: the board's column cap, the default view, the theme, review and wake-up rules
 and more. Change them on the web UI's [Settings page](web-ui.md#settings); they take effect on
 the next request, with no restart, and agents read them with
-[`settings_get`](mcp-tools.md#settings_get). `AXL_DONE_AUTO_ACK_DAYS` still sets the Done
-column's auto-ack for now; the `done.auto_ack_days` setting replaces it in a later release.
+[`settings_get`](mcp-tools.md#settings_get). The Done column's auto-ack is the
+`done.auto_ack_days` setting; the deprecated `AXL_DONE_AUTO_ACK_DAYS` only changes its built-in
+default.
+
+**Quiet hours use the server's local time.** The `work.quiet_hours` ranges are read in the
+time zone of the machine `axl serve` runs on, daylight saving included: set `TZ` (for example
+`TZ=Europe/Berlin`) in the server's environment to choose it. With `TZ` unset a container
+usually runs in UTC. The official image includes the zone database. A range includes its
+start and excludes its end, and one whose end is earlier than its start runs past midnight
+(`22:00`-`07:00`).
 
 ### Fixed in this release
 

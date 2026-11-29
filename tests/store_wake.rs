@@ -304,7 +304,6 @@ store_matrix!(wake_settings_default_then_upsert, |store: Arc<
         ProjectWakeSettings::defaults(project)
     );
     let mut s = ProjectWakeSettings::defaults(project);
-    s.auto_start = true;
     s.headless_enabled = true;
     s.headless_harness = Some("claude-code".into());
     s.max_concurrent_runs = 2;
@@ -313,7 +312,7 @@ store_matrix!(wake_settings_default_then_upsert, |store: Arc<
     s.max_budget_usd = Some(2.5);
     store.put_wake_settings(&s, T0).await.unwrap();
     assert_eq!(store.wake_settings(project).await.unwrap(), s);
-    s.auto_start = false;
+    s.headless_enabled = false;
     s.max_budget_usd = None;
     store
         .put_wake_settings(&s, T0 + Duration::minutes(1))

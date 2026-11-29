@@ -481,6 +481,9 @@ pub trait Store: Send + Sync {
     /// The rows stored in `scope`, by key. A project scope resolves a folded project to its
     /// survivor.
     async fn list_settings(&self, scope: SettingScope) -> StoreResult<Vec<StoredSetting>>;
+    /// Every stored row of every scope, by scope then key: what resolves a key for all
+    /// projects at once (the Done column and Needs you across projects).
+    async fn all_settings(&self) -> StoreResult<Vec<(SettingScope, StoredSetting)>>;
     /// Sets (`Some`) or clears (`None`, back to inheriting) `key` in `scope`, in one
     /// transaction that also appends a `SettingEvent` with the previous value. A project scope
     /// resolves a folded project to its survivor (on Postgres under `MERGE_LOCK` shared).
@@ -773,9 +776,14 @@ pub trait Store: Send + Sync {
     async fn message_receipts(&self, ids: &[MessageId]) -> StoreResult<Vec<MessageReceipt>>;
     /// What waits on the human's attention, oldest first, at most `limit`: unarchived
     /// human-due messages (their own rows, and thread posts not yet materialised) that are not
-    /// plans and are of high or urgent importance or carry quick-reply options (a question).
-    /// Read-only: nothing is marked delivered.
-    async fn human_attention(&self, limit: u32) -> StoreResult<Vec<Message>>;
+    /// plans and either meet their project's threshold in `min` or carry quick-reply options
+    /// (a question). The thresholds apply before the limit. Read-only: nothing is marked
+    /// delivered.
+    async fn human_attention(
+        &self,
+        limit: u32,
+        min: &AttentionThresholds,
+    ) -> StoreResult<Vec<Message>>;
     /// The tasks whose thread holds urgent mail waiting on the human (the same messages
     /// `human_attention` would list, urgent only, with no page limit), each once, by id.
     async fn urgent_attention_tasks(&self) -> StoreResult<Vec<TaskId>>;

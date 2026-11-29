@@ -364,7 +364,6 @@ pub struct WakeAttempt {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectWakeSettings {
     pub project_id: ProjectId,
-    pub auto_start: bool,
     pub headless_enabled: bool,
     pub headless_harness: Option<String>,
     pub max_concurrent_runs: u32,
@@ -377,7 +376,6 @@ impl ProjectWakeSettings {
     pub fn defaults(project_id: ProjectId) -> Self {
         Self {
             project_id,
-            auto_start: false,
             headless_enabled: false,
             headless_harness: None,
             max_concurrent_runs: 1,
@@ -1133,8 +1131,9 @@ impl AckState {
     }
 }
 
-/// `None` unless the task is done. A task exactly `auto_ack` old is still unseen.
-pub fn ack_state(task: &Task, now: OffsetDateTime, auto_ack: time::Duration) -> Option<AckState> {
+/// `None` unless the task is done. A task done before `cutoff` (now minus the project's
+/// `done.auto_ack_days`) is auto-acked; one done exactly at it is still unseen.
+pub fn ack_state(task: &Task, cutoff: OffsetDateTime) -> Option<AckState> {
     if task.status != TaskStatus::Done {
         return None;
     }
@@ -1142,7 +1141,7 @@ pub fn ack_state(task: &Task, now: OffsetDateTime, auto_ack: time::Duration) -> 
         return Some(AckState::Acked);
     }
     match task.done_at {
-        Some(done_at) if done_at < now - auto_ack => Some(AckState::AutoAcked),
+        Some(done_at) if done_at < cutoff => Some(AckState::AutoAcked),
         _ => Some(AckState::Unseen),
     }
 }
@@ -1357,14 +1356,17 @@ mod tests {
             request_dedupe_key: None,
         };
         let done = |at| task(TaskStatus::Done, Some(at), None);
-        assert_eq!(ack_state(&done(now - n), now, n), Some(AckState::Unseen));
+        assert_eq!(ack_state(&done(now - n), now - n), Some(AckState::Unseen));
         assert_eq!(
-            ack_state(&done(now - n - time::Duration::seconds(1)), now, n),
+            ack_state(&done(now - n - time::Duration::seconds(1)), now - n),
             Some(AckState::AutoAcked)
         );
         let acked = task(TaskStatus::Done, Some(now - n * 2), Some(now));
-        assert_eq!(ack_state(&acked, now, n), Some(AckState::Acked));
-        assert_eq!(ack_state(&task(TaskStatus::Open, None, None), now, n), None);
+        assert_eq!(ack_state(&acked, now - n), Some(AckState::Acked));
+        assert_eq!(
+            ack_state(&task(TaskStatus::Open, None, None), now - n),
+            None
+        );
         assert_eq!(AckState::AutoAcked.as_str(), "auto-acked");
         assert_eq!(AckState::Unseen.as_str(), "unseen");
         assert_eq!(AckState::Acked.as_str(), "acked");

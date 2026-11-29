@@ -52,8 +52,9 @@ fn event_from(row: &SqliteRow) -> StoreResult<TaskEvent> {
 }
 
 /// The `WHERE` shared by `list_tasks` and `count_tasks` (everything but the `after` cursor).
-/// `?5` is top_level, `?6` the done mode (`any`/`unseen`/`auto`), `?7` its `since`, `?8` the
-/// title LIKE pattern (backslash escapes).
+/// `?5` is top_level, `?6` the done mode (`any`/`unseen`/`auto`), `?7` its cutoffs as JSON
+/// (`{"*": since, "<project id>": since}`, see `TaskFilter::done_parts`), `?8` the title LIKE
+/// pattern (backslash escapes).
 macro_rules! task_where {
     () => {
         "(?1 IS NULL OR project_id = ?1
@@ -65,8 +66,12 @@ macro_rules! task_where {
                AND (?5 = 0 OR parent_id IS NULL)
                AND (status <> 'done' OR ?6 = 'any'
                     OR (acked_at IS NULL
-                        AND ((?6 = 'unseen' AND done_at >= ?7)
-                             OR (?6 = 'auto' AND done_at < ?7))))
+                        AND ((?6 = 'unseen' AND done_at >= COALESCE(
+                                  json_extract(?7, '$.\"' || project_id || '\"'),
+                                  json_extract(?7, '$.\"*\"')))
+                             OR (?6 = 'auto' AND done_at < COALESCE(
+                                  json_extract(?7, '$.\"' || project_id || '\"'),
+                                  json_extract(?7, '$.\"*\"'))))))
                AND (?8 IS NULL OR title LIKE ?8 ESCAPE '\\')"
     };
 }
@@ -615,7 +620,7 @@ impl SqliteStore {
     }
 
     pub(super) async fn list_tasks(&self, filter: &TaskFilter) -> StoreResult<Vec<Task>> {
-        let (mode, since) = filter.done.parts();
+        let (mode, cutoffs) = filter.done_parts(ts::enc);
         let sql = list_tasks_sql(filter);
         sqlx::query(sql)
             .bind(filter.project.map(|p| p.to_string()))
@@ -624,7 +629,7 @@ impl SqliteStore {
             .bind(filter.parent.map(|p| p.to_string()))
             .bind(filter.top_level)
             .bind(mode)
-            .bind(since.map(ts::enc))
+            .bind(cutoffs)
             .bind(filter.title.as_deref().map(like_pattern))
             .bind(filter.after.map(|t| t.to_string()))
             .bind(filter.limit.map_or(-1, i64::from))
@@ -636,7 +641,7 @@ impl SqliteStore {
     }
 
     pub(super) async fn count_tasks(&self, filter: &TaskFilter) -> StoreResult<u64> {
-        let (mode, since) = filter.done.parts();
+        let (mode, cutoffs) = filter.done_parts(ts::enc);
         let sql = count_tasks_sql(filter);
         let n: i64 = sqlx::query_scalar(sql)
             .bind(filter.project.map(|p| p.to_string()))
@@ -645,7 +650,7 @@ impl SqliteStore {
             .bind(filter.parent.map(|p| p.to_string()))
             .bind(filter.top_level)
             .bind(mode)
-            .bind(since.map(ts::enc))
+            .bind(cutoffs)
             .bind(filter.title.as_deref().map(like_pattern))
             .fetch_one(&self.pool)
             .await?;

@@ -1,4 +1,4 @@
-//! Wake-ups: auto-start, pause and start-now.
+//! Wake-ups: auto-start (shown from Settings), pause and start-now.
 
 use super::*;
 
@@ -34,82 +34,66 @@ async fn skipped_wakes(app: &App) -> u32 {
         .unwrap()
 }
 
+/// Auto-start moved to the Settings page (`work.auto_start_peer_requests`): the Projects page
+/// shows it read-only with a link there, and the old toggle route is gone.
 #[tokio::test]
-async fn auto_start_toggle_persists_and_notes() {
+async fn projects_page_shows_auto_start_from_settings() {
+    use axle::settings::SettingScope;
     let app = app().await;
     let cookie = app.login().await;
     let infra = app.agent(INFRA, "mac", "claude-code").await;
     let project = infra.agent.project_id.unwrap();
     let csrf = csrf_for(&app, &cookie).await;
-    let path = format!("/ui/projects/{project}/wake");
 
+    let words = |page: &Page| page.text().split_whitespace().collect::<Vec<_>>().join(" ");
     let page = app.get("/ui/projects", Some(&cookie)).await;
-    let text = page.text();
-    assert!(text.contains("Wake-ups"), "{text}");
-    assert!(text.contains("Auto-start work requests from other agents"));
+    let text = words(&page);
+    assert!(text.contains("Wake-ups · auto-start off"), "{text}");
+    assert!(
+        text.contains("Auto-start work requests from other agents: Off"),
+        "{text}"
+    );
     assert!(text.contains(
         "Peers can start work here without asking you. Changes still land on branches and PRs you merge."
     ));
     assert!(
-        !app.state
-            .store
-            .wake_settings(project)
-            .await
-            .unwrap()
-            .auto_start
+        page.body.contains(&format!(
+            "href=\"/ui/settings?scope={project}#setting-work.auto_start_peer_requests\""
+        )),
+        "{}",
+        page.body
     );
+    assert!(select_texts(&page, "input[name=auto_start]").is_empty());
 
-    let on = app
-        .post_form(&path, Some(&cookie), &form(&csrf, &[("auto_start", "on")]))
+    axle::service::settings::set(
+        &*app.state.store,
+        app.state.clock.now(),
+        SettingScope::Project(project),
+        "work.auto_start_peer_requests",
+        &serde_json::json!(true),
+    )
+    .await
+    .unwrap();
+    let text = words(&app.get("/ui/projects", Some(&cookie)).await);
+    assert!(text.contains("Wake-ups · auto-start on"), "{text}");
+    assert!(text.contains("Auto-start work requests from other agents: On"));
+
+    // The old toggle is gone; posting to it changes nothing.
+    let old = app
+        .post_form(
+            &format!("/ui/projects/{project}/wake"),
+            Some(&cookie),
+            &form(&csrf, &[("auto_start", "off")]),
+        )
         .await;
-    assert_eq!(on.status, StatusCode::SEE_OTHER, "{}", on.body);
-    assert_eq!(on.location.as_deref(), Some("/ui/projects"));
+    assert_ne!(old.status, StatusCode::SEE_OTHER);
     assert!(
-        app.state
-            .store
-            .wake_settings(project)
+        axle::service::settings::effective(&*app.state.store, Some(project))
             .await
             .unwrap()
-            .auto_start
+            .auto_start_peer_requests()
     );
-    let name = app
-        .state
-        .store
-        .get_project(project)
-        .await
-        .unwrap()
-        .unwrap()
-        .display_name;
-    assert_eq!(
-        human_notes(&app).await,
-        vec![format!("Auto-start turned on for {name}")]
-    );
-    let page = app.get("/ui/projects", Some(&cookie)).await;
-    assert_eq!(
-        select_texts(&page, "input[name=auto_start][checked]").len(),
-        1
-    );
-
-    // Saving the same state again writes no second note.
-    app.post_form(&path, Some(&cookie), &form(&csrf, &[("auto_start", "on")]))
-        .await;
-    assert_eq!(human_notes(&app).await.len(), 1);
-
-    let off = app.post_form(&path, Some(&cookie), &form(&csrf, &[])).await;
-    assert_eq!(off.status, StatusCode::SEE_OTHER);
-    assert!(
-        !app.state
-            .store
-            .wake_settings(project)
-            .await
-            .unwrap()
-            .auto_start
-    );
-    assert!(
-        human_notes(&app)
-            .await
-            .contains(&format!("Auto-start turned off for {name}"))
-    );
+    assert!(human_notes(&app).await.is_empty());
 }
 
 #[tokio::test]
@@ -267,22 +251,12 @@ async fn wake_forms_need_csrf() {
     let cookie = app.login().await;
     let infra = app.agent(INFRA, "mac", "claude-code").await;
     let project = infra.agent.project_id.unwrap();
-    for path in [
-        format!("/ui/projects/{project}/wake"),
-        "/ui/settings/wake-pause".to_string(),
-    ] {
-        for body in ["", "csrf=wrong&auto_start=on&pause=on"] {
+    let _ = project;
+    for path in ["/ui/settings/wake-pause".to_string()] {
+        for body in ["", "csrf=wrong&pause=on"] {
             let page = app.post_form(&path, Some(&cookie), body).await;
             assert_eq!(page.status, StatusCode::FORBIDDEN, "{path} {body:?}");
         }
     }
-    assert!(
-        !app.state
-            .store
-            .wake_settings(project)
-            .await
-            .unwrap()
-            .auto_start
-    );
     assert!(!app.state.store.server_settings().await.unwrap().wake_paused);
 }
