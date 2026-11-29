@@ -142,7 +142,7 @@ suite on both backends:
 Both backends use the same layout: `<backend>/mod.rs` connects, runs migrations and holds an
 `impl Store` that only delegates; each area (`tasks`, `messages`, `delivery`, `github`,
 `wake`, `wake_queue`, `workspace`, `settings`, `usage`, `links`, `done_ack`, `projects`,
-`agents`, `auth`, `events`) is a module of inherent methods, and helpers more than one area
+`agents`, `hosts`, `auth`, `events`) is a module of inherent methods, and helpers more than one area
 uses live in `common.rs`.
 
 Migrations are embedded and run at every start. `0001`–`0015` are sequential; later ones

@@ -308,11 +308,13 @@ On the side:
 ## Approve a move
 
 `/ui/move-grant` is where you approve `axl move` ([moving to another
-server](cli.md#moving-to-another-server)). Type the code it shows; the page names the host
-and address that asked, and **Approve** lets that run export every record on this server, or
-load an archive into it if it is empty, for one hour. **Deny** refuses it. The approval is not
-an agent token and works for nothing else. A browser that is not signed in is sent to the
-sign-in page first and comes back to this page afterwards.
+server](cli.md#moving-to-another-server)) and `axl host rename` ([machine
+names](cli.md#axl-host)). Type the code it shows; the page names the host and address that
+asked and what it asks for. For a move, **Approve** lets that run export every record on
+this server, or load an archive into it if it is empty, for one hour; for a host rename, it
+lets that run rename its machine's agents, and nothing else. **Deny** refuses it. The
+approval is not an agent token and works for nothing else. A browser that is not signed in
+is sent to the sign-in page first and comes back to this page afterwards.
 
 ## Overview
 
@@ -392,6 +394,18 @@ changes until you press it.
 
 One row per agent token: label, state, last use and creation time. **Revoke** cuts a token
 off at once, after a confirmation. The UI never shows an existing token's value.
+
+A token is a machine: every `axl login` or `axl install` mints one for the machine that
+ran it. Each row also lists the **host** names that token's sessions reported in the last
+14 days. When two tokens report the same host, both rows show **Same host name:** with the
+other token's label: those two machines are one agent under that name, sharing its inbox,
+claims and leases, so rename one of them.
+
+**Rename host** renames that machine: its agents move to the new name with their history,
+and the old labels keep resolving to them. A name another machine uses is refused. The
+machine's own `~/.axl/config.toml` still says the old name until you run
+`axl host rename <name>` there (which then has nothing left to move, and saves the name);
+meanwhile its sessions land on the renamed agents anyway.
 
 ### Connect a machine
 

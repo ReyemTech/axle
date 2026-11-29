@@ -12,6 +12,7 @@ set up a machine. This page covers the setup commands and the server and token c
 | [`axl uninstall`](#axl-uninstall) | Undo `axl install` |
 | [`axl status`](#axl-status) | Show what is connected and what is not |
 | [`axl service`](#axl-service) | Run the server in the background on this machine |
+| [`axl host`](#axl-host) | Show or rename this machine's name |
 | [`axl project`](#axl-project) | Pin this folder to a project, or show which one it uses |
 | [`axl move`](#moving-to-another-server) | Move all Axle data to another server |
 | [`axl serve`](#server-and-tokens) | Run the server in the foreground |
@@ -20,7 +21,7 @@ set up a machine. This page covers the setup commands and the server and token c
 ## `axl install`
 
 ```sh
-axl install [--server URL] [--code CODE] [--harness NAME]... [--local] [--port PORT] [--force] [--dry-run] [--yes]
+axl install [--server URL] [--code CODE] [--harness NAME]... [--local] [--port PORT] [--host NAME] [--force] [--dry-run] [--yes]
 ```
 
 Sets up this machine in one step: gets a token (logging in first when there is none), then
@@ -34,8 +35,9 @@ adds the bridge, hooks and a short instructions block to each harness it finds.
 | `--local` | Run the server on this machine as a [background service](#axl-service). |
 | `--port PORT` | Port for the local service (implies `--local`; default 7420). |
 | `--force` | With `--server`: switch even if this machine is connected to another server. A `--code` counts as consent already. Without a code, a saved token the new server already accepts is kept (see [`axl login`](#axl-login)). |
+| `--host NAME` | Name this machine (see [machine names](#machine-names)) instead of asking. |
 | `--dry-run` | Print the planned changes as a diff and write nothing. |
-| `--yes` | Ask nothing. With no configured server and no `--server`, use local mode. |
+| `--yes` | Ask nothing. With no configured server and no `--server`, use local mode, and take the suggested machine name. |
 
 With no server configured and no `--server`, an interactive terminal is asked "Run Axle on
 this machine, or connect to a server?". A non-interactive run starts the local service
@@ -69,7 +71,7 @@ first.
 ## `axl login`
 
 ```sh
-axl login <url> [--code CODE] [--no-browser] [--force]
+axl login <url> [--code CODE] [--no-browser] [--force] [--host NAME] [--yes]
 ```
 
 Connects this machine to a server and saves the token. Use it when you want the connection
@@ -81,6 +83,14 @@ without configuring harnesses; `axl install` calls it for you.
 | `--code CODE` | Redeem a one-time code from **Tokens → Connect a machine**. |
 | `--no-browser` | Print the approval URL instead of opening a browser. |
 | `--force` | Switch to a different server than the one this machine is already connected to. |
+| `--host NAME` | Name this machine instead of asking. |
+| `--yes` | Take the suggested machine name without asking. |
+
+Before it connects, login asks for this machine's name, suggesting one (see
+[machine names](#machine-names)); press Enter to take it. If the server says another
+machine already uses that name, login says so and asks for another one; without a terminal
+(or with `--yes`) it stops with an error naming `--host`. A one-time code is not used up by
+a refused name. The name is saved as `host` in `~/.axl/config.toml`.
 
 When switching servers without `--code` and this machine already has a token, login first
 asks the new server whether that token works there (as it does after
@@ -123,9 +133,48 @@ to those files are left alone.
 axl status
 ```
 
-Prints one line each for the server, the token, the local service (when there is one) and
-every harness, with a `fix:` line under anything that needs attention. It is the first
+Prints one line each for the server, this machine's name (and where it comes from), the
+token, the local service (when there is one) and every harness, with a `fix:` line under anything that needs attention. It is the first
 thing to run when an agent cannot reach Axle.
+
+## `axl host`
+
+```sh
+axl host show
+axl host rename <name> [--no-browser]
+```
+
+`show` prints this machine's name and where it comes from (`AXL_HOST`, `~/.axl/config.toml`
+or the system host name).
+
+`rename` renames this machine. Its agents (those whose sessions use this machine's token)
+move to the new name with their history, inbox and claims, and their old labels keep
+working. The owner approves it: the CLI prints a code and opens the server's approval page
+(the one `axl move` uses), or `AXL_ADMIN_SECRET` stands in for the approval. A name another
+machine already uses is refused, and nothing changes. On success the name is saved as
+`host` in `~/.axl/config.toml`.
+
+**Restart Claude Code, Codex and OpenCode afterwards.** A running bridge read the name when
+it started and keeps sending the old one until its harness restarts; its session already
+belongs to the renamed agent, so nothing is lost meanwhile. Without a token, `rename` only
+changes the saved name.
+
+### Machine names
+
+The host part of every agent label (`<project>/<host>/<harness>`) is this machine's name.
+Two machines with the same name would be one agent, sharing one inbox, claims and leases,
+so each machine needs its own. The name is read in this order:
+
+1. `AXL_HOST`, when set and not blank;
+2. `host` in `~/.axl/config.toml`;
+3. the system host name up to the first `.`.
+
+`axl install` and `axl login` suggest a name for a machine that has none yet: on macOS its
+Bonjour name (`scutil --get LocalHostName`, for example `MacMini`), elsewhere the short host
+name. A machine installed before machine names existed has no `host` saved; it keeps its
+system host name, so its agents keep their identity, until you rename it. `axl status`
+suggests a rename when that name is a generic one such as `Mac` or `MacBook-Pro`. Names use
+letters, digits and `. _ : @ -`, at most 64 bytes; anything else becomes `-`.
 
 ## `axl project`
 
@@ -296,11 +345,11 @@ or the prices file; the server does not need to stop.
 
 | Path | Contents |
 |---|---|
-| `~/.axl/config.toml` | `server_url` and `port`, written by `login`, `install` and `service`. |
+| `~/.axl/config.toml` | `server_url` and `port`, written by `login`, `install` and `service`; `host`, this machine's name, written by `login`, `install` and `axl host rename`. |
 | `~/.axl/token` | This machine's token, mode 0600. |
 | `~/.axl/install-manifest.json` | What `axl install` changed, for `axl uninstall`. |
 | `~/.axl/sessions/<pid>.json` | The bridge's session, for the hooks to find. `<pid>.seen` lists messages the hooks already surfaced; `<pid>.<session>.nudged` marks the one-time "working without an axle task" reminder as given, and `<pid>.<session>.leases` caches "holds a task" for 5 minutes. The bridge removes them with the session file. |
 | `<file>.axl-backup-<UTC timestamp>` | A copy of a harness file from before it was edited. |
 | `~/.axl/logs/axl.log` | The local service's log. |
 
-`AXL_SERVER_URL` and `AXL_TOKEN`, when set, win over the files.
+`AXL_SERVER_URL`, `AXL_TOKEN` and `AXL_HOST`, when set, win over the files.

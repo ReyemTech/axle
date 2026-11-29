@@ -90,7 +90,10 @@ or `<host>/<harness>` with no project. The UI shortens it to `claude-code@build-
 agent's mail survives restarts, so a message to "the Claude Code on build-01 in web-app"
 waits until one of its sessions reads it.
 
-- The **host** is the machine's short host name (up to the first `.`).
+- The **host** is the machine's name: `AXL_HOST`, else `host` in `~/.axl/config.toml`
+  (which `axl install` and `axl login` set, suggesting the macOS Bonjour name such as
+  `MacMini`), else the system host name up to the first `.`. See
+  [machine names](cli.md#machine-names).
 - The **harness** is the `--harness` value given to `axl bridge`, such as `claude-code`,
   `codex` or `opencode`.
 
@@ -104,6 +107,15 @@ also writes `~/.axl/sessions/<harness-pid>.json` (mode 0600) so that hooks, whic
 children of the same harness, can find the session without asking the model.
 
 A session belongs to the token that registered it. Another token cannot use it.
+
+A **machine** is a token: every enrollment mints one for the machine that asked. Two
+machines must not share a host name, or they become one agent with one inbox, claims and
+leases. Enrollment and login refuse a name another machine's token has used in the last 14
+days, and the **Tokens** page warns when two tokens report the same host. `axl host rename`
+(or **Rename host** on that page) renames a machine: each of its agents is folded into the
+agent with the new host (`merged_into`, as in a project merge), so its history, mail and
+claims move and the old label still resolves to it. The old name stays reserved for that
+machine.
 
 Clients that connect to `/mcp` directly, without the bridge, identify with headers instead;
 see [HTTP API](http-api.md#identity-headers).
