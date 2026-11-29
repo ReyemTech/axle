@@ -166,6 +166,43 @@ impl MergeDb for MergeConn<'_> {
         Ok((after - before).max(0) as u64)
     }
 
+    async fn agent_tokens(&mut self, agent: &str) -> StoreResult<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT DISTINCT token_id FROM sessions WHERE agent_id = ? ORDER BY token_id",
+        )
+        .bind(agent)
+        .fetch_all(&mut *self.0)
+        .await?)
+    }
+
+    async fn fold_agent(
+        &mut self,
+        from: &str,
+        into: &str,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<(u64, u64)> {
+        let count = |t: &'static str| format!("SELECT COUNT(*) FROM \"{t}\"");
+        let receipts = count("message_recipients");
+        let cursors = count("agent_cursors");
+        let r0: i64 = sqlx::query_scalar(AssertSqlSafe(receipts.clone()))
+            .fetch_one(&mut *self.0)
+            .await?;
+        let c0: i64 = sqlx::query_scalar(AssertSqlSafe(cursors.clone()))
+            .fetch_one(&mut *self.0)
+            .await?;
+        // As a host rename: both agents' due mail becomes receipts, then the fold.
+        super::common::materialize_for(&mut *self.0, Some(from)).await?;
+        super::common::materialize_for(&mut *self.0, Some(into)).await?;
+        super::hosts::fold_agent(&mut *self.0, from, into, now).await?;
+        let r1: i64 = sqlx::query_scalar(AssertSqlSafe(receipts))
+            .fetch_one(&mut *self.0)
+            .await?;
+        let c1: i64 = sqlx::query_scalar(AssertSqlSafe(cursors))
+            .fetch_one(&mut *self.0)
+            .await?;
+        Ok(((r1 - r0).max(0) as u64, (c0 - c1).max(0) as u64))
+    }
+
     async fn replace(
         &mut self,
         table: &'static str,
@@ -361,16 +398,20 @@ impl SqliteStore {
             m.relink(&mut MergeConn(&mut tx)).await?;
             // Collapsed cursors deliver every contributor's pending mail, now that it is all in.
             m.settle_cursors(&mut MergeConn(&mut tx)).await?;
+            // Imported agents the target knows under its machine's current name take that name.
+            m.settle_hosts(&mut MergeConn(&mut tx)).await?;
         }
         // A merge's own rows (its settings decisions) go in last, numbered after every event.
         let mut added: BTreeMap<String, u64> =
             exported_tables().map(|(t, _)| (t.to_string(), 0)).collect();
+        let mut removed: BTreeMap<String, u64> = BTreeMap::new();
         let report = match merger {
             None => None,
             Some(m) => {
                 let (events, report) = m.finish();
                 // The receipts the merge materialised, plus its settings decisions below.
                 added = report.added.clone();
+                removed = report.removed.clone();
                 let (name, spec) = setting_events_spec();
                 for e in &events {
                     insert_row(&mut tx, &mut sql, &mut deferred, name, spec, e).await?;
@@ -399,7 +440,13 @@ impl SqliteStore {
         // afterwards (its wake ticker, say) cannot make a finished move look failed.
         let written: BTreeMap<String, u64> = inserted
             .iter()
-            .map(|(t, n)| (t.clone(), n + added.get(t).copied().unwrap_or(0)))
+            .map(|(t, n)| {
+                let (plus, minus) = (added.get(t).copied(), removed.get(t).copied());
+                (
+                    t.clone(),
+                    (n + plus.unwrap_or(0)).saturating_sub(minus.unwrap_or(0)),
+                )
+            })
             .collect();
         verify_counts(&before, &written, &counts(&mut tx).await?)?;
         let Some(mut report) = report else {

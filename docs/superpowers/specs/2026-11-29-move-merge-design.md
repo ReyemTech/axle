@@ -95,6 +95,20 @@ schema is not listed, or when a JSON reference names a remappable table imported
 `tokens.replaced_by`, the task references) are set after every row is in, through the same
 map, so a row may point at a later row that folds.
 
+### Host aliases (review round 4 on #53)
+
+After a host rename the target keeps each old name of the machine's token as an alias
+(`host_aliases`, what `Store::host_alias` and identity resolution read), so a bridge still
+sending `mac` resolves to `macbook`. An imported agent that matched nothing is checked against
+these once every row is in (`settle_hosts`): when every token of its sessions maps its host to
+the same other name, it takes that name. With no agent of that name in its project it is
+simply renamed; otherwise it is folded into that agent exactly as a host rename folds one: both
+agents' due mail becomes receipts, then the store's own `fold_agent` (extracted from
+`rename_host` and shared by both) sets `merged_into`, moves sessions, delegations,
+reservations and task ownership, drops its cursor and acks its own mail. The dropped cursors are
+reported in `removed` and the pre-COMMIT count check is `before + imported + added - removed`.
+An agent whose tokens disagree (one machine renamed, another not) keeps its name.
+
 ### Unique keys over remapped references (review round 2 on #53)
 
 A remap can make two rows equal on a unique key that includes a remapped reference: two

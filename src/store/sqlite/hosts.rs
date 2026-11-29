@@ -140,6 +140,43 @@ async fn rename_target(
 /// before) would show up as unread for `target`: a fold is normally of two different
 /// agents, but a rename is one agent under a new name. Each such message gets an acked
 /// receipt for `target`, so its inbox stays what it was.
+/// Folds agent `from` into `target` as a host rename does (the caller materialised both
+/// agents' due mail first): the old id, and ids folded into it, resolve to `target`; live
+/// state (sessions, delegations, reservations, task ownership and creation) moves; its
+/// cursor goes; mail it sent is acked for `target`. History keeps the old id. Also used by
+/// `axl move --merge` for an imported agent the target knows under another host name.
+pub(super) async fn fold_agent(
+    c: &mut SqliteConnection,
+    from: &str,
+    target: &str,
+    now: OffsetDateTime,
+) -> StoreResult<()> {
+    let mut own: Vec<String> = sqlx::query_scalar("SELECT id FROM agents WHERE merged_into = ?")
+        .bind(from)
+        .fetch_all(&mut *c)
+        .await?;
+    own.push(from.to_string());
+    for sql in [
+        // The old id (and ids folded into it) resolve to the new agent, so the old label
+        // keeps working; history keeps the old id.
+        "UPDATE agents SET merged_into = ?2
+          WHERE (id = ?1 OR merged_into = ?1) AND id <> ?2",
+        "UPDATE sessions SET agent_id = ?2 WHERE agent_id = ?1",
+        "UPDATE delegations SET agent_id = ?2 WHERE agent_id = ?1",
+        "UPDATE file_reservations SET agent_id = ?2 WHERE agent_id = ?1",
+        "UPDATE tasks SET owner_agent_id = ?2 WHERE owner_agent_id = ?1",
+        "UPDATE tasks SET created_by_agent_id = ?2 WHERE created_by_agent_id = ?1",
+        "DELETE FROM agent_cursors WHERE agent_id = ?1",
+    ] {
+        sqlx::query(sql)
+            .bind(from)
+            .bind(target)
+            .execute(&mut *c)
+            .await?;
+    }
+    ack_own_mail(c, target, &own, now).await
+}
+
 async fn ack_own_mail(
     c: &mut SqliteConnection,
     target: &str,
@@ -269,31 +306,7 @@ impl SqliteStore {
                         .await?;
                 }
             } else {
-                let mut own: Vec<String> =
-                    sqlx::query_scalar("SELECT id FROM agents WHERE merged_into = ?")
-                        .bind(&from)
-                        .fetch_all(&mut *tx)
-                        .await?;
-                own.push(from.clone());
-                for sql in [
-                    // The old id (and ids folded into it) resolve to the new agent, so the
-                    // old label keeps working; history keeps the old id.
-                    "UPDATE agents SET merged_into = ?2
-                      WHERE (id = ?1 OR merged_into = ?1) AND id <> ?2",
-                    "UPDATE sessions SET agent_id = ?2 WHERE agent_id = ?1",
-                    "UPDATE delegations SET agent_id = ?2 WHERE agent_id = ?1",
-                    "UPDATE file_reservations SET agent_id = ?2 WHERE agent_id = ?1",
-                    "UPDATE tasks SET owner_agent_id = ?2 WHERE owner_agent_id = ?1",
-                    "UPDATE tasks SET created_by_agent_id = ?2 WHERE created_by_agent_id = ?1",
-                    "DELETE FROM agent_cursors WHERE agent_id = ?1",
-                ] {
-                    sqlx::query(sql)
-                        .bind(&from)
-                        .bind(&target)
-                        .execute(&mut *tx)
-                        .await?;
-                }
-                ack_own_mail(&mut tx, &target, &own, now).await?;
+                fold_agent(&mut tx, &from, &target, now).await?;
                 // Once no live agent has the old name, only this machine answers to it:
                 // open tasks that asked for that host ask for the new one.
                 sqlx::query(

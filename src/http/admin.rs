@@ -532,6 +532,7 @@ async fn import(
                 "imported": report.imported,
                 "matched": report.matched,
                 "added": report.added,
+                "removed": report.removed,
                 "manifest_counts": source.manifest().counts,
                 "verified": "before_commit",
                 "message_seq_offset": report.message_seq_offset,

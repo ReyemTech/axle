@@ -62,8 +62,13 @@ pub struct MergeReport {
     pub imported: BTreeMap<String, u64>,
     /// Archive rows that matched a target row and were not inserted, per exported table.
     pub matched: BTreeMap<String, u64>,
-    /// Rows the merge wrote itself (its settings decisions), per exported table.
+    /// Rows the merge wrote itself (its settings decisions, the receipts it materialised),
+    /// per exported table.
     pub added: BTreeMap<String, u64>,
+    /// Rows the merge removed again, per exported table: the cursor of an imported agent
+    /// folded into the target's agent of its machine's current name.
+    #[serde(default)]
+    pub removed: BTreeMap<String, u64>,
     /// Added to every source `messages.seq` (and `agent_cursors.acked_seq`).
     pub message_seq_offset: i64,
     /// Added to every source `setting_events.seq`.
@@ -101,6 +106,17 @@ pub trait MergeDb: Send {
     /// store's own "pending" rule), as a project merge does before moving cursors. Returns the
     /// receipts written.
     async fn materialize_receipts(&mut self, agent: &str) -> StoreResult<u64>;
+    /// The tokens of `agent`'s sessions, distinct.
+    async fn agent_tokens(&mut self, agent: &str) -> StoreResult<Vec<String>>;
+    /// Folds agent `from` into `into` exactly as a host rename does (the store's
+    /// `fold_agent`, after materialising both agents' due mail). Returns the receipts it
+    /// wrote and the cursor rows it removed.
+    async fn fold_agent(
+        &mut self,
+        from: &str,
+        into: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<(u64, u64)>;
     /// Sets `col` (a `ty` column) of `table` to `to` wherever it is `from`.
     async fn replace(
         &mut self,
@@ -378,6 +394,14 @@ async fn survivor(
 
 const CURSOR_KEY: &[(&str, Col)] = &[("agent_id", Col::Uuid), ("project_id", Col::Uuid)];
 
+/// A source agent the merge inserted under its own id.
+struct NewAgent {
+    id: String,
+    project: Option<String>,
+    host: String,
+    harness: String,
+}
+
 /// The cursors that land on one `agent_cursors` row.
 struct CursorCollapse {
     /// Where the row ends: the highest cutoff of all of them.
@@ -409,6 +433,9 @@ pub struct Merger {
     added: BTreeMap<String, u64>,
     /// Every cursor row the archive reached, `(agent, project)` after the remaps.
     cursors: BTreeMap<(String, String), CursorCollapse>,
+    /// Source agents inserted under their own id, for [`Self::settle_hosts`].
+    new_agents: Vec<NewAgent>,
+    removed: BTreeMap<String, u64>,
 }
 
 fn s<'a>(row: &'a ArchiveRow, col: &str) -> Option<&'a str> {
@@ -454,6 +481,8 @@ impl Merger {
             events: Vec::new(),
             added: exported_tables().map(|(t, _)| (t.to_string(), 0)).collect(),
             cursors: BTreeMap::new(),
+            new_agents: Vec::new(),
+            removed: exported_tables().map(|(t, _)| (t.to_string(), 0)).collect(),
         })
     }
 
@@ -585,16 +614,21 @@ impl Merger {
                     ("harness", Col::Text),
                 ];
                 match self.fold(db, table, by, row, true).await? {
-                    None => Step::Insert,
-                    Some(to) => {
-                        let mut key = format!(
-                            "{}/{}",
-                            s(row, "host").unwrap_or(""),
-                            s(row, "harness").unwrap_or("")
-                        );
-                        if let Some(p) = s(row, "project_id") {
-                            key = format!("{key} in {}", self.project_text(Some(p)));
+                    None => {
+                        if let (Some(id), Some(host), Some(harness)) =
+                            (s(row, "id"), s(row, "host"), s(row, "harness"))
+                        {
+                            self.new_agents.push(NewAgent {
+                                id: id.to_string(),
+                                project: s(row, "project_id").map(str::to_string),
+                                host: host.to_string(),
+                                harness: harness.to_string(),
+                            });
                         }
+                        Step::Insert
+                    }
+                    Some(to) => {
+                        let key = self.agent_text(row);
                         self.note(table, key, MergeAction::Matched, format!("→ existing {to}"));
                         Step::Skip
                     }
@@ -997,6 +1031,96 @@ impl Merger {
         Ok(())
     }
 
+    /// `host/harness in project`, as a person reads an agent.
+    fn agent_text(&self, row: &ArchiveRow) -> String {
+        let mut key = format!(
+            "{}/{}",
+            s(row, "host").unwrap_or(""),
+            s(row, "harness").unwrap_or("")
+        );
+        if let Some(p) = s(row, "project_id") {
+            key = format!("{key} in {}", self.project_text(Some(p)));
+        }
+        key
+    }
+
+    /// After every row is in: an imported agent whose machine the target knows under
+    /// another name. The target keeps a token's old host names as aliases after a rename
+    /// (`host_aliases`, the lookup `Store::host_alias` and identity resolution use), so a
+    /// bridge sending the old name resolves to the new one. When every token of an imported
+    /// agent's sessions maps its host to the same other name, the agent takes that name: it
+    /// is renamed when the target has no agent of that name there, and otherwise folded into
+    /// that agent (its survivor) exactly as a host rename folds it (`fold_agent`), so its
+    /// sessions and tasks belong to the agent the target resolves them to. An agent whose
+    /// tokens disagree (one machine renamed, another not) keeps its name.
+    pub async fn settle_hosts(&mut self, db: &mut dyn MergeDb) -> StoreResult<()> {
+        let agents = std::mem::take(&mut self.new_agents);
+        let alias_by: &[(&str, Col)] = &[("token_id", Col::Uuid), ("host", Col::Text)];
+        let alias_cols: &[(&str, Col)] = &[("to_host", Col::Text)];
+        for a in &agents {
+            let tokens = db.agent_tokens(&a.id).await?;
+            let mut names = Vec::new();
+            for t in &tokens {
+                let mut q = one("token_id", t);
+                q.insert("host".into(), Value::String(a.host.clone()));
+                let to = db
+                    .find("host_aliases", alias_cols, alias_by, &q, false, "")
+                    .await?
+                    .and_then(|r| s(&r, "to_host").map(str::to_string));
+                names.push(to);
+            }
+            names.sort();
+            names.dedup();
+            let [Some(name)] = names.as_slice() else {
+                continue; // no sessions, no alias, or tokens that disagree
+            };
+            if *name == a.host {
+                continue;
+            }
+            let mut agent = ArchiveRow::new();
+            agent.insert("id".into(), Value::String(a.id.clone()));
+            agent.insert(
+                "project_id".into(),
+                a.project.clone().map_or(Value::Null, Value::String),
+            );
+            agent.insert("host".into(), Value::String(name.clone()));
+            agent.insert("harness".into(), Value::String(a.harness.clone()));
+            let by: &[(&str, Col)] = &[
+                ("project_id", Col::Uuid),
+                ("host", Col::Text),
+                ("harness", Col::Text),
+            ];
+            let mut old = agent.clone();
+            old.insert("host".into(), Value::String(a.host.clone()));
+            let key = self.agent_text(&old);
+            match db.find("agents", LINK, by, &agent, true, "").await? {
+                None => {
+                    let set: &[(&str, Col)] = &[("host", Col::Text)];
+                    db.update("agents", set, ID, &agent).await?;
+                    self.note(
+                        "agents",
+                        key,
+                        MergeAction::KeptTarget,
+                        format!("renamed {name}, the target's name for this machine"),
+                    );
+                }
+                Some(found) => {
+                    let into = survivor(db, "agents", found).await?;
+                    let (receipts, cursors) = db.fold_agent(&a.id, &into, self.opts.now).await?;
+                    *self.added.entry("message_recipients".into()).or_default() += receipts;
+                    *self.removed.entry("agent_cursors".into()).or_default() += cursors;
+                    self.note(
+                        "agents",
+                        key,
+                        MergeAction::Matched,
+                        format!("→ existing {into} ({name}, the target's name for this machine)"),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Two source agents folded into one survivor (say both names of a renamed machine) can
     /// each hold a receipt for one broadcast; once remapped they are the same receipt. The
     /// first one in stays and takes the furthest state of both: each of `delivered_at`,
@@ -1092,6 +1216,7 @@ impl Merger {
             imported: BTreeMap::new(),
             matched: self.matched,
             added: self.added,
+            removed: self.removed,
             message_seq_offset: self.message_offset,
             setting_seq_offset: self.setting_offset,
             notes: self.notes,

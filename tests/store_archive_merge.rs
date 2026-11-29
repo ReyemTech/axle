@@ -1417,3 +1417,124 @@ store_matrix_raw!(
         }
     }
 );
+
+// ---------------------------------------------------------------- host aliases
+
+// The machine (its token) was renamed `mac` → `macbook` on the target, which keeps `mac` as
+// that token's alias. The source still has agents named `mac`:
+// - in a project the target has never seen, the imported agent takes the name `macbook`;
+// - in a project where the target already has `macbook`, it folds into that agent, as a
+//   rename folds it.
+// Either way the imported session resolves to the imported (or survivor) agent, and a new
+// session that sends the old name `mac` resolves to the agent that owns the imported task.
+store_matrix_raw!(
+    imported_agents_follow_the_targets_host_aliases,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        use axle::service::identity::{IdentityInput, IdentityService};
+        let ta3 = "01900000-0000-7000-8000-000000002103";
+        let (ss2, sk3) = (
+            "01900000-0000-7000-8000-000000001302",
+            "01900000-0000-7000-8000-000000001403",
+        );
+        seed(
+            &raw,
+            &[
+                project(TP, "github.com/acme/web", 0),
+                project(TP2, "github.com/acme/other", 0),
+                token(TTK, "mac", "hash-mac"),
+                agent(TA, Some(TP), "mac", "claude-code"),
+                session(TS, TA, TTK),
+                agent(ta3, Some(TP2), "macbook", "claude-code"),
+            ],
+        )
+        .await;
+        let token_id = axle::domain::TokenId::from(uuid::Uuid::parse_str(TTK).unwrap());
+        dst.rename_host(token_id, "macbook", NOW).await.unwrap();
+        assert_eq!(
+            dst.host_alias(token_id, "mac").await.unwrap().as_deref(),
+            Some("macbook")
+        );
+        let owned = |task: &str, agent: &str, session: &str| {
+            format!(
+                "UPDATE tasks SET owner_agent_id = '{agent}', owner_session_id = '{session}', \
+                 created_by_agent_id = '{agent}', status = 'claimed' WHERE id = '{task}'"
+            )
+        };
+        let archive = archive_of(&[
+            project(SP3, "github.com/acme/fresh", 5),
+            project(SP2, "github.com/acme/other", 5),
+            token(STK, "mac", "hash-mac"),
+            agent(SA, Some(SP3), "mac", "claude-code"),
+            agent(SA2, Some(SP2), "mac", "claude-code"),
+            session(SS, SA, STK),
+            session(ss2, SA2, STK),
+            task(SK, SP3, "[]"),
+            owned(SK, SA, SS),
+            task(sk3, SP2, "[]"),
+            owned(sk3, SA2, ss2),
+            cursor(SA2, SP2, 0),
+        ])
+        .await;
+        let report = merge(&*dst, &archive).await;
+
+        // A project new to the target: the imported agent is renamed.
+        assert_eq!(
+            s(&row(&*dst, "agents", "id", SA).await, "host"),
+            Some("macbook")
+        );
+        // A project where the target has `macbook`: folded into it.
+        assert_eq!(
+            s(&row(&*dst, "agents", "id", SA2).await, "merged_into"),
+            Some(ta3)
+        );
+        assert_eq!(
+            s(&row(&*dst, "sessions", "id", ss2).await, "agent_id"),
+            Some(ta3)
+        );
+        assert_eq!(
+            s(&row(&*dst, "tasks", "id", sk3).await, "owner_agent_id"),
+            Some(ta3)
+        );
+        assert_eq!(report.removed["agent_cursors"], 1);
+        let notes = note(&report, "agents");
+        assert!(
+            notes.iter().any(|n| n.detail.contains("renamed macbook")),
+            "{notes:?}"
+        );
+        assert!(notes.iter().any(|n| n.detail.contains(ta3)), "{notes:?}");
+
+        let clock = axle::clock::TestClock::new(NOW);
+        let resolve = |project: &str, session: axle::domain::SessionId| IdentityInput {
+            project_key: Some(project.to_string()),
+            folder: None,
+            host: "mac".into(),
+            harness: "claude-code".into(),
+            session,
+            token: token_id,
+        };
+        let sid = |s: &str| axle::domain::SessionId::from(uuid::Uuid::parse_str(s).unwrap());
+        for (key, session, want, task) in [
+            ("github.com/acme/fresh", SS, SA, SK),
+            ("github.com/acme/other", ss2, ta3, sk3),
+        ] {
+            // The imported session resolves (no SessionAgentMismatch) to the agent it is now.
+            let again = IdentityService::resolve(&*dst, &clock, resolve(key, sid(session)))
+                .await
+                .unwrap_or_else(|e| panic!("{key}: the imported session: {e}"));
+            assert_eq!(again.agent.id.to_string(), want, "{key}");
+            // A new session sending the old name is that agent, the imported task's owner.
+            let fresh = IdentityService::resolve(
+                &*dst,
+                &clock,
+                resolve(key, axle::domain::SessionId::new()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(fresh.agent.id.to_string(), want, "{key}");
+            assert_eq!(
+                s(&row(&*dst, "tasks", "id", task).await, "owner_agent_id"),
+                Some(want)
+            );
+        }
+    }
+);
