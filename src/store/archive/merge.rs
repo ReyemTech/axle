@@ -117,6 +117,20 @@ pub trait MergeDb: Send {
         into: &str,
         now: OffsetDateTime,
     ) -> StoreResult<(u64, u64)>;
+    /// Live agents (no `merged_into`) named `host` that have sessions of `token`, as
+    /// `{id, project_id, host, harness}` rows.
+    async fn live_agents_of(&mut self, token: &str, host: &str) -> StoreResult<Vec<ArchiveRow>>;
+    /// Moves agent `a.from` to host name `a.to` exactly as a host rename does (the store's
+    /// `rename_agent`, shared with `rename_host`). Returns the agent it now is and the change
+    /// in rows per exported table.
+    async fn rename_agent(
+        &mut self,
+        a: &AgentMove,
+        now: OffsetDateTime,
+    ) -> StoreResult<(String, BTreeMap<String, i64>)>;
+    /// Open tasks that asked for host `from` ask for `to`, once no live agent is named `from`
+    /// (the store's `retarget_eligible_host`, shared with `rename_host`).
+    async fn retarget_eligible_host(&mut self, from: &str, to: &str) -> StoreResult<()>;
     /// Sets `col` (a `ty` column) of `table` to `to` wherever it is `from`.
     async fn replace(
         &mut self,
@@ -394,6 +408,20 @@ async fn survivor(
 
 const CURSOR_KEY: &[(&str, Col)] = &[("agent_id", Col::Uuid), ("project_id", Col::Uuid)];
 
+/// One agent's move to another host name ([`MergeDb::rename_agent`]).
+#[derive(Debug, Clone)]
+pub struct AgentMove {
+    pub from: String,
+    pub project: Option<String>,
+    pub host: String,
+    pub harness: String,
+    pub to: String,
+    /// The tokens whose sessions move when `shared`.
+    pub tokens: Vec<String>,
+    /// Sessions of other tokens stay on `from`: only `tokens`' live state moves.
+    pub shared: bool,
+}
+
 /// A source agent the merge inserted under its own id.
 struct NewAgent {
     id: String,
@@ -435,6 +463,8 @@ pub struct Merger {
     cursors: BTreeMap<(String, String), CursorCollapse>,
     /// Source agents inserted under their own id, for [`Self::settle_hosts`].
     new_agents: Vec<NewAgent>,
+    /// `(token, old host)` of each host alias the merge added, for [`Self::settle_hosts`].
+    new_aliases: Vec<(String, String)>,
     removed: BTreeMap<String, u64>,
 }
 
@@ -482,6 +512,7 @@ impl Merger {
             added: exported_tables().map(|(t, _)| (t.to_string(), 0)).collect(),
             cursors: BTreeMap::new(),
             new_agents: Vec::new(),
+            new_aliases: Vec::new(),
             removed: exported_tables().map(|(t, _)| (t.to_string(), 0)).collect(),
         })
     }
@@ -589,7 +620,12 @@ impl Merger {
                 let by: &[(&str, Col)] = &[("token_id", Col::Uuid), ("host", Col::Text)];
                 let cols: &[(&str, Col)] = &[("to_host", Col::Text)];
                 match db.find(table, cols, by, row, false, "").await? {
-                    None => Step::Insert,
+                    None => {
+                        if let (Some(t), Some(h)) = (s(row, "token_id"), s(row, "host")) {
+                            self.new_aliases.push((t.to_string(), h.to_string()));
+                        }
+                        Step::Insert
+                    }
                     Some(found) => {
                         let (theirs, ours) = (s(&found, "to_host"), s(row, "to_host"));
                         let detail = if theirs == ours {
@@ -1044,55 +1080,113 @@ impl Merger {
         key
     }
 
-    /// After every row is in: an imported agent whose machine the target knows under
-    /// another name. The target keeps a token's old host names as aliases after a rename
-    /// (`host_aliases`, the lookup `Store::host_alias` and identity resolution use), so a
-    /// bridge sending the old name resolves to the new one. When every token of an imported
-    /// agent's sessions maps its host to the same other name, the agent takes that name: it
-    /// is renamed when the target has no agent of that name there, and otherwise folded into
-    /// that agent (its survivor) exactly as a host rename folds it (`fold_agent`), so its
-    /// sessions and tasks belong to the agent the target resolves them to. An agent whose
-    /// tokens disagree (one machine renamed, another not) keeps its name.
+    /// After every row is in: agents whose machine the target now knows under another name.
+    /// A token's host aliases (`host_aliases`, what `Store::host_alias` and identity
+    /// resolution read) map an old name to the current one, so a bridge sending `mac`
+    /// resolves to `macbook`; every agent must be named as its sessions' tokens resolve it, or
+    /// those sessions fail with a session/agent mismatch. Two kinds are checked:
+    ///
+    /// - every imported agent that matched nothing, against all of its tokens' aliases;
+    /// - every live agent (on the target, or matched into it) that has sessions of a token
+    ///   whose alias for its name the merge itself added: the source's rename now applies to
+    ///   the target too.
+    ///
+    /// For each, its tokens are grouped by the name they give it. Tokens that keep its name
+    /// stay. If every token gives one other name, the whole agent moves: an imported agent is
+    /// renamed in place (or folded into the agent already named so), any other agent moves as
+    /// a host rename moves it (`rename_agent`: found, revived or created under the new name
+    /// and folded into it). If its tokens disagree, it is split: each group's sessions and
+    /// claims move to the agent of its name, the rest stay. Whenever an agent's old name
+    /// leaves, open tasks that asked for it ask for the new one (`retarget_eligible_host`).
     pub async fn settle_hosts(&mut self, db: &mut dyn MergeDb) -> StoreResult<()> {
-        let agents = std::mem::take(&mut self.new_agents);
-        let alias_by: &[(&str, Col)] = &[("token_id", Col::Uuid), ("host", Col::Text)];
-        let alias_cols: &[(&str, Col)] = &[("to_host", Col::Text)];
-        for a in &agents {
-            let tokens = db.agent_tokens(&a.id).await?;
-            let mut names = Vec::new();
-            for t in &tokens {
-                let mut q = one("token_id", t);
-                q.insert("host".into(), Value::String(a.host.clone()));
-                let to = db
-                    .find("host_aliases", alias_cols, alias_by, &q, false, "")
-                    .await?
-                    .and_then(|r| s(&r, "to_host").map(str::to_string));
-                names.push(to);
+        let mut todo: Vec<(NewAgent, bool)> = std::mem::take(&mut self.new_agents)
+            .into_iter()
+            .map(|a| (a, true))
+            .collect();
+        for (token, host) in std::mem::take(&mut self.new_aliases) {
+            for r in db.live_agents_of(&token, &host).await? {
+                let Some(id) = s(&r, "id").map(str::to_string) else {
+                    continue;
+                };
+                if todo.iter().any(|(a, _)| a.id == id) {
+                    continue;
+                }
+                todo.push((
+                    NewAgent {
+                        id,
+                        project: s(&r, "project_id").map(str::to_string),
+                        host: s(&r, "host").unwrap_or_default().to_string(),
+                        harness: s(&r, "harness").unwrap_or_default().to_string(),
+                    },
+                    false,
+                ));
             }
-            names.sort();
-            names.dedup();
-            let [Some(name)] = names.as_slice() else {
-                continue; // no sessions, no alias, or tokens that disagree
-            };
-            if *name == a.host {
-                continue;
+        }
+        for (a, imported) in &todo {
+            self.settle_agent(db, a, *imported).await?;
+        }
+        Ok(())
+    }
+
+    /// The name `token` gives an agent named `host`: its alias, else `host`.
+    async fn alias_of(db: &mut dyn MergeDb, token: &str, host: &str) -> StoreResult<String> {
+        let by: &[(&str, Col)] = &[("token_id", Col::Uuid), ("host", Col::Text)];
+        let cols: &[(&str, Col)] = &[("to_host", Col::Text)];
+        let mut q = one("token_id", token);
+        q.insert("host".into(), Value::String(host.to_string()));
+        Ok(db
+            .find("host_aliases", cols, by, &q, false, "")
+            .await?
+            .and_then(|r| s(&r, "to_host").map(str::to_string))
+            .unwrap_or_else(|| host.to_string()))
+    }
+
+    fn apply_delta(&mut self, delta: &BTreeMap<String, i64>) {
+        for (t, n) in delta {
+            if *n > 0 {
+                *self.added.entry(t.clone()).or_default() += *n as u64;
+            } else if *n < 0 {
+                *self.removed.entry(t.clone()).or_default() += n.unsigned_abs();
             }
-            let mut agent = ArchiveRow::new();
+        }
+    }
+
+    async fn settle_agent(
+        &mut self,
+        db: &mut dyn MergeDb,
+        a: &NewAgent,
+        imported: bool,
+    ) -> StoreResult<()> {
+        let tokens = db.agent_tokens(&a.id).await?;
+        // name → tokens giving it
+        let mut names: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for t in &tokens {
+            let name = Self::alias_of(db, t, &a.host).await?;
+            names.entry(name).or_default().push(t.clone());
+        }
+        let staying = names.remove(&a.host).unwrap_or_default();
+        if names.is_empty() {
+            return Ok(());
+        }
+        let mut old = ArchiveRow::new();
+        old.insert(
+            "project_id".into(),
+            a.project.clone().map_or(Value::Null, Value::String),
+        );
+        old.insert("host".into(), Value::String(a.host.clone()));
+        old.insert("harness".into(), Value::String(a.harness.clone()));
+        let key = self.agent_text(&old);
+        let whole = staying.is_empty() && names.len() == 1;
+        if whole && imported {
+            let name = names.keys().next().cloned().unwrap_or_default();
+            let mut agent = old.clone();
             agent.insert("id".into(), Value::String(a.id.clone()));
-            agent.insert(
-                "project_id".into(),
-                a.project.clone().map_or(Value::Null, Value::String),
-            );
             agent.insert("host".into(), Value::String(name.clone()));
-            agent.insert("harness".into(), Value::String(a.harness.clone()));
             let by: &[(&str, Col)] = &[
                 ("project_id", Col::Uuid),
                 ("host", Col::Text),
                 ("harness", Col::Text),
             ];
-            let mut old = agent.clone();
-            old.insert("host".into(), Value::String(a.host.clone()));
-            let key = self.agent_text(&old);
             match db.find("agents", LINK, by, &agent, true, "").await? {
                 None => {
                     let set: &[(&str, Col)] = &[("host", Col::Text)];
@@ -1117,6 +1211,41 @@ impl Merger {
                     );
                 }
             }
+            db.retarget_eligible_host(&a.host, &name).await?;
+            return Ok(());
+        }
+        let total = tokens.len();
+        for (name, group) in names {
+            let m = AgentMove {
+                from: a.id.clone(),
+                project: a.project.clone(),
+                host: a.host.clone(),
+                harness: a.harness.clone(),
+                to: name.clone(),
+                tokens: group.clone(),
+                shared: !whole,
+            };
+            let (into, delta) = db.rename_agent(&m, self.opts.now).await?;
+            self.apply_delta(&delta);
+            let detail = if whole {
+                format!(
+                    "target agent {} → {name} (alias from source): its sessions and claims \
+                     move to {into}",
+                    a.host
+                )
+            } else {
+                format!(
+                    "split: the sessions of {} of its {total} tokens → {name} ({into}), as \
+                     their alias names this machine",
+                    group.len()
+                )
+            };
+            let action = if whole {
+                MergeAction::TookSource
+            } else {
+                MergeAction::Matched
+            };
+            self.note("agents", key.clone(), action, detail);
         }
         Ok(())
     }

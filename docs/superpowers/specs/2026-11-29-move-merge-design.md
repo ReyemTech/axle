@@ -107,7 +107,33 @@ agents' due mail becomes receipts, then the store's own `fold_agent` (extracted 
 `rename_host` and shared by both) sets `merged_into`, moves sessions, delegations,
 reservations and task ownership, drops its cursor and acks its own mail. The dropped cursors are
 reported in `removed` and the pre-COMMIT count check is `before + imported + added - removed`.
-An agent whose tokens disagree (one machine renamed, another not) keeps its name.
+**Follow-up `axl-e1efcd32` (review round 5 on #53).** The rule now covers every agent and both
+sides, through the code `rename_host` itself runs (its per-agent step is extracted into
+`rename_agent` and `retarget_eligible_host` in `src/store/{sqlite,postgres}/hosts.rs`, shared
+by `rename_host` and the merge):
+
+- **Aliases the merge adds.** When the source renamed a machine the target also has, the
+  merge imports its alias `old → new`; every live agent named `old` with sessions of that
+  token (the target's own, or one an imported agent matched) then moves as a rename on the
+  target would move it: `rename_agent` finds, revives or creates the agent named `new` and
+  folds the old one into it, so the target's running sessions resolve without a mismatch.
+  Reported as `target agent old → new (alias from source)`.
+- **Host eligibility.** Whenever an agent's old name leaves (an in-place rename, a fold, a
+  whole-agent move), open tasks that asked for the old host ask for the new one, with the
+  same guard `rename_host` uses (no live agent left under the old name).
+- **Tokens that disagree.** An agent whose tokens give it different names is split, as a
+  rename splits an agent shared by two machines: each group of tokens that names it
+  differently has its sessions, claims, delegations and reservations moved to the agent of
+  that name (`rename_agent` with `shared`); the rest stay. Reported as `split: the sessions
+  of k of its n tokens → new`.
+
+Every move is in the dry run, which is the same import rolled back. Row changes a move makes
+(an agent created, cursors dropped, receipts materialised) are measured per table and
+reported in `added` and `removed`.
+
+Left out: a local project of a moved agent does not get the folder alias `rename_host`
+records for it (`follow_local_project`), so a bridge in that folder under the old name opens
+the project by key as before.
 
 ### Unique keys over remapped references (review round 2 on #53)
 

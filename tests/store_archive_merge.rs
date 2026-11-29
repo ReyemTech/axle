@@ -1538,3 +1538,276 @@ store_matrix_raw!(
         }
     }
 );
+
+// ---------------------------------------------------------------- aliases the merge adds
+
+fn host_alias(token: &str, host: &str, to: &str) -> String {
+    format!(
+        "INSERT INTO host_aliases (token_id, host, to_host, created_at) VALUES ('{token}', \
+         '{host}', '{to}', {})",
+        at(3)
+    )
+}
+
+/// The identity a bridge on `token` sending `host` gets in project `key`, for `session`.
+async fn resolve_as(
+    dst: &dyn Store,
+    token: &str,
+    host: &str,
+    key: &str,
+    session: axle::domain::SessionId,
+) -> Result<axle::service::identity::Resolved, axle::service::identity::IdentityError> {
+    use axle::service::identity::{IdentityInput, IdentityService};
+    let clock = axle::clock::TestClock::new(NOW);
+    IdentityService::resolve(
+        dst,
+        &clock,
+        IdentityInput {
+            project_key: Some(key.to_string()),
+            folder: None,
+            host: host.into(),
+            harness: "claude-code".into(),
+            session,
+            token: axle::domain::TokenId::from(uuid::Uuid::parse_str(token).unwrap()),
+        },
+    )
+    .await
+}
+
+fn session_id(s: &str) -> axle::domain::SessionId {
+    axle::domain::SessionId::from(uuid::Uuid::parse_str(s).unwrap())
+}
+
+/// The machine (one token, same hash on both sides) was renamed `mac` → `macbook` on the
+/// source only: the source has `macbook` with `mac` folded into it and the alias
+/// `mac → macbook`. The target still runs a session under `mac`, and has an open task that
+/// asks for host `mac`.
+fn renamed_on_the_source_only() -> (Vec<String>, Vec<String>) {
+    let target = vec![
+        project(TP, "github.com/acme/web", 0),
+        token(TTK, "mac", "hash-mac"),
+        agent(TA, Some(TP), "mac", "claude-code"),
+        session(TS, TA, TTK),
+        task(SK2, TP, "[]"),
+        format!("UPDATE tasks SET eligible_host = 'mac' WHERE id = '{SK2}'"),
+    ];
+    let source = vec![
+        project(SP, "github.com/acme/web", 5),
+        token(STK, "mac", "hash-mac"),
+        host_alias(STK, "mac", "macbook"),
+        agent(SA2, Some(SP), "macbook", "claude-code"),
+        agent(SA, Some(SP), "mac", "claude-code"),
+        format!("UPDATE agents SET merged_into = '{SA2}' WHERE id = '{SA}'"),
+        session(SS, SA2, STK),
+    ];
+    (target, source)
+}
+
+// The merge adds the source's alias `mac → macbook` for a token the target also has: the
+// target's live `mac` session moves as a rename moves it, and resolves without a mismatch.
+store_matrix_raw!(
+    target_sessions_follow_an_alias_the_merge_adds,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        let (target, source) = renamed_on_the_source_only();
+        seed(&raw, &target).await;
+        let archive = archive_of(&source).await;
+        let report = merge(&*dst, &archive).await;
+        // The target's session now runs as the agent named `macbook` (the imported one).
+        assert_eq!(
+            s(&row(&*dst, "sessions", "id", TS).await, "agent_id"),
+            Some(SA2)
+        );
+        assert_eq!(
+            s(&row(&*dst, "agents", "id", TA).await, "merged_into"),
+            Some(SA2)
+        );
+        let again = resolve_as(&*dst, TTK, "mac", "github.com/acme/web", session_id(TS))
+            .await
+            .unwrap_or_else(|e| panic!("the target's running session: {e}"));
+        assert_eq!(again.agent.id.to_string(), SA2);
+        assert!(
+            note(&report, "agents").iter().any(|n| n
+                .detail
+                .contains("target agent mac → macbook (alias from source)")),
+            "{:?}",
+            report.notes
+        );
+    }
+);
+
+// The same merge: the open task that asked for `mac` asks for `macbook`, and the agent the
+// machine now resolves to can claim it.
+store_matrix_raw!(
+    a_task_eligible_for_the_old_host_is_claimable_under_the_new_name,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        let (target, source) = renamed_on_the_source_only();
+        seed(&raw, &target).await;
+        let archive = archive_of(&source).await;
+        merge(&*dst, &archive).await;
+        assert_eq!(
+            s(&row(&*dst, "tasks", "id", SK2).await, "eligible_host"),
+            Some("macbook")
+        );
+        let me = resolve_as(
+            &*dst,
+            TTK,
+            "mac",
+            "github.com/acme/web",
+            axle::domain::SessionId::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(me.agent.host, "macbook");
+        let task = axle::domain::TaskId::from(uuid::Uuid::parse_str(SK2).unwrap());
+        let attempt = dst
+            .claim_task(
+                task,
+                &axle::store::ClaimRequest {
+                    claimant: axle::store::Claimant {
+                        agent: me.agent.id,
+                        session: me.session.id,
+                        token: axle::domain::TokenId::from(uuid::Uuid::parse_str(TTK).unwrap()),
+                        project: me.project.as_ref().map(|p| p.id),
+                        harness: me.agent.harness.clone(),
+                        host: me.agent.host.clone(),
+                    },
+                    now: NOW,
+                    live_since: NOW - time::Duration::minutes(5),
+                    default_ttl: time::Duration::minutes(15),
+                    event_id: uuid::Uuid::now_v7(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(attempt.eligible, "{attempt:?}");
+        assert!(attempt.claimed.is_some(), "{attempt:?}");
+    }
+);
+
+/// An imported agent `mac` whose sessions use two tokens: the target renamed the first
+/// machine to `macbook` (its alias), the second has no alias and is still `mac`.
+fn two_machines_one_renamed() -> (Vec<String>, Vec<String>) {
+    let ttk2 = "01900000-0000-7000-8000-000000002202";
+    let target = vec![
+        project(TP2, "github.com/acme/other", 0),
+        token(TTK, "first", "hash-first"),
+        token(ttk2, "second", "hash-second"),
+        host_alias(TTK, "mac", "macbook"),
+    ];
+    let source = vec![
+        project(SP3, "github.com/acme/fresh", 5),
+        token(STK, "first", "hash-first"),
+        token(STK2, "second", "hash-second"),
+        agent(SA, Some(SP3), "mac", "claude-code"),
+        session(SS, SA, STK),
+        session("01900000-0000-7000-8000-000000001302", SA, STK2),
+    ];
+    (target, source)
+}
+
+// Tokens that disagree: the agent is split, each token's sessions following its own alias.
+store_matrix_raw!(
+    an_agent_whose_tokens_disagree_is_split,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        let ss2 = "01900000-0000-7000-8000-000000001302";
+        let (target, source) = two_machines_one_renamed();
+        seed(&raw, &target).await;
+        let archive = archive_of(&source).await;
+        let report = merge(&*dst, &archive).await;
+        // The second machine's session stays on `mac`, the first's moves to `macbook`.
+        assert_eq!(
+            s(&row(&*dst, "agents", "id", SA).await, "host"),
+            Some("mac")
+        );
+        assert_eq!(
+            s(&row(&*dst, "sessions", "id", ss2).await, "agent_id"),
+            Some(SA)
+        );
+        let mb = row(&*dst, "agents", "host", "macbook").await;
+        let mb = s(&mb, "id").unwrap().to_string();
+        assert_eq!(
+            s(&row(&*dst, "sessions", "id", SS).await, "agent_id"),
+            Some(mb.as_str())
+        );
+        // Each machine's session resolves to the agent it is on.
+        let first = resolve_as(&*dst, TTK, "mac", "github.com/acme/fresh", session_id(SS))
+            .await
+            .unwrap();
+        assert_eq!(first.agent.id.to_string(), mb);
+        let ttk2 = "01900000-0000-7000-8000-000000002202";
+        let second = resolve_as(&*dst, ttk2, "mac", "github.com/acme/fresh", session_id(ss2))
+            .await
+            .unwrap();
+        assert_eq!(second.agent.id.to_string(), SA);
+        assert!(
+            note(&report, "agents").iter().any(|n| n
+                .detail
+                .starts_with("split: the sessions of 1 of its 2 tokens → macbook")),
+            "{:?}",
+            report.notes
+        );
+    }
+);
+
+// A dry run shows every move (the target agent's rename, the split) and writes nothing.
+store_matrix_raw!(
+    a_dry_run_shows_every_host_move,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        // The source-only rename of the first scenario, plus an imported agent `mac` in a
+        // project new to the target whose sessions use that renamed machine's token and a
+        // second machine's (no alias): a target agent moves and an imported agent splits.
+        let (target, mut source) = renamed_on_the_source_only();
+        source.extend([
+            project(SP3, "github.com/acme/fresh", 5),
+            token(STK2, "second", "hash-second"),
+            agent(SA3, Some(SP3), "mac", "claude-code"),
+            session("01900000-0000-7000-8000-000000001303", SA3, STK),
+            session("01900000-0000-7000-8000-000000001304", SA3, STK2),
+        ]);
+        seed(&raw, &target).await;
+        let archive = archive_of(&source).await;
+        let before = rows(&*dst, "sessions").await;
+        let preview = try_merge(&*dst, &archive, true).await.unwrap();
+        assert!(preview.dry_run);
+        assert_eq!(
+            rows(&*dst, "sessions").await,
+            before,
+            "a dry run moves nothing"
+        );
+        let agents = note(&preview, "agents");
+        assert!(
+            agents.iter().any(|n| n
+                .detail
+                .contains("target agent mac → macbook (alias from source)")),
+            "{agents:?}"
+        );
+        assert!(
+            agents.iter().any(|n| n.detail.starts_with("split:")),
+            "{agents:?}"
+        );
+        // The real merge reports the same moves (an agent a move creates gets a new id each
+        // run, so ids are masked).
+        let real = merge(&*dst, &archive).await;
+        let mask = |text: &str| {
+            let mut out = text.to_string();
+            let mut i = 0;
+            while i + 36 <= out.len() {
+                if out.is_char_boundary(i)
+                    && out.is_char_boundary(i + 36)
+                    && uuid::Uuid::parse_str(&out[i..i + 36]).is_ok()
+                {
+                    out.replace_range(i..i + 36, "<id>");
+                }
+                i += 1;
+            }
+            out
+        };
+        let moves = |r: &MergeReport| {
+            note(r, "agents")
+                .iter()
+                .map(|n| (n.key.clone(), mask(&n.detail)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(moves(&real), moves(&preview));
+    }
+);

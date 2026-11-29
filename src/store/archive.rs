@@ -23,8 +23,8 @@ use super::StoreResult;
 pub mod merge;
 
 pub use merge::{
-    COLLISIONS, MergeAction, MergeDb, MergeNote, MergeOptions, MergeReport, Merger, NOT_REFERENCES,
-    REFERENCES, REMAPPABLE, RefKind, Step, late_references, redirect,
+    AgentMove, COLLISIONS, MergeAction, MergeDb, MergeNote, MergeOptions, MergeReport, Merger,
+    NOT_REFERENCES, REFERENCES, REMAPPABLE, RefKind, Step, late_references, redirect,
 };
 
 /// How one column travels.
@@ -411,6 +411,21 @@ pub fn replace_values(from: &str, to: &str) -> ArchiveRow {
     r.insert("from".into(), serde_json::Value::String(from.into()));
     r.insert("to".into(), serde_json::Value::String(to.into()));
     r
+}
+
+/// Rows gained (positive) or lost (negative) per table between two [`Store::archive_counts`]-
+/// shaped snapshots; tables that did not change are left out.
+pub fn count_delta(
+    before: &BTreeMap<String, u64>,
+    after: &BTreeMap<String, u64>,
+) -> BTreeMap<String, i64> {
+    after
+        .iter()
+        .filter_map(|(t, n)| {
+            let d = *n as i64 - before.get(t).copied().unwrap_or(0) as i64;
+            (d != 0).then(|| (t.clone(), d))
+        })
+        .collect()
 }
 
 /// Whether a record's `col` is NULL (or missing).

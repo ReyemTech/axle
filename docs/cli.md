@@ -392,6 +392,8 @@ Merge preview, nothing was written:
   project github.com/acme/web → existing 0193…
   agent mac/claude-code in github.com/acme/web → existing 0193…
   token "mac" → existing 0193…
+  agent mac/claude-code in github.com/acme/web target agent mac → macbook (alias from source): its sessions and claims move to 0193…
+  agent mac/claude-code in github.com/acme/api split: the sessions of 1 of its 2 tokens → macbook (0193…), as their alias names this machine
   setting user done.auto_ack_days: the source's newer value 7 replaces the target's 3
   the source's messages are numbered after the target's (seq + 12), its setting history too (seq + 3)
   new: 2 projects, 4 agents, 30 tasks, …
@@ -406,6 +408,15 @@ What a merge does:
   target's row stays; every source record that pointed at the source's row now points at
   the target's. Everything else (tasks, events, messages, usage, delegations, reservations)
   is added with its own id.
+- **Machine names follow renames on either side.** After [`axl host rename`](#machine-names)
+  a server keeps the machine's old name as an alias, so a bridge still sending the old name
+  is the renamed machine. After a merge every agent is named as its machine resolves it: an
+  imported agent takes the target's new name for its machine; when the source renamed a
+  machine the target also has, the target's agents and sessions under the old name move to
+  the new one, as a rename on the target would; and an agent whose sessions come from two
+  machines that now disagree on its name is split, each machine's sessions following its own
+  name. Open tasks that asked for the old name ask for the new one once no agent is left
+  under it. The preview lists every such move.
 - **Messages and the settings history are renumbered** after the target's, in their own
   order. Each agent's read position moves with them; for an agent on both servers the one
   further on wins.

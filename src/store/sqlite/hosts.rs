@@ -140,6 +140,106 @@ async fn rename_target(
 /// before) would show up as unread for `target`: a fold is normally of two different
 /// agents, but a rename is one agent under a new name. Each such message gets an acked
 /// receipt for `target`, so its inbox stays what it was.
+/// One agent of a machine being renamed (see [`rename_agent`]).
+pub(super) struct RenameAgent<'a> {
+    pub from: &'a str,
+    pub project: Option<&'a str>,
+    /// Its current host name.
+    pub host: &'a str,
+    pub harness: &'a str,
+    /// The new host name.
+    pub to: &'a str,
+    /// The machine's tokens as a JSON array: whose sessions move when `shared`.
+    pub tokens: &'a str,
+    /// Another machine's live sessions also use this agent: only `tokens`' sessions move.
+    pub shared: bool,
+}
+
+/// Moves one agent of a machine to host name `to`, as a host rename does: the agent
+/// `(project, to, harness)` is found, revived or created; both agents' due mail becomes
+/// receipts (see `merge_project`); then either only `tokens`' live state moves to it
+/// (`shared`) or the agent folds into it (`fold_agent`) and open tasks that asked for the old
+/// name ask for the new one (`retarget_eligible_host`); the moved tasks' workspaces follow.
+/// Returns the agent it now is. Used by `rename_host` and by `axl move --merge`.
+pub(super) async fn rename_agent(
+    c: &mut SqliteConnection,
+    a: RenameAgent<'_>,
+    now: OffsetDateTime,
+) -> StoreResult<String> {
+    let target = rename_target(c, a.from, a.project, a.to, a.harness, now).await?;
+    // Due mail becomes receipts while each agent is still a separate recipient (see
+    // `merge_project`): the fold moves cursors and ownership.
+    materialize_for(c, Some(a.from)).await?;
+    materialize_for(c, Some(&target)).await?;
+    if a.shared {
+        // Only this machine's live state moves: the claims and delegations of its sessions,
+        // then the sessions (`?3`: the machine's tokens).
+        for sql in [
+            // Before the tasks move: the reservations of the tasks that move.
+            "UPDATE file_reservations SET agent_id = ?2
+              WHERE agent_id = ?1
+                AND task_id IN (SELECT t.id FROM tasks t
+                                 WHERE t.owner_agent_id = ?1
+                                   AND t.owner_session_id IN (SELECT id FROM sessions
+                                          WHERE agent_id = ?1
+                                            AND token_id IN (SELECT value FROM json_each(?3))))",
+            "UPDATE tasks SET owner_agent_id = ?2
+              WHERE owner_agent_id = ?1
+                AND owner_session_id IN (SELECT id FROM sessions
+                                          WHERE agent_id = ?1
+                                            AND token_id IN (SELECT value FROM json_each(?3)))",
+            "UPDATE delegations SET agent_id = ?2
+              WHERE agent_id = ?1
+                AND session_id IN (SELECT id FROM sessions
+                                    WHERE agent_id = ?1
+                                      AND token_id IN (SELECT value FROM json_each(?3)))",
+            "UPDATE sessions SET agent_id = ?2
+              WHERE agent_id = ?1 AND token_id IN (SELECT value FROM json_each(?3))",
+        ] {
+            sqlx::query(sql)
+                .bind(a.from)
+                .bind(&target)
+                .bind(a.tokens)
+                .execute(&mut *c)
+                .await?;
+        }
+    } else {
+        fold_agent(c, a.from, &target, now).await?;
+        retarget_eligible_host(c, a.host, a.to).await?;
+    }
+    // Where this machine's (now the target's) tasks are worked on.
+    sqlx::query(
+        "UPDATE task_workspaces SET host = ?2
+          WHERE host = ?1 AND task_id IN (SELECT id FROM tasks WHERE owner_agent_id = ?3)",
+    )
+    .bind(a.host)
+    .bind(a.to)
+    .bind(&target)
+    .execute(&mut *c)
+    .await?;
+    Ok(target)
+}
+
+/// Once no live agent has the name `from`, only the renamed machine answers to it: open
+/// tasks that asked for host `from` ask for `to`.
+pub(super) async fn retarget_eligible_host(
+    c: &mut SqliteConnection,
+    from: &str,
+    to: &str,
+) -> StoreResult<()> {
+    sqlx::query(
+        "UPDATE tasks SET eligible_host = ?2
+          WHERE eligible_host = ?1 AND status NOT IN ('done', 'cancelled')
+            AND NOT EXISTS (SELECT 1 FROM agents g
+                             WHERE g.host = ?1 AND g.merged_into IS NULL)",
+    )
+    .bind(from)
+    .bind(to)
+    .execute(&mut *c)
+    .await?;
+    Ok(())
+}
+
 /// Folds agent `from` into `target` as a host rename does (the caller materialised both
 /// agents' due mail first): the old id, and ids folded into it, resolve to `target`; live
 /// state (sessions, delegations, reservations, task ownership and creation) moves; its
@@ -264,71 +364,22 @@ impl SqliteStore {
             old_hosts.push(host.clone());
             let harness: String = row.try_get("harness")?;
             let shared = row.try_get::<i64, _>("shared")? == 1;
-            let target =
-                rename_target(&mut tx, &from, project.as_deref(), to, &harness, now).await?;
-            // Due mail becomes receipts while each agent is still a separate recipient (see
-            // `merge_project`): the fold moves cursors and ownership.
-            materialize_for(&mut tx, Some(&from)).await?;
-            materialize_for(&mut tx, Some(&target)).await?;
             if let Some(p) = &project {
                 projects.push((p.clone(), host.clone()));
             }
-            if shared {
-                // Only this machine's live state moves: the claims and delegations of its
-                // sessions, then the sessions (`?3`: the machine's tokens).
-                for sql in [
-                    // Before the tasks move: the reservations of the tasks that move.
-                    "UPDATE file_reservations SET agent_id = ?2
-                      WHERE agent_id = ?1
-                        AND task_id IN (SELECT t.id FROM tasks t
-                                         WHERE t.owner_agent_id = ?1
-                                           AND t.owner_session_id IN (SELECT id FROM sessions
-                                                  WHERE agent_id = ?1
-                                                    AND token_id IN (SELECT value FROM json_each(?3))))",
-                    "UPDATE tasks SET owner_agent_id = ?2
-                      WHERE owner_agent_id = ?1
-                        AND owner_session_id IN (SELECT id FROM sessions
-                                                  WHERE agent_id = ?1
-                                                    AND token_id IN (SELECT value FROM json_each(?3)))",
-                    "UPDATE delegations SET agent_id = ?2
-                      WHERE agent_id = ?1
-                        AND session_id IN (SELECT id FROM sessions
-                                            WHERE agent_id = ?1
-                                              AND token_id IN (SELECT value FROM json_each(?3)))",
-                    "UPDATE sessions SET agent_id = ?2
-                      WHERE agent_id = ?1 AND token_id IN (SELECT value FROM json_each(?3))",
-                ] {
-                    sqlx::query(sql)
-                        .bind(&from)
-                        .bind(&target)
-                        .bind(&fam)
-                        .execute(&mut *tx)
-                        .await?;
-                }
-            } else {
-                fold_agent(&mut tx, &from, &target, now).await?;
-                // Once no live agent has the old name, only this machine answers to it:
-                // open tasks that asked for that host ask for the new one.
-                sqlx::query(
-                    "UPDATE tasks SET eligible_host = ?2
-                      WHERE eligible_host = ?1 AND status NOT IN ('done', 'cancelled')
-                        AND NOT EXISTS (SELECT 1 FROM agents g
-                                         WHERE g.host = ?1 AND g.merged_into IS NULL)",
-                )
-                .bind(&host)
-                .bind(to)
-                .execute(&mut *tx)
-                .await?;
-            }
-            // Where this machine's (now the target's) tasks are worked on.
-            sqlx::query(
-                "UPDATE task_workspaces SET host = ?2
-                  WHERE host = ?1 AND task_id IN (SELECT id FROM tasks WHERE owner_agent_id = ?3)",
+            let target = rename_agent(
+                &mut tx,
+                RenameAgent {
+                    from: &from,
+                    project: project.as_deref(),
+                    host: &host,
+                    harness: &harness,
+                    to,
+                    tokens: &fam,
+                    shared,
+                },
+                now,
             )
-            .bind(&host)
-            .bind(to)
-            .bind(&target)
-            .execute(&mut *tx)
             .await?;
             out.agents.push(RenamedAgent {
                 from: uuid_of(&from)?,
