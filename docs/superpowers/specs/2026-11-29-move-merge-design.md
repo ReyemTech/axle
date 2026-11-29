@@ -134,6 +134,15 @@ move, so its row stays live. With overlapping aliases (machine A `mac → macboo
 `macbook → desktop`), A ends on a live `macbook` and B on `desktop` whichever is settled
 first, and a task that asked for `mac` asks for `macbook`, the name A's bridge resolves to.
 
+**Host eligibility per project** (review round 2 on #55). A merge can rename two machines
+that shared an old name to different names in different projects (A `mac → macbook` in one,
+B `mac → desktop` in another). So the merge does not retarget eligibility as each agent
+moves; once every move is done it retargets per project: in each project, the old name of an
+agent that moved as a whole goes to the one name it moved to there, guarded by no live agent
+of the old name that could claim the task (the task's project, or a project it also runs
+in). A project whose agents left one name for several keeps the old name on its tasks. A host
+rename (`rename_host`) still retargets every project at once, as before.
+
 Every move is in the dry run, which is the same import rolled back. Row changes a move makes
 (an agent created, cursors dropped, receipts materialised) are measured per table and
 reported in `added` and `removed`.

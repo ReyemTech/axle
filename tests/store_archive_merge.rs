@@ -1943,3 +1943,86 @@ store_matrix_raw!(
         overlapping_aliases(dst, raw, false).await;
     }
 );
+
+/// Claims `task` as a new session of the machine `token` sending `host` in project `key`.
+async fn claim_as(
+    dst: &dyn Store,
+    token: &str,
+    host: &str,
+    key: &str,
+    task: &str,
+) -> axle::store::ClaimAttempt {
+    let me = resolve_as(dst, token, host, key, axle::domain::SessionId::new())
+        .await
+        .unwrap_or_else(|e| panic!("{host} in {key}: {e}"));
+    dst.claim_task(
+        axle::domain::TaskId::from(uuid::Uuid::parse_str(task).unwrap()),
+        &axle::store::ClaimRequest {
+            claimant: axle::store::Claimant {
+                agent: me.agent.id,
+                session: me.session.id,
+                token: axle::domain::TokenId::from(uuid::Uuid::parse_str(token).unwrap()),
+                project: me.project.as_ref().map(|p| p.id),
+                harness: me.agent.harness.clone(),
+                host: me.agent.host.clone(),
+            },
+            now: NOW,
+            live_since: NOW - time::Duration::minutes(5),
+            default_ttl: time::Duration::minutes(15),
+            event_id: uuid::Uuid::now_v7(),
+        },
+    )
+    .await
+    .unwrap()
+}
+
+// Two machines both named `mac`, one per project: the source renamed machine A (project
+// web) `mac → macbook` and machine B (project api) `mac → desktop`. Each project's task that
+// asked for `mac` asks for its own machine's new name, and that project's agent claims it.
+store_matrix_raw!(
+    host_eligibility_follows_each_projects_own_destination,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        let tb = "01900000-0000-7000-8000-000000002202";
+        let (agent_b, session_b) = (
+            "01900000-0000-7000-8000-000000002103",
+            "01900000-0000-7000-8000-000000002302",
+        );
+        seed(
+            &raw,
+            &[
+                project(TP, "github.com/acme/web", 0),
+                project(TP2, "github.com/acme/api", 0),
+                token(TTK, "A", "hash-a"),
+                token(tb, "B", "hash-b"),
+                agent(TA, Some(TP), "mac", "claude-code"),
+                agent(agent_b, Some(TP2), "mac", "claude-code"),
+                session(TS, TA, TTK),
+                session(session_b, agent_b, tb),
+                task(SK, TP, "[]"),
+                task(SK2, TP2, "[]"),
+                format!("UPDATE tasks SET eligible_host = 'mac' WHERE id IN ('{SK}', '{SK2}')"),
+            ],
+        )
+        .await;
+        let archive = archive_of(&[
+            token(STK, "A", "hash-a"),
+            token(STK2, "B", "hash-b"),
+            host_alias(STK, "mac", "macbook"),
+            host_alias(STK2, "mac", "desktop"),
+        ])
+        .await;
+        merge(&*dst, &archive).await;
+        assert_eq!(
+            s(&row(&*dst, "tasks", "id", SK).await, "eligible_host"),
+            Some("macbook")
+        );
+        assert_eq!(
+            s(&row(&*dst, "tasks", "id", SK2).await, "eligible_host"),
+            Some("desktop")
+        );
+        let a = claim_as(&*dst, TTK, "mac", "github.com/acme/web", SK).await;
+        assert!(a.claimed.is_some(), "web: {a:?}");
+        let b = claim_as(&*dst, tb, "mac", "github.com/acme/api", SK2).await;
+        assert!(b.claimed.is_some(), "api: {b:?}");
+    }
+);

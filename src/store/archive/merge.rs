@@ -8,7 +8,7 @@
 //! source id is remapped to the target's for every later row. The decisions live here once;
 //! a backend only provides [`MergeDb`], three small queries on its import transaction.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -128,9 +128,15 @@ pub trait MergeDb: Send {
         a: &AgentMove,
         now: OffsetDateTime,
     ) -> StoreResult<(String, BTreeMap<String, i64>)>;
-    /// Open tasks that asked for host `from` ask for `to`, once no live agent is named `from`
-    /// (the store's `retarget_eligible_host`, shared with `rename_host`).
-    async fn retarget_eligible_host(&mut self, from: &str, to: &str) -> StoreResult<()>;
+    /// Open tasks of `project` that asked for host `from` ask for `to`, once no live agent
+    /// that could claim them is named `from` (the store's `retarget_eligible_host`, which
+    /// `rename_host` runs for every project at once).
+    async fn retarget_eligible_host(
+        &mut self,
+        from: &str,
+        to: &str,
+        project: &str,
+    ) -> StoreResult<()>;
     /// Sets `col` (a `ty` column) of `table` to `to` wherever it is `from`.
     async fn replace(
         &mut self,
@@ -1158,6 +1164,7 @@ impl Merger {
                 })
             })
             .collect();
+        let mut left_names: Vec<(String, String, String)> = Vec::new();
         for p in &plans {
             let key = (
                 p.agent.project.clone(),
@@ -1165,7 +1172,23 @@ impl Merger {
                 p.agent.harness.clone(),
             );
             let whole = p.staying == 0 && p.moves.len() == 1 && !destinations.contains(&key);
-            self.settle_agent(db, p, whole).await?;
+            if let Some(left) = self.settle_agent(db, p, whole).await? {
+                left_names.push(left);
+            }
+        }
+        // Host eligibility, per project, once every move is done: in each project the old
+        // name of an agent that moved as a whole goes to the one name it moved to there. A
+        // machine renamed differently in two projects gets each project's own name; where
+        // agents of one project left one name for different names, that project's tasks keep
+        // the old name (no single machine answers to it).
+        let mut by_project: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+        for (project, from, to) in left_names {
+            by_project.entry((project, from)).or_default().insert(to);
+        }
+        for ((project, from), names) in by_project {
+            if let [to] = names.iter().collect::<Vec<_>>().as_slice() {
+                db.retarget_eligible_host(&from, to, &project).await?;
+            }
         }
         Ok(())
     }
@@ -1221,15 +1244,21 @@ impl Merger {
 
     /// Carries out one agent's plan. `whole`: every token leaves for one name and no other
     /// move lands on this agent, so the agent itself moves (renamed or folded); otherwise each
-    /// group's sessions and claims move and the agent stays.
+    /// group's sessions and claims move and the agent stays. Returns `(project, old name, new
+    /// name)` when the agent's old name left its project, for host eligibility.
     async fn settle_agent(
         &mut self,
         db: &mut dyn MergeDb,
         p: &HostPlan,
         whole: bool,
-    ) -> StoreResult<()> {
+    ) -> StoreResult<Option<(String, String, String)>> {
         let (a, imported, total) = (&p.agent, p.imported, p.total);
         let names = p.moves.clone();
+        let left = |to: &str| {
+            a.project
+                .clone()
+                .map(|project| (project, a.host.clone(), to.to_string()))
+        };
         let mut old = ArchiveRow::new();
         old.insert(
             "project_id".into(),
@@ -1272,10 +1301,13 @@ impl Merger {
                     );
                 }
             }
-            db.retarget_eligible_host(&a.host, &name).await?;
-            return Ok(());
+            return Ok(left(&name));
         }
+        let mut out = None;
         for (name, group) in names {
+            if whole {
+                out = left(&name);
+            }
             let m = AgentMove {
                 from: a.id.clone(),
                 project: a.project.clone(),
@@ -1307,7 +1339,7 @@ impl Merger {
             };
             self.note("agents", key.clone(), action, detail);
         }
-        Ok(())
+        Ok(out)
     }
 
     /// Two source agents folded into one survivor (say both names of a renamed machine) can

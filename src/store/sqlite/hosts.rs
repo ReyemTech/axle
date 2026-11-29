@@ -136,10 +136,6 @@ async fn rename_target(
     }
 }
 
-/// After a fold, the renamed agent's own mail (sent by `from`, or by agents folded into it
-/// before) would show up as unread for `target`: a fold is normally of two different
-/// agents, but a rename is one agent under a new name. Each such message gets an acked
-/// receipt for `target`, so its inbox stays what it was.
 /// One agent of a machine being renamed (see [`rename_agent`]).
 pub(super) struct RenameAgent<'a> {
     pub from: &'a str,
@@ -153,6 +149,20 @@ pub(super) struct RenameAgent<'a> {
     pub tokens: &'a str,
     /// Another machine's live sessions also use this agent: only `tokens`' sessions move.
     pub shared: bool,
+    /// After a fold, retarget host eligibility everywhere (`rename_host`: one new name for
+    /// the machine in every project). `false` leaves it to the caller (`axl move --merge`
+    /// settles it per project, once every move is done).
+    pub retarget: bool,
+}
+
+/// Which open tasks [`retarget_eligible_host`] retargets.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum EligibleScope<'a> {
+    /// Every project, once no live agent anywhere has the old name (a host rename).
+    Everywhere,
+    /// The tasks of this project, once no live agent of the project (or of a project the
+    /// task also runs in) has the old name.
+    Project(&'a str),
 }
 
 /// Moves one agent of a machine to host name `to`, as a host rename does: the agent
@@ -205,7 +215,9 @@ pub(super) async fn rename_agent(
         }
     } else {
         fold_agent(c, a.from, &target, now).await?;
-        retarget_eligible_host(c, a.host, a.to).await?;
+        if a.retarget {
+            retarget_eligible_host(c, a.host, a.to, EligibleScope::Everywhere).await?;
+        }
     }
     // Where this machine's (now the target's) tasks are worked on.
     sqlx::query(
@@ -220,23 +232,48 @@ pub(super) async fn rename_agent(
     Ok(target)
 }
 
-/// Once no live agent has the name `from`, only the renamed machine answers to it: open
-/// tasks that asked for host `from` ask for `to`.
+/// Once no live agent that could claim them has the name `from`, only the renamed machine
+/// answers to it: open tasks in `scope` that asked for host `from` ask for `to`.
 pub(super) async fn retarget_eligible_host(
     c: &mut SqliteConnection,
     from: &str,
     to: &str,
+    scope: EligibleScope<'_>,
 ) -> StoreResult<()> {
-    sqlx::query(
-        "UPDATE tasks SET eligible_host = ?2
-          WHERE eligible_host = ?1 AND status NOT IN ('done', 'cancelled')
-            AND NOT EXISTS (SELECT 1 FROM agents g
-                             WHERE g.host = ?1 AND g.merged_into IS NULL)",
-    )
-    .bind(from)
-    .bind(to)
-    .execute(&mut *c)
-    .await?;
+    match scope {
+        EligibleScope::Everywhere => {
+            sqlx::query(
+                "UPDATE tasks SET eligible_host = ?2
+                  WHERE eligible_host = ?1 AND status NOT IN ('done', 'cancelled')
+                    AND NOT EXISTS (SELECT 1 FROM agents g
+                                     WHERE g.host = ?1 AND g.merged_into IS NULL)",
+            )
+            .bind(from)
+            .bind(to)
+            .execute(&mut *c)
+            .await?;
+        }
+        EligibleScope::Project(project) => {
+            // Only agents that could claim the task count: its project's, or a project it
+            // also runs in (the claim's own eligibility rule).
+            sqlx::query(
+                "UPDATE tasks SET eligible_host = ?2
+                  WHERE eligible_host = ?1 AND status NOT IN ('done', 'cancelled')
+                    AND project_id = ?3
+                    AND NOT EXISTS (SELECT 1 FROM agents g
+                                     WHERE g.host = ?1 AND g.merged_into IS NULL
+                                       AND (g.project_id = tasks.project_id
+                                            OR g.project_id IN (SELECT p.project_id
+                                                                  FROM task_projects p
+                                                                 WHERE p.task_id = tasks.id)))",
+            )
+            .bind(from)
+            .bind(to)
+            .bind(project)
+            .execute(&mut *c)
+            .await?;
+        }
+    }
     Ok(())
 }
 
@@ -277,6 +314,10 @@ pub(super) async fn fold_agent(
     ack_own_mail(c, target, &own, now).await
 }
 
+/// After a fold, the renamed agent's own mail (sent by `from`, or by agents folded into it
+/// before) would show up as unread for `target`: a fold is normally of two different
+/// agents, but a rename is one agent under a new name. Each such message gets an acked
+/// receipt for `target`, so its inbox stays what it was.
 async fn ack_own_mail(
     c: &mut SqliteConnection,
     target: &str,
@@ -377,6 +418,7 @@ impl SqliteStore {
                     to,
                     tokens: &fam,
                     shared,
+                    retarget: true,
                 },
                 now,
             )

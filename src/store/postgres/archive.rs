@@ -277,6 +277,7 @@ impl MergeDb for MergeConn<'_> {
                 to: &a.to,
                 tokens: &tokens,
                 shared: a.shared,
+                retarget: false,
             },
             now,
         )
@@ -285,8 +286,16 @@ impl MergeDb for MergeConn<'_> {
         Ok((into.to_string(), count_delta(&before, &after)))
     }
 
-    async fn retarget_eligible_host(&mut self, from: &str, to: &str) -> StoreResult<()> {
-        super::hosts::retarget_eligible_host(&mut *self.0, from, to).await
+    async fn retarget_eligible_host(
+        &mut self,
+        from: &str,
+        to: &str,
+        project: &str,
+    ) -> StoreResult<()> {
+        let project = uuid::Uuid::parse_str(project)
+            .map_err(|e| ArchiveFault::Invalid(format!("project {project:?}: {e}")))?;
+        let scope = super::hosts::EligibleScope::Project(project);
+        super::hosts::retarget_eligible_host(&mut *self.0, from, to, scope).await
     }
 
     async fn agent_tokens(&mut self, agent: &str) -> StoreResult<Vec<String>> {

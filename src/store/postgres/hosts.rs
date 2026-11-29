@@ -144,7 +144,6 @@ async fn follow_local_project(
     Ok(added as u32)
 }
 
-/// As SQLite's `ack_own_mail`.
 /// One agent of a machine being renamed (see [`rename_agent`]).
 pub(super) struct RenameAgent<'a> {
     pub from: Uuid,
@@ -158,6 +157,16 @@ pub(super) struct RenameAgent<'a> {
     pub tokens: &'a [Uuid],
     /// Another machine's live sessions also use this agent: only `tokens`' sessions move.
     pub shared: bool,
+    /// After a fold, retarget host eligibility everywhere (`rename_host`). `false` leaves it
+    /// to the caller (`axl move --merge` settles it per project).
+    pub retarget: bool,
+}
+
+/// Which open tasks [`retarget_eligible_host`] retargets (as SQLite's).
+#[derive(Debug, Clone, Copy)]
+pub(super) enum EligibleScope {
+    Everywhere,
+    Project(Uuid),
 }
 
 /// Moves one agent of a machine to host name `to`, as a host rename does: the agent
@@ -202,7 +211,9 @@ pub(super) async fn rename_agent(
         }
     } else {
         fold_agent(c, a.from, target, now).await?;
-        retarget_eligible_host(c, a.host, a.to).await?;
+        if a.retarget {
+            retarget_eligible_host(c, a.host, a.to, EligibleScope::Everywhere).await?;
+        }
     }
     sqlx::query(
         "UPDATE task_workspaces SET host = $2
@@ -222,17 +233,40 @@ pub(super) async fn retarget_eligible_host(
     c: &mut PgConnection,
     from: &str,
     to: &str,
+    scope: EligibleScope,
 ) -> StoreResult<()> {
-    sqlx::query(
-        "UPDATE tasks SET eligible_host = $2
-          WHERE eligible_host = $1 AND status NOT IN ('done', 'cancelled')
-            AND NOT EXISTS (SELECT 1 FROM agents g
-                             WHERE g.host = $1 AND g.merged_into IS NULL)",
-    )
-    .bind(from)
-    .bind(to)
-    .execute(&mut *c)
-    .await?;
+    match scope {
+        EligibleScope::Everywhere => {
+            sqlx::query(
+                "UPDATE tasks SET eligible_host = $2
+                  WHERE eligible_host = $1 AND status NOT IN ('done', 'cancelled')
+                    AND NOT EXISTS (SELECT 1 FROM agents g
+                                     WHERE g.host = $1 AND g.merged_into IS NULL)",
+            )
+            .bind(from)
+            .bind(to)
+            .execute(&mut *c)
+            .await?;
+        }
+        EligibleScope::Project(project) => {
+            sqlx::query(
+                "UPDATE tasks SET eligible_host = $2
+                  WHERE eligible_host = $1 AND status NOT IN ('done', 'cancelled')
+                    AND project_id = $3
+                    AND NOT EXISTS (SELECT 1 FROM agents g
+                                     WHERE g.host = $1 AND g.merged_into IS NULL
+                                       AND (g.project_id = tasks.project_id
+                                            OR g.project_id IN (SELECT p.project_id
+                                                                  FROM task_projects p
+                                                                 WHERE p.task_id = tasks.id)))",
+            )
+            .bind(from)
+            .bind(to)
+            .bind(project)
+            .execute(&mut *c)
+            .await?;
+        }
+    }
     Ok(())
 }
 
@@ -274,6 +308,7 @@ pub(super) async fn fold_agent(
     ack_own_mail(c, target, &own, now).await
 }
 
+/// As SQLite's `ack_own_mail`.
 async fn ack_own_mail(
     c: &mut PgConnection,
     target: Uuid,
@@ -381,6 +416,7 @@ impl PostgresStore {
                     to,
                     tokens: &family,
                     shared,
+                    retarget: true,
                 },
                 now,
             )
