@@ -35,6 +35,7 @@ mod github_source;
 mod history;
 mod links;
 mod live;
+mod machines;
 mod markdown;
 mod plan_gate;
 mod project_delivery;

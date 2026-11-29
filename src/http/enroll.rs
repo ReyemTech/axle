@@ -85,6 +85,42 @@ fn bad_request(error: &str) -> Response {
     ApiError::new(StatusCode::BAD_REQUEST, error).into_response()
 }
 
+/// The clash check (`docs/superpowers/specs/2026-11-29-machine-names-design.md`): `None`
+/// when `host` is free for this machine, else the response refusing it (409
+/// `{"error":"host_taken","detail":…}`). A caller
+/// that already has a token (a re-login on the same machine) may send it as a bearer
+/// token: that token's own use of the name does not count.
+async fn host_refusal(state: &AppState, headers: &HeaderMap, host: &str) -> Option<Response> {
+    use crate::service::hosts::HostError;
+    // An empty name (an older client) is left to the bridge's `unknown`, as before.
+    let host = crate::bridge::sanitize_label(host);
+    if host == crate::mcp::UNKNOWN {
+        return None;
+    }
+    let presented = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(super::bearer);
+    let except = match presented {
+        Some(t) => match state.auth.verify(t, state.clock.now()).await {
+            Ok(id) => id,
+            Err(e) => return Some(ApiError::internal(e).into_response()),
+        },
+        None => None,
+    };
+    match state.hosts.check(&host, except).await {
+        Ok(()) => None,
+        Err(HostError::Taken(why)) => Some(
+            (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "host_taken", "detail": why })),
+            )
+                .into_response(),
+        ),
+        Err(e) => Some(ApiError::internal(e).into_response()),
+    }
+}
+
 #[derive(Deserialize)]
 struct EnrollRequest {
     #[serde(default)]
@@ -108,6 +144,10 @@ async fn enroll(
         Ok(url) => url,
         Err(res) => return *res,
     };
+    // Nor for a name another machine already uses: the code stays valid for another try.
+    if let Some(res) = host_refusal(&state, &headers, &req.host).await {
+        return res;
+    }
     match state
         .enroll
         .exchange(&req.code, &req.host, Some(&ip.to_string()))
@@ -141,6 +181,9 @@ async fn login_start(
         Ok(url) => url,
         Err(res) => return *res,
     };
+    if let Some(res) = host_refusal(&state, &headers, &req.host).await {
+        return res;
+    }
     match state
         .enroll
         .start_device(&req.host, Some(&ip.to_string()))

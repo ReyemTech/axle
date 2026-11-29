@@ -8,6 +8,12 @@
 //!   browser approval `axl login` uses, approved at `/ui/move-grant` by whoever can sign in
 //!   to the UI.
 //!
+//! - `POST /v1/admin/host/rename`: renames one machine's agents to a new host name
+//!   (`docs/superpowers/specs/2026-11-29-machine-names-design.md`), for `axl host rename`.
+//!
+//! A grant carries its purpose: a `move` grant opens every owner route, a `host-rename`
+//! grant only the rename (it cannot export or import).
+//!
 //! Owner auth is never an agent token. A request is the owner's when it carries a live
 //! owner grant (`Authorization: Bearer axlo_…`) or the server's admin secret
 //! (`X-Axl-Admin-Secret`, only when `AXL_ADMIN_SECRET` is set). Grants live in memory, like UI
@@ -107,8 +113,28 @@ enum RequestState {
     Issued,
 }
 
+/// What an owner grant was asked for, shown on the approval page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantPurpose {
+    /// `axl move`: export and import every record (and anything a lesser grant may do).
+    Move,
+    /// `axl host rename`: rename one machine's agents, nothing else.
+    HostRename,
+}
+
+impl GrantPurpose {
+    fn parse(raw: &str) -> Self {
+        if raw.trim() == "host-rename" {
+            Self::HostRename
+        } else {
+            Self::Move
+        }
+    }
+}
+
 struct GrantRequest {
     id: Uuid,
+    purpose: GrantPurpose,
     device_hash: String,
     user_code: String,
     host: String,
@@ -120,6 +146,7 @@ struct GrantRequest {
 
 struct Grant {
     hash: String,
+    purpose: GrantPurpose,
     expires_at: OffsetDateTime,
 }
 
@@ -133,6 +160,7 @@ struct Inner {
 #[derive(Debug, Clone)]
 pub struct GrantCard {
     pub id: Uuid,
+    pub purpose: GrantPurpose,
     pub host: String,
     pub ip: Option<String>,
     pub created_at: OffsetDateTime,
@@ -167,8 +195,19 @@ impl AdminGrants {
         g
     }
 
-    /// A new request from `host`.
+    /// A new `axl move` request from `host`.
     pub fn start(&self, host: &str, ip: Option<String>, now: OffsetDateTime) -> GrantStart {
+        self.start_for(GrantPurpose::Move, host, ip, now)
+    }
+
+    /// A new request from `host` for `purpose`.
+    pub fn start_for(
+        &self,
+        purpose: GrantPurpose,
+        host: &str,
+        ip: Option<String>,
+        now: OffsetDateTime,
+    ) -> GrantStart {
         let device_code = random_hex(32);
         let mut g = self.lock(now);
         let mut user_code = random_user_code();
@@ -177,6 +216,7 @@ impl AdminGrants {
         }
         g.requests.push(GrantRequest {
             id: Uuid::now_v7(),
+            purpose,
             device_hash: sha256_hex(&device_code),
             user_code: user_code.clone(),
             host: host.chars().take(64).collect(),
@@ -201,6 +241,7 @@ impl AdminGrants {
             .find(|r| r.user_code == code && r.state == RequestState::Pending && r.expires_at > now)
             .map(|r| GrantCard {
                 id: r.id,
+                purpose: r.purpose,
                 host: r.host.clone(),
                 ip: r.ip.clone(),
                 created_at: r.created_at,
@@ -241,9 +282,11 @@ impl AdminGrants {
             RequestState::Denied => GrantPoll::Denied,
             RequestState::Approved => {
                 r.state = RequestState::Issued;
+                let purpose = r.purpose;
                 let grant = format!("{GRANT_PREFIX}{}", random_hex(32));
                 g.grants.push(Grant {
                     hash: sha256_hex(&grant),
+                    purpose,
                     expires_at: now + GRANT_TTL,
                 });
                 GrantPoll::Grant(grant)
@@ -251,8 +294,18 @@ impl AdminGrants {
         }
     }
 
-    /// Whether `presented` is a live grant.
+    /// Whether `presented` is a live `move` grant (the one that opens every owner route).
     pub fn verify(&self, presented: &str, now: OffsetDateTime) -> bool {
+        self.verify_for(presented, now, &[GrantPurpose::Move])
+    }
+
+    /// Whether `presented` is a live grant for one of `accept`.
+    pub fn verify_for(
+        &self,
+        presented: &str,
+        now: OffsetDateTime,
+        accept: &[GrantPurpose],
+    ) -> bool {
         if !presented.starts_with(GRANT_PREFIX) {
             return false;
         }
@@ -260,7 +313,7 @@ impl AdminGrants {
         self.lock(now)
             .grants
             .iter()
-            .any(|g| constant_time_eq(&g.hash, &hash))
+            .any(|g| constant_time_eq(&g.hash, &hash) && accept.contains(&g.purpose))
     }
 }
 
@@ -269,11 +322,15 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/admin/info", get(info))
         .route("/admin/export", get(export))
         .route("/admin/import", post(import))
-        .route_layer(middleware::from_fn_with_state(state, require_owner));
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_owner));
+    let rename = Router::new()
+        .route("/admin/host/rename", post(host_rename))
+        .route_layer(middleware::from_fn_with_state(state, require_rename_owner));
     Router::new()
         .route("/admin/grant/start", post(grant_start))
         .route("/admin/grant/poll", post(grant_poll))
         .merge(owner)
+        .merge(rename)
         .layer(middleware::map_response(no_store))
 }
 
@@ -287,10 +344,30 @@ fn owner_required(status: StatusCode, message: &str) -> Response {
 
 /// Accepts a live owner grant or the admin secret, nothing else: an agent token is refused
 /// with 403 so the caller knows the token was seen and is the wrong kind.
-pub async fn require_owner(
+pub async fn require_owner(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    owner_gate(&state, req, next, &[GrantPurpose::Move]).await
+}
+
+/// As `require_owner`, also accepting a `host-rename` grant.
+pub async fn require_rename_owner(
     State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    owner_gate(
+        &state,
+        req,
+        next,
+        &[GrantPurpose::Move, GrantPurpose::HostRename],
+    )
+    .await
+}
+
+async fn owner_gate(
+    state: &AppState,
     mut req: Request,
     next: Next,
+    accept: &[GrantPurpose],
 ) -> Response {
     let now = state.clock.now();
     let headers = req.headers();
@@ -309,7 +386,7 @@ pub async fn require_owner(
         .map(|(_, t)| t.trim().to_string());
     let grant_ok = bearer
         .as_deref()
-        .is_some_and(|t| state.admin_grants.verify(t, now));
+        .is_some_and(|t| state.admin_grants.verify_for(t, now, accept));
     if !(secret_ok || grant_ok) {
         let wrong_kind = bearer.is_some_and(|t| !t.starts_with(GRANT_PREFIX));
         return if wrong_kind {
@@ -454,6 +531,9 @@ pub fn not_empty_text(blocking: &std::collections::BTreeMap<String, u64>) -> Str
 struct StartRequest {
     #[serde(default)]
     host: String,
+    /// `move` (the default) or `host-rename`.
+    #[serde(default)]
+    purpose: String,
 }
 
 async fn grant_start(
@@ -477,9 +557,12 @@ async fn grant_start(
             return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response();
         }
     };
-    let start = state
-        .admin_grants
-        .start(&req.host, Some(ip.to_string()), state.clock.now());
+    let start = state.admin_grants.start_for(
+        GrantPurpose::parse(&req.purpose),
+        &req.host,
+        Some(ip.to_string()),
+        state.clock.now(),
+    );
     Json(json!({
         "device_code": start.device_code,
         "user_code": start.user_code,
@@ -517,5 +600,52 @@ async fn grant_poll(
         }
         GrantPoll::Denied => ApiError::new(StatusCode::BAD_REQUEST, "denied").into_response(),
         GrantPoll::Expired => ApiError::new(StatusCode::BAD_REQUEST, "expired").into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct HostRenameRequest {
+    /// The machine's agent token: which machine to rename.
+    #[serde(default)]
+    token: String,
+    #[serde(default)]
+    host: String,
+}
+
+/// Renames the machine whose token is `token` to `host`. 409 `host_taken` when another
+/// machine uses the name, 404 for a token that is not live, 400 for a name that cannot be one.
+async fn host_rename(
+    State(state): State<AppState>,
+    Extension(_): Extension<Owner>,
+    Json(req): Json<HostRenameRequest>,
+) -> Response {
+    use crate::service::hosts::HostError;
+    let token = match state.auth.verify(req.token.trim(), state.clock.now()).await {
+        Ok(Some(id)) => id,
+        Ok(None) => {
+            return ApiError::new(StatusCode::NOT_FOUND, "unknown or revoked machine token")
+                .into_response();
+        }
+        Err(e) => return ApiError::internal(e).into_response(),
+    };
+    match state.hosts.rename(token, &req.host).await {
+        Ok((host, done)) => Json(json!({
+            "host": host,
+            "agents": done.agents.iter().filter(|a| !a.shared).count(),
+            "shared": done.agents.iter().filter(|a| a.shared).count(),
+            "local_projects": done.local_projects,
+        }))
+        .into_response(),
+        Err(HostError::Taken(why)) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "host_taken", "detail": why })),
+        )
+            .into_response(),
+        Err(HostError::Invalid(why)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid_host", "detail": why })),
+        )
+            .into_response(),
+        Err(e) => ApiError::internal(e).into_response(),
     }
 }

@@ -48,6 +48,8 @@ pub struct AppState {
     pub tasks: Arc<TaskService>,
     pub delivery: Arc<DeliveryService>,
     pub enroll: Arc<EnrollService>,
+    /// Machine names: the clash check, the Machines page and renames.
+    pub hosts: Arc<crate::service::hosts::HostService>,
     /// The wake router; `serve` runs its ticker (`WakeService::spawn_ticker`).
     pub wake: Arc<WakeService>,
     pub usage: Arc<UsageService>,
@@ -156,6 +158,10 @@ impl AppState {
                 store.clone(),
                 clock.clone(),
                 bus.clone(),
+            )),
+            hosts: Arc::new(crate::service::hosts::HostService::new(
+                store.clone(),
+                clock.clone(),
             )),
             wake,
             usage: Arc::new(UsageService::new(
@@ -294,7 +300,7 @@ pub async fn require_token(
 }
 
 /// The token in an `Authorization: Bearer <token>` value (scheme case-insensitive).
-fn bearer(value: &str) -> Option<&str> {
+pub(crate) fn bearer(value: &str) -> Option<&str> {
     let (scheme, token) = value.split_once(' ')?;
     let token = token.trim();
     (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
