@@ -181,7 +181,13 @@ fn login(user: &Option<crate::delivery::github::api::User>) -> String {
 }
 
 impl DeliveryService {
-    fn system_note(&self, task: &Task, subject: String, body: String, high: bool) -> Message {
+    pub(super) fn system_note(
+        &self,
+        task: &Task,
+        subject: String,
+        body: String,
+        high: bool,
+    ) -> Message {
         Message {
             id: MessageId::new(),
             project_id: Some(task.project_id),

@@ -242,10 +242,11 @@ pub static KEYS: [KeySpec; 14] = [
     KeySpec {
         key: "delivery.allow_ui_merge",
         label: "Merge from the UI",
-        help: "Offer a Merge PR button once a pull request is merge-ready.",
+        help: "Offer a Merge PR button on the task page; it merges only a ready pull request \
+               (CI passing, mergeable and clean, no blocking findings, not a draft).",
         kind: Kind::Bool,
         per_project: true,
-        enforced: false,
+        enforced: true,
         default: || json!(false),
     },
     KeySpec {
@@ -667,6 +668,13 @@ impl Effective {
             .as_u64()
             .map_or(DEFAULT_AUTO_ACK_DAYS, |n| n as u32);
         (days > 0).then_some(days)
+    }
+
+    /// `delivery.allow_ui_merge`.
+    pub fn allow_ui_merge(&self) -> bool {
+        self.value("delivery.allow_ui_merge")
+            .as_bool()
+            .unwrap_or(false)
     }
 
     /// `review.max_rounds`.

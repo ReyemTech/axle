@@ -391,3 +391,161 @@ async fn review_cap_shows_in_needs_you_until_the_cap_is_raised() {
     assert_eq!(needs(&board).len(), 1);
     assert!(needs(&board)[0].contains("5 of 3 review rounds"));
 }
+
+async fn with_merge_token() -> App {
+    app_with(|c| {
+        c.github.token = Some(SecretToken::new("ghp_READ".into()));
+        c.github.merge_token = Some(SecretToken::new("ghp_WRITE".into()));
+    })
+    .await
+}
+
+fn merge_button(page: &Page) -> Option<(bool, Vec<String>)> {
+    let html = page.html();
+    let button = Selector::parse(".merge-pr button").unwrap();
+    let b = html.select(&button).next()?;
+    Some((
+        b.value().attr("disabled").is_some(),
+        texts(page, ".merge-pr .merge-why li"),
+    ))
+}
+
+#[tokio::test]
+async fn merge_button_shows_only_with_the_setting_and_a_merge_token() {
+    let app = with_merge_token().await;
+    let cookie = app.login().await;
+    let (agent, task) = linked(&app).await;
+    read_by_github(&app, &task, "change", CiState::Passing).await;
+    let path = format!("/ui/tasks/{}", task.id);
+    let page = app.get(&path, Some(&cookie)).await;
+    assert_eq!(merge_button(&page), None, "off by default");
+
+    set_setting(
+        &app,
+        &agent,
+        "delivery.allow_ui_merge",
+        serde_json::json!(true),
+    )
+    .await;
+    let page = app.get(&path, Some(&cookie)).await;
+    assert_eq!(merge_button(&page), Some((false, vec![])), "{}", page.body);
+    assert!(flat(&page).contains("Ready: merges on GitHub"));
+
+    // A read token alone can merge nothing, so there is no button.
+    let read_only = with_token().await;
+    let cookie = read_only.login().await;
+    let (agent, task) = linked(&read_only).await;
+    read_by_github(&read_only, &task, "change", CiState::Passing).await;
+    set_setting(
+        &read_only,
+        &agent,
+        "delivery.allow_ui_merge",
+        serde_json::json!(true),
+    )
+    .await;
+    let page = read_only
+        .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
+        .await;
+    assert_eq!(merge_button(&page), None);
+}
+
+#[tokio::test]
+async fn merge_button_is_disabled_with_the_reasons_in_words() {
+    use axle::domain::Severity;
+    let app = with_merge_token().await;
+    let cookie = app.login().await;
+    let (agent, task) = linked(&app).await;
+    set_setting(
+        &app,
+        &agent,
+        "delivery.allow_ui_merge",
+        serde_json::json!(true),
+    )
+    .await;
+    let path = format!("/ui/tasks/{}", task.id);
+    let page = app.get(&path, Some(&cookie)).await;
+    assert_eq!(
+        merge_button(&page),
+        Some((true, vec!["GitHub has not read the PR yet.".to_string()]))
+    );
+
+    read_by_github(&app, &task, "change", CiState::Failing).await;
+    reviewed(
+        &app,
+        &task,
+        1,
+        &[(5, Severity::P1), (6, Severity::P3)],
+        vec![],
+    )
+    .await;
+    let page = app.get(&path, Some(&cookie)).await;
+    assert_eq!(
+        merge_button(&page),
+        Some((
+            true,
+            vec![
+                "CI is failing.".to_string(),
+                "1 open review finding at P2 or above.".to_string()
+            ]
+        ))
+    );
+
+    // Pressing it anyway merges nothing and says why.
+    let csrf = csrf_for(&app, &cookie).await;
+    let r = app
+        .post_form(
+            &format!("/ui/tasks/{}/merge", task.id),
+            Some(&cookie),
+            &format!("csrf={csrf}"),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert!(
+        flat(&r).contains("Not ready to merge: CI is failing."),
+        "{}",
+        r.body
+    );
+    assert!(
+        !app.state
+            .store
+            .task_events(task.id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == axle::domain::TaskEventKind::MergedFromUi)
+    );
+}
+
+#[tokio::test]
+async fn merge_needs_the_signed_in_owner_and_csrf() {
+    let app = with_merge_token().await;
+    let cookie = app.login().await;
+    let (agent, task) = linked(&app).await;
+    read_by_github(&app, &task, "change", CiState::Passing).await;
+    set_setting(
+        &app,
+        &agent,
+        "delivery.allow_ui_merge",
+        serde_json::json!(true),
+    )
+    .await;
+    let path = format!("/ui/tasks/{}/merge", task.id);
+    let anonymous = app.post_form(&path, None, "").await;
+    assert!(
+        anonymous.status == StatusCode::UNAUTHORIZED
+            || anonymous.status == StatusCode::FORBIDDEN
+            || anonymous
+                .location
+                .as_deref()
+                .is_some_and(|l| l.starts_with("/ui/login")),
+        "{:?} {:?}",
+        anonymous.status,
+        anonymous.location
+    );
+    let no_csrf = app.post_form(&path, Some(&cookie), "").await;
+    assert_eq!(no_csrf.status, StatusCode::FORBIDDEN);
+    let wrong = app
+        .post_form(&path, Some(&cookie), "csrf=not-the-token")
+        .await;
+    assert_eq!(wrong.status, StatusCode::FORBIDDEN);
+}

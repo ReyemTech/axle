@@ -4,6 +4,7 @@
 //! validates input, checks who may do what, explains a refusal, and publishes the changes.
 
 pub mod github;
+pub mod merge;
 
 use std::sync::Arc;
 

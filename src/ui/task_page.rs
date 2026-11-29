@@ -399,6 +399,9 @@ pub struct DeliveryPanel {
     pub review: Option<super::delivery::ReviewStatus>,
     /// The open PR's review findings, split by `review.blocking_severity`.
     pub findings: Option<super::delivery::Findings>,
+    /// **Merge PR** (`delivery.allow_ui_merge`): `None` hides it; otherwise why it is
+    /// disabled, if it is.
+    pub merge: Option<crate::service::delivery::merge::MergeOffer>,
     /// Several PRs mention the short id: "2 PRs mention axl-… — link one".
     pub candidates: Vec<crate::service::delivery::github::CandidatePr>,
     /// The GitHub source can be asked to read this task's PR now.
@@ -426,7 +429,7 @@ async fn delivery_panel(
     task: &Task,
     now: OffsetDateTime,
     error: Option<String>,
-    rechecked: bool,
+    notice: Option<&'static str>,
 ) -> UiResult<DeliveryPanel> {
     let view = state
         .delivery
@@ -503,7 +506,12 @@ async fn delivery_panel(
         findings,
         candidates,
         can_recheck: tracked && open && github.is_some() && state.poller.is_some(),
-        notice: rechecked.then_some("Recheck requested: GitHub is read on the poller's next turn."),
+        notice,
+        merge: state
+            .delivery
+            .merge_offer(task, state.merger.as_deref())
+            .await
+            .map_err(|e| UiError::Internal(e.to_string()))?,
         checks_url: github
             .filter(|p| p.checked_at.is_some())
             .map(|p| format!("{}/checks", p.url)),
@@ -611,6 +619,20 @@ pub struct TaskQuery {
     /// Set after **Recheck now**.
     #[serde(default)]
     pub rechecked: Option<String>,
+    /// Set after **Merge PR** succeeded.
+    #[serde(default)]
+    pub merged: Option<String>,
+}
+
+/// The Delivery panel's notice after an action redirected back.
+fn notice_of(q: &TaskQuery) -> Option<&'static str> {
+    if q.merged.is_some() {
+        Some("Merged on GitHub. The poller records the Merged stage on its next turn.")
+    } else if q.rechecked.is_some() {
+        Some("Recheck requested: GitHub is read on the poller's next turn.")
+    } else {
+        None
+    }
 }
 
 fn lease_text(now: OffsetDateTime, task: &Task, owner: Option<&str>) -> String {
@@ -944,7 +966,7 @@ pub(super) async fn render_task_page(
     };
 
     html(&TaskPage {
-        delivery: delivery_panel(state, &task, now, error, q.rechecked.is_some()).await?,
+        delivery: delivery_panel(state, &task, now, error, notice_of(&q)).await?,
         refresh,
         logout: session.logout,
         notice: session.notice,

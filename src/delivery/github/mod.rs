@@ -32,6 +32,9 @@ pub const MIN_REQUESTS_PER_CYCLE: u32 = 2;
 pub struct GithubConfig {
     /// `AXL_GITHUB_TOKEN`; `None` when unset or blank (the source is then off).
     pub token: Option<SecretToken>,
+    /// `AXL_GITHUB_MERGE_TOKEN`: the write-capable token the task page's **Merge PR** uses;
+    /// `None` when unset or blank (nothing merges from the UI).
+    pub merge_token: Option<SecretToken>,
     /// `AXL_GITHUB_POLL_SECS`.
     pub poll: Duration,
     /// `AXL_GITHUB_MAX_REQUESTS_PER_CYCLE`: lowers the per-cycle ceiling.
@@ -44,6 +47,7 @@ impl Default for GithubConfig {
     fn default() -> Self {
         Self {
             token: None,
+            merge_token: None,
             poll: Duration::from_secs(DEFAULT_POLL_SECS),
             max_requests: MAX_REQUESTS_CEILING,
             api_url: DEFAULT_API_URL.to_string(),
@@ -52,12 +56,16 @@ impl Default for GithubConfig {
 }
 
 impl GithubConfig {
-    /// Reads the four variables; an invalid value is an error naming its variable.
+    /// Reads the five variables; an invalid value is an error naming its variable.
     pub fn from_lookup(get: &impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
-        let token = get("AXL_GITHUB_TOKEN")
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty())
-            .map(SecretToken::new);
+        let secret = |name: &str| {
+            get(name)
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .map(SecretToken::new)
+        };
+        let token = secret("AXL_GITHUB_TOKEN");
+        let merge_token = secret("AXL_GITHUB_MERGE_TOKEN");
         let poll = match get("AXL_GITHUB_POLL_SECS") {
             None => DEFAULT_POLL_SECS,
             Some(raw) => match raw.trim().parse::<u64>() {
@@ -78,6 +86,7 @@ impl GithubConfig {
         };
         Ok(Self {
             token,
+            merge_token,
             poll: Duration::from_secs(poll),
             max_requests,
             api_url,
