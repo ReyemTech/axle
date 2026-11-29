@@ -745,6 +745,30 @@ impl Store for PausingStore {
         self.inner.set_usage_costs(costs).await
     }
 
+    async fn archive_schema(&self) -> StoreResult<archive::ArchiveSchema> {
+        self.before("archive_schema").await;
+        self.inner.archive_schema().await
+    }
+
+    async fn archive_counts(&self) -> StoreResult<std::collections::BTreeMap<String, u64>> {
+        self.before("archive_counts").await;
+        self.inner.archive_counts().await
+    }
+
+    async fn archive_export(&self, sink: &mut dyn archive::ArchiveSink) -> StoreResult<()> {
+        self.before("archive_export").await;
+        self.inner.archive_export(sink).await
+    }
+
+    async fn archive_import(
+        &self,
+        plan: &archive::ImportPlan,
+        source: &mut dyn archive::ArchiveSource,
+    ) -> StoreResult<archive::ImportOutcome> {
+        self.before("archive_import").await;
+        self.inner.archive_import(plan, source).await
+    }
+
     async fn get_project_delivery(
         &self,
         project: ProjectId,
