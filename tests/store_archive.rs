@@ -189,6 +189,8 @@ const M2: &str = "01900000-0000-7000-8000-000000000502";
 const M3: &str = "01900000-0000-7000-8000-000000000503";
 const U1: &str = "01900000-0000-7000-8000-000000000601";
 const R1: &str = "01900000-0000-7000-8000-000000000701";
+const DG1: &str = "01900000-0000-7000-8000-000000000e01";
+const DG2: &str = "01900000-0000-7000-8000-000000000e02";
 
 fn ts(min: u32) -> String {
     format!("'2026-11-27T09:{min:02}:00.123456Z'")
@@ -415,9 +417,9 @@ async fn seed(raw: &RawDb) {
             "INSERT INTO task_prs (task_id, project_id, repo, number, url, linked_by, head_ref, \
              base_ref, head_sha, title, state, merged_at, merge_commit_sha, ci_state, \
              ci_failing, checked_at, mergeable, review_state, review_comment_cursor, \
-             review_cursor) VALUES ('{K3}', '{P1}', 'acme/web', 12, \
+             review_cursor, review_rounds) VALUES ('{K3}', '{P1}', 'acme/web', 12, \
              'https://github.com/acme/web/pull/12', 'agent', 'feat/x', 'main', 'abc', 'PR', \
-             'merged', {}, 'def', 'failing', '[\"lint\"]', {}, 'clean', 'approved', 77, 5)",
+             'merged', {}, 'def', 'failing', '[\"lint\"]', {}, 'clean', 'approved', 77, 5, 3)",
             ts(22),
             ts(23)
         ),
@@ -439,6 +441,34 @@ async fn seed(raw: &RawDb) {
             "INSERT INTO delivery_versions (project_id, version, commit_sha, url, released_at, \
              task_ids) VALUES ('{P1}', 'v1.0.0', 'def', NULL, {}, '[\"{K3}\"]')",
             ts(24)
+        ),
+        format!(
+            "INSERT INTO review_findings (task_id, repo, number, comment_id, severity, state, \
+             author, title, path, line, url, created_at, updated_at) VALUES \
+             ('{K3}', 'acme/web', 12, 9001, 'P1', 'answered', 'codex', 'Race on import', \
+             'src/a.rs', 187, 'https://github.com/acme/web/pull/12#r9001', {}, {}), \
+             ('{K3}', 'acme/web', 12, 9002, 'P3', 'open', 'codex', 'Nit', NULL, NULL, NULL, \
+             {}, {})",
+            ts(23),
+            ts(24),
+            ts(23),
+            ts(23)
+        ),
+        // One delegation still running on the source (it arrives `lost`), one finished.
+        format!(
+            "INSERT INTO delegations (id, session_id, agent_id, project_id, task_id, call_id, \
+             harness_agent_id, description, brief, model, subagent_type, isolation, \
+             output_path, status, created_at, last_activity_at, last_tool, finished_at) VALUES \
+             ('{DG1}', '{S1}', '{A1}', '{P1}', '{K1}', 'toolu_1', 'agent-a1', 'Build it', \
+             'You are building it.', 'opus', 'general-purpose', 'worktree', \
+             '/tmp/out-1.txt', 'active', {}, {}, 'Bash', NULL), \
+             ('{DG2}', '{S1}', '{A1}', NULL, NULL, 'toolu_2', NULL, 'Look', 'Find it.', NULL, \
+             NULL, NULL, NULL, 'done', {}, {}, NULL, {})",
+            ts(26),
+            ts(27),
+            ts(26),
+            ts(28),
+            ts(28)
         ),
         // Tables that never travel.
         format!(
@@ -551,7 +581,31 @@ async fn round_trip(src: Arc<dyn Store>, src_raw: RawDb, dst: Arc<dyn Store>, ds
 
     // Exactly the same rows, ids, timestamps and history.
     let second = export(&*dst).await;
-    assert_eq!(by_table(&second.rows), by_table(&first.rows));
+    // The one change an import makes: the running delegation arrives `lost`.
+    let mut expected = first.rows.clone();
+    for (table, row) in &mut expected {
+        axle::store::archive::adjust_on_import(table, row);
+    }
+    assert_eq!(by_table(&second.rows), by_table(&expected));
+    let statuses: BTreeMap<String, String> = second
+        .rows
+        .iter()
+        .filter(|(t, _)| t == "delegations")
+        .map(|(_, r)| {
+            (
+                r["id"].as_str().unwrap().into(),
+                r["status"].as_str().unwrap().into(),
+            )
+        })
+        .collect();
+    assert_eq!(statuses[DG1], "lost");
+    assert_eq!(statuses[DG2], "done");
+    let dg1 = second
+        .rows
+        .iter()
+        .find(|(_, r)| r.get("id").and_then(|v| v.as_str()) == Some(DG1));
+    assert_eq!(dg1.unwrap().1["harness_agent_id"], "agent-a1");
+    assert_eq!(dg1.unwrap().1["output_path"], "/tmp/out-1.txt");
 
     // And the same through Store reads.
     for id in [K1, K2, K3] {

@@ -166,6 +166,16 @@ pub const TABLES: &[TableSpec] = &[
         "task_id" => Uuid, "host" => Text, "path" => Text, "branch" => Text,
         "explicit" => Bool, "pin_session" => Uuid, "updated_at" => Ts,
     ]),
+    // A delegation that was running on the source cannot be alive on the target: see
+    // `adjust_on_import`.
+    export!("delegations", key: ["id"], order: "created_at, id", deferred: [], identity: None,
+        columns: [
+        "id" => Uuid, "session_id" => Uuid, "agent_id" => Uuid, "project_id" => Uuid,
+        "task_id" => Uuid, "call_id" => Text, "harness_agent_id" => Text,
+        "description" => Text, "brief" => Text, "model" => Text, "subagent_type" => Text,
+        "isolation" => Text, "output_path" => Text, "status" => Text, "created_at" => Ts,
+        "last_activity_at" => Ts, "last_tool" => Text, "finished_at" => Ts,
+    ]),
     TableSpec {
         name: "messages",
         decision: Decision::Export(&Exported {
@@ -265,7 +275,13 @@ pub const TABLES: &[TableSpec] = &[
         "head_sha" => Text, "title" => Text, "state" => Text, "merged_at" => Ts,
         "merge_commit_sha" => Text, "ci_state" => Text, "ci_failing" => Json,
         "checked_at" => Ts, "mergeable" => Text, "review_state" => Text,
-        "review_comment_cursor" => Int, "review_cursor" => Int,
+        "review_comment_cursor" => Int, "review_cursor" => Int, "review_rounds" => Int,
+    ]),
+    export!("review_findings", key: ["task_id", "comment_id"], order: "task_id, comment_id",
+        deferred: [], identity: None, columns: [
+        "task_id" => Uuid, "repo" => Text, "number" => Int, "comment_id" => Int,
+        "severity" => Text, "state" => Text, "author" => Text, "title" => Text,
+        "path" => Text, "line" => Int, "url" => Text, "created_at" => Ts, "updated_at" => Ts,
     ]),
     export!("task_stages", key: ["task_id", "stage"], order: "task_id, stage", deferred: [],
         identity: None, columns: [
@@ -463,6 +479,21 @@ pub fn verify_counts(
             "the count check before commit failed ({})",
             wrong.join("; ")
         )))
+    }
+}
+
+/// The one change an import makes to a row: a delegation stored as `active` (shown as
+/// `active` or `quiet`, which is computed from its last activity) becomes `lost`, since its
+/// subagent ran against the source and cannot report to the target. Everything else, the
+/// brief, `harness_agent_id` and the paths included, is kept as history.
+pub fn adjust_on_import(table: &str, row: &mut ArchiveRow) {
+    if table == "delegations"
+        && matches!(
+            row.get("status").and_then(|v| v.as_str()),
+            Some("active" | "quiet")
+        )
+    {
+        row.insert("status".into(), serde_json::Value::String("lost".into()));
     }
 }
 

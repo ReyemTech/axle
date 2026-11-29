@@ -235,6 +235,9 @@ the servers' `AXL_ADMIN_SECRET` instead.
 itself), so every machine keeps working once it points at the target. Re-point other
 machines with `axl install --server URL --force`; they need no new code.
 
+Subagent delegations that were still running arrive as `lost`, since their subagents
+ran against the old server; their history is kept.
+
 **What does not move:** pending one-time codes and device logins (create new ones), generic
 deploy webhook secrets (rotate each hook on the new server), the GitHub poller's cache and
 health (rebuilt on its next pass), the admin secret, UI sessions and the GitHub token (set

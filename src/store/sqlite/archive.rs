@@ -11,9 +11,9 @@ use super::SqliteStore;
 use super::common::BEGIN_WRITE;
 use crate::store::archive::{
     ArchiveFault, ArchiveRow, ArchiveSchema, ArchiveSink, ArchiveSnapshot, ArchiveSource, Col,
-    Deferred, Exported, ImportOutcome, ImportPlan, blocking_rows, check_order, exported_tables,
-    field_bool, field_f64, field_i64, field_json, field_str, field_ts, field_uuid, insert_fault,
-    json_value, ts_text, verify_counts,
+    Deferred, Exported, ImportOutcome, ImportPlan, adjust_on_import, blocking_rows, check_order,
+    exported_tables, field_bool, field_f64, field_i64, field_json, field_str, field_ts, field_uuid,
+    insert_fault, json_value, ts_text, verify_counts,
 };
 use crate::store::{StoreError, StoreResult};
 
@@ -163,7 +163,7 @@ impl SqliteStore {
         let mut sql: HashMap<&'static str, String> = HashMap::new();
         let mut deferred = Deferred::default();
         let mut position = None;
-        while let Some((table, row)) = source.next_row().await? {
+        while let Some((table, mut row)) = source.next_row().await? {
             let (pos, name, spec) = check_order(&table, position)?;
             position = Some(pos);
             if let Some(extra) = row
@@ -174,6 +174,7 @@ impl SqliteStore {
                     ArchiveFault::Invalid(format!("{name}: unknown column {extra:?}")).into(),
                 );
             }
+            adjust_on_import(name, &mut row);
             let text = sql.entry(name).or_insert_with(|| insert_sql(name, spec));
             let mut q = sqlx::query(AssertSqlSafe(text.clone()));
             for (col, ty) in spec.columns {

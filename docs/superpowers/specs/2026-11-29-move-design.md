@@ -184,7 +184,8 @@ Every table the migrations create has exactly one decision in `TABLES`
 migrated schema on both backends and **fails when a table has no decision**, and when an
 exported table's columns differ from the spec (so a new column cannot be silently left out).
 A new table therefore needs a line here and in `TABLES`; whichever of two parallel PRs
-adding tables merges second adds its decision (the delegations work adds one).
+adding tables merges second adds its decision (the delegations work added `delegations`; settings step 3 added `review_findings` and
+`task_prs.review_rounds`).
 
 | Table | Decision | Why |
 |---|---|---|
@@ -199,6 +200,7 @@ adding tables merges second adds its decision (the delegations work adds one).
 | `task_links` | exported | related links |
 | `task_events` | exported | append-only history |
 | `task_workspaces` | exported | where work lives |
+| `delegations` | exported | subagent dispatches with the brief, `harness_agent_id` and paths (history); a stored `active` row arrives `lost` (ruling 14) |
 | `messages` | exported | with `seq` preserved; Postgres `search` is generated, SQLite FTS is rebuilt |
 | `message_recipients` | exported | delivery, read and ack state |
 | `settings` | exported | owner defaults and project overrides |
@@ -210,7 +212,8 @@ adding tables merges second adds its decision (the delegations work adds one).
 | `wake_attempts` | exported | append-only; the caps count it |
 | `server_settings` | exported | wake and headless pause switches |
 | `project_delivery` | exported | stages and sources (no secrets) |
-| `task_prs` | exported | linked PRs, CI and review state, review cursors |
+| `task_prs` | exported | linked PRs, CI and review state, review cursors and `review_rounds` |
+| `review_findings` | exported | severity-badged review comments per PR: delivery state, not a secret |
 | `task_stages` | exported | append-only stage history |
 | `delivery_signals` | exported | append-only signal log |
 | `delivery_versions` | exported | released versions |
@@ -265,6 +268,12 @@ sessions and CSRF state (all in memory or configuration).
     source's manifest and never re-counts the live target, so a target that writes rows of
     its own right after the commit does not make a finished move look failed. Tested in
     `tests/cli_move.rs::target_writes_after_commit_do_not_fail_the_move`.
+14. **Running delegations arrive `lost`.** A delegation stored as `active` (shown `active`
+    or `quiet`; `quiet` is computed from its last activity) is imported as `lost`: its
+    subagent ran against the source and can never report to the target. The brief,
+    `harness_agent_id`, `output_path` and every other column are kept as history. This is
+    the only change an import makes to a row (`adjust_on_import`); the round-trip test checks
+    it on both backends.
 
 ## Left out
 
