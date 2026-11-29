@@ -156,8 +156,11 @@ set; where both set a key, B's value wins and A's is dropped. Each move is logge
      comment list is read newest first only back to `review_comment_cursor`, so it is a
      partial snapshot (more than 100 comments, or a cursor advanced before step 3) and is
      never used to judge a finding it leaves out. Each stored open finding is read again by
-     id (`GET /pulls/comments/{id}`, `WorkKind::Finding`), at most five per PR per cycle,
-     least recently checked first, under the cycle's request cap and always unconditional
+     id (`GET /pulls/comments/{id}`, `WorkKind::Finding`), at most five per PR per cycle, in
+     a round-robin by comment id that resumes after the last finding read
+     (`PollState::finding_cursor`, kept while the PR has open findings), so ten open
+     findings are all read within two cycles whatever the clock says (Codex re-review on
+     #39: refresh times pruned with the planned batch starved all but the first five), under the cycle's request cap and always unconditional
      (no ETag is kept). Its fresh copy settles it as outdated when it has no line; a `404`
      settles it as outdated (deleted) only when the repo answered another request that
      cycle, so lost access never settles anything (and a `404` here never marks the repo

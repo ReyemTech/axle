@@ -1546,3 +1546,51 @@ async fn older_findings_settle_from_their_own_reads_past_a_full_page() {
         "open findings are read again by id"
     );
 }
+
+#[tokio::test]
+async fn open_findings_are_refreshed_in_turn_without_starving() {
+    let f = fx(&[DeliveryStage::InPr, DeliveryStage::Merged]).await;
+    let t = f.linked(12).await;
+    f.quiet(12, "aa1");
+    let bot = "chatgpt-codex-connector[bot]";
+    let finding = |id: i64| {
+        json!({ "id": id, "user": {"login": bot},
+                "body": format!("![P2 Badge](https://img.shields.io/badge/P2-yellow) Fix {id}"),
+                "path": "src/a.rs", "line": id, "original_line": id })
+    };
+    let all: Vec<Value> = (1..=10).rev().map(finding).collect();
+    f.stub
+        .get(&comments_path(12), vec![StubResponse::ok(json!(all))]);
+    for id in 1..=10 {
+        f.stub
+            .get(&finding_path(id), vec![StubResponse::ok(finding(id))]);
+    }
+    f.poller.cycle().await;
+    assert_eq!(f.store.review_findings(t.id).await.unwrap().len(), 10);
+    let reads = |id: i64| {
+        f.stub
+            .requests()
+            .iter()
+            .filter(|r| r.path_and_query == finding_path(id))
+            .count()
+    };
+    // Five a cycle (the clock does not move, so turns cannot lean on refresh times).
+    f.poller.cycle().await;
+    assert_eq!(
+        (1..=10).map(reads).collect::<Vec<_>>(),
+        [1, 1, 1, 1, 1, 0, 0, 0, 0, 0]
+    );
+    f.poller.cycle().await;
+    assert!(
+        (1..=10).all(|id| reads(id) == 1),
+        "all ten within two cycles: {:?}",
+        (1..=10).map(reads).collect::<Vec<_>>()
+    );
+    f.poller.cycle().await;
+    f.poller.cycle().await;
+    assert_eq!(
+        (1..=10).map(reads).collect::<Vec<_>>(),
+        [2; 10],
+        "four cycles, each finding twice, none starved"
+    );
+}

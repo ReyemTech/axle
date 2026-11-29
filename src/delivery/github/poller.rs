@@ -150,6 +150,8 @@ struct PollState {
     /// Repos whose PR list this process has applied (the fallback candidates live only in
     /// memory): until then, and after a restart, the list is read unconditionally.
     lists_applied: HashSet<String>,
+    /// Per task: the open finding read again by id last, where its round-robin goes on.
+    finding_cursor: HashMap<TaskId, i64>,
 }
 
 impl PollState {
@@ -397,13 +399,22 @@ impl Poller {
             &run.skip,
             &first,
             &open,
-            &st.serviced,
+            &st.finding_cursor,
         ));
         for item in &mut items {
             item.serviced = st.serviced.get(&work_key(item)).copied();
         }
-        let wanted: HashSet<String> = items.iter().map(work_key).collect();
+        // Work no longer wanted is forgotten, except the refresh times of findings still open
+        // on a PR in flight: at most `FINDING_CHECKS` of them are planned a cycle, and the
+        // others must keep their place in the round-robin (oldest refreshed first).
+        let mut wanted: HashSet<String> = items.iter().map(work_key).collect();
+        for f in &in_flight {
+            if let (Some(repo), Some(ids)) = (RepoRef::parse(&f.pr.repo), open.get(&f.task.id)) {
+                wanted.extend(ids.iter().map(|id| finding_key(&repo, *id)));
+            }
+        }
         st.serviced.retain(|k, _| wanted.contains(k));
+        st.finding_cursor.retain(|t, _| open.contains_key(t));
         let (batch, deferred) = plan(items, run.left());
         run.report.deferred += deferred;
         let chosen: HashSet<String> = batch.iter().map(work_key).collect();
@@ -533,7 +544,7 @@ impl Poller {
             &run.skip,
             &|_: &str, at| at,
             &open,
-            &st.serviced,
+            &st.finding_cursor,
         )
         .into_iter()
         .filter(|i| chosen.contains(&work_key(i)))
@@ -555,6 +566,8 @@ impl Poller {
         let mut reviews: HashMap<TaskId, ReviewReads> = HashMap::new();
         // Per task: the open findings read again (fresh), and those GitHub no longer has.
         let mut refreshed: HashMap<TaskId, FindingReads> = HashMap::new();
+        // Per task: the findings whose by-id read was answered this cycle.
+        let mut read_findings: HashMap<TaskId, HashSet<i64>> = HashMap::new();
         for item in batch {
             if run.stopped {
                 return;
@@ -636,10 +649,13 @@ impl Poller {
                     // Read in full: the answer settles a finding only from its own fresh copy.
                     let path = finding_path(*id);
                     st.fresh_next.insert(fresh_key(&item.repo, &path));
-                    match self
+                    let got = self
                         .send::<ReviewComment>(st, run, &item.repo, projects, &path, true)
-                        .await
-                    {
+                        .await;
+                    if got.is_some() {
+                        read_findings.entry(task).or_default().insert(*id);
+                    }
+                    match got {
                         Some(Some(Fetched::Fresh { body, .. })) => {
                             refreshed.entry(task).or_default().fresh.push(body);
                         }
@@ -659,6 +675,14 @@ impl Poller {
                     Some(at) => st.serviced.insert(k, at),
                     None => st.serviced.remove(&k),
                 };
+            }
+        }
+        // Each PR's round-robin goes on after the last finding of its turn that was read.
+        for (task, read) in &read_findings {
+            let ids = open.get(task).map_or(&[][..], Vec::as_slice);
+            let turn = finding_turn(ids, st.finding_cursor.get(task).copied());
+            if let Some(last) = turn.iter().rev().find(|id| read.contains(id)) {
+                st.finding_cursor.insert(*task, *last);
             }
         }
         if run.stopped {
@@ -1175,7 +1199,7 @@ fn review_work(
     skip: &HashSet<String>,
     first: &dyn Fn(&str, OffsetDateTime) -> OffsetDateTime,
     open_findings: &HashMap<TaskId, Vec<i64>>,
-    serviced: &HashMap<String, OffsetDateTime>,
+    cursor: &HashMap<TaskId, i64>,
 ) -> Vec<WorkItem> {
     let mut items = Vec::new();
     for f in in_flight {
@@ -1206,13 +1230,40 @@ fn review_work(
         items.push(item(WorkKind::Reviews(n)));
         items.push(item(WorkKind::ReviewComments(n)));
         items.push(item(WorkKind::Conversation(n)));
-        // The stored open findings, read again by id: at most `FINDING_CHECKS` a PR, those
-        // checked longest ago first.
-        let mut ids: Vec<i64> = open_findings.get(&f.task.id).cloned().unwrap_or_default();
-        ids.sort_by_key(|id| (serviced.get(&finding_key(&repo, *id)).copied(), *id));
-        for id in ids.into_iter().take(FINDING_CHECKS) {
+        // The stored open findings, read again by id: this PR's turn of the round-robin.
+        let ids = open_findings.get(&f.task.id).map_or(&[][..], Vec::as_slice);
+        for id in finding_turn(ids, cursor.get(&f.task.id).copied()) {
             items.push(item(WorkKind::Finding(id)));
         }
     }
     items
+}
+
+/// The open findings (`ids`) to read again this cycle: at most `FINDING_CHECKS`, in id order
+/// starting after `cursor` (the last one read) and wrapping round, so every open finding
+/// comes up in turn, oldest refreshed first, whatever the clock says.
+fn finding_turn(ids: &[i64], cursor: Option<i64>) -> Vec<i64> {
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    let start = cursor.map_or(0, |c| ids.partition_point(|id| *id <= c));
+    let n = ids.len().min(FINDING_CHECKS);
+    ids.iter().cycle().skip(start).take(n).copied().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finding_turns_go_round_every_open_finding() {
+        let ids: Vec<i64> = (1..=12).collect();
+        assert_eq!(finding_turn(&ids, None), [1, 2, 3, 4, 5]);
+        assert_eq!(finding_turn(&ids, Some(5)), [6, 7, 8, 9, 10]);
+        assert_eq!(finding_turn(&ids, Some(10)), [11, 12, 1, 2, 3]);
+        // A cursor whose finding has since settled goes on from the next one.
+        assert_eq!(finding_turn(&[2, 4, 9], Some(5)), [9, 2, 4]);
+        assert_eq!(finding_turn(&[3, 1, 3], Some(99)), [1, 3]);
+        assert!(finding_turn(&[], Some(1)).is_empty());
+    }
 }

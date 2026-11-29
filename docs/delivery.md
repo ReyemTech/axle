@@ -253,8 +253,8 @@ installed rules; the server counts and shows what they act on.
   whether a thread is resolved, so a reply stands in for that (replies are new comments, so
   the review comment read sees them). The review comment list is read only back to what was
   already posted, so each open finding is also read again on its own
-  (`GET /pulls/comments/{id}`, up to five per PR each cycle, the ones checked longest ago
-  first, within the request cap): outdated when that copy has no line, outdated too when it
+  (`GET /pulls/comments/{id}`, up to five per PR each cycle, taking turns so each comes up
+  within a few cycles, within the request cap): outdated when that copy has no line, outdated too when it
   answers `404` (deleted) while the repository otherwise answers. A finding is settled only
   from its own fresh copy or a reply, never because a partial list leaves it out. The task
   page lists the open findings as **Blocking**
