@@ -20,6 +20,10 @@ use serde::{Deserialize, Serialize};
 
 use super::StoreResult;
 
+pub mod merge;
+
+pub use merge::{MergeAction, MergeDb, MergeNote, MergeOptions, MergeReport, Merger, Step};
+
 /// How one column travels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Col {
@@ -391,6 +395,18 @@ pub fn exported_tables() -> impl Iterator<Item = (&'static str, &'static Exporte
         .filter_map(|t| t.exported().map(|e| (t.name, e)))
 }
 
+/// `setting_events` and its spec: where a merge appends its settings decisions.
+pub fn setting_events_spec() -> (&'static str, &'static Exported) {
+    exported_tables()
+        .find(|(t, _)| *t == "setting_events")
+        .expect("setting_events is exported")
+}
+
+/// Whether a record's `col` is NULL (or missing).
+pub fn is_null(row: &ArchiveRow, col: &str) -> bool {
+    matches!(row.get(col), None | Some(serde_json::Value::Null))
+}
+
 /// Exported tables that may hold rows on an import target: the tokens of machines already
 /// enrolled on it (a fresh local service holds this machine's token). Imported tokens are
 /// added beside them; any id or hash clash aborts the import.
@@ -451,7 +467,10 @@ pub struct ImportPlan {
     pub outbox_seq: i64,
     /// Refuse when the target holds rows (see [`blocking_rows`]); checked inside the
     /// import's transaction. Only tests turn it off, to prove conflicts roll back.
+    /// Ignored when merging.
     pub require_empty: bool,
+    /// Merge into a target that holds data (`axl move --merge`) instead of a fresh import.
+    pub merge: Option<MergeOptions>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -460,6 +479,8 @@ pub enum ImportOutcome {
     Imported(BTreeMap<String, u64>),
     /// Nothing written: these tables already hold rows.
     NotEmpty(BTreeMap<String, u64>),
+    /// A merge: committed, or rolled back when it was a dry run.
+    Merged(MergeReport),
 }
 
 /// Why an archive could not be read or loaded. Either way nothing was committed.

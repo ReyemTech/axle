@@ -1,38 +1,58 @@
 //! The `archive` area on Postgres: the schema report, counts, a repeatable-read snapshot
-//! export and a one-transaction import (see `store::archive`).
+//! export and a one-transaction import, fresh or merging (see `store::archive`).
 
 use std::collections::{BTreeMap, HashMap};
 
+use async_trait::async_trait;
 use futures_util::TryStreamExt;
-use sqlx::postgres::PgRow;
-use sqlx::{AssertSqlSafe, PgConnection, Row};
+use sqlx::postgres::{PgArguments, PgRow};
+use sqlx::query::Query;
+use sqlx::{AssertSqlSafe, PgConnection, Postgres, Row};
 use time::OffsetDateTime;
 
 use super::PostgresStore;
 use crate::store::archive::{
     ArchiveFault, ArchiveRow, ArchiveSchema, ArchiveSink, ArchiveSnapshot, ArchiveSource, Col,
-    Deferred, Exported, ImportOutcome, ImportPlan, adjust_on_import, blocking_rows, check_order,
-    exported_tables, field_bool, field_f64, field_i64, field_json, field_str, field_ts, field_uuid,
-    insert_fault, json_value, ts_text, verify_counts,
+    Deferred, Exported, ImportOutcome, ImportPlan, MergeDb, Merger, Step, adjust_on_import,
+    blocking_rows, check_order, exported_tables, field_bool, field_f64, field_i64, field_json,
+    field_str, field_ts, field_uuid, insert_fault, is_null, json_value, setting_events_spec,
+    ts_text, verify_counts,
 };
 use crate::store::{StoreError, StoreResult};
 
-fn select_sql(table: &str, spec: &Exported) -> String {
-    let cols: Vec<String> = spec
-        .columns
-        .iter()
+type Cols<'c> = &'c [(&'static str, Col)];
+
+/// The select list for `cols`, cast so every type decodes the same way.
+fn select_list(cols: Cols<'_>) -> String {
+    cols.iter()
         .map(|(c, ty)| match ty {
             Col::Int => format!("\"{c}\"::int8 AS \"{c}\""),
             Col::Float => format!("\"{c}\"::float8 AS \"{c}\""),
             Col::Json => format!("\"{c}\"::text AS \"{c}\""),
             _ => format!("\"{c}\""),
         })
-        .collect();
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn select_sql(table: &str, spec: &Exported) -> String {
     format!(
         "SELECT {} FROM \"{table}\" ORDER BY {}",
-        cols.join(", "),
+        select_list(spec.columns),
         spec.order_by
     )
+}
+
+fn cast(ty: Col) -> &'static str {
+    match ty {
+        Col::Uuid => "uuid",
+        Col::Text => "text",
+        Col::Ts => "timestamptz",
+        Col::Int => "int8",
+        Col::Float => "float8",
+        Col::Bool => "bool",
+        Col::Json => "jsonb",
+    }
 }
 
 fn insert_sql(table: &str, spec: &Exported) -> String {
@@ -45,18 +65,7 @@ fn insert_sql(table: &str, spec: &Exported) -> String {
         .columns
         .iter()
         .enumerate()
-        .map(|(i, (_, ty))| {
-            let cast = match ty {
-                Col::Uuid => "uuid",
-                Col::Text => "text",
-                Col::Ts => "timestamptz",
-                Col::Int => "int8",
-                Col::Float => "float8",
-                Col::Bool => "bool",
-                Col::Json => "jsonb",
-            };
-            format!("${}::{cast}", i + 1)
-        })
+        .map(|(i, (_, ty))| format!("${}::{}", i + 1, cast(*ty)))
         .collect();
     // Identity columns are GENERATED ALWAYS: keep the archive's values.
     let overriding = if spec.identity.is_some() {
@@ -71,10 +80,10 @@ fn insert_sql(table: &str, spec: &Exported) -> String {
     )
 }
 
-fn row_to_record(table: &str, spec: &Exported, row: &PgRow) -> StoreResult<ArchiveRow> {
+fn row_to_record(table: &str, cols: Cols<'_>, row: &PgRow) -> StoreResult<ArchiveRow> {
     use serde_json::Value;
     let mut out = ArchiveRow::new();
-    for (i, (col, ty)) in spec.columns.iter().enumerate() {
+    for (i, (col, ty)) in cols.iter().enumerate() {
         let v = match ty {
             Col::Uuid => row
                 .try_get::<Option<uuid::Uuid>, _>(i)?
@@ -102,6 +111,149 @@ fn row_to_record(table: &str, spec: &Exported, row: &PgRow) -> StoreResult<Archi
         out.insert((*col).to_string(), v);
     }
     Ok(out)
+}
+
+/// Binds `row[col]` as a `ty` value (the SQL casts the parameter to the column's type).
+fn bind<'q>(
+    q: Query<'q, Postgres, PgArguments>,
+    row: &ArchiveRow,
+    table: &str,
+    col: &str,
+    ty: Col,
+) -> Result<Query<'q, Postgres, PgArguments>, ArchiveFault> {
+    Ok(match ty {
+        Col::Uuid => q.bind(field_uuid(row, table, col)?),
+        Col::Text => q.bind(field_str(row, table, col)?.map(str::to_string)),
+        Col::Ts => q.bind(field_ts(row, table, col)?),
+        Col::Int => q.bind(field_i64(row, table, col)?),
+        Col::Float => q.bind(field_f64(row, table, col)?),
+        Col::Bool => q.bind(field_bool(row, table, col)?),
+        Col::Json => q.bind(field_json(row, col)),
+    })
+}
+
+/// A merge's queries, on the import's transaction (which holds the import locks).
+struct MergeConn<'a>(&'a mut PgConnection);
+
+#[async_trait]
+impl MergeDb for MergeConn<'_> {
+    async fn find(
+        &mut self,
+        table: &'static str,
+        cols: &[(&'static str, Col)],
+        by: &[(&'static str, Col)],
+        values: &ArchiveRow,
+        nulls_match: bool,
+        order_by: &'static str,
+    ) -> StoreResult<Option<ArchiveRow>> {
+        if !nulls_match && by.iter().any(|(c, _)| is_null(values, c)) {
+            return Ok(None);
+        }
+        let op = if nulls_match {
+            "IS NOT DISTINCT FROM"
+        } else {
+            "="
+        };
+        let filter: Vec<String> = by
+            .iter()
+            .enumerate()
+            .map(|(i, (c, ty))| format!("\"{c}\" {op} ${}::{}", i + 1, cast(*ty)))
+            .collect();
+        let order = if order_by.is_empty() {
+            String::new()
+        } else {
+            format!(" ORDER BY {order_by}")
+        };
+        let sql = format!(
+            "SELECT {} FROM \"{table}\" WHERE {}{order} LIMIT 1",
+            select_list(cols),
+            filter.join(" AND ")
+        );
+        let mut q = sqlx::query(AssertSqlSafe(sql));
+        for (c, ty) in by {
+            q = bind(q, values, table, c, *ty)?;
+        }
+        match q.fetch_optional(&mut *self.0).await? {
+            None => Ok(None),
+            Some(r) => row_to_record(table, cols, &r).map(Some),
+        }
+    }
+
+    async fn update(
+        &mut self,
+        table: &'static str,
+        set: &[(&'static str, Col)],
+        by: &[(&'static str, Col)],
+        values: &ArchiveRow,
+    ) -> StoreResult<()> {
+        let sets: Vec<String> = set
+            .iter()
+            .enumerate()
+            .map(|(i, (c, ty))| format!("\"{c}\" = ${}::{}", i + 1, cast(*ty)))
+            .collect();
+        let filter: Vec<String> = by
+            .iter()
+            .enumerate()
+            .map(|(i, (c, ty))| {
+                format!(
+                    "\"{c}\" IS NOT DISTINCT FROM ${}::{}",
+                    set.len() + i + 1,
+                    cast(*ty)
+                )
+            })
+            .collect();
+        let sql = format!(
+            "UPDATE \"{table}\" SET {} WHERE {}",
+            sets.join(", "),
+            filter.join(" AND ")
+        );
+        let mut q = sqlx::query(AssertSqlSafe(sql));
+        for (c, ty) in set.iter().chain(by) {
+            q = bind(q, values, table, c, *ty)?;
+        }
+        if let Err(e) = q.execute(&mut *self.0).await {
+            return Err(ArchiveFault::Invalid(format!("merging into {table}: {e}")).into());
+        }
+        Ok(())
+    }
+
+    async fn max_of(&mut self, table: &'static str, col: &'static str) -> StoreResult<i64> {
+        Ok(sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT COALESCE(MAX(\"{col}\"), 0)::int8 FROM \"{table}\""
+        )))
+        .fetch_one(&mut *self.0)
+        .await?)
+    }
+}
+
+/// Inserts one row as it stands; deferred self-references go in as NULL and are collected.
+async fn insert_row(
+    c: &mut PgConnection,
+    sql: &mut HashMap<&'static str, String>,
+    deferred: &mut Deferred,
+    name: &'static str,
+    spec: &'static Exported,
+    row: &ArchiveRow,
+) -> StoreResult<()> {
+    let text = sql.entry(name).or_insert_with(|| insert_sql(name, spec));
+    let mut q = sqlx::query(AssertSqlSafe(text.clone()));
+    for (col, ty) in spec.columns {
+        if spec.deferred.contains(col) {
+            if let Some(target) = field_uuid(row, name, col)? {
+                let id = field_uuid(row, name, spec.key[0])?.ok_or_else(|| {
+                    ArchiveFault::Invalid(format!("{name}: a row without {}", spec.key[0]))
+                })?;
+                deferred.updates.push((name, spec.key[0], id, col, target));
+            }
+            q = q.bind(None::<uuid::Uuid>);
+            continue;
+        }
+        q = bind(q, row, name, col, *ty)?;
+    }
+    if let Err(e) = q.execute(&mut *c).await {
+        return Err(insert_fault(name, spec, row, &e).into());
+    }
+    Ok(())
 }
 
 async fn counts(c: &mut PgConnection) -> StoreResult<BTreeMap<String, u64>> {
@@ -132,6 +284,7 @@ const IMPORT_LOCK: (i32, i32) = (0x6178_6c5f, 0x696d_7074); // "axl_", "impt"
 /// The check that follows runs in the same transaction under READ COMMITTED, so it sees every
 /// write that committed before the locks, and no write can commit after it until the import
 /// does: a racing write lands either before the import (which is then refused) or after it.
+/// A merge holds the same locks, so the target rows it matches cannot change under it.
 async fn lock_for_import(c: &mut PgConnection) -> StoreResult<()> {
     sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
         .bind(IMPORT_LOCK.0)
@@ -208,7 +361,8 @@ impl PostgresStore {
         for (table, spec) in exported_tables() {
             let mut rows = sqlx::query(AssertSqlSafe(select_sql(table, spec))).fetch(&mut *tx);
             while let Some(row) = rows.try_next().await? {
-                sink.row(table, row_to_record(table, spec, &row)?).await?;
+                sink.row(table, row_to_record(table, spec.columns, &row)?)
+                    .await?;
             }
         }
         tx.rollback().await?;
@@ -223,13 +377,17 @@ impl PostgresStore {
         let mut tx = self.pool.begin().await?;
         lock_for_import(&mut tx).await?;
         let before = counts(&mut tx).await?;
-        if plan.require_empty {
+        if plan.require_empty && plan.merge.is_none() {
             let blocking = blocking_rows(&before);
             if !blocking.is_empty() {
                 tx.rollback().await?;
                 return Ok(ImportOutcome::NotEmpty(blocking));
             }
         }
+        let mut merger = match plan.merge {
+            Some(opts) => Some(Merger::start(&mut MergeConn(&mut tx), opts).await?),
+            None => None,
+        };
         let mut inserted: BTreeMap<String, u64> =
             exported_tables().map(|(t, _)| (t.to_string(), 0)).collect();
         let mut sql: HashMap<&'static str, String> = HashMap::new();
@@ -247,39 +405,21 @@ impl PostgresStore {
                 );
             }
             adjust_on_import(name, &mut row);
-            let text = sql.entry(name).or_insert_with(|| insert_sql(name, spec));
-            let mut q = sqlx::query(AssertSqlSafe(text.clone()));
-            for (col, ty) in spec.columns {
-                if spec.deferred.contains(col) {
-                    if let Some(target) = field_uuid(&row, name, col)? {
-                        let id = field_uuid(&row, name, spec.key[0])?.ok_or_else(|| {
-                            ArchiveFault::Invalid(format!("{name}: a row without {}", spec.key[0]))
-                        })?;
-                        deferred.updates.push((name, spec.key[0], id, col, target));
-                    }
-                    q = q.bind(None::<uuid::Uuid>);
-                    continue;
-                }
-                q = match ty {
-                    Col::Uuid => q.bind(field_uuid(&row, name, col)?),
-                    Col::Text => q.bind(field_str(&row, name, col)?.map(str::to_string)),
-                    Col::Ts => q.bind(field_ts(&row, name, col)?),
-                    Col::Int => q.bind(field_i64(&row, name, col)?),
-                    Col::Float => q.bind(field_f64(&row, name, col)?),
-                    Col::Bool => q.bind(field_bool(&row, name, col)?),
-                    Col::Json => q.bind(field_json(&row, col)),
-                };
+            if let Some(m) = merger.as_mut()
+                && m.row(&mut MergeConn(&mut tx), name, spec, &mut row).await? == Step::Skip
+            {
+                continue;
             }
-            if let Err(e) = q.execute(&mut *tx).await {
-                return Err(insert_fault(name, spec, &row, &e).into());
-            }
+            insert_row(&mut tx, &mut sql, &mut deferred, name, spec, &row).await?;
             *inserted.entry(name.to_string()).or_default() += 1;
         }
         for (table, key, id, col, target) in &deferred.updates {
+            // A reference to a row that folded points at the target's row.
+            let target = merger.as_ref().map_or(*target, |m| m.resolve(*target));
             let res = sqlx::query(AssertSqlSafe(format!(
                 "UPDATE \"{table}\" SET \"{col}\" = $1 WHERE \"{key}\" = $2"
             )))
-            .bind(*target)
+            .bind(target)
             .bind(*id)
             .execute(&mut *tx)
             .await;
@@ -289,31 +429,64 @@ impl PostgresStore {
                 );
             }
         }
+        // A merge's own rows (its settings decisions) go in last, numbered after every event,
+        // before the identity counters move past them.
+        let mut added: BTreeMap<String, u64> =
+            exported_tables().map(|(t, _)| (t.to_string(), 0)).collect();
+        let report = match merger {
+            None => None,
+            Some(m) => {
+                let (events, report) = m.finish();
+                let (name, spec) = setting_events_spec();
+                for e in &events {
+                    insert_row(&mut tx, &mut sql, &mut deferred, name, spec, e).await?;
+                    *added.entry(name.to_string()).or_default() += 1;
+                }
+                Some(report)
+            }
+        };
         // Identity and serial counters move past the imported maximum, so new rows never
         // collide: `messages.seq`, `setting_events.seq`, and the outbox past the source's.
-        for (table, spec) in exported_tables() {
-            if let Some(col) = spec.identity {
-                sqlx::query(AssertSqlSafe(format!(
-                    "SELECT setval(pg_get_serial_sequence('{table}', '{col}'), MAX(\"{col}\"))
-                       FROM \"{table}\" HAVING MAX(\"{col}\") IS NOT NULL"
-                )))
-                .execute(&mut *tx)
-                .await?;
+        // `setval` is not transactional, so a dry run (which rolls back) leaves them alone.
+        if !plan.merge.is_some_and(|m| m.dry_run) {
+            for (table, spec) in exported_tables() {
+                if let Some(col) = spec.identity {
+                    sqlx::query(AssertSqlSafe(format!(
+                        "SELECT setval(pg_get_serial_sequence('{table}', '{col}'), MAX(\"{col}\"))
+                           FROM \"{table}\" HAVING MAX(\"{col}\") IS NOT NULL"
+                    )))
+                    .execute(&mut *tx)
+                    .await?;
+                }
             }
+            sqlx::query(
+                "SELECT setval(pg_get_serial_sequence('outbox', 'seq'), m)
+                   FROM (SELECT GREATEST($1::int8, COALESCE(MAX(seq), 0)) AS m FROM outbox) x
+                  WHERE m > 0",
+            )
+            .bind(plan.outbox_seq)
+            .execute(&mut *tx)
+            .await?;
         }
-        sqlx::query(
-            "SELECT setval(pg_get_serial_sequence('outbox', 'seq'), m)
-               FROM (SELECT GREATEST($1::int8, COALESCE(MAX(seq), 0)) AS m FROM outbox) x
-              WHERE m > 0",
-        )
-        .bind(plan.outbox_seq)
-        .execute(&mut *tx)
-        .await?;
         // The counts are checked here, before COMMIT and under the import's locks, so what the
         // caller is told was imported is exactly what committed; anything the target writes
         // afterwards (its wake ticker, say) cannot make a finished move look failed.
-        verify_counts(&before, &inserted, &counts(&mut tx).await?)?;
-        tx.commit().await.map_err(StoreError::from)?;
-        Ok(ImportOutcome::Imported(inserted))
+        let written: BTreeMap<String, u64> = inserted
+            .iter()
+            .map(|(t, n)| (t.clone(), n + added.get(t).copied().unwrap_or(0)))
+            .collect();
+        verify_counts(&before, &written, &counts(&mut tx).await?)?;
+        let Some(mut report) = report else {
+            tx.commit().await.map_err(StoreError::from)?;
+            return Ok(ImportOutcome::Imported(inserted));
+        };
+        report.imported = inserted;
+        report.added = added;
+        if report.dry_run {
+            tx.rollback().await?;
+        } else {
+            tx.commit().await.map_err(StoreError::from)?;
+        }
+        Ok(ImportOutcome::Merged(report))
     }
 }

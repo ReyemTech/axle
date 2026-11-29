@@ -1,0 +1,645 @@
+//! `axl move --merge`: the rules for importing an archive into a target that already holds
+//! data (`docs/superpowers/specs/2026-11-29-move-merge-design.md`).
+//!
+//! Each archive row goes through [`Merger::row`] before the backend inserts it. The merger
+//! rewrites every reference to a row that matched one on the target ([`Merger`]'s remap),
+//! shifts sequence numbers past the target's, and looks the row up by its natural key: a
+//! match is not inserted ([`Step::Skip`]), and for the tables whose rows carry an id, the
+//! source id is remapped to the target's for every later row. The decisions live here once;
+//! a backend only provides [`MergeDb`], three small queries on its import transaction.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use time::OffsetDateTime;
+
+use super::{ArchiveRow, Col, Exported, exported_tables, field_i64, field_str, field_ts, ts_text};
+use crate::store::StoreResult;
+
+/// The `actor` of the `setting_events` rows a merge records.
+pub const MERGE_ACTOR: &str = "axl move --merge";
+/// The most notes a report lists; the rest are counted in `notes_truncated`.
+pub const MAX_NOTES: usize = 500;
+
+/// How a merge runs.
+#[derive(Debug, Clone, Copy)]
+pub struct MergeOptions {
+    /// Run the whole import, then roll it back.
+    pub dry_run: bool,
+    /// When the merge runs: the `at` of the setting decisions it records.
+    pub now: OffsetDateTime,
+}
+
+/// What became of an archive row that matched a target row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeAction {
+    /// The same thing on both sides: the source row folds into the target's.
+    Matched,
+    /// Both sides had a value; the target's stays.
+    KeptTarget,
+    /// Both sides had a value; the source's (newer) one replaced the target's.
+    TookSource,
+}
+
+/// One matched row, for the dry-run summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeNote {
+    pub table: String,
+    /// The natural key, as a person reads it (`github.com/acme/web`, `user done.auto_ack_days`).
+    pub key: String,
+    pub action: MergeAction,
+    pub detail: String,
+}
+
+/// What a merge did (or, for a dry run, would do).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeReport {
+    pub dry_run: bool,
+    /// Archive rows inserted as new rows, per exported table.
+    pub imported: BTreeMap<String, u64>,
+    /// Archive rows that matched a target row and were not inserted, per exported table.
+    pub matched: BTreeMap<String, u64>,
+    /// Rows the merge wrote itself (its settings decisions), per exported table.
+    pub added: BTreeMap<String, u64>,
+    /// Added to every source `messages.seq` (and `agent_cursors.acked_seq`).
+    pub message_seq_offset: i64,
+    /// Added to every source `setting_events.seq`.
+    pub setting_seq_offset: i64,
+    pub notes: Vec<MergeNote>,
+    pub notes_truncated: u64,
+}
+
+/// The queries a merge needs on the import's transaction.
+#[async_trait]
+pub trait MergeDb: Send {
+    /// `cols` of the first row of `table` whose `by` columns equal `values`'s, in
+    /// `order_by` order (empty: any). With `nulls_match` a NULL equals a NULL; without it a
+    /// NULL in `values` matches nothing (as a unique index treats NULLs).
+    async fn find(
+        &mut self,
+        table: &'static str,
+        cols: &[(&'static str, Col)],
+        by: &[(&'static str, Col)],
+        values: &ArchiveRow,
+        nulls_match: bool,
+        order_by: &'static str,
+    ) -> StoreResult<Option<ArchiveRow>>;
+    /// Sets `set` columns of the rows of `table` whose `by` columns equal `values`'s.
+    async fn update(
+        &mut self,
+        table: &'static str,
+        set: &[(&'static str, Col)],
+        by: &[(&'static str, Col)],
+        values: &ArchiveRow,
+    ) -> StoreResult<()>;
+    /// `MAX(col)` of `table`, 0 when it is empty.
+    async fn max_of(&mut self, table: &'static str, col: &'static str) -> StoreResult<i64>;
+}
+
+/// What the backend does with a row after [`Merger::row`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Insert,
+    /// It matched a target row: not inserted.
+    Skip,
+}
+
+const ID: &[(&str, Col)] = &[("id", Col::Uuid)];
+const PROJECT_LINK: &[(&str, Col)] = &[("id", Col::Uuid), ("merged_into", Col::Uuid)];
+
+/// The state of one merge.
+pub struct Merger {
+    opts: MergeOptions,
+    /// Source id → target id, for every row that folded into a target row.
+    remap: HashMap<String, String>,
+    message_offset: i64,
+    setting_offset: i64,
+    max_setting_seq: i64,
+    /// Target ids of the usage records source records folded into.
+    folded_usage: HashSet<String>,
+    /// Project id (either side's) → key, for readable notes.
+    project_keys: HashMap<String, String>,
+    matched: BTreeMap<String, u64>,
+    notes: Vec<MergeNote>,
+    notes_truncated: u64,
+    /// The settings decisions, appended to `setting_events` at the end.
+    events: Vec<ArchiveRow>,
+}
+
+fn s<'a>(row: &'a ArchiveRow, col: &str) -> Option<&'a str> {
+    row.get(col).and_then(Value::as_str)
+}
+
+fn one(col: &str, value: &str) -> ArchiveRow {
+    let mut r = ArchiveRow::new();
+    r.insert(col.to_string(), Value::String(value.to_string()));
+    r
+}
+
+fn rewrite_json(v: &mut Value, remap: &HashMap<String, String>) {
+    match v {
+        Value::String(s) => {
+            if let Some(to) = remap.get(s.as_str()) {
+                *s = to.clone();
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|i| rewrite_json(i, remap)),
+        Value::Object(map) => map.values_mut().for_each(|i| rewrite_json(i, remap)),
+        _ => {}
+    }
+}
+
+impl Merger {
+    /// Reads the target's sequence maxima, the offsets every source seq moves by.
+    pub async fn start(db: &mut dyn MergeDb, opts: MergeOptions) -> StoreResult<Self> {
+        let message_offset = db.max_of("messages", "seq").await?;
+        let setting_offset = db.max_of("setting_events", "seq").await?;
+        Ok(Self {
+            opts,
+            remap: HashMap::new(),
+            message_offset,
+            setting_offset,
+            max_setting_seq: setting_offset,
+            folded_usage: HashSet::new(),
+            project_keys: HashMap::new(),
+            matched: exported_tables().map(|(t, _)| (t.to_string(), 0)).collect(),
+            notes: Vec::new(),
+            notes_truncated: 0,
+            events: Vec::new(),
+        })
+    }
+
+    /// The target id a source id now stands for (itself when it did not fold).
+    pub fn resolve(&self, id: uuid::Uuid) -> uuid::Uuid {
+        self.remap
+            .get(&id.to_string())
+            .and_then(|t| uuid::Uuid::parse_str(t).ok())
+            .unwrap_or(id)
+    }
+
+    fn note(&mut self, table: &str, key: String, action: MergeAction, detail: String) {
+        if self.notes.len() < MAX_NOTES {
+            self.notes.push(MergeNote {
+                table: table.to_string(),
+                key,
+                action,
+                detail,
+            });
+        } else {
+            self.notes_truncated += 1;
+        }
+    }
+
+    /// A project id as a person reads it: its key when this merge has seen it.
+    fn project_text(&self, id: Option<&str>) -> String {
+        match id {
+            None => String::new(),
+            Some(id) => self
+                .project_keys
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| id.to_string()),
+        }
+    }
+
+    /// A settings scope: `user`, or the project's key.
+    fn scope_text(&self, scope: &str) -> String {
+        if uuid::Uuid::parse_str(scope).is_ok() {
+            self.project_text(Some(scope))
+        } else {
+            scope.to_string()
+        }
+    }
+
+    /// Rewrites every reference in `row` to a folded row's id: UUID columns, text columns
+    /// whose whole value is such an id (`settings.scope`), and strings inside JSON columns.
+    fn rewrite(&self, spec: &Exported, row: &mut ArchiveRow) {
+        if self.remap.is_empty() {
+            return;
+        }
+        for (col, ty) in spec.columns {
+            let Some(v) = row.get_mut(*col) else {
+                continue;
+            };
+            match ty {
+                Col::Uuid | Col::Text => {
+                    if let Value::String(s) = v
+                        && let Some(to) = self.remap.get(s.as_str())
+                    {
+                        *s = to.clone();
+                    }
+                }
+                Col::Json => rewrite_json(v, &self.remap),
+                _ => {}
+            }
+        }
+    }
+
+    fn shift(row: &mut ArchiveRow, table: &str, col: &str, by: i64) -> StoreResult<i64> {
+        let n = field_i64(row, table, col)?.unwrap_or(0) + by;
+        row.insert(col.to_string(), Value::from(n));
+        Ok(n)
+    }
+
+    /// Prepares one archive row for the target; see the module docs.
+    pub async fn row(
+        &mut self,
+        db: &mut dyn MergeDb,
+        table: &'static str,
+        spec: &'static Exported,
+        row: &mut ArchiveRow,
+    ) -> StoreResult<Step> {
+        self.rewrite(spec, row);
+        let step = match table {
+            "projects" => self.project(db, row).await?,
+            "tokens" => {
+                let by: &[(&str, Col)] = &[("hash", Col::Text)];
+                match self.fold(db, table, by, row, false).await? {
+                    None => Step::Insert,
+                    Some(to) => {
+                        let label = s(row, "label").unwrap_or("").to_string();
+                        self.note(
+                            table,
+                            label,
+                            MergeAction::Matched,
+                            format!("→ existing {to}"),
+                        );
+                        Step::Skip
+                    }
+                }
+            }
+            "host_aliases" => {
+                let by: &[(&str, Col)] = &[("token_id", Col::Uuid), ("host", Col::Text)];
+                let cols: &[(&str, Col)] = &[("to_host", Col::Text)];
+                match db.find(table, cols, by, row, false, "").await? {
+                    None => Step::Insert,
+                    Some(found) => {
+                        let (theirs, ours) = (s(&found, "to_host"), s(row, "to_host"));
+                        let detail = if theirs == ours {
+                            "already on the target".to_string()
+                        } else {
+                            format!(
+                                "the target's name {} is kept (the source's was {})",
+                                theirs.unwrap_or(""),
+                                ours.unwrap_or("")
+                            )
+                        };
+                        let host = s(row, "host").unwrap_or("").to_string();
+                        self.note(table, host, MergeAction::KeptTarget, detail);
+                        Step::Skip
+                    }
+                }
+            }
+            "agents" => {
+                let by: &[(&str, Col)] = &[
+                    ("project_id", Col::Uuid),
+                    ("host", Col::Text),
+                    ("harness", Col::Text),
+                ];
+                match self.fold(db, table, by, row, true).await? {
+                    None => Step::Insert,
+                    Some(to) => {
+                        let mut key = format!(
+                            "{}/{}",
+                            s(row, "host").unwrap_or(""),
+                            s(row, "harness").unwrap_or("")
+                        );
+                        if let Some(p) = s(row, "project_id") {
+                            key = format!("{key} in {}", self.project_text(Some(p)));
+                        }
+                        self.note(table, key, MergeAction::Matched, format!("→ existing {to}"));
+                        Step::Skip
+                    }
+                }
+            }
+            "agent_cursors" => {
+                let acked = Self::shift(row, table, "acked_seq", self.message_offset)?;
+                let by: &[(&str, Col)] = &[("agent_id", Col::Uuid), ("project_id", Col::Uuid)];
+                let cols: &[(&str, Col)] = &[("acked_seq", Col::Int)];
+                match db.find(table, cols, by, row, false, "").await? {
+                    None => Step::Insert,
+                    Some(found) => {
+                        let theirs = field_i64(&found, table, "acked_seq")?.unwrap_or(0);
+                        if acked > theirs {
+                            let set: &[(&str, Col)] =
+                                &[("acked_seq", Col::Int), ("updated_at", Col::Ts)];
+                            db.update(table, set, by, row).await?;
+                        }
+                        Step::Skip
+                    }
+                }
+            }
+            "messages" => {
+                Self::shift(row, table, "seq", self.message_offset)?;
+                Step::Insert
+            }
+            "settings" => self.setting(db, row).await?,
+            "setting_events" => {
+                let seq = Self::shift(row, table, "seq", self.setting_offset)?;
+                self.max_setting_seq = self.max_setting_seq.max(seq);
+                Step::Insert
+            }
+            "usage_records" => {
+                let by: &[(&str, Col)] = &[("harness", Col::Text), ("dedupe_key", Col::Text)];
+                match self.fold(db, table, by, row, false).await? {
+                    None => Step::Insert,
+                    Some(to) => {
+                        self.folded_usage.insert(to);
+                        Step::Skip
+                    }
+                }
+            }
+            // A folded usage record keeps the target's allocation: its cost is not split twice.
+            "usage_allocations" => match s(row, "usage_id") {
+                Some(u) if self.folded_usage.contains(u) => Step::Skip,
+                _ => Step::Insert,
+            },
+            "project_wake_settings" | "project_delivery" => {
+                let by: &[(&str, Col)] = &[("project_id", Col::Uuid)];
+                let key = self.project_text(s(row, "project_id"));
+                self.newer_wins(db, table, spec, by, row, key).await?
+            }
+            "server_settings" => {
+                let by: &[(&str, Col)] = &[("id", Col::Int)];
+                self.newer_wins(db, table, spec, by, row, "server".to_string())
+                    .await?
+            }
+            "delivery_signals" => {
+                let by: &[(&str, Col)] = &[("project_id", Col::Uuid), ("delivery_id", Col::Text)];
+                match self.fold(db, table, by, row, false).await? {
+                    None => Step::Insert,
+                    Some(_) => Step::Skip,
+                }
+            }
+            "delivery_versions" => {
+                let by: &[(&str, Col)] = &[("project_id", Col::Uuid), ("version", Col::Text)];
+                let cols: &[(&str, Col)] = &[("version", Col::Text)];
+                match db.find(table, cols, by, row, false, "").await? {
+                    None => Step::Insert,
+                    Some(_) => {
+                        let key = format!(
+                            "{} {}",
+                            self.project_text(s(row, "project_id")),
+                            s(row, "version").unwrap_or("")
+                        );
+                        self.note(
+                            table,
+                            key,
+                            MergeAction::KeptTarget,
+                            "the target's release record is kept".into(),
+                        );
+                        Step::Skip
+                    }
+                }
+            }
+            "task_prs" => self.task_pr(db, row).await?,
+            _ => Step::Insert,
+        };
+        if step == Step::Skip {
+            *self.matched.entry(table.to_string()).or_default() += 1;
+        }
+        Ok(step)
+    }
+
+    /// Looks `row` up by `by` and, on a match, remaps its id to the target row's.
+    async fn fold(
+        &mut self,
+        db: &mut dyn MergeDb,
+        table: &'static str,
+        by: &[(&'static str, Col)],
+        row: &ArchiveRow,
+        nulls_match: bool,
+    ) -> StoreResult<Option<String>> {
+        let Some(found) = db.find(table, ID, by, row, nulls_match, "").await? else {
+            return Ok(None);
+        };
+        let to = s(&found, "id").unwrap_or_default().to_string();
+        if let Some(from) = s(row, "id") {
+            self.remap.insert(from.to_string(), to.clone());
+        }
+        Ok(Some(to))
+    }
+
+    /// A project matches by key, then by one of the target's aliases (a renamed or adopted
+    /// project keeps resolving its old key), then by local folder; a target project folded
+    /// into another resolves to the one it was folded into.
+    async fn project(&mut self, db: &mut dyn MergeDb, row: &ArchiveRow) -> StoreResult<Step> {
+        let table = "projects";
+        let key = s(row, "key").unwrap_or("").to_string();
+        if let Some(id) = s(row, "id") {
+            self.project_keys.insert(id.to_string(), key.clone());
+        }
+        let by_key: &[(&str, Col)] = &[("key", Col::Text)];
+        let mut found = db.find(table, PROJECT_LINK, by_key, row, false, "").await?;
+        let mut how = "";
+        if found.is_none() {
+            let cols: &[(&str, Col)] = &[("project_id", Col::Uuid)];
+            if let Some(alias) = db
+                .find(
+                    "project_aliases",
+                    cols,
+                    by_key,
+                    row,
+                    false,
+                    "created_at DESC, id DESC",
+                )
+                .await?
+                && let Some(pid) = s(&alias, "project_id")
+            {
+                found = db
+                    .find(table, PROJECT_LINK, ID, &one("id", pid), false, "")
+                    .await?;
+                how = " (through its alias)";
+            }
+        }
+        if found.is_none() && s(row, "local_folder").is_some() {
+            let by: &[(&str, Col)] = &[("local_host", Col::Text), ("local_folder", Col::Text)];
+            found = db.find(table, PROJECT_LINK, by, row, false, "").await?;
+            how = " (the same local folder)";
+        }
+        let Some(mut target) = found else {
+            return Ok(Step::Insert);
+        };
+        // Follow the target's folds to the project that holds them now.
+        for _ in 0..32 {
+            let Some(next) = s(&target, "merged_into").map(str::to_string) else {
+                break;
+            };
+            match db
+                .find(table, PROJECT_LINK, ID, &one("id", &next), false, "")
+                .await?
+            {
+                Some(t) => target = t,
+                None => break,
+            }
+        }
+        let to = s(&target, "id").unwrap_or_default().to_string();
+        if let Some(from) = s(row, "id") {
+            self.remap.insert(from.to_string(), to.clone());
+        }
+        self.project_keys.insert(to.clone(), key.clone());
+        self.note(
+            table,
+            key,
+            MergeAction::Matched,
+            format!("→ existing {to}{how}"),
+        );
+        Ok(Step::Skip)
+    }
+
+    /// The newer `updated_at` wins; a tie keeps the target's. Differing values are recorded
+    /// in `setting_events`, so the key's history ends with the value it now has.
+    async fn setting(&mut self, db: &mut dyn MergeDb, row: &ArchiveRow) -> StoreResult<Step> {
+        let table = "settings";
+        let by: &[(&str, Col)] = &[("scope", Col::Text), ("key", Col::Text)];
+        let cols: &[(&str, Col)] = &[
+            ("value", Col::Json),
+            ("updated_at", Col::Ts),
+            ("updated_by", Col::Text),
+        ];
+        let Some(found) = db.find(table, cols, by, row, false, "").await? else {
+            return Ok(Step::Insert);
+        };
+        let ours = row.get("value").cloned().unwrap_or(Value::Null);
+        let theirs = found.get("value").cloned().unwrap_or(Value::Null);
+        if ours == theirs {
+            return Ok(Step::Skip);
+        }
+        let newer = match (
+            field_ts(row, table, "updated_at")?,
+            field_ts(&found, table, "updated_at")?,
+        ) {
+            (Some(a), Some(b)) => a > b,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        let scope = s(row, "scope").unwrap_or("").to_string();
+        let key_name = s(row, "key").unwrap_or("").to_string();
+        let (value, previous, action, detail) = if newer {
+            db.update(table, cols, by, row).await?;
+            (
+                ours.clone(),
+                theirs.clone(),
+                MergeAction::TookSource,
+                format!("the source's newer value {ours} replaces the target's {theirs}"),
+            )
+        } else {
+            (
+                theirs.clone(),
+                ours.clone(),
+                MergeAction::KeptTarget,
+                format!("the target's newer value {theirs} is kept over the source's {ours}"),
+            )
+        };
+        let mut event = ArchiveRow::new();
+        event.insert("scope".into(), Value::String(scope.clone()));
+        event.insert("key".into(), Value::String(key_name.clone()));
+        event.insert("value".into(), value);
+        event.insert("previous".into(), previous);
+        event.insert("at".into(), Value::String(ts_text(self.opts.now)));
+        event.insert("actor".into(), Value::String(MERGE_ACTOR.into()));
+        self.events.push(event);
+        let key = format!("{} {key_name}", self.scope_text(&scope));
+        self.note(table, key, action, detail);
+        Ok(Step::Skip)
+    }
+
+    /// A one-row-per-project (or per-server) table: the newer row wins as a whole.
+    async fn newer_wins(
+        &mut self,
+        db: &mut dyn MergeDb,
+        table: &'static str,
+        spec: &'static Exported,
+        by: &[(&'static str, Col)],
+        row: &ArchiveRow,
+        key: String,
+    ) -> StoreResult<Step> {
+        let cols: &[(&str, Col)] = &[("updated_at", Col::Ts)];
+        let Some(found) = db.find(table, cols, by, row, false, "").await? else {
+            return Ok(Step::Insert);
+        };
+        let newer = match (
+            field_ts(row, table, "updated_at")?,
+            field_ts(&found, table, "updated_at")?,
+        ) {
+            (Some(a), Some(b)) => a > b,
+            _ => false,
+        };
+        if newer {
+            let set: Vec<(&'static str, Col)> = spec
+                .columns
+                .iter()
+                .filter(|(c, _)| !by.iter().any(|(k, _)| k == c))
+                .copied()
+                .collect();
+            db.update(table, &set, by, row).await?;
+            self.note(
+                table,
+                key,
+                MergeAction::TookSource,
+                "the source's newer settings replace the target's".into(),
+            );
+        } else {
+            self.note(
+                table,
+                key,
+                MergeAction::KeptTarget,
+                "the target's newer settings are kept".into(),
+            );
+        }
+        Ok(Step::Skip)
+    }
+
+    /// A PR already linked on the target (same repo and number, or same URL) stays with the
+    /// target's task; the source task imports without its link.
+    async fn task_pr(&mut self, db: &mut dyn MergeDb, row: &ArchiveRow) -> StoreResult<Step> {
+        let table = "task_prs";
+        let cols: &[(&str, Col)] = &[("task_id", Col::Uuid)];
+        let mut found = None;
+        if field_str(row, table, "repo")?.is_some() && field_i64(row, table, "number")?.is_some() {
+            let by: &[(&str, Col)] = &[("repo", Col::Text), ("number", Col::Int)];
+            found = db.find(table, cols, by, row, false, "").await?;
+        }
+        if found.is_none() && field_str(row, table, "url")?.is_some() {
+            let by: &[(&str, Col)] = &[("url", Col::Text)];
+            found = db.find(table, cols, by, row, false, "").await?;
+        }
+        let Some(found) = found else {
+            return Ok(Step::Insert);
+        };
+        let key = s(row, "url").unwrap_or("").to_string();
+        let detail = format!(
+            "already linked to the target's task {}; the source task {} imports without it",
+            s(&found, "task_id").unwrap_or(""),
+            s(row, "task_id").unwrap_or("")
+        );
+        self.note(table, key, MergeAction::KeptTarget, detail);
+        Ok(Step::Skip)
+    }
+
+    /// The rows the merge adds (its `setting_events` decisions, numbered after every other
+    /// event) and the report so far; the backend fills in `imported` and `added`.
+    pub fn finish(self) -> (Vec<ArchiveRow>, MergeReport) {
+        let mut events = self.events;
+        for (i, e) in events.iter_mut().enumerate() {
+            e.insert(
+                "seq".into(),
+                Value::from(self.max_setting_seq + 1 + i as i64),
+            );
+        }
+        let report = MergeReport {
+            dry_run: self.opts.dry_run,
+            imported: BTreeMap::new(),
+            matched: self.matched,
+            added: BTreeMap::new(),
+            message_seq_offset: self.message_offset,
+            setting_seq_offset: self.setting_offset,
+            notes: self.notes,
+            notes_truncated: self.notes_truncated,
+        };
+        (events, report)
+    }
+}

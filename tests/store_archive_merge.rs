@@ -1,0 +1,864 @@
+//! `axl move --merge` at store level: an archive imported into a target that already holds
+//! data. One test per conflict class (project key and alias, agent, host alias, token hash,
+//! seq shift with cursors, settings newer-wins both ways, unmatched rows with remapped
+//! references, usage), plus rollback on failure and a dry run that writes nothing. Each runs
+//! with the target on SQLite and on Postgres; the source is always a SQLite store seeded with
+//! raw SQL and exported, so the archive is exactly what `axl move` sends.
+
+#[allow(unused_macros)]
+#[macro_use]
+mod common;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use axle::store::archive::{
+    ArchiveRow, ArchiveSink, ArchiveSnapshot, ArchiveSource, ImportOutcome, ImportPlan,
+    MergeAction, MergeOptions, MergeReport,
+};
+use axle::store::{Store, StoreError, StoreResult};
+use common::RawDb;
+use serde_json::{Value, json};
+use time::macros::datetime;
+
+// ---------------------------------------------------------------- harness
+
+#[derive(Default)]
+struct VecSink {
+    snapshot: Option<ArchiveSnapshot>,
+    rows: Vec<(String, ArchiveRow)>,
+}
+
+#[async_trait]
+impl ArchiveSink for VecSink {
+    async fn begin(&mut self, snapshot: &ArchiveSnapshot) -> StoreResult<()> {
+        self.snapshot = Some(snapshot.clone());
+        Ok(())
+    }
+    async fn row(&mut self, table: &'static str, row: ArchiveRow) -> StoreResult<()> {
+        self.rows.push((table.to_string(), row));
+        Ok(())
+    }
+}
+
+struct VecSource(std::vec::IntoIter<(String, ArchiveRow)>);
+
+#[async_trait]
+impl ArchiveSource for VecSource {
+    async fn next_row(&mut self) -> StoreResult<Option<(String, ArchiveRow)>> {
+        Ok(self.0.next())
+    }
+}
+
+/// A SQLite source store, seeded by `seed`, exported.
+async fn archive_of(seed: &[String]) -> VecSink {
+    let (store, file) = common::sqlite_store().await;
+    let raw = RawDb::sqlite(&file).await;
+    for s in seed {
+        raw.execute(s).await;
+    }
+    let mut sink = VecSink::default();
+    store.archive_export(&mut sink).await.expect("export");
+    raw.close().await;
+    drop(store);
+    drop(file);
+    sink
+}
+
+const NOW: time::OffsetDateTime = datetime!(2026-11-29 12:00 UTC);
+
+fn merge_plan(archive: &VecSink, dry_run: bool) -> ImportPlan {
+    ImportPlan {
+        outbox_seq: archive.snapshot.as_ref().map_or(0, |s| s.outbox_seq),
+        require_empty: false,
+        merge: Some(MergeOptions { dry_run, now: NOW }),
+    }
+}
+
+async fn try_merge(dst: &dyn Store, archive: &VecSink, dry_run: bool) -> StoreResult<MergeReport> {
+    let outcome = dst
+        .archive_import(
+            &merge_plan(archive, dry_run),
+            &mut VecSource(archive.rows.clone().into_iter()),
+        )
+        .await?;
+    match outcome {
+        ImportOutcome::Merged(report) => Ok(report),
+        other => panic!("a merge must report as merged: {other:?}"),
+    }
+}
+
+async fn merge(dst: &dyn Store, archive: &VecSink) -> MergeReport {
+    let report = try_merge(dst, archive, false).await.expect("merge");
+    assert!(!report.dry_run);
+    // Every archive row was either inserted or matched.
+    let counts = &archive.snapshot.as_ref().unwrap().counts;
+    for (table, sent) in counts {
+        let got = report.imported.get(table).copied().unwrap_or(0)
+            + report.matched.get(table).copied().unwrap_or(0);
+        assert_eq!(
+            got, *sent,
+            "{table}: imported + matched must equal the archive's count"
+        );
+    }
+    report
+}
+
+/// The rows of `table` on `store`, as archive records.
+async fn rows(store: &dyn Store, table: &str) -> Vec<ArchiveRow> {
+    let mut sink = VecSink::default();
+    store.archive_export(&mut sink).await.expect("export");
+    sink.rows
+        .into_iter()
+        .filter(|(t, _)| t == table)
+        .map(|(_, r)| r)
+        .collect()
+}
+
+/// The one row of `table` where `col` is `value`.
+async fn row(store: &dyn Store, table: &str, col: &str, value: &str) -> ArchiveRow {
+    let found: Vec<ArchiveRow> = rows(store, table)
+        .await
+        .into_iter()
+        .filter(|r| r.get(col).and_then(Value::as_str) == Some(value))
+        .collect();
+    assert_eq!(found.len(), 1, "{table} where {col} = {value}: {found:?}");
+    found.into_iter().next().unwrap()
+}
+
+fn s<'a>(r: &'a ArchiveRow, col: &str) -> Option<&'a str> {
+    r.get(col).and_then(Value::as_str)
+}
+
+fn note<'a>(report: &'a MergeReport, table: &str) -> Vec<&'a axle::store::archive::MergeNote> {
+    report.notes.iter().filter(|n| n.table == table).collect()
+}
+
+// ---------------------------------------------------------------- rows as SQL
+
+fn at(min: u32) -> String {
+    format!("'2026-11-27T09:{min:02}:00.000000Z'")
+}
+
+fn project(id: &str, key: &str, min: u32) -> String {
+    format!(
+        "INSERT INTO projects (id, key, display_name, created_at) VALUES ('{id}', '{key}', \
+         '{key}', {})",
+        at(min)
+    )
+}
+
+fn alias(id: &str, key: &str, project: &str) -> String {
+    format!(
+        "INSERT INTO project_aliases (id, key, project_id, created_at) VALUES ('{id}', '{key}', \
+         '{project}', {})",
+        at(1)
+    )
+}
+
+fn agent(id: &str, project: Option<&str>, host: &str, harness: &str) -> String {
+    let p = project.map_or("NULL".to_string(), |p| format!("'{p}'"));
+    format!(
+        "INSERT INTO agents (id, project_id, host, harness, created_at) VALUES ('{id}', {p}, \
+         '{host}', '{harness}', {})",
+        at(1)
+    )
+}
+
+fn token(id: &str, label: &str, hash: &str) -> String {
+    format!(
+        "INSERT INTO tokens (id, label, hash, created_at) VALUES ('{id}', '{label}', '{hash}', \
+         {})",
+        at(0)
+    )
+}
+
+fn session(id: &str, agent: &str, token: &str) -> String {
+    format!(
+        "INSERT INTO sessions (id, agent_id, token_id, started_at, last_heartbeat_at, \
+         last_tool_call_at) VALUES ('{id}', '{agent}', '{token}', {}, {}, {})",
+        at(2),
+        at(2),
+        at(2)
+    )
+}
+
+fn message(id: &str, project: &str, body: &str) -> String {
+    format!(
+        "INSERT INTO messages (id, project_id, to_kind, to_id, body, importance, created_at, \
+         kind) VALUES ('{id}', '{project}', 'project', '{project}', '{body}', 'normal', {}, \
+         'message')",
+        at(3)
+    )
+}
+
+fn cursor(agent: &str, project: &str, acked: i64) -> String {
+    format!(
+        "INSERT INTO agent_cursors (agent_id, project_id, acked_seq, updated_at) VALUES \
+         ('{agent}', '{project}', {acked}, {})",
+        at(4)
+    )
+}
+
+fn setting(scope: &str, key: &str, value: &str, min: u32) -> String {
+    format!(
+        "INSERT INTO settings (scope, key, value, updated_at, updated_by) VALUES ('{scope}', \
+         '{key}', '{value}', {}, 'human')",
+        at(min)
+    )
+}
+
+fn setting_event(scope: &str, key: &str, value: &str, min: u32) -> String {
+    format!(
+        "INSERT INTO setting_events (scope, key, value, previous, at, actor) VALUES \
+         ('{scope}', '{key}', '{value}', NULL, {}, 'human')",
+        at(min)
+    )
+}
+
+fn task(id: &str, project: &str, chain: &str) -> String {
+    format!(
+        "INSERT INTO tasks (id, project_id, title, status, created_at, updated_at, \
+         request_depth, request_chain) VALUES ('{id}', '{project}', 'T', 'open', {}, {}, 0, \
+         '{chain}')",
+        at(5),
+        at(5)
+    )
+}
+
+fn usage(id: &str, dedupe: &str, session: &str, agent: &str, token: &str) -> String {
+    format!(
+        "INSERT INTO usage_records (id, harness, dedupe_key, session_id, agent_id, project_id, \
+         token_id, model, input_tokens, output_tokens, cache_write_5m_tokens, \
+         cache_write_1h_tokens, cache_read_tokens, reasoning_tokens, billing, parser, \
+         occurred_at, received_at) VALUES ('{id}', 'claude-code', '{dedupe}', '{session}', \
+         '{agent}', NULL, '{token}', 'm', 1, 2, 0, 0, 0, 0, 'api', 'p/1', {}, {})",
+        at(6),
+        at(6)
+    )
+}
+
+fn alloc(usage: &str, task: Option<&str>, parts: i64) -> String {
+    let t = task.map_or("NULL".to_string(), |t| format!("'{t}'"));
+    format!(
+        "INSERT INTO usage_allocations (usage_id, task_id, parts) VALUES ('{usage}', {t}, {parts})"
+    )
+}
+
+async fn seed(raw: &RawDb, stmts: &[String]) {
+    for s in stmts {
+        raw.execute(s).await;
+    }
+}
+
+// Ids: `1…` the source's, `2…` the target's.
+const SP: &str = "01900000-0000-7000-8000-000000001001";
+const SP2: &str = "01900000-0000-7000-8000-000000001002";
+const SP3: &str = "01900000-0000-7000-8000-000000001003";
+const TP: &str = "01900000-0000-7000-8000-000000002001";
+const TP2: &str = "01900000-0000-7000-8000-000000002002";
+const SA: &str = "01900000-0000-7000-8000-000000001101";
+const SA2: &str = "01900000-0000-7000-8000-000000001102";
+const SA3: &str = "01900000-0000-7000-8000-000000001103";
+const TA: &str = "01900000-0000-7000-8000-000000002101";
+const TA2: &str = "01900000-0000-7000-8000-000000002102";
+const STK: &str = "01900000-0000-7000-8000-000000001201";
+const STK2: &str = "01900000-0000-7000-8000-000000001202";
+const TTK: &str = "01900000-0000-7000-8000-000000002201";
+const SS: &str = "01900000-0000-7000-8000-000000001301";
+const TS: &str = "01900000-0000-7000-8000-000000002301";
+const SK: &str = "01900000-0000-7000-8000-000000001401";
+const SK2: &str = "01900000-0000-7000-8000-000000001402";
+
+// ---------------------------------------------------------------- project key
+
+store_matrix_raw!(
+    project_key_and_alias_fold,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        seed(
+            &raw,
+            &[
+                project(TP, "github.com/acme/web", 0),
+                // Renamed on the target: its old key resolves through an alias.
+                project(TP2, "github.com/acme/new", 0),
+                alias(
+                    "01900000-0000-7000-8000-000000002901",
+                    "github.com/acme/old",
+                    TP2,
+                ),
+            ],
+        )
+        .await;
+        let archive = archive_of(&[
+            project(SP, "github.com/acme/web", 5),
+            project(SP2, "github.com/acme/old", 5),
+            project(SP3, "github.com/acme/fresh", 5),
+            task(SK, SP, "[]"),
+            task(SK2, SP2, "[]"),
+        ])
+        .await;
+        let report = merge(&*dst, &archive).await;
+        assert_eq!(report.matched["projects"], 2);
+        assert_eq!(report.imported["projects"], 1);
+        let projects = rows(&*dst, "projects").await;
+        assert_eq!(projects.len(), 3, "{projects:?}");
+        // The unmatched project kept its own id.
+        assert_eq!(
+            s(
+                &row(&*dst, "projects", "key", "github.com/acme/fresh").await,
+                "id"
+            ),
+            Some(SP3)
+        );
+        // Tasks point at the target's projects.
+        assert_eq!(
+            s(&row(&*dst, "tasks", "id", SK).await, "project_id"),
+            Some(TP)
+        );
+        assert_eq!(
+            s(&row(&*dst, "tasks", "id", SK2).await, "project_id"),
+            Some(TP2)
+        );
+        let notes = note(&report, "projects");
+        assert!(
+            notes.iter().any(|n| n.key == "github.com/acme/web"
+                && n.action == MergeAction::Matched
+                && n.detail.contains(TP)),
+            "{notes:?}"
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.key == "github.com/acme/old" && n.detail.contains(TP2))
+        );
+    }
+);
+
+// ---------------------------------------------------------------- agent
+
+store_matrix_raw!(
+    agents_fold_on_project_host_and_harness,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        seed(
+            &raw,
+            &[
+                project(TP, "github.com/acme/web", 0),
+                token(TTK, "target", "hash-t"),
+                agent(TA, Some(TP), "mac", "claude-code"),
+                // A project-less agent is an identity too: NULL matches NULL.
+                agent(TA2, None, "linux", "codex"),
+                session(TS, TA, TTK),
+            ],
+        )
+        .await;
+        let archive = archive_of(&[
+            project(SP, "github.com/acme/web", 5),
+            token(STK, "source", "hash-s"),
+            agent(SA, Some(SP), "mac", "claude-code"),
+            agent(SA2, None, "linux", "codex"),
+            // Another harness on the same machine is another agent.
+            agent(SA3, Some(SP), "mac", "codex"),
+            session(SS, SA, STK),
+        ])
+        .await;
+        let report = merge(&*dst, &archive).await;
+        assert_eq!(report.matched["agents"], 2);
+        assert_eq!(report.imported["agents"], 1);
+        assert_eq!(rows(&*dst, "agents").await.len(), 3);
+        let sess = row(&*dst, "sessions", "id", SS).await;
+        assert_eq!(s(&sess, "agent_id"), Some(TA));
+        assert_eq!(
+            s(&row(&*dst, "agents", "id", SA3).await, "project_id"),
+            Some(TP)
+        );
+        let notes = note(&report, "agents");
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.key == "mac/claude-code in github.com/acme/web" && n.detail.contains(TA)),
+            "{notes:?}"
+        );
+    }
+);
+
+// ---------------------------------------------------------------- token and host alias
+
+store_matrix_raw!(
+    tokens_fold_on_hash_and_host_aliases_keep_the_targets,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        seed(
+            &raw,
+            &[
+                token(TTK, "mac (target)", "hash-mac"),
+                format!(
+                    "INSERT INTO host_aliases (token_id, host, to_host, created_at) VALUES \
+                     ('{TTK}', 'Mac', 'macbook', {})",
+                    at(1)
+                ),
+            ],
+        )
+        .await;
+        let archive = archive_of(&[
+            token(STK, "mac (source)", "hash-mac"),
+            token(STK2, "laptop", "hash-laptop"),
+            format!(
+                "INSERT INTO host_aliases (token_id, host, to_host, created_at) VALUES \
+                 ('{STK}', 'Mac', 'mac', {}), ('{STK}', 'MAC', 'mac', {})",
+                at(2),
+                at(2)
+            ),
+            project(SP, "github.com/acme/web", 5),
+            agent(SA, Some(SP), "mac", "claude-code"),
+            session(SS, SA, STK),
+        ])
+        .await;
+        let report = merge(&*dst, &archive).await;
+        assert_eq!(report.matched["tokens"], 1);
+        assert_eq!(report.imported["tokens"], 1);
+        // The target's row is kept as it is.
+        let tok = row(&*dst, "tokens", "hash", "hash-mac").await;
+        assert_eq!(s(&tok, "id"), Some(TTK));
+        assert_eq!(s(&tok, "label"), Some("mac (target)"));
+        assert_eq!(
+            s(&row(&*dst, "sessions", "id", SS).await, "token_id"),
+            Some(TTK)
+        );
+        // The clashing alias keeps the target's name; the other one moves under its token.
+        assert_eq!(report.matched["host_aliases"], 1);
+        assert_eq!(
+            s(&row(&*dst, "host_aliases", "host", "Mac").await, "to_host"),
+            Some("macbook")
+        );
+        assert_eq!(
+            s(&row(&*dst, "host_aliases", "host", "MAC").await, "token_id"),
+            Some(TTK)
+        );
+        assert!(
+            note(&report, "tokens")
+                .iter()
+                .any(|n| n.key == "mac (source)")
+        );
+        assert!(
+            note(&report, "host_aliases")
+                .iter()
+                .any(|n| n.action == MergeAction::KeptTarget),
+            "{:?}",
+            report.notes
+        );
+    }
+);
+
+// ---------------------------------------------------------------- seqs and cursors
+
+store_matrix_raw!(
+    seq_shift_and_cursors,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        seed(
+            &raw,
+            &[
+                project(TP, "github.com/acme/web", 0),
+                agent(TA, Some(TP), "mac", "claude-code"),
+                agent(TA2, Some(TP), "linux", "codex"),
+                message("01900000-0000-7000-8000-000000002501", TP, "t1"),
+                message("01900000-0000-7000-8000-000000002502", TP, "t2"),
+                cursor(TA, TP, 1),
+                cursor(TA2, TP, 50),
+                setting_event("user", "x", "1", 1),
+            ],
+        )
+        .await;
+        let archive = archive_of(&[
+            project(SP, "github.com/acme/web", 5),
+            agent(SA, Some(SP), "mac", "claude-code"),
+            agent(SA2, Some(SP), "linux", "codex"),
+            agent(SA3, Some(SP), "mac", "codex"),
+            message("01900000-0000-7000-8000-000000001501", SP, "s1"),
+            message("01900000-0000-7000-8000-000000001502", SP, "s2"),
+            message("01900000-0000-7000-8000-000000001503", SP, "s3"),
+            // Shared agents: the source's cursor (2, shifted to 4) beats the target's 1; the
+            // target's 50 beats the source's 1 (shifted to 3). A source-only agent's moves.
+            cursor(SA, SP, 2),
+            cursor(SA2, SP, 1),
+            cursor(SA3, SP, 3),
+            setting_event("user", "y", "1", 2),
+            setting_event("user", "y", "2", 3),
+        ])
+        .await;
+        let report = merge(&*dst, &archive).await;
+        assert_eq!(report.message_seq_offset, 2);
+        assert_eq!(report.setting_seq_offset, 1);
+        let mut seqs: Vec<(i64, String)> = rows(&*dst, "messages")
+            .await
+            .iter()
+            .map(|r| {
+                (
+                    r["seq"].as_i64().unwrap(),
+                    s(r, "body").unwrap().to_string(),
+                )
+            })
+            .collect();
+        seqs.sort();
+        let want: Vec<(i64, String)> = [(1, "t1"), (2, "t2"), (3, "s1"), (4, "s2"), (5, "s3")]
+            .iter()
+            .map(|(n, b)| (*n, b.to_string()))
+            .collect();
+        assert_eq!(seqs, want);
+        let acked = |agent: &'static str| {
+            let dst = dst.clone();
+            async move {
+                row(&*dst, "agent_cursors", "agent_id", agent).await["acked_seq"]
+                    .as_i64()
+                    .unwrap()
+            }
+        };
+        assert_eq!(acked(TA).await, 4);
+        assert_eq!(acked(TA2).await, 50);
+        assert_eq!(acked(SA3).await, 5);
+        assert_eq!(rows(&*dst, "agent_cursors").await.len(), 3);
+        assert_eq!(report.matched["agent_cursors"], 2);
+        // Counters moved past the new maximum.
+        raw.execute(&message(
+            "01900000-0000-7000-8000-000000002503",
+            TP,
+            "after",
+        ))
+        .await;
+        assert_eq!(
+            raw.count("SELECT seq FROM messages WHERE id = '01900000-0000-7000-8000-000000002503'")
+                .await,
+            6
+        );
+        let mut events: Vec<i64> = rows(&*dst, "setting_events")
+            .await
+            .iter()
+            .map(|r| r["seq"].as_i64().unwrap())
+            .collect();
+        events.sort();
+        assert_eq!(events, vec![1, 2, 3]);
+        raw.execute(&setting_event("user", "z", "1", 9)).await;
+        assert_eq!(raw.count("SELECT MAX(seq) FROM setting_events").await, 4);
+    }
+);
+
+// ---------------------------------------------------------------- settings
+
+store_matrix_raw!(
+    settings_newer_wins_both_ways,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        seed(
+            &raw,
+            &[
+                project(TP, "github.com/acme/web", 0),
+                setting("user", "a", "1", 10),
+                setting("user", "b", "1", 30),
+                setting("user", "d", "5", 10),
+                setting(TP, "p", "true", 10),
+            ],
+        )
+        .await;
+        let archive = archive_of(&[
+            project(SP, "github.com/acme/web", 5),
+            setting("user", "a", "2", 20), // newer: the source's wins
+            setting("user", "b", "2", 20), // older: the target's is kept
+            setting("user", "c", "3", 20), // only on the source
+            setting("user", "d", "5", 40), // same value: nothing to record
+            setting(SP, "p", "false", 20), // a project scope, remapped, newer
+        ])
+        .await;
+        let report = merge(&*dst, &archive).await;
+        let value = |key: &'static str| {
+            let dst = dst.clone();
+            async move { row(&*dst, "settings", "key", key).await["value"].clone() }
+        };
+        assert_eq!(value("a").await, json!(2));
+        assert_eq!(value("b").await, json!(1));
+        assert_eq!(value("c").await, json!(3));
+        assert_eq!(value("d").await, json!(5));
+        let p = row(&*dst, "settings", "key", "p").await;
+        assert_eq!(s(&p, "scope"), Some(TP));
+        assert_eq!(p["value"], json!(false));
+        assert_eq!(rows(&*dst, "settings").await.len(), 5);
+        assert_eq!(report.matched["settings"], 4);
+        assert_eq!(report.imported["settings"], 1);
+        // One recorded decision per differing value, newest last.
+        let events: Vec<ArchiveRow> = rows(&*dst, "setting_events")
+            .await
+            .into_iter()
+            .filter(|r| s(r, "actor") == Some("axl move --merge"))
+            .collect();
+        assert_eq!(report.added["setting_events"], 3);
+        assert_eq!(events.len(), 3, "{events:?}");
+        let ev = |key: &str| events.iter().find(|r| s(r, "key") == Some(key)).unwrap();
+        assert_eq!(
+            (ev("a")["value"].clone(), ev("a")["previous"].clone()),
+            (json!(2), json!(1))
+        );
+        assert_eq!(
+            (ev("b")["value"].clone(), ev("b")["previous"].clone()),
+            (json!(1), json!(2))
+        );
+        assert_eq!(s(ev("p"), "scope"), Some(TP));
+        assert_eq!(s(ev("a"), "at"), Some("2026-11-29T12:00:00.000000Z"));
+        let notes = note(&report, "settings");
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.key == "user a" && n.action == MergeAction::TookSource)
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.key == "user b" && n.action == MergeAction::KeptTarget)
+        );
+    }
+);
+
+// ---------------------------------------------------------------- remapped references
+
+store_matrix_raw!(
+    unmatched_rows_import_with_remapped_refs,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        seed(
+            &raw,
+            &[
+                project(TP, "github.com/acme/web", 0),
+                format!(
+                    "INSERT INTO project_wake_settings (project_id, headless_enabled, \
+                     headless_harness, max_concurrent_runs, daily_run_cap, max_run_minutes, \
+                     max_budget_usd, updated_at) VALUES ('{TP}', FALSE, 'codex', 1, 1, 10, 1.0, \
+                     {})",
+                    at(1)
+                ),
+            ],
+        )
+        .await;
+        let archive = archive_of(&[
+            project(SP, "github.com/acme/web", 5),
+            project(SP2, "github.com/acme/api", 5),
+            // A project folded into the one that matches: its reference is set last.
+            format!("UPDATE projects SET merged_into = '{SP}' WHERE id = '{SP2}'"),
+            task(SK, SP2, &format!("[\"{SP}\",\"{SP2}\"]")),
+            format!("INSERT INTO task_projects (task_id, project_id) VALUES ('{SK}', '{SP}')"),
+            format!(
+                "INSERT INTO runners (id, host, harnesses, projects, paused, can_deliver, \
+                 last_seen_at, created_at) VALUES ('01900000-0000-7000-8000-000000001601', \
+                 'linux', '[\"codex\"]', '[\"{SP}\"]', FALSE, TRUE, {}, {})",
+                at(1),
+                at(1)
+            ),
+            format!(
+                "INSERT INTO project_wake_settings (project_id, headless_enabled, \
+                 headless_harness, max_concurrent_runs, daily_run_cap, max_run_minutes, \
+                 max_budget_usd, updated_at) VALUES ('{SP}', TRUE, 'claude-code', 3, 9, 30, \
+                 2.5, {})",
+                at(8)
+            ),
+        ])
+        .await;
+        let report = merge(&*dst, &archive).await;
+        assert_eq!(report.imported["projects"], 1);
+        let api = row(&*dst, "projects", "id", SP2).await;
+        assert_eq!(s(&api, "merged_into"), Some(TP));
+        let t = row(&*dst, "tasks", "id", SK).await;
+        assert_eq!(s(&t, "project_id"), Some(SP2));
+        assert_eq!(t["request_chain"], json!([TP, SP2]));
+        assert_eq!(
+            s(
+                &row(&*dst, "task_projects", "task_id", SK).await,
+                "project_id"
+            ),
+            Some(TP)
+        );
+        let runner = row(&*dst, "runners", "host", "linux").await;
+        assert_eq!(runner["projects"], json!([TP]));
+        // Per-project settings: the newer row wins as a whole.
+        let wake = row(&*dst, "project_wake_settings", "project_id", TP).await;
+        assert_eq!(wake["headless_enabled"], json!(true));
+        assert_eq!(s(&wake, "headless_harness"), Some("claude-code"));
+        assert_eq!(wake["max_concurrent_runs"], json!(3));
+        assert_eq!(rows(&*dst, "project_wake_settings").await.len(), 1);
+        assert!(
+            note(&report, "project_wake_settings")
+                .iter()
+                .any(|n| n.action == MergeAction::TookSource)
+        );
+    }
+);
+
+// ---------------------------------------------------------------- usage
+
+store_matrix_raw!(
+    usage_records_fold_on_dedupe_key,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        let tu = "01900000-0000-7000-8000-000000002701";
+        seed(
+            &raw,
+            &[
+                project(TP, "github.com/acme/web", 0),
+                token(TTK, "t", "hash-t"),
+                agent(TA, Some(TP), "mac", "claude-code"),
+                session(TS, TA, TTK),
+                usage(tu, "req-1", TS, TA, TTK),
+                alloc(tu, None, 1),
+            ],
+        )
+        .await;
+        let (su1, su2) = (
+            "01900000-0000-7000-8000-000000001701",
+            "01900000-0000-7000-8000-000000001702",
+        );
+        let archive = archive_of(&[
+            project(SP, "github.com/acme/web", 5),
+            token(STK, "s", "hash-s"),
+            agent(SA, Some(SP), "mac", "claude-code"),
+            session(SS, SA, STK),
+            task(SK, SP, "[]"),
+            usage(su1, "req-1", SS, SA, STK),
+            usage(su2, "req-2", SS, SA, STK),
+            alloc(su1, Some(SK), 1),
+            alloc(su1, None, 1),
+            alloc(su2, Some(SK), 2),
+        ])
+        .await;
+        let report = merge(&*dst, &archive).await;
+        assert_eq!(report.matched["usage_records"], 1);
+        assert_eq!(report.imported["usage_records"], 1);
+        assert_eq!(report.matched["usage_allocations"], 2);
+        assert_eq!(report.imported["usage_allocations"], 1);
+        assert_eq!(rows(&*dst, "usage_records").await.len(), 2);
+        let allocs = rows(&*dst, "usage_allocations").await;
+        assert_eq!(allocs.len(), 2, "{allocs:?}");
+        assert!(allocs.iter().all(|a| s(a, "usage_id") != Some(su1)));
+        let new = row(&*dst, "usage_records", "id", su2).await;
+        assert_eq!(s(&new, "session_id"), Some(SS));
+        assert_eq!(s(&new, "agent_id"), Some(TA));
+    }
+);
+
+// ---------------------------------------------------------------- failures
+
+store_matrix_raw!(
+    a_failing_row_rolls_back_the_whole_merge,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        seed(
+            &raw,
+            &[
+                project(TP, "github.com/acme/web", 0),
+                setting("user", "a", "1", 1),
+            ],
+        )
+        .await;
+        // The target already holds a copy of a source task under the same id, in another
+        // project: no natural key matches it, so it is a conflict.
+        raw.execute(&project(TP2, "github.com/acme/other", 0)).await;
+        raw.execute(&task(SK2, TP2, "[]")).await;
+        let archive = archive_of(&[
+            project(SP, "github.com/acme/web", 5),
+            project(SP3, "github.com/acme/fresh", 5),
+            setting("user", "a", "2", 9),
+            task(SK, SP, "[]"),
+            task(SK2, SP, "[]"),
+        ])
+        .await;
+        let before = dst.archive_counts().await.unwrap();
+        let err = try_merge(&*dst, &archive, false).await.unwrap_err();
+        assert!(
+            matches!(&err, StoreError::Archive(axle::store::archive::ArchiveFault::Conflict { table, .. }) if table == "tasks"),
+            "{err:?}"
+        );
+        assert_eq!(dst.archive_counts().await.unwrap(), before);
+        assert_eq!(row(&*dst, "settings", "key", "a").await["value"], json!(1));
+    }
+);
+
+store_matrix_raw!(
+    dry_run_writes_nothing,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        seed(
+            &raw,
+            &[
+                project(TP, "github.com/acme/web", 0),
+                agent(TA, Some(TP), "mac", "claude-code"),
+                message("01900000-0000-7000-8000-000000002501", TP, "t1"),
+                setting("user", "a", "1", 1),
+            ],
+        )
+        .await;
+        let archive = archive_of(&[
+            project(SP, "github.com/acme/web", 5),
+            project(SP3, "github.com/acme/fresh", 5),
+            agent(SA, Some(SP), "mac", "claude-code"),
+            message("01900000-0000-7000-8000-000000001501", SP, "s1"),
+            cursor(SA, SP, 1),
+            setting("user", "a", "2", 9),
+        ])
+        .await;
+        let before: BTreeMap<String, Vec<ArchiveRow>> = {
+            let mut sink = VecSink::default();
+            dst.archive_export(&mut sink).await.unwrap();
+            let mut m: BTreeMap<String, Vec<ArchiveRow>> = BTreeMap::new();
+            for (t, r) in sink.rows {
+                m.entry(t).or_default().push(r);
+            }
+            m
+        };
+        let preview = try_merge(&*dst, &archive, true).await.unwrap();
+        assert!(preview.dry_run);
+        let after: BTreeMap<String, Vec<ArchiveRow>> = {
+            let mut sink = VecSink::default();
+            dst.archive_export(&mut sink).await.unwrap();
+            let mut m: BTreeMap<String, Vec<ArchiveRow>> = BTreeMap::new();
+            for (t, r) in sink.rows {
+                m.entry(t).or_default().push(r);
+            }
+            m
+        };
+        assert_eq!(after, before, "a dry run must write nothing");
+        // The counters did not move either.
+        raw.execute(&message("01900000-0000-7000-8000-000000002502", TP, "t2"))
+            .await;
+        assert_eq!(
+            raw.count("SELECT seq FROM messages WHERE id = '01900000-0000-7000-8000-000000002502'")
+                .await,
+            2
+        );
+        // The real run reports what the preview did.
+        let mut real = merge(&*dst, &archive).await;
+        assert!(!real.dry_run);
+        real.dry_run = true;
+        // The target gained one message since the preview, so the offset differs by one.
+        assert_eq!(real.message_seq_offset, preview.message_seq_offset + 1);
+        real.message_seq_offset = preview.message_seq_offset;
+        assert_eq!(real, preview);
+        assert_eq!(preview.matched["projects"], 1);
+        assert_eq!(preview.imported["projects"], 1);
+        assert!(
+            note(&preview, "settings")
+                .iter()
+                .any(|n| n.action == MergeAction::TookSource)
+        );
+    }
+);
+
+// A merge into an empty target is a plain import with the same result.
+store_matrix_raw!(
+    merge_into_an_empty_target_imports_everything,
+    |dst: Arc<dyn Store>, _raw: RawDb| async move {
+        let archive = archive_of(&[
+            project(SP, "github.com/acme/web", 5),
+            agent(SA, Some(SP), "mac", "claude-code"),
+            message("01900000-0000-7000-8000-000000001501", SP, "s1"),
+            setting("user", "a", "2", 9),
+        ])
+        .await;
+        let report = merge(&*dst, &archive).await;
+        assert!(report.matched.values().all(|n| *n == 0), "{report:?}");
+        assert!(report.notes.is_empty());
+        assert_eq!(report.message_seq_offset, 0);
+        assert_eq!(
+            dst.archive_counts().await.unwrap(),
+            archive.snapshot.unwrap().counts
+        );
+    }
+);
