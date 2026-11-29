@@ -310,6 +310,9 @@ pub struct CardView {
     /// The task's furthest delivery stage and its project, for the PR chip.
     pub delivery_stage: Option<DeliveryStage>,
     pub project_id: ProjectId,
+    /// How many other live tasks in the project reserve paths overlapping this task's
+    /// declared ones (advisory file reservations); shown as the "overlaps N" chip.
+    pub overlaps: usize,
 }
 
 /// Characters of a blocked task's reason in a compact card's tooltip.
@@ -532,6 +535,20 @@ async fn card(labels: &mut Labels<'_>, ctx: CardCtx, task: &Task) -> StoreResult
         None => None,
     };
     let (aspect, label) = state_mark(task);
+    let overlaps = if held {
+        let live = labels
+            .store
+            .live_reservations(Some(task.project_id), ctx.now)
+            .await?;
+        let mine = crate::store::paths_of(task.id, &live);
+        if mine.is_empty() {
+            0
+        } else {
+            crate::store::overlaps_with(task.id, task.project_id, &mine, &live).len()
+        }
+    } else {
+        0
+    };
     Ok(CardView {
         id: task.id.to_string(),
         // A request's words are another agent's: shown defused, on one line, and cut.
@@ -564,6 +581,7 @@ async fn card(labels: &mut Labels<'_>, ctx: CardCtx, task: &Task) -> StoreResult
         badge: badge(labels.store, ctx.now, task).await?,
         delivery_stage: task.delivery_stage,
         project_id: task.project_id,
+        overlaps,
     })
 }
 
