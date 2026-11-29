@@ -83,7 +83,9 @@ alongside the event's own requests, inside the same budget, every error dropped.
   inserts a second delegation for a known subagent; only without a match does it fall back to
   the newest open dispatch with the same description (no `tool_use_id`). With a
   `tool_use_id`, the call's row wins and takes the subagent id from any row SubagentStart
-  guessed wrong.
+  guessed wrong, with that subagent's done state: the guessed row goes back to `active`
+  (no `finished_at`, its own call id kept) and the call's row becomes done at the time the
+  subagent stopped.
 - **One subagent id, one delegation.** A unique index on `(session_id, harness_agent_id)`
   (where set) makes a double attach impossible. Writes that set a subagent id are serialised
   per session: SQLite by its write lock, Postgres by a transaction advisory lock keyed on the

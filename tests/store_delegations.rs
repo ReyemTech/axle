@@ -628,3 +628,66 @@ store_matrix!(
         assert_eq!(env.of_session(&a).await.len(), 3);
     }
 );
+
+store_matrix!(
+    a_corrected_guess_moves_the_done_state_with_the_subagent_id,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac").await;
+        // Two foreground dispatches of the same type; their subagents start out of order, so
+        // SubagentStart gives the second one's id (ag-2) to the first row, and ag-1 to the
+        // second.
+        let first = env.dispatch(&a, Some("c1"), "one", None, None).await;
+        let second = env.dispatch(&a, Some("c2"), "two", None, None).await;
+        let got = env.activity(&a, "ag-2", None, None, false).await.unwrap();
+        assert_eq!(got.id, first.id, "the guess");
+        let got = env.activity(&a, "ag-1", None, None, false).await.unwrap();
+        assert_eq!(got.id, second.id, "the guess");
+        // ag-2 finishes first: its SubagentStop closes the wrongly guessed first row.
+        env.clock.advance(Duration::seconds(30));
+        let stopped = env.activity(&a, "ag-2", None, None, true).await.unwrap();
+        assert_eq!(
+            (stopped.id, stopped.status),
+            (first.id, DelegationStatus::Done)
+        );
+        // Its foreground launch report (call c2, agentId ag-2) corrects the guess: the done
+        // state moves with the id, and the first row is open again for its own subagent.
+        env.clock.advance(Duration::seconds(1));
+        let launch = |agent| {
+            Some(DelegationLaunch {
+                harness_agent_id: Some(agent),
+                output_path: None,
+                completed: true,
+            })
+        };
+        let done = env
+            .dispatch(&a, Some("c2"), "two", None, launch("ag-2"))
+            .await;
+        assert_eq!(done.id, second.id);
+        assert_eq!(done.harness_agent_id.as_deref(), Some("ag-2"));
+        assert_eq!(done.status, DelegationStatus::Done);
+        assert_eq!(done.finished_at, Some(T0 + Duration::seconds(30)));
+        let rows = env.of_session(&a).await;
+        let one = rows.iter().find(|d| d.id == first.id).unwrap();
+        assert_eq!(one.status, DelegationStatus::Active);
+        assert_eq!(one.finished_at, None);
+        assert_eq!(one.harness_agent_id, None);
+        assert_eq!(one.call_id.as_deref(), Some("c1"), "its own pairing stays");
+        // ag-1 lost its wrong row to ag-2; its next event attaches it to the open first row.
+        let home = env
+            .activity(&a, "ag-1", None, Some("Read"), false)
+            .await
+            .unwrap();
+        assert_eq!(home.id, first.id);
+        let back = env
+            .dispatch(&a, Some("c1"), "one", None, launch("ag-1"))
+            .await;
+        assert_eq!(back.id, first.id);
+        assert_eq!(back.harness_agent_id.as_deref(), Some("ag-1"));
+        assert_eq!(back.status, DelegationStatus::Done);
+        let rows = env.of_session(&a).await;
+        let two = rows.iter().find(|d| d.id == second.id).unwrap();
+        assert_eq!(two.harness_agent_id.as_deref(), Some("ag-2"));
+        assert_eq!(two.status, DelegationStatus::Done);
+    }
+);

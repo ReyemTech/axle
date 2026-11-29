@@ -135,7 +135,9 @@ fn is_unique(e: &sqlx::Error) -> bool {
 
 /// Applies a launch report to an existing row (a `done` row stays done). The launch's
 /// subagent id is authoritative: another row of the session that SubagentStart attached it
-/// to gives it up first.
+/// to by guess gives it up first, with what that subagent did to it. A `done` it got from
+/// the subagent's SubagentStop goes back to `active` (its own subagent still runs) and moves,
+/// with its `finished_at`, to this row. Its call id stays.
 async fn apply_launch(
     c: &mut PgConnection,
     session: SessionId,
@@ -144,15 +146,40 @@ async fn apply_launch(
     now: OffsetDateTime,
 ) -> StoreResult<()> {
     if let Some(agent) = l.harness_agent_id {
-        sqlx::query(
-            "UPDATE delegations SET harness_agent_id = NULL
-              WHERE session_id = $1 AND harness_agent_id = $2 AND id <> $3",
+        let guessed = sqlx::query(
+            "SELECT id, status, finished_at FROM delegations
+              WHERE session_id = $1 AND harness_agent_id = $2 AND id <> $3 FOR UPDATE",
         )
         .bind(session.as_uuid())
         .bind(agent)
         .bind(id)
-        .execute(&mut *c)
+        .fetch_optional(&mut *c)
         .await?;
+        if let Some(g) = guessed {
+            let other: Uuid = g.try_get("id")?;
+            let status: String = g.try_get("status")?;
+            let finished: Option<OffsetDateTime> = g.try_get("finished_at")?;
+            sqlx::query(
+                "UPDATE delegations
+                    SET harness_agent_id = NULL, finished_at = NULL,
+                        status = CASE WHEN status = 'done' THEN 'active' ELSE status END
+                  WHERE id = $1",
+            )
+            .bind(other)
+            .execute(&mut *c)
+            .await?;
+            if status == "done" {
+                sqlx::query(
+                    "UPDATE delegations
+                        SET status = 'done', finished_at = COALESCE(finished_at, $1)
+                      WHERE id = $2",
+                )
+                .bind(finished)
+                .bind(id)
+                .execute(&mut *c)
+                .await?;
+            }
+        }
     }
     sqlx::query(
         "UPDATE delegations
