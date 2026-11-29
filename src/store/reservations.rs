@@ -87,7 +87,9 @@ fn normalize_one(raw: &str) -> Result<String, PathError> {
     if p.is_empty() {
         return Err(PathError("a path cannot be empty".into()));
     }
-    if p.chars().count() > MAX_PATH_LEN {
+    // A cheap guard before any work; the limit itself applies to the stored (normalised)
+    // glob below, which a leading `./` shortens and a trailing `/` lengthens.
+    if p.chars().count() > 4 * MAX_PATH_LEN {
         return refuse(&format!("longer than {MAX_PATH_LEN} characters"));
     }
     if p.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -115,6 +117,11 @@ fn normalize_one(raw: &str) -> Result<String, PathError> {
         segments.push("**");
     }
     let path = segments.join("/");
+    if path.chars().count() > MAX_PATH_LEN {
+        return refuse(&format!(
+            "longer than {MAX_PATH_LEN} characters once normalised"
+        ));
+    }
     if expand(&path).len() > MAX_ALTERNATIVES {
         return refuse(&format!(
             "expands to more than {MAX_ALTERNATIVES} alternatives"
@@ -423,6 +430,19 @@ mod tests {
         }
         let long = "a".repeat(MAX_PATH_LEN + 1);
         assert!(norm(&[&long]).is_err());
+        // The limit applies to the stored glob. Exactly at the limit is accepted.
+        let at = "a".repeat(MAX_PATH_LEN);
+        assert_eq!(norm(&[&at]).unwrap(), vec![at.clone()]);
+        // A trailing `/` becomes `/**`: 198 + 1 typed characters store as 201.
+        let dir = format!("{}/", "a".repeat(MAX_PATH_LEN - 2));
+        let err = norm(&[&dir]).unwrap_err();
+        assert!(err.0.contains("once normalised"), "{err}");
+        // `dir/` storing exactly at the limit is accepted (197 + `/**`).
+        let fits = format!("{}/", "a".repeat(MAX_PATH_LEN - 3));
+        assert_eq!(norm(&[&fits]).unwrap()[0].chars().count(), MAX_PATH_LEN);
+        // A leading `./` does not count: 202 typed, 200 stored.
+        let dotted = format!("./{}", "a".repeat(MAX_PATH_LEN));
+        assert_eq!(norm(&[&dotted]).unwrap(), vec![at]);
         let many: Vec<String> = (0..=MAX_PATHS).map(|i| format!("f{i}.rs")).collect();
         let err = normalize_paths(&many).unwrap_err();
         assert!(err.0.contains("at most 50"), "{err}");

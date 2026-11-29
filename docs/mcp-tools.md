@@ -632,7 +632,7 @@ it after a [compaction](harnesses/claude-code.md#resuming-after-compaction).
 `task_update` declares the files a task touches, so overlapping work shows up early.
 Reservations **warn, they never block**: nothing is refused because of an overlap.
 
-- **What is accepted:** at most 50 globs per task, each at most 200 characters, relative to
+- **What is accepted:** at most 50 globs per task, each at most 200 characters as stored (after the normalising below), relative to
   the repository root (no leading `/`, `~` or drive letter, no `..` segment, no backslash,
   whitespace or control character: use `?` or `*` for a space), compiling as a glob
   (`*`, `?`, `[...]`, `{a,b}` with at most 64 alternatives, `**` for any depth). A leading
@@ -678,7 +678,7 @@ overlap it, `overlaps` and an `overlap_note`. The other task's title is framed a
 `path "<p>": must be relative to the repository root, not absolute`,
 `` path "<p>": `..` segments are not allowed: … ``,
 `` path "<p>": contains whitespace or a control character; use `?` or `*` for a space ``,
-`` path "<p>": use `/` as the separator (no backslashes) ``, `path "<p>": longer than 200 characters`,
+`` path "<p>": use `/` as the separator (no backslashes) ``, `path "<p>": longer than 200 characters once normalised`,
 `path "<p>": expands to more than 64 alternatives`, `path "<p>": not a valid glob (…)`,
 `not the owner of this task`, `lease lost: another session now owns this task`.
 
