@@ -429,6 +429,12 @@ pub trait Store: Send + Sync {
         to: &str,
         now: OffsetDateTime,
     ) -> StoreResult<HostRename>;
+    /// The host a rename moved machine `token`'s `host` to, if any: a bridge started before
+    /// the rename still sends the old name.
+    async fn host_alias(&self, token: TokenId, host: &str) -> StoreResult<Option<String>>;
+    /// Records that the token with hash `new_hash` replaced `old` on the same machine (a
+    /// re-login that presented `old`). Only the first replacement is kept.
+    async fn replace_token(&self, old: TokenId, new_hash: &str) -> StoreResult<()>;
 
     // ---- tasks ----
 

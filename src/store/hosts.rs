@@ -25,6 +25,8 @@ pub struct HostUse {
     /// The name is one this token's machine was renamed away from: the old label still
     /// resolves to its agents, so another machine must not take it.
     pub renamed_from: bool,
+    /// For `renamed_from`: the host name the old label now resolves to.
+    pub renamed_to: Option<String>,
 }
 
 /// One agent a rename moved.
@@ -48,6 +50,23 @@ pub struct HostRename {
     pub local_projects: u32,
 }
 
+/// The live token `token` stands for: itself, or (a re-login on the same machine) the token
+/// that replaced it, followed to the end of the chain.
+pub fn machine_of(
+    token: TokenId,
+    replaced_by: &std::collections::HashMap<TokenId, TokenId>,
+) -> TokenId {
+    let mut at = token;
+    // A chain is at most as long as the map; anything longer is a cycle.
+    for _ in 0..=replaced_by.len() {
+        match replaced_by.get(&at) {
+            Some(next) if *next != at => at = *next,
+            _ => break,
+        }
+    }
+    at
+}
+
 /// The tokens other than `except` that use `host` (live sessions since `since`, or a name
 /// they were renamed away from), from `Store::host_uses`.
 pub fn host_taken_by(
@@ -58,6 +77,8 @@ pub fn host_taken_by(
 ) -> Vec<HostUse> {
     uses.iter()
         .filter(|u| u.host == host && Some(u.token) != except)
+        // A renamed-away name stays reserved while its redirect exists, even after the
+        // renamed machine's token is revoked: its old label still resolves to that agent.
         .filter(|u| u.renamed_from || u.last_seen >= since)
         .cloned()
         .collect()

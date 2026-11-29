@@ -12,11 +12,13 @@ use super::common::{BEGIN_WRITE, materialize_for, ts, uuid_of};
 /// The agent rows a rename starts from: live agents with a session of `token` (`?1`) whose
 /// host is not already `to` (`?2`), each with whether another live token's sessions on it
 /// overlap this token's (`shared`). Sequential tokens (a re-login on the same machine) do
-/// not overlap: the other token's last heartbeat is before this token's first session.
+/// not overlap: the other token's last heartbeat is before this token's first session; and a
+/// token this one replaced (`replaced_by`) is the same machine even while its bridges run.
 const RENAME_SOURCES: &str = "
     SELECT a.id, a.project_id, a.host, a.harness,
            EXISTS (SELECT 1 FROM sessions o JOIN tokens t ON t.id = o.token_id
                     WHERE o.agent_id = a.id AND o.token_id <> ?1 AND t.revoked_at IS NULL
+                      AND t.replaced_by IS NOT ?1
                       AND o.last_heartbeat_at >= (SELECT MIN(m.started_at) FROM sessions m
                                                    WHERE m.agent_id = a.id
                                                      AND m.token_id = ?1)) AS shared
@@ -127,7 +129,7 @@ impl SqliteStore {
     pub(super) async fn host_uses(&self, since: OffsetDateTime) -> StoreResult<Vec<HostUse>> {
         sqlx::query(
             "SELECT a.host AS host, s.token_id AS token_id,
-                    MAX(s.last_heartbeat_at) AS last_seen, 0 AS renamed
+                    MAX(s.last_heartbeat_at) AS last_seen, 0 AS renamed, NULL AS renamed_to
                FROM sessions s
                JOIN agents a ON a.id = s.agent_id
                JOIN tokens t ON t.id = s.token_id
@@ -136,13 +138,12 @@ impl SqliteStore {
               GROUP BY a.host, s.token_id
              UNION ALL
              SELECT f.host AS host, s.token_id AS token_id,
-                    MAX(s.last_heartbeat_at) AS last_seen, 1 AS renamed
+                    MAX(s.last_heartbeat_at) AS last_seen, 1 AS renamed, a.host AS renamed_to
                FROM agents f
                JOIN agents a ON a.id = f.merged_into
                JOIN sessions s ON s.agent_id = a.id
-               JOIN tokens t ON t.id = s.token_id
-              WHERE f.host <> a.host AND t.revoked_at IS NULL
-              GROUP BY f.host, s.token_id
+              WHERE f.host <> a.host
+              GROUP BY f.host, s.token_id, a.host
              ORDER BY host, last_seen DESC, token_id",
         )
         .bind(ts::enc(since))
@@ -155,6 +156,7 @@ impl SqliteStore {
                 token: uuid_of(row.try_get("token_id")?)?,
                 last_seen: ts::dec(row.try_get("last_seen")?)?,
                 renamed_from: row.try_get::<i64, _>("renamed")? == 1,
+                renamed_to: row.try_get("renamed_to")?,
             })
         })
         .collect()
@@ -177,10 +179,12 @@ impl SqliteStore {
             .await?;
         let mut out = HostRename::default();
         let mut folded_projects: Vec<(String, String)> = Vec::new();
+        let mut old_hosts: Vec<String> = Vec::new();
         for row in sources {
             let from: String = row.try_get("id")?;
             let project: Option<String> = row.try_get("project_id")?;
             let host: String = row.try_get("host")?;
+            old_hosts.push(host.clone());
             let harness: String = row.try_get("harness")?;
             let shared = row.try_get::<i64, _>("shared")? == 1;
             let target =
@@ -244,9 +248,71 @@ impl SqliteStore {
         for (project, old) in folded_projects {
             out.local_projects += move_local_project(&mut tx, &project, &old, to, now).await?;
         }
+        record_aliases(&mut tx, &token, &old_hosts, to, now).await?;
         tx.commit().await?;
         Ok(out)
     }
+
+    pub(super) async fn host_alias(
+        &self,
+        token: TokenId,
+        host: &str,
+    ) -> StoreResult<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT to_host FROM host_aliases WHERE token_id = ? AND host = ?")
+                .bind(token.to_string())
+                .bind(host)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    pub(super) async fn replace_token(&self, old: TokenId, new_hash: &str) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE tokens SET replaced_by = (SELECT n.id FROM tokens n WHERE n.hash = ?2)
+              WHERE id = ?1 AND replaced_by IS NULL
+                AND EXISTS (SELECT 1 FROM tokens n WHERE n.hash = ?2 AND n.id <> ?1)",
+        )
+        .bind(old.to_string())
+        .bind(new_hash)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+}
+
+/// After a rename, every old name of machine `token` (these, and earlier ones) maps to `to`;
+/// `to` itself is no alias (renaming back).
+async fn record_aliases(
+    c: &mut SqliteConnection,
+    token: &str,
+    old_hosts: &[String],
+    to: &str,
+    now: OffsetDateTime,
+) -> StoreResult<()> {
+    sqlx::query("UPDATE host_aliases SET to_host = ?2 WHERE token_id = ?1")
+        .bind(token)
+        .bind(to)
+        .execute(&mut *c)
+        .await?;
+    for host in old_hosts {
+        sqlx::query(
+            "INSERT INTO host_aliases (token_id, host, to_host, created_at) VALUES (?, ?, ?, ?)
+             ON CONFLICT (token_id, host) DO UPDATE SET to_host = excluded.to_host",
+        )
+        .bind(token)
+        .bind(host)
+        .bind(to)
+        .bind(ts::enc(now))
+        .execute(&mut *c)
+        .await?;
+    }
+    sqlx::query("DELETE FROM host_aliases WHERE token_id = ? AND host = ?")
+        .bind(token)
+        .bind(to)
+        .execute(&mut *c)
+        .await?;
+    Ok(())
 }
 
 /// The `projects` rows `move_local_project` moves (`?1` project, `?2` old host, `?3` new).

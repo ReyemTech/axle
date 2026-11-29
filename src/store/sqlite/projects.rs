@@ -400,11 +400,21 @@ impl SqliteStore {
         host: &str,
         folder: &str,
     ) -> StoreResult<Option<Project>> {
+        // The live local project of this (host, folder); else one an alias of this (host,
+        // folder) points at that is still local (its machine was renamed, see
+        // `rename_host`): an adoption's aliases point at a git project and do not count.
         sqlx::query(concat!(
             "SELECT ",
             project_cols!(),
             " FROM projects
-             WHERE local_host = ? AND local_folder = ? AND merged_into IS NULL"
+             WHERE id = COALESCE(
+                 (SELECT p.id FROM projects p
+                   WHERE p.local_host = ?1 AND p.local_folder = ?2 AND p.merged_into IS NULL),
+                 (SELECT a.project_id FROM project_aliases a
+                    JOIN projects p ON p.id = a.project_id
+                   WHERE a.local_host = ?1 AND a.local_folder = ?2
+                     AND p.merged_into IS NULL AND p.local_folder IS NOT NULL
+                   ORDER BY a.created_at DESC, a.id DESC LIMIT 1))"
         ))
         .bind(host)
         .bind(folder)

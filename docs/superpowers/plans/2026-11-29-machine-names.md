@@ -8,7 +8,7 @@
 
 **Architecture:**
 - One client resolver gives the machine's name: `AXL_HOST`, then `host` in `~/.axl/config.toml`, then the system host name.
-- The server treats a token as a machine. Which tokens report which host is derived from `sessions`, `agents` and `tokens`, so there is no new table.
+- The server treats a token as a machine. Which tokens report which host is derived from `sessions`, `agents` and `tokens`. A re-login's new token records the one it replaced (`tokens.replaced_by`), and a rename records the machine's old names (`host_aliases`).
 - A rename is the agent fold the project merge already uses (`merged_into`), run in one transaction per machine.
 - The CLI's owner approval reuses #41's owner grant, with a new `host-rename` purpose that opens only the rename route.
 
@@ -19,7 +19,7 @@
 ## Global Constraints
 
 - **Never change an agent's identity silently.** A config with no `host` resolves to the system host name, exactly as before. The better default is only a suggestion that install and login make and then save.
-- **No migration and no new table.** #41's `every_table_has_a_decision` needs no change.
+- **One migration** (`202611290555_machine_names`, same name in both dialects): `tokens.replaced_by` and `host_aliases`, both with export decisions in #41's `TABLES`, so `every_table_has_a_decision` passes. Both are seeded in the round-trip dataset.
 - **Guarded store writes.** The rename runs as one transaction:
   - SQLite takes `BEGIN IMMEDIATE`.
   - Postgres takes `MERGE_LOCK` exclusive, then `TASK_LOCK`, then rows.
@@ -180,6 +180,39 @@
 
 - [x] Commit: `docs: describe machine names, the clash check and axl host rename`.
 
+### Task 5: Review fixes (CI, Codex round 1)
+
+**Files:**
+- Create: `migrations/{sqlite,postgres}/202611290555_machine_names.sql`
+- Modify:
+  - `src/store/hosts.rs` (`renamed_to`, `machine_of`)
+  - `src/store/{sqlite,postgres}/hosts.rs` (`record_aliases`, `host_alias`, `replace_token`, reservation without the revoked filter, `replaced_by` in the shared test)
+  - `src/store/{sqlite,postgres}/projects.rs` (`find_local_project` follows a rename's alias)
+  - `src/store/{sqlite,postgres}/auth.rs`, `src/domain.rs` (`TokenInfo::replaced_by`)
+  - `src/store/archive.rs`, `src/store/mod.rs`, `src/store/{sqlite,postgres}/mod.rs`, `tests/common/pausing_store.rs`
+  - `src/service/identity.rs` (map the host through the alias), `src/service/hosts.rs` (machines by newest token; the reserved-name message; `replaced`)
+  - `src/http/enroll.rs` (record the replacement on enroll and poll), `src/client/api.rs`, `src/cli/login.rs` (send the current token on poll)
+  - `tests/store_archive.rs` (seed both)
+  - `docs/superpowers/specs/2026-11-29-move-design.md` (the table list)
+
+- [x] CI: `cargo fmt` (an assertion line in `tests/ui_connect.rs`).
+- [x] P1, a split breaks running sessions:
+  - `host_aliases` maps the machine's old host to the new one in `IdentityService::resolve`.
+  - Test: `shared_agent_moves_only_this_machines_sessions` makes the next tool call of the running session with the old header, plus a new session.
+- [x] P1, an unadopted git remote after a rename:
+  - The alias as above, plus `find_local_project` follows the folder alias to a still-local project.
+  - Test: `local_project_with_an_unadopted_remote_survives_a_rename`.
+- [x] P2, re-logins clash with themselves:
+  - Ruling: record `replaced_by`, don't revoke, since running bridges hold sessions of the old token.
+  - The clash check and the Tokens page group tokens by machine.
+  - Test: `logging_in_again_on_the_same_machine_never_clashes_with_itself`, three logins in a row with live sessions on each.
+- [x] P2, a revoked renamed machine releases its old name:
+  - The reservation no longer filters revoked tokens.
+  - The refusal names the redirect.
+  - Test: `a_renamed_away_name_stays_reserved_after_revoke`.
+- [x] P1, the missing plan: this file, linked from the design note.
+- [x] Commits: `style: format the approval page title assertion`; `fix(hosts): keep running sessions, re-logins and renamed names working after a rename`.
+
 ## Merge order
 
 1. **#41** (`axl move`) merges first. #42 is stacked on it (gh stack #43) and was rebased onto #41's head with `git rebase --onto origin/feat/axl-204d4579-move <old #41 head>`, replaying only these commits.
@@ -187,7 +220,7 @@
    - `src/cli/login.rs`: the token-keeping switch now saves `host`.
    - `src/http/admin.rs`: grants gained a purpose.
    - `docs/cli.md` and `docs/web-ui.md`.
-3. No table was added, so #41's archive coverage needs no decision from this PR.
+3. Task 5 added `host_aliases` and `tokens.replaced_by`. Their decisions are in `TABLES` and in the move design's table list.
 
 ## Verification
 

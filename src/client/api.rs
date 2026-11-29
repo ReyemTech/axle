@@ -174,14 +174,21 @@ impl Api {
             .map_err(|_| ClientError::Server("malformed login/start reply".into()))
     }
 
-    pub async fn login_poll(&self, device_code: &str) -> Result<PollStatus, ClientError> {
-        let res = self
-            .send(
-                self.client
-                    .post(self.url("/v1/login/poll"))
-                    .json(&json!({ "device_code": device_code })),
-            )
-            .await?;
+    /// One device-login poll. `current` is this machine's existing token, if any: the
+    /// server then records the new token as its replacement (the same machine).
+    pub async fn login_poll(
+        &self,
+        device_code: &str,
+        current: Option<&str>,
+    ) -> Result<PollStatus, ClientError> {
+        let mut req = self
+            .client
+            .post(self.url("/v1/login/poll"))
+            .json(&json!({ "device_code": device_code }));
+        if let Some(t) = current {
+            req = req.bearer_auth(t);
+        }
+        let res = self.send(req).await?;
         let status = res.status();
         if status == StatusCode::TOO_MANY_REQUESTS {
             let wait = res

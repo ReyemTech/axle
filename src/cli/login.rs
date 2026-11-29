@@ -369,7 +369,7 @@ async fn device_flow(
         if Instant::now() >= deadline {
             return Err(usage("login timed out; run `axl login` again"));
         }
-        match api.login_poll(&start.device_code).await {
+        match api.login_poll(&start.device_code, current).await {
             Ok(PollStatus::Token(token)) => return Ok(token),
             Ok(PollStatus::Pending) => failures = 0,
             Ok(PollStatus::SlowDown) => {

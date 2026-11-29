@@ -155,8 +155,9 @@ machine already uses is refused, and nothing changes. On success the name is sav
 `host` in `~/.axl/config.toml`.
 
 **Restart Claude Code, Codex and OpenCode afterwards.** A running bridge read the name when
-it started and keeps sending the old one until its harness restarts; its session already
-belongs to the renamed agent, so nothing is lost meanwhile. Without a token, `rename` only
+it started and keeps sending the old one until its harness restarts. The server maps this
+machine's old name to the new one, so its sessions keep working on the renamed agents
+meanwhile. Without a token, `rename` only
 changes the saved name.
 
 ### Machine names

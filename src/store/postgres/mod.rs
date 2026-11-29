@@ -399,6 +399,14 @@ impl Store for PostgresStore {
         PostgresStore::rename_host(self, token, to, now).await
     }
 
+    async fn host_alias(&self, token: TokenId, host: &str) -> StoreResult<Option<String>> {
+        PostgresStore::host_alias(self, token, host).await
+    }
+
+    async fn replace_token(&self, old: TokenId, new_hash: &str) -> StoreResult<()> {
+        PostgresStore::replace_token(self, old, new_hash).await
+    }
+
     async fn insert_task(
         &self,
         task: &Task,

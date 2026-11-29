@@ -90,13 +90,13 @@ fn bad_request(error: &str) -> Response {
 /// `{"error":"host_taken","detail":…}`). A caller
 /// that already has a token (a re-login on the same machine) may send it as a bearer
 /// token: that token's own use of the name does not count.
-async fn host_refusal(state: &AppState, headers: &HeaderMap, host: &str) -> Option<Response> {
+async fn host_refusal(
+    state: &AppState,
+    headers: &HeaderMap,
+    host: &str,
+) -> Result<Option<crate::domain::TokenId>, Box<Response>> {
     use crate::service::hosts::HostError;
     // An empty name (an older client) is left to the bridge's `unknown`, as before.
-    let host = crate::bridge::sanitize_label(host);
-    if host == crate::mcp::UNKNOWN {
-        return None;
-    }
     let presented = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -104,20 +104,42 @@ async fn host_refusal(state: &AppState, headers: &HeaderMap, host: &str) -> Opti
     let except = match presented {
         Some(t) => match state.auth.verify(t, state.clock.now()).await {
             Ok(id) => id,
-            Err(e) => return Some(ApiError::internal(e).into_response()),
+            Err(e) => return Err(Box::new(ApiError::internal(e).into_response())),
         },
         None => None,
     };
+    let host = crate::bridge::sanitize_label(host);
+    if host == crate::mcp::UNKNOWN {
+        return Ok(except);
+    }
     match state.hosts.check(&host, except).await {
-        Ok(()) => None,
-        Err(HostError::Taken(why)) => Some(
+        Ok(()) => Ok(except),
+        Err(HostError::Taken(why)) => Err(Box::new(
             (
                 StatusCode::CONFLICT,
                 Json(json!({ "error": "host_taken", "detail": why })),
             )
                 .into_response(),
-        ),
-        Err(e) => Some(ApiError::internal(e).into_response()),
+        )),
+        Err(e) => Err(Box::new(ApiError::internal(e).into_response())),
+    }
+}
+
+/// The live token a re-login presented, if any (`None` too when it cannot be checked).
+async fn presented_token(state: &AppState, headers: &HeaderMap) -> Option<crate::domain::TokenId> {
+    let t = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(super::bearer)?;
+    state.auth.verify(t, state.clock.now()).await.ok().flatten()
+}
+
+/// A re-login handed out `token`: the token it presented is now the same machine's old one.
+async fn note_replaced(state: &AppState, old: Option<crate::domain::TokenId>, token: &str) {
+    if let Some(old) = old
+        && let Err(e) = state.hosts.replaced(old, token).await
+    {
+        eprintln!("axl: could not record the replaced token: {e}");
     }
 }
 
@@ -145,15 +167,17 @@ async fn enroll(
         Err(res) => return *res,
     };
     // Nor for a name another machine already uses: the code stays valid for another try.
-    if let Some(res) = host_refusal(&state, &headers, &req.host).await {
-        return res;
-    }
+    let replaces = match host_refusal(&state, &headers, &req.host).await {
+        Ok(t) => t,
+        Err(res) => return *res,
+    };
     match state
         .enroll
         .exchange(&req.code, &req.host, Some(&ip.to_string()))
         .await
     {
         Ok(Some(token)) => {
+            note_replaced(&state, replaces, &token).await;
             Json(json!({ "token": token, "server_url": server_url })).into_response()
         }
         Ok(None) => bad_request(INVALID_CODE),
@@ -181,8 +205,8 @@ async fn login_start(
         Ok(url) => url,
         Err(res) => return *res,
     };
-    if let Some(res) = host_refusal(&state, &headers, &req.host).await {
-        return res;
+    if let Err(res) = host_refusal(&state, &headers, &req.host).await {
+        return *res;
     }
     match state
         .enroll
@@ -222,6 +246,9 @@ async fn login_poll(
     };
     match state.enroll.poll(&req.device_code).await {
         Ok(PollReply::Token { token, .. }) => {
+            // A re-login presents its old token on the poll that collects the new one.
+            let old = presented_token(&state, &headers).await;
+            note_replaced(&state, old, &token).await;
             Json(json!({ "token": token, "server_url": server_url })).into_response()
         }
         Ok(PollReply::Pending) => bad_request("authorization_pending"),

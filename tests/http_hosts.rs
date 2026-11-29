@@ -244,3 +244,65 @@ async fn admin_host_rename_is_owner_only_and_folds_the_machine() {
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
+
+#[tokio::test]
+async fn logging_in_again_on_the_same_machine_never_clashes_with_itself() {
+    let app = app().await;
+    let mut current: Option<String> = None;
+    for round in 0..3 {
+        let issued = app.state.enroll.issue_code("mac").await.unwrap();
+        let bearer = current.as_ref().map(|t| format!("Bearer {t}"));
+        let headers: Vec<(&str, &str)> = bearer
+            .as_deref()
+            .map(|b| vec![("authorization", b)])
+            .unwrap_or_default();
+        let (status, body) = app
+            .post(
+                "/v1/enroll",
+                json!({"code": issued.code, "host": "Mac"}),
+                &headers,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "round {round}: {body}");
+        let token = body["token"].as_str().unwrap().to_string();
+        // Its bridges use the new token, while sessions of the old ones are still recent.
+        let id = app
+            .state
+            .auth
+            .verify(&token, app.state.clock.now())
+            .await
+            .unwrap()
+            .unwrap();
+        IdentityService::resolve(
+            &*app.state.store,
+            &*app.state.clock,
+            IdentityInput {
+                project_key: Some("github.com/acme/web".into()),
+                folder: None,
+                host: "Mac".into(),
+                harness: "claude-code".into(),
+                session: SessionId::new(),
+                token: id,
+            },
+        )
+        .await
+        .unwrap();
+        current = Some(token);
+    }
+    // One machine, so no same-host warning on the Tokens page.
+    let machines = app.state.hosts.machines().await.unwrap();
+    assert!(
+        machines.values().all(|m| m.clashes.is_empty()),
+        "{machines:?}"
+    );
+    // Another machine (no token to present) is still refused.
+    let issued = app.state.enroll.issue_code("other").await.unwrap();
+    let (status, _) = app
+        .post(
+            "/v1/enroll",
+            json!({"code": issued.code, "host": "Mac"}),
+            &[],
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}

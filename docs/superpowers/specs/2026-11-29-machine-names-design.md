@@ -15,8 +15,17 @@ one set of claims and leases, each machine renewing and acking the other's work.
 token for the machine that asked; the CLI keeps it in `~/.axl/token`; every session records
 the token that registered it (`sessions.token_id`). So "this machine's agents" are the live
 agents with a session of this token, and "two machines with one name" are two live tokens
-with sessions on agents of that host. No new table: `host_uses` is derived from `sessions`,
-`agents` and `tokens`, which the archive already covers.
+with sessions on agents of that host. `host_uses` is derived from `sessions`, `agents` and
+`tokens`. One migration (`202611290555_machine_names`) adds what review showed is needed:
+`tokens.replaced_by` and `host_aliases`, both exported by `axl move`.
+
+**A re-login is the same machine (`replaced_by`).** `axl login` on a machine that already
+has a token presents it, as a bearer on `/v1/enroll` or on the `/v1/login/poll` that
+collects the new token. The server records the new token as its replacement. Ruling: record,
+don't revoke. Revoking would break the harnesses still running on the old token, because a
+session belongs to the token that registered it. The clash check, the Tokens page and the
+rename's shared-agent test all follow `replaced_by` to the machine's newest token, so any
+number of logins in a row never clash with each other.
 
 **One resolver.** `client::resolve_host`: `AXL_HOST`, then `host` in `~/.axl/config.toml`,
 then the system host name up to the first `.`, sanitized as before. The bridge (once, at
@@ -32,8 +41,11 @@ suggests its current name. `axl status` points generic names (`Mac`, `MacBook-Pr
 
 **Clash check.** A host is taken for a machine when another live token has a session on a
 live agent with that host heard from in the last 14 days (`HOST_RECENT`), or when another
-token's agents were renamed away from it (the old label resolves to them forever, so the
-name stays reserved). Revoked tokens free their names. `/v1/enroll` and `/v1/login/start`
+token's agents were renamed away from it. A renamed-away name stays reserved while its
+`merged_into` redirect exists, even after that machine's token is revoked: a new machine
+under that name would otherwise land on the renamed agent and take over its identity. The
+refusal says which name it now leads to. Revoked tokens free only names they use live.
+`/v1/enroll` and `/v1/login/start`
 check before anything is used (a code survives a refusal) and answer 409 `host_taken`; a
 re-login sends its current token as a bearer so its own use does not count. These endpoints
 are unauthenticated, so the refusal names no token; the Tokens page does. The check and a
@@ -63,9 +75,16 @@ approval page, which now says what it approves) or `AXL_ADMIN_SECRET`; that gran
 `POST /v1/admin/host/rename`, never export or import. The UI's **Rename host** form is a
 signed-in, CSRF-checked POST. Both refuse a name another machine uses.
 
-**Running bridges.** A bridge reads the name once. After a rename its session already
-belongs to the new agent, and a re-registration under the old name resolves to it through
-the fold, so nothing is lost; the harnesses need a restart to send the new name.
+**Running bridges (`host_aliases`).** A bridge reads the name once, so until its harness
+restarts it keeps sending the old name. A rename records `(token, old host) → new host`,
+and every earlier alias of that token points at the new name too; renaming back removes the
+alias. `IdentityService::resolve` maps the header through the alias before it looks
+anything up, so every tool call of a running session resolves to the renamed agent. This
+covers a fold, a split (whose old agent stays live for the other machine, so the fold alone
+cannot redirect), and a local project whose folder gained an unadopted git remote.
+`find_local_project` also follows a rename's folder alias to a project that is still local,
+so that lookup survives the rename even without the token's alias. Adoption aliases point
+at a git project and are ignored there.
 
 ## Left out
 

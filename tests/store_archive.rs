@@ -211,13 +211,19 @@ async fn seed(raw: &RawDb) {
             ts(2)
         ),
         format!(
-            "INSERT INTO tokens (id, label, hash, created_at, last_used_at, revoked_at) VALUES \
-             ('{TK0}', 'mac (local)', 'hash-0', {}, {}, NULL), \
-             ('{TK1}', 'old laptop', 'hash-1', {}, NULL, {})",
+            "INSERT INTO tokens (id, label, hash, created_at, last_used_at, revoked_at, \
+                                 replaced_by) VALUES \
+             ('{TK0}', 'mac (local)', 'hash-0', {}, {}, NULL, NULL), \
+             ('{TK1}', 'old laptop', 'hash-1', {}, NULL, {}, '{TK0}')",
             ts(0),
             ts(9),
             ts(0),
             ts(3)
+        ),
+        format!(
+            "INSERT INTO host_aliases (token_id, host, to_host, created_at) VALUES \
+             ('{TK0}', 'Mac', 'mac', {})",
+            ts(4)
         ),
         format!(
             "INSERT INTO agents (id, project_id, host, harness, created_at, merged_into) VALUES \

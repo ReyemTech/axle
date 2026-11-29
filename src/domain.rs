@@ -156,6 +156,8 @@ pub struct TokenInfo {
     pub created_at: OffsetDateTime,
     pub last_used_at: Option<OffsetDateTime>,
     pub revoked_at: Option<OffsetDateTime>,
+    /// The token that replaced this one when its machine logged in again (same machine).
+    pub replaced_by: Option<TokenId>,
 }
 
 /// Generates `as_str` / `FromStr` / `Display` for a fieldless enum stored as text.

@@ -17,6 +17,7 @@ const RENAME_SOURCES: &str = "
     SELECT a.id, a.project_id, a.host, a.harness,
            EXISTS (SELECT 1 FROM sessions o JOIN tokens t ON t.id = o.token_id
                     WHERE o.agent_id = a.id AND o.token_id <> $1 AND t.revoked_at IS NULL
+                      AND t.replaced_by IS DISTINCT FROM $1
                       AND o.last_heartbeat_at >= (SELECT MIN(m.started_at) FROM sessions m
                                                    WHERE m.agent_id = a.id
                                                      AND m.token_id = $1)) AS shared
@@ -168,7 +169,8 @@ impl PostgresStore {
     pub(super) async fn host_uses(&self, since: OffsetDateTime) -> StoreResult<Vec<HostUse>> {
         sqlx::query(
             "SELECT a.host AS host, s.token_id AS token_id,
-                    MAX(s.last_heartbeat_at) AS last_seen, FALSE AS renamed
+                    MAX(s.last_heartbeat_at) AS last_seen, FALSE AS renamed,
+                    NULL::text AS renamed_to
                FROM sessions s
                JOIN agents a ON a.id = s.agent_id
                JOIN tokens t ON t.id = s.token_id
@@ -177,13 +179,13 @@ impl PostgresStore {
               GROUP BY a.host, s.token_id
              UNION ALL
              SELECT f.host AS host, s.token_id AS token_id,
-                    MAX(s.last_heartbeat_at) AS last_seen, TRUE AS renamed
+                    MAX(s.last_heartbeat_at) AS last_seen, TRUE AS renamed,
+                    a.host AS renamed_to
                FROM agents f
                JOIN agents a ON a.id = f.merged_into
                JOIN sessions s ON s.agent_id = a.id
-               JOIN tokens t ON t.id = s.token_id
-              WHERE f.host <> a.host AND t.revoked_at IS NULL
-              GROUP BY f.host, s.token_id
+              WHERE f.host <> a.host
+              GROUP BY f.host, s.token_id, a.host
              ORDER BY host, last_seen DESC, token_id",
         )
         .bind(since)
@@ -196,6 +198,7 @@ impl PostgresStore {
                 token: row.try_get::<Uuid, _>("token_id")?.into(),
                 last_seen: row.try_get("last_seen")?,
                 renamed_from: row.try_get("renamed")?,
+                renamed_to: row.try_get("renamed_to")?,
             })
         })
         .collect()
@@ -224,10 +227,12 @@ impl PostgresStore {
             .await?;
         let mut out = HostRename::default();
         let mut folded_projects: Vec<(Uuid, String)> = Vec::new();
+        let mut old_hosts: Vec<String> = Vec::new();
         for row in sources {
             let from: Uuid = row.try_get("id")?;
             let project: Option<Uuid> = row.try_get("project_id")?;
             let host: String = row.try_get("host")?;
+            old_hosts.push(host.clone());
             let harness: String = row.try_get("harness")?;
             let shared: bool = row.try_get("shared")?;
             let target = rename_target(&mut tx, from, project, to, &harness, now).await?;
@@ -288,7 +293,71 @@ impl PostgresStore {
         for (project, old) in folded_projects {
             out.local_projects += move_local_project(&mut tx, project, &old, to, now).await?;
         }
+        record_aliases(&mut tx, token, &old_hosts, to, now).await?;
         tx.commit().await?;
         Ok(out)
     }
+
+    pub(super) async fn host_alias(
+        &self,
+        token: TokenId,
+        host: &str,
+    ) -> StoreResult<Option<String>> {
+        Ok(
+            sqlx::query_scalar(
+                "SELECT to_host FROM host_aliases WHERE token_id = $1 AND host = $2",
+            )
+            .bind(token.as_uuid())
+            .bind(host)
+            .fetch_optional(&self.pool)
+            .await?,
+        )
+    }
+
+    pub(super) async fn replace_token(&self, old: TokenId, new_hash: &str) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE tokens SET replaced_by = (SELECT n.id FROM tokens n WHERE n.hash = $2)
+              WHERE id = $1 AND replaced_by IS NULL
+                AND EXISTS (SELECT 1 FROM tokens n WHERE n.hash = $2 AND n.id <> $1)",
+        )
+        .bind(old.as_uuid())
+        .bind(new_hash)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+}
+
+/// As SQLite's `record_aliases`.
+async fn record_aliases(
+    c: &mut PgConnection,
+    token: Uuid,
+    old_hosts: &[String],
+    to: &str,
+    now: OffsetDateTime,
+) -> StoreResult<()> {
+    sqlx::query("UPDATE host_aliases SET to_host = $2 WHERE token_id = $1")
+        .bind(token)
+        .bind(to)
+        .execute(&mut *c)
+        .await?;
+    for host in old_hosts {
+        sqlx::query(
+            "INSERT INTO host_aliases (token_id, host, to_host, created_at)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (token_id, host) DO UPDATE SET to_host = excluded.to_host",
+        )
+        .bind(token)
+        .bind(host)
+        .bind(to)
+        .bind(now)
+        .execute(&mut *c)
+        .await?;
+    }
+    sqlx::query("DELETE FROM host_aliases WHERE token_id = $1 AND host = $2")
+        .bind(token)
+        .bind(to)
+        .execute(&mut *c)
+        .await?;
+    Ok(())
 }

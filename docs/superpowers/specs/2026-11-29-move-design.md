@@ -192,7 +192,8 @@ adding tables merges second adds its decision (the delegations work added `deleg
 |---|---|---|
 | `projects` | exported | incl. `merged_into` (deferred self-reference), local folder, adopt key |
 | `project_aliases` | exported | old keys keep resolving |
-| `tokens` | exported | hashes included (see manifest flag); labels, last use, revocation |
+| `tokens` | exported | hashes included (see manifest flag); labels, last use, revocation, `replaced_by` (machine names) |
+| `host_aliases` | exported | a renamed machine's old host names (machine names), so its running bridges keep resolving |
 | `agents` | exported | incl. `merged_into` for folded agents (deferred) |
 | `agent_cursors` | exported | project-message read positions (`acked_seq` are message seqs, preserved) |
 | `sessions` | exported | referenced by tasks, messages, usage, wake data; turn and wake state |

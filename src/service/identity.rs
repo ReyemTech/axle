@@ -66,6 +66,10 @@ impl IdentityService {
         check_label("host", host, NAME_MAX, false)?;
         check_label("harness", harness, NAME_MAX, false)?;
         let now = clock.now();
+        // A bridge started before its machine was renamed still sends the old name: this
+        // token's alias maps it to the new one, so its session keeps its (renamed) agent.
+        let renamed = store.host_alias(input.token, host).await?;
+        let host = renamed.as_deref().unwrap_or(host);
 
         let key = input
             .project_key

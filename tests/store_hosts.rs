@@ -57,6 +57,21 @@ impl Env {
         host: &str,
         harness: &str,
     ) -> Resolved {
+        self.call(token, key, folder, host, harness, SessionId::new())
+            .await
+            .unwrap()
+    }
+
+    /// One tool call of session `session` (what the bridge sends every time).
+    async fn call(
+        &self,
+        token: TokenId,
+        key: &str,
+        folder: Option<&str>,
+        host: &str,
+        harness: &str,
+        session: SessionId,
+    ) -> Result<Resolved, axle::service::identity::IdentityError> {
         IdentityService::resolve(
             &*self.store,
             &*self.clock,
@@ -65,12 +80,11 @@ impl Env {
                 folder: folder.map(str::to_string),
                 host: host.into(),
                 harness: harness.into(),
-                session: SessionId::new(),
+                session,
                 token,
             },
         )
         .await
-        .unwrap()
     }
 
     async fn broadcast(&self, from: &Resolved, body: &str) {
@@ -287,6 +301,86 @@ store_matrix!(
         assert_ne!(sb.agent_id, a.agent.id);
         let new = env.store.get_agent(sb.agent_id).await.unwrap().unwrap();
         assert_eq!(new.host, "MacMini");
+
+        // The split machine's running bridge still sends "Mac": its next tool call keeps
+        // working, on the new agent, without a restart.
+        let next = env
+            .call(second, KEY, None, "Mac", "claude-code", b.session.id)
+            .await
+            .expect("the running session keeps working");
+        assert_eq!(next.agent.id, new.id);
+        assert_eq!(next.agent.host, "MacMini");
+        // A new session of that bridge lands there too; the other Mac is untouched.
+        let fresh = env.session(second, KEY, "Mac", "claude-code").await;
+        assert_eq!(fresh.agent.id, new.id);
+        let other = env
+            .call(first, KEY, None, "Mac", "claude-code", a.session.id)
+            .await
+            .unwrap();
+        assert_eq!(other.agent.id, a.agent.id);
+    }
+);
+
+store_matrix!(
+    local_project_with_an_unadopted_remote_survives_a_rename,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store).await;
+        let mine = common::token(&*env.store).await;
+        let local = env
+            .session_in(mine, "local/Mac/web", Some(FOLDER), "Mac", "claude-code")
+            .await;
+        let project = local.project.clone().unwrap();
+        // The folder gains a git remote, never adopted: its sessions stay on the local project.
+        let running = env
+            .session_in(mine, KEY, Some(FOLDER), "Mac", "claude-code")
+            .await;
+        assert_eq!(running.project.as_ref().unwrap().id, project.id);
+
+        let (_, done) = env.hosts.rename(mine, "MacMini").await.unwrap();
+        assert_eq!(done.local_projects, 1);
+        // The running bridge (old host, git key, same folder) keeps its project and agent.
+        let next = env
+            .call(
+                mine,
+                KEY,
+                Some(FOLDER),
+                "Mac",
+                "claude-code",
+                running.session.id,
+            )
+            .await
+            .expect("the running session keeps working");
+        assert_eq!(next.project.as_ref().unwrap().id, project.id);
+        assert_eq!(next.agent.id, done.agents[0].to);
+        // The folder alias alone (a token without the machine's alias) still finds it.
+        let found = env.store.find_local_project("Mac", FOLDER).await.unwrap();
+        assert_eq!(found.map(|p| p.id), Some(project.id));
+        // After the restart, the new name finds it too.
+        let after = env
+            .session_in(mine, KEY, Some(FOLDER), "MacMini", "claude-code")
+            .await;
+        assert_eq!(after.project.as_ref().unwrap().id, project.id);
+    }
+);
+
+store_matrix!(
+    a_renamed_away_name_stays_reserved_after_revoke,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store).await;
+        let mine = common::token(&*env.store).await;
+        let a = env.session(mine, KEY, "Mac", "claude-code").await;
+        env.hosts.rename(mine, "MacMini").await.unwrap();
+        env.store.revoke_token(mine, env.clock.now()).await.unwrap();
+        // Long after, with the renamed machine's token gone, "Mac" still leads to its agent.
+        env.clock.advance(HOST_RECENT + Duration::days(1));
+        let Err(HostError::Taken(why)) = env.hosts.check("Mac", None).await else {
+            panic!("a renamed-away name was released");
+        };
+        assert!(why.contains("renamed from Mac to MacMini"), "{why}");
+        assert_eq!(
+            env.store.get_agent(a.agent.id).await.unwrap().unwrap().host,
+            "MacMini"
+        );
     }
 );
 

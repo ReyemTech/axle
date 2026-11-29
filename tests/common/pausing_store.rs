@@ -319,6 +319,16 @@ impl Store for PausingStore {
         self.inner.rename_host(token, to, now).await
     }
 
+    async fn host_alias(&self, token: TokenId, host: &str) -> StoreResult<Option<String>> {
+        self.before("host_alias").await;
+        self.inner.host_alias(token, host).await
+    }
+
+    async fn replace_token(&self, old: TokenId, new_hash: &str) -> StoreResult<()> {
+        self.before("replace_token").await;
+        self.inner.replace_token(old, new_hash).await
+    }
+
     async fn insert_task(
         &self,
         task: &Task,

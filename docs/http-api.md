@@ -127,9 +127,14 @@ work once.
 A `host` another machine already uses (another live token's sessions reported it in the
 last 14 days, or that machine was renamed away from it) is refused before the code is
 used: 409 `{"error":"host_taken","detail":"another machine already uses the host name …"}`.
-A machine logging in again may send its current token as `Authorization: Bearer axl_…`;
-that token's own use of the name does not count. `POST /v1/login/start` checks the same
-way.
+A machine logging in again may send its current token as `Authorization: Bearer axl_…`.
+That token's own use of the name does not count, and the server records the new token as
+its replacement on the same machine (`tokens.replaced_by`, not revoked). So logins in a row
+never clash with each other. `POST /v1/login/start` checks the same way, and a bearer on the
+`POST /v1/login/poll` that collects the token records the replacement.
+
+A name a machine was renamed away from stays reserved while the old label still leads to
+that machine's agents, even after its token is revoked. The `detail` names where it leads.
 
 ### `POST /v1/login/start` and `POST /v1/login/poll`
 
