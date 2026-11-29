@@ -97,6 +97,10 @@ pub trait MergeDb: Send {
     ) -> StoreResult<()>;
     /// `MAX(col)` of `table`, 0 when it is empty.
     async fn max_of(&mut self, table: &'static str, col: &'static str) -> StoreResult<i64>;
+    /// Gives `agent` a receipt for every project or task message still due to it (the
+    /// store's own "pending" rule), as a project merge does before moving cursors. Returns the
+    /// receipts written.
+    async fn materialize_receipts(&mut self, agent: &str) -> StoreResult<u64>;
     /// Sets `col` (a `ty` column) of `table` to `to` wherever it is `from`.
     async fn replace(
         &mut self,
@@ -237,6 +241,64 @@ pub const REFERENCES: &[(&str, &str, &[&str], RefKind)] = {
     ]
 };
 
+/// Every unique key (primary key, unique constraint or unique index) of an exported table
+/// that includes a reference to a remappable table, so a remap can make two rows equal on
+/// it, with what the merge does then. `tests/store_archive_merge.rs` reads the unique keys
+/// from the schema and fails when one that includes such a reference is not listed here.
+pub const COLLISIONS: &[(&str, &[&str], &str)] = &[
+    (
+        "host_aliases",
+        &["token_id", "host"],
+        "the alias already there (the target's) is kept",
+    ),
+    (
+        "agents",
+        &["project_id", "host", "harness"],
+        "folds into the row already there (its survivor)",
+    ),
+    (
+        "agent_cursors",
+        &["agent_id", "project_id"],
+        "the higher cursor wins, after the lower side's due mail became receipts",
+    ),
+    (
+        "task_projects",
+        &["task_id", "project_id"],
+        "dropped: the participation is already recorded (or is the task's lead project)",
+    ),
+    (
+        "message_recipients",
+        &["message_id", "recipient_agent_id", "recipient_session_id"],
+        "one receipt, with the earliest delivered, read and acked times of the two",
+    ),
+    (
+        "settings",
+        &["scope", "key"],
+        "the newer value wins, the decision recorded in setting_events",
+    ),
+    (
+        "usage_allocations",
+        &["usage_id", "task_id"],
+        "a folded usage record's source allocations are dropped",
+    ),
+    (
+        "project_wake_settings",
+        &["project_id"],
+        "the newer row wins",
+    ),
+    ("project_delivery", &["project_id"], "the newer row wins"),
+    (
+        "delivery_signals",
+        &["project_id", "delivery_id"],
+        "folds into the signal already there",
+    ),
+    (
+        "delivery_versions",
+        &["project_id", "version"],
+        "the release record already there is kept",
+    ),
+];
+
 /// UUID columns that name no row of an exported table, with why.
 pub const NOT_REFERENCES: &[(&str, &str, &str)] = &[(
     "wake_attempts",
@@ -333,6 +395,8 @@ pub struct Merger {
     notes_truncated: u64,
     /// The settings decisions, appended to `setting_events` at the end.
     events: Vec<ArchiveRow>,
+    /// Rows the merge wrote itself, per table (receipts it materialised).
+    added: BTreeMap<String, u64>,
 }
 
 fn s<'a>(row: &'a ArchiveRow, col: &str) -> Option<&'a str> {
@@ -376,6 +440,7 @@ impl Merger {
             notes: Vec::new(),
             notes_truncated: 0,
             events: Vec::new(),
+            added: exported_tables().map(|(t, _)| (t.to_string(), 0)).collect(),
         })
     }
 
@@ -531,6 +596,14 @@ impl Merger {
                     Some(found) => {
                         let theirs = field_i64(&found, table, "acked_seq")?.unwrap_or(0);
                         if acked > theirs {
+                            // The target's broadcasts after its own cursor are still due to
+                            // the agent: they become receipts first (as a project merge
+                            // does), so moving the cursor past them loses no unread mail. No
+                            // source message is in yet, so only target mail is materialised.
+                            if let Some(agent) = s(row, "agent_id") {
+                                let n = db.materialize_receipts(agent).await?;
+                                *self.added.entry("message_recipients".into()).or_default() += n;
+                            }
                             let set: &[(&str, Col)] =
                                 &[("acked_seq", Col::Int), ("updated_at", Col::Ts)];
                             db.update(table, set, by, row).await?;
@@ -542,6 +615,32 @@ impl Merger {
             "messages" => {
                 Self::shift(row, table, "seq", self.message_offset)?;
                 Step::Insert
+            }
+            "message_recipients" => self.receipt(db, row).await?,
+            "task_projects" => {
+                // Two source projects folded into one target project, or into the task's
+                // own lead project: the participation is already recorded.
+                let by: &[(&str, Col)] = &[("task_id", Col::Uuid), ("project_id", Col::Uuid)];
+                let lead: &[(&str, Col)] = &[("id", Col::Uuid), ("project_id", Col::Uuid)];
+                let mut task = ArchiveRow::new();
+                task.insert(
+                    "id".into(),
+                    row.get("task_id").cloned().unwrap_or(Value::Null),
+                );
+                task.insert(
+                    "project_id".into(),
+                    row.get("project_id").cloned().unwrap_or(Value::Null),
+                );
+                if db.find(table, by, by, row, false, "").await?.is_some()
+                    || db
+                        .find("tasks", ID, lead, &task, false, "")
+                        .await?
+                        .is_some()
+                {
+                    Step::Skip
+                } else {
+                    Step::Insert
+                }
             }
             "settings" => self.setting(db, row).await?,
             "setting_events" => {
@@ -805,6 +904,59 @@ impl Merger {
         Ok(Step::Skip)
     }
 
+    /// Two source agents folded into one survivor (say both names of a renamed machine) can
+    /// each hold a receipt for one broadcast; once remapped they are the same receipt. The
+    /// first one in stays and takes the furthest state of both: each of `delivered_at`,
+    /// `read_at` and `acked_at` is the earliest the two have (a receipt read or acked under
+    /// either name is read or acked), and `acked_by_session_id` comes with the `acked_at` kept.
+    async fn receipt(&mut self, db: &mut dyn MergeDb, row: &ArchiveRow) -> StoreResult<Step> {
+        let table = "message_recipients";
+        let by: &[(&str, Col)] = &[
+            ("message_id", Col::Uuid),
+            ("recipient_agent_id", Col::Uuid),
+            ("recipient_session_id", Col::Uuid),
+        ];
+        let cols: &[(&str, Col)] = &[
+            ("delivered_at", Col::Ts),
+            ("read_at", Col::Ts),
+            ("acked_at", Col::Ts),
+            ("acked_by_session_id", Col::Uuid),
+        ];
+        let Some(found) = db.find(table, cols, by, row, true, "").await? else {
+            return Ok(Step::Insert);
+        };
+        let mut merged = row.clone();
+        for col in ["delivered_at", "read_at", "acked_at"] {
+            let earliest = match (field_ts(&found, table, col)?, field_ts(row, table, col)?) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            merged.insert(
+                col.into(),
+                earliest.map_or(Value::Null, |t| Value::String(ts_text(t))),
+            );
+        }
+        let kept_theirs = match (
+            field_ts(&found, table, "acked_at")?,
+            field_ts(row, table, "acked_at")?,
+        ) {
+            (Some(a), Some(b)) => a <= b,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if kept_theirs {
+            merged.insert(
+                "acked_by_session_id".into(),
+                found
+                    .get("acked_by_session_id")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            );
+        }
+        db.update(table, cols, by, &merged).await?;
+        Ok(Step::Skip)
+    }
+
     /// A PR already linked on the target (same repo and number, or same URL) stays with the
     /// target's task; the source task imports without its link.
     async fn task_pr(&mut self, db: &mut dyn MergeDb, row: &ArchiveRow) -> StoreResult<Step> {
@@ -846,7 +998,7 @@ impl Merger {
             dry_run: self.opts.dry_run,
             imported: BTreeMap::new(),
             matched: self.matched,
-            added: BTreeMap::new(),
+            added: self.added,
             message_seq_offset: self.message_offset,
             setting_seq_offset: self.setting_offset,
             notes: self.notes,

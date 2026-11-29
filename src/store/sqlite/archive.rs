@@ -158,6 +158,14 @@ impl MergeDb for MergeConn<'_> {
         Ok(())
     }
 
+    async fn materialize_receipts(&mut self, agent: &str) -> StoreResult<u64> {
+        let count = "SELECT COUNT(*) FROM message_recipients";
+        let before: i64 = sqlx::query_scalar(count).fetch_one(&mut *self.0).await?;
+        super::common::materialize_for(&mut *self.0, Some(agent)).await?;
+        let after: i64 = sqlx::query_scalar(count).fetch_one(&mut *self.0).await?;
+        Ok((after - before).max(0) as u64)
+    }
+
     async fn replace(
         &mut self,
         table: &'static str,
@@ -359,6 +367,8 @@ impl SqliteStore {
             None => None,
             Some(m) => {
                 let (events, report) = m.finish();
+                // The receipts the merge materialised, plus its settings decisions below.
+                added = report.added.clone();
                 let (name, spec) = setting_events_spec();
                 for e in &events {
                     insert_row(&mut tx, &mut sql, &mut deferred, name, spec, e).await?;

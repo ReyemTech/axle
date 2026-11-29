@@ -1074,3 +1074,226 @@ store_matrix_raw!(
         assert!(late.contains(&("task_stages", "signal_id", "delivery_signals")));
     }
 );
+
+// ---------------------------------------------------------------- mail and receipts
+
+// An agent on both sides with a broadcast on the target it has not read yet (and no receipt
+// for): the source's cursor, further on, wins, but the broadcast is still due afterwards, as
+// a receipt the merge wrote before moving the cursor.
+store_matrix_raw!(
+    a_cursor_moved_by_the_merge_keeps_the_targets_unread_mail,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        let unread = "01900000-0000-7000-8000-000000002501";
+        seed(
+            &raw,
+            &[
+                project(TP, "github.com/acme/web", 0),
+                agent(TA, Some(TP), "mac", "claude-code"),
+                cursor(TA, TP, 0),
+                message(unread, TP, "unread on the target"),
+            ],
+        )
+        .await;
+        let archive = archive_of(&[
+            project(SP, "github.com/acme/web", 5),
+            agent(SA, Some(SP), "mac", "claude-code"),
+            message(
+                "01900000-0000-7000-8000-000000001501",
+                SP,
+                "read on the source",
+            ),
+            message(
+                "01900000-0000-7000-8000-000000001502",
+                SP,
+                "unread on the source",
+            ),
+            cursor(SA, SP, 1),
+        ])
+        .await;
+        let report = merge(&*dst, &archive).await;
+        // The cursor moved past every target message (to the source's 1, shifted by 1)...
+        assert_eq!(
+            row(&*dst, "agent_cursors", "agent_id", TA).await["acked_seq"],
+            json!(2)
+        );
+        // ...and the target's unread broadcast became an unread receipt first.
+        assert_eq!(report.added["message_recipients"], 1);
+        let receipt = row(&*dst, "message_recipients", "message_id", unread).await;
+        assert_eq!(s(&receipt, "recipient_agent_id"), Some(TA));
+        assert_eq!(receipt["read_at"], Value::Null);
+        assert_eq!(receipt["acked_at"], Value::Null);
+        // The source's own unread broadcast is still after the cursor.
+        assert_eq!(
+            raw.count("SELECT seq FROM messages WHERE id = '01900000-0000-7000-8000-000000001502'")
+                .await,
+            3
+        );
+        // Only that one receipt was written.
+        assert_eq!(rows(&*dst, "message_recipients").await.len(), 1);
+    }
+);
+
+// Both names of a renamed machine exist on both sides: on the target the old agent is
+// folded into the new one, so both source agents fold into that one survivor. The source
+// holds a receipt of one broadcast under each name; they become one receipt with the
+// furthest state of the two instead of a unique-key clash.
+store_matrix_raw!(
+    receipts_of_two_agents_folded_into_one_survivor_become_one,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        seed(
+            &raw,
+            &[
+                project(TP, "github.com/acme/web", 0),
+                agent(TA2, Some(TP), "macbook", "claude-code"),
+                agent(TA, Some(TP), "mac", "claude-code"),
+                format!("UPDATE agents SET merged_into = '{TA2}' WHERE id = '{TA}'"),
+            ],
+        )
+        .await;
+        let m = "01900000-0000-7000-8000-000000001501";
+        let archive = archive_of(&[
+            project(SP, "github.com/acme/web", 5),
+            agent(SA, Some(SP), "mac", "claude-code"),
+            agent(SA2, Some(SP), "macbook", "claude-code"),
+            message(m, SP, "hello"),
+            format!(
+                "INSERT INTO message_recipients (message_id, recipient_agent_id, delivered_at, \
+                 read_at, acked_at) VALUES ('{m}', '{SA}', {}, {}, NULL), \
+                 ('{m}', '{SA2}', {}, NULL, {})",
+                at(10),
+                at(11),
+                at(12),
+                at(14)
+            ),
+        ])
+        .await;
+        let report = merge(&*dst, &archive).await;
+        assert_eq!(report.matched["agents"], 2);
+        assert_eq!(report.matched["message_recipients"], 1);
+        let receipts = rows(&*dst, "message_recipients").await;
+        assert_eq!(receipts.len(), 1, "{receipts:?}");
+        let r = &receipts[0];
+        assert_eq!(s(r, "recipient_agent_id"), Some(TA2));
+        assert_eq!(s(r, "delivered_at"), Some("2026-11-27T09:10:00.000000Z"));
+        assert_eq!(s(r, "read_at"), Some("2026-11-27T09:11:00.000000Z"));
+        assert_eq!(s(r, "acked_at"), Some("2026-11-27T09:14:00.000000Z"));
+    }
+);
+
+/// `(table, key columns)` for every unique key (primary key, unique constraint, unique
+/// index, expression or partial) of every exported table, columns read from its definition.
+async fn unique_keys(raw: &RawDb) -> Vec<(String, Vec<String>)> {
+    use axle::store::archive::exported_tables;
+    // (table, definition text) per unique key.
+    let defs: Vec<(String, String)> = match raw {
+        RawDb::Sqlite(pool) => {
+            let mut out = Vec::new();
+            for (table, _) in exported_tables() {
+                let idx: Vec<(String, String)> = sqlx::query_as(
+                    "SELECT name, origin FROM pragma_index_list(?) WHERE \"unique\" = 1",
+                )
+                .bind(table)
+                .fetch_all(pool)
+                .await
+                .unwrap();
+                for (name, origin) in idx {
+                    let def = if origin == "c" {
+                        sqlx::query_scalar::<_, String>(
+                            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+                        )
+                        .bind(&name)
+                        .fetch_one(pool)
+                        .await
+                        .unwrap()
+                    } else {
+                        let cols: Vec<Option<String>> =
+                            sqlx::query_scalar("SELECT name FROM pragma_index_info(?)")
+                                .bind(&name)
+                                .fetch_all(pool)
+                                .await
+                                .unwrap();
+                        let cols: Vec<String> = cols.into_iter().flatten().collect();
+                        format!("ON {table} ({})", cols.join(", "))
+                    };
+                    out.push((table.to_string(), def));
+                }
+            }
+            out
+        }
+        #[cfg(feature = "pg-tests")]
+        RawDb::Postgres(pool) => sqlx::query_as(
+            "SELECT t.relname::text, pg_get_indexdef(i.indexrelid)
+               FROM pg_index i
+               JOIN pg_class t ON t.oid = i.indrelid
+               JOIN pg_namespace n ON n.oid = t.relnamespace
+              WHERE i.indisunique AND n.nspname = current_schema()",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap(),
+    };
+    let mut out = Vec::new();
+    for (table, def) in defs {
+        let Some((_, spec)) = exported_tables().find(|(t, _)| *t == table) else {
+            continue;
+        };
+        let list = def
+            .find(" ON ")
+            .map(|i| &def[i..])
+            .and_then(|d| d.find('(').map(|j| &d[j..]))
+            .unwrap_or("");
+        let words: Vec<&str> = list
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .collect();
+        let cols: Vec<String> = spec
+            .columns
+            .iter()
+            .filter(|(c, _)| words.contains(c))
+            .map(|(c, _)| c.to_string())
+            .collect();
+        out.push((table, cols));
+    }
+    out
+}
+
+// Every unique key that a remap can make two rows equal on (it includes a reference to a
+// remappable table) has a collision rule in `merge::COLLISIONS`, so a new unique key over a
+// remapped reference cannot abort a merge unnoticed.
+store_matrix_raw!(
+    every_unique_key_over_a_remapped_reference_has_a_rule,
+    |_dst: Arc<dyn Store>, raw: RawDb| async move {
+        use axle::store::archive::{COLLISIONS, REFERENCES, REMAPPABLE, RefKind};
+        let remapped = |table: &str, col: &str| {
+            REFERENCES.iter().any(|(t, c, targets, kind)| {
+                *t == table
+                    && *c == col
+                    && *kind == RefKind::Column
+                    && targets.iter().any(|x| REMAPPABLE.contains(x))
+            })
+        };
+        let keys = unique_keys(&raw).await;
+        assert!(keys.len() > 20, "{keys:?}");
+        assert!(
+            keys.iter()
+                .any(|(t, c)| t == "message_recipients" && c.len() == 3),
+            "the receipts' expression index is read: {keys:?}"
+        );
+        for (table, cols) in &keys {
+            if !cols.iter().any(|c| remapped(table, c)) {
+                continue;
+            }
+            let mut want = cols.clone();
+            want.sort();
+            assert!(
+                COLLISIONS.iter().any(|(t, c, _)| {
+                    let mut have: Vec<String> = c.iter().map(|s| s.to_string()).collect();
+                    have.sort();
+                    *t == table && have == want
+                }),
+                "unique key {table} ({}) includes a remapped reference but has no rule in \
+                 merge::COLLISIONS",
+                cols.join(", ")
+            );
+        }
+    }
+);

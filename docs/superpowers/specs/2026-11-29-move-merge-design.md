@@ -95,6 +95,30 @@ schema is not listed, or when a JSON reference names a remappable table imported
 `tokens.replaced_by`, the task references) are set after every row is in, through the same
 map, so a row may point at a later row that folds.
 
+### Unique keys over remapped references (review round 2 on #53)
+
+A remap can make two rows equal on a unique key that includes a remapped reference: two
+source agents folded into one survivor (both names of a renamed machine) each hold a receipt
+of one broadcast. Every such key is listed in `merge::COLLISIONS` with its rule, and
+`every_unique_key_over_a_remapped_reference_has_a_rule` reads the unique keys (primary keys,
+constraints, expression and partial indexes) from either schema and fails when one is
+missing. The new rules:
+
+- `message_recipients (message_id, recipient_agent_id, recipient_session_id)`: one receipt
+  stays (the first in), with the earliest `delivered_at`, `read_at` and `acked_at` of the
+  two, and the `acked_by_session_id` of the `acked_at` kept: read or acked under either name
+  is read or acked.
+- `task_projects (task_id, project_id)`: a duplicate, or one naming the task's own lead
+  project, is dropped.
+
+The others are the match rules above (host aliases, agents, cursors, settings, usage
+allocations, per-project settings, delivery signals and versions).
+
+**Cursors and unread mail.** Before a cursor on both sides is moved to the source's (further
+on), the target's mail still due to that agent becomes receipts, with the store's own
+"pending" rule, as a project merge does; no source message is in yet, so only target mail
+is materialised. Those receipts count in `added.message_recipients`.
+
 ### Sequence numbers
 
 - `messages.seq` += the target's highest `messages.seq` (0 when it has none), and

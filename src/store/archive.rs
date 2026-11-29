@@ -23,8 +23,8 @@ use super::StoreResult;
 pub mod merge;
 
 pub use merge::{
-    MergeAction, MergeDb, MergeNote, MergeOptions, MergeReport, Merger, NOT_REFERENCES, REFERENCES,
-    REMAPPABLE, RefKind, Step, late_references, redirect,
+    COLLISIONS, MergeAction, MergeDb, MergeNote, MergeOptions, MergeReport, Merger, NOT_REFERENCES,
+    REFERENCES, REMAPPABLE, RefKind, Step, late_references, redirect,
 };
 
 /// How one column travels.
