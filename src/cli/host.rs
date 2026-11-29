@@ -72,6 +72,7 @@ enum Credential {
 
 fn http() -> Result<reqwest::Client, ClientError> {
     reqwest::Client::builder()
+        .default_headers(crate::version::client_headers())
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(60))
         .build()
@@ -94,6 +95,8 @@ async fn post(
         .send()
         .await
         .map_err(|e| ClientError::Http(format!("cannot reach {url}: {e}")))?;
+    let base = url.split("/v1/").next().unwrap_or(url);
+    crate::version::notice_once(base, res.headers());
     let status = res.status();
     let body = res.json().await.unwrap_or(Value::Null);
     Ok((status, body))

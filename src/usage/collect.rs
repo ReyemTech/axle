@@ -186,6 +186,7 @@ async fn run(c: Collect<'_>, cfg: &crate::client::UsageConfig, limits: Limits) -
             .ok()?,
     };
     let client = reqwest::Client::builder()
+        .default_headers(crate::version::client_headers())
         .timeout(SEND_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()

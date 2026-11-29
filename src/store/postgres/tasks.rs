@@ -10,10 +10,11 @@ use crate::domain::{
     TokenId,
 };
 use crate::store::{
-    AddProjectsRequest, ClaimAttempt, ClaimRequest, EditRequest, InsertParentRequest, MoveRequest,
-    Moved, ParentInserted, ProjectsAdded, StoreError, StoreResult, TaskFilter, TaskInsert,
-    TaskOrder, TransitionRequest, Transitioned, claim_event, edit_payload, eligible, like_pattern,
-    parent_above_rows, projects_added_note, projects_added_payload,
+    AddProjectsRequest, ClaimAttempt, ClaimRequest, Claimable, Claimant, EditRequest,
+    InsertParentRequest, MoveRequest, Moved, ParentInserted, ProjectsAdded, StoreError,
+    StoreResult, TaskFilter, TaskInsert, TaskOrder, TransitionRequest, Transitioned, claim_event,
+    edit_payload, eligible, like_pattern, parent_above_rows, projects_added_note,
+    projects_added_payload,
 };
 
 use super::PostgresStore;
@@ -133,6 +134,21 @@ macro_rules! eligible {
                                                         WHERE tp.task_id = tasks.id
                                                           AND tp.project_id = $4::uuid)),
                   false)"
+    };
+}
+
+/// The tasks `claim_next_task` picks from: the project's open work and abandoned (expired)
+/// claims the claimant is eligible for. Uses `$1` project, `$5` now and `eligible!`'s `$2`
+/// harness, `$3` host, `$4` home project. `claimable_tasks` lists the same set.
+macro_rules! claimable {
+    () => {
+        concat!(
+            "project_id = $1
+             AND (status = 'open'
+                  OR (status IN ('claimed', 'planning') AND lease_expires_at < $5))
+             AND ",
+            eligible!()
+        )
     };
 }
 
@@ -767,12 +783,8 @@ impl PostgresStore {
         // abandoned (expired) claims. Rows another claimer has locked are skipped, and
         // `claim_locked` then applies the full guard to the row we locked.
         let picked: Option<Uuid> = sqlx::query_scalar(concat!(
-            "SELECT id FROM tasks
-              WHERE project_id = $1
-                AND (status = 'open'
-                     OR (status IN ('claimed', 'planning') AND lease_expires_at < $5))
-                AND ",
-            eligible!(),
+            "SELECT id FROM tasks WHERE ",
+            claimable!(),
             " ORDER BY created_at, id
               LIMIT 1
               FOR UPDATE SKIP LOCKED"
@@ -790,6 +802,45 @@ impl PostgresStore {
         };
         tx.commit().await?;
         Ok(claimed)
+    }
+
+    pub(super) async fn claimable_tasks(
+        &self,
+        project: ProjectId,
+        claimant: &Claimant,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> StoreResult<Claimable> {
+        let mut conn = self.pool.acquire().await?;
+        let project = live_project(&mut conn, project).await?;
+        let home = match claimant.project {
+            Some(p) => Some(live_project(&mut conn, p).await?.as_uuid()),
+            None => None,
+        };
+        // One statement, so the total and the page agree.
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            task_cols!(),
+            ", COUNT(*) OVER () AS claimable_total FROM tasks WHERE ",
+            claimable!(),
+            " ORDER BY created_at, id LIMIT $6"
+        ))
+        .bind(project.as_uuid())
+        .bind(&claimant.harness)
+        .bind(&claimant.host)
+        .bind(home)
+        .bind(now)
+        .bind(i64::from(limit))
+        .fetch_all(&mut *conn)
+        .await?;
+        let total = match rows.first() {
+            Some(r) => u64::try_from(r.try_get::<i64, _>("claimable_total")?).unwrap_or(0),
+            None => 0,
+        };
+        Ok(Claimable {
+            tasks: rows.iter().map(task_from).collect::<StoreResult<_>>()?,
+            total,
+        })
     }
 
     pub(super) async fn transition_task(

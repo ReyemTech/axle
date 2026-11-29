@@ -25,6 +25,9 @@ pub enum ClientError {
     /// The server refused the machine name: another machine already uses it.
     #[error("{0}")]
     HostTaken(String),
+    /// This axl is below the server's `min_client` (HTTP 426); the text names `axl upgrade`.
+    #[error("{0}")]
+    TooOld(String),
 }
 
 /// The `~/.axl` directory and the files in it.

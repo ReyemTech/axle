@@ -150,6 +150,13 @@ the name when it starts: after a rename, restart the harnesses.
 The bridge reads `~/.axl/token` again on each retry, so a token written after the harness
 started is picked up within 30 seconds.
 
+### Client and server versions
+
+There is no setting for the version handshake. The oldest client a server accepts is
+`MIN_CLIENT` in `src/version.rs`, raised by hand in the release that breaks the protocol; a
+client below it is told to run [`axl upgrade`](cli.md#axl-upgrade). See
+[Versions](http-api.md#versions).
+
 ## `DATABASE_URL`
 
 | Backend | Example | Notes |

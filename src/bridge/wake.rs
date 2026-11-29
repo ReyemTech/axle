@@ -97,10 +97,12 @@ struct WakeData {
 pub async fn wake_loop(bridge: Bridge, adapter: Arc<dyn WakeAdapter>) {
     let delay = bridge.inner.config.heartbeat;
     let clients = reqwest::Client::builder()
+        .default_headers(crate::version::client_headers())
         .connect_timeout(CONNECT_TIMEOUT)
         .build()
         .and_then(|stream| {
             reqwest::Client::builder()
+                .default_headers(crate::version::client_headers())
                 .timeout(HTTP_TIMEOUT)
                 .build()
                 .map(|post| (stream, post))

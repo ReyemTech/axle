@@ -171,7 +171,7 @@ async fn server_lines(
     service: Option<StatusLine>,
     service_stopped: bool,
 ) {
-    let api = Api::new(url);
+    let api = Api::new(url).quiet();
     let login = format!("axl login {url}");
     let local = is_local(url);
     let reachable = api.readyz().await;
@@ -222,11 +222,22 @@ async fn server_lines(
     match api.whoami(&token).await {
         Ok(me) => {
             lines.push(line("token", format!("valid ({})", me.label), None));
+            let min = me
+                .min_client
+                .as_deref()
+                .unwrap_or(crate::version::MIN_CLIENT);
+            let compat = crate::version::check(VERSION, &me.version, min);
             if me.version == VERSION {
                 lines.push(line(
                     "version",
                     format!("{VERSION} (server and axl match)"),
                     None,
+                ));
+            } else if compat == Some(crate::version::Compat::ClientOlder) {
+                lines.push(line(
+                    "version",
+                    format!("server runs {}, this axl is {VERSION}", me.version),
+                    Some("axl upgrade".to_string()),
                 ));
             } else {
                 let fix = if local {
@@ -243,6 +254,10 @@ async fn server_lines(
                     Some(fix),
                 ));
             }
+        }
+        Err(ClientError::TooOld(why)) => {
+            lines.push(line("token", "not checked (this axl is too old)", None));
+            lines.push(line("version", why, Some("axl upgrade".to_string())));
         }
         // Only a 401 means the token itself is bad.
         Err(ClientError::Server(m)) if m == "unauthorized" || m == "HTTP 401" => {
@@ -310,6 +325,7 @@ async fn session_lines(lines: &mut Vec<StatusLine>, home: &Path, server: &str, t
             continue;
         }
         let state = Api::new(&info.server_url)
+            .quiet()
             .session_state(token, info.session_id)
             .await;
         let value = match state {

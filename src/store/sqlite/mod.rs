@@ -13,8 +13,8 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use time::{Duration as TimeDuration, OffsetDateTime};
 
 use super::{
-    AddProjectsRequest, AttemptQuery, CiWrite, CiWritten, ClaimAttempt, ClaimRequest,
-    CompleteRequest, Completed, EditRequest, InFlight, InboxFilter, InsertParentRequest,
+    AddProjectsRequest, AttemptQuery, CiWrite, CiWritten, ClaimAttempt, ClaimRequest, Claimable,
+    Claimant, CompleteRequest, Completed, EditRequest, InFlight, InboxFilter, InsertParentRequest,
     LinkOutcome, LinkPrRequest, LinkedTransition, MessageReceipt, MoveRequest, Moved,
     NewEnrollment, NewToken, ParentInserted, PollOutcome, PrSnapshot, Priced, Pricer,
     ProjectsAdded, Recipient, RelateRequest, Related, RepriceRow, RequestAdmission, RequestInsert,
@@ -674,6 +674,16 @@ impl Store for SqliteStore {
         req: &ClaimRequest,
     ) -> StoreResult<Option<Task>> {
         SqliteStore::claim_next_task(self, project, req).await
+    }
+
+    async fn claimable_tasks(
+        &self,
+        project: ProjectId,
+        claimant: &Claimant,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> StoreResult<Claimable> {
+        SqliteStore::claimable_tasks(self, project, claimant, now, limit).await
     }
 
     async fn transition_task(&self, req: &TransitionRequest) -> StoreResult<Option<Transitioned>> {

@@ -28,6 +28,7 @@ is needed.
 | `cannot reach the server at http://…` | Start the server, or set `AXL_SERVER_URL` in the bridge's `env` to the right URL. |
 | A 401 or `unauthorized` | The token is wrong or revoked. Check `axl token list` on the server and replace `~/.axl/token`. |
 | `register: the server has no /v1/register` | `AXL_SERVER_URL` points at something that is not Axle (or at a path below it). Use the base URL. |
+| `this axl (…) is older than the server at … accepts` | The server needs a newer client. Run [`axl upgrade`](cli.md#axl-upgrade), then restart the harness session. |
 
 ## The agent has the wrong project, or none
 

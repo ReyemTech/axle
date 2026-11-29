@@ -11,6 +11,7 @@ set up a machine. This page covers the setup commands and the server and token c
 | [`axl logout`](#axl-logout) | Forget this machine's token |
 | [`axl uninstall`](#axl-uninstall) | Undo `axl install` |
 | [`axl status`](#axl-status) | Show what is connected and what is not |
+| [`axl upgrade`](#axl-upgrade) | Upgrade `axl` the way it was installed |
 | [`axl service`](#axl-service) | Run the server in the background on this machine |
 | [`axl host`](#axl-host) | Show or rename this machine's name |
 | [`axl project`](#axl-project) | Pin this folder to a project, or show which one it uses |
@@ -136,6 +137,62 @@ axl status
 Prints one line each for the server, this machine's name (and where it comes from), the
 token, the local service (when there is one) and every harness, with a `fix:` line under anything that needs attention. It is the first
 thing to run when an agent cannot reach Axle.
+
+The `version` line compares this `axl` with the server's. A server newer than this `axl` gets
+the fix `axl upgrade`; this `axl` below the server's minimum client version says so, also with
+`axl upgrade`.
+
+## `axl upgrade`
+
+```sh
+axl upgrade [--yes]
+```
+
+Works out how this `axl` was installed, prints the matching upgrade command, and asks before
+running it:
+
+| Installed with | How it is recognised | Command |
+|---|---|---|
+| Homebrew | The binary is in a Homebrew `Cellar` or under `/opt/homebrew/` | `brew upgrade reyemtech/tap/axle` |
+| Shell installer | The binary is in `$CARGO_HOME/bin` (default `~/.cargo/bin`) and the installer's receipt `~/.config/axle-mcp/axle-mcp-receipt.json` exists (`$XDG_CONFIG_HOME` moves it) | the installer one-liner from [getting started](getting-started.md#1-install) |
+| `cargo install` or `cargo binstall` | The binary is in `$CARGO_HOME/bin` and `$CARGO_HOME/.crates.toml` or `.crates2.json` lists `axle-mcp` | `cargo install axle-mcp --locked` |
+| Anything else (a source build, a copied binary) | | none: it prints every channel's command and runs nothing |
+
+| Flag | Meaning |
+|---|---|
+| `--yes` | Run the command without asking. Without a terminal and without `--yes`, it only prints the command. |
+
+For the shell installer, `axl upgrade` downloads the installer to a temporary file first. A
+failed or empty download stops it, unlike `curl … | sh`, which reports success when the
+download fails. A command that fails or cannot be started (no `brew`, no `cargo`) exits
+non-zero and says that `axl` was not upgraded.
+
+It also shows the configured server's version and the oldest client it accepts, when the
+server answers. After a successful upgrade it reminds you that running harness sessions keep
+the old `axl` until they restart and, when this machine runs the [background
+service](#axl-service), that the service needs `axl service restart`.
+
+### Version notices
+
+The server advertises its version and the oldest client version it accepts (see
+[HTTP API](http-api.md#versions)). `axl` reads those versions from the replies of the server
+a command actually talks to: the URL `axl login` or `axl install --server` is given, this
+machine's local service for `axl install --local`, the configured server for
+`logout --revoke`, `uninstall --revoke` and `host rename`, and both the source and the target
+of `axl move`. A command that talks to no server (`logout` or `uninstall` without
+`--revoke`) is never checked, so an old `axl` can always clean up.
+
+| The server | What `axl` does |
+|---|---|
+| runs a newer version that still accepts this `axl` | prints one line on stderr naming `axl upgrade` (once per command), and the command runs |
+| needs a newer client than this `axl` | answers 426, and the command fails naming `axl upgrade` (`axl move` checks before asking for the owner's approval) |
+| runs an older version | prints one line on stderr suggesting the server be upgraded (this machine's local service: `axl service restart`); never blocks |
+| does not answer, or sends no versions | says nothing |
+
+The bridge and the hooks never print these notices. When the server refuses this `axl` as too
+old, every tool call answers with an error starting `axle unavailable: this axl (…) is older
+than the server at … accepts` that asks the agent to have the human run `axl upgrade` and
+restart the session. Hooks write one stderr line naming `axl upgrade` and still exit 0.
 
 ## `axl host`
 

@@ -250,6 +250,9 @@ struct Inner {
     turn_file: Option<PathBuf>,
     /// The wake channel the adapter last checked as working (`none` until it is).
     wake_channel: StdMutex<WakeChannel>,
+    /// Set when the server refused this axl as too old (426): every tool call answers with
+    /// it. Cleared by the next successful register.
+    too_old: StdMutex<Option<String>>,
 }
 
 impl Bridge {
@@ -265,6 +268,7 @@ impl Bridge {
                 upstream: Mutex::new(None),
                 last_problem: StdMutex::new(None),
                 wake_channel: StdMutex::new(WakeChannel::None),
+                too_old: StdMutex::new(None),
             }),
         }
     }
@@ -318,6 +322,10 @@ impl Bridge {
                 headers.insert(HeaderName::from_static(name), v);
             }
         };
+        put(
+            crate::version::CLIENT_VERSION_HEADER,
+            crate::version::VERSION,
+        );
         put(HARNESS_HEADER, &c.harness);
         put(HOST_HEADER, &c.host);
         put(SESSION_HEADER, &c.session_id.to_string());
@@ -335,6 +343,9 @@ impl Bridge {
     /// is replaced. Headers are fixed per connection, so a changed branch costs one
     /// reconnect; the session stays the same (`X-Axl-Session`).
     async fn upstream(&self, ws: Option<workspace::Detected>) -> Result<Arc<Upstream>, String> {
+        if let Some(reason) = self.too_old() {
+            return Err(reason);
+        }
         let token = self.inner.config.token()?;
         let mut slot = self.inner.upstream.lock().await;
         if let Some((c, sent)) = slot.as_ref().filter(|(c, _)| !c.is_closed())
@@ -362,13 +373,49 @@ impl Bridge {
             ClientCapabilities::default(),
             Implementation::new("axle-bridge", env!("CARGO_PKG_VERSION")),
         );
-        let connected = tokio::time::timeout(CONNECT_TIMEOUT, client.serve(transport))
-            .await
-            .map_err(|_| format!("server at {url} did not answer within 10 s"))?
-            .map_err(|e| format!("cannot reach the server at {url}: {e}"))?;
+        let connected = match tokio::time::timeout(CONNECT_TIMEOUT, client.serve(transport)).await {
+            Err(_) => return Err(format!("server at {url} did not answer within 10 s")),
+            Ok(Err(e)) => {
+                // A 426 is one reason a connect fails: the probe says whether it was.
+                drop(slot);
+                if let Some(reason) = self.probe_too_old().await {
+                    return Err(reason);
+                }
+                return Err(format!("cannot reach the server at {url}: {e}"));
+            }
+            Ok(Ok(c)) => c,
+        };
         let connected = Arc::new(connected);
         *slot = Some((connected.clone(), ws));
         Ok(connected)
+    }
+
+    /// Why the server refuses this axl, if it does.
+    fn too_old(&self) -> Option<String> {
+        self.inner.too_old.lock().expect("version lock").clone()
+    }
+
+    /// Records that the server needs `min_client` or newer (`None`: it accepted us).
+    fn set_too_old(&self, min_client: Option<&str>) -> Option<String> {
+        let reason = min_client.map(|min| bridge_too_old_text(&self.inner.config.server_url, min));
+        *self.inner.too_old.lock().expect("version lock") = reason.clone();
+        reason
+    }
+
+    /// `GET /healthz` and its version headers: the too-old reason when this axl is below
+    /// the server's `min_client`. Anything else (no answer, no headers) is `None`.
+    async fn probe_too_old(&self) -> Option<String> {
+        let http = reqwest::Client::builder()
+            .default_headers(crate::version::client_headers())
+            .timeout(Duration::from_secs(3))
+            .build()
+            .ok()?;
+        let url = format!("{}/healthz", self.inner.config.server_url);
+        let res = http.get(url).send().await.ok()?;
+        let server = crate::version::ServerVersions::from_headers(res.headers())?;
+        (server.compat()? == crate::version::Compat::TooOld)
+            .then(|| self.set_too_old(Some(&server.min_client)))
+            .flatten()
     }
 
     /// Drops `client` as the cached connection (the next call reconnects).
@@ -414,7 +461,11 @@ impl Bridge {
     /// unregistered (no token, server down, rejected) it retries on the same schedule. A
     /// failing (even panicking) round never ends the loop; it runs until the process ends.
     pub async fn presence_loop(self) {
-        let http = match reqwest::Client::builder().timeout(HTTP_TIMEOUT).build() {
+        let http = match reqwest::Client::builder()
+            .default_headers(crate::version::client_headers())
+            .timeout(HTTP_TIMEOUT)
+            .build()
+        {
             Ok(h) => h,
             Err(e) => {
                 self.problem(&format!("cannot build an HTTP client: {e}"));
@@ -515,10 +566,21 @@ impl Bridge {
             .map_err(|e| Rejected::Other(format!("cannot reach the server at {url}: {e}")))?;
         let status = response.status();
         if status.is_success() {
+            // The server accepts this axl (again, after a rollback of its minimum).
+            self.set_too_old(None);
             return Ok(());
         }
         if status == StatusCode::NOT_FOUND {
             return Err(Rejected::NotFound);
+        }
+        if status == StatusCode::UPGRADE_REQUIRED {
+            let body: serde_json::Value = response.json().await.unwrap_or_default();
+            let min = body
+                .get("min_client")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("a newer version");
+            let reason = self.set_too_old(Some(min)).unwrap_or_default();
+            return Err(Rejected::Other(reason));
         }
         let body = response.text().await.unwrap_or_default();
         let detail: String = body.chars().take(200).collect();
@@ -531,6 +593,15 @@ impl Bridge {
 enum Rejected {
     NotFound,
     Other(String),
+}
+
+/// What every tool call answers while the server refuses this axl as too old.
+fn bridge_too_old_text(server_url: &str, min_client: &str) -> String {
+    format!(
+        "this axl ({}) is older than the server at {server_url} accepts (it needs {min_client} \
+         or newer). Ask the human to run `axl upgrade`, then restart this session.",
+        crate::version::VERSION
+    )
 }
 
 fn unavailable(reason: &str) -> CallToolResult {

@@ -57,7 +57,7 @@ pub fn routes() -> Router<AppState> {
 
 // ---------------------------------------------------------------- whoami
 
-/// The calling token's label and the server version (what `axl doctor` checks).
+/// The calling token's label, the server version and the oldest client it accepts.
 async fn whoami(
     State(state): State<AppState>,
     Extension(AuthToken(token)): Extension<AuthToken>,
@@ -69,8 +69,12 @@ async fn whoami(
         .map(|t| t.label)
         .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized"))?;
     Ok(super::enroll::no_store(
-        Json(serde_json::json!({ "label": label, "version": env!("CARGO_PKG_VERSION") }))
-            .into_response(),
+        Json(serde_json::json!({
+            "label": label,
+            "version": crate::version::VERSION,
+            "min_client": crate::version::MIN_CLIENT,
+        }))
+        .into_response(),
     )
     .await)
 }

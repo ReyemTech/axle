@@ -8,6 +8,7 @@ pub mod move_cmd;
 pub mod service;
 pub mod status;
 pub mod uninstall;
+pub mod upgrade;
 
 pub use install::{
     HarnessRow, InstallArgs, InstallEnv, InstallReport, Outcome, Prompt, ServiceFactory,
