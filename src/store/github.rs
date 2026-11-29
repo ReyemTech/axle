@@ -3,8 +3,8 @@
 use time::OffsetDateTime;
 
 use crate::domain::{
-    Actor, CiState, Message, PrState, ProjectDelivery, ReviewState, Task, TaskEvent, TaskEventKind,
-    TaskId, TaskPr,
+    Actor, CiState, FindingState, Message, PrState, ProjectDelivery, ReviewState, Severity, Task,
+    TaskEvent, TaskEventKind, TaskId, TaskPr,
 };
 
 /// A task the GitHub poller follows (see `Store::delivery_in_flight`).
@@ -74,10 +74,35 @@ pub struct ReviewWrite {
     pub review_state: ReviewState,
     pub comment_cursor: i64,
     pub review_cursor: i64,
+    /// The review rounds counted on the PR (`None`: not read this time). The stored count
+    /// never goes down.
+    pub rounds: Option<i64>,
+    /// The PR's `owner/name`, which findings are recorded under.
+    pub repo: String,
+    /// New review comments with a severity badge (one already recorded is left alone).
+    pub findings: Vec<NewFinding>,
+    /// Findings that are settled now: `(comment id, state)`. Only an open finding moves.
+    pub settled: Vec<(i64, FindingState)>,
     /// The thread note with the new reviews and comments, if there are any to tell.
     pub note: Option<Message>,
     pub now: OffsetDateTime,
 }
+
+/// A review comment with a severity badge, to record (see `ReviewWrite::findings`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewFinding {
+    pub comment_id: i64,
+    pub severity: Severity,
+    /// Capped at `FINDING_TEXT_MAX` characters.
+    pub author: String,
+    pub title: String,
+    pub path: Option<String>,
+    pub line: Option<i64>,
+    pub url: Option<String>,
+}
+
+/// The longest finding title, author or path stored.
+pub const FINDING_TEXT_MAX: usize = 200;
 
 /// The `ci_changed` event of a CI write.
 pub(crate) fn ci_changed_event(w: &CiWrite) -> TaskEvent {

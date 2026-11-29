@@ -873,6 +873,16 @@ impl Store for PausingStore {
         self.inner.record_review(w).await
     }
 
+    async fn review_findings(&self, task: TaskId) -> StoreResult<Vec<ReviewFinding>> {
+        self.before("review_findings").await;
+        self.inner.review_findings(task).await
+    }
+
+    async fn reviewed_open_prs(&self) -> StoreResult<Vec<TaskPr>> {
+        self.before("reviewed_open_prs").await;
+        self.inner.reviewed_open_prs().await
+    }
+
     async fn set_github_health(
         &self,
         scope: &str,

@@ -97,6 +97,9 @@ pub enum WorkKind {
     Reviews(i64),
     /// `GET /pulls/{n}/comments`.
     ReviewComments(i64),
+    /// `GET /issues/{n}/comments` (the PR's conversation, for its review rounds; every page,
+    /// budget permitting).
+    Conversation(i64),
 }
 
 impl WorkKind {

@@ -43,6 +43,9 @@ fn reviews_path(n: i64) -> String {
 fn comments_path(n: i64) -> String {
     format!("/repos/acme/web/pulls/{n}/comments?sort=created&direction=desc&per_page=100")
 }
+fn conversation_path(n: i64) -> String {
+    format!("/repos/acme/web/issues/{n}/comments?per_page=100")
+}
 
 /// A PR as GitHub returns it; `merged_into` merges it into that base.
 fn pull(n: i64, head_ref: &str, sha: &str, merged_into: Option<&str>) -> Value {
@@ -230,6 +233,8 @@ impl Fx {
             .get(&reviews_path(n), vec![StubResponse::ok(json!([]))]);
         self.stub
             .get(&comments_path(n), vec![StubResponse::ok(json!([]))]);
+        self.stub
+            .get(&conversation_path(n), vec![StubResponse::ok(json!([]))]);
     }
 
     async fn task(&self, t: &Task) -> Task {
@@ -1383,4 +1388,71 @@ async fn candidates_come_back_after_a_restart() {
         .find(|r| r.path_and_query == LIST)
         .expect("the list is read");
     assert_eq!(list.if_none_match, None, "a recheck is unconditional");
+}
+
+#[tokio::test]
+async fn review_rounds_and_findings_are_counted_from_what_is_read() {
+    use axle::domain::{FindingState, Severity};
+    let f = fx(&[DeliveryStage::InPr, DeliveryStage::Merged]).await;
+    let t = f.linked(12).await;
+    f.quiet(12, "aa1");
+    let ask = |id: i64, login: &str, body: &str| json!({ "id": id, "user": {"login": login}, "body": body });
+    let badge = |p: &str| {
+        format!(
+            "**<sub><sub>![{p} Badge](https://img.shields.io/badge/{p}-orange?style=flat)\
+             </sub></sub>  Fix {p}**\n\nDetails."
+        )
+    };
+    let bot = "chatgpt-codex-connector[bot]";
+    let c5 = json!({ "id": 5, "user": {"login": bot}, "body": badge("P1"),
+                     "path": "src/a.rs", "line": 3, "original_line": 3,
+                     "html_url": "https://github.com/acme/web/pull/12#discussion_r5" });
+    let c6 = json!({ "id": 6, "user": {"login": bot}, "body": badge("P3"),
+                     "path": "src/b.rs", "line": 9, "original_line": 9 });
+    let reply = json!({ "id": 8, "user": {"login": "agent"}, "body": "Fixed in abc123",
+                        "path": "src/a.rs", "line": 3, "in_reply_to_id": 5 });
+    let quoted = ask(2, bot, "Try \"@codex review\" again.");
+    f.stub.get(
+        &conversation_path(12),
+        vec![
+            StubResponse::ok(json!([ask(1, "agent", "@codex review"), quoted.clone()])),
+            StubResponse::ok(json!([
+                ask(1, "agent", "@codex review"),
+                quoted,
+                ask(3, "agent", "Fixed both.\n@codex review"),
+            ])),
+        ],
+    );
+    f.stub.get(
+        &comments_path(12),
+        vec![
+            StubResponse::ok(json!([c6.clone(), c5.clone()])),
+            StubResponse::ok(json!([reply, c6, c5])),
+        ],
+    );
+    f.poller.cycle().await;
+    let pr = f.store.task_pr(t.id).await.unwrap().unwrap();
+    assert_eq!(
+        pr.review_rounds, 1,
+        "a bot quoting the words is not a round"
+    );
+    let found = f.store.review_findings(t.id).await.unwrap();
+    assert_eq!(
+        found
+            .iter()
+            .map(|x| (x.comment_id, x.severity, x.state))
+            .collect::<Vec<_>>(),
+        [
+            (5, Severity::P1, FindingState::Open),
+            (6, Severity::P3, FindingState::Open)
+        ]
+    );
+    assert_eq!(found[0].title, "Fix P1");
+
+    f.poller.cycle().await;
+    let pr = f.store.task_pr(t.id).await.unwrap().unwrap();
+    assert_eq!(pr.review_rounds, 2);
+    let found = f.store.review_findings(t.id).await.unwrap();
+    assert_eq!(found[0].state, FindingState::Answered, "the agent replied");
+    assert_eq!(found[1].state, FindingState::Open);
 }

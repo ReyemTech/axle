@@ -6,13 +6,16 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{DeliveryError, DeliveryService, signal_kind};
-use crate::delivery::github::api::{CheckRuns, CombinedStatus, PullRequest, Review, ReviewComment};
+use crate::delivery::github::api::{
+    CheckRuns, CombinedStatus, IssueComment, PullRequest, Review, ReviewComment,
+};
+use crate::delivery::github::findings::{findings, review_rounds};
 use crate::delivery::links::{RepoRef, find_short_ids};
 use crate::delivery::stages::implied_between;
 use crate::domain::{
-    Actor, Address, CiState, DeliverySignal, DeliveryStage, HealthState, Importance, Message,
-    MessageId, MessageKind, PrLinkedBy, PrState, ReviewState, SignalOutcome, SignalSource, Task,
-    TaskEventKind, TaskId, TaskPr, TaskStatus, WakeTrigger, short_id,
+    Actor, Address, CiState, DeliverySignal, DeliveryStage, FindingState, HealthState, Importance,
+    Message, MessageId, MessageKind, PrLinkedBy, PrState, ReviewState, SignalOutcome, SignalSource,
+    Task, TaskEventKind, TaskId, TaskPr, TaskStatus, WakeTrigger, short_id,
 };
 use crate::events::Event;
 use crate::mcp::defuse;
@@ -362,18 +365,47 @@ impl DeliveryService {
         Ok(())
     }
 
-    /// Records `pr`'s reviews (`None`: unchanged since the last read) and posts the new
-    /// change requests and review comments into the task's thread, once each.
+    /// Records `pr`'s reviews, review comments and conversation (each `None`: unchanged since
+    /// the last read): the review state, the review rounds (`@codex review` comments), the
+    /// findings (review comments with a severity badge, and which of them are settled), and
+    /// posts the new change requests and review comments into the task's thread, once each.
     pub async fn apply_reviews(
         &self,
         task: &Task,
         pr: &TaskPr,
         reviews: Option<&[Review]>,
         comments: Option<&[ReviewComment]>,
+        conversation: Option<&[IssueComment]>,
     ) -> Result<bool, DeliveryError> {
         let Some(number) = pr.number else {
             return Ok(false);
         };
+        let rounds = conversation.map(review_rounds);
+        let (findings, settled) = match comments {
+            Some(comments) => {
+                let known = self.store.review_findings(task.id).await?;
+                let (new, settled) = findings(comments, &|id| {
+                    known
+                        .iter()
+                        .find(|f| f.comment_id == id)
+                        .map(|f| f.author.clone())
+                });
+                let open = |id: i64| {
+                    known
+                        .iter()
+                        .find(|f| f.comment_id == id)
+                        .is_none_or(|f| f.state == FindingState::Open)
+                };
+                let new: Vec<_> = new
+                    .into_iter()
+                    .filter(|f| known.iter().all(|k| k.comment_id != f.comment_id))
+                    .collect();
+                let settled: Vec<_> = settled.into_iter().filter(|(id, _)| open(*id)).collect();
+                (new, settled)
+            }
+            None => (Vec::new(), Vec::new()),
+        };
+        let more_rounds = rounds.is_some_and(|r| r > pr.review_rounds);
         let state = reviews.map_or(pr.review_state, review_state);
         let new_reviews: Vec<&Review> = reviews
             .unwrap_or_default()
@@ -403,6 +435,9 @@ impl DeliveryService {
         if state == pr.review_state
             && review_cursor == pr.review_cursor
             && comment_cursor == pr.review_comment_cursor
+            && !more_rounds
+            && findings.is_empty()
+            && settled.is_empty()
         {
             return Ok(false);
         }
@@ -456,6 +491,10 @@ impl DeliveryService {
                 review_state: state,
                 comment_cursor,
                 review_cursor,
+                rounds,
+                repo: pr.repo.clone(),
+                findings,
+                settled,
                 note: note.clone(),
                 now: self.clock.now(),
             })

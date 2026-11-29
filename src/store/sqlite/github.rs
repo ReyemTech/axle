@@ -4,11 +4,12 @@ use sqlx::{Row, SqliteConnection};
 use time::OffsetDateTime;
 
 use crate::domain::{
-    CiState, GithubHealth, HealthState, ProjectDelivery, ProjectId, Task, TaskId, TaskPr,
+    CiState, GithubHealth, HealthState, ProjectDelivery, ProjectId, ReviewFinding, Task, TaskId,
+    TaskPr,
 };
 use crate::store::{
-    CiWrite, CiWritten, InFlight, PR_TITLE_MAX, PrSnapshot, ReviewWrite, StoreResult, cap_chars,
-    ci_changed_event,
+    CiWrite, CiWritten, FINDING_TEXT_MAX, InFlight, PR_TITLE_MAX, PrSnapshot, ReviewWrite,
+    StoreResult, cap_chars, ci_changed_event,
 };
 
 use super::SqliteStore;
@@ -242,25 +243,80 @@ impl SqliteStore {
             tx.rollback().await?;
             return Ok(false);
         }
-        let done = sqlx::query(
+        let linked: Option<String> =
+            sqlx::query_scalar("SELECT repo FROM task_prs WHERE task_id = ? AND number = ?")
+                .bind(w.task.to_string())
+                .bind(w.number)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(repo) = linked.filter(|r| *r == w.repo) else {
+            tx.rollback().await?;
+            return Ok(false);
+        };
+        let rounds = w.rounds.unwrap_or(0);
+        let mut moved = sqlx::query(
             "UPDATE task_prs
                 SET review_state = ?,
                     review_comment_cursor = MAX(review_comment_cursor, ?),
-                    review_cursor = MAX(review_cursor, ?)
+                    review_cursor = MAX(review_cursor, ?),
+                    review_rounds = MAX(review_rounds, ?)
               WHERE task_id = ? AND number = ?
-                AND (review_state <> ? OR review_comment_cursor < ? OR review_cursor < ?)",
+                AND (review_state <> ? OR review_comment_cursor < ? OR review_cursor < ?
+                     OR review_rounds < ?)",
         )
         .bind(w.review_state.as_str())
         .bind(w.comment_cursor)
         .bind(w.review_cursor)
+        .bind(rounds)
         .bind(w.task.to_string())
         .bind(w.number)
         .bind(w.review_state.as_str())
         .bind(w.comment_cursor)
         .bind(w.review_cursor)
+        .bind(rounds)
         .execute(&mut *tx)
-        .await?;
-        if done.rows_affected() == 0 {
+        .await?
+        .rows_affected();
+        let now = ts::enc(w.now);
+        for f in &w.findings {
+            moved += sqlx::query(
+                "INSERT INTO review_findings
+                    (task_id, repo, number, comment_id, severity, author, title, path, line,
+                     url, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT (task_id, comment_id) DO NOTHING",
+            )
+            .bind(w.task.to_string())
+            .bind(&repo)
+            .bind(w.number)
+            .bind(f.comment_id)
+            .bind(f.severity.as_str())
+            .bind(cap_chars(&f.author, FINDING_TEXT_MAX))
+            .bind(cap_chars(&f.title, FINDING_TEXT_MAX))
+            .bind(f.path.as_deref().map(|p| cap_chars(p, FINDING_TEXT_MAX)))
+            .bind(f.line)
+            .bind(f.url.as_deref())
+            .bind(&now)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
+        for (comment, state) in &w.settled {
+            moved += sqlx::query(
+                "UPDATE review_findings SET state = ?, updated_at = ?
+                  WHERE task_id = ? AND comment_id = ? AND state = 'open' AND state <> ?",
+            )
+            .bind(state.as_str())
+            .bind(&now)
+            .bind(w.task.to_string())
+            .bind(comment)
+            .bind(state.as_str())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
+        if moved == 0 {
             tx.rollback().await?;
             return Ok(false);
         }
@@ -269,6 +325,57 @@ impl SqliteStore {
         }
         tx.commit().await?;
         Ok(true)
+    }
+
+    pub(super) async fn review_findings(&self, task: TaskId) -> StoreResult<Vec<ReviewFinding>> {
+        sqlx::query(
+            "SELECT f.task_id, f.repo, f.number, f.comment_id, f.severity, f.state, f.author,
+                    f.title, f.path, f.line, f.url, f.created_at, f.updated_at
+               FROM review_findings f
+               JOIN task_prs p ON p.task_id = f.task_id AND p.repo = f.repo
+                              AND p.number = f.number
+              WHERE f.task_id = ?
+              ORDER BY f.comment_id",
+        )
+        .bind(task.to_string())
+        .fetch_all(&self.pool)
+        .await?
+        .iter()
+        .map(|row| {
+            Ok(ReviewFinding {
+                task_id: uuid_of(row.try_get("task_id")?)?,
+                repo: row.try_get("repo")?,
+                number: row.try_get("number")?,
+                comment_id: row.try_get("comment_id")?,
+                severity: parse_text(row.try_get("severity")?)?,
+                state: parse_text(row.try_get("state")?)?,
+                author: row.try_get("author")?,
+                title: row.try_get("title")?,
+                path: row.try_get("path")?,
+                line: row.try_get("line")?,
+                url: row.try_get("url")?,
+                created_at: ts::dec(row.try_get("created_at")?)?,
+                updated_at: ts::dec(row.try_get("updated_at")?)?,
+            })
+        })
+        .collect()
+    }
+
+    pub(super) async fn reviewed_open_prs(&self) -> StoreResult<Vec<TaskPr>> {
+        sqlx::query(concat!(
+            "SELECT ",
+            pr_cols!(),
+            " FROM task_prs
+             WHERE number IS NOT NULL AND state = 'open' AND review_rounds > 0
+               AND EXISTS (SELECT 1 FROM tasks t WHERE t.id = task_prs.task_id
+                             AND t.status NOT IN ('done', 'cancelled'))
+             ORDER BY task_id"
+        ))
+        .fetch_all(&self.pool)
+        .await?
+        .iter()
+        .map(pr_from)
+        .collect()
     }
 
     pub(super) async fn set_github_health(

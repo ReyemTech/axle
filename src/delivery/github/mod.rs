@@ -8,6 +8,7 @@ pub mod api;
 pub mod budget;
 pub mod client;
 pub mod credentials;
+pub mod findings;
 pub mod poller;
 
 use std::time::Duration;

@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use time::OffsetDateTime;
 
-use super::api::{CheckRuns, CombinedStatus, PullRequest, Review, ReviewComment};
+use super::api::{CheckRuns, CombinedStatus, IssueComment, PullRequest, Review, ReviewComment};
 use super::budget::{Backoff, WorkItem, WorkKind, cycle_cap, plan};
 use super::client::{Fetched, GhError, GithubClient};
 use crate::clock::Clock;
@@ -164,6 +164,8 @@ impl PollState {
             self.ci_applied.remove(&key);
             self.reads_applied.remove(&applied_key(&key, READ_REVIEWS));
             self.reads_applied.remove(&applied_key(&key, READ_COMMENTS));
+            self.reads_applied
+                .remove(&applied_key(&key, READ_CONVERSATION));
         }
     }
 
@@ -528,9 +530,13 @@ impl Poller {
         batch.sort_by_key(WorkItem::rank);
 
         type Got<T> = Option<Fetched<T>>;
-        type ReviewPair = (Got<Vec<Review>>, Got<Vec<ReviewComment>>);
+        type ReviewReads = (
+            Got<Vec<Review>>,
+            Got<Vec<ReviewComment>>,
+            Got<Vec<IssueComment>>,
+        );
         let mut checks: HashMap<TaskId, (Got<CheckRuns>, Got<CombinedStatus>)> = HashMap::new();
-        let mut reviews: HashMap<TaskId, ReviewPair> = HashMap::new();
+        let mut reviews: HashMap<TaskId, ReviewReads> = HashMap::new();
         for item in batch {
             if run.stopped {
                 return;
@@ -599,6 +605,15 @@ impl Poller {
                         .await;
                     reviews.entry(task).or_default().1 = got;
                 }
+                WorkKind::Conversation(n) => {
+                    let path = conversation_path(*n);
+                    st.fresh_unless_applied(&item.repo, *n, READ_CONVERSATION, &path);
+                    // Oldest first, every page: the rounds are counted from all of it.
+                    let got = self
+                        .paged(st, run, &item.repo, projects, &path, &|_| false)
+                        .await;
+                    reviews.entry(task).or_default().2 = got;
+                }
                 _ => {}
             }
             // Cut short by the cap (a further review page): it goes first next cycle.
@@ -627,18 +642,25 @@ impl Poller {
                 return;
             }
         }
-        for (task, (r, c)) in reviews {
+        for (task, (r, c, i)) in reviews {
             let Some(f) = by_task.get(&task) else {
                 continue;
             };
             let (r_body, r_etag) = split(r);
             let (c_body, c_etag) = split(c);
-            if r_body.is_none() && c_body.is_none() {
+            let (i_body, i_etag) = split(i);
+            if r_body.is_none() && c_body.is_none() && i_body.is_none() {
                 continue;
             }
             let applied = self
                 .delivery
-                .apply_reviews(&f.task, &f.pr, r_body.as_deref(), c_body.as_deref())
+                .apply_reviews(
+                    &f.task,
+                    &f.pr,
+                    r_body.as_deref(),
+                    c_body.as_deref(),
+                    i_body.as_deref(),
+                )
                 .await;
             if self.applied(applied) {
                 if let (Some(repo), Some(n)) = (RepoRef::parse(&f.pr.repo), f.pr.number) {
@@ -646,13 +668,14 @@ impl Poller {
                     for (read, got) in [
                         (READ_REVIEWS, r_body.is_some()),
                         (READ_COMMENTS, c_body.is_some()),
+                        (READ_CONVERSATION, i_body.is_some()),
                     ] {
                         if got {
                             st.reads_applied.insert(applied_key(&key, read));
                         }
                     }
                 }
-                for (key, etag) in [r_etag, c_etag].into_iter().flatten() {
+                for (key, etag) in [r_etag, c_etag, i_etag].into_iter().flatten() {
                     self.commit(&key, Some(etag)).await;
                 }
             }
@@ -985,6 +1008,7 @@ impl Pages for CombinedStatus {
 /// The reads `PollState::reads_applied` tracks.
 const READ_REVIEWS: &str = "reviews";
 const READ_COMMENTS: &str = "comments";
+const READ_CONVERSATION: &str = "conversation";
 
 fn applied_key(pr: &str, read: &str) -> String {
     format!("{pr} {read}")
@@ -996,6 +1020,10 @@ fn reviews_path(n: i64) -> String {
 
 fn comments_path(n: i64) -> String {
     format!("/pulls/{n}/comments?sort=created&direction=desc&per_page={PAGE}")
+}
+
+fn conversation_path(n: i64) -> String {
+    format!("/issues/{n}/comments?per_page={PAGE}")
 }
 
 fn checks_path(sha: &str) -> String {
@@ -1029,11 +1057,12 @@ fn work_key(item: &WorkItem) -> String {
         },
         WorkKind::Reviews(n) => format!("reviews {repo}#{n}"),
         WorkKind::ReviewComments(n) => format!("comments {repo}#{n}"),
+        WorkKind::Conversation(n) => format!("conversation {repo}#{n}"),
     }
 }
 
-/// Phase 2's work for the open linked PRs of `in_flight`: CI of the head commit, reviews and
-/// review comments.
+/// Phase 2's work for the open linked PRs of `in_flight`: CI of the head commit, reviews,
+/// review comments and the conversation (review rounds).
 fn review_work(
     in_flight: &[InFlight],
     repos: &BTreeMap<String, RepoWork>,
@@ -1068,6 +1097,7 @@ fn review_work(
         items.push(item(WorkKind::Ci(sha.to_string())));
         items.push(item(WorkKind::Reviews(n)));
         items.push(item(WorkKind::ReviewComments(n)));
+        items.push(item(WorkKind::Conversation(n)));
     }
     items
 }

@@ -311,6 +311,17 @@ impl Store for PostgresStore {
         PostgresStore::record_review(self, w).await
     }
 
+    async fn review_findings(
+        &self,
+        task: TaskId,
+    ) -> StoreResult<Vec<crate::domain::ReviewFinding>> {
+        PostgresStore::review_findings(self, task).await
+    }
+
+    async fn reviewed_open_prs(&self) -> StoreResult<Vec<TaskPr>> {
+        PostgresStore::reviewed_open_prs(self).await
+    }
+
     async fn set_github_health(
         &self,
         scope: &str,

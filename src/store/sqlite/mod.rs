@@ -332,6 +332,17 @@ impl Store for SqliteStore {
         SqliteStore::record_review(self, w).await
     }
 
+    async fn review_findings(
+        &self,
+        task: TaskId,
+    ) -> StoreResult<Vec<crate::domain::ReviewFinding>> {
+        SqliteStore::review_findings(self, task).await
+    }
+
+    async fn reviewed_open_prs(&self) -> StoreResult<Vec<TaskPr>> {
+        SqliteStore::reviewed_open_prs(self).await
+    }
+
     async fn set_github_health(
         &self,
         scope: &str,
