@@ -61,8 +61,9 @@ materialized for both, then the merge's fold runs: `merged_into`, sessions, task
 creator, the folded cursor. The renamed agent's own sent mail gets acked receipts for the
 target, since a rename is one agent and the inbox would otherwise list its own messages.
 History (events, messages, receipts) keeps the old ids, which resolve through
-`merged_into`. A local project of the old host follows when no agent is left there: its
-`local_host` becomes the new name and an alias keeps the old `(host, folder)` resolving.
+`merged_into`. A local project the machine works in never moves. It keeps its `local_host`
+(the host it was created under) and gains a folder alias `(new host, folder)`, so new
+sessions under the new name find it.
 
 **Shared agents are split, not folded.** When another live token's sessions on the agent
 overlap this token's (two machines already sharing a name), the agent stays with the other
@@ -75,27 +76,25 @@ approval page, which now says what it approves) or `AXL_ADMIN_SECRET`; that gran
 `POST /v1/admin/host/rename`, never export or import. The UI's **Rename host** form is a
 signed-in, CSRF-checked POST. Both refuse a name another machine uses.
 
-**Running bridges (`host_aliases`).** A bridge reads the name once, so until its harness
-restarts it keeps sending the old name. A rename records `(token, old host) → new host`,
-and every earlier alias of that token points at the new name too; renaming back removes the
-alias. `IdentityService::resolve` maps the header through the alias before it looks
-anything up, so every tool call of a running session resolves to the renamed agent. This
-covers a fold, a split (whose old agent stays live for the other machine, so the fold alone
-cannot redirect), and a local project whose folder gained an unadopted git remote.
-`find_local_project` also follows a rename's folder alias to a project that is still local,
-so that lookup survives the rename even without the token's alias. Adoption aliases point
-at a git project and are ignored there.
+**Projects by the header, agents by the alias.** A bridge reads the name once, so until its
+harness restarts it keeps sending the old name. `IdentityService::resolve` treats the two
+halves of identity differently:
+- **The project** is found with the host the bridge sends, exactly as without renames, so
+  every row recorded under that name keeps finding it: the project itself, a folder alias,
+  an adoption alias. Nothing has to be carried forward when the machine is renamed again,
+  or when a folder is adopted in between.
+- **The agent** is the only thing that follows a rename. A rename records `(token, old
+  host) → new host` for every token of the machine. Every earlier alias of the machine is
+  repointed to the new name, and renaming back removes the alias of that name. `resolve`
+  maps the header through it to pick the agent `(project, current host, harness)`.
 
-**Aliases always point at the current name.** Renames chain: A → B → C, or back to A, or a
-split followed by more renames. Each rename repoints all of the machine's host aliases to
-the new name. Every local project an agent of the machine works in is then made findable
-under that name, whatever host it sits under now (`follow_local_project`):
-- already there: nothing to add;
-- nobody else uses its host: it moves there, with a folder alias for its previous host;
-- otherwise (the other machine of a split): a folder alias.
-
-So the current name always finds the project. The machine's earlier names reach it too,
-through the token's host alias.
+New sessions send the new name. For a git project that changes nothing. For a local folder,
+the rename's folder alias `(new host, folder)` finds the same project:
+`find_local_project` follows a rename's folder alias to a project that is still local
+(adoption aliases point at a git project and are handled by `local_project` as before). The
+three rounds of review that carried aliases forward on each rename all came from rewriting
+the header before the project lookup. Resolving the project by the original header removes
+that class.
 
 **The whole machine.** A rename covers every token of the machine (`replaced_by` family),
 not only the one that asked, so agents whose bridges still run on a replaced token move
@@ -108,5 +107,6 @@ See the audit in the
 
 ## Left out
 
-- Local project keys (`local/<host>/<folder>`) keep their text; only the machine moves.
+- Local project keys (`local/<host>/<folder>`) and `local_host` keep the name the folder was
+  first seen under, so the Projects page says "local to" that name.
 - No event is emitted for a rename; pages show it on their next load.

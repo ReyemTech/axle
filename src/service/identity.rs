@@ -66,10 +66,13 @@ impl IdentityService {
         check_label("host", host, NAME_MAX, false)?;
         check_label("harness", harness, NAME_MAX, false)?;
         let now = clock.now();
-        // A bridge started before its machine was renamed still sends the old name: this
-        // token's alias maps it to the new one, so its session keeps its (renamed) agent.
+        // The project is found with the host the bridge sends, exactly as without renames, so
+        // every alias recorded under that name (local folders, adoptions) keeps working. Only
+        // the agent's identity follows a rename: a bridge started before its machine was
+        // renamed still sends the old name, and this token's alias maps it to the current
+        // one (`docs/superpowers/specs/2026-11-29-machine-names-design.md`).
         let renamed = store.host_alias(input.token, host).await?;
-        let host = renamed.as_deref().unwrap_or(host);
+        let agent_host = renamed.as_deref().unwrap_or(host);
 
         let key = input
             .project_key
@@ -119,7 +122,7 @@ impl IdentityService {
 
         let mut project = project;
         let mut agent = store
-            .upsert_agent(project.as_ref().map(|p| p.id), host, harness, now)
+            .upsert_agent(project.as_ref().map(|p| p.id), agent_host, harness, now)
             .await?;
         let session = store
             .create_session(input.session, agent.id, input.token, now)

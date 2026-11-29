@@ -46,7 +46,7 @@ pub struct RenamedAgent {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostRename {
     pub agents: Vec<RenamedAgent>,
-    /// Local projects (`local/<host>/<folder>`) whose machine moved to the new name.
+    /// Local projects (`local/<host>/<folder>`) the new name now finds through a folder alias.
     pub local_projects: u32,
 }
 

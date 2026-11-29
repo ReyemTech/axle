@@ -242,13 +242,15 @@
 | `message_recipients` (`recipient_agent_id`) | history kept; reads resolve `merged_into`; own sent mail acked for the target | history stays with the old agent; session rows follow their session | n/a | n/a |
 | `usage_records`, `wake_attempts`, `task_events` (agent ids) | history kept, reads resolve `merged_into` | history stays with the old agent | n/a | n/a |
 | `session_tools` | keyed by session: unaffected | unaffected | unaffected | unaffected |
-| `projects` (`local_host`) | moves when no live agent is left on the old host; folder alias for the old name | stays; folder alias `(new host, folder)` | n/a | n/a |
-| `project_aliases` | written as above; `find_local_project` follows a rename's alias to a still-local project | written as above | n/a | n/a |
+| `projects` (`local_host`) | never moves (Task 8); folder alias `(new host, folder)` | same | n/a | n/a |
+| `project_aliases` | a rename adds `(new host, folder)`; older rows (other names, adoptions) are read with the bridge's original header, unchanged | same | n/a | n/a |
 | `host_aliases` | every family token: old host → new | every family token: old host → new | family tokens covered | kept |
 | `tokens` (`replaced_by`) | n/a | n/a | recorded on enroll and poll | a renamed-away name stays reserved |
 | `runners` (`host`) | no writer yet (headless runs are not built) | same | same | same |
 
 ### Task 7: Chained renames (Codex round 3)
+
+> Superseded in part by Task 8: projects are now found with the bridge's original header, so the carry-forward rule below shrank to one folder alias under the new name. The test stayed and grew.
 
 **Files:**
 - Modify: `src/store/{sqlite,postgres}/hosts.rs` (`follow_local_project` replaces the fold-only move and the split-only alias), `tests/store_hosts.rs`
@@ -269,6 +271,16 @@
     - every running session from every earlier step, with its original header, resolves to that same agent and project;
     - in the splits, the other machine keeps its name, agents and projects.
   - Checked against the previous code: it fails there at "split A-B then B-C step 1 LocalFolder".
+
+### Task 8: Find projects by the original header (Codex round 4)
+
+**Files:**
+- Modify: `src/service/identity.rs`, `src/store/{sqlite,postgres}/hosts.rs`, `src/store/hosts.rs`, `tests/store_hosts.rs`
+
+- [x] P1 `LuFM`: a bridge started without a remote, its folder adopted, then the host renamed. The session broke because `resolve` looked the project up under the new name, while the adoption alias was under the old one. All four identity P1s so far share that cause: the header was rewritten before the project lookup.
+- [x] The fix in `resolve`: the project uses the bridge's original host header. Only the agent host goes through `host_aliases`.
+- [x] Removed as dead: `move_local_project` and `movable_local!` (moving `local_host` on a fold) in both backends, plus `follow_local_project`'s move, previous-host alias and redundant-alias drop. Running bridges no longer need projects carried forward. `follow_local_project` now only adds the folder alias `(new host, folder)`, which new sessions under the new name use.
+- [x] Test: `chained_renames_keep_every_running_session` has a fourth place, a local folder adopted after its first bridge started (in the shared runs, both machines' bridges). It also has two sequences with an adoption between renames: rename, adopt, rename; and a split, adopt, rename, rename. A folder with a remote runs both its local-key and its git-key sessions. Against the previous code the test fails at "Adopted session started as A-abc (local/A-abc/app) stopped resolving: session … already belongs to another agent".
 
 ## Merge order
 

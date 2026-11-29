@@ -116,17 +116,6 @@ async fn rename_target(
     }
 }
 
-/// As SQLite's `movable_local!`.
-macro_rules! movable_local {
-    () => {
-        "id = $1 AND local_host = $2 AND merged_into IS NULL
-         AND NOT EXISTS (SELECT 1 FROM agents g
-                          WHERE g.project_id = $1 AND g.host = $2 AND g.merged_into IS NULL)
-         AND NOT EXISTS (SELECT 1 FROM projects q
-                          WHERE q.local_host = $3 AND q.local_folder = projects.local_folder)"
-    };
-}
-
 /// As SQLite's `follow_local_project`.
 async fn follow_local_project(
     c: &mut PgConnection,
@@ -134,82 +123,25 @@ async fn follow_local_project(
     to: &str,
     now: OffsetDateTime,
 ) -> StoreResult<u32> {
-    let Some(row) = sqlx::query(
-        "SELECT local_host, local_folder FROM projects
-          WHERE id = $1 AND merged_into IS NULL AND local_folder IS NOT NULL
-          FOR UPDATE",
-    )
-    .bind(project)
-    .fetch_optional(&mut *c)
-    .await?
-    else {
-        return Ok(0);
-    };
-    let host: String = row.try_get("local_host")?;
-    let folder: String = row.try_get("local_folder")?;
-    if host != to && move_local_project(&mut *c, project, &host, to, now).await? == 0 {
-        sqlx::query(
-            "INSERT INTO project_aliases (id, key, project_id, local_host, local_folder, created_at)
-             SELECT $4, key, id, $2, local_folder, $5 FROM projects
-              WHERE id = $1
-                AND NOT EXISTS (SELECT 1 FROM projects q
-                                 WHERE q.local_host = $2 AND q.local_folder = $3)
-                AND NOT EXISTS (SELECT 1 FROM project_aliases x
-                                 WHERE x.project_id = $1 AND x.local_host = $2
-                                   AND x.local_folder = $3)",
-        )
-        .bind(project)
-        .bind(to)
-        .bind(&folder)
-        .bind(ProjectId::new().as_uuid())
-        .bind(now)
-        .execute(&mut *c)
-        .await?;
-        return Ok(0);
-    }
-    sqlx::query(
-        "DELETE FROM project_aliases
-          WHERE project_id = $1 AND local_host = $2 AND local_folder = $3",
-    )
-    .bind(project)
-    .bind(to)
-    .bind(&folder)
-    .execute(&mut *c)
-    .await?;
-    Ok(u32::from(host != to))
-}
-
-/// As SQLite's `move_local_project`.
-async fn move_local_project(
-    c: &mut PgConnection,
-    project: Uuid,
-    old: &str,
-    to: &str,
-    now: OffsetDateTime,
-) -> StoreResult<u32> {
-    sqlx::query(concat!(
+    let added = sqlx::query(
         "INSERT INTO project_aliases (id, key, project_id, local_host, local_folder, created_at)
-         SELECT $4, key, id, local_host, local_folder, $5 FROM projects WHERE ",
-        movable_local!()
-    ))
+         SELECT $3, key, id, $2, local_folder, $4 FROM projects p
+          WHERE p.id = $1 AND p.merged_into IS NULL AND p.local_folder IS NOT NULL
+            AND p.local_host <> $2
+            AND NOT EXISTS (SELECT 1 FROM projects q
+                             WHERE q.local_host = $2 AND q.local_folder = p.local_folder)
+            AND NOT EXISTS (SELECT 1 FROM project_aliases x
+                             WHERE x.project_id = p.id AND x.local_host = $2
+                               AND x.local_folder = p.local_folder)",
+    )
     .bind(project)
-    .bind(old)
     .bind(to)
     .bind(ProjectId::new().as_uuid())
     .bind(now)
     .execute(&mut *c)
-    .await?;
-    let moved = sqlx::query(concat!(
-        "UPDATE projects SET local_host = $3 WHERE ",
-        movable_local!()
-    ))
-    .bind(project)
-    .bind(old)
-    .bind(to)
-    .execute(&mut *c)
     .await?
     .rows_affected();
-    Ok(moved as u32)
+    Ok(added as u32)
 }
 
 /// As SQLite's `ack_own_mail`.

@@ -630,75 +630,149 @@ store_matrix!(
 
 const WEB_FOLDER: &str = "1111111111111111";
 const API_FOLDER: &str = "2222222222222222";
-const API_GIT: &str = "github.com/acme/api";
+const APP_FOLDER: &str = "3333333333333333";
 
-/// Where a session works: a plain local folder, a git project, or a local folder that later
-/// gained a git remote nobody adopted.
-#[derive(Clone, Copy, Debug)]
+/// Where a session works.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Place {
+    /// A folder without a git remote.
     LocalFolder,
+    /// A git project.
     Git,
+    /// A local folder that later gained a git remote: adopted only by a `Step::Adopt`.
     UnadoptedRemote,
+    /// A local folder whose remote was adopted after its first bridge started.
+    Adopted,
 }
 
-const PLACES: [Place; 3] = [Place::LocalFolder, Place::Git, Place::UnadoptedRemote];
+const PLACES: [Place; 4] = [
+    Place::LocalFolder,
+    Place::Git,
+    Place::UnadoptedRemote,
+    Place::Adopted,
+];
 
-impl Place {
-    /// The project key and folder a bridge on host `host` sends for this place.
-    fn headers(self, host: &str) -> (String, Option<&'static str>) {
-        match self {
-            Place::LocalFolder => (format!("local/{host}/web"), Some(WEB_FOLDER)),
-            Place::Git => (KEY.to_string(), None),
-            Place::UnadoptedRemote => (API_GIT.to_string(), Some(API_FOLDER)),
-        }
-    }
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    Rename(&'static str),
+    /// The owner adopts the `UnadoptedRemote` folder's git remote.
+    Adopt,
 }
 
-/// One running session: who it is, the headers its bridge keeps sending, and where it must
-/// keep resolving.
+/// One running session: who it is, the headers its bridge keeps sending, and the place
+/// whose agent and project it must keep resolving to.
 struct Running {
     token: TokenId,
     place: Place,
+    key: String,
+    folder: Option<&'static str>,
     header_host: String,
     session: SessionId,
-    project: axle::domain::ProjectId,
+}
+
+/// Names unique to one sequence (the store is shared across them).
+struct Names(String);
+
+impl Names {
+    fn host(&self, n: &str) -> String {
+        format!("{n}-{}", self.0)
+    }
+    fn git(&self, place: Place) -> String {
+        let repo = match place {
+            Place::Git => "web",
+            Place::UnadoptedRemote => "api",
+            _ => "app",
+        };
+        format!("github.com/acme/{repo}-{}", self.0)
+    }
 }
 
 impl Env {
-    /// A session of `token` at `place` with host header `host`.
-    async fn at(&self, token: TokenId, place: Place, host: &str) -> (Resolved, Running) {
-        if let Place::UnadoptedRemote = place {
-            // The folder starts without a remote: its local project exists first.
-            self.session_in(
-                token,
-                &format!("local/{host}/api"),
-                Some(API_FOLDER),
-                host,
-                "claude-code",
-            )
-            .await;
-        }
-        let (key, folder) = place.headers(host);
-        let r = self
-            .session_in(token, &key, folder, host, "claude-code")
-            .await;
-        let running = Running {
-            token,
-            place,
-            header_host: host.to_string(),
-            session: r.session.id,
-            project: r.project.as_ref().unwrap().id,
+    /// The sessions a bridge on host `host` opens at `place` (one, or two for a folder that
+    /// gained a remote: its local-key session and its git-key one), all kept as running.
+    async fn open(
+        &self,
+        names: &Names,
+        token: TokenId,
+        place: Place,
+        host: &str,
+        adopted: bool,
+    ) -> Vec<(Resolved, Running)> {
+        let local = |dir: &str| format!("local/{host}/{dir}");
+        let headers: Vec<(String, Option<&'static str>)> = match place {
+            Place::LocalFolder => vec![(local("web"), Some(WEB_FOLDER))],
+            Place::Git => vec![(names.git(place), None)],
+            Place::UnadoptedRemote if adopted => vec![(names.git(place), Some(API_FOLDER))],
+            Place::UnadoptedRemote => vec![
+                (local("api"), Some(API_FOLDER)),
+                (names.git(place), Some(API_FOLDER)),
+            ],
+            // Once adopted, a new bridge sees the remote.
+            Place::Adopted => vec![(names.git(place), Some(APP_FOLDER))],
         };
-        (r, running)
+        let mut out = Vec::new();
+        for (key, folder) in headers {
+            let r = self
+                .session_in(token, &key, folder, host, "claude-code")
+                .await;
+            let run = Running {
+                token,
+                place,
+                key,
+                folder,
+                header_host: host.to_string(),
+                session: r.session.id,
+            };
+            out.push((r, run));
+        }
+        out
+    }
+
+    /// The `Adopted` place before any rename: a bridge starts in a folder without a remote,
+    /// the folder gains one, and the owner adopts it while that bridge keeps running.
+    async fn adopted_place(
+        &self,
+        names: &Names,
+        tokens: &[TokenId],
+        host: &str,
+    ) -> Vec<(Resolved, Running)> {
+        let key = format!("local/{host}/app");
+        let mut out = Vec::new();
+        for token in tokens {
+            let r = self
+                .session_in(*token, &key, Some(APP_FOLDER), host, "claude-code")
+                .await;
+            let run = Running {
+                token: *token,
+                place: Place::Adopted,
+                key: key.clone(),
+                folder: Some(APP_FOLDER),
+                header_host: host.to_string(),
+                session: r.session.id,
+            };
+            out.push((r, run));
+        }
+        let local = out[0].0.project.as_ref().unwrap().id;
+        self.session_in(
+            tokens[0],
+            &names.git(Place::Adopted),
+            Some(APP_FOLDER),
+            host,
+            "claude-code",
+        )
+        .await;
+        IdentityService::adopt(&*self.store, &*self.clock, local)
+            .await
+            .unwrap();
+        out
     }
 
     /// The next tool call of `run`, with its bridge's original headers.
     async fn again(&self, run: &Running) -> Resolved {
-        let (key, folder) = run.place.headers(&run.header_host);
         self.call(
             run.token,
-            &key,
-            folder,
+            &run.key,
+            run.folder,
             &run.header_host,
             "claude-code",
             run.session,
@@ -706,45 +780,55 @@ impl Env {
         .await
         .unwrap_or_else(|e| {
             panic!(
-                "{:?} session started as {} stopped resolving: {e}",
-                run.place, run.header_host
+                "{:?} session started as {} ({}) stopped resolving: {e}",
+                run.place, run.header_host, run.key
             )
         })
     }
 }
 
-/// A rename sequence: the machine starts as `A`; `shared` adds a second machine also called
-/// `A` that shares its agents (so the first step is a split).
+/// A sequence from `A`; `shared` adds a second machine also called `A` that shares the
+/// first's agents, so the first rename is a split.
 struct Sequence {
     name: &'static str,
-    steps: &'static [&'static str],
+    steps: &'static [Step],
     shared: bool,
 }
 
-const SEQUENCES: [Sequence; 5] = [
+const SEQUENCES: [Sequence; 6] = [
     Sequence {
-        name: "A-B-C",
-        steps: &["B", "C"],
+        name: "abc",
+        steps: &[Step::Rename("B"), Step::Rename("C")],
         shared: false,
     },
     Sequence {
-        name: "A-B-A",
-        steps: &["B", "A"],
+        name: "aba",
+        steps: &[Step::Rename("B"), Step::Rename("A")],
         shared: false,
     },
     Sequence {
-        name: "A-B-C-A",
-        steps: &["B", "C", "A"],
+        name: "abca",
+        steps: &[Step::Rename("B"), Step::Rename("C"), Step::Rename("A")],
         shared: false,
     },
     Sequence {
-        name: "split A-B then B-C",
-        steps: &["B", "C"],
+        name: "rename-adopt-rename",
+        steps: &[Step::Rename("B"), Step::Adopt, Step::Rename("C")],
+        shared: false,
+    },
+    Sequence {
+        name: "split-then-bc",
+        steps: &[Step::Rename("B"), Step::Rename("C")],
         shared: true,
     },
     Sequence {
-        name: "split A-B-C-D",
-        steps: &["B", "C", "D"],
+        name: "split-adopt-c-d",
+        steps: &[
+            Step::Rename("B"),
+            Step::Adopt,
+            Step::Rename("C"),
+            Step::Rename("D"),
+        ],
         shared: true,
     },
 ];
@@ -754,61 +838,136 @@ store_matrix!(chained_renames_keep_every_running_session, |store: Arc<
 >| async move {
     for seq in &SEQUENCES {
         let env = Env::new(store.clone()).await;
-        // Fresh names per sequence: the store is shared across them.
-        let tag = seq.name.replace(' ', "_");
-        let name = |n: &str| format!("{n}-{tag}");
+        let names = Names(seq.name.to_string());
+        let a = names.host("A");
         let machine = common::token(&*env.store).await;
-        let mut running: Vec<Running> = Vec::new();
-        let mut projects = Vec::new();
-        for place in PLACES {
-            let (_, run) = env.at(machine, place, &name("A")).await;
-            projects.push(run.project);
-            running.push(run);
-        }
-        // The other machine of a split, with sessions after (overlapping) the first's.
-        let mut others: Vec<(Running, axle::domain::AgentId)> = Vec::new();
+        let other = common::token(&*env.store).await;
+        let mut tokens = vec![machine];
         if seq.shared {
-            env.clock.advance(Duration::seconds(5));
-            let other = common::token(&*env.store).await;
-            for place in PLACES {
-                let (r, run) = env.at(other, place, &name("A")).await;
-                others.push((run, r.agent.id));
+            tokens.push(other);
+        }
+        // Every place's project, and each machine's agent there.
+        let mut project: Vec<axle::domain::ProjectId> = Vec::new();
+        let mut running: Vec<Running> = Vec::new();
+        let mut others: Vec<(Running, axle::domain::AgentId)> = Vec::new();
+        let adopted = env.adopted_place(&names, &tokens, &a).await;
+        for place in PLACES {
+            let opened = if place == Place::Adopted {
+                // Re-resolve after the adoption to learn the project it moved to.
+                let mut v = Vec::new();
+                for (_, run) in &adopted {
+                    let now = env.again(run).await;
+                    v.push((
+                        now,
+                        Running {
+                            token: run.token,
+                            place: run.place,
+                            key: run.key.clone(),
+                            folder: run.folder,
+                            header_host: run.header_host.clone(),
+                            session: run.session,
+                        },
+                    ));
+                }
+                v
+            } else {
+                let mut v = env.open(&names, machine, place, &a, false).await;
+                if seq.shared {
+                    // The other machine's sessions start after (and overlap) these.
+                    env.clock.advance(Duration::seconds(5));
+                    v.extend(env.open(&names, other, place, &a, false).await);
+                }
+                v
+            };
+            project.push(opened[0].0.project.as_ref().unwrap().id);
+            for (r, run) in opened {
+                if run.token == machine {
+                    running.push(run);
+                } else {
+                    others.push((run, r.agent.id));
+                }
             }
         }
+        let mut adopted_remote = false;
+        let mut current = a.clone();
         for (i, step) in seq.steps.iter().enumerate() {
             env.clock.advance(Duration::minutes(1));
-            let to = name(step);
-            env.hosts
-                .rename(machine, &to)
-                .await
-                .unwrap_or_else(|e| panic!("{}: rename to {to}: {e}", seq.name));
+            let ctx = format!("{} step {i} {step:?}", seq.name);
+            match step {
+                Step::Rename(n) => {
+                    current = names.host(n);
+                    env.hosts
+                        .rename(machine, &current)
+                        .await
+                        .unwrap_or_else(|e| panic!("{ctx}: {e}"));
+                }
+                Step::Adopt => {
+                    let k = PLACES
+                        .iter()
+                        .position(|p| *p == Place::UnadoptedRemote)
+                        .unwrap();
+                    let out = IdentityService::adopt(&*env.store, &*env.clock, project[k])
+                        .await
+                        .unwrap_or_else(|e| panic!("{ctx}: {e}"));
+                    let moved = match out {
+                        axle::domain::Adoption::Renamed(p) | axle::domain::Adoption::Merged(p) => {
+                            p.id
+                        }
+                    };
+                    project[k] = moved;
+                    adopted_remote = true;
+                }
+            }
             for (k, place) in PLACES.into_iter().enumerate() {
-                // A fresh session under the current name...
-                let (fresh, run) = env.at(machine, place, &to).await;
-                assert_eq!(fresh.agent.host, to, "{} step {i} {place:?}", seq.name);
-                assert_eq!(run.project, projects[k], "{} step {i} {place:?}", seq.name);
-                // ...and every earlier running session at this place land on its agent.
-                for old in running.iter().filter(|r| r.place as u8 == place as u8) {
+                // Fresh sessions under the current name...
+                let fresh = env
+                    .open(
+                        &names,
+                        machine,
+                        place,
+                        &current,
+                        adopted_remote || place == Place::Adopted,
+                    )
+                    .await;
+                let agent = fresh[0].0.agent.id;
+                for (r, _) in &fresh {
+                    assert_eq!(r.agent.host, current, "{ctx} {place:?} fresh");
+                    assert_eq!(r.agent.id, agent, "{ctx} {place:?} fresh");
+                    assert_eq!(
+                        r.project.as_ref().unwrap().id,
+                        project[k],
+                        "{ctx} {place:?} fresh"
+                    );
+                }
+                // ...and every earlier running session there land on its agent and project.
+                for old in running.iter().filter(|r| r.place == place) {
                     let next = env.again(old).await;
                     assert_eq!(
-                        next.agent.id, fresh.agent.id,
-                        "{} step {i}: {place:?} started as {}",
-                        seq.name, old.header_host
+                        next.agent.id, agent,
+                        "{ctx}: {place:?} started as {} ({})",
+                        old.header_host, old.key
                     );
-                    assert_eq!(next.project.as_ref().unwrap().id, projects[k]);
+                    assert_eq!(
+                        next.project.as_ref().unwrap().id,
+                        project[k],
+                        "{ctx}: {place:?} started as {} ({})",
+                        old.header_host,
+                        old.key
+                    );
                 }
-                running.push(run);
+                running.extend(fresh.into_iter().map(|(_, run)| run));
             }
-            // The other machine keeps its name, agents and projects.
+            // The other machine keeps its name, its agents and the same projects.
             for (run, agent) in &others {
                 let next = env.again(run).await;
                 assert_eq!(
                     next.agent.id, *agent,
-                    "{} step {i}: other machine",
-                    seq.name
+                    "{ctx}: other machine {:?}",
+                    run.place
                 );
-                assert_eq!(next.agent.host, name("A"));
-                assert_eq!(next.project.as_ref().unwrap().id, run.project);
+                assert_eq!(next.agent.host, a);
+                let k = PLACES.iter().position(|p| *p == run.place).unwrap();
+                assert_eq!(next.project.as_ref().unwrap().id, project[k]);
             }
         }
     }

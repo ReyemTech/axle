@@ -401,7 +401,8 @@ ran it. Each row also lists the **host** names that token's sessions reported in
 other token's label: those two machines are one agent under that name, sharing its inbox,
 claims and leases, so rename one of them.
 
-**Rename host** renames that machine: its agents move to the new name with their history,
+**Rename host** renames that machine: its agents move to the new name with their history (its
+local projects stay "local to" the name they were first seen under),
 and the old labels keep resolving to them. A name another machine uses is refused. The
 machine's own `~/.axl/config.toml` still says the old name until you run
 `axl host rename <name>` there (which then has nothing left to move, and saves the name);

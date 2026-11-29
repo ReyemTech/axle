@@ -314,8 +314,8 @@ impl SqliteStore {
                 shared,
             });
         }
-        // Every local project of the machine's agents (folded or split), whatever host it
-        // sits under now: the current name must find it (see `follow_local_project`).
+        // Every local project of the machine's agents (folded or split): new sessions under
+        // the new name find it through a folder alias (see `follow_local_project`).
         projects.sort();
         projects.dedup();
         for (project, _) in projects {
@@ -390,111 +390,34 @@ async fn record_aliases(
     Ok(())
 }
 
-/// The `projects` rows `move_local_project` moves (`?1` project, `?2` the host it sits under
-/// now, `?3` new): no live agent of the project uses that host any more, and nothing sits at
-/// `(new, folder)` yet.
-macro_rules! movable_local {
-    () => {
-        "id = ?1 AND local_host = ?2 AND merged_into IS NULL
-         AND NOT EXISTS (SELECT 1 FROM agents g
-                          WHERE g.project_id = ?1 AND g.host = ?2 AND g.merged_into IS NULL)
-         AND NOT EXISTS (SELECT 1 FROM projects q
-                          WHERE q.local_host = ?3 AND q.local_folder = projects.local_folder)"
-    };
-}
-
-/// Makes local project `project` (an agent of the renamed machine works in it) findable
-/// under the machine's new name `to`, whatever host it sits under now. That can be the
-/// machine's old name, an earlier one, or another machine's name after a split. The rule:
-/// the current name always finds it.
-/// - Already under `to` (renaming back to its name): nothing to add, and folder aliases of
-///   `to` for it are dropped as redundant.
-/// - No live agent uses its host any more: it moves to `to`, and a folder alias keeps that
-///   host finding it (`move_local_project`).
-/// - Its host is still in use (the other machine of a split): a folder alias `(to, folder)`.
-///
-/// Returns 1 when it moved.
+/// Makes local project `project` (an agent of the renamed machine works in it) findable for
+/// new sessions under the new name `to`: a folder alias `(to, folder)`, unless it sits under
+/// `to` already or something else does. Running bridges need nothing: they keep sending
+/// their original host, and `IdentityService::resolve` finds projects with that host
+/// (physically, or through any alias recorded under it). Returns 1 when an alias was added.
 async fn follow_local_project(
     c: &mut SqliteConnection,
     project: &str,
     to: &str,
     now: OffsetDateTime,
 ) -> StoreResult<u32> {
-    let Some(row) = sqlx::query(
-        "SELECT local_host, local_folder FROM projects
-          WHERE id = ? AND merged_into IS NULL AND local_folder IS NOT NULL",
-    )
-    .bind(project)
-    .fetch_optional(&mut *c)
-    .await?
-    else {
-        return Ok(0);
-    };
-    let host: String = row.try_get("local_host")?;
-    let folder: String = row.try_get("local_folder")?;
-    if host != to && move_local_project(&mut *c, project, &host, to, now).await? == 0 {
-        sqlx::query(
-            "INSERT INTO project_aliases (id, key, project_id, local_host, local_folder, created_at)
-             SELECT ?4, key, id, ?2, local_folder, ?5 FROM projects
-              WHERE id = ?1
-                AND NOT EXISTS (SELECT 1 FROM projects q
-                                 WHERE q.local_host = ?2 AND q.local_folder = ?3)
-                AND NOT EXISTS (SELECT 1 FROM project_aliases x
-                                 WHERE x.project_id = ?1 AND x.local_host = ?2
-                                   AND x.local_folder = ?3)",
-        )
-        .bind(project)
-        .bind(to)
-        .bind(&folder)
-        .bind(ProjectId::new().to_string())
-        .bind(ts::enc(now))
-        .execute(&mut *c)
-        .await?;
-        return Ok(0);
-    }
-    // Under `to` now (moved, or renamed back to its own name): its own row finds it, so a
-    // folder alias of `to` for it would only point the name at itself.
-    sqlx::query(
-        "DELETE FROM project_aliases WHERE project_id = ? AND local_host = ? AND local_folder = ?",
-    )
-    .bind(project)
-    .bind(to)
-    .bind(&folder)
-    .execute(&mut *c)
-    .await?;
-    Ok(u32::from(host != to))
-}
-
-/// Moves local project `project` from host `old` to `to` when `movable_local!` allows it,
-/// leaving a folder alias for `(old, folder)`; how many rows moved (0 or 1).
-async fn move_local_project(
-    c: &mut SqliteConnection,
-    project: &str,
-    old: &str,
-    to: &str,
-    now: OffsetDateTime,
-) -> StoreResult<u32> {
-    sqlx::query(concat!(
+    let added = sqlx::query(
         "INSERT INTO project_aliases (id, key, project_id, local_host, local_folder, created_at)
-         SELECT ?4, key, id, local_host, local_folder, ?5 FROM projects WHERE ",
-        movable_local!()
-    ))
+         SELECT ?3, key, id, ?2, local_folder, ?4 FROM projects p
+          WHERE p.id = ?1 AND p.merged_into IS NULL AND p.local_folder IS NOT NULL
+            AND p.local_host <> ?2
+            AND NOT EXISTS (SELECT 1 FROM projects q
+                             WHERE q.local_host = ?2 AND q.local_folder = p.local_folder)
+            AND NOT EXISTS (SELECT 1 FROM project_aliases x
+                             WHERE x.project_id = p.id AND x.local_host = ?2
+                               AND x.local_folder = p.local_folder)",
+    )
     .bind(project)
-    .bind(old)
     .bind(to)
     .bind(ProjectId::new().to_string())
     .bind(ts::enc(now))
     .execute(&mut *c)
-    .await?;
-    let moved = sqlx::query(concat!(
-        "UPDATE projects SET local_host = ?3 WHERE ",
-        movable_local!()
-    ))
-    .bind(project)
-    .bind(old)
-    .bind(to)
-    .execute(&mut *c)
     .await?
     .rows_affected();
-    Ok(moved as u32)
+    Ok(added as u32)
 }
