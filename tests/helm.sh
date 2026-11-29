@@ -166,6 +166,19 @@ expect "$(env_of --set github.tokenSecret.name=gh --set github.tokenSecret.key=p
   pat "GitHub token secret key"
 rejects "an unknown github key" --set github.token=x
 
+# GitHub merge token: only from a named Secret, off by default, apart from the read token
+expect "$(has_env AXL_GITHUB_MERGE_TOKEN)" 0 "no GitHub merge token by default"
+expect "$(env_of --set github.tokenSecret.name=gh | yq '[.[] | select(.name == "AXL_GITHUB_MERGE_TOKEN")] | length')" \
+  0 "a read token alone mounts no merge token"
+expect "$(env_of --set github.tokenSecret.name=gh --set github.mergeTokenSecret.name=gh-merge | yq '.[] | select(.name == "AXL_GITHUB_MERGE_TOKEN") | .valueFrom.secretKeyRef | .name + "/" + .key')" \
+  gh-merge/token "GitHub merge token secret ref"
+expect "$(env_of --set github.tokenSecret.name=gh --set github.mergeTokenSecret.name=gh --set github.mergeTokenSecret.key=merge | yq '.[] | select(.name == "AXL_GITHUB_MERGE_TOKEN") | .valueFrom.secretKeyRef | .name + "/" + .key')" \
+  gh/merge "GitHub merge token secret key"
+expect "$(env_of --set github.tokenSecret.name=gh --set github.mergeTokenSecret.name=gh --set github.mergeTokenSecret.key=merge | yq '.[] | select(.name == "AXL_GITHUB_TOKEN") | .valueFrom.secretKeyRef.key')" \
+  token "the read token keeps its own key"
+rejects "an empty merge token key" --set github.mergeTokenSecret.name=gh --set github.mergeTokenSecret.key=
+rejects "an unknown merge token key" --set github.mergeTokenSecret.value=x
+
 # ingress is off by default and renders when enabled
 expect "$(count Ingress -f "$CHART/ci/sqlite-values.yaml")" 0 "ingress off by default"
 expect "$(count Ingress -f "$CHART/ci/sqlite-values.yaml" --set ingress.enabled=true --set 'ingress.hosts[0].host=axle.example.com')" 1 "ingress on"

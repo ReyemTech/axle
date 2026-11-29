@@ -44,6 +44,7 @@ kubectl exec -n axle deploy/axle -- axl token create --label laptop
 | `service.type` / `service.port` | `ClusterIP` / `7420` | The service. |
 | `ingress.*` | disabled | Class, annotations, hosts, TLS. |
 | `github.tokenSecret.name` / `.key` | `""` / `token` | An existing Secret holding a read-only GitHub token, mounted as `AXL_GITHUB_TOKEN` for the [GitHub delivery source](../delivery.md#github). Empty name: the source is off. |
+| `github.mergeTokenSecret.name` / `.key` | `""` / `token` | An existing Secret holding a second, write-capable GitHub token (contents and pull requests read and write), mounted as `AXL_GITHUB_MERGE_TOKEN` for [merging from the task page](../delivery.md#merging-from-the-task-page). Needs `github.tokenSecret` too. Empty name: nothing merges from the UI. In the read token's Secret, give it its own key. |
 | `extraEnv` | `[]` | Other server settings, such as `AXL_RATE_LIMIT_PER_SEC`. |
 | `resources`, `nodeSelector`, `tolerations`, `affinity`, `podAnnotations` | empty | Scheduling. |
 | `terminationGracePeriodSeconds` | `15` | The server drains for up to 5 s on SIGTERM. |

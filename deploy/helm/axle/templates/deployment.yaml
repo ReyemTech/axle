@@ -99,6 +99,15 @@ spec:
                   key: {{ .key }}
             {{- end }}
             {{- end }}
+            {{- with .Values.github.mergeTokenSecret }}
+            {{- if .name }}
+            - name: AXL_GITHUB_MERGE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .name }}
+                  key: {{ .key }}
+            {{- end }}
+            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

@@ -167,8 +167,9 @@ use, with these repository permissions, all **Read-only**:
 | Deployments | Deployments and their statuses (used by the deploy source, later) |
 
 The poller only reads. **Merge PR** on the task page
-([merging from the task page](#merging-from-the-task-page)) writes with a second token, `AXL_GITHUB_MERGE_TOKEN`, so this one can stay read-only. In
-Kubernetes, put the token in a Secret and set `github.tokenSecret.name` in the
+([merging from the task page](#merging-from-the-task-page)) writes with a second token,
+`AXL_GITHUB_MERGE_TOKEN`, so this one can stay read-only. In Kubernetes, put each token in a
+Secret and set `github.tokenSecret.name` (and `github.mergeTokenSecret.name`) in the
 [Helm values](deploy/kubernetes.md#values-summary). The code reaches the token only through one
 credential seam (per repository and purpose), so a GitHub App or OAuth grant can replace it
 later.
