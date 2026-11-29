@@ -162,6 +162,11 @@ running it:
 |---|---|
 | `--yes` | Run the command without asking. Without a terminal and without `--yes`, it only prints the command. |
 
+For the shell installer, `axl upgrade` downloads the installer to a temporary file first. A
+failed or empty download stops it, unlike `curl … | sh`, which reports success when the
+download fails. A command that fails or cannot be started (no `brew`, no `cargo`) exits
+non-zero and says that `axl` was not upgraded.
+
 It also shows the configured server's version and the oldest client it accepts, when the
 server answers. After a successful upgrade it reminds you that running harness sessions keep
 the old `axl` until they restart and, when this machine runs the [background

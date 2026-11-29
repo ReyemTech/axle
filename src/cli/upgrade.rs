@@ -17,9 +17,26 @@ use crate::version::{self, Compat, ServerVersions, VERSION};
 /// How long the version check waits for the server before saying nothing.
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// The release installer, as `docs/getting-started.md` gives it.
+/// The release installer, as `docs/getting-started.md` gives it (what `axl upgrade` shows).
 pub const INSTALLER: &str = "curl --proto '=https' --tlsv1.2 -LsSf \
      https://github.com/ReyemTech/axle/releases/latest/download/axle-mcp-installer.sh | sh";
+
+/// What `axl upgrade` runs for the shell installer. Unlike `curl … | sh`, whose status is
+/// sh's (a failed download pipes nothing to sh, which exits 0), it downloads to a temp file
+/// first and stops on a failed or empty download; the installer's own status is the result.
+pub const INSTALLER_SCRIPT: &str = "set -eu
+tmp=$(mktemp \"${TMPDIR:-/tmp}/axle-installer.XXXXXX\")
+trap 'rm -f \"$tmp\"' EXIT
+if ! curl --proto '=https' --tlsv1.2 -fLsS -o \"$tmp\" \
+    https://github.com/ReyemTech/axle/releases/latest/download/axle-mcp-installer.sh; then
+  echo 'axl upgrade: downloading the installer failed' >&2
+  exit 1
+fi
+if [ ! -s \"$tmp\" ]; then
+  echo 'axl upgrade: the downloaded installer is empty' >&2
+  exit 1
+fi
+sh \"$tmp\"";
 
 /// The server's advertised versions, from `GET <url>/healthz`; `None` when it cannot be
 /// reached in `CHECK_TIMEOUT` or sends no version headers (a server from before them).
@@ -80,7 +97,7 @@ impl InstallMethod {
         let argv: &[&str] = match self {
             // Tap-qualified, so another `axle` formula can never be picked.
             Self::Homebrew => &["brew", "upgrade", "reyemtech/tap/axle"],
-            Self::Installer => &["sh", "-c", INSTALLER],
+            Self::Installer => &["sh", "-c", INSTALLER_SCRIPT],
             Self::Cargo => &["cargo", "install", "axle-mcp", "--locked"],
             Self::Unknown => return None,
         };
@@ -225,9 +242,23 @@ pub fn upgrade(env: &mut UpgradeEnv<'_>, args: UpgradeArgs) -> io::Result<Upgrad
         return Ok(UpgradeOutcome::Printed);
     }
     env.out.flush()?;
-    if !env.runner.run(&argv)? {
-        writeln!(env.out, "The upgrade command failed; see its output above.")?;
-        return Ok(UpgradeOutcome::Failed);
+    match env.runner.run(&argv) {
+        Ok(true) => {}
+        Ok(false) => {
+            writeln!(
+                env.out,
+                "The upgrade failed, so axl was not upgraded; see the output above."
+            )?;
+            return Ok(UpgradeOutcome::Failed);
+        }
+        Err(e) => {
+            writeln!(
+                env.out,
+                "Could not run `{}` ({e}), so axl was not upgraded.",
+                argv[0]
+            )?;
+            return Ok(UpgradeOutcome::Failed);
+        }
     }
     writeln!(
         env.out,
@@ -392,5 +423,76 @@ mod tests {
             ["sh".to_string(), "-c".to_string()]
         );
         assert_eq!(InstallMethod::Unknown.command(), None);
+    }
+
+    /// Runs `INSTALLER_SCRIPT` with a fake `curl` first on `PATH` that behaves as `mode`.
+    fn installer_with_fake_curl(mode: &str) -> (bool, String) {
+        let dir = Tmp::new();
+        let bin = dir.0.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // Writes `$FAKE_BODY` to the `-o` file, or fails.
+        let curl = "#!/bin/sh
+out=
+while [ $# -gt 0 ]; do
+  if [ \"$1\" = -o ]; then out=$2; shift; fi
+  shift
+done
+case \"$FAKE_CURL\" in
+  fail) echo 'curl: (22) 404' >&2; exit 22 ;;
+  *) printf '%s' \"$FAKE_BODY\" > \"$out\" ;;
+esac
+";
+        let path = bin.join("curl");
+        std::fs::write(&path, curl).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let body = match mode {
+            "empty" => "",
+            "installer_fails" => "echo installing; exit 3",
+            _ => "echo installed",
+        };
+        let out = std::process::Command::new("sh")
+            .args(["-c", INSTALLER_SCRIPT])
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("TMPDIR", &dir.0)
+            .env("FAKE_CURL", mode)
+            .env("FAKE_BODY", body)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    #[test]
+    fn installer_failures_are_failures() {
+        let (ok, err) = installer_with_fake_curl("fail");
+        assert!(!ok);
+        assert!(err.contains("downloading the installer failed"), "{err}");
+        let (ok, err) = installer_with_fake_curl("empty");
+        assert!(!ok);
+        assert!(err.contains("empty"), "{err}");
+        let (ok, _) = installer_with_fake_curl("installer_fails");
+        assert!(!ok, "the installer's own exit status is the result");
+        let (ok, err) = installer_with_fake_curl("ok");
+        assert!(ok, "{err}");
+    }
+
+    #[test]
+    fn the_system_runner_reports_exit_status() {
+        let argv = |a: &[&str]| a.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert!(
+            !SystemCommandRunner
+                .run(&argv(&["sh", "-c", "exit 3"]))
+                .unwrap()
+        );
+        assert!(SystemCommandRunner.run(&argv(&["true"])).unwrap());
+        assert!(
+            SystemCommandRunner
+                .run(&argv(&["axl-no-such-program-xyz"]))
+                .is_err(),
+            "a missing brew or cargo is an error, not a success"
+        );
     }
 }

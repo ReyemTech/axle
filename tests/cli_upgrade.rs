@@ -469,3 +469,50 @@ fn a_failed_command_is_a_failure() {
     assert_eq!(r.outcome, UpgradeOutcome::Failed);
     assert!(!r.out.contains("axl service restart"), "{}", r.out);
 }
+
+/// `axl upgrade --yes` for a shell-installer install whose download fails: the real binary,
+/// linked into a temp `$CARGO_HOME/bin` next to a dist receipt, with a `curl` that fails
+/// first on `PATH`. It must say so and exit non-zero, never "Upgraded."
+#[test]
+fn a_failed_installer_download_fails_the_upgrade() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = TempHome::new();
+    let bin = home.0.join(".cargo").join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let axl = bin.join("axl");
+    if std::fs::hard_link(env!("CARGO_BIN_EXE_axl"), &axl).is_err() {
+        std::fs::copy(env!("CARGO_BIN_EXE_axl"), &axl).unwrap();
+    }
+    let receipt = home.0.join(".config").join("axle-mcp");
+    std::fs::create_dir_all(&receipt).unwrap();
+    std::fs::write(receipt.join("axle-mcp-receipt.json"), "{}").unwrap();
+    let fake = home.0.join("fakebin");
+    std::fs::create_dir_all(&fake).unwrap();
+    std::fs::write(
+        fake.join("curl"),
+        "#!/bin/sh\necho 'curl: (6) no network' >&2\nexit 6\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(fake.join("curl"), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = Command::new(&axl)
+        .args(["upgrade", "--yes"])
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", fake.display()))
+        .env("HOME", &home.0)
+        .env("TMPDIR", &home.0)
+        // Nothing listens here, so the server line is skipped quickly.
+        .env("AXL_SERVER_URL", "http://127.0.0.1:9")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("the shell installer"), "{stdout}");
+    assert!(stdout.contains("not upgraded"), "{stdout}");
+    assert!(!stdout.contains("Upgraded."), "{stdout}");
+    assert!(
+        stderr.contains("downloading the installer failed"),
+        "{stderr}"
+    );
+}
