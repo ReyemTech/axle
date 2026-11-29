@@ -462,6 +462,13 @@ pub async fn run_move(env: &mut MoveEnv<'_>, args: MoveArgs) -> Result<MoveRepor
         .readyz()
         .await
         .map_err(|e| usage(format!("cannot reach the target: {e}")))?;
+    // The version check, against the two servers this move uses (not the configured one):
+    // a server that needs a newer client stops the move before any owner approval.
+    for url in [&source_url, &target_url] {
+        if let Some(notice) = crate::cli::upgrade::preflight(url).await? {
+            eprintln!("{notice}");
+        }
+    }
 
     source.cred = Some(obtain_credential(env, &source, Role::Source, args.no_browser).await?);
     let source_info = source.info().await?;

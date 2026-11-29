@@ -38,8 +38,9 @@ changes). Possibly offer to run brew upgrade or whatever."
    rules; `X-Axl-*` headers pass through unchanged. `docs/http-api.md` lists them.
 6. **Interactive CLI notice.** Before `login`, `install`, `uninstall`, `logout`,
    `host rename` and `move`, the CLI probes `GET /healthz` on the server it is about to use
-   (the explicit URL for `login` / `install --server` / `move --from <url>`, else the
-   configured one) with a 2 s timeout, and reads the two headers. `axl status` is a
+   (the explicit URL for `login` / `install --server`, else the configured one; `move`
+   checks both its resolved source and target, local service included, once it has reached
+   them) with a 2 s timeout, and reads the two headers. `axl status` is a
    diagnostic that must always print its report, so it does not fail up front: its existing
    `version` line uses the same comparison and carries the fix `axl upgrade`.
    - client older than the server, still compatible: one line on **stderr**, naming

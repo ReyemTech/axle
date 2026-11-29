@@ -264,12 +264,12 @@ type CliResult = Result<(), Box<dyn std::error::Error>>;
 impl Command {
     /// For the interactive commands that talk to a server: `Some(url)` with the URL given on
     /// the command line, if any, so `main` runs the version check against it (or against
-    /// the configured server) first. `status` shows the versions in its own report.
+    /// the configured server) first. `status` shows the versions in its own report; `move`
+    /// checks its own source and target once it has resolved them (`run_move`).
     fn version_checked(&self) -> Option<Option<&str>> {
         match self {
             Command::Login { url, url_flag, .. } => Some(url.as_deref().or(url_flag.as_deref())),
             Command::Install { server, .. } => Some(server.as_deref()),
-            Command::Move { from, .. } => Some(from.as_deref().filter(|f| *f != "local")),
             Command::Uninstall { .. }
             | Command::Logout { .. }
             | Command::Host {

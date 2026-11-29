@@ -172,7 +172,7 @@ service](#axl-service), that the service needs `axl service restart`.
 The server advertises its version and the oldest client version it accepts (see
 [HTTP API](http-api.md#versions)). Before `axl login`, `install`, `uninstall`, `logout`,
 `host rename` and `move`, `axl` asks the server it is about to use (`GET /healthz`, at most
-2 seconds) and:
+2 seconds; `move` asks both its source and its target, not the configured server) and:
 
 | The server | What `axl` does |
 |---|---|

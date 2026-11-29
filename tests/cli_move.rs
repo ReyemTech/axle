@@ -1,6 +1,7 @@
 //! `axl move --from … --to … --yes` against two in-process servers on loopback ports, with a
 //! temp home directory (never `~/.axl`).
 
+use std::future::IntoFuture;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -336,6 +337,90 @@ async fn refuses_a_non_empty_target_and_changes_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn version_check_is_against_the_moves_servers() {
+    // A server that answers everything 200 but needs a much newer client.
+    let strict = {
+        let app = axum::Router::new().fallback(|| async {
+            (
+                [
+                    ("x-axl-server-version", "999.0.0"),
+                    ("x-axl-min-client", "999.0.0"),
+                ],
+                "ok",
+            )
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(axum::serve(listener, app).into_future());
+        url
+    };
+
+    // As the target, it stops the move before any owner approval, naming axl upgrade.
+    let src = server().await;
+    let home_dir = home();
+    let hooks = Hooks {
+        secret_for: vec![Role::Source, Role::Target],
+        approver: None,
+        stopped: AtomicBool::new(false),
+    };
+    let mut out = Vec::new();
+    let err = {
+        let mut env = MoveEnv {
+            home: home_dir.0.clone(),
+            interactive: false,
+            prompt: &NoPrompt,
+            out: &mut out,
+            hooks: &hooks,
+        };
+        run_move(&mut env, args(&src.url, &strict))
+            .await
+            .unwrap_err()
+    };
+    assert!(matches!(err, ClientError::TooOld(_)), "{err:?}");
+    assert!(err.to_string().contains("axl upgrade"), "{err}");
+
+    // As the configured server only, it does not stop `axl move --from local`: the binary
+    // gets as far as the (unreachable) local source.
+    let home_dir = home();
+    let dir = AxlDir::new(&home_dir.0);
+    save_config(
+        &dir,
+        &ClientConfig {
+            host: None,
+            server_url: Some(strict.clone()),
+            port: Some(9),
+            usage: None,
+        },
+    )
+    .unwrap();
+    let h = home_dir.0.clone();
+    let s = strict.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_axl"))
+            .args([
+                "move",
+                "--from",
+                "local",
+                "--to",
+                "http://127.0.0.1:1",
+                "--yes",
+            ])
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("HOME", &h)
+            .env("AXL_SERVER_URL", &s)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("cannot reach the source"), "{stderr}");
+    assert!(!stderr.contains("axl upgrade"), "{stderr}");
+}
+
+#[tokio::test]
 async fn asks_for_yes_when_not_interactive() {
     let home = home();
     let hooks = Hooks {
