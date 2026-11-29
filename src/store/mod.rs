@@ -14,6 +14,7 @@ pub mod postgres;
 pub mod sqlite;
 
 mod auth;
+mod delegations;
 mod delivery;
 mod github;
 mod links;
@@ -26,6 +27,7 @@ mod wake_queue;
 mod workspace;
 
 pub use auth::*;
+pub use delegations::*;
 pub use delivery::*;
 pub use github::*;
 pub use links::*;
@@ -705,6 +707,34 @@ pub trait Store: Send + Sync {
     async fn record_workspace(&self, w: &WorkspaceWrite<'_>) -> StoreResult<Vec<Task>>;
     /// The task's recorded workspace, if any.
     async fn task_workspace(&self, task: TaskId) -> StoreResult<Option<Workspace>>;
+
+    // ---- delegations ----
+
+    /// Records a subagent dispatch (PreToolUse), or its launch report (PostToolUse, with
+    /// `launch`), linking the task the rule in `DelegationDispatch` picks. Returns the row.
+    async fn record_delegation(&self, d: &DelegationDispatch<'_>) -> StoreResult<Delegation>;
+
+    /// A subagent's own hook event: bumps (and with `finish` closes) its delegation. `None`
+    /// when no delegation of the session is or can be attached to that subagent id.
+    async fn delegation_activity(
+        &self,
+        a: &DelegationActivity<'_>,
+    ) -> StoreResult<Option<Delegation>>;
+
+    /// Marks the session's `active` delegations `lost` (a compaction or resume); returns how
+    /// many. Later activity from a subagent revives its delegation.
+    async fn mark_delegations_lost(
+        &self,
+        session: SessionId,
+        now: OffsetDateTime,
+    ) -> StoreResult<u64>;
+
+    /// A task's or a session's delegations, oldest first, with their status as of `now`.
+    async fn list_delegations(
+        &self,
+        q: &DelegationQuery,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<Delegation>>;
 
     // ---- messages ----
 

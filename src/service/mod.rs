@@ -2,6 +2,7 @@
 
 pub(crate) mod announce;
 pub mod auth;
+pub mod delegations;
 pub mod delivery;
 pub mod enroll;
 pub mod identity;

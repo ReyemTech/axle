@@ -200,12 +200,17 @@ fn empty_home_installs_plugin() {
         ("Stop", "stop"),
         ("SessionEnd", "session-end"),
         ("PreCompact", "pre-compact"),
+        ("PreToolUse", "pre-tool-use"),
+        ("SubagentStart", "subagent-start"),
+        ("SubagentStop", "subagent-stop"),
     ] {
         let h = &hooks["hooks"][ev][0]["hooks"][0];
         assert_eq!(h["command"], format!("{AXL} hook {arg}"));
         let want = if ev == "SessionEnd" { 3 } else { 5 };
         assert_eq!(h["timeout"], want, "{ev}");
     }
+    // PreToolUse runs for the subagent tool only.
+    assert_eq!(hooks["hooks"]["PreToolUse"][0]["matcher"], "Agent|Task");
     let skill = std::fs::read_to_string(dir.join("skills/axle/SKILL.md")).unwrap();
     assert!(skill.starts_with("---\nname: axle\n"));
     assert!(skill.contains(axle::install::INSTRUCTIONS));
@@ -427,7 +432,7 @@ fn userscope_has_no_plugin_and_runs_things_once() {
     install(home.path(), &mut m, ClaudeMode::UserScope).unwrap();
     assert!(!AxlDir::new(home.path()).integrations_dir().exists());
     let st = std::fs::read_to_string(home.path().join(".claude/settings.json")).unwrap();
-    assert_eq!(st.matches("axl hook").count(), 7);
+    assert_eq!(st.matches("axl hook").count(), 10);
     let cj = std::fs::read_to_string(home.path().join(".claude.json")).unwrap();
     assert_eq!(cj.matches("\"axle\"").count(), 1);
     assert!(!cj.contains("env"));

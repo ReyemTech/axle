@@ -803,6 +803,37 @@ impl Store for PausingStore {
         self.inner.task_workspace(task).await
     }
 
+    async fn record_delegation(&self, d: &DelegationDispatch<'_>) -> StoreResult<Delegation> {
+        self.before("record_delegation").await;
+        self.inner.record_delegation(d).await
+    }
+
+    async fn delegation_activity(
+        &self,
+        a: &DelegationActivity<'_>,
+    ) -> StoreResult<Option<Delegation>> {
+        self.before("delegation_activity").await;
+        self.inner.delegation_activity(a).await
+    }
+
+    async fn mark_delegations_lost(
+        &self,
+        session: SessionId,
+        now: OffsetDateTime,
+    ) -> StoreResult<u64> {
+        self.before("mark_delegations_lost").await;
+        self.inner.mark_delegations_lost(session, now).await
+    }
+
+    async fn list_delegations(
+        &self,
+        q: &DelegationQuery,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<Delegation>> {
+        self.before("list_delegations").await;
+        self.inner.list_delegations(q, now).await
+    }
+
     async fn list_settings(&self, scope: SettingScope) -> StoreResult<Vec<StoredSetting>> {
         self.before("list_settings").await;
         self.inner.list_settings(scope).await

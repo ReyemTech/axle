@@ -42,9 +42,9 @@ enum Command {
     /// Always exits 0 (fail-open); problems are one line on stderr. Codex's commands add
     /// `--harness codex`.
     Hook {
-        /// session-start | user-prompt-submit | post-tool-use | stop | session-end | notification |
-        /// pre-compact (anything
-        /// else is ignored)
+        /// session-start | user-prompt-submit | pre-tool-use | post-tool-use | stop | session-end |
+        /// notification | pre-compact | subagent-start | subagent-stop (anything else is
+        /// ignored)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },

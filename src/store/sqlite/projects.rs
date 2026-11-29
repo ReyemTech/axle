@@ -66,6 +66,9 @@ async fn merge_project(
     run("UPDATE tasks SET project_id = ?2 WHERE project_id = ?1")
         .execute(&mut *c)
         .await?;
+    run("UPDATE delegations SET project_id = ?2 WHERE project_id = ?1")
+        .execute(&mut *c)
+        .await?;
     run("DELETE FROM task_projects WHERE project_id = ?1
            AND task_id IN (SELECT task_id FROM task_projects WHERE project_id = ?2)")
     .execute(&mut *c)
@@ -128,6 +131,7 @@ async fn merge_project(
             // rewritten: task events, messages and receipts keep the folded id, which reads
             // resolve through `agents.merged_into` (labels, the survivor's inbox).
             "UPDATE sessions SET agent_id = ?2 WHERE agent_id = ?1",
+            "UPDATE delegations SET agent_id = ?2 WHERE agent_id = ?1",
             "UPDATE tasks SET owner_agent_id = ?2 WHERE owner_agent_id = ?1",
             "UPDATE tasks SET created_by_agent_id = ?2 WHERE created_by_agent_id = ?1",
             "DELETE FROM agent_cursors WHERE agent_id = ?1",

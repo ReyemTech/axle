@@ -61,7 +61,8 @@ id_type!(
     MessageId,
     TokenId,
     EnrollmentId,
-    UsageId
+    UsageId,
+    DelegationId
 );
 
 #[derive(Debug, Clone, PartialEq, Eq)]

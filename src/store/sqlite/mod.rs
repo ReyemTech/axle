@@ -35,6 +35,7 @@ use crate::settings::{SettingEvent, SettingScope, StoredSetting};
 mod common;
 mod agents;
 mod auth;
+mod delegations;
 mod delivery;
 mod done_ack;
 mod events;
@@ -679,6 +680,36 @@ impl Store for SqliteStore {
 
     async fn task_workspace(&self, task: TaskId) -> StoreResult<Option<Workspace>> {
         SqliteStore::task_workspace(self, task).await
+    }
+
+    async fn record_delegation(
+        &self,
+        d: &super::DelegationDispatch<'_>,
+    ) -> StoreResult<super::Delegation> {
+        SqliteStore::record_delegation(self, d).await
+    }
+
+    async fn delegation_activity(
+        &self,
+        a: &super::DelegationActivity<'_>,
+    ) -> StoreResult<Option<super::Delegation>> {
+        SqliteStore::delegation_activity(self, a).await
+    }
+
+    async fn mark_delegations_lost(
+        &self,
+        session: SessionId,
+        now: OffsetDateTime,
+    ) -> StoreResult<u64> {
+        SqliteStore::mark_delegations_lost(self, session, now).await
+    }
+
+    async fn list_delegations(
+        &self,
+        q: &super::DelegationQuery,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<super::Delegation>> {
+        SqliteStore::list_delegations(self, q, now).await
     }
 
     async fn insert_message(
