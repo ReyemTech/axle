@@ -131,15 +131,7 @@ pub async fn status_with(
 }
 
 fn is_local(url: &str) -> bool {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = host.rsplit('@').next().unwrap_or("");
-    let host = if host.starts_with('[') {
-        host.split(']').next().unwrap_or("").trim_start_matches('[')
-    } else {
-        host.split(':').next().unwrap_or("")
-    };
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
+    crate::client::url::parse_server(url).is_some_and(|u| crate::client::url::is_loopback(&u))
 }
 
 /// The HTTP status in a `readyz` error, when the server answered at all.

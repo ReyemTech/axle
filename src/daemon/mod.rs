@@ -187,12 +187,8 @@ fn save_port(dir: &AxlDir, port: u16) -> Result<(), ClientError> {
 
 /// True for `http://127.0.0.1[:port]` and `http://localhost[:port]` (any path).
 fn is_local_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("http://") else {
-        return false;
-    };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = host.rsplit_once(':').map_or(host, |(h, _)| h);
-    host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost")
+    crate::client::url::parse_server(url)
+        .is_some_and(|u| u.scheme() == "http" && crate::client::url::is_loopback(&u))
 }
 
 /// Deletes `axl.db` and its `-wal` / `-shm` companions, and nothing else (a user's

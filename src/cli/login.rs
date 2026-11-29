@@ -115,41 +115,26 @@ pub(crate) fn normalise_url(raw: &str) -> Result<String, ClientError> {
     }
 }
 
-/// `(scheme, host)` of an http(s) URL, lowercased, without port or path.
-fn scheme_host(url: &str) -> Option<(String, String)> {
-    let (scheme, rest) = url.split_once("://")?;
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let authority = authority.rsplit('@').next().unwrap_or(authority);
-    Some((
-        scheme.to_ascii_lowercase(),
-        crate::config::host_without_port(authority),
-    ))
-}
-
-fn is_loopback(host: &str) -> bool {
-    host == "localhost"
-        || host == "[::1]"
-        || host
-            .parse::<std::net::Ipv4Addr>()
-            .is_ok_and(|ip| ip.is_loopback())
-}
-
-/// Whether this machine's saved token may be offered to `new` (when switching from
-/// `current`) to see if it already works there. Over https always; over plain http only to a
-/// loopback host, or to the same host the machine already used over http (the token has
-/// crossed that path before). Never to some other host in clear text.
-pub(crate) fn may_send_token(current: &str, new: &str) -> bool {
-    let Some((scheme, host)) = scheme_host(new) else {
-        return false;
-    };
-    match scheme.as_str() {
+/// Where this machine's saved token may be offered to see if it already works on `new`
+/// (switching from `current`): the parsed URL to send the probe to, or `None`. Decided only
+/// from the WHATWG-parsed scheme, host and port (`client::url`), and the probe goes to that
+/// same parsed URL, so the check and the request cannot disagree. Allowed over https; over
+/// plain http only to a loopback host, or to the same normalised host and port the machine
+/// already used over http. A URL with userinfo is never used.
+pub(crate) fn token_probe_url(current: &str, new: &str) -> Option<reqwest::Url> {
+    use crate::client::url::{host_port, is_loopback, parse_server};
+    let target = parse_server(new)?;
+    let allowed = match target.scheme() {
         "https" => true,
         "http" => {
-            is_loopback(&host)
-                || scheme_host(current).is_some_and(|(s, h)| s == "http" && h == host)
+            is_loopback(&target)
+                || parse_server(current).is_some_and(|old| {
+                    old.scheme() == "http" && host_port(&old) == host_port(&target)
+                })
         }
         _ => false,
-    }
+    };
+    allowed.then_some(target)
 }
 
 pub async fn login_with(
@@ -192,7 +177,13 @@ pub async fn login_with(
         && let Ok(saved) = read_token(None, &dir)
     {
         let (current, _) = resolve_server_url_with_warning(None, &dir);
-        if current != url && may_send_token(&current, &url) && api.whoami(&saved).await.is_ok() {
+        let accepted = match token_probe_url(&current, &url) {
+            Some(target) if current != url => {
+                Api::new(target.as_str()).whoami(&saved).await.is_ok()
+            }
+            _ => false,
+        };
+        if accepted {
             let cfg = ClientConfig {
                 server_url: Some(url.clone()),
                 port: old.port,
@@ -335,33 +326,44 @@ mod tests {
 
     #[test]
     fn saved_token_is_offered_only_over_a_safe_path() {
+        let ok = |current: &str, new: &str| token_probe_url(current, new).is_some();
         let old_http = "http://10.0.0.5:7420";
         // https: always.
-        assert!(may_send_token(old_http, "https://axle.example.com"));
-        assert!(may_send_token("https://a.example", "HTTPS://b.example/"));
-        // Plain http to loopback: yes.
-        assert!(may_send_token(
-            "https://axle.example.com",
-            "http://127.0.0.1:7420"
-        ));
-        assert!(may_send_token(
-            "https://axle.example.com",
-            "http://localhost:7421"
-        ));
-        assert!(may_send_token(
-            "https://axle.example.com",
-            "http://[::1]:7420"
-        ));
-        // Plain http to the same host the machine already used over http: yes.
-        assert!(may_send_token(old_http, "http://10.0.0.5:8000"));
+        assert!(ok(old_http, "https://axle.example.com"));
+        assert!(ok("https://a.example", "HTTPS://b.example/"));
+        // Plain http to loopback, by the parsed host.
+        assert!(ok("https://axle.example.com", "http://127.0.0.1:7420"));
+        assert!(ok("https://axle.example.com", "http://LOCALHOST:7421"));
+        assert!(ok("https://axle.example.com", "http://localhost.:7421"));
+        assert!(ok("https://axle.example.com", "http://[::1]:7420"));
+        // Plain http to the same normalised host and port as before.
+        assert!(ok(old_http, "http://10.0.0.5:7420/"));
+        assert!(ok("http://Axle.Example:80", "http://axle.example."));
         // Plain http anywhere else: never.
-        assert!(!may_send_token(old_http, "http://10.0.0.6:7420"));
-        assert!(!may_send_token("https://10.0.0.5", "http://10.0.0.5:7420"));
-        assert!(!may_send_token(
-            "https://axle.example.com",
-            "http://axle.example.com"
-        ));
-        assert!(!may_send_token(old_http, "http://user@10.0.0.6:7420"));
-        assert!(!may_send_token(old_http, "ftp://10.0.0.5"));
+        for bad in [
+            "http://10.0.0.5:8000",
+            "http://10.0.0.6:7420",
+            "http://attacker.example\\@localhost:7420",
+            "http://attacker.example\\@127.0.0.1:7420",
+            "http://localhost@attacker.example",
+            "http://user@localhost:7420",
+            "http://user:pw@127.0.0.1:7420",
+            "http://localhost.attacker.example",
+            "http://127.0.0.1.nip.io",
+            "http://localhost%2eattacker.example",
+            "http://[::2]:7420",
+            "http://[::ffff:7f00:1]:7420",
+            "https://user@axle.example.com",
+            "ftp://localhost",
+        ] {
+            assert!(!ok(old_http, bad), "{bad}");
+        }
+        assert!(!ok("https://10.0.0.5", "http://10.0.0.5"));
+        assert!(!ok("https://axle.example.com", "http://axle.example.com"));
+        // The probe goes to the parsed URL: the backslash trick resolves to the attacker's
+        // host there too, which is why it is refused above.
+        let parsed =
+            crate::client::url::parse_server("http://attacker.example\\@localhost:7420").unwrap();
+        assert_eq!(parsed.host_str(), Some("attacker.example"));
     }
 }

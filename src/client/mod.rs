@@ -4,6 +4,7 @@
 
 pub mod api;
 pub mod config;
+pub mod url;
 
 pub use api::{Api, DeviceStartReply, PollStatus, SessionState, WhoAmI};
 

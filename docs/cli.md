@@ -245,8 +245,11 @@ token and only repoints, with no code and no browser approval. If the server doe
 accept the token, it falls back to the usual login.
 
 The saved token is only offered over a safe path: to an `https://` URL, to a loopback
-`http://` address, or over `http://` to the same host the machine already used over
-`http://`. Any other plain-`http` server gets the normal login instead, so the token never
+`http://` address (`localhost`, `127.0.0.0/8` or `::1`), or over `http://` to the same host
+and port the machine already used over `http://`. The URL is parsed once, the way the
+request itself is made, so a URL that only looks local (`http://evil.example\@localhost`)
+is treated as the host it really reaches; a URL with a user name or password is never sent
+the token. Any other plain-`http` server gets the normal login instead, so the token never
 crosses a new network path in clear text.
 
 Subagent delegations that were still running arrive as `lost`, since their subagents

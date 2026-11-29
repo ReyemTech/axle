@@ -281,9 +281,15 @@ sessions and CSRF state (all in memory or configuration).
     no `--code` and the machine has a saved token, it first calls `/v1/whoami` on the new
     server with that token; if accepted it keeps the token and only rewrites the config,
     otherwise it falls back to the normal login. The token is offered only over `https`, to
-    a loopback `http` host, or over `http` to the same host the machine already used over
-    `http`; never to another host in clear text (`may_send_token`, unit-tested; accepted
-    and rejected paths tested in `tests/cli_login.rs` and `tests/cli_onboarding.rs`).
+    a loopback `http` host (`localhost`, `127.0.0.0/8`, `::1`), or over `http` to the same
+    normalised host and port the machine already used over `http`; never to another host in
+    clear text, and never to a URL with userinfo. The decision uses the WHATWG-parsed URL
+    (`client::url`, the parser reqwest uses) and the probe is sent to that same parsed URL,
+    so a check and its request cannot disagree (round 6: a hand-split host let
+    `http://attacker.example\@localhost` pass as loopback). `token_probe_url` and
+    `client::url` are unit-tested with hostile URLs; accepted and rejected paths are tested
+    in `tests/cli_login.rs` and `tests/cli_onboarding.rs`. The CLI's other loopback checks
+    (`axl status`, the service's port bookkeeping) use the same parser.
 
 ## Left out
 
