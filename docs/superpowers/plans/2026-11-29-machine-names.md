@@ -248,6 +248,28 @@
 | `tokens` (`replaced_by`) | n/a | n/a | recorded on enroll and poll | a renamed-away name stays reserved |
 | `runners` (`host`) | no writer yet (headless runs are not built) | same | same | same |
 
+### Task 7: Chained renames (Codex round 3)
+
+**Files:**
+- Modify: `src/store/{sqlite,postgres}/hosts.rs` (`follow_local_project` replaces the fold-only move and the split-only alias), `tests/store_hosts.rs`
+
+**The rule:** an alias always points at the machine's current name.
+- Host aliases: on `old → new`, every host alias of every token of the machine is repointed to `new`, then `old → new` is added. An alias of `new` itself is removed (renaming back).
+- Local projects: every local project an agent of the machine works in is checked, whatever host it sits under now. That can be the old name, an earlier one, or another machine's name after a split. The project matches by its physical `local_host` and through folder aliases.
+  - Under `new` already: nothing to add, and a folder alias of `new` for it is dropped as redundant.
+  - No live agent uses its host: it moves to `new`, with a folder alias for that host.
+  - Its host is still in use (the other machine of a split): a folder alias `(new, folder)`.
+
+- [x] P1 `Ln94`: a split `A → B`, then `B → C`, broke local projects. The second rename only handled projects whose `local_host` was `B`.
+- [x] Test: `chained_renames_keep_every_running_session` (`store_matrix!`, table-driven).
+  - Sequences: `A→B→C`, `A→B→A`, `A→B→C→A`, a split `A→B` then `B→C`, and a split `A→B→C→D`.
+  - Each runs at three places: a local folder, a git project, and a local folder with an unadopted remote.
+  - After every step it asserts that:
+    - a fresh session under the current name lands on the same project, under the new host;
+    - every running session from every earlier step, with its original header, resolves to that same agent and project;
+    - in the splits, the other machine keeps its name, agents and projects.
+  - Checked against the previous code: it fails there at "split A-B then B-C step 1 LocalFolder".
+
 ## Merge order
 
 1. **#41** (`axl move`) merges first. #42 is stacked on it (gh stack #43) and was rebased onto #41's head with `git rebase --onto origin/feat/axl-204d4579-move <old #41 head>`, replaying only these commits.

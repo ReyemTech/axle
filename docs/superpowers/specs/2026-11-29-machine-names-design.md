@@ -86,6 +86,17 @@ cannot redirect), and a local project whose folder gained an unadopted git remot
 so that lookup survives the rename even without the token's alias. Adoption aliases point
 at a git project and are ignored there.
 
+**Aliases always point at the current name.** Renames chain: A → B → C, or back to A, or a
+split followed by more renames. Each rename repoints all of the machine's host aliases to
+the new name. Every local project an agent of the machine works in is then made findable
+under that name, whatever host it sits under now (`follow_local_project`):
+- already there: nothing to add;
+- nobody else uses its host: it moves there, with a folder alias for its previous host;
+- otherwise (the other machine of a split): a folder alias.
+
+So the current name always finds the project. The machine's earlier names reach it too,
+through the token's host alias.
+
 **The whole machine.** A rename covers every token of the machine (`replaced_by` family),
 not only the one that asked, so agents whose bridges still run on a replaced token move
 too.

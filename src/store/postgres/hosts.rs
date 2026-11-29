@@ -116,7 +116,7 @@ async fn rename_target(
     }
 }
 
-/// The `projects` rows `move_local_project` moves (`$1` project, `$2` old host, `$3` new).
+/// As SQLite's `movable_local!`.
 macro_rules! movable_local {
     () => {
         "id = $1 AND local_host = $2 AND merged_into IS NULL
@@ -127,32 +127,56 @@ macro_rules! movable_local {
     };
 }
 
-/// As SQLite's `alias_local_project`.
-async fn alias_local_project(
+/// As SQLite's `follow_local_project`.
+async fn follow_local_project(
     c: &mut PgConnection,
     project: Uuid,
-    old: &str,
     to: &str,
     now: OffsetDateTime,
-) -> StoreResult<()> {
-    sqlx::query(
-        "INSERT INTO project_aliases (id, key, project_id, local_host, local_folder, created_at)
-         SELECT $4, key, id, $3, local_folder, $5 FROM projects
-          WHERE id = $1 AND local_host = $2 AND merged_into IS NULL
-            AND NOT EXISTS (SELECT 1 FROM projects q
-                             WHERE q.local_host = $3 AND q.local_folder = projects.local_folder)
-            AND NOT EXISTS (SELECT 1 FROM project_aliases x
-                             WHERE x.project_id = projects.id AND x.local_host = $3
-                               AND x.local_folder = projects.local_folder)",
+) -> StoreResult<u32> {
+    let Some(row) = sqlx::query(
+        "SELECT local_host, local_folder FROM projects
+          WHERE id = $1 AND merged_into IS NULL AND local_folder IS NOT NULL
+          FOR UPDATE",
     )
     .bind(project)
-    .bind(old)
+    .fetch_optional(&mut *c)
+    .await?
+    else {
+        return Ok(0);
+    };
+    let host: String = row.try_get("local_host")?;
+    let folder: String = row.try_get("local_folder")?;
+    if host != to && move_local_project(&mut *c, project, &host, to, now).await? == 0 {
+        sqlx::query(
+            "INSERT INTO project_aliases (id, key, project_id, local_host, local_folder, created_at)
+             SELECT $4, key, id, $2, local_folder, $5 FROM projects
+              WHERE id = $1
+                AND NOT EXISTS (SELECT 1 FROM projects q
+                                 WHERE q.local_host = $2 AND q.local_folder = $3)
+                AND NOT EXISTS (SELECT 1 FROM project_aliases x
+                                 WHERE x.project_id = $1 AND x.local_host = $2
+                                   AND x.local_folder = $3)",
+        )
+        .bind(project)
+        .bind(to)
+        .bind(&folder)
+        .bind(ProjectId::new().as_uuid())
+        .bind(now)
+        .execute(&mut *c)
+        .await?;
+        return Ok(0);
+    }
+    sqlx::query(
+        "DELETE FROM project_aliases
+          WHERE project_id = $1 AND local_host = $2 AND local_folder = $3",
+    )
+    .bind(project)
     .bind(to)
-    .bind(ProjectId::new().as_uuid())
-    .bind(now)
+    .bind(&folder)
     .execute(&mut *c)
     .await?;
-    Ok(())
+    Ok(u32::from(host != to))
 }
 
 /// As SQLite's `move_local_project`.
@@ -275,7 +299,6 @@ impl PostgresStore {
             .await?;
         let mut projects: Vec<(Uuid, String)> = Vec::new();
         let mut out = HostRename::default();
-        let mut folded_projects: Vec<(Uuid, String)> = Vec::new();
         let mut old_hosts: Vec<String> = Vec::new();
         for row in sources {
             let from: Uuid = row.try_get("id")?;
@@ -335,9 +358,6 @@ impl PostgresStore {
                     .execute(&mut *tx)
                     .await?;
                 ack_own_mail(&mut tx, target, &own, now).await?;
-                if let Some(p) = project {
-                    folded_projects.push((p, host.clone()));
-                }
                 sqlx::query(
                     "UPDATE tasks SET eligible_host = $2
                       WHERE eligible_host = $1 AND status NOT IN ('done', 'cancelled')
@@ -364,15 +384,11 @@ impl PostgresStore {
                 shared,
             });
         }
-        folded_projects.sort();
-        folded_projects.dedup();
-        for (project, old) in folded_projects {
-            out.local_projects += move_local_project(&mut tx, project, &old, to, now).await?;
-        }
+        // As SQLite's: every local project of the machine's agents follows the new name.
         projects.sort();
         projects.dedup();
-        for (project, old) in projects {
-            alias_local_project(&mut tx, project, &old, to, now).await?;
+        for (project, _) in projects {
+            out.local_projects += follow_local_project(&mut tx, project, to, now).await?;
         }
         for t in &family {
             record_aliases(&mut tx, *t, &old_hosts, to, now).await?;
