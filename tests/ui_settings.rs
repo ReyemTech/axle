@@ -221,16 +221,21 @@ async fn the_page_lists_every_key_with_its_source() {
     );
     // Keys not acted on yet say so in words; the wired ones do not.
     assert_eq!(
-        page.texts(&format!("{} .setting-later", row("review.max_rounds"))),
+        page.texts(&format!(
+            "{} .setting-later",
+            row("delivery.allow_ui_merge")
+        )),
         vec!["Stored now; takes effect in a later release."]
     );
     assert!(
         page.texts(&format!("{} .setting-later", row("ui.theme")))
             .is_empty()
     );
-    // Step 2 wired the work, done and needs-you keys; the stall threshold waits for
-    // delegation tracking.
+    // Step 2 wired the work, done and needs-you keys, step 3 the review keys; the stall
+    // threshold waits for delegation tracking.
     for wired in [
+        "review.max_rounds",
+        "review.blocking_severity",
         "work.auto_start_peer_requests",
         "work.quiet_hours",
         "work.require_plan_default",
@@ -251,7 +256,7 @@ async fn the_page_lists_every_key_with_its_source() {
         page.texts(&format!("{} .setting-value", row("work.stall_minutes"))),
         vec!["30 minutes"]
     );
-    assert_eq!(page.texts(".setting-later").len(), 5);
+    assert_eq!(page.texts(".setting-later").len(), 3);
 
     let tab = app.get(&format!("/ui/settings?scope={project}")).await;
     assert_eq!(tab.status, StatusCode::OK);

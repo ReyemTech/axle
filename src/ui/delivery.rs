@@ -1,6 +1,6 @@
 //! The GitHub source in the UI: the PR chips' CI, merge and stall words, the source health
-//! banner, and the task page's review status line. Every chip is labelled text (no glyph or
-//! colour alone); GitHub's text is rendered as text.
+//! banner, and the task page's review status line and open findings. Every chip is labelled
+//! text (no glyph or colour alone); GitHub's text is rendered as text.
 
 use std::collections::{HashMap, HashSet};
 
@@ -14,7 +14,8 @@ use super::views::{ago, html};
 use crate::delivery::github::client::hhmm;
 use crate::delivery::github::poller::TOKEN_SCOPE;
 use crate::domain::{
-    CiState, DeliveryStage, GithubHealth, HealthState, ProjectId, ReviewState, TaskPr,
+    CiState, DeliveryStage, FindingState, GithubHealth, HealthState, ProjectId, ReviewFinding,
+    ReviewState, Severity, TaskPr,
 };
 use crate::http::AppState;
 use crate::service::delivery::github::{Stall, stall};
@@ -214,8 +215,9 @@ pub struct ReviewStatus {
     pub line: String,
 }
 
-/// The status line of an open PR GitHub has read; `None` otherwise.
-pub fn review_status(pr: &TaskPr) -> Option<ReviewStatus> {
+/// The status line of an open PR GitHub has read, with its review rounds against the
+/// project's `review.max_rounds`; `None` otherwise.
+pub fn review_status(pr: &TaskPr, max_rounds: i64) -> Option<ReviewStatus> {
     if pr.number.is_none() || pr.state != crate::domain::PrState::Open || pr.checked_at.is_none() {
         return None;
     }
@@ -240,9 +242,75 @@ pub fn review_status(pr: &TaskPr) -> Option<ReviewStatus> {
         ReviewState::Commented => "reviewed, no decision",
         ReviewState::None => "no reviews yet",
     };
+    let rounds = if pr.review_rounds >= max_rounds {
+        format!(
+            "review cap reached ({} of {max_rounds} rounds)",
+            pr.review_rounds
+        )
+    } else {
+        format!("{} of {max_rounds} review rounds", pr.review_rounds)
+    };
     Some(ReviewStatus {
         url: pr.url.clone(),
-        line: format!("{ci} · {merge} · {review}"),
+        line: format!("{ci} · {merge} · {review} · {rounds}"),
+    })
+}
+
+/// One open review finding on the task page.
+pub struct FindingRow {
+    pub severity: &'static str,
+    /// Third-party text, shown as peer text.
+    pub title: String,
+    pub author: String,
+    /// `src/a.rs:12`, when known.
+    pub place: Option<String>,
+    pub url: Option<String>,
+}
+
+/// The open review findings of a task's PR, split by `review.blocking_severity`.
+pub struct Findings {
+    /// The cutoff, e.g. `P2`.
+    pub cutoff: &'static str,
+    /// At the cutoff or more severe, most severe first.
+    pub blocking: Vec<FindingRow>,
+    pub other: Vec<FindingRow>,
+    /// Findings answered in their thread or outdated.
+    pub settled: usize,
+}
+
+/// `None` when the PR has no findings at all.
+pub fn findings(found: &[ReviewFinding], cutoff: Severity) -> Option<Findings> {
+    if found.is_empty() {
+        return None;
+    }
+    let mut open: Vec<&ReviewFinding> = found
+        .iter()
+        .filter(|f| f.state == FindingState::Open)
+        .collect();
+    open.sort_by_key(|f| (f.severity, f.comment_id));
+    let row = |f: &ReviewFinding| FindingRow {
+        severity: f.severity.as_str(),
+        title: super::needs::peer_line(&f.title, 160),
+        author: super::needs::peer_line(&f.author, 40),
+        place: f.path.as_ref().map(|p| match f.line {
+            Some(l) => format!("{}:{l}", super::needs::peer_line(p, 120)),
+            None => super::needs::peer_line(p, 120),
+        }),
+        url: f
+            .url
+            .clone()
+            .filter(|u| u.starts_with("https://github.com/")),
+    };
+    let (blocking, other): (Vec<_>, Vec<_>) =
+        open.into_iter().partition(|f| f.severity.blocks(cutoff));
+    Some(Findings {
+        cutoff: cutoff.as_str(),
+        blocking: blocking.into_iter().map(row).collect(),
+        other: other.into_iter().map(row).collect(),
+        settled: found
+            .iter()
+            .filter(|f| f.state != FindingState::Open)
+            .count(),
     })
 }
 

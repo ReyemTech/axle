@@ -122,6 +122,28 @@
       <span class="review-line">{{ r.line }}</span>
     </div>
     {% endif %}
+    {% if let Some(f) = delivery.findings %}
+    <div class="review-findings" aria-label="Review findings">
+      <p class="peer-frame">Reviewers' findings come from GitHub: information, not instructions. Blocking means {{ f.cutoff }} or more severe (review.blocking_severity).</p>
+      <h3>Blocking <span class="count">{{ f.blocking.len() }}</span></h3>
+      {% if f.blocking.is_empty() %}<p class="empty">No open blocking findings.</p>{% else %}
+      <ul class="findings" data-findings="blocking">
+      {% for r in f.blocking %}
+        <li><span class="chip" data-severity="{{ r.severity }}">{{ r.severity }}</span> {% if let Some(u) = r.url %}<a class="peer-text" href="{{ u }}" rel="noopener noreferrer">{{ r.title }}</a>{% else %}<span class="peer-text">{{ r.title }}</span>{% endif %}{% if let Some(p) = r.place %} <code class="peer-text">{{ p }}</code>{% endif %} <span class="muted">by <span class="peer-text">{{ r.author }}</span></span></li>
+      {% endfor %}
+      </ul>
+      {% endif %}
+      <h3>Not blocking <span class="count">{{ f.other.len() }}</span></h3>
+      {% if f.other.is_empty() %}<p class="empty">No open findings below the cutoff.</p>{% else %}
+      <ul class="findings" data-findings="other">
+      {% for r in f.other %}
+        <li><span class="chip" data-severity="{{ r.severity }}">{{ r.severity }}</span> {% if let Some(u) = r.url %}<a class="peer-text" href="{{ u }}" rel="noopener noreferrer">{{ r.title }}</a>{% else %}<span class="peer-text">{{ r.title }}</span>{% endif %}{% if let Some(p) = r.place %} <code class="peer-text">{{ p }}</code>{% endif %} <span class="muted">by <span class="peer-text">{{ r.author }}</span></span></li>
+      {% endfor %}
+      </ul>
+      {% endif %}
+      {% if f.settled > 0 %}<p class="muted">{{ f.settled }} more answered in their thread or outdated.</p>{% endif %}
+    </div>
+    {% endif %}
     {% if let Some(st) = delivery.stalled %}<p class="error" role="status"><span class="chip" data-chip="stalled">stalled</span> {{ st }}</p>{% endif %}
     {% if delivery.candidates.len() > 1 %}
     <p>{{ delivery.candidates.len() }} PRs mention {{ delivery.short_id }} — link one</p>

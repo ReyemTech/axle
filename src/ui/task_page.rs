@@ -397,6 +397,8 @@ pub struct DeliveryPanel {
     pub error: Option<String>,
     /// The open PR's review work: "Open PR to merge" and its status line.
     pub review: Option<super::delivery::ReviewStatus>,
+    /// The open PR's review findings, split by `review.blocking_severity`.
+    pub findings: Option<super::delivery::Findings>,
     /// Several PRs mention the short id: "2 PRs mention axl-… — link one".
     pub candidates: Vec<crate::service::delivery::github::CandidatePr>,
     /// The GitHub source can be asked to read this task's PR now.
@@ -486,10 +488,19 @@ async fn delivery_panel(
         _ => Vec::new(),
     };
     let tracked = !enabled.is_empty();
+    let effective = settings::effective_or_defaults(&*state.store, Some(task.project_id)).await;
+    let findings = match github.filter(|p| open && p.state == crate::domain::PrState::Open) {
+        Some(_) => super::delivery::findings(
+            &state.store.review_findings(task.id).await?,
+            effective.blocking_severity(),
+        ),
+        None => None,
+    };
     Ok(DeliveryPanel {
         review: github
             .filter(|_| open)
-            .and_then(super::delivery::review_status),
+            .and_then(|p| super::delivery::review_status(p, effective.review_max_rounds())),
+        findings,
         candidates,
         can_recheck: tracked && open && github.is_some() && state.poller.is_some(),
         notice: rechecked.then_some("Recheck requested: GitHub is read on the poller's next turn."),
