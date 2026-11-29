@@ -178,7 +178,35 @@ set; where both set a key, B's value wins and A's is dropped. Each move is logge
      `review.blocking_severity` and `work.max_parallel_builds`, and to post `task_post`
      milestones only at start, branch push or PR open, blocked and done (a delegation-plan
      rule, carried here so one change edits the file).
-4. `delivery.allow_ui_merge` and the Merge button.
+4. **Done.** `delivery.allow_ui_merge` and the **Merge PR** button; the key is
+   `enforced: true`. Decisions made while building it:
+   - **A separate merge credential.** `TokenPurpose::Merge` joins `Read`; production uses
+     `PurposeTokens { read: AXL_GITHUB_TOKEN, merge: AXL_GITHUB_MERGE_TOKEN }`, so the read
+     token stays read-only and the poller can never obtain the write one. "A write-capable
+     credential exists" means the provider returns a merge token for the repo; whether it
+     really can merge is learned from GitHub's answer (a `403` says so). The merge needs the
+     read token too (`AppState::merger` exists only with both): the PR is read again first.
+   - **Ready** (`service::delivery::merge::not_ready`, from what the poller stored): open,
+     read by GitHub, CI `passing` (no CI is not green), `mergeable_state` `clean` (which
+     already excludes drafts, conflicts, branch-rule blocks, `behind` and `unstable`), and
+     no open finding with `severity.blocks(review.blocking_severity)`. Each failed condition
+     is one sentence under the disabled button.
+   - **Shown** only when the project's setting is on, the merge credential exists, and the
+     task is open with an open GitHub PR; otherwise the button is absent (not disabled).
+   - **The click re-checks everything** in `DeliveryService::merge_from_ui`: task open,
+     setting, credential, stored readiness, then a fresh `GET /pulls/{n}` (open, not merged,
+     not a draft, `clean`, head equal to the stored head whose CI was read; a different head
+     is refused as stale without sending anything), then `GET /repos/{o}/{r}` for the
+     allowed methods (merge commit, then squash, then rebase; none is a refusal), then
+     `PUT /pulls/{n}/merge` with `sha` set to that head. `405`, `409`, `422`, `403` and `404`
+     map to our own sentences with what to do; GitHub's message is never shown.
+   - **Recorded:** a `merged_from_ui` task event (actor human; payload number, head SHA,
+     method, merge commit) and a normal-importance system note in the thread. The Merged
+     stage is still the poller's: the action nudges the repo and the poller applies the
+     merge as for any other, so there is one path to Merged.
+   - **Owner only** means the signed-in UI session; the POST goes through the UI's session
+     and CSRF checks like every other action. No store change was needed (the event and note
+     use `append_task_event` and `insert_message`).
 
 Also later: the settings in the SessionStart resume block.
 

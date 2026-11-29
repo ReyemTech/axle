@@ -166,7 +166,8 @@ use, with these repository permissions, all **Read-only**:
 | Contents | Releases, tags, commits, compare (used by the releases source, later) |
 | Deployments | Deployments and their statuses (used by the deploy source, later) |
 
-Axle only reads. A Merge button that writes to GitHub is a later, separate change. In
+The poller only reads. **Merge PR** on the task page
+([merging from the task page](#merging-from-the-task-page)) writes with a second token, `AXL_GITHUB_MERGE_TOKEN`, so this one can stay read-only. In
 Kubernetes, put the token in a Secret and set `github.tokenSecret.name` in the
 [Helm values](deploy/kubernetes.md#values-summary). The code reaches the token only through one
 credential seam (per repository and purpose), so a GitHub App or OAuth grant can replace it
@@ -261,6 +262,37 @@ installed rules; the server counts and shows what they act on.
   (at or above `review.blocking_severity`; P0 always blocks) and **Not blocking**.
 - The server creates no subtasks for findings below the cutoff: filing them as follow-up
   subtasks is the agents' rule.
+
+### Merging from the task page
+
+With the [`delivery.allow_ui_merge`](web-ui.md#settings) setting on for a project and both
+`AXL_GITHUB_TOKEN` and `AXL_GITHUB_MERGE_TOKEN` set ([configuration](configuration.md)), the
+task page of an open task with an open GitHub PR shows **Merge PR**. The merge token is a
+fine-grained token for the same repositories with **Contents** and **Pull requests** set to
+**Read and write**; Axle uses it for the merge request and nothing else.
+
+The button can be pressed only when the PR is ready, from what the poller last read: CI
+`passing`, GitHub's mergeable state `clean` (so not a draft, no conflicts, branch rules met,
+not behind), and no open [finding](#review-rounds-and-findings) at or above
+`review.blocking_severity`. Otherwise it is disabled and the reasons are listed under it
+("CI is still running.", "1 open review finding at P2 or above.").
+
+Pressing it checks everything again on the server: the setting, the token, the stored
+readiness, then GitHub's own view of the PR (still open, not a draft, `clean`, and its head
+still the commit whose CI Axle read). It merges with the first method the repository allows
+(a merge commit, then squash, then rebase) and sends `sha` with the head, so a push in
+between is refused rather than merged. On success the task's history records
+`merged_from_ui`, the thread gets a note, and the poller is asked to read the repository; it
+moves the task to Merged as for any merge. A refusal merges nothing and says what to do:
+
+| GitHub answers | What the page says |
+|---|---|
+| head moved (before sending, or `409`) | Wait for the poller to read the new commit, then try again. |
+| `405` (not mergeable) or `422` | Open the PR on GitHub to see what it needs. |
+| `403` | Give the merge token write access to contents and pull requests. |
+| not `clean`, a draft, closed | GitHub says the PR is not ready; nothing was merged. |
+
+GitHub's own error text is not shown.
 
 ### Fallback match by short id
 
