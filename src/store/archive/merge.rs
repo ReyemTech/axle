@@ -376,6 +376,16 @@ async fn survivor(
     Ok(s(&found, "id").unwrap_or_default().to_string())
 }
 
+const CURSOR_KEY: &[(&str, Col)] = &[("agent_id", Col::Uuid), ("project_id", Col::Uuid)];
+
+/// The cursors that land on one `agent_cursors` row.
+struct CursorCollapse {
+    /// Where the row ends: the highest cutoff of all of them.
+    highest: i64,
+    /// Each source cursor's cutoff (shifted).
+    source: Vec<i64>,
+}
+
 /// The state of one merge.
 pub struct Merger {
     opts: MergeOptions,
@@ -397,6 +407,8 @@ pub struct Merger {
     events: Vec<ArchiveRow>,
     /// Rows the merge wrote itself, per table (receipts it materialised).
     added: BTreeMap<String, u64>,
+    /// Every cursor row the archive reached, `(agent, project)` after the remaps.
+    cursors: BTreeMap<(String, String), CursorCollapse>,
 }
 
 fn s<'a>(row: &'a ArchiveRow, col: &str) -> Option<&'a str> {
@@ -441,6 +453,7 @@ impl Merger {
             notes_truncated: 0,
             events: Vec::new(),
             added: exported_tables().map(|(t, _)| (t.to_string(), 0)).collect(),
+            cursors: BTreeMap::new(),
         })
     }
 
@@ -587,31 +600,7 @@ impl Merger {
                     }
                 }
             }
-            "agent_cursors" => {
-                let acked = Self::shift(row, table, "acked_seq", self.message_offset)?;
-                let by: &[(&str, Col)] = &[("agent_id", Col::Uuid), ("project_id", Col::Uuid)];
-                let cols: &[(&str, Col)] = &[("acked_seq", Col::Int)];
-                match db.find(table, cols, by, row, false, "").await? {
-                    None => Step::Insert,
-                    Some(found) => {
-                        let theirs = field_i64(&found, table, "acked_seq")?.unwrap_or(0);
-                        if acked > theirs {
-                            // The target's broadcasts after its own cursor are still due to
-                            // the agent: they become receipts first (as a project merge
-                            // does), so moving the cursor past them loses no unread mail. No
-                            // source message is in yet, so only target mail is materialised.
-                            if let Some(agent) = s(row, "agent_id") {
-                                let n = db.materialize_receipts(agent).await?;
-                                *self.added.entry("message_recipients".into()).or_default() += n;
-                            }
-                            let set: &[(&str, Col)] =
-                                &[("acked_seq", Col::Int), ("updated_at", Col::Ts)];
-                            db.update(table, set, by, row).await?;
-                        }
-                        Step::Skip
-                    }
-                }
-            }
+            "agent_cursors" => self.cursor(db, row).await?,
             "messages" => {
                 Self::shift(row, table, "seq", self.message_offset)?;
                 Step::Insert
@@ -902,6 +891,110 @@ impl Merger {
             );
         }
         Ok(Step::Skip)
+    }
+
+    /// A cursor `(agent, project)` after the remaps. Several cursors can collapse into one
+    /// row: the target's and a source agent's that folds into its agent, or two source agents
+    /// that fold into one survivor (both names of a renamed machine), or all of these. The
+    /// row ends at the highest of them, and every contributor's own pending mail is kept:
+    /// [`Self::deliver_pending`] turns what is still due after that contributor's cutoff into
+    /// receipts before the cursor moves past it.
+    ///
+    /// A contributor's cutoff applies to its own side's messages only, so each is delivered
+    /// while exactly those are in: the target's when its row is first matched (no source
+    /// message is in yet), each lower source cutoff in [`Self::settle_cursors`] once every
+    /// message is in (a source cutoff is past every target message, by the shift).
+    async fn cursor(&mut self, db: &mut dyn MergeDb, row: &mut ArchiveRow) -> StoreResult<Step> {
+        let table = "agent_cursors";
+        let acked = Self::shift(row, table, "acked_seq", self.message_offset)?;
+        let (Some(agent), Some(project)) = (s(row, "agent_id"), s(row, "project_id")) else {
+            return Ok(Step::Insert);
+        };
+        let key = (agent.to_string(), project.to_string());
+        let cols: &[(&str, Col)] = &[("acked_seq", Col::Int)];
+        let Some(found) = db.find(table, cols, CURSOR_KEY, row, false, "").await? else {
+            self.cursors.insert(
+                key,
+                CursorCollapse {
+                    highest: acked,
+                    source: vec![acked],
+                },
+            );
+            return Ok(Step::Insert);
+        };
+        let theirs = field_i64(&found, table, "acked_seq")?.unwrap_or(0);
+        if !self.cursors.contains_key(&key) {
+            // The target's own cursor: its pending mail is all target mail, all in now.
+            self.deliver_pending(db, &key, theirs).await?;
+            self.cursors.insert(
+                key.clone(),
+                CursorCollapse {
+                    highest: theirs,
+                    source: Vec::new(),
+                },
+            );
+        }
+        let Some(collapse) = self.cursors.get_mut(&key) else {
+            return Ok(Step::Skip);
+        };
+        collapse.source.push(acked);
+        if acked > collapse.highest {
+            collapse.highest = acked;
+            let set: &[(&str, Col)] = &[("acked_seq", Col::Int), ("updated_at", Col::Ts)];
+            db.update(table, set, CURSOR_KEY, row).await?;
+        }
+        Ok(Step::Skip)
+    }
+
+    /// Receipts for what is due to `key`'s agent after `cutoff`: the cursor is set to
+    /// `cutoff`, the store's own pending rule (the one a project merge uses) materialises
+    /// receipts, and the caller moves the cursor on. Receipts for mail that stays pending at
+    /// the final cursor change nothing a reader sees.
+    async fn deliver_pending(
+        &mut self,
+        db: &mut dyn MergeDb,
+        key: &(String, String),
+        cutoff: i64,
+    ) -> StoreResult<()> {
+        let mut at = ArchiveRow::new();
+        at.insert("agent_id".into(), Value::String(key.0.clone()));
+        at.insert("project_id".into(), Value::String(key.1.clone()));
+        at.insert("acked_seq".into(), Value::from(cutoff));
+        let set: &[(&str, Col)] = &[("acked_seq", Col::Int)];
+        db.update("agent_cursors", set, CURSOR_KEY, &at).await?;
+        let n = db.materialize_receipts(&key.0).await?;
+        *self.added.entry("message_recipients".into()).or_default() += n;
+        Ok(())
+    }
+
+    /// After every message is in: each collapsed cursor's lower source cutoffs deliver their
+    /// pending mail, then the row is set to the highest cutoff (where it already stands).
+    pub async fn settle_cursors(&mut self, db: &mut dyn MergeDb) -> StoreResult<()> {
+        let cursors = std::mem::take(&mut self.cursors);
+        for (key, c) in &cursors {
+            let mut lower: Vec<i64> = c
+                .source
+                .iter()
+                .copied()
+                .filter(|a| *a < c.highest)
+                .collect();
+            if lower.is_empty() {
+                continue;
+            }
+            lower.sort_unstable();
+            lower.dedup();
+            for cutoff in lower {
+                self.deliver_pending(db, key, cutoff).await?;
+            }
+            let mut at = ArchiveRow::new();
+            at.insert("agent_id".into(), Value::String(key.0.clone()));
+            at.insert("project_id".into(), Value::String(key.1.clone()));
+            at.insert("acked_seq".into(), Value::from(c.highest));
+            let set: &[(&str, Col)] = &[("acked_seq", Col::Int)];
+            db.update("agent_cursors", set, CURSOR_KEY, &at).await?;
+        }
+        self.cursors = cursors;
+        Ok(())
     }
 
     /// Two source agents folded into one survivor (say both names of a renamed machine) can

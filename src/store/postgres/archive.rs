@@ -461,8 +461,10 @@ impl PostgresStore {
             }
         }
         // Remaps decided after a referencing row went in (`task_stages.signal_id`) reach it.
-        if let Some(m) = merger.as_ref() {
+        if let Some(m) = merger.as_mut() {
             m.relink(&mut MergeConn(&mut tx)).await?;
+            // Collapsed cursors deliver every contributor's pending mail, now that it is all in.
+            m.settle_cursors(&mut MergeConn(&mut tx)).await?;
         }
         // A merge's own rows (its settings decisions) go in last, numbered after every event,
         // before the identity counters move past them.

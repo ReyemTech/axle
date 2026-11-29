@@ -1180,6 +1180,126 @@ store_matrix_raw!(
     }
 );
 
+/// The receipts on `dst` for `agent`, as `(message body, unread)`, sorted.
+async fn receipts_of(dst: &dyn Store, agent: &str) -> Vec<(String, bool)> {
+    let bodies: BTreeMap<String, String> = rows(dst, "messages")
+        .await
+        .iter()
+        .map(|m| {
+            (
+                s(m, "id").unwrap().to_string(),
+                s(m, "body").unwrap().to_string(),
+            )
+        })
+        .collect();
+    let mut out: Vec<(String, bool)> = rows(dst, "message_recipients")
+        .await
+        .iter()
+        .filter(|r| s(r, "recipient_agent_id") == Some(agent))
+        .map(|r| {
+            (
+                bodies[s(r, "message_id").unwrap()].clone(),
+                r["read_at"].is_null() && r["acked_at"].is_null(),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+const SM1: &str = "01900000-0000-7000-8000-000000001501";
+const SM2: &str = "01900000-0000-7000-8000-000000001502";
+const SM3: &str = "01900000-0000-7000-8000-000000001503";
+
+// Two source agents (both names of a machine the target already joined by a rename) fold
+// into one survivor with different cutoffs: the newer agent had read up to s3, the older one
+// only up to s1. The survivor's cursor ends at s3, and s2 and s3, still due to the older
+// agent, arrive as unread receipts.
+store_matrix_raw!(
+    collapsed_source_cursors_keep_the_lower_cutoffs_mail,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        seed(
+            &raw,
+            &[
+                project(TP, "github.com/acme/web", 0),
+                agent(TA2, Some(TP), "macbook", "claude-code"),
+                agent(TA, Some(TP), "mac", "claude-code"),
+                format!("UPDATE agents SET merged_into = '{TA2}' WHERE id = '{TA}'"),
+            ],
+        )
+        .await;
+        let archive = archive_of(&[
+            project(SP, "github.com/acme/web", 5),
+            agent(SA, Some(SP), "mac", "claude-code"),
+            agent(SA2, Some(SP), "macbook", "claude-code"),
+            message(SM1, SP, "s1"),
+            message(SM2, SP, "s2"),
+            message(SM3, SP, "s3"),
+            cursor(SA2, SP, 3),
+            cursor(SA, SP, 1),
+        ])
+        .await;
+        let report = merge(&*dst, &archive).await;
+        assert_eq!(report.matched["agent_cursors"], 1);
+        let cursors = rows(&*dst, "agent_cursors").await;
+        assert_eq!(cursors.len(), 1, "{cursors:?}");
+        assert_eq!(s(&cursors[0], "agent_id"), Some(TA2));
+        assert_eq!(cursors[0]["acked_seq"], json!(3));
+        assert_eq!(
+            receipts_of(&*dst, TA2).await,
+            vec![("s2".to_string(), true), ("s3".to_string(), true)]
+        );
+        assert_eq!(report.added["message_recipients"], 2);
+    }
+);
+
+// Three cursors on one row: the target's (read up to t1 of t1, t2) and two source agents'
+// (up to s3 and up to s1). The row ends at the highest (s3, shifted), and each contributor's
+// pending mail stays due: t2 for the target's, s2 and s3 for the lower source cursor.
+store_matrix_raw!(
+    a_three_way_cursor_collapse_keeps_every_contributors_mail,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        seed(
+            &raw,
+            &[
+                project(TP, "github.com/acme/web", 0),
+                agent(TA2, Some(TP), "macbook", "claude-code"),
+                agent(TA, Some(TP), "mac", "claude-code"),
+                format!("UPDATE agents SET merged_into = '{TA2}' WHERE id = '{TA}'"),
+                message("01900000-0000-7000-8000-000000002501", TP, "t1"),
+                message("01900000-0000-7000-8000-000000002502", TP, "t2"),
+                cursor(TA2, TP, 1),
+            ],
+        )
+        .await;
+        let archive = archive_of(&[
+            project(SP, "github.com/acme/web", 5),
+            agent(SA, Some(SP), "mac", "claude-code"),
+            agent(SA2, Some(SP), "macbook", "claude-code"),
+            message(SM1, SP, "s1"),
+            message(SM2, SP, "s2"),
+            message(SM3, SP, "s3"),
+            cursor(SA, SP, 1),
+            cursor(SA2, SP, 3),
+        ])
+        .await;
+        let report = merge(&*dst, &archive).await;
+        assert_eq!(report.message_seq_offset, 2);
+        assert_eq!(report.matched["agent_cursors"], 2);
+        let cursors = rows(&*dst, "agent_cursors").await;
+        assert_eq!(cursors.len(), 1, "{cursors:?}");
+        assert_eq!(cursors[0]["acked_seq"], json!(5));
+        assert_eq!(
+            receipts_of(&*dst, TA2).await,
+            vec![
+                ("s2".to_string(), true),
+                ("s3".to_string(), true),
+                ("t2".to_string(), true),
+            ]
+        );
+    }
+);
+
 /// `(table, key columns)` for every unique key (primary key, unique constraint, unique
 /// index, expression or partial) of every exported table, columns read from its definition.
 async fn unique_keys(raw: &RawDb) -> Vec<(String, Vec<String>)> {

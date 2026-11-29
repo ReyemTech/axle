@@ -114,10 +114,17 @@ missing. The new rules:
 The others are the match rules above (host aliases, agents, cursors, settings, usage
 allocations, per-project settings, delivery signals and versions).
 
-**Cursors and unread mail.** Before a cursor on both sides is moved to the source's (further
-on), the target's mail still due to that agent becomes receipts, with the store's own
-"pending" rule, as a project merge does; no source message is in yet, so only target mail
-is materialised. Those receipts count in `added.message_recipients`.
+**Cursors and unread mail** (review rounds 2 and 3 on #53). Several cursors can land on one
+`agent_cursors` row: the target's and a source agent's that folds into its agent, two source
+agents that fold into one survivor, or all of these. The row ends at the highest cutoff, and
+no contributor's pending mail is lost: one helper (`deliver_pending`) sets the row to a
+contributor's cutoff and materialises receipts with the store's own pending rule (the one a
+project merge uses) before the row moves on. A cutoff applies to its own side's messages
+only, so each is delivered while exactly those are in: the target's cutoff when its row is
+first matched (no source message is in yet), every lower source cutoff after all messages are
+in (`settle_cursors`; a source cutoff is past every target message, by the shift). Receipts
+for mail that stays pending at the final cursor change nothing a reader sees. They count in
+`added.message_recipients`.
 
 ### Sequence numbers
 
