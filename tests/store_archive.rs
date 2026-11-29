@@ -256,6 +256,12 @@ async fn seed(raw: &RawDb) {
             ts(3)
         ),
         format!(
+            "INSERT INTO session_tools (session_id, tool, at) VALUES ('{S1}', 'Bash', {}), \
+             ('{S2}', 'apply_patch', {})",
+            ts(8),
+            ts(3)
+        ),
+        format!(
             "INSERT INTO tasks (id, project_id, title, body, status, owner_session_id, \
              owner_agent_id, lease_expires_at, lease_ttl_secs, lease_epoch, eligible_harness, \
              created_by_agent_id, created_by_session_id, token_id, created_at, updated_at, \

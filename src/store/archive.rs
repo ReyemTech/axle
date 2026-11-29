@@ -132,6 +132,10 @@ pub const TABLES: &[TableSpec] = &[
         "wake_until" => Ts, "last_woken_at" => Ts, "run_id" => Text,
         "turn_reported_at" => Ts,
     ]),
+    export!("session_tools", key: ["session_id"], order: "session_id", deferred: [],
+        identity: None, columns: [
+        "session_id" => Uuid, "tool" => Text, "at" => Ts,
+    ]),
     export!("tasks", key: ["id"], order: "created_at, id",
         deferred: ["parent_id", "waiting_task_id", "origin_task_id"], identity: None,
         columns: [

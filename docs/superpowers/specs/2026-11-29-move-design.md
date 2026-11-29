@@ -186,7 +186,7 @@ migrated schema on both backends and **fails when a table has no decision**, and
 exported table's columns differ from the spec (so a new column cannot be silently left out).
 A new table therefore needs a line here and in `TABLES`; whichever of two parallel PRs
 adding tables merges second adds its decision (the delegations work added `delegations`; settings step 3 added `review_findings` and
-`task_prs.review_rounds`).
+`task_prs.review_rounds`; delegations step 2 added `session_tools`).
 
 | Table | Decision | Why |
 |---|---|---|
@@ -196,6 +196,7 @@ adding tables merges second adds its decision (the delegations work added `deleg
 | `agents` | exported | incl. `merged_into` for folded agents (deferred) |
 | `agent_cursors` | exported | project-message read positions (`acked_seq` are message seqs, preserved) |
 | `sessions` | exported | referenced by tasks, messages, usage, wake data; turn and wake state |
+| `session_tools` | exported | each session's last reported tool and when (session history, for the Overview) |
 | `tasks` | exported | everything incl. plans, block detail, requests, delivery stage; `parent_id`, `waiting_task_id`, `origin_task_id` deferred |
 | `task_projects` | exported | extra participating projects |
 | `task_links` | exported | related links |

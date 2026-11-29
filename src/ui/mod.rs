@@ -470,8 +470,9 @@ fn same_origin_back(headers: &HeaderMap, host: &str) -> Option<String> {
 /// Not signed in: a 303 to the login page, or for htmx requests a 401 with `HX-Redirect`
 /// (so a fragment swap does not paste the login page into the board).
 ///
-/// Only the device-approval page (`CONNECT_PATH`) is carried over as `?next=`, so signing in
-/// returns there; every other page lands on `/ui` (the default view).
+/// Only the two approval pages (`CONNECT_PATH` and the `axl move` grant page) are carried over
+/// as `?next=`, so signing in returns there; every other page lands on `/ui` (the default
+/// view).
 fn to_login(headers: &HeaderMap, path: &str) -> Response {
     let target = match safe_next(path) {
         Some(next) => format!("/ui/login?next={next}"),
@@ -488,10 +489,13 @@ fn to_login(headers: &HeaderMap, path: &str) -> Response {
     Redirect::to(&target).into_response()
 }
 
-/// The path a sign-in may return to. Exactly `/ui/connect`: anything else (another path, an
-/// absolute URL) is ignored, so `next` cannot be used as an open redirect.
+/// The path a sign-in may return to: exactly `/ui/connect` or `/ui/move-grant` (neither takes
+/// a query string; the code is typed on the page). Anything else (another path, an absolute
+/// URL, a query, a suffix) is ignored, so `next` cannot be used as an open redirect.
 fn safe_next(raw: &str) -> Option<&'static str> {
-    (raw == connect::CONNECT_PATH).then_some(connect::CONNECT_PATH)
+    [connect::CONNECT_PATH, crate::http::admin::GRANT_PATH]
+        .into_iter()
+        .find(|p| *p == raw)
 }
 
 /// Checks the `X-CSRF-Token` header, else the `csrf` field of a urlencoded form body (the

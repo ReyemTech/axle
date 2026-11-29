@@ -480,6 +480,59 @@ async fn connect_page_redirects_to_login_with_next_and_back() {
     assert!(hostile.attrs("input[name=next]", "value").is_empty());
 }
 
+/// The `axl move` approval page survives a sign-in the same way: a fresh browser goes to
+/// login with `next`, and signing in lands back on the grant page.
+#[tokio::test]
+async fn move_grant_page_redirects_to_login_with_next_and_back() {
+    let app = app().await;
+    let res = app.get("/ui/move-grant", None).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        res.location.as_deref(),
+        Some("/ui/login?next=/ui/move-grant")
+    );
+    let login = app.get("/ui/login?next=/ui/move-grant", None).await;
+    assert_eq!(
+        login.attrs("input[name=next]", "value"),
+        vec!["/ui/move-grant".to_string()]
+    );
+    let back = app
+        .post_form(
+            "/ui/login",
+            None,
+            &format!("secret={SECRET}&next=%2Fui%2Fmove-grant"),
+        )
+        .await;
+    assert_eq!(back.location.as_deref(), Some("/ui/move-grant"));
+    let cookie = cookie_pair(back.set_cookie.as_deref().expect("session cookie"));
+    let page = app.get("/ui/move-grant", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.text().contains("Approve a move"), "{}", page.text());
+
+    // Still no open redirect: lookalikes, suffixes and queries are dropped.
+    for evil in [
+        "/ui/move-grant/../tokens",
+        "/ui/move-grant?x=https://evil.example",
+        "/ui/move-grant-evil",
+        "//ui/move-grant",
+    ] {
+        let res = app
+            .post_form(
+                "/ui/login",
+                None,
+                &format!(
+                    "secret={SECRET}&next={}",
+                    evil.replace('/', "%2F")
+                        .replace('?', "%3F")
+                        .replace('=', "%3D")
+                        .replace(':', "%3A")
+                ),
+            )
+            .await;
+        assert_eq!(res.location.as_deref(), Some("/ui"), "{evil}");
+    }
+}
+
 #[tokio::test]
 async fn unknown_user_code_says_so() {
     let app = app().await;
