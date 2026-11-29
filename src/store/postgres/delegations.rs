@@ -112,13 +112,48 @@ async fn linked_task(
     }
 }
 
-/// Applies a launch report to an existing row (a `done` row stays done).
+/// The advisory-lock class of `session_lock` (two-key form, so it never meets the
+/// single-key `TASK_LOCK` and `MERGE_LOCK`).
+const DELEGATION_LOCK_CLASS: i32 = 0x646c_6773; // "dlgs"
+
+/// Serialises the writes that set a subagent id on one session's delegations. Taken after
+/// MERGE_LOCK and before TASK_LOCK; whoever holds it waits on no other advisory lock but
+/// TASK_LOCK, and no TASK_LOCK holder ever takes it.
+async fn session_lock(c: &mut PgConnection, session: SessionId) -> StoreResult<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
+        .bind(DELEGATION_LOCK_CLASS)
+        .bind(session.to_string())
+        .execute(&mut *c)
+        .await?;
+    Ok(())
+}
+
+/// Whether `e` is a unique-index violation.
+fn is_unique(e: &sqlx::Error) -> bool {
+    matches!(e, sqlx::Error::Database(d) if d.is_unique_violation())
+}
+
+/// Applies a launch report to an existing row (a `done` row stays done). The launch's
+/// subagent id is authoritative: another row of the session that SubagentStart attached it
+/// to gives it up first.
 async fn apply_launch(
     c: &mut PgConnection,
+    session: SessionId,
     id: Uuid,
     l: &DelegationLaunch<'_>,
     now: OffsetDateTime,
 ) -> StoreResult<()> {
+    if let Some(agent) = l.harness_agent_id {
+        sqlx::query(
+            "UPDATE delegations SET harness_agent_id = NULL
+              WHERE session_id = $1 AND harness_agent_id = $2 AND id <> $3",
+        )
+        .bind(session.as_uuid())
+        .bind(agent)
+        .bind(id)
+        .execute(&mut *c)
+        .await?;
+    }
     sqlx::query(
         "UPDATE delegations
             SET harness_agent_id = COALESCE($1, harness_agent_id),
@@ -163,29 +198,48 @@ impl PostgresStore {
         // MERGE_LOCK shared first (`begin`): the agent and project resolved below stay live
         // until the commit.
         let mut tx = begin(&self.pool).await?;
+        // Then the session's delegation lock: this write may set a subagent id.
+        session_lock(&mut tx, d.session).await?;
         let find = |sql: &'static str| sqlx::query_scalar::<_, Uuid>(sql);
-        let existing: Option<Uuid> = match (d.call_id, &d.launch) {
-            (Some(call), _) => {
+        // The row this report is about: the call's, else the one already carrying the
+        // launch's subagent id (SubagentStart attached it, whatever its status), else, with
+        // no call id, the newest open dispatch of the same description with no subagent id.
+        let mut existing: Option<Uuid> = match d.call_id {
+            Some(call) => {
                 find("SELECT id FROM delegations WHERE session_id = $1 AND call_id = $2")
                     .bind(d.session.as_uuid())
                     .bind(call)
                     .fetch_optional(&mut *tx)
                     .await?
             }
-            (None, Some(_)) => {
-                find(
-                    "SELECT id FROM delegations
-                      WHERE session_id = $1 AND call_id IS NULL AND harness_agent_id IS NULL
-                        AND status = 'active' AND description = $2
-                      ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE",
-                )
-                .bind(d.session.as_uuid())
-                .bind(d.description)
-                .fetch_optional(&mut *tx)
-                .await?
-            }
-            (None, None) => None,
+            None => None,
         };
+        let launch_agent = d.launch.as_ref().and_then(|l| l.harness_agent_id);
+        if existing.is_none()
+            && let Some(agent) = launch_agent
+        {
+            existing = find(
+                "UPDATE delegations SET call_id = COALESCE(call_id, $3)
+                  WHERE session_id = $1 AND harness_agent_id = $2 RETURNING id",
+            )
+            .bind(d.session.as_uuid())
+            .bind(agent)
+            .bind(d.call_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        }
+        if existing.is_none() && d.call_id.is_none() && d.launch.is_some() {
+            existing = find(
+                "SELECT id FROM delegations
+                  WHERE session_id = $1 AND call_id IS NULL AND harness_agent_id IS NULL
+                    AND status = 'active' AND description = $2
+                  ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE",
+            )
+            .bind(d.session.as_uuid())
+            .bind(d.description)
+            .fetch_optional(&mut *tx)
+            .await?;
+        }
         let id = match existing {
             Some(id) => id,
             None => {
@@ -248,7 +302,7 @@ impl PostgresStore {
             }
         };
         if let Some(l) = &d.launch {
-            apply_launch(&mut tx, id, l, d.now).await?;
+            apply_launch(&mut tx, d.session, id, l, d.now).await?;
         }
         let row = get(&mut tx, id.into(), d.now).await?;
         tx.commit().await?;
@@ -259,7 +313,8 @@ impl PostgresStore {
         &self,
         a: &DelegationActivity<'_>,
     ) -> StoreResult<Option<Delegation>> {
-        // One statement either way; no project, agent or task id is stored, so neither lock.
+        // The common case, one statement: the subagent's delegation is already known. No
+        // project, agent or task id is stored, so neither MERGE_LOCK nor TASK_LOCK.
         let known = bump!("session_id = $5 AND harness_agent_id = $4 AND status <> 'done'");
         let row = sqlx::query(known)
             .bind(a.now)
@@ -272,19 +327,44 @@ impl PostgresStore {
         if let Some(row) = row {
             return delegation_from(&row, a.now).map(Some);
         }
-        // Not known yet: attach it to the session's oldest open dispatch of its type that has
-        // no subagent id, unless a finished delegation already carries the id. The candidate
-        // is locked with SKIP LOCKED, so two subagents starting together take different rows.
+        // Not known yet: under the session's delegation lock, so of two reports for the same
+        // new subagent one attaches it and the other bumps that row. The unique index
+        // `delegations_session_agent` backs that up: a conflict is a plain bump.
+        let mut tx = self.pool.begin().await?;
+        session_lock(&mut tx, a.session).await?;
+        let row = sqlx::query(known)
+            .bind(a.now)
+            .bind(a.tool)
+            .bind(a.finish)
+            .bind(a.harness_agent_id)
+            .bind(a.session.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await?;
+        if let Some(row) = row {
+            let out = delegation_from(&row, a.now)?;
+            tx.commit().await?;
+            return Ok(Some(out));
+        }
+        // A finished delegation already carries the id: nothing to attach.
+        let seen: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM delegations WHERE session_id = $1 AND harness_agent_id = $2 LIMIT 1",
+        )
+        .bind(a.session.as_uuid())
+        .bind(a.harness_agent_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if seen.is_some() {
+            tx.commit().await?;
+            return Ok(None);
+        }
         let attach = bump!(
             "id = (SELECT id FROM delegations
                     WHERE session_id = $5 AND harness_agent_id IS NULL
                       AND status IN ('active', 'lost')
                       AND ($6::text IS NULL OR COALESCE(subagent_type, $7) = $6::text)
-                      AND NOT EXISTS (SELECT 1 FROM delegations s
-                                       WHERE s.session_id = $5 AND s.harness_agent_id = $4)
-                    ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED)"
+                    ORDER BY created_at, id LIMIT 1 FOR UPDATE)"
         );
-        let row = sqlx::query(attach)
+        let attached = sqlx::query(attach)
             .bind(a.now)
             .bind(a.tool)
             .bind(a.finish)
@@ -292,9 +372,28 @@ impl PostgresStore {
             .bind(a.session.as_uuid())
             .bind(a.agent_type)
             .bind(DEFAULT_SUBAGENT_TYPE)
-            .fetch_optional(&self.pool)
-            .await?;
-        row.map(|r| delegation_from(&r, a.now)).transpose()
+            .fetch_optional(&mut *tx)
+            .await;
+        let row = match attached {
+            Ok(row) => row,
+            Err(e) if is_unique(&e) => {
+                tx.rollback().await?;
+                return sqlx::query(known)
+                    .bind(a.now)
+                    .bind(a.tool)
+                    .bind(a.finish)
+                    .bind(a.harness_agent_id)
+                    .bind(a.session.as_uuid())
+                    .fetch_optional(&self.pool)
+                    .await?
+                    .map(|r| delegation_from(&r, a.now))
+                    .transpose();
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let out = row.map(|r| delegation_from(&r, a.now)).transpose()?;
+        tx.commit().await?;
+        Ok(out)
     }
 
     pub(super) async fn mark_delegations_lost(

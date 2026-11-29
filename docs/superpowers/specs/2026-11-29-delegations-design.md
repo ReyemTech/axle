@@ -78,9 +78,17 @@ alongside the event's own requests, inside the same budget, every error dropped.
   (and, failing that, the first event of an unknown `agent_id`) attaches the id to the
   session's oldest open dispatch of the same `subagent_type` (`general-purpose` when none was
   named) that has no subagent id. The later PostToolUse sets the authoritative `agentId`.
-  Without a `tool_use_id`, PostToolUse takes the newest open dispatch with the same
-  description. On Postgres the attach candidate is taken `FOR UPDATE SKIP LOCKED`, so two
-  subagents starting together never take the same row.
+  A launch report that names an `agentId` first takes the row already carrying it (whatever
+  its status: a foreground subagent may have stopped before its PostToolUse), so it never
+  inserts a second delegation for a known subagent; only without a match does it fall back to
+  the newest open dispatch with the same description (no `tool_use_id`). With a
+  `tool_use_id`, the call's row wins and takes the subagent id from any row SubagentStart
+  guessed wrong.
+- **One subagent id, one delegation.** A unique index on `(session_id, harness_agent_id)`
+  (where set) makes a double attach impossible. Writes that set a subagent id are serialised
+  per session: SQLite by its write lock, Postgres by a transaction advisory lock keyed on the
+  session (two-key form, taken after MERGE_LOCK and before TASK_LOCK). An attach that still
+  meets the index is a plain activity bump of the row that has the id, never an error.
 - **Task link.** Full UUIDs and `axl-` short ids are read from the brief in order (at most
   10). The first one whose task the session's agent owns (resolved through `merged_into`)
   and that is not `done` or `cancelled` wins. Otherwise the session's only `claimed` **or

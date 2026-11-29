@@ -107,13 +107,32 @@ async fn linked_task(
     }
 }
 
-/// Applies a launch report to an existing row (a `done` row stays done).
+/// Whether `e` is a unique-index violation.
+fn is_unique(e: &sqlx::Error) -> bool {
+    matches!(e, sqlx::Error::Database(d) if d.is_unique_violation())
+}
+
+/// Applies a launch report to an existing row (a `done` row stays done). The launch's
+/// subagent id is authoritative: another row of the session that SubagentStart attached it
+/// to gives it up first.
 async fn apply_launch(
     c: &mut SqliteConnection,
+    session: SessionId,
     id: &str,
     l: &DelegationLaunch<'_>,
     now: OffsetDateTime,
 ) -> StoreResult<()> {
+    if let Some(agent) = l.harness_agent_id {
+        sqlx::query(
+            "UPDATE delegations SET harness_agent_id = NULL
+              WHERE session_id = ? AND harness_agent_id = ? AND id <> ?",
+        )
+        .bind(session.to_string())
+        .bind(agent)
+        .bind(id)
+        .execute(&mut *c)
+        .await?;
+    }
     let now = ts::enc(now);
     sqlx::query(
         "UPDATE delegations
@@ -157,34 +176,52 @@ impl SqliteStore {
         d: &DelegationDispatch<'_>,
     ) -> StoreResult<Delegation> {
         let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
-        let existing: Option<String> = match (d.call_id, &d.launch) {
-            (Some(call), _) => {
+        let session = d.session.to_string();
+        // The row this report is about: the call's, else the one already carrying the
+        // launch's subagent id (SubagentStart attached it, whatever its status), else, with
+        // no call id, the newest open dispatch of the same description with no subagent id.
+        let mut existing: Option<String> = match d.call_id {
+            Some(call) => {
                 sqlx::query_scalar(
                     "SELECT id FROM delegations WHERE session_id = ? AND call_id = ?",
                 )
-                .bind(d.session.to_string())
+                .bind(&session)
                 .bind(call)
                 .fetch_optional(&mut *tx)
                 .await?
             }
-            (None, Some(_)) => {
-                sqlx::query_scalar(
-                    "SELECT id FROM delegations
-                      WHERE session_id = ? AND call_id IS NULL AND harness_agent_id IS NULL
-                        AND status = 'active' AND description = ?
-                      ORDER BY created_at DESC, id DESC LIMIT 1",
-                )
-                .bind(d.session.to_string())
-                .bind(d.description)
-                .fetch_optional(&mut *tx)
-                .await?
-            }
-            (None, None) => None,
+            None => None,
         };
+        let launch_agent = d.launch.as_ref().and_then(|l| l.harness_agent_id);
+        if existing.is_none()
+            && let Some(agent) = launch_agent
+        {
+            existing = sqlx::query_scalar(
+                "UPDATE delegations SET call_id = COALESCE(call_id, ?3)
+                  WHERE session_id = ?1 AND harness_agent_id = ?2 RETURNING id",
+            )
+            .bind(&session)
+            .bind(agent)
+            .bind(d.call_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        }
+        if existing.is_none() && d.call_id.is_none() && d.launch.is_some() {
+            existing = sqlx::query_scalar(
+                "SELECT id FROM delegations
+                  WHERE session_id = ? AND call_id IS NULL AND harness_agent_id IS NULL
+                    AND status = 'active' AND description = ?
+                  ORDER BY created_at DESC, id DESC LIMIT 1",
+            )
+            .bind(&session)
+            .bind(d.description)
+            .fetch_optional(&mut *tx)
+            .await?;
+        }
         let id = match existing {
             Some(id) => {
                 if let Some(l) = &d.launch {
-                    apply_launch(&mut tx, &id, l, d.now).await?;
+                    apply_launch(&mut tx, d.session, &id, l, d.now).await?;
                 }
                 id
             }
@@ -254,8 +291,23 @@ impl SqliteStore {
             return delegation_from(&row, a.now).map(Some);
         }
         // Not known yet: attach it to the session's oldest open dispatch of its type that has
-        // no subagent id, unless a finished delegation already carries the id.
+        // no subagent id, unless a finished delegation already carries the id. Under the
+        // write lock, so a concurrent report for the same subagent has either attached it
+        // (and this one bumps it) or waits; the unique index backs that up.
         let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let row = sqlx::query(known)
+            .bind(&now)
+            .bind(a.tool)
+            .bind(a.finish)
+            .bind(a.harness_agent_id)
+            .bind(a.session.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+        if let Some(row) = row {
+            let out = delegation_from(&row, a.now)?;
+            tx.commit().await?;
+            return Ok(Some(out));
+        }
         let seen: Option<String> = sqlx::query_scalar(
             "SELECT id FROM delegations WHERE session_id = ? AND harness_agent_id = ? LIMIT 1",
         )
@@ -273,7 +325,7 @@ impl SqliteStore {
                       AND (?6 IS NULL OR COALESCE(subagent_type, ?7) = ?6)
                     ORDER BY created_at, id LIMIT 1)"
         );
-        let row = sqlx::query(attach)
+        let attached = sqlx::query(attach)
             .bind(&now)
             .bind(a.tool)
             .bind(a.finish)
@@ -282,7 +334,25 @@ impl SqliteStore {
             .bind(a.agent_type)
             .bind(DEFAULT_SUBAGENT_TYPE)
             .fetch_optional(&mut *tx)
-            .await?;
+            .await;
+        let row = match attached {
+            Ok(row) => row,
+            // Another row carries the id after all: a plain bump of that one.
+            Err(e) if is_unique(&e) => {
+                drop(tx);
+                return sqlx::query(known)
+                    .bind(&now)
+                    .bind(a.tool)
+                    .bind(a.finish)
+                    .bind(a.harness_agent_id)
+                    .bind(a.session.to_string())
+                    .fetch_optional(&self.pool)
+                    .await?
+                    .map(|r| delegation_from(&r, a.now))
+                    .transpose();
+            }
+            Err(e) => return Err(e.into()),
+        };
         let out = row.map(|r| delegation_from(&r, a.now)).transpose()?;
         tx.commit().await?;
         Ok(out)

@@ -519,3 +519,112 @@ store_matrix!(
         assert_eq!(named.task_id, Some(t.id));
     }
 );
+
+store_matrix!(one_subagent_id_names_one_delegation, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Arc::new(Env::new(store));
+    let a = env.session("mac").await;
+    let first = env.dispatch(&a, Some("c1"), "one", None, None).await;
+    let second = env.dispatch(&a, Some("c2"), "two", None, None).await;
+    // Many reports for the same new subagent at once: one attaches it, the rest bump
+    // that row; no second dispatch is taken.
+    let mut runs = Vec::new();
+    for n in 0..8 {
+        let (env, a) = (env.clone(), a.clone());
+        runs.push(tokio::spawn(async move {
+            let tool = format!("Tool{n}");
+            env.activity(&a, "ag-1", None, Some(&tool), false)
+                .await
+                .map(|d| d.id)
+        }));
+    }
+    for r in runs {
+        assert_eq!(r.await.unwrap(), Some(first.id));
+    }
+    let carrying = |rows: &[Delegation]| {
+        rows.iter()
+            .filter(|d| d.harness_agent_id.as_deref() == Some("ag-1"))
+            .map(|d| d.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(carrying(&env.of_session(&a).await), vec![first.id]);
+
+    // SubagentStart guessed wrong: the launch report of the second call names ag-1, so
+    // the id moves to that row, and the first is free for its own subagent.
+    let moved = env
+        .dispatch(
+            &a,
+            Some("c2"),
+            "two",
+            None,
+            Some(DelegationLaunch {
+                harness_agent_id: Some("ag-1"),
+                output_path: None,
+                completed: false,
+            }),
+        )
+        .await;
+    assert_eq!(moved.id, second.id);
+    let rows = env.of_session(&a).await;
+    assert_eq!(carrying(&rows), vec![second.id]);
+    let got = env.activity(&a, "ag-2", None, None, false).await.unwrap();
+    assert_eq!(got.id, first.id);
+});
+
+store_matrix!(
+    launch_reports_without_call_ids_pair_with_the_attached_row,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac").await;
+        let launch = |agent, completed| {
+            Some(DelegationLaunch {
+                harness_agent_id: Some(agent),
+                output_path: None,
+                completed,
+            })
+        };
+        // Background: PreToolUse, SubagentStart, then the launch report, no tool-use ids.
+        let pre = env.dispatch(&a, None, "brief", None, None).await;
+        env.activity(&a, "ag-1", Some("general-purpose"), None, false)
+            .await
+            .unwrap();
+        let post = env
+            .dispatch(&a, None, "brief", None, launch("ag-1", false))
+            .await;
+        assert_eq!(post.id, pre.id);
+        assert_eq!(post.status, DelegationStatus::Active);
+        assert_eq!(env.of_session(&a).await.len(), 1);
+
+        // Foreground: the subagent stops before its PostToolUse arrives.
+        let pre = env.dispatch(&a, None, "brief", None, None).await;
+        env.activity(&a, "ag-2", Some("general-purpose"), None, false)
+            .await
+            .unwrap();
+        env.clock.advance(Duration::seconds(30));
+        let stopped = env
+            .activity(&a, "ag-2", Some("general-purpose"), None, true)
+            .await
+            .unwrap();
+        assert_eq!(stopped.id, pre.id);
+        env.clock.advance(Duration::seconds(1));
+        let post = env
+            .dispatch(&a, None, "brief", None, launch("ag-2", true))
+            .await;
+        assert_eq!(post.id, pre.id, "the done row, not a new one");
+        assert_eq!(post.status, DelegationStatus::Done);
+        assert_eq!(post.finished_at, Some(T0 + Duration::seconds(30)));
+        assert_eq!(env.of_session(&a).await.len(), 2);
+
+        // A launch with a call id whose dispatch report was lost also finds the attached row
+        // and takes the call id.
+        let pre = env.dispatch(&a, None, "other", None, None).await;
+        env.activity(&a, "ag-3", None, None, false).await.unwrap();
+        let post = env
+            .dispatch(&a, Some("c9"), "other", None, launch("ag-3", false))
+            .await;
+        assert_eq!(post.id, pre.id);
+        assert_eq!(post.call_id.as_deref(), Some("c9"));
+        assert_eq!(env.of_session(&a).await.len(), 3);
+    }
+);

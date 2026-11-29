@@ -28,5 +28,7 @@ CREATE TABLE delegations (
     finished_at       TEXT
 );
 CREATE UNIQUE INDEX delegations_call ON delegations (session_id, call_id);
-CREATE INDEX delegations_session_agent ON delegations (session_id, harness_agent_id);
+-- One subagent id names at most one delegation of a session.
+CREATE UNIQUE INDEX delegations_session_agent ON delegations (session_id, harness_agent_id)
+    WHERE harness_agent_id IS NOT NULL;
 CREATE INDEX delegations_task ON delegations (task_id);
