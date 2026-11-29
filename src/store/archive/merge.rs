@@ -128,15 +128,13 @@ pub trait MergeDb: Send {
         a: &AgentMove,
         now: OffsetDateTime,
     ) -> StoreResult<(String, BTreeMap<String, i64>)>;
-    /// Open tasks of `project` that asked for host `from` ask for `to`, once no live agent
-    /// that could claim them is named `from` (the store's `retarget_eligible_host`, which
-    /// `rename_host` runs for every project at once).
-    async fn retarget_eligible_host(
-        &mut self,
-        from: &str,
-        to: &str,
-        project: &str,
-    ) -> StoreResult<()>;
+    /// Open tasks asking for host `host`, each with every project it runs in (its own and
+    /// those of `task_projects`).
+    async fn tasks_asking_for(&mut self, host: &str) -> StoreResult<Vec<(String, Vec<String>)>>;
+    /// Open task `task`, asking for host `from`, asks for `to`, once no live agent that could
+    /// claim it is named `from` (the store's `retarget_eligible_host`, which `rename_host`
+    /// runs for every task at once).
+    async fn retarget_task_host(&mut self, task: &str, from: &str, to: &str) -> StoreResult<()>;
     /// Sets `col` (a `ty` column) of `table` to `to` wherever it is `from`.
     async fn replace(
         &mut self,
@@ -1176,18 +1174,28 @@ impl Merger {
                 left_names.push(left);
             }
         }
-        // Host eligibility, per project, once every move is done: in each project the old
-        // name of an agent that moved as a whole goes to the one name it moved to there. A
-        // machine renamed differently in two projects gets each project's own name; where
-        // agents of one project left one name for different names, that project's tasks keep
-        // the old name (no single machine answers to it).
+        // Host eligibility, per task, once every move is done. In each project, the old name
+        // of an agent that moved as a whole went to the name(s) it moved to there. A task runs
+        // in its own project and in those of `task_projects`, and any of them may claim it:
+        // it takes the new name when every one of its projects that moved the old name moved
+        // it to one and the same name; if they disagree it keeps the old name (no single
+        // machine answers to it). The store's guard then keeps it on the old name while a live
+        // agent of the old name in any of its projects can still claim it.
         let mut by_project: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
         for (project, from, to) in left_names {
             by_project.entry((project, from)).or_default().insert(to);
         }
-        for ((project, from), names) in by_project {
-            if let [to] = names.iter().collect::<Vec<_>>().as_slice() {
-                db.retarget_eligible_host(&from, to, &project).await?;
+        let olds: BTreeSet<String> = by_project.keys().map(|(_, from)| from.clone()).collect();
+        for from in olds {
+            for (task, projects) in db.tasks_asking_for(&from).await? {
+                let names: BTreeSet<&String> = projects
+                    .iter()
+                    .filter_map(|p| by_project.get(&(p.clone(), from.clone())))
+                    .flatten()
+                    .collect();
+                if let [to] = names.into_iter().collect::<Vec<_>>().as_slice() {
+                    db.retarget_task_host(&task, &from, to).await?;
+                }
             }
         }
         Ok(())
@@ -1289,10 +1297,30 @@ impl Merger {
                     );
                 }
                 Some(found) => {
-                    let into = survivor(db, "agents", found).await?;
-                    let (receipts, cursors) = db.fold_agent(&a.id, &into, self.opts.now).await?;
-                    *self.added.entry("message_recipients".into()).or_default() += receipts;
-                    *self.removed.entry("agent_cursors".into()).or_default() += cursors;
+                    // The agent of that name, made live: a row another machine's fold
+                    // retired is revived (`rename_agent` with `revive`), never followed to
+                    // that machine's survivor.
+                    let into = if found.get("merged_into").is_none_or(Value::is_null) {
+                        let into = s(&found, "id").unwrap_or_default().to_string();
+                        let (receipts, cursors) =
+                            db.fold_agent(&a.id, &into, self.opts.now).await?;
+                        *self.added.entry("message_recipients".into()).or_default() += receipts;
+                        *self.removed.entry("agent_cursors".into()).or_default() += cursors;
+                        into
+                    } else {
+                        let m = AgentMove {
+                            from: a.id.clone(),
+                            project: a.project.clone(),
+                            host: a.host.clone(),
+                            harness: a.harness.clone(),
+                            to: name.clone(),
+                            tokens: Vec::new(),
+                            shared: false,
+                        };
+                        let (into, delta) = db.rename_agent(&m, self.opts.now).await?;
+                        self.apply_delta(&delta);
+                        into
+                    };
                     self.note(
                         "agents",
                         key,

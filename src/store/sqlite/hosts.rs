@@ -68,13 +68,16 @@ async fn machine_family(c: &mut SqliteConnection, token: TokenId) -> StoreResult
 
 /// The agent `(project, to, harness)` should fold into, creating it when there is none.
 /// A row folded into `from` (renaming back to an earlier name) is revived; a row folded
-/// elsewhere resolves to the agent it was folded into.
+/// elsewhere resolves to the agent it was folded into, unless `revive`: then it is revived
+/// too, so the agent named `to` is live (`axl move --merge`: the destination a token's alias
+/// names must be a live agent of that name, not another machine's survivor).
 async fn rename_target(
     c: &mut SqliteConnection,
     from: &str,
     project: Option<&str>,
     to: &str,
     harness: &str,
+    revive: bool,
     now: OffsetDateTime,
 ) -> StoreResult<String> {
     let row = sqlx::query(
@@ -115,7 +118,7 @@ async fn rename_target(
     let merged: Option<String> = row.try_get("merged_into")?;
     match merged {
         None => Ok(id),
-        Some(m) if m == from => {
+        Some(m) if m == from || revive => {
             // Renaming back: the old row comes back to life (its folded id was `from`'s
             // survivor), starting after the newest message like a new agent.
             sqlx::query("UPDATE agents SET merged_into = NULL WHERE id = ?")
@@ -153,6 +156,9 @@ pub(super) struct RenameAgent<'a> {
     /// the machine in every project). `false` leaves it to the caller (`axl move --merge`
     /// settles it per project, once every move is done).
     pub retarget: bool,
+    /// Revive the agent named `to` even when another agent's fold retired it (see
+    /// `rename_target`); `rename_host` follows such a fold instead.
+    pub revive: bool,
 }
 
 /// Which open tasks [`retarget_eligible_host`] retargets.
@@ -160,9 +166,38 @@ pub(super) struct RenameAgent<'a> {
 pub(super) enum EligibleScope<'a> {
     /// Every project, once no live agent anywhere has the old name (a host rename).
     Everywhere,
-    /// The tasks of this project, once no live agent of the project (or of a project the
-    /// task also runs in) has the old name.
-    Project(&'a str),
+    /// This one task, once no live agent that could claim it (of its project, or of a
+    /// project it also runs in) has the old name.
+    Task(&'a str),
+}
+
+/// Open tasks asking for host `host`, each with every project it runs in (its own first,
+/// then those of `task_projects`).
+pub(super) async fn tasks_asking_for(
+    c: &mut SqliteConnection,
+    host: &str,
+) -> StoreResult<Vec<(String, Vec<String>)>> {
+    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT t.id, t.project_id, p.project_id
+           FROM tasks t LEFT JOIN task_projects p ON p.task_id = t.id
+          WHERE t.eligible_host = ? AND t.status NOT IN ('done', 'cancelled')
+          ORDER BY t.id, p.project_id",
+    )
+    .bind(host)
+    .fetch_all(&mut *c)
+    .await?;
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    for (task, home, also) in rows {
+        if out.last().is_none_or(|(t, _)| *t != task) {
+            out.push((task.clone(), vec![home]));
+        }
+        if let (Some(p), Some((_, projects))) = (also, out.last_mut())
+            && !projects.contains(&p)
+        {
+            projects.push(p);
+        }
+    }
+    Ok(out)
 }
 
 /// Moves one agent of a machine to host name `to`, as a host rename does: the agent
@@ -176,7 +211,7 @@ pub(super) async fn rename_agent(
     a: RenameAgent<'_>,
     now: OffsetDateTime,
 ) -> StoreResult<String> {
-    let target = rename_target(c, a.from, a.project, a.to, a.harness, now).await?;
+    let target = rename_target(c, a.from, a.project, a.to, a.harness, a.revive, now).await?;
     // Due mail becomes receipts while each agent is still a separate recipient (see
     // `merge_project`): the fold moves cursors and ownership.
     materialize_for(c, Some(a.from)).await?;
@@ -253,13 +288,13 @@ pub(super) async fn retarget_eligible_host(
             .execute(&mut *c)
             .await?;
         }
-        EligibleScope::Project(project) => {
+        EligibleScope::Task(task) => {
             // Only agents that could claim the task count: its project's, or a project it
             // also runs in (the claim's own eligibility rule).
             sqlx::query(
                 "UPDATE tasks SET eligible_host = ?2
                   WHERE eligible_host = ?1 AND status NOT IN ('done', 'cancelled')
-                    AND project_id = ?3
+                    AND id = ?3
                     AND NOT EXISTS (SELECT 1 FROM agents g
                                      WHERE g.host = ?1 AND g.merged_into IS NULL
                                        AND (g.project_id = tasks.project_id
@@ -269,7 +304,7 @@ pub(super) async fn retarget_eligible_host(
             )
             .bind(from)
             .bind(to)
-            .bind(project)
+            .bind(task)
             .execute(&mut *c)
             .await?;
         }
@@ -419,6 +454,7 @@ impl SqliteStore {
                     tokens: &fam,
                     shared,
                     retarget: true,
+                    revive: false,
                 },
                 now,
             )

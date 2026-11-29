@@ -278,6 +278,7 @@ impl MergeDb for MergeConn<'_> {
                 tokens: &tokens,
                 shared: a.shared,
                 retarget: false,
+                revive: true,
             },
             now,
         )
@@ -286,15 +287,23 @@ impl MergeDb for MergeConn<'_> {
         Ok((into.to_string(), count_delta(&before, &after)))
     }
 
-    async fn retarget_eligible_host(
-        &mut self,
-        from: &str,
-        to: &str,
-        project: &str,
-    ) -> StoreResult<()> {
-        let project = uuid::Uuid::parse_str(project)
-            .map_err(|e| ArchiveFault::Invalid(format!("project {project:?}: {e}")))?;
-        let scope = super::hosts::EligibleScope::Project(project);
+    async fn tasks_asking_for(&mut self, host: &str) -> StoreResult<Vec<(String, Vec<String>)>> {
+        let tasks = super::hosts::tasks_asking_for(&mut *self.0, host).await?;
+        Ok(tasks
+            .into_iter()
+            .map(|(t, ps)| {
+                (
+                    t.to_string(),
+                    ps.iter().map(uuid::Uuid::to_string).collect(),
+                )
+            })
+            .collect())
+    }
+
+    async fn retarget_task_host(&mut self, task: &str, from: &str, to: &str) -> StoreResult<()> {
+        let task = uuid::Uuid::parse_str(task)
+            .map_err(|e| ArchiveFault::Invalid(format!("task {task:?}: {e}")))?;
+        let scope = super::hosts::EligibleScope::Task(task);
         super::hosts::retarget_eligible_host(&mut *self.0, from, to, scope).await
     }
 

@@ -207,6 +207,7 @@ impl MergeDb for MergeConn<'_> {
                 tokens: &tokens,
                 shared: a.shared,
                 retarget: false,
+                revive: true,
             },
             now,
         )
@@ -215,13 +216,12 @@ impl MergeDb for MergeConn<'_> {
         Ok((into, count_delta(&before, &after)))
     }
 
-    async fn retarget_eligible_host(
-        &mut self,
-        from: &str,
-        to: &str,
-        project: &str,
-    ) -> StoreResult<()> {
-        let scope = super::hosts::EligibleScope::Project(project);
+    async fn tasks_asking_for(&mut self, host: &str) -> StoreResult<Vec<(String, Vec<String>)>> {
+        super::hosts::tasks_asking_for(&mut *self.0, host).await
+    }
+
+    async fn retarget_task_host(&mut self, task: &str, from: &str, to: &str) -> StoreResult<()> {
+        let scope = super::hosts::EligibleScope::Task(task);
         super::hosts::retarget_eligible_host(&mut *self.0, from, to, scope).await
     }
 

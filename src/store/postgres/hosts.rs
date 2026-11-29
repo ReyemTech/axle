@@ -58,6 +58,7 @@ async fn rename_target(
     project: Option<Uuid>,
     to: &str,
     harness: &str,
+    revive: bool,
     now: OffsetDateTime,
 ) -> StoreResult<Uuid> {
     let row = sqlx::query(
@@ -97,7 +98,7 @@ async fn rename_target(
     let merged: Option<Uuid> = row.try_get("merged_into")?;
     match merged {
         None => Ok(id),
-        Some(m) if m == from => {
+        Some(m) if m == from || revive => {
             sqlx::query("UPDATE agents SET merged_into = NULL WHERE id = $1")
                 .bind(id)
                 .execute(&mut *c)
@@ -160,13 +161,44 @@ pub(super) struct RenameAgent<'a> {
     /// After a fold, retarget host eligibility everywhere (`rename_host`). `false` leaves it
     /// to the caller (`axl move --merge` settles it per project).
     pub retarget: bool,
+    /// Revive the agent named `to` even when another agent's fold retired it (see
+    /// `rename_target`); `rename_host` follows such a fold instead.
+    pub revive: bool,
 }
 
 /// Which open tasks [`retarget_eligible_host`] retargets (as SQLite's).
 #[derive(Debug, Clone, Copy)]
 pub(super) enum EligibleScope {
     Everywhere,
-    Project(Uuid),
+    Task(Uuid),
+}
+
+/// As SQLite's `tasks_asking_for`.
+pub(super) async fn tasks_asking_for(
+    c: &mut PgConnection,
+    host: &str,
+) -> StoreResult<Vec<(Uuid, Vec<Uuid>)>> {
+    let rows: Vec<(Uuid, Uuid, Option<Uuid>)> = sqlx::query_as(
+        "SELECT t.id, t.project_id, p.project_id
+           FROM tasks t LEFT JOIN task_projects p ON p.task_id = t.id
+          WHERE t.eligible_host = $1 AND t.status NOT IN ('done', 'cancelled')
+          ORDER BY t.id, p.project_id",
+    )
+    .bind(host)
+    .fetch_all(&mut *c)
+    .await?;
+    let mut out: Vec<(Uuid, Vec<Uuid>)> = Vec::new();
+    for (task, home, also) in rows {
+        if out.last().is_none_or(|(t, _)| *t != task) {
+            out.push((task, vec![home]));
+        }
+        if let (Some(p), Some((_, projects))) = (also, out.last_mut())
+            && !projects.contains(&p)
+        {
+            projects.push(p);
+        }
+    }
+    Ok(out)
 }
 
 /// Moves one agent of a machine to host name `to`, as a host rename does: the agent
@@ -180,7 +212,7 @@ pub(super) async fn rename_agent(
     a: RenameAgent<'_>,
     now: OffsetDateTime,
 ) -> StoreResult<Uuid> {
-    let target = rename_target(c, a.from, a.project, a.to, a.harness, now).await?;
+    let target = rename_target(c, a.from, a.project, a.to, a.harness, a.revive, now).await?;
     materialize_for(c, Some(a.from)).await?;
     materialize_for(c, Some(target)).await?;
     if a.shared {
@@ -248,11 +280,11 @@ pub(super) async fn retarget_eligible_host(
             .execute(&mut *c)
             .await?;
         }
-        EligibleScope::Project(project) => {
+        EligibleScope::Task(task) => {
             sqlx::query(
                 "UPDATE tasks SET eligible_host = $2
                   WHERE eligible_host = $1 AND status NOT IN ('done', 'cancelled')
-                    AND project_id = $3
+                    AND id = $3
                     AND NOT EXISTS (SELECT 1 FROM agents g
                                      WHERE g.host = $1 AND g.merged_into IS NULL
                                        AND (g.project_id = tasks.project_id
@@ -262,7 +294,7 @@ pub(super) async fn retarget_eligible_host(
             )
             .bind(from)
             .bind(to)
-            .bind(project)
+            .bind(task)
             .execute(&mut *c)
             .await?;
         }
@@ -417,6 +449,7 @@ impl PostgresStore {
                     tokens: &family,
                     shared,
                     retarget: true,
+                    revive: false,
                 },
                 now,
             )

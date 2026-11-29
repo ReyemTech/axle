@@ -2026,3 +2026,140 @@ store_matrix_raw!(
         assert!(b.claimed.is_some(), "api: {b:?}");
     }
 );
+
+// On the target, machine B already renamed `macbook → desktop` (its `macbook` agent is a
+// tombstone folded into `desktop`). The source renamed machine A `mac → macbook`. A must end
+// on a live agent named `macbook` (the tombstone revived), not on B's `desktop`, and A's task
+// that asked for `mac` asks for `macbook` and is A's to claim.
+store_matrix_raw!(
+    a_destination_retired_by_another_machine_is_revived,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        let tb = "01900000-0000-7000-8000-000000002202";
+        let (agent_b, session_b) = (
+            "01900000-0000-7000-8000-000000002103",
+            "01900000-0000-7000-8000-000000002302",
+        );
+        seed(
+            &raw,
+            &[
+                project(TP, "github.com/acme/web", 0),
+                token(TTK, "A", "hash-a"),
+                token(tb, "B", "hash-b"),
+                agent(TA, Some(TP), "mac", "claude-code"),
+                agent(agent_b, Some(TP), "macbook", "claude-code"),
+                session(TS, TA, TTK),
+                session(session_b, agent_b, tb),
+                task(SK, TP, "[]"),
+                format!("UPDATE tasks SET eligible_host = 'mac' WHERE id = '{SK}'"),
+            ],
+        )
+        .await;
+        let b_token = axle::domain::TokenId::from(uuid::Uuid::parse_str(tb).unwrap());
+        dst.rename_host(b_token, "desktop", NOW).await.unwrap();
+        let desktop = s(&row(&*dst, "agents", "host", "desktop").await, "id")
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            s(&row(&*dst, "agents", "id", agent_b).await, "merged_into"),
+            Some(desktop.as_str()),
+            "B's `macbook` is a tombstone before the merge"
+        );
+        let archive =
+            archive_of(&[token(STK, "A", "hash-a"), host_alias(STK, "mac", "macbook")]).await;
+        merge(&*dst, &archive).await;
+
+        let a_agent = s(&row(&*dst, "sessions", "id", TS).await, "agent_id")
+            .unwrap()
+            .to_string();
+        let a_row = row(&*dst, "agents", "id", &a_agent).await;
+        assert_eq!(s(&a_row, "host"), Some("macbook"), "{a_row:?}");
+        assert_eq!(a_row["merged_into"], Value::Null, "{a_row:?}");
+        assert_ne!(a_agent, desktop);
+        assert_eq!(
+            s(&row(&*dst, "sessions", "id", session_b).await, "agent_id"),
+            Some(desktop.as_str()),
+            "B stays on desktop"
+        );
+        assert_eq!(
+            s(&row(&*dst, "tasks", "id", SK).await, "eligible_host"),
+            Some("macbook")
+        );
+        let a = claim_as(&*dst, TTK, "mac", "github.com/acme/web", SK).await;
+        assert!(a.claimed.is_some(), "{a:?}");
+        let me = resolve_as(
+            &*dst,
+            tb,
+            "macbook",
+            "github.com/acme/web",
+            axle::domain::SessionId::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            me.agent.id.to_string(),
+            desktop,
+            "B's bridge still resolves to desktop"
+        );
+    }
+);
+
+// Tasks that run in more than one project (`task_projects`). Machine A (`mac` in project
+// api) becomes `macbook`, machine B (`mac` in project web) becomes `desktop`; project ops
+// has no agents.
+// - A task of ops that also runs in api: api moved `mac` to `macbook` only, so it asks for
+//   `macbook`, and A (in api) claims it.
+// - A task of web that also runs in api: its projects disagree (`desktop`, `macbook`), so it
+//   keeps `mac`.
+store_matrix_raw!(
+    participating_projects_decide_host_eligibility_too,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        let tb = "01900000-0000-7000-8000-000000002202";
+        let tp3 = "01900000-0000-7000-8000-000000002003";
+        let (agent_b, session_b) = (
+            "01900000-0000-7000-8000-000000002103",
+            "01900000-0000-7000-8000-000000002302",
+        );
+        seed(
+            &raw,
+            &[
+                project(TP, "github.com/acme/web", 0),
+                project(TP2, "github.com/acme/api", 0),
+                project(tp3, "github.com/acme/ops", 0),
+                token(TTK, "A", "hash-a"),
+                token(tb, "B", "hash-b"),
+                agent(TA, Some(TP2), "mac", "claude-code"),
+                agent(agent_b, Some(TP), "mac", "claude-code"),
+                session(TS, TA, TTK),
+                session(session_b, agent_b, tb),
+                task(SK, tp3, "[]"),
+                task(SK2, TP, "[]"),
+                format!(
+                    "INSERT INTO task_projects (task_id, project_id) VALUES ('{SK}', '{TP2}'), \
+                     ('{SK2}', '{TP2}')"
+                ),
+                format!("UPDATE tasks SET eligible_host = 'mac' WHERE id IN ('{SK}', '{SK2}')"),
+            ],
+        )
+        .await;
+        let archive = archive_of(&[
+            token(STK, "A", "hash-a"),
+            token(STK2, "B", "hash-b"),
+            host_alias(STK, "mac", "macbook"),
+            host_alias(STK2, "mac", "desktop"),
+        ])
+        .await;
+        merge(&*dst, &archive).await;
+        assert_eq!(
+            s(&row(&*dst, "tasks", "id", SK).await, "eligible_host"),
+            Some("macbook"),
+            "owned by ops, runs in api: api's one destination"
+        );
+        assert_eq!(
+            s(&row(&*dst, "tasks", "id", SK2).await, "eligible_host"),
+            Some("mac"),
+            "web and api disagree: the old name stays"
+        );
+        let a = claim_as(&*dst, TTK, "mac", "github.com/acme/api", SK).await;
+        assert!(a.claimed.is_some(), "{a:?}");
+    }
+);

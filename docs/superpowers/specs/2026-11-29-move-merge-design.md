@@ -137,11 +137,18 @@ first, and a task that asked for `mac` asks for `macbook`, the name A's bridge r
 **Host eligibility per project** (review round 2 on #55). A merge can rename two machines
 that shared an old name to different names in different projects (A `mac → macbook` in one,
 B `mac → desktop` in another). So the merge does not retarget eligibility as each agent
-moves; once every move is done it retargets per project: in each project, the old name of an
-agent that moved as a whole goes to the one name it moved to there, guarded by no live agent
-of the old name that could claim the task (the task's project, or a project it also runs
-in). A project whose agents left one name for several keeps the old name on its tasks. A host
-rename (`rename_host`) still retargets every project at once, as before.
+moves; once every move is done it retargets per task (review round 3 on #55): a task runs in
+its own project and in those of `task_projects`, and any of them may claim it, so it takes
+the new name when every one of its projects that moved the old name moved it to one and the
+same name, guarded by no live agent of the old name in any of its projects. If they disagree
+it keeps the old name. A host rename (`rename_host`) still retargets every task at once, as
+before.
+
+**A destination is always a live agent of its name** (review round 3 on #55). When the agent
+a token's alias names (`(project, macbook, harness)`) is a tombstone another machine's
+rename left (folded into `desktop`), the merge revives it (`rename_agent` with `revive`)
+instead of following it to that machine's survivor; `rename_host` keeps following such a
+fold, as before.
 
 Every move is in the dry run, which is the same import rolled back. Row changes a move makes
 (an agent created, cursors dropped, receipts materialised) are measured per table and
