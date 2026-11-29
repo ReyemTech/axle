@@ -1805,12 +1805,22 @@ async fn add_paths(
             Some(a) => Some(labels.agent(a).await?),
             None => None,
         };
+        // The other task's globs were written by its holder: each is framed as peer data from
+        // that agent, like the title (`yours` are the caller's own).
+        let author = match (o.task.owner_agent_id, o.task.owner_session_id) {
+            (Some(a), Some(s)) => crate::domain::Actor::Agent(a, s),
+            _ => o.task.created_by,
+        };
+        let mut theirs = Vec::with_capacity(o.theirs.len());
+        for p in &o.theirs {
+            theirs.push(labels.wrap(author, Some(o.task.project_id), p).await?);
+        }
         out.push(json!({
             "task": o.task.id,
             "short_id": short_id(o.task.id),
             "title": labels.task_title(&o.task).await?,
             "owner": owner,
-            "paths": o.theirs,
+            "paths": theirs,
             "yours": o.mine,
         }));
     }

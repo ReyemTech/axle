@@ -3183,7 +3183,14 @@ store_matrix!(claim_with_paths_reports_overlaps, |store: Arc<
     let o = &overlaps[0];
     assert_eq!(o["task"], first_id);
     assert_eq!(o["owner"], format!("{PROJECT}/mac/claude-code"));
-    assert_eq!(o["paths"], json!(["src/store/**"]));
+    // The other task's globs are its holder's words: each framed as peer data from it.
+    assert_eq!(
+        o["paths"],
+        json!([format!(
+            "[axl from {PROJECT}/mac/claude-code in {PROJECT}] src/store/** {WRAP_TAIL}"
+        )])
+    );
+    // The caller's own globs are not peer data.
     assert_eq!(o["yours"], json!(["src/store/sqlite/tasks.rs"]));
     // The other task's title is peer data, framed.
     let title = o["title"].as_str().unwrap();

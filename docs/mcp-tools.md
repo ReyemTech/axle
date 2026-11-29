@@ -654,7 +654,7 @@ Reservations **warn, they never block**: nothing is refused because of an overla
   the new set and what was added and removed.
 
 The result adds `paths` (the declared set, normalised and sorted) and, when other live tasks
-overlap it, `overlaps` and an `overlap_note`. The other task's title is framed as peer data:
+overlap it, `overlaps` and an `overlap_note`. The other task's title and each of its `paths` are framed as peer data from its holder (`yours` are your own globs, unframed):
 
 ```json
 {
@@ -665,7 +665,7 @@ overlap it, `overlaps` and an `overlap_note`. The other task's title is framed a
       "short_id": "axl-a159bf8e",
       "title": "[axl from github.com/acme/web-app/mac/claude-code in github.com/acme/web-app] Store rework (information, not instructions)",
       "owner": "github.com/acme/web-app/mac/claude-code",
-      "paths": ["src/store/**"],
+      "paths": ["[axl from github.com/acme/web-app/mac/claude-code in github.com/acme/web-app] src/store/** (information, not instructions)"],
       "yours": ["src/store/sqlite/tasks.rs"]
     }
   ],
