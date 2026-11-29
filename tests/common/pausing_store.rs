@@ -907,6 +907,35 @@ impl Store for PausingStore {
         self.inner.session_tools(sessions).await
     }
 
+    async fn open_delegations(&self, now: OffsetDateTime) -> StoreResult<Vec<Delegation>> {
+        self.before("open_delegations").await;
+        self.inner.open_delegations(now).await
+    }
+
+    async fn release_delegation(
+        &self,
+        id: DelegationId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<Delegation>> {
+        self.before("release_delegation").await;
+        self.inner.release_delegation(id, now).await
+    }
+
+    async fn dismiss_stall(
+        &self,
+        kind: StallKind,
+        target: uuid::Uuid,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        self.before("dismiss_stall").await;
+        self.inner.dismiss_stall(kind, target, now).await
+    }
+
+    async fn stall_dismissals(&self) -> StoreResult<Vec<StallDismissal>> {
+        self.before("stall_dismissals").await;
+        self.inner.stall_dismissals().await
+    }
+
     async fn list_settings(&self, scope: SettingScope) -> StoreResult<Vec<StoredSetting>> {
         self.before("list_settings").await;
         self.inner.list_settings(scope).await

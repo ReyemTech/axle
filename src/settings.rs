@@ -281,10 +281,11 @@ pub static KEYS: [KeySpec; 14] = [
     KeySpec {
         key: "work.stall_minutes",
         label: "Stall after",
-        help: "Minutes without progress before delegated work counts as stalled.",
+        help: "Minutes without activity before a subagent or a claimed task shows in Needs you \
+               as stalled.",
         kind: Kind::Int { min: 5, max: 240 },
         per_project: true,
-        enforced: false,
+        enforced: true,
         default: || json!(30),
     },
     KeySpec {
@@ -677,6 +678,11 @@ impl Effective {
             .unwrap_or(false)
     }
 
+    /// `work.stall_minutes`.
+    pub fn stall_minutes(&self) -> i64 {
+        self.value("work.stall_minutes").as_i64().unwrap_or(30)
+    }
+
     /// `review.max_rounds`.
     pub fn review_max_rounds(&self) -> i64 {
         self.value("review.max_rounds").as_i64().unwrap_or(5)
@@ -887,7 +893,7 @@ mod tests {
         assert_eq!(d.auto_ack_days(), Some(DEFAULT_AUTO_ACK_DAYS));
         assert_eq!(d.needs_you_min_importance(), Importance::High);
         assert_eq!(d.get("work.stall_minutes").unwrap().value, json!(30));
-        assert!(!d.get("work.stall_minutes").unwrap().spec.enforced);
+        assert!(d.get("work.stall_minutes").unwrap().spec.enforced);
         let user = [
             row("work.auto_start_peer_requests", json!(true)),
             row("work.require_plan_default", json!(true)),

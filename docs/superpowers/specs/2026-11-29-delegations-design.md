@@ -1,7 +1,7 @@
 # Delegations: subagent dispatches, liveness and session heartbeats
 
-Status: steps 1 (store, hook capture, liveness, lease renewal) and 2 (resume block, UI,
-MCP) built. The implementation plan is
+Status: steps 1 (store, hook capture, liveness, lease renewal), 2 (resume block, UI, MCP)
+and 3 (stalls in Needs you) built. The implementation plan is
 [`docs/superpowers/plans/2026-11-29-delegations.md`](../plans/2026-11-29-delegations.md). Axle task
 `01a223c2` (plan approved 2026-11-28), step 1 is `axl-c206a12f`.
 
@@ -154,3 +154,31 @@ alongside the event's own requests, inside the same budget, every error dropped.
   model, isolation, tool, harness id) have frame markers defused.
 - **Store.** `DelegationQuery` gains `agent` and `newest`; new `get_delegation`,
   `record_session_tool`, `session_tools`.
+
+## Step 3: stalled work in Needs you
+
+- **What stalls.** A delegation still open (stored `active`, reading as `active` or `quiet`)
+  whose `last_activity_at` is `work.stall_minutes` or more ago, and a `claimed` task whose
+  latest activity is: the latest of its owner session's `last_tool_call_at` (every MCP call
+  and, since step 1, every hook event), its last task event, its last thread post, and its
+  own `updated_at`. Planning, blocked and review tasks never stall (they wait on someone
+  else). `lost` and `done` delegations never stall.
+- **Whose minutes.** The delegation's project (else its linked task's), the task's project;
+  resolved like every per-project setting. `work.stall_minutes` is now `enforced`.
+- **Computed, not stored.** Like the review-cap card, stalls are derived each time Needs you
+  is read (`service::stalls::stalls`). Only a dismissal is stored: `stall_dismissals`
+  (`kind`, `target_id`, `dismissed_at`, one row per target, replaced only by a later one;
+  no foreign key, since it names a delegation or a task). A dismissed stall is hidden while
+  its activity is not later than the dismissal, so it returns on its own once the work
+  moves again and then goes quiet.
+- **Actions** (UI only, the human's, behind the UI's CSRF check):
+  - *Re-dispatch from the saved brief* (delegations only): a high-importance message from the
+    human to the linked task's thread (it reaches the task's owner), or to the dispatching
+    agent with no task. It names only the delegation id and `delegation_get <id>`: the
+    description is the agent's words and must not appear inside the human frame.
+  - *Release*: a task goes through the human's force release; a delegation is marked `lost`
+    (refused when it is no longer open). Its brief stays saved.
+  - *Dismiss*: records the dismissal.
+- **Cost.** One store read for open delegations, one for claimed tasks, and per claimed task
+  its session, events and newest post. Needs you already reads per task for other cards; the
+  counts here are the number of claimed tasks.

@@ -1141,3 +1141,88 @@ mod tests {
         assert_eq!(reply_body(" Yes ", "and more".into()), "Yes\n\nand more");
     }
 }
+
+#[derive(Deserialize)]
+pub struct StallForm {
+    #[serde(default)]
+    back: String,
+}
+
+/// The stall a Needs-you action names (`task` or `delegation`, and its id).
+fn stall_target(kind: &str, id: &str) -> UiResult<(crate::store::StallKind, uuid::Uuid)> {
+    let kind = kind
+        .parse()
+        .map_err(|_| UiError::NotFound("No such stalled work."))?;
+    let id = id
+        .parse()
+        .map_err(|_| UiError::NotFound("No such stalled work."))?;
+    Ok((kind, id))
+}
+
+fn stall_error(e: crate::service::stalls::StallError) -> UiError {
+    use crate::service::stalls::StallError;
+    match e {
+        StallError::Store(e) => e.into(),
+        StallError::Message(e) => message_error(e),
+        StallError::Task(e) => task_error(e),
+        e @ (StallError::NoDelegation | StallError::NotOpen) => UiError::Invalid(e.to_string()),
+    }
+}
+
+fn back_to_needs(back: &str) -> Response {
+    see_other(match back {
+        "/ui/" => "/ui/#needs-you",
+        _ => "/ui/board#needs-you",
+    })
+}
+
+/// "Re-dispatch from the saved brief" on a stalled delegation: a high-importance note to its
+/// agent naming `delegation_get <id>`.
+pub async fn stall_redispatch(
+    State(state): State<AppState>,
+    Path((kind, id)): Path<(String, String)>,
+    Form(form): Form<StallForm>,
+) -> UiResult<Response> {
+    let (kind, id) = stall_target(&kind, &id)?;
+    if kind != crate::store::StallKind::Delegation {
+        return Err(UiError::Invalid(
+            "Only a delegation has a saved brief to dispatch again.".into(),
+        ));
+    }
+    crate::service::stalls::redispatch(
+        &*state.store,
+        &state.messages,
+        id.into(),
+        state.clock.now(),
+    )
+    .await
+    .map_err(stall_error)?;
+    Ok(back_to_needs(&form.back))
+}
+
+/// "Release" on stalled work: a task is force released, a delegation marked lost.
+pub async fn stall_release(
+    State(state): State<AppState>,
+    Path((kind, id)): Path<(String, String)>,
+    Form(form): Form<StallForm>,
+) -> UiResult<Response> {
+    let (kind, id) = stall_target(&kind, &id)?;
+    crate::service::stalls::release(&*state.store, &state.tasks, kind, id, state.clock.now())
+        .await
+        .map_err(stall_error)?;
+    Ok(back_to_needs(&form.back))
+}
+
+/// "Dismiss" on stalled work: hidden until it shows new activity.
+pub async fn stall_dismiss(
+    State(state): State<AppState>,
+    Path((kind, id)): Path<(String, String)>,
+    Form(form): Form<StallForm>,
+) -> UiResult<Response> {
+    let (kind, id) = stall_target(&kind, &id)?;
+    state
+        .store
+        .dismiss_stall(kind, id, state.clock.now())
+        .await?;
+    Ok(back_to_needs(&form.back))
+}

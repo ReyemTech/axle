@@ -470,6 +470,13 @@ async fn seed(raw: &RawDb) {
             ts(28),
             ts(28)
         ),
+        // A stall the human dismissed, on the running delegation and on a task.
+        format!(
+            "INSERT INTO stall_dismissals (kind, target_id, dismissed_at) VALUES \
+             ('delegation', '{DG1}', {}), ('task', '{K1}', {})",
+            ts(29),
+            ts(29)
+        ),
         // Tables that never travel.
         format!(
             "INSERT INTO enrollments (id, kind, secret_hash, label, host, status, created_at, \

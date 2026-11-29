@@ -790,3 +790,86 @@ store_matrix!(
         assert!(env.store.session_tools(&[]).await.unwrap().is_empty());
     }
 );
+
+store_matrix!(
+    open_delegations_release_and_stall_dismissals,
+    |store: Arc<dyn Store>| async move {
+        use axle::store::StallKind;
+        let env = Env::new(store);
+        let a = env.session("mac").await;
+        let b = env.session("linux").await;
+        let one = env.dispatch(&a, Some("c1"), "x", None, None).await;
+        let two = env.dispatch(&b, Some("c1"), "x", None, None).await;
+        let done = env.dispatch(&a, Some("c2"), "x", None, None).await;
+        env.activity(&a, "ag-1", None, None, false).await.unwrap();
+        env.activity(&a, "ag-2", None, None, false).await.unwrap();
+        env.activity(&a, "ag-2", None, None, true).await.unwrap();
+        let lost = env.dispatch(&a, Some("c3"), "x", None, None).await;
+        env.store
+            .release_delegation(lost.id, env.clock.now())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Every session's open ones, oldest first; done and lost are not open.
+        env.clock.advance(Duration::minutes(10));
+        let open = env.store.open_delegations(env.clock.now()).await.unwrap();
+        assert_eq!(
+            open.iter().map(|d| d.id).collect::<Vec<_>>(),
+            vec![one.id, two.id]
+        );
+        assert_eq!(
+            open[0].status,
+            DelegationStatus::Quiet,
+            "status as of the read"
+        );
+        let _ = done;
+
+        // Release marks an open one lost, once.
+        let released = env
+            .store
+            .release_delegation(one.id, env.clock.now())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(released.status, DelegationStatus::Lost);
+        assert!(
+            env.store
+                .release_delegation(one.id, env.clock.now())
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Dismissals: one per target, a later one replaces it, an earlier one never does.
+        let t0 = env.clock.now();
+        let task = uuid::Uuid::now_v7();
+        env.store
+            .dismiss_stall(StallKind::Delegation, two.id.as_uuid(), t0)
+            .await
+            .unwrap();
+        env.store
+            .dismiss_stall(StallKind::Task, task, t0)
+            .await
+            .unwrap();
+        env.store
+            .dismiss_stall(StallKind::Task, task, t0 + Duration::minutes(5))
+            .await
+            .unwrap();
+        env.store
+            .dismiss_stall(StallKind::Task, task, t0 + Duration::minutes(1))
+            .await
+            .unwrap();
+        let mut got = env.store.stall_dismissals().await.unwrap();
+        got.sort_by_key(|d| d.kind.as_str());
+        assert_eq!(got.len(), 2);
+        assert_eq!(
+            (got[0].kind, got[0].target, got[0].at),
+            (StallKind::Delegation, two.id.as_uuid(), t0)
+        );
+        assert_eq!(
+            (got[1].kind, got[1].target, got[1].at),
+            (StallKind::Task, task, t0 + Duration::minutes(5))
+        );
+    }
+);

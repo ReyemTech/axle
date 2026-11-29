@@ -9,6 +9,7 @@ pub mod hosts;
 pub mod identity;
 pub mod messages;
 pub mod settings;
+pub mod stalls;
 pub mod tasks;
 pub mod usage;
 pub mod wake;

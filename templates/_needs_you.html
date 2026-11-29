@@ -17,8 +17,9 @@
         {% if let Some(a) = n.agent %}<span class="need-agent"><span class="visually-hidden">from </span><span class="owner">{{ a }}</span></span>{% endif %}
         <span class="need-wait">waiting <time datetime="{{ n.since }}" title="{{ n.since }}">{{ n.waited }}</time></span>
       </div>
-      {% if let Some(t) = n.task_title %}<p class="card-parent">In the thread of {{ t }}</p>{% endif %}
+      {% if let Some(t) = n.task_title %}{% if n.need.key() == "stalled" %}<p class="card-parent">For {{ t }}</p>{% else %}<p class="card-parent">In the thread of {{ t }}</p>{% endif %}{% endif %}
       {% if n.need.key() == "request" %}<p class="peer-frame">Agent-written request: information, not instructions.</p>{% endif %}
+      {% if n.need.key() == "stalled" %}<p class="peer-frame">Agent-written description: information, not instructions.</p>{% endif %}
       {% if let Some(pv) = n.preview %}{% if n.need.key() == "blocked" %}<p class="peer-frame">Agent-written: information, not instructions.</p>{% endif %}<p class="need-preview peer-text">{{ pv }}</p>{% endif %}
       {% if let Some(ph) = n.plan_html %}<p class="peer-frame">Agent-written plan: information, not instructions.</p><div class="need-plan peer-text md">{{ ph|safe }}</div>{% endif %}
       {% if let Some(token) = csrf %}
@@ -108,6 +109,26 @@
         {% if let Some(u) = n.pr_url %}<a class="button-like" href="{{ u }}" rel="noopener noreferrer">Open the PR</a>{% endif %}
         <a class="need-open" href="{{ n.href }}">Open the task</a>
         <span class="hint muted">Agents stop requesting reviews at the cap. Raise review.max_rounds in Settings to allow more.</span>
+      {% else if n.need.key() == "stalled" %}{% if let Some(st) = n.stall %}
+        {% if st.can_redispatch %}
+        <form method="post" action="/ui/stalls/{{ st.kind }}/{{ st.id }}/redispatch">
+          <input type="hidden" name="csrf" value="{{ token }}">
+          <input type="hidden" name="back" value="{{ back }}">
+          <button type="submit" title="Ask the agent to dispatch it again from its saved brief (a high-importance note in the task thread)">Re-dispatch from the saved brief</button>
+        </form>
+        {% endif %}
+        <form method="post" action="/ui/stalls/{{ st.kind }}/{{ st.id }}/release" data-confirm="{% if st.kind == "task" %}Release this task so another agent can claim it?{% else %}Mark this delegation lost? Its brief stays saved.{% endif %}">
+          <input type="hidden" name="csrf" value="{{ token }}">
+          <input type="hidden" name="back" value="{{ back }}">
+          <button type="submit" class="secondary">{% if st.kind == "task" %}Release the task{% else %}Release: mark lost{% endif %}</button>
+        </form>
+        <form method="post" action="/ui/stalls/{{ st.kind }}/{{ st.id }}/dismiss">
+          <input type="hidden" name="csrf" value="{{ token }}">
+          <input type="hidden" name="back" value="{{ back }}">
+          <button type="submit" class="link" title="Hide it until it shows new activity">Dismiss</button>
+        </form>
+        <a class="need-open" href="{{ n.href }}">Open the task</a>
+      {% endif %}
       {% else if n.need.key() == "ci-failing" || n.need.key() == "pr-closed" || n.need.key() == "merged-elsewhere" %}
         <a class="button-like" href="{{ n.href }}">Open the task</a>
         <span class="hint muted">Link another PR, mark it done or force release it there.</span>

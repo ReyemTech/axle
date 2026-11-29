@@ -214,6 +214,20 @@ oldest first. It appears only when it has items, and its length is the top bar's
   **Open the PR** and a link to the task. Agents stop requesting reviews at the cap. The card
   shows once per PR and goes away when you raise the setting above the count, the PR closes
   or merges, or the task ends.
+- **Stalled**: a subagent (a [delegation](architecture.md#delegations)) or a claimed task
+  with no activity for its project's [`work.stall_minutes`](#settings) (30 by default). A
+  subagent's activity is its last hook event; a task's is the latest of its owner session's
+  last Axle tool call or hook event, its last event and its last thread post. The card says
+  what went quiet and for how long ("Subagent, Explore, last tool Grep · No activity for 42m
+  (stall after 30m)"), with:
+  - **Re-dispatch from the saved brief** (subagents only): posts a high-importance note from
+    you in the linked task's thread (or to the dispatching agent when none is linked) asking
+    it to dispatch the subagent again with `delegation_get <id>`. Axle cannot start a subagent
+    itself.
+  - **Release**: releases the task so another agent can claim it, or marks the subagent
+    `lost` (its brief stays saved).
+  - **Dismiss**: hides the card until the subagent or task shows new activity.
+  Stalls are worked out each time the strip is read, never stored; only a dismissal is.
 - **Reply**: a message addressed to you at or above the [`needs_you.min_importance`](#settings)
   setting (high or urgent by default), with **Open and reply** and
   **Dismiss**. Reading a preview here marks nothing as delivered. If the agent offered
@@ -451,13 +465,13 @@ that project's row on **Projects**, where they are set.
 | `work.auto_start_peer_requests` | off, on | Peers' work requests start without your approval and are routed at once. The **Wake-ups** panel on Projects shows it and links here. |
 | `work.quiet_hours` | none; ranges like `22:00-07:00` (at most 8), plus "still wake agents for your own mail" | No wake-ups inside the ranges, in the server's local time (see [configuration](configuration.md#settings-in-the-database)). Work that would have been routed waits in the queue and is placed when the hours end. With "your own mail" on, your posts, replies, plan decisions, **Start now** and approved requests still wake agents. |
 | `work.require_plan_default` | off, on | Tasks an agent creates without saying whether they need a plan get the plan gate (subtasks and work requests too). An explicit `requires_plan` always wins, and the New task form always sends its **Plan first** box. |
-| `work.stall_minutes` | 5 to 240, default 30 | Minutes without progress before delegated work counts as stalled. |
+| `work.stall_minutes` | 5 to 240, default 30 | Minutes without activity before a subagent or a claimed task shows in Needs you as **Stalled**. |
 | `work.max_parallel_builds` | 1 to 16, default 3 | Builds an agent should run at once on one machine (advisory). |
 | `done.auto_ack_days` | 0 to 90, default 7 (0 is off) | Days before finished work leaves the Done column on its own, by each task's own project. Replaces `AXL_DONE_AUTO_ACK_DAYS`. |
 | `needs_you.min_importance` | high, normal, urgent | The least important mail that makes a Needs you card, by the sending project (your default for mail with no project). A question with quick replies shows whatever its importance. |
 
 The `ui.*`, `review.*`, `delivery.allow_ui_merge`, `work.auto_start_peer_requests`,
-`work.quiet_hours`, `work.require_plan_default`, `done.auto_ack_days` and
+`work.quiet_hours`, `work.require_plan_default`, `work.stall_minutes`, `done.auto_ack_days` and
 `needs_you.min_importance` keys work now
 (the review keys partly through the agents' rules: the server counts rounds and sorts findings,
 agents stop at the cap and fix or file findings). The others are stored and shown, marked

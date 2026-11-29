@@ -788,6 +788,28 @@ pub trait Store: Send + Sync {
     /// The last reported tool of each of `sessions` that has one.
     async fn session_tools(&self, sessions: &[SessionId]) -> StoreResult<Vec<SessionTool>>;
 
+    /// Every delegation still open (stored `active`: reads as `active` or `quiet`), oldest
+    /// first, with its status as of `now`.
+    async fn open_delegations(&self, now: OffsetDateTime) -> StoreResult<Vec<Delegation>>;
+
+    /// Marks an open delegation `lost` (the human released it); `None` when it is not open.
+    async fn release_delegation(
+        &self,
+        id: DelegationId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<Delegation>>;
+
+    /// Records that the human dismissed a stall (a later dismissal replaces it).
+    async fn dismiss_stall(
+        &self,
+        kind: StallKind,
+        target: uuid::Uuid,
+        now: OffsetDateTime,
+    ) -> StoreResult<()>;
+
+    /// Every dismissed stall.
+    async fn stall_dismissals(&self) -> StoreResult<Vec<StallDismissal>>;
+
     // ---- messages ----
 
     /// Inserts the message and, for agent-, session- and human-addressed messages, its

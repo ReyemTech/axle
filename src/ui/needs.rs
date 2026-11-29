@@ -11,6 +11,8 @@
 //! - a delivering task whose PR fails CI, closed unmerged or merged elsewhere;
 //! - an open task whose open PR reached its project's `review.max_rounds` ("Review cap
 //!   reached", with a link to the PR);
+//! - a stalled delegation or claimed task: no activity for its project's `work.stall_minutes`
+//!   ("Stalled", with Re-dispatch, Release and Dismiss);
 //! - an unarchived human-due message at or above its project's `needs_you.min_importance`
 //!   (high by default; the owner's setting for mail with no project), or one asking a
 //!   question with quick replies whatever its importance (plans excluded: they have their own
@@ -52,6 +54,8 @@ pub enum Need {
     MergedElsewhere,
     /// An open PR reached its project's `review.max_rounds`.
     ReviewCap,
+    /// A delegation or claimed task with no activity for `work.stall_minutes`.
+    Stalled,
 }
 
 impl Need {
@@ -66,6 +70,7 @@ impl Need {
             Need::PrClosedUnmerged => "pr-closed",
             Need::MergedElsewhere => "merged-elsewhere",
             Need::ReviewCap => "review-cap",
+            Need::Stalled => "stalled",
         }
     }
 
@@ -80,6 +85,7 @@ impl Need {
             Need::PrClosedUnmerged => "PR closed unmerged",
             Need::MergedElsewhere => "Merged elsewhere",
             Need::ReviewCap => "Review cap reached",
+            Need::Stalled => "Stalled",
         }
     }
 }
@@ -121,6 +127,17 @@ pub struct NeedCard {
     pub request_version: Option<i64>,
     /// For review-cap cards: the PR.
     pub pr_url: Option<String>,
+    /// For stalled cards: what the actions act on.
+    pub stall: Option<StallCard>,
+}
+
+/// The target of a "Stalled" card's actions.
+pub struct StallCard {
+    /// `task` or `delegation`: the path segment of the actions.
+    pub kind: &'static str,
+    pub id: String,
+    /// Re-dispatch is offered for delegations only (a task has no brief to dispatch).
+    pub can_redispatch: bool,
 }
 
 /// Characters of a request's title shown on its card.
@@ -225,6 +242,7 @@ pub(super) async fn needs_you(
             request_head: Some(head),
             request_version: Some(t.version),
             pr_url: None,
+            stall: None,
         });
     }
 
@@ -277,6 +295,7 @@ pub(super) async fn needs_you(
             request_head: None,
             request_version: None,
             pr_url: None,
+            stall: None,
         });
     }
 
@@ -317,12 +336,14 @@ pub(super) async fn needs_you(
             request_head: None,
             request_version: None,
             pr_url: None,
+            stall: None,
         });
     }
 
     cards.extend(delivery_needs(state, labels, now).await?);
     let all = settings::all_effective(&*state.store).await?;
     cards.extend(review_cap_needs(state, labels, &all, now).await?);
+    cards.extend(stalled_needs(state, labels, &all, now).await?);
 
     // A read-only peek: showing the strip must not mark anything delivered. Each message
     // meets its own project's `needs_you.min_importance`, in the store, before the limit.
@@ -372,6 +393,7 @@ pub(super) async fn needs_you(
             request_head: None,
             request_version: None,
             pr_url: None,
+            stall: None,
         });
     }
     Ok(cards)
@@ -448,6 +470,7 @@ async fn delivery_needs(
             request_head: None,
             request_version: None,
             pr_url: None,
+            stall: None,
         });
     }
     Ok(cards)
@@ -509,6 +532,95 @@ async fn review_cap_needs(
             request_head: None,
             request_version: None,
             pr_url: Some(pr.url.clone()),
+            stall: None,
+        });
+    }
+    Ok(cards)
+}
+
+/// "Stalled" cards: open delegations and claimed tasks with no activity for their project's
+/// `work.stall_minutes`, not dismissed since, the longest-quiet first. Derived on each read,
+/// like the review-cap card; the preview says what went quiet and for how long.
+async fn stalled_needs(
+    state: &AppState,
+    labels: &mut Labels<'_>,
+    all: &settings::AllEffective,
+    now: OffsetDateTime,
+) -> StoreResult<Vec<NeedCard>> {
+    use crate::service::stalls::stalls;
+    use crate::store::StallKind;
+    let mut cards = Vec::new();
+    for st in stalls(&*state.store, all, now).await? {
+        let quiet = format!(
+            "No activity for {} (stall after {}m)",
+            waited(now, st.since),
+            st.minutes
+        );
+        let (title, href, agent, preview, task_title) = match (&st.delegation, &st.task) {
+            (Some(d), task) => {
+                let mut what = vec!["Subagent".to_string()];
+                if let Some(k) = &d.subagent_type {
+                    what.push(peer_line(k, 40));
+                }
+                if let Some(tool) = &d.last_tool {
+                    what.push(format!("last tool {}", peer_line(tool, 40)));
+                }
+                let title = match peer_line(&d.description, TITLE_CUT) {
+                    t if t.is_empty() => "(no description)".to_string(),
+                    t => t,
+                };
+                let href = match d.task_id {
+                    Some(t) => format!("/ui/tasks/{t}#delegation-{}", d.id),
+                    None => "/ui/".to_string(),
+                };
+                (
+                    title,
+                    href,
+                    Some(labels.agent_label(d.agent_id).await?),
+                    format!("{} · {quiet}", what.join(", ")),
+                    task.as_ref()
+                        .map(|t| format!("task {}", peer_line(&t.title, TITLE_CUT))),
+                )
+            }
+            (None, Some(t)) => (
+                t.title.clone(),
+                format!("/ui/tasks/{}", t.id),
+                match t.owner_agent_id {
+                    Some(a) => Some(labels.agent_label(a).await?),
+                    None => None,
+                },
+                format!("Claimed task · {quiet}"),
+                None,
+            ),
+            (None, None) => continue,
+        };
+        cards.push(NeedCard {
+            need: Need::Stalled,
+            aspect: "stale",
+            title,
+            href,
+            project: st.project.map(|p| labels.project(p)),
+            agent,
+            task_title,
+            preview: Some(preview),
+            plan_html: None,
+            waited: waited(now, st.since),
+            since: st.since.format(&Rfc3339).unwrap_or_default(),
+            task_id: None,
+            plan_id: None,
+            message_id: None,
+            importance: "high",
+            options: Vec::new(),
+            reply: None,
+            reply_task: None,
+            request_head: None,
+            request_version: None,
+            pr_url: None,
+            stall: Some(StallCard {
+                kind: st.kind.as_str(),
+                id: st.id.to_string(),
+                can_redispatch: st.kind == StallKind::Delegation,
+            }),
         });
     }
     Ok(cards)
@@ -573,6 +685,7 @@ async fn blocked_on_you(
             request_head: None,
             request_version: None,
             pr_url: None,
+            stall: None,
         });
     }
     Ok(cards)

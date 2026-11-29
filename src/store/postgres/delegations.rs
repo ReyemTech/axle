@@ -8,7 +8,8 @@ use uuid::Uuid;
 use crate::domain::{DelegationId, SessionId, TaskId};
 use crate::store::{
     DEFAULT_SUBAGENT_TYPE, Delegation, DelegationActivity, DelegationDispatch, DelegationLaunch,
-    DelegationQuery, SessionTool, StoreError, StoreResult, TaskHint, delegation_status,
+    DelegationQuery, SessionTool, StallDismissal, StallKind, StoreError, StoreResult, TaskHint,
+    delegation_status,
 };
 
 use super::PostgresStore;
@@ -521,6 +522,71 @@ impl PostgresStore {
                     session: r.try_get::<Uuid, _>("session_id")?.into(),
                     tool: r.try_get("tool")?,
                     at: r.try_get("at")?,
+                })
+            })
+            .collect()
+    }
+
+    pub(super) async fn open_delegations(
+        &self,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<Delegation>> {
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            cols!(),
+            " FROM delegations WHERE status = 'active' ORDER BY created_at, id"
+        ))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(|r| delegation_from(r, now)).collect()
+    }
+
+    pub(super) async fn release_delegation(
+        &self,
+        id: DelegationId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<Delegation>> {
+        // One row, no project, agent or task id stored: neither lock (like the lost marking).
+        let row = sqlx::query(concat!(
+            "UPDATE delegations SET status = 'lost' WHERE id = $1 AND status = 'active' RETURNING ",
+            cols!()
+        ))
+        .bind(id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|r| delegation_from(&r, now)).transpose()
+    }
+
+    pub(super) async fn dismiss_stall(
+        &self,
+        kind: StallKind,
+        target: Uuid,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "INSERT INTO stall_dismissals (kind, target_id, dismissed_at) VALUES ($1, $2, $3)
+             ON CONFLICT (kind, target_id) DO UPDATE SET dismissed_at = excluded.dismissed_at
+              WHERE excluded.dismissed_at >= stall_dismissals.dismissed_at",
+        )
+        .bind(kind.as_str())
+        .bind(target)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub(super) async fn stall_dismissals(&self) -> StoreResult<Vec<StallDismissal>> {
+        let rows = sqlx::query("SELECT kind, target_id, dismissed_at FROM stall_dismissals")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(|r| {
+                let kind: String = r.try_get("kind")?;
+                Ok(StallDismissal {
+                    kind: parse_text(&kind)?,
+                    target: r.try_get("target_id")?,
+                    at: r.try_get("dismissed_at")?,
                 })
             })
             .collect()

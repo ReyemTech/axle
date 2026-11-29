@@ -7,7 +7,8 @@ use time::OffsetDateTime;
 use crate::domain::{DelegationId, SessionId, TaskId};
 use crate::store::{
     DEFAULT_SUBAGENT_TYPE, Delegation, DelegationActivity, DelegationDispatch, DelegationLaunch,
-    DelegationQuery, SessionTool, StoreError, StoreResult, TaskHint, delegation_status,
+    DelegationQuery, SessionTool, StallDismissal, StallKind, StoreError, StoreResult, TaskHint,
+    delegation_status,
 };
 
 use super::SqliteStore;
@@ -485,5 +486,71 @@ impl SqliteStore {
             }
         }
         Ok(out)
+    }
+
+    pub(super) async fn open_delegations(
+        &self,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<Delegation>> {
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            cols!(),
+            " FROM delegations WHERE status = 'active' ORDER BY created_at, id"
+        ))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(|r| delegation_from(r, now)).collect()
+    }
+
+    pub(super) async fn release_delegation(
+        &self,
+        id: DelegationId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<Delegation>> {
+        let row = sqlx::query(concat!(
+            "UPDATE delegations SET status = 'lost' WHERE id = ? AND status = 'active' RETURNING ",
+            cols!()
+        ))
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|r| delegation_from(&r, now)).transpose()
+    }
+
+    pub(super) async fn dismiss_stall(
+        &self,
+        kind: StallKind,
+        target: uuid::Uuid,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "INSERT INTO stall_dismissals (kind, target_id, dismissed_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (kind, target_id) DO UPDATE SET dismissed_at = excluded.dismissed_at
+              WHERE excluded.dismissed_at >= stall_dismissals.dismissed_at",
+        )
+        .bind(kind.as_str())
+        .bind(target.to_string())
+        .bind(ts::enc(now))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub(super) async fn stall_dismissals(&self) -> StoreResult<Vec<StallDismissal>> {
+        let rows = sqlx::query("SELECT kind, target_id, dismissed_at FROM stall_dismissals")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(|r| {
+                let kind: String = r.try_get("kind")?;
+                let target: String = r.try_get("target_id")?;
+                let at: String = r.try_get("dismissed_at")?;
+                Ok(StallDismissal {
+                    kind: parse_text(&kind)?,
+                    target: uuid_of(&target)?,
+                    at: ts::dec(&at)?,
+                })
+            })
+            .collect()
     }
 }

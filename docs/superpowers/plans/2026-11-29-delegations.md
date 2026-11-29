@@ -1,7 +1,6 @@
 # Plan: delegations (subagent dispatches, liveness, heartbeats, where they show)
 
-Spec: `docs/superpowers/specs/2026-11-29-delegations-design.md`. Step 3 (the stall check,
-`work.stall_minutes`) gets its own plan.
+Spec: `docs/superpowers/specs/2026-11-29-delegations-design.md`.
 
 ## Step 1: store, hook capture, liveness, lease renewal (#38)
 
@@ -32,7 +31,7 @@ Spec: `docs/superpowers/specs/2026-11-29-delegations-design.md`. Step 3 (the sta
 7. Docs: `architecture.md`, `configuration.md`, `http-api.md`, `cli.md`,
    `harnesses/claude-code.md`, the spec.
 
-## Step 2: resume block, task page, Overview, MCP (this PR)
+## Step 2: resume block, task page, Overview, MCP (#44)
 
 1. Migration `202611290425_session_tools` (both dialects): one row per session, its last
    hook-reported tool.
@@ -58,3 +57,25 @@ Spec: `docs/superpowers/specs/2026-11-29-delegations-design.md`. Step 3 (the sta
    `architecture.md`, `configuration.md`, tool counts (`AGENTS.md`, `README.md`,
    `docs/README.md`, `harnesses/codex.md`, `harnesses/opencode.md`), the spec.
 9. `cargo fmt --check`, clippy with `pg-tests`, the full `cargo test --features pg-tests`.
+
+## Step 3: stalled work in Needs you (this PR)
+
+1. Migration `202611290508_stall_dismissals` (both dialects): one row per dismissed
+   delegation or task.
+2. Store (delegations area, same files as step 1): `open_delegations`, `release_delegation`,
+   `dismiss_stall`, `stall_dismissals`; `StallKind`, `StallDismissal`. Test
+   (`open_delegations_release_and_stall_dismissals`): open only, status at read time, release
+   once, a later dismissal replacing an earlier one and never the reverse.
+3. Settings (`src/settings.rs`): `work.stall_minutes` enforced, `stall_minutes()`.
+   `tests/ui_settings.rs` no longer lists it as coming later.
+4. Service `src/service/stalls.rs`: `stalls` (per-project minutes, task activity from session,
+   events and posts, dismissals), `redispatch`, `release`. Tests (`tests/stalls.rs`,
+   `store_matrix!`): project override and default; task activity from a post and from the
+   session; only claimed tasks; dismissal lasting until new activity; re-dispatch note (human,
+   high, thread or agent, no agent text); release of both kinds.
+5. UI: `Need::Stalled` cards (`src/ui/needs.rs`, `templates/_needs_you.html`), the three
+   actions (`src/ui/actions.rs`, routes in `src/ui/mod.rs`). Test (`tests/ui/stalls.rs`): the
+   cards after the threshold, escaping, which actions each kind offers, CSRF refusal, dismiss,
+   re-dispatch, release, unknown kind.
+6. Docs: `web-ui.md`, `configuration.md`, the spec, this plan.
+7. `cargo fmt --check`, clippy with `pg-tests`, the full `cargo test --features pg-tests`.

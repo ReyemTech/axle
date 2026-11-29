@@ -735,6 +735,31 @@ impl Store for PostgresStore {
         PostgresStore::session_tools(self, sessions).await
     }
 
+    async fn open_delegations(&self, now: OffsetDateTime) -> StoreResult<Vec<super::Delegation>> {
+        PostgresStore::open_delegations(self, now).await
+    }
+
+    async fn release_delegation(
+        &self,
+        id: crate::domain::DelegationId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<super::Delegation>> {
+        PostgresStore::release_delegation(self, id, now).await
+    }
+
+    async fn dismiss_stall(
+        &self,
+        kind: super::StallKind,
+        target: uuid::Uuid,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        PostgresStore::dismiss_stall(self, kind, target, now).await
+    }
+
+    async fn stall_dismissals(&self) -> StoreResult<Vec<super::StallDismissal>> {
+        PostgresStore::stall_dismissals(self).await
+    }
+
     async fn insert_message(
         &self,
         message: &Message,
