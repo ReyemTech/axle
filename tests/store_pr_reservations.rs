@@ -391,3 +391,47 @@ store_matrix!(
         assert!(px.live().await.is_empty());
     }
 );
+
+store_matrix!(
+    an_unlink_or_relink_ends_the_old_prs_reservations,
+    |store: Arc<dyn Store>| async move {
+        let px = Px::new(store).await;
+        let t = px.linked(12, "aa1").await;
+        px.record(&t, 12, Some("aa1"), &["a.rs"], vec![])
+            .await
+            .unwrap();
+        assert_eq!(px.live().await.len(), 1);
+
+        // Relinked to PR 13: PR 12's files are gone, not shown as PR 13's.
+        px.delivery
+            .link_pr(Caller::Human, t.id, "https://github.com/acme/web/pull/13")
+            .await
+            .unwrap();
+        px.read_at(13, "bb1", PrState::Open).await;
+        assert!(px.live().await.is_empty(), "{:?}", px.live().await);
+        // PR 13's own files are recorded as new.
+        let out = px
+            .record(&t, 13, Some("bb1"), &["b.rs"], vec![])
+            .await
+            .unwrap();
+        assert!(out.changed);
+        assert_eq!(
+            px.live().await,
+            vec![(
+                "task 12".to_string(),
+                ReservationSource::Pr,
+                strings(&["b.rs"]),
+                Some(13)
+            )]
+        );
+
+        // Unlinked, then PR 14 linked: nothing of PR 13 survives either.
+        px.delivery.unlink_pr(t.id).await.unwrap();
+        px.delivery
+            .link_pr(Caller::Human, t.id, "https://github.com/acme/web/pull/14")
+            .await
+            .unwrap();
+        px.read_at(14, "cc1", PrState::Open).await;
+        assert!(px.live().await.is_empty(), "{:?}", px.live().await);
+    }
+);
