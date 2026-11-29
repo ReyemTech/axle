@@ -89,10 +89,11 @@ are `Cache-Control: no-store`.
 
 | Route | What it does |
 |---|---|
-| `POST /v1/admin/grant/start` `{"host"}` | No auth, per-IP limited like enrollment. Returns `device_code`, `user_code`, `verify_url` (`/ui/move-grant`), `interval`, `expires_in` (600). |
+| `POST /v1/admin/grant/start` `{"host","purpose"}` | No auth, per-IP limited like enrollment. `purpose` is `move` (the default) or `host-rename`; a `host-rename` grant opens only `/v1/admin/host/rename`. Returns `device_code`, `user_code`, `verify_url` (`/ui/move-grant`), `interval`, `expires_in` (600). |
 | `POST /v1/admin/grant/poll` `{"device_code"}` | `{"grant":"axlo_…"}` once the owner approved at `verify_url` (handed out once, valid one hour); otherwise 400 `authorization_pending`, `denied` or `expired`. |
 | `GET /v1/admin/info` | `axle_version`, `format_version`, `backend`, `migrations`, `counts` per table, `empty`, and `blocking` (the tables that make it not empty). |
 | `GET /v1/admin/export` | The whole server as `application/x-ndjson`, streamed from one snapshot. |
+| `POST /v1/admin/host/rename` `{"token","host"}` | Renames the machine whose agent token is `token` to `host` ([machine names](cli.md#machine-names)): 200 `{"host","agents","shared","local_projects"}`; 409 `host_taken` (another machine uses the name); 404 for a token that is not live; 400 `invalid_host`. Accepts a `host-rename` or `move` grant, or the admin secret. |
 | `POST /v1/admin/import` | Loads an export into an empty server in one transaction: 200 `{"imported":{table: n},"manifest_counts":{table: n},"verified":"before_commit"}` (the counts are checked in the transaction, before it commits); 409 `not_empty`, `version_mismatch` or `conflict` (a row clashes on a key; the table and key are named); 400 `invalid_archive` (malformed or truncated). On any error nothing is written. |
 
 The archive is newline-delimited JSON: a `manifest` line (format version, Axle version,
@@ -122,6 +123,18 @@ curl -s https://axle.example.com/v1/enroll \
 
 A wrong, used or expired code is 400 `invalid or expired code`. Codes live 15 minutes and
 work once.
+
+A `host` another machine already uses (another live token's sessions reported it in the
+last 14 days, or that machine was renamed away from it) is refused before the code is
+used: 409 `{"error":"host_taken","detail":"another machine already uses the host name …"}`.
+A machine logging in again may send its current token as `Authorization: Bearer axl_…`.
+That token's own use of the name does not count, and the server records the new token as
+its replacement on the same machine (`tokens.replaced_by`, not revoked). So logins in a row
+never clash with each other. `POST /v1/login/start` checks the same way, and a bearer on the
+`POST /v1/login/poll` that collects the token records the replacement.
+
+A name a machine was renamed away from stays reserved while the old label still leads to
+that machine's agents, even after its token is revoked. The `detail` names where it leads.
 
 ### `POST /v1/login/start` and `POST /v1/login/poll`
 

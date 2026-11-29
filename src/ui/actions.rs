@@ -1067,6 +1067,43 @@ pub async fn adopt_project(
     }
 }
 
+#[derive(Deserialize)]
+pub struct RenameHostForm {
+    #[serde(default)]
+    host: String,
+}
+
+/// `POST /ui/tokens/{id}/rename-host` (`csrf`, `host`): renames the machine that uses token
+/// `id` (see `HostService::rename`). Its local config keeps the old name until someone runs
+/// `axl host rename` there or sets `host` in its config; the old name still resolves to the
+/// renamed agents meanwhile.
+pub async fn rename_host(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Form(form): Form<RenameHostForm>,
+) -> UiResult<Response> {
+    use crate::service::hosts::HostError;
+    let id: TokenId = id
+        .parse()
+        .map_err(|_| UiError::NotFound("No such token."))?;
+    let live = state
+        .auth
+        .list()
+        .await
+        .map_err(|e| UiError::Internal(e.to_string()))?
+        .into_iter()
+        .any(|t| t.id == id && t.revoked_at.is_none());
+    if !live {
+        return Err(UiError::NotFound("No such token."));
+    }
+    match state.hosts.rename(id, &form.host).await {
+        Ok(_) => Ok(see_other(&format!("/ui/tokens#token-{id}"))),
+        Err(HostError::Taken(why)) => Err(UiError::Conflict(capitalise(&why))),
+        Err(HostError::Invalid(why)) => Err(UiError::Invalid(capitalise(&why))),
+        Err(HostError::Store(e)) => Err(e.into()),
+    }
+}
+
 pub async fn revoke_token(
     State(state): State<AppState>,
     Path(id): Path<String>,

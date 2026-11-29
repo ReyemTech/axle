@@ -37,7 +37,7 @@ use tokio::sync::Mutex;
 
 use self::project::{Env, detect};
 use self::session_file::{SessionFile, SessionInfo};
-use crate::client::{AxlDir, read_token, resolve_server_url};
+use crate::client::{AxlDir, read_token, resolve_host, resolve_server_url};
 use crate::domain::{SessionId, WakeChannel};
 use crate::mcp::{
     AxleMcp, FOLDER_HEADER, HARNESS_HEADER, HOST_HEADER, INSTRUCTIONS, PROJECT_HEADER,
@@ -84,7 +84,10 @@ impl Config {
         if harness_label != harness {
             eprintln!("axl: harness name {harness:?} used as {harness_label:?}");
         }
-        let host = sanitize_label(&short_hostname());
+        // One resolver for the machine name: AXL_HOST, then ~/.axl/config.toml, then the
+        // system host name. Read once: a rename takes effect when the harness restarts.
+        let home_dir = env.get("HOME").map(|h| AxlDir::new(Path::new(h)));
+        let (host, _) = resolve_host(env.get("AXL_HOST"), home_dir.as_ref());
         let detected = detect(cwd, env, &host);
         Self {
             session_id: SessionId::new(),
@@ -167,6 +170,60 @@ pub fn short_hostname() -> String {
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     let name = String::from_utf8_lossy(&buf[..end]);
     name.split('.').next().unwrap_or_default().to_string()
+}
+
+/// The name `axl install` and `axl login` suggest for a machine that has none yet: on macOS
+/// the Bonjour name (`scutil --get LocalHostName`, for example `MacMini`), since
+/// `gethostname` there is often just `Mac` on every Mac; elsewhere, or when that fails, the
+/// short host name. Sanitized to the identity charset.
+pub fn default_hostname() -> String {
+    if cfg!(target_os = "macos")
+        && let Some(name) = scutil_local_host_name()
+    {
+        return sanitize_label(&name);
+    }
+    sanitize_label(&short_hostname())
+}
+
+fn scutil_local_host_name() -> Option<String> {
+    let out = std::process::Command::new("/usr/sbin/scutil")
+        .args(["--get", "LocalHostName"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+/// Whether `host` is a name many machines share (`Mac`, `MacBook-Pro`, `localhost`, …), so
+/// two of them would become one agent. `axl status` suggests a rename for these.
+pub fn is_generic_host(host: &str) -> bool {
+    const GENERIC: [&str; 13] = [
+        "mac",
+        "imac",
+        "macbook",
+        "macbook-air",
+        "macbook-pro",
+        "mac-mini",
+        "mac-pro",
+        "mac-studio",
+        "localhost",
+        "unknown",
+        "ubuntu",
+        "debian",
+        "raspberrypi",
+    ];
+    let h = host.trim().to_ascii_lowercase();
+    // `MacBook-Pro-2` and friends are what macOS makes of a clash: still generic.
+    let base = h
+        .rsplit_once('-')
+        .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(h.as_str(), |(b, _)| b);
+    GENERIC.contains(&base)
 }
 
 // ---------------------------------------------------------------- the proxy

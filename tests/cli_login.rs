@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axle::bridge::short_hostname;
+use axle::bridge::default_hostname;
 use axle::cli::{LoginArgs, LoginHooks, login, login_with, logout};
 use axle::client::{Api, AxlDir, ClientConfig, load_config, save_config, write_token};
 use axle::clock::SystemClock;
@@ -81,6 +81,7 @@ fn args(url: &str) -> LoginArgs {
         code: None,
         no_browser: true,
         force: false,
+        ..LoginArgs::default()
     }
 }
 
@@ -105,9 +106,17 @@ async fn login_with_code_writes_token_and_config() {
     )
     .await
     .unwrap();
-    let host = short_hostname();
+    // A fresh machine gets the better default name, saved for the bridge and the CLI.
+    let host = default_hostname();
     assert_eq!(outcome.server_url, srv.base);
     assert_eq!(outcome.host, host);
+    assert_eq!(
+        load_config(&AxlDir::new(home.path()))
+            .unwrap()
+            .host
+            .as_deref(),
+        Some(host.as_str())
+    );
     let out = text(&out);
     assert!(
         out.contains(&format!("Connected to {} as {host}", srv.base)),

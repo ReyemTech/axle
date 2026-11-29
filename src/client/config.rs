@@ -22,6 +22,9 @@ pub enum ClientError {
     /// A problem on this machine or with what the user asked for, not the server's doing.
     #[error("{0}")]
     Usage(String),
+    /// The server refused the machine name: another machine already uses it.
+    #[error("{0}")]
+    HostTaken(String),
 }
 
 /// The `~/.axl` directory and the files in it.
@@ -100,6 +103,11 @@ impl UsageConfig {
 pub struct ClientConfig {
     pub server_url: Option<String>,
     pub port: Option<u16>,
+    /// This machine's name, the host part of every agent label. Written by `axl install`,
+    /// `axl login` and `axl host rename`; absent on installs from before machine names,
+    /// which keep the system host name (see [`resolve_host`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<UsageConfig>,
 }
@@ -171,6 +179,62 @@ pub fn resolve_server_url_with_warning(
         })
         .unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
     (url.trim_end_matches('/').to_string(), warning)
+}
+
+/// Where this machine's name came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostSource {
+    /// `AXL_HOST`.
+    Env,
+    /// `host` in `~/.axl/config.toml`.
+    Config,
+    /// Neither: the system host name up to the first `.` (what every install used before
+    /// machine names, so an upgrade never changes an agent's identity on its own).
+    System,
+}
+
+impl HostSource {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Env => "AXL_HOST",
+            Self::Config => "~/.axl/config.toml",
+            Self::System => "system host name",
+        }
+    }
+}
+
+/// This machine's name, sanitized to the identity charset: `AXL_HOST` (when not blank),
+/// then `config.toml`'s `host`, then the system host name up to the first `.`. The bridge,
+/// the hook and every CLI command use this one resolver. An unreadable config falls through
+/// to the system name (the bridge must start regardless).
+pub fn resolve_host(env_host: Option<&str>, dir: Option<&AxlDir>) -> (String, HostSource) {
+    let non_blank = |s: &str| {
+        let s = s.trim();
+        (!s.is_empty()).then(|| s.to_string())
+    };
+    if let Some(h) = env_host.and_then(non_blank) {
+        return (crate::bridge::sanitize_label(&h), HostSource::Env);
+    }
+    if let Some(h) = dir
+        .and_then(|d| load_config(d).ok())
+        .and_then(|c| c.host)
+        .as_deref()
+        .and_then(non_blank)
+    {
+        return (crate::bridge::sanitize_label(&h), HostSource::Config);
+    }
+    (
+        crate::bridge::sanitize_label(&crate::bridge::short_hostname()),
+        HostSource::System,
+    )
+}
+
+/// [`resolve_host`] for this process: `AXL_HOST` and `$HOME/.axl`. Without `HOME`, only
+/// `AXL_HOST` and the system name.
+pub fn host_from_process() -> String {
+    let env_host = std::env::var("AXL_HOST").ok();
+    let dir = std::env::var_os("HOME").map(|h| AxlDir::new(Path::new(&h)));
+    resolve_host(env_host.as_deref(), dir.as_ref()).0
 }
 
 /// `AXL_TOKEN` (when not blank), then `~/.axl/token`.

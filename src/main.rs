@@ -66,6 +66,12 @@ enum Command {
         /// Switch to a different server than the one this machine is connected to
         #[arg(long)]
         force: bool,
+        /// Name this machine (the host part of its agents' labels) instead of asking
+        #[arg(long, value_name = "NAME")]
+        host: Option<String>,
+        /// Ask nothing: take the suggested machine name
+        #[arg(long)]
+        yes: bool,
     },
     /// Set up this machine: connect to a server (or run one locally), then configure every
     /// detected harness (Claude Code, Codex, OpenCode)
@@ -94,6 +100,9 @@ enum Command {
         /// Port for the local service (implies --local)
         #[arg(long, value_name = "PORT", conflicts_with = "server")]
         port: Option<u16>,
+        /// Name this machine (the host part of its agents' labels) instead of asking
+        #[arg(long, value_name = "NAME")]
+        host: Option<String>,
     },
     /// Undo `axl install`: remove what it added to each harness (optionally also the local
     /// service and this machine's token)
@@ -126,6 +135,11 @@ enum Command {
     Status,
     /// Run database migrations (needs DATABASE_URL)
     Migrate,
+    /// This machine's name: the host part of every agent label
+    Host {
+        #[command(subcommand)]
+        command: HostCommand,
+    },
     /// Manage this folder's project
     Project {
         #[command(subcommand)]
@@ -172,6 +186,21 @@ enum UsageCommand {
         /// Only records that have no price yet
         #[arg(long)]
         unpriced: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum HostCommand {
+    /// Print this machine's name and where it comes from
+    Show,
+    /// Rename this machine: its agents move to the new name with their history (the owner
+    /// approves in the browser, or set AXL_ADMIN_SECRET); restart the harnesses afterwards
+    Rename {
+        /// The new name: letters, digits and . _ : @ - (at most 64)
+        name: String,
+        /// Print the owner-approval URL instead of opening a browser
+        #[arg(long)]
+        no_browser: bool,
     },
 }
 
@@ -261,12 +290,16 @@ async fn main() -> ExitCode {
             code,
             no_browser,
             force,
+            host,
+            yes,
         } => {
             login(axle::cli::LoginArgs {
                 url: url.or(url_flag),
                 code,
                 no_browser,
                 force,
+                host,
+                yes,
             })
             .await
         }
@@ -279,6 +312,7 @@ async fn main() -> ExitCode {
             yes,
             force,
             port,
+            host,
         } => {
             return install(axle::cli::InstallArgs {
                 server,
@@ -289,6 +323,7 @@ async fn main() -> ExitCode {
                 yes,
                 force,
                 port,
+                host,
             })
             .await;
         }
@@ -312,6 +347,7 @@ async fn main() -> ExitCode {
         Command::Migrate => migrate().await,
         Command::Token { command } => token(command).await,
         Command::Project { command } => project(command),
+        Command::Host { command } => host(command).await,
         Command::Usage { command } => usage(command).await,
         Command::Move {
             from,
@@ -487,8 +523,43 @@ fn home_dir() -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
 }
 
 async fn login(args: axle::cli::LoginArgs) -> CliResult {
-    axle::cli::login(&home_dir()?, args, &mut std::io::stdout()).await?;
+    use std::io::IsTerminal;
+    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let prompt: Option<&dyn axle::cli::install::Prompt> =
+        interactive.then_some(&axle::cli::TerminalPrompt);
+    axle::cli::login::login_with_prompt(
+        &home_dir()?,
+        args,
+        &mut std::io::stdout(),
+        axle::cli::LoginHooks::default(),
+        prompt,
+    )
+    .await?;
     Ok(())
+}
+
+async fn host(command: HostCommand) -> CliResult {
+    let home = home_dir()?;
+    match command {
+        HostCommand::Show => {
+            let dir = axle::client::AxlDir::new(&home);
+            let env_host = std::env::var("AXL_HOST").ok();
+            let (name, source) = axle::client::resolve_host(env_host.as_deref(), Some(&dir));
+            println!("{name} ({})", source.describe());
+            Ok(())
+        }
+        HostCommand::Rename { name, no_browser } => {
+            let mut stdout = std::io::stdout();
+            let mut env = axle::cli::host::HostEnv {
+                home,
+                out: &mut stdout,
+                hooks: &axle::cli::host::SystemHostHooks,
+            };
+            axle::cli::host::rename(&mut env, axle::cli::host::RenameArgs { name, no_browser })
+                .await?;
+            Ok(())
+        }
+    }
 }
 
 async fn install(args: axle::cli::InstallArgs) -> ExitCode {
@@ -565,6 +636,7 @@ async fn move_data(args: axle::cli::move_cmd::MoveArgs) -> ExitCode {
                 yes: true,
                 force: true,
                 port: None,
+                host: None,
             })
             .await
         }
@@ -665,7 +737,7 @@ fn project(command: ProjectCommand) -> CliResult {
     let ProjectCommand::Pin { key, show } = command;
     let cwd = std::env::current_dir()?;
     if show {
-        let host = axle::bridge::sanitize_label(&axle::bridge::short_hostname());
+        let host = axle::client::host_from_process();
         println!("{}", describe(&cwd, &Env::from_process(), &host));
         return Ok(());
     }

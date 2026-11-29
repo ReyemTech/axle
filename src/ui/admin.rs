@@ -169,6 +169,15 @@ pub struct TokenRow {
     pub created: Stamp,
     pub last_used: Option<Stamp>,
     pub revoked: Option<Stamp>,
+    /// The host names this token's sessions reported lately, newest first.
+    pub hosts: Vec<HostCell>,
+    /// One sentence per host another token reports too.
+    pub clashes: Vec<String>,
+}
+
+pub struct HostCell {
+    pub name: String,
+    pub seen: Stamp,
 }
 
 #[derive(Template)]
@@ -204,18 +213,55 @@ pub(super) async fn tokens_page(
     status: StatusCode,
 ) -> UiResult<Response> {
     let now = state.clock.now();
+    let mut machines = state
+        .hosts
+        .machines()
+        .await
+        .map_err(|e| UiError::Internal(e.to_string()))?;
     let mut tokens: Vec<TokenRow> = state
         .auth
         .list()
         .await
         .map_err(|e| UiError::Internal(e.to_string()))?
         .into_iter()
-        .map(|t| TokenRow {
-            id: t.id.to_string(),
-            label: t.label,
-            created: Stamp::new(now, t.created_at),
-            last_used: t.last_used_at.map(|u| Stamp::new(now, u)),
-            revoked: t.revoked_at.map(|r| Stamp::new(now, r)),
+        .map(|t| {
+            let m = machines.remove(&t.id);
+            let hosts = m
+                .as_ref()
+                .map(|m| {
+                    m.hosts
+                        .iter()
+                        .map(|(name, seen)| HostCell {
+                            name: name.clone(),
+                            seen: Stamp::new(now, *seen),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let clashes = m
+                .map(|m| {
+                    m.clashes
+                        .into_iter()
+                        .map(|(host, others)| {
+                            format!(
+                                "Another token ({}) also reports the host {host}. Both machines \
+                                 are one agent there, sharing its inbox and claims: rename one \
+                                 of them.",
+                                others.join(", ")
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            TokenRow {
+                id: t.id.to_string(),
+                label: t.label,
+                created: Stamp::new(now, t.created_at),
+                last_used: t.last_used_at.map(|u| Stamp::new(now, u)),
+                revoked: t.revoked_at.map(|r| Stamp::new(now, r)),
+                hosts,
+                clashes,
+            }
         })
         .collect();
     // Live tokens first, newest first within each group.

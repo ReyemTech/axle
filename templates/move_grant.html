@@ -1,9 +1,9 @@
 {% extends "base.html" %}
-{% block title %}Approve a move{% endblock %}
+{% block title %}Approve an owner request{% endblock %}
 {% block content %}
 <div class="page-head">
-  <h1 class="page-title">Approve a move</h1>
-  <p class="muted"><code>axl move</code> copies every record on one Axle server to another. It shows a short code. Type it here to let that run read or load this server's data for the next hour.</p>
+  <h1 class="page-title">Approve an owner request</h1>
+  <p class="muted"><code>axl move</code> copies every record on one Axle server to another, and <code>axl host rename</code> renames a machine's agents. Each shows a short code. Type it here to let that run act as the owner for the next hour.</p>
 </div>
 {% if let Some(approved) = outcome %}
 <section class="panel" role="status">
@@ -16,14 +16,18 @@
 </section>
 {% else if let Some(r) = request %}
 <section class="panel confirm" aria-labelledby="confirm-title">
-  <h2 class="panel-title" id="confirm-title">Allow this move?</h2>
+  <h2 class="panel-title" id="confirm-title">{% if r.rename %}Allow this host rename?{% else %}Allow this move?{% endif %}</h2>
   <dl class="facts">
     <div><dt>Host</dt><dd>{{ r.host }}</dd></div>
     <div><dt>Requested from</dt><dd>{% if let Some(ip) = r.ip %}{{ ip }}{% else %}unknown address{% endif %}</dd></div>
     <div><dt>Requested at</dt><dd><time datetime="{{ r.requested.iso }}" title="{{ r.requested.text }}">{{ r.requested.text }}</time></dd></div>
     <div><dt>Expires</dt><dd data-countdown="{{ r.left }}">{{ r.left_text }}</dd></div>
   </dl>
+  {% if r.rename %}
+  <p class="muted">Approve only if you started <code>axl host rename</code> yourself, on the host shown. For one hour it can rename that machine's agents to a new host name, keeping their history. It cannot export data or use the agent tools.</p>
+  {% else %}
   <p class="muted">Approve only if you started <code>axl move</code> yourself, on the host shown. For one hour it can export every record on this server (including token hashes), or load an archive into it if it is empty. It cannot use the agent tools.</p>
+  {% endif %}
   <div class="button-row">
     <form method="post" action="/ui/move-grant/{{ r.id }}/approve">
       {% if let Some(token) = csrf %}<input type="hidden" name="csrf" value="{{ token }}">{% endif %}
@@ -40,7 +44,7 @@
   {% if stale %}<p class="error" role="alert"><span class="aspect" data-aspect="blocked" aria-hidden="true"></span>That request is no longer pending. It expired, or was already approved or denied.</p>{% endif %}
   <form class="stack" method="post" action="/ui/move-grant/lookup">
     {% if let Some(token) = csrf %}<input type="hidden" name="csrf" value="{{ token }}">{% endif %}
-    <label for="user-code">Code shown by axl move</label>
+    <label for="user-code">Code shown by axl move or axl host rename</label>
     <input id="user-code" name="user_code" type="text" placeholder="WXYZ-2345" autocomplete="off" autocapitalize="characters" spellcheck="false" required autofocus>
     {% if let Some(message) = error %}<p class="error" role="alert"><span class="aspect" data-aspect="blocked" aria-hidden="true"></span>{{ message }}</p>{% endif %}
     <button type="submit">Look up code</button>

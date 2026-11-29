@@ -38,7 +38,17 @@
       <span class="token-state">{% if let Some(r) = t.revoked %}<span class="aspect" data-aspect="cancelled" aria-hidden="true"></span>revoked <time datetime="{{ r.iso }}" title="{{ r.text }}">{{ r.ago }}</time>{% else %}<span class="aspect" data-aspect="live" aria-hidden="true"></span>active{% endif %}</span>
       <span class="muted">last used {% if let Some(u) = t.last_used %}<time datetime="{{ u.iso }}" title="{{ u.text }}">{{ u.ago }}</time>{% else %}never{% endif %}</span>
       <span class="muted">created <time datetime="{{ t.created.iso }}" title="{{ t.created.text }}">{{ t.created.text }}</time></span>
+      {% if !t.hosts.is_empty() %}<span class="muted">host {% for h in t.hosts %}{% if !loop.first %}, {% endif %}<strong>{{ h.name }}</strong> (seen <time datetime="{{ h.seen.iso }}" title="{{ h.seen.text }}">{{ h.seen.ago }}</time>){% endfor %}</span>{% endif %}
     </div>
+    {% for c in t.clashes %}<p class="hint" role="alert"><span class="aspect" data-aspect="blocked" aria-hidden="true"></span><strong>Same host name:</strong> {{ c }}</p>{% endfor %}
+    {% if t.revoked.is_none() && !t.hosts.is_empty() %}{% if let Some(token) = csrf %}
+    <form class="inline-form" method="post" action="/ui/tokens/{{ t.id }}/rename-host">
+      <input type="hidden" name="csrf" value="{{ token }}">
+      <label for="rename-{{ t.id }}">New host name</label>
+      <input id="rename-{{ t.id }}" name="host" type="text" maxlength="64" placeholder="office-mac" autocomplete="off" required>
+      <button type="submit">Rename host</button>
+    </form>
+    {% endif %}{% endif %}
     {% if t.revoked.is_none() %}{% if let Some(token) = csrf %}
     <form method="post" action="/ui/tokens/{{ t.id }}/revoke" data-confirm="Revoke {{ t.label }}? Agents using it stop working at once.">
       <input type="hidden" name="csrf" value="{{ token }}">

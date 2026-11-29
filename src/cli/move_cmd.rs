@@ -22,7 +22,6 @@ use serde_json::{Value, json};
 
 use super::install::Prompt;
 use super::login::normalise_url;
-use crate::bridge::short_hostname;
 use crate::client::{AxlDir, ClientError, load_config, save_config};
 use crate::daemon::DEFAULT_PORT;
 
@@ -299,7 +298,7 @@ async fn obtain_credential(
             admin
                 .quick
                 .post(admin.url("/v1/admin/grant/start"))
-                .json(&json!({ "host": short_hostname() })),
+                .json(&json!({ "host": crate::client::host_from_process() })),
         )
         .await?;
     let status = res.status();

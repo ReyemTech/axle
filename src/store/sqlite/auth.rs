@@ -28,6 +28,7 @@ fn token_from(row: &SqliteRow) -> StoreResult<TokenInfo> {
         created_at: ts::dec(row.try_get("created_at")?)?,
         last_used_at: last_used.map(ts::dec).transpose()?,
         revoked_at: revoked.map(ts::dec).transpose()?,
+        replaced_by: opt_uuid(row, "replaced_by")?,
     })
 }
 
@@ -150,7 +151,7 @@ impl SqliteStore {
 
     pub(super) async fn list_tokens(&self) -> StoreResult<Vec<TokenInfo>> {
         sqlx::query(
-            "SELECT id, label, created_at, last_used_at, revoked_at FROM tokens
+            "SELECT id, label, created_at, last_used_at, revoked_at, replaced_by FROM tokens
              ORDER BY created_at, id",
         )
         .fetch_all(&self.pool)

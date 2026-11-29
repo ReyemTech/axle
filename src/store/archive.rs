@@ -110,10 +110,14 @@ pub const TABLES: &[TableSpec] = &[
         "id" => Uuid, "key" => Text, "project_id" => Uuid, "local_host" => Text,
         "local_folder" => Text, "created_at" => Ts,
     ]),
-    export!("tokens", key: ["id"], order: "created_at, id", deferred: [], identity: None,
-        columns: [
+    export!("tokens", key: ["id"], order: "created_at, id", deferred: ["replaced_by"],
+        identity: None, columns: [
         "id" => Uuid, "label" => Text, "hash" => Text, "created_at" => Ts,
-        "last_used_at" => Ts, "revoked_at" => Ts,
+        "last_used_at" => Ts, "revoked_at" => Ts, "replaced_by" => Uuid,
+    ]),
+    export!("host_aliases", key: ["token_id", "host"], order: "token_id, host", deferred: [],
+        identity: None, columns: [
+        "token_id" => Uuid, "host" => Text, "to_host" => Text, "created_at" => Ts,
     ]),
     export!("agents", key: ["id"], order: "created_at, id", deferred: ["merged_into"],
         identity: None, columns: [

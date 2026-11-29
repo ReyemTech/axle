@@ -131,10 +131,21 @@ Changing prices does not change the cost of records already stored.
 | `AXL_TOKEN` | read from `~/.axl/token` | The agent's bearer token. Prefer the file (mode 0600), so the token is not in the harness's environment or config. |
 | `AXL_SERVER_URL` | `http://127.0.0.1:7420` | The server's base URL. Used by the bridge; hooks use the URL the bridge recorded in its session file. |
 | `AXL_PROJECT` | from `.axl` or git `origin` | Pin the session's project key. See [projects and identity](concepts.md#projects-and-identity). |
+| `AXL_HOST` | `host` in `~/.axl/config.toml`, else the system host name | This machine's name, the host part of every agent label. Read by the bridge and every `axl` command. See [machine names](cli.md#machine-names). |
 
-`axl login` and `axl install` write `~/.axl/config.toml` (`server_url`, `port`) and
-`~/.axl/token`; see the [CLI reference](cli.md#files-on-the-client). `AXL_SERVER_URL` and
-`AXL_TOKEN` win over both files.
+`axl login` and `axl install` write `~/.axl/config.toml` (`server_url`, `port`, `host`) and
+`~/.axl/token`; see the [CLI reference](cli.md#files-on-the-client). `AXL_SERVER_URL`,
+`AXL_TOKEN` and `AXL_HOST` win over both files.
+
+```toml
+# ~/.axl/config.toml
+server_url = "https://axle.example.com"
+host = "MacMini"   # this machine's name; change it with `axl host rename <name>`
+```
+
+A config without `host` (an install from before machine names) keeps using the system host
+name up to the first `.`, so upgrading never changes an agent's identity. The bridge reads
+the name when it starts: after a rename, restart the harnesses.
 
 The bridge reads `~/.axl/token` again on each retry, so a token written after the harness
 started is picked up within 30 seconds.

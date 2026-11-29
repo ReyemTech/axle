@@ -18,6 +18,7 @@ mod auth;
 mod delegations;
 mod delivery;
 mod github;
+mod hosts;
 mod links;
 mod messages;
 mod projects;
@@ -31,6 +32,7 @@ pub use auth::*;
 pub use delegations::*;
 pub use delivery::*;
 pub use github::*;
+pub use hosts::*;
 pub use links::*;
 pub use messages::*;
 pub use projects::*;
@@ -406,6 +408,33 @@ pub trait Store: Send + Sync {
     /// is `p`; `None`: every session.
     async fn list_sessions(&self, project: Option<ProjectId>)
     -> StoreResult<Vec<(Agent, Session)>>;
+
+    // ---- hosts ----
+
+    /// Which live token reports which host name: per `(host, token)`, the newest heartbeat
+    /// of that token's sessions on live agents with that host, for sessions heard from since
+    /// `since`; plus every name a token's agents were renamed away from (`renamed_from`,
+    /// whenever), since the old label still resolves to them. Revoked tokens are left out.
+    async fn host_uses(&self, since: OffsetDateTime) -> StoreResult<Vec<HostUse>>;
+    /// Renames the machine `token` to host `to`: every live agent with a session of `token`
+    /// and another host is folded into the agent `(project, to, harness)` (created, or
+    /// revived when renaming back), with `merged_into`, so history is kept and the old label
+    /// resolves. An agent another live token also uses (overlapping sessions) is not
+    /// folded; only `token`'s sessions and the claims they hold move. A local project of
+    /// the old host follows its agents to `to`. One transaction; the caller checks that no
+    /// other machine uses `to`.
+    async fn rename_host(
+        &self,
+        token: TokenId,
+        to: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<HostRename>;
+    /// The host a rename moved machine `token`'s `host` to, if any: a bridge started before
+    /// the rename still sends the old name.
+    async fn host_alias(&self, token: TokenId, host: &str) -> StoreResult<Option<String>>;
+    /// Records that the token with hash `new_hash` replaced `old` on the same machine (a
+    /// re-login that presented `old`). Only the first replacement is kept.
+    async fn replace_token(&self, old: TokenId, new_hash: &str) -> StoreResult<()>;
 
     // ---- tasks ----
 

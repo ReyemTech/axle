@@ -1,0 +1,974 @@
+//! Machine names (docs/superpowers/specs/2026-11-29-machine-names-design.md): which token
+//! reports which host, the clash check, and renaming a machine's agents with the fold.
+
+#[macro_use]
+mod common;
+
+use std::sync::Arc;
+
+use axle::clock::{Clock, TestClock};
+use axle::domain::{Actor, Address, Importance, SessionId, TaskStatus, TokenId};
+use axle::service::hosts::{HostError, HostService};
+use axle::service::identity::{IdentityInput, IdentityService, Resolved};
+use axle::service::messages::{InboxFilter, MessageService, NewMessage};
+use axle::service::tasks::{Caller, ClaimOutcome, NewTask, TaskService};
+use axle::store::{DelegationDispatch, DelegationQuery, HOST_RECENT, Store, host_taken_by};
+use time::Duration;
+use time::macros::datetime;
+
+const KEY: &str = "github.com/acme/web";
+const FOLDER: &str = "0123456789abcdef";
+
+struct Env {
+    store: Arc<dyn Store>,
+    clock: Arc<TestClock>,
+    msgs: MessageService,
+    tasks: TaskService,
+    hosts: HostService,
+}
+
+impl Env {
+    /// A subagent dispatch recorded by `by`'s session; the delegation's id.
+    async fn delegate(&self, by: &Resolved, call: &str) -> axle::domain::DelegationId {
+        self.store
+            .record_delegation(&DelegationDispatch {
+                session: by.session.id,
+                agent: by.agent.id,
+                project: by.project.as_ref().map(|p| p.id),
+                call_id: Some(call),
+                description: "review",
+                brief: "review the store",
+                model: None,
+                subagent_type: None,
+                isolation: None,
+                task_hints: &[],
+                launch: None,
+                now: self.clock.now(),
+            })
+            .await
+            .unwrap()
+            .id
+    }
+
+    async fn delegations_of(
+        &self,
+        agent: axle::domain::AgentId,
+    ) -> Vec<axle::domain::DelegationId> {
+        self.store
+            .list_delegations(
+                &DelegationQuery {
+                    agent: Some(agent),
+                    ..DelegationQuery::default()
+                },
+                self.clock.now(),
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|d| d.id)
+            .collect()
+    }
+
+    async fn new(store: Arc<dyn Store>) -> Self {
+        let clock = Arc::new(TestClock::new(datetime!(2026-11-29 9:00 UTC)));
+        Self {
+            msgs: MessageService::new(store.clone(), clock.clone()),
+            tasks: TaskService::new(
+                store.clone(),
+                clock.clone(),
+                Duration::minutes(15),
+                Duration::hours(2),
+                Duration::seconds(90),
+            ),
+            hosts: HostService::new(store.clone(), clock.clone()),
+            store,
+            clock,
+        }
+    }
+
+    async fn session(&self, token: TokenId, key: &str, host: &str, harness: &str) -> Resolved {
+        self.session_in(token, key, None, host, harness).await
+    }
+
+    async fn session_in(
+        &self,
+        token: TokenId,
+        key: &str,
+        folder: Option<&str>,
+        host: &str,
+        harness: &str,
+    ) -> Resolved {
+        self.call(token, key, folder, host, harness, SessionId::new())
+            .await
+            .unwrap()
+    }
+
+    /// One tool call of session `session` (what the bridge sends every time).
+    async fn call(
+        &self,
+        token: TokenId,
+        key: &str,
+        folder: Option<&str>,
+        host: &str,
+        harness: &str,
+        session: SessionId,
+    ) -> Result<Resolved, axle::service::identity::IdentityError> {
+        IdentityService::resolve(
+            &*self.store,
+            &*self.clock,
+            IdentityInput {
+                project_key: Some(key.into()),
+                folder: folder.map(str::to_string),
+                host: host.into(),
+                harness: harness.into(),
+                session,
+                token,
+            },
+        )
+        .await
+    }
+
+    async fn broadcast(&self, from: &Resolved, body: &str) {
+        self.clock.advance(Duration::seconds(1));
+        self.msgs
+            .send(
+                &Actor::Agent(from.agent.id, from.session.id),
+                NewMessage {
+                    to: Address::Project(from.agent.project_id.unwrap()),
+                    subject: Some("note".into()),
+                    body: body.into(),
+                    importance: Importance::Normal,
+                    reply_to: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn inbox_bodies(&self, r: &Resolved) -> Vec<String> {
+        self.msgs
+            .inbox(r, InboxFilter::default())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|i| i.message.body)
+            .collect()
+    }
+}
+
+store_matrix!(
+    host_uses_reports_each_token_and_skips_revoked,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store).await;
+        let a = common::token(&*env.store).await;
+        let b = common::token(&*env.store).await;
+        env.session(a, KEY, "Mac", "claude-code").await;
+        env.session(b, KEY, "Mac", "codex").await;
+        let since = env.clock.now() - HOST_RECENT;
+        let uses = env.store.host_uses(since).await.unwrap();
+        let mac: Vec<TokenId> = uses
+            .iter()
+            .filter(|u| u.host == "Mac")
+            .map(|u| u.token)
+            .collect();
+        assert_eq!(mac.len(), 2, "{uses:?}");
+        assert!(mac.contains(&a) && mac.contains(&b));
+        assert_eq!(host_taken_by(&uses, "Mac", Some(a), since).len(), 1);
+        assert!(host_taken_by(&uses, "MacMini", Some(a), since).is_empty());
+
+        // The clash check: `a` re-logging in is fine only once `b` is out of the picture.
+        assert!(matches!(
+            env.hosts.check("Mac", Some(a)).await,
+            Err(HostError::Taken(_))
+        ));
+        env.store.revoke_token(b, env.clock.now()).await.unwrap();
+        env.hosts.check("Mac", Some(a)).await.unwrap();
+        // A new machine (no token yet) still collides with `a`.
+        assert!(env.hosts.check("Mac", None).await.is_err());
+
+        // Old sessions stop counting.
+        env.clock.advance(HOST_RECENT + Duration::minutes(1));
+        env.hosts.check("Mac", None).await.unwrap();
+    }
+);
+
+store_matrix!(rename_folds_agents_and_keeps_history, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store).await;
+    let mine = common::token(&*env.store).await;
+    let other = common::token(&*env.store).await;
+    let a = env.session(mine, KEY, "Mac", "claude-code").await;
+    let peer = env.session(other, KEY, "build-01", "codex").await;
+    let task = env
+        .tasks
+        .create(
+            Caller::Agent(&a),
+            NewTask {
+                project_id: a.agent.project_id.unwrap(),
+                title: "mine".into(),
+                body: "body".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        env.tasks.claim(&a, task.id).await.unwrap(),
+        ClaimOutcome::Claimed(_)
+    ));
+    env.broadcast(&peer, "unread before the rename").await;
+
+    let (name, done) = env.hosts.rename(mine, " MacMini ").await.unwrap();
+    assert_eq!(name, "MacMini");
+    assert_eq!(done.agents.len(), 1);
+    let moved = &done.agents[0];
+    assert_eq!(moved.from, a.agent.id);
+    assert!(!moved.shared);
+
+    // The old id resolves to the new agent; the new one carries the new host.
+    let now = env.store.get_agent(a.agent.id).await.unwrap().unwrap();
+    assert_eq!(now.id, moved.to);
+    assert_eq!(now.host, "MacMini");
+    assert_eq!(now.harness, "claude-code");
+    // The running session and the claim followed.
+    let s = env.store.get_session(a.session.id).await.unwrap().unwrap();
+    assert_eq!(s.agent_id, moved.to);
+    let t = env.store.get_task(task.id).await.unwrap().unwrap();
+    assert_eq!(t.status, TaskStatus::Claimed);
+    assert_eq!(t.owner_agent_id, Some(moved.to));
+
+    // The next session under the new name is the same agent, with the unread mail.
+    let b = env.session(mine, KEY, "MacMini", "claude-code").await;
+    assert_eq!(b.agent.id, moved.to);
+    assert_eq!(env.inbox_bodies(&b).await, vec!["unread before the rename"]);
+    // A bridge still on the old name lands on the new agent too.
+    let late = env.session(mine, KEY, "Mac", "claude-code").await;
+    assert_eq!(late.session.agent_id, moved.to);
+    // The machine now reports the new name, and the old one stays reserved for it.
+    let since = env.clock.now() - HOST_RECENT;
+    let uses = env.store.host_uses(since).await.unwrap();
+    assert!(
+        uses.iter()
+            .any(|u| u.host == "Mac" && u.token == mine && u.renamed_from),
+        "{uses:?}"
+    );
+    assert!(
+        env.hosts.check("Mac", Some(other)).await.is_err(),
+        "another machine took a renamed-away name"
+    );
+    // The peer was not touched.
+    let p = env.store.get_agent(peer.agent.id).await.unwrap().unwrap();
+    assert_eq!(p.host, "build-01");
+    assert_eq!(p.id, peer.agent.id);
+});
+
+store_matrix!(rename_back_revives_the_old_agent, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store).await;
+    let mine = common::token(&*env.store).await;
+    let a = env.session(mine, KEY, "Mac", "claude-code").await;
+    let (_, first) = env.hosts.rename(mine, "MacMini").await.unwrap();
+    let mini = first.agents[0].to;
+    let (_, back) = env.hosts.rename(mine, "Mac").await.unwrap();
+    assert_eq!(back.agents.len(), 1);
+    assert_eq!(back.agents[0].from, mini);
+    assert_eq!(back.agents[0].to, a.agent.id, "the original row came back");
+    assert_eq!(
+        env.store.get_agent(mini).await.unwrap().unwrap().id,
+        a.agent.id
+    );
+    let again = env.session(mine, KEY, "Mac", "claude-code").await;
+    assert_eq!(again.agent.id, a.agent.id);
+    // Renaming to the current name is a no-op.
+    let (_, none) = env.hosts.rename(mine, "Mac").await.unwrap();
+    assert!(none.agents.is_empty());
+});
+
+store_matrix!(rename_to_a_name_in_use_is_refused, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store).await;
+    let mine = common::token(&*env.store).await;
+    let other = common::token(&*env.store).await;
+    let a = env.session(mine, KEY, "Mac", "claude-code").await;
+    env.session(other, KEY, "MacMini", "claude-code").await;
+    assert!(matches!(
+        env.hosts.rename(mine, "MacMini").await,
+        Err(HostError::Taken(_))
+    ));
+    assert!(matches!(
+        env.hosts.rename(mine, "  ").await,
+        Err(HostError::Invalid(_))
+    ));
+    // Nothing moved.
+    let now = env.store.get_agent(a.agent.id).await.unwrap().unwrap();
+    assert_eq!(now.host, "Mac");
+});
+
+store_matrix!(
+    shared_agent_moves_only_this_machines_sessions,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store).await;
+        let first = common::token(&*env.store).await;
+        let second = common::token(&*env.store).await;
+        // Two Macs both called "Mac": one agent, sessions from two tokens at once.
+        let a = env.session(first, KEY, "Mac", "claude-code").await;
+        env.clock.advance(Duration::seconds(5));
+        let b = env.session(second, KEY, "Mac", "claude-code").await;
+        assert_eq!(a.agent.id, b.agent.id);
+        env.clock.advance(Duration::seconds(5));
+        env.store
+            .touch_heartbeat(a.session.id, env.clock.now())
+            .await
+            .unwrap();
+
+        // Renaming the second Mac: the first keeps "Mac" and its history.
+        env.store
+            .rename_host(second, "MacMini", env.clock.now())
+            .await
+            .map(|done| {
+                assert_eq!(done.agents.len(), 1);
+                assert!(done.agents[0].shared);
+            })
+            .unwrap();
+        let old = env.store.get_agent(a.agent.id).await.unwrap().unwrap();
+        assert_eq!(old.id, a.agent.id, "the shared agent was folded");
+        assert_eq!(old.host, "Mac");
+        let sa = env.store.get_session(a.session.id).await.unwrap().unwrap();
+        assert_eq!(sa.agent_id, a.agent.id);
+        let sb = env.store.get_session(b.session.id).await.unwrap().unwrap();
+        assert_ne!(sb.agent_id, a.agent.id);
+        let new = env.store.get_agent(sb.agent_id).await.unwrap().unwrap();
+        assert_eq!(new.host, "MacMini");
+
+        // The split machine's running bridge still sends "Mac": its next tool call keeps
+        // working, on the new agent, without a restart.
+        let next = env
+            .call(second, KEY, None, "Mac", "claude-code", b.session.id)
+            .await
+            .expect("the running session keeps working");
+        assert_eq!(next.agent.id, new.id);
+        assert_eq!(next.agent.host, "MacMini");
+        // A new session of that bridge lands there too; the other Mac is untouched.
+        let fresh = env.session(second, KEY, "Mac", "claude-code").await;
+        assert_eq!(fresh.agent.id, new.id);
+        let other = env
+            .call(first, KEY, None, "Mac", "claude-code", a.session.id)
+            .await
+            .unwrap();
+        assert_eq!(other.agent.id, a.agent.id);
+    }
+);
+
+store_matrix!(
+    local_project_with_an_unadopted_remote_survives_a_rename,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store).await;
+        let mine = common::token(&*env.store).await;
+        let local = env
+            .session_in(mine, "local/Mac/web", Some(FOLDER), "Mac", "claude-code")
+            .await;
+        let project = local.project.clone().unwrap();
+        // The folder gains a git remote, never adopted: its sessions stay on the local project.
+        let running = env
+            .session_in(mine, KEY, Some(FOLDER), "Mac", "claude-code")
+            .await;
+        assert_eq!(running.project.as_ref().unwrap().id, project.id);
+
+        let (_, done) = env.hosts.rename(mine, "MacMini").await.unwrap();
+        assert_eq!(done.local_projects, 1);
+        // The running bridge (old host, git key, same folder) keeps its project and agent.
+        let next = env
+            .call(
+                mine,
+                KEY,
+                Some(FOLDER),
+                "Mac",
+                "claude-code",
+                running.session.id,
+            )
+            .await
+            .expect("the running session keeps working");
+        assert_eq!(next.project.as_ref().unwrap().id, project.id);
+        assert_eq!(next.agent.id, done.agents[0].to);
+        // The folder alias alone (a token without the machine's alias) still finds it.
+        let found = env.store.find_local_project("Mac", FOLDER).await.unwrap();
+        assert_eq!(found.map(|p| p.id), Some(project.id));
+        // After the restart, the new name finds it too.
+        let after = env
+            .session_in(mine, KEY, Some(FOLDER), "MacMini", "claude-code")
+            .await;
+        assert_eq!(after.project.as_ref().unwrap().id, project.id);
+    }
+);
+
+store_matrix!(
+    a_renamed_away_name_stays_reserved_after_revoke,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store).await;
+        let mine = common::token(&*env.store).await;
+        let a = env.session(mine, KEY, "Mac", "claude-code").await;
+        env.hosts.rename(mine, "MacMini").await.unwrap();
+        env.store.revoke_token(mine, env.clock.now()).await.unwrap();
+        // Long after, with the renamed machine's token gone, "Mac" still leads to its agent.
+        env.clock.advance(HOST_RECENT + Duration::days(1));
+        let Err(HostError::Taken(why)) = env.hosts.check("Mac", None).await else {
+            panic!("a renamed-away name was released");
+        };
+        assert!(why.contains("renamed from Mac to MacMini"), "{why}");
+        assert_eq!(
+            env.store.get_agent(a.agent.id).await.unwrap().unwrap().host,
+            "MacMini"
+        );
+    }
+);
+
+store_matrix!(sequential_tokens_are_one_machine, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store).await;
+    let old = common::token(&*env.store).await;
+    let a = env.session(old, KEY, "Mac", "claude-code").await;
+    // A re-login later mints a new token; the old one is never used again.
+    env.clock.advance(Duration::hours(1));
+    let new = common::token(&*env.store).await;
+    env.session(new, KEY, "Mac", "claude-code").await;
+    let (_, done) = env.hosts.rename(new, "MacMini").await.unwrap();
+    assert_eq!(done.agents.len(), 1);
+    assert!(!done.agents[0].shared, "a re-login is not another machine");
+    let now = env.store.get_agent(a.agent.id).await.unwrap().unwrap();
+    assert_eq!(now.host, "MacMini");
+});
+
+store_matrix!(local_project_follows_its_machine, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store).await;
+    let mine = common::token(&*env.store).await;
+    let a = env
+        .session_in(mine, "local/Mac/web", Some(FOLDER), "Mac", "claude-code")
+        .await;
+    let project = a.project.clone().unwrap();
+    assert_eq!(project.local_host.as_deref(), Some("Mac"));
+    let (_, done) = env.hosts.rename(mine, "MacMini").await.unwrap();
+    assert_eq!(done.local_projects, 1);
+
+    // The renamed bridge sends the new host with the same folder: same project, same
+    // (folded) agent.
+    let b = env
+        .session_in(
+            mine,
+            "local/MacMini/web",
+            Some(FOLDER),
+            "MacMini",
+            "claude-code",
+        )
+        .await;
+    assert_eq!(b.project.as_ref().unwrap().id, project.id);
+    assert_eq!(b.agent.id, done.agents[0].to);
+    // A bridge still on the old name finds it too, through the alias.
+    let late = env
+        .session_in(mine, "local/Mac/web", Some(FOLDER), "Mac", "claude-code")
+        .await;
+    assert_eq!(late.project.as_ref().unwrap().id, project.id);
+    assert_eq!(late.session.agent_id, done.agents[0].to);
+});
+
+store_matrix!(
+    split_in_a_local_folder_keeps_running_sessions,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store).await;
+        let first = common::token(&*env.store).await;
+        let second = common::token(&*env.store).await;
+        // Two Macs called "Mac", the same folder path: one local project, one agent.
+        let a = env
+            .session_in(first, "local/Mac/web", Some(FOLDER), "Mac", "claude-code")
+            .await;
+        env.clock.advance(Duration::seconds(5));
+        let b = env
+            .session_in(second, "local/Mac/web", Some(FOLDER), "Mac", "claude-code")
+            .await;
+        // The second Mac also works in the folder after it gained an (unadopted) remote.
+        let b_git = env
+            .session_in(second, KEY, Some(FOLDER), "Mac", "claude-code")
+            .await;
+        let local = a.project.clone().unwrap();
+        assert_eq!(b.agent.id, a.agent.id);
+        assert_eq!(b_git.project.as_ref().unwrap().id, local.id);
+        env.clock.advance(Duration::seconds(5));
+        env.store
+            .touch_heartbeat(a.session.id, env.clock.now())
+            .await
+            .unwrap();
+
+        let (_, done) = env.hosts.rename(second, "MacMini").await.unwrap();
+        assert!(done.agents.iter().all(|r| r.shared), "{done:?}");
+        let new = done.agents[0].to;
+
+        // Both running sessions of the split machine keep working, on its new agent and
+        // the same local project.
+        for (session, key) in [(b.session.id, "local/Mac/web"), (b_git.session.id, KEY)] {
+            let next = env
+                .call(second, key, Some(FOLDER), "Mac", "claude-code", session)
+                .await
+                .expect("the running session keeps working");
+            assert_eq!(next.agent.id, new, "{key}");
+            assert_eq!(next.project.as_ref().unwrap().id, local.id, "{key}");
+        }
+        // After a restart the new name finds the same local project.
+        let fresh = env
+            .session_in(
+                second,
+                "local/MacMini/web",
+                Some(FOLDER),
+                "MacMini",
+                "claude-code",
+            )
+            .await;
+        assert_eq!(fresh.project.as_ref().unwrap().id, local.id);
+        assert_eq!(fresh.agent.id, new);
+        // The first Mac keeps the project and its agent.
+        let other = env
+            .call(
+                first,
+                "local/Mac/web",
+                Some(FOLDER),
+                "Mac",
+                "claude-code",
+                a.session.id,
+            )
+            .await
+            .unwrap();
+        assert_eq!(other.agent.id, a.agent.id);
+        assert_eq!(other.project.as_ref().unwrap().id, local.id);
+        assert_eq!(
+            env.store
+                .get_project(local.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .local_host
+                .as_deref(),
+            Some("Mac")
+        );
+    }
+);
+
+store_matrix!(
+    rename_after_a_relogin_moves_the_whole_machine,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store).await;
+        let old = common::token(&*env.store).await;
+        // Bridges on the old token, in two projects.
+        let web = env.session(old, KEY, "Mac", "claude-code").await;
+        let api = env
+            .session(old, "github.com/acme/api", "Mac", "codex")
+            .await;
+        // A re-login (it presented `old`), and a rename before any harness restarts.
+        let new = common::token(&*env.store).await;
+        env.store
+            .replace_token(old, &format!("test-hash-{new}"))
+            .await
+            .unwrap();
+        let (_, done) = env.hosts.rename(new, "MacMini").await.unwrap();
+        assert_eq!(done.agents.len(), 2, "{done:?}");
+        assert!(done.agents.iter().all(|r| !r.shared));
+        for r in [&web, &api] {
+            let now = env.store.get_agent(r.agent.id).await.unwrap().unwrap();
+            assert_eq!(now.host, "MacMini");
+            // The old token's running bridge keeps working under the old name.
+            let next = env
+                .call(
+                    old,
+                    &r.project.as_ref().unwrap().key,
+                    None,
+                    "Mac",
+                    &r.agent.harness,
+                    r.session.id,
+                )
+                .await
+                .expect("the old token's session keeps working");
+            assert_eq!(next.agent.id, now.id);
+        }
+    }
+);
+
+store_matrix!(
+    delegations_follow_the_rename,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store).await;
+        // A fold: every delegation of the agent moves.
+        let mine = common::token(&*env.store).await;
+        let a = env.session(mine, KEY, "Mac", "claude-code").await;
+        let d1 = env.delegate(&a, "c1").await;
+        let (_, done) = env.hosts.rename(mine, "MacMini").await.unwrap();
+        assert_eq!(env.delegations_of(done.agents[0].to).await, vec![d1]);
+
+        // A split: only the moved sessions' delegations move.
+        let first = common::token(&*env.store).await;
+        let second = common::token(&*env.store).await;
+        let x = env.session(first, KEY, "Mac", "codex").await;
+        env.clock.advance(Duration::seconds(5));
+        let y = env.session(second, KEY, "Mac", "codex").await;
+        let dx = env.delegate(&x, "cx").await;
+        let dy = env.delegate(&y, "cy").await;
+        env.clock.advance(Duration::seconds(5));
+        env.store
+            .touch_heartbeat(x.session.id, env.clock.now())
+            .await
+            .unwrap();
+        let (_, split) = env.hosts.rename(second, "build-02").await.unwrap();
+        assert!(split.agents[0].shared);
+        assert_eq!(env.delegations_of(split.agents[0].to).await, vec![dy]);
+        assert_eq!(env.delegations_of(x.agent.id).await, vec![dx]);
+    }
+);
+
+// ------------------------------------------------- chained renames, table-driven
+
+const WEB_FOLDER: &str = "1111111111111111";
+const API_FOLDER: &str = "2222222222222222";
+const APP_FOLDER: &str = "3333333333333333";
+
+/// Where a session works.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// A folder without a git remote.
+    LocalFolder,
+    /// A git project.
+    Git,
+    /// A local folder that later gained a git remote: adopted only by a `Step::Adopt`.
+    UnadoptedRemote,
+    /// A local folder whose remote was adopted after its first bridge started.
+    Adopted,
+}
+
+const PLACES: [Place; 4] = [
+    Place::LocalFolder,
+    Place::Git,
+    Place::UnadoptedRemote,
+    Place::Adopted,
+];
+
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    Rename(&'static str),
+    /// The owner adopts the `UnadoptedRemote` folder's git remote.
+    Adopt,
+}
+
+/// One running session: who it is, the headers its bridge keeps sending, and the place
+/// whose agent and project it must keep resolving to.
+struct Running {
+    token: TokenId,
+    place: Place,
+    key: String,
+    folder: Option<&'static str>,
+    header_host: String,
+    session: SessionId,
+}
+
+/// Names unique to one sequence (the store is shared across them).
+struct Names(String);
+
+impl Names {
+    fn host(&self, n: &str) -> String {
+        format!("{n}-{}", self.0)
+    }
+    fn git(&self, place: Place) -> String {
+        let repo = match place {
+            Place::Git => "web",
+            Place::UnadoptedRemote => "api",
+            _ => "app",
+        };
+        format!("github.com/acme/{repo}-{}", self.0)
+    }
+}
+
+impl Env {
+    /// The sessions a bridge on host `host` opens at `place` (one, or two for a folder that
+    /// gained a remote: its local-key session and its git-key one), all kept as running.
+    async fn open(
+        &self,
+        names: &Names,
+        token: TokenId,
+        place: Place,
+        host: &str,
+        adopted: bool,
+    ) -> Vec<(Resolved, Running)> {
+        let local = |dir: &str| format!("local/{host}/{dir}");
+        let headers: Vec<(String, Option<&'static str>)> = match place {
+            Place::LocalFolder => vec![(local("web"), Some(WEB_FOLDER))],
+            Place::Git => vec![(names.git(place), None)],
+            Place::UnadoptedRemote if adopted => vec![(names.git(place), Some(API_FOLDER))],
+            Place::UnadoptedRemote => vec![
+                (local("api"), Some(API_FOLDER)),
+                (names.git(place), Some(API_FOLDER)),
+            ],
+            // Once adopted, a new bridge sees the remote.
+            Place::Adopted => vec![(names.git(place), Some(APP_FOLDER))],
+        };
+        let mut out = Vec::new();
+        for (key, folder) in headers {
+            let r = self
+                .session_in(token, &key, folder, host, "claude-code")
+                .await;
+            let run = Running {
+                token,
+                place,
+                key,
+                folder,
+                header_host: host.to_string(),
+                session: r.session.id,
+            };
+            out.push((r, run));
+        }
+        out
+    }
+
+    /// The `Adopted` place before any rename: a bridge starts in a folder without a remote,
+    /// the folder gains one, and the owner adopts it while that bridge keeps running.
+    async fn adopted_place(
+        &self,
+        names: &Names,
+        tokens: &[TokenId],
+        host: &str,
+    ) -> Vec<(Resolved, Running)> {
+        let key = format!("local/{host}/app");
+        let mut out = Vec::new();
+        for token in tokens {
+            let r = self
+                .session_in(*token, &key, Some(APP_FOLDER), host, "claude-code")
+                .await;
+            let run = Running {
+                token: *token,
+                place: Place::Adopted,
+                key: key.clone(),
+                folder: Some(APP_FOLDER),
+                header_host: host.to_string(),
+                session: r.session.id,
+            };
+            out.push((r, run));
+        }
+        let local = out[0].0.project.as_ref().unwrap().id;
+        self.session_in(
+            tokens[0],
+            &names.git(Place::Adopted),
+            Some(APP_FOLDER),
+            host,
+            "claude-code",
+        )
+        .await;
+        IdentityService::adopt(&*self.store, &*self.clock, local)
+            .await
+            .unwrap();
+        out
+    }
+
+    /// The next tool call of `run`, with its bridge's original headers.
+    async fn again(&self, run: &Running) -> Resolved {
+        self.call(
+            run.token,
+            &run.key,
+            run.folder,
+            &run.header_host,
+            "claude-code",
+            run.session,
+        )
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "{:?} session started as {} ({}) stopped resolving: {e}",
+                run.place, run.header_host, run.key
+            )
+        })
+    }
+}
+
+/// A sequence from `A`; `shared` adds a second machine also called `A` that shares the
+/// first's agents, so the first rename is a split.
+struct Sequence {
+    name: &'static str,
+    steps: &'static [Step],
+    shared: bool,
+}
+
+const SEQUENCES: [Sequence; 6] = [
+    Sequence {
+        name: "abc",
+        steps: &[Step::Rename("B"), Step::Rename("C")],
+        shared: false,
+    },
+    Sequence {
+        name: "aba",
+        steps: &[Step::Rename("B"), Step::Rename("A")],
+        shared: false,
+    },
+    Sequence {
+        name: "abca",
+        steps: &[Step::Rename("B"), Step::Rename("C"), Step::Rename("A")],
+        shared: false,
+    },
+    Sequence {
+        name: "rename-adopt-rename",
+        steps: &[Step::Rename("B"), Step::Adopt, Step::Rename("C")],
+        shared: false,
+    },
+    Sequence {
+        name: "split-then-bc",
+        steps: &[Step::Rename("B"), Step::Rename("C")],
+        shared: true,
+    },
+    Sequence {
+        name: "split-adopt-c-d",
+        steps: &[
+            Step::Rename("B"),
+            Step::Adopt,
+            Step::Rename("C"),
+            Step::Rename("D"),
+        ],
+        shared: true,
+    },
+];
+
+store_matrix!(chained_renames_keep_every_running_session, |store: Arc<
+    dyn Store,
+>| async move {
+    for seq in &SEQUENCES {
+        let env = Env::new(store.clone()).await;
+        let names = Names(seq.name.to_string());
+        let a = names.host("A");
+        let machine = common::token(&*env.store).await;
+        let other = common::token(&*env.store).await;
+        let mut tokens = vec![machine];
+        if seq.shared {
+            tokens.push(other);
+        }
+        // Every place's project, and each machine's agent there.
+        let mut project: Vec<axle::domain::ProjectId> = Vec::new();
+        let mut running: Vec<Running> = Vec::new();
+        let mut others: Vec<(Running, axle::domain::AgentId)> = Vec::new();
+        let adopted = env.adopted_place(&names, &tokens, &a).await;
+        for place in PLACES {
+            let opened = if place == Place::Adopted {
+                // Re-resolve after the adoption to learn the project it moved to.
+                let mut v = Vec::new();
+                for (_, run) in &adopted {
+                    let now = env.again(run).await;
+                    v.push((
+                        now,
+                        Running {
+                            token: run.token,
+                            place: run.place,
+                            key: run.key.clone(),
+                            folder: run.folder,
+                            header_host: run.header_host.clone(),
+                            session: run.session,
+                        },
+                    ));
+                }
+                v
+            } else {
+                let mut v = env.open(&names, machine, place, &a, false).await;
+                if seq.shared {
+                    // The other machine's sessions start after (and overlap) these.
+                    env.clock.advance(Duration::seconds(5));
+                    v.extend(env.open(&names, other, place, &a, false).await);
+                }
+                v
+            };
+            project.push(opened[0].0.project.as_ref().unwrap().id);
+            for (r, run) in opened {
+                if run.token == machine {
+                    running.push(run);
+                } else {
+                    others.push((run, r.agent.id));
+                }
+            }
+        }
+        let mut adopted_remote = false;
+        let mut current = a.clone();
+        for (i, step) in seq.steps.iter().enumerate() {
+            env.clock.advance(Duration::minutes(1));
+            let ctx = format!("{} step {i} {step:?}", seq.name);
+            match step {
+                Step::Rename(n) => {
+                    current = names.host(n);
+                    env.hosts
+                        .rename(machine, &current)
+                        .await
+                        .unwrap_or_else(|e| panic!("{ctx}: {e}"));
+                }
+                Step::Adopt => {
+                    let k = PLACES
+                        .iter()
+                        .position(|p| *p == Place::UnadoptedRemote)
+                        .unwrap();
+                    let out = IdentityService::adopt(&*env.store, &*env.clock, project[k])
+                        .await
+                        .unwrap_or_else(|e| panic!("{ctx}: {e}"));
+                    let moved = match out {
+                        axle::domain::Adoption::Renamed(p) | axle::domain::Adoption::Merged(p) => {
+                            p.id
+                        }
+                    };
+                    project[k] = moved;
+                    adopted_remote = true;
+                }
+            }
+            for (k, place) in PLACES.into_iter().enumerate() {
+                // Fresh sessions under the current name...
+                let fresh = env
+                    .open(
+                        &names,
+                        machine,
+                        place,
+                        &current,
+                        adopted_remote || place == Place::Adopted,
+                    )
+                    .await;
+                let agent = fresh[0].0.agent.id;
+                for (r, _) in &fresh {
+                    assert_eq!(r.agent.host, current, "{ctx} {place:?} fresh");
+                    assert_eq!(r.agent.id, agent, "{ctx} {place:?} fresh");
+                    assert_eq!(
+                        r.project.as_ref().unwrap().id,
+                        project[k],
+                        "{ctx} {place:?} fresh"
+                    );
+                }
+                // ...and every earlier running session there land on its agent and project.
+                for old in running.iter().filter(|r| r.place == place) {
+                    let next = env.again(old).await;
+                    assert_eq!(
+                        next.agent.id, agent,
+                        "{ctx}: {place:?} started as {} ({})",
+                        old.header_host, old.key
+                    );
+                    assert_eq!(
+                        next.project.as_ref().unwrap().id,
+                        project[k],
+                        "{ctx}: {place:?} started as {} ({})",
+                        old.header_host,
+                        old.key
+                    );
+                }
+                running.extend(fresh.into_iter().map(|(_, run)| run));
+            }
+            // The other machine keeps its name, its agents and the same projects.
+            for (run, agent) in &others {
+                let next = env.again(run).await;
+                assert_eq!(
+                    next.agent.id, *agent,
+                    "{ctx}: other machine {:?}",
+                    run.place
+                );
+                assert_eq!(next.agent.host, a);
+                let k = PLACES.iter().position(|p| *p == run.place).unwrap();
+                assert_eq!(next.project.as_ref().unwrap().id, project[k]);
+            }
+        }
+    }
+});

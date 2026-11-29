@@ -403,11 +403,19 @@ impl PostgresStore {
         host: &str,
         folder: &str,
     ) -> StoreResult<Option<Project>> {
+        // As SQLite's: the live local project, else a still-local one an alias points at.
         sqlx::query(concat!(
             "SELECT ",
             project_cols!(),
             " FROM projects
-             WHERE local_host = $1 AND local_folder = $2 AND merged_into IS NULL"
+             WHERE id = COALESCE(
+                 (SELECT p.id FROM projects p
+                   WHERE p.local_host = $1 AND p.local_folder = $2 AND p.merged_into IS NULL),
+                 (SELECT a.project_id FROM project_aliases a
+                    JOIN projects p ON p.id = a.project_id
+                   WHERE a.local_host = $1 AND a.local_folder = $2
+                     AND p.merged_into IS NULL AND p.local_folder IS NOT NULL
+                   ORDER BY a.created_at DESC, a.id DESC LIMIT 1))"
         ))
         .bind(host)
         .bind(folder)

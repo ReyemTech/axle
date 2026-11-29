@@ -38,6 +38,7 @@ mod delivery;
 mod done_ack;
 mod events;
 mod github;
+mod hosts;
 mod links;
 mod messages;
 mod projects;
@@ -383,6 +384,27 @@ impl Store for PostgresStore {
         project: Option<ProjectId>,
     ) -> StoreResult<Vec<(Agent, Session)>> {
         PostgresStore::list_sessions(self, project).await
+    }
+
+    async fn host_uses(&self, since: OffsetDateTime) -> StoreResult<Vec<crate::store::HostUse>> {
+        PostgresStore::host_uses(self, since).await
+    }
+
+    async fn rename_host(
+        &self,
+        token: TokenId,
+        to: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<crate::store::HostRename> {
+        PostgresStore::rename_host(self, token, to, now).await
+    }
+
+    async fn host_alias(&self, token: TokenId, host: &str) -> StoreResult<Option<String>> {
+        PostgresStore::host_alias(self, token, host).await
+    }
+
+    async fn replace_token(&self, old: TokenId, new_hash: &str) -> StoreResult<()> {
+        PostgresStore::replace_token(self, old, new_hash).await
     }
 
     async fn insert_task(
