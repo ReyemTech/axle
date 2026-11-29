@@ -690,7 +690,11 @@ impl Store for PausingStore {
         self.inner.message_receipts(ids).await
     }
 
-    async fn human_attention(&self, limit: u32, min: Importance) -> StoreResult<Vec<Message>> {
+    async fn human_attention(
+        &self,
+        limit: u32,
+        min: &AttentionThresholds,
+    ) -> StoreResult<Vec<Message>> {
         self.before("human_attention").await;
         self.inner.human_attention(limit, min).await
     }

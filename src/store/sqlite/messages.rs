@@ -7,7 +7,10 @@ use time::OffsetDateTime;
 use crate::domain::{
     Actor, Address, Importance, InboxItem, Message, MessageId, ProjectId, TaskId, TokenId,
 };
-use crate::store::{InboxFilter, MessageReceipt, Recipient, StoreError, StoreResult, options_from};
+use crate::store::{
+    AttentionThresholds, InboxFilter, MessageReceipt, Recipient, StoreError, StoreResult,
+    options_from,
+};
 
 use super::SqliteStore;
 use super::common::{
@@ -394,13 +397,19 @@ impl SqliteStore {
     pub(super) async fn human_attention(
         &self,
         limit: u32,
-        min: Importance,
+        min: &AttentionThresholds,
     ) -> StoreResult<Vec<Message>> {
+        // `?3` is `AttentionThresholds::to_json`: the message's (live) project's rank, else `*`.
         sqlx::query(concat!(
             "SELECT ",
             message_cols!(),
             " FROM messages m
-             WHERE ((CASE m.importance WHEN 'urgent' THEN 2 WHEN 'high' THEN 1 ELSE 0 END) >= ?3
+             WHERE ((CASE m.importance WHEN 'urgent' THEN 2 WHEN 'high' THEN 1 ELSE 0 END)
+                      >= COALESCE(
+                          json_extract(?3, '$.\"' || (SELECT COALESCE(p.merged_into, p.id)
+                                                         FROM projects p
+                                                        WHERE p.id = m.project_id) || '\"'),
+                          json_extract(?3, '$.\"*\"'))
                     OR m.options IS NOT NULL)
                AND m.kind <> 'plan'
                AND (EXISTS (SELECT 1 FROM message_recipients r
@@ -413,7 +422,7 @@ impl SqliteStore {
         ))
         .bind(Option::<String>::None)
         .bind(i64::from(limit))
-        .bind(min.rank())
+        .bind(min.to_json())
         .fetch_all(&self.pool)
         .await?
         .iter()

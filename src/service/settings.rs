@@ -9,7 +9,7 @@ use time::{Duration, OffsetDateTime};
 
 use crate::domain::ProjectId;
 use crate::settings::{Effective, SettingError, SettingScope, StoredSetting, check, check_key};
-use crate::store::{DoneFilter, Store, StoreError, TaskFilter};
+use crate::store::{AttentionThresholds, DoneFilter, Store, StoreError, TaskFilter};
 
 /// Who the UI's writes are recorded as.
 pub const HUMAN: &str = "human";
@@ -101,6 +101,20 @@ impl AllEffective {
     /// The owner's settings, then each project's that sets something of its own.
     pub fn iter(&self) -> impl Iterator<Item = &Effective> {
         std::iter::once(&self.user).chain(self.projects.values())
+    }
+
+    /// Each project's `needs_you.min_importance` (the owner's for mail with no project).
+    pub fn attention_thresholds(&self) -> AttentionThresholds {
+        let mut projects: Vec<_> = self
+            .projects
+            .iter()
+            .map(|(p, e)| (*p, e.needs_you_min_importance()))
+            .collect();
+        projects.sort_by_key(|(p, _)| *p);
+        AttentionThresholds {
+            default: self.user.needs_you_min_importance(),
+            projects,
+        }
     }
 
     /// When `project`'s done tasks stop being unseen: done before this, they are auto-acked

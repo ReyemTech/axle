@@ -13,7 +13,7 @@ use axle::domain::{
 };
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{Caller, ClaimOutcome, Completion, NewTask, TaskError, TaskService};
-use axle::store::{InboxFilter, Recipient, Store};
+use axle::store::{AttentionThresholds, InboxFilter, Recipient, Store};
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
 
@@ -730,7 +730,7 @@ store_matrix!(human_attention_is_a_read_only_peek, |store: Arc<
 
     let peek = env
         .store
-        .human_attention(100, Importance::High)
+        .human_attention(100, &AttentionThresholds::all(Importance::High))
         .await
         .unwrap();
     let ids: Vec<_> = peek.iter().map(|m| m.id).collect();
@@ -782,7 +782,7 @@ store_matrix!(
         let urgent = send(Address::Task(gated.id), Importance::Urgent).await;
         let page = env
             .store
-            .human_attention(200, Importance::High)
+            .human_attention(200, &AttentionThresholds::all(Importance::High))
             .await
             .unwrap();
         assert!(!page.iter().any(|m| m.id == urgent.id), "beyond the page");
@@ -832,7 +832,7 @@ store_matrix!(a_human_reply_archives_the_original, |store: Arc<
     ));
     assert_eq!(
         env.store
-            .human_attention(10, Importance::High)
+            .human_attention(10, &AttentionThresholds::all(Importance::High))
             .await
             .unwrap()
             .len(),
@@ -844,7 +844,7 @@ store_matrix!(a_human_reply_archives_the_original, |store: Arc<
         .unwrap();
     assert!(
         env.store
-            .human_attention(10, Importance::High)
+            .human_attention(10, &AttentionThresholds::all(Importance::High))
             .await
             .unwrap()
             .is_empty()

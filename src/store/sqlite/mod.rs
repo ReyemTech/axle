@@ -756,7 +756,11 @@ impl Store for SqliteStore {
         SqliteStore::list_messages(self, project, before, limit).await
     }
 
-    async fn human_attention(&self, limit: u32, min: Importance) -> StoreResult<Vec<Message>> {
+    async fn human_attention(
+        &self,
+        limit: u32,
+        min: &crate::store::AttentionThresholds,
+    ) -> StoreResult<Vec<Message>> {
         SqliteStore::human_attention(self, limit, min).await
     }
 

@@ -119,9 +119,11 @@ set; where both set a key, B's value wins and A's is dropped. Each move is logge
      `AXL_DONE_AUTO_ACK_DAYS`, when set, becomes the built-in default (capped at 90) and logs a
      deprecation line at start.
    - **Needs you threshold** is by the message's project (the owner's default for mail with
-     no project). The store reads down to the lowest threshold any scope sets
-     (`human_attention(limit, min)`), then each message meets its own. A question with quick
-     replies still shows whatever its importance.
+     no project, a folded project by its survivor's). The store applies each project's
+     threshold inside the query, before the page limit (`human_attention(limit,
+     &AttentionThresholds)`, bound as one JSON object like the done cutoffs), so old mail
+     below one project's threshold cannot push newer qualifying mail off the page. A question
+     with quick replies still shows whatever its importance.
    - **`work.stall_minutes`** (5–240, default 30) is stored and shown now, not enforced:
      delegation tracking will act on it.
 3. `review.*`, with the delivery poller.

@@ -52,6 +52,35 @@ impl Recipient {
     }
 }
 
+/// The least importance that makes mail to the human need attention (`human_attention`): by
+/// the message's project (a folded project goes by its survivor), `default` for mail with no
+/// project or a project not listed. Quick-reply questions qualify whatever their importance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttentionThresholds {
+    pub default: Importance,
+    pub projects: Vec<(ProjectId, Importance)>,
+}
+
+impl AttentionThresholds {
+    /// One threshold for all mail.
+    pub fn all(min: Importance) -> Self {
+        Self {
+            default: min,
+            projects: Vec::new(),
+        }
+    }
+
+    /// `{"*": rank, "<project id>": rank, ...}`, what the stores bind.
+    pub(crate) fn to_json(&self) -> String {
+        let mut map = serde_json::Map::new();
+        map.insert("*".into(), self.default.rank().into());
+        for (p, i) in &self.projects {
+            map.insert(p.to_string(), i.rank().into());
+        }
+        serde_json::Value::Object(map).to_string()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct InboxFilter {
     /// Only messages whose `project_id` is this.

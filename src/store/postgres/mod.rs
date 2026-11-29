@@ -735,7 +735,11 @@ impl Store for PostgresStore {
         PostgresStore::list_messages(self, project, before, limit).await
     }
 
-    async fn human_attention(&self, limit: u32, min: Importance) -> StoreResult<Vec<Message>> {
+    async fn human_attention(
+        &self,
+        limit: u32,
+        min: &crate::store::AttentionThresholds,
+    ) -> StoreResult<Vec<Message>> {
         PostgresStore::human_attention(self, limit, min).await
     }
 

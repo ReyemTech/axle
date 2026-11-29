@@ -23,9 +23,7 @@ use time::format_description::well_known::Rfc3339;
 use super::SessionCtx;
 use super::inbox::{ReplyTarget, reply_target};
 use super::views::{Labels, ProjectLabel, UiResult, html};
-use crate::domain::{
-    Actor, Importance, Message, MessageKind, PlanState, Task, TaskId, TaskStatus, WaitingOn,
-};
+use crate::domain::{Actor, Message, MessageKind, PlanState, Task, TaskId, TaskStatus, WaitingOn};
 use crate::http::AppState;
 use crate::service::settings;
 use crate::store::{StoreResult, TaskFilter};
@@ -312,23 +310,15 @@ pub(super) async fn needs_you(
 
     cards.extend(delivery_needs(state, labels, now).await?);
 
-    // A read-only peek: showing the strip must not mark anything delivered. The store reads
-    // down to the lowest threshold any project sets; each message then meets its own.
-    let settings = settings::all_effective(&*state.store).await?;
-    let threshold =
-        |p: Option<crate::domain::ProjectId>| settings.get(p).needs_you_min_importance();
-    let lowest = settings
-        .iter()
-        .map(|e| e.needs_you_min_importance())
-        .min_by_key(|i| i.rank())
-        .unwrap_or(Importance::High);
-    let mut messages: Vec<Message> = state
-        .store
-        .human_attention(MESSAGE_LIMIT, lowest)
+    // A read-only peek: showing the strip must not mark anything delivered. Each message
+    // meets its own project's `needs_you.min_importance`, in the store, before the limit.
+    let thresholds = settings::all_effective(&*state.store)
         .await?
-        .into_iter()
-        .filter(|m| !m.options.is_empty() || m.importance.rank() >= threshold(m.project_id).rank())
-        .collect();
+        .attention_thresholds();
+    let mut messages = state
+        .store
+        .human_attention(MESSAGE_LIMIT, &thresholds)
+        .await?;
     messages.sort_by_key(|m| m.created_at);
     for m in messages {
         let agent = match m.from {
