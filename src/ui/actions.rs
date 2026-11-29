@@ -685,6 +685,43 @@ pub async fn recheck(
     Ok((StatusCode::CONFLICT, page).into_response())
 }
 
+/// **Merge PR**: re-checks readiness and merges on GitHub (see
+/// `DeliveryService::merge_from_ui`). A refusal renders the task page with the reason, `409`.
+pub async fn merge_pr(
+    State(state): State<AppState>,
+    Extension(session): Extension<SessionCtx>,
+    Path(id): Path<String>,
+) -> UiResult<Response> {
+    let id = task_id(&id)?;
+    let refusal = match state
+        .delivery
+        .merge_from_ui(id, state.merger.as_deref())
+        .await
+    {
+        Ok(_) => {
+            if let (Some(poller), Some(repo)) = (
+                &state.poller,
+                state
+                    .store
+                    .task_pr(id)
+                    .await?
+                    .and_then(|pr| crate::delivery::links::RepoRef::parse(&pr.repo)),
+            ) {
+                poller.nudge(repo);
+            }
+            return Ok(see_other(&format!("/ui/tasks/{id}?merged=1")));
+        }
+        Err(crate::service::delivery::merge::MergeError::Delivery(
+            e @ crate::service::delivery::DeliveryError::Store(_),
+        )) => {
+            return Err(UiError::Internal(e.to_string()));
+        }
+        Err(e) => e.to_string(),
+    };
+    let page = render_task_page(&state, session, id, TaskQuery::default(), Some(refusal)).await?;
+    Ok((StatusCode::CONFLICT, page).into_response())
+}
+
 pub async fn mark_done(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,

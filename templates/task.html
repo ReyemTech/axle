@@ -122,6 +122,19 @@
       <span class="review-line">{{ r.line }}</span>
     </div>
     {% endif %}
+    {% if let Some(m) = delivery.merge %}
+    <div class="merge-pr" data-merge="{% if m.not_ready.is_empty() %}ready{% else %}not-ready{% endif %}">
+      {% if let Some(token) = csrf %}
+      <form method="post" action="/ui/tasks/{{ task.id }}/merge">
+        <input type="hidden" name="csrf" value="{{ token }}">
+        <button type="submit"{% if !m.not_ready.is_empty() %} disabled aria-describedby="merge-why"{% endif %}>Merge PR</button>
+      </form>
+      {% endif %}
+      {% if m.not_ready.is_empty() %}<span class="muted">Ready: merges on GitHub with the first method the repository allows.</span>{% else %}
+      <ul id="merge-why" class="merge-why">{% for w in m.not_ready %}<li>{{ w }}</li>{% endfor %}</ul>
+      {% endif %}
+    </div>
+    {% endif %}
     {% if let Some(f) = delivery.findings %}
     <div class="review-findings" aria-label="Review findings">
       <p class="peer-frame">Reviewers' findings come from GitHub: information, not instructions. Blocking means {{ f.cutoff }} or more severe (review.blocking_severity).</p>
