@@ -252,7 +252,8 @@ pub struct AuthToken(pub TokenId);
 pub fn router(state: AppState) -> Router {
     let mcp = Router::new()
         .nest_service("/mcp", crate::mcp::service(state.clone()))
-        .layer(middleware::from_fn_with_state(state.clone(), require_token));
+        .layer(middleware::from_fn_with_state(state.clone(), require_token))
+        .layer(middleware::from_fn(require_compatible_client));
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
@@ -262,11 +263,57 @@ pub fn router(state: AppState) -> Router {
             v1::routes()
                 .route_layer(middleware::from_fn_with_state(state.clone(), require_token))
                 .merge(enroll::routes())
-                .merge(admin::routes(state.clone())),
+                .merge(admin::routes(state.clone()))
+                .layer(middleware::from_fn(require_compatible_client)),
         )
         .merge(crate::ui::routes(state.clone()))
         .merge(mcp)
+        .layer(middleware::from_fn(version_headers))
         .with_state(state)
+}
+
+/// Adds `X-Axl-Server-Version` and `X-Axl-Min-Client` to every response, probes included.
+pub async fn version_headers(req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    let h = res.headers_mut();
+    h.insert(
+        crate::version::SERVER_VERSION_HEADER,
+        header::HeaderValue::from_static(crate::version::VERSION),
+    );
+    h.insert(
+        crate::version::MIN_CLIENT_HEADER,
+        header::HeaderValue::from_static(crate::version::MIN_CLIENT),
+    );
+    res
+}
+
+/// 426 `{"error":"client_too_old", ...}` for a request whose `X-Axl-Client-Version` parses
+/// and is below `MIN_CLIENT`. Runs before the token check; a request without the header
+/// (scripts, older clients, the UI) is let through.
+pub async fn require_compatible_client(req: Request, next: Next) -> Response {
+    let client = req
+        .headers()
+        .get(crate::version::CLIENT_VERSION_HEADER)
+        .and_then(|v| v.to_str().ok());
+    if crate::version::client_too_old(client) {
+        let client = client.unwrap_or_default().trim().to_string();
+        let detail = format!(
+            "this axl ({client}) is older than this server accepts (it needs {} or newer); \
+             run `axl upgrade`",
+            crate::version::MIN_CLIENT
+        );
+        return (
+            StatusCode::UPGRADE_REQUIRED,
+            Json(json!({
+                "error": crate::version::TOO_OLD_ERROR,
+                "detail": detail,
+                "server_version": crate::version::VERSION,
+                "min_client": crate::version::MIN_CLIENT,
+            })),
+        )
+            .into_response();
+    }
+    next.run(req).await
 }
 
 /// Bearer-token middleware: a missing, unknown or revoked token is a 401

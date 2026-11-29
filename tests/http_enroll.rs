@@ -168,7 +168,11 @@ async fn token_from_enroll_authenticates_whoami() {
     assert_eq!(res.status, StatusCode::OK);
     assert_eq!(
         res.json(),
-        json!({"label": "work laptop (laptop)", "version": env!("CARGO_PKG_VERSION")})
+        json!({
+            "label": "work laptop (laptop)",
+            "version": env!("CARGO_PKG_VERSION"),
+            "min_client": axle::version::MIN_CLIENT,
+        })
     );
     assert_eq!(res.headers[header::CACHE_CONTROL], "no-store");
 }
