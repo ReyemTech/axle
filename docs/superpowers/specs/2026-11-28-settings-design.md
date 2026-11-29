@@ -200,6 +200,16 @@ set; where both set a key, B's value wins and A's is dropped. Each move is logge
      allowed methods (merge commit, then squash, then rebase; none is a refusal), then
      `PUT /pulls/{n}/merge` with `sha` set to that head. `405`, `409`, `422`, `403` and `404`
      map to our own sentences with what to do; GitHub's message is never shown.
+   - **Ruling: merge methods are read with the merge token, never guessed** (Codex review on
+     #45). GitHub may leave `allow_merge_commit`, `allow_squash_merge` and
+     `allow_rebase_merge` out of `GET /repos/{o}/{r}` for a read-only token, so that read
+     uses the merge credential (`GithubClient::get_fresh_for_merge`). The fields are
+     `Option<bool>`: a method GitHub says is off is never tried; the ones it allows or leaves
+     out are tried in order (merge commit, squash, rebase, at most three PUTs), moving to the
+     next only on a `405` whose message says the method is not allowed
+     (`MergeRefused::MethodNotAllowed`; the message is read for that and never shown). Any
+     other refusal stops at once, and all three refused is its own sentence
+     (`MergeError::AllMethodsRefused`).
    - **Recorded:** a `merged_from_ui` task event (actor human; payload number, head SHA,
      method, merge commit) and a normal-importance system note in the thread. The Merged
      stage is still the poller's: the action nudges the repo and the poller applies the

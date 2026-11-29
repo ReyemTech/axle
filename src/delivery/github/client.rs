@@ -93,15 +93,19 @@ impl MergeMethod {
         }
     }
 
-    /// The first method the repository allows: a merge commit, then squash, then rebase.
-    pub fn first_allowed(repo: &super::api::Repository) -> Option<Self> {
+    /// The methods to try, in order (a merge commit, then squash, then rebase): those the
+    /// repository allows, and those GitHub did not say (a field it left out), never one it
+    /// says is off. At most the three.
+    pub fn candidates(repo: &super::api::Repository) -> Vec<Self> {
         [
             (repo.allow_merge_commit, Self::Merge),
             (repo.allow_squash_merge, Self::Squash),
             (repo.allow_rebase_merge, Self::Rebase),
         ]
         .into_iter()
-        .find_map(|(allowed, m)| allowed.then_some(m))
+        .filter(|(allowed, _)| *allowed != Some(false))
+        .map(|(_, m)| m)
+        .collect()
     }
 }
 
@@ -112,6 +116,8 @@ pub enum MergeRefused {
     NoMergeToken,
     #[error("GitHub refused the merge (405): the pull request cannot be merged as it stands")]
     NotMergeable,
+    #[error("GitHub refused the merge (405): the repository does not allow that merge method")]
+    MethodNotAllowed,
     #[error("GitHub refused the merge (409): the pull request's head moved since Axle read it")]
     HeadMoved,
     #[error("GitHub refused the merge (422): it did not accept the request")]
@@ -183,7 +189,8 @@ impl GithubClient {
         repo: &RepoRef,
         path_and_query: &str,
     ) -> Result<Fetched<T>, GhError> {
-        self.fetch(repo, path_and_query, true).await
+        self.fetch(repo, path_and_query, true, TokenPurpose::Read)
+            .await
     }
 
     /// `get` without `If-None-Match`: the body even when nothing changed (for one half of a
@@ -193,7 +200,19 @@ impl GithubClient {
         repo: &RepoRef,
         path_and_query: &str,
     ) -> Result<Fetched<T>, GhError> {
-        self.fetch(repo, path_and_query, false).await
+        self.fetch(repo, path_and_query, false, TokenPurpose::Read)
+            .await
+    }
+
+    /// `get_fresh` with the merge token: repository settings a read-only token may not be
+    /// shown (the allowed merge methods).
+    pub async fn get_fresh_for_merge<T: DeserializeOwned>(
+        &self,
+        repo: &RepoRef,
+        path_and_query: &str,
+    ) -> Result<Fetched<T>, GhError> {
+        self.fetch(repo, path_and_query, false, TokenPurpose::Merge)
+            .await
     }
 
     async fn fetch<T: DeserializeOwned>(
@@ -201,13 +220,14 @@ impl GithubClient {
         repo: &RepoRef,
         path_and_query: &str,
         conditional: bool,
+        purpose: TokenPurpose,
     ) -> Result<Fetched<T>, GhError> {
         if !plain_segment(&repo.owner) || !plain_segment(&repo.name) {
             return Err(GhError::NotFound);
         }
         let token = self
             .creds
-            .token_for(repo, TokenPurpose::Read)
+            .token_for(repo, purpose)
             .await
             .map_err(|_| GhError::Credentials)?
             .ok_or(GhError::NoToken)?;
@@ -313,19 +333,36 @@ impl GithubClient {
                 .map_err(|_| MergeRefused::Gh(GhError::Unreachable))?;
             return serde_json::from_slice(&bytes).map_err(|_| MergeRefused::Gh(GhError::Decode));
         }
+        let headers = resp.headers().clone();
         Err(match status.as_u16() {
-            405 => MergeRefused::NotMergeable,
+            405 => {
+                // GitHub's message is read only to tell "this method is off" from "this PR
+                // cannot merge"; it is never shown.
+                let bytes = resp.bytes().await.unwrap_or_default();
+                let message = serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("message")
+                            .and_then(|m| m.as_str())
+                            .map(str::to_lowercase)
+                    })
+                    .unwrap_or_default();
+                if message.contains("not allowed") {
+                    MergeRefused::MethodNotAllowed
+                } else {
+                    MergeRefused::NotMergeable
+                }
+            }
             409 => MergeRefused::HeadMoved,
             422 => MergeRefused::Invalid,
-            403 if !resp
-                .headers()
+            403 if !headers
                 .get("x-ratelimit-remaining")
                 .is_some_and(|v| v.as_bytes() == b"0") =>
             {
                 MergeRefused::Forbidden
             }
             404 => MergeRefused::NoAccess,
-            _ => MergeRefused::Gh(classify(status, resp.headers(), now)),
+            _ => MergeRefused::Gh(classify(status, &headers, now)),
         })
     }
 

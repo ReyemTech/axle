@@ -279,8 +279,10 @@ not behind), and no open [finding](#review-rounds-and-findings) at or above
 
 Pressing it checks everything again on the server: the setting, the token, the stored
 readiness, then GitHub's own view of the PR (still open, not a draft, `clean`, and its head
-still the commit whose CI Axle read). It merges with the first method the repository allows
-(a merge commit, then squash, then rebase) and sends `sha` with the head, so a push in
+still the commit whose CI Axle read). It reads the repository's merge settings with the merge
+token and merges with the first method allowed (a merge commit, then squash, then rebase);
+when GitHub leaves the settings out it tries them in that order, moving on only when GitHub
+says a method is not allowed. It sends `sha` with the head, so a push in
 between is refused rather than merged. On success the task's history records
 `merged_from_ui`, the thread gets a note, and the poller is asked to read the repository; it
 moves the task to Merged as for any merge. A refusal merges nothing and says what to do:

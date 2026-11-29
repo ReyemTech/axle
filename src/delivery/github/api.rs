@@ -132,12 +132,14 @@ pub struct IssueComment {
 /// `GET /repos/{o}/{r}`: the merge methods the repository allows.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Repository {
+    /// `None` when GitHub leaves the field out (it may for a token without admin or write
+    /// access to the repository's settings).
     #[serde(default)]
-    pub allow_merge_commit: bool,
+    pub allow_merge_commit: Option<bool>,
     #[serde(default)]
-    pub allow_squash_merge: bool,
+    pub allow_squash_merge: Option<bool>,
     #[serde(default)]
-    pub allow_rebase_merge: bool,
+    pub allow_rebase_merge: Option<bool>,
 }
 
 /// `PUT /repos/{o}/{r}/pulls/{n}/merge`, answered `200`.

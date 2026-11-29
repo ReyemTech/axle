@@ -102,6 +102,11 @@ pub enum MergeError {
     GithubNotReady(String),
     #[error("The repository allows no merge method Axle can use; merge it on GitHub.")]
     NoMethod,
+    #[error(
+        "GitHub refused every merge method Axle tried ({0}) as not allowed in this repository; \
+         nothing was merged. Merge it on GitHub, or check the repository's merge settings."
+    )]
+    AllMethodsRefused(String),
     #[error("{0}. Nothing was merged; {hint}", hint = refusal_hint(.0))]
     Refused(MergeRefused),
     #[error("Could not read the PR from GitHub ({0}); nothing was merged. Try again shortly.")]
@@ -113,7 +118,7 @@ pub enum MergeError {
 fn refusal_hint(r: &MergeRefused) -> &'static str {
     match r {
         MergeRefused::HeadMoved => "wait for the poller to read the new head, then try again.",
-        MergeRefused::NotMergeable | MergeRefused::Invalid => {
+        MergeRefused::NotMergeable | MergeRefused::Invalid | MergeRefused::MethodNotAllowed => {
             "open the PR on GitHub to see what it needs."
         }
         MergeRefused::Forbidden => {
@@ -246,19 +251,37 @@ impl DeliveryService {
                 )));
             }
         }
+        // The merge settings are read with the merge token: GitHub may leave them out for a
+        // read-only token.
         let allowed: Repository = match merger
-            .get_fresh(&repo, "")
+            .get_fresh_for_merge(&repo, "")
             .await
             .map_err(MergeError::Read)?
         {
             Fetched::Fresh { body, .. } => body,
             Fetched::NotModified => return Err(MergeError::Read(GhError::Unexpected(304))),
         };
-        let method = MergeMethod::first_allowed(&allowed).ok_or(MergeError::NoMethod)?;
-        let result = merger
-            .merge(&repo, number, &head, method)
-            .await
-            .map_err(MergeError::Refused)?;
+        // Methods GitHub says are on, or did not say: tried in order, going on to the next
+        // only when GitHub answers that this method is not allowed.
+        let candidates = MergeMethod::candidates(&allowed);
+        if candidates.is_empty() {
+            return Err(MergeError::NoMethod);
+        }
+        let mut tried = Vec::new();
+        let mut outcome = None;
+        for method in candidates {
+            match merger.merge(&repo, number, &head, method).await {
+                Ok(result) => {
+                    outcome = Some((method, result));
+                    break;
+                }
+                Err(MergeRefused::MethodNotAllowed) => tried.push(method.as_str()),
+                Err(other) => return Err(MergeError::Refused(other)),
+            }
+        }
+        let Some((method, result)) = outcome else {
+            return Err(MergeError::AllMethodsRefused(tried.join(", ")));
+        };
         if !result.merged {
             return Err(MergeError::Refused(MergeRefused::NotMergeable));
         }
@@ -422,23 +445,26 @@ mod tests {
 
     #[test]
     fn methods_in_preference_order() {
+        use MergeMethod::{Merge, Rebase, Squash};
         let repo = |m, s, r| Repository {
             allow_merge_commit: m,
             allow_squash_merge: s,
             allow_rebase_merge: r,
         };
+        let t = Some(true);
+        let f = Some(false);
         assert_eq!(
-            MergeMethod::first_allowed(&repo(true, true, true)),
-            Some(MergeMethod::Merge)
+            MergeMethod::candidates(&repo(t, t, t)),
+            [Merge, Squash, Rebase]
         );
+        assert_eq!(MergeMethod::candidates(&repo(f, t, t)), [Squash, Rebase]);
+        assert_eq!(MergeMethod::candidates(&repo(f, f, t)), [Rebase]);
+        assert!(MergeMethod::candidates(&repo(f, f, f)).is_empty());
+        // Left out: tried, in order; never one GitHub says is off.
         assert_eq!(
-            MergeMethod::first_allowed(&repo(false, true, true)),
-            Some(MergeMethod::Squash)
+            MergeMethod::candidates(&repo(None, None, None)),
+            [Merge, Squash, Rebase]
         );
-        assert_eq!(
-            MergeMethod::first_allowed(&repo(false, false, true)),
-            Some(MergeMethod::Rebase)
-        );
-        assert_eq!(MergeMethod::first_allowed(&repo(false, false, false)), None);
+        assert_eq!(MergeMethod::candidates(&repo(f, None, t)), [Squash, Rebase]);
     }
 }

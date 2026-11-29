@@ -130,7 +130,7 @@
         <button type="submit"{% if !m.not_ready.is_empty() %} disabled aria-describedby="merge-why"{% endif %}>Merge PR</button>
       </form>
       {% endif %}
-      {% if m.not_ready.is_empty() %}<span class="muted">Ready: merges on GitHub with the first method the repository allows.</span>{% else %}
+      {% if m.not_ready.is_empty() %}<span class="muted">Ready: merges on GitHub with the first merge method the repository allows.</span>{% else %}
       <ul id="merge-why" class="merge-why">{% for w in m.not_ready %}<li>{{ w }}</li>{% endfor %}</ul>
       {% endif %}
     </div>

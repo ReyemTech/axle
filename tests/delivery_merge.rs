@@ -233,11 +233,20 @@ async fn a_ready_pr_merges_with_its_head_guarded() {
         .into_iter()
         .filter(|r| r.method == "GET")
         .collect();
-    assert!(
-        reads
-            .iter()
-            .all(|r| r.authorization.as_deref() == Some("Bearer r0k"))
-    );
+    // The PR is read with the read token; the merge settings with the merge token.
+    for r in &reads {
+        let want = if r.path_and_query == REPO {
+            "Bearer w0k"
+        } else {
+            "Bearer r0k"
+        };
+        assert_eq!(
+            r.authorization.as_deref(),
+            Some(want),
+            "{}",
+            r.path_and_query
+        );
+    }
     assert!(
         reads.iter().any(|r| r.path_and_query == PULL),
         "GitHub's view is read again first"
@@ -403,4 +412,129 @@ async fn the_first_allowed_method_is_used() {
     assert_eq!(f.merge(&t).await.unwrap().method, MergeMethod::Squash);
     let body: Value = serde_json::from_str(&f.puts()[0].body).unwrap();
     assert_eq!(body["merge_method"], "squash");
+}
+
+/// The `merge_method` of each merge sent, in order.
+fn methods_sent(f: &Fx) -> Vec<String> {
+    f.puts()
+        .iter()
+        .map(|p| {
+            serde_json::from_str::<Value>(&p.body).unwrap()["merge_method"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect()
+}
+
+fn not_allowed(what: &str) -> StubResponse {
+    StubResponse::json(
+        405,
+        json!({ "message": format!("{what} are not allowed on this repository.") }),
+    )
+}
+
+#[tokio::test]
+async fn merge_settings_are_read_with_the_merge_token() {
+    let f = fx().await;
+    let t = f.linked("clean", CiState::Passing).await;
+    f.allow(true).await;
+    f.github("aa1", "clean", merged());
+    // The read token is shown no merge settings; the merge token sees squash only.
+    f.stub
+        .get(REPO, vec![StubResponse::ok(json!({ "name": "web" }))]);
+    f.stub.on_as(
+        "GET",
+        REPO,
+        "Bearer w0k",
+        vec![StubResponse::ok(json!({
+            "allow_merge_commit": false, "allow_squash_merge": true, "allow_rebase_merge": false
+        }))],
+    );
+    assert_eq!(f.merge(&t).await.unwrap().method, MergeMethod::Squash);
+    assert_eq!(methods_sent(&f), ["squash"], "no blind first guess");
+    let repo_reads: Vec<_> = f
+        .stub
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "GET" && r.path_and_query == REPO)
+        .collect();
+    assert_eq!(repo_reads.len(), 1);
+    assert_eq!(repo_reads[0].authorization.as_deref(), Some("Bearer w0k"));
+}
+
+#[tokio::test]
+async fn unknown_merge_settings_try_the_methods_in_order() {
+    let f = fx().await;
+    let t = f.linked("clean", CiState::Passing).await;
+    f.allow(true).await;
+    f.github("aa1", "clean", merged());
+    f.stub
+        .get(REPO, vec![StubResponse::ok(json!({ "name": "web" }))]);
+    f.stub
+        .on("PUT", MERGE, vec![not_allowed("Merge commits"), merged()]);
+    let m = f.merge(&t).await.unwrap();
+    assert_eq!(m.method, MergeMethod::Squash);
+    assert_eq!(methods_sent(&f), ["merge", "squash"]);
+    let events = f.store.task_events(t.id).await.unwrap();
+    let e = events
+        .iter()
+        .find(|e| e.kind == TaskEventKind::MergedFromUi)
+        .unwrap();
+    assert_eq!(e.payload.as_ref().unwrap()["method"], "squash");
+
+    // A 405 that is not about the method stops at once.
+    let f = fx().await;
+    let t = f.linked("clean", CiState::Passing).await;
+    f.allow(true).await;
+    f.github(
+        "aa1",
+        "clean",
+        StubResponse::json(405, json!({ "message": "Pull Request is not mergeable" })),
+    );
+    f.stub.get(REPO, vec![StubResponse::ok(json!({}))]);
+    assert!(matches!(
+        f.merge(&t).await,
+        Err(MergeError::Refused(MergeRefused::NotMergeable))
+    ));
+    assert_eq!(methods_sent(&f), ["merge"]);
+}
+
+#[tokio::test]
+async fn every_method_refused_says_so() {
+    let f = fx().await;
+    let t = f.linked("clean", CiState::Passing).await;
+    f.allow(true).await;
+    f.github("aa1", "clean", merged());
+    f.stub.get(REPO, vec![StubResponse::ok(json!({}))]);
+    f.stub.on(
+        "PUT",
+        MERGE,
+        vec![
+            not_allowed("Merge commits"),
+            not_allowed("Squash merges"),
+            not_allowed("Rebase merges"),
+            merged(),
+        ],
+    );
+    let err = f.merge(&t).await.unwrap_err();
+    assert!(matches!(err, MergeError::AllMethodsRefused(_)), "{err}");
+    assert!(
+        err.to_string().contains("(merge, squash, rebase)")
+            && err.to_string().contains("nothing was merged"),
+        "{err}"
+    );
+    assert_eq!(
+        methods_sent(&f),
+        ["merge", "squash", "rebase"],
+        "at most the three"
+    );
+    assert!(
+        !f.store
+            .task_events(t.id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == TaskEventKind::MergedFromUi)
+    );
 }

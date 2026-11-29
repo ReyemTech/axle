@@ -129,12 +129,19 @@ impl GithubStub {
                     method: method.clone(),
                     path_and_query: path.clone(),
                     if_none_match: inm.clone(),
-                    authorization,
+                    authorization: authorization.clone(),
                     body: sent,
                 });
                 let scripted = {
                     let mut routes = routes.lock().unwrap();
-                    routes.get_mut(&(method, path)).map(|(list, at)| {
+                    // A route scripted for this Authorization header wins (see `on_as`).
+                    let as_key = (method.clone(), as_route(&path, authorization.as_deref()));
+                    let key = if routes.contains_key(&as_key) {
+                        as_key
+                    } else {
+                        (method, path)
+                    };
+                    routes.get_mut(&key).map(|(list, at)| {
                         let r = list[(*at).min(list.len() - 1)].clone();
                         *at += 1;
                         r
@@ -177,6 +184,22 @@ impl GithubStub {
         );
     }
 
+    /// `on`, only for requests whose `Authorization` header is `authorization` (they take it
+    /// over a route scripted with `on`).
+    pub fn on_as(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        authorization: &str,
+        responses: Vec<StubResponse>,
+    ) {
+        self.on(
+            method,
+            &as_route(path_and_query, Some(authorization)),
+            responses,
+        );
+    }
+
     pub fn get(&self, path_and_query: &str, responses: Vec<StubResponse>) {
         self.on("GET", path_and_query, responses);
     }
@@ -195,4 +218,9 @@ impl GithubStub {
     pub fn clear(&self) {
         self.requests.lock().unwrap().clear();
     }
+}
+
+/// The route key of a request scripted for one `Authorization` header.
+fn as_route(path_and_query: &str, authorization: Option<&str>) -> String {
+    format!("{path_and_query} as {}", authorization.unwrap_or("-"))
 }
