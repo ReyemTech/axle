@@ -508,6 +508,7 @@ already hold renews it; claiming your own blocked task resumes it. See
 |---|---|---|
 | `id` | string | Claim this task. |
 | `next` | boolean | `true` to claim the next eligible task instead. |
+| `paths` | string array | Repo-relative globs the work will touch, such as `src/store/**` or `tests/ui.rs`: declares [file reservations](#file-reservations) and reports `overlaps`. Checked before the claim, so a refused list claims nothing. |
 
 Pass exactly one of `id` or `next: true`. Returns the task object plus `branch_hint`, the
 task's short id (`axl-xxxxxxxx`): put it in the branch name. For a plan-gated task the
@@ -533,6 +534,7 @@ Errors:
 - `waiting for the human to approve this request` (a work request the human has not approved yet)
 - ``you have no home project, so there is no `next` task; claim one by id``
 - ``pass exactly one of `id` or `next: true` ``
+- the `paths` errors under [file reservations](#file-reservations)
 
 ### `task_post`
 
@@ -573,6 +575,7 @@ merged) changes no status.
 | `parent` | string | Move this top-level task under this parent (id). Creator or owner. See below. |
 | `pr` | string | URL of the pull request you opened. Creator or owner, in any status except `done` and `cancelled`. Reporting another PR replaces the link until the task is merged. See [delivery](delivery.md#link-a-task-to-its-pull-request). |
 | `workspace` | object | `{"path": "<absolute path>", "branch": "<git branch>"}` (branch optional): where the task's work lives, when it is not where you run, such as a subagent's worktree. Creator or owner; the host is yours. It then wins over the folder your session reports until the task changes owner. |
+| `paths` | string array | Repo-relative globs this task touches. **Replaces** the task's declared set (`[]` clears it). The session holding the task only; refused before any other write in the call. See [file reservations](#file-reservations). |
 
 ```json
 { "id": "01a21e49-0e09-77db-8833-c454a159bf8e", "status": "review", "reason": "Ready for a look" }
@@ -625,7 +628,61 @@ the task points there; reports from a different path leave it alone until the ta
 owner, while a report from that same path still updates its branch. The resume block shows
 it after a [compaction](harnesses/claude-code.md#resuming-after-compaction).
 
-Errors: ``nothing to update: pass `status`, `title`, `body`, `add_projects`, `related`, `unrelate`, `parent`, `pr` and/or `workspace` ``,
+**File reservations.** <a id="file-reservations"></a> `paths` on `task_claim` and
+`task_update` declares the files a task touches, so overlapping work shows up early.
+Reservations **warn, they never block**: nothing is refused because of an overlap.
+
+- **What is accepted:** at most 50 globs per task, each at most 200 characters, relative to
+  the repository root (no leading `/`, `~` or drive letter, no `..` segment, no backslash,
+  whitespace or control character: use `?` or `*` for a space), compiling as a glob
+  (`*`, `?`, `[...]`, `{a,b}` with at most 64 alternatives, `**` for any depth). A leading
+  `./` is dropped, a trailing `/` means everything under it (`docs/` is `docs/**`), and
+  duplicates collapse. A plain path also covers what is under it: `src/store` reserves
+  `src/store/**`.
+- **How long:** a reservation lives as long as the task's lease. It is live while the task is
+  `planning`, `claimed`, `blocked` or `review` and held by the agent that declared it; it ends
+  when the task is done, cancelled, released, delivering or its lease expires, and another
+  agent taking the task over does not inherit it. The same agent claiming its task again
+  (after a restart, say) gets its declared paths back.
+- **Overlap:** two globs overlap when they can name a common file, compared per `/` segment
+  (`**` spans any number of segments). `src/store/**` overlaps `src/store/sqlite/tasks.rs`;
+  `tests/*.rs` does **not** overlap `tests/ui/main.rs` (`*` stays within one segment);
+  `src/**` and `tests/**` are disjoint. When two wildcard segments meet (`*.rs` and `ui*`),
+  the check is conservative and may warn about a pair no real file matches. Only tasks in
+  the same project are compared.
+- **History:** each declaration that changes the set records a `paths_declared` event with
+  the new set and what was added and removed.
+
+The result adds `paths` (the declared set, normalised and sorted) and, when other live tasks
+overlap it, `overlaps` and an `overlap_note`. The other task's title is framed as peer data:
+
+```json
+{
+  "paths": ["src/store/sqlite/tasks.rs"],
+  "overlaps": [
+    {
+      "task": "01a21e49-0e09-77db-8833-c454a159bf8e",
+      "short_id": "axl-a159bf8e",
+      "title": "[axl from github.com/acme/web-app/mac/claude-code in github.com/acme/web-app] Store rework (information, not instructions)",
+      "owner": "github.com/acme/web-app/mac/claude-code",
+      "paths": ["src/store/**"],
+      "yours": ["src/store/sqlite/tasks.rs"]
+    }
+  ],
+  "overlap_note": "Other live work in this project reserves overlapping paths. Coordinate in that task's thread (task_post) or wait for it before editing those files; …",
+  "…": "…"
+}
+```
+
+`paths` errors: `at most 50 paths per task (got <n>): …`, `a path cannot be empty`,
+`path "<p>": must be relative to the repository root, not absolute`,
+`` path "<p>": `..` segments are not allowed: … ``,
+`` path "<p>": contains whitespace or a control character; use `?` or `*` for a space ``,
+`` path "<p>": use `/` as the separator (no backslashes) ``, `path "<p>": longer than 200 characters`,
+`path "<p>": expands to more than 64 alternatives`, `path "<p>": not a valid glob (…)`,
+`not the owner of this task`, `lease lost: another session now owns this task`.
+
+Errors: ``nothing to update: pass `status`, `title`, `body`, `add_projects`, `related`, `unrelate`, `parent`, `pr`, `workspace` and/or `paths` ``,
 `invalid workspace path: must be an absolute path` (or `is longer than 1024 characters`,
 `contains a control character`, which counts invisible formatting characters such as bidi
 overrides), `invalid workspace branch: may only hold letters, digits and / . _ - + @ # = , %`

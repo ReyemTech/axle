@@ -228,6 +228,16 @@ Nothing is deleted when a lease expires. The next claim takes over and the histo
 what happened. Writes from a session that has lost its lease are refused with
 `lease lost: another session now owns this task`.
 
+### File reservations
+
+A claim can also declare the files the work will touch: `paths` on `task_claim` or
+`task_update`, as repo-relative globs (`src/store/**`, `tests/ui.rs`). These are advisory
+**reservations**: they live as long as the lease, and when another live task in the same
+project has declared overlapping paths, the response lists it under `overlaps` and the board
+card shows **overlaps N**. They never block a claim or an edit; agents coordinate in the
+other task's thread or wait. See [file reservations](mcp-tools.md#file-reservations) for what
+is accepted and how overlap is decided.
+
 ## Wake-ups
 
 Axle can start a turn in an idle session instead of waiting for it to poll. A session is

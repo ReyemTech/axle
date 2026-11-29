@@ -20,34 +20,34 @@ work in the same project. Warn only, never block.
 
 ### Task 1: the rule (`src/store/reservations.rs`)
 
-- [ ] Unit tests first: validation (limit, absolute, `..`, empty, whitespace, bad glob,
+- [x] Unit tests first: validation (limit, absolute, `..`, empty, whitespace, bad glob,
   normalisation, dedupe) and overlap edge cases (`src/store/**` vs
   `src/store/sqlite/tasks.rs`, `tests/*.rs` vs `tests/ui/main.rs`, disjoint dirs, literal
   directory, `**` in the middle, extensions, braces, classes).
-- [ ] `normalize_paths`, `globs_overlap`, `overlaps_of`.
+- [x] `normalize_paths`, `globs_overlap`, `overlaps_with`.
 
 ### Task 2: the store
 
-- [ ] Migration (both backends), archive export entry and the move spec's table line.
-- [ ] `store_matrix!` tests (`tests/store_file_reservations.rs`): holder declares, replace
+- [x] Migration (both backends), archive export entry and the move spec's table line.
+- [x] `store_matrix!` tests (`tests/store_file_reservations.rs`): holder declares, replace
   records added/removed, unchanged set records nothing, non-holder refused, liveness (expiry,
   release, done, takeover, same-agent reclaim), project filter, project fold and agent fold.
-- [ ] `declare_paths` and `live_reservations` in both backends; the agent fold rewrites
+- [x] `declare_paths` and `live_reservations` in both backends; the agent fold rewrites
   `file_reservations.agent_id`.
 
 ### Task 3: service and MCP
 
-- [ ] `TaskService::declare_paths` and `overlaps`; `TaskEventKind::PathsDeclared`.
-- [ ] `paths` on `task_claim` and `task_update`; `paths` / `overlaps` in the response, title
+- [x] `TaskService::declare_paths`, `check_declare` and `reservations`; `TaskEventKind::PathsDeclared`.
+- [x] `paths` on `task_claim` and `task_update`; `paths` / `overlaps` in the response, title
   framed. Tests in `tests/mcp_tools.rs`.
 
 ### Task 4: UI
 
-- [ ] Task page Paths panel with Overlaps; `overlaps N` chip on detailed and compact cards.
+- [x] Task page Paths panel with Overlaps; `overlaps N` chip on detailed and compact cards.
   Tests in `tests/ui/reservations.rs`.
 
 ### Task 5: instructions and docs
 
-- [ ] `src/install/instructions.md`, MCP `INSTRUCTIONS`, re-bless the install fixtures.
-- [ ] `docs/mcp-tools.md`, `docs/web-ui.md`, `docs/concepts.md`.
-- [ ] fmt, clippy, the full `cargo test --features pg-tests`.
+- [x] `src/install/instructions.md`, MCP `INSTRUCTIONS`, re-bless the install fixtures.
+- [x] `docs/mcp-tools.md`, `docs/web-ui.md`, `docs/concepts.md`.
+- [x] fmt, clippy, the full `cargo test --features pg-tests`.
