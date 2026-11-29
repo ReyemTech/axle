@@ -20,6 +20,7 @@ pub mod delivery;
 pub mod history;
 pub mod inbox;
 pub mod markdown;
+pub mod move_grant;
 pub mod needs;
 pub mod settings;
 pub mod task_page;
@@ -254,6 +255,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/connect/lookup", post(connect::lookup))
         .route("/ui/connect/{id}/approve", post(connect::approve))
         .route("/ui/connect/{id}/deny", post(connect::deny))
+        .route("/ui/move-grant", get(move_grant::page))
+        .route("/ui/move-grant/lookup", post(move_grant::lookup))
+        .route("/ui/move-grant/{id}/approve", post(move_grant::approve))
+        .route("/ui/move-grant/{id}/deny", post(move_grant::deny))
         .route("/ui/live", get(live))
         .route("/ui/logout", post(logout))
         .route_layer(middleware::from_fn_with_state(

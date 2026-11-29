@@ -1,0 +1,514 @@
+//! Owner-only admin endpoints for `axl move` (`docs/superpowers/specs/2026-11-29-move-design.md`):
+//!
+//! - `GET /v1/admin/info`: version, migrations, record counts and whether the server is
+//!   empty enough to import into;
+//! - `GET /v1/admin/export`: the whole server as an archive (`crate::archive`), streamed;
+//! - `POST /v1/admin/import`: loads an archive into an empty server in one transaction;
+//! - `POST /v1/admin/grant/start` and `/grant/poll`: the owner grant, the device-style
+//!   browser approval `axl login` uses, approved at `/ui/move-grant` by whoever can sign in
+//!   to the UI.
+//!
+//! Owner auth is never an agent token. A request is the owner's when it carries a live
+//! owner grant (`Authorization: Bearer axlo_…`) or the server's admin secret
+//! (`X-Axl-Admin-Secret`, only when `AXL_ADMIN_SECRET` is set). Grants live in memory, like UI
+//! sessions (one replica), last an hour, and are never stored in the database.
+
+use std::sync::{Mutex, MutexGuard};
+
+use axum::Extension;
+use axum::Json;
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use serde::Deserialize;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
+
+use super::enroll::{client_ip, no_store};
+use super::{ApiError, AppState};
+use crate::archive::{ArchiveReader, ChannelSink, LineReader};
+use crate::config::Backend;
+use crate::store::StoreError;
+use crate::store::archive::{ArchiveFault, ImportOutcome, ImportPlan, blocking_rows};
+
+/// The header that carries the admin secret.
+pub const SECRET_HEADER: &str = "x-axl-admin-secret";
+/// Prefix of an owner grant, so it can never be mistaken for an agent token (`axl_…`).
+pub const GRANT_PREFIX: &str = "axlo_";
+/// How long an approved grant works.
+pub const GRANT_TTL: Duration = Duration::hours(1);
+/// How long a grant request waits for approval.
+pub const REQUEST_TTL: Duration = Duration::minutes(10);
+/// The poll interval the CLI is told to use, in seconds.
+pub const POLL_INTERVAL: u64 = 7;
+/// Where the owner approves a grant.
+pub const GRANT_PATH: &str = "/ui/move-grant";
+
+const USER_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTVWXYZ23456789";
+
+fn sha256_hex(s: &str) -> String {
+    Sha256::digest(s.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn random_hex(n: usize) -> String {
+    let mut bytes = vec![0u8; n];
+    getrandom::fill(&mut bytes).expect("the OS random source is available");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn random_user_code() -> String {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).expect("the OS random source is available");
+    let chars: String = bytes
+        .iter()
+        .map(|b| USER_ALPHABET[(*b as usize) % USER_ALPHABET.len()] as char)
+        .collect();
+    format!("{}-{}", &chars[..4], &chars[4..])
+}
+
+/// A code as typed: upper case, no spaces, dash optional.
+fn normalise_user_code(raw: &str) -> String {
+    let c: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if c.len() == 8 {
+        format!("{}-{}", &c[..4], &c[4..])
+    } else {
+        c
+    }
+}
+
+/// Equality that takes the same time wherever the inputs differ.
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (Sha256::digest(a.as_bytes()), Sha256::digest(b.as_bytes()));
+    a.iter()
+        .zip(b.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestState {
+    Pending,
+    Approved,
+    Denied,
+    /// The grant was handed out; the request is spent.
+    Issued,
+}
+
+struct GrantRequest {
+    id: Uuid,
+    device_hash: String,
+    user_code: String,
+    host: String,
+    ip: Option<String>,
+    created_at: OffsetDateTime,
+    expires_at: OffsetDateTime,
+    state: RequestState,
+}
+
+struct Grant {
+    hash: String,
+    expires_at: OffsetDateTime,
+}
+
+#[derive(Default)]
+struct Inner {
+    requests: Vec<GrantRequest>,
+    grants: Vec<Grant>,
+}
+
+/// A pending request as the approval page shows it.
+#[derive(Debug, Clone)]
+pub struct GrantCard {
+    pub id: Uuid,
+    pub host: String,
+    pub ip: Option<String>,
+    pub created_at: OffsetDateTime,
+    pub expires_at: OffsetDateTime,
+}
+
+pub struct GrantStart {
+    pub device_code: String,
+    pub user_code: String,
+    pub expires_in: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum GrantPoll {
+    Pending,
+    Denied,
+    Expired,
+    Grant(String),
+}
+
+/// Owner grants for `axl move`: requested by the CLI, approved in the UI, held in memory.
+#[derive(Default)]
+pub struct AdminGrants {
+    inner: Mutex<Inner>,
+}
+
+impl AdminGrants {
+    fn lock(&self, now: OffsetDateTime) -> MutexGuard<'_, Inner> {
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        g.requests.retain(|r| r.expires_at > now - REQUEST_TTL);
+        g.grants.retain(|x| x.expires_at > now);
+        g
+    }
+
+    /// A new request from `host`.
+    pub fn start(&self, host: &str, ip: Option<String>, now: OffsetDateTime) -> GrantStart {
+        let device_code = random_hex(32);
+        let mut g = self.lock(now);
+        let mut user_code = random_user_code();
+        while g.requests.iter().any(|r| r.user_code == user_code) {
+            user_code = random_user_code();
+        }
+        g.requests.push(GrantRequest {
+            id: Uuid::now_v7(),
+            device_hash: sha256_hex(&device_code),
+            user_code: user_code.clone(),
+            host: host.chars().take(64).collect(),
+            ip,
+            created_at: now,
+            expires_at: now + REQUEST_TTL,
+            state: RequestState::Pending,
+        });
+        GrantStart {
+            device_code,
+            user_code,
+            expires_in: REQUEST_TTL.whole_seconds() as u64,
+        }
+    }
+
+    /// The pending, unexpired request with this user code.
+    pub fn lookup(&self, user_code: &str, now: OffsetDateTime) -> Option<GrantCard> {
+        let code = normalise_user_code(user_code);
+        let g = self.lock(now);
+        g.requests
+            .iter()
+            .find(|r| r.user_code == code && r.state == RequestState::Pending && r.expires_at > now)
+            .map(|r| GrantCard {
+                id: r.id,
+                host: r.host.clone(),
+                ip: r.ip.clone(),
+                created_at: r.created_at,
+                expires_at: r.expires_at,
+            })
+    }
+
+    /// Approves or denies a pending, unexpired request; `false` if it is neither.
+    pub fn decide(&self, id: Uuid, approve: bool, now: OffsetDateTime) -> bool {
+        let mut g = self.lock(now);
+        match g
+            .requests
+            .iter_mut()
+            .find(|r| r.id == id && r.state == RequestState::Pending && r.expires_at > now)
+        {
+            Some(r) => {
+                r.state = if approve {
+                    RequestState::Approved
+                } else {
+                    RequestState::Denied
+                };
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The CLI's poll: once approved, the grant itself, exactly once.
+    pub fn poll(&self, device_code: &str, now: OffsetDateTime) -> GrantPoll {
+        let hash = sha256_hex(device_code);
+        let mut g = self.lock(now);
+        let Some(r) = g.requests.iter_mut().find(|r| r.device_hash == hash) else {
+            return GrantPoll::Expired;
+        };
+        match r.state {
+            RequestState::Pending if r.expires_at > now => GrantPoll::Pending,
+            RequestState::Pending | RequestState::Issued => GrantPoll::Expired,
+            RequestState::Denied => GrantPoll::Denied,
+            RequestState::Approved => {
+                r.state = RequestState::Issued;
+                let grant = format!("{GRANT_PREFIX}{}", random_hex(32));
+                g.grants.push(Grant {
+                    hash: sha256_hex(&grant),
+                    expires_at: now + GRANT_TTL,
+                });
+                GrantPoll::Grant(grant)
+            }
+        }
+    }
+
+    /// Whether `presented` is a live grant.
+    pub fn verify(&self, presented: &str, now: OffsetDateTime) -> bool {
+        if !presented.starts_with(GRANT_PREFIX) {
+            return false;
+        }
+        let hash = sha256_hex(presented);
+        self.lock(now)
+            .grants
+            .iter()
+            .any(|g| constant_time_eq(&g.hash, &hash))
+    }
+}
+
+pub fn routes(state: AppState) -> Router<AppState> {
+    let owner = Router::new()
+        .route("/admin/info", get(info))
+        .route("/admin/export", get(export))
+        .route("/admin/import", post(import))
+        .route_layer(middleware::from_fn_with_state(state, require_owner));
+    Router::new()
+        .route("/admin/grant/start", post(grant_start))
+        .route("/admin/grant/poll", post(grant_poll))
+        .merge(owner)
+        .layer(middleware::map_response(no_store))
+}
+
+/// The owner as the admin routes recognise them.
+#[derive(Debug, Clone, Copy)]
+pub struct Owner;
+
+fn owner_required(status: StatusCode, message: &str) -> Response {
+    ApiError::new(status, message).into_response()
+}
+
+/// Accepts a live owner grant or the admin secret, nothing else: an agent token is refused
+/// with 403 so the caller knows the token was seen and is the wrong kind.
+pub async fn require_owner(
+    State(state): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let now = state.clock.now();
+    let headers = req.headers();
+    let secret_ok = match (
+        state.config.ui_auth.secret(),
+        headers.get(SECRET_HEADER).and_then(|v| v.to_str().ok()),
+    ) {
+        (Some(want), Some(got)) => constant_time_eq(want.trim(), got.trim()),
+        _ => false,
+    };
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, t)| t.trim().to_string());
+    let grant_ok = bearer
+        .as_deref()
+        .is_some_and(|t| state.admin_grants.verify(t, now));
+    if !(secret_ok || grant_ok) {
+        let wrong_kind = bearer.is_some_and(|t| !t.starts_with(GRANT_PREFIX));
+        return if wrong_kind {
+            owner_required(
+                StatusCode::FORBIDDEN,
+                "owner required: an agent token cannot export or import; approve an owner \
+                 grant (axl move) or send the admin secret",
+            )
+        } else {
+            owner_required(StatusCode::UNAUTHORIZED, "owner required")
+        };
+    }
+    req.extensions_mut().insert(Owner);
+    next.run(req).await
+}
+
+fn backend_name(state: &AppState) -> &'static str {
+    match state.config.backend {
+        Backend::Sqlite(_) => "sqlite",
+        Backend::Postgres(_) => "postgres",
+    }
+}
+
+async fn info(State(state): State<AppState>, Extension(_): Extension<Owner>) -> Response {
+    let schema = match state.store.archive_schema().await {
+        Ok(s) => s,
+        Err(e) => return ApiError::internal(e).into_response(),
+    };
+    let counts = match state.store.archive_counts().await {
+        Ok(c) => c,
+        Err(e) => return ApiError::internal(e).into_response(),
+    };
+    let blocking = blocking_rows(&counts);
+    Json(json!({
+        "axle_version": crate::archive::AXLE_VERSION,
+        "format_version": crate::archive::FORMAT_VERSION,
+        "backend": backend_name(&state),
+        "migrations": schema.migrations,
+        "counts": counts,
+        "empty": blocking.is_empty(),
+        "blocking": blocking,
+    }))
+    .into_response()
+}
+
+async fn export(State(state): State<AppState>, Extension(_): Extension<Owner>) -> Response {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let store = state.store.clone();
+    let mut sink = ChannelSink::new(tx, backend_name(&state), state.clock.now());
+    tokio::spawn(async move {
+        match store.archive_export(&mut sink).await {
+            Ok(()) => {
+                let _ = sink.finish().await;
+            }
+            Err(e) => {
+                eprintln!("axl: export failed: {e}");
+                sink.fail(e).await;
+            }
+        }
+    });
+    let body = Body::from_stream(futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx)));
+    ([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response()
+}
+
+async fn import(
+    State(state): State<AppState>,
+    Extension(_): Extension<Owner>,
+    req: Request,
+) -> Response {
+    let stream = req.into_body().into_data_stream();
+    let mut lines = LineReader::new(stream);
+    let manifest = match lines.manifest().await {
+        Ok(m) => m,
+        Err(e) => return ApiError::new(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
+    let schema = match state.store.archive_schema().await {
+        Ok(s) => s,
+        Err(e) => return ApiError::internal(e).into_response(),
+    };
+    if let Some(why) = manifest.incompatibility(&schema) {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "version_mismatch", "detail": why })),
+        )
+            .into_response();
+    }
+    let plan = ImportPlan {
+        outbox_seq: manifest.outbox_seq,
+        require_empty: true,
+    };
+    let mut source = ArchiveReader::new(lines, manifest);
+    match state.store.archive_import(&plan, &mut source).await {
+        Ok(ImportOutcome::Imported(counts)) => {
+            eprintln!(
+                "axl: imported an archive from Axle {} ({} rows)",
+                source.manifest().axle_version,
+                counts.values().sum::<u64>()
+            );
+            Json(json!({ "imported": counts })).into_response()
+        }
+        Ok(ImportOutcome::NotEmpty(blocking)) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "not_empty",
+                "detail": not_empty_text(&blocking),
+                "blocking": blocking,
+            })),
+        )
+            .into_response(),
+        Err(StoreError::Archive(fault @ ArchiveFault::Conflict { .. })) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "conflict", "detail": fault.to_string() })),
+        )
+            .into_response(),
+        Err(StoreError::Archive(fault)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid_archive", "detail": fault.to_string() })),
+        )
+            .into_response(),
+        Err(e) => ApiError::internal(e).into_response(),
+    }
+}
+
+/// `this server already holds 3 projects, 2 tasks; move needs a fresh server`.
+pub fn not_empty_text(blocking: &std::collections::BTreeMap<String, u64>) -> String {
+    let what: Vec<String> = blocking.iter().map(|(t, n)| format!("{n} {t}")).collect();
+    format!(
+        "this server already holds {}; axl move only imports into a fresh server (a new \
+         database), so nothing was written",
+        what.join(", ")
+    )
+}
+
+#[derive(Deserialize)]
+struct StartRequest {
+    #[serde(default)]
+    host: String,
+}
+
+async fn grant_start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+    Json(req): Json<StartRequest>,
+) -> Response {
+    let ip = client_ip(
+        &headers,
+        &extensions,
+        state.config.trusted_proxy_header.as_deref(),
+    );
+    if let Err(retry_after) = state.enroll_limit.check(ip, state.clock.now()) {
+        return super::rate_limited(retry_after);
+    }
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    let url = match state.config.advertised_url(host) {
+        Ok(url) => url,
+        Err(e) => {
+            return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response();
+        }
+    };
+    let start = state
+        .admin_grants
+        .start(&req.host, Some(ip.to_string()), state.clock.now());
+    Json(json!({
+        "device_code": start.device_code,
+        "user_code": start.user_code,
+        "verify_url": format!("{url}{GRANT_PATH}"),
+        "interval": POLL_INTERVAL,
+        "expires_in": start.expires_in,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct PollRequest {
+    #[serde(default)]
+    device_code: String,
+}
+
+async fn grant_poll(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+    Json(req): Json<PollRequest>,
+) -> Response {
+    let ip = client_ip(
+        &headers,
+        &extensions,
+        state.config.trusted_proxy_header.as_deref(),
+    );
+    if let Err(retry_after) = state.enroll_limit.check(ip, state.clock.now()) {
+        return super::rate_limited(retry_after);
+    }
+    match state.admin_grants.poll(&req.device_code, state.clock.now()) {
+        GrantPoll::Grant(grant) => Json(json!({ "grant": grant })).into_response(),
+        GrantPoll::Pending => {
+            ApiError::new(StatusCode::BAD_REQUEST, "authorization_pending").into_response()
+        }
+        GrantPoll::Denied => ApiError::new(StatusCode::BAD_REQUEST, "denied").into_response(),
+        GrantPoll::Expired => ApiError::new(StatusCode::BAD_REQUEST, "expired").into_response(),
+    }
+}
