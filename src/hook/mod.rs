@@ -963,7 +963,7 @@ async fn post_json(
         return Ok(None);
     }
     if !res.status().is_success() {
-        return Err(format!("axle server answered {}", res.status()));
+        return Err(refused(res.status()));
     }
     Ok(Some(res))
 }
@@ -1385,8 +1385,22 @@ async fn fetch_leases(
     get_or_missing(client, info, token, &path, "lease list").await
 }
 
+/// The hook's one line for a non-success reply. A 426 (this axl is below the server's
+/// `min_client`) names the way out; the hook still exits 0.
+fn refused(status: reqwest::StatusCode) -> String {
+    if status == reqwest::StatusCode::UPGRADE_REQUIRED {
+        format!(
+            "this axl ({}) is older than the axle server accepts; run `axl upgrade`",
+            crate::version::VERSION
+        )
+    } else {
+        format!("axle server answered {status}")
+    }
+}
+
 fn client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
+        .default_headers(crate::version::client_headers())
         .timeout(HTTP_TIMEOUT)
         .build()
         .map_err(|e| format!("http client: {e}"))
@@ -1433,7 +1447,7 @@ async fn get_or_missing<T: serde::de::DeserializeOwned>(
         return Ok(None);
     }
     if !res.status().is_success() {
-        return Err(format!("axle server answered {}", res.status()));
+        return Err(refused(res.status()));
     }
     res.json::<T>()
         .await

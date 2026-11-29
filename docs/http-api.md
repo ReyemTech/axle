@@ -54,6 +54,30 @@ curl -s http://127.0.0.1:7420/readyz    # ok, or 503 "store unavailable"
 `/healthz` answers whenever the process is up. `/readyz` also runs a trivial database query.
 The Helm chart wires both into the pod's probes.
 
+## Versions
+
+Every response, the probes included, carries two headers:
+
+| Header | Meaning |
+|---|---|
+| `X-Axl-Server-Version` | The server's version, such as `0.1.3`. |
+| `X-Axl-Min-Client` | The oldest client version the server accepts. It changes only with a release that breaks the protocol. |
+
+```sh
+curl -sI http://127.0.0.1:7420/healthz | grep -i x-axl
+```
+
+`axl` (the CLI, the bridge and the hooks) sends `X-Axl-Client-Version: <its version>` on every
+request. When that version is below `X-Axl-Min-Client`, every `/v1` route (the unauthenticated
+enroll, login and admin routes too) and `/mcp` answer before the token check with:
+
+| Status | Body |
+|---|---|
+| 426 | `{"error":"client_too_old","detail":"… run axl upgrade","server_version":"…","min_client":"…"}` |
+
+A request without the header, or with one that is not a `major.minor.patch` version, is never
+refused for its version, so scripts and other clients keep working.
+
 ## `/mcp`
 
 The same 18 [MCP tools](mcp-tools.md) the bridge serves, over the MCP Streamable HTTP
@@ -73,6 +97,7 @@ A direct client identifies itself with headers. None is required.
 | `X-Axl-Cwd` | none | The session's folder (percent-encoded). Recorded as the [workspace](mcp-tools.md#task_update) of the tasks the session holds on `task_claim`, `task_post` and `task_complete`. |
 | `X-Axl-Worktree` | none | The git worktree root around that folder (percent-encoded); recorded in its place when sent. |
 | `X-Axl-Branch` | none | The checked-out git branch (percent-encoded). |
+| `X-Axl-Client-Version` | none | The client's version; below the server's minimum, the request gets 426 (see [Versions](#versions)). |
 
 Without `X-Axl-Session`, the session is derived from the transport's `Mcp-Session-Id`, or,
 for a stateless client, from the token and the other headers, so the client keeps one
@@ -152,8 +177,8 @@ that machine's agents, even after its token is revoked. The `detail` names where
 
 ### `GET /v1/whoami` and `POST /v1/token/revoke`
 
-`whoami` returns `{"label","version"}` for the calling token, which is how `axl status`
-checks a connection. `token/revoke` revokes the calling token only; `axl logout --revoke`
+`whoami` returns `{"label","version","min_client"}` for the calling token, which is how
+`axl status` checks a connection and compares versions. `token/revoke` revokes the calling token only; `axl logout --revoke`
 uses it.
 
 ### `GET /v1/settings`

@@ -1,0 +1,396 @@
+//! `axl upgrade`, and the version check interactive commands run first.
+//!
+//! The check asks the server's `/healthz` for `X-Axl-Server-Version` / `X-Axl-Min-Client`:
+//! a client below the minimum fails, an older or newer one gets a one-line notice, anything
+//! unknown is silent. `axl upgrade` works out how this binary was installed and prints (and,
+//! when asked, runs) the matching upgrade command.
+
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use super::install::Prompt;
+use crate::client::ClientError;
+use crate::daemon::{NoServiceManager, ServiceControl, ServiceState};
+use crate::version::{self, Compat, ServerVersions, VERSION};
+
+/// How long the version check waits for the server before saying nothing.
+pub const CHECK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The release installer, as `docs/getting-started.md` gives it.
+pub const INSTALLER: &str = "curl --proto '=https' --tlsv1.2 -LsSf \
+     https://github.com/ReyemTech/axle/releases/latest/download/axle-mcp-installer.sh | sh";
+
+/// The server's advertised versions, from `GET <url>/healthz`; `None` when it cannot be
+/// reached in `CHECK_TIMEOUT` or sends no version headers (a server from before them).
+pub async fn server_versions(url: &str) -> Option<ServerVersions> {
+    let http = reqwest::Client::builder()
+        .default_headers(version::client_headers())
+        .timeout(CHECK_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .ok()?;
+    let res = http
+        .get(format!("{}/healthz", url.trim_end_matches('/')))
+        .send()
+        .await
+        .ok()?;
+    ServerVersions::from_headers(res.headers())
+}
+
+/// The version check before an interactive command: `Err` (naming `axl upgrade`) when this
+/// axl is below the server's `min_client`, else the notice to print, if any.
+pub async fn preflight(url: &str) -> Result<Option<String>, ClientError> {
+    let Some(server) = server_versions(url).await else {
+        return Ok(None);
+    };
+    if server.compat() == Some(Compat::TooOld) {
+        return Err(ClientError::TooOld(version::too_old_text(
+            VERSION,
+            url.trim_end_matches('/'),
+            &server.min_client,
+        )));
+    }
+    Ok(version::notice(url.trim_end_matches('/'), &server))
+}
+
+/// How this `axl` was installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallMethod {
+    Homebrew,
+    /// The release shell installer (dist), which leaves a receipt.
+    Installer,
+    /// `cargo install` or `cargo binstall`.
+    Cargo,
+    Unknown,
+}
+
+impl InstallMethod {
+    pub fn describe(&self) -> &'static str {
+        match self {
+            Self::Homebrew => "Homebrew",
+            Self::Installer => "the shell installer",
+            Self::Cargo => "cargo install",
+            Self::Unknown => "an unknown method",
+        }
+    }
+
+    /// The upgrade command as argv; `None` for an unknown install.
+    pub fn command(&self) -> Option<Vec<String>> {
+        let argv: &[&str] = match self {
+            // Tap-qualified, so another `axle` formula can never be picked.
+            Self::Homebrew => &["brew", "upgrade", "reyemtech/tap/axle"],
+            Self::Installer => &["sh", "-c", INSTALLER],
+            Self::Cargo => &["cargo", "install", "axle-mcp", "--locked"],
+            Self::Unknown => return None,
+        };
+        Some(argv.iter().map(|s| (*s).to_string()).collect())
+    }
+
+    /// The command as a user would type it.
+    pub fn display(&self) -> Option<String> {
+        match self {
+            Self::Installer => Some(INSTALLER.to_string()),
+            other => other.command().map(|a| a.join(" ")),
+        }
+    }
+}
+
+/// Works out the install method from the running binary's canonical path. `env` reads
+/// `CARGO_HOME` and `XDG_CONFIG_HOME`.
+pub fn detect(exe: &Path, home: &Path, env: &dyn Fn(&str) -> Option<String>) -> InstallMethod {
+    let path = exe.to_string_lossy();
+    if path.contains("/Cellar/")
+        || path.starts_with("/opt/homebrew/")
+        || path.starts_with("/home/linuxbrew/.linuxbrew/")
+    {
+        return InstallMethod::Homebrew;
+    }
+    let set = |k: &str| env(k).filter(|v| !v.trim().is_empty()).map(PathBuf::from);
+    let cargo_home = set("CARGO_HOME").unwrap_or_else(|| home.join(".cargo"));
+    let bin = cargo_home.join("bin");
+    let bin = bin.canonicalize().unwrap_or(bin);
+    if exe.parent() != Some(bin.as_path()) {
+        return InstallMethod::Unknown;
+    }
+    let config = set("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
+    if config
+        .join("axle-mcp")
+        .join("axle-mcp-receipt.json")
+        .is_file()
+    {
+        return InstallMethod::Installer;
+    }
+    let lists_us = |file: &str| {
+        std::fs::read_to_string(cargo_home.join(file)).is_ok_and(|s| s.contains("\"axle-mcp "))
+    };
+    if lists_us(".crates.toml") || lists_us(".crates2.json") {
+        return InstallMethod::Cargo;
+    }
+    InstallMethod::Unknown
+}
+
+/// Runs the upgrade command with the terminal attached; whether it succeeded.
+pub trait CommandRunner {
+    fn run(&self, argv: &[String]) -> io::Result<bool>;
+}
+
+pub struct SystemCommandRunner;
+
+impl CommandRunner for SystemCommandRunner {
+    fn run(&self, argv: &[String]) -> io::Result<bool> {
+        let (prog, args) = argv
+            .split_first()
+            .ok_or_else(|| io::Error::other("empty command"))?;
+        Ok(std::process::Command::new(prog)
+            .args(args)
+            .status()?
+            .success())
+    }
+}
+
+pub struct UpgradeArgs {
+    /// Run the command without asking.
+    pub yes: bool,
+}
+
+pub struct UpgradeEnv<'a> {
+    pub method: InstallMethod,
+    /// Both stdin and stdout are a terminal: the question can be asked.
+    pub interactive: bool,
+    pub prompt: &'a dyn Prompt,
+    pub out: &'a mut dyn Write,
+    pub runner: &'a dyn CommandRunner,
+    /// This machine's background service, to remind about a restart when it is installed.
+    pub service: &'a dyn Fn() -> Result<Box<dyn ServiceControl>, NoServiceManager>,
+    /// The configured server and what it advertises, when it answered.
+    pub server: Option<(String, ServerVersions)>,
+}
+
+/// What `axl upgrade` did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum UpgradeOutcome {
+    Upgraded,
+    /// Printed the command (or the instructions) and ran nothing.
+    Printed,
+    Failed,
+}
+
+pub fn upgrade(env: &mut UpgradeEnv<'_>, args: UpgradeArgs) -> io::Result<UpgradeOutcome> {
+    writeln!(env.out, "This axl is {VERSION}.")?;
+    if let Some((url, server)) = &env.server {
+        writeln!(
+            env.out,
+            "The server at {url} runs axl {} and accepts clients from {}.",
+            server.version, server.min_client
+        )?;
+    }
+    let (Some(argv), Some(shown)) = (env.method.command(), env.method.display()) else {
+        writeln!(
+            env.out,
+            "Could not tell how this axl was installed. Upgrade it the way you installed it:"
+        )?;
+        writeln!(
+            env.out,
+            "  Homebrew:         brew upgrade reyemtech/tap/axle"
+        )?;
+        writeln!(env.out, "  Shell installer:  {INSTALLER}")?;
+        writeln!(
+            env.out,
+            "  cargo:            cargo install axle-mcp --locked"
+        )?;
+        writeln!(
+            env.out,
+            "  From source:      git pull && cargo build --release"
+        )?;
+        return Ok(UpgradeOutcome::Printed);
+    };
+    writeln!(
+        env.out,
+        "Installed with {}. Upgrade command:",
+        env.method.describe()
+    )?;
+    writeln!(env.out, "  {shown}")?;
+    let run = if args.yes {
+        true
+    } else if env.interactive {
+        env.prompt
+            .choose("Run it now?", &["yes, run it", "no, just print it"])?
+            == 0
+    } else {
+        writeln!(env.out, "Run it yourself, or re-run `axl upgrade --yes`.")?;
+        false
+    };
+    if !run {
+        return Ok(UpgradeOutcome::Printed);
+    }
+    env.out.flush()?;
+    if !env.runner.run(&argv)? {
+        writeln!(env.out, "The upgrade command failed; see its output above.")?;
+        return Ok(UpgradeOutcome::Failed);
+    }
+    writeln!(
+        env.out,
+        "Upgraded. Running harness sessions keep the old axl until they restart."
+    )?;
+    let installed = (env.service)()
+        .ok()
+        .and_then(|ctl| ctl.status().ok())
+        .is_some_and(|s| s != ServiceState::NotInstalled);
+    if installed {
+        writeln!(
+            env.out,
+            "This machine's background service still runs the old axl: run `axl service restart`."
+        )?;
+    }
+    Ok(UpgradeOutcome::Upgraded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Tmp(PathBuf);
+
+    impl Tmp {
+        fn new() -> Self {
+            let p = std::env::temp_dir().join(format!("axl-upgrade-{}", uuid::Uuid::now_v7()));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p.canonicalize().unwrap())
+        }
+    }
+
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn no_env(_: &str) -> Option<String> {
+        None
+    }
+
+    #[test]
+    fn homebrew_paths() {
+        let home = Path::new("/Users/me");
+        for exe in [
+            "/opt/homebrew/Cellar/axle/0.1.3/bin/axl",
+            "/usr/local/Cellar/axle/0.1.3/bin/axl",
+            "/home/linuxbrew/.linuxbrew/Cellar/axle/0.1.3/bin/axl",
+            "/opt/homebrew/bin/axl",
+        ] {
+            assert_eq!(
+                detect(Path::new(exe), home, &no_env),
+                InstallMethod::Homebrew,
+                "{exe}"
+            );
+        }
+    }
+
+    #[test]
+    fn cargo_home_with_a_receipt_is_the_installer() {
+        let home = Tmp::new();
+        let bin = home.0.join(".cargo").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("axl");
+        assert_eq!(detect(&exe, &home.0, &no_env), InstallMethod::Unknown);
+        let receipt = home.0.join(".config").join("axle-mcp");
+        std::fs::create_dir_all(&receipt).unwrap();
+        std::fs::write(receipt.join("axle-mcp-receipt.json"), "{}").unwrap();
+        assert_eq!(detect(&exe, &home.0, &no_env), InstallMethod::Installer);
+    }
+
+    #[test]
+    fn xdg_config_home_moves_the_receipt() {
+        let home = Tmp::new();
+        let bin = home.0.join(".cargo").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let xdg = home.0.join("xdg");
+        std::fs::create_dir_all(xdg.join("axle-mcp")).unwrap();
+        std::fs::write(xdg.join("axle-mcp").join("axle-mcp-receipt.json"), "{}").unwrap();
+        let x = xdg.to_string_lossy().into_owned();
+        let env = move |k: &str| (k == "XDG_CONFIG_HOME").then(|| x.clone());
+        assert_eq!(
+            detect(&bin.join("axl"), &home.0, &env),
+            InstallMethod::Installer
+        );
+    }
+
+    #[test]
+    fn crates_lists_mean_cargo_install() {
+        for (file, text) in [
+            (
+                ".crates.toml",
+                "[v1]\n\"axle-mcp 0.1.3 (registry+https://github.com/rust-lang/crates.io-index)\" = [\"axl\"]\n",
+            ),
+            (
+                ".crates2.json",
+                "{\"installs\":{\"axle-mcp 0.1.3 (registry+https://github.com/rust-lang/crates.io-index)\":{}}}",
+            ),
+        ] {
+            let home = Tmp::new();
+            let cargo = home.0.join("custom-cargo");
+            std::fs::create_dir_all(cargo.join("bin")).unwrap();
+            std::fs::write(cargo.join(file), text).unwrap();
+            let c = cargo.to_string_lossy().into_owned();
+            let env = move |k: &str| (k == "CARGO_HOME").then(|| c.clone());
+            assert_eq!(
+                detect(&cargo.join("bin").join("axl"), &home.0, &env),
+                InstallMethod::Cargo,
+                "{file}"
+            );
+            // Without CARGO_HOME pointing there, it is not cargo's bin.
+            assert_eq!(
+                detect(&cargo.join("bin").join("axl"), &home.0, &no_env),
+                InstallMethod::Unknown,
+                "{file}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_crates_do_not_count() {
+        let home = Tmp::new();
+        let cargo = home.0.join(".cargo");
+        std::fs::create_dir_all(cargo.join("bin")).unwrap();
+        std::fs::write(
+            cargo.join(".crates.toml"),
+            "[v1]\n\"ripgrep 14.0.0 (registry+x)\" = [\"rg\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect(&cargo.join("bin").join("axl"), &home.0, &no_env),
+            InstallMethod::Unknown
+        );
+    }
+
+    #[test]
+    fn source_builds_are_unknown() {
+        let home = Path::new("/Users/me");
+        for exe in ["/Users/me/code/axle/target/release/axl", "/usr/bin/axl"] {
+            assert_eq!(
+                detect(Path::new(exe), home, &no_env),
+                InstallMethod::Unknown,
+                "{exe}"
+            );
+        }
+    }
+
+    #[test]
+    fn commands_per_method() {
+        assert_eq!(
+            InstallMethod::Homebrew.display().unwrap(),
+            "brew upgrade reyemtech/tap/axle"
+        );
+        assert_eq!(
+            InstallMethod::Cargo.display().unwrap(),
+            "cargo install axle-mcp --locked"
+        );
+        assert_eq!(InstallMethod::Installer.display().unwrap(), INSTALLER);
+        assert_eq!(
+            InstallMethod::Installer.command().unwrap()[..2],
+            ["sh".to_string(), "-c".to_string()]
+        );
+        assert_eq!(InstallMethod::Unknown.command(), None);
+    }
+}

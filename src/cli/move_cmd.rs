@@ -150,12 +150,14 @@ struct Admin {
 impl Admin {
     fn new(base: &str) -> Self {
         let quick = reqwest::Client::builder()
+            .default_headers(crate::version::client_headers())
             .timeout(QUICK)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_default();
         // No overall timeout: an export of a large server takes as long as it takes.
         let stream = reqwest::Client::builder()
+            .default_headers(crate::version::client_headers())
             .connect_timeout(CONNECT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -181,7 +183,7 @@ impl Admin {
     }
 
     async fn send(&self, req: reqwest::RequestBuilder) -> Result<reqwest::Response, ClientError> {
-        req.send().await.map_err(|e| {
+        let res = req.send().await.map_err(|e| {
             let why = if e.is_timeout() {
                 "timed out"
             } else if e.is_connect() {
@@ -190,7 +192,17 @@ impl Admin {
                 "request failed"
             };
             ClientError::Http(format!("{why} talking to {}", self.base))
-        })
+        })?;
+        if res.status() == reqwest::StatusCode::UPGRADE_REQUIRED {
+            let min = crate::version::ServerVersions::from_headers(res.headers())
+                .map_or_else(|| "a newer version".to_string(), |v| v.min_client);
+            return Err(ClientError::TooOld(crate::version::too_old_text(
+                crate::version::VERSION,
+                &self.base,
+                &min,
+            )));
+        }
+        Ok(res)
     }
 
     async fn readyz(&self) -> Result<(), ClientError> {

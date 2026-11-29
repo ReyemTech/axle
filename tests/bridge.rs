@@ -401,6 +401,78 @@ async fn bridge_without_token_fails_open() {
     assert!(!file.exists(), "session file removed on exit");
 }
 
+/// Each request's path and `X-Axl-Client-Version`.
+type SeenVersions = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+/// A server that answers every request 426 (this client is below its `min_client`) and
+/// records what each request sent.
+async fn too_old_server(seen: SeenVersions) -> String {
+    use axum::http::{HeaderMap, StatusCode, Uri};
+    let app = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
+        let seen = seen.clone();
+        async move {
+            let client = headers
+                .get("x-axl-client-version")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            seen.lock().unwrap().push((uri.path().to_string(), client));
+            (
+                StatusCode::UPGRADE_REQUIRED,
+                [
+                    ("x-axl-server-version", "99.0.0"),
+                    ("x-axl-min-client", "99.0.0"),
+                ],
+                axum::Json(serde_json::json!({
+                    "error": "client_too_old",
+                    "min_client": "99.0.0",
+                })),
+            )
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    url
+}
+
+#[tokio::test]
+async fn bridge_below_min_client_tells_the_agent_to_have_the_human_upgrade() {
+    let seen = Arc::default();
+    let server = too_old_server(Arc::clone(&seen)).await;
+    let home = TempDir::new();
+    let work = TempDir::new();
+    let bridge = spawn_bridge(
+        &work.0,
+        &[
+            ("HOME", home.0.to_str().unwrap()),
+            ("AXL_SERVER_URL", server.as_str()),
+            ("AXL_TOKEN", "axl_test"),
+        ],
+    )
+    .await;
+    // Still serves the tool list (fail-open).
+    let tools = bridge.client.list_all_tools().await.unwrap();
+    assert_eq!(tools.len(), AxleMcp::tool_definitions().len());
+    let (is_error, text) = bridge.call("whoami").await;
+    assert!(is_error, "{text}");
+    assert!(text.starts_with("axle unavailable:"), "{text}");
+    assert!(
+        text.contains("axl upgrade") && text.contains("99.0.0") && text.contains("human"),
+        "{text}"
+    );
+    let (ok, _stderr) = bridge.close().await;
+    assert!(ok, "exit code 0");
+    let seen = seen.lock().unwrap();
+    assert!(!seen.is_empty());
+    for (path, client) in seen.iter() {
+        assert_eq!(
+            client.as_deref(),
+            Some(axle::version::VERSION),
+            "{path} carries X-Axl-Client-Version"
+        );
+    }
+}
+
 store_matrix!(bridge_end_to_end, |store: Arc<dyn Store>| async move {
     let config = ServerConfig::from_lookup(|k| match k {
         "DATABASE_URL" => Some("sqlite::memory:".into()),

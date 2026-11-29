@@ -133,6 +133,13 @@ enum Command {
     },
     /// Show whether this machine is connected: server, token, local service, each harness
     Status,
+    /// Upgrade axl the way it was installed (Homebrew, the shell installer, cargo); asks
+    /// before running anything
+    Upgrade {
+        /// Run the upgrade command without asking
+        #[arg(long)]
+        yes: bool,
+    },
     /// Run database migrations (needs DATABASE_URL)
     Migrate,
     /// This machine's name: the host part of every agent label
@@ -254,6 +261,50 @@ enum TokenCommand {
 
 type CliResult = Result<(), Box<dyn std::error::Error>>;
 
+impl Command {
+    /// For the interactive commands that talk to a server: `Some(url)` with the URL given on
+    /// the command line, if any, so `main` runs the version check against it (or against
+    /// the configured server) first. `status` shows the versions in its own report.
+    fn version_checked(&self) -> Option<Option<&str>> {
+        match self {
+            Command::Login { url, url_flag, .. } => Some(url.as_deref().or(url_flag.as_deref())),
+            Command::Install { server, .. } => Some(server.as_deref()),
+            Command::Move { from, .. } => Some(from.as_deref().filter(|f| *f != "local")),
+            Command::Uninstall { .. }
+            | Command::Logout { .. }
+            | Command::Host {
+                command: HostCommand::Rename { .. },
+            } => Some(None),
+            _ => None,
+        }
+    }
+}
+
+/// The configured server URL (`AXL_SERVER_URL`, then `~/.axl/config.toml`, then localhost).
+fn configured_server() -> Result<String, Box<dyn std::error::Error>> {
+    let home = home_dir()?;
+    // The command itself reports a broken config; the version check stays quiet about it.
+    let (url, _warning) = axle::client::resolve_server_url_with_warning(
+        std::env::var("AXL_SERVER_URL").ok().as_deref(),
+        &axle::client::AxlDir::new(&home),
+    );
+    Ok(url)
+}
+
+/// The version check: fails when this axl is below the server's `min_client`, prints a
+/// one-line notice on stderr when the versions differ, and says nothing when the server
+/// cannot be asked.
+async fn version_check(explicit: Option<&str>) -> CliResult {
+    let url = match explicit {
+        Some(u) => u.trim().trim_end_matches('/').to_string(),
+        None => configured_server()?,
+    };
+    if let Some(notice) = axle::cli::upgrade::preflight(&url).await? {
+        eprintln!("{notice}");
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     // Hooks run inside the harness, where exit 2 blocks the user's prompt: bypass clap
@@ -272,7 +323,14 @@ async fn main() -> ExitCode {
         }
         std::process::exit(0);
     }
-    let result = match Cli::parse().command {
+    let command = Cli::parse().command;
+    if let Some(explicit) = command.version_checked()
+        && let Err(e) = version_check(explicit).await
+    {
+        eprintln!("axl: {e}");
+        return ExitCode::FAILURE;
+    }
+    let result = match command {
         Command::Bridge { harness } => {
             axle::bridge::run(&harness, stop_signal()).await;
             // Exit now: a pending blocking read of stdin would otherwise hold up runtime
@@ -342,6 +400,7 @@ async fn main() -> ExitCode {
             .await;
         }
         Command::Status => return status().await,
+        Command::Upgrade { yes } => return upgrade(yes).await,
         Command::Logout { revoke } => logout(revoke).await,
         Command::Service { command } => service(command),
         Command::Migrate => migrate().await,
@@ -669,6 +728,46 @@ async fn status() -> ExitCode {
         Ok(code) => code,
         Err(e) => {
             eprintln!("axl: {}", axle::cli::install::redact(&e.to_string()));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn upgrade(yes: bool) -> ExitCode {
+    use axle::cli::upgrade::{
+        SystemCommandRunner, UpgradeArgs, UpgradeEnv, UpgradeOutcome, detect, server_versions,
+    };
+    use std::io::IsTerminal;
+    let run = async {
+        let home = home_dir()?;
+        let exe = std::env::current_exe()?;
+        let exe = exe.canonicalize().unwrap_or(exe);
+        let method = detect(&exe, &home, &|k| std::env::var(k).ok());
+        let url = configured_server()?;
+        let server = server_versions(&url).await.map(|v| (url, v));
+        let service_home = home.clone();
+        let service =
+            move || axle::daemon::platform(&service_home, Box::new(axle::daemon::SystemRunner));
+        let mut stdout = std::io::stdout();
+        let mut env = UpgradeEnv {
+            method,
+            interactive: std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+            prompt: &axle::cli::TerminalPrompt,
+            out: &mut stdout,
+            runner: &SystemCommandRunner,
+            service: &service,
+            server,
+        };
+        Ok::<_, Box<dyn std::error::Error>>(axle::cli::upgrade::upgrade(
+            &mut env,
+            UpgradeArgs { yes },
+        )?)
+    };
+    match run.await {
+        Ok(UpgradeOutcome::Failed) => ExitCode::FAILURE,
+        Ok(_) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("axl: {e}");
             ExitCode::FAILURE
         }
     }

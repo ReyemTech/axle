@@ -74,11 +74,15 @@ pub struct SessionState {
 pub struct WhoAmI {
     pub label: String,
     pub version: String,
+    /// The oldest client the server accepts; absent from servers before the handshake.
+    #[serde(default)]
+    pub min_client: Option<String>,
 }
 
 impl Api {
     pub fn new(base: &str) -> Self {
         let client = reqwest::Client::builder()
+            .default_headers(crate::version::client_headers())
             .timeout(TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -118,6 +122,18 @@ impl Api {
             return Err(ClientError::Http(format!(
                 "{} redirects to {to}; use that URL instead",
                 self.base
+            )));
+        }
+        if res.status() == StatusCode::UPGRADE_REQUIRED {
+            let body = body_json(res).await;
+            let min = body
+                .get("min_client")
+                .and_then(Value::as_str)
+                .unwrap_or("a newer version");
+            return Err(ClientError::TooOld(crate::version::too_old_text(
+                crate::version::VERSION,
+                &self.base,
+                min,
             )));
         }
         Ok(res)

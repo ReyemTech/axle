@@ -72,6 +72,7 @@ enum Credential {
 
 fn http() -> Result<reqwest::Client, ClientError> {
     reqwest::Client::builder()
+        .default_headers(crate::version::client_headers())
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(60))
         .build()

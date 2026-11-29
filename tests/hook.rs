@@ -245,6 +245,47 @@ fn server_down_fails_open() {
     assert_eq!((o.code, o.stdout.as_str()), (0, ""));
 }
 
+/// A server that refuses every request as from a client below its `min_client` (426), as
+/// a newer server does after a protocol break.
+async fn too_old_server() -> String {
+    use axum::http::StatusCode;
+    let app = axum::Router::new().fallback(|| async {
+        (
+            StatusCode::UPGRADE_REQUIRED,
+            [
+                ("x-axl-server-version", "99.0.0"),
+                ("x-axl-min-client", "99.0.0"),
+            ],
+            axum::Json(json!({"error": "client_too_old", "min_client": "99.0.0"})),
+        )
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    url
+}
+
+#[tokio::test]
+async fn a_too_old_client_stays_fail_open_and_names_axl_upgrade() {
+    let server = too_old_server().await;
+    let home = TempDir::new();
+    write_session(&home.0, SessionId::new(), &server, "p");
+    for event in EVENTS {
+        let h = home.0.clone();
+        let o = tokio::task::spawn_blocking(move || hook(&h, event, "{}", Some("tok")))
+            .await
+            .unwrap();
+        assert_eq!(o.code, 0, "{event}");
+        assert_eq!(o.stderr.lines().count(), 1, "{event}: {:?}", o.stderr);
+        assert!(o.stderr.contains("axl upgrade"), "{event}: {:?}", o.stderr);
+        if event == "session-start" {
+            rules_only(&o, "SessionStart");
+        } else {
+            assert_eq!(o.stdout, "", "{event}: no notice in hook output");
+        }
+    }
+}
+
 #[test]
 fn missing_token_and_garbage_input_fail_open() {
     let home = TempDir::new();

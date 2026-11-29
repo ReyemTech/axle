@@ -222,11 +222,22 @@ async fn server_lines(
     match api.whoami(&token).await {
         Ok(me) => {
             lines.push(line("token", format!("valid ({})", me.label), None));
+            let min = me
+                .min_client
+                .as_deref()
+                .unwrap_or(crate::version::MIN_CLIENT);
+            let compat = crate::version::check(VERSION, &me.version, min);
             if me.version == VERSION {
                 lines.push(line(
                     "version",
                     format!("{VERSION} (server and axl match)"),
                     None,
+                ));
+            } else if compat == Some(crate::version::Compat::ClientOlder) {
+                lines.push(line(
+                    "version",
+                    format!("server runs {}, this axl is {VERSION}", me.version),
+                    Some("axl upgrade".to_string()),
                 ));
             } else {
                 let fix = if local {
@@ -243,6 +254,10 @@ async fn server_lines(
                     Some(fix),
                 ));
             }
+        }
+        Err(ClientError::TooOld(why)) => {
+            lines.push(line("token", "not checked (this axl is too old)", None));
+            lines.push(line("version", why, Some("axl upgrade".to_string())));
         }
         // Only a 401 means the token itself is bad.
         Err(ClientError::Server(m)) if m == "unauthorized" || m == "HTTP 401" => {
