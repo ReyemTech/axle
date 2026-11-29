@@ -171,20 +171,22 @@ The summary:
 
 ```text
 Merge preview, nothing was written:
-  project github.com/acme/web → existing
-  agent mac/claude-code in github.com/acme/web → existing
-  token "mac" → existing
-  setting user done.auto_ack_days: the source's newer value replaces the target's
-  setting 0193… work.auto_start_peer_requests: the target's newer value is kept
-  messages renumbered after the target's: seq + 12; setting history: seq + 3
+  project github.com/acme/web → existing 0193…
+  agent mac/claude-code in github.com/acme/web → existing 0193…
+  token "mac" → existing 0193…
+  setting user done.auto_ack_days: the source's newer value 7 replaces the target's 3
+  setting github.com/acme/web work.auto_start_peer_requests: the target's newer value true is kept over the source's false
+  the source's messages are numbered after the target's (seq + 12), its setting history too (seq + 3)
   new: 2 projects, 4 agents, 30 tasks, …
   already on the target: 1 projects, 1 agents, 97 usage_records, …
+  2 setting decisions are recorded in the settings history
 ```
 
 ## Rulings
 
-1. **Query parameters, not a header,** carry `merge` and `dry_run`: they are visible in logs
-   and need no new header in the admin CORS-free path. Compatibility is checked through
+1. **Query parameters, not a header,** carry `merge` and `dry_run`: they name what the
+   request does where it is logged, and the body stays the plain archive. A flag is
+   `true`/`1` or `false`/`0`; any other value or parameter is a 400. Compatibility is checked through
    `import_modes` in `/v1/admin/info`, never by hoping an old server rejects an unknown
    parameter (it would ignore it).
 2. **The archive format does not change.** Merging is the importer's decision; any
