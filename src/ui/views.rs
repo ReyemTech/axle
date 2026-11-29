@@ -535,20 +535,6 @@ async fn card(labels: &mut Labels<'_>, ctx: CardCtx, task: &Task) -> StoreResult
         None => None,
     };
     let (aspect, label) = state_mark(task);
-    let overlaps = if held {
-        let live = labels
-            .store
-            .live_reservations(Some(task.project_id), ctx.now)
-            .await?;
-        let mine = crate::store::paths_of(task.id, &live);
-        if mine.is_empty() {
-            0
-        } else {
-            crate::store::overlaps_with(task.id, task.project_id, &mine, &live).len()
-        }
-    } else {
-        0
-    };
     Ok(CardView {
         id: task.id.to_string(),
         // A request's words are another agent's: shown defused, on one line, and cut.
@@ -581,8 +567,38 @@ async fn card(labels: &mut Labels<'_>, ctx: CardCtx, task: &Task) -> StoreResult
         badge: badge(labels.store, ctx.now, task).await?,
         delivery_stage: task.delivery_stage,
         project_id: task.project_id,
-        overlaps,
+        // Set by the caller from one `OverlapCounts` snapshot per render.
+        overlaps: 0,
     })
+}
+
+/// How many other live tasks each task's reservations overlap (the cards' "overlaps N"
+/// chip), from one read of the live reservations per render rather than one per card.
+pub(super) struct OverlapCounts(HashMap<TaskId, usize>);
+
+impl OverlapCounts {
+    /// The counts for every live task in `project` (or every project).
+    pub(super) async fn load(
+        store: &dyn Store,
+        project: Option<ProjectId>,
+        now: OffsetDateTime,
+    ) -> StoreResult<Self> {
+        let live = store.live_reservations(project, now).await?;
+        let mut counts = HashMap::new();
+        for r in &live {
+            if counts.contains_key(&r.task.id) {
+                continue;
+            }
+            let mine = crate::store::paths_of(r.task.id, &live);
+            let n = crate::store::overlaps_with(r.task.id, r.task.project_id, &mine, &live).len();
+            counts.insert(r.task.id, n);
+        }
+        Ok(Self(counts))
+    }
+
+    pub(super) fn of(&self, id: TaskId) -> usize {
+        self.0.get(&id).copied().unwrap_or(0)
+    }
 }
 
 /// `requested` for a work request awaiting approval; `queued` for a sanctioned open task
@@ -658,7 +674,11 @@ pub async fn card_fragment(
         .await?
         .ok_or(UiError::NotFound("No such task."))?;
     let mut labels = Labels::load(&*state.store).await?;
-    let mut card = card(&mut labels, CardCtx::of(&state), &task).await?;
+    let ctx = CardCtx::of(&state);
+    let mut card = card(&mut labels, ctx, &task).await?;
+    card.overlaps = OverlapCounts::load(&*state.store, Some(task.project_id), ctx.now)
+        .await?
+        .of(task.id);
     card.compact = compact(&state, &headers).await;
     if card.compact {
         card.urgent = state.store.urgent_attention_tasks().await?.contains(&id);
@@ -991,13 +1011,15 @@ async fn columns(
         .await?
         .into_iter()
         .collect();
+    // One snapshot of the live reservations for every card on the board.
+    let overlaps = OverlapCounts::load(&*state.store, project, ctx.now).await?;
     let mut out = Vec::with_capacity(COLUMNS.len());
     let stages = StageBoard::load(state, project).await?;
     for (status, label) in COLUMNS {
         if status == TaskStatus::Done {
             out.extend(
                 stages
-                    .columns(labels, ctx, compact, &urgent, project.is_none())
+                    .columns(labels, ctx, compact, &urgent, &overlaps, project.is_none())
                     .await?,
             );
         }
@@ -1076,6 +1098,7 @@ async fn columns(
             let mut c = card(labels, ctx, t).await?;
             c.compact = compact;
             c.urgent = urgent.contains(&t.id);
+            c.overlaps = overlaps.of(t.id);
             c.show_project = project.is_none();
             cards.push(c);
         }
@@ -1271,6 +1294,7 @@ impl StageBoard {
         ctx: CardCtx,
         compact: bool,
         urgent: &HashSet<TaskId>,
+        overlaps: &OverlapCounts,
         show_project: bool,
     ) -> StoreResult<Vec<ColumnView>> {
         let mut out = Vec::with_capacity(self.stages.len());
@@ -1283,6 +1307,7 @@ impl StageBoard {
                     c.waiting_for = waiting.then(|| own.label());
                     c.compact = compact;
                     c.urgent = urgent.contains(&t.id);
+                    c.overlaps = overlaps.of(t.id);
                     c.show_project = show_project;
                     cards.push(c);
                 }
@@ -1820,7 +1845,11 @@ async fn task_frames(state: &AppState, event: &Event) -> UiResult<Frames> {
         frames.push(("board".into(), PING.into()));
     }
     let mut labels = Labels::load(&*state.store).await?;
-    let mut card = card(&mut labels, CardCtx::of(state), &root).await?;
+    let ctx = CardCtx::of(state);
+    let mut card = card(&mut labels, ctx, &root).await?;
+    card.overlaps = OverlapCounts::load(&*state.store, Some(root.project_id), ctx.now)
+        .await?
+        .of(root.id);
     decorate_one(state, &mut card, &root).await?;
     // SSE data must be one line per `data:` field; HTML does not care about the newlines.
     let html = CardFragment { card }.render()?.replace(['\r', '\n'], " ");
