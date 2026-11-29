@@ -119,7 +119,7 @@ impl SqliteStore {
         project: ProjectId,
     ) -> StoreResult<ProjectWakeSettings> {
         let row = sqlx::query(
-            "SELECT auto_start, headless_enabled, headless_harness, max_concurrent_runs,
+            "SELECT headless_enabled, headless_harness, max_concurrent_runs,
                     daily_run_cap, max_run_minutes, max_budget_usd
                FROM project_wake_settings
               WHERE project_id = COALESCE((SELECT merged_into FROM projects WHERE id = ?1), ?1)",
@@ -132,7 +132,6 @@ impl SqliteStore {
         };
         Ok(ProjectWakeSettings {
             project_id: project,
-            auto_start: row.try_get("auto_start")?,
             headless_enabled: row.try_get("headless_enabled")?,
             headless_harness: row.try_get("headless_harness")?,
             max_concurrent_runs: to_u32(row.try_get("max_concurrent_runs")?)?,
@@ -149,13 +148,12 @@ impl SqliteStore {
     ) -> StoreResult<()> {
         sqlx::query(
             "INSERT INTO project_wake_settings
-                 (project_id, auto_start, headless_enabled, headless_harness,
+                 (project_id, headless_enabled, headless_harness,
                   max_concurrent_runs, daily_run_cap, max_run_minutes, max_budget_usd,
                   updated_at)
              VALUES (COALESCE((SELECT merged_into FROM projects WHERE id = ?1), ?1),
-                     ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT (project_id) DO UPDATE SET
-                 auto_start = excluded.auto_start,
                  headless_enabled = excluded.headless_enabled,
                  headless_harness = excluded.headless_harness,
                  max_concurrent_runs = excluded.max_concurrent_runs,
@@ -165,7 +163,6 @@ impl SqliteStore {
                  updated_at = excluded.updated_at",
         )
         .bind(s.project_id.to_string())
-        .bind(s.auto_start)
         .bind(s.headless_enabled)
         .bind(&s.headless_harness)
         .bind(i64::from(s.max_concurrent_runs))

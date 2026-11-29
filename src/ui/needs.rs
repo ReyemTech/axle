@@ -8,8 +8,10 @@
 //! - a task blocked waiting on the human ("Blocked on you"), with what would unblock it and a
 //!   reply box that posts into the task's thread;
 //! - a task in `review` (awaiting the coordinator or the human), whoever created it;
-//! - an unarchived human-due message of high or urgent importance (plans excluded: they have
-//!   their own card), read with a peek that marks nothing delivered.
+//! - an unarchived human-due message at or above its project's `needs_you.min_importance`
+//!   (high by default; the owner's setting for mail with no project), or one asking a
+//!   question with quick replies whatever its importance (plans excluded: they have their own
+//!   card), read with a peek that marks nothing delivered.
 
 use askama::Template;
 use axum::Extension;
@@ -21,8 +23,11 @@ use time::format_description::well_known::Rfc3339;
 use super::SessionCtx;
 use super::inbox::{ReplyTarget, reply_target};
 use super::views::{Labels, ProjectLabel, UiResult, html};
-use crate::domain::{Actor, Message, MessageKind, PlanState, Task, TaskId, TaskStatus, WaitingOn};
+use crate::domain::{
+    Actor, Importance, Message, MessageKind, PlanState, Task, TaskId, TaskStatus, WaitingOn,
+};
 use crate::http::AppState;
+use crate::service::settings;
 use crate::store::{StoreResult, TaskFilter};
 
 /// Most messages of each importance the strip looks at.
@@ -307,8 +312,23 @@ pub(super) async fn needs_you(
 
     cards.extend(delivery_needs(state, labels, now).await?);
 
-    // A read-only peek: showing the strip must not mark anything delivered.
-    let mut messages = state.store.human_attention(MESSAGE_LIMIT).await?;
+    // A read-only peek: showing the strip must not mark anything delivered. The store reads
+    // down to the lowest threshold any project sets; each message then meets its own.
+    let settings = settings::all_effective(&*state.store).await?;
+    let threshold =
+        |p: Option<crate::domain::ProjectId>| settings.get(p).needs_you_min_importance();
+    let lowest = settings
+        .iter()
+        .map(|e| e.needs_you_min_importance())
+        .min_by_key(|i| i.rank())
+        .unwrap_or(Importance::High);
+    let mut messages: Vec<Message> = state
+        .store
+        .human_attention(MESSAGE_LIMIT, lowest)
+        .await?
+        .into_iter()
+        .filter(|m| !m.options.is_empty() || m.importance.rank() >= threshold(m.project_id).rank())
+        .collect();
     messages.sort_by_key(|m| m.created_at);
     for m in messages {
         let agent = match m.from {

@@ -64,7 +64,8 @@ pub struct ProjectRow {
     pub created: Stamp,
     /// The four delivery stages with whether each is ticked.
     pub stages: Vec<StageBox>,
-    /// Peers' work requests start here without asking the human.
+    /// Peers' work requests start here without asking the human
+    /// (`work.auto_start_peer_requests`, set on the Settings page).
     pub auto_start: bool,
     /// The machine of a local project (a folder without a git remote).
     pub local_host: Option<String>,
@@ -128,7 +129,9 @@ pub async fn projects(
         projects.push(ProjectRow {
             id: p.id.to_string(),
             line: lines.get(&p.id).copied().unwrap_or(0),
-            auto_start: state.store.wake_settings(p.id).await?.auto_start,
+            auto_start: crate::service::settings::effective(&*state.store, Some(p.id))
+                .await?
+                .auto_start_peer_requests(),
             name: p.display_name.clone(),
             repo_url: repo_url(&p.key),
             key: p.key.clone(),

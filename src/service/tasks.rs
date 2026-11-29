@@ -175,8 +175,8 @@ pub struct NewTask {
     /// Lease length for this task (whole seconds, at least 1 s); `None` uses the server TTL.
     pub lease_ttl: Option<Duration>,
     /// The plan gate: claiming moves it to `planning`, and the human approves a plan before
-    /// the work starts.
-    pub requires_plan: bool,
+    /// the work starts. `None` takes the project's `work.require_plan_default`.
+    pub requires_plan: Option<bool>,
     /// The human's **Start now**: the task is sanctioned and routed at once. Only the UI's
     /// New task form sets it; an agent's create ignores it.
     pub start_now: bool,
@@ -792,8 +792,8 @@ impl TaskService {
     /// title) from the last 10 minutes as it stands; applies the hourly rate and the target's
     /// pending cap; computes the lineage from the caller session's held task with the highest
     /// `request_depth` and refuses a request too deep or looping back. The task is inserted
-    /// `requested`, or `open` and sanctioned in a project with auto-start on, where it is
-    /// routed at once (never to the caller's own agent).
+    /// `requested`, or `open` and sanctioned in a project with `work.auto_start_peer_requests`
+    /// on, where it is routed at once (never to the caller's own agent).
     pub async fn request(
         &self,
         caller: &Resolved,
@@ -837,7 +837,9 @@ impl TaskService {
         }
         let lineage = guards::lineage_of(self.origin_of(caller).await?.as_ref());
         guards::check_lineage(&lineage, project.id, &project.key, self.wake_max_depth)?;
-        let auto_start = self.store.wake_settings(project.id).await?.auto_start;
+        let auto_start = crate::service::settings::effective(&*self.store, Some(project.id))
+            .await?
+            .auto_start_peer_requests();
         let row = RequestRow {
             status: if auto_start {
                 TaskStatus::Open
@@ -974,6 +976,12 @@ impl TaskService {
         check_body(&new.body)?;
         check_subject("title", &new.title)?;
         check_eligibility(&new.eligibility)?;
+        if new.requires_plan.is_none() {
+            let default = crate::service::settings::effective(&*self.store, Some(new.project_id))
+                .await?
+                .require_plan_default();
+            new.requires_plan = Some(default);
+        }
         let lease_ttl = match new.lease_ttl {
             Some(d) if d < Duration::SECOND => return Err(TaskError::InvalidLeaseTtl),
             Some(d) => Some(Duration::seconds(d.whole_seconds())),
@@ -1258,7 +1266,7 @@ impl TaskService {
             done_at: None,
             acked_at: None,
             version: 0,
-            requires_plan: new.requires_plan,
+            requires_plan: new.requires_plan.unwrap_or(false),
             plan_state: PlanState::None,
             block: None,
             delivery_stage: None,
@@ -2828,7 +2836,9 @@ impl TaskService {
         };
         match wake.route(task, trigger, requester).await {
             Ok(RouteOutcome::Routed { .. }) => RequestState::Routed,
-            Ok(RouteOutcome::Queued | RouteOutcome::Paused) => RequestState::Queued,
+            Ok(RouteOutcome::Queued | RouteOutcome::Paused | RouteOutcome::Quiet) => {
+                RequestState::Queued
+            }
             Err(e) => {
                 eprintln!("axl: failed to route request {}: {e}", task.id);
                 RequestState::Queued

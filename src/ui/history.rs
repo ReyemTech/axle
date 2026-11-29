@@ -16,6 +16,7 @@ use super::views::{
 };
 use crate::domain::{TaskId, TaskStatus, ack_state};
 use crate::http::AppState;
+use crate::service::settings;
 use crate::store::{DoneFilter, TaskFilter, TaskOrder};
 
 /// Tasks per History page.
@@ -139,25 +140,22 @@ pub async fn history(
         None => None,
     };
 
-    let mut tasks = state
-        .store
-        .list_tasks(&TaskFilter {
-            project: project_id,
-            status: Some(TaskStatus::Done),
-            title: (!search.is_empty()).then(|| search.clone()),
-            order: TaskOrder::DoneNewest,
-            after,
-            limit: Some(HISTORY_PAGE + 1),
-            done: if auto {
-                DoneFilter::AutoAckedUnseen {
-                    since: now - state.config.done_auto_ack,
-                }
-            } else {
-                DoneFilter::Any
-            },
-            ..TaskFilter::default()
-        })
-        .await?;
+    // Each task's auto-ack window is its own project's `done.auto_ack_days`.
+    let settings = settings::all_effective(&*state.store).await?;
+    let mut filter = TaskFilter {
+        project: project_id,
+        status: Some(TaskStatus::Done),
+        title: (!search.is_empty()).then(|| search.clone()),
+        order: TaskOrder::DoneNewest,
+        after,
+        limit: Some(HISTORY_PAGE + 1),
+        done: DoneFilter::Any,
+        ..TaskFilter::default()
+    };
+    if auto {
+        settings.done_filter(&mut filter, true, now);
+    }
+    let mut tasks = state.store.list_tasks(&filter).await?;
     let more = tasks.len() > HISTORY_PAGE as usize;
     tasks.truncate(HISTORY_PAGE as usize);
 
@@ -190,7 +188,8 @@ pub async fn history(
             parent,
             done_at: done_at.format(&Rfc3339).unwrap_or_default(),
             done_ago: ago(now, done_at),
-            state: ack_state(t, now, state.config.done_auto_ack).map_or("unseen", |s| s.as_str()),
+            state: ack_state(t, settings.done_cutoff(Some(t.project_id), now))
+                .map_or("unseen", |s| s.as_str()),
         });
     }
 

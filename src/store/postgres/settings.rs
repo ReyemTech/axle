@@ -62,6 +62,28 @@ impl PostgresStore {
             .collect()
     }
 
+    pub(super) async fn all_settings(&self) -> StoreResult<Vec<(SettingScope, StoredSetting)>> {
+        let rows = sqlx::query(
+            "SELECT scope, key, value::text AS value, updated_at, updated_by FROM settings
+              ORDER BY scope, key",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok((
+                    SettingScope::from_db(r.try_get("scope")?).map_err(StoreError::Corrupt)?,
+                    StoredSetting {
+                        key: r.try_get("key")?,
+                        value: json_of(r.try_get("value")?)?,
+                        updated_at: r.try_get("updated_at")?,
+                        updated_by: r.try_get("updated_by")?,
+                    },
+                ))
+            })
+            .collect()
+    }
+
     pub(super) async fn put_setting(
         &self,
         scope: SettingScope,

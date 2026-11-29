@@ -1881,11 +1881,15 @@ impl Server {
     async fn auto_start(&self, key: &str) {
         let now = self.clock.now();
         let project = self.store.upsert_project(key, key, now).await.unwrap();
-        let settings = axle::domain::ProjectWakeSettings {
-            auto_start: true,
-            ..axle::domain::ProjectWakeSettings::defaults(project.id)
-        };
-        self.store.put_wake_settings(&settings, now).await.unwrap();
+        axle::service::settings::set(
+            &*self.store,
+            now,
+            axle::settings::SettingScope::Project(project.id),
+            "work.auto_start_peer_requests",
+            &serde_json::json!(true),
+        )
+        .await
+        .unwrap();
     }
 
     /// Makes `session` live, idle for 10 s and wakeable through a Claude socket.
@@ -2847,7 +2851,7 @@ store_matrix!(
         assert_eq!(mine["project"]["key"], PROJECT);
         assert_eq!(mine["settings"]["review.max_rounds"]["value"], 3);
         assert_eq!(mine["settings"]["review.max_rounds"]["source"], "project");
-        assert_eq!(mine["settings"].as_object().unwrap().len(), 13);
+        assert_eq!(mine["settings"].as_object().unwrap().len(), 14);
         let theirs = ok(&other, "settings_get", json!({})).await;
         assert_eq!(theirs["settings"]["review.max_rounds"]["value"], 8);
         assert_eq!(theirs["settings"]["review.max_rounds"]["source"], "user");
@@ -2867,3 +2871,50 @@ store_matrix!(
         other.cancel().await.unwrap();
     }
 );
+
+store_matrix!(task_create_takes_the_projects_plan_default, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::service::settings;
+    use axle::settings::SettingScope;
+    let server = start(store).await;
+    let lead = server.agent("mac", "claude-code").await;
+    let create = |extra: Value| {
+        let lead = &lead;
+        async move {
+            let mut args = json!({"title": "t", "body": "b"});
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            ok(lead, "task_create", args).await["requires_plan"].clone()
+        }
+    };
+    // Off by default.
+    assert_eq!(create(json!({})).await, false);
+    let project = server
+        .store
+        .get_project_by_key(PROJECT)
+        .await
+        .unwrap()
+        .unwrap();
+    settings::set(
+        &*server.store,
+        server.clock.now(),
+        SettingScope::Project(project.id),
+        "work.require_plan_default",
+        &json!(true),
+    )
+    .await
+    .unwrap();
+    // Left out, the project's default applies; an explicit argument always wins.
+    assert_eq!(create(json!({})).await, true);
+    assert_eq!(create(json!({"requires_plan": false})).await, false);
+    assert_eq!(create(json!({"requires_plan": true})).await, true);
+    let me = ok(&lead, "whoami", json!({})).await;
+    assert_eq!(me["settings"]["work.require_plan_default"]["value"], true);
+    assert_eq!(
+        me["settings"]["work.require_plan_default"]["enforced"],
+        true
+    );
+    lead.cancel().await.unwrap();
+});

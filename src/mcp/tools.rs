@@ -182,7 +182,8 @@ pub struct TaskCreateParams {
     /// Promote this message (id) to the task; an empty title / body default to its own.
     pub from_message: Option<String>,
     /// Require a plan the human approves before work starts (claiming moves the task to
-    /// `planning`). Usually left off by agents.
+    /// `planning`). Left out, the project's `work.require_plan_default` setting decides
+    /// (off unless the human turned it on).
     pub requires_plan: Option<bool>,
 }
 
@@ -1007,7 +1008,7 @@ impl AxleMcp {
                 host: non_blank(eligibility.host),
             },
             lease_ttl: None,
-            requires_plan: p.requires_plan.unwrap_or(false),
+            requires_plan: p.requires_plan,
             // `task_create` never wakes anyone by itself.
             start_now: false,
         };
@@ -1079,7 +1080,7 @@ impl AxleMcp {
 
     async fn task_list_impl(&self, p: TaskListParams) -> ToolResult {
         let limit = page(p.limit);
-        let filter = TaskFilter {
+        let mut filter = TaskFilter {
             project: match &p.project {
                 Some(name) => Some(self.project(name).await?.id),
                 None => None,
@@ -1101,15 +1102,15 @@ impl AxleMcp {
                 .transpose()?,
             // One extra row says whether there is another page.
             limit: Some(limit + 1),
-            done: if p.include_acked.unwrap_or(false) {
-                DoneFilter::Any
-            } else {
-                DoneFilter::Unseen {
-                    since: self.state.clock.now() - self.state.config.done_auto_ack,
-                }
-            },
+            done: DoneFilter::Any,
             ..TaskFilter::default()
         };
+        if !p.include_acked.unwrap_or(false) {
+            // Each task's auto-ack window is its own project's `done.auto_ack_days`.
+            settings::all_effective(&*self.state.store)
+                .await?
+                .done_filter(&mut filter, false, self.state.clock.now());
+        }
         let mut tasks = self.state.tasks.list(filter).await?;
         let next = more(&mut tasks, limit as usize).map(|last| last.id);
         let mut labels = self.labels();

@@ -10,9 +10,8 @@ use std::sync::Arc;
 use axle::clock::{Clock, TestClock};
 use axle::config::ServerConfig;
 use axle::domain::{
-    Actor, Address, AgentId, Eligibility, Importance, MessageKind, ProjectId, ProjectWakeSettings,
-    SessionId, Task, TaskEventKind, TaskId, TaskStatus, TurnState, WakeChannel, WakeKind,
-    WakeOutcome, WakeTrigger,
+    Actor, Address, AgentId, Eligibility, Importance, MessageKind, ProjectId, SessionId, Task,
+    TaskEventKind, TaskId, TaskStatus, TurnState, WakeChannel, WakeKind, WakeOutcome, WakeTrigger,
 };
 use axle::events::EventBus;
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
@@ -150,14 +149,15 @@ impl Env {
 
     async fn auto_start(&self, key: &str) {
         let project = self.project(key).await;
-        let settings = ProjectWakeSettings {
-            auto_start: true,
-            ..ProjectWakeSettings::defaults(project)
-        };
-        self.store
-            .put_wake_settings(&settings, self.now())
-            .await
-            .unwrap();
+        axle::service::settings::set(
+            &*self.store,
+            self.now(),
+            axle::settings::SettingScope::Project(project),
+            "work.auto_start_peer_requests",
+            &serde_json::json!(true),
+        )
+        .await
+        .unwrap();
     }
 
     async fn human_task(&self, key: &str, title: &str, start_now: bool) -> Task {
@@ -364,7 +364,7 @@ async fn plan_decision_wakes_owner_and_sanctions() {
                 key,
                 NewTask {
                     title: title.into(),
-                    requires_plan: true,
+                    requires_plan: Some(true),
                     ..NewTask::default()
                 },
             )
@@ -491,7 +491,7 @@ async fn child_of_unsanctioned_is_pull_only() {
             PB,
             NewTask {
                 title: "plan first".into(),
-                requires_plan: true,
+                requires_plan: Some(true),
                 start_now: true,
                 ..NewTask::default()
             },
@@ -980,4 +980,160 @@ async fn claim_next_by_woken_session_clears_its_reservation() {
         .expect("claims the routed task");
     assert_eq!(claimed.id, task.id);
     assert_claim_cleared(&env, &free, task.id).await;
+}
+
+// ---------------------------------------------------------------- quiet hours
+
+impl Env {
+    /// Sets `work.quiet_hours` for `key` (creating the project).
+    async fn quiet(&self, key: &str, ranges: &[(&str, &str)], human_mail_only: bool) {
+        let project = self.project(key).await;
+        let ranges: Vec<_> = ranges
+            .iter()
+            .map(|(start, end)| serde_json::json!({"start": start, "end": end}))
+            .collect();
+        axle::service::settings::set(
+            &*self.store,
+            self.now(),
+            axle::settings::SettingScope::Project(project),
+            "work.quiet_hours",
+            &serde_json::json!({"ranges": ranges, "human_mail_only": human_mail_only}),
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn skipped(&self, trigger: WakeTrigger) -> u32 {
+        self.count(Count {
+            outcome: Some(WakeOutcome::Skipped),
+            trigger: Some(trigger),
+            ..Count::default()
+        })
+        .await
+    }
+
+    async fn human_post(&self, task: TaskId, body: &str) {
+        self.messages
+            .send(&Actor::Human, message(Address::Task(task), body, None))
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn quiet_hours_hold_every_wake_until_they_end() {
+    let env = Env::new().await;
+    // T0 is 09:00; the server's local time is UTC here.
+    env.quiet(PA, &[("08:00", "10:00")], false).await;
+    let owner = env.session_of(PA, "a").await;
+    let task = env.human_task(PA, "fix the build", false).await;
+    env.claim(&owner, task.id).await;
+    env.idle(&owner).await;
+
+    // Even the human's own post wakes nobody: human_mail_only is off.
+    env.human_post(task.id, "now?").await;
+    assert_eq!(env.sent().await, 0);
+    assert_eq!(env.skipped(WakeTrigger::HumanPost).await, 1);
+
+    // Start now queues the task instead of waking a free session.
+    let free = env.session_of(PA, "b").await;
+    env.idle(&free).await;
+    let started = env.human_task(PA, "start it", true).await;
+    assert!(started.sanctioned);
+    assert_eq!(env.reserved_task(&free).await, None);
+    assert_eq!(env.sent().await, 0);
+    assert_eq!(env.skipped(WakeTrigger::StartNow).await, 1);
+    let events = env.store.task_events(started.id).await.unwrap();
+    assert!(events.iter().any(|e| e.kind == TaskEventKind::Queued));
+
+    // Ticks inside the hours place nothing and log nothing more.
+    env.wake.tick().await.unwrap();
+    assert_eq!(env.sent().await, 0);
+    assert_eq!(env.skipped(WakeTrigger::Queue).await, 0);
+
+    // Another project is not quiet.
+    let other = env.session_of(PB, "c").await;
+    env.idle(&other).await;
+    let elsewhere = env.human_task(PB, "elsewhere", true).await;
+    assert_eq!(env.reserved_task(&other).await, Some(elsewhere.id));
+
+    // At 10:00 the range has ended (the end is exclusive): the next tick routes the queue.
+    env.advance(Duration::hours(1));
+    env.idle(&free).await;
+    env.wake.tick().await.unwrap();
+    assert_eq!(env.reserved_task(&free).await, Some(started.id));
+    assert_eq!(env.woken(&free, WakeTrigger::Queue).await, 1);
+}
+
+#[tokio::test]
+async fn human_mail_only_lets_the_humans_own_wakes_through() {
+    let env = Env::new().await;
+    env.quiet(PA, &[("22:00", "07:00"), ("08:30", "09:30")], true)
+        .await;
+    let owner = env.session_of(PA, "a").await;
+    let task = env.human_task(PA, "fix the build", false).await;
+    env.claim(&owner, task.id).await;
+    env.idle(&owner).await;
+
+    env.human_post(task.id, "now?").await;
+    assert_eq!(env.woken(&owner, WakeTrigger::HumanPost).await, 1);
+    env.settle(&owner).await;
+
+    // A peer's post in the task wakes nobody inside the hours.
+    let peer = env.session_of(PB, "b").await;
+    env.post(&peer, task.id, "status?").await;
+    assert_eq!(env.woken(&owner, WakeTrigger::PeerPost).await, 0);
+    assert_eq!(env.skipped(WakeTrigger::PeerPost).await, 1);
+}
+
+#[tokio::test]
+async fn quiet_hours_are_read_in_the_servers_local_time() {
+    let env = Env::new().await;
+    // 09:00 UTC is 11:00 at +02:00: outside 08:00-10:00, inside 10:30-12:00.
+    env.clock
+        .set_local_offset(time::UtcOffset::from_hms(2, 0, 0).unwrap());
+    env.quiet(PA, &[("08:00", "10:00")], false).await;
+    let owner = env.session_of(PA, "a").await;
+    let task = env.human_task(PA, "fix the build", false).await;
+    env.claim(&owner, task.id).await;
+    env.idle(&owner).await;
+    env.human_post(task.id, "now?").await;
+    assert_eq!(env.woken(&owner, WakeTrigger::HumanPost).await, 1);
+    env.settle(&owner).await;
+
+    env.quiet(PA, &[("10:30", "12:00")], false).await;
+    env.advance(Duration::minutes(5));
+    env.human_post(task.id, "again?").await;
+    assert_eq!(env.woken(&owner, WakeTrigger::HumanPost).await, 1);
+    assert_eq!(env.skipped(WakeTrigger::HumanPost).await, 1);
+}
+
+#[tokio::test]
+async fn quiet_hours_hold_an_auto_started_request() {
+    let env = Env::new().await;
+    env.auto_start(PA).await;
+    env.quiet(PA, &[("08:00", "10:00")], true).await;
+    let free = env.session_of(PA, "a").await;
+    env.idle(&free).await;
+    let requester = env.session_of(PB, "b").await;
+    let out = env
+        .tasks
+        .request(
+            &requester,
+            NewRequest {
+                project_id: env.project(PA).await,
+                title: "rotate the keys".into(),
+                body: "please".into(),
+                eligibility: Eligibility::default(),
+                importance: Importance::Normal,
+                parent_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    // Auto-start is a peer's, not the human's: it waits for the hours to end.
+    assert_eq!(out.state, axle::domain::RequestState::Queued);
+    assert_eq!(out.task.status, TaskStatus::Open);
+    assert_eq!(env.reserved_task(&free).await, None);
+    assert_eq!(env.skipped(WakeTrigger::AutoStart).await, 1);
 }

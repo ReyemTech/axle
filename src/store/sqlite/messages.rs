@@ -391,12 +391,17 @@ impl SqliteStore {
         .collect()
     }
 
-    pub(super) async fn human_attention(&self, limit: u32) -> StoreResult<Vec<Message>> {
+    pub(super) async fn human_attention(
+        &self,
+        limit: u32,
+        min: Importance,
+    ) -> StoreResult<Vec<Message>> {
         sqlx::query(concat!(
             "SELECT ",
             message_cols!(),
             " FROM messages m
-             WHERE (m.importance IN ('high', 'urgent') OR m.options IS NOT NULL)
+             WHERE ((CASE m.importance WHEN 'urgent' THEN 2 WHEN 'high' THEN 1 ELSE 0 END) >= ?3
+                    OR m.options IS NOT NULL)
                AND m.kind <> 'plan'
                AND (EXISTS (SELECT 1 FROM message_recipients r
                             WHERE r.message_id = m.id AND r.recipient_agent_id IS NULL
@@ -408,6 +413,7 @@ impl SqliteStore {
         ))
         .bind(Option::<String>::None)
         .bind(i64::from(limit))
+        .bind(min.rank())
         .fetch_all(&self.pool)
         .await?
         .iter()

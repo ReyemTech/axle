@@ -240,8 +240,10 @@ pub struct ServerConfig {
     pub rate_limit_per_sec: u32,
     /// Per-token burst size (`AXL_RATE_LIMIT_BURST`, default 100).
     pub rate_limit_burst: u32,
-    /// `AXL_DONE_AUTO_ACK_DAYS` (default 7 days).
-    pub done_auto_ack: Duration,
+    /// The deprecated `AXL_DONE_AUTO_ACK_DAYS` (1 or more, capped at 90), `None` when unset.
+    /// It is only the built-in default of the `done.auto_ack_days` setting, which the owner's
+    /// defaults and each project override.
+    pub done_auto_ack_days: Option<u32>,
     /// Longest chain of work requests (`AXL_WAKE_MAX_DEPTH`, default 2).
     pub wake_max_depth: u32,
     /// Mark the UI session cookie `Secure` (`AXL_COOKIE_SECURE`, default false). Set it
@@ -409,7 +411,10 @@ impl ServerConfig {
             idle_renew_cap: Duration::hours(2),
             rate_limit_per_sec: positive(&get, "AXL_RATE_LIMIT_PER_SEC", 20)?,
             rate_limit_burst: positive(&get, "AXL_RATE_LIMIT_BURST", 100)?,
-            done_auto_ack: Duration::days(i64::from(positive(&get, "AXL_DONE_AUTO_ACK_DAYS", 7)?)),
+            done_auto_ack_days: match get("AXL_DONE_AUTO_ACK_DAYS") {
+                None => None,
+                Some(_) => Some(positive(&get, "AXL_DONE_AUTO_ACK_DAYS", 7)?.min(90)),
+            },
             wake_max_depth: positive(&get, "AXL_WAKE_MAX_DEPTH", 2)?,
             cookie_secure: boolean(&get, "AXL_COOKIE_SECURE", false)?,
             public_url,
@@ -509,7 +514,7 @@ mod tests {
         assert_eq!(c.bind.to_string(), "127.0.0.1:7420");
         assert_eq!(c.rate_limit_per_sec, 20);
         assert_eq!(c.rate_limit_burst, 100);
-        assert_eq!(c.done_auto_ack, Duration::days(7));
+        assert_eq!(c.done_auto_ack_days, None);
         assert!(!c.cookie_secure);
         assert_eq!(c.ui_auth, UiAuth::Secret("s3cret-s3cret-s3cret".into()));
     }
@@ -527,14 +532,21 @@ mod tests {
         assert_eq!(
             with(&[("AXL_DONE_AUTO_ACK_DAYS", "3")])
                 .unwrap()
-                .done_auto_ack,
-            Duration::days(3)
+                .done_auto_ack_days,
+            Some(3)
         );
         assert_eq!(
             with(&[("AXL_DONE_AUTO_ACK_DAYS", "1")])
                 .unwrap()
-                .done_auto_ack,
-            Duration::days(1)
+                .done_auto_ack_days,
+            Some(1)
+        );
+        // The setting takes at most 90 days, so the fallback is capped there.
+        assert_eq!(
+            with(&[("AXL_DONE_AUTO_ACK_DAYS", "365")])
+                .unwrap()
+                .done_auto_ack_days,
+            Some(90)
         );
         for bad in ["0", "-1", "week", "1.5", ""] {
             let e = with(&[("AXL_DONE_AUTO_ACK_DAYS", bad)]).unwrap_err();

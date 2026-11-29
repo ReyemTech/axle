@@ -239,7 +239,6 @@ pub fn routes(state: AppState) -> Router<AppState> {
             "/ui/projects/{id}/delivery",
             post(actions::set_project_delivery),
         )
-        .route("/ui/projects/{id}/wake", post(actions::set_auto_start))
         .route("/ui/settings/wake-pause", post(actions::set_wake_paused))
         .route("/ui/settings", get(settings::settings_page))
         .route("/ui/settings/set", post(settings::set_setting))

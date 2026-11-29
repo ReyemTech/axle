@@ -320,3 +320,60 @@ fn app_js_filters_bulk_ack_ids() {
     assert!(js.contains("addEventListener(\"submit\""));
     assert!(js.contains("updateBulkAck("));
 }
+
+/// `done.auto_ack_days` per project: each done task ages out by its own project's setting,
+/// on History and the board's Done column; 0 keeps it unseen.
+#[tokio::test]
+async fn auto_ack_follows_each_projects_setting() {
+    use axle::settings::SettingScope;
+    let app = app().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let web = app.agent("github.com/acme/web", "mac", "codex").await;
+    let t = app.task(&infra, "infra work", None).await;
+    app.complete(&infra, t.id).await;
+    let t = app.task(&web, "web work", None).await;
+    app.complete(&web, t.id).await;
+    let set = |scope: SettingScope, days: i64| {
+        let state = app.state.clone();
+        async move {
+            axle::service::settings::set(
+                &*state.store,
+                state.clock.now(),
+                scope,
+                "done.auto_ack_days",
+                &serde_json::json!(days),
+            )
+            .await
+            .unwrap();
+        }
+    };
+    set(SettingScope::Project(web.agent.project_id.unwrap()), 2).await;
+    app.clock.advance(time::Duration::days(3));
+    let cookie = app.login().await;
+
+    let page = app.get("/ui/history", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, ".history-row .title"),
+        ["web work", "infra work"]
+    );
+    assert_eq!(
+        select_texts(&page, ".history-row .ack-state"),
+        ["auto-acked", "unseen"]
+    );
+    let auto = app.get("/ui/history?unseen=auto", Some(&cookie)).await;
+    assert_eq!(select_texts(&auto, ".history-row .title"), ["web work"]);
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    let titles = select_texts(&board, ".card-title");
+    assert!(titles.contains(&"infra work".to_string()), "{titles:?}");
+    assert!(!titles.contains(&"web work".to_string()), "{titles:?}");
+
+    // The owner's default turned off: infra's work stays unseen however old it is.
+    set(SettingScope::User, 0).await;
+    app.clock.advance(time::Duration::days(30));
+    let cookie = app.login().await;
+    let page = app.get("/ui/history", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, ".history-row .ack-state"),
+        ["auto-acked", "unseen"]
+    );
+}

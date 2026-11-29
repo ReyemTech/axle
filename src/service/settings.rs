@@ -2,12 +2,14 @@
 //! `GET /v1/settings`) and the human's writes. Agents only ever read; the UI is the one
 //! writer.
 
+use std::collections::HashMap;
+
 use serde_json::Value;
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 
 use crate::domain::ProjectId;
-use crate::settings::{Effective, SettingError, SettingScope, check, check_key};
-use crate::store::{Store, StoreError};
+use crate::settings::{Effective, SettingError, SettingScope, StoredSetting, check, check_key};
+use crate::store::{DoneFilter, Store, StoreError, TaskFilter};
 
 /// Who the UI's writes are recorded as.
 pub const HUMAN: &str = "human";
@@ -69,4 +71,88 @@ pub async fn reset(
 ) -> Result<bool, SettingsError> {
     let spec = check_key(scope, key)?;
     Ok(store.put_setting(scope, spec.key, None, HUMAN, now).await?)
+}
+
+/// Every project's effective settings at once, from one read: projects that set nothing
+/// share the owner's.
+#[derive(Debug, Clone)]
+pub struct AllEffective {
+    user: Effective,
+    projects: HashMap<ProjectId, Effective>,
+}
+
+impl AllEffective {
+    /// Every key at its built-in default, for every project.
+    pub fn defaults() -> Self {
+        Self {
+            user: Effective::defaults(),
+            projects: HashMap::new(),
+        }
+    }
+
+    /// The settings that apply to `project` (the owner's for `None` or a project with no
+    /// rows of its own).
+    pub fn get(&self, project: Option<ProjectId>) -> &Effective {
+        project
+            .and_then(|p| self.projects.get(&p))
+            .unwrap_or(&self.user)
+    }
+
+    /// The owner's settings, then each project's that sets something of its own.
+    pub fn iter(&self) -> impl Iterator<Item = &Effective> {
+        std::iter::once(&self.user).chain(self.projects.values())
+    }
+
+    /// When `project`'s done tasks stop being unseen: done before this, they are auto-acked
+    /// (`now - done.auto_ack_days`; the epoch when it is 0, so nothing is).
+    pub fn done_cutoff(&self, project: Option<ProjectId>, now: OffsetDateTime) -> OffsetDateTime {
+        done_cutoff(self.get(project), now)
+    }
+
+    /// Fills `filter`'s done cutoffs: the owner's as `done`'s `since` (unseen, or with
+    /// `auto_acked` the auto-acked ones), and each project that sets its own in
+    /// `done_since_by_project`. A task always goes by its own project's setting.
+    pub fn done_filter(&self, filter: &mut TaskFilter, auto_acked: bool, now: OffsetDateTime) {
+        let since = done_cutoff(&self.user, now);
+        filter.done = if auto_acked {
+            DoneFilter::AutoAckedUnseen { since }
+        } else {
+            DoneFilter::Unseen { since }
+        };
+        let mut by_project: Vec<_> = self
+            .projects
+            .iter()
+            .map(|(p, e)| (*p, done_cutoff(e, now)))
+            .collect();
+        by_project.sort_by_key(|(p, _)| *p);
+        filter.done_since_by_project = by_project;
+    }
+}
+
+/// `now - done.auto_ack_days` for `e`, or the epoch when auto-ack is off.
+pub fn done_cutoff(e: &Effective, now: OffsetDateTime) -> OffsetDateTime {
+    match e.auto_ack_days() {
+        Some(days) => now - Duration::days(i64::from(days)),
+        None => OffsetDateTime::UNIX_EPOCH,
+    }
+}
+
+/// [`AllEffective`] from one store read.
+pub async fn all_effective(store: &dyn Store) -> Result<AllEffective, StoreError> {
+    let mut user = Vec::new();
+    let mut by_project: HashMap<ProjectId, Vec<StoredSetting>> = HashMap::new();
+    for (scope, row) in store.all_settings().await? {
+        match scope {
+            SettingScope::User => user.push(row),
+            SettingScope::Project(p) => by_project.entry(p).or_default().push(row),
+        }
+    }
+    let projects = by_project
+        .into_iter()
+        .map(|(p, rows)| (p, Effective::resolve(&user, Some(&rows))))
+        .collect();
+    Ok(AllEffective {
+        user: Effective::resolve(&user, None),
+        projects,
+    })
 }

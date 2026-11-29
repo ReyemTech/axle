@@ -72,7 +72,7 @@ impl Env {
                     project_id: project_of(by),
                     title: "ship the resume block".into(),
                     eligibility: Eligibility::default(),
-                    requires_plan,
+                    requires_plan: Some(requires_plan),
                     ..NewTask::default()
                 },
             )

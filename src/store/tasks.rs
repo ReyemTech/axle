@@ -403,6 +403,9 @@ pub struct TaskFilter {
     pub top_level: bool,
     /// How `done` rows are filtered; rows of any other status always pass.
     pub done: DoneFilter,
+    /// Per-project cutoffs that replace `done`'s `since` for the tasks of those projects
+    /// (`done.auto_ack_days` set per project). Ignored with `DoneFilter::Any`.
+    pub done_since_by_project: Vec<(ProjectId, OffsetDateTime)>,
     /// Substring of the title; `%`, `_` and `\` match literally. The match ignores case for
     /// ASCII letters on both backends (`LIKE` on SQLite); Postgres (`ILIKE`) folds other
     /// letters too.
@@ -429,6 +432,26 @@ impl DoneFilter {
             DoneFilter::Unseen { since } => ("unseen", Some(since)),
             DoneFilter::AutoAckedUnseen { since } => ("auto", Some(since)),
         }
+    }
+}
+
+impl TaskFilter {
+    /// The done mode and the cutoffs the stores bind: `{"*": since, "<project id>": since,
+    /// ...}` as JSON with each time written by `enc`, `None` for `DoneFilter::Any`.
+    pub(crate) fn done_parts(
+        &self,
+        enc: impl Fn(OffsetDateTime) -> String,
+    ) -> (&'static str, Option<String>) {
+        let (mode, since) = self.done.parts();
+        let cutoffs = since.map(|since| {
+            let mut map = serde_json::Map::new();
+            map.insert("*".into(), enc(since).into());
+            for (p, t) in &self.done_since_by_project {
+                map.insert(p.to_string(), enc(*t).into());
+            }
+            serde_json::Value::Object(map).to_string()
+        });
+        (mode, cutoffs)
     }
 }
 

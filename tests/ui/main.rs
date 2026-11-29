@@ -370,7 +370,7 @@ async fn submitted_plan(app: &App, by: &Resolved, title: &str) -> Task {
                 project_id: by.agent.project_id.unwrap(),
                 title: title.into(),
                 body: "split the work".into(),
-                requires_plan: true,
+                requires_plan: Some(true),
                 ..NewTask::default()
             },
         )

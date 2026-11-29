@@ -23,6 +23,12 @@ use super::common::{
     write_task_rows,
 };
 
+/// `t` as RFC 3339, how the done cutoffs travel (cast back with `::timestamptz`).
+fn rfc3339(t: OffsetDateTime) -> String {
+    t.format(&time::format_description::well_known::Rfc3339)
+        .expect("timestamp formats")
+}
+
 fn event_from(row: &PgRow) -> StoreResult<TaskEvent> {
     let payload: Option<&str> = row.try_get("payload")?;
     Ok(TaskEvent {
@@ -43,8 +49,9 @@ fn event_from(row: &PgRow) -> StoreResult<TaskEvent> {
 }
 
 /// The `WHERE` shared by `list_tasks` and `count_tasks` (everything but the `after` cursor).
-/// `$5` is top_level, `$6` the done mode (`any`/`unseen`/`auto`), `$7` its `since`, `$8` the
-/// title LIKE pattern (backslash escapes).
+/// `$5` is top_level, `$6` the done mode (`any`/`unseen`/`auto`), `$7` its cutoffs as JSON
+/// (`{"*": since, "<project id>": since}`, see `TaskFilter::done_parts`), `$8` the title LIKE
+/// pattern (backslash escapes).
 macro_rules! task_where {
     () => {
         "($1::uuid IS NULL OR project_id = $1
@@ -56,8 +63,10 @@ macro_rules! task_where {
                AND (NOT $5::bool OR parent_id IS NULL)
                AND (status <> 'done' OR $6::text = 'any'
                     OR (acked_at IS NULL
-                        AND (($6::text = 'unseen' AND done_at >= $7::timestamptz)
-                             OR ($6::text = 'auto' AND done_at < $7::timestamptz))))
+                        AND (($6::text = 'unseen' AND done_at >= COALESCE(
+                                  $7::jsonb ->> project_id::text, $7::jsonb ->> '*')::timestamptz)
+                             OR ($6::text = 'auto' AND done_at < COALESCE(
+                                  $7::jsonb ->> project_id::text, $7::jsonb ->> '*')::timestamptz))))
                AND ($8::text IS NULL OR title ILIKE $8 ESCAPE '\\')"
     };
 }
@@ -599,7 +608,7 @@ impl PostgresStore {
     }
 
     pub(super) async fn list_tasks(&self, filter: &TaskFilter) -> StoreResult<Vec<Task>> {
-        let (mode, since) = filter.done.parts();
+        let (mode, cutoffs) = filter.done_parts(rfc3339);
         // A literal `status = 'done'` lets the planner use the partial index `tasks_done`;
         // `DoneNewest` is only meaningful for done rows, so it always carries it.
         macro_rules! list_sql {
@@ -645,7 +654,7 @@ impl PostgresStore {
             .bind(filter.parent.map(|p| p.as_uuid()))
             .bind(filter.top_level)
             .bind(mode)
-            .bind(since)
+            .bind(cutoffs)
             .bind(filter.title.as_deref().map(like_pattern))
             .bind(filter.after.map(|t| t.as_uuid()))
             .bind(filter.limit.map(i64::from))
@@ -657,7 +666,7 @@ impl PostgresStore {
     }
 
     pub(super) async fn count_tasks(&self, filter: &TaskFilter) -> StoreResult<u64> {
-        let (mode, since) = filter.done.parts();
+        let (mode, cutoffs) = filter.done_parts(rfc3339);
         let sql = if filter.status == Some(TaskStatus::Done) {
             concat!(
                 "SELECT COUNT(*) FROM tasks WHERE status = 'done' AND ",
@@ -673,7 +682,7 @@ impl PostgresStore {
             .bind(filter.parent.map(|p| p.as_uuid()))
             .bind(filter.top_level)
             .bind(mode)
-            .bind(since)
+            .bind(cutoffs)
             .bind(filter.title.as_deref().map(like_pattern))
             .fetch_one(&self.pool)
             .await?;

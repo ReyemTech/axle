@@ -361,6 +361,14 @@ async fn serve(bind: Option<SocketAddr>, trusted_header: Option<String>) -> CliR
             config.allowed_hosts.join(", ")
         );
     }
+    if let Some(days) = config.done_auto_ack_days {
+        eprintln!(
+            "axl: AXL_DONE_AUTO_ACK_DAYS is deprecated: set \"Auto-ack done after\" \
+             (done.auto_ack_days) on the Settings page instead. Until then it is the built-in \
+             default ({days} days)."
+        );
+        axle::settings::set_auto_ack_fallback(days);
+    }
     let prices = axle::usage::prices::PriceTable::load(config.prices_file.as_deref())?;
     eprintln!(
         "axl: prices: {}, {} models{}",

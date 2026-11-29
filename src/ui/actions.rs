@@ -205,7 +205,7 @@ pub async fn create_task(
                 title: title.to_string(),
                 body: form.body,
                 extra_projects,
-                requires_plan: form.plan_first,
+                requires_plan: Some(form.plan_first),
                 start_now: form.start_now,
                 ..NewTask::default()
             },
@@ -972,47 +972,6 @@ async fn human_note(state: &AppState, project: Option<ProjectId>, body: String) 
         })
         .await;
     Ok(())
-}
-
-#[derive(Deserialize)]
-pub struct AutoStartForm {
-    /// A ticked checkbox sends `on`; an unticked one sends nothing.
-    #[serde(default)]
-    auto_start: String,
-}
-
-/// Turns a project's auto-start of peers' work requests on or off. A change writes a system
-/// note; saving the current state again does not.
-pub async fn set_auto_start(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Form(form): Form<AutoStartForm>,
-) -> UiResult<Response> {
-    let id: ProjectId = id
-        .parse()
-        .map_err(|_| UiError::NotFound("No such project."))?;
-    let project = state
-        .store
-        .get_project(id)
-        .await?
-        .ok_or(UiError::NotFound("No such project."))?;
-    let on = form.auto_start == "on";
-    let mut settings = state.store.wake_settings(id).await?;
-    if settings.auto_start != on {
-        settings.auto_start = on;
-        state
-            .store
-            .put_wake_settings(&settings, state.clock.now())
-            .await?;
-        let word = if on { "on" } else { "off" };
-        human_note(
-            &state,
-            Some(id),
-            format!("Auto-start turned {word} for {}", project.display_name),
-        )
-        .await?;
-    }
-    Ok(see_other("/ui/projects"))
 }
 
 #[derive(Deserialize)]

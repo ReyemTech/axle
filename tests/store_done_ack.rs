@@ -911,3 +911,101 @@ async fn ack_survives_a_failing_post_commit_read() {
         other => panic!("unexpected event {other:?}"),
     }
 }
+
+store_matrix!(per_project_cutoffs_replace_the_default, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store).await;
+    let a = env.finish("in a", None, Duration::ZERO).await;
+    // A second project, with its own agent, finishes a task at the same time.
+    let other = IdentityService::resolve(
+        &*env.store,
+        &*env.clock,
+        IdentityInput {
+            project_key: Some("github.com/reyemtech/other".into()),
+            folder: None,
+            host: "host".into(),
+            harness: "claude-code".into(),
+            session: SessionId::new(),
+            token: common::token(&*env.store).await,
+        },
+    )
+    .await
+    .unwrap();
+    let b_project = other.project.as_ref().unwrap().id;
+    let b = env
+        .svc
+        .create(
+            Caller::Agent(&other),
+            NewTask {
+                project_id: b_project,
+                title: "in b".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    env.svc.claim(&other, b).await.unwrap();
+    env.svc
+        .complete(
+            &other,
+            b,
+            Completion {
+                summary: "done".into(),
+                changed_files: vec![],
+                tests: vec![],
+                links: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    let _ = a;
+
+    // Four days on: the default window is 7 days, project b's is 3.
+    let now = T0 + Duration::days(4);
+    let with = |done: DoneFilter, project: Option<ProjectId>| TaskFilter {
+        project,
+        status: Some(TaskStatus::Done),
+        done,
+        done_since_by_project: vec![(b_project, now - Duration::days(3))],
+        ..TaskFilter::default()
+    };
+    let since = now - Duration::days(7);
+    assert_eq!(
+        titles(env.list(with(DoneFilter::Unseen { since }, None)).await),
+        ["in a"]
+    );
+    assert_eq!(
+        titles(
+            env.list(with(DoneFilter::AutoAckedUnseen { since }, None))
+                .await
+        ),
+        ["in b"]
+    );
+    assert_eq!(
+        env.store
+            .count_tasks(&with(DoneFilter::Unseen { since }, None))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        env.store
+            .count_tasks(&with(
+                DoneFilter::AutoAckedUnseen { since },
+                Some(b_project)
+            ))
+            .await
+            .unwrap(),
+        1
+    );
+    // The epoch as a cutoff (auto-ack off) keeps everything unseen.
+    let off = TaskFilter {
+        done_since_by_project: vec![(b_project, OffsetDateTime::UNIX_EPOCH)],
+        ..with(DoneFilter::Unseen { since: now }, None)
+    };
+    assert_eq!(titles(env.list(off).await), ["in b"]);
+    // `Any` ignores the cutoffs.
+    assert_eq!(env.list(with(DoneFilter::Any, None)).await.len(), 2);
+});

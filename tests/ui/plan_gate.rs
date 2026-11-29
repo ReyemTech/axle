@@ -875,3 +875,75 @@ async fn task_page_shows_the_workspace() {
     );
     assert!(line.contains("reported by the session"), "{line}");
 }
+
+/// `needs_you.min_importance`: which mail to the human makes a Needs you card, by the
+/// sending agent's project, the owner's default for the rest.
+#[tokio::test]
+async fn needs_you_follows_the_importance_threshold() {
+    use axle::settings::SettingScope;
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let project = infra.agent.project_id.unwrap();
+    for (subject, importance) in [
+        ("normal mail", Importance::Normal),
+        ("high mail", Importance::High),
+        ("urgent mail", Importance::Urgent),
+    ] {
+        app.state
+            .messages
+            .send(
+                &Actor::Agent(infra.agent.id, infra.session.id),
+                NewMessage {
+                    to: Address::Human,
+                    subject: Some(subject.into()),
+                    body: "please look".into(),
+                    importance,
+                    reply_to: None,
+                },
+            )
+            .await
+            .unwrap();
+        app.clock.advance(time::Duration::seconds(1));
+    }
+    let set = |scope: SettingScope, value: &'static str| {
+        let state = app.state.clone();
+        async move {
+            axle::service::settings::set(
+                &*state.store,
+                state.clock.now(),
+                scope,
+                "needs_you.min_importance",
+                &serde_json::json!(value),
+            )
+            .await
+            .unwrap();
+        }
+    };
+    // The built-in default: high and above.
+    assert_eq!(
+        need_titles(&app, &cookie).await,
+        (
+            vec!["high mail".to_string(), "urgent mail".to_string()],
+            "2 need you".to_string()
+        )
+    );
+    set(SettingScope::User, "urgent").await;
+    assert_eq!(
+        need_titles(&app, &cookie).await.0,
+        vec!["urgent mail".to_string()]
+    );
+    // The project's own threshold wins over the owner's.
+    set(SettingScope::Project(project), "normal").await;
+    assert_eq!(
+        need_titles(&app, &cookie).await,
+        (
+            vec![
+                "normal mail".to_string(),
+                "high mail".to_string(),
+                "urgent mail".to_string()
+            ],
+            "3 need you".to_string()
+        )
+    );
+}

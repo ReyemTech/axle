@@ -70,7 +70,7 @@ impl Env {
                     project_id: project,
                     title: "split infra and web_app".into(),
                     body: "do the thing".into(),
-                    requires_plan: true,
+                    requires_plan: Some(true),
                     ..NewTask::default()
                 },
             )
@@ -728,7 +728,11 @@ store_matrix!(human_attention_is_a_read_only_peek, |store: Arc<
     // A high post in the thread of a task the human created is due to the human too.
     let thread = send(Address::Task(gated.id), Importance::High, "thread").await;
 
-    let peek = env.store.human_attention(100).await.unwrap();
+    let peek = env
+        .store
+        .human_attention(100, Importance::High)
+        .await
+        .unwrap();
     let ids: Vec<_> = peek.iter().map(|m| m.id).collect();
     assert_eq!(
         ids,
@@ -776,7 +780,11 @@ store_matrix!(
         send(Address::Human, Importance::Urgent).await;
         send(Address::Task(quiet.id), Importance::High).await;
         let urgent = send(Address::Task(gated.id), Importance::Urgent).await;
-        let page = env.store.human_attention(200).await.unwrap();
+        let page = env
+            .store
+            .human_attention(200, Importance::High)
+            .await
+            .unwrap();
         assert!(!page.iter().any(|m| m.id == urgent.id), "beyond the page");
 
         let tasks = env.store.urgent_attention_tasks().await.unwrap();
@@ -822,12 +830,25 @@ store_matrix!(a_human_reply_archives_the_original, |store: Arc<
             .await,
         Err(MessageError::MismatchedReply)
     ));
-    assert_eq!(env.store.human_attention(10).await.unwrap().len(), 1);
+    assert_eq!(
+        env.store
+            .human_attention(10, Importance::High)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
     messages
         .send_as_human(reply(Address::Agent(lead.agent.id)))
         .await
         .unwrap();
-    assert!(env.store.human_attention(10).await.unwrap().is_empty());
+    assert!(
+        env.store
+            .human_attention(10, Importance::High)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(env.inbox_of(&lead).await.iter().any(|m| m.body == "on it"));
 });
 
