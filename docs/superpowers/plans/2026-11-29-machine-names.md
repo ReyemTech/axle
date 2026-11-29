@@ -213,6 +213,41 @@
 - [x] P1, the missing plan: this file, linked from the design note.
 - [x] Commits: `style: format the approval page title assertion`; `fix(hosts): keep running sessions, re-logins and renamed names working after a rename`.
 
+### Task 6: Review fixes (Codex round 2) and the table audit
+
+**Files:**
+- Modify: `src/store/{sqlite,postgres}/hosts.rs` (`machine_family`, family-wide sources and split, `alias_local_project`, delegations, `eligible_host`, `task_workspaces`), `tests/store_hosts.rs`
+
+- [x] P1, a split in a local folder:
+  - The split now writes a folder alias `(new host, folder)` for the local project that stays on the old host.
+  - `find_local_project` follows that alias for both the local key and an unadopted remote.
+  - Test: `split_in_a_local_folder_keeps_running_sessions` (local key, unadopted remote, after restart, the other machine untouched).
+- [x] P2, the rename covered only the current token:
+  - The sources, the split and the aliases now cover the machine's whole token family (`machine_family`: the newest token by `replaced_by`, and every token it replaced).
+  - Test: `rename_after_a_relogin_moves_the_whole_machine` (two projects, renamed before any harness restarts).
+- [x] P2, delegations were left on the retired agent:
+  - A fold moves all of the agent's delegations; a split moves those of the moved sessions.
+  - Test: `delegations_follow_the_rename` (`list_delegations` by agent).
+- [x] The audit below, of every table that references an agent, a host or a project. It also brought in `tasks.eligible_host` and `task_workspaces.host`.
+
+| Table (columns) | Fold | Split | Re-login | Revoke |
+|---|---|---|---|---|
+| `agents` (`host`, `merged_into`) | old row `merged_into` the target (created, or revived when renaming back) | old row stays live for the other machine; the target is created | n/a | n/a |
+| `sessions` (`agent_id`, `token_id`) | all move | only the machine's tokens' sessions move | the replaced tokens' sessions are this machine's (`replaced_by` family) | unchanged |
+| `tasks` (`owner_agent_id`, `created_by_agent_id`) | both move | owner moves for claims held by moved sessions; creator stays | family | unchanged |
+| `tasks` (`eligible_host`) | open tasks follow, once no live agent has the old name | unchanged (the other machine keeps it) | n/a | n/a |
+| `task_workspaces` (`host`) | the target's tasks follow | the target's tasks follow | n/a | n/a |
+| `delegations` (`agent_id`) | all move | only the moved sessions' | family | unchanged |
+| `agent_cursors` | folded cursor dropped after due mail is materialized | target starts at the newest message; the old agent keeps its own | n/a | n/a |
+| `message_recipients` (`recipient_agent_id`) | history kept; reads resolve `merged_into`; own sent mail acked for the target | history stays with the old agent; session rows follow their session | n/a | n/a |
+| `usage_records`, `wake_attempts`, `task_events` (agent ids) | history kept, reads resolve `merged_into` | history stays with the old agent | n/a | n/a |
+| `session_tools` | keyed by session: unaffected | unaffected | unaffected | unaffected |
+| `projects` (`local_host`) | moves when no live agent is left on the old host; folder alias for the old name | stays; folder alias `(new host, folder)` | n/a | n/a |
+| `project_aliases` | written as above; `find_local_project` follows a rename's alias to a still-local project | written as above | n/a | n/a |
+| `host_aliases` | every family token: old host → new | every family token: old host → new | family tokens covered | kept |
+| `tokens` (`replaced_by`) | n/a | n/a | recorded on enroll and poll | a renamed-away name stays reserved |
+| `runners` (`host`) | no writer yet (headless runs are not built) | same | same | same |
+
 ## Merge order
 
 1. **#41** (`axl move`) merges first. #42 is stacked on it (gh stack #43) and was rebased onto #41's head with `git rebase --onto origin/feat/axl-204d4579-move <old #41 head>`, replaying only these commits.

@@ -12,7 +12,7 @@ use axle::service::hosts::{HostError, HostService};
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::messages::{InboxFilter, MessageService, NewMessage};
 use axle::service::tasks::{Caller, ClaimOutcome, NewTask, TaskService};
-use axle::store::{HOST_RECENT, Store, host_taken_by};
+use axle::store::{DelegationDispatch, DelegationQuery, HOST_RECENT, Store, host_taken_by};
 use time::Duration;
 use time::macros::datetime;
 
@@ -28,6 +28,47 @@ struct Env {
 }
 
 impl Env {
+    /// A subagent dispatch recorded by `by`'s session; the delegation's id.
+    async fn delegate(&self, by: &Resolved, call: &str) -> axle::domain::DelegationId {
+        self.store
+            .record_delegation(&DelegationDispatch {
+                session: by.session.id,
+                agent: by.agent.id,
+                project: by.project.as_ref().map(|p| p.id),
+                call_id: Some(call),
+                description: "review",
+                brief: "review the store",
+                model: None,
+                subagent_type: None,
+                isolation: None,
+                task_hints: &[],
+                launch: None,
+                now: self.clock.now(),
+            })
+            .await
+            .unwrap()
+            .id
+    }
+
+    async fn delegations_of(
+        &self,
+        agent: axle::domain::AgentId,
+    ) -> Vec<axle::domain::DelegationId> {
+        self.store
+            .list_delegations(
+                &DelegationQuery {
+                    agent: Some(agent),
+                    ..DelegationQuery::default()
+                },
+                self.clock.now(),
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|d| d.id)
+            .collect()
+    }
+
     async fn new(store: Arc<dyn Store>) -> Self {
         let clock = Arc::new(TestClock::new(datetime!(2026-11-29 9:00 UTC)));
         Self {
@@ -434,3 +475,153 @@ store_matrix!(local_project_follows_its_machine, |store: Arc<
     assert_eq!(late.project.as_ref().unwrap().id, project.id);
     assert_eq!(late.session.agent_id, done.agents[0].to);
 });
+
+store_matrix!(
+    split_in_a_local_folder_keeps_running_sessions,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store).await;
+        let first = common::token(&*env.store).await;
+        let second = common::token(&*env.store).await;
+        // Two Macs called "Mac", the same folder path: one local project, one agent.
+        let a = env
+            .session_in(first, "local/Mac/web", Some(FOLDER), "Mac", "claude-code")
+            .await;
+        env.clock.advance(Duration::seconds(5));
+        let b = env
+            .session_in(second, "local/Mac/web", Some(FOLDER), "Mac", "claude-code")
+            .await;
+        // The second Mac also works in the folder after it gained an (unadopted) remote.
+        let b_git = env
+            .session_in(second, KEY, Some(FOLDER), "Mac", "claude-code")
+            .await;
+        let local = a.project.clone().unwrap();
+        assert_eq!(b.agent.id, a.agent.id);
+        assert_eq!(b_git.project.as_ref().unwrap().id, local.id);
+        env.clock.advance(Duration::seconds(5));
+        env.store
+            .touch_heartbeat(a.session.id, env.clock.now())
+            .await
+            .unwrap();
+
+        let (_, done) = env.hosts.rename(second, "MacMini").await.unwrap();
+        assert!(done.agents.iter().all(|r| r.shared), "{done:?}");
+        let new = done.agents[0].to;
+
+        // Both running sessions of the split machine keep working, on its new agent and
+        // the same local project.
+        for (session, key) in [(b.session.id, "local/Mac/web"), (b_git.session.id, KEY)] {
+            let next = env
+                .call(second, key, Some(FOLDER), "Mac", "claude-code", session)
+                .await
+                .expect("the running session keeps working");
+            assert_eq!(next.agent.id, new, "{key}");
+            assert_eq!(next.project.as_ref().unwrap().id, local.id, "{key}");
+        }
+        // After a restart the new name finds the same local project.
+        let fresh = env
+            .session_in(
+                second,
+                "local/MacMini/web",
+                Some(FOLDER),
+                "MacMini",
+                "claude-code",
+            )
+            .await;
+        assert_eq!(fresh.project.as_ref().unwrap().id, local.id);
+        assert_eq!(fresh.agent.id, new);
+        // The first Mac keeps the project and its agent.
+        let other = env
+            .call(
+                first,
+                "local/Mac/web",
+                Some(FOLDER),
+                "Mac",
+                "claude-code",
+                a.session.id,
+            )
+            .await
+            .unwrap();
+        assert_eq!(other.agent.id, a.agent.id);
+        assert_eq!(other.project.as_ref().unwrap().id, local.id);
+        assert_eq!(
+            env.store
+                .get_project(local.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .local_host
+                .as_deref(),
+            Some("Mac")
+        );
+    }
+);
+
+store_matrix!(
+    rename_after_a_relogin_moves_the_whole_machine,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store).await;
+        let old = common::token(&*env.store).await;
+        // Bridges on the old token, in two projects.
+        let web = env.session(old, KEY, "Mac", "claude-code").await;
+        let api = env
+            .session(old, "github.com/acme/api", "Mac", "codex")
+            .await;
+        // A re-login (it presented `old`), and a rename before any harness restarts.
+        let new = common::token(&*env.store).await;
+        env.store
+            .replace_token(old, &format!("test-hash-{new}"))
+            .await
+            .unwrap();
+        let (_, done) = env.hosts.rename(new, "MacMini").await.unwrap();
+        assert_eq!(done.agents.len(), 2, "{done:?}");
+        assert!(done.agents.iter().all(|r| !r.shared));
+        for r in [&web, &api] {
+            let now = env.store.get_agent(r.agent.id).await.unwrap().unwrap();
+            assert_eq!(now.host, "MacMini");
+            // The old token's running bridge keeps working under the old name.
+            let next = env
+                .call(
+                    old,
+                    &r.project.as_ref().unwrap().key,
+                    None,
+                    "Mac",
+                    &r.agent.harness,
+                    r.session.id,
+                )
+                .await
+                .expect("the old token's session keeps working");
+            assert_eq!(next.agent.id, now.id);
+        }
+    }
+);
+
+store_matrix!(
+    delegations_follow_the_rename,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store).await;
+        // A fold: every delegation of the agent moves.
+        let mine = common::token(&*env.store).await;
+        let a = env.session(mine, KEY, "Mac", "claude-code").await;
+        let d1 = env.delegate(&a, "c1").await;
+        let (_, done) = env.hosts.rename(mine, "MacMini").await.unwrap();
+        assert_eq!(env.delegations_of(done.agents[0].to).await, vec![d1]);
+
+        // A split: only the moved sessions' delegations move.
+        let first = common::token(&*env.store).await;
+        let second = common::token(&*env.store).await;
+        let x = env.session(first, KEY, "Mac", "codex").await;
+        env.clock.advance(Duration::seconds(5));
+        let y = env.session(second, KEY, "Mac", "codex").await;
+        let dx = env.delegate(&x, "cx").await;
+        let dy = env.delegate(&y, "cy").await;
+        env.clock.advance(Duration::seconds(5));
+        env.store
+            .touch_heartbeat(x.session.id, env.clock.now())
+            .await
+            .unwrap();
+        let (_, split) = env.hosts.rename(second, "build-02").await.unwrap();
+        assert!(split.agents[0].shared);
+        assert_eq!(env.delegations_of(split.agents[0].to).await, vec![dy]);
+        assert_eq!(env.delegations_of(x.agent.id).await, vec![dx]);
+    }
+);

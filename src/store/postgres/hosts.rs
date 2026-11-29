@@ -5,27 +5,47 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::domain::{AgentId, ProjectId, TokenId};
-use crate::store::{HostRename, HostUse, RenamedAgent, StoreResult};
+use crate::store::{HostRename, HostUse, RenamedAgent, StoreResult, machine_of};
 
 use super::PostgresStore;
 use super::common::{MERGE_LOCK, materialize_for, task_lock};
 
-/// As SQLite's `RENAME_SOURCES`: live agents with a session of `token` (`$1`) whose host is
-/// not `to` (`$2`), each with whether another live token's sessions on it overlap this
-/// token's.
+/// As SQLite's `RENAME_SOURCES`, with the machine's tokens as `$1` (a uuid array).
 const RENAME_SOURCES: &str = "
     SELECT a.id, a.project_id, a.host, a.harness,
            EXISTS (SELECT 1 FROM sessions o JOIN tokens t ON t.id = o.token_id
-                    WHERE o.agent_id = a.id AND o.token_id <> $1 AND t.revoked_at IS NULL
-                      AND t.replaced_by IS DISTINCT FROM $1
+                    WHERE o.agent_id = a.id AND t.revoked_at IS NULL
+                      AND NOT (o.token_id = ANY($1))
                       AND o.last_heartbeat_at >= (SELECT MIN(m.started_at) FROM sessions m
                                                    WHERE m.agent_id = a.id
-                                                     AND m.token_id = $1)) AS shared
+                                                     AND m.token_id = ANY($1))) AS shared
       FROM agents a
      WHERE a.merged_into IS NULL AND a.host <> $2
-       AND EXISTS (SELECT 1 FROM sessions s WHERE s.agent_id = a.id AND s.token_id = $1)
+       AND EXISTS (SELECT 1 FROM sessions s WHERE s.agent_id = a.id AND s.token_id = ANY($1))
      ORDER BY a.created_at, a.id
      FOR UPDATE OF a";
+
+/// As SQLite's `machine_family`.
+async fn machine_family(c: &mut PgConnection, token: TokenId) -> StoreResult<Vec<Uuid>> {
+    let rows = sqlx::query("SELECT id, replaced_by FROM tokens")
+        .fetch_all(&mut *c)
+        .await?;
+    let mut replaced = std::collections::HashMap::new();
+    let mut all = Vec::new();
+    for row in &rows {
+        let id: TokenId = row.try_get::<Uuid, _>("id")?.into();
+        if let Some(by) = row.try_get::<Option<Uuid>, _>("replaced_by")? {
+            replaced.insert(id, TokenId::from(by));
+        }
+        all.push(id);
+    }
+    let root = machine_of(token, &replaced);
+    Ok(all
+        .into_iter()
+        .filter(|t| machine_of(*t, &replaced) == root)
+        .map(|t| t.as_uuid())
+        .collect())
+}
 
 const CURSOR: &str = "INSERT INTO agent_cursors (agent_id, project_id, acked_seq, updated_at)
                       VALUES ($1, $2, (SELECT COALESCE(MAX(seq), 0) FROM messages), $3)
@@ -105,6 +125,34 @@ macro_rules! movable_local {
          AND NOT EXISTS (SELECT 1 FROM projects q
                           WHERE q.local_host = $3 AND q.local_folder = projects.local_folder)"
     };
+}
+
+/// As SQLite's `alias_local_project`.
+async fn alias_local_project(
+    c: &mut PgConnection,
+    project: Uuid,
+    old: &str,
+    to: &str,
+    now: OffsetDateTime,
+) -> StoreResult<()> {
+    sqlx::query(
+        "INSERT INTO project_aliases (id, key, project_id, local_host, local_folder, created_at)
+         SELECT $4, key, id, $3, local_folder, $5 FROM projects
+          WHERE id = $1 AND local_host = $2 AND merged_into IS NULL
+            AND NOT EXISTS (SELECT 1 FROM projects q
+                             WHERE q.local_host = $3 AND q.local_folder = projects.local_folder)
+            AND NOT EXISTS (SELECT 1 FROM project_aliases x
+                             WHERE x.project_id = projects.id AND x.local_host = $3
+                               AND x.local_folder = projects.local_folder)",
+    )
+    .bind(project)
+    .bind(old)
+    .bind(to)
+    .bind(ProjectId::new().as_uuid())
+    .bind(now)
+    .execute(&mut *c)
+    .await?;
+    Ok(())
 }
 
 /// As SQLite's `move_local_project`.
@@ -210,7 +258,6 @@ impl PostgresStore {
         to: &str,
         now: OffsetDateTime,
     ) -> StoreResult<HostRename> {
-        let token = token.as_uuid();
         // The lock order: `MERGE_LOCK` exclusive (a rename folds agents, like an adoption
         // folds projects, so no write may resolve an agent id while it runs), then
         // `TASK_LOCK` (it moves many task rows), then rows.
@@ -220,11 +267,13 @@ impl PostgresStore {
             .execute(&mut *tx)
             .await?;
         task_lock(&mut tx).await?;
+        let family = machine_family(&mut tx, token).await?;
         let sources = sqlx::query(RENAME_SOURCES)
-            .bind(token)
+            .bind(&family)
             .bind(to)
             .fetch_all(&mut *tx)
             .await?;
+        let mut projects: Vec<(Uuid, String)> = Vec::new();
         let mut out = HostRename::default();
         let mut folded_projects: Vec<(Uuid, String)> = Vec::new();
         let mut old_hosts: Vec<String> = Vec::new();
@@ -238,18 +287,25 @@ impl PostgresStore {
             let target = rename_target(&mut tx, from, project, to, &harness, now).await?;
             materialize_for(&mut tx, Some(from)).await?;
             materialize_for(&mut tx, Some(target)).await?;
+            if let Some(p) = project {
+                projects.push((p, host.clone()));
+            }
             if shared {
                 for sql in [
                     "UPDATE tasks SET owner_agent_id = $2
                       WHERE owner_agent_id = $1
                         AND owner_session_id IN (SELECT id FROM sessions
-                                                  WHERE agent_id = $1 AND token_id = $3)",
-                    "UPDATE sessions SET agent_id = $2 WHERE agent_id = $1 AND token_id = $3",
+                                                  WHERE agent_id = $1 AND token_id = ANY($3))",
+                    "UPDATE delegations SET agent_id = $2
+                      WHERE agent_id = $1
+                        AND session_id IN (SELECT id FROM sessions
+                                            WHERE agent_id = $1 AND token_id = ANY($3))",
+                    "UPDATE sessions SET agent_id = $2 WHERE agent_id = $1 AND token_id = ANY($3)",
                 ] {
                     sqlx::query(sql)
                         .bind(from)
                         .bind(target)
-                        .bind(token)
+                        .bind(&family)
                         .execute(&mut *tx)
                         .await?;
                 }
@@ -264,6 +320,7 @@ impl PostgresStore {
                     "UPDATE agents SET merged_into = $2
                       WHERE (id = $1 OR merged_into = $1) AND id <> $2",
                     "UPDATE sessions SET agent_id = $2 WHERE agent_id = $1",
+                    "UPDATE delegations SET agent_id = $2 WHERE agent_id = $1",
                     "UPDATE tasks SET owner_agent_id = $2 WHERE owner_agent_id = $1",
                     "UPDATE tasks SET created_by_agent_id = $2 WHERE created_by_agent_id = $1",
                 ] {
@@ -281,7 +338,26 @@ impl PostgresStore {
                 if let Some(p) = project {
                     folded_projects.push((p, host.clone()));
                 }
+                sqlx::query(
+                    "UPDATE tasks SET eligible_host = $2
+                      WHERE eligible_host = $1 AND status NOT IN ('done', 'cancelled')
+                        AND NOT EXISTS (SELECT 1 FROM agents g
+                                         WHERE g.host = $1 AND g.merged_into IS NULL)",
+                )
+                .bind(&host)
+                .bind(to)
+                .execute(&mut *tx)
+                .await?;
             }
+            sqlx::query(
+                "UPDATE task_workspaces SET host = $2
+                  WHERE host = $1 AND task_id IN (SELECT id FROM tasks WHERE owner_agent_id = $3)",
+            )
+            .bind(&host)
+            .bind(to)
+            .bind(target)
+            .execute(&mut *tx)
+            .await?;
             out.agents.push(RenamedAgent {
                 from: from.into(),
                 to: target.into(),
@@ -293,7 +369,14 @@ impl PostgresStore {
         for (project, old) in folded_projects {
             out.local_projects += move_local_project(&mut tx, project, &old, to, now).await?;
         }
-        record_aliases(&mut tx, token, &old_hosts, to, now).await?;
+        projects.sort();
+        projects.dedup();
+        for (project, old) in projects {
+            alias_local_project(&mut tx, project, &old, to, now).await?;
+        }
+        for t in &family {
+            record_aliases(&mut tx, *t, &old_hosts, to, now).await?;
+        }
         tx.commit().await?;
         Ok(out)
     }

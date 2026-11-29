@@ -86,8 +86,16 @@ cannot redirect), and a local project whose folder gained an unadopted git remot
 so that lookup survives the rename even without the token's alias. Adoption aliases point
 at a git project and are ignored there.
 
+**The whole machine.** A rename covers every token of the machine (`replaced_by` family),
+not only the one that asked, so agents whose bridges still run on a replaced token move
+too.
+
+**What a rename touches.** A rename folds agent ids, so every table that references an
+agent, a host or a project was checked against a fold, a split, a re-login and a revoke.
+See the audit in the
+[plan](../plans/2026-11-29-machine-names.md#task-6-review-fixes-codex-round-2-and-the-table-audit).
+
 ## Left out
 
-- Task `workspace.host` values already recorded keep the old name until the next report.
 - Local project keys (`local/<host>/<folder>`) keep their text; only the machine moves.
 - No event is emitted for a rename; pages show it on their next load.

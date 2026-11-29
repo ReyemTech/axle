@@ -4,28 +4,67 @@ use sqlx::{Row, SqliteConnection};
 use time::OffsetDateTime;
 
 use crate::domain::{AgentId, ProjectId, TokenId};
-use crate::store::{HostRename, HostUse, RenamedAgent, StoreResult};
+use crate::store::{HostRename, HostUse, RenamedAgent, StoreError, StoreResult, machine_of};
 
 use super::SqliteStore;
 use super::common::{BEGIN_WRITE, materialize_for, ts, uuid_of};
 
-/// The agent rows a rename starts from: live agents with a session of `token` (`?1`) whose
-/// host is not already `to` (`?2`), each with whether another live token's sessions on it
-/// overlap this token's (`shared`). Sequential tokens (a re-login on the same machine) do
-/// not overlap: the other token's last heartbeat is before this token's first session; and a
-/// token this one replaced (`replaced_by`) is the same machine even while its bridges run.
-const RENAME_SOURCES: &str = "
-    SELECT a.id, a.project_id, a.host, a.harness,
-           EXISTS (SELECT 1 FROM sessions o JOIN tokens t ON t.id = o.token_id
-                    WHERE o.agent_id = a.id AND o.token_id <> ?1 AND t.revoked_at IS NULL
-                      AND t.replaced_by IS NOT ?1
-                      AND o.last_heartbeat_at >= (SELECT MIN(m.started_at) FROM sessions m
-                                                   WHERE m.agent_id = a.id
-                                                     AND m.token_id = ?1)) AS shared
-      FROM agents a
-     WHERE a.merged_into IS NULL AND a.host <> ?2
-       AND EXISTS (SELECT 1 FROM sessions s WHERE s.agent_id = a.id AND s.token_id = ?1)
-     ORDER BY a.created_at, a.id";
+/// The machine's tokens (`?1`, a JSON array: the token and every token it replaced, see
+/// `machine_family`), as a subquery.
+macro_rules! family {
+    () => {
+        "(SELECT value FROM json_each(?1))"
+    };
+}
+
+/// The agent rows a rename starts from: live agents with a session of the machine (`?1`)
+/// whose host is not already `to` (`?2`), each with whether another live token's sessions
+/// on it overlap the machine's (`shared`). The machine's own tokens (a re-login's) never
+/// count as another machine, and another token whose last heartbeat is before the machine's
+/// first session there does not overlap.
+const RENAME_SOURCES: &str = concat!(
+    "SELECT a.id, a.project_id, a.host, a.harness,
+            EXISTS (SELECT 1 FROM sessions o JOIN tokens t ON t.id = o.token_id
+                     WHERE o.agent_id = a.id AND t.revoked_at IS NULL
+                       AND o.token_id NOT IN ",
+    family!(),
+    "                  AND o.last_heartbeat_at >= (SELECT MIN(m.started_at) FROM sessions m
+                                                    WHERE m.agent_id = a.id
+                                                      AND m.token_id IN ",
+    family!(),
+    ")) AS shared
+       FROM agents a
+      WHERE a.merged_into IS NULL AND a.host <> ?2
+        AND EXISTS (SELECT 1 FROM sessions s WHERE s.agent_id = a.id AND s.token_id IN ",
+    family!(),
+    ")
+      ORDER BY a.created_at, a.id"
+);
+
+/// Every token of the machine `token` belongs to: its newest token (following
+/// `replaced_by`) and every token that chain replaced. A re-login's bridges still run on the
+/// older tokens, so a rename moves their sessions too.
+async fn machine_family(c: &mut SqliteConnection, token: TokenId) -> StoreResult<Vec<String>> {
+    let rows = sqlx::query("SELECT id, replaced_by FROM tokens")
+        .fetch_all(&mut *c)
+        .await?;
+    let mut replaced = std::collections::HashMap::new();
+    let mut all = Vec::new();
+    for row in &rows {
+        let id: TokenId = uuid_of(row.try_get("id")?)?;
+        let by: Option<String> = row.try_get("replaced_by")?;
+        if let Some(by) = by {
+            replaced.insert(id, uuid_of::<TokenId>(&by)?);
+        }
+        all.push(id);
+    }
+    let root = machine_of(token, &replaced);
+    Ok(all
+        .into_iter()
+        .filter(|t| machine_of(*t, &replaced) == root)
+        .map(|t| t.to_string())
+        .collect())
+}
 
 /// The agent `(project, to, harness)` should fold into, creating it when there is none.
 /// A row folded into `from` (renaming back to an earlier name) is revived; a row folded
@@ -168,15 +207,17 @@ impl SqliteStore {
         to: &str,
         now: OffsetDateTime,
     ) -> StoreResult<HostRename> {
-        let token = token.to_string();
         // One write transaction: SQLite's single write lock is taken up front, so no other
         // write lands between reading the sources and folding them.
         let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let family = machine_family(&mut tx, token).await?;
+        let fam = serde_json::to_string(&family).map_err(|e| StoreError::Corrupt(e.to_string()))?;
         let sources = sqlx::query(RENAME_SOURCES)
-            .bind(&token)
+            .bind(&fam)
             .bind(to)
             .fetch_all(&mut *tx)
             .await?;
+        let mut projects: Vec<(String, String)> = Vec::new();
         let mut out = HostRename::default();
         let mut folded_projects: Vec<(String, String)> = Vec::new();
         let mut old_hosts: Vec<String> = Vec::new();
@@ -193,19 +234,30 @@ impl SqliteStore {
             // `merge_project`): the fold moves cursors and ownership.
             materialize_for(&mut tx, Some(&from)).await?;
             materialize_for(&mut tx, Some(&target)).await?;
+            if let Some(p) = &project {
+                projects.push((p.clone(), host.clone()));
+            }
             if shared {
-                // Only this machine's live state moves: its claims, then its sessions.
+                // Only this machine's live state moves: the claims and delegations of its
+                // sessions, then the sessions (`?3`: the machine's tokens).
                 for sql in [
                     "UPDATE tasks SET owner_agent_id = ?2
                       WHERE owner_agent_id = ?1
                         AND owner_session_id IN (SELECT id FROM sessions
-                                                  WHERE agent_id = ?1 AND token_id = ?3)",
-                    "UPDATE sessions SET agent_id = ?2 WHERE agent_id = ?1 AND token_id = ?3",
+                                                  WHERE agent_id = ?1
+                                                    AND token_id IN (SELECT value FROM json_each(?3)))",
+                    "UPDATE delegations SET agent_id = ?2
+                      WHERE agent_id = ?1
+                        AND session_id IN (SELECT id FROM sessions
+                                            WHERE agent_id = ?1
+                                              AND token_id IN (SELECT value FROM json_each(?3)))",
+                    "UPDATE sessions SET agent_id = ?2
+                      WHERE agent_id = ?1 AND token_id IN (SELECT value FROM json_each(?3))",
                 ] {
                     sqlx::query(sql)
                         .bind(&from)
                         .bind(&target)
-                        .bind(&token)
+                        .bind(&fam)
                         .execute(&mut *tx)
                         .await?;
                 }
@@ -222,6 +274,7 @@ impl SqliteStore {
                     "UPDATE agents SET merged_into = ?2
                       WHERE (id = ?1 OR merged_into = ?1) AND id <> ?2",
                     "UPDATE sessions SET agent_id = ?2 WHERE agent_id = ?1",
+                    "UPDATE delegations SET agent_id = ?2 WHERE agent_id = ?1",
                     "UPDATE tasks SET owner_agent_id = ?2 WHERE owner_agent_id = ?1",
                     "UPDATE tasks SET created_by_agent_id = ?2 WHERE created_by_agent_id = ?1",
                     "DELETE FROM agent_cursors WHERE agent_id = ?1",
@@ -236,7 +289,29 @@ impl SqliteStore {
                 if let Some(p) = &project {
                     folded_projects.push((p.clone(), host.clone()));
                 }
+                // Once no live agent has the old name, only this machine answers to it:
+                // open tasks that asked for that host ask for the new one.
+                sqlx::query(
+                    "UPDATE tasks SET eligible_host = ?2
+                      WHERE eligible_host = ?1 AND status NOT IN ('done', 'cancelled')
+                        AND NOT EXISTS (SELECT 1 FROM agents g
+                                         WHERE g.host = ?1 AND g.merged_into IS NULL)",
+                )
+                .bind(&host)
+                .bind(to)
+                .execute(&mut *tx)
+                .await?;
             }
+            // Where this machine's (now the target's) tasks are worked on.
+            sqlx::query(
+                "UPDATE task_workspaces SET host = ?2
+                  WHERE host = ?1 AND task_id IN (SELECT id FROM tasks WHERE owner_agent_id = ?3)",
+            )
+            .bind(&host)
+            .bind(to)
+            .bind(&target)
+            .execute(&mut *tx)
+            .await?;
             out.agents.push(RenamedAgent {
                 from: uuid_of(&from)?,
                 to: uuid_of(&target)?,
@@ -248,7 +323,16 @@ impl SqliteStore {
         for (project, old) in folded_projects {
             out.local_projects += move_local_project(&mut tx, &project, &old, to, now).await?;
         }
-        record_aliases(&mut tx, &token, &old_hosts, to, now).await?;
+        // A local project that stays on the old host (the other machine of a split still
+        // uses it) is found from the new host through a folder alias.
+        projects.sort();
+        projects.dedup();
+        for (project, old) in projects {
+            alias_local_project(&mut tx, &project, &old, to, now).await?;
+        }
+        for t in &family {
+            record_aliases(&mut tx, t, &old_hosts, to, now).await?;
+        }
         tx.commit().await?;
         Ok(out)
     }
@@ -324,6 +408,35 @@ macro_rules! movable_local {
          AND NOT EXISTS (SELECT 1 FROM projects q
                           WHERE q.local_host = ?3 AND q.local_folder = projects.local_folder)"
     };
+}
+
+/// A folder alias `(to, folder)` for local project `project` of host `old`, when it stays on
+/// the old host and nothing at `(to, folder)` exists yet.
+async fn alias_local_project(
+    c: &mut SqliteConnection,
+    project: &str,
+    old: &str,
+    to: &str,
+    now: OffsetDateTime,
+) -> StoreResult<()> {
+    sqlx::query(
+        "INSERT INTO project_aliases (id, key, project_id, local_host, local_folder, created_at)
+         SELECT ?4, key, id, ?3, local_folder, ?5 FROM projects
+          WHERE id = ?1 AND local_host = ?2 AND merged_into IS NULL
+            AND NOT EXISTS (SELECT 1 FROM projects q
+                             WHERE q.local_host = ?3 AND q.local_folder = projects.local_folder)
+            AND NOT EXISTS (SELECT 1 FROM project_aliases x
+                             WHERE x.project_id = projects.id AND x.local_host = ?3
+                               AND x.local_folder = projects.local_folder)",
+    )
+    .bind(project)
+    .bind(old)
+    .bind(to)
+    .bind(ProjectId::new().to_string())
+    .bind(ts::enc(now))
+    .execute(&mut *c)
+    .await?;
+    Ok(())
 }
 
 /// A local project of the old host whose agents there all moved follows them to `to`: its
