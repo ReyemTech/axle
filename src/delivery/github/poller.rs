@@ -158,6 +158,16 @@ struct PollState {
     /// `pr` reservations. The files are read again only when the head moves (and once after a
     /// restart; the store then writes nothing for an unchanged head and set).
     files_applied: HashMap<String, String>,
+    /// Per linked PR (`pr_key`): the changed files read so far for a head whose list did not
+    /// fit in one cycle's cap, and the page to go on from.
+    files_partial: HashMap<String, FilesPartial>,
+}
+
+/// A PR's changed-files list read part way (see `PollState::files_partial`).
+struct FilesPartial {
+    sha: String,
+    names: Vec<String>,
+    next_page: u32,
 }
 
 impl PollState {
@@ -171,6 +181,7 @@ impl PollState {
             let key = pr_key(&repo, n);
             self.ci_applied.remove(&key);
             self.files_applied.remove(&key);
+            self.files_partial.remove(&key);
             self.reads_applied.remove(&applied_key(&key, READ_REVIEWS));
             self.reads_applied.remove(&applied_key(&key, READ_COMMENTS));
             self.reads_applied
@@ -199,6 +210,7 @@ impl PollState {
         }
         if pr.state != "open" {
             self.files_applied.remove(&key);
+            self.files_partial.remove(&key);
         }
     }
 }
@@ -691,7 +703,7 @@ impl Poller {
                     if let Some(sha) = sha
                         && st.files_applied.get(&pr_key(&item.repo, *n)) != Some(&sha)
                         && let Some((names, cut)) =
-                            self.pr_files(st, run, &item.repo, projects, *n).await
+                            self.pr_files(st, run, &item.repo, projects, *n, &sha).await
                     {
                         files.insert(task, (sha, names, cut));
                     }
@@ -946,11 +958,13 @@ impl Poller {
         }
     }
 
-    /// The changed files of PR `n` (a renamed file names its old path too), page by page, each
-    /// page under the cycle's cap, at most `MAX_PR_FILES` names; `true` with them when the list
-    /// was cut there. Read in full: it is read only for a head not applied yet. `None` when a
-    /// page fails or answers `404` (only this read is skipped), or the cap runs out part way
-    /// (read again from page 1 next cycle).
+    /// The changed files of PR `n` at `sha` (a renamed file names its old path too), page by
+    /// page, each page under the cycle's cap, at most `MAX_PR_FILES` names; `true` with them
+    /// when the list was cut there. Read in full: it is read only for a head not applied yet.
+    /// `None` when a page fails or answers `404` (only this read is skipped, from page 1 next
+    /// time), or the cap runs out part way: the pages read so far are kept for this head
+    /// (`PollState::files_partial`) and the next cycle goes on from the next page, so a list
+    /// longer than one cycle's cap still completes.
     async fn pr_files(
         &self,
         st: &mut PollState,
@@ -958,15 +972,35 @@ impl Poller {
         repo: &RepoRef,
         projects: &[ProjectId],
         n: i64,
+        sha: &str,
     ) -> Option<(Vec<String>, bool)> {
         let base = files_path(n);
-        let mut names = Vec::new();
-        let mut page: Option<u32> = None;
+        let key = pr_key(repo, n);
+        // Progress kept for another head says nothing of this one.
+        let (mut names, mut page) = match st.files_partial.remove(&key) {
+            Some(p) if p.sha == sha => (p.names, Some(p.next_page)),
+            _ => (Vec::new(), None),
+        };
         loop {
             let path = match page {
                 None => base.clone(),
                 Some(p) => format!("{base}&page={p}"),
             };
+            if run.left() == 0 {
+                // The cap ran out part way: go on from this page next cycle.
+                if let Some(p) = page {
+                    st.files_partial.insert(
+                        key,
+                        FilesPartial {
+                            sha: sha.to_string(),
+                            names,
+                            next_page: p,
+                        },
+                    );
+                }
+                run.report.deferred += 1;
+                return None;
+            }
             st.fresh_next.insert(fresh_key(repo, &path));
             let Some(Some(Fetched::Fresh {
                 body, next_page, ..

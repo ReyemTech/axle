@@ -92,7 +92,9 @@ No migration: the rows go in `file_reservations` with `source = 'pr'` and `agent
 `axl move`'s inventories need no change.
 
 1. **Reading.** For each open linked PR the poller reads `GET /pulls/{n}/files?per_page=100`
-   in phase 2 (it needs the head commit phase 1 wrote), page by page under the cycle's cap.
+   in phase 2 (it needs the head commit phase 1 wrote), page by page under the cycle's cap;
+   when the cap stops it part way, the pages read are kept (in memory, for that head) and the
+   next cycle goes on from the next page.
    It stops at **300 files** (`MAX_PR_FILES`) and records that the list was cut short. A
    renamed file reserves both its old and its new path. A `404` skips only this read.
 2. **Refresh on a new head only.** The poller remembers, per PR, the head commit whose files
@@ -109,7 +111,8 @@ No migration: the rows go in `file_reservations` with `source = 'pr'` and `agent
    the set changed, appends a `pr_paths` task event (payload `number`, `head_sha`, `count`,
    `truncated`, `skipped`; the note says "PR #N changes K files"). Clearing (head `None`)
    deletes the rows and records a `pr_paths` event with no head. Merged or closed: the poller
-   clears them on the transition from open.
+   clears them on the transition from open. Unlinking the PR or linking another one deletes
+   the task's `pr` rows in the same transaction.
 5. **Liveness.** A `pr` reservation is live while its task's linked PR is open and the task is
    neither done nor cancelled, whatever its status or lease. So a `delivering` task's PR
    keeps its files reserved; a merged, closed or unlinked PR's do not, even before the clear.

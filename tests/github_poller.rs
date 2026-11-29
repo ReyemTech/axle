@@ -1831,3 +1831,47 @@ async fn overlapping_open_prs_tell_the_human_once_per_head() {
     }
     assert_eq!(f.overlap_notes(&[&a, &b]).await.len(), 2);
 }
+
+#[tokio::test]
+async fn pr_files_longer_than_one_cycle_finish_across_cycles() {
+    let f = fx_with(
+        "t0k",
+        &[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", "2")],
+        &[DeliveryStage::InPr, DeliveryStage::Merged],
+    )
+    .await;
+    let t = f.linked(12).await;
+    f.quiet(12, "aa1");
+    let link = |p: u32| {
+        format!(
+            "<https://api.github.com/repositories/1/pulls/12/files?per_page=100&page={p}>; \
+             rel=\"next\""
+        )
+    };
+    for page in 1..=3u32 {
+        let names: Vec<String> = (0..if page < 3 { 100 } else { 50 })
+            .map(|i| format!("f/{page}/{i}.rs"))
+            .collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let path = if page == 1 {
+            files_path(12)
+        } else {
+            format!("{}&page={page}", files_path(12))
+        };
+        let mut r = StubResponse::ok(files(&refs));
+        if page < 3 {
+            r = r.header("link", &link(page + 1));
+        }
+        f.stub.get(&path, vec![r]);
+    }
+    for _ in 0..30 {
+        f.poller.cycle().await;
+        f.clock.advance(time::Duration::minutes(2));
+        if !f.pr_paths(&t).await.0.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(f.pr_paths(&t).await.0.len(), 250, "{:?}", f.stub.paths());
+    // Each page was read once: later cycles went on where the cap stopped the last.
+    assert_eq!(f.files_reads(12), 3, "{:?}", f.stub.paths());
+}
