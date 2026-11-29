@@ -43,14 +43,19 @@ pub const MODE: ClaudeMode = ClaudeMode::Plugin;
 /// Settings key, `axl hook` argument, group matcher and timeout in seconds for each event the
 /// hooks cover. `Notification` runs only for `idle_prompt` (the session waits for input: it is
 /// idle). SessionEnd gets 3 s: Claude Code cancels it when the session is already closing.
-const EVENTS: [(&str, &str, Option<&str>, u32); 7] = [
+/// PreToolUse runs only for the subagent tool (`Agent`, formerly `Task`), so ordinary tool
+/// calls wait on no extra hook; SubagentStart and SubagentStop track delegations.
+const EVENTS: [(&str, &str, Option<&str>, u32); 10] = [
     ("SessionStart", "session-start", None, 5),
     ("UserPromptSubmit", "user-prompt-submit", None, 5),
+    ("PreToolUse", "pre-tool-use", Some("Agent|Task"), 5),
     ("PostToolUse", "post-tool-use", None, 5),
     ("Stop", "stop", None, 5),
     ("Notification", "notification", Some("idle_prompt"), 5),
     ("SessionEnd", "session-end", None, 3),
     ("PreCompact", "pre-compact", None, 5),
+    ("SubagentStart", "subagent-start", None, 5),
+    ("SubagentStop", "subagent-stop", None, 5),
 ];
 
 const PLUGIN_FILES: [&str; 4] = [

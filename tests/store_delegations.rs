@@ -1,0 +1,693 @@
+//! Delegations: dispatches and their task link, launch reports paired by call id, subagent
+//! activity attached and bumped, `quiet` at read time, `lost` after a compaction (and
+//! revived by activity), and the rows following a folded agent and project.
+
+#[macro_use]
+mod common;
+
+use std::sync::Arc;
+
+use axle::clock::{Clock, TestClock};
+use axle::domain::{Adoption, Eligibility, ProjectId, SessionId, Task, short_id};
+use axle::service::delegations::task_hints;
+use axle::service::identity::{IdentityInput, IdentityService, Resolved};
+use axle::service::tasks::{Caller, ClaimOutcome, NewTask, TaskService};
+use axle::store::{
+    Delegation, DelegationActivity, DelegationDispatch, DelegationLaunch, DelegationQuery,
+    DelegationStatus, Store, TaskHint,
+};
+use time::macros::datetime;
+use time::{Duration, OffsetDateTime};
+
+const T0: OffsetDateTime = datetime!(2026-11-29 9:00 UTC);
+const PROJECT: &str = "github.com/reyemtech/axle";
+
+struct Env {
+    store: Arc<dyn Store>,
+    clock: Arc<TestClock>,
+    svc: Arc<TaskService>,
+}
+
+impl Env {
+    fn new(store: Arc<dyn Store>) -> Self {
+        let clock = Arc::new(TestClock::new(T0));
+        let svc = Arc::new(TaskService::new(
+            store.clone(),
+            clock.clone(),
+            Duration::minutes(15),
+            Duration::hours(2),
+            Duration::seconds(90),
+        ));
+        Self { store, clock, svc }
+    }
+
+    async fn session_in(&self, key: &str, folder: Option<&str>, host: &str) -> Resolved {
+        IdentityService::resolve(
+            &*self.store,
+            &*self.clock,
+            IdentityInput {
+                project_key: Some(key.into()),
+                folder: folder.map(str::to_string),
+                host: host.into(),
+                harness: "claude-code".into(),
+                session: SessionId::new(),
+                token: common::token(&*self.store).await,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn session(&self, host: &str) -> Resolved {
+        self.session_in(PROJECT, None, host).await
+    }
+
+    async fn claimed(&self, by: &Resolved) -> Task {
+        let t = self
+            .svc
+            .create(
+                Caller::Agent(by),
+                NewTask {
+                    project_id: project_of(by),
+                    title: "track delegations".into(),
+                    eligibility: Eligibility::default(),
+                    requires_plan: Some(false),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        match self.svc.claim(by, t.id).await.unwrap() {
+            ClaimOutcome::Claimed(t) => t,
+            other => panic!("expected Claimed, got {other:?}"),
+        }
+    }
+
+    /// A PreToolUse dispatch from `by` (with `launch`: its PostToolUse).
+    async fn dispatch(
+        &self,
+        by: &Resolved,
+        call: Option<&str>,
+        brief: &str,
+        subagent_type: Option<&str>,
+        launch: Option<DelegationLaunch<'_>>,
+    ) -> Delegation {
+        let hints = task_hints(brief);
+        self.store
+            .record_delegation(&DelegationDispatch {
+                session: by.session.id,
+                agent: by.agent.id,
+                project: by.project.as_ref().map(|p| p.id),
+                call_id: call,
+                description: "review the store",
+                brief,
+                model: Some("opus"),
+                subagent_type,
+                isolation: Some("worktree"),
+                task_hints: &hints,
+                launch,
+                now: self.clock.now(),
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn activity(
+        &self,
+        by: &Resolved,
+        agent: &str,
+        agent_type: Option<&str>,
+        tool: Option<&str>,
+        finish: bool,
+    ) -> Option<Delegation> {
+        self.store
+            .delegation_activity(&DelegationActivity {
+                session: by.session.id,
+                harness_agent_id: agent,
+                agent_type,
+                tool,
+                finish,
+                now: self.clock.now(),
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn of_session(&self, by: &Resolved) -> Vec<Delegation> {
+        self.store
+            .list_delegations(
+                &DelegationQuery {
+                    session: Some(by.session.id),
+                    task: None,
+                },
+                self.clock.now(),
+            )
+            .await
+            .unwrap()
+    }
+}
+
+fn project_of(r: &Resolved) -> ProjectId {
+    r.project.as_ref().expect("has a project").id
+}
+
+store_matrix!(
+    a_dispatch_links_the_task_its_brief_names_that_the_agent_owns,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac").await;
+        let b = env.session("linux").await;
+        let t1 = env.claimed(&a).await;
+        let t2 = env.claimed(&a).await;
+        let theirs = env.claimed(&b).await;
+
+        // The full id, a short id, and one the agent does not own (skipped).
+        let d = env
+            .dispatch(
+                &a,
+                Some("c1"),
+                &format!("Work on {} please", t2.id),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(d.task_id, Some(t2.id));
+        let brief = format!("First {}, then {}.", theirs.id, short_id(t1.id));
+        let d = env.dispatch(&a, Some("c2"), &brief, None, None).await;
+        assert_eq!(d.task_id, Some(t1.id));
+        assert_eq!(
+            task_hints(&brief),
+            vec![
+                TaskHint::Full(theirs.id),
+                TaskHint::Short(short_id(t1.id)[4..].to_string())
+            ]
+        );
+        // Only someone else's task named, and two held: no link.
+        let d = env
+            .dispatch(&a, Some("c3"), &format!("see {}", theirs.id), None, None)
+            .await;
+        assert_eq!(d.task_id, None);
+        // The stored fields.
+        assert_eq!(d.status, DelegationStatus::Active);
+        assert_eq!(d.description, "review the store");
+        assert_eq!(d.model.as_deref(), Some("opus"));
+        assert_eq!(d.isolation.as_deref(), Some("worktree"));
+        assert_eq!(d.agent_id, a.agent.id);
+        assert_eq!(d.project_id, Some(project_of(&a)));
+        assert_eq!((d.created_at, d.last_activity_at), (T0, T0));
+        assert_eq!(d.finished_at, None);
+    }
+);
+
+store_matrix!(
+    without_a_named_task_the_only_claimed_one_is_linked,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac").await;
+        let d = env
+            .dispatch(&a, Some("c1"), "no ids here", None, None)
+            .await;
+        assert_eq!(d.task_id, None, "holds nothing");
+        let t = env.claimed(&a).await;
+        let d = env
+            .dispatch(&a, Some("c2"), "no ids here", None, None)
+            .await;
+        assert_eq!(d.task_id, Some(t.id));
+        let by_task = env
+            .store
+            .list_delegations(
+                &DelegationQuery {
+                    task: Some(t.id),
+                    session: None,
+                },
+                env.clock.now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(by_task, vec![d.clone()]);
+        assert_eq!(env.of_session(&a).await.len(), 2);
+        assert!(
+            env.store
+                .list_delegations(&DelegationQuery::default(), env.clock.now())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+);
+
+store_matrix!(
+    a_launch_report_pairs_with_its_dispatch_by_call_id,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac").await;
+        let pre = env.dispatch(&a, Some("c1"), "brief", None, None).await;
+        env.clock.advance(Duration::seconds(5));
+        let launched = env
+            .dispatch(
+                &a,
+                Some("c1"),
+                "brief",
+                None,
+                Some(DelegationLaunch {
+                    harness_agent_id: Some("ag-1"),
+                    output_path: Some("/tmp/out/ag-1.output"),
+                    completed: false,
+                }),
+            )
+            .await;
+        assert_eq!(launched.id, pre.id, "the same row");
+        assert_eq!(launched.harness_agent_id.as_deref(), Some("ag-1"));
+        assert_eq!(
+            launched.output_path.as_deref(),
+            Some("/tmp/out/ag-1.output")
+        );
+        assert_eq!(launched.status, DelegationStatus::Active);
+        assert_eq!(launched.last_activity_at, T0 + Duration::seconds(5));
+
+        // A foreground subagent: PostToolUse fires when it finished.
+        env.dispatch(&a, Some("c2"), "brief", None, None).await;
+        let done = env
+            .dispatch(
+                &a,
+                Some("c2"),
+                "brief",
+                None,
+                Some(DelegationLaunch {
+                    harness_agent_id: Some("ag-2"),
+                    output_path: None,
+                    completed: true,
+                }),
+            )
+            .await;
+        assert_eq!(done.status, DelegationStatus::Done);
+        assert_eq!(done.finished_at, Some(T0 + Duration::seconds(5)));
+
+        // A launch whose dispatch report was lost creates the row.
+        let late = env
+            .dispatch(
+                &a,
+                Some("c3"),
+                "brief",
+                None,
+                Some(DelegationLaunch {
+                    harness_agent_id: Some("ag-3"),
+                    output_path: None,
+                    completed: false,
+                }),
+            )
+            .await;
+        assert_eq!(late.harness_agent_id.as_deref(), Some("ag-3"));
+        // Without call ids, the launch completes the newest open dispatch of the same
+        // description.
+        let first = env.dispatch(&a, None, "brief", None, None).await;
+        let second = env.dispatch(&a, None, "brief", None, None).await;
+        let paired = env
+            .dispatch(
+                &a,
+                None,
+                "brief",
+                None,
+                Some(DelegationLaunch {
+                    harness_agent_id: Some("ag-4"),
+                    output_path: None,
+                    completed: false,
+                }),
+            )
+            .await;
+        assert_eq!(paired.id, second.id);
+        assert_ne!(paired.id, first.id);
+        assert_eq!(env.of_session(&a).await.len(), 5);
+    }
+);
+
+store_matrix!(
+    subagent_activity_attaches_bumps_and_finishes,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac").await;
+        let other = env.session("linux").await;
+        let explore = env
+            .dispatch(&a, Some("c1"), "look", Some("Explore"), None)
+            .await;
+        let general = env.dispatch(&a, Some("c2"), "build", None, None).await;
+
+        // SubagentStart (no tool): attached by type, oldest first.
+        env.clock.advance(Duration::seconds(10));
+        let got = env
+            .activity(&a, "ag-g", Some("general-purpose"), None, false)
+            .await
+            .unwrap();
+        assert_eq!(got.id, general.id);
+        let got = env
+            .activity(&a, "ag-e", Some("Explore"), None, false)
+            .await
+            .unwrap();
+        assert_eq!(got.id, explore.id);
+        // No open dispatch of that type, or another session's subagent: nothing attached.
+        assert!(
+            env.activity(&a, "ag-x", Some("Plan"), None, false)
+                .await
+                .is_none()
+        );
+        assert!(
+            env.activity(&other, "ag-g", Some("general-purpose"), Some("Read"), false)
+                .await
+                .is_none()
+        );
+
+        // A tool event inside the subagent bumps its delegation.
+        env.clock.advance(Duration::seconds(10));
+        let got = env
+            .activity(&a, "ag-g", Some("general-purpose"), Some("Bash"), false)
+            .await
+            .unwrap();
+        assert_eq!(got.last_tool.as_deref(), Some("Bash"));
+        assert_eq!(got.last_activity_at, T0 + Duration::seconds(20));
+        // A later launch report keeps the attached id when it names the same subagent.
+        let launched = env
+            .dispatch(
+                &a,
+                Some("c2"),
+                "build",
+                None,
+                Some(DelegationLaunch {
+                    harness_agent_id: Some("ag-g"),
+                    output_path: None,
+                    completed: false,
+                }),
+            )
+            .await;
+        assert_eq!(launched.harness_agent_id.as_deref(), Some("ag-g"));
+
+        // SubagentStop closes it; later events for that id change nothing.
+        let done = env
+            .activity(&a, "ag-g", Some("general-purpose"), None, true)
+            .await
+            .unwrap();
+        assert_eq!(done.status, DelegationStatus::Done);
+        assert_eq!(done.finished_at, Some(T0 + Duration::seconds(20)));
+        assert_eq!(done.last_tool.as_deref(), Some("Bash"), "kept");
+        env.clock.advance(Duration::seconds(10));
+        assert!(
+            env.activity(&a, "ag-g", None, Some("Read"), false)
+                .await
+                .is_none()
+        );
+        let rows = env.of_session(&a).await;
+        let g = rows.iter().find(|d| d.id == general.id).unwrap();
+        assert_eq!(g.status, DelegationStatus::Done);
+        assert_eq!(g.last_tool.as_deref(), Some("Bash"));
+        // Without a type, the oldest open dispatch with no subagent id takes it.
+        let third = env
+            .dispatch(&a, Some("c3"), "more", Some("Plan"), None)
+            .await;
+        let got = env.activity(&a, "ag-p", None, Some("Read"), false).await;
+        assert_eq!(got.unwrap().id, third.id);
+    }
+);
+
+store_matrix!(
+    quiet_is_computed_when_read,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac").await;
+        let d = env.dispatch(&a, Some("c1"), "brief", None, None).await;
+        env.activity(&a, "ag-1", None, Some("Read"), false)
+            .await
+            .unwrap();
+        env.clock
+            .advance(Duration::minutes(5) - Duration::seconds(1));
+        assert_eq!(env.of_session(&a).await[0].status, DelegationStatus::Active);
+        env.clock.advance(Duration::seconds(1));
+        assert_eq!(env.of_session(&a).await[0].status, DelegationStatus::Quiet);
+        // Activity makes it active again.
+        let back = env
+            .activity(&a, "ag-1", None, Some("Edit"), false)
+            .await
+            .unwrap();
+        assert_eq!((back.id, back.status), (d.id, DelegationStatus::Active));
+        // A finished delegation never reads as quiet.
+        env.activity(&a, "ag-1", None, None, true).await.unwrap();
+        env.clock.advance(Duration::hours(1));
+        assert_eq!(env.of_session(&a).await[0].status, DelegationStatus::Done);
+    }
+);
+
+store_matrix!(
+    a_compaction_marks_open_delegations_lost_until_they_act,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac").await;
+        let other = env.session("linux").await;
+        let running = env.dispatch(&a, Some("c1"), "brief", None, None).await;
+        env.activity(&a, "ag-1", None, None, false).await.unwrap();
+        let finished = env.dispatch(&a, Some("c2"), "brief", None, None).await;
+        env.activity(&a, "ag-2", None, None, false).await.unwrap();
+        env.activity(&a, "ag-2", None, None, true).await.unwrap();
+        let theirs = env.dispatch(&other, Some("c1"), "brief", None, None).await;
+
+        let n = env
+            .store
+            .mark_delegations_lost(a.session.id, env.clock.now())
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+        let status = |rows: &[Delegation], id| rows.iter().find(|d| d.id == id).unwrap().status;
+        let rows = env.of_session(&a).await;
+        assert_eq!(status(&rows, running.id), DelegationStatus::Lost);
+        assert_eq!(status(&rows, finished.id), DelegationStatus::Done);
+        assert_eq!(
+            env.of_session(&other).await[0].status,
+            DelegationStatus::Active,
+            "{theirs:?}"
+        );
+        // Lost stays lost however long it waits; activity from the subagent revives it.
+        env.clock.advance(Duration::hours(1));
+        assert_eq!(
+            status(&env.of_session(&a).await, running.id),
+            DelegationStatus::Lost
+        );
+        let back = env
+            .activity(&a, "ag-1", None, Some("Read"), false)
+            .await
+            .unwrap();
+        assert_eq!(back.status, DelegationStatus::Active);
+        // A lost one can still be finished.
+        env.store
+            .mark_delegations_lost(a.session.id, env.clock.now())
+            .await
+            .unwrap();
+        let done = env.activity(&a, "ag-1", None, None, true).await.unwrap();
+        assert_eq!(done.status, DelegationStatus::Done);
+    }
+);
+
+store_matrix!(
+    delegations_follow_a_folded_agent_and_project,
+    |store: Arc<dyn Store>| async move {
+        const FOLDER: &str = "0123456789abcdef";
+        let env = Env::new(store);
+        let local = env
+            .session_in("local/mac/axl-saas", Some(FOLDER), "mac")
+            .await;
+        let local_project = project_of(&local);
+        let t = env.claimed(&local).await;
+        let before = env.dispatch(&local, Some("c1"), "brief", None, None).await;
+        assert_eq!(before.task_id, Some(t.id));
+        let survivor = env
+            .session_in("github.com/acme/axle-saas", None, "mac")
+            .await;
+        env.session_in("github.com/acme/axle-saas", Some(FOLDER), "mac")
+            .await;
+        let out = IdentityService::adopt(&*env.store, &*env.clock, local_project)
+            .await
+            .unwrap();
+        assert!(matches!(out, Adoption::Merged(_)), "{out:?}");
+        let moved = &env.of_session(&local).await[0];
+        assert_eq!(moved.agent_id, survivor.agent.id);
+        assert_eq!(moved.project_id, Some(project_of(&survivor)));
+        // A dispatch through the folded identity is stored as the survivor's, and still
+        // links the task the (folded) agent holds.
+        let after = env.dispatch(&local, Some("c2"), "brief", None, None).await;
+        assert_eq!(after.agent_id, survivor.agent.id);
+        assert_eq!(after.project_id, Some(project_of(&survivor)));
+        assert_eq!(after.task_id, Some(t.id));
+        let named = env
+            .dispatch(&local, Some("c3"), &short_id(t.id), None, None)
+            .await;
+        assert_eq!(named.task_id, Some(t.id));
+    }
+);
+
+store_matrix!(one_subagent_id_names_one_delegation, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Arc::new(Env::new(store));
+    let a = env.session("mac").await;
+    let first = env.dispatch(&a, Some("c1"), "one", None, None).await;
+    let second = env.dispatch(&a, Some("c2"), "two", None, None).await;
+    // Many reports for the same new subagent at once: one attaches it, the rest bump
+    // that row; no second dispatch is taken.
+    let mut runs = Vec::new();
+    for n in 0..8 {
+        let (env, a) = (env.clone(), a.clone());
+        runs.push(tokio::spawn(async move {
+            let tool = format!("Tool{n}");
+            env.activity(&a, "ag-1", None, Some(&tool), false)
+                .await
+                .map(|d| d.id)
+        }));
+    }
+    for r in runs {
+        assert_eq!(r.await.unwrap(), Some(first.id));
+    }
+    let carrying = |rows: &[Delegation]| {
+        rows.iter()
+            .filter(|d| d.harness_agent_id.as_deref() == Some("ag-1"))
+            .map(|d| d.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(carrying(&env.of_session(&a).await), vec![first.id]);
+
+    // SubagentStart guessed wrong: the launch report of the second call names ag-1, so
+    // the id moves to that row, and the first is free for its own subagent.
+    let moved = env
+        .dispatch(
+            &a,
+            Some("c2"),
+            "two",
+            None,
+            Some(DelegationLaunch {
+                harness_agent_id: Some("ag-1"),
+                output_path: None,
+                completed: false,
+            }),
+        )
+        .await;
+    assert_eq!(moved.id, second.id);
+    let rows = env.of_session(&a).await;
+    assert_eq!(carrying(&rows), vec![second.id]);
+    let got = env.activity(&a, "ag-2", None, None, false).await.unwrap();
+    assert_eq!(got.id, first.id);
+});
+
+store_matrix!(
+    launch_reports_without_call_ids_pair_with_the_attached_row,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac").await;
+        let launch = |agent, completed| {
+            Some(DelegationLaunch {
+                harness_agent_id: Some(agent),
+                output_path: None,
+                completed,
+            })
+        };
+        // Background: PreToolUse, SubagentStart, then the launch report, no tool-use ids.
+        let pre = env.dispatch(&a, None, "brief", None, None).await;
+        env.activity(&a, "ag-1", Some("general-purpose"), None, false)
+            .await
+            .unwrap();
+        let post = env
+            .dispatch(&a, None, "brief", None, launch("ag-1", false))
+            .await;
+        assert_eq!(post.id, pre.id);
+        assert_eq!(post.status, DelegationStatus::Active);
+        assert_eq!(env.of_session(&a).await.len(), 1);
+
+        // Foreground: the subagent stops before its PostToolUse arrives.
+        let pre = env.dispatch(&a, None, "brief", None, None).await;
+        env.activity(&a, "ag-2", Some("general-purpose"), None, false)
+            .await
+            .unwrap();
+        env.clock.advance(Duration::seconds(30));
+        let stopped = env
+            .activity(&a, "ag-2", Some("general-purpose"), None, true)
+            .await
+            .unwrap();
+        assert_eq!(stopped.id, pre.id);
+        env.clock.advance(Duration::seconds(1));
+        let post = env
+            .dispatch(&a, None, "brief", None, launch("ag-2", true))
+            .await;
+        assert_eq!(post.id, pre.id, "the done row, not a new one");
+        assert_eq!(post.status, DelegationStatus::Done);
+        assert_eq!(post.finished_at, Some(T0 + Duration::seconds(30)));
+        assert_eq!(env.of_session(&a).await.len(), 2);
+
+        // A launch with a call id whose dispatch report was lost also finds the attached row
+        // and takes the call id.
+        let pre = env.dispatch(&a, None, "other", None, None).await;
+        env.activity(&a, "ag-3", None, None, false).await.unwrap();
+        let post = env
+            .dispatch(&a, Some("c9"), "other", None, launch("ag-3", false))
+            .await;
+        assert_eq!(post.id, pre.id);
+        assert_eq!(post.call_id.as_deref(), Some("c9"));
+        assert_eq!(env.of_session(&a).await.len(), 3);
+    }
+);
+
+store_matrix!(
+    a_corrected_guess_moves_the_done_state_with_the_subagent_id,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac").await;
+        // Two foreground dispatches of the same type; their subagents start out of order, so
+        // SubagentStart gives the second one's id (ag-2) to the first row, and ag-1 to the
+        // second.
+        let first = env.dispatch(&a, Some("c1"), "one", None, None).await;
+        let second = env.dispatch(&a, Some("c2"), "two", None, None).await;
+        let got = env.activity(&a, "ag-2", None, None, false).await.unwrap();
+        assert_eq!(got.id, first.id, "the guess");
+        let got = env.activity(&a, "ag-1", None, None, false).await.unwrap();
+        assert_eq!(got.id, second.id, "the guess");
+        // ag-2 finishes first: its SubagentStop closes the wrongly guessed first row.
+        env.clock.advance(Duration::seconds(30));
+        let stopped = env.activity(&a, "ag-2", None, None, true).await.unwrap();
+        assert_eq!(
+            (stopped.id, stopped.status),
+            (first.id, DelegationStatus::Done)
+        );
+        // Its foreground launch report (call c2, agentId ag-2) corrects the guess: the done
+        // state moves with the id, and the first row is open again for its own subagent.
+        env.clock.advance(Duration::seconds(1));
+        let launch = |agent| {
+            Some(DelegationLaunch {
+                harness_agent_id: Some(agent),
+                output_path: None,
+                completed: true,
+            })
+        };
+        let done = env
+            .dispatch(&a, Some("c2"), "two", None, launch("ag-2"))
+            .await;
+        assert_eq!(done.id, second.id);
+        assert_eq!(done.harness_agent_id.as_deref(), Some("ag-2"));
+        assert_eq!(done.status, DelegationStatus::Done);
+        assert_eq!(done.finished_at, Some(T0 + Duration::seconds(30)));
+        let rows = env.of_session(&a).await;
+        let one = rows.iter().find(|d| d.id == first.id).unwrap();
+        assert_eq!(one.status, DelegationStatus::Active);
+        assert_eq!(one.finished_at, None);
+        assert_eq!(one.harness_agent_id, None);
+        assert_eq!(one.call_id.as_deref(), Some("c1"), "its own pairing stays");
+        // ag-1 lost its wrong row to ag-2; its next event attaches it to the open first row.
+        let home = env
+            .activity(&a, "ag-1", None, Some("Read"), false)
+            .await
+            .unwrap();
+        assert_eq!(home.id, first.id);
+        let back = env
+            .dispatch(&a, Some("c1"), "one", None, launch("ag-1"))
+            .await;
+        assert_eq!(back.id, first.id);
+        assert_eq!(back.harness_agent_id.as_deref(), Some("ag-1"));
+        assert_eq!(back.status, DelegationStatus::Done);
+        let rows = env.of_session(&a).await;
+        let two = rows.iter().find(|d| d.id == second.id).unwrap();
+        assert_eq!(two.harness_agent_id.as_deref(), Some("ag-2"));
+        assert_eq!(two.status, DelegationStatus::Done);
+    }
+);

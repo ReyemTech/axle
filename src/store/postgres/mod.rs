@@ -32,6 +32,7 @@ use crate::settings::{SettingEvent, SettingScope, StoredSetting};
 mod common;
 mod agents;
 mod auth;
+mod delegations;
 mod delivery;
 mod done_ack;
 mod events;
@@ -658,6 +659,36 @@ impl Store for PostgresStore {
 
     async fn task_workspace(&self, task: TaskId) -> StoreResult<Option<Workspace>> {
         PostgresStore::task_workspace(self, task).await
+    }
+
+    async fn record_delegation(
+        &self,
+        d: &super::DelegationDispatch<'_>,
+    ) -> StoreResult<super::Delegation> {
+        PostgresStore::record_delegation(self, d).await
+    }
+
+    async fn delegation_activity(
+        &self,
+        a: &super::DelegationActivity<'_>,
+    ) -> StoreResult<Option<super::Delegation>> {
+        PostgresStore::delegation_activity(self, a).await
+    }
+
+    async fn mark_delegations_lost(
+        &self,
+        session: SessionId,
+        now: OffsetDateTime,
+    ) -> StoreResult<u64> {
+        PostgresStore::mark_delegations_lost(self, session, now).await
+    }
+
+    async fn list_delegations(
+        &self,
+        q: &super::DelegationQuery,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<super::Delegation>> {
+        PostgresStore::list_delegations(self, q, now).await
     }
 
     async fn insert_message(

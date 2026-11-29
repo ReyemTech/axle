@@ -1475,3 +1475,168 @@ async fn settings_are_readable_with_a_token_and_never_writable() {
         .await;
     assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
 }
+
+/// `POST /v1/activity` (every `axl hook` event): a heartbeat that counts as activity, so a
+/// session working without Axle tool calls keeps its leases past the idle cap, and the
+/// delegation reports it carries.
+#[tokio::test]
+async fn activity_keeps_leases_and_records_delegations() {
+    use axle::store::{DelegationQuery, DelegationStatus};
+    let app = app().await;
+    let token = app.token().await;
+    let (session, _) = app.register(&token, "github.com/acme/platform-infra").await;
+    let (quiet, _) = app.register(&token, "github.com/acme/platform-infra").await;
+    let project = app.project_id("github.com/acme/platform-infra").await;
+    let mut held = Vec::new();
+    for s in [session, quiet] {
+        let task = app
+            .state
+            .tasks
+            .create(
+                axle::service::tasks::Caller::Human,
+                axle::service::tasks::NewTask {
+                    project_id: project,
+                    title: "rotate the keys".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let resolved = axle::service::identity::IdentityService::load(&*app.state.store, s)
+            .await
+            .unwrap()
+            .expect("registered session");
+        app.state.tasks.claim(&resolved, task.id).await.unwrap();
+        held.push(task.id);
+    }
+    // Three hours of hook events (and bridge heartbeats) without one Axle tool call: the
+    // heartbeat alone stops renewing after the 2 h idle cap, the hook's activity does not.
+    for _ in 0..18 {
+        app.clock.advance(time::Duration::minutes(10));
+        let (status, body) = app
+            .post(
+                &token,
+                "/v1/activity",
+                json!({"session_id": session, "event": "post_tool_use", "tool_name": "Bash"}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let (status, _) = app
+            .post(&token, "/v1/heartbeat", json!({"session_id": quiet}))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let now = axle::clock::Clock::now(&*app.clock);
+    let lease = |id| {
+        let app = &app;
+        async move {
+            app.state
+                .store
+                .get_task(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .lease_expires_at
+                .unwrap()
+        }
+    };
+    assert!(lease(held[0]).await > now, "renewed by hook activity");
+    assert!(
+        lease(held[1]).await < now,
+        "the bridge heartbeat alone let it lapse"
+    );
+    let s = app.state.store.get_session(session).await.unwrap().unwrap();
+    assert_eq!(s.last_tool_call_at, now);
+
+    // A dispatch naming its task, its subagent's events, and its end.
+    let brief = format!("Implement step 1 of {}.", held[0]);
+    for body in [
+        json!({"session_id": session, "event": "pre_tool_use", "tool_name": "Agent",
+               "tool_use_id": "toolu_1",
+               "dispatch": {"description": "build step 1", "prompt": brief,
+                            "subagent_type": "general-purpose", "model": "opus",
+                            "isolation": "worktree"}}),
+        json!({"session_id": session, "event": "subagent_start", "agent_id": "ag-1",
+               "agent_type": "general-purpose"}),
+        json!({"session_id": session, "event": "post_tool_use", "tool_name": "Agent",
+               "tool_use_id": "toolu_1", "dispatch": {"description": "build step 1"},
+               "launch": {"status": "async_launched", "agent_id": "ag-1",
+                          "output_file": "/tmp/ag-1.output"}}),
+        json!({"session_id": session, "event": "post_tool_use", "tool_name": "Edit",
+               "agent_id": "ag-1", "agent_type": "general-purpose"}),
+        // An event this server does not know is still a heartbeat.
+        json!({"session_id": session, "event": "teammate_idle"}),
+    ] {
+        let (status, body) = app.post(&token, "/v1/activity", body).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+    let list = || {
+        let app = &app;
+        async move {
+            app.state
+                .store
+                .list_delegations(
+                    &DelegationQuery {
+                        session: Some(session),
+                        task: None,
+                    },
+                    axle::clock::Clock::now(&*app.clock),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let d = list().await.remove(0);
+    assert_eq!(d.task_id, Some(held[0]));
+    assert_eq!(d.brief, brief);
+    assert_eq!(d.call_id.as_deref(), Some("toolu_1"));
+    assert_eq!(d.harness_agent_id.as_deref(), Some("ag-1"));
+    assert_eq!(d.output_path.as_deref(), Some("/tmp/ag-1.output"));
+    assert_eq!(d.last_tool.as_deref(), Some("Edit"));
+    assert_eq!(d.status, DelegationStatus::Active);
+
+    // A compaction loses it; the subagent's next event brings it back; SubagentStop ends it.
+    let (status, _) = app
+        .post(
+            &token,
+            "/v1/activity",
+            json!({"session_id": session, "event": "session_start", "source": "compact"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(list().await[0].status, DelegationStatus::Lost);
+    for body in [
+        json!({"session_id": session, "event": "post_tool_use", "tool_name": "Read",
+               "agent_id": "ag-1"}),
+        json!({"session_id": session, "event": "subagent_stop", "agent_id": "ag-1",
+               "agent_type": "general-purpose"}),
+    ] {
+        let (status, _) = app.post(&token, "/v1/activity", body).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+    let d = list().await.remove(0);
+    assert_eq!(d.status, DelegationStatus::Done);
+    assert_eq!(d.last_tool.as_deref(), Some("Read"));
+
+    // A brief over 64 KB is cut; another token cannot report for this session.
+    let long = "x".repeat(70 * 1024);
+    let (status, _) = app
+        .post(
+            &token,
+            "/v1/activity",
+            json!({"session_id": session, "event": "pre_tool_use", "tool_name": "Task",
+                   "tool_use_id": "toolu_2", "dispatch": {"prompt": long}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(list().await[1].brief.len(), 64 * 1024);
+    let other = app.token().await;
+    let (status, _) = app
+        .post(
+            &other,
+            "/v1/activity",
+            json!({"session_id": session, "event": "stop"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}

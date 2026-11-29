@@ -46,7 +46,7 @@ What it changes, per harness:
 
 | Harness | Bridge | Hooks | Where |
 |---|---|---|---|
-| Claude Code | yes | yes: SessionStart, UserPromptSubmit, PostToolUse, Stop, Notification, SessionEnd, PreCompact | An Axle-owned plugin under `~/.axl/integrations/claude-code/`, linked into `~/.claude/skills/axle` (user-scope entries in `~/.claude.json` and `~/.claude/settings.json` as the fallback), and the rules block in `~/.claude/CLAUDE.md` |
+| Claude Code | yes | yes: SessionStart, UserPromptSubmit, PreToolUse (Agent/Task only), PostToolUse, Stop, Notification, SessionEnd, PreCompact, SubagentStart, SubagentStop | An Axle-owned plugin under `~/.axl/integrations/claude-code/`, linked into `~/.claude/skills/axle` (user-scope entries in `~/.claude.json` and `~/.claude/settings.json` as the fallback), and the rules block in `~/.claude/CLAUDE.md` |
 | Codex | yes | yes: SessionStart, PostToolUse, Stop | `~/.codex/config.toml` |
 | OpenCode | yes | none: OpenCode has no shell hooks | `~/.config/opencode/` |
 

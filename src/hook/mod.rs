@@ -18,6 +18,15 @@
 //! first written to `~/.axl/sessions/<harness-pid>.turn`, which the bridge sends with its
 //! next heartbeat, so a lost report heals.
 //!
+//! Every hook but SessionEnd and Notification also sends an activity report
+//! (`POST /v1/activity`, best effort, alongside the event's own requests, errors dropped).
+//! It is a heartbeat that renews the session's leases, and it carries what the event says
+//! about subagents: PreToolUse (registered for the Agent/Task tool only) records a dispatch
+//! and its brief, PostToolUse on that tool its launch, SubagentStart and SubagentStop link
+//! and close it, and any event fired inside a subagent (`agent_id`) bumps its delegation. A
+//! SessionStart after a compaction or resume marks the session's open delegations lost.
+//! PreToolUse, SubagentStart and SubagentStop print nothing.
+//!
 //! Strictly fail-open: any problem (no session, no token, server down, bad input) yields at
 //! most one stderr line and exit 0; stdout is empty, except that SessionStart still prints
 //! the rules alone. A hook can never block or loop the harness. The stop hook blocks at most
@@ -76,6 +85,13 @@ pub enum Event {
     SessionEnd,
     /// Claude Code's `PreCompact`: records the session's workspace; prints nothing.
     PreCompact,
+    /// Claude Code's `PreToolUse`, registered for the Agent/Task tool only: records the
+    /// dispatch of a subagent; prints nothing.
+    PreToolUse,
+    /// Claude Code's `SubagentStart`: links the subagent to its dispatch; prints nothing.
+    SubagentStart,
+    /// Claude Code's `SubagentStop`: marks the subagent's delegation done; prints nothing.
+    SubagentStop,
 }
 
 impl Event {
@@ -89,7 +105,26 @@ impl Event {
             Event::Notification => "Notification",
             Event::SessionEnd => "SessionEnd",
             Event::PreCompact => "PreCompact",
+            Event::PreToolUse => "PreToolUse",
+            Event::SubagentStart => "SubagentStart",
+            Event::SubagentStop => "SubagentStop",
         }
+    }
+
+    /// The event's name in a `POST /v1/activity` report; `None` for the events that are not
+    /// activity (SessionEnd: the session is going; Notification: it waits, idle).
+    fn activity_name(self) -> Option<&'static str> {
+        Some(match self {
+            Event::SessionStart => "session_start",
+            Event::UserPromptSubmit => "user_prompt_submit",
+            Event::PostToolUse => "post_tool_use",
+            Event::Stop => "stop",
+            Event::PreCompact => "pre_compact",
+            Event::PreToolUse => "pre_tool_use",
+            Event::SubagentStart => "subagent_start",
+            Event::SubagentStop => "subagent_stop",
+            Event::Notification | Event::SessionEnd => return None,
+        })
     }
 }
 
@@ -353,7 +388,28 @@ pub async fn run(
     if harness == Harness::ClaudeCode && event != Event::SessionEnd {
         remember_wake_socket(home, env);
     }
+    // The activity report (heartbeat and delegations) runs alongside the event's own work,
+    // inside the same budget; it never changes what the hook prints.
+    let report = activity_body(event, stdin);
+    let (out, ()) = tokio::join!(
+        handle(event, harness, stdin, home, env, env_token),
+        report_activity(harness, home, env_token, report),
+    );
+    out
+}
+
+/// The event's own work: what it prints.
+async fn handle(
+    event: Event,
+    harness: Harness,
+    stdin: &str,
+    home: Option<&Path>,
+    env: &(dyn Fn(&str) -> Option<String> + Sync),
+    env_token: Option<&str>,
+) -> Output {
     match event {
+        // Activity only (`report_activity`).
+        Event::PreToolUse | Event::SubagentStart | Event::SubagentStop => Output::default(),
         Event::SessionStart => session_start(harness, stdin, home, env_token).await,
         Event::PreCompact => Output {
             stdout: None,
@@ -404,6 +460,85 @@ pub async fn run(
             }
         }
     }
+}
+
+/// Longest brief sent, in bytes (the server keeps no more).
+const BRIEF_MAX: usize = crate::service::delegations::BRIEF_MAX;
+
+/// The `POST /v1/activity` body for one hook event (without the session), from the
+/// harness's payload: the event, the tool and subagent ids, and for the Agent/Task tool its
+/// dispatch (`tool_input`) and launch (`tool_response`). `None` for events that are not
+/// activity. An unreadable payload still reports the bare event (a heartbeat).
+fn activity_body(event: Event, stdin: &str) -> Option<Value> {
+    let name = event.activity_name()?;
+    let input: Value = serde_json::from_str(stdin).unwrap_or(Value::Null);
+    let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).map(str::to_string);
+    let mut body = json!({ "event": name });
+    for key in [
+        "source",
+        "tool_name",
+        "tool_use_id",
+        "agent_id",
+        "agent_type",
+    ] {
+        if let Some(v) = text(&input, key) {
+            body[key] = json!(v);
+        }
+    }
+    let agent_tool = text(&input, "tool_name")
+        .is_some_and(|t| crate::service::delegations::AGENT_TOOLS.contains(&t.as_str()));
+    if agent_tool && matches!(event, Event::PreToolUse | Event::PostToolUse) {
+        if let Some(ti) = input.get("tool_input").filter(|v| v.is_object()) {
+            let mut d = json!({});
+            for key in ["description", "subagent_type", "model", "isolation"] {
+                if let Some(v) = text(ti, key) {
+                    d[key] = json!(v);
+                }
+            }
+            if let Some(p) = ti.get("prompt").and_then(Value::as_str) {
+                d["prompt"] = json!(crate::service::delegations::cut_bytes(p, BRIEF_MAX));
+            }
+            body["dispatch"] = d;
+        }
+        if event == Event::PostToolUse
+            && let Some(tr) = input.get("tool_response").filter(|v| v.is_object())
+        {
+            let mut l = json!({});
+            for (from, to) in [
+                ("status", "status"),
+                ("agentId", "agent_id"),
+                ("outputFile", "output_file"),
+                ("worktreePath", "worktree"),
+            ] {
+                if let Some(v) = text(tr, from) {
+                    l[to] = json!(v);
+                }
+            }
+            body["launch"] = l;
+        }
+    }
+    Some(body)
+}
+
+/// Sends the activity report for this harness's session, best effort under the network
+/// budget: every failure (no session, no token, server down or older) is dropped silently.
+async fn report_activity(
+    harness: Harness,
+    home: Option<&Path>,
+    env_token: Option<&str>,
+    body: Option<Value>,
+) {
+    let (Some(home), Some(mut body)) = (home, body) else {
+        return;
+    };
+    let Some((_, info)) = find_session(home, harness) else {
+        return;
+    };
+    let (Ok(token), Ok(client)) = (token(home, env_token), client()) else {
+        return;
+    };
+    body["session_id"] = json!(info.session_id);
+    let _ = budget(post_json(&client, &info, &token, "activity", &body)).await;
 }
 
 /// Copies Claude Code's inbox socket (`CLAUDE_CODE_MESSAGING_SOCKET`, and the token when
@@ -897,10 +1032,13 @@ async fn mail(
     let mut seen = read_seen(&seen_path);
 
     let (output, surfaced): (Option<Value>, Vec<&Item>) = match event {
-        // SessionStart, SessionEnd and PreCompact never get here (`run` handles them).
+        // Only UserPromptSubmit, PostToolUse and Stop get here (`handle` routes the rest).
         Event::SessionStart
         | Event::SessionEnd
         | Event::PreCompact
+        | Event::PreToolUse
+        | Event::SubagentStart
+        | Event::SubagentStop
         | Event::UserPromptSubmit
         | Event::PostToolUse
         | Event::Notification => {

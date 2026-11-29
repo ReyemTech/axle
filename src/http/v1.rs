@@ -40,6 +40,7 @@ pub fn routes() -> Router<AppState> {
         .route("/register", post(register))
         .route("/heartbeat", post(heartbeat))
         .route("/turn", post(turn))
+        .route("/activity", post(activity))
         .route("/wake/result", post(wake_result))
         .route("/session", get(session_state))
         .route("/events", get(events))
@@ -364,6 +365,45 @@ async fn turn(
         )
         .await
         .map_err(ApiError::internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------- activity
+
+#[derive(Debug, Deserialize)]
+pub struct ActivityRequest {
+    pub session_id: SessionId,
+    #[serde(flatten)]
+    pub activity: crate::service::delegations::HookActivity,
+}
+
+/// One hook event (`axl hook`): a heartbeat that counts as activity (the session's last tool
+/// call, so its `claimed` and `planning` leases renew even while it works without calling
+/// an Axle tool), then what the event says about the session's delegations. `204`.
+async fn activity(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    Json(req): Json<ActivityRequest>,
+) -> Result<StatusCode, ApiError> {
+    let r = session_for(&state, token, req.session_id).await?;
+    state
+        .store
+        .touch_tool_call(r.session.id, state.clock.now())
+        .await
+        .map_err(ApiError::internal)?;
+    state
+        .tasks
+        .renew_by_heartbeat(r.session.id)
+        .await
+        .map_err(ApiError::internal)?;
+    crate::service::delegations::DelegationService::record(
+        &*state.store,
+        &*state.clock,
+        &r,
+        &req.activity,
+    )
+    .await
+    .map_err(ApiError::internal)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

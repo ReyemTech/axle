@@ -2145,3 +2145,141 @@ async fn wake_token_is_never_sent_to_the_server() {
     assert!(!seen.contains(MSG_TOKEN), "messaging token leaked: {seen}");
     assert!(!seen.contains(MSG_SOCKET), "socket path leaked: {seen}");
 }
+
+// ---- Delegations: the subagent hooks and the activity report.
+
+store_matrix!(
+    subagent_hooks_record_a_delegation_and_print_nothing,
+    |store: Arc<dyn Store>| async move {
+        use axle::store::{DelegationQuery, DelegationStatus};
+        let home = TempDir::new();
+        let l = live(store, &home.0).await;
+        let task = l.hold("track delegations").await;
+        let brief = format!(
+            "Build step 1 of {}. Report back.",
+            axle::domain::short_id(task)
+        );
+        let run = |event: &'static str, stdin: Value| {
+            let (h, t) = (home.0.clone(), l.token.clone());
+            async move {
+                tokio::task::spawn_blocking(move || hook(&h, event, &stdin.to_string(), Some(&t)))
+                    .await
+                    .unwrap()
+            }
+        };
+        let quiet = |o: &Out, event: &str| {
+            assert_eq!(
+                (o.code, o.stdout.as_str(), o.stderr.as_str()),
+                (0, "", ""),
+                "{event}"
+            );
+        };
+        let tool_input = json!({"description": "build step 1", "prompt": brief,
+            "subagent_type": "general-purpose", "model": "opus", "isolation": "worktree"});
+        let o = run(
+            "pre-tool-use",
+            json!({"session_id": "cc1", "hook_event_name": "PreToolUse", "tool_name": "Agent",
+                   "tool_use_id": "toolu_1", "tool_input": tool_input}),
+        )
+        .await;
+        quiet(&o, "pre-tool-use");
+        let o = run(
+            "subagent-start",
+            json!({"session_id": "cc1", "hook_event_name": "SubagentStart",
+                   "agent_id": "ag-1", "agent_type": "general-purpose"}),
+        )
+        .await;
+        quiet(&o, "subagent-start");
+        // The launch report (background) and a tool call inside the subagent.
+        run(
+            "post-tool-use",
+            json!({"session_id": "cc1", "hook_event_name": "PostToolUse", "tool_name": "Agent",
+                   "tool_use_id": "toolu_1", "tool_input": tool_input,
+                   "tool_response": {"status": "async_launched", "agentId": "ag-1",
+                                     "outputFile": "/tmp/ag-1.output"}}),
+        )
+        .await;
+        run(
+            "post-tool-use",
+            json!({"session_id": "cc1", "hook_event_name": "PostToolUse", "tool_name": "Grep",
+                   "agent_id": "ag-1", "agent_type": "general-purpose",
+                   "tool_input": {}, "tool_response": {}}),
+        )
+        .await;
+        let list = || async {
+            l.state
+                .store
+                .list_delegations(
+                    &DelegationQuery {
+                        task: Some(task),
+                        session: None,
+                    },
+                    time::OffsetDateTime::now_utc(),
+                )
+                .await
+                .unwrap()
+        };
+        let d = list().await.remove(0);
+        assert_eq!(d.session_id, l.session);
+        assert_eq!(d.brief, brief);
+        assert_eq!(d.description, "build step 1");
+        assert_eq!(d.call_id.as_deref(), Some("toolu_1"));
+        assert_eq!(d.harness_agent_id.as_deref(), Some("ag-1"));
+        assert_eq!(d.output_path.as_deref(), Some("/tmp/ag-1.output"));
+        assert_eq!(d.last_tool.as_deref(), Some("Grep"));
+        assert_eq!(d.status, DelegationStatus::Active);
+
+        // A compaction marks it lost (SessionStart still prints the rules and status).
+        let o = run(
+            "session-start",
+            json!({"session_id": "cc1", "hook_event_name": "SessionStart", "source": "compact"}),
+        )
+        .await;
+        assert_eq!(o.code, 0);
+        assert!(o.stdout.contains("Resuming your Axle work"), "{o:?}");
+        assert_eq!(list().await[0].status, DelegationStatus::Lost);
+        let o = run(
+            "subagent-stop",
+            json!({"session_id": "cc1", "hook_event_name": "SubagentStop", "agent_id": "ag-1",
+                   "agent_type": "general-purpose", "agent_transcript_path": "/tmp/t.jsonl",
+                   "last_assistant_message": "done"}),
+        )
+        .await;
+        quiet(&o, "subagent-stop");
+        let d = list().await.remove(0);
+        assert_eq!(d.status, DelegationStatus::Done);
+        assert!(d.finished_at.is_some());
+        // Every hook was a heartbeat: the session's last tool call moved.
+        let s = l.state.store.get_session(l.session).await.unwrap().unwrap();
+        assert!(s.last_tool_call_at > s.started_at);
+    }
+);
+
+#[test]
+fn subagent_hooks_fail_open() {
+    let home = TempDir::new();
+    for event in ["pre-tool-use", "subagent-start", "subagent-stop"] {
+        // No session file, then a dead server, then garbage input.
+        let o = hook(&home.0, event, "{}", Some("tok"));
+        assert_eq!(
+            (o.code, o.stdout.as_str(), o.stderr.as_str()),
+            (0, "", ""),
+            "{event}"
+        );
+    }
+    write_session(&home.0, SessionId::new(), "http://127.0.0.1:9", "p");
+    for event in ["pre-tool-use", "subagent-start", "subagent-stop"] {
+        for stdin in [
+            "{}",
+            "not json",
+            r#"{"tool_name":"Agent","tool_input":"x"}"#,
+        ] {
+            let o = hook(&home.0, event, stdin, Some("tok"));
+            assert_eq!(
+                (o.code, o.stdout.as_str(), o.stderr.as_str()),
+                (0, "", ""),
+                "{event}"
+            );
+        }
+    }
+}
