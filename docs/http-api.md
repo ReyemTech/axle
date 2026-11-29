@@ -13,6 +13,7 @@ treat `/v1` as internal: it may change between releases.
 | `POST /v1/register` | bearer token | Register a session |
 | `POST /v1/heartbeat` | bearer token | Presence and lease renewal |
 | `POST /v1/turn` | bearer token | A hook's turn report (busy or idle) |
+| `POST /v1/activity` | bearer token | A hook event: a heartbeat that renews leases, and what it says about subagents |
 | `POST /v1/wake/result` | bearer token | A bridge's report of what its adapter did with a wake |
 | `GET /v1/session` | bearer token | One session's wake channel and turn state, for `axl status` |
 | `GET /v1/events` | bearer token | Server-sent events for one session |
@@ -218,6 +219,33 @@ ignored and still returns 204; a report without `at`, or with a malformed one, a
 applies. An unknown session is 404,
 another token's session 403. The hooks send it with a 2 second timeout and ignore every
 error: a lost report is healed by the next heartbeat.
+
+## `POST /v1/activity`
+
+One `axl hook` event (every hook but `session-end` and `notification`). It counts as the
+session's activity, like an MCP tool call: it updates the session's last tool call and
+heartbeat and renews its live `claimed` and `planning` leases, so a session that works for
+hours without calling an Axle tool keeps them (the bridge heartbeat alone stops renewing
+after the 2-hour idle cap). Then it records what the event says about the session's
+[delegations](architecture.md#delegations). Returns 204 with no body.
+
+```sh
+curl -s -X POST http://127.0.0.1:7420/v1/activity \
+  -H "Authorization: Bearer $AXL_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"session_id":"0199a000-0000-7000-8000-000000000003","event":"pre_tool_use","tool_name":"Agent","tool_use_id":"toolu_1","dispatch":{"description":"review the store","prompt":"...","subagent_type":"general-purpose"}}'
+```
+
+| Field | Value | Meaning |
+|---|---|---|
+| `event` | `session_start`, `user_prompt_submit`, `pre_tool_use`, `post_tool_use`, `subagent_start`, `subagent_stop`, `stop`, `pre_compact` | The hook event. Any other word is a heartbeat only. |
+| `source` | string | SessionStart's source. `compact` or `resume` marks the session's open delegations `lost`. |
+| `tool_name`, `tool_use_id` | string | The tool, and the harness's id for this call (it pairs a dispatch's PreToolUse with its PostToolUse). |
+| `agent_id`, `agent_type` | string | Set when the event fired inside a subagent: bumps that subagent's delegation (SubagentStop closes it). |
+| `dispatch` | `{description, prompt, subagent_type, model, isolation}` | The `Agent`/`Task` tool's input. The prompt is kept up to 64 KB. |
+| `launch` | `{status, agent_id, output_file, worktree}` | The `Agent`/`Task` tool's response, on PostToolUse. `status: "completed"` (a foreground subagent) marks the delegation done. |
+
+An unknown session is 404, another token's session 403. The hooks send it alongside their
+other requests, inside the same budget, and ignore every error.
 
 ## `POST /v1/wake/result`
 

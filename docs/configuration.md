@@ -54,7 +54,9 @@ These are not configurable yet:
 | Setting | Value |
 |---|---|
 | Task lease | 15 minutes |
-| Heartbeat renewal stops after no tool call for | 2 hours |
+| Heartbeat renewal stops after no tool call for (every `axl hook` event counts as one) | 2 hours |
+| A delegation reads as `quiet` after no activity for | 5 minutes |
+| A delegation's brief | 64 KB |
 | A session is stale after no heartbeat for | 90 seconds |
 | Bridge heartbeat interval | 30 seconds |
 | Message or task body | 64 KB |

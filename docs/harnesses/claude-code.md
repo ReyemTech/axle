@@ -96,6 +96,9 @@ Add to `~/.claude/settings.json` (or a project's `.claude/settings.json`):
     "UserPromptSubmit": [
       { "hooks": [{ "type": "command", "command": "axl hook user-prompt-submit", "timeout": 5 }] }
     ],
+    "PreToolUse": [
+      { "matcher": "Agent|Task", "hooks": [{ "type": "command", "command": "axl hook pre-tool-use", "timeout": 5 }] }
+    ],
     "PostToolUse": [
       { "hooks": [{ "type": "command", "command": "axl hook post-tool-use", "timeout": 5 }] }
     ],
@@ -110,6 +113,12 @@ Add to `~/.claude/settings.json` (or a project's `.claude/settings.json`):
     ],
     "PreCompact": [
       { "hooks": [{ "type": "command", "command": "axl hook pre-compact", "timeout": 5 }] }
+    ],
+    "SubagentStart": [
+      { "hooks": [{ "type": "command", "command": "axl hook subagent-start", "timeout": 5 }] }
+    ],
+    "SubagentStop": [
+      { "hooks": [{ "type": "command", "command": "axl hook subagent-stop", "timeout": 5 }] }
     ]
   }
 }
@@ -130,6 +139,9 @@ hook timeout; `session-end`, which only reports usage within 1 second, gets 3 se
 | `stop` | Blocks the stop once per `urgent` message so the agent reads it. Never blocks when Claude Code reports `stop_hook_active`. When it does not block, reports the session `idle`. Also reports the turn's [token usage](#token-usage), at the same time, inside the same 2.5-second budget; a slow usage report can delay the block by up to that budget, never past it. |
 | `notification` | Registered for `idle_prompt` only (Claude Code is waiting for input): reports the session `idle` and prints nothing. |
 | `session-end` | Reports the last [token usage](#token-usage) only, within 1 second. Prints nothing on stdout. Register it with `"timeout": 3`. |
+| `pre-tool-use` | Registered for the `Agent` (formerly `Task`) tool only: records the subagent's dispatch (description, brief, type, model, isolation). Prints nothing and never blocks the call. |
+| `subagent-start` | Links the starting subagent (`agent_id`) to its dispatch. Prints nothing. |
+| `subagent-stop` | Marks the subagent's delegation done. Prints nothing. |
 
 The hooks also report the session's turn state to the server (`POST /v1/turn`), which is
 how the wake router knows which sessions are free: `user-prompt-submit` and
@@ -138,6 +150,19 @@ report `idle`. The report runs alongside the mail request under the same 2-secon
 so a hook takes no longer; every error is ignored. Each report is first written to
 `~/.axl/sessions/<pid>.turn` (mode 0600, `busy|idle <time>`), which the bridge sends with
 its next heartbeat, so a lost report heals within 30 seconds.
+
+Every hook but `session-end` and `notification` also sends an activity report
+(`POST /v1/activity`), alongside its other requests and inside the same budget, every error
+ignored. It counts as the session's activity, so the session's `claimed` and `planning`
+leases keep renewing while it works with Bash and Edit and calls no Axle tool. It also
+records the session's subagents as **delegations**: the dispatch (`pre-tool-use`), its
+launch (`post-tool-use` on the Agent tool: the subagent's id and, in the background, its
+output file; a foreground subagent that already finished is done), each tool call inside
+the subagent (its last activity and tool), and `subagent-stop`. A delegation with no
+activity for 5 minutes reads as `quiet`. A `session-start` after a compaction or resume
+marks the open ones `lost` until their subagent acts again. A dispatch whose brief names a
+task the agent owns (its id or `axl-` short id) is linked to it; otherwise to the session's
+only claimed task, if it has exactly one.
 
 ### Waking an idle session
 

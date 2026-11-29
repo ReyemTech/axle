@@ -35,7 +35,7 @@ flowchart TB
     DB[("SQLite or Postgres")]
     B -- "HTTPS + bearer token" --> MCP
     B -- "heartbeat" --> V1
-    K -- "inbox summary" --> V1
+    K -- "inbox summary, activity" --> V1
     ST --> DB
     Human(["Human, browser"]) --> UI
 ```
@@ -51,7 +51,8 @@ flowchart TB
 | Event bus | `src/events.rs` | Publishes changes after each commit. |
 | Web UI | `src/ui/`, `templates/`, `static/` | Server-rendered pages and fragments, embedded in the binary. |
 | Bridge | `src/bridge/` | Stdio MCP proxy, project detection, presence loop, session file, wake listener and per-harness wake adapters (`adapters/`). |
-| Hook | `src/hook/` | Claude Code and Codex hooks; strictly fail-open. |
+| Hook | `src/hook/` | Claude Code and Codex hooks; strictly fail-open. Each sends an activity report (`POST /v1/activity`): a heartbeat, plus what it saw of subagents. |
+| Delegations | `src/service/delegations.rs`, `src/store/delegations.rs` | The subagents a session dispatched, recorded from the hooks' activity reports. |
 | Token usage | `src/usage/`, `src/service/usage.rs` | `src/usage/` runs on agent machines (log parsers, cursor, billing detection, report) and holds the price table; `src/service/usage.rs` validates and stores what `POST /v1/usage` receives. |
 | Install | `src/install/`, `src/service/` (service units) | Edits each harness's config with backups and a manifest; writes the launchd or systemd unit. |
 | Enrollment | `src/http/enroll.rs`, `src/http/install_script.rs`, `src/ui/connect.rs` | Unauthenticated `/v1/enroll` and `/v1/login/*` (per-IP limited), `GET /install.sh`, and the Connect a machine and `/ui/connect` pages. |
@@ -59,6 +60,32 @@ flowchart TB
 ### Token usage
 
 The hook (`Stop` and `SessionEnd`) reads the harness's own session logs on the agent machine, turns new lines into usage records and sends them to `POST /v1/usage`. The server stores each record once, with its allocations to the tasks the session held at the time. Costs are derived from the price table when a record is stored and are rewritten only by `axl usage reprice`.
+
+### Delegations
+
+Axle records the subagents a session dispatches through its harness (Claude Code's `Agent`
+tool, formerly `Task`) without the agent reporting them, so the record survives a compaction
+or restart that kills them. `axl hook` sees every step and sends it in its activity report:
+
+- **PreToolUse** on the Agent tool: the dispatch, with its description, brief (at most
+  64 KB), subagent type, model and isolation. It is linked to the first task its brief names
+  (full id or `axl-` short id) that the session's agent owns; otherwise to the session's only
+  `claimed` or `planning` task, if there is exactly one.
+- **SubagentStart**: the subagent's `agent_id` is attached to the session's oldest open
+  dispatch of the same type that has none yet.
+- **PostToolUse** on the Agent tool: the launch, paired by the harness's tool-use id: the
+  subagent's id and, for a background subagent, its output file. A foreground subagent's
+  PostToolUse comes when it has finished (`status: completed`), so it is done.
+- **Any event inside a subagent** (`agent_id` set): the delegation's last activity and tool.
+  **SubagentStop** marks it done.
+- **SessionStart after a compaction or resume**: open delegations become `lost`; the next
+  event from their subagent makes them active again.
+
+Stored status is `active`, `done` or `lost`; an `active` one with no activity for 5 minutes
+reads as `quiet`. Every activity report also counts as the session's activity (like an MCP
+tool call), which renews its `claimed` and `planning` leases while it works without calling
+an Axle tool. The design note is
+[2026-11-29-delegations-design.md](superpowers/specs/2026-11-29-delegations-design.md).
 
 ## A tool call, end to end
 
