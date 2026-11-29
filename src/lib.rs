@@ -1,5 +1,6 @@
 //! Axle: MCP coordination server for coding agents.
 
+pub mod archive;
 pub mod bridge;
 pub mod cli;
 pub mod client;

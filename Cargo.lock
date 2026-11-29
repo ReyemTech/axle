@@ -197,6 +197,7 @@ dependencies = [
  "toml",
  "toml_edit",
  "tower",
+ "url",
  "uuid",
 ]
 

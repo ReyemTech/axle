@@ -13,6 +13,7 @@ set up a machine. This page covers the setup commands and the server and token c
 | [`axl status`](#axl-status) | Show what is connected and what is not |
 | [`axl service`](#axl-service) | Run the server in the background on this machine |
 | [`axl project`](#axl-project) | Pin this folder to a project, or show which one it uses |
+| [`axl move`](#moving-to-another-server) | Move all Axle data to another server |
 | [`axl serve`](#server-and-tokens) | Run the server in the foreground |
 | [`axl token`](#server-and-tokens) | Create, list and revoke tokens by hand |
 
@@ -32,7 +33,7 @@ adds the bridge, hooks and a short instructions block to each harness it finds.
 | `--harness NAME` | Only configure this harness: `claude-code`, `codex` or `opencode`. Repeat for several. |
 | `--local` | Run the server on this machine as a [background service](#axl-service). |
 | `--port PORT` | Port for the local service (implies `--local`; default 7420). |
-| `--force` | With `--server`: switch even if this machine is connected to another server. A `--code` counts as consent already. |
+| `--force` | With `--server`: switch even if this machine is connected to another server. A `--code` counts as consent already. Without a code, a saved token the new server already accepts is kept (see [`axl login`](#axl-login)). |
 | `--dry-run` | Print the planned changes as a diff and write nothing. |
 | `--yes` | Ask nothing. With no configured server and no `--server`, use local mode. |
 
@@ -81,8 +82,14 @@ without configuring harnesses; `axl install` calls it for you.
 | `--no-browser` | Print the approval URL instead of opening a browser. |
 | `--force` | Switch to a different server than the one this machine is already connected to. |
 
-Without `--code`, login uses the device flow: the CLI prints a short code and opens the
-server's approval page; you approve it in the web UI and the CLI picks the token up. See
+When switching servers without `--code` and this machine already has a token, login first
+asks the new server whether that token works there (as it does after
+[`axl move`](#moving-to-another-server)); if so it keeps the token and only repoints. The
+token is offered only over `https://`, to loopback, or over `http://` to the same host as
+before.
+
+Otherwise, without `--code`, login uses the device flow: the CLI prints a short code and
+opens the server's approval page; you approve it in the web UI and the CLI picks the token up. See
 [enrollment](security.md#enrollment) for how both paths work.
 
 ## `axl logout`
@@ -181,6 +188,85 @@ remembered for later installs).
 | `start`, `stop`, `restart` | Control it. |
 | `status` | Show whether it is running. |
 | `logs` | Print the end of `~/.axl/logs/axl.log`. |
+
+## Moving to another server
+
+```sh
+axl move
+axl move --from local|URL --to URL|local --yes [--stop-source] [--no-browser]
+```
+
+`axl move` copies every record from one Axle server to another: this machine's local
+server to a server URL (say, a team Postgres deployment), a server URL to this machine's
+local service, or one server URL to another. Without flags it asks:
+
+```text
+From:
+  1) This machine's local server
+  2) A server URL
+To:
+  1) A server URL
+  2) This machine's local service
+```
+
+What it does, in order:
+
+1. **Checks both servers.** Both must answer, run the same Axle version with the same
+   migrations, and accept you as their owner. The target must be empty: no projects,
+   agents, sessions, tasks, messages, settings or any other record. Tokens are the one
+   exception (a fresh local service already holds this machine's own token). With
+   `--to local` and no local service running, it installs and starts one.
+2. **Copies everything.** The source's export streams straight into the target's import,
+   which runs in one transaction: either every record arrives with its id, timestamps and
+   history, or nothing does. A record that clashes with one already on the target stops the
+   whole import.
+3. **Verifies the counts**, table by table: the target checks them before it commits and
+   reports them, and `axl move` compares them with what the source sent.
+4. **Asks "Point this machine at the new server?"** and, on yes, does what
+   `axl install --server URL --force` does. This machine's token moved with the data, so it
+   keeps working without signing in again. If the source was this machine's local service,
+   it offers to stop it (its database is kept).
+
+The source is never changed: it stays as your rollback, and nothing is deleted. Point
+machines back at it to undo the move. Records written to the source after the copy stay
+there; `axl move` says how many.
+
+**Owner approval.** For each server, `axl move` shows a code and opens the server's
+**Approve a move** page (`/ui/move-grant`), where whoever can sign in to that server's web
+UI types the code and approves. The approval lasts one hour and works only for moving data,
+never as an agent token. For scripts, set `AXL_MOVE_FROM_SECRET` and `AXL_MOVE_TO_SECRET` to
+the servers' `AXL_ADMIN_SECRET` instead.
+
+**Token hashes move too.** The archive holds each token's SHA-256 hash (never the token
+itself), so every machine keeps working once it points at the target. On each other
+machine run `axl install --server URL --force` (or `axl login URL --force`): it first asks
+the new server whether the machine's saved token works there, and if it does, it keeps the
+token and only repoints, with no code and no browser approval. If the server does not
+accept the token, it falls back to the usual login.
+
+The saved token is only offered over a safe path: to an `https://` URL, to a loopback
+`http://` address (`localhost`, `127.0.0.0/8` or `::1`), or over `http://` to the same host
+and port the machine already used over `http://`. The URL is parsed once, the way the
+request itself is made, so a URL that only looks local (`http://evil.example\@localhost`)
+is treated as the host it really reaches; a URL with a user name or password is never sent
+the token. Any other plain-`http` server gets the normal login instead, so the token never
+crosses a new network path in clear text.
+
+Subagent delegations that were still running arrive as `lost`, since their subagents
+ran against the old server; their history is kept.
+
+**What does not move:** pending one-time codes and device logins (create new ones), generic
+deploy webhook secrets (rotate each hook on the new server), the GitHub poller's cache and
+health (rebuilt on its next pass), the admin secret, UI sessions and the GitHub token (set
+them on the new server).
+
+| Flag | Meaning |
+|---|---|
+| `--from local\|URL` | Where the data is now. `local` is this machine's local server (`http://127.0.0.1:<port>`). |
+| `--to URL\|local` | Where it goes. |
+| `--yes` | Ask nothing: move, then point this machine at the target. Without a terminal it is required. |
+| `--stop-source` | With `--from local`, stop the local service afterwards. `--yes` alone leaves it running. |
+| `--no-browser` | Print the approval URL instead of opening it. |
 
 ## Server and tokens
 

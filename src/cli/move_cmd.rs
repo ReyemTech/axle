@@ -1,0 +1,745 @@
+//! `axl move`: moves every record from one Axle server to another (this machine's local
+//! service to a server, a server to the local service, or server to server). See
+//! `docs/superpowers/specs/2026-11-29-move-design.md`.
+//!
+//! 1. Preflight: both servers answer, run the same Axle version and migrations, accept the
+//!    caller as owner, and the target is empty.
+//! 2. The source's `GET /v1/admin/export` is piped, chunk by chunk, into the target's
+//!    `POST /v1/admin/import` (nothing is held in memory or written to disk).
+//! 3. The target's record counts are checked against what it imported.
+//! 4. Optionally this machine is pointed at the target (its token moved with the data) and a
+//!    local source service is stopped.
+//!
+//! The source is never changed: it stays as the rollback.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::install::Prompt;
+use super::login::normalise_url;
+use crate::bridge::short_hostname;
+use crate::client::{AxlDir, ClientError, load_config, save_config};
+use crate::daemon::DEFAULT_PORT;
+
+const QUICK: Duration = Duration::from_secs(15);
+const CONNECT: Duration = Duration::from_secs(15);
+const GRANT_WAIT: Duration = Duration::from_secs(10 * 60);
+
+const FROM_QUESTION: &str = "From:";
+const FROM_OPTIONS: [&str; 2] = ["This machine's local server", "A server URL"];
+const TO_QUESTION: &str = "To:";
+const TO_OPTIONS: [&str; 2] = ["A server URL", "This machine's local service"];
+
+/// One end of a move as the user named it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Side {
+    /// This machine's local service (`http://127.0.0.1:<port>`).
+    Local,
+    Url(String),
+}
+
+impl Side {
+    /// `local`, or an http(s) URL.
+    pub fn parse(raw: &str) -> Result<Self, ClientError> {
+        if raw.trim().eq_ignore_ascii_case("local") {
+            Ok(Side::Local)
+        } else {
+            normalise_url(raw).map(Side::Url)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Source,
+    Target,
+}
+
+impl Role {
+    fn word(self) -> &'static str {
+        match self {
+            Role::Source => "source",
+            Role::Target => "target",
+        }
+    }
+}
+
+pub struct MoveArgs {
+    pub from: Option<String>,
+    pub to: Option<String>,
+    /// Ask nothing: move, then point this machine at the target.
+    pub yes: bool,
+    /// With a local source: stop its service after the move without asking.
+    pub stop_source: bool,
+    /// Print the approval URL instead of opening a browser.
+    pub no_browser: bool,
+}
+
+/// What `axl move` needs from the process; tests substitute each part.
+pub trait MoveHooks: Send + Sync {
+    /// The admin secret for this end, if the user supplied one (`AXL_MOVE_FROM_SECRET`,
+    /// `AXL_MOVE_TO_SECRET`); otherwise the browser grant is used.
+    fn secret(&self, role: Role) -> Option<String>;
+    /// Shows the owner-grant approval page (and its code) to the user.
+    fn approve(&self, verify_url: &str, user_code: &str, no_browser: bool);
+    /// The grant poll interval to use instead of the server's.
+    fn poll_interval(&self) -> Option<Duration> {
+        None
+    }
+    /// Makes sure this machine's local service runs on `url` (installing it if needed).
+    fn ensure_local_service(&self, url: &str) -> Result<(), ClientError>;
+    /// Stops this machine's local service.
+    fn stop_local_service(&self) -> Result<(), ClientError>;
+}
+
+pub struct MoveEnv<'a> {
+    pub home: PathBuf,
+    pub interactive: bool,
+    pub prompt: &'a dyn Prompt,
+    pub out: &'a mut dyn Write,
+    pub hooks: &'a dyn MoveHooks,
+}
+
+#[derive(Debug)]
+pub struct MoveReport {
+    pub source: String,
+    pub target: String,
+    /// Rows the target imported, per table.
+    pub imported: BTreeMap<String, u64>,
+    /// The URL this machine should now be pointed at (its config already is); the caller
+    /// finishes with `axl install --server <url> --force`.
+    pub repoint: Option<String>,
+    pub stopped_source: bool,
+}
+
+fn usage(msg: impl Into<String>) -> ClientError {
+    ClientError::Usage(msg.into())
+}
+
+/// How a request proves the caller is the owner.
+#[derive(Clone)]
+enum Credential {
+    Secret(String),
+    Grant(String),
+}
+
+/// `/v1/admin/info`.
+#[derive(Debug, Deserialize)]
+struct Info {
+    axle_version: String,
+    format_version: u32,
+    backend: String,
+    migrations: Vec<i64>,
+    counts: BTreeMap<String, u64>,
+    empty: bool,
+    #[serde(default)]
+    blocking: BTreeMap<String, u64>,
+}
+
+struct Admin {
+    base: String,
+    quick: reqwest::Client,
+    stream: reqwest::Client,
+    cred: Option<Credential>,
+}
+
+impl Admin {
+    fn new(base: &str) -> Self {
+        let quick = reqwest::Client::builder()
+            .timeout(QUICK)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_default();
+        // No overall timeout: an export of a large server takes as long as it takes.
+        let stream = reqwest::Client::builder()
+            .connect_timeout(CONNECT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_default();
+        Self {
+            base: base.trim_end_matches('/').to_string(),
+            quick,
+            stream,
+            cred: None,
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
+    }
+
+    fn authed(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.cred {
+            Some(Credential::Secret(s)) => req.header(crate::http::admin::SECRET_HEADER, s),
+            Some(Credential::Grant(g)) => req.bearer_auth(g),
+            None => req,
+        }
+    }
+
+    async fn send(&self, req: reqwest::RequestBuilder) -> Result<reqwest::Response, ClientError> {
+        req.send().await.map_err(|e| {
+            let why = if e.is_timeout() {
+                "timed out"
+            } else if e.is_connect() {
+                "connection failed"
+            } else {
+                "request failed"
+            };
+            ClientError::Http(format!("{why} talking to {}", self.base))
+        })
+    }
+
+    async fn readyz(&self) -> Result<(), ClientError> {
+        let res = self.send(self.quick.get(self.url("/readyz"))).await?;
+        if res.status().is_success() {
+            Ok(())
+        } else {
+            Err(ClientError::Http(format!(
+                "{} is not ready (HTTP {})",
+                self.base,
+                res.status().as_u16()
+            )))
+        }
+    }
+
+    async fn info(&self) -> Result<Info, ClientError> {
+        let res = self
+            .send(self.authed(self.quick.get(self.url("/v1/admin/info"))))
+            .await?;
+        let status = res.status();
+        let body: Value = res.json().await.unwrap_or(Value::Null);
+        if !status.is_success() {
+            return Err(server_error(&self.base, status, &body));
+        }
+        serde_json::from_value(body).map_err(|_| {
+            ClientError::Server(format!(
+                "{} answered /v1/admin/info oddly; is it running Axle with axl move support?",
+                self.base
+            ))
+        })
+    }
+}
+
+fn server_error(base: &str, status: reqwest::StatusCode, body: &Value) -> ClientError {
+    let error = body.get("error").and_then(Value::as_str).unwrap_or("");
+    let detail = body.get("detail").and_then(Value::as_str);
+    let text = match (error, detail) {
+        (_, Some(d)) => d.to_string(),
+        ("", None) => format!("HTTP {}", status.as_u16()),
+        (e, None) => e.to_string(),
+    };
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return ClientError::Server(format!(
+            "{base} has no /v1/admin routes; upgrade it to an Axle with axl move"
+        ));
+    }
+    ClientError::Server(format!("{base}: {text}"))
+}
+
+fn yes(answer: &str) -> bool {
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+fn local_url(dir: &AxlDir) -> Result<String, ClientError> {
+    let cfg = load_config(dir)?;
+    Ok(format!(
+        "http://127.0.0.1:{}",
+        cfg.port.unwrap_or(DEFAULT_PORT)
+    ))
+}
+
+fn pick_side(
+    env: &mut MoveEnv<'_>,
+    given: Option<&str>,
+    question: &str,
+    options: &[&str; 2],
+    local_index: usize,
+    yes_flag: bool,
+    flag: &str,
+) -> Result<Side, ClientError> {
+    if let Some(raw) = given {
+        return Side::parse(raw);
+    }
+    if !env.interactive || yes_flag {
+        return Err(usage(format!(
+            "say where to move {}: pass --{flag} local or --{flag} URL",
+            if flag == "from" { "from" } else { "to" }
+        )));
+    }
+    let choice = env
+        .prompt
+        .choose(question, options)
+        .map_err(ClientError::Io)?;
+    if choice == local_index {
+        return Ok(Side::Local);
+    }
+    let raw = env
+        .prompt
+        .ask("Server URL (for example https://axle.example.com):")
+        .map_err(ClientError::Io)?;
+    Side::parse(&raw)
+}
+
+async fn obtain_credential(
+    env: &mut MoveEnv<'_>,
+    admin: &Admin,
+    role: Role,
+    no_browser: bool,
+) -> Result<Credential, ClientError> {
+    if let Some(secret) = env.hooks.secret(role) {
+        return Ok(Credential::Secret(secret));
+    }
+    let res = admin
+        .send(
+            admin
+                .quick
+                .post(admin.url("/v1/admin/grant/start"))
+                .json(&json!({ "host": short_hostname() })),
+        )
+        .await?;
+    let status = res.status();
+    let body: Value = res.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        return Err(server_error(&admin.base, status, &body));
+    }
+    let field = |k: &str| {
+        body.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let (device_code, user_code, verify_url) = (
+        field("device_code"),
+        field("user_code"),
+        field("verify_url"),
+    );
+    let interval = env.hooks.poll_interval().unwrap_or_else(|| {
+        Duration::from_secs(
+            body.get("interval")
+                .and_then(Value::as_u64)
+                .unwrap_or(7)
+                .clamp(1, 60),
+        )
+    });
+    let _ = writeln!(
+        env.out,
+        "Approve this move as the owner of the {} ({}): open {verify_url} and enter the code \
+         {user_code}",
+        role.word(),
+        admin.base
+    );
+    let _ = env.out.flush();
+    env.hooks.approve(&verify_url, &user_code, no_browser);
+    let deadline = Instant::now() + GRANT_WAIT;
+    loop {
+        tokio::time::sleep(interval).await;
+        if Instant::now() >= deadline {
+            return Err(usage("the approval timed out; run axl move again"));
+        }
+        let res = admin
+            .send(
+                admin
+                    .quick
+                    .post(admin.url("/v1/admin/grant/poll"))
+                    .json(&json!({ "device_code": device_code })),
+            )
+            .await?;
+        let status = res.status();
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            continue;
+        }
+        let body: Value = res.json().await.unwrap_or(Value::Null);
+        if status.is_success() {
+            let grant = body.get("grant").and_then(Value::as_str).unwrap_or("");
+            return Ok(Credential::Grant(grant.to_string()));
+        }
+        match body.get("error").and_then(Value::as_str).unwrap_or("") {
+            "authorization_pending" => {}
+            "denied" => return Err(usage(format!("the {} denied the move", role.word()))),
+            "expired" => return Err(usage("the approval code expired; run axl move again")),
+            _ => return Err(server_error(&admin.base, status, &body)),
+        }
+    }
+}
+
+fn counts_line(counts: &BTreeMap<String, u64>) -> String {
+    let pick = [
+        "projects",
+        "agents",
+        "tasks",
+        "messages",
+        "task_events",
+        "tokens",
+    ];
+    pick.iter()
+        .map(|t| format!("{} {t}", counts.get(*t).copied().unwrap_or(0)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub async fn run_move(env: &mut MoveEnv<'_>, args: MoveArgs) -> Result<MoveReport, ClientError> {
+    let dir = AxlDir::new(&env.home);
+    let from = pick_side(
+        env,
+        args.from.as_deref(),
+        FROM_QUESTION,
+        &FROM_OPTIONS,
+        0,
+        args.yes,
+        "from",
+    )?;
+    let to = pick_side(
+        env,
+        args.to.as_deref(),
+        TO_QUESTION,
+        &TO_OPTIONS,
+        1,
+        args.yes,
+        "to",
+    )?;
+    if from == Side::Local && to == Side::Local {
+        return Err(usage(
+            "the source and the target are both this machine's local server",
+        ));
+    }
+    let resolve = |s: &Side| match s {
+        Side::Local => local_url(&dir),
+        Side::Url(u) => Ok(u.clone()),
+    };
+    let (source_url, target_url) = (resolve(&from)?, resolve(&to)?);
+    if source_url == target_url {
+        return Err(usage(format!(
+            "the source and the target are both {source_url}"
+        )));
+    }
+    if !env.interactive && !args.yes {
+        return Err(usage(
+            "axl move asks before it moves anything; pass --yes to run it without asking",
+        ));
+    }
+
+    // ---- 1. preflight
+    let _ = writeln!(
+        env.out,
+        "Moving all Axle data from {source_url} to {target_url}"
+    );
+    let mut source = Admin::new(&source_url);
+    let mut target = Admin::new(&target_url);
+    source.readyz().await.map_err(|e| {
+        usage(format!(
+            "cannot reach the source: {e}{}",
+            if from == Side::Local {
+                "; is the local service running? (axl service start)"
+            } else {
+                ""
+            }
+        ))
+    })?;
+    if to == Side::Local && target.readyz().await.is_err() {
+        let _ = writeln!(
+            env.out,
+            "Starting this machine's local service on {target_url}"
+        );
+        env.hooks.ensure_local_service(&target_url)?;
+    }
+    target
+        .readyz()
+        .await
+        .map_err(|e| usage(format!("cannot reach the target: {e}")))?;
+
+    source.cred = Some(obtain_credential(env, &source, Role::Source, args.no_browser).await?);
+    let source_info = source.info().await?;
+    target.cred = Some(obtain_credential(env, &target, Role::Target, args.no_browser).await?);
+    let target_info = target.info().await?;
+
+    if source_info.axle_version != target_info.axle_version
+        || source_info.migrations != target_info.migrations
+        || source_info.format_version != target_info.format_version
+    {
+        return Err(usage(format!(
+            "the servers run different versions: the source runs Axle {} ({} migrations), the \
+             target Axle {} ({} migrations). Upgrade one so both run the same version, then \
+             run axl move again.",
+            source_info.axle_version,
+            source_info.migrations.len(),
+            target_info.axle_version,
+            target_info.migrations.len()
+        )));
+    }
+    if !target_info.empty {
+        return Err(usage(
+            crate::http::admin::not_empty_text(&target_info.blocking).replacen(
+                "this server",
+                &format!("the target {target_url}"),
+                1,
+            ),
+        ));
+    }
+    let total: u64 = source_info.counts.values().sum();
+    let _ = writeln!(
+        env.out,
+        "Both servers run Axle {} with the same {} migrations; the target ({}) is empty.",
+        source_info.axle_version,
+        source_info.migrations.len(),
+        target_info.backend
+    );
+    let _ = writeln!(
+        env.out,
+        "The source ({}) holds {total} records: {}.",
+        source_info.backend,
+        counts_line(&source_info.counts)
+    );
+    let _ = writeln!(
+        env.out,
+        "Token hashes move too, so every machine keeps working once it points at the target. \
+         The source is not changed."
+    );
+    if !args.yes {
+        let answer = env
+            .prompt
+            .ask(&format!("Move all of it to {target_url}? [y/N]"))
+            .map_err(ClientError::Io)?;
+        if !yes(&answer) {
+            return Err(usage("nothing was moved"));
+        }
+    }
+
+    // ---- 2. stream the export into the import
+    let _ = writeln!(env.out, "Copying...");
+    let export = source
+        .send(source.authed(source.stream.get(source.url("/v1/admin/export"))))
+        .await?;
+    if !export.status().is_success() {
+        let status = export.status();
+        let body: Value = export.json().await.unwrap_or(Value::Null);
+        return Err(server_error(&source.base, status, &body));
+    }
+    // Pipe the export through untouched, keeping a copy of its first line (the manifest), so
+    // the counts the target reports can be checked against what the source said it sent.
+    let first_line = std::sync::Arc::new(std::sync::Mutex::new((Vec::<u8>::new(), false)));
+    let capture = first_line.clone();
+    let stream = futures_util::StreamExt::map(export.bytes_stream(), move |chunk| {
+        if let Ok(bytes) = &chunk {
+            let mut held = capture.lock().unwrap_or_else(|p| p.into_inner());
+            if !held.1 {
+                match bytes.iter().position(|b| *b == b'\n') {
+                    Some(i) => {
+                        held.0.extend_from_slice(&bytes[..i]);
+                        held.1 = true;
+                    }
+                    None if held.0.len() < crate::archive::MAX_LINE => {
+                        held.0.extend_from_slice(bytes)
+                    }
+                    None => held.1 = true,
+                }
+            }
+        }
+        chunk
+    });
+    let body = reqwest::Body::wrap_stream(stream);
+    let import = target
+        .send(
+            target.authed(
+                target
+                    .stream
+                    .post(target.url("/v1/admin/import"))
+                    .header(reqwest::header::CONTENT_TYPE, "application/x-ndjson")
+                    .body(body),
+            ),
+        )
+        .await?;
+    let status = import.status();
+    let reply: Value = import.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        return Err(usage(format!(
+            "the target refused the import, and nothing was written to it: {}",
+            match server_error(&target.base, status, &reply) {
+                ClientError::Server(m) => m,
+                other => other.to_string(),
+            }
+        )));
+    }
+    let imported: BTreeMap<String, u64> = reply
+        .get("imported")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .ok_or_else(|| ClientError::Server("the import reply carried no counts".into()))?;
+
+    // ---- 3. verify: the target checked its counts before COMMIT and returned them; they
+    // must equal the source's manifest. The live target is not re-counted: its background
+    // work (the wake ticker) may already have written rows of its own.
+    let manifest = {
+        let held = first_line.lock().unwrap_or_else(|p| p.into_inner());
+        match serde_json::from_slice::<crate::archive::Line>(&held.0) {
+            Ok(crate::archive::Line::Manifest(m)) => m,
+            _ => {
+                return Err(ClientError::Server(
+                    "the import committed, but the source's archive manifest could not be read                      to check it; compare the servers' counts by hand"
+                        .into(),
+                ));
+            }
+        }
+    };
+    let mut mismatches = Vec::new();
+    for table in manifest.counts.keys().chain(imported.keys()) {
+        let sent = manifest.counts.get(table).copied().unwrap_or(0);
+        let got = imported.get(table).copied().unwrap_or(0);
+        if sent != got
+            && !mismatches
+                .iter()
+                .any(|m: &String| m.starts_with(&format!("{table}:")))
+        {
+            mismatches.push(format!(
+                "{table}: the source sent {sent}, the target imported {got}"
+            ));
+        }
+    }
+    if !mismatches.is_empty() {
+        return Err(ClientError::Server(format!(
+            "the target's verified counts do not match the source's manifest ({}); the source \
+             is untouched",
+            mismatches.join("; ")
+        )));
+    }
+    let moved: u64 = imported.values().sum();
+    let _ = writeln!(
+        env.out,
+        "Copied {moved} records; the target verified its counts before committing, and \
+         they match the source's, table by table ({}).",
+        counts_line(&imported)
+    );
+    if let Ok(now) = source.info().await {
+        let grown: u64 = now
+            .counts
+            .iter()
+            .map(|(t, n)| n.saturating_sub(imported.get(t).copied().unwrap_or(0)))
+            .sum();
+        if grown > 0 {
+            let _ = writeln!(
+                env.out,
+                "Note: the source gained {grown} records while copying; they stay on the source."
+            );
+        }
+    }
+
+    // ---- 4. repoint and stop
+    let repoint = if args.yes {
+        true
+    } else {
+        yes(&env
+            .prompt
+            .ask(&format!(
+                "Point this machine at the new server {target_url}? [y/N]"
+            ))
+            .map_err(ClientError::Io)?)
+    };
+    if repoint {
+        let mut cfg = load_config(&dir)?;
+        cfg.server_url = Some(target_url.clone());
+        save_config(&dir, &cfg)?;
+    }
+    let mut stopped_source = false;
+    if from == Side::Local {
+        let stop = if args.stop_source {
+            true
+        } else if args.yes {
+            false
+        } else {
+            yes(&env
+                .prompt
+                .ask("Stop this machine's local service (the old server)? Its data is kept. [y/N]")
+                .map_err(ClientError::Io)?)
+        };
+        if stop {
+            env.hooks.stop_local_service()?;
+            stopped_source = true;
+            let _ = writeln!(env.out, "Stopped the local service; its database is kept.");
+        }
+    }
+    let _ = writeln!(
+        env.out,
+        "The source {source_url} is untouched and kept as a rollback: nothing was deleted. \
+         Point machines back at it to undo the move."
+    );
+    if !repoint {
+        let _ = writeln!(
+            env.out,
+            "This machine still points at its old server; run axl install --server {target_url} \
+             --force to switch it."
+        );
+    }
+    Ok(MoveReport {
+        source: source_url,
+        target: target_url.clone(),
+        imported,
+        repoint: repoint.then_some(target_url),
+        stopped_source,
+    })
+}
+
+/// The real process: secrets from `AXL_MOVE_FROM_SECRET` / `AXL_MOVE_TO_SECRET`, the
+/// browser for approval, launchd or systemd for the local service.
+pub struct SystemMoveHooks {
+    pub home: PathBuf,
+    /// The `axl` the local service unit runs.
+    pub axl: PathBuf,
+}
+
+impl SystemMoveHooks {
+    fn service(&self) -> Result<Box<dyn crate::daemon::ServiceControl>, ClientError> {
+        crate::daemon::platform(&self.home, Box::new(crate::daemon::SystemRunner))
+            .map_err(|e| usage(e.to_string()))
+    }
+}
+
+impl MoveHooks for SystemMoveHooks {
+    fn secret(&self, role: Role) -> Option<String> {
+        let var = match role {
+            Role::Source => "AXL_MOVE_FROM_SECRET",
+            Role::Target => "AXL_MOVE_TO_SECRET",
+        };
+        std::env::var(var).ok().filter(|s| !s.trim().is_empty())
+    }
+
+    fn approve(&self, verify_url: &str, _user_code: &str, no_browser: bool) {
+        let web = verify_url.to_ascii_lowercase();
+        if !no_browser && (web.starts_with("http://") || web.starts_with("https://")) {
+            super::login::open_browser(verify_url);
+        }
+    }
+
+    fn ensure_local_service(&self, url: &str) -> Result<(), ClientError> {
+        let dir = AxlDir::new(&self.home);
+        let port = load_config(&dir)?.port.unwrap_or(DEFAULT_PORT);
+        let ctl = self.service()?;
+        let spec = crate::daemon::UnitSpec {
+            axl: self.axl.clone(),
+            home: self.home.clone(),
+            port,
+        };
+        crate::daemon::install_unit(ctl.as_ref(), &dir, &spec)
+            .map_err(|e| usage(format!("cannot start the local service on {url}: {e}")))?;
+        // The caller probes /readyz next; give the service a moment to bind its port.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Err(usage(format!(
+            "the local service did not answer on {url} within 15 s; see axl service logs"
+        )))
+    }
+
+    fn stop_local_service(&self) -> Result<(), ClientError> {
+        self.service()?
+            .stop()
+            .map_err(|e| usage(format!("cannot stop the local service: {e}")))
+    }
+}

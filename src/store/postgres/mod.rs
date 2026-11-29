@@ -31,6 +31,7 @@ use crate::settings::{SettingEvent, SettingScope, StoredSetting};
 #[macro_use]
 mod common;
 mod agents;
+mod archive;
 mod auth;
 mod delegations;
 mod delivery;
@@ -846,5 +847,25 @@ impl Store for PostgresStore {
 
     async fn set_usage_costs(&self, costs: &[(UsageId, Option<Priced>)]) -> StoreResult<()> {
         PostgresStore::set_usage_costs(self, costs).await
+    }
+
+    async fn archive_schema(&self) -> StoreResult<super::archive::ArchiveSchema> {
+        PostgresStore::archive_schema(self).await
+    }
+
+    async fn archive_counts(&self) -> StoreResult<std::collections::BTreeMap<String, u64>> {
+        PostgresStore::archive_counts(self).await
+    }
+
+    async fn archive_export(&self, sink: &mut dyn super::archive::ArchiveSink) -> StoreResult<()> {
+        PostgresStore::archive_export(self, sink).await
+    }
+
+    async fn archive_import(
+        &self,
+        plan: &super::archive::ImportPlan,
+        source: &mut dyn super::archive::ArchiveSource,
+    ) -> StoreResult<super::archive::ImportOutcome> {
+        PostgresStore::archive_import(self, plan, source).await
     }
 }

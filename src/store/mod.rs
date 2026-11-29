@@ -10,6 +10,7 @@
 //! `postgres/<area>.rs`), helpers several areas use in its `common.rs`, and a `mod.rs` whose
 //! `impl Store` only delegates to those methods.
 
+pub mod archive;
 pub mod postgres;
 pub mod sqlite;
 
@@ -65,6 +66,9 @@ pub enum StoreError {
     /// A stored value could not be decoded (bad uuid / timestamp text).
     #[error("corrupt stored value: {0}")]
     Corrupt(String),
+    /// An archive could not be imported (or written); nothing was committed.
+    #[error(transparent)]
+    Archive(#[from] archive::ArchiveFault),
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;
@@ -877,6 +881,25 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<Vec<RepriceRow>>;
     /// Sets `cost_micros` / `price_ref` (`None`: both NULL) for each id, in one transaction.
     async fn set_usage_costs(&self, costs: &[(UsageId, Option<Priced>)]) -> StoreResult<()>;
+
+    // ---- archive (`axl move`, see `store::archive`) ----
+
+    /// The applied migration versions and every table with its columns.
+    async fn archive_schema(&self) -> StoreResult<archive::ArchiveSchema>;
+    /// Rows per exported table.
+    async fn archive_counts(&self) -> StoreResult<std::collections::BTreeMap<String, u64>>;
+    /// Writes one consistent snapshot to `sink`: its counts, then every exported row in
+    /// dependency order, without loading a table into memory.
+    async fn archive_export(&self, sink: &mut dyn archive::ArchiveSink) -> StoreResult<()>;
+    /// Inserts every row `source` yields in one transaction with plain INSERTs, keeping ids,
+    /// timestamps and seqs, then moves the identity and outbox counters past them. Any key
+    /// conflict or bad row aborts the whole import (`StoreError::Archive`); a target holding
+    /// rows is refused first when `plan.require_empty`.
+    async fn archive_import(
+        &self,
+        plan: &archive::ImportPlan,
+        source: &mut dyn archive::ArchiveSource,
+    ) -> StoreResult<archive::ImportOutcome>;
 }
 
 /// Connects to the configured backend and runs its migrations.

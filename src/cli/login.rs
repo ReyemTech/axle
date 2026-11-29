@@ -68,7 +68,7 @@ impl Default for LoginHooks {
 }
 
 /// `open` on macOS, `xdg-open` elsewhere. Best effort: the URL is printed regardless.
-fn open_browser(url: &str) {
+pub(crate) fn open_browser(url: &str) {
     let program = if cfg!(target_os = "macos") {
         "open"
     } else {
@@ -115,6 +115,28 @@ pub(crate) fn normalise_url(raw: &str) -> Result<String, ClientError> {
     }
 }
 
+/// Where this machine's saved token may be offered to see if it already works on `new`
+/// (switching from `current`): the parsed URL to send the probe to, or `None`. Decided only
+/// from the WHATWG-parsed scheme, host and port (`client::url`), and the probe goes to that
+/// same parsed URL, so the check and the request cannot disagree. Allowed over https; over
+/// plain http only to a loopback host, or to the same normalised host and port the machine
+/// already used over http. A URL with userinfo is never used.
+pub(crate) fn token_probe_url(current: &str, new: &str) -> Option<reqwest::Url> {
+    use crate::client::url::{host_port, is_loopback, parse_server};
+    let target = parse_server(new)?;
+    let allowed = match target.scheme() {
+        "https" => true,
+        "http" => {
+            is_loopback(&target)
+                || parse_server(current).is_some_and(|old| {
+                    old.scheme() == "http" && host_port(&old) == host_port(&target)
+                })
+        }
+        _ => false,
+    };
+    allowed.then_some(target)
+}
+
 pub async fn login_with(
     home: &Path,
     args: LoginArgs,
@@ -147,6 +169,37 @@ pub async fn login_with(
     let host = short_hostname();
     let api = Api::new(&url);
     api.readyz().await?;
+
+    // Switching servers with a saved token and no code: the token may already work there
+    // (`axl move` carries token hashes). Ask the new server first; keep the token and only
+    // repoint when it accepts it, otherwise log in as usual.
+    if args.code.is_none()
+        && let Ok(saved) = read_token(None, &dir)
+    {
+        let (current, _) = resolve_server_url_with_warning(None, &dir);
+        let accepted = match token_probe_url(&current, &url) {
+            Some(target) if current != url => {
+                Api::new(target.as_str()).whoami(&saved).await.is_ok()
+            }
+            _ => false,
+        };
+        if accepted {
+            let cfg = ClientConfig {
+                server_url: Some(url.clone()),
+                port: old.port,
+                usage: old.usage.clone(),
+            };
+            save_config(&dir, &cfg)?;
+            let _ = writeln!(
+                out,
+                "Connected to {url} as {host}, with this machine's existing token"
+            );
+            return Ok(LoginOutcome {
+                server_url: url,
+                host,
+            });
+        }
+    }
 
     let token = match args.code.as_deref() {
         Some(code) => api.enroll(code.trim(), &host).await?,
@@ -269,5 +322,48 @@ mod tests {
         assert_eq!(clamp_expires(u64::MAX), MAX_EXPIRES);
         // Adding a clamped value to Instant::now() cannot overflow.
         let _ = Instant::now() + clamp_expires(u64::MAX);
+    }
+
+    #[test]
+    fn saved_token_is_offered_only_over_a_safe_path() {
+        let ok = |current: &str, new: &str| token_probe_url(current, new).is_some();
+        let old_http = "http://10.0.0.5:7420";
+        // https: always.
+        assert!(ok(old_http, "https://axle.example.com"));
+        assert!(ok("https://a.example", "HTTPS://b.example/"));
+        // Plain http to loopback, by the parsed host.
+        assert!(ok("https://axle.example.com", "http://127.0.0.1:7420"));
+        assert!(ok("https://axle.example.com", "http://LOCALHOST:7421"));
+        assert!(ok("https://axle.example.com", "http://localhost.:7421"));
+        assert!(ok("https://axle.example.com", "http://[::1]:7420"));
+        // Plain http to the same normalised host and port as before.
+        assert!(ok(old_http, "http://10.0.0.5:7420/"));
+        assert!(ok("http://Axle.Example:80", "http://axle.example."));
+        // Plain http anywhere else: never.
+        for bad in [
+            "http://10.0.0.5:8000",
+            "http://10.0.0.6:7420",
+            "http://attacker.example\\@localhost:7420",
+            "http://attacker.example\\@127.0.0.1:7420",
+            "http://localhost@attacker.example",
+            "http://user@localhost:7420",
+            "http://user:pw@127.0.0.1:7420",
+            "http://localhost.attacker.example",
+            "http://127.0.0.1.nip.io",
+            "http://localhost%2eattacker.example",
+            "http://[::2]:7420",
+            "http://[::ffff:7f00:1]:7420",
+            "https://user@axle.example.com",
+            "ftp://localhost",
+        ] {
+            assert!(!ok(old_http, bad), "{bad}");
+        }
+        assert!(!ok("https://10.0.0.5", "http://10.0.0.5"));
+        assert!(!ok("https://axle.example.com", "http://axle.example.com"));
+        // The probe goes to the parsed URL: the backslash trick resolves to the attacker's
+        // host there too, which is why it is refused above.
+        let parsed =
+            crate::client::url::parse_server("http://attacker.example\\@localhost:7420").unwrap();
+        assert_eq!(parsed.host_str(), Some("attacker.example"));
     }
 }

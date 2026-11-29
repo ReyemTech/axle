@@ -194,6 +194,94 @@ async fn login_refuses_switching_servers_without_force() {
     );
 }
 
+/// `axl login <new> --force` with a saved token the new server accepts (after `axl move`):
+/// the token is kept and the machine repointed, with no device login.
+#[tokio::test]
+async fn switching_keeps_a_saved_token_the_new_server_accepts() {
+    let (old, new) = (server().await, server().await);
+    let home = TempHome::new();
+    let dir = AxlDir::new(home.path());
+    let (_, token) = new.state.auth.create("moved").await.unwrap();
+    save_config(
+        &dir,
+        &ClientConfig {
+            server_url: Some(old.base.clone()),
+            ..ClientConfig::default()
+        },
+    )
+    .unwrap();
+    write_token(&dir, &token).unwrap();
+    let hooks = LoginHooks {
+        open: Box::new(|url| panic!("no browser expected ({url})")),
+        interval: Some(Duration::from_millis(50)),
+    };
+    let mut out = Vec::new();
+    let outcome = login_with(
+        home.path(),
+        LoginArgs {
+            force: true,
+            ..args(&new.base)
+        },
+        &mut out,
+        hooks,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.server_url, new.base);
+    assert!(text(&out).contains("existing token"), "{}", text(&out));
+    assert_eq!(std::fs::read_to_string(dir.token_path()).unwrap(), token);
+    assert_eq!(
+        load_config(&dir).unwrap().server_url.as_deref(),
+        Some(new.base.as_str())
+    );
+    assert!(new.state.enroll.pending().await.unwrap().is_empty());
+}
+
+/// A saved token the new server does not know: login falls back to the device flow.
+#[tokio::test]
+async fn switching_with_a_rejected_token_falls_back_to_login() {
+    let (old, new) = (server().await, server().await);
+    let home = TempHome::new();
+    let dir = AxlDir::new(home.path());
+    save_config(
+        &dir,
+        &ClientConfig {
+            server_url: Some(old.base.clone()),
+            ..ClientConfig::default()
+        },
+    )
+    .unwrap();
+    write_token(&dir, "axl_not_on_the_new_server").unwrap();
+    let hooks = LoginHooks {
+        open: Box::new(|_| {}),
+        interval: Some(Duration::from_millis(600)),
+    };
+    let mut out = Vec::new();
+    let approve = async {
+        let id = wait_pending(&new).await;
+        assert!(new.state.enroll.decide(id, true).await.unwrap());
+    };
+    let (result, ()) = tokio::join!(
+        login_with(
+            home.path(),
+            LoginArgs {
+                force: true,
+                ..args(&new.base)
+            },
+            &mut out,
+            hooks,
+        ),
+        approve
+    );
+    result.unwrap();
+    let out = text(&out);
+    assert!(out.contains("/ui/connect"), "{out}");
+    assert!(!out.contains("existing token"), "{out}");
+    let token = std::fs::read_to_string(dir.token_path()).unwrap();
+    assert_ne!(token, "axl_not_on_the_new_server");
+    assert!(Api::new(&new.base).whoami(token.trim()).await.is_ok());
+}
+
 #[tokio::test]
 async fn device_login_completes_after_ui_approval() {
     let srv = server().await;

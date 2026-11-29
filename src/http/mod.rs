@@ -1,6 +1,7 @@
 //! The axum server: shared state, bearer-token auth, health probes, the `/v1` API, the MCP
 //! endpoint and the web UI.
 
+pub mod admin;
 pub mod enroll;
 pub mod install_script;
 pub mod rate_limit;
@@ -62,6 +63,8 @@ pub struct AppState {
     /// The client the task page's **Merge PR** uses: set only with both `AXL_GITHUB_TOKEN`
     /// (it reads the PR again first) and `AXL_GITHUB_MERGE_TOKEN`.
     pub merger: Option<Arc<crate::delivery::github::client::GithubClient>>,
+    /// Owner grants for the `axl move` admin routes (in memory, like UI sessions).
+    pub admin_grants: Arc<admin::AdminGrants>,
 }
 
 /// A one-way "the server is stopping" flag that any number of tasks can wait on.
@@ -190,6 +193,7 @@ impl AppState {
                 )),
                 _ => None,
             },
+            admin_grants: Arc::new(admin::AdminGrants::default()),
             config: Arc::new(config),
             store,
             clock,
@@ -251,7 +255,8 @@ pub fn router(state: AppState) -> Router {
             "/v1",
             v1::routes()
                 .route_layer(middleware::from_fn_with_state(state.clone(), require_token))
-                .merge(enroll::routes()),
+                .merge(enroll::routes())
+                .merge(admin::routes(state.clone())),
         )
         .merge(crate::ui::routes(state.clone()))
         .merge(mcp)

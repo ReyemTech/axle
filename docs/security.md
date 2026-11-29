@@ -103,6 +103,18 @@ client could choose its own bucket.
 `axl install` over plain `http://` to a non-loopback server warns that the token crosses the
 network unencrypted. Put TLS in front of any server that leaves your machine.
 
+## Moving data
+
+`/v1/admin/export` returns every record on the server, including token hashes, so it and
+`/v1/admin/import` accept only the owner: the admin secret (`X-Axl-Admin-Secret`), or an owner
+grant (`axlo_…`) that someone signed in to the web UI approved at `/ui/move-grant` after
+typing the code `axl move` showed. Grants live in memory, last one hour and work only on these
+routes; an agent token is refused with 403. Token hashes are SHA-256 of 32 random bytes, so
+the archive does not reveal tokens, but treat it like the database it came from. The archive
+never holds the admin secret, UI sessions, the GitHub token, webhook secrets or pending
+enrollment codes. Import only loads into an empty server and refuses any key clash, so it
+cannot overwrite data.
+
 ## Web UI
 
 UI routes use a server-side session in an `axl_ui_<suffix>` cookie (`HttpOnly`,

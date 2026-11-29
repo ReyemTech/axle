@@ -305,6 +305,15 @@ On the side:
 - **Move under a parent** (a top-level task without participating projects): paste the
   parent's id or page link to make this task its subtask.
 
+## Approve a move
+
+`/ui/move-grant` is where you approve `axl move` ([moving to another
+server](cli.md#moving-to-another-server)). Type the code it shows; the page names the host
+and address that asked, and **Approve** lets that run export every record on this server, or
+load an archive into it if it is empty, for one hour. **Deny** refuses it. The approval is not
+an agent token and works for nothing else. A browser that is not signed in is sent to the
+sign-in page first and comes back to this page afterwards.
+
 ## Overview
 
 <picture>
