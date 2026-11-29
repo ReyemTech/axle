@@ -232,7 +232,7 @@ async fn the_page_lists_every_key_with_its_source() {
             .is_empty()
     );
     // Step 2 wired the work, done and needs-you keys, step 3 the review keys, step 4 the
-    // UI merge; the stall threshold waits for delegation tracking.
+    // UI merge, and delegation tracking the stall threshold.
     for wired in [
         "delivery.allow_ui_merge",
         "review.max_rounds",
@@ -240,6 +240,7 @@ async fn the_page_lists_every_key_with_its_source() {
         "work.auto_start_peer_requests",
         "work.quiet_hours",
         "work.require_plan_default",
+        "work.stall_minutes",
         "done.auto_ack_days",
         "needs_you.min_importance",
     ] {
@@ -250,14 +251,10 @@ async fn the_page_lists_every_key_with_its_source() {
         );
     }
     assert_eq!(
-        page.texts(&format!("{} .setting-later", row("work.stall_minutes"))),
-        vec!["Stored now; takes effect in a later release."]
-    );
-    assert_eq!(
         page.texts(&format!("{} .setting-value", row("work.stall_minutes"))),
         vec!["30 minutes"]
     );
-    assert_eq!(page.texts(".setting-later").len(), 2);
+    assert_eq!(page.texts(".setting-later").len(), 1);
 
     let tab = app.get(&format!("/ui/settings?scope={project}")).await;
     assert_eq!(tab.status, StatusCode::OK);

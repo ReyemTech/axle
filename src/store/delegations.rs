@@ -177,3 +177,40 @@ pub struct SessionTool {
     pub tool: String,
     pub at: OffsetDateTime,
 }
+
+/// What a stall is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StallKind {
+    Task,
+    Delegation,
+}
+
+impl StallKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Task => "task",
+            Self::Delegation => "delegation",
+        }
+    }
+}
+
+impl FromStr for StallKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "task" => Ok(Self::Task),
+            "delegation" => Ok(Self::Delegation),
+            other => Err(format!("unknown StallKind {other:?}")),
+        }
+    }
+}
+
+/// A stall the human dismissed: hidden until its target has activity after `at`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StallDismissal {
+    pub kind: StallKind,
+    pub target: uuid::Uuid,
+    pub at: OffsetDateTime,
+}

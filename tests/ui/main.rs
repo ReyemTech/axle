@@ -42,6 +42,7 @@ mod project_delivery;
 mod requests;
 mod session;
 mod stage_board;
+mod stalls;
 mod tasks;
 mod wake;
 
