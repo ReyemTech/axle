@@ -3,10 +3,13 @@
 //! `docs/superpowers/specs/2026-11-29-move-design.md`.
 //!
 //! 1. Preflight: both servers answer, run the same Axle version and migrations, accept the
-//!    caller as owner, and the target is empty.
+//!    caller as owner, and the target is empty, or `--merge` merges into it
+//!    (`docs/superpowers/specs/2026-11-29-move-merge-design.md`), previewed first unless
+//!    `--yes`, and only previewed with `--dry-run`.
 //! 2. The source's `GET /v1/admin/export` is piped, chunk by chunk, into the target's
 //!    `POST /v1/admin/import` (nothing is held in memory or written to disk).
-//! 3. The target's record counts are checked against what it imported.
+//! 3. The target's verified counts (imported, plus matched for a merge) are checked against
+//!    the source's manifest.
 //! 4. Optionally this machine is pointed at the target (its token moved with the data) and a
 //!    local source service is stopped.
 //!
@@ -77,6 +80,10 @@ pub struct MoveArgs {
     pub stop_source: bool,
     /// Print the approval URL instead of opening a browser.
     pub no_browser: bool,
+    /// Merge into a target that already holds data (matching on natural keys).
+    pub merge: bool,
+    /// With `merge`: run the merge, report it, and roll it back.
+    pub dry_run: bool,
 }
 
 /// What `axl move` needs from the process; tests substitute each part.
@@ -108,8 +115,14 @@ pub struct MoveEnv<'a> {
 pub struct MoveReport {
     pub source: String,
     pub target: String,
-    /// Rows the target imported, per table.
+    /// Rows the target imported as new rows, per table.
     pub imported: BTreeMap<String, u64>,
+    /// With a merge: rows that matched one already on the target, per table.
+    pub matched: BTreeMap<String, u64>,
+    /// The data was merged into a target that held some (or would be, for a dry run).
+    pub merged: bool,
+    /// Nothing was written: the merge was only previewed.
+    pub dry_run: bool,
     /// The URL this machine should now be pointed at (its config already is); the caller
     /// finishes with `axl install --server <url> --force`.
     pub repoint: Option<String>,
@@ -138,6 +151,9 @@ struct Info {
     empty: bool,
     #[serde(default)]
     blocking: BTreeMap<String, u64>,
+    /// `fresh`, `merge`: what its import accepts (an older server lists none).
+    #[serde(default)]
+    import_modes: Vec<String>,
 }
 
 struct Admin {
@@ -393,8 +409,239 @@ fn counts_line(counts: &BTreeMap<String, u64>) -> String {
         .join(", ")
 }
 
+/// `3 projects, 97 usage_records`: the tables with rows, or `nothing`.
+fn nonzero_line(counts: &BTreeMap<String, u64>) -> String {
+    let parts: Vec<String> = counts
+        .iter()
+        .filter(|(_, n)| **n > 0)
+        .map(|(t, n)| format!("{n} {t}"))
+        .collect();
+    if parts.is_empty() {
+        "nothing".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// How the target loads the archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Into an empty server.
+    Fresh,
+    /// Into a server that holds data; `dry_run` rolls it back.
+    Merge { dry_run: bool },
+}
+
+/// What one copy did, as the target verified it.
+struct Copied {
+    imported: BTreeMap<String, u64>,
+    matched: BTreeMap<String, u64>,
+    reply: Value,
+}
+
+fn counts_of(reply: &Value, field: &str) -> BTreeMap<String, u64> {
+    reply
+        .get(field)
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default()
+}
+
+/// Streams the source's export into the target's import, then checks the target's verified
+/// counts against the source's manifest: for every table, the rows imported plus the rows
+/// matched (a merge) equal the rows the source sent.
+async fn copy(source: &Admin, target: &Admin, mode: Mode) -> Result<Copied, ClientError> {
+    let export = source
+        .send(source.authed(source.stream.get(source.url("/v1/admin/export"))))
+        .await?;
+    if !export.status().is_success() {
+        let status = export.status();
+        let body: Value = export.json().await.unwrap_or(Value::Null);
+        return Err(server_error(&source.base, status, &body));
+    }
+    // Pipe the export through untouched, keeping a copy of its first line (the manifest), so
+    // the counts the target reports can be checked against what the source said it sent.
+    let first_line = std::sync::Arc::new(std::sync::Mutex::new((Vec::<u8>::new(), false)));
+    let capture = first_line.clone();
+    let stream = futures_util::StreamExt::map(export.bytes_stream(), move |chunk| {
+        if let Ok(bytes) = &chunk {
+            let mut held = capture.lock().unwrap_or_else(|p| p.into_inner());
+            if !held.1 {
+                match bytes.iter().position(|b| *b == b'\n') {
+                    Some(i) => {
+                        held.0.extend_from_slice(&bytes[..i]);
+                        held.1 = true;
+                    }
+                    None if held.0.len() < crate::archive::MAX_LINE => {
+                        held.0.extend_from_slice(bytes)
+                    }
+                    None => held.1 = true,
+                }
+            }
+        }
+        chunk
+    });
+    let body = reqwest::Body::wrap_stream(stream);
+    let path = match mode {
+        Mode::Fresh => "/v1/admin/import",
+        Mode::Merge { dry_run: false } => "/v1/admin/import?merge=true",
+        Mode::Merge { dry_run: true } => "/v1/admin/import?merge=true&dry_run=true",
+    };
+    let import = target
+        .send(
+            target.authed(
+                target
+                    .stream
+                    .post(target.url(path))
+                    .header(reqwest::header::CONTENT_TYPE, "application/x-ndjson")
+                    .body(body),
+            ),
+        )
+        .await?;
+    let status = import.status();
+    let reply: Value = import.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        return Err(usage(format!(
+            "the target refused the import, and nothing was written to it: {}",
+            match server_error(&target.base, status, &reply) {
+                ClientError::Server(m) => m,
+                other => other.to_string(),
+            }
+        )));
+    }
+    if let Mode::Merge { dry_run } = mode
+        && (reply.get("mode").and_then(Value::as_str) != Some("merge")
+            || reply.get("dry_run").and_then(Value::as_bool) != Some(dry_run))
+    {
+        // Only a server that ignored the merge request answers like this; the preflight's
+        // `import_modes` check keeps the CLI from asking one.
+        return Err(ClientError::Server(format!(
+            "{} did not run the merge it was asked for; check its data by hand and upgrade it",
+            target.base
+        )));
+    }
+    let imported = reply
+        .get("imported")
+        .cloned()
+        .and_then(|v| serde_json::from_value::<BTreeMap<String, u64>>(v).ok())
+        .ok_or_else(|| ClientError::Server("the import reply carried no counts".into()))?;
+    let matched = counts_of(&reply, "matched");
+
+    // The target checked its counts before COMMIT (or the dry run's rollback) and returned
+    // them; they must account for the source's manifest. The live target is not re-counted:
+    // its background work (the wake ticker) may already have written rows of its own.
+    let manifest = {
+        let held = first_line.lock().unwrap_or_else(|p| p.into_inner());
+        match serde_json::from_slice::<crate::archive::Line>(&held.0) {
+            Ok(crate::archive::Line::Manifest(m)) => m,
+            _ => {
+                return Err(ClientError::Server(
+                    "the import ran, but the source's archive manifest could not be read to \
+                     check it; compare the servers' counts by hand"
+                        .into(),
+                ));
+            }
+        }
+    };
+    let mut mismatches = Vec::new();
+    for table in manifest.counts.keys().chain(imported.keys()) {
+        let sent = manifest.counts.get(table).copied().unwrap_or(0);
+        let got =
+            imported.get(table).copied().unwrap_or(0) + matched.get(table).copied().unwrap_or(0);
+        if sent != got
+            && !mismatches
+                .iter()
+                .any(|m: &String| m.starts_with(&format!("{table}:")))
+        {
+            mismatches.push(format!(
+                "{table}: the source sent {sent}, the target accounted for {got}"
+            ));
+        }
+    }
+    if !mismatches.is_empty() {
+        return Err(ClientError::Server(format!(
+            "the target's verified counts do not match the source's manifest ({}); the source \
+             is untouched",
+            mismatches.join("; ")
+        )));
+    }
+    Ok(Copied {
+        imported,
+        matched,
+        reply,
+    })
+}
+
+/// The merge's report as lines: each matched project, agent, token, setting and the like,
+/// the seq offsets, and the row counts.
+fn merge_summary(reply: &Value, dry_run: bool) -> String {
+    let mut out = vec![if dry_run {
+        "Merge preview, nothing was written:".to_string()
+    } else {
+        "Merged:".to_string()
+    }];
+    let empty = Vec::new();
+    let notes = reply
+        .get("notes")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty);
+    for n in notes {
+        let field = |k: &str| n.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let (table, key, detail) = (field("table"), field("key"), field("detail"));
+        out.push(match table.as_str() {
+            "projects" => format!("  project {key} {detail}"),
+            "agents" => format!("  agent {key} {detail}"),
+            "tokens" => format!("  token \"{key}\" {detail}"),
+            "host_aliases" => format!("  host alias {key}: {detail}"),
+            "settings" => format!("  setting {key}: {detail}"),
+            "project_wake_settings" => format!("  wake settings of {key}: {detail}"),
+            "project_delivery" => format!("  delivery settings of {key}: {detail}"),
+            "server_settings" => format!("  server switches: {detail}"),
+            "task_prs" => format!("  PR {key}: {detail}"),
+            "delivery_versions" => format!("  release {key}: {detail}"),
+            _ => format!("  {table} {key}: {detail}"),
+        });
+    }
+    let truncated = reply
+        .get("notes_truncated")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if truncated > 0 {
+        out.push(format!("  … and {truncated} more"));
+    }
+    let offset = |k: &str| reply.get(k).and_then(Value::as_i64).unwrap_or(0);
+    let (messages, settings) = (offset("message_seq_offset"), offset("setting_seq_offset"));
+    if messages > 0 || settings > 0 {
+        out.push(format!(
+            "  the source's messages are numbered after the target's (seq + {messages}), its \
+             setting history too (seq + {settings})"
+        ));
+    }
+    out.push(format!(
+        "  new: {}",
+        nonzero_line(&counts_of(reply, "imported"))
+    ));
+    out.push(format!(
+        "  already on the target: {}",
+        nonzero_line(&counts_of(reply, "matched"))
+    ));
+    let decisions = counts_of(reply, "added")
+        .get("setting_events")
+        .copied()
+        .unwrap_or(0);
+    if decisions > 0 {
+        out.push(format!(
+            "  {decisions} setting decisions are recorded in the settings history"
+        ));
+    }
+    out.join("\n")
+}
+
 pub async fn run_move(env: &mut MoveEnv<'_>, args: MoveArgs) -> Result<MoveReport, ClientError> {
     let dir = AxlDir::new(&env.home);
+    if args.dry_run && !args.merge {
+        return Err(usage("--dry-run previews a merge; pass --merge --dry-run"));
+    }
     let from = pick_side(
         env,
         args.from.as_deref(),
@@ -428,7 +675,8 @@ pub async fn run_move(env: &mut MoveEnv<'_>, args: MoveArgs) -> Result<MoveRepor
             "the source and the target are both {source_url}"
         )));
     }
-    if !env.interactive && !args.yes {
+    // A dry run writes nothing, so it needs no --yes.
+    if !env.interactive && !args.yes && !args.dry_run {
         return Err(usage(
             "axl move asks before it moves anything; pass --yes to run it without asking",
         ));
@@ -489,22 +737,51 @@ pub async fn run_move(env: &mut MoveEnv<'_>, args: MoveArgs) -> Result<MoveRepor
             target_info.migrations.len()
         )));
     }
-    if !target_info.empty {
-        return Err(usage(
-            crate::http::admin::not_empty_text(&target_info.blocking).replacen(
-                "this server",
-                &format!("the target {target_url}"),
-                1,
-            ),
-        ));
+    // An older server ignores `?merge=true` and would run a plain import (or commit a "dry
+    // run"), so a merge is only ever asked of a server that lists it.
+    let can_merge = target_info.import_modes.iter().any(|m| m == "merge");
+    if args.merge && !can_merge {
+        return Err(usage(format!(
+            "the target {target_url} cannot merge (its import offers no merge mode); upgrade it \
+             to an Axle with axl move --merge"
+        )));
+    }
+    let mut merge = args.merge;
+    if !target_info.empty && !merge {
+        if env.interactive && !args.yes && can_merge {
+            let _ = writeln!(
+                env.out,
+                "The target {target_url} already holds {}. axl move can merge the source into \
+                 it: rows that are the same on both (a project's key, a token, an agent) are \
+                 matched, everything else is added.",
+                nonzero_line(&target_info.blocking)
+            );
+            merge = true;
+        } else {
+            return Err(usage(
+                crate::http::admin::not_empty_text(&target_info.blocking).replacen(
+                    "this server",
+                    &format!("the target {target_url}"),
+                    1,
+                ),
+            ));
+        }
     }
     let total: u64 = source_info.counts.values().sum();
     let _ = writeln!(
         env.out,
-        "Both servers run Axle {} with the same {} migrations; the target ({}) is empty.",
+        "Both servers run Axle {} with the same {} migrations; the target ({}) {}.",
         source_info.axle_version,
         source_info.migrations.len(),
-        target_info.backend
+        target_info.backend,
+        if target_info.empty {
+            "is empty".to_string()
+        } else {
+            format!(
+                "holds {} records, which stay",
+                target_info.counts.values().sum::<u64>()
+            )
+        }
     );
     let _ = writeln!(
         env.out,
@@ -517,125 +794,82 @@ pub async fn run_move(env: &mut MoveEnv<'_>, args: MoveArgs) -> Result<MoveRepor
         "Token hashes move too, so every machine keeps working once it points at the target. \
          The source is not changed."
     );
+    // A merge is previewed (the same import, rolled back) before it is confirmed.
+    let mut previewed = false;
+    if merge && (args.dry_run || !args.yes) {
+        let preview = copy(&source, &target, Mode::Merge { dry_run: true }).await?;
+        let _ = writeln!(env.out, "{}", merge_summary(&preview.reply, true));
+        if args.dry_run {
+            let _ = writeln!(
+                env.out,
+                "This was a dry run: neither server changed. Run it again without --dry-run to \
+                 merge."
+            );
+            return Ok(MoveReport {
+                source: source_url,
+                target: target_url,
+                imported: preview.imported,
+                matched: preview.matched,
+                merged: true,
+                dry_run: true,
+                repoint: None,
+                stopped_source: false,
+            });
+        }
+        previewed = true;
+    }
     if !args.yes {
-        let answer = env
-            .prompt
-            .ask(&format!("Move all of it to {target_url}? [y/N]"))
-            .map_err(ClientError::Io)?;
+        let question = if merge {
+            format!("Merge all of it into {target_url}? [y/N]")
+        } else {
+            format!("Move all of it to {target_url}? [y/N]")
+        };
+        let answer = env.prompt.ask(&question).map_err(ClientError::Io)?;
         if !yes(&answer) {
             return Err(usage("nothing was moved"));
         }
     }
 
-    // ---- 2. stream the export into the import
+    // ---- 2. stream the export into the import, 3. verify
     let _ = writeln!(env.out, "Copying...");
-    let export = source
-        .send(source.authed(source.stream.get(source.url("/v1/admin/export"))))
-        .await?;
-    if !export.status().is_success() {
-        let status = export.status();
-        let body: Value = export.json().await.unwrap_or(Value::Null);
-        return Err(server_error(&source.base, status, &body));
-    }
-    // Pipe the export through untouched, keeping a copy of its first line (the manifest), so
-    // the counts the target reports can be checked against what the source said it sent.
-    let first_line = std::sync::Arc::new(std::sync::Mutex::new((Vec::<u8>::new(), false)));
-    let capture = first_line.clone();
-    let stream = futures_util::StreamExt::map(export.bytes_stream(), move |chunk| {
-        if let Ok(bytes) = &chunk {
-            let mut held = capture.lock().unwrap_or_else(|p| p.into_inner());
-            if !held.1 {
-                match bytes.iter().position(|b| *b == b'\n') {
-                    Some(i) => {
-                        held.0.extend_from_slice(&bytes[..i]);
-                        held.1 = true;
-                    }
-                    None if held.0.len() < crate::archive::MAX_LINE => {
-                        held.0.extend_from_slice(bytes)
-                    }
-                    None => held.1 = true,
-                }
-            }
-        }
-        chunk
-    });
-    let body = reqwest::Body::wrap_stream(stream);
-    let import = target
-        .send(
-            target.authed(
-                target
-                    .stream
-                    .post(target.url("/v1/admin/import"))
-                    .header(reqwest::header::CONTENT_TYPE, "application/x-ndjson")
-                    .body(body),
-            ),
-        )
-        .await?;
-    let status = import.status();
-    let reply: Value = import.json().await.unwrap_or(Value::Null);
-    if !status.is_success() {
-        return Err(usage(format!(
-            "the target refused the import, and nothing was written to it: {}",
-            match server_error(&target.base, status, &reply) {
-                ClientError::Server(m) => m,
-                other => other.to_string(),
-            }
-        )));
-    }
-    let imported: BTreeMap<String, u64> = reply
-        .get("imported")
-        .cloned()
-        .and_then(|v| serde_json::from_value(v).ok())
-        .ok_or_else(|| ClientError::Server("the import reply carried no counts".into()))?;
-
-    // ---- 3. verify: the target checked its counts before COMMIT and returned them; they
-    // must equal the source's manifest. The live target is not re-counted: its background
-    // work (the wake ticker) may already have written rows of its own.
-    let manifest = {
-        let held = first_line.lock().unwrap_or_else(|p| p.into_inner());
-        match serde_json::from_slice::<crate::archive::Line>(&held.0) {
-            Ok(crate::archive::Line::Manifest(m)) => m,
-            _ => {
-                return Err(ClientError::Server(
-                    "the import committed, but the source's archive manifest could not be read                      to check it; compare the servers' counts by hand"
-                        .into(),
-                ));
-            }
-        }
+    let mode = if merge {
+        Mode::Merge { dry_run: false }
+    } else {
+        Mode::Fresh
     };
-    let mut mismatches = Vec::new();
-    for table in manifest.counts.keys().chain(imported.keys()) {
-        let sent = manifest.counts.get(table).copied().unwrap_or(0);
-        let got = imported.get(table).copied().unwrap_or(0);
-        if sent != got
-            && !mismatches
-                .iter()
-                .any(|m: &String| m.starts_with(&format!("{table}:")))
-        {
-            mismatches.push(format!(
-                "{table}: the source sent {sent}, the target imported {got}"
-            ));
+    let copied = copy(&source, &target, mode).await?;
+    let (imported, matched) = (copied.imported, copied.matched);
+    if merge {
+        if !previewed {
+            let _ = writeln!(env.out, "{}", merge_summary(&copied.reply, false));
         }
+        let _ = writeln!(
+            env.out,
+            "Merged {} new records and matched {} already on the target; the target verified \
+             its counts before committing, and they account for the source's, table by table \
+             ({}).",
+            imported.values().sum::<u64>(),
+            matched.values().sum::<u64>(),
+            counts_line(&imported)
+        );
+    } else {
+        let _ = writeln!(
+            env.out,
+            "Copied {} records; the target verified its counts before committing, and they \
+             match the source's, table by table ({}).",
+            imported.values().sum::<u64>(),
+            counts_line(&imported)
+        );
     }
-    if !mismatches.is_empty() {
-        return Err(ClientError::Server(format!(
-            "the target's verified counts do not match the source's manifest ({}); the source \
-             is untouched",
-            mismatches.join("; ")
-        )));
-    }
-    let moved: u64 = imported.values().sum();
-    let _ = writeln!(
-        env.out,
-        "Copied {moved} records; the target verified its counts before committing, and \
-         they match the source's, table by table ({}).",
-        counts_line(&imported)
-    );
     if let Ok(now) = source.info().await {
         let grown: u64 = now
             .counts
             .iter()
-            .map(|(t, n)| n.saturating_sub(imported.get(t).copied().unwrap_or(0)))
+            .map(|(t, n)| {
+                n.saturating_sub(
+                    imported.get(t).copied().unwrap_or(0) + matched.get(t).copied().unwrap_or(0),
+                )
+            })
             .sum();
         if grown > 0 {
             let _ = writeln!(
@@ -695,6 +929,9 @@ pub async fn run_move(env: &mut MoveEnv<'_>, args: MoveArgs) -> Result<MoveRepor
         source: source_url,
         target: target_url.clone(),
         imported,
+        matched,
+        merged: merge,
+        dry_run: false,
         repoint: repoint.then_some(target_url),
         stopped_source,
     })

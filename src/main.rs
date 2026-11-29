@@ -180,6 +180,13 @@ enum Command {
         /// Print the owner-approval URL instead of opening a browser
         #[arg(long)]
         no_browser: bool,
+        /// Merge into a target that already holds data: rows that are the same on both sides
+        /// (a project's key, a token, an agent) are matched, the rest is added
+        #[arg(long)]
+        merge: bool,
+        /// With --merge: show what the merge would do, and write nothing
+        #[arg(long, requires = "merge")]
+        dry_run: bool,
     },
 }
 
@@ -374,6 +381,8 @@ async fn main() -> ExitCode {
             yes,
             stop_source,
             no_browser,
+            merge,
+            dry_run,
         } => {
             return move_data(axle::cli::move_cmd::MoveArgs {
                 from,
@@ -381,6 +390,8 @@ async fn main() -> ExitCode {
                 yes,
                 stop_source,
                 no_browser,
+                merge,
+                dry_run,
             })
             .await;
         }
