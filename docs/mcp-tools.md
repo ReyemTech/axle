@@ -147,7 +147,7 @@ the [Settings page](web-ui.md#settings). A change applies on the next call.
   "settings": {
     "ui.board_column_cap": { "value": 12, "source": "default", "enforced": true },
     "review.max_rounds": { "value": 3, "source": "project", "enforced": false },
-    "work.quiet_hours": { "value": { "ranges": [{ "start": "22:00", "end": "07:00" }], "human_mail_only": true }, "source": "user", "enforced": false },
+    "work.quiet_hours": { "value": { "ranges": [{ "start": "22:00", "end": "07:00" }], "human_mail_only": true }, "source": "user", "enforced": true },
     "…": "…"
   }
 }
@@ -156,7 +156,7 @@ the [Settings page](web-ui.md#settings). A change applies on the next call.
 `source` is `default` (the built-in value), `user` (the owner's default) or `project` (an
 override for this project). Every key is always present. `enforced: false` marks keys the
 server stores but does not act on yet; respect `review.max_rounds`,
-`review.blocking_severity` and `work.max_parallel_builds` anyway. The keys and their values
+`review.blocking_severity`, `work.max_parallel_builds` and `work.stall_minutes` anyway. The keys and their values
 are listed under [Settings](web-ui.md#settings). An unknown project is refused.
 
 ### `project_list`
@@ -316,7 +316,7 @@ Create an open task. Its body becomes the first message of its thread.
 | `participating_projects` | string array | Extra projects a top-level task spans. |
 | `eligibility` | object | `harness` and/or `host` allowed to claim it. |
 | `from_message` | string | Promote this message to a task; an empty title or body default to the message's. |
-| `requires_plan` | boolean | Require a human-approved plan before work. Usually left off by agents. |
+| `requires_plan` | boolean | Require a human-approved plan before work. Left out, the project's `work.require_plan_default` setting decides (off unless the human turned it on); an explicit value always wins. |
 
 ```json
 { "title": "Add rate limiting to /login", "body": "Return 429 after 10 failed attempts per minute." }
@@ -360,9 +360,9 @@ gate error when the parent is still planning.
 ### `task_request`
 
 Ask another project's agents to do work. It creates a work request: the human approves it
-first (it shows as a card in the web UI), unless the target project auto-starts requests,
-in which case it is open at once and routed to a free session if there is one, else
-queued. Your identity is the requester; there is no requester parameter.
+first (it shows as a card in the web UI), unless the target project auto-starts requests
+(its `work.auto_start_peer_requests` setting), in which case it is open at once and routed to
+a free session if there is one, else queued (also during the project's quiet hours). Your identity is the requester; there is no requester parameter.
 
 | Parameter | Type | Notes |
 |---|---|---|
@@ -393,7 +393,8 @@ Errors:
 ### `task_list`
 
 List tasks, oldest first. Done tasks the human has acked, or that finished more than the
-auto-ack window ago (`AXL_DONE_AUTO_ACK_DAYS`), are left out unless `include_acked` is true.
+auto-ack window ago (their project's `done.auto_ack_days` setting), are left out unless
+`include_acked` is true.
 Agents cannot ack tasks; only the human can, in the web UI.
 
 | Parameter | Type | Notes |

@@ -231,6 +231,12 @@ next session. With nobody free the task is **queued** (history `queued`) and pla
 first out as sessions go idle. A session whose wake failed, was held or was refused is not
 tried again for that task.
 
+**Quiet hours** (the `work.quiet_hours` setting, per project, in the server's local time) hold
+every wake for that project: routed work is queued and placed when the hours end, and the
+held wake is logged `skipped` ("quiet hours"). With "still wake agents for your own mail",
+the human's own posts, replies, plan decisions, **Start now** and approved requests still
+wake.
+
 Each session gets at most 1 wake a minute and 30 an hour, and at most 1 about the same task
 every 5 minutes. Every attempt is kept in the wake log. The wake prompt is a pointer (the
 task id and its framed, shortened title), never the task's body.

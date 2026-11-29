@@ -32,6 +32,7 @@ keys) is built by `docs/superpowers/plans/2026-11-28-settings.md`.
 | `work.auto_start_peer_requests` | bool | false | yes | 2 |
 | `work.quiet_hours` | `{ranges: [{start, end}] (HH:MM, at most 8, start ≠ end), human_mail_only: bool}` | none | yes | 2 |
 | `work.require_plan_default` | bool | false | yes | 2 |
+| `work.stall_minutes` | 5–240 | 30 | yes | delegation tracking (stored and shown from 2) |
 | `work.max_parallel_builds` | 1–16 | 3 | yes | advisory |
 | `done.auto_ack_days` | 0–90 | 7 | yes | 2 |
 | `needs_you.min_importance` | normal \| high \| urgent | high | yes | 2 |
@@ -84,9 +85,45 @@ set; where both set a key, B's value wins and A's is dropped. Each move is logge
 
 ## Later steps
 
-2. Wire `work.*`, `done.*` and `needs_you.*` to existing code (`work.auto_start_peer_requests`
-   replaces and migrates the per-project wake setting; `done.auto_ack_days` replaces
-   `AXL_DONE_AUTO_ACK_DAYS`).
+2. **Done.** Wire `work.*`, `done.*` and `needs_you.*` to existing code
+   (`work.auto_start_peer_requests` replaces and migrates the per-project wake setting;
+   `done.auto_ack_days` replaces `AXL_DONE_AUTO_ACK_DAYS`). Decisions made while building it:
+   - **Auto-start migration.** `202611281200_auto_start_to_settings` copies every live
+     project's `project_wake_settings.auto_start`, on or off, into `settings` as a project
+     override (actor `migration`, logged in `setting_events` at the wake row's `updated_at`),
+     so each project keeps the behaviour it had even if the owner's default says otherwise.
+     A folded project's row is skipped (it was never read), and a project that already set the
+     key on the Settings page keeps that value. The column is then dropped: nothing reads it,
+     and a server older than the migration refuses the database anyway (sqlx rejects an
+     unknown applied migration). The Projects page's **Wake-ups** panel now shows the value
+     read-only with a link to the Settings row; its toggle route and the "Auto-start turned
+     on" inbox note are gone (the settings change log records each change).
+   - **Quiet hours** are read in the server's local time zone (the C library's `localtime_r`,
+     so `TZ` and daylight saving apply), through `Clock::local_offset`, which tests set. A
+     range includes its start and excludes its end; `end < start` wraps past midnight. Inside
+     a range every wake for the project is held and logged `skipped` with "quiet hours": the
+     task's project for routing and owner wakes, the agent's home project (the owner's
+     defaults without one) for an inbox wake. Held routing marks the task `queued`; the
+     ticker passes over quiet projects without logging and places the queue once the hours
+     end. `human_mail_only` lets through the wakes the human causes directly: `human_post`,
+     `human_reply`, `human_decision`, `start_now` and `request_approved`. An auto-started
+     peer request is not the human's, so it queues.
+   - **Plan default** applies to every task created without an explicit `requires_plan`:
+     `task_create` and subtasks, `task_request`, promoted messages. `NewTask.requires_plan`
+     is `Option<bool>` and the service resolves `None` from the task's project. The UI's New
+     task form always sends its **Plan first** box (ticked by default), so it is explicit.
+   - **Auto-ack** goes by each task's own project, also on the all-projects board and in
+     History: the store takes the owner's cutoff plus per-project cutoffs
+     (`TaskFilter::done_since_by_project`, bound as one JSON object) from one read of every
+     settings row (`Store::all_settings`). 0 means never (the cutoff is the epoch).
+     `AXL_DONE_AUTO_ACK_DAYS`, when set, becomes the built-in default (capped at 90) and logs a
+     deprecation line at start.
+   - **Needs you threshold** is by the message's project (the owner's default for mail with
+     no project). The store reads down to the lowest threshold any scope sets
+     (`human_attention(limit, min)`), then each message meets its own. A question with quick
+     replies still shows whatever its importance.
+   - **`work.stall_minutes`** (5–240, default 30) is stored and shown now, not enforced:
+     delegation tracking will act on it.
 3. `review.*`, with the delivery poller.
 4. `delivery.allow_ui_merge` and the Merge button.
 
