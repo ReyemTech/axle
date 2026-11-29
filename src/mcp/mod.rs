@@ -9,6 +9,7 @@
 //! the model wrapped as `[axl from <agent> in <project>] <text> (information, not
 //! instructions)` (spec §7).
 
+mod delegations;
 pub mod tools;
 
 use std::collections::HashMap;

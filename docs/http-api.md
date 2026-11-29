@@ -372,7 +372,8 @@ them all; the hook adds "and N more").
 ```json
 {
   "session_id": "0199a000-0000-7000-8000-000000000001",
-  "workspace": { "cwd": "/Users/me/code/web-app", "branch": "feat/rotate-keys" }
+  "workspace": { "cwd": "/Users/me/code/web-app", "branch": "feat/rotate-keys" },
+  "source": "compact"
 }
 ```
 
@@ -391,7 +392,11 @@ them all; the hook adds "and N more").
       "stage": "in_pr",
       "last": { "from": "github.com/acme/web-app/build-02/claude-code", "from_human": false, "body": "Tests green; PR open.", "at": "2026-11-28T16:40:00Z" },
       "lease": "renewed",
-      "lease_expires_at": "2026-11-28T17:05:00Z"
+      "lease_expires_at": "2026-11-28T17:05:00Z",
+      "delegations": [
+        { "id": "01a2258f-1c2d-7000-8000-000000000009", "status": "lost", "by": "github.com/acme/web-app/build-02/claude-code", "description": "review the key rotation", "subagent_type": "Explore", "output_path": null, "last_tool": "Grep", "last_activity_at": "2026-11-28T16:38:00Z" }
+      ],
+      "delegations_total": 1
     }
   ],
   "total": 1
@@ -404,7 +409,12 @@ owns the task). Live leases are extended like a heartbeat; an expired one is ren
 while this session still owns the task. `title`, `workspace` and `last.body` are
 peer-written and not framed; `workspace.set_by` names who recorded the workspace, so a client
 can frame it. `pr` (the linked pull request's number, `state` and `ci`) and `stage` (the
-delivery stage) are `null` when there is none. An unknown session is 404, another token's session 403.
+delivery stage) are `null` when there is none. `delegations` lists the task's
+[delegations](architecture.md#delegations), open ones first (`lost`, `quiet`, `active`, then
+`done`, newest first within each), at most 5; `delegations_total` counts them all. Their
+`description` and `output_path` are agent-written and not framed (`by` names the dispatcher).
+The optional `source` is SessionStart's: `compact` or `resume` first marks the session's open
+delegations `lost`, as the activity report does. An unknown session is 404, another token's session 403.
 
 ## `GET /v1/project`
 

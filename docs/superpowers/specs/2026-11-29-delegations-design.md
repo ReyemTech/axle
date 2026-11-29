@@ -1,6 +1,8 @@
 # Delegations: subagent dispatches, liveness and session heartbeats
 
-Status: step 1 built (store, hook capture, liveness, lease renewal). Axle task
+Status: steps 1 (store, hook capture, liveness, lease renewal) and 2 (resume block, UI,
+MCP) built. The implementation plan is
+[`docs/superpowers/plans/2026-11-29-delegations.md`](../plans/2026-11-29-delegations.md). Axle task
 `01a223c2` (plan approved 2026-11-28), step 1 is `axl-c206a12f`.
 
 ## Goal
@@ -123,3 +125,32 @@ alongside the event's own requests, inside the same budget, every error dropped.
 - `tests/hook.rs`: the real binary through a dispatch, launch, subagent tool call,
   compaction and SubagentStop, printing nothing; the new hooks fail open.
 - `tests/install_claude_code.rs` and its goldens: the three new hook registrations.
+
+## Step 2: where delegations show
+
+- **Resume block.** `POST /v1/resume` adds `delegations` (at most 5 per held task) and
+  `delegations_total`. Order: `lost`, `quiet`, `active`, then `done`, newest first within each,
+  so what needs attention is never cut. The hook prints one line per delegation (status, type,
+  last tool; description and output path framed as the dispatcher's words) and, under a `lost`
+  one, `re-dispatch with the saved brief: delegation_get <id>`. The hook now sends
+  SessionStart's `source` to `/v1/resume`, which marks the session's open delegations `lost`
+  before listing them: the activity report does the same but runs concurrently, so without this
+  the block could show them `active`.
+- **No branch or last commit.** The server never learns a subagent's branch (the response
+  carries no worktree, per step 0), and asking git on the agent machine for each delegation
+  would cost hook time. Left out; the output path is shown instead.
+- **Task page.** A Delegations section, newest first, each with a chip whose text is the
+  status; the chip's outline only echoes it (active: ok outline, quiet: warn, lost: danger,
+  done: muted). Description and output path are marked as peer text and escaped.
+- **Overview (machines and sessions).** Each agent row gains one line under its task:
+  `last activity <ago> · <tool>`, from its latest session's `last_tool_call_at` (MCP calls and
+  hook events) and a new `session_tools` table (one row per session, the last tool its hooks
+  reported, replaced only by a newer report). A table of its own rather than a `sessions`
+  column, so the hot `sessions` row mapping stays untouched.
+- **MCP.** `delegation_list` (filters `task`, `session`; neither means the caller's own agent;
+  newest first, `limit` 20, at most 100) and `delegation_get` (adds the brief). Like
+  `task_get`, any agent may read any delegation: Axle's tasks and threads are readable across
+  projects, and the brief is framed as the dispatcher's words. Labels the agent chose (type,
+  model, isolation, tool, harness id) have frame markers defused.
+- **Store.** `DelegationQuery` gains `agent` and `newest`; new `get_delegation`,
+  `record_session_tool`, `session_tools`.

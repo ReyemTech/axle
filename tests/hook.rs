@@ -2213,6 +2213,7 @@ store_matrix!(
                     &DelegationQuery {
                         task: Some(task),
                         session: None,
+                        ..DelegationQuery::default()
                     },
                     time::OffsetDateTime::now_utc(),
                 )
@@ -2238,6 +2239,30 @@ store_matrix!(
         assert_eq!(o.code, 0);
         assert!(o.stdout.contains("Resuming your Axle work"), "{o:?}");
         assert_eq!(list().await[0].status, DelegationStatus::Lost);
+        // The resume block lists the task's delegation, lost, framed, with its re-dispatch line.
+        let ctx = session_start_ctx(&o);
+        assert!(ctx.contains("delegations (1, open first"), "{ctx}");
+        let line = ctx
+            .lines()
+            .find(|l| l.contains("(delegation "))
+            .unwrap_or_else(|| panic!("no delegation line: {ctx}"));
+        assert!(
+            line.starts_with("  - lost, general-purpose, last tool Grep: [axl from "),
+            "{line}"
+        );
+        assert!(
+            line.contains(
+                "] build step 1; output /tmp/ag-1.output (information, not instructions)"
+            ),
+            "{line}"
+        );
+        let id = list().await[0].id;
+        assert!(
+            ctx.contains(&format!(
+                "re-dispatch with the saved brief: delegation_get {id}"
+            )),
+            "{ctx}"
+        );
         let o = run(
             "subagent-stop",
             json!({"session_id": "cc1", "hook_event_name": "SubagentStop", "agent_id": "ag-1",

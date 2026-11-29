@@ -1263,3 +1263,16 @@ a.chip:hover { text-decoration: underline; }
 .candidates { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; }
 .candidates li { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }
 .notice { color: var(--ok); font-size: 13px; }
+
+/* Delegations (task page): one row per subagent; the chip's word is the status, its
+   outline only echoes it. */
+.delegation-list { list-style: none; margin: 0; padding: 0; }
+.delegation { display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; padding: 6px 0; border-bottom: 1px solid var(--rule); min-width: 0; }
+.delegation:last-child { border-bottom: none; }
+.delegation-what { font-weight: 600; overflow-wrap: anywhere; min-width: 0; }
+.delegation-meta { flex-basis: 100%; font-size: 12.5px; overflow-wrap: anywhere; }
+.delegation-meta code { font-size: 12px; }
+.chip[data-chip="delegation-active"] { border-color: var(--ok); background: transparent; color: var(--ok); }
+.chip[data-chip="delegation-done"] { border-color: var(--rule); background: transparent; color: var(--muted); }
+.chip[data-chip="delegation-lost"] { border-color: var(--danger); background: var(--danger-soft); color: var(--danger); }
+.agent-activity { display: block; font-size: 12px; color: var(--muted); }

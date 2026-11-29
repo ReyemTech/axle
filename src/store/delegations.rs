@@ -160,9 +160,20 @@ pub struct DelegationActivity<'a> {
 /// The harness's default subagent type, for a dispatch that named none.
 pub const DEFAULT_SUBAGENT_TYPE: &str = "general-purpose";
 
-/// Which delegations to list (both `None`: none).
+/// Which delegations to list: those matching every filter given (none given: none).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DelegationQuery {
     pub task: Option<TaskId>,
     pub session: Option<SessionId>,
+    pub agent: Option<AgentId>,
+    /// Only the newest this many (still returned oldest first).
+    pub newest: Option<u32>,
+}
+
+/// The last tool a session's hooks reported, and when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionTool {
+    pub session: SessionId,
+    pub tool: String,
+    pub at: OffsetDateTime,
 }

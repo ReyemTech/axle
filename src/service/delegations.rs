@@ -9,7 +9,8 @@ use crate::clock::Clock;
 use crate::domain::TaskId;
 use crate::service::identity::Resolved;
 use crate::store::{
-    DelegationActivity, DelegationDispatch, DelegationLaunch, Store, StoreError, TaskHint,
+    Delegation, DelegationActivity, DelegationDispatch, DelegationLaunch, DelegationQuery,
+    DelegationStatus, Store, StoreError, TaskHint,
 };
 
 /// Longest brief kept, in bytes (cut at a character boundary).
@@ -109,10 +110,13 @@ impl DelegationService {
     ) -> Result<(), StoreError> {
         let now = clock.now();
         let session = r.session.id;
-        if a.event == HookEvent::SessionStart
-            && matches!(a.source.as_deref(), Some("compact" | "resume"))
-        {
+        if a.event == HookEvent::SessionStart && resumed(a.source.as_deref()) {
             store.mark_delegations_lost(session, now).await?;
+        }
+        if matches!(a.event, HookEvent::PreToolUse | HookEvent::PostToolUse)
+            && let Some(tool) = label(a.tool_name.as_deref(), LABEL_MAX)
+        {
+            store.record_session_tool(session, &tool, now).await?;
         }
         let agent_tool = a
             .tool_name
@@ -179,6 +183,49 @@ impl DelegationService {
         }
         Ok(())
     }
+}
+
+/// Whether a SessionStart `source` means the session's subagents may have died with its
+/// context (a compaction or a resumed session): their open delegations become `lost`.
+pub fn resumed(source: Option<&str>) -> bool {
+    matches!(source, Some("compact" | "resume"))
+}
+
+/// At most this many delegations are listed per task in a resume block.
+pub const RESUME_DELEGATIONS: usize = 5;
+
+/// A held task's delegations for the resume block: the open ones first (`lost`, then
+/// `quiet`, then `active`), then finished ones, newest first within each, cut to
+/// `RESUME_DELEGATIONS`; and how many it has in all.
+pub async fn for_resume(
+    store: &dyn Store,
+    clock: &dyn Clock,
+    task: TaskId,
+) -> Result<(Vec<Delegation>, usize), StoreError> {
+    let mut all = store
+        .list_delegations(
+            &DelegationQuery {
+                task: Some(task),
+                ..DelegationQuery::default()
+            },
+            clock.now(),
+        )
+        .await?;
+    let total = all.len();
+    let rank = |s: DelegationStatus| match s {
+        DelegationStatus::Lost => 0,
+        DelegationStatus::Quiet => 1,
+        DelegationStatus::Active => 2,
+        DelegationStatus::Done => 3,
+    };
+    all.sort_by(|a, b| {
+        rank(a.status)
+            .cmp(&rank(b.status))
+            .then_with(|| b.created_at.cmp(&a.created_at))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    all.truncate(RESUME_DELEGATIONS);
+    Ok((all, total))
 }
 
 /// A trimmed, non-empty value cut to `max` characters, with control characters removed.

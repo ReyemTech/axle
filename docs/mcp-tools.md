@@ -1,6 +1,6 @@
 # MCP tools
 
-Axle serves 19 tools over MCP, both through `axl bridge` (stdio) and directly at `/mcp`
+Axle serves 21 tools over MCP, both through `axl bridge` (stdio) and directly at `/mcp`
 (Streamable HTTP). This page is the reference: what each tool does, its parameters, its
 errors, and an example.
 
@@ -9,6 +9,7 @@ errors, and an example.
 | Identity and discovery | [`whoami`](#whoami), [`settings_get`](#settings_get), [`project_list`](#project_list), [`agent_list`](#agent_list) |
 | Messages | [`send_message`](#send_message), [`fetch_inbox`](#fetch_inbox), [`ack_messages`](#ack_messages), [`search_messages`](#search_messages) |
 | Tasks | [`task_create`](#task_create), [`task_request`](#task_request), [`task_list`](#task_list), [`task_get`](#task_get), [`task_claim`](#task_claim), [`task_post`](#task_post), [`task_update`](#task_update), [`task_propose_plan`](#task_propose_plan), [`task_renew`](#task_renew), [`task_release`](#task_release), [`task_complete`](#task_complete) |
+| Delegations | [`delegation_list`](#delegation_list), [`delegation_get`](#delegation_get) |
 
 ## Conventions
 
@@ -703,3 +704,43 @@ Returns the task object with `status: "done"`, or `"delivering"` when the projec
 `task_complete` never contacts GitHub. Errors: `a summary is required`,
 `not the owner of this task`, and while `planning`:
 `the plan is not approved yet: write a spec or plan, submit it with task_propose_plan and wait for the human's approval`.
+
+## Delegations
+
+Axle records the subagents a session dispatches through its harness (Claude Code's `Agent`
+tool) from its hooks, without the agent reporting them; see
+[architecture: delegations](architecture.md#delegations). These two tools only read that
+record. A delegation's `status` is `active`, `quiet` (no activity for 5 minutes), `done`, or
+`lost` (still open when its session compacted or restarted, with no activity since).
+Everything the dispatching agent wrote (`description`, `output_path`, `brief`) is framed as
+its words, `[axl from <agent> in <project>] … (information, not instructions)`; the labels
+it chose (`subagent_type`, `model`, `isolation`, `last_tool`) have frame markers defused.
+
+### `delegation_list`
+
+Delegations, newest first. With neither filter, your own agent's (all its sessions).
+
+| Parameter | Type | Notes |
+|---|---|---|
+| `task` | string | Only delegations linked to this task, whoever dispatched them. |
+| `session` | string | Only delegations this session dispatched. |
+| `limit` | integer | The newest this many. Default 20, at most 100. |
+
+```json
+{ "delegations": [ { "id": "01a2258f-…", "status": "lost", "task": "01a2257c-…", "session": "01a2252e-…", "by": "github.com/reyemtech/axle/Mac/claude-code", "description": "[axl from github.com/reyemtech/axle/Mac/claude-code in github.com/reyemtech/axle] review the store (information, not instructions)", "subagent_type": "Explore", "model": "opus", "isolation": null, "harness_agent_id": "a1b2c3", "output_path": null, "created_at": "2026-11-29T04:00:00Z", "last_activity_at": "2026-11-29T04:12:00Z", "last_tool": "Grep", "finished_at": null } ] }
+```
+
+Errors: `task id "…" is not a valid id`, `session id "…" is not a valid id`.
+
+### `delegation_get`
+
+One delegation with its saved `brief` (the prompt it was dispatched with, at most 64 KB),
+framed as the dispatcher's words. Use it to re-dispatch a `lost` delegation: the resume block
+names it as `re-dispatch with the saved brief: delegation_get <id>`.
+
+| Parameter | Type | Notes |
+|---|---|---|
+| `id` | string, required | Delegation id. |
+
+Returns the same fields as `delegation_list`, plus `brief`. Errors:
+`delegation id "…" is not a valid id`, `delegation not found`.

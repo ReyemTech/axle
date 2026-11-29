@@ -139,6 +139,7 @@ impl Env {
                 &DelegationQuery {
                     session: Some(by.session.id),
                     task: None,
+                    ..DelegationQuery::default()
                 },
                 self.clock.now(),
             )
@@ -219,6 +220,7 @@ store_matrix!(
                 &DelegationQuery {
                     task: Some(t.id),
                     session: None,
+                    ..DelegationQuery::default()
                 },
                 env.clock.now(),
             )
@@ -689,5 +691,102 @@ store_matrix!(
         let two = rows.iter().find(|d| d.id == second.id).unwrap();
         assert_eq!(two.harness_agent_id.as_deref(), Some("ag-2"));
         assert_eq!(two.status, DelegationStatus::Done);
+    }
+);
+
+store_matrix!(
+    reads_by_agent_newest_and_id_and_session_tools,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac").await;
+        let b = env.session("linux").await;
+        let mut mine = Vec::new();
+        for n in 0..4 {
+            env.clock.advance(Duration::seconds(1));
+            mine.push(
+                env.dispatch(&a, Some(&format!("c{n}")), "x", None, None)
+                    .await,
+            );
+        }
+        let theirs = env.dispatch(&b, Some("c0"), "x", None, None).await;
+        let list = |q: DelegationQuery| {
+            let env = &env;
+            async move {
+                env.store
+                    .list_delegations(&q, env.clock.now())
+                    .await
+                    .unwrap()
+            }
+        };
+        let ids = |rows: Vec<Delegation>| rows.into_iter().map(|d| d.id).collect::<Vec<_>>();
+        let by_agent = list(DelegationQuery {
+            agent: Some(a.agent.id),
+            ..DelegationQuery::default()
+        })
+        .await;
+        assert_eq!(ids(by_agent), mine.iter().map(|d| d.id).collect::<Vec<_>>());
+        // The newest two, still oldest first.
+        let newest = list(DelegationQuery {
+            agent: Some(a.agent.id),
+            newest: Some(2),
+            ..DelegationQuery::default()
+        })
+        .await;
+        assert_eq!(ids(newest), vec![mine[2].id, mine[3].id]);
+        // Filters combine.
+        let none = list(DelegationQuery {
+            agent: Some(a.agent.id),
+            session: Some(b.session.id),
+            ..DelegationQuery::default()
+        })
+        .await;
+        assert!(none.is_empty());
+
+        let got = env
+            .store
+            .get_delegation(theirs.id, env.clock.now())
+            .await
+            .unwrap();
+        assert_eq!(got, Some(theirs.clone()));
+        let missing = env
+            .store
+            .get_delegation(axle::domain::DelegationId::new(), env.clock.now())
+            .await
+            .unwrap();
+        assert_eq!(missing, None);
+        // Read later: the status is computed for the read's time.
+        env.clock.advance(Duration::minutes(10));
+        let later = env
+            .store
+            .get_delegation(theirs.id, env.clock.now())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(later.status, DelegationStatus::Quiet);
+
+        // The last tool per session: replaced by a newer report, never by an older one.
+        let t1 = env.clock.now();
+        env.store
+            .record_session_tool(a.session.id, "Bash", t1)
+            .await
+            .unwrap();
+        env.store
+            .record_session_tool(a.session.id, "Edit", t1 + Duration::seconds(5))
+            .await
+            .unwrap();
+        env.store
+            .record_session_tool(a.session.id, "Read", t1 + Duration::seconds(1))
+            .await
+            .unwrap();
+        let tools = env
+            .store
+            .session_tools(&[a.session.id, b.session.id])
+            .await
+            .unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].session, a.session.id);
+        assert_eq!(tools[0].tool, "Edit");
+        assert_eq!(tools[0].at, t1 + Duration::seconds(5));
+        assert!(env.store.session_tools(&[]).await.unwrap().is_empty());
     }
 );
