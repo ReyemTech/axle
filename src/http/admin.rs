@@ -408,7 +408,14 @@ async fn import(
                 source.manifest().axle_version,
                 counts.values().sum::<u64>()
             );
-            Json(json!({ "imported": counts })).into_response()
+            // `imported` was verified against the archive's manifest (by the reader) and against
+            // the tables' row counts (by the store), both before COMMIT.
+            Json(json!({
+                "imported": counts,
+                "manifest_counts": source.manifest().counts,
+                "verified": "before_commit",
+            }))
+            .into_response()
         }
         Ok(ImportOutcome::NotEmpty(blocking)) => (
             StatusCode::CONFLICT,

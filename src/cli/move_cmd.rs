@@ -519,7 +519,29 @@ pub async fn run_move(env: &mut MoveEnv<'_>, args: MoveArgs) -> Result<MoveRepor
         let body: Value = export.json().await.unwrap_or(Value::Null);
         return Err(server_error(&source.base, status, &body));
     }
-    let body = reqwest::Body::wrap_stream(export.bytes_stream());
+    // Pipe the export through untouched, keeping a copy of its first line (the manifest), so
+    // the counts the target reports can be checked against what the source said it sent.
+    let first_line = std::sync::Arc::new(std::sync::Mutex::new((Vec::<u8>::new(), false)));
+    let capture = first_line.clone();
+    let stream = futures_util::StreamExt::map(export.bytes_stream(), move |chunk| {
+        if let Ok(bytes) = &chunk {
+            let mut held = capture.lock().unwrap_or_else(|p| p.into_inner());
+            if !held.1 {
+                match bytes.iter().position(|b| *b == b'\n') {
+                    Some(i) => {
+                        held.0.extend_from_slice(&bytes[..i]);
+                        held.1 = true;
+                    }
+                    None if held.0.len() < crate::archive::MAX_LINE => {
+                        held.0.extend_from_slice(bytes)
+                    }
+                    None => held.1 = true,
+                }
+            }
+        }
+        chunk
+    });
+    let body = reqwest::Body::wrap_stream(stream);
     let import = target
         .send(
             target.authed(
@@ -548,26 +570,47 @@ pub async fn run_move(env: &mut MoveEnv<'_>, args: MoveArgs) -> Result<MoveRepor
         .and_then(|v| serde_json::from_value(v).ok())
         .ok_or_else(|| ClientError::Server("the import reply carried no counts".into()))?;
 
-    // ---- 3. verify
-    let after = target.info().await?;
+    // ---- 3. verify: the target checked its counts before COMMIT and returned them; they
+    // must equal the source's manifest. The live target is not re-counted: its background
+    // work (the wake ticker) may already have written rows of its own.
+    let manifest = {
+        let held = first_line.lock().unwrap_or_else(|p| p.into_inner());
+        match serde_json::from_slice::<crate::archive::Line>(&held.0) {
+            Ok(crate::archive::Line::Manifest(m)) => m,
+            _ => {
+                return Err(ClientError::Server(
+                    "the import committed, but the source's archive manifest could not be read                      to check it; compare the servers' counts by hand"
+                        .into(),
+                ));
+            }
+        }
+    };
     let mut mismatches = Vec::new();
-    for (table, n) in &imported {
-        let before = target_info.counts.get(table).copied().unwrap_or(0);
-        let now = after.counts.get(table).copied().unwrap_or(0);
-        if now != before + n {
-            mismatches.push(format!("{table}: imported {n}, the target holds {now}"));
+    for table in manifest.counts.keys().chain(imported.keys()) {
+        let sent = manifest.counts.get(table).copied().unwrap_or(0);
+        let got = imported.get(table).copied().unwrap_or(0);
+        if sent != got
+            && !mismatches
+                .iter()
+                .any(|m: &String| m.starts_with(&format!("{table}:")))
+        {
+            mismatches.push(format!(
+                "{table}: the source sent {sent}, the target imported {got}"
+            ));
         }
     }
     if !mismatches.is_empty() {
         return Err(ClientError::Server(format!(
-            "the target's counts do not match what it imported ({}); the source is untouched",
+            "the target's verified counts do not match the source's manifest ({}); the source \
+             is untouched",
             mismatches.join("; ")
         )));
     }
     let moved: u64 = imported.values().sum();
     let _ = writeln!(
         env.out,
-        "Copied {moved} records; the target's counts match, table by table ({}).",
+        "Copied {moved} records; the target verified its counts before committing, and \
+         they match the source's, table by table ({}).",
         counts_line(&imported)
     );
     if let Ok(now) = source.info().await {

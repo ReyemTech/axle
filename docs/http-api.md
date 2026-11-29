@@ -93,7 +93,7 @@ are `Cache-Control: no-store`.
 | `POST /v1/admin/grant/poll` `{"device_code"}` | `{"grant":"axlo_…"}` once the owner approved at `verify_url` (handed out once, valid one hour); otherwise 400 `authorization_pending`, `denied` or `expired`. |
 | `GET /v1/admin/info` | `axle_version`, `format_version`, `backend`, `migrations`, `counts` per table, `empty`, and `blocking` (the tables that make it not empty). |
 | `GET /v1/admin/export` | The whole server as `application/x-ndjson`, streamed from one snapshot. |
-| `POST /v1/admin/import` | Loads an export into an empty server in one transaction: 200 `{"imported":{table: n}}`; 409 `not_empty`, `version_mismatch` or `conflict` (a row clashes on a key; the table and key are named); 400 `invalid_archive` (malformed or truncated). On any error nothing is written. |
+| `POST /v1/admin/import` | Loads an export into an empty server in one transaction: 200 `{"imported":{table: n},"manifest_counts":{table: n},"verified":"before_commit"}` (the counts are checked in the transaction, before it commits); 409 `not_empty`, `version_mismatch` or `conflict` (a row clashes on a key; the table and key are named); 400 `invalid_archive` (malformed or truncated). On any error nothing is written. |
 
 The archive is newline-delimited JSON: a `manifest` line (format version, Axle version,
 migration versions, record counts, `created_at`, the source's highest outbox seq,

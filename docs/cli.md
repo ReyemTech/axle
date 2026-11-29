@@ -214,7 +214,8 @@ What it does, in order:
    which runs in one transaction: either every record arrives with its id, timestamps and
    history, or nothing does. A record that clashes with one already on the target stops the
    whole import.
-3. **Verifies the counts**, table by table.
+3. **Verifies the counts**, table by table: the target checks them before it commits and
+   reports them, and `axl move` compares them with what the source sent.
 4. **Asks "Point this machine at the new server?"** and, on yes, does what
    `axl install --server URL --force` does. This machine's token moved with the data, so it
    keeps working without signing in again. If the source was this machine's local service,

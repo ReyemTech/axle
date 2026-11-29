@@ -13,7 +13,7 @@ use crate::store::archive::{
     ArchiveFault, ArchiveRow, ArchiveSchema, ArchiveSink, ArchiveSnapshot, ArchiveSource, Col,
     Deferred, Exported, ImportOutcome, ImportPlan, blocking_rows, check_order, exported_tables,
     field_bool, field_f64, field_i64, field_json, field_str, field_ts, field_uuid, insert_fault,
-    json_value, ts_text,
+    json_value, ts_text, verify_counts,
 };
 use crate::store::{StoreError, StoreResult};
 
@@ -222,8 +222,9 @@ impl PostgresStore {
     ) -> StoreResult<ImportOutcome> {
         let mut tx = self.pool.begin().await?;
         lock_for_import(&mut tx).await?;
+        let before = counts(&mut tx).await?;
         if plan.require_empty {
-            let blocking = blocking_rows(&counts(&mut tx).await?);
+            let blocking = blocking_rows(&before);
             if !blocking.is_empty() {
                 tx.rollback().await?;
                 return Ok(ImportOutcome::NotEmpty(blocking));
@@ -307,6 +308,10 @@ impl PostgresStore {
         .bind(plan.outbox_seq)
         .execute(&mut *tx)
         .await?;
+        // The counts are checked here, before COMMIT and under the import's locks, so what the
+        // caller is told was imported is exactly what committed; anything the target writes
+        // afterwards (its wake ticker, say) cannot make a finished move look failed.
+        verify_counts(&before, &inserted, &counts(&mut tx).await?)?;
         tx.commit().await.map_err(StoreError::from)?;
         Ok(ImportOutcome::Imported(inserted))
     }

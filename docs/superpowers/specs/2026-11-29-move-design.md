@@ -19,9 +19,14 @@ use `axl move --from local|<url> --to <url>|local --yes`.
    migration set, and accept the caller as the owner; the target is empty (defined below).
 2. **Copy.** The source's `GET /v1/admin/export` is piped chunk by chunk into the target's
    `POST /v1/admin/import`. The CLI holds no more than a chunk; nothing touches disk.
-3. **Verify.** The target's per-table counts must equal what it was holding before plus what
-   it reports imported. The CLI also says how many records the source gained during the copy
-   (they stay on the source).
+3. **Verify.** The target checks its counts inside the import transaction, before COMMIT
+   (every exported table holds what it held before plus the rows inserted, and the rows
+   match the manifest), and returns those verified per-table counts. The CLI keeps a copy of
+   the manifest line while it pipes the export and compares the manifest's counts with the
+   returned ones. It does not re-count the live target, whose background work (the wake
+   ticker expiring reservations, appending `wake_attempts`) may write as soon as the import
+   commits. The CLI also says how many records the source gained during the copy (they stay
+   on the source).
 4. **Repoint.** "Point this machine at the new server?" On yes the CLI writes the target URL
    to `~/.axl/config.toml` and then runs what `axl install --server <url> --force` runs. The
    machine's token moved with the data, so install's whoami succeeds and it only reconfigures
@@ -96,7 +101,10 @@ One transaction on both backends (SQLite `BEGIN IMMEDIATE`, Postgres `BEGIN`):
    highest outbox seq and the target's own); SQLite's AUTOINCREMENT counters follow explicit
    `seq` inserts by themselves, and `sqlite_sequence` for `outbox` is raised to the source's
    highest seq.
-6. Commit. Ids, timestamps (microsecond precision) and history are preserved exactly.
+6. Re-count every exported table in the transaction: each must hold its earlier rows plus
+   the rows inserted, or the import fails (`verify_counts`). Then commit. Ids, timestamps
+   (microsecond precision) and history are preserved exactly. The reply carries the verified
+   `imported` counts, the manifest's `manifest_counts` and `verified: "before_commit"`.
 
 Postgres identity columns are `GENERATED ALWAYS`, so their inserts use
 `OVERRIDING SYSTEM VALUE`. Every Postgres parameter carries an explicit cast
@@ -252,6 +260,11 @@ sessions and CSRF state (all in memory or configuration).
     two servers' data. A deadlock with a single-statement write that waits on a table the
     import already locked is possible only while something writes to a target that should be
     idle; Postgres aborts one side and nothing partial is committed.
+13. **Counts are verified before COMMIT, not after** (review P2 on #41): the server checks
+    them in the import's transaction and returns them; the CLI compares them with the
+    source's manifest and never re-counts the live target, so a target that writes rows of
+    its own right after the commit does not make a finished move look failed. Tested in
+    `tests/cli_move.rs::target_writes_after_commit_do_not_fail_the_move`.
 
 ## Left out
 

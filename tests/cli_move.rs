@@ -165,7 +165,7 @@ async fn moves_server_to_server_and_repoints_this_machine() {
     assert_eq!(report.repoint.as_deref(), Some(dst.url.as_str()));
     assert!(!report.stopped_source);
     assert!(text.contains("Token hashes move too"), "{text}");
-    assert!(text.contains("counts match"), "{text}");
+    assert!(text.contains("they match the source's"), "{text}");
     assert!(text.contains("untouched and kept as a rollback"), "{text}");
 
     // The target holds the data; the source still does too.
@@ -220,6 +220,73 @@ async fn moves_from_local_with_an_owner_grant_and_stops_it() {
     assert!(report.stopped_source);
     assert!(hooks.stopped.load(Ordering::SeqCst));
     assert_eq!(dst.state.store.list_projects().await.unwrap().len(), 1);
+}
+
+/// The target writes rows of its own as soon as the import commits (as its wake ticker
+/// does): the move still succeeds and reports what it moved, because the counts were
+/// verified before COMMIT, not re-counted on the live target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn target_writes_after_commit_do_not_fail_the_move() {
+    let (src, dst) = (server().await, server().await);
+    seed(&src.state).await;
+    let store = dst.state.store.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopping = stop.clone();
+    let ticker = tokio::spawn(async move {
+        let mut written = 0u32;
+        while !stopping.load(Ordering::SeqCst) {
+            let counts = store.archive_counts().await.unwrap();
+            if counts["projects"] > 0 {
+                written += 1;
+                store
+                    .upsert_project(
+                        &format!("github.com/acme/ticker-{written}"),
+                        "Ticker",
+                        datetime!(2026-11-27 9:00 UTC),
+                    )
+                    .await
+                    .unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        written
+    });
+    let home = home();
+    let hooks = Hooks {
+        secret_for: vec![Role::Source, Role::Target],
+        approver: None,
+        stopped: AtomicBool::new(false),
+    };
+    let mut out = Vec::new();
+    let result = {
+        let mut env = MoveEnv {
+            home: home.0.clone(),
+            interactive: false,
+            prompt: &NoPrompt,
+            out: &mut out,
+            hooks: &hooks,
+        };
+        run_move(&mut env, args(&src.url, &dst.url)).await
+    };
+    stop.store(true, Ordering::SeqCst);
+    let written = ticker.await.unwrap();
+    let report = result.unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out)));
+    assert_eq!(report.imported["projects"], 1);
+    assert_eq!(report.imported["tokens"], 1);
+    assert!(
+        written > 0,
+        "the ticker never wrote, so the test proves nothing"
+    );
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("Copied 2 records"), "{text}");
+    assert!(
+        text.contains("verified its counts before committing"),
+        "{text}"
+    );
+    assert_eq!(
+        dst.state.store.list_projects().await.unwrap().len() as u32,
+        1 + written
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

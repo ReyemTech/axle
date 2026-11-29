@@ -442,6 +442,30 @@ pub enum ArchiveFault {
     Invalid(String),
 }
 
+/// Inside an import's transaction, before COMMIT: every exported table must hold exactly the
+/// rows it held before plus the rows inserted. Otherwise the import fails and nothing commits.
+pub fn verify_counts(
+    before: &BTreeMap<String, u64>,
+    inserted: &BTreeMap<String, u64>,
+    after: &BTreeMap<String, u64>,
+) -> Result<(), ArchiveFault> {
+    let wrong: Vec<String> = after
+        .iter()
+        .filter_map(|(t, now)| {
+            let want = before.get(t).copied().unwrap_or(0) + inserted.get(t).copied().unwrap_or(0);
+            (*now != want).then(|| format!("{t}: expected {want}, found {now}"))
+        })
+        .collect();
+    if wrong.is_empty() {
+        Ok(())
+    } else {
+        Err(ArchiveFault::Invalid(format!(
+            "the count check before commit failed ({})",
+            wrong.join("; ")
+        )))
+    }
+}
+
 /// `col=value, …` of a row's key columns, for errors.
 pub fn key_text(spec: &Exported, row: &ArchiveRow) -> String {
     spec.key
