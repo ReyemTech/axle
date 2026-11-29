@@ -1811,3 +1811,135 @@ store_matrix_raw!(
         assert_eq!(moves(&real), moves(&preview));
     }
 );
+
+/// Overlapping aliases on two machines: on the target, machine A is `mac` and machine B is
+/// `macbook`; the source renamed A `mac → macbook` and B `macbook → desktop`. Afterwards A
+/// is `macbook` and B is `desktop`, whichever alias is settled first (`a_first` orders the
+/// source's alias rows, which are imported, and so settled, by token id): each machine's
+/// session is on a live agent of its own name, and the task that asked for `mac` asks for
+/// `macbook` and is claimable by A.
+async fn overlapping_aliases(dst: Arc<dyn Store>, raw: RawDb, a_first: bool) {
+    let (ta, tb) = (TTK, "01900000-0000-7000-8000-000000002202");
+    let (sa, sb) = if a_first { (STK, STK2) } else { (STK2, STK) };
+    let (ts_b, mac, macbook) = (
+        "01900000-0000-7000-8000-000000002302",
+        TA,
+        "01900000-0000-7000-8000-000000002103",
+    );
+    seed(
+        &raw,
+        &[
+            project(TP, "github.com/acme/web", 0),
+            token(ta, "A", "hash-a"),
+            token(tb, "B", "hash-b"),
+            agent(mac, Some(TP), "mac", "claude-code"),
+            agent(macbook, Some(TP), "macbook", "claude-code"),
+            session(TS, mac, ta),
+            session(ts_b, macbook, tb),
+            task(SK2, TP, "[]"),
+            format!("UPDATE tasks SET eligible_host = 'mac' WHERE id = '{SK2}'"),
+        ],
+    )
+    .await;
+    let archive = archive_of(&[
+        token(sa, "A", "hash-a"),
+        token(sb, "B", "hash-b"),
+        host_alias(sa, "mac", "macbook"),
+        host_alias(sb, "macbook", "desktop"),
+    ])
+    .await;
+    let order: Vec<String> = archive
+        .rows
+        .iter()
+        .filter(|(t, _)| t == "host_aliases")
+        .map(|(_, r)| s(r, "host").unwrap().to_string())
+        .collect();
+    let want: Vec<&str> = if a_first {
+        vec!["mac", "macbook"]
+    } else {
+        vec!["macbook", "mac"]
+    };
+    assert_eq!(
+        order, want,
+        "the case settles the aliases in the order it means to"
+    );
+    merge(&*dst, &archive).await;
+
+    let agent_of = |session: &'static str| {
+        let dst = dst.clone();
+        async move {
+            let id = s(&row(&*dst, "sessions", "id", session).await, "agent_id")
+                .unwrap()
+                .to_string();
+            row(&*dst, "agents", "id", &id).await
+        }
+    };
+    let a = agent_of(TS).await;
+    let b = agent_of(ts_b).await;
+    assert_eq!(s(&a, "host"), Some("macbook"), "A: {a:?}");
+    assert_eq!(a["merged_into"], Value::Null, "A is on a live agent: {a:?}");
+    assert_eq!(s(&b, "host"), Some("desktop"), "B: {b:?}");
+    assert_eq!(b["merged_into"], Value::Null, "B is on a live agent: {b:?}");
+    // Each machine's bridge, sending its old name, resolves to that agent.
+    for (token, host, session, agent) in [(ta, "mac", TS, &a), (tb, "macbook", ts_b, &b)] {
+        let me = resolve_as(
+            &*dst,
+            token,
+            host,
+            "github.com/acme/web",
+            session_id(session),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{host}: {e}"));
+        assert_eq!(Some(me.agent.id.to_string().as_str()), s(agent, "id"));
+    }
+    // The task that asked for A's old name asks for its new one, and A can claim it.
+    assert_eq!(
+        s(&row(&*dst, "tasks", "id", SK2).await, "eligible_host"),
+        Some("macbook")
+    );
+    let me = resolve_as(
+        &*dst,
+        ta,
+        "mac",
+        "github.com/acme/web",
+        axle::domain::SessionId::new(),
+    )
+    .await
+    .unwrap();
+    let attempt = dst
+        .claim_task(
+            axle::domain::TaskId::from(uuid::Uuid::parse_str(SK2).unwrap()),
+            &axle::store::ClaimRequest {
+                claimant: axle::store::Claimant {
+                    agent: me.agent.id,
+                    session: me.session.id,
+                    token: axle::domain::TokenId::from(uuid::Uuid::parse_str(ta).unwrap()),
+                    project: me.project.as_ref().map(|p| p.id),
+                    harness: me.agent.harness.clone(),
+                    host: me.agent.host.clone(),
+                },
+                now: NOW,
+                live_since: NOW - time::Duration::minutes(5),
+                default_ttl: time::Duration::minutes(15),
+                event_id: uuid::Uuid::now_v7(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(attempt.claimed.is_some(), "{attempt:?}");
+}
+
+store_matrix_raw!(
+    overlapping_aliases_settle_the_same_with_a_first,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        overlapping_aliases(dst, raw, true).await;
+    }
+);
+
+store_matrix_raw!(
+    overlapping_aliases_settle_the_same_with_b_first,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        overlapping_aliases(dst, raw, false).await;
+    }
+);

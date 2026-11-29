@@ -127,6 +127,13 @@ by `rename_host` and the merge):
   that name (`rename_agent` with `shared`); the rest stay. Reported as `split: the sessions
   of k of its n tokens → new`.
 
+**Order-independent** (review round 1 on #55). Every token group's destination is planned
+before anything moves, from the aliases (which settling never changes) and the sessions as
+imported. An agent that any group moves to is never folded away: only the sessions leaving it
+move, so its row stays live. With overlapping aliases (machine A `mac → macbook`, machine B
+`macbook → desktop`), A ends on a live `macbook` and B on `desktop` whichever is settled
+first, and a task that asked for `mac` asks for `macbook`, the name A's bridge resolves to.
+
 Every move is in the dry run, which is the same import rolled back. Row changes a move makes
 (an agent created, cursors dropped, receipts materialised) are measured per table and
 reported in `added` and `removed`.

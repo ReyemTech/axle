@@ -422,6 +422,18 @@ pub struct AgentMove {
     pub shared: bool,
 }
 
+/// Where an agent's token groups go ([`Merger::settle_hosts`]).
+struct HostPlan {
+    agent: NewAgent,
+    /// Inserted by this merge (it may be renamed in place).
+    imported: bool,
+    /// Tokens that keep its name.
+    staying: usize,
+    total: usize,
+    /// New name → the tokens that give it.
+    moves: BTreeMap<String, Vec<String>>,
+}
+
 /// A source agent the merge inserted under its own id.
 struct NewAgent {
     id: String,
@@ -1122,10 +1134,66 @@ impl Merger {
                 ));
             }
         }
-        for (a, imported) in &todo {
-            self.settle_agent(db, a, *imported).await?;
+        // Every destination is decided before anything moves, from the aliases alone (which
+        // settling never changes) and each agent's sessions as imported: the outcome cannot
+        // depend on the order agents are settled in.
+        let mut plans = Vec::new();
+        for (a, imported) in todo {
+            if let Some(p) = Self::plan_agent(db, a, imported).await? {
+                plans.push(p);
+            }
+        }
+        // An agent some token group moves to keeps its row live: it is never folded away
+        // (only the sessions leaving it move), so no move lands on a row another move of this
+        // settle retired, and a host still named by an alias keeps a live agent.
+        let destinations: HashSet<(Option<String>, String, String)> = plans
+            .iter()
+            .flat_map(|p| {
+                p.moves.keys().map(|name| {
+                    (
+                        p.agent.project.clone(),
+                        name.clone(),
+                        p.agent.harness.clone(),
+                    )
+                })
+            })
+            .collect();
+        for p in &plans {
+            let key = (
+                p.agent.project.clone(),
+                p.agent.host.clone(),
+                p.agent.harness.clone(),
+            );
+            let whole = p.staying == 0 && p.moves.len() == 1 && !destinations.contains(&key);
+            self.settle_agent(db, p, whole).await?;
         }
         Ok(())
+    }
+
+    /// Where each of `a`'s token groups goes: the name its tokens give it (an alias, else its
+    /// own name). `None` when every token keeps its name.
+    async fn plan_agent(
+        db: &mut dyn MergeDb,
+        a: NewAgent,
+        imported: bool,
+    ) -> StoreResult<Option<HostPlan>> {
+        let tokens = db.agent_tokens(&a.id).await?;
+        let mut moves: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for t in &tokens {
+            let name = Self::alias_of(db, t, &a.host).await?;
+            moves.entry(name).or_default().push(t.clone());
+        }
+        let staying = moves.remove(&a.host).map_or(0, |v| v.len());
+        if moves.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(HostPlan {
+            agent: a,
+            imported,
+            staying,
+            total: tokens.len(),
+            moves,
+        }))
     }
 
     /// The name `token` gives an agent named `host`: its alias, else `host`.
@@ -1151,23 +1219,17 @@ impl Merger {
         }
     }
 
+    /// Carries out one agent's plan. `whole`: every token leaves for one name and no other
+    /// move lands on this agent, so the agent itself moves (renamed or folded); otherwise each
+    /// group's sessions and claims move and the agent stays.
     async fn settle_agent(
         &mut self,
         db: &mut dyn MergeDb,
-        a: &NewAgent,
-        imported: bool,
+        p: &HostPlan,
+        whole: bool,
     ) -> StoreResult<()> {
-        let tokens = db.agent_tokens(&a.id).await?;
-        // name → tokens giving it
-        let mut names: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for t in &tokens {
-            let name = Self::alias_of(db, t, &a.host).await?;
-            names.entry(name).or_default().push(t.clone());
-        }
-        let staying = names.remove(&a.host).unwrap_or_default();
-        if names.is_empty() {
-            return Ok(());
-        }
+        let (a, imported, total) = (&p.agent, p.imported, p.total);
+        let names = p.moves.clone();
         let mut old = ArchiveRow::new();
         old.insert(
             "project_id".into(),
@@ -1176,7 +1238,6 @@ impl Merger {
         old.insert("host".into(), Value::String(a.host.clone()));
         old.insert("harness".into(), Value::String(a.harness.clone()));
         let key = self.agent_text(&old);
-        let whole = staying.is_empty() && names.len() == 1;
         if whole && imported {
             let name = names.keys().next().cloned().unwrap_or_default();
             let mut agent = old.clone();
@@ -1214,7 +1275,6 @@ impl Merger {
             db.retarget_eligible_host(&a.host, &name).await?;
             return Ok(());
         }
-        let total = tokens.len();
         for (name, group) in names {
             let m = AgentMove {
                 from: a.id.clone(),
