@@ -188,6 +188,14 @@
             "name": { "type": "string" },
             "key": { "type": "string", "minLength": 1 }
           }
+        },
+        "mergeTokenSecret": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": { "type": "string" },
+            "key": { "type": "string", "minLength": 1 }
+          }
         }
       }
     },
