@@ -174,6 +174,12 @@ pub const TABLES: &[TableSpec] = &[
         "task_id" => Uuid, "host" => Text, "path" => Text, "branch" => Text,
         "explicit" => Bool, "pin_session" => Uuid, "updated_at" => Ts,
     ]),
+    // Declared file reservations; whether one is live is read from its task at query time.
+    export!("file_reservations", key: ["task_id", "source", "glob"],
+        order: "task_id, source, glob", deferred: [], identity: None, columns: [
+        "task_id" => Uuid, "source" => Text, "glob" => Text, "agent_id" => Uuid,
+        "declared_at" => Ts,
+    ]),
     // A delegation that was running on the source cannot be alive on the target: see
     // `adjust_on_import`.
     export!("delegations", key: ["id"], order: "created_at, id", deferred: [], identity: None,

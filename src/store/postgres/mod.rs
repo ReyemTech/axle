@@ -19,6 +19,7 @@ use super::{
     StoreResult, StoredUsage, TaskFilter, TaskInsert, TransitionRequest, Transitioned, UnblockRule,
     UsageBatch, UsageFilter, UsageGroup, UsageRow, UsageWritten, WorkspaceWrite,
 };
+use super::{LiveReservation, PathsDeclaration, PathsDeclared};
 use crate::domain::{
     Actor, Adoption, Agent, AgentId, DeliverySignal, Enrollment, EnrollmentId, GithubHealth,
     HealthState, Importance, InboxItem, Message, MessageId, Project, ProjectDelivery, ProjectId,
@@ -42,6 +43,7 @@ mod hosts;
 mod links;
 mod messages;
 mod projects;
+mod reservations;
 mod settings;
 mod tasks;
 mod usage;
@@ -692,6 +694,18 @@ impl Store for PostgresStore {
 
     async fn task_workspace(&self, task: TaskId) -> StoreResult<Option<Workspace>> {
         PostgresStore::task_workspace(self, task).await
+    }
+
+    async fn declare_paths(&self, d: &PathsDeclaration<'_>) -> StoreResult<Option<PathsDeclared>> {
+        PostgresStore::declare_paths(self, d).await
+    }
+
+    async fn live_reservations(
+        &self,
+        project: Option<ProjectId>,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<LiveReservation>> {
+        PostgresStore::live_reservations(self, project, now).await
     }
 
     async fn record_delegation(

@@ -127,6 +127,7 @@ async fn merge_project(
             // resolve through `agents.merged_into` (labels, the survivor's inbox).
             "UPDATE sessions SET agent_id = $2 WHERE agent_id = $1",
             "UPDATE delegations SET agent_id = $2 WHERE agent_id = $1",
+            "UPDATE file_reservations SET agent_id = $2 WHERE agent_id = $1",
             "UPDATE tasks SET owner_agent_id = $2 WHERE owner_agent_id = $1",
             "UPDATE tasks SET created_by_agent_id = $2 WHERE created_by_agent_id = $1",
         ] {

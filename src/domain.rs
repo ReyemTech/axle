@@ -1123,6 +1123,9 @@ pub enum TaskEventKind {
     /// The human merged the linked PR from the task page (payload: `number`, `head_sha`,
     /// `method` and the merge commit `sha`); the poller then records the Merged stage.
     MergedFromUi,
+    /// The holder declared the paths the task touches (payload: `paths`, `added`,
+    /// `removed`; the note lists the set). Advisory file reservations.
+    PathsDeclared,
 }
 
 text_enum!(TaskEventKind {
@@ -1167,6 +1170,7 @@ text_enum!(TaskEventKind {
     RequestDeclined => "request_declined",
     Workspace => "workspace",
     MergedFromUi => "merged_from_ui",
+    PathsDeclared => "paths_declared",
 });
 
 /// Where a task's work lives: the host, the absolute path (repo checkout or worktree root)
