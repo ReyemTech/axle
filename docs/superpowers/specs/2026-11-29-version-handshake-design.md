@@ -36,17 +36,20 @@ changes). Possibly offer to run brew upgrade or whatever."
    their protocol, which is the case `MIN_CLIENT` exists for anyway.
 5. **No allowlist to update.** There is no CORS layer and the Helm chart sets no header
    rules; `X-Axl-*` headers pass through unchanged. `docs/http-api.md` lists them.
-6. **Interactive CLI notice.** Before `login`, `install`, `uninstall`, `logout`,
-   `host rename` and `move`, the CLI probes `GET /healthz` on the server it is about to use
-   (the explicit URL for `login` / `install --server`, else the configured one; `move`
-   checks both its resolved source and target, local service included, once it has reached
-   them) with a 2 s timeout, and reads the two headers. `axl status` is a
+6. **Interactive CLI notice, from the server the command talks to.** There is no up-front
+   probe in `main`: which server a command uses is only known once it has resolved its
+   mode (`install --local` uses the local service; `host rename` reads only
+   `~/.axl/config.toml`; `logout` / `uninstall` without `--revoke` use none). Instead the
+   CLI's HTTP clients (`client::Api`, `cli/host.rs`) read the two headers on every reply
+   and print the notice once per process (`version::notice_once`). The server's 426 is the
+   block. `axl move` additionally checks its resolved source and target
+   (`upgrade::preflight`) before any owner approval. A command that talks to no server is
+   never blocked, so an old client can always log out and uninstall. `axl status` is a
    diagnostic that must always print its report, so it does not fail up front: its existing
    `version` line uses the same comparison and carries the fix `axl upgrade`.
    - client older than the server, still compatible: one line on **stderr**, naming
      `axl upgrade`, and the command runs;
-   - client below `min_client`: the command fails before doing anything, naming
-     `axl upgrade`;
+   - client below `min_client`: the server's 426 fails the command, naming `axl upgrade`;
    - client newer than the server: one line on stderr suggesting the server be upgraded
      (for this machine's local service, `axl service restart`); never blocks;
    - no server, no headers, unparseable versions: silent.

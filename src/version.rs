@@ -204,6 +204,22 @@ pub fn too_old_text(client: &str, server_url: &str, min_client: &str) -> String 
     )
 }
 
+static NOTICED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Prints `notice` for this reply's version headers on stderr, at most once per process.
+/// Called where the CLI talks to a server, so the notice is always about the server the
+/// command actually uses. Never used by the bridge or the hooks.
+pub fn notice_once(server_url: &str, headers: &HeaderMap) {
+    let Some(server) = ServerVersions::from_headers(headers) else {
+        return;
+    };
+    if let Some(text) = notice(server_url, &server)
+        && !NOTICED.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        eprintln!("{text}");
+    }
+}
+
 /// The one-line notice for an interactive command, or `None` when there is nothing to say
 /// (same version, unknown versions). `TooOld` is not a notice: callers fail instead.
 pub fn notice(server_url: &str, server: &ServerVersions) -> Option<String> {

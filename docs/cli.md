@@ -170,14 +170,17 @@ service](#axl-service), that the service needs `axl service restart`.
 ### Version notices
 
 The server advertises its version and the oldest client version it accepts (see
-[HTTP API](http-api.md#versions)). Before `axl login`, `install`, `uninstall`, `logout`,
-`host rename` and `move`, `axl` asks the server it is about to use (`GET /healthz`, at most
-2 seconds; `move` asks both its source and its target, not the configured server) and:
+[HTTP API](http-api.md#versions)). `axl` reads those versions from the replies of the server
+a command actually talks to: the URL `axl login` or `axl install --server` is given, this
+machine's local service for `axl install --local`, the configured server for
+`logout --revoke`, `uninstall --revoke` and `host rename`, and both the source and the target
+of `axl move`. A command that talks to no server (`logout` or `uninstall` without
+`--revoke`) is never checked, so an old `axl` can always clean up.
 
 | The server | What `axl` does |
 |---|---|
-| runs a newer version that still accepts this `axl` | prints one line on stderr naming `axl upgrade`, then runs the command |
-| needs a newer client than this `axl` | fails before doing anything, naming `axl upgrade` |
+| runs a newer version that still accepts this `axl` | prints one line on stderr naming `axl upgrade` (once per command), and the command runs |
+| needs a newer client than this `axl` | answers 426, and the command fails naming `axl upgrade` (`axl move` checks before asking for the owner's approval) |
 | runs an older version | prints one line on stderr suggesting the server be upgraded (this machine's local service: `axl service restart`); never blocks |
 | does not answer, or sends no versions | says nothing |
 

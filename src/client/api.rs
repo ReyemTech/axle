@@ -16,6 +16,8 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 pub struct Api {
     base: String,
     client: reqwest::Client,
+    /// Print the version notice (`version::notice_once`) for this server's replies.
+    notices: bool,
 }
 
 #[derive(Deserialize)]
@@ -90,7 +92,14 @@ impl Api {
         Self {
             base: base.trim_end_matches('/').to_string(),
             client,
+            notices: true,
         }
+    }
+
+    /// No version notice: for `axl status`, which reports the versions in its own lines.
+    pub fn quiet(mut self) -> Self {
+        self.notices = false;
+        self
     }
 
     fn url(&self, path: &str) -> String {
@@ -123,6 +132,9 @@ impl Api {
                 "{} redirects to {to}; use that URL instead",
                 self.base
             )));
+        }
+        if self.notices {
+            crate::version::notice_once(&self.base, res.headers());
         }
         if res.status() == StatusCode::UPGRADE_REQUIRED {
             let body = body_json(res).await;

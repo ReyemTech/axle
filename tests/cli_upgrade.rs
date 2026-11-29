@@ -103,36 +103,143 @@ fn axl(home: &TempHome, server: &str, args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
-#[tokio::test]
-async fn interactive_commands_check_the_version_first() {
-    let home = TempHome::new();
-    let strict = fake(StatusCode::OK, Some(("999.0.0", "999.0.0"))).await;
-    let s = strict.clone();
-    let h = home.0.clone();
-    let out = tokio::task::spawn_blocking(move || axl(&TempHome(h), &s, &["logout"]))
-        .await
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "{stderr}");
-    assert!(stderr.contains("axl upgrade"), "{stderr}");
+/// Like the real server: every reply carries the version headers, and `/v1` and `/mcp`
+/// answer 426 when the client's `X-Axl-Client-Version` is below `min`. Everything else is
+/// `200 {}`.
+async fn server_like(version: &'static str, min: &'static str) -> String {
+    use axum::http::{HeaderMap, Uri};
+    let app = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap| async move {
+        let client = headers
+            .get("x-axl-client-version")
+            .and_then(|v| v.to_str().ok())
+            .and_then(axle::version::Version::parse);
+        let too_old = client.is_some_and(|c| c < axle::version::Version::parse(min).unwrap());
+        let api = uri.path().starts_with("/v1") || uri.path().starts_with("/mcp");
+        let mut res = if api && too_old {
+            axum::response::IntoResponse::into_response((
+                StatusCode::UPGRADE_REQUIRED,
+                axum::Json(json!({
+                    "error": "client_too_old",
+                    "detail": "run `axl upgrade`",
+                    "min_client": min,
+                })),
+            ))
+        } else {
+            axum::response::IntoResponse::into_response(axum::Json(json!({})))
+        };
+        let h = res.headers_mut();
+        h.insert("x-axl-server-version", version.parse().unwrap());
+        h.insert("x-axl-min-client", min.parse().unwrap());
+        res
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    url
+}
 
-    let newer = fake(StatusCode::OK, Some(("999.0.0", "0.0.1"))).await;
+/// Runs the binary with a temp `HOME` whose `~/.axl/config.toml` names `server` (some
+/// commands read only the file), with `~/.axl/token` when `token`, and `AXL_SERVER_URL` =
+/// `server`. Nothing ever reaches a real server on this machine.
+async fn run_axl(
+    server: &str,
+    token: bool,
+    args: &'static [&'static str],
+) -> (bool, String, String) {
     let home = TempHome::new();
-    let h = home.0.clone();
-    let out = tokio::task::spawn_blocking(move || axl(&TempHome(h), &newer, &["logout"]))
+    let dir = home.0.join(".axl");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        format!("server_url = \"{server}\"\nhost = \"m\"\n"),
+    )
+    .unwrap();
+    if token {
+        std::fs::write(dir.join("token"), "axl_tok\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.join("token"), std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+    }
+    let server = server.to_string();
+    let out = tokio::task::spawn_blocking(move || axl(&home, &server, args))
         .await
         .unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success(), "{stderr}");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn commands_that_never_talk_to_the_server_are_never_blocked() {
+    // The configured server needs a newer client, but these commands do not use it.
+    let strict = server_like("999.0.0", "999.0.0").await;
+    for args in [&["logout"][..], &["uninstall"][..]] {
+        let args: &'static [&'static str] = args;
+        let (ok, _out, err) = run_axl(&strict, true, args).await;
+        assert!(ok, "{args:?}: {err}");
+        assert!(!err.contains("axl upgrade"), "{args:?}: {err}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn install_local_checks_the_local_endpoint_not_the_configured_server() {
+    let strict = server_like("999.0.0", "999.0.0").await;
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port().to_string()
+    };
+    let port: &'static str = Box::leak(port.into_boxed_str());
+    let args: &'static [&'static str] =
+        Box::leak(vec!["install", "--local", "--port", port, "--dry-run"].into_boxed_slice());
+    let (_ok, _out, err) = run_axl(&strict, false, args).await;
+    assert!(!err.contains("axl upgrade"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn commands_check_the_server_they_talk_to() {
+    // Below the minimum: the server's 426 fails the command, naming axl upgrade.
+    let strict = server_like("999.0.0", "999.0.0").await;
+    let (ok, _out, err) = run_axl(&strict, true, &["logout", "--revoke"]).await;
+    assert!(!ok, "{err}");
+    assert!(err.contains("axl upgrade"), "logout --revoke: {err}");
+    let login: &'static [&'static str] = Box::leak(
+        vec![
+            "login",
+            Box::leak(strict.clone().into_boxed_str()),
+            "--code",
+            "AAAAA-BBBBB",
+            "--host",
+            "m",
+            "--yes",
+        ]
+        .into_boxed_slice(),
+    );
+    let (ok, _out, err) = run_axl("http://127.0.0.1:9", false, login).await;
+    assert!(!ok, "{err}");
+    assert!(err.contains("axl upgrade"), "login <url>: {err}");
+    let (ok, _out, err) = run_axl(
+        &strict,
+        true,
+        &["host", "rename", "newname", "--no-browser"],
+    )
+    .await;
+    assert!(!ok, "{err}");
+    assert!(err.contains("axl upgrade"), "host rename: {err}");
+
+    // Newer but compatible: one notice line on stderr, none on stdout, and the command runs.
+    let newer = server_like("999.0.0", "0.0.1").await;
+    let (ok, out, err) = run_axl(&newer, true, &["logout", "--revoke"]).await;
+    assert!(ok, "{err}");
     assert_eq!(
-        stderr.lines().filter(|l| l.contains("axl upgrade")).count(),
+        err.lines().filter(|l| l.contains("axl upgrade")).count(),
         1,
-        "{stderr}"
+        "{err}"
     );
     assert!(
-        !stdout.contains("axl upgrade"),
-        "the notice is on stderr: {stdout}"
+        !out.contains("axl upgrade"),
+        "the notice is on stderr: {out}"
     );
 }
 

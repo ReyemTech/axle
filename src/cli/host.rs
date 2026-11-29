@@ -95,6 +95,8 @@ async fn post(
         .send()
         .await
         .map_err(|e| ClientError::Http(format!("cannot reach {url}: {e}")))?;
+    let base = url.split("/v1/").next().unwrap_or(url);
+    crate::version::notice_once(base, res.headers());
     let status = res.status();
     let body = res.json().await.unwrap_or(Value::Null);
     Ok((status, body))

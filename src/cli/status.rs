@@ -171,7 +171,7 @@ async fn server_lines(
     service: Option<StatusLine>,
     service_stopped: bool,
 ) {
-    let api = Api::new(url);
+    let api = Api::new(url).quiet();
     let login = format!("axl login {url}");
     let local = is_local(url);
     let reachable = api.readyz().await;
@@ -325,6 +325,7 @@ async fn session_lines(lines: &mut Vec<StatusLine>, home: &Path, server: &str, t
             continue;
         }
         let state = Api::new(&info.server_url)
+            .quiet()
             .session_state(token, info.session_id)
             .await;
         let value = match state {

@@ -261,25 +261,6 @@ enum TokenCommand {
 
 type CliResult = Result<(), Box<dyn std::error::Error>>;
 
-impl Command {
-    /// For the interactive commands that talk to a server: `Some(url)` with the URL given on
-    /// the command line, if any, so `main` runs the version check against it (or against
-    /// the configured server) first. `status` shows the versions in its own report; `move`
-    /// checks its own source and target once it has resolved them (`run_move`).
-    fn version_checked(&self) -> Option<Option<&str>> {
-        match self {
-            Command::Login { url, url_flag, .. } => Some(url.as_deref().or(url_flag.as_deref())),
-            Command::Install { server, .. } => Some(server.as_deref()),
-            Command::Uninstall { .. }
-            | Command::Logout { .. }
-            | Command::Host {
-                command: HostCommand::Rename { .. },
-            } => Some(None),
-            _ => None,
-        }
-    }
-}
-
 /// The configured server URL (`AXL_SERVER_URL`, then `~/.axl/config.toml`, then localhost).
 fn configured_server() -> Result<String, Box<dyn std::error::Error>> {
     let home = home_dir()?;
@@ -289,20 +270,6 @@ fn configured_server() -> Result<String, Box<dyn std::error::Error>> {
         &axle::client::AxlDir::new(&home),
     );
     Ok(url)
-}
-
-/// The version check: fails when this axl is below the server's `min_client`, prints a
-/// one-line notice on stderr when the versions differ, and says nothing when the server
-/// cannot be asked.
-async fn version_check(explicit: Option<&str>) -> CliResult {
-    let url = match explicit {
-        Some(u) => u.trim().trim_end_matches('/').to_string(),
-        None => configured_server()?,
-    };
-    if let Some(notice) = axle::cli::upgrade::preflight(&url).await? {
-        eprintln!("{notice}");
-    }
-    Ok(())
 }
 
 #[tokio::main]
@@ -323,14 +290,7 @@ async fn main() -> ExitCode {
         }
         std::process::exit(0);
     }
-    let command = Cli::parse().command;
-    if let Some(explicit) = command.version_checked()
-        && let Err(e) = version_check(explicit).await
-    {
-        eprintln!("axl: {e}");
-        return ExitCode::FAILURE;
-    }
-    let result = match command {
+    let result = match Cli::parse().command {
         Command::Bridge { harness } => {
             axle::bridge::run(&harness, stop_signal()).await;
             // Exit now: a pending blocking read of stdin would otherwise hold up runtime
