@@ -94,18 +94,6 @@ where
     common::resume(outcome);
 }
 
-async fn with_one<F, Fut>(a: Kind, body: F)
-where
-    F: FnOnce(Arc<dyn Store>, RawDb) -> Fut,
-    Fut: Future<Output = ()> + Send + 'static,
-{
-    let x = open(a).await;
-    let outcome = common::catch_body(body(x.store.clone(), x.raw.clone())).await;
-    drop(x.store);
-    (x.cleanup)().await;
-    common::resume(outcome);
-}
-
 #[derive(Default)]
 struct VecSink {
     snapshot: Option<ArchiveSnapshot>,
@@ -704,29 +692,6 @@ async fn round_trip(src: Arc<dyn Store>, src_raw: RawDb, dst: Arc<dyn Store>, ds
     assert_eq!(dst_raw.count("SELECT COUNT(*) FROM outbox").await, 1);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn round_trip_sqlite_to_sqlite() {
-    with_two(Kind::Sqlite, Kind::Sqlite, round_trip).await;
-}
-
-#[cfg(feature = "pg-tests")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn round_trip_postgres_to_postgres() {
-    with_two(Kind::Postgres, Kind::Postgres, round_trip).await;
-}
-
-#[cfg(feature = "pg-tests")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn round_trip_sqlite_to_postgres() {
-    with_two(Kind::Sqlite, Kind::Postgres, round_trip).await;
-}
-
-#[cfg(feature = "pg-tests")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn round_trip_postgres_to_sqlite() {
-    with_two(Kind::Postgres, Kind::Sqlite, round_trip).await;
-}
-
 // ---------------------------------------------------------------- refusals
 
 /// Counts in every exported table, for "nothing changed" checks.
@@ -852,39 +817,6 @@ async fn truncated_rolls_back(src: Arc<dyn Store>, src_raw: RawDb, dst: Arc<dyn 
     assert!(all_counts(&*dst).await.values().all(|n| *n == 0));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn refuses_non_empty_target_sqlite() {
-    with_two(Kind::Sqlite, Kind::Sqlite, refuses_non_empty).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn conflict_rolls_back_sqlite() {
-    with_two(Kind::Sqlite, Kind::Sqlite, conflict_rolls_back).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn truncated_rolls_back_sqlite() {
-    with_two(Kind::Sqlite, Kind::Sqlite, truncated_rolls_back).await;
-}
-
-#[cfg(feature = "pg-tests")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn refuses_non_empty_target_postgres() {
-    with_two(Kind::Sqlite, Kind::Postgres, refuses_non_empty).await;
-}
-
-#[cfg(feature = "pg-tests")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn conflict_rolls_back_postgres() {
-    with_two(Kind::Sqlite, Kind::Postgres, conflict_rolls_back).await;
-}
-
-#[cfg(feature = "pg-tests")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn truncated_rolls_back_postgres() {
-    with_two(Kind::Sqlite, Kind::Postgres, truncated_rolls_back).await;
-}
-
 // ---------------------------------------------------------------- races
 
 /// A one-project archive row with id and key of its own.
@@ -995,16 +927,112 @@ store_matrix!(
     }
 );
 
-/// An empty server exports a manifest whose counts are all zero, and imports into another.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn empty_round_trip() {
-    with_one(Kind::Sqlite, |store, _| async move {
-        let archive = export(&*store).await;
-        assert!(archive.rows.is_empty());
-        let snap = archive.snapshot.clone().unwrap();
-        assert!(snap.counts.values().all(|n| *n == 0));
-        let outcome = import(&*store, &archive, &plan(0)).await.unwrap();
-        assert!(matches!(outcome, ImportOutcome::Imported(_)));
-    })
-    .await;
+/// An empty server exports a manifest whose counts are all zero, and imports into another
+/// empty server with nothing written.
+async fn empty_round_trip(src: Arc<dyn Store>, _: RawDb, dst: Arc<dyn Store>, dst_raw: RawDb) {
+    let archive = export(&*src).await;
+    assert!(archive.rows.is_empty());
+    let snap = archive.snapshot.clone().unwrap();
+    assert!(snap.counts.values().all(|n| *n == 0));
+    assert_eq!(snap.outbox_seq, 0);
+    assert!(!snap.migrations.is_empty());
+    let outcome = import(&*dst, &archive, &plan(snap.outbox_seq))
+        .await
+        .unwrap();
+    assert_eq!(outcome, ImportOutcome::Imported(snap.counts.clone()));
+    assert!(all_counts(&*dst).await.values().all(|n| *n == 0));
+    // No counter was touched: the first new rows start at 1.
+    dst.insert_outbox(
+        "TaskChanged",
+        None,
+        &serde_json::json!({}),
+        datetime!(2026-11-27 10:00 UTC),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dst_raw.count("SELECT MAX(seq) FROM outbox").await, 1);
+    dst_raw
+        .execute(&format!(
+            "INSERT INTO messages (id, to_kind, body, importance, created_at, kind) VALUES \
+             ('01900000-0000-7000-8000-000000000f01', 'human', 'first', 'normal', {}, \
+             'message')",
+            ts(50)
+        ))
+        .await;
+    assert_eq!(dst_raw.count("SELECT MAX(seq) FROM messages").await, 1);
 }
+
+/// Runs a two-store test on every backend pair: SQLite to SQLite always; with `pg-tests`
+/// also Postgres to Postgres and both cross directions.
+macro_rules! pair_matrix {
+    ($module:ident, $body:ident) => {
+        mod $module {
+            use super::*;
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn sqlite_to_sqlite() {
+                with_two(Kind::Sqlite, Kind::Sqlite, super::$body).await;
+            }
+
+            #[cfg(feature = "pg-tests")]
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn postgres_to_postgres() {
+                with_two(Kind::Postgres, Kind::Postgres, super::$body).await;
+            }
+
+            #[cfg(feature = "pg-tests")]
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn sqlite_to_postgres() {
+                with_two(Kind::Sqlite, Kind::Postgres, super::$body).await;
+            }
+
+            #[cfg(feature = "pg-tests")]
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn postgres_to_sqlite() {
+                with_two(Kind::Postgres, Kind::Sqlite, super::$body).await;
+            }
+        }
+    };
+}
+
+pair_matrix!(round_trips, round_trip);
+pair_matrix!(non_empty_targets_refused, refuses_non_empty);
+pair_matrix!(conflicts_roll_back, conflict_rolls_back);
+pair_matrix!(truncation_rolls_back, truncated_rolls_back);
+pair_matrix!(empty_round_trips, empty_round_trip);
+
+// The outbox counter moves past the source's highest seq even when no row moves: SQLite
+// through `sqlite_sequence`, Postgres through `setval` on the serial sequence. A target
+// whose own outbox is further on keeps its own value.
+store_matrix_raw!(
+    outbox_counter_moves_past_source_seq,
+    |store: Arc<dyn Store>, raw: RawDb| async move {
+        let empty = export(&*store).await;
+        let outcome = import(&*store, &empty, &plan(41)).await.unwrap();
+        assert!(matches!(outcome, ImportOutcome::Imported(_)), "{outcome:?}");
+        store
+            .insert_outbox(
+                "TaskChanged",
+                None,
+                &serde_json::json!({}),
+                datetime!(2026-11-27 10:00 UTC),
+            )
+            .await
+            .unwrap();
+        assert_eq!(raw.count("SELECT MAX(seq) FROM outbox").await, 42);
+        // A lower source seq never moves the counter back (only tokens may be on a target,
+        // and the outbox is not counted, so this import is allowed).
+        let outcome = import(&*store, &empty, &plan(5)).await.unwrap();
+        assert!(matches!(outcome, ImportOutcome::Imported(_)), "{outcome:?}");
+        store
+            .insert_outbox(
+                "TaskChanged",
+                None,
+                &serde_json::json!({}),
+                datetime!(2026-11-27 10:01 UTC),
+            )
+            .await
+            .unwrap();
+        assert_eq!(raw.count("SELECT MAX(seq) FROM outbox").await, 43);
+    }
+);
