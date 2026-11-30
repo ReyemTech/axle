@@ -383,6 +383,14 @@ fn rewake_note(home: &Path, pid: u32, info: &SessionInfo, channel: WakeChannel) 
             r.host,
             r.reason.as_deref().unwrap_or("unknown")
         ),
+        WakeChannel::None
+            if !r.live_for(info.session_id, crate::bridge::session_file::now_unix()) =>
+        {
+            format!(
+                " (asyncRewake off in {}: the waiter expired; the next stop arms a new one)",
+                r.host
+            )
+        }
         _ => String::new(),
     }
 }

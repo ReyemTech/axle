@@ -246,6 +246,7 @@ pub async fn run(
             version: version.map(|v| v.to_string()),
             armed,
             reason,
+            expires_unix: None,
         };
         if session_file::read_json::<RewakeFile>(&marker).as_ref() != Some(&r) {
             let _ = session_file::write_private_json(&marker, &r);
@@ -276,55 +277,122 @@ pub async fn run(
         record(false, version, Some("the inbox socket is live".into()));
         return (0, None);
     }
-    record(true, version, None);
-    let poll = env("AXL_REWAKE_POLL_MS")
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .filter(|ms| *ms > 0)
-        .map_or(POLL, Duration::from_millis);
+    let ms = |key: &str| {
+        env(key)
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|ms| *ms > 0)
+            .map(Duration::from_millis)
+    };
+    let poll = ms("AXL_REWAKE_POLL_MS").unwrap_or(POLL);
+    let max_wait = ms("AXL_REWAKE_MAX_WAIT_MS").unwrap_or(MAX_WAIT);
+    // The armed record expires with this waiter, so a waiter that dies or times out
+    // without rewriting it never leaves the bridge advertising a channel nobody serves.
+    let expires = session_file::now_unix() + max_wait.as_secs() + EXPIRY_SLACK.as_secs();
+    let mut armed = RewakeFile {
+        session_id: info.session_id,
+        host: host.clone(),
+        version: version.map(|v| v.to_string()),
+        armed: true,
+        reason: None,
+        expires_unix: Some(expires),
+    };
+    let _ = session_file::write_private_json(&marker, &armed);
     let env_token = env("AXL_TOKEN");
-    wait(home, pid, &info, env_token.as_deref(), poll).await
+    let (code, text, timed_out) =
+        wait(home, pid, &info, env_token.as_deref(), poll, max_wait).await;
+    if timed_out && session_file::read_json::<RewakeFile>(&marker).as_ref() == Some(&armed) {
+        // Nothing serves this session until its next stop arms a new waiter.
+        armed.armed = false;
+        armed.expires_unix = None;
+        armed.reason = Some("the rewake waiter timed out; the next stop arms a new one".into());
+        let _ = session_file::write_private_json(&marker, &armed);
+    }
+    (code, text)
 }
 
-/// The waiter's loop, from its claim to its exit.
+/// How long past the waiter's own deadline its armed record stays valid.
+const EXPIRY_SLACK: Duration = Duration::from_secs(60);
+
+/// Whether this waiter's claim is still the session's newest.
+fn holds(claim_path: &Path, claim: &str) -> bool {
+    std::fs::read_to_string(claim_path).ok().as_deref() == Some(claim)
+}
+
+/// The waiter's loop, from its claim to its exit: the exit code, the stderr text, and
+/// whether it ran out of time while still holding its claim.
 async fn wait(
     home: &Path,
     pid: u32,
     info: &SessionInfo,
     env_token: Option<&str>,
     poll: Duration,
-) -> (i32, Option<String>) {
+    max_wait: Duration,
+) -> (i32, Option<String>, bool) {
     let claim_path = session_file::rewake_waiter_path(home, pid);
     let claim = format!("{} {}", uuid::Uuid::now_v7().simple(), std::process::id());
     if write_claim(&claim_path, &claim).is_err() {
-        return (0, None);
+        return (0, None, false);
     }
     let handoff = session_file::rewake_wake_path(home, pid);
     let file = session_file::path(home, pid);
     let rewoken_path = session_file::rewoken_path(&file);
     let started = std::time::Instant::now();
     let mut tick: u32 = 0;
+    let mut timed_out = false;
     let outcome = loop {
-        if std::fs::read_to_string(&claim_path).ok().as_deref() != Some(claim.as_str()) {
+        if !holds(&claim_path, &claim) {
             // A newer stop's waiter took over, or the bridge cleaned up.
             break (0, None);
         }
-        if !alive(pid) || started.elapsed() >= MAX_WAIT {
+        if !alive(pid) {
             break (0, None);
         }
-        let wake = session_file::take_handoff(&handoff, info.session_id).map(|w| w.text);
-        let check_mail = tick.is_multiple_of(MAIL_EVERY) || wake.is_some();
+        if started.elapsed() >= max_wait {
+            timed_out = true;
+            break (0, None);
+        }
+        let pending = session_file::read_json::<session_file::HandoffWake>(&handoff)
+            .is_some_and(|w| w.session_id == info.session_id);
+        let check_mail = tick.is_multiple_of(MAIL_EVERY) || pending;
         tick = tick.wrapping_add(1);
         let mut unread: Vec<Item> = Vec::new();
-        let mut rewoken = super::read_seen(&rewoken_path);
         if check_mail && let Some(items) = unread_mail(home, info, env_token).await {
+            // Read after the fetch, which can take seconds: another waiter may have
+            // recorded a wake meanwhile.
             let seen = super::read_seen(&session_file::seen_path(&file));
+            let rewoken = super::read_seen(&rewoken_path);
             unread = items
                 .into_iter()
                 .filter(|i| !seen.contains(&i.id) && !rewoken.contains(&i.id))
                 .collect();
         }
+        // A newer stop's waiter may have taken over during the fetch: it serves the
+        // session now, and this one must write and wake nothing.
+        if !holds(&claim_path, &claim) {
+            break (0, None);
+        }
+        let wake = if pending {
+            session_file::take_handoff(&handoff, info.session_id).map(|w| w.text)
+        } else {
+            None
+        };
         let refs: Vec<&Item> = unread.iter().collect();
         if let Some(text) = rewake_text(wake.as_deref(), &refs) {
+            if !holds(&claim_path, &claim) {
+                // Lost the claim at the last moment: give the handoff back for the newer
+                // waiter, record nothing and wake nothing.
+                if let Some(w) = wake
+                    && !handoff.exists()
+                {
+                    let back = session_file::HandoffWake {
+                        session_id: info.session_id,
+                        text: w,
+                    };
+                    let _ = session_file::write_private_json(&handoff, &back);
+                }
+                break (0, None);
+            }
+            let mut rewoken = super::read_seen(&rewoken_path);
             rewoken.extend(unread.iter().map(|i| i.id.clone()));
             let start = rewoken.len().saturating_sub(REWOKEN_KEEP);
             let _ = super::write_seen(&rewoken_path, &rewoken[start..]);
@@ -332,10 +400,11 @@ async fn wait(
         }
         tokio::time::sleep(poll).await;
     };
-    if std::fs::read_to_string(&claim_path).ok().as_deref() == Some(claim.as_str()) {
+    let held = holds(&claim_path, &claim);
+    if held {
         let _ = std::fs::remove_file(&claim_path);
     }
-    outcome
+    (outcome.0, outcome.1, timed_out && held)
 }
 
 /// The session's unread mail, or `None` when the server cannot say (the waiter just keeps
@@ -345,8 +414,8 @@ async fn unread_mail(
     info: &SessionInfo,
     env_token: Option<&str>,
 ) -> Option<Vec<Item>> {
-    let token = super::token(home, env_token).ok()?;
-    let client = super::client().ok()?;
+    let token = super::token(home, env_token, info).ok()?;
+    let client = super::client(info).ok()?;
     super::budget(super::fetch(&client, info, &token))
         .await
         .ok()?

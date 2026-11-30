@@ -244,7 +244,11 @@ transcript, or from `claude --version` when the session's process is `claude`.
 - The model sees the wake as a Stop hook error. Its first line says it is not one:
   `Not an error: Axle woke this idle session because something is waiting for it.`
 - Each stop starts a new waiter. An older waiter finds its claim in `<pid>.rewake.waiter`
-  replaced and exits 0, which wakes nothing.
+  replaced and exits 0, which wakes nothing. It checks its claim again after each inbox
+  fetch and just before it wakes, so a replaced waiter never wakes the session.
+- The armed record expires a minute after the waiter's 24-hour deadline. A waiter that
+  times out marks the record off, so the bridge falls back to `wake: none` until the next
+  stop arms a new one.
 - It is not started at session start: an SDK session waits for its SessionStart hooks to
   finish.
 - Messages it woke the session for are listed in `<pid>.rewoken`, so it does not wake again

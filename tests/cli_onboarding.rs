@@ -2287,7 +2287,7 @@ async fn status_names_the_sdk_rewake_channel_and_why_it_is_off() {
     home.write(&format!(".axl/sessions/{pid}.json"), &info);
     let rewake = |armed: bool, reason: Option<&str>| {
         serde_json::json!({"session_id": session, "host": "Conductor", "version": "2.1.329",
-            "armed": armed, "reason": reason})
+            "armed": armed, "reason": reason, "expires_unix": 4_102_444_800u64})
         .to_string()
     };
     let session_line = |report: &StatusReport| {

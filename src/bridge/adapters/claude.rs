@@ -245,14 +245,15 @@ impl ClaudeRewake {
         }
     }
 
-    /// Whether a rewake hook armed a waiter for this bridge's session. Fails closed: a
-    /// missing, unreadable or other session's file, or one that is not armed, is `false`.
+    /// Whether a rewake hook armed a waiter for this bridge's session that has not expired.
+    /// Fails closed: a missing, unreadable or other session's file, one that is not armed,
+    /// or one past (or without) its expiry is `false`.
     pub fn armed(&self) -> bool {
         session_file::read_json::<session_file::RewakeFile>(&session_file::rewake_path(
             &self.home,
             self.harness_pid,
         ))
-        .is_some_and(|r| r.session_id == self.session && r.armed)
+        .is_some_and(|r| r.live_for(self.session, session_file::now_unix()))
     }
 
     /// Writes the wake for the waiter and waits briefly for it to be taken. A running

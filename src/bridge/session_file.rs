@@ -351,6 +351,23 @@ pub struct RewakeFile {
     /// Why it is not armed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// When an armed record stops counting (Unix seconds): the waiter's own deadline plus a
+    /// minute. Each stop's waiter writes a new one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_unix: Option<u64>,
+}
+
+impl RewakeFile {
+    /// Whether a waiter serves `session` at `now_unix`: armed for it and not expired. An
+    /// armed record without an expiry does not count (fail closed).
+    pub fn live_for(&self, session: SessionId, now_unix: u64) -> bool {
+        self.session_id == session && self.armed && self.expires_unix.is_some_and(|e| e > now_unix)
+    }
+}
+
+/// The current time in Unix seconds.
+pub fn now_unix() -> u64 {
+    u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp()).unwrap_or(0)
 }
 
 /// What `<pid>.rewake.wake` holds: one wake's text for the bridge's session.

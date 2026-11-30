@@ -33,12 +33,20 @@ impl Drop for TempDir {
 
 /// A server whose unread inbox is `items`; every other request answers `{}`.
 async fn inbox_server(items: Arc<Mutex<Vec<Value>>>) -> String {
+    slow_inbox_server(items, Duration::ZERO).await
+}
+
+/// `inbox_server` whose inbox answers only after `delay`.
+async fn slow_inbox_server(items: Arc<Mutex<Vec<Value>>>, delay: Duration) -> String {
     let app = axum::Router::new()
         .route(
             "/v1/inbox/summary",
             axum::routing::get(move || {
                 let items = items.clone();
-                async move { axum::Json(Value::Array(items.lock().unwrap().clone())) }
+                async move {
+                    tokio::time::sleep(delay).await;
+                    axum::Json(Value::Array(items.lock().unwrap().clone()))
+                }
             }),
         )
         .fallback(|| async { axum::Json(json!({})) });
@@ -241,6 +249,79 @@ async fn rewake_with_nothing_pending_waits_until_a_newer_waiter_supersedes_it() 
         .await
         .unwrap_or_else(|_| panic!("a superseded waiter stands down"));
     assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (0, "", ""));
+}
+
+/// A waiter replaced while its inbox fetch is in flight writes and wakes nothing: only the
+/// newer waiter wakes the session, once.
+#[tokio::test]
+async fn a_waiter_superseded_mid_fetch_never_wakes() {
+    let home = TempDir::new();
+    let items = Arc::new(Mutex::new(vec![message("m1")]));
+    let server = slow_inbox_server(items, Duration::from_millis(1200)).await;
+    let file = write_session(&home.0, SessionId::new(), &server);
+    let t = transcript(&home.0, "2.1.329");
+    let older = spawn(&home.0, &["rewake"], &stop_payload(&t), SDK);
+    // The older waiter has claimed and is inside its first (slow) fetch.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let newer = spawn(&home.0, &["rewake"], &stop_payload(&t), SDK);
+    let (older, newer) = tokio::join!(
+        finish(older, Duration::from_secs(10)),
+        finish(newer, Duration::from_secs(10))
+    );
+    let (older, newer) = (
+        older.unwrap_or_else(|_| panic!("older exits")),
+        newer.unwrap_or_else(|_| panic!("newer exits")),
+    );
+    assert_eq!(
+        (older.code, older.stderr.as_str()),
+        (0, ""),
+        "the superseded waiter stays silent"
+    );
+    assert_eq!(newer.code, 2, "{}", newer.stderr);
+    assert!(newer.stderr.contains("Heads up"), "{}", newer.stderr);
+    let rewoken = std::fs::read_to_string(session_file::rewoken_path(&file)).unwrap();
+    assert_eq!(rewoken.lines().collect::<Vec<_>>(), ["m1"], "recorded once");
+}
+
+/// A waiter that runs out of time clears the armed record, so the bridge reports `none`
+/// instead of a channel nothing serves.
+#[tokio::test]
+async fn a_timed_out_waiter_disarms_the_bridge() {
+    use axle::bridge::adapters::claude::{
+        ClaudeAdapter, ClaudeRewake, ClaudeSocketAdapter, EnvSocket,
+    };
+    use axle::bridge::wake::WakeAdapter;
+    use axle::domain::WakeChannel;
+    let home = TempDir::new();
+    let server = inbox_server(Arc::new(Mutex::new(Vec::new()))).await;
+    let session = SessionId::new();
+    write_session(&home.0, session, &server);
+    let t = transcript(&home.0, "2.1.329");
+    let pid = std::process::id();
+    let adapter = ClaudeAdapter::new(
+        ClaudeSocketAdapter::new(home.0.clone(), pid, session, EnvSocket::none()),
+        ClaudeRewake::new(home.0.clone(), pid, session),
+    );
+    let envs = [SDK, &[("AXL_REWAKE_MAX_WAIT_MS", "1500")]].concat();
+    let child = spawn(&home.0, &["rewake"], &stop_payload(&t), &envs);
+    // While it waits, the bridge advertises the rewake.
+    let child = finish(child, Duration::from_millis(700))
+        .await
+        .err()
+        .unwrap();
+    assert!(ClaudeRewake::new(home.0.clone(), pid, session).armed());
+    assert!(adapter.check().await);
+    assert_eq!(adapter.channel(), WakeChannel::ClaudeMonitor);
+    let o = finish(child, Duration::from_secs(5))
+        .await
+        .unwrap_or_else(|_| panic!("the waiter times out"));
+    assert_eq!((o.code, o.stderr.as_str()), (0, ""));
+    let r = rewake_file(&home.0).unwrap();
+    assert!(!r.armed, "{r:?}");
+    assert!(r.reason.unwrap().contains("timed out"));
+    assert!(!ClaudeRewake::new(home.0.clone(), pid, session).armed());
+    assert!(!adapter.check().await);
+    assert_eq!(adapter.channel(), WakeChannel::None);
 }
 
 #[tokio::test]

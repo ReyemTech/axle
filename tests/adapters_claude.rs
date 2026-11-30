@@ -234,6 +234,10 @@ async fn select_adapter_picks_each_harness_channel() {
 }
 
 fn write_rewake(home: &Path, session: SessionId, armed: bool) {
+    write_rewake_until(home, session, armed, Some(session_file::now_unix() + 3600));
+}
+
+fn write_rewake_until(home: &Path, session: SessionId, armed: bool, expires: Option<u64>) {
     session_file::write_private_json(
         &session_file::rewake_path(home, PID),
         &RewakeFile {
@@ -242,9 +246,24 @@ fn write_rewake(home: &Path, session: SessionId, armed: bool) {
             version: Some("2.1.329".into()),
             armed,
             reason: None,
+            expires_unix: expires,
         },
     )
     .unwrap();
+}
+
+#[tokio::test]
+async fn an_expired_or_undated_armed_record_falls_back_to_none() {
+    let dir = Scratch::new();
+    let session = SessionId::new();
+    let a = claude(&dir.0, session);
+    write_rewake_until(&dir.0, session, true, Some(session_file::now_unix() - 1));
+    assert!(!ClaudeRewake::new(dir.0.clone(), PID, session).armed());
+    assert!(!a.check().await);
+    assert_eq!(a.channel(), WakeChannel::None);
+    write_rewake_until(&dir.0, session, true, None);
+    assert!(!a.check().await, "no expiry: fail closed");
+    assert_eq!(a.channel(), WakeChannel::None);
 }
 
 fn claude(home: &Path, session: SessionId) -> ClaudeAdapter {
