@@ -106,7 +106,7 @@
       {% else if n.need.key() == "review" %}
         <a class="button-like" href="{{ n.href }}">Review the work</a>
       {% else if n.need.key() == "review-cap" %}
-        {% if let Some(u) = n.pr_url %}<a class="button-like" href="{{ u }}" rel="noopener noreferrer">Open the PR</a>{% endif %}
+        {% if let Some(u) = n.pr_url %}<a class="button-like" href="{{ u }}" rel="noopener noreferrer" target="_blank">Open the PR</a>{% endif %}
         <a class="need-open" href="{{ n.href }}">Open the task</a>
         <span class="hint muted">Agents stop requesting reviews at the cap. Raise review.max_rounds in Settings to allow more.</span>
       {% else if n.need.key() == "stalled" %}{% if let Some(st) = n.stall %}

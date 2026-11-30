@@ -233,6 +233,7 @@ async fn card_pr_chip_and_short_id() {
     let a = html.select(&link).next().expect("PR chip");
     assert_eq!(a.text().collect::<String>(), "PR #12");
     assert_eq!(a.value().attr("rel"), Some("noopener noreferrer"));
+    assert_eq!(a.value().attr("target"), Some("_blank"));
     let ids = select_texts(&page, ".short-id");
     assert!(ids.iter().any(|t| t.starts_with("axl-")), "{ids:?}");
     assert_eq!(select_texts(&page, ".state .stage-word"), ["In PR"]);
