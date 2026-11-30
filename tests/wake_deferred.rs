@@ -805,3 +805,72 @@ store_matrix!(
         assert_eq!(s.pending_wakes(None).await.unwrap().len(), 1);
     }
 );
+
+/// The `WakeRequested` events for `session` so far, as `(task, steer_ok)`.
+fn steer_events(env: &mut Env, session: SessionId) -> Vec<(Option<TaskId>, bool)> {
+    let mut out = Vec::new();
+    while let Ok(e) = env.events.try_recv() {
+        if let Event::WakeRequested {
+            session: s,
+            task,
+            steer_ok,
+            ..
+        } = e
+            && s == session
+        {
+            out.push((task, steer_ok));
+        }
+    }
+    out
+}
+
+store_matrix!(
+    busy_codex_session_steers_human_mail_and_defers_peer_mail,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let owner = env.session_of(PA, "a").await;
+        let peer = env.session_of(PB, "b").await;
+        let task = env.task(PA, "fix the build", false).await;
+        env.claim(&owner, task.id).await;
+        // Live on Codex's app-server, in the middle of a turn.
+        env.store
+            .report_turn(
+                owner.session.id,
+                Some(TurnState::Idle),
+                Some(WakeChannel::CodexAppServer),
+                env.now() - Duration::seconds(10),
+            )
+            .await
+            .unwrap();
+        env.beat(&owner).await;
+        env.wake
+            .on_turn(owner.session.id, TurnState::Busy)
+            .await
+            .unwrap();
+        steer_events(&mut env, owner.session.id);
+
+        // Human mail steers the running turn, once, with nothing deferred.
+        env.human_post(task.id, "look at this now").await;
+        assert_eq!(
+            steer_events(&mut env, owner.session.id),
+            [(Some(task.id), true)]
+        );
+        assert!(env.pending(&owner).await.is_empty());
+
+        // Peer mail to the same busy session is deferred, not steered.
+        env.post(&peer, task.id, "a note from a peer").await;
+        assert!(steer_events(&mut env, owner.session.id).is_empty());
+        let pending = env.pending(&owner).await;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].trigger, WakeTrigger::PeerPost);
+
+        // Once the session is idle (and past the task's wake gap), the deferred wake fires.
+        env.clock.advance(Duration::minutes(6));
+        env.beat(&owner).await;
+        env.go_idle_and_tick(&owner).await;
+        let fired = steer_events(&mut env, owner.session.id);
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        assert!(!fired[0].1, "a deferred wake never steers");
+        assert!(env.pending(&owner).await.is_empty());
+    }
+);

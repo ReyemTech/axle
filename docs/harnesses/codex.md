@@ -66,8 +66,10 @@ app-server that serves the thread:
    The server sends such a wake to a session that reports `busy` only when its channel is
    `codex-app-server`. It is logged `sent` with the detail `steer`, and each session has at
    most one steer outstanding: it is cleared when the bridge reports back, or after
-   2 minutes. A busy session that cannot be steered gets no wake; its mail waits for the
-   idle path.
+   2 minutes. Any other wake for a busy session (peer mail, or a second steer while one is
+   outstanding) is deferred, and sent when the session goes idle (see deferred wakes). In
+   the bridge, wakes that may steer have their own lane, so one that is waiting for a turn
+   to end never holds up a steer behind it.
 
 There are two ways to the app-server.
 

@@ -1337,6 +1337,8 @@ impl WakeService {
             task: None,
             trigger,
             text: deferred_wake_text(&entries),
+            // Sent once the session is idle: nothing to steer.
+            steer_ok: false,
         })
         .await;
     }
