@@ -256,6 +256,27 @@ impl ClaudeRewake {
         .is_some_and(|r| r.live_for(self.session, session_file::now_unix()))
     }
 
+    /// Why this session's rewake is off, when the hook left a record for it: the reason it
+    /// failed closed (version, live socket, timed out), or that its waiter expired. `None`
+    /// with no record (a terminal session) or while it is armed.
+    pub fn off_reason(&self) -> Option<String> {
+        let r = session_file::read_json::<session_file::RewakeFile>(&session_file::rewake_path(
+            &self.home,
+            self.harness_pid,
+        ))
+        .filter(|r| r.session_id == self.session)?;
+        if r.live_for(self.session, session_file::now_unix()) {
+            return None;
+        }
+        Some(format!(
+            "asyncRewake off in {}: {}",
+            r.host,
+            r.reason
+                .as_deref()
+                .unwrap_or("the waiter expired; the next stop arms a new one")
+        ))
+    }
+
     /// Writes the wake for the waiter and waits briefly for it to be taken. A running
     /// waiter takes it within a second. When none does (the session is mid-turn, say), the
     /// wake is withdrawn before `held` is reported: the server treats `held` as this attempt
@@ -349,7 +370,31 @@ impl WakeAdapter for ClaudeAdapter {
             _ => PokeOutcome::Failed("no wake channel".into()),
         }
     }
+
+    /// While the rewake is the channel, resolves once its armed record is gone or expired
+    /// (the waiter timed out, or the session ended), so the listener drops `claude-monitor`
+    /// at once rather than at its next round. The socket keeps the default (never).
+    async fn closed(&self) {
+        if self.current() != WakeChannel::ClaudeMonitor {
+            return std::future::pending().await;
+        }
+        while self.rewake.armed() {
+            tokio::time::sleep(REWAKE_RECHECK).await;
+        }
+    }
+
+    /// Why an SDK-hosted session has no channel (logged once by the listener); `None` for a
+    /// terminal session, which has no rewake record.
+    fn reason(&self) -> Option<String> {
+        if self.current() != WakeChannel::None {
+            return None;
+        }
+        self.rewake.off_reason()
+    }
 }
+
+/// How often an open rewake channel checks that its waiter is still armed.
+const REWAKE_RECHECK: Duration = Duration::from_secs(5);
 
 #[cfg(test)]
 mod tests {

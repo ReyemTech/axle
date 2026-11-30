@@ -290,6 +290,57 @@ async fn sdk_rewake_is_the_channel_when_no_socket_answers() {
     assert_eq!(a.channel(), WakeChannel::ClaudeMonitor);
 }
 
+/// The listener's `closed` arm: an open rewake channel closes once its record stops being
+/// armed, so the bridge drops `claude-monitor` without waiting for its next round; the
+/// reason then says why.
+#[tokio::test]
+async fn an_open_rewake_channel_closes_when_the_waiter_is_disarmed() {
+    let dir = Scratch::new();
+    let session = SessionId::new();
+    let a = claude(&dir.0, session);
+    write_rewake(&dir.0, session, true);
+    assert!(a.check().await);
+    assert_eq!(a.reason(), None, "armed: no reason");
+    // Still armed: `closed` does not resolve.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), a.closed())
+            .await
+            .is_err()
+    );
+    // The waiter times out and marks the record off.
+    session_file::write_private_json(
+        &session_file::rewake_path(&dir.0, PID),
+        &RewakeFile {
+            session_id: session,
+            host: "T3 Code".into(),
+            version: Some("2.1.329".into()),
+            armed: false,
+            reason: Some("the rewake waiter timed out; the next stop arms a new one".into()),
+            expires_unix: None,
+        },
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), a.closed())
+        .await
+        .expect("closes once disarmed");
+    assert!(!a.check().await);
+    assert_eq!(a.channel(), WakeChannel::None);
+    assert_eq!(
+        a.reason().as_deref(),
+        Some(
+            "asyncRewake off in T3 Code: the rewake waiter timed out; the next stop arms a new one"
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_terminal_session_gives_no_rewake_reason() {
+    let dir = Scratch::new();
+    let a = claude(&dir.0, SessionId::new());
+    assert!(!a.check().await);
+    assert_eq!(a.reason(), None);
+}
+
 #[tokio::test]
 async fn the_socket_wins_over_an_armed_rewake() {
     let dir = Scratch::new();
