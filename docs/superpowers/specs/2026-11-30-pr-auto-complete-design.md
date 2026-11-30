@@ -37,6 +37,18 @@ links the PR. The completion runs through `Store::complete_task`, so delivery tr
 release, deploy) carries on as for any completion. The event's actor is the human/system
 actor, as for every other GitHub-driven move; the owner is kept as the record of who did it.
 
+### Merged PR (added by the owner, 2026-11-30)
+
+A task still `claimed` when its linked PR is merged into the default branch used to stay
+claimed: the stage read Merged, the board kept it in Claimed and showed it as stalled. Now,
+when the poller records the merge, a `claimed` **or `blocked`** task is completed the same way
+(into `delivering` at Merged, or `done` when Merged is the project's last stage), with the
+note "Auto-completed: PR merged". The review does not matter: a merge is the owner's decision.
+A blocked task completes too, because the merge resolves the work it was blocked on; its block
+detail is cleared by the completion as for any completion. `review`, `planning` and other
+statuses are left alone. A merge never triggers the reverse path (the reverse path needs an
+open PR before Merged). The same setting gates it.
+
 ### Reverse path
 
 If a later review on a **delivering** task, before merge, adds unresolved findings on the
@@ -64,7 +76,8 @@ completed itself.
 
 ## Setting
 
-`delivery.auto_complete_on_clean_pr`, a per-project bool, default **on**, defined in the
+`delivery.auto_complete` (renamed from the brief's `delivery.auto_complete_on_clean_pr` once
+it also covered merges; still one setting), a per-project bool, default **on**, defined in the
 settings registry like `delivery.allow_ui_merge`, listed on the Settings page and validated
 as a bool. Off: the poller neither completes nor reopens tasks in that project.
 

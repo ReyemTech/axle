@@ -11,7 +11,7 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, ETAG, HeaderMap, IF_NONE_MATCH, LIN
 use serde::de::DeserializeOwned;
 use time::OffsetDateTime;
 
-use super::api::MergeResult;
+use super::api::{GqlPull, GqlResponse, MergeResult, REVIEW_STATE_QUERY};
 use super::credentials::{GithubCredentials, TokenPurpose};
 use crate::clock::Clock;
 use crate::delivery::links::RepoRef;
@@ -282,6 +282,49 @@ impl GithubClient {
         })
     }
 
+    /// The review state of PR `number` (`REVIEW_STATE_QUERY`, one GraphQL `POST` with the
+    /// read token): head, author, reviews and their commits, the conversation and the review
+    /// threads. `None` when GitHub shows no such PR. GraphQL has its own rate budget, so its
+    /// rate headers are not read into `rate`; a failed status is classified as for a GET.
+    pub async fn pr_review_state(
+        &self,
+        repo: &RepoRef,
+        number: i64,
+    ) -> Result<Option<GqlPull>, GhError> {
+        if !plain_segment(&repo.owner) || !plain_segment(&repo.name) {
+            return Err(GhError::NotFound);
+        }
+        let token = self
+            .creds
+            .token_for(repo, TokenPurpose::Read)
+            .await
+            .map_err(|_| GhError::Credentials)?
+            .ok_or(GhError::NoToken)?;
+        let req = self
+            .http
+            .post(graphql_url(&self.api_url))
+            .header(ACCEPT, "application/vnd.github+json")
+            .header(USER_AGENT, "axle")
+            .header(AUTHORIZATION, format!("Bearer {}", token.expose()))
+            .json(&serde_json::json!({
+                "query": REVIEW_STATE_QUERY,
+                "variables": { "owner": repo.owner, "name": repo.name, "number": number },
+            }));
+        drop(token);
+        let resp = req.send().await.map_err(|_| GhError::Unreachable)?;
+        let now = self.clock.now();
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(classify(status, resp.headers(), now));
+        }
+        let bytes = resp.bytes().await.map_err(|_| GhError::Unreachable)?;
+        let body: GqlResponse = serde_json::from_slice(&bytes).map_err(|_| GhError::Decode)?;
+        Ok(body
+            .data
+            .and_then(|d| d.repository)
+            .and_then(|r| r.pull_request))
+    }
+
     /// Whether a merge token is configured for `repo` (it is not checked against GitHub until
     /// a merge is sent).
     pub async fn can_merge(&self, repo: &RepoRef) -> bool {
@@ -389,6 +432,16 @@ impl GithubClient {
     }
 }
 
+/// The GraphQL endpoint next to the REST base: `https://api.github.com/graphql`, and
+/// `https://<host>/api/graphql` for a GitHub Enterprise base ending in `/api/v3`.
+pub fn graphql_url(api_url: &str) -> String {
+    let base = api_url.trim_end_matches('/');
+    match base.strip_suffix("/api/v3") {
+        Some(host) => format!("{host}/api/graphql"),
+        None => format!("{base}/graphql"),
+    }
+}
+
 /// The `page` of the `rel="next"` link in a `Link` header. Only the number is kept: GitHub's
 /// links may name the repository by id, so the caller builds the next request from its own
 /// path.
@@ -488,6 +541,22 @@ mod tests {
             Some(datetime!(2026-12-31 0:00 UTC))
         );
         assert_eq!(expiry_time("soon"), None);
+    }
+
+    #[test]
+    fn graphql_next_to_rest() {
+        assert_eq!(
+            graphql_url("https://api.github.com"),
+            "https://api.github.com/graphql"
+        );
+        assert_eq!(
+            graphql_url("https://ghe.example.com/api/v3"),
+            "https://ghe.example.com/api/graphql"
+        );
+        assert_eq!(
+            graphql_url("http://127.0.0.1:9000/"),
+            "http://127.0.0.1:9000/graphql"
+        );
     }
 
     #[test]

@@ -1168,6 +1168,10 @@ pub enum TaskEventKind {
     /// (payload: `number`, `head_sha` (`null` once the PR is no longer open), `count`,
     /// `truncated`, `skipped`; the note says how many files). Advisory file reservations.
     PrPaths,
+    /// A `delivering` task went back to `claimed` for its owner: a review after its
+    /// completion left unresolved findings on the PR's head (payload: `number`, `head_sha`,
+    /// `threads`). Recorded by the GitHub poller (`delivery.auto_complete_on_clean_pr`).
+    Reopened,
 }
 
 text_enum!(TaskEventKind {
@@ -1215,6 +1219,7 @@ text_enum!(TaskEventKind {
     MergedFromUi => "merged_from_ui",
     PathsDeclared => "paths_declared",
     PrPaths => "pr_paths",
+    Reopened => "reopened",
 });
 
 /// Where a task's work lives: the host, the absolute path (repo checkout or worktree root)

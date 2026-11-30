@@ -2,8 +2,8 @@
 
 Spec: `docs/superpowers/specs/2026-11-30-pr-auto-complete-design.md`. Task `axl-fb5a9cfe`.
 
-1. **Setting.** `delivery.auto_complete_on_clean_pr` (bool, default true, per project,
-   enforced) in `src/settings.rs`, with `Effective::auto_complete_on_clean_pr()`. Update the
+1. **Setting.** `delivery.auto_complete` (bool, default true, per project,
+   enforced) in `src/settings.rs`, with `Effective::auto_complete()`. Update the
    key-count assertions (`src/settings.rs`, `tests/ui_settings.rs`, `tests/mcp_tools.rs`).
 2. **Event kind.** `TaskEventKind::Reopened` (`reopened`) in `src/domain.rs`.
 3. **Store tests.** `tests/store_auto_complete.rs` (`store_matrix!`): the system completion
@@ -19,5 +19,9 @@ Spec: `docs/superpowers/specs/2026-11-30-pr-auto-complete-design.md`. Task `axl-
    green, or delivering with moved cursors), run after the cycle's applies in `poller.rs`.
 7. **Poller tests** in `tests/github_poller.rs` with the stub: clean completes, stale SHA,
    unresolved thread, blocked, setting off, regress (back to claimed and woken), idempotence.
+7b. **Merged PR.** `DeliveryService::complete_on_merge`, called from `apply_pr` after the
+   Merged move (and for a task whose Merged stage was recorded earlier): a claimed or blocked
+   task completes. Tests in `tests/github_auto_complete.rs` (claimed, last stage, blocked,
+   setting off, never reopens).
 8. **Docs.** `docs/delivery.md` (new section), `docs/web-ui.md` (settings table),
    `docs/configuration.md` if it lists settings.

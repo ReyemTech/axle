@@ -241,12 +241,27 @@ impl DeliveryService {
             .max()
             .max(task.delivery_stage);
         let open = !matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled);
-        if into_default
-            && open
-            && from.is_none_or(|f| f < DeliveryStage::Merged)
-            && let Some(moved) = self.github_merge(&task, from, &s, pr).await?
-        {
-            return Ok(Some(moved));
+        if into_default && open {
+            let mut current = None;
+            if from.is_none_or(|f| f < DeliveryStage::Merged) {
+                current = self.github_merge(&task, from, &s, pr).await?;
+            }
+            // A task its agent left claimed (or blocked) is finished by the merge
+            // (`delivery.auto_complete`), also one whose Merged stage an earlier read recorded.
+            if let Some(done) = self
+                .complete_on_merge(
+                    current.as_ref().unwrap_or(&task),
+                    s.number,
+                    &previous.url,
+                    s.merge_commit_sha.as_deref(),
+                )
+                .await?
+            {
+                return Ok(Some(done));
+            }
+            if current.is_some() {
+                return Ok(current);
+            }
         }
         let changed = previous.state != s.state
             || previous.head_sha.as_deref() != Some(s.head_sha.as_str())
@@ -734,7 +749,7 @@ impl DeliveryService {
     /// session of the owner's agent to read its inbox. The note is Axle's own, outside the
     /// peer-wake budget; the woken agent finds the reviewers' text framed as information.
     /// Runs after the commit: a failure is logged, never returned.
-    async fn wake_for_github(&self, task: &Task, trigger: WakeTrigger) {
+    pub(super) async fn wake_for_github(&self, task: &Task, trigger: WakeTrigger) {
         let Some(wake) = &self.wake else {
             return;
         };

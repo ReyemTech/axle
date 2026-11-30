@@ -3,6 +3,7 @@
 //! Business rules live in the store's guarded writes and in `crate::delivery`; this layer
 //! validates input, checks who may do what, explains a refusal, and publishes the changes.
 
+pub mod auto_complete;
 pub mod github;
 pub mod merge;
 

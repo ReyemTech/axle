@@ -240,6 +240,19 @@ impl Fx {
             .get(&conversation_path(n), vec![StubResponse::ok(json!([]))]);
     }
 
+    /// Sets `delivery.auto_complete` for the project.
+    async fn auto_complete(&self, on: bool) {
+        axle::service::settings::set(
+            &*self.store,
+            self.clock.now(),
+            axle::settings::SettingScope::Project(self.project.id),
+            "delivery.auto_complete",
+            &json!(on),
+        )
+        .await
+        .unwrap();
+    }
+
     async fn task(&self, t: &Task) -> Task {
         self.store.get_task(t.id).await.unwrap().unwrap()
     }
@@ -359,6 +372,9 @@ async fn merge_during_review_recorded() {
         DeliveryStage::Released,
     ])
     .await;
+    // With `delivery.auto_complete` off the merge only records the stage (see
+    // `tests/github_auto_complete.rs` for the merge completing the task).
+    f.auto_complete(false).await;
     let t = f.linked(12).await;
     let merged = pull(12, "feat/x", "aa1", Some("main"));
     f.stub
@@ -1060,6 +1076,8 @@ async fn ci_refetch_counts_against_the_cap() {
         &[DeliveryStage::InPr, DeliveryStage::Merged],
     )
     .await;
+    // Only the CI reads compete for the cap here (no review-state read for auto-complete).
+    f.auto_complete(false).await;
     let t = f.delivering(12).await;
     f.quiet(12, "aa1");
     let passing = StubResponse::ok(checks(&[("lint", "completed", Some("success"))]));
