@@ -36,7 +36,7 @@ use crate::domain::{
 };
 use crate::http::{AppState, Shutdown};
 use crate::service::delivery::DeliveryService;
-use crate::service::delivery::auto_complete::verdict;
+use crate::service::delivery::auto_complete::{AutoOutcome, verdict};
 use crate::service::delivery::github::{CandidatePr, ci_state};
 use crate::store::{InFlight, MAX_PR_FILES, Store};
 
@@ -879,29 +879,90 @@ impl Poller {
             return;
         }
         run.report.requests += 1;
-        match self.client.pr_review_state(&repo, n).await {
-            Ok(Some(gql)) => {
-                run.ok_repos.insert(pr.repo.clone());
-                let v = verdict(&gql);
-                if self.applied(self.delivery.apply_pr_verdict(&t, &pr, &v).await) {
-                    st.verdicts_seen.insert(task, verdict_key(&pr));
-                }
-            }
-            Ok(None) => {}
-            Err(e @ (GhError::NotFound | GhError::Decode | GhError::Unexpected(_))) => {
-                (self.log)(format!("cannot read review threads: {e}"));
-            }
+        let mut gql = match self.client.pr_review_state(&repo, n).await {
+            Ok(Some(gql)) => gql,
+            Ok(None) => return,
             Err(e) => {
-                let projects = repos.get(&pr.repo).map_or(&[][..], |w| &w.projects[..]);
-                match self.on_error(st, &repo, projects, e).await {
-                    Flow::Stop => run.stopped = true,
-                    Flow::SkipRepo => {
-                        run.skip.insert(pr.repo.clone());
-                        run.ok_repos.remove(&pr.repo);
-                    }
-                    Flow::Next => {}
+                self.graphql_failed(st, run, repos, &repo, e).await;
+                return;
+            }
+        };
+        run.ok_repos.insert(pr.repo.clone());
+        // Every review thread, page by page under the cap (a new finding can be on any
+        // page), up to `MAX_THREAD_PAGES`. A read cut short is applied as it stands (it can
+        // never look clean) and tried again next cycle.
+        let mut pages = 1;
+        let mut complete = true;
+        while gql.review_threads.page_info.has_next_page {
+            let Some(after) = gql.review_threads.page_info.end_cursor.clone() else {
+                break;
+            };
+            if pages >= MAX_THREAD_PAGES || run.left() == 0 {
+                complete = false;
+                if run.left() == 0 {
+                    run.report.deferred += 1;
+                }
+                break;
+            }
+            run.report.requests += 1;
+            pages += 1;
+            match self.client.pr_review_threads(&repo, n, &after).await {
+                Ok(Some(more)) => {
+                    gql.review_threads.nodes.extend(more.nodes);
+                    gql.review_threads.page_info = more.page_info;
+                    gql.review_threads.total_count = more.total_count;
+                }
+                Ok(None) => {
+                    complete = false;
+                    break;
+                }
+                Err(e) => {
+                    self.graphql_failed(st, run, repos, &repo, e).await;
+                    complete = false;
+                    break;
                 }
             }
+        }
+        let v = verdict(&gql);
+        match self.delivery.apply_pr_verdict(&t, &pr, &v).await {
+            // A guarded write that lost a race wrote nothing: the same verdict is tried again
+            // next cycle, so nothing is remembered.
+            Ok(AutoOutcome::Missed) => {}
+            Ok(_) if complete => {
+                st.verdicts_seen.insert(task, verdict_key(&pr));
+            }
+            Ok(_) => {}
+            Err(e) => (self.log)(format!("cannot apply a GitHub result: {e}")),
+        }
+    }
+
+    /// A failed GraphQL read: a `404` or an answer Axle cannot read skips only this read (it
+    /// never marks the repo as inaccessible); a rejected token or a rate limit goes through
+    /// `on_error` as for any request.
+    async fn graphql_failed(
+        &self,
+        st: &mut PollState,
+        run: &mut Run,
+        repos: &BTreeMap<String, RepoWork>,
+        repo: &RepoRef,
+        e: GhError,
+    ) {
+        if matches!(
+            e,
+            GhError::NotFound | GhError::Decode | GhError::Unexpected(_)
+        ) {
+            (self.log)(format!("cannot read review threads: {e}"));
+            return;
+        }
+        let key = repo.to_string();
+        let projects = repos.get(&key).map_or(&[][..], |w| &w.projects[..]);
+        match self.on_error(st, repo, projects, e).await {
+            Flow::Stop => run.stopped = true,
+            Flow::SkipRepo => {
+                run.skip.insert(key.clone());
+                run.ok_repos.remove(&key);
+            }
+            Flow::Next => {}
         }
     }
 
@@ -1454,6 +1515,9 @@ fn verdict_wanted(task: &crate::domain::Task, pr: &crate::domain::TaskPr) -> boo
         _ => false,
     }
 }
+
+/// Review-thread pages one verdict reads at most (100 threads each).
+const MAX_THREAD_PAGES: u32 = 10;
 
 /// A delivering task's PR as `PollState::verdicts_seen` remembers it.
 fn verdict_key(pr: &crate::domain::TaskPr) -> String {

@@ -171,12 +171,48 @@ pub const REVIEW_STATE_QUERY: &str = "query($owner: String!, $name: String!, $nu
       reviews(last: 100) { nodes { state author { login } commit { oid } } }
       comments(last: 50) { nodes { author { __typename login } body } }
       reviewThreads(first: 100) {
-        totalCount pageInfo { hasNextPage }
+        totalCount pageInfo { hasNextPage endCursor }
         nodes { isResolved isOutdated comments(first: 1) { nodes { createdAt } } }
       }
     }
   }
 }";
+
+/// A further page of one PR's review threads, after `REVIEW_STATE_QUERY`'s first 100.
+pub const REVIEW_THREADS_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!, \
+                                        $after: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $after) {
+        totalCount pageInfo { hasNextPage endCursor }
+        nodes { isResolved isOutdated comments(first: 1) { nodes { createdAt } } }
+      }
+    }
+  }
+}";
+
+/// GraphQL's answer to `REVIEW_THREADS_QUERY`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct GqlThreadsResponse {
+    pub data: Option<GqlThreadsData>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GqlThreadsData {
+    pub repository: Option<GqlThreadsRepository>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GqlThreadsRepository {
+    pub pull_request: Option<GqlThreadsPull>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GqlThreadsPull {
+    pub review_threads: GqlThreads,
+}
 
 /// GraphQL's answer to `REVIEW_STATE_QUERY`.
 #[derive(Debug, Clone, Deserialize)]
@@ -262,6 +298,9 @@ pub struct GqlThreads {
 #[serde(rename_all = "camelCase")]
 pub struct GqlPageInfo {
     pub has_next_page: bool,
+    /// Where the next page starts.
+    #[serde(default)]
+    pub end_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

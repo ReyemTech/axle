@@ -11,7 +11,10 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, ETAG, HeaderMap, IF_NONE_MATCH, LIN
 use serde::de::DeserializeOwned;
 use time::OffsetDateTime;
 
-use super::api::{GqlPull, GqlResponse, MergeResult, REVIEW_STATE_QUERY};
+use super::api::{
+    GqlPull, GqlResponse, GqlThreads, GqlThreadsResponse, MergeResult, REVIEW_STATE_QUERY,
+    REVIEW_THREADS_QUERY,
+};
 use super::credentials::{GithubCredentials, TokenPurpose};
 use crate::clock::Clock;
 use crate::delivery::links::RepoRef;
@@ -283,14 +286,60 @@ impl GithubClient {
     }
 
     /// The review state of PR `number` (`REVIEW_STATE_QUERY`, one GraphQL `POST` with the
-    /// read token): head, author, reviews and their commits, the conversation and the review
-    /// threads. `None` when GitHub shows no such PR. GraphQL has its own rate budget, so its
-    /// rate headers are not read into `rate`; a failed status is classified as for a GET.
+    /// read token): head, author, reviews and their commits, the conversation and the first
+    /// 100 review threads (`pr_review_threads` reads the rest). `None` when GitHub shows no
+    /// such PR.
     pub async fn pr_review_state(
         &self,
         repo: &RepoRef,
         number: i64,
     ) -> Result<Option<GqlPull>, GhError> {
+        let body: GqlResponse = self
+            .graphql(
+                repo,
+                REVIEW_STATE_QUERY,
+                serde_json::json!({ "owner": repo.owner, "name": repo.name, "number": number }),
+            )
+            .await?;
+        Ok(body
+            .data
+            .and_then(|d| d.repository)
+            .and_then(|r| r.pull_request))
+    }
+
+    /// The page of PR `number`'s review threads after cursor `after`
+    /// (`REVIEW_THREADS_QUERY`), as `pr_review_state` reads them.
+    pub async fn pr_review_threads(
+        &self,
+        repo: &RepoRef,
+        number: i64,
+        after: &str,
+    ) -> Result<Option<GqlThreads>, GhError> {
+        let body: GqlThreadsResponse = self
+            .graphql(
+                repo,
+                REVIEW_THREADS_QUERY,
+                serde_json::json!({
+                    "owner": repo.owner, "name": repo.name, "number": number, "after": after,
+                }),
+            )
+            .await?;
+        Ok(body
+            .data
+            .and_then(|d| d.repository)
+            .and_then(|r| r.pull_request)
+            .map(|p| p.review_threads))
+    }
+
+    /// One GraphQL `POST` with the read token for `repo`. GraphQL has its own rate budget,
+    /// so its rate headers are not read into `rate`; a failed status is classified as for a
+    /// GET.
+    async fn graphql<T: DeserializeOwned>(
+        &self,
+        repo: &RepoRef,
+        query: &str,
+        variables: serde_json::Value,
+    ) -> Result<T, GhError> {
         if !plain_segment(&repo.owner) || !plain_segment(&repo.name) {
             return Err(GhError::NotFound);
         }
@@ -306,10 +355,7 @@ impl GithubClient {
             .header(ACCEPT, "application/vnd.github+json")
             .header(USER_AGENT, "axle")
             .header(AUTHORIZATION, format!("Bearer {}", token.expose()))
-            .json(&serde_json::json!({
-                "query": REVIEW_STATE_QUERY,
-                "variables": { "owner": repo.owner, "name": repo.name, "number": number },
-            }));
+            .json(&serde_json::json!({ "query": query, "variables": variables }));
         drop(token);
         let resp = req.send().await.map_err(|_| GhError::Unreachable)?;
         let now = self.clock.now();
@@ -318,11 +364,7 @@ impl GithubClient {
             return Err(classify(status, resp.headers(), now));
         }
         let bytes = resp.bytes().await.map_err(|_| GhError::Unreachable)?;
-        let body: GqlResponse = serde_json::from_slice(&bytes).map_err(|_| GhError::Decode)?;
-        Ok(body
-            .data
-            .and_then(|d| d.repository)
-            .and_then(|r| r.pull_request))
+        serde_json::from_slice(&bytes).map_err(|_| GhError::Decode)
     }
 
     /// Whether a merge token is configured for `repo` (it is not checked against GitHub until

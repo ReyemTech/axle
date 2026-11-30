@@ -86,14 +86,23 @@ struct Fx {
     _db: common::TempDb,
     clock: Arc<TestClock>,
     state: AppState,
-    poller: Poller,
+    poller: Arc<Poller>,
     owner: Resolved,
     project: Project,
 }
 
 async fn fx(stages: &[DeliveryStage]) -> Fx {
+    fx_on(stages, |s| s).await
+}
+
+/// `fx` with the store `wrap` makes of the test database (a `PausingStore`, say).
+async fn fx_on(
+    stages: &[DeliveryStage],
+    wrap: impl FnOnce(Arc<dyn Store>) -> Arc<dyn Store>,
+) -> Fx {
     let stub = GithubStub::start().await;
     let (store, db) = common::sqlite_store().await;
+    let store = wrap(store);
     let clock = Arc::new(TestClock::new(T0));
     let url = stub.url.clone();
     let config = ServerConfig::from_lookup(|k| match k {
@@ -112,7 +121,7 @@ async fn fx(stages: &[DeliveryStage]) -> Fx {
         clock.clone(),
     );
     let sink: LogSink = Arc::new(|_| {});
-    let poller = Poller::new(&state, client, sink);
+    let poller = Arc::new(Poller::new(&state, client, sink));
     let (tok, _) = state.auth.create("test").await.unwrap();
     let owner = IdentityService::resolve(
         &*store,
@@ -724,4 +733,101 @@ async fn a_new_head_still_conflicting_wakes_again() {
     f.words(OLD, &["dirty"]);
     f.cycles(2).await;
     assert_eq!(conflict_wakes(&f).await, 2);
+}
+
+#[tokio::test]
+async fn a_reopen_that_loses_a_race_is_tried_again() {
+    let pausing: Arc<std::sync::Mutex<Option<Arc<common::pausing_store::PausingStore>>>> =
+        Arc::default();
+    let hold = pausing.clone();
+    let f = fx_on(
+        &[
+            DeliveryStage::InPr,
+            DeliveryStage::Merged,
+            DeliveryStage::Released,
+        ],
+        |s| {
+            let p = common::pausing_store::PausingStore::new(s);
+            *hold.lock().unwrap() = Some(p.clone());
+            p
+        },
+    )
+    .await;
+    let pausing = pausing.lock().unwrap().clone().unwrap();
+    let t = f.delivering().await;
+    f.open_pr(
+        HEAD,
+        vec![gql(
+            HEAD,
+            codex_review(HEAD),
+            json!([]),
+            json!([thread(false, "2026-11-28T10:01:00Z")]),
+        )],
+    );
+    f.cycle().await; // reads the PR's head
+    // The reopen is held after the verdict was read; meanwhile the task is edited, which
+    // moves its version, so the guarded reopen misses.
+    let mut paused = pausing.pause_at("transition_task");
+    let poller = f.poller.clone();
+    let run = tokio::spawn(async move { poller.cycle().await });
+    paused.reached().await;
+    f.state
+        .tasks
+        .edit(&f.owner, t.id, Some("task 12, renamed".into()), None)
+        .await
+        .unwrap();
+    paused.resume();
+    run.await.unwrap();
+    assert_eq!(
+        f.task(&t).await.status,
+        TaskStatus::Delivering,
+        "the reopen lost the race"
+    );
+    assert_eq!(f.count(&t, BACK).await, 0);
+    // Nothing changed on GitHub, yet the next cycle tries again and reopens.
+    f.clock.advance(time::Duration::minutes(2));
+    f.cycle().await;
+    assert_eq!(f.task(&t).await.status, TaskStatus::Claimed);
+    assert_eq!(f.count(&t, BACK).await, 1);
+}
+
+/// `n` review threads opened before the completion, all unresolved.
+fn old_threads(n: usize) -> Vec<Value> {
+    (0..n)
+        .map(|_| thread(false, "2026-11-28T09:30:00Z"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_finding_past_the_first_hundred_threads_reopens() {
+    let f = stages_fx().await;
+    let t = f.delivering().await;
+    let first = StubResponse::ok(json!({ "data": { "repository": { "pullRequest": {
+        "state": "OPEN", "isDraft": false, "headRefOid": HEAD,
+        "author": { "login": "agent" },
+        "reviews": { "nodes": codex_review(HEAD) },
+        "comments": { "nodes": [] },
+        "reviewThreads": { "totalCount": 101,
+            "pageInfo": { "hasNextPage": true, "endCursor": "c100" },
+            "nodes": old_threads(100) }
+    }}}}));
+    let second = StubResponse::ok(json!({ "data": { "repository": { "pullRequest": {
+        "reviewThreads": { "totalCount": 101,
+            "pageInfo": { "hasNextPage": false, "endCursor": "c101" },
+            "nodes": [thread(false, "2026-11-28T10:01:00Z")] }
+    }}}}));
+    f.open_pr(HEAD, vec![first, second]);
+    f.cycle().await; // reads the PR's head
+    f.cycle().await;
+    let posts: Vec<String> = f
+        .stub
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "POST")
+        .map(|r| r.body)
+        .collect();
+    assert_eq!(posts.len(), 2, "{posts:?}");
+    assert!(posts[1].contains("\"after\":\"c100\""), "{}", posts[1]);
+    assert_eq!(f.task(&t).await.status, TaskStatus::Claimed);
+    assert_eq!(f.count(&t, BACK).await, 1);
 }

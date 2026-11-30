@@ -177,6 +177,9 @@ pub enum AutoOutcome {
     Completed(Task),
     /// The task went back to `claimed`.
     Reopened(Task),
+    /// The verdict called for a move, but its guarded write lost a race (the task changed
+    /// since it was read): nothing was written, and the same verdict should be tried again.
+    Missed,
     Nothing,
 }
 
@@ -236,7 +239,7 @@ impl DeliveryService {
                         &pr.url,
                     )
                     .await?;
-                Ok(done.map_or(AutoOutcome::Nothing, AutoOutcome::Completed))
+                Ok(done.map_or(AutoOutcome::Missed, AutoOutcome::Completed))
             }
             TaskStatus::Delivering => self.reopen_on_findings(task, pr, number, v).await,
             _ => Ok(AutoOutcome::Nothing),
@@ -440,7 +443,7 @@ impl DeliveryService {
             sanctioned: None,
         };
         let Some(back) = self.store.transition_task(&req).await? else {
-            return Ok(AutoOutcome::Nothing);
+            return Ok(AutoOutcome::Missed);
         };
         self.notifier().message_created(&note).await;
         self.notifier()

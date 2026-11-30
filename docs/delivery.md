@@ -192,8 +192,10 @@ Every `AXL_GITHUB_POLL_SECS` (default 90 s), per repository:
 3. Last, for a PR whose task [auto-complete](#auto-complete) could move (a `claimed` task
    with passing CI, or a `delivering` one after new review activity), one GraphQL query for
    its review state: reviews and their commits, the conversation, and whether each review
-   thread is resolved (REST does not say). It needs no permission beyond **Pull requests**
-   and counts against the cycle's cap like any request.
+   thread is resolved (REST does not say), with a further request per 100 threads past the
+   first 100 (up to 1,000). It needs no permission beyond **Pull requests** and counts
+   against the cycle's cap like any request. A read cut short, or a move that lost a race
+   with another change to the task, is tried again next cycle.
 
 Every request is conditional (`If-None-Match` with the stored ETag); a `304` changes nothing
 and does not count against GitHub's rate limit. A `304` is trusted only when the task's PR link already
