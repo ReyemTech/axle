@@ -23,7 +23,7 @@ use crate::clock::{Clock, SystemClock};
 use crate::daemon::{DEFAULT_PORT, NoServiceManager, ServiceControl, UnitSpec, install_unit};
 use crate::install::{
     EditError, Harness, Manifest, ManifestEntry, Plan, apply, axl_path, claude_code, codex,
-    opencode, render_diff,
+    deepseek, goose, opencode, qwen, render_diff,
 };
 use crate::service::auth::AuthService;
 use crate::store::Store;
@@ -172,6 +172,9 @@ pub(super) fn display_name(h: Harness) -> &'static str {
         Harness::ClaudeCode => "Claude Code",
         Harness::Codex => "Codex",
         Harness::Opencode => "OpenCode",
+        Harness::Qwen => "Qwen Code",
+        Harness::Goose => "Goose",
+        Harness::Deepseek => "DeepSeek",
     }
 }
 
@@ -180,6 +183,9 @@ fn next_step(h: Harness) -> &'static str {
         Harness::ClaudeCode => "restart Claude Code",
         Harness::Codex => "restart Codex and trust the new hooks",
         Harness::Opencode => "restart OpenCode",
+        Harness::Qwen => "restart Qwen Code",
+        Harness::Goose => "restart Goose",
+        Harness::Deepseek => "restart dsh",
     }
 }
 
@@ -502,6 +508,9 @@ fn plan_for(
         Harness::ClaudeCode => claude_code::plan_install(home, axl, manifest, claude_code::MODE),
         Harness::Codex => codex::plan_install(home, axl, manifest),
         Harness::Opencode => opencode::plan_install(home, axl, manifest),
+        Harness::Qwen => qwen::plan_install(home, axl, manifest),
+        Harness::Goose => goose::plan_install(home, axl, manifest),
+        Harness::Deepseek => deepseek::plan_install(home, axl, manifest),
     }
 }
 
@@ -551,7 +560,7 @@ fn configure_harnesses(
         }
     }
 
-    // Merge in the order Claude Code, Codex, OpenCode. When two editors change the same
+    // Merge in the order of `Harness::ALL`. When two editors change the same
     // file (the adopted AXL_SERVER_URL moving into ~/.axl/config.toml), the first wins and
     // the later edit, with its manifest entries for that file, is dropped.
     let mut merged = Plan::default();

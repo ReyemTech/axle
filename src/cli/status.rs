@@ -14,7 +14,10 @@ use crate::client::{
     resolve_server_url_with_warning, usage_off,
 };
 use crate::daemon::ServiceState;
-use crate::install::{EditError, Harness, Manifest, Plan, axl_path, claude_code, codex, opencode};
+use crate::install::{
+    EditError, Harness, Manifest, Plan, axl_path, claude_code, codex, deepseek, goose, opencode,
+    qwen,
+};
 use crate::usage::cursor;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -451,7 +454,12 @@ fn harness_lines(lines: &mut Vec<StatusLine>, env: &InstallEnv<'_>, dir: &AxlDir
         let edits_differ = plan.edits.iter().any(|e| e.before != e.after);
         let links_differ = plan.links.iter().any(|l| l.target != l.before);
         if !edits_differ && !links_differ {
-            lines.push(line(label, "configured", None));
+            let value = if h.pull_only() {
+                "configured, pull only (read mail with fetch_inbox; never woken)"
+            } else {
+                "configured"
+            };
+            lines.push(line(label, value, None));
             continue;
         }
         let missing = missing_axl_paths(&plan, &manifest, h);
@@ -543,6 +551,9 @@ fn plan_for(h: Harness, home: &Path, axl: &Path, manifest: &Manifest) -> Result<
         }
         Harness::Codex => codex::plan_install(home, axl, manifest).map(|r| r.0),
         Harness::Opencode => opencode::plan_install(home, axl, manifest).map(|r| r.0),
+        Harness::Qwen => qwen::plan_install(home, axl, manifest).map(|r| r.0),
+        Harness::Goose => goose::plan_install(home, axl, manifest).map(|r| r.0),
+        Harness::Deepseek => deepseek::plan_install(home, axl, manifest).map(|r| r.0),
     }
 }
 

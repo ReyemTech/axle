@@ -44,7 +44,8 @@ axl install
 ```
 
 It starts Axle as a background service on <http://127.0.0.1:7420>, creates this machine's
-token, and configures Claude Code, Codex and OpenCode, whichever are installed. It asks
+token, and configures Claude Code, Codex, OpenCode, Qwen Code, Goose and DeepSeek Harness, whichever
+are installed. It asks
 "Run Axle on this machine, or connect to a server?" when it is not obvious; `--yes` picks
 local without asking. Add `--dry-run` to see the changes as a diff first.
 
@@ -95,7 +96,8 @@ repository's `origin`), the agent and the session:
 
 The agent appears on the UI's overview within a few seconds. Per-harness details, including
 manual setup: [Claude Code](harnesses/claude-code.md), [Codex](harnesses/codex.md) and
-[OpenCode](harnesses/opencode.md).
+[OpenCode](harnesses/opencode.md), [Qwen Code](harnesses/qwen.md),
+[Goose](harnesses/goose.md) and [DeepSeek](harnesses/deepseek.md).
 
 ## 4. Hand out a first task
 

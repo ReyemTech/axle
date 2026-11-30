@@ -34,7 +34,7 @@ adds the bridge, hooks and a short instructions block to each harness it finds.
 |---|---|
 | `--server URL` | Connect to this server, logging in first if the machine has no token for it. |
 | `--code CODE` | A one-time code from the web UI (`XXXXX-XXXXX`), used with `--server`. Skips the browser. |
-| `--harness NAME` | Only configure this harness: `claude-code`, `codex` or `opencode`. Repeat for several. |
+| `--harness NAME` | Only configure this harness: `claude-code`, `codex`, `opencode`, `qwen`, `goose` or `deepseek`. Repeat for several. |
 | `--local` | Run the server on this machine as a [background service](#axl-service). |
 | `--port PORT` | Port for the local service (implies `--local`; default 7420). |
 | `--force` | With `--server`: switch even if this machine is connected to another server. A `--code` counts as consent already. Without a code, a saved token the new server already accepts is kept (see [`axl login`](#axl-login)). |
@@ -57,10 +57,14 @@ What it changes, per harness:
 | Claude Code | yes | yes: SessionStart, UserPromptSubmit, PreToolUse (Agent/Task only), PostToolUse, Stop, Notification, SessionEnd, PreCompact, SubagentStart, SubagentStop | An Axle-owned plugin under `~/.axl/integrations/claude-code/`, linked into `~/.claude/skills/axle` (user-scope entries in `~/.claude.json` and `~/.claude/settings.json` as the fallback), and the rules block in `~/.claude/CLAUDE.md` |
 | Codex | yes | yes: SessionStart, PostToolUse, Stop | `~/.codex/config.toml` |
 | OpenCode | yes | none: OpenCode has no shell hooks | `~/.config/opencode/` |
+| Qwen Code | yes | none; pull only | `~/.qwen/settings.json` and `~/.qwen/QWEN.md` |
+| Goose | yes | none; pull only | `~/.config/goose/config.yaml` and `~/.config/goose/.goosehints` |
+| DeepSeek Harness | yes | none; pull only | `$DSH_HOME/cordis.patch.yml` and `$DSH_HOME/AGENTS.md` (default `~/.dsh/`) |
 
 Each harness also gets a short block of instructions telling the agent how to use the Axle
 tools, between `# >>> axle >>>` and `# <<< axle <<<` markers: `~/.claude/CLAUDE.md` for
-Claude Code (created if missing) and `AGENTS.md` for Codex and OpenCode. `axl uninstall`
+Claude Code (created if missing) and `AGENTS.md` for Codex and OpenCode, `QWEN.md` for Qwen Code, `.goosehints` for Goose and
+`AGENTS.md` in `$DSH_HOME` for DeepSeek. `axl uninstall`
 removes exactly that block. Codex hooks run `axl hook <event> --harness codex`.
 Codex asks you to trust new hooks the next time it starts; review them with `/hooks`.
 Existing hand-made `axle` entries are adopted rather than duplicated. An install made
@@ -326,8 +330,9 @@ is `busy`, `idle` or `unknown`, as the hooks last reported it. Claude Code
 2.1.224 or later can be woken (`claude-socket`, through its inbox socket; see
 [Claude Code: waking an idle session](harnesses/claude-code.md#waking-an-idle-session)),
 and Codex 0.147.0 or later (`codex-app-server`; see
-[Codex: waking an idle session](harnesses/codex.md#waking-an-idle-session)). OpenCode
-sessions show `none`. When a `codex` is on the `PATH`, a `Codex wake` line says whether this
+[Codex: waking an idle session](harnesses/codex.md#waking-an-idle-session)). OpenCode,
+Qwen Code, Goose and DeepSeek sessions show `none` (`axl status` lists the last three as
+"pull only"). When a `codex` is on the `PATH`, a `Codex wake` line says whether this
 machine can wake Codex sessions, and why not when it cannot:
 
 ```text
