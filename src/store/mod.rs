@@ -439,6 +439,20 @@ pub trait Store: Send + Sync {
         to: &str,
         now: OffsetDateTime,
     ) -> StoreResult<HostRename>;
+    /// Releases the reservation a rename left on `host` for machine `token` (`axl host
+    /// rename <host> --reclaim`): every agent named `host` that is folded into an agent with
+    /// another host, where that agent has no session of `token`'s machine, moves to a retired
+    /// name (`<host>~retired-<its id>`; id, fold and history unchanged), so `host` no longer
+    /// resolves to it, and a `host_releases` row records it (only when something was
+    /// released). The renamed machine's own alias of `host` (`host_alias`, per token) stays:
+    /// it only routes that machine's still-running bridges to its renamed agents. One
+    /// transaction; the caller checks that no other machine actively uses `host`.
+    async fn release_host(
+        &self,
+        token: TokenId,
+        host: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<HostRelease>;
     /// The host a rename moved machine `token`'s `host` to, if any: a bridge started before
     /// the rename still sends the old name.
     async fn host_alias(&self, token: TokenId, host: &str) -> StoreResult<Option<String>>;

@@ -265,6 +265,11 @@ enum HostCommand {
         /// Print the owner-approval URL instead of opening a browser
         #[arg(long)]
         no_browser: bool,
+        /// Take the name back from a machine that was renamed away from it: its old agents
+        /// stop answering to the name (their history stays). Refused while another machine
+        /// still uses the name
+        #[arg(long)]
+        reclaim: bool,
     },
 }
 
@@ -787,15 +792,26 @@ async fn host(command: HostCommand) -> CliResult {
             println!("{name} ({})", source.describe());
             Ok(())
         }
-        HostCommand::Rename { name, no_browser } => {
+        HostCommand::Rename {
+            name,
+            no_browser,
+            reclaim,
+        } => {
             let mut stdout = std::io::stdout();
             let mut env = axle::cli::host::HostEnv {
                 home,
                 out: &mut stdout,
                 hooks: &axle::cli::host::SystemHostHooks,
             };
-            axle::cli::host::rename(&mut env, axle::cli::host::RenameArgs { name, no_browser })
-                .await?;
+            axle::cli::host::rename(
+                &mut env,
+                axle::cli::host::RenameArgs {
+                    name,
+                    no_browser,
+                    reclaim,
+                },
+            )
+            .await?;
             Ok(())
         }
     }

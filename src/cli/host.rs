@@ -3,7 +3,8 @@
 //! grant for `host-rename`, as `axl move` uses), or `AXL_ADMIN_SECRET` stands in for that.
 //! The server folds this machine's agents into agents with the new host name, keeping their
 //! history; then the name is saved in `~/.axl/config.toml` for the bridge, the hook and the
-//! CLI. Running bridges keep the old name until their harness restarts.
+//! CLI. Running bridges keep the old name until their harness restarts. `--reclaim` first
+//! releases the reservation another machine's rename left on the name (never a name in use).
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -22,6 +23,8 @@ const GRANT_WAIT: Duration = Duration::from_secs(10 * 60);
 pub struct RenameArgs {
     pub name: String,
     pub no_browser: bool,
+    /// `--reclaim`: release the reservation a rename of another machine left on the name.
+    pub reclaim: bool,
 }
 
 /// What `rename` takes from the process, so tests can stand in for each part.
@@ -232,7 +235,7 @@ pub async fn rename(env: &mut HostEnv<'_>, args: RenameArgs) -> Result<RenameOut
             let (status, body) = post(
                 &client,
                 &format!("{base}/v1/admin/host/rename"),
-                json!({ "token": token, "host": to }),
+                json!({ "token": token, "host": to, "reclaim": args.reclaim }),
                 Some(&cred),
             )
             .await?;
@@ -246,6 +249,17 @@ pub async fn rename(env: &mut HostEnv<'_>, args: RenameArgs) -> Result<RenameOut
                 return Err(server_error(status, &body));
             }
             let n = |k: &str| body.get(k).and_then(Value::as_u64).unwrap_or(0);
+            if n("released") > 0 {
+                let _ = writeln!(
+                    env.out,
+                    "Released {to} from the machine renamed to {}: its {} old agent(s) no \
+                     longer answer to {to}; their history stays.",
+                    text(&body, "released_to"),
+                    n("released")
+                );
+            } else if args.reclaim {
+                let _ = writeln!(env.out, "Nothing held {to}, so nothing was released.");
+            }
             let shared = n("shared");
             let _ = writeln!(
                 env.out,

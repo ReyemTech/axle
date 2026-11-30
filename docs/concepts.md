@@ -121,7 +121,9 @@ days, and the **Tokens** page warns when two tokens report the same host. `axl h
 (or **Rename host** on that page) renames a machine: each of its agents is folded into the
 agent with the new host (`merged_into`, as in a project merge), so its history, mail and
 claims move and the old label still resolves to it. The old name stays reserved for that
-machine.
+machine, until the owner gives it to another machine with `axl host rename <name> --reclaim`:
+the renamed machine's old agents then move to a retired name (their ids still resolve, history
+stays), and the release is recorded.
 
 Clients that connect to `/mcp` directly, without the bridge, identify with headers instead;
 see [HTTP API](http-api.md#identity-headers).

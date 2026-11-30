@@ -266,7 +266,7 @@ restart the session. Hooks write one stderr line naming `axl upgrade` and still 
 
 ```sh
 axl host show
-axl host rename <name> [--no-browser]
+axl host rename <name> [--no-browser] [--reclaim]
 ```
 
 `show` prints this machine's name and where it comes from (`AXL_HOST`, `~/.axl/config.toml`
@@ -278,6 +278,14 @@ working. The owner approves it: the CLI prints a code and opens the server's app
 (the one `axl move` uses), or `AXL_ADMIN_SECRET` stands in for the approval. A name another
 machine already uses is refused, and nothing changes. On success the name is saved as
 `host` in `~/.axl/config.toml`.
+
+A name a machine was renamed away from stays reserved for it, since the old name still leads
+to that machine's agents. `--reclaim` takes such a name back, with the same owner approval:
+the renamed machine's old agents stop answering to the name (they move to a retired name;
+their ids still resolve to the renamed agents, and history, mail and claims stay), the
+release is recorded on the server, and the rename goes ahead. The renamed machine's
+still-running bridges keep reaching its renamed agents. `--reclaim` never takes a name
+another machine is using: that is refused as without it.
 
 **Restart Claude Code, Codex and OpenCode afterwards.** A running bridge read the name when
 it started and keeps sending the old one until its harness restarts. The server maps this

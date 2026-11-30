@@ -361,6 +361,7 @@ async fn host_rename_folds_this_machines_agents_and_saves_the_name() {
         RenameArgs {
             name: "build-01".into(),
             no_browser: true,
+            reclaim: false,
         },
     )
     .await
@@ -381,6 +382,7 @@ async fn host_rename_folds_this_machines_agents_and_saves_the_name() {
         RenameArgs {
             name: "MacMini".into(),
             no_browser: true,
+            reclaim: false,
         },
     )
     .await
@@ -450,6 +452,7 @@ async fn host_rename_with_the_browser_grant() {
         RenameArgs {
             name: "MacMini".into(),
             no_browser: true,
+            reclaim: false,
         },
     )
     .await
@@ -458,6 +461,85 @@ async fn host_rename_with_the_browser_grant() {
     assert_eq!(done.to, "MacMini");
     let out = String::from_utf8(out).unwrap();
     assert!(out.contains("Approve this rename as the owner"), "{out}");
+}
+
+#[tokio::test]
+async fn host_rename_reclaim_takes_back_a_renamed_away_name() {
+    let srv = server().await;
+    let home = TempHome::new();
+    // Another machine was "Mac" and was renamed to "MBP", which reserves "Mac".
+    let (old, _) = srv.state.auth.create("old").await.unwrap();
+    IdentityService::resolve(
+        &*srv.state.store,
+        &*srv.state.clock,
+        IdentityInput {
+            project_key: Some("github.com/acme/web".into()),
+            folder: None,
+            host: "Mac".into(),
+            harness: "claude-code".into(),
+            session: SessionId::new(),
+            token: old,
+        },
+    )
+    .await
+    .unwrap();
+    srv.state.hosts.rename(old, "MBP").await.unwrap();
+    let issued = srv.state.enroll.issue_code("laptop").await.unwrap();
+    login_with_prompt(
+        home.path(),
+        LoginArgs {
+            host: Some("Studio".into()),
+            ..code_args(&srv, issued.code)
+        },
+        &mut Vec::new(),
+        LoginHooks::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    let env = |out| HostEnv {
+        home: home.path().to_path_buf(),
+        out,
+        hooks: &SecretHooks,
+    };
+
+    let mut out = Vec::new();
+    let err = rename(
+        &mut env(&mut out),
+        RenameArgs {
+            name: "Mac".into(),
+            no_browser: true,
+            reclaim: false,
+        },
+    )
+    .await
+    .unwrap_err();
+    let ClientError::HostTaken(why) = err else {
+        panic!("{err:?}");
+    };
+    assert!(why.contains("axl host rename Mac --reclaim"), "{why}");
+
+    let mut out = Vec::new();
+    let done = rename(
+        &mut env(&mut out),
+        RenameArgs {
+            name: "Mac".into(),
+            no_browser: true,
+            reclaim: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(done.to, "Mac");
+    let out = String::from_utf8(out).unwrap();
+    assert!(
+        out.contains("Released Mac from the machine renamed to MBP"),
+        "{out}"
+    );
+    assert_eq!(
+        load_config(&home.dir()).unwrap().host.as_deref(),
+        Some("Mac")
+    );
 }
 
 #[tokio::test]
@@ -473,6 +555,7 @@ async fn host_rename_without_a_token_only_saves_the_name() {
         RenameArgs {
             name: "office mac".into(),
             no_browser: true,
+            reclaim: false,
         },
     )
     .await

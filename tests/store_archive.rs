@@ -227,6 +227,11 @@ async fn seed(raw: &RawDb) {
             ts(4)
         ),
         format!(
+            "INSERT INTO host_releases (id, host, token_id, renamed_to, agents, released_at) \
+             VALUES ('01900000-0000-7000-8000-000000000c01', 'Mac', '{TK0}', 'mac', 1, {})",
+            ts(4)
+        ),
+        format!(
             "INSERT INTO agents (id, project_id, host, harness, created_at, merged_into) VALUES \
              ('{A1}', '{P1}', 'mac', 'claude-code', {}, NULL), \
              ('{A3}', NULL, 'linux', 'codex', {}, NULL)",

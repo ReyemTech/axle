@@ -140,7 +140,7 @@ are `Cache-Control: no-store`.
 | `POST /v1/admin/grant/poll` `{"device_code"}` | `{"grant":"axlo_…"}` once the owner approved at `verify_url` (handed out once, valid one hour); otherwise 400 `authorization_pending`, `denied` or `expired`. |
 | `GET /v1/admin/info` | `axle_version`, `format_version`, `backend`, `migrations`, `counts` per table, `empty`, `blocking` (the tables that make it not empty), and `import_modes` (`["fresh","merge"]`; a server without it cannot merge). |
 | `GET /v1/admin/export` | The whole server as `application/x-ndjson`, streamed from one snapshot. |
-| `POST /v1/admin/host/rename` `{"token","host"}` | Renames the machine whose agent token is `token` to `host` ([machine names](cli.md#machine-names)): 200 `{"host","agents","shared","local_projects"}`; 409 `host_taken` (another machine uses the name); 404 for a token that is not live; 400 `invalid_host`. Accepts a `host-rename` or `move` grant, or the admin secret. |
+| `POST /v1/admin/host/rename` `{"token","host","reclaim"}` | Renames the machine whose agent token is `token` to `host` ([machine names](cli.md#machine-names)): 200 `{"host","agents","shared","local_projects","released","released_to"}`; 409 `host_taken` (another machine uses the name). With `"reclaim":true` (`axl host rename --reclaim`), a reservation left by another machine's rename is released first (`released` agents, which led to `released_to`); a name another machine actively uses is still 409; 404 for a token that is not live; 400 `invalid_host`. Accepts a `host-rename` or `move` grant, or the admin secret. |
 | `POST /v1/admin/import` | Loads an export into an empty server in one transaction: 200 `{"mode":"fresh","imported":{table: n},"manifest_counts":{table: n},"verified":"before_commit"}` (the counts are checked in the transaction, before it commits); 409 `not_empty`, `version_mismatch` or `conflict` (a row clashes on a key; the table and key are named); 400 `invalid_archive` (malformed or truncated). On any error nothing is written. |
 | `POST /v1/admin/import?merge=true[&dry_run=true]` | Merges an export into a server that may hold data ([merging](cli.md#merging-into-a-server-that-has-data)), in one transaction; `dry_run=true` runs it and rolls it back. 200 `{"mode":"merge","dry_run","imported","matched","added","manifest_counts","verified":"before_commit","message_seq_offset","setting_seq_offset","notes":[{"table","key","action","detail"}],"notes_truncated"}`: `imported[t] + matched[t]` is the archive's count for each table, `added` the history rows the merge wrote, `action` is `matched`, `kept_target` or `took_source`. 400 for `dry_run` without `merge` or an unknown parameter; otherwise the same errors as above, minus `not_empty`. |
 
@@ -182,7 +182,8 @@ never clash with each other. `POST /v1/login/start` checks the same way, and a b
 `POST /v1/login/poll` that collects the token records the replacement.
 
 A name a machine was renamed away from stays reserved while the old label still leads to
-that machine's agents, even after its token is revoked. The `detail` names where it leads.
+that machine's agents, even after its token is revoked. The `detail` names where it leads, and
+that the owner can release it with `axl host rename <name> --reclaim`.
 
 ### `POST /v1/login/start` and `POST /v1/login/poll`
 

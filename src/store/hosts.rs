@@ -50,6 +50,17 @@ pub struct HostRename {
     pub local_projects: u32,
 }
 
+/// What `Store::release_host` did: the reservation a rename left on a name, released for
+/// another machine (`axl host rename <name> --reclaim`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostRelease {
+    /// The folded agents that held the name, now under a retired name (`<host>~retired-<id>`)
+    /// with their id, fold and history unchanged.
+    pub agents: Vec<AgentId>,
+    /// The host names the released name led to, sorted.
+    pub renamed_to: Vec<String>,
+}
+
 /// The live token `token` stands for: itself, or (a re-login on the same machine) the token
 /// that replaced it, followed to the end of the chain.
 pub fn machine_of(

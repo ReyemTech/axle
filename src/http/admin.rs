@@ -675,10 +675,15 @@ struct HostRenameRequest {
     token: String,
     #[serde(default)]
     host: String,
+    /// Release the reservation another machine's rename left on `host` first
+    /// (`axl host rename --reclaim`). A name another machine uses is still refused.
+    #[serde(default)]
+    reclaim: bool,
 }
 
 /// Renames the machine whose token is `token` to `host`. 409 `host_taken` when another
-/// machine uses the name, 404 for a token that is not live, 400 for a name that cannot be one.
+/// machine uses the name (with `reclaim`, a rename's reservation is released first; active
+/// use is still refused), 404 for a token that is not live, 400 for a name that cannot be one.
 async fn host_rename(
     State(state): State<AppState>,
     Extension(_): Extension<Owner>,
@@ -693,9 +698,20 @@ async fn host_rename(
         }
         Err(e) => return ApiError::internal(e).into_response(),
     };
-    match state.hosts.rename(token, &req.host).await {
-        Ok((host, done)) => Json(json!({
+    let renamed = if req.reclaim {
+        state.hosts.rename_reclaiming(token, &req.host).await
+    } else {
+        state
+            .hosts
+            .rename(token, &req.host)
+            .await
+            .map(|(host, done)| (host, done, Default::default()))
+    };
+    match renamed {
+        Ok((host, done, released)) => Json(json!({
             "host": host,
+            "released": released.agents.len(),
+            "released_to": released.renamed_to.join(", "),
             "agents": done.agents.iter().filter(|a| !a.shared).count(),
             "shared": done.agents.iter().filter(|a| a.shared).count(),
             "local_projects": done.local_projects,

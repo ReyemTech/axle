@@ -184,6 +184,7 @@ pub const REFERENCES: &[(&str, &str, &[&str], RefKind)] = {
         ("project_aliases", "project_id", &["projects"], C),
         ("tokens", "replaced_by", &["tokens"], C),
         ("host_aliases", "token_id", &["tokens"], C),
+        ("host_releases", "token_id", &["tokens"], C),
         ("agents", "project_id", &["projects"], C),
         ("agents", "merged_into", &["agents"], C),
         ("agent_cursors", "agent_id", &["agents"], C),

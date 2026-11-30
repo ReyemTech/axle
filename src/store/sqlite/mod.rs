@@ -430,6 +430,15 @@ impl Store for SqliteStore {
         SqliteStore::rename_host(self, token, to, now).await
     }
 
+    async fn release_host(
+        &self,
+        token: TokenId,
+        host: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<crate::store::HostRelease> {
+        SqliteStore::release_host(self, token, host, now).await
+    }
+
     async fn host_alias(&self, token: TokenId, host: &str) -> StoreResult<Option<String>> {
         SqliteStore::host_alias(self, token, host).await
     }

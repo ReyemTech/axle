@@ -12,7 +12,7 @@ use crate::clock::Clock;
 use crate::domain::TokenId;
 use crate::mcp::UNKNOWN;
 use crate::store::{
-    HOST_RECENT, HostRename, HostUse, Store, StoreError, host_taken_by, machine_of,
+    HOST_RECENT, HostRelease, HostRename, HostUse, Store, StoreError, host_taken_by, machine_of,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -80,9 +80,10 @@ impl HostService {
         Ok((machine, labels))
     }
 
-    /// `Ok` when no machine other than `except`'s uses `host`; otherwise `Taken`. A token
+    /// Who else holds `host`, if anyone: a machine using it (`Active`, which wins), or only
+    /// the reservation a rename left (`Renamed`, with the name it now leads to). A token
     /// `except` replaced (an earlier login of the same machine) is the same machine.
-    pub async fn check(&self, host: &str, except: Option<TokenId>) -> Result<(), HostError> {
+    async fn clash(&self, host: &str, except: Option<TokenId>) -> Result<Option<Clash>, HostError> {
         let since = self.since();
         let uses = self.store.host_uses(since).await?;
         let (machine, _) = self.tokens().await?;
@@ -92,21 +93,32 @@ impl HostService {
             .into_iter()
             .filter(|u| Some(of(u.token)) != me)
             .collect();
-        if taken.is_empty() {
-            return Ok(());
+        if taken.iter().any(|u| !u.renamed_from) {
+            return Ok(Some(Clash::Active));
         }
+        Ok(taken
+            .into_iter()
+            .find_map(|u| u.renamed_to)
+            .map(Clash::Renamed))
+    }
+
+    /// `Ok` when no machine other than `except`'s uses `host`; otherwise `Taken`. A token
+    /// `except` replaced (an earlier login of the same machine) is the same machine.
+    pub async fn check(&self, host: &str, except: Option<TokenId>) -> Result<(), HostError> {
         // No token labels: enrollment answers this before anyone has proved anything, so
         // it says only that the name is taken. The Machines page names the tokens.
-        if let Some(to) = taken.iter().find_map(|u| u.renamed_to.clone()) {
-            return Err(HostError::Taken(format!(
+        match self.clash(host, except).await? {
+            None => Ok(()),
+            Some(Clash::Renamed(to)) => Err(HostError::Taken(format!(
                 "the host name {host} is reserved: a machine was renamed from {host} to {to}, \
-                 and {host} still leads to that machine's agents; choose another name"
-            )));
+                 and {host} still leads to that machine's agents; choose another name, or, as \
+                 the owner, release it for this machine with axl host rename {host} --reclaim"
+            ))),
+            Some(Clash::Active) => Err(HostError::Taken(format!(
+                "another machine already uses the host name {host}; choose another name, or, \
+                 if that was this machine before, revoke its old token on the Tokens page"
+            ))),
         }
-        Err(HostError::Taken(format!(
-            "another machine already uses the host name {host}; choose another name, or, if \
-             that was this machine before, revoke its old token on the Tokens page"
-        )))
     }
 
     /// Records that `new_token` (plaintext) replaced `old` on the same machine: a re-login
@@ -173,4 +185,39 @@ impl HostService {
         let done = self.store.rename_host(token, &to, self.clock.now()).await?;
         Ok((to, done))
     }
+
+    /// As `rename`, after releasing the reservation another machine's rename left on `to`
+    /// (`axl host rename <name> --reclaim`, owner-approved): see `Store::release_host`. A
+    /// name another machine actively uses is still refused, and nothing is released. Returns
+    /// what was released too (empty when nothing held the name).
+    pub async fn rename_reclaiming(
+        &self,
+        token: TokenId,
+        to: &str,
+    ) -> Result<(String, HostRename, HostRelease), HostError> {
+        let to = machine_name(to)?;
+        let released = match self.clash(&to, Some(token)).await? {
+            Some(Clash::Active) => {
+                // The same refusal as without `--reclaim`.
+                self.check(&to, Some(token)).await?;
+                HostRelease::default()
+            }
+            Some(Clash::Renamed(_)) => {
+                self.store
+                    .release_host(token, &to, self.clock.now())
+                    .await?
+            }
+            None => HostRelease::default(),
+        };
+        let (to, done) = self.rename(token, &to).await?;
+        Ok((to, done, released))
+    }
+}
+
+/// Who else holds a host name (see `HostService::clash`).
+enum Clash {
+    /// Another machine's sessions use it.
+    Active,
+    /// Only a rename's reservation: the name still leads to the agents now named this.
+    Renamed(String),
 }

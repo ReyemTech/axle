@@ -5,7 +5,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::domain::{AgentId, ProjectId, TokenId};
-use crate::store::{HostRename, HostUse, RenamedAgent, StoreResult, machine_of};
+use crate::store::{HostRelease, HostRename, HostUse, RenamedAgent, StoreResult, machine_of};
 
 use super::PostgresStore;
 use super::common::{MERGE_LOCK, materialize_for, scope_lock, task_lock};
@@ -481,6 +481,64 @@ impl PostgresStore {
         }
         for t in &family {
             record_aliases(&mut tx, *t, &old_hosts, to, now).await?;
+        }
+        tx.commit().await?;
+        Ok(out)
+    }
+
+    pub(super) async fn release_host(
+        &self,
+        token: TokenId,
+        host: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<HostRelease> {
+        // As `rename_host`: agent rows change name, so no write may resolve one meanwhile.
+        let mut tx = self.db.write().await?;
+        scope_lock(&mut tx, MERGE_LOCK).await?;
+        let family = machine_family(&mut tx, token).await?;
+        // As SQLite's: the rows that hold the name for another machine.
+        let rows = sqlx::query(
+            "SELECT f.id AS id, a.host AS to_host
+               FROM agents f JOIN agents a ON a.id = f.merged_into
+              WHERE f.host = $2 AND a.host <> $2
+                AND NOT EXISTS (SELECT 1 FROM sessions s
+                                 WHERE s.agent_id = a.id AND s.token_id = ANY($1))
+              ORDER BY f.created_at, f.id
+              FOR UPDATE OF f",
+        )
+        .bind(&family)
+        .bind(host)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut out = HostRelease::default();
+        for row in rows {
+            let id: Uuid = row.try_get("id")?;
+            let to: String = row.try_get("to_host")?;
+            sqlx::query("UPDATE agents SET host = $2 WHERE id = $1")
+                .bind(id)
+                .bind(retired_host(host, &id.to_string()))
+                .execute(&mut *tx)
+                .await?;
+            out.agents.push(id.into());
+            if !out.renamed_to.contains(&to) {
+                out.renamed_to.push(to);
+            }
+        }
+        out.renamed_to.sort();
+        if !out.agents.is_empty() {
+            sqlx::query(
+                "INSERT INTO host_releases
+                     (id, host, token_id, renamed_to, agents, released_at)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(Uuid::now_v7())
+            .bind(host)
+            .bind(token.as_uuid())
+            .bind(out.renamed_to.join(","))
+            .bind(out.agents.len() as i64)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await?;
         Ok(out)

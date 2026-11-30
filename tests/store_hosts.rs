@@ -425,6 +425,118 @@ store_matrix!(
     }
 );
 
+store_matrix!(reclaim_releases_a_renamed_reservation, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store).await;
+    // One machine reported "Mac" by mistake and was renamed to "MBP".
+    let old = common::token(&*env.store).await;
+    let a = env.session(old, KEY, "Mac", "claude-code").await;
+    let peer_token = common::token(&*env.store).await;
+    let peer = env.session(peer_token, KEY, "build-01", "codex").await;
+    env.broadcast(&peer, "before the rename").await;
+    let (_, first) = env.hosts.rename(old, "MBP").await.unwrap();
+    let mbp = first.agents[0].to;
+    let mbp_session = env.session(old, KEY, "MBP", "claude-code").await;
+    let inbox_before = env.inbox_bodies(&mbp_session).await;
+
+    // The real Mac cannot take its name: the rename reserved it.
+    let new = common::token(&*env.store).await;
+    let b = env.session(new, KEY, "Studio", "claude-code").await;
+    let Err(HostError::Taken(why)) = env.hosts.rename(new, "Mac").await else {
+        panic!("a renamed-away name was taken without --reclaim");
+    };
+    assert!(why.contains("axl host rename Mac --reclaim"), "{why}");
+
+    // The renamed machine's own reservation is never released for itself.
+    let own = env
+        .store
+        .release_host(old, "Mac", env.clock.now())
+        .await
+        .unwrap();
+    assert!(own.agents.is_empty(), "{own:?}");
+
+    let (name, done, released) = env.hosts.rename_reclaiming(new, "Mac").await.unwrap();
+    assert_eq!(name, "Mac");
+    assert_eq!(released.agents, vec![a.agent.id]);
+    assert_eq!(released.renamed_to, vec!["MBP".to_string()]);
+    // This machine's agent moved to "Mac" as its own agent, not into the renamed one.
+    assert_eq!(done.agents.len(), 1);
+    assert_eq!(done.agents[0].from, b.agent.id);
+    let mine = env.store.get_agent(b.agent.id).await.unwrap().unwrap();
+    assert_eq!(mine.host, "Mac");
+    assert_ne!(mine.id, mbp);
+    let fresh = env.session(new, KEY, "Mac", "claude-code").await;
+    assert_eq!(fresh.agent.id, mine.id);
+    assert!(env.hosts.check("Mac", Some(new)).await.is_ok());
+
+    // History and the fold are unchanged: the old id still resolves to the renamed
+    // agent, which keeps its name, sessions and mail.
+    let folded = env.store.get_agent(a.agent.id).await.unwrap().unwrap();
+    assert_eq!(folded.id, mbp);
+    assert_eq!(folded.host, "MBP");
+    let s = env.store.get_session(a.session.id).await.unwrap().unwrap();
+    assert_eq!(s.agent_id, mbp);
+    assert_eq!(env.inbox_bodies(&mbp_session).await, inbox_before);
+    // The renamed machine's still-running bridge (old name) keeps landing on its agent.
+    let stale = env.session(old, KEY, "Mac", "claude-code").await;
+    assert_eq!(stale.agent.id, mbp);
+    // Nothing reserves "Mac" for the renamed machine any more.
+    let uses = env
+        .store
+        .host_uses(env.clock.now() - HOST_RECENT)
+        .await
+        .unwrap();
+    assert!(
+        !uses.iter().any(|u| u.host == "Mac" && u.token == old),
+        "{uses:?}"
+    );
+});
+
+store_matrix!(reclaim_does_not_release_a_name_in_use, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store).await;
+    let mine = common::token(&*env.store).await;
+    let a = env.session(mine, KEY, "Studio", "claude-code").await;
+    // "Mac" is both a renamed-away name and in use by a third machine.
+    let renamed = common::token(&*env.store).await;
+    let r = env.session(renamed, KEY, "Mac", "claude-code").await;
+    env.hosts.rename(renamed, "MBP").await.unwrap();
+    let user = common::token(&*env.store).await;
+    env.session(user, KEY, "Mac", "codex").await;
+
+    let Err(HostError::Taken(why)) = env.hosts.rename_reclaiming(mine, "Mac").await else {
+        panic!("--reclaim took a name another machine uses");
+    };
+    assert!(why.contains("another machine already uses"), "{why}");
+    // Nothing was released or moved.
+    let uses = env
+        .store
+        .host_uses(env.clock.now() - HOST_RECENT)
+        .await
+        .unwrap();
+    assert!(
+        uses.iter()
+            .any(|u| u.host == "Mac" && u.token == renamed && u.renamed_from),
+        "{uses:?}"
+    );
+    let folded = env.store.get_agent(r.agent.id).await.unwrap().unwrap();
+    assert_eq!(folded.host, "MBP");
+    let me = env.store.get_agent(a.agent.id).await.unwrap().unwrap();
+    assert_eq!(me.host, "Studio");
+
+    // A plain active clash, with no reservation at all, is refused the same way.
+    env.session(user, KEY, "build-01", "codex").await;
+    assert!(matches!(
+        env.hosts.rename_reclaiming(mine, "build-01").await,
+        Err(HostError::Taken(_))
+    ));
+    // A free name needs nothing released.
+    let (_, _, released) = env.hosts.rename_reclaiming(mine, "Studio2").await.unwrap();
+    assert!(released.agents.is_empty());
+});
+
 store_matrix!(sequential_tokens_are_one_machine, |store: Arc<
     dyn Store,
 >| async move {

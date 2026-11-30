@@ -319,6 +319,16 @@ impl Store for PausingStore {
         self.inner.rename_host(token, to, now).await
     }
 
+    async fn release_host(
+        &self,
+        token: TokenId,
+        host: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<axle::store::HostRelease> {
+        self.before("release_host").await;
+        self.inner.release_host(token, host, now).await
+    }
+
     async fn host_alias(&self, token: TokenId, host: &str) -> StoreResult<Option<String>> {
         self.before("host_alias").await;
         self.inner.host_alias(token, host).await
