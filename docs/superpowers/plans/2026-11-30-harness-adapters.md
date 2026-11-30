@@ -28,16 +28,29 @@ one file per harness.
 harness builds run at once.
 
 **Merge order.**
-- Task 1 merges before any task that uses the new trait (tasks 3, 4, 5, 6, 9).
-- Tasks 2, 7 and 8 need only the `Installer` trait from Task 1.
+- Task 1a merges before any task that uses the new trait (tasks 3, 4, 5, 6, 9).
+- Tasks 2, 7 and 8 need only the `Installer` trait from Task 1a.
 - Task 6's shared PR merges before its per-harness PRs.
+- Task 1b merges whenever the scoped-storage queue reaches it. No other task waits on it.
+  Until it lands, tasks 5 and 6 report `wake: none`.
 
 **Store.**
-- Only Task 1 touches `src/store/` or `migrations/`, with one migration
+- Only Task 1b touches `src/store/` or `migrations/`, with one migration
   `YYYYMMDDHHMM_harness_channels.sql` in both directories, stamped when written.
 - It queues behind the scoped-storage PRs and is stacked with `gh stack`. Rebase only the
   head of the queue.
+- Task 1a's receiver lease is in memory on the server (single replica).
 - New store methods follow AGENTS.md and get `store_matrix!` tests.
+
+**Steering.**
+- Only human mail, and review or CI wakes on a task the session owns, may steer.
+- The server sets `steer_ok` from the trigger. Peer mail waits for the turn to end.
+
+**Pull-only harnesses.**
+- Hermes, OpenClaw and DeepSeek run one MCP process for every chat and give no per-request
+  id.
+- They are never merged into one session and never woken.
+- `axl status` shows them as "pull only", with a note to revisit.
 
 **File layout.**
 - One file per harness: `src/install/<harness>.rs`, `src/bridge/adapters/<harness>.rs`,
@@ -77,15 +90,18 @@ within 5 s, 3 out of 3 times, or the PR says why it cannot.
 1. **Fail closed.** No path starts or steers a turn on a harness whose gate is not
    `Supported`, or under an embedding host that owns the writer
    (`gate_unsupported_means_none`, `codex_refuses_under_conductor`).
-2. **No double delivery.** The receiver lease has exactly one winner
-   (`claim_receiver_one_winner`). A steer that loses a race starts at most once.
-3. **Read means evidence.** No read row is written without a `ReadEvidence`, and a test
+2. **No double delivery.** The receiver lease has exactly one winner, in memory (1a,
+   `memory_lease_one_winner`) and in the store (1b, `claim_receiver_one_winner`). A steer
+   that loses a race starts at most once.
+3. **Steer only where the owner allowed it.** Peer mail never steers
+   (`steer_refused_for_peer_mail`).
+4. **Read means evidence.** No read row is written without a `ReadEvidence`, and a test
    pins that time alone never marks a wake read (`read_needs_evidence`).
-4. **Identity.** OpenCode chats behind one bridge get distinct sessions, and a request
+5. **Identity.** OpenCode chats behind one bridge get distinct sessions, and a request
    without metadata keeps today's session (`opencode_meta_splits_sessions`).
-5. **Installers are reversible.** Each harness has a golden round trip: install, second
+6. **Installers are reversible.** Each harness has a golden round trip: install, second
    install with no change, then uninstall back to the original bytes.
-6. **Claude unchanged.** Existing wake and hook tests pass with only renames.
+7. **Claude unchanged.** Existing wake and hook tests pass with only renames.
 
 ## Tasks
 
@@ -96,9 +112,12 @@ within 5 s, 3 out of 3 times, or the PR says why it cannot.
 - [x] Research report (Codex daemon-proxy correction included).
 - [x] Spec.
 - [x] Plan.
+- [x] Owner decisions recorded (steer scope, pull-only shared processes, step 1 split).
 - [ ] Owner approval.
 
-### Task 1 (PR 1): `feat(bridge): generalised wake adapter and Codex daemon-proxy wake` — axl-0e02f7be
+### Task 1a (PR 1a): `feat(bridge): generalised wake adapter and Codex daemon-proxy wake` — axl-0e02f7be
+
+No store or migration change. The receiver lease is in memory.
 
 **Files:**
 - `src/bridge/wake.rs`, `src/bridge/session_file.rs`, `src/bridge/embedding.rs` (new),
@@ -107,12 +126,10 @@ within 5 s, 3 out of 3 times, or the PR says why it cannot.
 - `src/install/{mod,support,parts,codex}.rs` (support, parts new);
 - `src/hook/mod.rs` (session-start Codex record);
 - `src/cli/{status,codex}.rs` (codex new);
-- `src/domain.rs` (`WakeChannel` variants);
-- `src/http/v1.rs` and `src/service/` (`attempt`, `steer_ok`, `receipt`, `read`,
-  `/v1/receiver`);
-- `src/store/{mod,wake}.rs`, `src/store/{sqlite,postgres}/{mod,wake}.rs`,
-  `tests/common/pausing_store.rs`;
-- `migrations/{sqlite,postgres}/<stamp>_harness_channels.sql`;
+- `src/domain.rs` (`WakeChannel` variants; only stored values the existing CHECK allows);
+- `src/http/v1.rs` and `src/service/` (`attempt`, `steer_ok` from the trigger, `receipt`,
+  `read`, `/v1/receiver`);
+- `src/service/receiver.rs` (new; the in-memory lease);
 - `docs/harnesses/codex.md`, `docs/cli.md`.
 
 **Interfaces:**
@@ -141,9 +158,11 @@ pub trait Installer { fn harness(&self) -> Harness; fn detect(&self, home: &Path
     fn check(&self, home: &Path, m: &Manifest) -> InstallCheck; }
 pub struct CodexRpc; impl CodexRpc { async fn proxy(bin: &Path) -> io::Result<Self>; async fn connect(url: &str) -> io::Result<Self>;
     async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError>; fn notifications(&self) -> Receiver<Value>; }
-// store
-async fn claim_receiver(&self, ClaimReceiver) -> StoreResult<ReceiverClaim>;
-async fn renew_receiver(&self, session: SessionId, receiver: &str, until: Timestamp) -> StoreResult<bool>;
+fn steer_ok(trigger: &WakeTrigger, owns_task: bool) -> bool;  // human mail, or review/CI on an owned task
+// service (in memory until Task 1b)
+pub trait ReceiverLeases: Send + Sync { fn claim(&self, c: ClaimReceiver, now: Timestamp) -> ReceiverClaim;
+    fn renew(&self, session: SessionId, receiver: &str, until: Timestamp) -> bool; fn live(&self, session: SessionId, now: Timestamp) -> bool; }
+pub struct MemoryLeases;      // impl ReceiverLeases
 // CLI
 axl codex [args]…        axl install --codex-remote-control
 ```
@@ -165,12 +184,40 @@ axl codex [args]…        axl install --codex-remote-control
 - [ ] `codex_refuses_under_conductor`, `codex_refuses_under_t3`.
 - [ ] `codex_launcher_forwards_only_config_flags`, `codex_launcher_prefers_unix_socket`.
 - [ ] `install_codex_remote_control_needs_consent` (golden), `install_codex_round_trip`.
-- [ ] `claim_receiver_one_winner`, `renew_receiver_by_holder_only`,
-  `receiver_takeover_with_replace`, `receiver_expires` (store_matrix).
-- [ ] `migration_widens_wake_channel` (store_matrix_raw), `tests/migrations.rs` passes.
-- [ ] `status_harness_rows_text_and_json`.
+- [ ] `steer_ok_for_human_mail`, `steer_ok_for_review_on_owned_task`,
+  `steer_refused_for_peer_mail`, `peer_mail_waits_for_turn_end`.
+- [ ] `memory_lease_one_winner`, `memory_lease_renew_by_holder_only`,
+  `memory_lease_takeover_with_replace`, `memory_lease_expires`,
+  `memory_lease_empty_after_restart`.
+- [ ] `status_harness_rows_text_and_json`, `status_pull_only_row_has_revisit_note`.
 - [ ] Live smoke: a plain `codex resume` session, idle, wakes 3 out of 3 times; `axl codex`
   likewise.
+
+### Task 1b (PR 1b): `feat(store): harness wake channels and receiver leases` — subtask of axl-0e02f7be
+
+Queued behind scoped storage, stacked with `gh stack`.
+
+**Files:**
+- `migrations/{sqlite,postgres}/<stamp>_harness_channels.sql`;
+- `src/store/{mod,wake}.rs`, `src/store/{sqlite,postgres}/{mod,wake}.rs`;
+- `tests/common/pausing_store.rs`;
+- `src/service/receiver.rs` (the store-backed `ReceiverLeases`; `MemoryLeases` removed).
+
+**Interfaces:**
+
+```rust
+async fn claim_receiver(&self, c: ClaimReceiver) -> StoreResult<ReceiverClaim>;
+async fn renew_receiver(&self, session: SessionId, receiver: &str, until: Timestamp) -> StoreResult<bool>;
+pub struct StoreLeases;       // impl ReceiverLeases over Store
+```
+
+**Tests:**
+- [ ] `claim_receiver_one_winner`, `renew_receiver_by_holder_only`,
+  `receiver_takeover_with_replace`, `receiver_expires` (store_matrix).
+- [ ] `migration_widens_wake_channel` (store_matrix_raw), with `tests/migrations.rs`
+  passing.
+- [ ] `copilot_ui_and_monitor_channels_stored` (store_matrix).
+- [ ] The `memory_lease_*` behaviour tests from 1a pass against `StoreLeases`.
 
 ### Task 2 (PR 2): `fix(bridge): one session per OpenCode chat` — axl-5d6d66de
 
@@ -299,15 +346,17 @@ fn monitor_nudge(payload: &Value, receiver_live: bool) -> Option<HookOutput>;
 
 ### Task 7 (PRs 7a–7c): `feat: Kiro, Devin and Hermes support` — axl-a7c258d6
 
-**Files:** `src/install/{kiro,devin,hermes}.rs`, `src/hook/format/{kiro,devin,hermes}.rs`,
-support rows, doc pages, `tests/install_{kiro,devin,hermes}.rs`.
+**Files:** `src/install/{kiro,devin,hermes}.rs`, `src/hook/format/{kiro,devin}.rs`,
+support rows, doc pages, `tests/install_{kiro,devin,hermes}.rs`. Hermes is pull only: MCP
+entry and instructions, no hook.
 
 - [ ] `install_kiro_round_trip`, `kiro_has_no_stop_hook`,
   `kiro_prompt_submit_adds_context`.
 - [ ] `install_devin_round_trip`, `devin_prompt_submit_additional_context`.
-- [ ] `install_hermes_round_trip`, `hermes_pre_llm_call_delivers_context`,
-  `hermes_unknown_cwd_prints_nothing`.
-- [ ] Live smoke for each: mail arrives at the next prompt.
+- [ ] `install_hermes_round_trip`, `install_hermes_writes_no_hook`,
+  `hermes_bridge_is_pull_only`.
+- [ ] Live smoke: Kiro and Devin mail arrives at the next prompt. In Hermes, `fetch_inbox`
+  reads mail, and two chats are never reported as one wakeable session.
 
 ### Task 8 (PR 8): `feat(install): Qwen, Goose and DeepSeek` — axl-bab2d512
 
@@ -316,22 +365,18 @@ support rows, doc pages, `tests/install_{kiro,devin,hermes}.rs`.
 
 - [ ] `install_qwen_round_trip`, `install_goose_round_trip_warns_comments`,
   `install_deepseek_keeps_other_patches`, `install_deepseek_never_evaluates_js`.
-- [ ] `status_pull_only_rows`.
+- [ ] `status_pull_only_rows`, `deepseek_bridge_is_pull_only`.
 - [ ] Live smoke for each: `fetch_inbox` reads mail inside a turn.
 
 ### Task 9 (PRs 9a–9b): `feat: OpenClaw and OpenHands` — axl-1d500a47
 
-**Files:** `src/install/openclaw.rs`, `src/bridge/adapters/openclaw.rs`,
-`src/cli/openclaw.rs`, `docs/harnesses/{openclaw,openhands}.md`,
+**Files:** `src/install/openclaw.rs`, `docs/harnesses/{openclaw,openhands}.md`,
 `contrib/openhands/` (image recipe and tool), and the tests.
 
-```rust
-axl openclaw receive --agent <id>
-pub struct OpenclawAdapter; // gateway call agent {agentId, message, idempotencyKey, deliver:false} → runId
-```
+OpenClaw is pull only: an installer and a support row, with no receiver. The gateway
+receiver is described in the research, for later.
 
-- [ ] `openclaw_wake_is_pointer_with_idempotency_key`,
-  `openclaw_receipt_is_run_id`, `openclaw_health_failure_stops_receiver`.
-- [ ] `install_openclaw_round_trip_backs_up_json5`.
+- [ ] `install_openclaw_round_trip_backs_up_json5`, `openclaw_bridge_is_pull_only`.
 - [ ] `openhands_conversation_sets_session` (contrib test, run by hand).
-- [ ] Live smoke: an OpenClaw agent receives a wake through the gateway.
+- [ ] Live smoke: an OpenClaw agent reads mail with `fetch_inbox`; an OpenHands
+  conversation registers its own session.

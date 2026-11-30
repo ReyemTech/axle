@@ -141,12 +141,19 @@ when a periodic `check` fails.
 - `Unknown` → `start`. This is today's behaviour: the session's own harness queues it, and
   the router only reserves sessions the hooks reported idle.
 
-Steering is allowed only for wakes whose trigger is about a task the session already owns:
-a human reply in its thread, a plan decision, or a child closing. Routing new work never
-steers, because a free session must be idle (wake-up design, "When a session is free"). The
-server sets `steer_ok: bool` on `WakeRequested`. This keeps the wake-up design's non-goal:
-steer adds input to a turn and does not interrupt it. **Owner question 1** asks whether
-even that is wanted.
+**Decision (owner, 2026-11-30): who may steer a busy turn.** A wake may steer only when
+its trigger is one of these:
+- mail from the human (an inbox reply, a post in the task thread, a Needs-you action);
+- a review or CI wake on a task that session owns (a PR review, a check result).
+
+Peer mail never steers. Neither do peer posts in an owned thread, child-closed notes, or
+routed new work. They are held until the turn ends and then delivered as today. Routing new
+work never steers in any case, because a free session must be idle (wake-up design, "When
+a session is free").
+
+The server sets `steer_ok: bool` on `WakeRequested` from the trigger, and the bridge never
+decides it. This keeps the wake-up design's non-goal: steering adds input to a turn and
+does not interrupt it.
 
 A steer that loses a race (Codex rejects a stale `expectedTurnId`) falls back to `start`
 once, then reports what happened.
@@ -227,8 +234,11 @@ cannot poke it.
 - **How the server sees it.** `WakeChannel::Monitor` counts as live when the lease is
   unexpired. The bridge's heartbeat does not decide it. The router treats a monitor
   session like any wakeable one.
-- **Store.** `sessions.receiver_id` and `sessions.receiver_until`, in the one step 1
-  migration (below).
+- **Store.** Step 1a keeps the lease in memory on the server: a map from session to
+  `(receiver_id, until)` behind the same guarded check. That is safe because the server
+  runs as a single replica. A restart drops every lease, and live watchers re-claim on
+  their next renewal within 10 s. Step 1b moves the lease to `sessions.receiver_id` and
+  `sessions.receiver_until` (below).
 
 ### Per-request identity
 
@@ -248,9 +258,17 @@ OpenCode's shared service is the known case; Hermes, OpenClaw and DeepSeek are o
 - **Heartbeats and wake loops.** The bridge heartbeats every mapped session and runs one
   wake loop per mapped session. A session not seen for 10 minutes stops heartbeating, and
   its lease rules apply.
-- **No usable source.** For a harness where neither requests nor hooks name the session
-  (DeepSeek), the installer says so: one process is one Axle session. **Owner question 2**
-  asks whether that is acceptable for Hermes and OpenClaw too.
+- **No per-request id: pull only (decision, owner, 2026-11-30).** This covers harnesses
+  that run one MCP process for every chat and give no per-request id: today Hermes,
+  OpenClaw and DeepSeek.
+  - They are never merged into one Axle session.
+  - The bridge registers the process with `pull_only: true`. The router never reserves or
+    wakes it, no hook claims to speak for one of its chats, and mail is read with
+    `fetch_inbox` inside a turn.
+  - `axl status` shows the harness as **pull only**, with the note "revisit if <harness>
+    adds a per-request session id".
+  - The support catalog records the condition, so the row changes once a harness release
+    adds such an id.
 - **Identity stays out of tool arguments.** Nothing here makes identity a tool argument.
   The model never passes an id.
 
@@ -289,6 +307,8 @@ pub struct HarnessSupport {
     pub busy: BusyDelivery,              // Hooks(&[Event]) | Controller | None
     pub idle: IdleWake,                  // Socket | AppServer | EmbeddedServer | Api | Monitor | Gateway | None
     pub channel: WakeChannel,
+    /// Set for shared-process harnesses with no per-request id: shown as "pull only" plus this note.
+    pub pull_only: Option<&'static str>,
 }
 pub const SUPPORT: &[HarnessSupport];
 ```
@@ -301,22 +321,35 @@ claude-code  yes        2.1.329 (2.1.224)    hook          hooks       socket   
 codex        yes        0.172.0 (0.147.0)    hook payload  controller  app-server       1 live, codex-app-server
 opencode     yes        2.3.2 (2.0.0)        request meta  none        api (launcher)   2 live, none
 gemini       no         —                    —             —           —                —
+hermes       yes        0.22.5 (0.22.5)      pull only     none        none             pull only: revisit if Hermes adds a per-request session id
 ```
 
 Every value is text; no glyph carries meaning alone (PRODUCT.md). `--json` gives the same
 rows. `docs/cli.md` documents the columns.
 
-### Store changes (one PR, queued)
+### Store changes (step 1b, queued) — decision, owner, 2026-11-30
 
-There is one migration, `<stamp>_harness_channels.sql`, for SQLite and Postgres. It is in
-step 1 and merges behind the scoped-storage queue:
-- widen `sessions.wake_channel`'s CHECK to the full planned list: `none`, `claude-socket`,
-  `claude-monitor`, `codex-app-server`, `opencode-api`, `copilot-ui`, `monitor`, `gateway`;
-- add `sessions.receiver_id` and `sessions.receiver_until`.
+Step 1 is split in two.
 
-The full list goes in at once so no later step touches the store. New store methods
-(`claim_receiver`, `renew_receiver`) follow AGENTS.md and get `store_matrix!` tests.
-**Owner question 3** covers the queueing.
+- **Step 1a** is the Codex adapter, and it merges first with no store change.
+  `codex-app-server` is already allowed by the existing `wake_channel` CHECK
+  (`migrations/sqlite/0010_wake_up.sql:95-96`), and the receiver lease is in memory.
+- **Step 1b** is its own store PR, queued behind scoped storage. It has one migration,
+  `<stamp>_harness_channels.sql`, for SQLite and Postgres:
+  - widen `sessions.wake_channel`'s CHECK to the full planned list: `none`,
+    `claude-socket`, `claude-monitor`, `codex-app-server`, `opencode-api`, `copilot-ui`,
+    `monitor`, `gateway`;
+  - add `sessions.receiver_id` and `sessions.receiver_until`;
+  - add the store methods `claim_receiver` and `renew_receiver`, following AGENTS.md, with
+    `store_matrix!` tests. The in-memory lease is then removed.
+
+The full channel list goes in at once, so no later step touches the store.
+
+- **Steps that wait for 1b.** The existing CHECK already allows `opencode-api` and
+  `claude-monitor`, so steps 3 (OpenCode) and 4 (Claude SDK) are not blocked. Two steps
+  are: Copilot (5, `copilot-ui`) and the monitor family (6, `monitor`).
+  - Either may still merge before 1b. Until 1b lands, its heartbeat reports `none` and it
+    logs once that its channel will be stored after the store PR.
 
 ### Embedding hosts
 
@@ -382,12 +415,15 @@ PR.
 The minimum versions come from Concord's catalog and are re-checked live in each step. The
 risks are the ones the research found.
 
-### 1. Codex: daemon-proxy adapter, plus the `axl codex` fallback (M)
+### 1. Codex: daemon-proxy adapter, plus the `axl codex` fallback (1a: M, 1b: S)
 
-- **Builds:**
+The step is split, by owner decision (see "Store changes").
+
+- **Builds, 1a (merges first, no store change):**
   - the generalised trait, lifecycle, `Outcome`, the `wake.json` union, `Gate`, the
     support catalog and the `axl status` section;
-  - the step-wide migration;
+  - the in-memory receiver lease and `POST /v1/receiver`;
+  - `steer_ok` set from the trigger;
   - `src/bridge/adapters/codex.rs`;
   - the Codex installer check;
   - `axl codex [args]`;
@@ -395,6 +431,9 @@ risks are the ones the research found.
   - embedding-host detection.
 
   The Claude adapter moves onto the new trait with no change in behaviour.
+- **Builds, 1b (a store PR, queued behind scoped storage):** the `harness_channels`
+  migration, `claim_receiver` and `renew_receiver`, and the switch from the in-memory lease
+  to the store.
 - **Mechanism:**
   - **Main path, for plain `codex` and `codex resume`.** The SessionStart hook payload's
     `session_id` is the thread id, and the hook writes a `codex-app-server` record with
@@ -551,31 +590,39 @@ risks are the ones the research found.
   - A monitor may not inherit the session's environment, so the hook prints the exact
     command with the session baked in.
 
-### 7. Hook-only harnesses: Kiro and Devin (M), Hermes (L)
+### 7. Hook-only harnesses: Kiro and Devin (M), Hermes pull-only (S)
 
-- **Builds:** three installers and their hook formats. There is no wake adapter; the
-  channel is `none` by design.
+- **Builds:** installers and hook formats for Kiro and Devin. Hermes gets an installer
+  only. None of them has a wake adapter; the channel is `none` by design.
 - **Mechanism:**
   - *Kiro:* `.kiro/settings/mcp.json`, `.kiro/steering/axle.md` (`inclusion: always`), and
     `.kiro/hooks/axle.json` with `SessionStart` and `UserPromptSubmit` (stdout becomes
     context). There is **no Stop hook**, because its output would never reach the model.
   - *Devin:* `.devin/mcp_config.json` and `.devin/hooks.v1.json` (SessionStart,
     UserPromptSubmit `additionalContext`, SessionEnd).
-  - *Hermes:* `$HERMES_HOME/config.yaml` with `mcp_servers.axle` and one `pre_llm_call`
-    hook, which delivers at the start of each turn. Its MCP process serves every session,
-    so it needs owner question 2.
+  - *Hermes:* `$HERMES_HOME/config.yaml` with `mcp_servers.axle` only.
+    - Its MCP process serves every session and gives no per-request id, so by owner
+      decision it is **pull only**: the bridge sets `pull_only`, and mail is read with
+      `fetch_inbox`.
+    - No `pre_llm_call` hook is installed, because it could not tie a turn to an Axle
+      session.
+    - Revisit if Hermes adds a per-request session id.
 - **Minimum:** Kiro CLI 3.0.0 or IDE 1.0, Devin 3000.3, Hermes 0.22.5.
 - **Risks:**
   - Delivery waits for the next prompt.
   - Kiro runs workspace and user hooks together, which can duplicate output.
-  - Hermes asks the user to approve the hook once.
-  - Hermes identity per session is the hardest unsolved case.
+  - Hermes chats share one pull-only process session until Hermes exposes a
+    per-request id.
 
 ### 8. MCP-only harnesses, pull delivery: Qwen, Goose, DeepSeek (S)
 
 - **Builds:** installers and support rows only.
 - **Mechanism:** MCP entry plus instructions. Mail is read with `fetch_inbox` during a
   turn. Identity is the process session.
+  - Qwen and Goose start one MCP process per session, so that is per chat (**inferred**;
+    the live smoke test checks it).
+  - DeepSeek shares one process across its chats, so it is marked `pull_only` (owner
+    decision).
   - *Qwen:* `.qwen/settings.json`.
   - *Goose:* `~/.config/goose/config.yaml` `extensions`. YAML comments are lost, so the
     installer warns and backs up.
@@ -584,26 +631,28 @@ risks are the ones the research found.
 - **Minimum:** Qwen 0.26.4, Goose 1.52.0, DeepSeek 0.2.2-rc.1 (Node 24.9 or later).
 - **Risks:**
   - No push delivery at all.
-  - One DeepSeek host shares one identity across its chats.
+  - DeepSeek stays pull only until it exposes a per-request id.
 
-### 9. OpenClaw and OpenHands (OpenClaw M, OpenHands L)
+### 9. OpenClaw pull-only (S) and OpenHands (L)
 
 - **Builds:**
   - *OpenClaw:* an installer (`mcp.servers.axle` in `openclaw.json`; JSON5 becomes JSON
-    with a backup), and `axl openclaw receive --agent <id>`, a standalone receiver holding
-    the lease.
+    with a backup) and a pull-only support row.
   - *OpenHands:* a documented image recipe plus a Python tool that sets the session per
     conversation.
 - **Mechanism:**
-  - *OpenClaw:* on a wake, run `openclaw gateway call agent --params {agentId, message,
-    idempotencyKey:"axl:<attempt>", deliver:false} --json`. The message is a pointer. The
-    receipt is `runId`. The gateway queues the turn when the agent is busy, so the adapter
-    is always "idle". The receiver checks `gateway call health` every 15 s.
-  - *OpenHands:* `POST /api/conversations/<id>/events {run:true}` can start a turn.
-    Concord does not use it (**inferred** option).
+  - *OpenClaw:* the gateway serves every agent from one MCP process with no per-request
+    id, so by owner decision it is **pull only**. The bridge sets `pull_only`, and mail is
+    read with `fetch_inbox`.
+    - The gateway receiver Concord uses (`openclaw gateway call agent`, with a pointer and
+      an idempotency key) is recorded in the research for when OpenClaw adds a
+      per-request id. It is not built now.
+  - *OpenHands:* each conversation gets its own session from the tool, so it is not
+    pull-only. Wake through `POST /api/conversations/<id>/events {run:true}` is an
+    **inferred** option. Concord does not use it, so it is checked live before it is built.
 - **Minimum:** OpenClaw has no stated version. OpenHands Agent Server 1.63.
 - **Risks:**
-  - Both share one MCP process across agents or conversations (owner question 2).
+  - OpenClaw has no push delivery until it adds a per-request id.
   - Both have the fewest users.
   - OpenHands runs in a container, so Axle state and auth must be reachable from inside it.
 
@@ -625,12 +674,14 @@ risks are the ones the research found.
 - Each harness PR records one live smoke test by hand: an idle session wakes within 5 s,
   3 out of 3 times, or the reason it cannot.
 
-## Open questions for the owner
+## Decisions (owner, 2026-11-30)
 
-1. **Steer scope.** Should steer be limited to wakes about a task the session already owns,
-   or left out of phase 1 entirely? The proposal is to limit it.
-2. **Shared-process harnesses with no per-request id** (Hermes, OpenClaw, DeepSeek). Is
-   "one process = one Axle session" acceptable, or should these stay pull-only?
-3. **Store queue.** Step 1's single migration (channel CHECK and receiver lease) has to
-   queue behind scoped storage. Is it acceptable for step 1's adapter work to land first,
-   with the store part split into its own PR?
+1. **Steering.** Only mail from the human, and review or CI wakes on a task the session
+   owns, may steer a busy turn. Peer mail waits until the turn ends. See "Steer and start".
+2. **Shared-process harnesses with no per-request id** (Hermes, OpenClaw, DeepSeek). They
+   are pull only and never merged into one session. Each gets a "pull only" row in
+   `axl status` with a note to revisit if the harness adds a per-request id. See
+   "Per-request identity".
+3. **Step 1 is split.** The Codex adapter (1a) merges first, with an in-memory receiver
+   lease. The migration (the wider `wake_channel` CHECK and the lease columns) is its own
+   store PR (1b), queued behind scoped storage. See "Store changes".
