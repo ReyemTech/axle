@@ -232,6 +232,7 @@ impl Env {
                 from_agent: c.from,
                 triggers: c.trigger.map(|t| vec![t]),
                 since: T0 - Duration::days(1),
+                per_prompt: false,
             })
             .await
             .unwrap()

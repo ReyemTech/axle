@@ -44,6 +44,9 @@ const LABEL_CHARS: usize = 200;
 const EVENT_PAGE: u32 = 20;
 /// The wake-log detail and history note of a wake deferred because its session was busy.
 const DEFERRED_BUSY: &str = "busy";
+/// The wake-log detail of a `sent` row for a further task of a deferred wake that names
+/// several: the session caps skip it (see `AttemptQuery::per_prompt`).
+pub const COALESCED: &str = "coalesced";
 /// The window the peer-wake budgets count over.
 const PEER_WINDOW: Duration = Duration::HOUR;
 /// Statuses in which a session holds a task (its lineage source for requests and posts).
@@ -350,12 +353,13 @@ impl WakeService {
         poster: AgentId,
         now: OffsetDateTime,
     ) -> StoreResult<Option<String>> {
-        self.peer_budget_spent_with(session, owner, poster, now, 0)
+        self.peer_budget_spent_with(session, owner, poster, now, 0, 0)
             .await
     }
 
-    /// [`Self::peer_budget_spent`] counting `extra` peer wakes about to be sent with this one
-    /// (a deferred wake carrying several peers' posts) against the per-session budget.
+    /// [`Self::peer_budget_spent`] also counting the peer wakes already admitted to the
+    /// deferred wake being built: `extra` of them against the per-session budget, and
+    /// `extra_pair` (those from `poster` to `owner`) against the pair budget.
     async fn peer_budget_spent_with(
         &self,
         session: SessionId,
@@ -363,6 +367,7 @@ impl WakeService {
         poster: AgentId,
         now: OffsetDateTime,
         extra: u32,
+        extra_pair: u32,
     ) -> StoreResult<Option<String>> {
         let peer = |session: SessionId, from: Option<AgentId>| AttemptQuery {
             kind: WakeKind::Wake,
@@ -372,6 +377,7 @@ impl WakeService {
             from_agent: from,
             triggers: Some(vec![WakeTrigger::PeerPost]),
             since: now - PEER_WINDOW,
+            per_prompt: false,
         };
         if self.store.count_wake_attempts(&peer(session, None)).await? + extra
             >= PEER_WAKES_PER_SESSION_HOUR
@@ -380,7 +386,7 @@ impl WakeService {
                 "peer wake budget: {PEER_WAKES_PER_SESSION_HOUR} per session per hour"
             )));
         }
-        let mut pair = 0;
+        let mut pair = extra_pair;
         for (agent, s) in self.store.list_sessions(None).await? {
             if agent.id == owner {
                 pair += self
@@ -529,6 +535,8 @@ impl WakeService {
             return Ok(None);
         }
         let mut due: Vec<(PendingWake, Task)> = Vec::new();
+        // The (poster, owner) survivor pair of each peer row admitted to `due`.
+        let mut peers: Vec<(AgentId, AgentId)> = Vec::new();
         for row in rows {
             let held = self
                 .store
@@ -551,13 +559,11 @@ impl WakeService {
             {
                 let poster = survivor(&*self.store, poster).await?;
                 let owner = survivor(&*self.store, owner).await?;
-                let earlier = due
-                    .iter()
-                    .filter(|(r, _)| r.trigger == WakeTrigger::PeerPost)
-                    .count();
-                let earlier = u32::try_from(earlier).unwrap_or(u32::MAX);
+                let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+                let earlier = count(peers.len());
+                let earlier_pair = count(peers.iter().filter(|p| **p == (poster, owner)).count());
                 if let Some(detail) = self
-                    .peer_budget_spent_with(session, owner, poster, now, earlier)
+                    .peer_budget_spent_with(session, owner, poster, now, earlier, earlier_pair)
                     .await?
                 {
                     self.log(Attempt {
@@ -573,6 +579,7 @@ impl WakeService {
                     self.store.drop_pending_wake(session, task.id).await?;
                     continue;
                 }
+                peers.push((poster, owner));
             }
             due.push((row, task));
         }
@@ -583,14 +590,17 @@ impl WakeService {
         if !self.store.reserve_session(&reservation).await? {
             return Ok(None);
         }
-        for (row, task) in &due {
+        for (i, (row, task)) in due.iter().enumerate() {
+            // One prompt, one session wake: the first task's row counts against the session
+            // caps, the others are marked `coalesced` (they still count for their task's gap
+            // and the peer budgets).
             self.log(Attempt {
                 trigger: row.trigger,
                 task: Some(task.id),
                 session: Some(session),
                 from: row.from,
                 outcome: WakeOutcome::Sent,
-                detail: None,
+                detail: (i > 0).then(|| COALESCED.to_string()),
                 at: now,
             })
             .await?;
@@ -995,6 +1005,8 @@ impl WakeService {
             from_agent: None,
             triggers: None,
             since: now - window,
+            // The session caps count prompts; the task gap counts every task's row.
+            per_prompt: task.is_none(),
         };
         if self
             .store
@@ -1036,6 +1048,7 @@ impl WakeService {
                 from_agent: None,
                 triggers: None,
                 since: now - TASK_WAKE_GAP,
+                per_prompt: false,
             })
             .await?
             > 0)
@@ -1054,6 +1067,7 @@ impl WakeService {
                     from_agent: None,
                     triggers: None,
                     since: OffsetDateTime::UNIX_EPOCH,
+                    per_prompt: false,
                 })
                 .await?;
             if n > 0 {

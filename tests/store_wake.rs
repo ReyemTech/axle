@@ -411,6 +411,7 @@ store_matrix!(attempt_counts_filter_by_window_and_trigger, |store: Arc<
         from_agent: None,
         triggers: None,
         since: T0,
+        per_prompt: false,
     };
     assert_eq!(store.count_wake_attempts(&q).await.unwrap(), 3);
     let since_930 = AttemptQuery {

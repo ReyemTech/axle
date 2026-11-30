@@ -281,7 +281,9 @@ pending, one per session and task (a later trigger replaces the earlier one), lo
 `deferred` ("busy"), and the task's history shows **wake deferred** once. When the session
 reports `idle` again (or at the next tick, every 15 seconds), Axle sends **one** wake that
 names every pending task and why it woke the session; each task's history then shows
-**wake sent**. Quiet hours, paused wake-ups and the caps above are checked again at that
+**wake sent**. That one prompt counts once against the session's caps (the wake log keeps a
+`sent` row per task, the extra ones marked `coalesced`), and once per task against that
+task's 5-minute gap and, for a peer's post, the peer budgets. Quiet hours, paused wake-ups and the caps above are checked again at that
 point, and a wake they hold back stays pending until they allow it. A pending wake is
 dropped once its task is done, cancelled, released or held by another session. A session
 that cannot be woken at all (no wake channel, never reported its turn, or no heartbeat) gets

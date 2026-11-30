@@ -196,6 +196,7 @@ impl Env {
                 from_agent: None,
                 triggers: None,
                 since: T0 - Duration::days(1),
+                per_prompt: false,
             })
             .await
             .unwrap()
@@ -496,6 +497,7 @@ store_matrix!(
                 from_agent: Some(a.agent.id),
                 triggers: Some(vec![WakeTrigger::PeerPost]),
                 since: T0 - Duration::days(1),
+                per_prompt: false,
             })
             .await
             .unwrap();
@@ -597,6 +599,89 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(
+    pending_rows_from_one_poster_share_its_pair_budget,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session_of(PA, "a").await;
+        let b = env.session_of(PB, "b").await;
+        let ta = env.task(PA, "a's task", false).await;
+        let tb1 = env.task(PB, "b's first", false).await;
+        let tb2 = env.task(PB, "b's second", false).await;
+        env.claim(&a, ta.id).await;
+        env.claim(&b, tb1.id).await;
+        env.claim(&b, tb2.id).await;
+        // a has woken b twice this hour: one more fits the pair budget of 3.
+        for i in 0..2 {
+            spent_peer_wake(&env, b.session.id, a.agent.id, tb1.id, i).await;
+        }
+        env.busy(&b).await;
+        env.post(&a, tb1.id, "first").await;
+        env.post(&a, tb2.id, "second").await;
+        assert_eq!(env.pending(&b).await.len(), 2, "both deferred");
+
+        env.go_idle_and_tick(&b).await;
+        let peer = |outcome| AttemptQuery {
+            kind: WakeKind::Wake,
+            outcome,
+            session: Some(b.session.id),
+            task: None,
+            from_agent: Some(a.agent.id),
+            triggers: Some(vec![WakeTrigger::PeerPost]),
+            since: env.now() - Duration::seconds(30),
+            per_prompt: false,
+        };
+        assert_eq!(
+            env.store
+                .count_wake_attempts(&peer(WakeOutcome::Sent))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            env.store
+                .count_wake_attempts(&peer(WakeOutcome::Skipped))
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(env.pending(&b).await.is_empty());
+    }
+);
+
+store_matrix!(a_coalesced_wake_uses_one_session_cap_slot, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let owner = env.session_of(PA, "a").await;
+    let t1 = env.task(PA, "one", false).await;
+    let t2 = env.task(PA, "two", false).await;
+    env.claim(&owner, t1.id).await;
+    env.claim(&owner, t2.id).await;
+    env.busy(&owner).await;
+    env.human_post(t1.id, "look").await;
+    env.human_post(t2.id, "look too").await;
+    env.go_idle_and_tick(&owner).await;
+
+    let sent = |per_prompt, task| AttemptQuery {
+        kind: WakeKind::Wake,
+        outcome: WakeOutcome::Sent,
+        session: Some(owner.session.id),
+        task,
+        from_agent: None,
+        triggers: None,
+        since: T0 - Duration::days(1),
+        per_prompt,
+    };
+    let store = &env.store;
+    let count = |q: AttemptQuery| async move { store.count_wake_attempts(&q).await.unwrap() };
+    assert_eq!(count(sent(false, None)).await, 2, "a row per task");
+    assert_eq!(count(sent(true, None)).await, 1, "one prompt");
+    // Each task's own gap still sees its wake.
+    assert_eq!(count(sent(false, Some(t1.id))).await, 1);
+    assert_eq!(count(sent(false, Some(t2.id))).await, 1);
+});
 
 /// A `sent` peer wake of `session` from `from` about `task`, `i` minutes before now.
 async fn spent_peer_wake(env: &Env, session: SessionId, from: AgentId, task: TaskId, i: i64) {

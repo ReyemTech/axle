@@ -29,6 +29,7 @@ async fn skipped_wakes(app: &App) -> u32 {
             from_agent: None,
             triggers: None,
             since: datetime!(2026-01-01 0:00 UTC),
+            per_prompt: false,
         })
         .await
         .unwrap()
@@ -336,6 +337,7 @@ async fn plan_changes_while_busy_wake_the_agent_once_it_is_idle() {
         from_agent: None,
         triggers: Some(vec![WakeTrigger::HumanDecision]),
         since: datetime!(2026-01-01 0:00 UTC),
+        per_prompt: false,
     };
     let store = &app.state.store;
     let count =

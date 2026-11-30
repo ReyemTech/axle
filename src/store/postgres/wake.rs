@@ -272,7 +272,8 @@ impl PostgresStore {
                      OR COALESCE((SELECT merged_into FROM agents WHERE id = from_agent_id),
                                  from_agent_id)
                         = COALESCE((SELECT merged_into FROM agents WHERE id = $6), $6))
-                AND ($7::text[] IS NULL OR trigger = ANY($7::text[]))",
+                AND ($7::text[] IS NULL OR trigger = ANY($7::text[]))
+                AND (NOT $8 OR detail IS DISTINCT FROM 'coalesced')",
         )
         .bind(q.kind.as_str())
         .bind(q.outcome.as_str())
@@ -281,6 +282,7 @@ impl PostgresStore {
         .bind(q.task.map(|t| t.as_uuid()))
         .bind(q.from_agent.map(|a| a.as_uuid()))
         .bind(&triggers)
+        .bind(q.per_prompt)
         .fetch_one(&self.pool)
         .await?;
         to_u32(n)
