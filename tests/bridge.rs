@@ -754,6 +754,95 @@ store_matrix!(idle_chat_evicts_upstream_and_keeps_session, |store: Arc<
     let _ = client.cancel().await;
 });
 
+// Chat sessions belong to the token that registered them. After the token changes (while
+// the bridge runs, or across a restart) a chat gets a new working session instead of the
+// old token's; a mapped session the server refuses as another token's is dropped and the
+// chat registers again once.
+store_matrix!(
+    opencode_token_change_gives_chats_new_sessions,
+    |store: Arc<dyn Store>| async move {
+        let state = test_state(store);
+        let one = state.auth.create("one").await.unwrap().1;
+        let two = state.auth.create("two").await.unwrap().1;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let _srv = serve(state, listener);
+        let home = TempDir::new();
+        let axl_dir = home.0.join(".axl");
+        std::fs::create_dir_all(&axl_dir).unwrap();
+        let token_file = axl_dir.join("token");
+        let use_token = |t: &str| {
+            std::fs::write(&token_file, format!("{t}\n")).unwrap();
+            std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        use_token(&one);
+        let work = TempDir::new();
+        let project = "github.com/reyemtech/oc-token";
+        std::fs::write(work.0.join(".axl"), format!("project = \"{project}\"\n")).unwrap();
+        let env = [
+            ("HOME", home.0.to_str().unwrap()),
+            ("AXL_SERVER_URL", server.as_str()),
+        ];
+
+        let bridge = spawn_bridge_as("opencode", &work.0, &env).await;
+        let a = bridge.session_with_meta(OPENCODE_META, Some("ses_t")).await;
+        // The token changes under the running bridge: the chat gets a new, working session.
+        use_token(&two);
+        let b = bridge.session_with_meta(OPENCODE_META, Some("ses_t")).await;
+        assert_ne!(a, b, "a session of the old token is not reused");
+        let (ok, stderr) = bridge.close().await;
+        assert!(ok, "{stderr}");
+        assert!(
+            !stderr.contains(&two) && !stderr.contains(&one),
+            "no token in logs"
+        );
+        let natives = session_file(&home.0).with_extension("natives.json");
+        let text = std::fs::read_to_string(&natives).unwrap();
+        assert!(
+            !text.contains(&two) && !text.contains(&one),
+            "no token on disk: {text}"
+        );
+
+        // After a restart with the same token, the chat resumes that session.
+        let bridge = spawn_bridge_as("opencode", &work.0, &env).await;
+        assert_eq!(
+            bridge.session_with_meta(OPENCODE_META, Some("ses_t")).await,
+            b
+        );
+        bridge.close().await;
+
+        // A map entry for the current context whose session the server holds for another
+        // token (as after a switch the map cannot see): refused, dropped, registered again.
+        let foreign = axle::domain::SessionId::new();
+        let res = reqwest::Client::new()
+            .post(format!("{server}/v1/register"))
+            .bearer_auth(&one)
+            .json(&serde_json::json!({
+                "session_id": foreign, "host": "elsewhere", "harness": "opencode",
+                "project_key": project,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(res.status().is_success(), "{}", res.status());
+        let map = serde_json::json!({
+            "context": axle::bridge::natives::context(&server, Some(project), &two),
+            "sessions": { axle::bridge::natives::hash_native("ses_m"): foreign },
+        });
+        std::fs::write(&natives, map.to_string()).unwrap();
+        let bridge = spawn_bridge_as("opencode", &work.0, &env).await;
+        let m = bridge.session_with_meta(OPENCODE_META, Some("ses_m")).await;
+        assert_ne!(m, foreign.to_string());
+        assert_eq!(
+            bridge.session_with_meta(OPENCODE_META, Some("ses_m")).await,
+            m,
+            "and keeps the new one"
+        );
+        let (ok, stderr) = bridge.close().await;
+        assert!(ok, "{stderr}");
+    }
+);
+
 store_matrix!(non_opencode_harness_ignores_meta, |store: Arc<
     dyn Store,
 >| async move {

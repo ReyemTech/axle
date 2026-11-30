@@ -63,6 +63,26 @@ pub fn hash_native(native: &str) -> String {
         .collect()
 }
 
+/// The credential context a map belongs to: the first 16 hex characters of a SHA-256 over
+/// the server URL, the project scope and a SHA-256 of the token (never the token itself).
+/// Sessions belong to the token that registered them, so a map made under another server,
+/// project or token is not reused.
+pub fn context(server_url: &str, project_key: Option<&str>, token: &str) -> String {
+    let token_hash = Sha256::digest(token.as_bytes());
+    let mut h = Sha256::new();
+    h.update(b"axl-natives\n");
+    h.update(server_url.as_bytes());
+    h.update(b"\n");
+    h.update(project_key.unwrap_or_default().as_bytes());
+    h.update(b"\n");
+    h.update(token_hash);
+    h.finalize()
+        .iter()
+        .take(8)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// `<home>/.axl/sessions/<harness_pid>.natives.json`.
 pub fn path(home: &Path, harness_pid: u32) -> PathBuf {
     super::session_file::path(home, harness_pid).with_extension("natives.json")
@@ -70,6 +90,9 @@ pub fn path(home: &Path, harness_pid: u32) -> PathBuf {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct NativesFile {
+    /// The credential context (`context`) the sessions were made under.
+    #[serde(default)]
+    context: String,
     /// Hashed native id → its Axle session.
     sessions: BTreeMap<String, SessionId>,
 }
@@ -102,6 +125,27 @@ impl NativeMap {
         let id = SessionId::new();
         self.file.sessions.insert(key, id);
         (id, true)
+    }
+
+    /// Makes the map belong to credential context `ctx`. A map made under another context
+    /// (a new token, another server or project) is emptied, since its sessions belong to
+    /// the old token; the sessions dropped are returned.
+    pub fn ensure_context(&mut self, ctx: &str) -> Vec<SessionId> {
+        if self.file.context == ctx {
+            return Vec::new();
+        }
+        self.file.context = ctx.to_string();
+        std::mem::take(&mut self.file.sessions)
+            .into_values()
+            .collect()
+    }
+
+    /// Forgets `session` (the server refused it), so its chat gets a new one; whether it
+    /// was mapped.
+    pub fn forget(&mut self, session: SessionId) -> bool {
+        let before = self.file.sessions.len();
+        self.file.sessions.retain(|_, id| *id != session);
+        self.file.sessions.len() != before
     }
 
     /// Every mapped session.
@@ -187,6 +231,38 @@ mod tests {
         map.session_for("ses_secret");
         let text = serde_json::to_string(&map.file).unwrap();
         assert!(!text.contains("ses_secret") && text.contains(&h), "{text}");
+    }
+
+    #[test]
+    fn native_map_is_scoped_to_its_credentials() {
+        let one = context("http://a", Some("p"), "axl_one");
+        assert_eq!(one.len(), 16);
+        assert_eq!(one, context("http://a", Some("p"), "axl_one"));
+        for other in [
+            context("http://b", Some("p"), "axl_one"),
+            context("http://a", Some("q"), "axl_one"),
+            context("http://a", None, "axl_one"),
+            context("http://a", Some("p"), "axl_two"),
+        ] {
+            assert_ne!(one, other);
+        }
+        let mut map = NativeMap::load(None);
+        assert!(map.ensure_context(&one).is_empty());
+        let (a, _) = map.session_for("ses_a");
+        assert!(map.ensure_context(&one).is_empty());
+        assert_eq!(map.session_for("ses_a"), (a, false));
+        let two = context("http://a", Some("p"), "axl_two");
+        assert_eq!(map.ensure_context(&two), vec![a]);
+        let (b, minted) = map.session_for("ses_a");
+        assert!(minted && b != a);
+        let text = serde_json::to_string(&map.file).unwrap();
+        assert!(!text.contains("axl_two") && text.contains(&two), "{text}");
+        assert!(map.forget(b));
+        assert!(!map.forget(b));
+        assert!(
+            map.session_for("ses_a").1,
+            "a forgotten chat gets a new session"
+        );
     }
 
     #[test]

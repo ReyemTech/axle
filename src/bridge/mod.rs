@@ -358,8 +358,10 @@ impl Bridge {
 
     /// The Axle session a request belongs to. For a `RequestMeta` harness, a request whose
     /// `_meta` names its chat gets that chat's session (minted and saved on first sight);
-    /// every other request is the process session.
-    fn session_for(&self, meta: &serde_json::Map<String, serde_json::Value>) -> SessionId {
+    /// every other request is the process session. The map belongs to the current server,
+    /// project and token (`natives::context`): after a token or server change its chats get
+    /// fresh sessions, and the old ones are dropped.
+    async fn session_for(&self, meta: &serde_json::Map<String, serde_json::Value>) -> SessionId {
         let c = &self.inner.config;
         let SessionSource::RequestMeta(key) = c.session_source else {
             return c.session_id;
@@ -367,18 +369,22 @@ impl Bridge {
         let Some(native) = natives::request_native_id(meta, key) else {
             return c.session_id;
         };
-        let saved = {
+        // No token: the call fails anyway, and nothing is minted for it.
+        let Ok(token) = c.token() else {
+            return c.session_id;
+        };
+        let ctx = natives::context(&c.server_url, c.project_key.as_deref(), &token);
+        let (id, dropped, saved) = {
             let mut map = self.inner.natives.lock().expect("natives lock");
+            let dropped = map.ensure_context(&ctx);
             let (id, minted) = map.session_for(&native);
-            (id, minted.then(|| map.save()))
+            let saved = (minted || !dropped.is_empty()).then(|| map.save());
+            (id, dropped, saved)
         };
-        let id = match saved {
-            (id, Some(Err(e))) => {
-                self.problem(&format!("cannot write the chat session map: {e}"));
-                id
-            }
-            (id, _) => id,
-        };
+        if let Some(Err(e)) = saved {
+            self.problem(&format!("cannot write the chat session map: {e}"));
+        }
+        self.drop_natives(&dropped).await;
         let now = Instant::now();
         self.inner
             .native_seen
@@ -391,6 +397,39 @@ impl Bridge {
                 registered: false,
             });
         id
+    }
+
+    /// Stops serving chat sessions `sessions`: no more heartbeats, connections closed.
+    async fn drop_natives(&self, sessions: &[SessionId]) {
+        if sessions.is_empty() {
+            return;
+        }
+        {
+            let mut seen = self.inner.native_seen.lock().expect("seen lock");
+            for s in sessions {
+                seen.remove(s);
+            }
+        }
+        self.evict(sessions).await;
+    }
+
+    /// Forgets chat session `session`, which the server refused (it belongs to another
+    /// token), so its chat gets a new session; whether it was a mapped chat session.
+    async fn forget_native(&self, session: SessionId) -> bool {
+        let saved = {
+            let mut map = self.inner.natives.lock().expect("natives lock");
+            map.forget(session).then(|| map.save())
+        };
+        match saved {
+            None => false,
+            Some(saved) => {
+                if let Err(e) = saved {
+                    self.problem(&format!("cannot write the chat session map: {e}"));
+                }
+                self.drop_natives(&[session]).await;
+                true
+            }
+        }
     }
 
     /// Registers chat session `session` if this process has not yet; a failure is logged
@@ -852,12 +891,43 @@ impl ServerHandler for Bridge {
     ) -> Result<CallToolResponse, ErrorData> {
         // rmcp moves the request's `_meta` into the context; a client that kept it on the
         // params is read too.
-        let session = match request.meta.as_ref() {
-            Some(meta) if context.meta.is_empty() => self.session_for(meta),
-            _ => self.session_for(&context.meta),
+        let meta: serde_json::Map<String, serde_json::Value> = match request.meta.as_ref() {
+            Some(meta) if context.meta.is_empty() => (***meta).clone(),
+            _ => (**context.meta).clone(),
         };
+        let mut session = self.session_for(&meta).await;
+        let mut result = self.call_as(session, request.clone()).await;
+        // A mapped chat session the server says belongs to another token (one left from
+        // before a token change): forget it and retry once as a new session.
+        if session != self.inner.config.session_id
+            && is_token_mismatch(&result)
+            && self.forget_native(session).await
+        {
+            session = self.session_for(&meta).await;
+            result = self.call_as(session, request).await;
+        }
+        Ok(result.into())
+    }
+}
+
+/// Whether `result` is the server refusing the session as another token's
+/// (`IdentityError::SessionTokenMismatch`).
+fn is_token_mismatch(result: &CallToolResult) -> bool {
+    result.is_error == Some(true)
+        && result
+            .content
+            .iter()
+            .any(|c| c.as_text().is_some_and(|t| t.text.contains(TOKEN_MISMATCH)))
+}
+
+/// What the server's `SessionTokenMismatch` error says.
+const TOKEN_MISMATCH: &str = "was registered with a different token";
+
+impl Bridge {
+    /// Registers `session` if it is a new chat session, then forwards one call as it.
+    async fn call_as(&self, session: SessionId, request: CallToolRequestParams) -> CallToolResult {
         self.ensure_registered(session).await;
-        let result = match self.forward(session, request).await {
+        match self.forward(session, request).await {
             Ok(result) => {
                 self.recovered();
                 result
@@ -866,8 +936,7 @@ impl ServerHandler for Bridge {
                 self.problem(&reason);
                 unavailable(&reason)
             }
-        };
-        Ok(result.into())
+        }
     }
 }
 
