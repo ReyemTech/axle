@@ -19,6 +19,7 @@ impl SqliteStore {
         }
         let listed = serde_json::to_string(&ids.iter().map(|i| i.to_string()).collect::<Vec<_>>())
             .expect("strings serialize");
+        let mut tx = self.db.write().await?;
         let rows: Vec<String> = sqlx::query_scalar(
             "WITH RECURSIVE sub(id) AS (
                  SELECT id FROM tasks
@@ -31,8 +32,9 @@ impl SqliteStore {
         )
         .bind(listed)
         .bind(ts::enc(now))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
+        tx.commit().await?;
         rows.iter().map(|s| uuid_of(s)).collect()
     }
 }

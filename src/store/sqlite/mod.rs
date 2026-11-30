@@ -12,6 +12,7 @@ use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use time::{Duration as TimeDuration, OffsetDateTime};
 
+use super::scopes::single_scope_id;
 use super::{
     AddProjectsRequest, AttemptQuery, CiWrite, CiWritten, ClaimAttempt, ClaimRequest, Claimable,
     Claimant, CompleteRequest, Completed, EditRequest, InFlight, InboxFilter, InsertParentRequest,
@@ -31,6 +32,7 @@ use crate::domain::{
     WakeChannel, Workspace,
 };
 use crate::settings::{SettingEvent, SettingScope, StoredSetting};
+use scoped_pool::ScopedPool;
 
 #[macro_use]
 mod common;
@@ -47,6 +49,8 @@ mod links;
 mod messages;
 mod projects;
 mod reservations;
+mod scoped_pool;
+mod scopes;
 mod settings;
 mod tasks;
 mod usage;
@@ -56,8 +60,10 @@ mod workspace;
 
 pub use tasks::{count_tasks_sql, list_tasks_sql};
 
+/// A `Store` bound to the database's one scope. It reaches the database only through
+/// `ScopedPool`.
 pub struct SqliteStore {
-    pool: SqlitePool,
+    db: ScopedPool,
 }
 
 impl SqliteStore {
@@ -82,10 +88,12 @@ impl SqliteStore {
         Self::from_pool(pool.connect_with(opts).await?).await
     }
 
-    /// Wraps an existing pool and runs migrations.
+    /// Wraps an existing pool, runs migrations and binds the database's one scope.
     pub async fn from_pool(pool: SqlitePool) -> StoreResult<Self> {
         sqlx::migrate!("migrations/sqlite").run(&pool).await?;
-        Ok(Self { pool })
+        Ok(Self {
+            db: ScopedPool::new(pool, single_scope_id()),
+        })
     }
 }
 

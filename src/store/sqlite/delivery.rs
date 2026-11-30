@@ -22,10 +22,9 @@ use crate::store::{
 
 use super::SqliteStore;
 use super::common::{
-    BEGIN_WRITE, child_states, delivery_from, follow_children, insert_event, live_project,
-    opt_uuid, own_stage, parse_text, pr_from, pr_of, project_stages, record_event,
-    record_event_into, task_from, task_locked, transition_in, ts, unblock_done, upsert_delivery,
-    uuid_of,
+    child_states, delivery_from, follow_children, insert_event, live_project, opt_uuid, own_stage,
+    parse_text, pr_from, pr_of, project_stages, record_event, record_event_into, task_from,
+    task_locked, transition_in, ts, unblock_done, upsert_delivery, uuid_of,
 };
 
 /// `unlink_pr`'s guarded clear. Binds: at, id.
@@ -336,7 +335,7 @@ impl SqliteStore {
              WHERE project_id = COALESCE((SELECT merged_into FROM projects WHERE id = ?1), ?1)"
         ))
         .bind(project.to_string())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.db.read().await?)
         .await?
         .as_ref()
         .map(delivery_from)
@@ -349,7 +348,7 @@ impl SqliteStore {
             delivery_cols!(),
             " FROM project_delivery ORDER BY project_id"
         ))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(delivery_from)
@@ -362,7 +361,7 @@ impl SqliteStore {
         token: Option<TokenId>,
         unblock: Option<UnblockRule>,
     ) -> StoreResult<StagesApplied> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         // A project folded by a merge stores its settings on the project it moved into.
         let d = &ProjectDelivery {
             project_id: live_project(&mut tx, d.project_id).await?,
@@ -430,7 +429,7 @@ impl SqliteStore {
     }
 
     pub(super) async fn link_pr(&self, req: &LinkPrRequest) -> StoreResult<LinkOutcome> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         let outcome = link_locked(&mut tx, req).await?;
         if matches!(
             outcome,
@@ -448,7 +447,7 @@ impl SqliteStore {
         link: &LinkPrRequest,
         req: &TransitionRequest,
     ) -> StoreResult<LinkedTransition> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         let outcome = link_locked(&mut tx, link).await?;
         if !link_applies(&outcome) {
             tx.rollback().await?;
@@ -473,7 +472,7 @@ impl SqliteStore {
         token: Option<TokenId>,
         now: OffsetDateTime,
     ) -> StoreResult<Option<TaskPr>> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         let Some(previous) = pr_of(&mut tx, task).await? else {
             tx.rollback().await?;
             return Ok(None);
@@ -506,7 +505,7 @@ impl SqliteStore {
     }
 
     pub(super) async fn task_pr(&self, task: TaskId) -> StoreResult<Option<TaskPr>> {
-        let mut conn = self.pool.acquire().await?;
+        let mut conn = self.db.read().await?;
         pr_of(&mut conn, task).await
     }
 
@@ -520,7 +519,7 @@ impl SqliteStore {
             " FROM task_prs WHERE task_id IN (SELECT value FROM json_each(?)) ORDER BY task_id"
         ))
         .bind(listed)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(pr_from)
@@ -533,7 +532,7 @@ impl SqliteStore {
                FROM task_stages WHERE task_id = ?",
         )
         .bind(task.to_string())
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(stage_row_from)
@@ -547,7 +546,7 @@ impl SqliteStore {
         req: &CompleteRequest,
     ) -> StoreResult<Option<Completed>> {
         let t = &req.transition;
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         let Some(task) = task_locked(&mut tx, t.task).await? else {
             tx.rollback().await?;
             return Ok(None);
@@ -598,7 +597,7 @@ impl SqliteStore {
     }
 
     pub(super) async fn advance_stage(&self, m: &StageMove) -> StoreResult<Option<StageMoved>> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         let moved = advance_locked(&mut tx, m).await?;
         if moved.is_some() {
             tx.commit().await?;
@@ -616,7 +615,7 @@ impl SqliteStore {
         now: OffsetDateTime,
         unblock: Option<UnblockRule>,
     ) -> StoreResult<Option<Transitioned>> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         let done = sqlx::query(concat!(
             "UPDATE tasks
                 SET status = 'done', done_at = ?1, version = version + 1, updated_at = ?1
@@ -652,6 +651,7 @@ impl SqliteStore {
     }
 
     pub(super) async fn insert_signal(&self, s: &DeliverySignal) -> StoreResult<SignalInsert> {
+        let mut tx = self.db.write().await?;
         let done = sqlx::query(
             "INSERT INTO delivery_signals
                  (id, project_id, kind, source, version, sha, environment, url, delivery_id,
@@ -672,8 +672,9 @@ impl SqliteStore {
         .bind(s.outcome.as_str())
         .bind(i64::from(s.matched))
         .bind(ts::enc(s.received_at))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(if done.rows_affected() == 1 {
             SignalInsert::Inserted
         } else {

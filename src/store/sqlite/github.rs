@@ -14,8 +14,8 @@ use crate::store::{
 
 use super::SqliteStore;
 use super::common::{
-    BEGIN_WRITE, delivery_from, insert_event, insert_message, parse_text, pr_from, pr_of,
-    task_from, task_locked, ts, uuid_of,
+    delivery_from, insert_event, insert_message, parse_text, pr_from, pr_of, task_from,
+    task_locked, ts, uuid_of,
 };
 
 /// The project's stored delivery settings.
@@ -41,7 +41,7 @@ impl SqliteStore {
         Ok(
             sqlx::query_scalar("SELECT etag FROM github_cache WHERE key = ?")
                 .bind(key)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *self.db.read().await?)
                 .await?,
         )
     }
@@ -52,6 +52,7 @@ impl SqliteStore {
         etag: &str,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
         sqlx::query(
             "INSERT INTO github_cache (key, etag, fetched_at) VALUES (?, ?, ?)
              ON CONFLICT (key) DO UPDATE SET etag = excluded.etag,
@@ -60,13 +61,14 @@ impl SqliteStore {
         .bind(key)
         .bind(etag)
         .bind(ts::enc(now))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
     pub(super) async fn delivery_in_flight(&self) -> StoreResult<Vec<InFlight>> {
-        let mut conn = self.pool.acquire().await?;
+        let mut conn = self.db.read().await?;
         let rows = sqlx::query(
             "SELECT t.id AS id,
                     (SELECT MAX(s.reached_at) FROM task_stages s WHERE s.task_id = t.id)
@@ -124,7 +126,7 @@ impl SqliteStore {
              ORDER BY created_at, id"
         ))
         .bind(repo)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(task_from)
@@ -136,7 +138,7 @@ impl SqliteStore {
         s: &PrSnapshot,
         now: OffsetDateTime,
     ) -> StoreResult<Option<TaskPr>> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         let previous = sqlx::query(concat!(
             "SELECT ",
             pr_cols!(),
@@ -179,7 +181,7 @@ impl SqliteStore {
     }
 
     pub(super) async fn set_ci(&self, w: &CiWrite) -> StoreResult<Option<CiWritten>> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         let pr = match task_locked(&mut tx, w.task).await? {
             Some(_) => pr_of(&mut tx, w.task).await?,
             None => None,
@@ -238,7 +240,7 @@ impl SqliteStore {
     }
 
     pub(super) async fn record_review(&self, w: &ReviewWrite) -> StoreResult<bool> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         if task_locked(&mut tx, w.task).await?.is_none() {
             tx.rollback().await?;
             return Ok(false);
@@ -338,7 +340,7 @@ impl SqliteStore {
               ORDER BY f.comment_id",
         )
         .bind(task.to_string())
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(|row| {
@@ -371,7 +373,7 @@ impl SqliteStore {
                              AND t.status NOT IN ('done', 'cancelled'))
              ORDER BY task_id"
         ))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(pr_from)
@@ -385,7 +387,7 @@ impl SqliteStore {
         until: Option<OffsetDateTime>,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         let current: Option<String> =
             sqlx::query_scalar("SELECT state FROM github_health WHERE scope = ?")
                 .bind(scope)
@@ -421,7 +423,7 @@ impl SqliteStore {
         sqlx::query(
             "SELECT scope, state, since, until, last_ok_at FROM github_health ORDER BY scope",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(|row| {

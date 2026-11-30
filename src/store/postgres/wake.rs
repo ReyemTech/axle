@@ -122,7 +122,7 @@ impl PostgresStore {
               WHERE project_id = COALESCE((SELECT merged_into FROM projects WHERE id = $1), $1)",
         )
         .bind(project.as_uuid())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.db.read().await?)
         .await?;
         let Some(row) = row else {
             return Ok(ProjectWakeSettings::defaults(project));
@@ -144,7 +144,7 @@ impl PostgresStore {
         now: OffsetDateTime,
     ) -> StoreResult<()> {
         // The project id resolves through merges in the statement, under `MERGE_LOCK`.
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         sqlx::query(
             "INSERT INTO project_wake_settings
                  (project_id, headless_enabled, headless_harness,
@@ -178,7 +178,7 @@ impl PostgresStore {
     pub(super) async fn server_settings(&self) -> StoreResult<ServerSettings> {
         let row =
             sqlx::query("SELECT wake_paused, headless_paused FROM server_settings WHERE id = 1")
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *self.db.read().await?)
                 .await?;
         let Some(row) = row else {
             return Ok(ServerSettings::default());
@@ -194,6 +194,7 @@ impl PostgresStore {
         s: &ServerSettings,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
         sqlx::query(
             "INSERT INTO server_settings (id, wake_paused, headless_paused, updated_at)
              VALUES (1, $1, $2, $3)
@@ -205,14 +206,15 @@ impl PostgresStore {
         .bind(s.wake_paused)
         .bind(s.headless_paused)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
     pub(super) async fn insert_wake_attempt(&self, a: &WakeAttempt) -> StoreResult<()> {
         // The sender resolves through merges in the statement, under `MERGE_LOCK`.
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         sqlx::query(
             "INSERT INTO wake_attempts
                  (id, kind, trigger, task_id, session_id, from_agent_id, runner_id, run_id,
@@ -251,7 +253,7 @@ impl PostgresStore {
               ORDER BY created_at DESC, id DESC LIMIT 1",
         )
         .bind(session.as_uuid())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.db.read().await?)
         .await?
         .as_ref()
         .map(attempt_from)
@@ -283,7 +285,7 @@ impl PostgresStore {
         .bind(q.from_agent.map(|a| a.as_uuid()))
         .bind(&triggers)
         .bind(q.per_prompt)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *self.db.read().await?)
         .await?;
         to_u32(n)
     }
@@ -295,7 +297,14 @@ impl PostgresStore {
         dedupe_key: &str,
         since: OffsetDateTime,
     ) -> StoreResult<Option<Task>> {
-        find_request_in(&self.pool, from, project, dedupe_key, since).await
+        find_request_in(
+            &mut *self.db.read().await?,
+            from,
+            project,
+            dedupe_key,
+            since,
+        )
+        .await
     }
 
     pub(super) async fn count_requests_by(
@@ -303,7 +312,7 @@ impl PostgresStore {
         from: AgentId,
         since: OffsetDateTime,
     ) -> StoreResult<u32> {
-        count_requests_in(&self.pool, from, since).await
+        count_requests_in(&mut *self.db.read().await?, from, since).await
     }
 
     pub(super) async fn oldest_request_by(
@@ -311,11 +320,11 @@ impl PostgresStore {
         from: AgentId,
         since: OffsetDateTime,
     ) -> StoreResult<Option<OffsetDateTime>> {
-        oldest_request_in(&self.pool, from, since).await
+        oldest_request_in(&mut *self.db.read().await?, from, since).await
     }
 
     pub(super) async fn count_pending_requests(&self, project: ProjectId) -> StoreResult<u32> {
-        count_pending_in(&self.pool, project).await
+        count_pending_in(&mut *self.db.read().await?, project).await
     }
 
     pub(super) async fn insert_request(
@@ -330,7 +339,7 @@ impl PostgresStore {
             .request_dedupe_key
             .as_deref()
             .ok_or_else(|| StoreError::Corrupt(format!("request {} has no dedupe key", task.id)))?;
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         // The lock order (see `TASK_LOCK`): it also serialises concurrent requests, so
         // the dedupe lookup, the caps and the insert see one another.
         task_lock(&mut tx).await?;

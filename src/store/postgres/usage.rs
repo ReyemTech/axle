@@ -129,7 +129,7 @@ impl PostgresStore {
         pricer: &dyn Pricer,
     ) -> StoreResult<UsageWritten> {
         let mut written = UsageWritten::default();
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         let agent = live_agent(&mut tx, batch.agent.id).await?;
         let project = match batch.agent.project_id {
             Some(p) => Some(live_project(&mut tx, p).await?),
@@ -245,7 +245,7 @@ impl PostgresStore {
         )
         .bind(harness)
         .bind(key)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.db.read().await?)
         .await?
         else {
             return Ok(None);
@@ -256,7 +256,7 @@ impl PostgresStore {
              WHERE usage_id = $1 ORDER BY COALESCE(task_id::text, '')",
         )
         .bind(id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(|a| Ok((opt_id(a, "task_id")?, a.try_get("parts")?)))
@@ -302,7 +302,7 @@ impl PostgresStore {
             .bind(filter.billing.map(|b| b.as_str()))
             .bind(mode)
             .bind(task.map(|t| t.as_uuid()))
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *self.db.read().await?)
             .await?
             .iter()
             .map(|r| {
@@ -343,7 +343,7 @@ impl PostgresStore {
         .bind(unpriced_only)
         .bind(after.map(|a| a.as_uuid()))
         .bind(i64::from(limit))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(|r| {
@@ -361,7 +361,7 @@ impl PostgresStore {
         &self,
         costs: &[(UsageId, Option<Priced>)],
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.db.write().await?;
         for (id, priced) in costs {
             sqlx::query("UPDATE usage_records SET cost_micros = $1, price_ref = $2 WHERE id = $3")
                 .bind(priced.as_ref().map(|p| p.cost_micros))

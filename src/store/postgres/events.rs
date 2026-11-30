@@ -9,7 +9,9 @@ use super::PostgresStore;
 
 impl PostgresStore {
     pub(super) async fn ping(&self) -> StoreResult<()> {
-        sqlx::query("SELECT 1").execute(&self.pool).await?;
+        sqlx::query("SELECT 1")
+            .execute(&mut *self.db.read().await?)
+            .await?;
         Ok(())
     }
 
@@ -20,6 +22,7 @@ impl PostgresStore {
         payload: &serde_json::Value,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
         sqlx::query(
             "INSERT INTO outbox (kind, project_id, payload, created_at, published_at)
              VALUES ($1, $2, $3::jsonb, $4, $4)",
@@ -28,8 +31,9 @@ impl PostgresStore {
         .bind(project.map(|p| p.as_uuid()))
         .bind(payload.to_string())
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 }

@@ -8,7 +8,7 @@ use crate::store::{
 };
 
 use super::SqliteStore;
-use super::common::{BEGIN_WRITE, insert_event, live_agent, opt_uuid, task_from, ts};
+use super::common::{insert_event, live_agent, opt_uuid, task_from, ts};
 
 /// The task's stored workspace, as `workspace_change` reads it.
 async fn stored_workspace(
@@ -35,7 +35,7 @@ async fn stored_workspace(
 
 impl SqliteStore {
     pub(super) async fn record_workspace(&self, w: &WorkspaceWrite<'_>) -> StoreResult<Vec<Task>> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         // The tasks the write may touch, read under the write lock: the one task an explicit
         // write names (when its creator or holder asks), else every task the session holds.
         let rows = match w.explicit {
@@ -121,7 +121,7 @@ impl SqliteStore {
               WHERE task_id = ?",
         )
         .bind(task.to_string())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.db.read().await?)
         .await?;
         row.map(|r| {
             let at: String = r.try_get("updated_at")?;

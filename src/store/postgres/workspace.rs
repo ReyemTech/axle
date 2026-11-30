@@ -40,7 +40,7 @@ impl PostgresStore {
     pub(super) async fn record_workspace(&self, w: &WorkspaceWrite<'_>) -> StoreResult<Vec<Task>> {
         // MERGE_LOCK shared first (`begin`), so a merge cannot fold the caller's agent between
         // its resolution here and the commit.
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         let rows = match w.explicit {
             // One task row: no `TASK_LOCK` needed.
             Some((task, agent)) => {
@@ -128,7 +128,7 @@ impl PostgresStore {
               WHERE task_id = $1",
         )
         .bind(task.as_uuid())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.db.read().await?)
         .await?;
         row.map(|r| {
             Ok(Workspace {

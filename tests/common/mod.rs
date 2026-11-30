@@ -23,6 +23,7 @@ use tokio::task::JoinError;
 
 pub mod pausing_store;
 
+#[allow(unused_macros)]
 macro_rules! store_matrix {
     ($name:ident, $body:expr) => {
         mod $name {
@@ -40,6 +41,36 @@ macro_rules! store_matrix {
             async fn postgres() {
                 let (store, schema) = crate::common::pg_store().await;
                 let outcome = crate::common::catch_body(($body)(store)).await;
+                schema.drop().await;
+                crate::common::resume(outcome);
+            }
+        }
+    };
+}
+
+/// `backend_matrix!(name, |backend: Backend| async move { ... })`: `store_matrix!`, but the
+/// body gets the fresh database's `Backend` (its URL) and opens it itself, e.g. with
+/// `open_store` and `open_storage`.
+#[allow(unused_macros)]
+macro_rules! backend_matrix {
+    ($name:ident, $body:expr) => {
+        mod $name {
+            #[allow(unused_imports)]
+            use super::*;
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn sqlite() {
+                let file = crate::common::sqlite_file();
+                let backend = crate::common::sqlite_backend(&file);
+                crate::common::run_body(($body)(backend)).await;
+            }
+
+            #[cfg(feature = "pg-tests")]
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn postgres() {
+                let schema = crate::common::pg_bare_schema().await;
+                let backend = schema.backend();
+                let outcome = crate::common::catch_body(($body)(backend)).await;
                 schema.drop().await;
                 crate::common::resume(outcome);
             }
@@ -199,11 +230,21 @@ impl Drop for TempDb {
 }
 
 pub async fn sqlite_store() -> (Arc<dyn Store>, TempDb) {
-    let path = std::env::temp_dir().join(format!("axle-test-{}.db", uuid::Uuid::now_v7()));
-    let store = SqliteStore::connect(&format!("sqlite://{}", path.display()))
+    let file = sqlite_file();
+    let store = SqliteStore::connect(&format!("sqlite://{}", file.path().display()))
         .await
         .expect("open temp-file sqlite store");
-    (Arc::new(store), TempDb(path))
+    (Arc::new(store), file)
+}
+
+/// A path for a fresh SQLite database in the temp dir, removed on drop.
+pub fn sqlite_file() -> TempDb {
+    TempDb(std::env::temp_dir().join(format!("axle-test-{}.db", uuid::Uuid::now_v7())))
+}
+
+/// The `Backend` of the SQLite database at `file`.
+pub fn sqlite_backend(file: &TempDb) -> axle::config::Backend {
+    axle::config::Backend::Sqlite(format!("sqlite://{}", file.path().display()))
 }
 
 #[cfg(feature = "pg-tests")]
@@ -239,6 +280,23 @@ mod pg {
                 )
                 .await
                 .expect("connect raw test pool")
+        }
+
+        /// Connect options on this test's schema.
+        pub fn options(&self) -> PgConnectOptions {
+            self.admin
+                .clone()
+                .options([("search_path", self.name.as_str())])
+        }
+
+        /// The `Backend` of this test's schema: `AXL_TEST_PG_URL` with its `search_path`.
+        pub fn backend(&self) -> axle::config::Backend {
+            let url = std::env::var("AXL_TEST_PG_URL").expect("AXL_TEST_PG_URL");
+            let sep = if url.contains('?') { '&' } else { '?' };
+            axle::config::Backend::Postgres(format!(
+                "{url}{sep}options=-c%20search_path%3D{}",
+                self.name
+            ))
         }
 
         pub async fn drop(self) {

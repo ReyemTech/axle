@@ -456,8 +456,9 @@ async fn counts(c: &mut PgConnection) -> StoreResult<BTreeMap<String, u64>> {
     Ok(out)
 }
 
-/// The archive-import lock, a two-key advisory lock (its own class, apart from the one-key
-/// `MERGE_LOCK` / `TASK_LOCK` space): concurrent imports queue behind each other.
+/// The archive-import lock, a two-key advisory lock whose class differs from the per-scope
+/// classes (`MERGE_LOCK`, `TASK_LOCK`, the settings lock): concurrent imports queue behind
+/// each other, whatever their scope.
 const IMPORT_LOCK: (i32, i32) = (0x6178_6c5f, 0x696d_7074); // "axl_", "impt"
 
 /// Serialises an import with every other write, before its emptiness check:
@@ -478,10 +479,7 @@ async fn lock_for_import(c: &mut PgConnection) -> StoreResult<()> {
         .bind(IMPORT_LOCK.1)
         .execute(&mut *c)
         .await?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(super::common::MERGE_LOCK)
-        .execute(&mut *c)
-        .await?;
+    super::common::scope_lock(c, super::common::MERGE_LOCK).await?;
     let tables: Vec<String> = exported_tables()
         .map(|(t, _)| format!("\"{t}\""))
         .chain(std::iter::once("outbox".to_string()))
@@ -505,7 +503,7 @@ async fn migrations(c: &mut PgConnection) -> StoreResult<Vec<i64>> {
 
 impl PostgresStore {
     pub(super) async fn archive_schema(&self) -> StoreResult<ArchiveSchema> {
-        let mut c = self.pool.acquire().await?;
+        let mut c = self.db.read().await?;
         let rows: Vec<(String, String)> = sqlx::query_as(
             "SELECT c.table_name::text, c.column_name::text
                FROM information_schema.columns c
@@ -527,16 +525,13 @@ impl PostgresStore {
     }
 
     pub(super) async fn archive_counts(&self) -> StoreResult<BTreeMap<String, u64>> {
-        let mut c = self.pool.acquire().await?;
+        let mut c = self.db.read().await?;
         counts(&mut c).await
     }
 
     pub(super) async fn archive_export(&self, sink: &mut dyn ArchiveSink) -> StoreResult<()> {
         // One snapshot for the counts and every row.
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-            .await?;
+        let mut tx = self.db.snapshot().await?;
         let snapshot = ArchiveSnapshot {
             counts: counts(&mut tx).await?,
             migrations: migrations(&mut tx).await?,
@@ -561,7 +556,7 @@ impl PostgresStore {
         plan: &ImportPlan,
         source: &mut dyn ArchiveSource,
     ) -> StoreResult<ImportOutcome> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.db.write().await?;
         lock_for_import(&mut tx).await?;
         let before = counts(&mut tx).await?;
         if plan.require_empty && plan.merge.is_none() {

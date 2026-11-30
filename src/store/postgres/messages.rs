@@ -1,7 +1,7 @@
 //! Messages, inboxes and receipts.
 
 use sqlx::postgres::PgRow;
-use sqlx::{PgConnection, PgPool, Row};
+use sqlx::{PgConnection, Row};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -15,6 +15,7 @@ use crate::store::{
 
 use super::PostgresStore;
 use super::common::{begin, insert_message, materialize_for, opt_id, parse_text};
+use super::scoped_pool::ScopedPool;
 
 /// Message columns (alias `m`) as a literal, so queries stay static SQL.
 macro_rules! message_cols {
@@ -97,7 +98,7 @@ async fn materialize(conn: &mut PgConnection, to: Recipient) -> StoreResult<()> 
 /// Runs an `UPDATE` (binds `$1` agent, `$2` session, `$3` now, `$4` message ids) on the
 /// recipient's rows after materialising them; returns the rows changed.
 async fn update_owned(
-    pool: &PgPool,
+    db: &ScopedPool,
     to: Recipient,
     ids: &[MessageId],
     now: OffsetDateTime,
@@ -105,7 +106,7 @@ async fn update_owned(
 ) -> StoreResult<u64> {
     let (agent, session) = recipient_binds(to);
     let ids: Vec<Uuid> = ids.iter().map(|i| i.as_uuid()).collect();
-    let mut tx = begin(pool).await?;
+    let mut tx = begin(db).await?;
     materialize(&mut tx, to).await?;
     let changed = sqlx::query(sql)
         .bind(agent)
@@ -129,7 +130,7 @@ impl PostgresStore {
         message: &Message,
         token: Option<TokenId>,
     ) -> StoreResult<Message> {
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         let stored = insert_message(&mut tx, message, token).await?;
         tx.commit().await?;
         Ok(stored)
@@ -140,7 +141,7 @@ impl PostgresStore {
         message: &Message,
         now: OffsetDateTime,
     ) -> StoreResult<Message> {
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         let stored = insert_message(&mut tx, message, None).await?;
         if let Some(original) = message.reply_to {
             sqlx::query(
@@ -166,7 +167,7 @@ impl PostgresStore {
             " FROM messages m WHERE m.id = $1"
         ))
         .bind(id.as_uuid())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.db.read().await?)
         .await?
         .as_ref()
         .map(message_from)
@@ -180,7 +181,7 @@ impl PostgresStore {
         now: OffsetDateTime,
     ) -> StoreResult<Vec<InboxItem>> {
         let (agent, session) = recipient_binds(to);
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         materialize(&mut tx, to).await?;
         // Stamp first delivery and read the rows back in one statement: the CTE picks the
         // rows, the UPDATE stamps the unstamped ones, and the join returns every picked row.
@@ -240,7 +241,7 @@ impl PostgresStore {
         now: OffsetDateTime,
     ) -> StoreResult<u64> {
         update_owned(
-            &self.pool,
+            &self.db,
             to,
             ids,
             now,
@@ -262,7 +263,7 @@ impl PostgresStore {
         now: OffsetDateTime,
     ) -> StoreResult<u64> {
         update_owned(
-            &self.pool,
+            &self.db,
             to,
             ids,
             now,
@@ -294,7 +295,7 @@ impl PostgresStore {
         .bind(agent)
         .bind(session)
         .bind(importance.map(|i| i.as_str()))
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *self.db.read().await?)
         .await?;
         Ok(n as u64)
     }
@@ -316,7 +317,7 @@ impl PostgresStore {
         .bind(query)
         .bind(project.map(|p| p.as_uuid()))
         .bind(i64::from(limit))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(message_from)
@@ -330,7 +331,7 @@ impl PostgresStore {
             " FROM messages m WHERE m.task_id = $1 ORDER BY m.seq"
         ))
         .bind(task.as_uuid())
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(message_from)
@@ -354,7 +355,7 @@ impl PostgresStore {
         .bind(task.as_uuid())
         .bind(before.map(|b| b.as_uuid()))
         .bind(i64::from(limit))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(message_from)
@@ -378,7 +379,7 @@ impl PostgresStore {
         .bind(project.map(|p| p.as_uuid()))
         .bind(before.map(|b| b.as_uuid()))
         .bind(i64::from(limit))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(message_from)
@@ -413,7 +414,7 @@ impl PostgresStore {
         .bind(Option::<Uuid>::None)
         .bind(i64::from(limit))
         .bind(min.to_json())
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(message_from)
@@ -433,7 +434,7 @@ impl PostgresStore {
              ORDER BY m.task_id"
         ))
         .bind(Option::<Uuid>::None)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(|row| Ok(row.try_get::<Uuid, _>("task_id")?.into()))
@@ -453,7 +454,7 @@ impl PostgresStore {
                  FROM message_recipients WHERE message_id = $1",
             )
             .bind(id.as_uuid())
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *self.db.read().await?)
             .await?;
             out.push(MessageReceipt {
                 id: *id,

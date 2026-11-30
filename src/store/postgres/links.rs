@@ -16,7 +16,7 @@ impl PostgresStore {
             None => (None, None),
         };
         let id = req.task.as_uuid();
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         // The lock order (see `TASK_LOCK`): link writes count and lock other tasks' rows
         // (a duplicate's cancellation may lock its parent), so they take it first and run one
         // at a time.
@@ -165,7 +165,7 @@ impl PostgresStore {
              WHERE task_id = $1 OR target_id = $1 ORDER BY created_at, task_id, target_id",
         )
         .bind(task.as_uuid())
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(|row| {

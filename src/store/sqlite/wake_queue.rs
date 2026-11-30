@@ -7,9 +7,7 @@ use crate::domain::{Agent, Session, SessionId, Task, TaskId, TurnState, WakeChan
 use crate::store::{PendingWake, Reservation, StoreError, StoreResult};
 
 use super::SqliteStore;
-use super::common::{
-    BEGIN_WRITE, agent_from, opt_uuid, parse_text, session_from, task_from, ts, uuid_of,
-};
+use super::common::{agent_from, opt_uuid, parse_text, session_from, task_from, ts, uuid_of};
 
 impl SqliteStore {
     pub(super) async fn report_turn_at(
@@ -20,7 +18,7 @@ impl SqliteStore {
         reported_at: Option<OffsetDateTime>,
         now: OffsetDateTime,
     ) -> StoreResult<Option<SessionId>> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         let row = sqlx::query("SELECT wake_task_id, wake_until FROM sessions WHERE id = ?")
             .bind(session.to_string())
             .fetch_optional(&mut *tx)
@@ -74,6 +72,7 @@ impl SqliteStore {
         // be routable by `list_queued`'s rule (sanctioned; open, or a lapsed claim; no other
         // live reservation), so a stale snapshot cannot reserve for a taken task.
         let task = r.task.map(|t| t.to_string());
+        let mut tx = self.db.write().await?;
         let done = sqlx::query(
             "UPDATE sessions
                 SET wake_task_id = ?, wake_until = ?, last_woken_at = ?
@@ -110,8 +109,9 @@ impl SqliteStore {
         .bind(&task)
         .bind(ts::enc(r.now))
         .bind(ts::enc(r.now))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(done.rows_affected() == 1)
     }
 
@@ -120,6 +120,7 @@ impl SqliteStore {
         session: SessionId,
         task: Option<TaskId>,
     ) -> StoreResult<bool> {
+        let mut tx = self.db.write().await?;
         let done = sqlx::query(
             "UPDATE sessions SET wake_task_id = NULL, wake_until = NULL
               WHERE id = ? AND wake_until IS NOT NULL
@@ -127,8 +128,9 @@ impl SqliteStore {
         )
         .bind(session.to_string())
         .bind(task.map(|t| t.to_string()))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(done.rows_affected() == 1)
     }
 
@@ -136,16 +138,18 @@ impl SqliteStore {
         &self,
         task: TaskId,
     ) -> StoreResult<Vec<SessionId>> {
+        let mut tx = self.db.write().await?;
         let mut ids = sqlx::query_scalar::<_, String>(
             "UPDATE sessions SET wake_task_id = NULL, wake_until = NULL
               WHERE wake_task_id = ? RETURNING id",
         )
         .bind(task.to_string())
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?
         .iter()
         .map(|s| uuid_of(s))
         .collect::<StoreResult<Vec<SessionId>>>()?;
+        tx.commit().await?;
         ids.sort_by_key(|s| s.as_uuid());
         Ok(ids)
     }
@@ -155,7 +159,7 @@ impl SqliteStore {
         now: OffsetDateTime,
     ) -> StoreResult<Vec<(SessionId, Option<TaskId>)>> {
         let now = ts::enc(now);
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         let expired =
             sqlx::query("SELECT id, wake_task_id FROM sessions WHERE wake_until <= ? ORDER BY id")
                 .bind(&now)
@@ -196,7 +200,7 @@ impl SqliteStore {
             .bind(ts::enc(live_since))
             .bind(ts::enc(idle_before))
             .bind(ts::enc(now))
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *self.db.read().await?)
             .await?
             .iter()
             .map(|row| Ok((agent_from(row, "a_")?, session_from(row)?)))
@@ -221,7 +225,7 @@ impl SqliteStore {
         ))
         .bind(&now)
         .bind(&now)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(task_from)
@@ -229,7 +233,7 @@ impl SqliteStore {
     }
 
     pub(super) async fn defer_wake(&self, w: &PendingWake) -> StoreResult<bool> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         let from = w.from.map(|a| a.to_string());
         let inserted = sqlx::query(
             "INSERT INTO pending_wakes (session_id, task_id, trigger, from_agent_id, at)
@@ -272,7 +276,7 @@ impl SqliteStore {
         )
         .bind(session.map(|s| s.to_string()))
         .bind(session.map(|s| s.to_string()))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(|row| {
@@ -292,11 +296,13 @@ impl SqliteStore {
         session: SessionId,
         task: TaskId,
     ) -> StoreResult<bool> {
+        let mut tx = self.db.write().await?;
         let done = sqlx::query("DELETE FROM pending_wakes WHERE session_id = ? AND task_id = ?")
             .bind(session.to_string())
             .bind(task.to_string())
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(done.rows_affected() == 1)
     }
 }

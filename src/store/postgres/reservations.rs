@@ -40,7 +40,7 @@ impl PostgresStore {
     ) -> StoreResult<Option<PathsDeclared>> {
         // MERGE_LOCK shared first (`begin`), so a merge cannot fold the holder between the
         // read and the commit. One task row: no `TASK_LOCK` needed.
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         let row = sqlx::query(concat!(
             "SELECT ",
             task_cols!(),
@@ -131,7 +131,7 @@ impl PostgresStore {
         project: Option<ProjectId>,
         now: OffsetDateTime,
     ) -> StoreResult<Vec<LiveReservation>> {
-        let mut c = self.pool.acquire().await?;
+        let mut c = self.db.read().await?;
         // A folded project's id reads as its survivor's.
         let project: Option<Uuid> = match project {
             Some(p) => Some(live_project(&mut c, p).await?.as_uuid()),
@@ -180,7 +180,7 @@ impl PostgresStore {
         &self,
         w: &PrPathsWrite,
     ) -> StoreResult<Option<PrPathsRecorded>> {
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         task_lock(&mut tx).await?;
         let Some(task) = task_locked(&mut tx, w.task).await? else {
             tx.rollback().await?;

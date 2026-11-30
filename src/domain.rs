@@ -62,7 +62,10 @@ id_type!(
     TokenId,
     EnrollmentId,
     UsageId,
-    DelegationId
+    DelegationId,
+    /// A tenant boundary: every stored row belongs to one scope, and every store handle
+    /// runs in one (see `store::Storage`).
+    ScopeId
 );
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,6 +192,30 @@ macro_rules! text_enum {
         }
     };
 }
+
+/// A scope: the unit every row and every store handle belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeInfo {
+    pub id: ScopeId,
+    /// Unique; `default` for the scope a single-scope server runs in.
+    pub name: String,
+    pub state: ScopeState,
+    pub created_at: OffsetDateTime,
+}
+
+/// Whether a scope serves requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopeState {
+    Active,
+    /// Resolves nothing: `Storage::scope` returns `None` for it.
+    Disabled,
+}
+
+text_enum!(ScopeState {
+    Active => "active",
+    Disabled => "disabled",
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

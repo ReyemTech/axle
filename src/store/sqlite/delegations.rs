@@ -12,7 +12,7 @@ use crate::store::{
 };
 
 use super::SqliteStore;
-use super::common::{BEGIN_WRITE, live_agent, live_project, opt_uuid, parse_text, ts, uuid_of};
+use super::common::{live_agent, live_project, opt_uuid, parse_text, ts, uuid_of};
 
 macro_rules! cols {
     () => {
@@ -217,7 +217,7 @@ impl SqliteStore {
         &self,
         d: &DelegationDispatch<'_>,
     ) -> StoreResult<Delegation> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         let session = d.session.to_string();
         // The row this report is about: the call's, else the one already carrying the
         // launch's subagent id (SubagentStart attached it, whatever its status), else, with
@@ -323,6 +323,7 @@ impl SqliteStore {
         // one only records the activity, unless this is a SubagentStart (a resume).
         let now = ts::enc(a.now);
         let known = bump!("session_id = ?5 AND harness_agent_id = ?4");
+        let mut tx = self.db.write().await?;
         let row = sqlx::query(known)
             .bind(&now)
             .bind(a.tool)
@@ -330,8 +331,9 @@ impl SqliteStore {
             .bind(a.harness_agent_id)
             .bind(a.session.to_string())
             .bind(a.start)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *tx)
             .await?;
+        tx.commit().await?;
         if let Some(row) = row {
             return delegation_from(&row, a.now).map(Some);
         }
@@ -339,7 +341,7 @@ impl SqliteStore {
         // the session's oldest open dispatch of its type that has no subagent id. Under the
         // write lock, so a concurrent report for the same subagent has either attached it
         // (and this one bumps it) or waits; the unique index backs that up.
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         let row = sqlx::query(known)
             .bind(&now)
             .bind(a.tool)
@@ -377,17 +379,18 @@ impl SqliteStore {
             // Another row carries the id after all: a plain bump of that one.
             Err(e) if is_unique(&e) => {
                 drop(tx);
-                return sqlx::query(known)
+                let mut tx = self.db.write().await?;
+                let row = sqlx::query(known)
                     .bind(&now)
                     .bind(a.tool)
                     .bind(a.finish)
                     .bind(a.harness_agent_id)
                     .bind(a.session.to_string())
                     .bind(a.start)
-                    .fetch_optional(&self.pool)
-                    .await?
-                    .map(|r| delegation_from(&r, a.now))
-                    .transpose();
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+                return row.map(|r| delegation_from(&r, a.now)).transpose();
             }
             Err(e) => return Err(e.into()),
         };
@@ -401,12 +404,14 @@ impl SqliteStore {
         session: SessionId,
         _now: OffsetDateTime,
     ) -> StoreResult<u64> {
+        let mut tx = self.db.write().await?;
         let done = sqlx::query(
             "UPDATE delegations SET status = 'lost' WHERE session_id = ? AND status = 'active'",
         )
         .bind(session.to_string())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(done.rows_affected())
     }
 
@@ -431,7 +436,7 @@ impl SqliteStore {
         .bind(q.session.map(|s| s.to_string()))
         .bind(q.agent.map(|a| a.to_string()))
         .bind(q.newest.map_or(-1, i64::from))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?;
         let mut out = rows
             .iter()
@@ -452,7 +457,7 @@ impl SqliteStore {
             " FROM delegations WHERE id = ?"
         ))
         .bind(id.to_string())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.db.read().await?)
         .await?;
         row.map(|r| delegation_from(&r, now)).transpose()
     }
@@ -463,6 +468,7 @@ impl SqliteStore {
         tool: &str,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
         sqlx::query(
             "INSERT INTO session_tools (session_id, tool, at) VALUES (?1, ?2, ?3)
              ON CONFLICT (session_id) DO UPDATE SET tool = excluded.tool, at = excluded.at
@@ -471,8 +477,9 @@ impl SqliteStore {
         .bind(session.to_string())
         .bind(tool)
         .bind(ts::enc(now))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -484,7 +491,7 @@ impl SqliteStore {
         for s in sessions {
             let row = sqlx::query("SELECT tool, at FROM session_tools WHERE session_id = ?")
                 .bind(s.to_string())
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *self.db.read().await?)
                 .await?;
             if let Some(r) = row {
                 let at: String = r.try_get("at")?;
@@ -507,7 +514,7 @@ impl SqliteStore {
             cols!(),
             " FROM delegations WHERE status = 'active' ORDER BY created_at, id"
         ))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?;
         rows.iter().map(|r| delegation_from(r, now)).collect()
     }
@@ -517,13 +524,15 @@ impl SqliteStore {
         id: DelegationId,
         now: OffsetDateTime,
     ) -> StoreResult<Option<Delegation>> {
+        let mut tx = self.db.write().await?;
         let row = sqlx::query(concat!(
             "UPDATE delegations SET status = 'lost' WHERE id = ? AND status = 'active' RETURNING ",
             cols!()
         ))
         .bind(id.to_string())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
+        tx.commit().await?;
         row.map(|r| delegation_from(&r, now)).transpose()
     }
 
@@ -533,6 +542,7 @@ impl SqliteStore {
         target: uuid::Uuid,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
         sqlx::query(
             "INSERT INTO stall_dismissals (kind, target_id, dismissed_at) VALUES (?1, ?2, ?3)
              ON CONFLICT (kind, target_id) DO UPDATE SET dismissed_at = excluded.dismissed_at
@@ -541,14 +551,15 @@ impl SqliteStore {
         .bind(kind.as_str())
         .bind(target.to_string())
         .bind(ts::enc(now))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
     pub(super) async fn stall_dismissals(&self) -> StoreResult<Vec<StallDismissal>> {
         let rows = sqlx::query("SELECT kind, target_id, dismissed_at FROM stall_dismissals")
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *self.db.read().await?)
             .await?;
         rows.iter()
             .map(|r| {

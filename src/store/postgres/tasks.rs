@@ -251,7 +251,7 @@ impl PostgresStore {
         event: &TaskEvent,
         first_message: &Message,
     ) -> StoreResult<TaskInsert> {
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         // Project, creator and chain ids resolve through merges here, under `MERGE_LOCK`.
         let live = live_task(&mut tx, task).await?;
         let task = &live;
@@ -340,7 +340,7 @@ impl PostgresStore {
         req: &InsertParentRequest<'_>,
     ) -> StoreResult<Option<ParentInserted>> {
         let id = req.task.as_uuid();
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         // The lock order (see `TASK_LOCK`): this changes the hierarchy other checks walk and
         // the new rows reference two tasks. Then the running task's row.
         task_lock(&mut tx).await?;
@@ -426,7 +426,7 @@ impl PostgresStore {
             Some((a, s)) => (Some(a.as_uuid()), Some(s.as_uuid())),
             None => (None, None),
         };
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         // The guard, as a locking read (a no-op addition writes nothing).
         let guarded = sqlx::query(concat!(
             "SELECT ",
@@ -509,7 +509,7 @@ impl PostgresStore {
         };
         let id = req.task.as_uuid();
         let parent = req.parent.as_uuid();
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         // The lock order (see `TASK_LOCK`): a move changes the hierarchy every other check
         // walks, so moves run one at a time and the guard below (read after the lock) sees
         // every committed move. Then the moved row, then the parent.
@@ -604,7 +604,7 @@ impl PostgresStore {
             " FROM tasks WHERE id = $1"
         ))
         .bind(id.as_uuid())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.db.read().await?)
         .await?
         .as_ref()
         .map(task_from)
@@ -616,7 +616,7 @@ impl PostgresStore {
             "SELECT project_id FROM task_projects WHERE task_id = $1 ORDER BY project_id",
         )
         .bind(id.as_uuid())
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .into_iter()
         .map(Into::into)
@@ -674,7 +674,7 @@ impl PostgresStore {
             .bind(filter.title.as_deref().map(like_pattern))
             .bind(filter.after.map(|t| t.as_uuid()))
             .bind(filter.limit.map(i64::from))
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *self.db.read().await?)
             .await?
             .iter()
             .map(task_from)
@@ -700,14 +700,16 @@ impl PostgresStore {
             .bind(mode)
             .bind(cutoffs)
             .bind(filter.title.as_deref().map(like_pattern))
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *self.db.read().await?)
             .await?;
         Ok(n as u64)
     }
 
     pub(super) async fn append_task_event(&self, event: &TaskEvent) -> StoreResult<()> {
-        let mut conn = self.pool.acquire().await?;
-        insert_event(&mut conn, event, None).await
+        let mut tx = self.db.write().await?;
+        insert_event(&mut tx, event, None).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     pub(super) async fn task_events(&self, id: TaskId) -> StoreResult<Vec<TaskEvent>> {
@@ -717,7 +719,7 @@ impl PostgresStore {
              FROM task_events WHERE task_id = $1 ORDER BY created_at, id",
         )
         .bind(id.as_uuid())
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(event_from)
@@ -745,7 +747,7 @@ impl PostgresStore {
         .bind(kind.map(|k| k.as_str()))
         .bind(before)
         .bind(i64::from(limit))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(event_from)
@@ -757,7 +759,7 @@ impl PostgresStore {
         task: TaskId,
         req: &ClaimRequest,
     ) -> StoreResult<ClaimAttempt> {
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         // The lock order (see `TASK_LOCK`): a subtask's claim locks its parent too.
         if is_subtask(&mut tx, task).await? {
             task_lock(&mut tx).await?;
@@ -773,7 +775,7 @@ impl PostgresStore {
         project: ProjectId,
         req: &ClaimRequest,
     ) -> StoreResult<Option<Task>> {
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         // The lock order (see `TASK_LOCK`): the row picked may be a subtask.
         task_lock(&mut tx).await?;
         let req = &live_claim(&mut tx, req).await?;
@@ -811,7 +813,7 @@ impl PostgresStore {
         now: OffsetDateTime,
         limit: u32,
     ) -> StoreResult<Claimable> {
-        let mut conn = self.pool.acquire().await?;
+        let mut conn = self.db.read().await?;
         let project = live_project(&mut conn, project).await?;
         let home = match claimant.project {
             Some(p) => Some(live_project(&mut conn, p).await?.as_uuid()),
@@ -847,14 +849,14 @@ impl PostgresStore {
         &self,
         req: &TransitionRequest,
     ) -> StoreResult<Option<Transitioned>> {
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         let done = transition_in(&mut tx, req, None).await?;
         tx.commit().await?;
         Ok(done)
     }
 
     pub(super) async fn edit_task(&self, req: &EditRequest<'_>) -> StoreResult<Option<Task>> {
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         let previous: Option<(String, String)> =
             sqlx::query_as("SELECT title, body FROM tasks WHERE id = $1 FOR UPDATE")
                 .bind(req.task.as_uuid())
@@ -907,7 +909,7 @@ impl PostgresStore {
         )
         .bind(task.as_uuid())
         .bind(session.as_uuid())
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *self.db.read().await?)
         .await?)
     }
 
@@ -917,7 +919,7 @@ impl PostgresStore {
         now: OffsetDateTime,
         default_ttl: Duration,
     ) -> StoreResult<u64> {
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         // The lock order (see `TASK_LOCK`): one statement, all the session's leases.
         task_lock(&mut tx).await?;
         let done = sqlx::query(

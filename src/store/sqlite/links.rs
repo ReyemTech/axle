@@ -6,7 +6,7 @@ use crate::domain::{TaskId, TaskLink, TaskStatus};
 use crate::store::{RelateRequest, Related, StoreError, StoreResult, related_payload};
 
 use super::SqliteStore;
-use super::common::{BEGIN_WRITE, insert_event, task_from, transition_in, ts, uuid_of};
+use super::common::{insert_event, task_from, transition_in, ts, uuid_of};
 
 impl SqliteStore {
     pub(super) async fn relate_tasks(&self, req: &RelateRequest<'_>) -> StoreResult<Related> {
@@ -15,7 +15,7 @@ impl SqliteStore {
             None => (None, None),
         };
         let id = req.task.to_string();
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         // The guard, as a read under the write lock (a no-op change writes nothing).
         let guarded = sqlx::query(concat!(
             "SELECT ",
@@ -159,7 +159,7 @@ impl SqliteStore {
              WHERE task_id = ?1 OR target_id = ?1 ORDER BY created_at, task_id, target_id",
         )
         .bind(task.to_string())
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(|row| {

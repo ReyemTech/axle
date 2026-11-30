@@ -8,7 +8,7 @@ use crate::domain::{Adoption, Project, ProjectDelivery, ProjectId};
 use crate::store::{StoreError, StoreResult};
 
 use super::SqliteStore;
-use super::common::{BEGIN_WRITE, delivery_from, materialize_for, ts, upsert_delivery, uuid_of};
+use super::common::{delivery_from, materialize_for, ts, upsert_delivery, uuid_of};
 
 fn project_from(row: &SqliteRow) -> StoreResult<Project> {
     Ok(Project {
@@ -283,6 +283,7 @@ impl SqliteStore {
         if let Some(p) = self.get_project_by_key(key).await? {
             return Ok(p);
         }
+        let mut tx = self.db.write().await?;
         sqlx::query(
             "INSERT INTO projects (id, key, display_name, created_at) VALUES (?, ?, ?, ?)
              ON CONFLICT (key) DO NOTHING",
@@ -291,8 +292,9 @@ impl SqliteStore {
         .bind(key)
         .bind(display_name)
         .bind(ts::enc(now))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         self.get_project_by_key(key)
             .await?
             .ok_or(StoreError::NotFound("project"))
@@ -310,7 +312,7 @@ impl SqliteStore {
                    ORDER BY created_at DESC, id DESC LIMIT 1))"
         ))
         .bind(key)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.db.read().await?)
         .await?
         .as_ref()
         .map(project_from)
@@ -326,7 +328,7 @@ impl SqliteStore {
              WHERE id = COALESCE((SELECT merged_into FROM projects WHERE id = ?1), ?1)"
         ))
         .bind(id.to_string())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.db.read().await?)
         .await?
         .as_ref()
         .map(project_from)
@@ -339,7 +341,7 @@ impl SqliteStore {
             project_cols!(),
             " FROM projects WHERE merged_into IS NULL ORDER BY key"
         ))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(project_from)
@@ -363,7 +365,7 @@ impl SqliteStore {
         )
         .bind(host)
         .bind(folder)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.db.read().await?)
         .await?;
         if let Some(id) = adopted {
             return self
@@ -377,6 +379,7 @@ impl SqliteStore {
             key.to_string(),
             crate::store::suffixed_local_key(key, folder),
         ] {
+            let mut tx = self.db.write().await?;
             sqlx::query(
                 "INSERT INTO projects (id, key, display_name, created_at, local_host, local_folder)
                  VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
@@ -387,8 +390,9 @@ impl SqliteStore {
             .bind(ts::enc(now))
             .bind(host)
             .bind(folder)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+            tx.commit().await?;
             if let Some(p) = self.find_local_project(host, folder).await? {
                 return Ok(p);
             }
@@ -419,7 +423,7 @@ impl SqliteStore {
         ))
         .bind(host)
         .bind(folder)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.db.read().await?)
         .await?
         .as_ref()
         .map(project_from)
@@ -427,6 +431,7 @@ impl SqliteStore {
     }
 
     pub(super) async fn note_adoption(&self, id: ProjectId, key: &str) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
         sqlx::query(
             "UPDATE projects SET adopt_key = ?1
              WHERE id = ?2 AND local_folder IS NOT NULL AND key <> ?1
@@ -434,8 +439,9 @@ impl SqliteStore {
         )
         .bind(key)
         .bind(id.to_string())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -446,7 +452,7 @@ impl SqliteStore {
         now: OffsetDateTime,
     ) -> StoreResult<Adoption> {
         let src = id.to_string();
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         let row = sqlx::query(
             "SELECT key, local_host, local_folder, adopt_key FROM projects
              WHERE id = ? AND merged_into IS NULL AND local_folder IS NOT NULL
@@ -512,11 +518,13 @@ impl SqliteStore {
         id: ProjectId,
         display_name: &str,
     ) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
         let done = sqlx::query("UPDATE projects SET display_name = ? WHERE id = ?")
             .bind(display_name)
             .bind(id.to_string())
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         if done.rows_affected() == 0 {
             return Err(StoreError::NotFound("project"));
         }

@@ -18,9 +18,8 @@ use crate::store::{
 
 use super::SqliteStore;
 use super::common::{
-    BEGIN_WRITE, insert_event, insert_message, insert_task_row, live_agent, live_project,
-    live_task, opt_uuid, parse_text, record_event, task_from, transition_in, ts, uuid_of,
-    write_task_rows,
+    insert_event, insert_message, insert_task_row, live_agent, live_project, live_task, opt_uuid,
+    parse_text, record_event, task_from, transition_in, ts, uuid_of, write_task_rows,
 };
 
 /// `req` with its claimant's agent and home project resolved.
@@ -293,7 +292,7 @@ impl SqliteStore {
         event: &TaskEvent,
         first_message: &Message,
     ) -> StoreResult<TaskInsert> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         // Project, creator and chain ids resolve through merges here, under the write lock.
         let live = live_task(&mut tx, task).await?;
         let task = &live;
@@ -375,7 +374,7 @@ impl SqliteStore {
         req: &InsertParentRequest<'_>,
     ) -> StoreResult<Option<ParentInserted>> {
         let id = req.task.to_string();
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         // The guard, as a read under the write lock.
         let guarded = sqlx::query(concat!(
             "SELECT ",
@@ -453,7 +452,7 @@ impl SqliteStore {
             None => (None, None),
         };
         let id = req.task.to_string();
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         // The guard, as a read under the write lock (a no-op addition writes nothing).
         let guarded = sqlx::query(concat!(
             "SELECT ",
@@ -535,7 +534,7 @@ impl SqliteStore {
         };
         let id = req.task.to_string();
         let parent = req.parent.to_string();
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         // The whole guard as one read under the write lock; the ancestor walk rules out
         // cycles (the task is top-level, so it can only be the parent or an ancestor of it).
         let allowed: Option<i64> = sqlx::query(
@@ -616,7 +615,7 @@ impl SqliteStore {
     pub(super) async fn get_task(&self, id: TaskId) -> StoreResult<Option<Task>> {
         sqlx::query(concat!("SELECT ", task_cols!(), " FROM tasks WHERE id = ?"))
             .bind(id.to_string())
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *self.db.read().await?)
             .await?
             .as_ref()
             .map(task_from)
@@ -628,7 +627,7 @@ impl SqliteStore {
             "SELECT project_id FROM task_projects WHERE task_id = ? ORDER BY project_id",
         )
         .bind(id.to_string())
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(|p| uuid_of(p))
@@ -649,7 +648,7 @@ impl SqliteStore {
             .bind(filter.title.as_deref().map(like_pattern))
             .bind(filter.after.map(|t| t.to_string()))
             .bind(filter.limit.map_or(-1, i64::from))
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *self.db.read().await?)
             .await?
             .iter()
             .map(task_from)
@@ -668,14 +667,16 @@ impl SqliteStore {
             .bind(mode)
             .bind(cutoffs)
             .bind(filter.title.as_deref().map(like_pattern))
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *self.db.read().await?)
             .await?;
         Ok(n as u64)
     }
 
     pub(super) async fn append_task_event(&self, event: &TaskEvent) -> StoreResult<()> {
-        let mut conn = self.pool.acquire().await?;
-        insert_event(&mut conn, event, None).await
+        let mut tx = self.db.write().await?;
+        insert_event(&mut tx, event, None).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     pub(super) async fn task_events(&self, id: TaskId) -> StoreResult<Vec<TaskEvent>> {
@@ -684,7 +685,7 @@ impl SqliteStore {
              FROM task_events WHERE task_id = ? ORDER BY created_at, id",
         )
         .bind(id.to_string())
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(event_from)
@@ -711,7 +712,7 @@ impl SqliteStore {
         .bind(kind.map(|k| k.as_str()))
         .bind(before.map(|b| b.to_string()))
         .bind(i64::from(limit))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(event_from)
@@ -723,7 +724,7 @@ impl SqliteStore {
         task: TaskId,
         req: &ClaimRequest,
     ) -> StoreResult<ClaimAttempt> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         let req = &live_claim(&mut tx, req).await?;
         let attempt = claim_locked(&mut tx, task, req).await?;
         tx.commit().await?;
@@ -737,7 +738,7 @@ impl SqliteStore {
     ) -> StoreResult<Option<Task>> {
         // The write lock taken by BEGIN IMMEDIATE is SQLite's equivalent of SKIP LOCKED:
         // no other writer can pick the same row between this SELECT and the UPDATE.
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         let req = &live_claim(&mut tx, req).await?;
         let project = live_project(&mut tx, project).await?;
         let c = &req.claimant;
@@ -772,7 +773,7 @@ impl SqliteStore {
         now: OffsetDateTime,
         limit: u32,
     ) -> StoreResult<Claimable> {
-        let mut conn = self.pool.acquire().await?;
+        let mut conn = self.db.read().await?;
         let project = live_project(&mut conn, project).await?;
         let home = match claimant.project {
             Some(p) => Some(live_project(&mut conn, p).await?.to_string()),
@@ -809,14 +810,14 @@ impl SqliteStore {
         &self,
         req: &TransitionRequest,
     ) -> StoreResult<Option<Transitioned>> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         let done = transition_in(&mut tx, req, None).await?;
         tx.commit().await?;
         Ok(done)
     }
 
     pub(super) async fn edit_task(&self, req: &EditRequest<'_>) -> StoreResult<Option<Task>> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         let previous: Option<(String, String)> =
             sqlx::query_as("SELECT title, body FROM tasks WHERE id = ?")
                 .bind(req.task.to_string())
@@ -869,7 +870,7 @@ impl SqliteStore {
         )
         .bind(task.to_string())
         .bind(session.to_string())
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *self.db.read().await?)
         .await?)
     }
 
@@ -881,7 +882,7 @@ impl SqliteStore {
     ) -> StoreResult<u64> {
         // Timestamps are fixed-width text, so the per-task expiry is computed in Rust; the
         // write transaction keeps the select and the updates consistent.
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         let live: Vec<(String, Option<i64>)> = sqlx::query_as(
             "SELECT id, lease_ttl_secs FROM tasks
              WHERE owner_session_id = ? AND status IN ('claimed', 'planning')

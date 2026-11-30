@@ -42,7 +42,7 @@ impl PostgresStore {
         Ok(
             sqlx::query_scalar("SELECT etag FROM github_cache WHERE key = $1")
                 .bind(key)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *self.db.read().await?)
                 .await?,
         )
     }
@@ -53,7 +53,7 @@ impl PostgresStore {
         etag: &str,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         sqlx::query(
             "INSERT INTO github_cache (key, etag, fetched_at) VALUES ($1, $2, $3)
              ON CONFLICT (key) DO UPDATE SET etag = excluded.etag,
@@ -69,7 +69,7 @@ impl PostgresStore {
     }
 
     pub(super) async fn delivery_in_flight(&self) -> StoreResult<Vec<InFlight>> {
-        let mut conn = self.pool.acquire().await?;
+        let mut conn = self.db.read().await?;
         let rows = sqlx::query(
             "SELECT t.id AS id,
                     (SELECT MAX(s.reached_at) FROM task_stages s WHERE s.task_id = t.id)
@@ -134,7 +134,7 @@ impl PostgresStore {
              ORDER BY created_at, id"
         ))
         .bind(repo)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(task_from)
@@ -146,7 +146,7 @@ impl PostgresStore {
         s: &PrSnapshot,
         now: OffsetDateTime,
     ) -> StoreResult<Option<TaskPr>> {
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         // The lock order (see `TASK_LOCK`): the row read here is the one a link or unlink
         // replaces under the same lock.
         task_lock(&mut tx).await?;
@@ -193,7 +193,7 @@ impl PostgresStore {
     }
 
     pub(super) async fn set_ci(&self, w: &CiWrite) -> StoreResult<Option<CiWritten>> {
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         task_lock(&mut tx).await?;
         let pr = match task_locked(&mut tx, w.task).await? {
             Some(_) => pr_of(&mut tx, w.task).await?,
@@ -253,7 +253,7 @@ impl PostgresStore {
     }
 
     pub(super) async fn record_review(&self, w: &ReviewWrite) -> StoreResult<bool> {
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         task_lock(&mut tx).await?;
         if task_locked(&mut tx, w.task).await?.is_none() {
             tx.rollback().await?;
@@ -346,7 +346,7 @@ impl PostgresStore {
               ORDER BY f.comment_id",
         )
         .bind(task.as_uuid())
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(|row| {
@@ -379,7 +379,7 @@ impl PostgresStore {
                              AND t.status NOT IN ('done', 'cancelled'))
              ORDER BY task_id"
         ))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(pr_from)
@@ -393,7 +393,7 @@ impl PostgresStore {
         until: Option<OffsetDateTime>,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         let current: Option<String> =
             sqlx::query_scalar("SELECT state FROM github_health WHERE scope = $1 FOR UPDATE")
                 .bind(scope)
@@ -429,7 +429,7 @@ impl PostgresStore {
         sqlx::query(
             "SELECT scope, state, since, until, last_ok_at FROM github_health ORDER BY scope",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(|row| {

@@ -19,7 +19,7 @@ impl PostgresStore {
         reported_at: Option<OffsetDateTime>,
         now: OffsetDateTime,
     ) -> StoreResult<Option<SessionId>> {
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         let row =
             sqlx::query("SELECT wake_task_id, wake_until FROM sessions WHERE id = $1 FOR UPDATE")
                 .bind(session.as_uuid())
@@ -71,7 +71,7 @@ impl PostgresStore {
         // lapsed claim; no other live reservation): under `TASK_LOCK`, its row is locked and
         // re-read first, so a claim or cancel either commits before (and the task is not
         // routable) or waits until this reservation commits (and then clears it).
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         if let (Some(task), true) = (r.task, r.new_job) {
             task_lock(&mut tx).await?;
             let routable = sqlx::query_scalar::<_, i32>(
@@ -126,7 +126,7 @@ impl PostgresStore {
         session: SessionId,
         task: Option<TaskId>,
     ) -> StoreResult<bool> {
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         let done = sqlx::query(
             "UPDATE sessions SET wake_task_id = NULL, wake_until = NULL
               WHERE id = $1 AND wake_until IS NOT NULL
@@ -144,7 +144,7 @@ impl PostgresStore {
         &self,
         task: TaskId,
     ) -> StoreResult<Vec<SessionId>> {
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         let mut ids: Vec<SessionId> = sqlx::query_scalar::<_, Uuid>(
             "UPDATE sessions SET wake_task_id = NULL, wake_until = NULL
               WHERE wake_task_id = $1 RETURNING id",
@@ -164,7 +164,7 @@ impl PostgresStore {
         &self,
         now: OffsetDateTime,
     ) -> StoreResult<Vec<(SessionId, Option<TaskId>)>> {
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         let expired: Vec<(SessionId, Option<TaskId>)> = sqlx::query(
             "SELECT id, wake_task_id FROM sessions WHERE wake_until <= $1
               ORDER BY id FOR UPDATE",
@@ -214,7 +214,7 @@ impl PostgresStore {
             .bind(live_since)
             .bind(idle_before)
             .bind(now)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *self.db.read().await?)
             .await?
             .iter()
             .map(|row| Ok((agent_from(row, "a_")?, session_from(row)?)))
@@ -237,7 +237,7 @@ impl PostgresStore {
                         tasks.id"
         ))
         .bind(now)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(task_from)
@@ -245,7 +245,7 @@ impl PostgresStore {
     }
 
     pub(super) async fn defer_wake(&self, w: &PendingWake) -> StoreResult<bool> {
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         let from = w.from.map(|a| a.as_uuid());
         let inserted = sqlx::query(
             "INSERT INTO pending_wakes (session_id, task_id, trigger, from_agent_id, at)
@@ -287,7 +287,7 @@ impl PostgresStore {
               ORDER BY at, session_id, task_id",
         )
         .bind(session.map(|s| s.as_uuid()))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(|row| {
@@ -309,11 +309,13 @@ impl PostgresStore {
         session: SessionId,
         task: TaskId,
     ) -> StoreResult<bool> {
+        let mut tx = self.db.write().await?;
         let done = sqlx::query("DELETE FROM pending_wakes WHERE session_id = $1 AND task_id = $2")
             .bind(session.as_uuid())
             .bind(task.as_uuid())
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(done.rows_affected() == 1)
     }
 }

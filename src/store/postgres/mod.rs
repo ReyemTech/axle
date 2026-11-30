@@ -9,6 +9,7 @@ use sqlx::postgres::PgPoolOptions;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
+use super::scopes::single_scope_id;
 use super::{
     AddProjectsRequest, AttemptQuery, CiWrite, CiWritten, ClaimAttempt, ClaimRequest, Claimable,
     Claimant, CompleteRequest, Completed, EditRequest, InFlight, InboxFilter, InsertParentRequest,
@@ -28,6 +29,7 @@ use crate::domain::{
     WakeChannel, Workspace,
 };
 use crate::settings::{SettingEvent, SettingScope, StoredSetting};
+use scoped_pool::ScopedPool;
 
 #[macro_use]
 mod common;
@@ -44,6 +46,8 @@ mod links;
 mod messages;
 mod projects;
 mod reservations;
+mod scoped_pool;
+mod scopes;
 mod settings;
 mod tasks;
 mod usage;
@@ -51,20 +55,25 @@ mod wake;
 mod wake_queue;
 mod workspace;
 
+/// A `Store` bound to one scope. It reaches the database only through `ScopedPool`, whose
+/// transactions carry that scope.
 pub struct PostgresStore {
-    pool: PgPool,
+    db: ScopedPool,
 }
 
 impl PostgresStore {
-    /// Connects to `url` and runs migrations.
+    /// Connects to `url`, runs migrations and binds the database's one scope.
     pub async fn connect(url: &str) -> StoreResult<Self> {
         Self::from_pool(PgPoolOptions::new().connect(url).await?).await
     }
 
-    /// Wraps an existing pool (e.g. one with a test `search_path`) and runs migrations.
+    /// Wraps an existing pool (e.g. one with a test `search_path`), runs migrations and binds
+    /// the database's one scope.
     pub async fn from_pool(pool: PgPool) -> StoreResult<Self> {
         sqlx::migrate!("migrations/postgres").run(&pool).await?;
-        Ok(Self { pool })
+        Ok(Self {
+            db: ScopedPool::new(pool, single_scope_id()),
+        })
     }
 }
 

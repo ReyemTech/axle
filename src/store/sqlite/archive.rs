@@ -10,7 +10,6 @@ use sqlx::sqlite::{SqliteArguments, SqliteRow};
 use sqlx::{AssertSqlSafe, Row, Sqlite, SqliteConnection};
 
 use super::SqliteStore;
-use super::common::BEGIN_WRITE;
 use crate::store::archive::{
     AgentMove, ArchiveFault, ArchiveRow, ArchiveSchema, ArchiveSink, ArchiveSnapshot,
     ArchiveSource, Col, Deferred, Exported, HostTask, ImportOutcome, ImportPlan, MergeDb, Merger,
@@ -385,7 +384,7 @@ async fn migrations(c: &mut SqliteConnection) -> StoreResult<Vec<i64>> {
 
 impl SqliteStore {
     pub(super) async fn archive_schema(&self) -> StoreResult<ArchiveSchema> {
-        let mut c = self.pool.acquire().await?;
+        let mut c = self.db.read().await?;
         let names: Vec<String> =
             sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
                 .fetch_all(&mut *c)
@@ -405,14 +404,14 @@ impl SqliteStore {
     }
 
     pub(super) async fn archive_counts(&self) -> StoreResult<BTreeMap<String, u64>> {
-        let mut c = self.pool.acquire().await?;
+        let mut c = self.db.read().await?;
         counts(&mut c).await
     }
 
     pub(super) async fn archive_export(&self, sink: &mut dyn ArchiveSink) -> StoreResult<()> {
         // A deferred transaction: its first read fixes the snapshot (WAL), so the counts and
         // every row come from one point in time.
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.db.snapshot().await?;
         let snapshot = ArchiveSnapshot {
             counts: counts(&mut tx).await?,
             migrations: migrations(&mut tx).await?,
@@ -441,7 +440,7 @@ impl SqliteStore {
         // the check and every insert run with no other writer (or import) in between: a
         // racing write lands before the import (which is then refused) or after it. A merge
         // (and its dry run) holds it too, so what it reads of the target cannot change under it.
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         let before = counts(&mut tx).await?;
         if plan.require_empty && plan.merge.is_none() {
             let blocking = blocking_rows(&before);

@@ -18,7 +18,7 @@ impl PostgresStore {
             return Ok(Vec::new());
         }
         let listed: Vec<uuid::Uuid> = ids.iter().map(|i| i.as_uuid()).collect();
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         // The lock order (see `TASK_LOCK`): one statement, many rows.
         task_lock(&mut tx).await?;
         let rows: Vec<uuid::Uuid> = sqlx::query_scalar(

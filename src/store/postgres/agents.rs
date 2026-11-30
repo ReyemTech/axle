@@ -17,7 +17,7 @@ impl PostgresStore {
         now: OffsetDateTime,
     ) -> StoreResult<Agent> {
         let id = AgentId::new().as_uuid();
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         // A home project retired by a merge resolves to the project it moved into.
         let project = match project {
             Some(p) => Some(live_project(&mut tx, p).await?.as_uuid()),
@@ -68,7 +68,7 @@ impl PostgresStore {
              WHERE id = COALESCE((SELECT merged_into FROM agents WHERE id = $1), $1)",
         )
         .bind(id.as_uuid())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.db.read().await?)
         .await?
         .as_ref()
         .map(|row| agent_from(row, ""))
@@ -82,7 +82,7 @@ impl PostgresStore {
              ORDER BY created_at DESC, id DESC LIMIT $1",
         )
         .bind(i64::from(limit))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(|row| agent_from(row, ""))
@@ -98,7 +98,7 @@ impl PostgresStore {
     ) -> StoreResult<Session> {
         // Under `MERGE_LOCK` shared, so a merge cannot commit between the resolution and
         // the insert (it would not see this row to move it).
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         sqlx::query(
             // An agent folded away by a merge (between the caller's lookup and this
             // insert) never gets a new session: it goes to the agent it was folded into.
@@ -125,11 +125,13 @@ impl PostgresStore {
         id: SessionId,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
         let done = sqlx::query("UPDATE sessions SET last_heartbeat_at = $1 WHERE id = $2")
             .bind(now)
             .bind(id.as_uuid())
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         if done.rows_affected() == 0 {
             return Err(StoreError::NotFound("session"));
         }
@@ -141,13 +143,15 @@ impl PostgresStore {
         id: SessionId,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
         let done = sqlx::query(
             "UPDATE sessions SET last_tool_call_at = $1, last_heartbeat_at = $1 WHERE id = $2",
         )
         .bind(now)
         .bind(id.as_uuid())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         if done.rows_affected() == 0 {
             return Err(StoreError::NotFound("session"));
         }
@@ -161,7 +165,7 @@ impl PostgresStore {
             " FROM sessions s WHERE s.id = $1"
         ))
         .bind(id.as_uuid())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.db.read().await?)
         .await?
         .as_ref()
         .map(session_from)
@@ -183,7 +187,7 @@ impl PostgresStore {
         );
         sqlx::query(sql)
             .bind(project.map(|p| p.as_uuid()))
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *self.db.read().await?)
             .await?
             .iter()
             .map(|row| Ok((agent_from(row, "a_")?, session_from(row)?)))

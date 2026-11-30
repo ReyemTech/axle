@@ -7,7 +7,7 @@ use crate::domain::{AgentId, ProjectId, TokenId};
 use crate::store::{HostRename, HostUse, RenamedAgent, StoreError, StoreResult, machine_of};
 
 use super::SqliteStore;
-use super::common::{BEGIN_WRITE, materialize_for, ts, uuid_of};
+use super::common::{materialize_for, ts, uuid_of};
 
 /// The machine's tokens (`?1`, a JSON array: the token and every token it replaced, see
 /// `machine_family`), as a subquery.
@@ -424,7 +424,7 @@ impl SqliteStore {
              ORDER BY host, last_seen DESC, token_id",
         )
         .bind(ts::enc(since))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(|row| {
@@ -447,7 +447,7 @@ impl SqliteStore {
     ) -> StoreResult<HostRename> {
         // One write transaction: SQLite's single write lock is taken up front, so no other
         // write lands between reading the sources and folding them.
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         let family = machine_family(&mut tx, token).await?;
         let fam = serde_json::to_string(&family).map_err(|e| StoreError::Corrupt(e.to_string()))?;
         let sources = sqlx::query(RENAME_SOURCES)
@@ -513,12 +513,13 @@ impl SqliteStore {
             sqlx::query_scalar("SELECT to_host FROM host_aliases WHERE token_id = ? AND host = ?")
                 .bind(token.to_string())
                 .bind(host)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *self.db.read().await?)
                 .await?,
         )
     }
 
     pub(super) async fn replace_token(&self, old: TokenId, new_hash: &str) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
         sqlx::query(
             "UPDATE tokens SET replaced_by = (SELECT n.id FROM tokens n WHERE n.hash = ?2)
               WHERE id = ?1 AND replaced_by IS NULL
@@ -526,8 +527,9 @@ impl SqliteStore {
         )
         .bind(old.to_string())
         .bind(new_hash)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 }
