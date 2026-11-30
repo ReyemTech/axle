@@ -95,6 +95,13 @@ the session runs in `bypassPermissions` and holds peer messages for your approva
 does not change that setting. The wake is recorded, its reservation expires after 2
 minutes, and the task goes to another free session or waits for pull.
 
+## All OpenCode chats are one session
+
+Each OpenCode chat should be its own session of the `…/opencode` agent. When `whoami`
+returns the same session in two chats, OpenCode is not sending the chat id with its MCP
+requests: it is older than 2.0.0. Upgrade OpenCode; until then every chat shares the
+bridge's one session. See [OpenCode: one session per chat](harnesses/opencode.md#one-session-per-chat).
+
 ## The UI answers 421
 
 `421 Misdirected Request` comes from the DNS-rebinding guard: with no UI sign-in, only

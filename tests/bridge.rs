@@ -289,8 +289,13 @@ struct Bridge {
 /// Spawns `axl bridge --harness test-harness` in `cwd` with only `env` (plus PATH) set,
 /// and connects an MCP client to its stdio.
 async fn spawn_bridge(cwd: &Path, env: &[(&str, &str)]) -> Bridge {
+    spawn_bridge_as("test-harness", cwd, env).await
+}
+
+/// `spawn_bridge` for `axl bridge --harness <harness>`.
+async fn spawn_bridge_as(harness: &str, cwd: &Path, env: &[(&str, &str)]) -> Bridge {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_axl"));
-    cmd.args(["bridge", "--harness", "test-harness"])
+    cmd.args(["bridge", "--harness", harness])
         .current_dir(cwd)
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
@@ -328,6 +333,11 @@ impl Bridge {
         (r.is_error == Some(true), text)
     }
 
+    /// `whoami`'s session, sent with `_meta[key] = native` when `native` is given.
+    async fn session_with_meta(&self, key: &str, native: Option<&str>) -> String {
+        session_with_meta(&self.client, key, native).await
+    }
+
     /// Closes stdin, waits for exit; returns the exit status success and stderr.
     async fn close(mut self) -> (bool, String) {
         self.client.cancel().await.unwrap();
@@ -345,6 +355,26 @@ impl Bridge {
             .unwrap();
         (status.success(), stderr)
     }
+}
+
+/// `whoami`'s session through `client`, sent with `_meta[key] = native` when `native` is
+/// given.
+async fn session_with_meta(client: &Client, key: &str, native: Option<&str>) -> String {
+    let mut params = CallToolRequestParams::new("whoami");
+    if let Some(native) = native {
+        let mut meta = rmcp::model::RequestMetaObject::new();
+        meta.insert(key.to_string(), Value::from(native));
+        params.meta = Some(meta);
+    }
+    let r = client.call_tool(params).await.unwrap();
+    let text: String = r
+        .content
+        .iter()
+        .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+        .collect();
+    assert_ne!(r.is_error, Some(true), "{text}");
+    let me: Value = serde_json::from_str(&text).unwrap();
+    me["session"].as_str().unwrap().to_string()
 }
 
 fn session_file(home: &Path) -> PathBuf {
@@ -564,6 +594,279 @@ store_matrix!(bridge_end_to_end, |store: Arc<dyn Store>| async move {
     assert!(!file.exists(), "session file removed on exit");
     assert!(!stderr.contains(&token), "token must never be logged");
     assert!(!stderr.contains("axle unavailable"), "{stderr}");
+});
+
+/// A real server on a random port, and `home`'s `~/.axl/token` for it: `(server url, token)`.
+async fn live_server(store: Arc<dyn Store>, home: &Path) -> (String, String) {
+    let config = ServerConfig::from_lookup(|k| match k {
+        "DATABASE_URL" => Some("sqlite::memory:".into()),
+        "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
+        _ => None,
+    })
+    .unwrap();
+    let state = AppState::new(store, Arc::new(SystemClock), config);
+    let token = state.auth.create("bridge").await.unwrap().1;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, router(state)).into_future());
+    let axl_dir = home.join(".axl");
+    std::fs::create_dir_all(&axl_dir).unwrap();
+    let token_file = axl_dir.join("token");
+    std::fs::write(&token_file, format!("{token}\n")).unwrap();
+    std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    (server, token)
+}
+
+const OPENCODE_META: &str = "ai.opencode/sessionID";
+
+fn process_session(home: &Path) -> String {
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(session_file(home)).unwrap()).unwrap();
+    saved["session_id"].as_str().unwrap().to_string()
+}
+
+// OpenCode's shared service runs one MCP server for every chat and tells them apart only by
+// `_meta["ai.opencode/sessionID"]` on each request: each chat is its own Axle session, the
+// same chat keeps its session, and a request without the key uses the process session.
+store_matrix!(
+    opencode_meta_splits_sessions,
+    |store: Arc<dyn Store>| async move {
+        let home = TempDir::new();
+        let (server, _token) = live_server(store.clone(), &home.0).await;
+        let work = TempDir::new();
+        std::fs::write(
+            work.0.join(".axl"),
+            "project = \"github.com/reyemtech/oc\"\n",
+        )
+        .unwrap();
+        let bridge = spawn_bridge_as(
+            "opencode",
+            &work.0,
+            &[
+                ("HOME", home.0.to_str().unwrap()),
+                ("AXL_SERVER_URL", server.as_str()),
+            ],
+        )
+        .await;
+        let process = process_session(&home.0);
+
+        let a = bridge
+            .session_with_meta(OPENCODE_META, Some("ses_chat_a"))
+            .await;
+        let b = bridge
+            .session_with_meta(OPENCODE_META, Some("ses_chat_b"))
+            .await;
+        assert_ne!(a, b, "two OpenCode chats are two Axle sessions");
+        assert_ne!(a, process);
+        assert_ne!(b, process);
+        assert_eq!(
+            bridge
+                .session_with_meta(OPENCODE_META, Some("ses_chat_a"))
+                .await,
+            a,
+            "the same chat keeps its session"
+        );
+        assert_eq!(
+            bridge.session_with_meta(OPENCODE_META, None).await,
+            process,
+            "no _meta: the process session, as before"
+        );
+        // Both chats are registered and heartbeat as their own sessions of one agent.
+        let sa = store
+            .get_session(a.parse().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let sb = store
+            .get_session(b.parse().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sa.agent_id, sb.agent_id);
+        // On disk the native ids are only hashed, in a 0600 file next to the session file.
+        let natives = session_file(&home.0).with_extension("natives.json");
+        let text = std::fs::read_to_string(&natives).unwrap();
+        assert!(!text.contains("ses_chat_a") && text.contains(&a), "{text}");
+        assert_eq!(mode(&natives), 0o600);
+        let (ok, stderr) = bridge.close().await;
+        assert!(ok, "{stderr}");
+        assert!(!stderr.contains("ses_chat_a"), "{stderr}");
+        assert!(!stderr.contains("axle unavailable"), "{stderr}");
+    }
+);
+
+// A chat idle past the window loses its upstream connection, so a long-running OpenCode
+// service does not keep one client per chat it ever saw; the chat keeps its session and
+// reconnects as it when it calls again.
+store_matrix!(idle_chat_evicts_upstream_and_keeps_session, |store: Arc<
+    dyn Store,
+>| async move {
+    let home = TempDir::new();
+    let (server, token) = live_server(store, &home.0).await;
+    let env = Env::from_pairs([
+        ("HOME", home.0.to_str().unwrap()),
+        ("AXL_SERVER_URL", server.as_str()),
+        ("AXL_TOKEN", token.as_str()),
+        ("AXL_HEARTBEAT_MS", "50"),
+        ("AXL_NATIVE_IDLE_MS", "400"),
+        ("AXL_PROJECT", "github.com/reyemtech/oc-idle"),
+    ]);
+    let cfg = axle::bridge::Config::resolve("opencode", &home.0, &env);
+    let bridge = axle::bridge::Bridge::new(cfg);
+    let presence = tokio::spawn(bridge.clone().presence_loop());
+    let (ours, theirs) = tokio::io::duplex(1 << 16);
+    let server_side = bridge.clone();
+    tokio::spawn(async move {
+        if let Ok(running) = server_side.serve(tokio::io::split(theirs)).await {
+            let _ = running.waiting().await;
+        }
+    });
+    let client = ClientConfig::new(
+        ClientCapabilities::default(),
+        Implementation::new("axle-bridge-test", "0"),
+    )
+    .serve(tokio::io::split(ours))
+    .await
+    .unwrap();
+
+    let a = session_with_meta(&client, OPENCODE_META, Some("ses_idle")).await;
+    let sid: axle::domain::SessionId = a.parse().unwrap();
+    assert!(bridge.upstream_sessions().await.contains(&sid));
+    let mut evicted = false;
+    for _ in 0..100 {
+        if !bridge.upstream_sessions().await.contains(&sid) {
+            evicted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(evicted, "an idle chat's upstream connection is closed");
+    assert_eq!(
+        session_with_meta(&client, OPENCODE_META, Some("ses_idle")).await,
+        a,
+        "the chat comes back as the same session"
+    );
+    assert!(
+        bridge.upstream_sessions().await.contains(&sid),
+        "and reconnects"
+    );
+    presence.abort();
+    let _ = client.cancel().await;
+});
+
+// Chat sessions belong to the token that registered them. After the token changes (while
+// the bridge runs, or across a restart) a chat gets a new working session instead of the
+// old token's; a mapped session the server refuses as another token's is dropped and the
+// chat registers again once.
+store_matrix!(
+    opencode_token_change_gives_chats_new_sessions,
+    |store: Arc<dyn Store>| async move {
+        let state = test_state(store);
+        let one = state.auth.create("one").await.unwrap().1;
+        let two = state.auth.create("two").await.unwrap().1;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let _srv = serve(state, listener);
+        let home = TempDir::new();
+        let axl_dir = home.0.join(".axl");
+        std::fs::create_dir_all(&axl_dir).unwrap();
+        let token_file = axl_dir.join("token");
+        let use_token = |t: &str| {
+            std::fs::write(&token_file, format!("{t}\n")).unwrap();
+            std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        use_token(&one);
+        let work = TempDir::new();
+        let project = "github.com/reyemtech/oc-token";
+        std::fs::write(work.0.join(".axl"), format!("project = \"{project}\"\n")).unwrap();
+        let env = [
+            ("HOME", home.0.to_str().unwrap()),
+            ("AXL_SERVER_URL", server.as_str()),
+        ];
+
+        let bridge = spawn_bridge_as("opencode", &work.0, &env).await;
+        let a = bridge.session_with_meta(OPENCODE_META, Some("ses_t")).await;
+        // The token changes under the running bridge: the chat gets a new, working session.
+        use_token(&two);
+        let b = bridge.session_with_meta(OPENCODE_META, Some("ses_t")).await;
+        assert_ne!(a, b, "a session of the old token is not reused");
+        let (ok, stderr) = bridge.close().await;
+        assert!(ok, "{stderr}");
+        assert!(
+            !stderr.contains(&two) && !stderr.contains(&one),
+            "no token in logs"
+        );
+        let natives = session_file(&home.0).with_extension("natives.json");
+        let text = std::fs::read_to_string(&natives).unwrap();
+        assert!(
+            !text.contains(&two) && !text.contains(&one),
+            "no token on disk: {text}"
+        );
+
+        // After a restart with the same token, the chat resumes that session.
+        let bridge = spawn_bridge_as("opencode", &work.0, &env).await;
+        assert_eq!(
+            bridge.session_with_meta(OPENCODE_META, Some("ses_t")).await,
+            b
+        );
+        bridge.close().await;
+
+        // A map entry for the current context whose session the server holds for another
+        // token (as after a switch the map cannot see): refused, dropped, registered again.
+        let foreign = axle::domain::SessionId::new();
+        let res = reqwest::Client::new()
+            .post(format!("{server}/v1/register"))
+            .bearer_auth(&one)
+            .json(&serde_json::json!({
+                "session_id": foreign, "host": "elsewhere", "harness": "opencode",
+                "project_key": project,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(res.status().is_success(), "{}", res.status());
+        let map = serde_json::json!({
+            "context": axle::bridge::natives::context(&server, Some(project), &two),
+            "sessions": { axle::bridge::natives::hash_native("ses_m"): foreign },
+        });
+        std::fs::write(&natives, map.to_string()).unwrap();
+        let bridge = spawn_bridge_as("opencode", &work.0, &env).await;
+        let m = bridge.session_with_meta(OPENCODE_META, Some("ses_m")).await;
+        assert_ne!(m, foreign.to_string());
+        assert_eq!(
+            bridge.session_with_meta(OPENCODE_META, Some("ses_m")).await,
+            m,
+            "and keeps the new one"
+        );
+        let (ok, stderr) = bridge.close().await;
+        assert!(ok, "{stderr}");
+    }
+);
+
+store_matrix!(non_opencode_harness_ignores_meta, |store: Arc<
+    dyn Store,
+>| async move {
+    let home = TempDir::new();
+    let (server, _token) = live_server(store, &home.0).await;
+    let work = TempDir::new();
+    let bridge = spawn_bridge(
+        &work.0,
+        &[
+            ("HOME", home.0.to_str().unwrap()),
+            ("AXL_SERVER_URL", server.as_str()),
+        ],
+    )
+    .await;
+    let process = process_session(&home.0);
+    for native in [Some("ses_x"), Some("ses_y"), None] {
+        assert_eq!(
+            bridge.session_with_meta(OPENCODE_META, native).await,
+            process,
+            "{native:?}"
+        );
+    }
+    let (ok, stderr) = bridge.close().await;
+    assert!(ok, "{stderr}");
 });
 
 /// What a fake server saw on `/v1`: (endpoint, authorization header, body).
