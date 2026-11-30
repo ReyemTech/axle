@@ -1037,6 +1037,7 @@ fn reason(trigger: WakeTrigger) -> &'static str {
         WakeTrigger::PeerPost => "a peer posted in your task",
         WakeTrigger::ChildClosed => "a child task closed",
         WakeTrigger::ReviewActivity => "review feedback arrived on your task's PR",
+        WakeTrigger::CiFailing => "CI is failing on your task's PR",
     }
 }
 
@@ -1151,6 +1152,7 @@ mod tests {
             WakeTrigger::ChildClosed,
             WakeTrigger::Queue,
             WakeTrigger::ReviewActivity,
+            WakeTrigger::CiFailing,
         ] {
             assert!(wake_text(t, None).ends_with('.'));
         }

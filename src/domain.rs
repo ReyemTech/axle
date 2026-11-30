@@ -289,6 +289,8 @@ pub enum WakeTrigger {
     Queue,
     /// GitHub review feedback on the task's PR: a change request or new review comments.
     ReviewActivity,
+    /// CI turned failing on the task's PR: sent once per head SHA, with the failing note.
+    CiFailing,
 }
 
 text_enum!(WakeTrigger {
@@ -303,6 +305,7 @@ text_enum!(WakeTrigger {
     ChildClosed => "child_closed",
     Queue => "queue",
     ReviewActivity => "review_activity",
+    CiFailing => "ci_failing",
 });
 
 /// How an attempt turned out. Stored as unchecked text so later plans can add outcomes.
@@ -1542,6 +1545,7 @@ mod tests {
             WakeTrigger::ChildClosed,
             WakeTrigger::Queue,
             WakeTrigger::ReviewActivity,
+            WakeTrigger::CiFailing,
         ] {
             assert_eq!(t.as_str().parse::<WakeTrigger>().unwrap(), t);
         }

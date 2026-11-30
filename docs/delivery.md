@@ -237,6 +237,7 @@ Thread notes reach the task's owner and creator, so the agent hears of failing C
 review feedback without you relaying it. A change request or new review comments also wake
 the owner, as your own post in the thread does: its session if it is idle (or, when no
 session holds the task, one idle session of the owner's agent), within the usual wake caps.
+Failing CI wakes the owner the same way, once per head commit (the same moment the note is posted).
 The wake prompt only points at the task; the reviewers' words stay in the framed note.
 
 ### Review rounds and findings
