@@ -587,3 +587,332 @@ async fn peer_content_is_escaped() {
         .await;
     assert!(select_texts(&children, ".child-title")[0].ends_with("<img src=x onerror=alert(2)>"));
 }
+
+// ---------------------------------------------------------------- Shipping column
+
+mod shipping {
+    use super::super::stage_board::{deliver, delivering, set_stages};
+    use super::*;
+    use axle::domain::DeliveryStage::{Deployed, InPr, Merged, Released};
+
+    const WEB: &str = "github.com/acme/web";
+    const SHIPPING: &str = "section.column[data-shipping]";
+
+    fn pr(n: usize) -> String {
+        format!("https://github.com/acme/web/pull/{n}")
+    }
+
+    /// The titles and tags of the Shipping column's cards, in order.
+    fn shipping(page: &Page) -> (Vec<String>, Vec<String>) {
+        (
+            select_texts(page, &format!("{SHIPPING} .card-title")),
+            select_texts(page, &format!("{SHIPPING} .ship-tag")),
+        )
+    }
+
+    #[tokio::test]
+    async fn one_shipping_column_by_default_needs_you_first_then_stage_order() {
+        let app = app().await;
+        let cookie = app.login().await;
+        let web = app.agent(WEB, "mac", "claude-code").await;
+        set_stages(&app, &web, &[InPr, Merged, Released, Deployed]).await;
+        // Created furthest-first, so the order below is the sort, not creation order.
+        let released = delivering(&app, &web, "released work", &pr(1)).await;
+        app.state.delivery.advance(released.id).await.unwrap();
+        app.state.delivery.advance(released.id).await.unwrap();
+        let merged = delivering(&app, &web, "merged work", &pr(2)).await;
+        app.state.delivery.advance(merged.id).await.unwrap();
+        // A human-created task with urgent mail in its thread, already merged.
+        let urgent = app
+            .state
+            .tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: web.agent.project_id.unwrap(),
+                    title: "urgent merged work".into(),
+                    body: "body".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        let urgent = deliver(&app, &web, urgent, &pr(3)).await;
+        app.state.delivery.advance(urgent.id).await.unwrap();
+        app.state
+            .messages
+            .send(
+                &Actor::Agent(web.agent.id, web.session.id),
+                NewMessage {
+                    to: Address::Task(urgent.id),
+                    subject: Some("Rollback?".into()),
+                    body: "Need you now".into(),
+                    importance: Importance::Urgent,
+                    reply_to: None,
+                },
+            )
+            .await
+            .unwrap();
+        delivering(&app, &web, "in PR work", &pr(4)).await;
+        // Claimed with an open PR (review rounds): Shipping, not Claimed. Blocked with one
+        // stays in Blocked.
+        let working = app.task(&web, "under review", None).await;
+        app.claim(&web, working.id).await;
+        app.state
+            .delivery
+            .link_pr(Caller::Agent(&web), working.id, &pr(5))
+            .await
+            .unwrap();
+        let stuck = app.task(&web, "blocked with PR", None).await;
+        app.claim(&web, stuck.id).await;
+        app.state
+            .delivery
+            .link_pr(Caller::Agent(&web), stuck.id, &pr(6))
+            .await
+            .unwrap();
+        app.state
+            .tasks
+            .block(&web, stuck.id, "waiting")
+            .await
+            .unwrap();
+
+        let page = app.get("/ui/board", Some(&cookie)).await;
+        assert_eq!(
+            select_texts(&page, ".column > header h2"),
+            ["Open", "Claimed", "Blocked", "Review", "Shipping", "Done"]
+        );
+        assert!(
+            select_texts(&page, "section.column[data-stage]").is_empty(),
+            "no stage columns"
+        );
+        let (titles, tags) = shipping(&page);
+        assert_eq!(
+            titles,
+            [
+                "in PR work",
+                "urgent merged work",
+                "under review",
+                "merged work",
+                "released work"
+            ]
+        );
+        assert_eq!(
+            tags,
+            [
+                "needs your merge",
+                "merged · waiting for release",
+                "PR open · agent working",
+                "merged · waiting for release",
+                "released · waiting for deploy"
+            ]
+        );
+        assert_eq!(
+            select_texts(&page, &format!("{SHIPPING} > header .count")),
+            ["5"]
+        );
+        assert!(
+            select_texts(&page, "section.column[data-status=claimed] .card").is_empty(),
+            "the claimed task with an open PR left Claimed"
+        );
+        assert_eq!(
+            select_texts(&page, "section.column[data-status=blocked] .card-title"),
+            ["blocked with PR"]
+        );
+        // The Key explains the tags.
+        let key = select_texts(&page, ".key-list dt");
+        for tag in [
+            "needs your merge",
+            "PR open · agent working",
+            "merged · waiting for release",
+            "released · waiting for deploy",
+            "deployed",
+            "shipping",
+        ] {
+            assert!(key.iter().any(|k| k.contains(tag)), "{tag}: {key:?}");
+        }
+
+        // Compact rows keep the tag.
+        let set = app
+            .get("/ui/board/density?set=compact", Some(&cookie))
+            .await;
+        let both = format!("{cookie}; {}", cookie_pair(&set.set_cookie.unwrap()));
+        let page = app.get("/ui/board", Some(&both)).await;
+        assert_eq!(
+            select_texts(
+                &page,
+                &format!("{SHIPPING} article.card[data-density=\"compact\"] .ship-tag")
+            )
+            .len(),
+            5
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_shipping_column_says_what_it_holds() {
+        let app = app().await;
+        let cookie = app.login().await;
+        let web = app.agent(WEB, "mac", "claude-code").await;
+        set_stages(&app, &web, &[InPr, Merged]).await;
+        let page = app.get("/ui/board", Some(&cookie)).await;
+        assert_eq!(
+            select_texts(&page, &format!("{SHIPPING} .empty")),
+            [
+                "Nothing shipping. Work with a linked PR waits here until it is merged, released and deployed."
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stages_layout_keeps_one_column_per_stage() {
+        let app = app().await;
+        let cookie = app.login().await;
+        let web = app.agent(WEB, "mac", "claude-code").await;
+        set_stages(&app, &web, &[InPr, Merged]).await;
+        delivering(&app, &web, "in PR work", &pr(1)).await;
+        // Claimed with an open PR: the In PR column, not Claimed (its status is unchanged).
+        let working = app.task(&web, "under review", None).await;
+        app.claim(&web, working.id).await;
+        app.state
+            .delivery
+            .link_pr(Caller::Agent(&web), working.id, &pr(2))
+            .await
+            .unwrap();
+        // Claimed without a PR stays in Claimed.
+        let plain = app.task(&web, "no PR yet", None).await;
+        app.claim(&web, plain.id).await;
+
+        // The Settings form refuses a value that is not a layout.
+        let csrf = csrf_for(&app, &cookie).await;
+        let set = |value: &str| {
+            form(
+                &csrf,
+                &[
+                    ("scope", "user"),
+                    ("key", "ui.board_delivery_layout"),
+                    ("value", value),
+                ],
+            )
+        };
+        let bad = app
+            .post_form("/ui/settings/set", Some(&cookie), &set("columns"))
+            .await;
+        assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", bad.body);
+        let ok = app
+            .post_form("/ui/settings/set", Some(&cookie), &set("stages"))
+            .await;
+        assert_eq!(ok.status, StatusCode::SEE_OTHER, "{}", ok.body);
+
+        let page = app.get("/ui/board", Some(&cookie)).await;
+        assert_eq!(
+            select_texts(&page, ".column > header h2"),
+            [
+                "Open", "Claimed", "Blocked", "Review", "In PR", "Merged", "Done"
+            ]
+        );
+        assert!(select_texts(&page, SHIPPING).is_empty());
+        assert!(select_texts(&page, ".ship-tag").is_empty(), "no tags");
+        assert_eq!(
+            select_texts(&page, "section.column[data-stage=in_pr] .card-title"),
+            ["in PR work", "under review"]
+        );
+        assert_eq!(
+            select_texts(&page, "section.column[data-status=claimed] .card-title"),
+            ["no PR yet"]
+        );
+        assert_eq!(
+            select_texts(
+                &page,
+                &format!(
+                    "section.column[data-stage=in_pr] #task-{} .state .status",
+                    working.id
+                )
+            ),
+            ["claimed"],
+            "board placement only: the task stays claimed"
+        );
+
+        // A project's own value wins on its filtered board.
+        let project = web.agent.project_id.unwrap();
+        axle::service::settings::set(
+            &*app.state.store,
+            axle::clock::Clock::now(&*app.clock),
+            axle::settings::SettingScope::Project(project),
+            "ui.board_delivery_layout",
+            &serde_json::json!("single"),
+        )
+        .await
+        .unwrap();
+        let filtered = app
+            .get(&format!("/ui/board?project={project}"), Some(&cookie))
+            .await;
+        assert_eq!(
+            shipping(&filtered),
+            (
+                vec!["in PR work".into(), "under review".into()],
+                vec!["needs your merge".into(), "PR open · agent working".into()]
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn stranded_delivering_task_sits_in_shipping() {
+        let app = app().await;
+        let cookie = app.login().await;
+        let web = app.agent(WEB, "mac", "claude-code").await;
+        let task = app.task(&web, "stranded", None).await;
+        // Stages are off, so no path produces this; force the row.
+        sqlx::query("UPDATE tasks SET status = 'delivering' WHERE id = ?")
+            .bind(task.id.to_string())
+            .execute(&app.pool)
+            .await
+            .unwrap();
+        let page = app.get("/ui/board", Some(&cookie)).await;
+        assert_eq!(
+            shipping(&page),
+            (vec!["stranded".into()], vec!["shipping".into()])
+        );
+        assert!(
+            select_texts(&page, "section.column[data-status=review] .card").is_empty(),
+            "not in Review"
+        );
+    }
+
+    #[tokio::test]
+    async fn shipping_column_is_capped_with_show_more() {
+        let app = app().await;
+        let cookie = app.login().await;
+        let web = app.agent(WEB, "mac", "claude-code").await;
+        set_stages(&app, &web, &[InPr, Merged]).await;
+        for i in 1..=14 {
+            delivering(&app, &web, &format!("PR work {i:02}"), &pr(i)).await;
+        }
+        let page = app.get("/ui/board", Some(&cookie)).await;
+        let (titles, _) = shipping(&page);
+        assert_eq!(titles.len(), 12);
+        assert_eq!(titles[0], "PR work 01", "ties keep the column's order");
+        assert_eq!(
+            select_texts(&page, &format!("{SHIPPING} > header .count")),
+            ["14"]
+        );
+        assert_eq!(
+            select_texts(&page, &format!("{SHIPPING} .show-more")),
+            ["Show 2 more"]
+        );
+        let more = Selector::parse(&format!("{SHIPPING} .show-more")).unwrap();
+        let href = page
+            .html()
+            .select(&more)
+            .next()
+            .and_then(|a| a.value().attr("href").map(str::to_string));
+        assert_eq!(href.as_deref(), Some("/ui/board?expand=delivering"));
+
+        let all = app.get("/ui/board?expand=delivering", Some(&cookie)).await;
+        assert_eq!(shipping(&all).0.len(), 14);
+        assert_eq!(
+            select_texts(&all, &format!("{SHIPPING} .show-fewer")),
+            ["Show top 12"]
+        );
+        let expanded = Selector::parse(&format!("{SHIPPING}[data-expanded]")).unwrap();
+        assert_eq!(all.html().select(&expanded).count(), 1);
+    }
+}

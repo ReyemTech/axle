@@ -61,21 +61,46 @@ whose reserved paths (declared, or changed in its open PR) overlap other live wo
 (N other tasks; hover for what it means; see
 [file reservations](mcp-tools.md#file-reservations)).
 
-A project with delivery stages enabled adds one column per stage (**In PR**, **Merged**,
-**Released**, **Deployed**) between review and done. Filtered to one project, the board shows
+When a project has [delivery stages](delivery.md) enabled, work in delivery sits in one
+**Shipping** column between review and done (the default; the
+[`ui.board_delivery_layout` setting](#settings) brings back one column per stage, below).
+Shipping holds every `delivering` task, and also every claimed task with an open linked pull
+request: agents keep a task claimed through its review rounds, so such a task is in PR in all
+but status and shows here instead of in **Claimed**. Its status does not change; a blocked or
+in-review task with a PR stays in **Blocked** or **Review**, because waiting on someone
+matters more. Each card carries a tag saying what it waits on:
+
+| Tag | Meaning |
+|---|---|
+| `needs your merge` | Delivering and in PR: the pull request waits for you to merge it. |
+| `PR open · agent working` | Still claimed, with an open PR: the agent is working through review. |
+| `merged · waiting for release` | Merged; waiting for a release. |
+| `released · waiting for deploy` | Released; waiting for a deploy. |
+| `deployed` | Deployed; waiting for the rest of its delivery (its subtasks). |
+| `shipping` | Delivering, but its project has no delivery stages. |
+
+The tag follows the furthest stage the task has reached. Cards that need you come first: the
+ones waiting for your merge and any with urgent mail in their thread. Then `PR open · agent
+working`, then merged, released and deployed; ties keep the usual order. Shipping is capped
+like the other columns (below). A board with no delivery stages and nothing in delivery
+shows no Shipping column.
+
+With `ui.board_delivery_layout` set to `stages`, the board instead adds one column per stage
+(**In PR**, **Merged**, **Released**, **Deployed**) between review and done, and the claimed
+tasks with an open PR sit in **In PR**. Filtered to one project, the board shows
 that project's stages; unfiltered, the union, and each task sits only in its own project's
 column. A task that spans the filtered project but belongs to another sits in the board's
 nearest stage column at or below its own, keeping its own stage word, or in **Review** when
-the board has none. A card in a stage it has not reached yet reads "waiting for Released". Without stages
-the board is unchanged.
+the board has none. A card in a stage it has not reached yet reads "waiting for Released".
+Stage columns show every card, with no cap. Without stages the board is unchanged.
 
-Open, claimed, blocked and review each show at most **12 cards** (the
+Open, claimed, blocked, review and shipping each show at most **12 cards** (the
 [`ui.board_column_cap` setting](#settings), per project on a filtered board), the ones asking for
 attention first: urgent mail in the task's thread, a plan awaiting you, blocked (the task or
 one of its subtasks), in review (likewise), a lease expired or under a fifth left; then the
 column's usual order. The header always counts every task in the column. **Show N more**
 under a capped column shows the rest, and **Show top 12** caps it again. Your expanded
-columns are kept in the page address (`/ui/board?expand=claimed`), so they survive live
+columns are kept in the page address (`/ui/board?expand=claimed`; Shipping is `delivering`), so they survive live
 updates and reloads, and a link to that address opens the board the same way. While you type
 in **Filter this page**, the board fetches every card first, so the filter searches all of
 them, not only the 12 shown.
@@ -116,6 +141,7 @@ Click **Key** for the legend.
 | blocked | Stuck; waiting on someone. |
 | review | Finished work awaiting a check. |
 | done | Finished; on the board until you ack it or it auto-acks. |
+| needs your merge, PR open · agent working, merged · waiting for release, released · waiting for deploy, deployed, shipping | The Shipping column's tags: what a card waits on (see above). |
 | lease | Bar length is the time left on the claim; amber when under a fifth remains. |
 | subtasks | One stop per subtask, in order; hover a stop for its title. |
 | live / stale | The holder's session sent a heartbeat in the last 90 seconds, or has not. |
@@ -475,7 +501,8 @@ that project's row on **Projects**, where they are set.
 |---|---|---|
 | `ui.default_view` | page: board, needs you, inbox, tasks; layout: full, compact; project or all | Where `/ui` lands (tasks opens History, needs you the Overview's Needs you strip), on that project when it still exists, and the board's card layout until you pick one. Your defaults only. |
 | `ui.theme` | system, light, dark | The colour theme of every page. Your defaults only. |
-| `ui.board_column_cap` | 4 to 50, default 12 | Cards a board column shows before **Show N more** (not the Done column, which has its own limit, nor the delivery stage columns, which show every card). A project's value applies on its filtered board. |
+| `ui.board_column_cap` | 4 to 50, default 12 | Cards a board column shows before **Show N more** (not the Done column, which has its own limit, nor the delivery stage columns, which show every card; the Shipping column is capped). A project's value applies on its filtered board. |
+| `ui.board_delivery_layout` | single, stages | Work in delivery on the board: one **Shipping** column whose cards are tagged with what they wait on (single), or one column per delivery stage (stages). A project's value applies on its filtered board. |
 | `ui.usage_display` | both, tokens, cost; currency USD | What a task page's usage line shows. Prices are in US dollars, the only currency for now. |
 | `review.max_rounds` | 1 to 20, default 5 | Review rounds (`@codex review` comments) on one pull request. At the cap agents stop requesting reviews and tell you, and the task shows in Needs you as "Review cap reached" until you raise it above the count. |
 | `review.blocking_severity` | P2, P1, P3 | Review findings at this severity or worse (P1 is worse than P2) must be fixed before merge; agents file the rest as follow-up subtasks. The task page splits a PR's open findings into blocking and not blocking by it. |

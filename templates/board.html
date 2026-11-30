@@ -23,6 +23,12 @@
       <div><dt><span class="aspect" data-aspect="blocked" aria-hidden="true"></span>blocked</dt><dd>Stuck; waiting on someone.</dd></div>
       <div><dt><span class="aspect" data-aspect="review" aria-hidden="true"></span>review</dt><dd>Finished work awaiting a check.</dd></div>
       <div><dt><span class="aspect" data-aspect="delivering" aria-hidden="true"></span>delivering</dt><dd>In delivery: block cleared, train still moving.</dd></div>
+      <div><dt><span class="key-tag" data-chip="ship-merge">needs your merge</span></dt><dd>In the Shipping column: its pull request waits for you to merge it. These cards come first, with any card that has urgent mail.</dd></div>
+      <div><dt><span class="key-tag" data-chip="ship-working">PR open · agent working</span></dt><dd>Its pull request is open and the agent still holds the task (review rounds); it shows here, not in Claimed.</dd></div>
+      <div><dt><span class="key-tag" data-chip="ship-release">merged · waiting for release</span></dt><dd>Merged; waiting for a release.</dd></div>
+      <div><dt><span class="key-tag" data-chip="ship-deploy">released · waiting for deploy</span></dt><dd>Released; waiting for a deploy.</dd></div>
+      <div><dt><span class="key-tag" data-chip="ship-deployed">deployed</span></dt><dd>Deployed; waiting for the rest of its delivery (its subtasks).</dd></div>
+      <div><dt><span class="key-tag" data-chip="ship-shipping">shipping</span></dt><dd>In delivery, but its project has no delivery stages.</dd></div>
       <div><dt><span class="aspect" data-aspect="done" aria-hidden="true"></span>done</dt><dd>Finished; on the board until you ack it or it auto-acks.</dd></div>
       <div><dt><span class="key-lease" aria-hidden="true"></span>lease</dt><dd>Bar length is the time left on the claim; amber when under a fifth remains.</dd></div>
       <div><dt><span class="key-stations" aria-hidden="true"><span class="station" data-status="done"></span><span class="station" data-status="claimed"></span><span class="station" data-status="open"></span></span>subtasks</dt><dd>One stop per subtask, in order; hover a stop for its title.</dd></div>

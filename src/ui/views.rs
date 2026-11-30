@@ -17,8 +17,8 @@ use super::SessionCtx;
 use super::needs::{NeedCard, needs_you};
 use crate::delivery::stages::column as stage_column;
 use crate::domain::{
-    Actor, Address, Agent, AgentId, DeliveryStage, Importance, PlanState, Project, ProjectId,
-    SessionId, Task, TaskEventKind, TaskId, TaskStatus, short_id,
+    Actor, Address, Agent, AgentId, DeliveryStage, Importance, PlanState, PrState, Project,
+    ProjectId, SessionId, Task, TaskEventKind, TaskId, TaskStatus, short_id,
 };
 use crate::events::Event;
 use crate::http::AppState;
@@ -304,6 +304,9 @@ pub struct CardView {
     pub stage: Option<&'static str>,
     /// The stage a delivering task has not reached yet, for "waiting for Released".
     pub waiting_for: Option<&'static str>,
+    /// What a delivering task waits on, as the Shipping column's tag ("needs your merge").
+    /// Shown only inside the Shipping column.
+    pub ship: Option<ShipTag>,
     /// `requested` (a work request awaiting the human) or `queued` (approved, waiting for a
     /// free session); shown as a word beside its glyph.
     pub badge: Option<&'static str>,
@@ -313,6 +316,73 @@ pub struct CardView {
     /// How many other live tasks in the project reserve paths overlapping this task's
     /// declared ones (advisory file reservations); shown as the "overlaps N" chip.
     pub overlaps: usize,
+}
+
+/// What a delivering card in the Shipping column waits on, by the furthest stage its task has
+/// reached. The order is the column's order after the cards that need the human.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ShipTag {
+    /// In PR (or not yet there): waiting for the owner's merge.
+    NeedsMerge,
+    /// Still claimed, with an open linked PR: the agent is working through its review.
+    AgentWorking,
+    WaitingRelease,
+    WaitingDeploy,
+    Deployed,
+    /// Its project has no delivery stage column (stages off).
+    Shipping,
+}
+
+impl ShipTag {
+    /// The tag of a delivering task whose project enables `enabled`.
+    pub fn of(enabled: &[DeliveryStage], furthest: Option<DeliveryStage>) -> Self {
+        if stage_column(enabled, furthest).is_none() {
+            return Self::Shipping;
+        }
+        match furthest {
+            None | Some(DeliveryStage::InPr) => Self::NeedsMerge,
+            Some(DeliveryStage::Merged) => Self::WaitingRelease,
+            Some(DeliveryStage::Released) => Self::WaitingDeploy,
+            Some(DeliveryStage::Deployed) => Self::Deployed,
+        }
+    }
+
+    pub fn text(&self) -> &'static str {
+        match self {
+            Self::NeedsMerge => "needs your merge",
+            Self::AgentWorking => "PR open · agent working",
+            Self::WaitingRelease => "merged · waiting for release",
+            Self::WaitingDeploy => "released · waiting for deploy",
+            Self::Deployed => "deployed",
+            Self::Shipping => "shipping",
+        }
+    }
+
+    /// The chip's `data-chip` suffix (`ship-merge`, …).
+    pub fn key(&self) -> &'static str {
+        match self {
+            Self::NeedsMerge => "merge",
+            Self::AgentWorking => "working",
+            Self::WaitingRelease => "release",
+            Self::WaitingDeploy => "deploy",
+            Self::Deployed => "deployed",
+            Self::Shipping => "shipping",
+        }
+    }
+
+    /// The tag's tooltip.
+    pub fn tip(&self) -> &'static str {
+        match self {
+            Self::NeedsMerge => "In PR: waiting for you to merge the pull request",
+            Self::AgentWorking => {
+                "Its pull request is open and the agent still holds the task (review rounds)"
+            }
+            Self::WaitingRelease => "Merged: waiting for a release",
+            Self::WaitingDeploy => "Released: waiting for a deploy",
+            Self::Deployed => "Deployed: waiting for the rest of its delivery",
+            Self::Shipping => "In delivery; its project has no delivery stages",
+        }
+    }
 }
 
 /// Characters of a blocked task's reason in a compact card's tooltip.
@@ -564,6 +634,7 @@ async fn card(labels: &mut Labels<'_>, ctx: CardCtx, task: &Task) -> StoreResult
         pr: None,
         stage: None,
         waiting_for: None,
+        ship: None,
         badge: badge(labels.store, ctx.now, task).await?,
         delivery_stage: task.delivery_stage,
         project_id: task.project_id,
@@ -680,6 +751,7 @@ pub async fn card_fragment(
         .await?
         .of(task.id);
     card.compact = compact(&state, &headers).await;
+    card.ship = ship_tag_one(&state, &task).await?;
     if card.compact {
         card.urgent = state.store.urgent_attention_tasks().await?.contains(&id);
         card.show_project = q.filtered.is_none();
@@ -755,6 +827,9 @@ pub struct ColumnView {
     pub status: &'static str,
     /// `Some` for a delivery stage column (`in_pr`, `merged`, ...).
     pub stage: Option<&'static str>,
+    /// The single Shipping column (`ui.board_delivery_layout = single`): its cards show
+    /// their ship tags.
+    pub shipping: bool,
     /// What the column says when it holds no cards.
     pub empty_text: &'static str,
     pub label: &'static str,
@@ -792,23 +867,27 @@ pub(super) struct Expand {
     all: bool,
 }
 
+/// The columns `?expand=` may name, in board order (`delivering` is the Shipping column).
+const EXPANDABLE: [&str; 5] = ["open", "claimed", "blocked", "review", "delivering"];
+
+fn expand_order(status: &str) -> Option<usize> {
+    EXPANDABLE.iter().position(|c| *c == status)
+}
+
 impl Expand {
     fn parse(raw: Option<&str>) -> Self {
         let mut out = Self::default();
         for part in raw.unwrap_or("").split(',').map(str::trim) {
             if part == "all" {
                 out.all = true;
-            } else if let Some((s, _)) = COLUMNS
-                .iter()
-                .find(|(s, _)| *s != TaskStatus::Done && s.as_str() == part)
-                && !out.statuses.contains(&s.as_str())
+            } else if let Some(s) = EXPANDABLE.iter().find(|s| **s == part)
+                && !out.statuses.contains(s)
             {
-                out.statuses.push(s.as_str());
+                out.statuses.push(s);
             }
         }
         // A stable order, so the same set always makes the same URL.
-        out.statuses
-            .sort_by_key(|s| COLUMNS.iter().position(|(c, _)| c.as_str() == *s));
+        out.statuses.sort_by_key(|s| expand_order(s));
         out
     }
 
@@ -825,7 +904,7 @@ impl Expand {
             .collect();
         if on {
             v.push(status);
-            v.sort_by_key(|s| COLUMNS.iter().position(|(c, _)| c.as_str() == *s));
+            v.sort_by_key(|s| expand_order(s));
         }
         v
     }
@@ -991,6 +1070,10 @@ pub(super) async fn board_filter(store: &dyn Store, q: &BoardQuery) -> UiResult<
 /// The other columns show at most `ui.board_column_cap` cards (the filtered project's, else
 /// the owner's), those asking for attention first (see `attention`; ties keep the column's
 /// order), unless `expand` names the column or is `all`.
+///
+/// Delivering tasks sit between Review and Done: in one Shipping column (the default), or
+/// with `ui.board_delivery_layout = stages` in one column per delivery stage (see
+/// `StageBoard`).
 async fn columns(
     state: &AppState,
     labels: &mut Labels<'_>,
@@ -998,9 +1081,9 @@ async fn columns(
     expand: &Expand,
     compact: bool,
 ) -> StoreResult<Vec<ColumnView>> {
-    let cap = settings::effective_or_defaults(&*state.store, project)
-        .await
-        .board_column_cap();
+    let effective = settings::effective_or_defaults(&*state.store, project).await;
+    let cap = effective.board_column_cap();
+    let stage_columns = effective.board_stage_columns();
     let ctx = CardCtx::of(state);
     // Each done task's auto-ack window is its own project's `done.auto_ack_days`.
     let all_settings = settings::all_effective(&*state.store).await?;
@@ -1014,14 +1097,26 @@ async fn columns(
     // One snapshot of the live reservations for every card on the board.
     let overlaps = OverlapCounts::load(&*state.store, project, ctx.now).await?;
     let mut out = Vec::with_capacity(COLUMNS.len());
-    let stages = StageBoard::load(state, project).await?;
+    let stages = StageBoard::load(state, project, stage_columns).await?;
     for (status, label) in COLUMNS {
         if status == TaskStatus::Done {
-            out.extend(
-                stages
-                    .columns(labels, ctx, compact, &urgent, &overlaps, project.is_none())
-                    .await?,
-            );
+            if stage_columns {
+                out.extend(
+                    stages
+                        .columns(labels, ctx, compact, &urgent, &overlaps, project.is_none())
+                        .await?,
+                );
+            } else {
+                let shipping = ShippingCtx {
+                    compact,
+                    urgent: &urgent,
+                    overlaps: &overlaps,
+                    project,
+                    cap,
+                    expand,
+                };
+                out.extend(stages.shipping(labels, ctx, shipping).await?);
+            }
         }
         let mut done = None;
         let mut tasks: Vec<Task> = if status == TaskStatus::Done {
@@ -1088,8 +1183,10 @@ async fn columns(
             .filter(|t| {
                 t.parent_id.is_none() || matches!(status, TaskStatus::Blocked | TaskStatus::Review)
             })
+            // A claimed task with an open PR shows in Shipping or In PR instead.
+            .filter(|t| !stages.in_pr_claimed.contains(&t.id))
             .collect();
-        if status == TaskStatus::Review {
+        if status == TaskStatus::Review && stage_columns {
             // A delivering task with no stage column to sit in must never be invisible.
             tasks.extend(stages.stranded.iter().cloned());
         }
@@ -1120,23 +1217,7 @@ async fn columns(
                 .collect();
             ranked.sort_by_key(|(rank, _)| *rank);
             cards = ranked.into_iter().map(|(_, c)| c).collect();
-            expanded = expand.has(key);
-            let link = |on: bool, hidden: usize| {
-                let set = expand.with(key, on);
-                MoreLink {
-                    hidden,
-                    href: board_href(project, &set),
-                    hx: with_query("/ui/board/columns", project, &set),
-                }
-            };
-            if total > cap {
-                if expanded {
-                    fewer = Some(link(false, total - cap));
-                } else if !expand.all {
-                    cards.truncate(cap);
-                    more = Some(link(true, total - cap));
-                }
-            }
+            (more, fewer, expanded) = cap_cards(&mut cards, key, cap, expand, project);
         }
         let mut requested = Vec::new();
         if status == TaskStatus::Open {
@@ -1157,6 +1238,7 @@ async fn columns(
         out.push(ColumnView {
             status: key,
             stage: None,
+            shipping: false,
             empty_text: match status {
                 TaskStatus::Open => "No open work. New tasks land here.",
                 TaskStatus::Claimed => {
@@ -1178,6 +1260,52 @@ async fn columns(
         });
     }
     Ok(out)
+}
+
+/// Caps `cards` (already in order) at `cap` unless `expand` names `key` or is `all`. Returns
+/// the "Show N more" link, the "Show top N" link of an expanded column, and whether it is
+/// expanded.
+fn cap_cards(
+    cards: &mut Vec<CardView>,
+    key: &'static str,
+    cap: usize,
+    expand: &Expand,
+    project: Option<ProjectId>,
+) -> (Option<MoreLink>, Option<MoreLink>, bool) {
+    let total = cards.len();
+    let expanded = expand.has(key);
+    let link = |on: bool, hidden: usize| {
+        let set = expand.with(key, on);
+        MoreLink {
+            hidden,
+            href: board_href(project, &set),
+            hx: with_query("/ui/board/columns", project, &set),
+        }
+    };
+    let (mut more, mut fewer) = (None, None);
+    if total > cap {
+        if expanded {
+            fewer = Some(link(false, total - cap));
+        } else if !expand.all {
+            cards.truncate(cap);
+            more = Some(link(true, total - cap));
+        }
+    }
+    (more, fewer, expanded)
+}
+
+/// What the Shipping column says when it holds no cards.
+const SHIPPING_EMPTY: &str =
+    "Nothing shipping. Work with a linked PR waits here until it is merged, released and deployed.";
+
+/// The board-wide inputs of the Shipping column.
+struct ShippingCtx<'a> {
+    compact: bool,
+    urgent: &'a HashSet<TaskId>,
+    overlaps: &'a OverlapCounts,
+    project: Option<ProjectId>,
+    cap: usize,
+    expand: &'a Expand,
 }
 
 /// The delivery decoration of a single live card, as the board gives it: PR chip, and for a
@@ -1204,7 +1332,34 @@ async fn decorate_one(state: &AppState, card: &mut CardView, task: &Task) -> Sto
             card.waiting_for = waiting.then(|| stage.label());
         }
     }
+    // The frame does not know the viewer's layout: the tag shows only in Shipping.
+    card.ship = ship_tag_one(state, task).await?;
     Ok(())
+}
+
+/// The ship tag of a card re-rendered alone: a delivering task's, or `PR open · agent
+/// working` for a top-level claimed task with an open PR in a project with delivery stages
+/// (`StageBoard` places the same tasks); `None` for any other.
+async fn ship_tag_one(state: &AppState, task: &Task) -> StoreResult<Option<ShipTag>> {
+    let claimed = task.status == TaskStatus::Claimed && task.parent_id.is_none();
+    if task.status != TaskStatus::Delivering && !claimed {
+        return Ok(None);
+    }
+    let enabled = state
+        .store
+        .get_project_delivery(task.project_id)
+        .await?
+        .map(|d| d.stages)
+        .unwrap_or_default();
+    if task.status == TaskStatus::Delivering {
+        return Ok(Some(ShipTag::of(&enabled, task.delivery_stage)));
+    }
+    let open = state
+        .store
+        .task_pr(task.id)
+        .await?
+        .is_some_and(|p| p.state == PrState::Open && p.merged_at.is_none());
+    Ok((open && !enabled.is_empty()).then_some(ShipTag::AgentWorking))
 }
 
 /// The empty sentence of a stage column: what it is waiting for next.
@@ -1232,10 +1387,22 @@ struct StageBoard {
     /// Delivering tasks with no stage column on this board: their project has no enabled
     /// stage (should not happen), or the board shows none at or below theirs.
     stranded: Vec<Task>,
+    /// Every delivering task shown, in the store's order, with its ship tag (by its own
+    /// project's stages), then the claimed tasks with an open PR, for the single Shipping
+    /// column.
+    tagged: Vec<(Task, ShipTag)>,
+    /// Top-level `claimed` tasks with an open linked PR, shown with the delivering work
+    /// (Shipping, or the In PR column) instead of in Claimed. Board placement only.
+    in_pr_claimed: HashSet<TaskId>,
 }
 
 impl StageBoard {
-    async fn load(state: &AppState, project: Option<ProjectId>) -> StoreResult<Self> {
+    /// `stage_columns`: the board shows one column per stage (else the Shipping column).
+    async fn load(
+        state: &AppState,
+        project: Option<ProjectId>,
+        stage_columns: bool,
+    ) -> StoreResult<Self> {
         let enabled: HashMap<ProjectId, Vec<DeliveryStage>> = state
             .store
             .list_project_delivery()
@@ -1261,12 +1428,14 @@ impl StageBoard {
         let ids: HashSet<TaskId> = delivering.iter().map(|t| t.id).collect();
         let mut placed = Vec::new();
         let mut stranded = Vec::new();
+        let mut tagged = Vec::new();
         for t in delivering {
             // A parent that follows its children shows once.
             if t.parent_id.is_some_and(|p| ids.contains(&p)) {
                 continue;
             }
             let own = enabled.get(&t.project_id).map_or(&[][..], Vec::as_slice);
+            tagged.push((t.clone(), ShipTag::of(own, t.delivery_stage)));
             let shown = stage_column(own, t.delivery_stage).and_then(|(stage, waiting)| {
                 let column = stages.iter().copied().rfind(|s| *s <= stage)?;
                 Some((column, stage, waiting))
@@ -1276,6 +1445,50 @@ impl StageBoard {
                 None => stranded.push(t),
             }
         }
+        // Claimed tasks with an open PR (kept claimed through review rounds) are in PR in
+        // all but status: they sit where a delivering task in PR would, when their project
+        // has delivery stages and, with stage columns, the board has a column for them.
+        let mut claimed = state
+            .store
+            .list_tasks(&TaskFilter {
+                project,
+                status: Some(TaskStatus::Claimed),
+                top_level: true,
+                ..TaskFilter::default()
+            })
+            .await?;
+        claimed.retain(|t| enabled.get(&t.project_id).is_some_and(|s| !s.is_empty()));
+        let ids: Vec<TaskId> = claimed.iter().map(|t| t.id).collect();
+        let open: HashSet<TaskId> = if ids.is_empty() {
+            HashSet::new()
+        } else {
+            state
+                .store
+                .task_prs(&ids)
+                .await?
+                .into_iter()
+                .filter(|p| p.state == PrState::Open && p.merged_at.is_none())
+                .map(|p| p.task_id)
+                .collect()
+        };
+        let mut in_pr_claimed = HashSet::new();
+        for t in claimed.into_iter().filter(|t| open.contains(&t.id)) {
+            let own = enabled.get(&t.project_id).map_or(&[][..], Vec::as_slice);
+            if stage_columns {
+                let shown =
+                    stage_column(own, Some(DeliveryStage::InPr)).and_then(|(stage, waiting)| {
+                        let column = stages.iter().copied().rfind(|s| *s <= stage)?;
+                        Some((column, stage, waiting))
+                    });
+                if let Some((column, stage, waiting)) = shown {
+                    in_pr_claimed.insert(t.id);
+                    placed.push((column, stage, t, waiting));
+                }
+            } else {
+                in_pr_claimed.insert(t.id);
+                tagged.push((t, ShipTag::AgentWorking));
+            }
+        }
         Ok(Self {
             store: state.store.clone(),
             now: state.clock.now(),
@@ -1283,7 +1496,63 @@ impl StageBoard {
             stages,
             placed,
             stranded,
+            tagged,
+            in_pr_claimed,
         })
+    }
+
+    /// The single Shipping column: every delivering task, capped like the status columns.
+    /// The cards that need the human (waiting for its merge, or urgent mail in the thread)
+    /// come first, then by stage (`ShipTag` order); ties keep the store's order. `None` when
+    /// the board has no stage column to replace and nothing delivering.
+    async fn shipping(
+        &self,
+        labels: &mut Labels<'_>,
+        ctx: CardCtx,
+        board: ShippingCtx<'_>,
+    ) -> StoreResult<Option<ColumnView>> {
+        if self.stages.is_empty() && self.tagged.is_empty() {
+            return Ok(None);
+        }
+        let mut ranked = Vec::with_capacity(self.tagged.len());
+        for (t, tag) in &self.tagged {
+            let mut c = card(labels, ctx, t).await?;
+            c.stage = t.delivery_stage.map(|s| s.label());
+            c.ship = Some(*tag);
+            c.compact = board.compact;
+            c.urgent = board.urgent.contains(&t.id);
+            c.overlaps = board.overlaps.of(t.id);
+            c.show_project = board.project.is_none();
+            let needs_you = *tag == ShipTag::NeedsMerge || c.urgent;
+            ranked.push(((!needs_you, *tag), c));
+        }
+        // Stable: ties keep the store's order.
+        ranked.sort_by_key(|(rank, _)| *rank);
+        let mut cards: Vec<CardView> = ranked.into_iter().map(|(_, c)| c).collect();
+        let total = cards.len();
+        let (more, fewer, expanded) = cap_cards(
+            &mut cards,
+            "delivering",
+            board.cap,
+            board.expand,
+            board.project,
+        );
+        self.decorate(&mut cards).await?;
+        Ok(Some(ColumnView {
+            status: "delivering",
+            stage: None,
+            shipping: true,
+            empty_text: SHIPPING_EMPTY,
+            label: "Shipping",
+            cards,
+            total,
+            expanded,
+            cap: board.cap,
+            more,
+            fewer,
+            requested: Vec::new(),
+            done: None,
+        }))
     }
 
     /// One column per stage, uncapped (`compact`, `urgent` and `show_project` as on the
@@ -1316,6 +1585,7 @@ impl StageBoard {
             out.push(ColumnView {
                 status: "delivering",
                 stage: Some(stage.as_str()),
+                shipping: false,
                 empty_text: stage_empty_text(*stage),
                 label: stage.label(),
                 total: cards.len(),

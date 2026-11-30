@@ -17,6 +17,10 @@ Spec: `docs/superpowers/specs/2026-11-30-board-shipping-column-design.md`. Task 
 6. **Tests** (`tests/ui/board.rs`): default single column with order and tags, stages mode
    unchanged, setting validation, stranded in Shipping, cap and expand. Existing stage column
    tests (`tests/ui/stage_board.rs`) switch to `stages`.
+6a. **Claimed with an open PR** (owner addition). `StageBoard::load` also reads top-level
+   claimed tasks with an open PR in projects with stages: tagged `AgentWorking` for Shipping,
+   or placed in the In PR column with stage columns; `columns()` drops them from Claimed.
+   The live card tag covers them too. Tests in both layouts.
 7. **Docs.** `docs/web-ui.md` (board, Key, settings table), `docs/configuration.md`,
    `DESIGN.md` (Shipping column), `docs/mcp-tools.md` if it lists keys.
 8. fmt, clippy, targeted tests, the full suite with Postgres, PR.

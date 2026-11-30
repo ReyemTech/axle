@@ -1,4 +1,5 @@
-//! Delivery stage columns on the board.
+//! Delivery stage columns on the board (`ui.board_delivery_layout = stages`; the default
+//! single Shipping column is tested in `board`).
 
 use super::*;
 use axle::domain::DeliveryStage::{self, Deployed, InPr, Merged, Released};
@@ -6,7 +7,7 @@ use axle::domain::DeliveryStage::{self, Deployed, InPr, Merged, Released};
 const WEB: &str = "github.com/acme/web";
 const SHOP: &str = "github.com/acme/shop";
 
-async fn set_stages(app: &App, agent: &Resolved, stages: &[DeliveryStage]) {
+pub(super) async fn set_stages(app: &App, agent: &Resolved, stages: &[DeliveryStage]) {
     let project = app
         .state
         .store
@@ -21,9 +22,27 @@ async fn set_stages(app: &App, agent: &Resolved, stages: &[DeliveryStage]) {
         .unwrap();
 }
 
+/// Puts the board in `layout` (`single` or `stages`) in the owner's defaults.
+pub(super) async fn set_layout(app: &App, layout: &str) {
+    axle::service::settings::set(
+        &*app.state.store,
+        axle::clock::Clock::now(&*app.clock),
+        axle::settings::SettingScope::User,
+        "ui.board_delivery_layout",
+        &serde_json::json!(layout),
+    )
+    .await
+    .unwrap();
+}
+
 /// A task with a linked PR, completed into `delivering`.
-async fn delivering(app: &App, by: &Resolved, title: &str, pr: &str) -> Task {
+pub(super) async fn delivering(app: &App, by: &Resolved, title: &str, pr: &str) -> Task {
     let task = app.task(by, title, None).await;
+    deliver(app, by, task, pr).await
+}
+
+/// `task` claimed by `by`, its PR linked, and completed into `delivering`.
+pub(super) async fn deliver(app: &App, by: &Resolved, task: Task, pr: &str) -> Task {
     app.claim(by, task.id).await;
     app.state
         .delivery
@@ -57,6 +76,7 @@ async fn two_projects() -> (App, String, Resolved, Resolved) {
     let web = app.agent(WEB, "mac", "claude-code").await;
     let shop = app.agent(SHOP, "mac", "claude-code").await;
     set_stages(&app, &web, &[InPr, Merged]).await;
+    set_layout(&app, "stages").await;
     (app, cookie, web, shop)
 }
 
@@ -248,6 +268,7 @@ async fn stranded_delivering_task_sits_in_review() {
     let app = app().await;
     let cookie = app.login().await;
     let web = app.agent(WEB, "mac", "claude-code").await;
+    set_layout(&app, "stages").await;
     let task = app.task(&web, "stranded", None).await;
     // Stages are off, so no path produces this; force the row.
     sqlx::query("UPDATE tasks SET status = 'delivering' WHERE id = ?")

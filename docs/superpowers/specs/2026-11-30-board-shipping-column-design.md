@@ -66,6 +66,19 @@ the card always carries the tag there, and CSS shows `.ship-tag` only inside the
 column. The full board render emits the tag only in single mode, so stages mode markup is
 unchanged.
 
+### Addition (owner, 2026-11-30): claimed tasks with an open PR
+
+Agents keep a task claimed through its review rounds, so every PR under review sat in
+Claimed. In **both** layouts, a top-level `claimed` task with an open linked PR (state open,
+not merged) whose project has delivery stages is shown where a delivering task in PR would
+be: in Shipping (single) or the In PR column (stages; if the board has no column at or below
+In PR it stays in Claimed). It is not shown in Claimed. Its tag is `PR open · agent working`,
+distinct from `needs your merge`. Order in Shipping: needs your merge and urgent first, then
+`PR open · agent working`, then merged, released, deployed, stranded. Blocked and review tasks
+stay in their own columns (waiting on someone matters more than having a PR). Task status
+does not change: this is board placement only. A project without delivery stages keeps such
+a task in Claimed, because a PR does not drive its delivery.
+
 ## Approaches
 
 - **A. A single sorted column (picked).** One column, ordered by need-you then stage, each
