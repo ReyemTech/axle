@@ -109,17 +109,34 @@ next turn through the hooks:
 - remote control off (`remoteControlEnabled` in `~/.codex/app-server-daemon/settings.json`);
 - no thread recorded yet: the `SessionStart` hook has not run, or Codex has not trusted
   Axle's hooks;
+- an ambiguous thread binding (below);
 - an embedding host owns the thread;
-- the app-server answers a request with "method not found": the channel stays off for that
-  session, since Axle does not guess at a protocol it has not verified.
+- the app-server answers a request with "method not found" (at the handshake, `turn/start`
+  or `turn/steer`): the connection closes, the next heartbeat reports `none`, and the
+  channel stays off for that session, since Axle does not guess at a protocol it has not
+  verified.
 
 `axl status` shows a `Codex wake` line with the channel, or `none` and the reason. The
 bridge logs the reason once to its stderr.
 
-**Known limit.** With the daemon, every Codex bridge on the machine is a child of the same
-daemon process, so the `SessionStart` hook binds the thread to the bridge that wrote that
-process's session file last. Two Codex sessions starting at the same moment can be bound to
-each other's thread; a wake then reaches the other session of the same agent.
+**Which thread is whose.** With the daemon, every Codex bridge on the machine is a child of
+the same daemon process, so a hook cannot tell which bridge is its own. A thread is bound to
+a session only on evidence that names exactly one live bridge:
+
+1. a tool call whose `_meta` names the thread (the keys Axle reads, `threadId`, `thread_id`
+   or `thread_id` inside `x-codex-turn-metadata`, are inferred, not documented);
+2. at `SessionStart`, exactly one live Codex bridge under the hook's process (a plain TUI,
+   or the app-server `axl codex` starts);
+3. a `PostToolUse` for an Axle tool whose name and arguments match the last call of exactly
+   one live bridge, within a minute.
+
+Otherwise nothing is bound, and the session reports `wake: none` with the reason
+"ambiguous thread binding": mail waits for its next turn. Each live bridge marks itself in
+`~/.axl/sessions/<pid>.<session>.codex-bridge.json` and keeps its last call in
+`….codex-call.json` (a tool name, a SHA-256 of the arguments and a time, never the
+arguments). Before every `turn/start` or `turn/steer` the bridge checks again that the
+thread is bound to its session and to no other; if not, the wake is refused and the channel
+turns off. A wake never starts a turn in another session's thread.
 
 ## Token usage
 

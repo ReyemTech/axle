@@ -142,6 +142,8 @@ struct Behaviour {
     resume_unknown: bool,
     /// The running turn ends just as a steer arrives: `turn/completed`, then a refusal.
     steer_stale: bool,
+    /// Answer `turn/start` with "method not found".
+    start_unknown: bool,
 }
 
 impl Stub {
@@ -170,6 +172,9 @@ impl Stub {
                             }),
                             "thread/resume" => json!({
                                 "id": id, "result": {"thread": {"id": THREAD, "turns": []}}
+                            }),
+                            "turn/start" if behaviour.start_unknown => json!({
+                                "id": id, "error": {"code": -32601, "message": "method not found"}
                             }),
                             "turn/start" => {
                                 turns += 1;
@@ -533,4 +538,87 @@ async fn codex_closed_resolves_when_the_app_server_goes() {
         .await
         .expect("closed() resolves");
     assert_eq!(a.turn_state().await, None);
+}
+
+#[tokio::test]
+async fn codex_method_not_found_on_turn_start_turns_the_channel_off() {
+    let dir = Scratch::new();
+    let bin = fake_codex(
+        &dir,
+        Fake {
+            version: "0.172.0",
+            daemon: true,
+        },
+    );
+    let stub = Stub::start(
+        &dir.socket(),
+        Behaviour {
+            start_unknown: true,
+            ..Behaviour::default()
+        },
+    );
+    let session = SessionId::new();
+    record(&dir, session, None);
+    let a = Arc::new(adapter(&dir, bin, session));
+    assert!(a.check().await, "{:?}", a.reason());
+    // The active round waits on `closed()`.
+    let round = {
+        let a = a.clone();
+        tokio::spawn(async move { a.closed().await })
+    };
+    let first = a.deliver(&Delivery::new("one", None, false)).await;
+    assert!(matches!(first, PokeOutcome::Failed(_)), "{first:?}");
+    tokio::time::timeout(Duration::from_secs(5), round)
+        .await
+        .expect("the active wake round ends")
+        .unwrap();
+    assert!(a.reason().unwrap().contains("does not support turn/start"));
+    assert_eq!(
+        a.turn_state().await,
+        None,
+        "the heartbeat reports no channel"
+    );
+    // No second call: deliveries and checks stop at the adapter.
+    let second = a.deliver(&Delivery::new("two", None, false)).await;
+    assert!(matches!(second, PokeOutcome::Failed(_)));
+    assert!(!a.check().await);
+    let starts = stub.methods().iter().filter(|m| *m == "turn/start").count();
+    assert_eq!(starts, 1);
+}
+
+#[tokio::test]
+async fn codex_ambiguous_binding_means_none() {
+    use axle::bridge::codex_binding::{AMBIGUOUS, mark_bridge};
+    let dir = Scratch::new();
+    let bin = fake_codex(
+        &dir,
+        Fake {
+            version: "0.172.0",
+            daemon: true,
+        },
+    );
+    let (s1, s2) = (SessionId::new(), SessionId::new());
+    mark_bridge(&dir.0, PID, s1).unwrap();
+    mark_bridge(&dir.0, PID, s2).unwrap();
+    // Two live bridges under one daemon and no binding for this session: never a guess.
+    let a = adapter(&dir, bin, s1);
+    assert!(!a.check().await);
+    assert_eq!(a.reason().as_deref(), Some(AMBIGUOUS));
+}
+
+#[tokio::test]
+async fn codex_checks_the_binding_before_every_turn() {
+    use axle::bridge::codex_binding::mark_bridge;
+    let (dir, stub, a) = connected().await;
+    // Another live session under the same daemon now holds a record for this thread.
+    let other = SessionId::new();
+    mark_bridge(&dir.0, PID, other).unwrap();
+    record(&dir, other, None);
+    let out = a.deliver(&Delivery::new("x", None, true)).await;
+    assert!(
+        matches!(&out, PokeOutcome::Refused(why) if why.contains("ambiguous thread binding")),
+        "{out:?}"
+    );
+    assert!(stub.last("turn/start").is_none() && stub.last("turn/steer").is_none());
+    assert!(!a.check().await);
 }

@@ -411,8 +411,8 @@ pub async fn run(
     if harness == Harness::ClaudeCode && event != Event::SessionEnd {
         remember_wake_socket(home, env);
     }
-    if harness == Harness::Codex && event == Event::SessionStart {
-        remember_codex_thread(stdin, home, env);
+    if harness == Harness::Codex && matches!(event, Event::SessionStart | Event::PostToolUse) {
+        remember_codex_thread(event, stdin, home, env);
     }
     // The activity report (heartbeat and delegations) runs alongside the event's own work,
     // inside the same budget; it never changes what the hook prints.
@@ -611,35 +611,59 @@ fn put_wake_record(path: &Path, session: SessionId, record: session_file::Channe
 /// The environment variable `axl codex` sets to the app-server it started.
 pub const CODEX_APP_SERVER_ENV: &str = "AXL_CODEX_APP_SERVER";
 
-/// Records the Codex thread this SessionStart belongs to (`session_id` in the payload is the
-/// thread id) in `<harness-pid>.<session>.wake.json`, so the bridge can resume it on the
-/// app-server and start or steer turns. `via` is the app-server `axl codex` started when it
-/// set `AXL_CODEX_APP_SERVER`, otherwise the managed daemon through `codex app-server proxy`.
-/// The embedding host, if any, is recorded so the adapter refuses to attach. Silent on any
-/// problem.
+/// Ties the Codex thread this hook runs for (`session_id` in the payload is the thread id)
+/// to exactly one Axle session, and records it in `<harness-pid>.<session>.wake.json`, so
+/// the bridge can resume it on the app-server and start or steer turns.
 ///
-/// Only SessionStart binds a thread: every Codex bridge on a machine is a child of the same
-/// daemon, so the pid's session file is the newest bridge's, and only a hook that runs as
-/// its thread starts can trust it.
+/// Every Codex bridge on a machine is a child of the same daemon, so the pid's session file
+/// says nothing about which bridge is this thread's. `codex_binding::resolve` binds only on
+/// evidence that names one live bridge (its own requests' `_meta`, the only bridge at
+/// SessionStart, or a PostToolUse whose call matches one bridge's last call). Otherwise
+/// nothing is written, and the session stays at `wake: none` (ambiguous thread binding).
+///
+/// `via` is the app-server `axl codex` started when it set `AXL_CODEX_APP_SERVER`, otherwise
+/// the managed daemon through `codex app-server proxy`. The embedding host, if any, is
+/// recorded so the adapter refuses to attach. Silent on any problem.
 fn remember_codex_thread(
+    event: Event,
     stdin: &str,
     home: Option<&Path>,
     env: &(dyn Fn(&str) -> Option<String> + Sync),
 ) {
+    use crate::bridge::codex_binding::{self, Evidence};
     #[derive(Deserialize)]
     struct Payload {
         session_id: Option<String>,
+        #[serde(default)]
+        tool_name: Option<String>,
+        #[serde(default)]
+        tool_input: Option<Value>,
     }
     let Some(home) = home else { return };
-    let Some(thread) = serde_json::from_str::<Payload>(stdin)
-        .ok()
-        .and_then(|p| p.session_id)
+    let Ok(payload) = serde_json::from_str::<Payload>(stdin) else {
+        return;
+    };
+    let Some(thread) = payload
+        .session_id
         .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty() && t.len() <= 128 && !t.contains(char::is_whitespace))
+        .filter(|t| codex_binding::valid_thread(t))
     else {
         return;
     };
-    let Some((pid, info)) = find_session(home, Harness::Codex) else {
+    let Some((pid, _)) = find_session(home, Harness::Codex) else {
+        return;
+    };
+    let empty = Value::Object(Default::default());
+    let evidence = match (event, payload.tool_name.as_deref()) {
+        (Event::SessionStart, _) => Evidence::Start,
+        (Event::PostToolUse, Some(tool)) => Evidence::ToolCall {
+            tool,
+            args: payload.tool_input.as_ref().unwrap_or(&empty),
+            now: time::OffsetDateTime::now_utc().unix_timestamp(),
+        },
+        _ => return,
+    };
+    let Some(session) = codex_binding::resolve(home, pid, &thread, &evidence) else {
         return;
     };
     let via = match env(CODEX_APP_SERVER_ENV)
@@ -657,16 +681,7 @@ fn remember_codex_thread(
         None => crate::bridge::embedding::from_process(),
     }
     .map(|h| h.name().to_string());
-    let record = session_file::ChannelRecord::CodexAppServer {
-        thread_id: thread,
-        via,
-        host,
-    };
-    put_wake_record(
-        &session_file::session_wake_path(home, pid, info.session_id),
-        info.session_id,
-        record,
-    );
+    codex_binding::bind(home, pid, session, &thread, via, host);
 }
 
 /// One usage collector run under `limit`: `None` is silence, `Some` the one stderr line.

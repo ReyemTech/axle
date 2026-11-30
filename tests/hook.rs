@@ -2359,6 +2359,8 @@ fn codex_session_start_records_the_thread_per_session() {
     let home = TempDir::new();
     let session = SessionId::new();
     write_session_for(&home.0, session, "http://127.0.0.1:9", "p", "codex");
+    // The only live Codex bridge under the hook's harness process.
+    axle::bridge::codex_binding::mark_bridge(&home.0, std::process::id(), session).unwrap();
     let payload = r#"{"session_id":"019a-thread","source":"startup"}"#;
     hook_envs(
         &home.0,
@@ -2396,4 +2398,65 @@ fn codex_session_start_records_the_thread_per_session() {
     std::fs::remove_file(&path).unwrap();
     hook_envs(&home.0, &["stop", "--harness", "codex"], payload, None, &[]);
     assert!(!path.exists());
+}
+
+#[test]
+fn codex_simultaneous_session_starts_never_cross_bind() {
+    use axle::bridge::codex_binding::{mark_bridge, record_call};
+    use axle::bridge::session_file::{read_wake, session_wake_path};
+    let home = TempDir::new();
+    let pid = std::process::id();
+    let (a, b) = (SessionId::new(), SessionId::new());
+    // Two bridges under one daemon pid; the pid's session file is whichever wrote last.
+    mark_bridge(&home.0, pid, a).unwrap();
+    mark_bridge(&home.0, pid, b).unwrap();
+    write_session_for(&home.0, b, "http://127.0.0.1:9", "p", "codex");
+    for thread in ["thread-a", "thread-b"] {
+        let payload = format!(r#"{{"session_id":"{thread}","source":"startup"}}"#);
+        hook_envs(
+            &home.0,
+            &["session-start", "--harness", "codex"],
+            &payload,
+            None,
+            &[],
+        );
+    }
+    assert!(read_wake(&session_wake_path(&home.0, pid, a)).is_none());
+    assert!(read_wake(&session_wake_path(&home.0, pid, b)).is_none());
+
+    // A PostToolUse whose Axle call matches exactly one bridge's last call binds that one.
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    record_call(&home.0, pid, a, "task_get", &json!({"id": "t-1"}), now);
+    record_call(&home.0, pid, b, "task_get", &json!({"id": "t-2"}), now);
+    let post = json!({
+        "session_id": "thread-a",
+        "tool_name": "mcp__axle__task_get",
+        "tool_input": {"id": "t-1"},
+    })
+    .to_string();
+    hook_envs(
+        &home.0,
+        &["post-tool-use", "--harness", "codex"],
+        &post,
+        None,
+        &[],
+    );
+    let wake = read_wake(&session_wake_path(&home.0, pid, a)).expect("bound to a");
+    assert_eq!(wake.codex().unwrap().0, "thread-a");
+    assert!(read_wake(&session_wake_path(&home.0, pid, b)).is_none());
+
+    // The same call on both bridges proves nothing.
+    record_call(&home.0, pid, a, "whoami", &json!({}), now);
+    record_call(&home.0, pid, b, "whoami", &json!({}), now);
+    let post =
+        json!({"session_id": "thread-b", "tool_name": "mcp__axle__whoami", "tool_input": {}})
+            .to_string();
+    hook_envs(
+        &home.0,
+        &["post-tool-use", "--harness", "codex"],
+        &post,
+        None,
+        &[],
+    );
+    assert!(read_wake(&session_wake_path(&home.0, pid, b)).is_none());
 }

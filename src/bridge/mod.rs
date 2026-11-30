@@ -8,6 +8,7 @@
 //! channel), each distinct problem once; the token is never logged.
 
 pub mod adapters;
+pub mod codex_binding;
 pub mod codex_rpc;
 pub mod embedding;
 pub mod natives;
@@ -686,6 +687,36 @@ impl Bridge {
 
     /// Forwards one call. `Err` (the server is unusable) only for transport failures and
     /// timeouts, which also drop the connection.
+    /// For Codex: records what this call says about the bridge's thread (codex_binding):
+    /// the thread its `_meta` names, if any, and the call itself, which a PostToolUse hook
+    /// can match to tie its thread to exactly this bridge.
+    fn note_codex_call(
+        &self,
+        request: &CallToolRequestParams,
+        meta: &serde_json::Map<String, serde_json::Value>,
+    ) {
+        let c = &self.inner.config;
+        let Some(home) = c.home.as_deref().filter(|_| c.harness == "codex") else {
+            return;
+        };
+        let pid = std::os::unix::process::parent_id();
+        if let Some(thread) = codex_binding::meta_thread(meta) {
+            codex_binding::record_meta(home, pid, c.session_id, &thread);
+        }
+        let args = request.arguments.clone().map_or(
+            serde_json::Value::Object(Default::default()),
+            serde_json::Value::Object,
+        );
+        codex_binding::record_call(
+            home,
+            pid,
+            c.session_id,
+            &request.name,
+            &args,
+            time::OffsetDateTime::now_utc().unix_timestamp(),
+        );
+    }
+
     async fn forward(
         &self,
         session: SessionId,
@@ -948,6 +979,7 @@ impl ServerHandler for Bridge {
             Some(meta) if context.meta.is_empty() => (***meta).clone(),
             _ => (**context.meta).clone(),
         };
+        self.note_codex_call(&request, &meta);
         let mut session = self.session_for(&meta).await;
         let mut result = self.call_as(session, request.clone()).await;
         // A mapped chat session the server says belongs to another token (one left from
@@ -1001,6 +1033,14 @@ pub async fn run(harness: &str, stop: impl Future<Output = ()>) {
     let env = Env::from_process();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     let config = Config::resolve(harness, &cwd, &env);
+    // A Codex bridge marks itself live, so a hook can tell whether its thread can be tied
+    // to exactly one bridge under the shared daemon.
+    let session_id = config.session_id;
+    let codex_mark = config.home.clone().filter(|home| {
+        config.harness == "codex"
+            && codex_binding::mark_bridge(home, std::os::unix::process::parent_id(), session_id)
+                .is_ok()
+    });
     let session_file = match &config.home {
         None => {
             eprintln!("axl: HOME is not set; not writing a session file");
@@ -1036,6 +1076,9 @@ pub async fn run(harness: &str, stop: impl Future<Output = ()>) {
     }
     presence.abort();
     wakes.abort();
+    if let Some(home) = codex_mark.as_deref() {
+        codex_binding::unmark_bridge(home, std::os::unix::process::parent_id(), session_id);
+    }
     drop(session_file);
 }
 

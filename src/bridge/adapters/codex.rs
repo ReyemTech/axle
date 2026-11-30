@@ -198,6 +198,8 @@ pub struct CodexAdapter {
     /// Set when the app-server refused a method: the channel stays off for this session.
     disabled: StdMutex<Option<String>>,
     reason: StdMutex<Option<String>>,
+    /// Flips to true when the channel is turned off, so the active wake round ends.
+    off: watch::Sender<bool>,
 }
 
 impl CodexAdapter {
@@ -219,6 +221,7 @@ impl CodexAdapter {
             conn: tokio::sync::Mutex::new(None),
             disabled: StdMutex::new(None),
             reason: StdMutex::new(None),
+            off: watch::channel(false).0,
         }
     }
 
@@ -226,9 +229,32 @@ impl CodexAdapter {
         *self.reason.lock().expect("reason lock") = Some(why.into());
     }
 
+    /// Turns the channel off for the rest of the session: no further delivery, the active
+    /// wake round ends (`closed` resolves), and the connection is closed by the next
+    /// `deliver` or `check`.
     fn disable(&self, why: String) {
         self.set_reason(why.clone());
         *self.disabled.lock().expect("disabled lock") = Some(why);
+        self.off.send_replace(true);
+    }
+
+    fn is_disabled(&self) -> bool {
+        self.disabled.lock().expect("disabled lock").is_some()
+    }
+
+    /// Whether `thread` is still this session's, and no other live session's, right now.
+    fn still_bound(&self, thread: &str) -> bool {
+        crate::bridge::codex_binding::bound_to(&self.home, self.harness_pid, self.session, thread)
+    }
+
+    /// Refuses a turn whose thread binding no longer holds, and turns the channel off.
+    fn unbound(&self) -> PokeOutcome {
+        let why = crate::bridge::codex_binding::AMBIGUOUS.to_string();
+        self.set_reason(why.clone());
+        self.off.send_replace(true);
+        PokeOutcome::Refused(format!(
+            "{why}: the Codex thread is no longer bound to this session"
+        ))
     }
 
     /// The thread record for this session, if the hook wrote one.
@@ -340,11 +366,17 @@ impl CodexAdapter {
     }
 
     async fn current(&self) -> Option<Arc<Conn>> {
+        if self.is_disabled() {
+            return None;
+        }
         let conn = self.conn.lock().await;
         conn.as_ref().filter(|c| !c.rpc.is_closed()).cloned()
     }
 
     async fn start(&self, conn: &Conn, d: &Delivery) -> PokeOutcome {
+        if !self.still_bound(&conn.thread) {
+            return self.unbound();
+        }
         let params = json!({
             "threadId": conn.thread,
             "input": [{ "type": "text", "text": d.text }],
@@ -419,18 +451,30 @@ impl WakeAdapter for CodexAdapter {
     }
 
     async fn check(&self) -> bool {
-        if let Some(why) = self.disabled.lock().expect("disabled lock").clone() {
+        let disabled = self.disabled.lock().expect("disabled lock").clone();
+        if let Some(why) = disabled {
             self.set_reason(why);
+            *self.conn.lock().await = None;
             return false;
         }
+        self.off.send_replace(false);
         if let Some(host) = self.host {
             self.set_reason(host.refusal());
             return false;
         }
-        let Some((thread, via, host)) = self.record() else {
-            self.set_reason(
-                "no Codex thread recorded yet (the SessionStart hook has not run, or Codex has not trusted Axle's hooks)",
-            );
+        let record = self
+            .record()
+            .filter(|(thread, _, _)| self.still_bound(thread));
+        let Some((thread, via, host)) = record else {
+            *self.conn.lock().await = None;
+            let others = crate::bridge::codex_binding::live_bridges(&self.home, self.harness_pid)
+                .into_iter()
+                .any(|s| s != self.session);
+            self.set_reason(if others {
+                crate::bridge::codex_binding::AMBIGUOUS
+            } else {
+                "no Codex thread recorded yet (the SessionStart hook has not run, or Codex has not trusted Axle's hooks)"
+            });
             return false;
         };
         if let Some(host) = host.as_deref().and_then(EmbeddingHost::from_name) {
@@ -484,13 +528,52 @@ impl WakeAdapter for CodexAdapter {
 
     async fn deliver(&self, d: &Delivery) -> PokeOutcome {
         let Some(conn) = self.current().await else {
-            return PokeOutcome::Failed("no Codex app-server connection".into());
+            return PokeOutcome::Failed(match self.reason() {
+                Some(why) if self.is_disabled() => format!("no Codex wake channel ({why})"),
+                _ => "no Codex app-server connection".into(),
+            });
         };
+        let outcome = self.deliver_on(&conn, d).await;
+        if self.is_disabled() {
+            // Closes the connection (and the proxy) once the last holder lets go.
+            *self.conn.lock().await = None;
+        }
+        outcome
+    }
+
+    fn deliver_timeout(&self) -> Duration {
+        HOLD_MAX + Duration::from_secs(60)
+    }
+
+    async fn closed(&self) {
+        let mut off = self.off.subscribe();
+        let conn = self.current().await;
+        tokio::select! {
+            _ = off.wait_for(|o| *o) => {}
+            () = async {
+                match conn {
+                    Some(conn) => conn.rpc.closed().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+        }
+    }
+
+    fn reason(&self) -> Option<String> {
+        self.reason.lock().expect("reason lock").clone()
+    }
+}
+
+impl CodexAdapter {
+    async fn deliver_on(&self, conn: &Conn, d: &Delivery) -> PokeOutcome {
         let busy = conn.turn.borrow().clone();
         let Some(turn) = busy else {
-            return self.start(&conn, d).await;
+            return self.start(conn, d).await;
         };
         if d.steer_ok {
+            if !self.still_bound(&conn.thread) {
+                return self.unbound();
+            }
             let params = json!({
                 "threadId": conn.thread,
                 "expectedTurnId": turn,
@@ -508,7 +591,7 @@ impl WakeAdapter for CodexAdapter {
                         .await
                         .is_ok_and(|r| r.is_ok());
                     if idle {
-                        self.start(&conn, d).await
+                        self.start(conn, d).await
                     } else {
                         PokeOutcome::Failed(format!("Codex turn/steer failed: {e}"))
                     }
@@ -535,21 +618,6 @@ impl WakeAdapter for CodexAdapter {
                 ))
             };
         }
-        self.start(&conn, d).await
-    }
-
-    fn deliver_timeout(&self) -> Duration {
-        HOLD_MAX + Duration::from_secs(60)
-    }
-
-    async fn closed(&self) {
-        match self.current().await {
-            Some(conn) => conn.rpc.closed().await,
-            None => std::future::pending::<()>().await,
-        }
-    }
-
-    fn reason(&self) -> Option<String> {
-        self.reason.lock().expect("reason lock").clone()
+        self.start(conn, d).await
     }
 }
