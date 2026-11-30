@@ -197,53 +197,52 @@ impl Fx {
     }
 }
 
-store_matrix!(
-    system_completion_is_guarded_and_once,
-    |store: Arc<dyn Store>| async move {
-        let fx = Fx::new(store).await;
-        let task = fx.claimed_with_pr().await;
+store_matrix!(system_completion_is_guarded_and_once, |store: Arc<
+    dyn Store,
+>| async move {
+    let fx = Fx::new(store).await;
+    let task = fx.claimed_with_pr().await;
 
-        // A read gone stale (the task changed since) misses and writes nothing.
-        let mut stale = task.clone();
-        stale.version -= 1;
-        assert!(
-            fx.store
-                .complete_task(&fx.auto_complete(&stale, T1))
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(fx.subjects(task.id).await.is_empty());
-
-        let done = fx
-            .store
-            .complete_task(&fx.auto_complete(&task, T1))
+    // A read gone stale (the task changed since) misses and writes nothing.
+    let mut stale = task.clone();
+    stale.version -= 1;
+    assert!(
+        fx.store
+            .complete_task(&fx.auto_complete(&stale, T1))
             .await
             .unwrap()
-            .expect("the completion applies");
-        let t = done.transitioned.task;
-        assert_eq!(t.status, TaskStatus::Delivering);
-        assert_eq!(t.owner_session_id, Some(fx.owner.session.id));
-        assert_eq!(t.delivery_stage, Some(DeliveryStage::InPr));
-        assert!(t.lease_expires_at.is_none());
-        assert_eq!(fx.subjects(task.id).await, ["Auto-completed"]);
-        let events = fx.store.task_events(task.id).await.unwrap();
-        let last = events.last().unwrap();
-        assert_eq!(last.kind, TaskEventKind::Done);
-        assert_eq!(last.actor, Actor::Human);
-        assert_eq!(last.payload.as_ref().unwrap()["delivering"], "in_pr");
+            .is_none()
+    );
+    assert!(fx.subjects(task.id).await.is_empty());
 
-        // The same poll again: the task is no longer claimed, nothing more is written.
-        assert!(
-            fx.store
-                .complete_task(&fx.auto_complete(&task, T2))
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(fx.subjects(task.id).await.len(), 1);
-    }
-);
+    let done = fx
+        .store
+        .complete_task(&fx.auto_complete(&task, T1))
+        .await
+        .unwrap()
+        .expect("the completion applies");
+    let t = done.transitioned.task;
+    assert_eq!(t.status, TaskStatus::Delivering);
+    assert_eq!(t.owner_session_id, Some(fx.owner.session.id));
+    assert_eq!(t.delivery_stage, Some(DeliveryStage::InPr));
+    assert!(t.lease_expires_at.is_none());
+    assert_eq!(fx.subjects(task.id).await, ["Auto-completed"]);
+    let events = fx.store.task_events(task.id).await.unwrap();
+    let last = events.last().unwrap();
+    assert_eq!(last.kind, TaskEventKind::Done);
+    assert_eq!(last.actor, Actor::Human);
+    assert_eq!(last.payload.as_ref().unwrap()["delivering"], "in_pr");
+
+    // The same poll again: the task is no longer claimed, nothing more is written.
+    assert!(
+        fx.store
+            .complete_task(&fx.auto_complete(&task, T2))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fx.subjects(task.id).await.len(), 1);
+});
 
 store_matrix!(
     reopen_returns_to_the_owner_once,
