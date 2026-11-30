@@ -430,6 +430,19 @@ impl SqliteStore {
         .transpose()
     }
 
+    pub(super) async fn local_route_exists(&self, host: &str, folder: &str) -> StoreResult<bool> {
+        Ok(sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM projects
+                             WHERE local_host = ?1 AND local_folder = ?2 AND merged_into IS NULL)
+                 OR EXISTS (SELECT 1 FROM project_aliases
+                             WHERE local_host = ?1 AND local_folder = ?2)",
+        )
+        .bind(host)
+        .bind(folder)
+        .fetch_one(&mut *self.db.read().await?)
+        .await?)
+    }
+
     pub(super) async fn note_adoption(&self, id: ProjectId, key: &str) -> StoreResult<()> {
         let mut tx = self.db.write().await?;
         sqlx::query(

@@ -551,6 +551,41 @@ impl SqliteStore {
         // its own retired name); then each live local project gets a folder alias under the
         // names it was renamed to (so the renamed machine's bridges still find it, see
         // `IdentityService::resolve`) and retires too. Ids, keys and history stay.
+        // Folder aliases under the name (an adoption's, or an earlier rename's) are copied
+        // under each name it led to first, so the renamed machine's bridges, still sending the
+        // old name, find the same project there (see `IdentityService::resolve`).
+        let aliases: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT a.key, a.project_id, a.local_folder FROM project_aliases a
+              WHERE a.local_host = ?2 AND a.local_folder IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM sessions s JOIN agents g ON g.id = s.agent_id
+                                 WHERE g.project_id = a.project_id
+                                   AND s.token_id IN (SELECT value FROM json_each(?1)))
+              ORDER BY a.created_at, a.id",
+        )
+        .bind(&fam)
+        .bind(host)
+        .fetch_all(&mut *tx)
+        .await?;
+        for (key, project, folder) in &aliases {
+            for to in &out.renamed_to {
+                sqlx::query(
+                    "INSERT INTO project_aliases
+                         (id, key, project_id, local_host, local_folder, created_at)
+                     SELECT ?1, ?2, ?3, ?4, ?5, ?6
+                      WHERE NOT EXISTS (SELECT 1 FROM project_aliases x
+                                         WHERE x.local_host = ?4 AND x.local_folder = ?5
+                                           AND x.project_id = ?3)",
+                )
+                .bind(ProjectId::new().to_string())
+                .bind(key)
+                .bind(project)
+                .bind(to)
+                .bind(folder)
+                .bind(ts::enc(now))
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
         sqlx::query(
             "UPDATE project_aliases SET local_host = local_host || '~retired-' || id
               WHERE local_host = ?2

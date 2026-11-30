@@ -556,6 +556,73 @@ store_matrix!(
     }
 );
 
+store_matrix!(reclaim_keeps_an_adopted_project_reachable, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store).await;
+    // The renamed machine's local project was adopted into a git project: only a folder
+    // alias under the old name still leads its cached local key there.
+    let old = common::token(&*env.store).await;
+    let a = env
+        .session_in(old, "local/Mac/web", Some(FOLDER), "Mac", "claude-code")
+        .await;
+    let local = a.project.clone().unwrap().id;
+    env.session_in(old, KEY, Some(FOLDER), "Mac", "claude-code")
+        .await;
+    let adopted = match env
+        .store
+        .adopt_project(local, "web", env.clock.now())
+        .await
+        .unwrap()
+    {
+        axle::domain::Adoption::Renamed(p) | axle::domain::Adoption::Merged(p) => p.id,
+    };
+    env.hosts.rename(old, "MBP").await.unwrap();
+    let renamed = env.store.get_agent(a.agent.id).await.unwrap().unwrap().id;
+
+    let new = common::token(&*env.store).await;
+    let b = env
+        .session_in(
+            new,
+            "local/Studio/web",
+            Some(FOLDER),
+            "Studio",
+            "claude-code",
+        )
+        .await;
+    let mine = b.project.clone().unwrap().id;
+    env.hosts.rename_reclaiming(new, "Mac").await.unwrap();
+
+    // The renamed machine's still-running bridge (old name, cached local key) keeps its
+    // session, agent and adopted project.
+    let stale = env
+        .call(
+            old,
+            "local/Mac/web",
+            Some(FOLDER),
+            "Mac",
+            "claude-code",
+            a.session.id,
+        )
+        .await
+        .expect("the running session keeps working");
+    assert_eq!(stale.project.as_ref().unwrap().id, adopted);
+    assert_eq!(stale.agent.id, renamed);
+    // After a restart under the new name, with the git key or the cached local key.
+    for key in [KEY, "local/MBP/web"] {
+        let restarted = env
+            .session_in(old, key, Some(FOLDER), "MBP", "claude-code")
+            .await;
+        assert_eq!(restarted.project.as_ref().unwrap().id, adopted, "{key}");
+        assert_eq!(restarted.agent.id, renamed, "{key}");
+    }
+    // The reclaiming machine in the same folder gets its own project.
+    let fresh = env
+        .session_in(new, "local/Mac/web", Some(FOLDER), "Mac", "claude-code")
+        .await;
+    assert_eq!(fresh.project.as_ref().unwrap().id, mine);
+});
+
 store_matrix!(reclaim_does_not_release_a_name_in_use, |store: Arc<
     dyn Store,
 >| async move {

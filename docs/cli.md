@@ -284,7 +284,8 @@ to that machine's agents. `--reclaim` takes such a name back, with the same owne
 the renamed machine's old agents stop answering to the name (they move to a retired name;
 their ids still resolve to the renamed agents, and history, mail and claims stay), its local
 projects stop being found under the name (they stay found under the name it was renamed to,
-so a folder with the same path on this machine gets this machine's own project), the release
+so a folder with the same path on this machine gets this machine's own project; an adopted
+project stays reachable from the renamed machine too), the release
 is recorded on the server, and the rename goes ahead. The renamed machine's still-running
 bridges keep reaching its renamed agents and local projects. `--reclaim` never takes a name
 another machine is using: that is refused as without it.

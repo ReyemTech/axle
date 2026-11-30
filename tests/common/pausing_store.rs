@@ -234,6 +234,11 @@ impl Store for PausingStore {
         self.inner.find_local_project(host, folder).await
     }
 
+    async fn local_route_exists(&self, host: &str, folder: &str) -> StoreResult<bool> {
+        self.before("local_route_exists").await;
+        self.inner.local_route_exists(host, folder).await
+    }
+
     async fn note_adoption(&self, id: ProjectId, key: &str) -> StoreResult<()> {
         self.before("note_adoption").await;
         self.inner.note_adoption(id, key).await

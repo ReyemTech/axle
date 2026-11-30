@@ -89,10 +89,11 @@ impl IdentityService {
             .filter(|f| crate::bridge::project::is_folder_hash(f));
         // A renamed machine's bridge that still sends the old name finds its local projects
         // under the name it was renamed to first (a rename leaves a folder alias there, see
-        // `Store::rename_host`): once the owner gives the old name to another machine
+        // `Store::rename_host`, and a reclaim copies adoptions' there, see
+        // `Store::release_host`): once the owner gives the old name to another machine
         // (`Store::release_host`), the old name finds that machine's projects instead.
         let project_host = match (renamed.as_deref(), folder) {
-            (Some(to), Some(folder)) if store.find_local_project(to, folder).await?.is_some() => to,
+            (Some(to), Some(folder)) if store.local_route_exists(to, folder).await? => to,
             _ => host,
         };
         let project = match (key, folder) {

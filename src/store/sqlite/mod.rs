@@ -219,6 +219,10 @@ impl Store for SqliteStore {
         SqliteStore::find_local_project(self, host, folder).await
     }
 
+    async fn local_route_exists(&self, host: &str, folder: &str) -> StoreResult<bool> {
+        SqliteStore::local_route_exists(self, host, folder).await
+    }
+
     async fn note_adoption(&self, id: ProjectId, key: &str) -> StoreResult<()> {
         SqliteStore::note_adoption(self, id, key).await
     }
