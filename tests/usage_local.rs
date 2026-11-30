@@ -200,6 +200,8 @@ fn sample(path: &Path) -> Cursor {
         billing: Some(Billing::Api),
         session_id: None,
         server_url: Some("http://127.0.0.1:7420".into()),
+        server: Some("default".into()),
+        scope: None,
         floor: Some("2026-11-28T00:00:00Z".into()),
         skip_partial: true,
         warned: false,

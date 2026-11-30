@@ -241,7 +241,7 @@ async fn ensure_server(
         if has_token && current == url {
             // A token file is not proof of access: ask the server before skipping.
             let saved = read_token(None, dir).map_err(usage)?;
-            match Api::new(&url).whoami(&saved).await {
+            match Api::for_target(dir, &url).whoami(&saved).await {
                 Ok(_) => {
                     if args.code.is_some() {
                         let _ = writeln!(
@@ -427,7 +427,7 @@ async fn local_mode(
     wait_ready(&url).await?;
 
     if let Some(t) = &token {
-        match Api::new(&url).whoami(t).await {
+        match Api::for_target(dir, &url).whoami(t).await {
             Ok(_) => {
                 let _ = writeln!(env.out, "Already connected to {url}");
                 return Ok(());

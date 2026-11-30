@@ -915,3 +915,97 @@ async fn end_to_end_against_the_server() {
         Some(&Billing::Api)
     );
 }
+
+/// `(Authorization, X-Axl-Scope)` per request.
+type Seen = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+/// Every `/v1/usage` request's `Authorization` and `X-Axl-Scope`, answered 200.
+async fn recording() -> (String, Seen) {
+    let seen: Seen = Arc::default();
+    let s = seen.clone();
+    let app = Router::new().route(
+        "/v1/usage",
+        post(move |headers: HeaderMap, body: String| {
+            let s = s.clone();
+            async move {
+                let h = |k: &str| {
+                    headers
+                        .get(k)
+                        .and_then(|v| v.to_str().ok())
+                        .map(String::from)
+                };
+                s.lock()
+                    .unwrap()
+                    .push((h("authorization").unwrap_or_default(), h("x-axl-scope")));
+                let body: Value = serde_json::from_str(&body).unwrap();
+                let n = body["records"].as_array().map_or(0, Vec::len);
+                Json(json!({"accepted": n, "duplicate": 0, "rejected": []}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    (url, seen)
+}
+
+/// A session on server A ends and the machine switches to server B: what the cursor still
+/// has to send goes to A with A's token and scope, never with B's token.
+#[tokio::test]
+async fn cursor_from_server_a_never_sends_server_b_token() {
+    use axle::client::{AxlDir, ClientConfig, ServerEntry, save_config, write_token_for};
+    let h = TempHome::new();
+    let dir = AxlDir::new(h.path());
+    let (a, seen_a) = recording().await;
+    let (b, seen_b) = recording().await;
+    let mut cfg = ClientConfig {
+        current: Some("b".into()),
+        ..ClientConfig::default()
+    };
+    for (name, url) in [("a", &a), ("b", &b)] {
+        cfg.servers.insert(
+            name.into(),
+            ServerEntry {
+                url: url.clone(),
+                scope: None,
+            },
+        );
+    }
+    save_config(&dir, &cfg).unwrap();
+    write_token_for(&dir, "a", "tok_a").unwrap();
+    write_token_for(&dir, "b", "tok_b").unwrap();
+
+    let mut s = session(&a);
+    if let Some((info, _)) = s.as_mut() {
+        info.server = Some("a".into());
+        info.scope = Some("team".into());
+    }
+    let e = env(&[]);
+    h.write(&h.transcript(), &lines(&["r1"]));
+    assert_eq!(run(&h, &h.stdin(), s, &e).await, None);
+    let cur = cursor::load(h.path(), &h.transcript()).unwrap();
+    assert_eq!(cur.server.as_deref(), Some("a"));
+    assert_eq!(cur.scope.as_deref(), Some("team"));
+
+    // The session file is gone; the cursor alone decides.
+    h.append(&h.transcript(), &assistant("r2", &ts(5)));
+    assert_eq!(run(&h, &h.stdin(), None, &e).await, None);
+    let a_seen = seen_a.lock().unwrap().clone();
+    assert_eq!(a_seen.len(), 2);
+    for (auth, scope) in &a_seen {
+        assert_eq!(auth, "Bearer tok_a");
+        assert_eq!(scope.as_deref(), Some("team"));
+    }
+    assert!(seen_b.lock().unwrap().is_empty());
+
+    // A cursor from before named servers names no server: its URL is not the default
+    // server's, so nothing is sent rather than a guessed token.
+    let mut old = cursor::load(h.path(), &h.transcript()).unwrap();
+    old.server = None;
+    old.scope = None;
+    cursor::save(h.path(), &old).unwrap();
+    h.append(&h.transcript(), &assistant("r3", &ts(6)));
+    run(&h, &h.stdin(), None, &e).await;
+    assert_eq!(seen_a.lock().unwrap().len(), 2);
+    assert!(seen_b.lock().unwrap().is_empty());
+}

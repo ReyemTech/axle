@@ -134,15 +134,39 @@ pub fn use_server(home: &Path, name: &str, out: &mut dyn Write) -> Result<(), Cl
     Ok(())
 }
 
-/// The scopes the selected server grants this machine's token.
-async fn granted(dir: &AxlDir) -> Result<(crate::client::Target, Vec<ScopeInfo>), ClientError> {
-    let target = target_for(dir, None)?;
-    let token = read_token_for(
-        std::env::var("AXL_TOKEN").ok().as_deref(),
-        dir,
-        &target.server,
-    )
-    .map_err(usage)?;
+/// `AXL_SERVER_URL` and `AXL_TOKEN`, which win over the files as in every other command.
+#[derive(Debug, Clone, Default)]
+pub struct ClientEnv {
+    pub server_url: Option<String>,
+    pub token: Option<String>,
+}
+
+impl ClientEnv {
+    pub fn from_process() -> Self {
+        let get = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        Self {
+            server_url: get("AXL_SERVER_URL"),
+            token: get("AXL_TOKEN"),
+        }
+    }
+}
+
+/// The scopes the selected server grants this machine's token. `AXL_SERVER_URL` replaces
+/// the server's URL; the token is still that server's (`AXL_TOKEN`, else its token file).
+async fn granted(
+    dir: &AxlDir,
+    env: &ClientEnv,
+) -> Result<(crate::client::Target, Vec<ScopeInfo>), ClientError> {
+    let mut target = target_for(dir, None)?;
+    if let Some(url) = &env.server_url {
+        target.url = url.trim_end_matches('/').to_string();
+    }
+    let token = read_token_for(env.token.as_deref(), dir, &target.server).map_err(usage)?;
     let scopes = Api::new(&target.url).scopes(&token).await?;
     Ok((target, scopes))
 }
@@ -168,9 +192,13 @@ fn pick<'a>(
 
 /// `axl scope list`: the scopes the selected server grants this machine's token. `*` marks
 /// the one this command's requests name (with a single grant and none chosen, that one).
-pub async fn scope_list(home: &Path, out: &mut dyn Write) -> Result<(), ClientError> {
+pub async fn scope_list(
+    home: &Path,
+    env: &ClientEnv,
+    out: &mut dyn Write,
+) -> Result<(), ClientError> {
     let dir = AxlDir::new(home);
-    let (target, scopes) = granted(&dir).await?;
+    let (target, scopes) = granted(&dir, env).await?;
     let _ = writeln!(out, "Scopes on {} ({}):", target.server, target.url);
     for s in &scopes {
         let chosen = match &target.scope {
@@ -188,9 +216,14 @@ pub async fn scope_list(home: &Path, out: &mut dyn Write) -> Result<(), ClientEr
 }
 
 /// `axl scope use <name>`: the scope the selected server's requests name from now on.
-pub async fn scope_use(home: &Path, name: &str, out: &mut dyn Write) -> Result<(), ClientError> {
+pub async fn scope_use(
+    home: &Path,
+    env: &ClientEnv,
+    name: &str,
+    out: &mut dyn Write,
+) -> Result<(), ClientError> {
     let dir = AxlDir::new(home);
-    let (target, scopes) = granted(&dir).await?;
+    let (target, scopes) = granted(&dir, env).await?;
     let scope = pick(&scopes, name, &target.server)?;
     let mut cfg = read_config(&dir)?;
     cfg.set_scope(&target.server, Some(scope.name.clone()))?;
@@ -208,12 +241,13 @@ pub async fn scope_use(home: &Path, name: &str, out: &mut dyn Write) -> Result<(
 /// and hooks use them whatever the current server is.
 pub async fn scope_bind(
     home: &Path,
+    env: &ClientEnv,
     cwd: &Path,
     name: &str,
     out: &mut dyn Write,
 ) -> Result<(), ClientError> {
     let dir = AxlDir::new(home);
-    let (target, scopes) = granted(&dir).await?;
+    let (target, scopes) = granted(&dir, env).await?;
     let scope = pick(&scopes, name, &target.server)?;
     let root = crate::bridge::project::project_root(cwd);
     let root = root.canonicalize().unwrap_or(root);

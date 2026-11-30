@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use axle::bridge::Config as BridgeConfig;
 use axle::bridge::project::Env;
+use axle::cli::server::ClientEnv;
 use axle::client::{
     Api, AxlDir, ClientConfig, DEFAULT_SERVER, Selection, ServerEntry, load_config, read_token,
     read_token_for, resolve_target, save_config, target_for, write_token, write_token_for,
@@ -322,9 +323,15 @@ async fn repo_binding_wins_over_current() {
     // Bind a repository to the default server's scope while default is current.
     let repo = home.folder("bound");
     let mut out = Vec::new();
-    axle::cli::server::scope_bind(home.path(), &repo, "default", &mut out)
-        .await
-        .unwrap();
+    axle::cli::server::scope_bind(
+        home.path(),
+        &ClientEnv::default(),
+        &repo,
+        "default",
+        &mut out,
+    )
+    .await
+    .unwrap();
     let projects = axle::client::load_local_projects(&dir).unwrap();
     let binding = &projects.repos[repo.to_str().unwrap()];
     assert_eq!(
@@ -333,10 +340,11 @@ async fn repo_binding_wins_over_current() {
     );
 
     // An ungranted scope is refused with the choices, and nothing is written.
-    let e = axle::cli::server::scope_bind(home.path(), &repo, "other", &mut out)
-        .await
-        .unwrap_err()
-        .to_string();
+    let e =
+        axle::cli::server::scope_bind(home.path(), &ClientEnv::default(), &repo, "other", &mut out)
+            .await
+            .unwrap_err()
+            .to_string();
     assert!(e.contains("granted: default"), "{e}");
 
     axle::cli::server::use_server(home.path(), "home", &mut out).unwrap();
@@ -411,20 +419,104 @@ async fn scopes_route_lists_grants() {
     .unwrap();
     write_token(&dir, &token).unwrap();
     let mut out = Vec::new();
-    axle::cli::server::scope_list(home.path(), &mut out)
+    axle::cli::server::scope_list(home.path(), &ClientEnv::default(), &mut out)
         .await
         .unwrap();
     let text = String::from_utf8(out).unwrap();
     assert!(text.contains("* default"), "{text}");
 
     let mut out = Vec::new();
-    axle::cli::server::scope_use(home.path(), "default", &mut out)
+    axle::cli::server::scope_use(home.path(), &ClientEnv::default(), "default", &mut out)
         .await
         .unwrap();
     assert_eq!(load_config(&dir).unwrap().scope.as_deref(), Some("default"));
-    let e = axle::cli::server::scope_use(home.path(), "other", &mut out)
+    let e = axle::cli::server::scope_use(home.path(), &ClientEnv::default(), "other", &mut out)
         .await
         .unwrap_err()
         .to_string();
     assert!(e.contains("granted: default"), "{e}");
+}
+
+/// `--scope` reaches ordinary commands' requests: `axl --scope other status` is refused by
+/// the server, and the same status without it is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn scope_flag_reaches_status() {
+    let srv = server().await;
+    let home = TempHome::new();
+    let dir = home.dir();
+    save_config(
+        &dir,
+        &ClientConfig {
+            server_url: Some(srv.base.clone()),
+            host: Some("m".into()),
+            ..ClientConfig::default()
+        },
+    )
+    .unwrap();
+    write_token(&dir, &srv.token().await).unwrap();
+    let run = |args: &'static [&'static str]| {
+        let home = home.path().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_axl"));
+            cmd.args(args)
+                .env_clear()
+                .env("HOME", &home)
+                .current_dir(&home);
+            if let Some(path) = std::env::var_os("PATH") {
+                cmd.env("PATH", path);
+            }
+            let out = cmd.output().unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+                + &String::from_utf8_lossy(&out.stderr)
+        })
+    };
+    let refused = run(&["--scope", "other", "status"]).await.unwrap();
+    assert!(refused.contains("scope_not_granted"), "{refused}");
+    let fine = run(&["status"]).await.unwrap();
+    assert!(!fine.contains("scope_not_granted"), "{fine}");
+    let named = run(&["--scope", "default", "status"]).await.unwrap();
+    assert!(!named.contains("scope_not_granted"), "{named}");
+}
+
+/// `axl scope` honours `AXL_SERVER_URL` like every other command, with the selected
+/// server's own token.
+#[tokio::test]
+async fn scope_commands_follow_server_url_override() {
+    let srv = server().await;
+    let home = TempHome::new();
+    let dir = home.dir();
+    save_config(
+        &dir,
+        &ClientConfig {
+            server_url: Some("http://127.0.0.1:9".into()),
+            ..ClientConfig::default()
+        },
+    )
+    .unwrap();
+    write_token(&dir, &srv.token().await).unwrap();
+    let env = ClientEnv {
+        server_url: Some(format!("{}/", srv.base)),
+        token: None,
+    };
+    let mut out = Vec::new();
+    axle::cli::server::scope_list(home.path(), &env, &mut out)
+        .await
+        .unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.contains(&srv.base) && text.contains("* default"),
+        "{text}"
+    );
+    let mut out = Vec::new();
+    axle::cli::server::scope_use(home.path(), &env, "default", &mut out)
+        .await
+        .unwrap();
+    assert_eq!(load_config(&dir).unwrap().scope.as_deref(), Some("default"));
+
+    // Without the override the configured (dead) URL is used.
+    let err = axle::cli::server::scope_list(home.path(), &ClientEnv::default(), &mut Vec::new())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("127.0.0.1:9"), "{err}");
 }

@@ -59,8 +59,8 @@ every `/mcp` and `/v1` request, after the token check:
 | 403 | `{"error":"scope_required","detail":"…"}` | No header, and the token is granted several scopes. |
 
 Today every token is granted one scope, the server's `default`, so requests without the
-header, and requests that name `default`, behave exactly as before. The bridge and the hooks
-send the header when a scope is chosen ([`axl scope`](cli.md#axl-scope)).
+header, and requests that name `default`, behave exactly as before. The bridge, the hooks,
+usage reports and `axl` commands send the header when a scope is chosen ([`axl scope`](cli.md#axl-scope)).
 
 `GET /v1/scopes` returns the scopes the calling token is granted, as
 `{"scopes": [{"id": "default", "name": "default"}]}`. `axl scope list` reads it.

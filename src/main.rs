@@ -692,13 +692,14 @@ fn server_cmd(command: ServerCommand) -> CliResult {
 
 async fn scope_cmd(command: ScopeCommand) -> CliResult {
     let home = home_dir()?;
+    let env = axle::cli::server::ClientEnv::from_process();
     let out = &mut std::io::stdout();
     match command {
-        ScopeCommand::List => axle::cli::server::scope_list(&home, out).await?,
-        ScopeCommand::Use { name } => axle::cli::server::scope_use(&home, &name, out).await?,
+        ScopeCommand::List => axle::cli::server::scope_list(&home, &env, out).await?,
+        ScopeCommand::Use { name } => axle::cli::server::scope_use(&home, &env, &name, out).await?,
         ScopeCommand::Bind { name } => {
             let cwd = std::env::current_dir()?;
-            axle::cli::server::scope_bind(&home, &cwd, &name, out).await?
+            axle::cli::server::scope_bind(&home, &env, &cwd, &name, out).await?
         }
     }
     Ok(())

@@ -409,7 +409,7 @@ pub async fn logout(home: &Path, revoke: bool, out: &mut dyn Write) -> Result<()
     let token = read_token(None, &dir).ok();
     if revoke && let Some(token) = &token {
         let url = resolve_server_url(std::env::var("AXL_SERVER_URL").ok().as_deref(), &dir);
-        match Api::new(&url).revoke_self(token).await {
+        match Api::for_target(&dir, &url).revoke_self(token).await {
             Ok(()) => {
                 let _ = writeln!(out, "Revoked this machine's token on {url}");
             }
