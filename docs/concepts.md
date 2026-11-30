@@ -240,8 +240,11 @@ A claim can also declare the files the work will touch: `paths` on `task_claim` 
 `task_update`, as repo-relative globs (`src/store/**`, `tests/ui.rs`). These are advisory
 **reservations**: they live as long as the lease, and when another live task in the same
 project has declared overlapping paths, the response lists it under `overlaps` and the board
-card shows **overlaps N**. They never block a claim or an edit; agents coordinate in the
-other task's thread or wait. See [file reservations](mcp-tools.md#file-reservations) for what
+card shows **overlaps N**. They never block a claim or an edit. When the other task's branch
+is known (its open PR's head, or its recorded workspace branch), the response advises
+stacking on it: branch from theirs, open the PR against their branch, and rebase onto `main`
+once theirs merges (`gh stack rebase`). Without a branch, agents coordinate in the other
+task's thread or wait. See [file reservations](mcp-tools.md#file-reservations) for what
 is accepted and how overlap is decided.
 
 With the [GitHub source](delivery.md#github) on, a task's linked open PR reserves the files it
@@ -252,8 +255,8 @@ with the PR number), and two open PRs changing the same files raise one note for
 
 The optional [git guard](cli.md#git-pre-commit-guard) (`axl install --git-guard`) checks at
 commit time too: a pre-commit hook warns when the staged files overlap another live task's
-reservations, leaving out the tasks the committing session holds. It warns and the commit
-always goes through.
+reservations, leaving out the tasks the committing session holds, with the same stacking
+advice when a branch is known. It warns and the commit always goes through.
 
 ## Wake-ups
 

@@ -3210,7 +3210,14 @@ store_matrix!(claim_with_paths_reports_overlaps, |store: Arc<
     // Declared by its holder, not from a PR.
     assert_eq!(o["sources"], json!(["declared"]));
     assert_eq!(o["pr"], json!(null));
-    assert!(claimed["overlap_note"].as_str().unwrap().contains("thread"));
+    // No PR and no workspace branch: nothing to stack on, so coordinate or wait.
+    assert_eq!(o["branch"], json!(null));
+    let note = claimed["overlap_note"].as_str().unwrap();
+    assert!(
+        note.contains("thread") && note.contains("or wait"),
+        "{note}"
+    );
+    assert!(!note.contains("gh stack"), "{note}");
     a.cancel().await.unwrap();
     b.cancel().await.unwrap();
 });
@@ -3278,17 +3285,123 @@ store_matrix!(
             o["paths"][0].as_str().unwrap().contains("src/store/mod.rs"),
             "{o}"
         );
+        // Its PR's head branch, to stack on, named in the note.
+        assert_eq!(o["branch"], "feat/x");
+        let note = claimed["overlap_note"].as_str().unwrap();
+        assert!(note.contains("open PR"), "{note}");
         assert!(
-            claimed["overlap_note"]
-                .as_str()
-                .unwrap()
-                .contains("open PR"),
-            "{claimed}"
+            note.contains("start your branch from `feat/x`")
+                && note.contains("PR #7")
+                && note.contains("origin/feat/x")
+                && note.contains("base `feat/x`")
+                && note.contains("gh stack rebase"),
+            "{note}"
         );
+        assert!(!note.contains("or wait"), "{note}");
         a.cancel().await.unwrap();
         b.cancel().await.unwrap();
     }
 );
+
+/// Links PR `number` (head `head`, open) to `task`, which `agent` holds.
+async fn open_pr(server: &Server, agent: &Client, task: &str, number: i64, head: &str) {
+    ok(
+        agent,
+        "task_update",
+        json!({"id": task, "pr": format!("https://github.com/reyemtech/axle/pull/{number}")}),
+    )
+    .await;
+    server
+        .store
+        .update_pr_snapshot(
+            &axle::store::PrSnapshot {
+                repo: "reyemtech/axle".into(),
+                number,
+                state: axle::domain::PrState::Open,
+                title: format!("Change {number}"),
+                head_ref: head.into(),
+                head_sha: format!("sha{number}"),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: None,
+                merge_commit_sha: None,
+                mergeable: None,
+            },
+            server.clock.now(),
+        )
+        .await
+        .unwrap();
+}
+
+store_matrix!(overlaps_advise_stacking_on_the_newest_pr, |store: Arc<
+    dyn Store,
+>| async move {
+    let server = start(store).await;
+    let a = server.agent("mac", "claude-code").await;
+    let b = server.agent("linux", "codex").await;
+    let c = server.agent("mini", "opencode").await;
+    let mut ids = Vec::new();
+    for (agent, title) in [(&a, "Older"), (&b, "Newer"), (&c, "Unpushed")] {
+        let t = ok(agent, "task_create", json!({"title": title, "body": ""})).await;
+        let id = t["id"].as_str().unwrap().to_string();
+        ok(
+            agent,
+            "task_claim",
+            json!({"id": id, "paths": ["src/store/**"]}),
+        )
+        .await;
+        ids.push(id);
+    }
+    // Two declared overlaps with open PRs (#7, then the newer #9), one with only a
+    // workspace branch.
+    open_pr(&server, &a, &ids[0], 7, "feat/older").await;
+    open_pr(&server, &b, &ids[1], 9, "feat/newer").await;
+    ok(
+        &c,
+        "task_update",
+        json!({"id": ids[2], "workspace": {"path": "/work/x", "branch": "feat/unpushed"}}),
+    )
+    .await;
+
+    let d = server.agent("box", "claude-code").await;
+    let mine = ok(&d, "task_create", json!({"title": "Mine", "body": ""})).await;
+    let claimed = ok(
+        &d,
+        "task_claim",
+        json!({"id": mine["id"], "paths": ["src/store/mod.rs"]}),
+    )
+    .await;
+    let overlaps = claimed["overlaps"].as_array().unwrap();
+    assert_eq!(overlaps.len(), 3, "{claimed}");
+    let branch = |id: &str| {
+        overlaps
+            .iter()
+            .find(|o| o["task"] == id)
+            .map(|o| o["branch"].clone())
+            .unwrap()
+    };
+    assert_eq!(branch(&ids[0]), "feat/older");
+    assert_eq!(branch(&ids[1]), "feat/newer");
+    assert_eq!(branch(&ids[2]), "feat/unpushed");
+    let note = claimed["overlap_note"].as_str().unwrap();
+    let short = |id: &str| format!("axl-{}", &id[id.len() - 8..]);
+    assert!(
+        note.contains(&format!(
+            "start your branch from `feat/newer` ({}, PR #9)",
+            short(&ids[1])
+        )),
+        "{note}"
+    );
+    assert!(note.contains("base `feat/newer`"), "{note}");
+    assert!(
+        note.contains(&format!("`feat/older` ({}, PR #7)", short(&ids[0])))
+            && note.contains(&format!("`feat/unpushed` ({}, no PR yet)", short(&ids[2]))),
+        "{note}"
+    );
+    for agent in [a, b, c, d] {
+        agent.cancel().await.unwrap();
+    }
+});
 
 store_matrix!(update_with_paths_replaces_the_set, |store: Arc<
     dyn Store,

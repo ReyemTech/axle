@@ -13,8 +13,8 @@ use crate::config::ServerConfig;
 use crate::delivery::links::{PrUrl, parse_pr_url};
 use crate::domain::{
     Actor, Address, AgentId, Eligibility, Importance, LinkKind, Message, MessageId, MessageKind,
-    PlanState, PrLinkedBy, ProjectId, RequestState, SessionId, Task, TaskEvent, TaskEventKind,
-    TaskId, TaskLink, TaskStatus, TokenId, WaitingOn, WakeTrigger, Workspace,
+    PlanState, PrLinkedBy, PrState, ProjectId, RequestState, SessionId, Task, TaskEvent,
+    TaskEventKind, TaskId, TaskLink, TaskStatus, TokenId, WaitingOn, WakeTrigger, Workspace,
 };
 use crate::events::{Event, EventBus};
 use crate::service::announce::Notifier;
@@ -31,7 +31,7 @@ use crate::store::{
     RelateRequest, Related, RequestAdmission, RequestInsert, ReservationSource, Store, StoreError,
     TaskFilter, TaskInsert, TransitionRequest, Transitioned, UnblockRule, WorkspaceWrite,
     claim_event, normalize_paths, overlaps_except, overlaps_with, paths_of, pr_file_globs,
-    source_paths,
+    source_paths, stackable_branch,
 };
 
 /// A task's live reservations (see `TaskService::reservations`).
@@ -2715,12 +2715,13 @@ impl TaskService {
             .store
             .live_reservations(Some(declared.task.project_id), now)
             .await?;
-        let overlaps = overlaps_with(
+        let mut overlaps = overlaps_with(
             declared.task.id,
             declared.task.project_id,
             &declared.paths,
             &live,
         );
+        self.add_branches(&mut overlaps).await?;
         if declared.changed() {
             self.changed(&declared.task, TaskEventKind::PathsDeclared)
                 .await;
@@ -2797,14 +2798,44 @@ impl TaskService {
             .store
             .live_reservations(Some(project), self.clock.now())
             .await?;
-        let overlaps = overlaps_except(project, &mine, &live, |t| {
+        let mut overlaps = overlaps_except(project, &mine, &live, |t| {
             session.is_some() && t.owner_session_id == session
         });
+        self.add_branches(&mut overlaps).await?;
         Ok(FilesCheck {
             checked: mine.len(),
             skipped: skipped + over,
             overlaps,
         })
+    }
+
+    /// Fills each overlap's `branch` and `open_pr`, for stacking advice: the branch is its open
+    /// PR's head branch when Axle has read it, else its recorded workspace branch; only a
+    /// `stackable_branch` is kept (never a default branch or an odd name).
+    async fn add_branches(&self, overlaps: &mut [Overlap]) -> Result<(), TaskError> {
+        if overlaps.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<TaskId> = overlaps.iter().map(|o| o.task.id).collect();
+        let prs = self.store.task_prs(&ids).await?;
+        for o in overlaps.iter_mut() {
+            let open = prs
+                .iter()
+                .find(|p| p.task_id == o.task.id && p.state == PrState::Open);
+            o.open_pr = open.and_then(|p| p.number);
+            o.branch = open
+                .and_then(|p| p.head_ref.clone())
+                .filter(|b| stackable_branch(b));
+            if o.branch.is_none() {
+                o.branch = self
+                    .store
+                    .task_workspace(o.task.id)
+                    .await?
+                    .and_then(|w| w.branch)
+                    .filter(|b| stackable_branch(b));
+            }
+        }
+        Ok(())
     }
 
     /// The task's recorded workspace.

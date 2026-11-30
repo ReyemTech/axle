@@ -414,7 +414,9 @@ pub struct LiveReservation {
 
 /// Another live task whose reservations overlap `mine`: its globs that overlap (`theirs`), the
 /// ones of `mine` they overlap, and where its overlapping globs come from: its declared paths
-/// (`declared`) and/or the files of its open PR (`pr`, the number).
+/// (`declared`) and/or the files of its open PR (`pr`, the number). `branch` and `open_pr` are
+/// filled in by the services that advise stacking (`TaskService::add_branches`); the overlap
+/// rule leaves them `None`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Overlap {
     pub task: Task,
@@ -422,6 +424,11 @@ pub struct Overlap {
     pub mine: Vec<String>,
     pub declared: bool,
     pub pr: Option<i64>,
+    /// The branch its work is on, to stack on: its open PR's head branch, else its recorded
+    /// workspace branch; only a `stackable_branch`.
+    pub branch: Option<String>,
+    /// The number of its open PR, whichever files that PR changes.
+    pub open_pr: Option<i64>,
 }
 
 impl Overlap {
@@ -511,9 +518,86 @@ pub fn overlaps_except(
                 mine: hit.mine.into_iter().collect(),
                 declared: hit.declared,
                 pr: hit.pr,
+                branch: None,
+                open_pr: None,
             }
         })
         .collect()
+}
+
+/// Branch names never offered as a base to stack on: a default branch is where stacked work
+/// lands, not a task's own work.
+const TRUNKS: &[&str] = &["main", "master", "trunk", "develop", "HEAD"];
+
+/// Whether `b` may be named in stacking advice: a task branch (not a default branch) of at
+/// most 255 ASCII letters, digits and `/ . _ - + @ # = , %`, shaped like a git branch name.
+/// The name is peer-written (a workspace report or a PR's head), so anything else is left out
+/// rather than quoted into advice.
+pub fn stackable_branch(b: &str) -> bool {
+    !b.is_empty()
+        && b.len() <= 255
+        && !TRUNKS.contains(&b)
+        && b.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+@#=,%".contains(c))
+        && !b.starts_with(['-', '/', '.'])
+        && !b.ends_with(['/', '.'])
+        && !b.contains("..")
+        && !b.contains("//")
+        && !b.ends_with(".lock")
+}
+
+/// One overlapping task, as stacking advice sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StackCandidate<'a> {
+    pub short_id: &'a str,
+    pub branch: Option<&'a str>,
+    pub open_pr: Option<i64>,
+}
+
+/// The stacking advice for a set of overlapping tasks, or `None` when none of them has a
+/// branch to stack on (the caller then advises coordinating or waiting). The base is the
+/// newest open PR (the highest number) among the overlaps with a branch, else the first
+/// overlap with a branch; the others with a branch are listed. One paragraph, shared by the
+/// `task_claim` / `task_update` note and the `axl guard` warning.
+pub fn stack_advice(candidates: &[StackCandidate<'_>]) -> Option<String> {
+    let mut with: Vec<(StackCandidate<'_>, &str)> = candidates
+        .iter()
+        .filter_map(|c| c.branch.filter(|b| stackable_branch(b)).map(|b| (*c, b)))
+        .collect();
+    // The first of the highest PR numbers; an open PR beats none.
+    let mut at = None;
+    for (i, (c, _)) in with.iter().enumerate() {
+        if at.is_none_or(|j: usize| c.open_pr > with[j].0.open_pr) {
+            at = Some(i);
+        }
+    }
+    let (base, branch) = with.remove(at?);
+    let what = |c: &StackCandidate<'_>| match c.open_pr {
+        Some(n) => format!("{}, PR #{n}", c.short_id),
+        None => format!("{}, no PR yet", c.short_id),
+    };
+    let mut s = format!(
+        "Stack on it rather than wait: start your branch from `{branch}` ({}) with `gh stack` \
+         or `git switch -c <your-branch> origin/{branch}`, open your PR with base `{branch}`, \
+         and after theirs merges run `gh stack rebase` (or \
+         `git rebase --onto origin/main origin/{branch}` before a fetch prunes \
+         `origin/{branch}`).",
+        what(&base)
+    );
+    if base.open_pr.is_none() {
+        s.push_str(&format!(
+            " If `origin/{branch}` does not exist yet, ask its holder to push it (task_post)."
+        ));
+    }
+    if !with.is_empty() {
+        let others: Vec<String> = with
+            .iter()
+            .map(|(c, b)| format!("`{b}` ({})", what(c)))
+            .collect();
+        s.push_str(&format!(" Also overlapping: {}.", others.join(", ")));
+    }
+    s.push_str(" Never merge their PR yourself; reservations warn, they never block.");
+    Some(s)
 }
 
 /// The paths of `task`'s reservations of `source` in `live`, sorted, with the PR number for
@@ -933,5 +1017,80 @@ mod tests {
             paths_note(&["a/**".into(), "b.rs".into()]),
             "Declared paths: a/**, b.rs"
         );
+    }
+
+    fn cand<'a>(id: &'a str, branch: Option<&'a str>, pr: Option<i64>) -> StackCandidate<'a> {
+        StackCandidate {
+            short_id: id,
+            branch,
+            open_pr: pr,
+        }
+    }
+
+    #[test]
+    fn stackable_branches() {
+        for ok in ["feat/axl-1234abcd-x", "fix/a.b", "user@x/y"] {
+            assert!(stackable_branch(ok), "{ok}");
+        }
+        for bad in [
+            "", "main", "master", "HEAD", "-x", "a..b", "a b", "a`b", "a/", "x.lock", "a\nb",
+        ] {
+            assert!(!stackable_branch(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn stack_advice_needs_a_branch() {
+        assert_eq!(stack_advice(&[]), None);
+        assert_eq!(stack_advice(&[cand("axl-1", None, Some(3))]), None);
+        assert_eq!(stack_advice(&[cand("axl-1", Some("main"), None)]), None);
+    }
+
+    #[test]
+    fn stack_advice_names_the_branch() {
+        let s = stack_advice(&[cand("axl-1", Some("feat/one"), Some(7))]).unwrap();
+        assert!(
+            s.contains("start your branch from `feat/one` (axl-1, PR #7)"),
+            "{s}"
+        );
+        assert!(
+            s.contains("git switch -c <your-branch> origin/feat/one"),
+            "{s}"
+        );
+        assert!(s.contains("base `feat/one`"), "{s}");
+        assert!(s.contains("gh stack rebase"), "{s}");
+        assert!(
+            s.contains("git rebase --onto origin/main origin/feat/one` before a fetch prunes"),
+            "{s}"
+        );
+        assert!(s.contains("Never merge"), "{s}");
+        assert!(!s.contains("push it"), "{s}");
+        assert!(!s.contains("Also overlapping"), "{s}");
+    }
+
+    #[test]
+    fn stack_advice_picks_the_newest_pr_and_lists_the_rest() {
+        let s = stack_advice(&[
+            cand("axl-1", Some("feat/old"), Some(7)),
+            cand("axl-2", Some("feat/ws"), None),
+            cand("axl-3", Some("feat/new"), Some(12)),
+            cand("axl-4", None, None),
+        ])
+        .unwrap();
+        assert!(s.contains("from `feat/new` (axl-3, PR #12)"), "{s}");
+        assert!(
+            s.contains(
+                "Also overlapping: `feat/old` (axl-1, PR #7), `feat/ws` (axl-2, no PR yet)."
+            ),
+            "{s}"
+        );
+        assert!(!s.contains("axl-4"), "{s}");
+    }
+
+    #[test]
+    fn stack_advice_on_a_workspace_branch_asks_for_a_push() {
+        let s = stack_advice(&[cand("axl-2", Some("feat/ws"), None)]).unwrap();
+        assert!(s.contains("from `feat/ws` (axl-2, no PR yet)"), "{s}");
+        assert!(s.contains("ask its holder to push it"), "{s}");
     }
 }

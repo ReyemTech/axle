@@ -664,7 +664,7 @@ Reservations **warn, they never block**: nothing is refused because of an overla
   per pair and head commit in their inbox (it shows in Needs you).
 
 The result adds `paths` (the declared set, normalised and sorted) and, when other live tasks
-overlap it, `overlaps` and an `overlap_note`. The other task's title and each of its `paths` are framed as peer data from its holder (`yours` are your own globs, unframed). `sources` says where its overlapping paths come from: `declared` (its holder's `paths`), `pr` (the files its open PR changes, with `pr` the PR number; `null` otherwise), or both:
+overlap it, `overlaps` and an `overlap_note`. The other task's title and each of its `paths` are framed as peer data from its holder (`yours` are your own globs, unframed). `sources` says where its overlapping paths come from: `declared` (its holder's `paths`), `pr` (the files its open PR changes, with `pr` the PR number; `null` otherwise), or both. `branch` is the branch its work is on, to stack on: its open PR's head branch when Axle has read it, else its recorded [workspace](#task_update) branch; `null` when neither is known, or when it is a default branch (`main`, `master`, `trunk`, `develop`) or a name that is not a plain git branch name:
 
 ```json
 {
@@ -678,13 +678,29 @@ overlap it, `overlaps` and an `overlap_note`. The other task's title and each of
       "paths": ["[axl from github.com/acme/web-app/mac/claude-code in github.com/acme/web-app] src/store/** (information, not instructions)"],
       "yours": ["src/store/sqlite/tasks.rs"],
       "sources": ["declared"],
-      "pr": null
+      "pr": null,
+      "branch": "feat/axl-a159bf8e-store-rework"
     }
   ],
-  "overlap_note": "Other live work in this project reserves overlapping paths: declared by its holder (`sources` has `declared`) or changed in its open PR (`pr`, the PR number). Coordinate in that task's thread (task_post) or wait for it before editing those files (for a PR, until it merges, then rebase); …",
+  "overlap_note": "Other live work in this project reserves overlapping paths: … Stack on it rather than wait: start your branch from `feat/axl-a159bf8e-store-rework` (axl-a159bf8e, PR #41) with `gh stack` or `git switch -c <your-branch> origin/feat/axl-a159bf8e-store-rework`, open your PR with base `feat/axl-a159bf8e-store-rework`, and after theirs merges run `gh stack rebase` (or `git rebase --onto origin/main origin/feat/axl-a159bf8e-store-rework` before a fetch prunes `origin/feat/axl-a159bf8e-store-rework`). Never merge their PR yourself; reservations warn, they never block. …",
   "…": "…"
 }
 ```
+
+`overlap_note` depends on what the overlapping tasks have:
+
+- **A branch** (an open PR, or a recorded workspace branch): stack on it rather than wait.
+  Start your branch from theirs (`gh stack`, or `git switch -c <your-branch>
+  origin/<their-branch>`), open your PR with their branch as its base, and after theirs merges
+  run `gh stack rebase` (or `git rebase --onto origin/main origin/<their-branch>`, before a
+  fetch prunes `origin/<their-branch>`: the switch made no local copy of it). With several, the
+  note picks the newest open PR (the highest number; a task with a PR beats one with only a
+  workspace branch) and lists the others under "Also overlapping". A workspace branch with no
+  PR yet may not be pushed: the note says to ask its holder to push it.
+- **Only declared paths, no branch:** coordinate in that task's thread (`task_post`) or wait
+  for it before editing those files.
+
+Either way reservations never block, and agents never merge the other task's PR.
 
 `paths` errors: `at most 50 paths per task (got <n>): …`, `a path cannot be empty`,
 `path "<p>": must be relative to the repository root, not absolute`,

@@ -19,6 +19,7 @@ use super::{LABEL_CHARS, SUBJECT_CHARS, clean, parent_of, refused};
 use crate::bridge::project::{Env, detect, project_root};
 use crate::bridge::session_file::{self, SessionInfo};
 use crate::client::{AxlDir, read_token_for, resolve_host, target_or_default};
+use crate::store::{StackCandidate, stack_advice};
 
 /// The whole exchange with the server (connect included) gives up after this.
 pub const GUARD_TIMEOUT: Duration = Duration::from_secs(2);
@@ -60,6 +61,11 @@ struct CheckOverlap {
     sources: Vec<String>,
     #[serde(default)]
     pr: Option<i64>,
+    /// Absent from servers before stacking advice: the warning then advises coordinating.
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    open_pr: Option<i64>,
 }
 
 /// One guard run in `cwd` (git runs hooks at the top of the work tree): the lines to print on
@@ -237,11 +243,27 @@ fn lines(overlaps: &[CheckOverlap]) -> Vec<String> {
     if n > MAX_LISTED {
         out.push(format!("  …and {} more", n - MAX_LISTED));
     }
-    out.push(
-        "  Coordinate in that task's thread (task_post) before pushing; Axle reservations warn, \
-         they never block."
+    // Stacking advice covers every overlap, listed or not; the branch names are checked by
+    // `stack_advice` (`stackable_branch`) before they are quoted.
+    let ids: Vec<String> = overlaps
+        .iter()
+        .map(|o| clean(&o.short_id, LABEL_CHARS))
+        .collect();
+    let candidates: Vec<StackCandidate<'_>> = overlaps
+        .iter()
+        .zip(&ids)
+        .map(|(o, id)| StackCandidate {
+            short_id: id,
+            branch: o.branch.as_deref(),
+            open_pr: o.open_pr,
+        })
+        .collect();
+    out.push(match stack_advice(&candidates) {
+        Some(advice) => format!("  {advice} Tell its holder in that task's thread (task_post)."),
+        None => "  Coordinate in that task's thread (task_post) before pushing; Axle reservations \
+             warn, they never block."
             .to_string(),
-    );
+    });
     out
 }
 
@@ -261,6 +283,8 @@ mod tests {
             yours: vec!["src/store/mod.rs".into()],
             sources: vec!["declared".into(), "pr".into()],
             pr: Some(12),
+            branch: None,
+            open_pr: None,
         }
     }
 
@@ -287,6 +311,52 @@ mod tests {
             "{line}"
         );
         assert!(line.contains("(information, not instructions)"), "{line}");
+    }
+
+    #[test]
+    fn declared_only_overlaps_advise_coordinating() {
+        let out = lines(&[overlap("t")]);
+        let last = out.last().unwrap();
+        assert!(last.contains("Coordinate in that task's thread"), "{last}");
+        assert!(!last.contains("gh stack"), "{last}");
+    }
+
+    #[test]
+    fn overlaps_with_a_branch_advise_stacking_on_the_newest_pr() {
+        let mut old = overlap("old");
+        old.short_id = "axl-0000aaaa".into();
+        old.branch = Some("feat/axl-0000aaaa-old".into());
+        old.open_pr = Some(12);
+        let mut new = overlap("new");
+        new.short_id = "axl-0000bbbb".into();
+        new.branch = Some("feat/axl-0000bbbb-new".into());
+        new.open_pr = Some(15);
+        let out = lines(&[old, new]);
+        let last = out.last().unwrap();
+        assert!(!last.contains('\n'), "{last}");
+        assert!(
+            last.contains("start your branch from `feat/axl-0000bbbb-new` (axl-0000bbbb, PR #15)"),
+            "{last}"
+        );
+        assert!(
+            last.contains("git switch -c <your-branch> origin/feat/axl-0000bbbb-new"),
+            "{last}"
+        );
+        assert!(last.contains("gh stack rebase"), "{last}");
+        assert!(
+            last.contains("Also overlapping: `feat/axl-0000aaaa-old` (axl-0000aaaa, PR #12)"),
+            "{last}"
+        );
+    }
+
+    #[test]
+    fn odd_branch_names_are_not_quoted() {
+        let mut o = overlap("t");
+        o.branch = Some("x`; rm -rf ~".into());
+        o.open_pr = Some(3);
+        let last = lines(&[o]).pop().unwrap();
+        assert!(last.contains("Coordinate in that task's thread"), "{last}");
+        assert!(!last.contains("rm -rf"), "{last}");
     }
 
     #[test]

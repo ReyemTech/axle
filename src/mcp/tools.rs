@@ -1826,17 +1826,42 @@ async fn add_paths(
             // its open PR changes (`pr`, the number).
             "sources": o.sources(),
             "pr": o.pr,
+            // The branch to stack on: its open PR's head, else its workspace branch.
+            "branch": o.branch,
         }));
     }
     v["overlaps"] = json!(out);
-    v["overlap_note"] = json!(
-        "Other live work in this project reserves overlapping paths: declared by its holder \
-         (`sources` has `declared`) or changed in its open PR (`pr`, the PR number). Coordinate \
-         in that task's thread (task_post) or wait for it before editing those files (for a PR, \
-         until it merges, then rebase); do not start parallel edits to the same hot files. \
-         Reservations warn, they never block."
-    );
+    v["overlap_note"] = json!(overlap_note(overlaps));
     Ok(())
+}
+
+/// What to do about `overlaps`: stack on the newest overlapping PR's branch (or a known
+/// workspace branch) when there is one, else coordinate or wait.
+fn overlap_note(overlaps: &[Overlap]) -> String {
+    const FOUND: &str = "Other live work in this project reserves overlapping paths: declared \
+         by its holder (`sources` has `declared`) or changed in its open PR (`pr`, the PR \
+         number).";
+    let ids: Vec<String> = overlaps.iter().map(|o| short_id(o.task.id)).collect();
+    let candidates: Vec<crate::store::StackCandidate<'_>> = overlaps
+        .iter()
+        .zip(&ids)
+        .map(|(o, id)| crate::store::StackCandidate {
+            short_id: id,
+            branch: o.branch.as_deref(),
+            open_pr: o.open_pr,
+        })
+        .collect();
+    match crate::store::stack_advice(&candidates) {
+        Some(advice) => format!(
+            "{FOUND} {advice} Say so in that task's thread (task_post); do not start parallel \
+             edits to the same hot files off main."
+        ),
+        None => format!(
+            "{FOUND} Coordinate in that task's thread (task_post) or wait for it before editing \
+             those files (for a PR, until it merges, then rebase); do not start parallel edits \
+             to the same hot files. Reservations warn, they never block."
+        ),
+    }
 }
 
 fn actor(me: &Resolved) -> crate::domain::Actor {

@@ -124,6 +124,11 @@ pub struct CheckOverlap {
     pub sources: Vec<&'static str>,
     /// The open PR's number, when `sources` has `pr`.
     pub pr: Option<i64>,
+    /// The branch to stack on: its open PR's head branch, else its recorded workspace
+    /// branch; never a default branch.
+    pub branch: Option<String>,
+    /// Its open PR's number, whichever files that PR changes.
+    pub open_pr: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -201,6 +206,8 @@ async fn reservations_check(
             yours: o.mine,
             sources,
             pr: o.pr,
+            branch: o.branch,
+            open_pr: o.open_pr,
         });
     }
     Ok(Json(ReservationsCheckResponse {
