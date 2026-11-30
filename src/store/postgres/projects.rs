@@ -378,12 +378,10 @@ impl PostgresStore {
                 .await?
                 .ok_or(StoreError::NotFound("project"));
         }
-        // The plain key first; if another project has it, the folder-suffixed one. Either
+        // The plain key first; if another project has it, the folder-suffixed one, then numbered
+        // ones (`local_key_candidates`). Either
         // insert may lose a race to the same folder, which the lookup below then finds.
-        for candidate in [
-            key.to_string(),
-            crate::store::suffixed_local_key(key, folder),
-        ] {
+        for candidate in crate::store::local_key_candidates(key, folder) {
             let mut tx = self.db.write().await?;
             sqlx::query(
                 "INSERT INTO projects (id, key, display_name, created_at, local_host, local_folder)

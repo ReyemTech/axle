@@ -192,6 +192,38 @@ store_matrix!(
     }
 );
 
+store_matrix!(
+    a_new_folder_gets_a_key_when_both_plain_ones_are_taken,
+    |store: Arc<dyn Store>| async move {
+        // Three hosts' projects for the same key and folder hash (what retired local
+        // projects of a reclaimed host name leave behind): each still gets its own key.
+        let now = datetime!(2026-11-28 9:00 UTC);
+        let mut keys = Vec::new();
+        for host in ["mac", "mac~retired-a", "mac~retired-b", "mac~retired-c"] {
+            let p = store
+                .local_project(host, FOLDER, LOCAL, "axl-saas", now)
+                .await
+                .unwrap_or_else(|e| panic!("{host}: {e}"));
+            keys.push(p.key);
+        }
+        assert_eq!(
+            keys,
+            vec![
+                LOCAL.to_string(),
+                format!("{LOCAL}-012345"),
+                format!("{LOCAL}-012345-2"),
+                format!("{LOCAL}-012345-3"),
+            ]
+        );
+        // The same folder on the same host finds its project again, not a new key.
+        let again = store
+            .local_project("mac~retired-b", FOLDER, LOCAL, "axl-saas", now)
+            .await
+            .unwrap();
+        assert_eq!(again.key, format!("{LOCAL}-012345-2"));
+    }
+);
+
 store_matrix!(adopt_renames_in_place, |store: Arc<dyn Store>| async move {
     let env = Env::new(store).await;
     let session = SessionId::new();

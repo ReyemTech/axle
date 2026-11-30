@@ -623,6 +623,50 @@ store_matrix!(reclaim_keeps_an_adopted_project_reachable, |store: Arc<
     assert_eq!(fresh.project.as_ref().unwrap().id, mine);
 });
 
+store_matrix!(
+    repeated_reclaims_keep_giving_a_folder_its_own_project,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store).await;
+        // Machine after machine is "Mac" in the same folder, then is renamed away, and the
+        // next one reclaims "Mac": every retired project keeps its key, and each new
+        // machine still registers with a project of its own.
+        let mut projects = Vec::new();
+        let mut previous: Option<TokenId> = None;
+        for n in 1..=4 {
+            let token = common::token(&*env.store).await;
+            if previous.is_some() {
+                env.hosts.rename_reclaiming(token, "Mac").await.unwrap();
+            }
+            let r = env
+                .session_in(token, "local/Mac/web", Some(FOLDER), "Mac", "claude-code")
+                .await;
+            let p = r.project.clone().unwrap();
+            assert!(
+                !projects.iter().any(|(id, _)| *id == p.id),
+                "machine {n} landed in an earlier machine's project"
+            );
+            projects.push((p.id, p.key));
+            env.hosts.rename(token, &format!("M{n}")).await.unwrap();
+            previous = Some(token);
+        }
+        // The historical projects are untouched: same ids and keys.
+        for (id, key) in &projects {
+            let p = env.store.get_project(*id).await.unwrap().unwrap();
+            assert_eq!(&p.key, key);
+        }
+        let keys: Vec<&str> = projects.iter().map(|(_, k)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "local/Mac/web",
+                "local/Mac/web-012345",
+                "local/Mac/web-012345-2",
+                "local/Mac/web-012345-3",
+            ]
+        );
+    }
+);
+
 store_matrix!(reclaim_does_not_release_a_name_in_use, |store: Arc<
     dyn Store,
 >| async move {
