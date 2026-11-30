@@ -708,6 +708,13 @@ impl Store for PostgresStore {
         PostgresStore::live_reservations(self, project, now).await
     }
 
+    async fn record_pr_paths(
+        &self,
+        w: &super::PrPathsWrite,
+    ) -> StoreResult<Option<super::PrPathsRecorded>> {
+        PostgresStore::record_pr_paths(self, w).await
+    }
+
     async fn record_delegation(
         &self,
         d: &super::DelegationDispatch<'_>,

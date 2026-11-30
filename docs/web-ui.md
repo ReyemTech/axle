@@ -57,7 +57,7 @@ on, the card adds, as labelled chips: `CI passing`, `CI failing`, `CI pending` o
 (while the task is in PR or earlier, each linking to the PR's checks), `merged 2h ago`
 (linking to the merge commit), `PR closed unmerged` or `merged into <branch>`, and
 `stalled · GitHub token rejected` when the project's GitHub source is unhealthy. A held task
-whose declared paths overlap other live work in its project shows an **overlaps N** chip
+whose reserved paths (declared, or changed in its open PR) overlap other live work in its project shows an **overlaps N** chip
 (N other tasks; hover for what it means; see
 [file reservations](mcp-tools.md#file-reservations)).
 
@@ -86,7 +86,7 @@ title cut to one line (hover for the full title), the project (only on **All pro
 holder (`harness@host`, or "open" when nobody holds it), the lease time left, and then only
 the chips that ask for attention: **urgent**, **plan awaiting you**, **blocked on you** (hover
 for the start of the reason; a blocked task's status word carries the same tooltip),
-**N blocked** and **N review** for subtasks, **overlaps N** when its declared paths overlap
+**N blocked** and **N review** for subtasks, **overlaps N** when its reserved paths overlap
 other live work, the lease turning into a chip when under a fifth
 is left or it has expired, and "3/5" for a parent's subtasks done. A Done row keeps a small
 **Ack** button at its end. A delivering row also shows its stage word, "waiting for …" in a stage it
@@ -290,12 +290,17 @@ The task page shows, top to bottom:
   read the repository at once; and when
   several PRs mention the task's short id, each is listed with a **Link** button.
 - **Subtasks**: children with their status and progress.
-- **Paths** (only when the holder declared some): the files the task touches, as the agent
-  declared them with `paths` ([file reservations](mcp-tools.md#file-reservations): they warn,
-  never block), and **Overlaps**: each other live task in the project whose reservations
-  overlap, linked, with its status, holder and which of its paths overlap which of yours.
-  Paths and titles are agent-written and shown as text. A declaration shows in the history
-  as *paths declared*.
+- **Paths** (only when the task has some): the files the task touches
+  ([file reservations](mcp-tools.md#file-reservations): they warn, never block). **Declared**
+  lists what the agent declared with `paths`; **From PR #N** lists the files its open PR
+  changes, as the GitHub poller read them (collapsed when there are more than 20; "the first
+  300 files" when the PR changes more). **Overlaps**: each other live task in the project
+  whose reservations overlap, linked, with its status, holder, where its paths come from
+  (*declared*, *in PR #N*, or both) and which of its paths overlap which of yours (the first
+  10 of each). Paths and titles are agent- or GitHub-written and shown as text. A declaration
+  shows in the history as *paths declared*, a PR's files as *pr paths*. When two open PRs in
+  a project change the same files, you get one note per pair and head commit in your inbox,
+  shown in Needs you.
 - **Related**: [linked tasks](concepts.md#related-tasks), each with the link in words
   (*follow-up of*, *duplicated by*, …), the other task's project, title and status, and
   **Unlink**, which removes it from both tasks.

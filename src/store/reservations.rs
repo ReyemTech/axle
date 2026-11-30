@@ -222,14 +222,19 @@ fn has_meta(s: &str) -> bool {
 }
 
 /// A glob's segments. A fully literal path also covers everything beneath it, like a git
-/// pathspec: `src/store` reads as `src/store/**`.
+/// pathspec: `src/store` reads as `src/store/**`. A segment whose only wildcards are
+/// one-character classes (`[[]id]`, how `pr_file_globs` escapes a file name) is the literal
+/// name it matches.
 fn segments(pattern: &str) -> Vec<Seg> {
     let mut segs: Vec<Seg> = pattern
         .split('/')
         .filter(|s| !s.is_empty())
         .map(|s| match s {
             "**" => Seg::Any,
-            s if has_meta(s) => Seg::Wild(s.to_string()),
+            s if has_meta(s) => match unescape(s) {
+                Some(lit) => Seg::Lit(lit),
+                None => Seg::Wild(s.to_string()),
+            },
             s => Seg::Lit(s.to_string()),
         })
         .collect();
@@ -237,6 +242,68 @@ fn segments(pattern: &str) -> Vec<Seg> {
         segs.push(Seg::Any);
     }
     segs
+}
+
+/// The literal name a segment matches when its only wildcards are one-character classes
+/// (`[*]`, `[[]`); `None` for a real wildcard.
+fn unescape(s: &str) -> Option<String> {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' | '?' => return None,
+            '[' => {
+                let inner = chars.next()?;
+                if matches!(inner, '!' | '^' | ']') || chars.next()? != ']' {
+                    return None;
+                }
+                out.push(inner);
+            }
+            c => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+/// A glob ready to compare: its brace alternatives as segments and, when it names one literal
+/// path (with what is beneath it), that path, for a plain string comparison.
+struct Compiled {
+    alts: Vec<Vec<Seg>>,
+    literal: Option<String>,
+}
+
+fn compile(glob: &str) -> Compiled {
+    let alts: Vec<Vec<Seg>> = expand(glob).iter().map(|x| segments(x)).collect();
+    let literal = match alts.as_slice() {
+        [one] => match one.split_last() {
+            Some((Seg::Any, lits)) if !lits.is_empty() => lits
+                .iter()
+                .map(|s| match s {
+                    Seg::Lit(l) => Some(l.as_str()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+                .map(|v| v.join("/")),
+            _ => None,
+        },
+        _ => None,
+    };
+    Compiled { alts, literal }
+}
+
+/// Whether two compiled globs can name a common file.
+fn meets(a: &Compiled, b: &Compiled) -> bool {
+    if let (Some(x), Some(y)) = (&a.literal, &b.literal) {
+        let under = |long: &str, short: &str| {
+            long.len() > short.len()
+                && long.starts_with(short)
+                && long.as_bytes()[short.len()] == b'/'
+        };
+        return x == y || under(x, y) || under(y, x);
+    }
+    a.alts
+        .iter()
+        .any(|x| b.alts.iter().any(|y| intersect(x, y)))
 }
 
 /// Whether the one-segment glob `pattern` matches `text`; a glob that does not compile is
@@ -303,11 +370,7 @@ fn intersect(a: &[Seg], b: &[Seg]) -> bool {
 /// report an overlap no real file hits (two wildcard segments with compatible literal ends),
 /// never miss one between plain globs. See the spec's decision 7.
 pub fn globs_overlap(a: &str, b: &str) -> bool {
-    let (xs, ys) = (expand(a), expand(b));
-    xs.iter().any(|x| {
-        let sx = segments(x);
-        ys.iter().any(|y| intersect(&sx, &segments(y)))
-    })
+    meets(&compile(a), &compile(b))
 }
 
 /// A task's declared paths, as a `declare_paths` write.
@@ -345,15 +408,51 @@ pub struct LiveReservation {
     pub task: Task,
     pub source: ReservationSource,
     pub paths: Vec<String>,
+    /// For `pr`: the linked PR's number.
+    pub pr: Option<i64>,
 }
 
-/// Another live task whose reservations overlap `mine`: its globs that overlap (`theirs`) and
-/// the ones of `mine` they overlap.
+/// Another live task whose reservations overlap `mine`: its globs that overlap (`theirs`), the
+/// ones of `mine` they overlap, and where its overlapping globs come from: its declared paths
+/// (`declared`) and/or the files of its open PR (`pr`, the number).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Overlap {
     pub task: Task,
     pub theirs: Vec<String>,
     pub mine: Vec<String>,
+    pub declared: bool,
+    pub pr: Option<i64>,
+}
+
+impl Overlap {
+    /// The sources of the overlapping globs, as `ReservationSource` words.
+    pub fn sources(&self) -> Vec<&'static str> {
+        let mut v = Vec::new();
+        if self.declared {
+            v.push(ReservationSource::Declared.as_str());
+        }
+        if self.pr.is_some() {
+            v.push(ReservationSource::Pr.as_str());
+        }
+        v
+    }
+
+    /// The sources in words: "declared", "in PR #12", or both.
+    pub fn source_label(&self) -> String {
+        match (self.declared, self.pr) {
+            (true, Some(n)) => format!("declared and in PR #{n}"),
+            (false, Some(n)) => format!("in PR #{n}"),
+            _ => "declared".to_string(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Hit {
+    theirs: BTreeSet<String>,
+    mine: BTreeSet<String>,
+    declared: bool,
+    pr: Option<i64>,
 }
 
 /// The live tasks in `project`, other than `task`, whose reservations overlap `mine`, in
@@ -364,21 +463,28 @@ pub fn overlaps_with(
     mine: &[String],
     live: &[LiveReservation],
 ) -> Vec<Overlap> {
+    let compiled: Vec<(&String, Compiled)> = mine.iter().map(|m| (m, compile(m))).collect();
     let mut order = Vec::new();
-    let mut by_task: BTreeMap<TaskId, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
+    let mut by_task: BTreeMap<TaskId, Hit> = BTreeMap::new();
     for r in live {
         if r.task.id == task || r.task.project_id != project {
             continue;
         }
         for theirs in &r.paths {
-            for m in mine {
-                if globs_overlap(theirs, m) {
+            let t = compile(theirs);
+            for (m, c) in &compiled {
+                if meets(&t, c) {
                     let e = by_task.entry(r.task.id).or_insert_with(|| {
                         order.push(r.task.clone());
-                        Default::default()
+                        Hit::default()
                     });
-                    e.0.insert(theirs.clone());
-                    e.1.insert(m.clone());
+                    e.theirs.insert(theirs.clone());
+                    e.mine.insert((*m).clone());
+                    match r.source {
+                        ReservationSource::Declared => e.declared = true,
+                        // `pr` rows exist only for a PR with a number.
+                        ReservationSource::Pr => e.pr = e.pr.or(r.pr),
+                    }
                 }
             }
         }
@@ -386,14 +492,134 @@ pub fn overlaps_with(
     order
         .into_iter()
         .map(|t| {
-            let (theirs, mine) = by_task.remove(&t.id).unwrap_or_default();
+            let hit = by_task.remove(&t.id).unwrap_or_default();
             Overlap {
                 task: t,
-                theirs: theirs.into_iter().collect(),
-                mine: mine.into_iter().collect(),
+                theirs: hit.theirs.into_iter().collect(),
+                mine: hit.mine.into_iter().collect(),
+                declared: hit.declared,
+                pr: hit.pr,
             }
         })
         .collect()
+}
+
+/// The paths of `task`'s reservations of `source` in `live`, sorted, with the PR number for
+/// `pr`.
+pub fn source_paths(
+    task: TaskId,
+    source: ReservationSource,
+    live: &[LiveReservation],
+) -> (Vec<String>, Option<i64>) {
+    let mut paths = Vec::new();
+    let mut pr = None;
+    for r in live
+        .iter()
+        .filter(|r| r.task.id == task && r.source == source)
+    {
+        paths.extend(r.paths.iter().cloned());
+        pr = pr.or(r.pr);
+    }
+    paths.sort();
+    paths.dedup();
+    (paths, pr)
+}
+
+/// Most files of one PR kept as reservations; the rest are left out and the cut is recorded.
+pub const MAX_PR_FILES: usize = 300;
+
+/// A PR's changed file names as literal globs (see the spec's step 2, decision 3): `*`, `?`
+/// and `[` escaped as one-character classes, whitespace read as `?`. Names with a brace or a
+/// control character, and names that still fail validation, are skipped and counted. Sorted,
+/// duplicates collapsed.
+pub fn pr_file_globs(files: &[String]) -> (Vec<String>, usize) {
+    let mut out = BTreeSet::new();
+    let mut skipped = 0;
+    for f in files {
+        if f.contains(['{', '}']) || f.chars().any(char::is_control) {
+            skipped += 1;
+            continue;
+        }
+        let mut g = String::with_capacity(f.len());
+        for c in f.chars() {
+            match c {
+                '*' => g.push_str("[*]"),
+                '?' => g.push_str("[?]"),
+                '[' => g.push_str("[[]"),
+                c if c.is_whitespace() => g.push('?'),
+                c => g.push(c),
+            }
+        }
+        match normalize_one(&g) {
+            Ok(p) => {
+                out.insert(p);
+            }
+            Err(_) => skipped += 1,
+        }
+    }
+    (out.into_iter().collect(), skipped)
+}
+
+/// A PR's changed files as the task's `pr` reservations (see `Store::record_pr_paths`).
+#[derive(Debug, Clone)]
+pub struct PrPathsWrite {
+    pub task: TaskId,
+    /// The linked PR's number.
+    pub number: i64,
+    /// The head commit the files were read at; `None` clears the reservations (the PR was
+    /// merged or closed).
+    pub head_sha: Option<String>,
+    /// Through `pr_file_globs`.
+    pub paths: Vec<String>,
+    /// The list was cut at `MAX_PR_FILES`.
+    pub truncated: bool,
+    /// File names `pr_file_globs` skipped.
+    pub skipped: usize,
+    /// Notes to the human about other open PRs these files overlap; inserted only when the
+    /// write records its event (a new head or a new set).
+    pub notes: Vec<crate::domain::Message>,
+    pub now: OffsetDateTime,
+}
+
+/// What `record_pr_paths` did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrPathsRecorded {
+    pub task: Task,
+    pub paths: Vec<String>,
+    /// The head or the set changed: rows replaced, a `pr_paths` event recorded, the notes
+    /// inserted.
+    pub changed: bool,
+}
+
+/// The `pr_paths` event's payload.
+pub fn pr_paths_payload(w: &PrPathsWrite) -> serde_json::Value {
+    serde_json::json!({
+        "number": w.number,
+        "head_sha": w.head_sha,
+        "count": w.paths.len(),
+        "truncated": w.truncated,
+        "skipped": w.skipped,
+    })
+}
+
+/// The `pr_paths` event's note.
+pub fn pr_paths_note(w: &PrPathsWrite) -> String {
+    let n = w.number;
+    match &w.head_sha {
+        None => format!("PR #{n} is no longer open: its file reservations ended"),
+        Some(_) => {
+            let count = w.paths.len();
+            let files = if count == 1 { "file" } else { "files" };
+            let mut note = format!("PR #{n} changes {count} {files}");
+            if w.truncated {
+                note.push_str(&format!(" (the first {MAX_PR_FILES} are reserved)"));
+            }
+            if w.skipped > 0 {
+                note.push_str(&format!("; {} file names skipped", w.skipped));
+            }
+            note
+        }
+    }
 }
 
 /// The live paths of `task` in `live` (all sources), sorted.
@@ -586,6 +812,94 @@ mod tests {
                 "{b} should not overlap {a} (symmetric)"
             );
         }
+    }
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn pr_files_become_literal_globs() {
+        let (globs, skipped) = pr_file_globs(&names(&[
+            "src/lib.rs",
+            "app/[id]/page.tsx",
+            "app/[[...slug]]/page.tsx",
+            "docs/what is this?.md",
+            "weird*name.txt",
+            "src/lib.rs",
+            "a/{b,c}.rs",
+            "bad\u{7}.rs",
+            &"x".repeat(MAX_PATH_LEN + 1),
+        ]));
+        assert_eq!(
+            globs,
+            vec![
+                "app/[[][[]...slug]]/page.tsx",
+                "app/[[]id]/page.tsx",
+                "docs/what?is?this[?].md",
+                "src/lib.rs",
+                "weird[*]name.txt",
+            ]
+        );
+        assert_eq!(skipped, 3);
+        // Each is a valid stored glob, matching exactly its file.
+        for g in &globs {
+            assert_eq!(normalize_one(g).as_deref(), Ok(g.as_str()));
+        }
+        let m = GlobBuilder::new("app/[[]id]/page.tsx")
+            .literal_separator(true)
+            .build()
+            .unwrap()
+            .compile_matcher();
+        assert!(m.is_match("app/[id]/page.tsx"));
+        assert!(!m.is_match("app/i/page.tsx"));
+    }
+
+    #[test]
+    fn escaped_names_overlap_as_literals() {
+        // Two different bracketed directories do not overlap; the same one does.
+        assert!(!globs_overlap(
+            "app/[[]id]/page.tsx",
+            "app/[[]slug]/page.tsx"
+        ));
+        assert!(globs_overlap("app/[[]id]/page.tsx", "app/[[]id]/page.tsx"));
+        // A declared wildcard still meets an escaped name.
+        assert!(globs_overlap("app/*/page.tsx", "app/[[]id]/page.tsx"));
+        assert!(globs_overlap("app/**", "app/[[]id]/page.tsx"));
+        // A declared class is a wildcard, not an escape.
+        assert!(globs_overlap("app/[ab].rs", "app/a.rs"));
+        assert!(!globs_overlap("weird[*]name.txt", "weirdXname.txt"));
+        assert!(globs_overlap("weird*name.txt", "weird[*]name.txt"));
+        // Literal paths: equal, or one beneath the other; a shared prefix is not enough.
+        assert!(globs_overlap("src/store", "src/store/mod.rs"));
+        assert!(!globs_overlap("src/store", "src/storex/mod.rs"));
+        assert!(globs_overlap("src/store/**", "src/store"));
+    }
+
+    #[test]
+    fn pr_notes() {
+        let w = |sha: Option<&str>, n: usize, truncated: bool, skipped: usize| PrPathsWrite {
+            task: TaskId::new(),
+            number: 7,
+            head_sha: sha.map(str::to_string),
+            paths: (0..n).map(|i| format!("f{i}")).collect(),
+            truncated,
+            skipped,
+            notes: Vec::new(),
+            now: OffsetDateTime::UNIX_EPOCH,
+        };
+        assert_eq!(
+            pr_paths_note(&w(Some("a"), 1, false, 0)),
+            "PR #7 changes 1 file"
+        );
+        assert_eq!(
+            pr_paths_note(&w(Some("a"), 300, true, 2)),
+            "PR #7 changes 300 files (the first 300 are reserved); 2 file names skipped"
+        );
+        assert_eq!(
+            pr_paths_note(&w(None, 0, false, 0)),
+            "PR #7 is no longer open: its file reservations ended"
+        );
     }
 
     #[test]

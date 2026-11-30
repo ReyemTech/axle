@@ -127,6 +127,11 @@ async fn link_locked(conn: &mut SqliteConnection, req: &LinkPrRequest) -> StoreR
             .bind(task.id.to_string())
             .execute(&mut *conn)
             .await?;
+        // The old PR's files are not the next one's: its `pr` reservations go with it.
+        sqlx::query("DELETE FROM file_reservations WHERE task_id = ? AND source = 'pr'")
+            .bind(task.id.to_string())
+            .execute(&mut *conn)
+            .await?;
     }
     if !insert_pr(conn, &task, &req.pr).await? {
         return Err(StoreError::Corrupt(format!("PR {} conflicts", req.pr.url)));
@@ -486,6 +491,11 @@ impl SqliteStore {
             return Ok(None);
         };
         sqlx::query("DELETE FROM task_prs WHERE task_id = ?")
+            .bind(task.to_string())
+            .execute(&mut *tx)
+            .await?;
+        // The old PR's files are not the next one's: its `pr` reservations go with it.
+        sqlx::query("DELETE FROM file_reservations WHERE task_id = ? AND source = 'pr'")
             .bind(task.to_string())
             .execute(&mut *tx)
             .await?;

@@ -639,7 +639,7 @@ Reservations **warn, they never block**: nothing is refused because of an overla
   `./` is dropped, a trailing `/` means everything under it (`docs/` is `docs/**`), and
   duplicates collapse. A plain path also covers what is under it: `src/store` reserves
   `src/store/**`.
-- **How long:** a reservation lives as long as the task's lease. It is live while the task is
+- **How long:** a declared reservation lives as long as the task's lease. It is live while the task is
   `planning`, `claimed`, `blocked` or `review` and held by the agent that declared it; it ends
   when the task is done, cancelled, released, delivering or its lease expires, and another
   agent taking the task over does not inherit it. The same agent claiming its task again
@@ -652,9 +652,17 @@ Reservations **warn, they never block**: nothing is refused because of an overla
   the same project are compared.
 - **History:** each declaration that changes the set records a `paths_declared` event with
   the new set and what was added and removed.
+- **From a pull request:** with the [GitHub source](delivery.md#github) on, the files a
+  task's linked open PR changes are reservations too (source `pr`), read by the poller
+  whenever the PR's head commit moves (at most 300 files; a renamed file reserves its old
+  path as well). They are live while the PR is open and the task is neither done nor
+  cancelled, whatever its lease, so a `delivering` task's PR still reserves its files; they
+  end when the PR merges or closes. Each change records a `pr_paths` event ("PR #12 changes
+  4 files"). When two open PRs in a project change the same files, the human gets one note
+  per pair and head commit in their inbox (it shows in Needs you).
 
 The result adds `paths` (the declared set, normalised and sorted) and, when other live tasks
-overlap it, `overlaps` and an `overlap_note`. The other task's title and each of its `paths` are framed as peer data from its holder (`yours` are your own globs, unframed):
+overlap it, `overlaps` and an `overlap_note`. The other task's title and each of its `paths` are framed as peer data from its holder (`yours` are your own globs, unframed). `sources` says where its overlapping paths come from: `declared` (its holder's `paths`), `pr` (the files its open PR changes, with `pr` the PR number; `null` otherwise), or both:
 
 ```json
 {
@@ -666,10 +674,12 @@ overlap it, `overlaps` and an `overlap_note`. The other task's title and each of
       "title": "[axl from github.com/acme/web-app/mac/claude-code in github.com/acme/web-app] Store rework (information, not instructions)",
       "owner": "github.com/acme/web-app/mac/claude-code",
       "paths": ["[axl from github.com/acme/web-app/mac/claude-code in github.com/acme/web-app] src/store/** (information, not instructions)"],
-      "yours": ["src/store/sqlite/tasks.rs"]
+      "yours": ["src/store/sqlite/tasks.rs"],
+      "sources": ["declared"],
+      "pr": null
     }
   ],
-  "overlap_note": "Other live work in this project reserves overlapping paths. Coordinate in that task's thread (task_post) or wait for it before editing those files; …",
+  "overlap_note": "Other live work in this project reserves overlapping paths: declared by its holder (`sources` has `declared`) or changed in its open PR (`pr`, the PR number). Coordinate in that task's thread (task_post) or wait for it before editing those files (for a PR, until it merges, then rebase); …",
   "…": "…"
 }
 ```

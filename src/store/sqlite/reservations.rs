@@ -5,20 +5,30 @@ use std::collections::BTreeSet;
 use sqlx::Row;
 use time::OffsetDateTime;
 
-use crate::domain::{ProjectId, Task, TaskEvent, TaskEventKind};
+use crate::domain::{Actor, PrState, ProjectId, Task, TaskEvent, TaskEventKind};
 use crate::store::{
-    LiveReservation, PathsDeclaration, PathsDeclared, StoreResult, paths_note, paths_payload,
+    LiveReservation, PathsDeclaration, PathsDeclared, PrPathsRecorded, PrPathsWrite,
+    ReservationSource, StoreResult, paths_note, paths_payload, pr_paths_note, pr_paths_payload,
 };
 
 use super::SqliteStore;
-use super::common::{BEGIN_WRITE, insert_event, live_project, parse_text, task_from, ts, uuid_of};
+use super::common::{
+    BEGIN_WRITE, insert_event, insert_message, live_project, parse_text, pr_of, task_from,
+    task_locked, ts, uuid_of,
+};
 
-/// The rule that makes a reservation live (`t` is the task, `r` the reservation, `?1` now).
+/// The rule that makes a reservation live (`t` is the task, `r` the reservation, `?1` now): a
+/// declared one while its declarer holds the task with a live lease; a PR one while the task's
+/// linked PR is open and the task is not closed, whatever its lease.
 macro_rules! live {
     () => {
-        "t.status IN ('planning', 'claimed', 'blocked', 'review')
-         AND (t.lease_expires_at IS NULL OR t.lease_expires_at > ?1)
-         AND r.agent_id = t.owner_agent_id"
+        "((r.source = 'declared'
+           AND t.status IN ('planning', 'claimed', 'blocked', 'review')
+           AND (t.lease_expires_at IS NULL OR t.lease_expires_at > ?1)
+           AND r.agent_id = t.owner_agent_id)
+          OR (r.source = 'pr'
+           AND t.status NOT IN ('done', 'cancelled')
+           AND EXISTS (SELECT 1 FROM task_prs p WHERE p.task_id = t.id AND p.state = 'open')))"
     };
 }
 
@@ -131,7 +141,8 @@ impl SqliteStore {
         let rows = sqlx::query(concat!(
             "SELECT ",
             task_cols!(),
-            ", r.source AS r_source, r.glob AS r_glob
+            ", r.source AS r_source, r.glob AS r_glob,
+                    (SELECT p.number FROM task_prs p WHERE p.task_id = t.id) AS r_pr
                FROM file_reservations r JOIN tasks t ON t.id = r.task_id
               WHERE (?2 IS NULL OR t.project_id = ?2) AND ",
             live!(),
@@ -154,9 +165,103 @@ impl SqliteStore {
                     task: task_from(&r)?,
                     source,
                     paths: vec![glob],
+                    pr: match source {
+                        ReservationSource::Pr => r.try_get("r_pr")?,
+                        ReservationSource::Declared => None,
+                    },
                 }),
             }
         }
         Ok(out)
+    }
+
+    pub(super) async fn record_pr_paths(
+        &self,
+        w: &PrPathsWrite,
+    ) -> StoreResult<Option<PrPathsRecorded>> {
+        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let Some(task) = task_locked(&mut tx, w.task).await? else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        if let Some(sha) = &w.head_sha {
+            let pr = pr_of(&mut tx, w.task).await?;
+            let current = pr.is_some_and(|p| {
+                p.number == Some(w.number)
+                    && p.state == PrState::Open
+                    && p.head_sha.as_deref() == Some(sha.as_str())
+            });
+            if !current {
+                tx.rollback().await?;
+                return Ok(None);
+            }
+        }
+        let id = task.id.to_string();
+        // The head the last `pr_paths` event recorded (`None`: never, or cleared since).
+        let last: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT json_extract(payload, '$.head_sha') FROM task_events
+              WHERE task_id = ? AND kind = 'pr_paths'
+              ORDER BY created_at DESC, id DESC LIMIT 1",
+        )
+        .bind(&id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let current: BTreeSet<String> = sqlx::query_scalar(
+            "SELECT glob FROM file_reservations WHERE task_id = ? AND source = 'pr'",
+        )
+        .bind(&id)
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .collect();
+        let next: BTreeSet<String> = w.paths.iter().cloned().collect();
+        let changed = last.flatten() != w.head_sha || current != next;
+        if !changed {
+            tx.rollback().await?;
+            return Ok(Some(PrPathsRecorded {
+                task,
+                paths: next.into_iter().collect(),
+                changed,
+            }));
+        }
+        for glob in current.difference(&next) {
+            sqlx::query(
+                "DELETE FROM file_reservations WHERE task_id = ? AND source = 'pr' AND glob = ?",
+            )
+            .bind(&id)
+            .bind(glob)
+            .execute(&mut *tx)
+            .await?;
+        }
+        for glob in next.difference(&current) {
+            sqlx::query(
+                "INSERT INTO file_reservations (task_id, source, glob, agent_id, declared_at)
+                 VALUES (?, 'pr', ?, NULL, ?)",
+            )
+            .bind(&id)
+            .bind(glob)
+            .bind(ts::enc(w.now))
+            .execute(&mut *tx)
+            .await?;
+        }
+        let event = TaskEvent {
+            id: uuid::Uuid::now_v7(),
+            task_id: task.id,
+            at: w.now,
+            actor: Actor::Human,
+            kind: TaskEventKind::PrPaths,
+            note: Some(pr_paths_note(w)),
+            payload: Some(pr_paths_payload(w)),
+        };
+        insert_event(&mut tx, &event, None).await?;
+        for note in &w.notes {
+            insert_message(&mut tx, note, None).await?;
+        }
+        tx.commit().await?;
+        Ok(Some(PrPathsRecorded {
+            task,
+            paths: next.into_iter().collect(),
+            changed,
+        }))
     }
 }

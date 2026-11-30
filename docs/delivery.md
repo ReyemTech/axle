@@ -160,7 +160,7 @@ use, with these repository permissions, all **Read-only**:
 | Permission | Used for |
 |---|---|
 | Metadata | Required by GitHub for every fine-grained token |
-| Pull requests | PR state, head SHA, merge commit, branch, title, reviews, review comments and the PR's conversation comments (review rounds) |
+| Pull requests | PR state, head SHA, merge commit, branch, title, changed files, reviews, review comments and the PR's conversation comments (review rounds) |
 | Checks | Check runs on the head SHA |
 | Commit statuses | Legacy commit statuses on the head SHA |
 | Contents | Releases, tags, commits, compare (used by the releases source, later) |
@@ -183,7 +183,11 @@ Every `AXL_GITHUB_POLL_SECS` (default 90 s), per repository:
 2. Then, from what step 1 wrote, for each open linked PR: the check runs and combined
    status of its head commit, its reviews (every page; GitHub lists them oldest first), its
    review comments, and its conversation comments (every page, oldest first), which count
-   its [review rounds](#review-rounds-and-findings).
+   its [review rounds](#review-rounds-and-findings). When its head commit moved since the
+   last read (and once after a server restart), also its changed files (pages of 100, up
+   to 300 files), which become the task's
+   [file reservations](mcp-tools.md#file-reservations) from the PR; they end when the PR
+   merges or closes.
 
 Every request is conditional (`If-None-Match` with the stored ETag); a `304` changes nothing
 and does not count against GitHub's rate limit. A `304` is trusted only when the task's PR link already

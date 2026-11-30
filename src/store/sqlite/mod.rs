@@ -729,6 +729,13 @@ impl Store for SqliteStore {
         SqliteStore::live_reservations(self, project, now).await
     }
 
+    async fn record_pr_paths(
+        &self,
+        w: &super::PrPathsWrite,
+    ) -> StoreResult<Option<super::PrPathsRecorded>> {
+        SqliteStore::record_pr_paths(self, w).await
+    }
+
     async fn record_delegation(
         &self,
         d: &super::DelegationDispatch<'_>,

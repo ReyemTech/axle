@@ -1126,6 +1126,10 @@ pub enum TaskEventKind {
     /// The holder declared the paths the task touches (payload: `paths`, `added`,
     /// `removed`; the note lists the set). Advisory file reservations.
     PathsDeclared,
+    /// The linked PR's changed files became (or stopped being) the task's `pr` reservations
+    /// (payload: `number`, `head_sha` (`null` once the PR is no longer open), `count`,
+    /// `truncated`, `skipped`; the note says how many files). Advisory file reservations.
+    PrPaths,
 }
 
 text_enum!(TaskEventKind {
@@ -1171,6 +1175,7 @@ text_enum!(TaskEventKind {
     Workspace => "workspace",
     MergedFromUi => "merged_from_ui",
     PathsDeclared => "paths_declared",
+    PrPaths => "pr_paths",
 });
 
 /// Where a task's work lives: the host, the absolute path (repo checkout or worktree root)

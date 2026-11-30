@@ -238,6 +238,12 @@ card shows **overlaps N**. They never block a claim or an edit; agents coordinat
 other task's thread or wait. See [file reservations](mcp-tools.md#file-reservations) for what
 is accepted and how overlap is decided.
 
+With the [GitHub source](delivery.md#github) on, a task's linked open PR reserves the files it
+changes as well (source `pr`, refreshed when its head commit moves). These live while the PR
+is open, whatever the task's lease, so work that is `delivering` still warns others off its
+files until the PR merges or closes. Overlaps say which kind they are (`declared` or `pr`
+with the PR number), and two open PRs changing the same files raise one note for the human.
+
 ## Wake-ups
 
 Axle can start a turn in an idle session instead of waiting for it to poll. A session is

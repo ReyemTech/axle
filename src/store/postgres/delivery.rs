@@ -130,6 +130,11 @@ async fn link_locked(conn: &mut PgConnection, req: &LinkPrRequest) -> StoreResul
             .bind(task.id.as_uuid())
             .execute(&mut *conn)
             .await?;
+        // The old PR's files are not the next one's: its `pr` reservations go with it.
+        sqlx::query("DELETE FROM file_reservations WHERE task_id = $1 AND source = 'pr'")
+            .bind(task.id.as_uuid())
+            .execute(&mut *conn)
+            .await?;
     }
     if !insert_pr(conn, &task, &req.pr).await? {
         // Another task linked it since the check above (and has committed).
@@ -543,6 +548,11 @@ impl PostgresStore {
             return Ok(None);
         };
         sqlx::query("DELETE FROM task_prs WHERE task_id = $1")
+            .bind(task.as_uuid())
+            .execute(&mut *tx)
+            .await?;
+        // The old PR's files are not the next one's: its `pr` reservations go with it.
+        sqlx::query("DELETE FROM file_reservations WHERE task_id = $1 AND source = 'pr'")
             .bind(task.as_uuid())
             .execute(&mut *tx)
             .await?;

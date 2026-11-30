@@ -99,6 +99,15 @@ pub struct Review {
     pub html_url: Option<String>,
 }
 
+/// One entry of `GET /repos/{o}/{r}/pulls/{n}/files` (a changed file; GitHub lists at most
+/// 3000). A renamed file also names its old path.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PrFile {
+    pub filename: String,
+    #[serde(default)]
+    pub previous_filename: Option<String>,
+}
+
 /// `GET /repos/{o}/{r}/pulls/{n}/comments` (review comments on the diff).
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReviewComment {

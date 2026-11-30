@@ -83,3 +83,47 @@ line-level overlap.
     coordinate in the other task's thread or wait; never start parallel edits to the same
     hot files.
 11. **Archive.** `file_reservations` is exported by `axl move` like `task_workspaces`.
+
+## Step 2: reservations from a PR's changed files
+
+Task `axl-2e177ce1`, built in `feat/axl-2e177ce1-pr-reservations`. Plan:
+[`docs/superpowers/plans/2026-11-29-pr-reservations.md`](../plans/2026-11-29-pr-reservations.md).
+No migration: the rows go in `file_reservations` with `source = 'pr'` and `agent_id` NULL, so
+`axl move`'s inventories need no change.
+
+1. **Reading.** For each open linked PR the poller reads `GET /pulls/{n}/files?per_page=100`
+   in phase 2 (it needs the head commit phase 1 wrote), page by page under the cycle's cap;
+   when the cap stops it part way, the pages read are kept (in memory, for that head) and the
+   next cycle goes on from the next page.
+   It stops at **300 files** (`MAX_PR_FILES`) and records that the list was cut short. A
+   renamed file reserves both its old and its new path. A `404` skips only this read.
+2. **Refresh on a new head only.** The poller remembers, per PR, the head commit whose files
+   it applied, and reads the files again only when the head moves (after a restart, once per
+   open PR). The store also compares with the head of the task's last `pr_paths` event, so a
+   re-read of the same head and the same files writes nothing.
+3. **Files to globs.** Each file name becomes a literal glob: `*`, `?`, `[` and `]` are
+   escaped as one-character classes (`app/[id]/page.tsx` is stored as
+   `app/[[]id[]]/page.tsx`, and the overlap rule reads such a segment as the literal name),
+   whitespace becomes `?`. A name with a brace, a control character, or one that still fails
+   step 1's validation (too long, `..`) is skipped and counted.
+4. **Store write** (`record_pr_paths`). One transaction, guarded: the task's linked PR must
+   be that number, open, at that head. It replaces the task's `pr` rows and, when the head or
+   the set changed, appends a `pr_paths` task event (payload `number`, `head_sha`, `count`,
+   `truncated`, `skipped`; the note says "PR #N changes K files"). Clearing (head `None`)
+   deletes the rows and records a `pr_paths` event with no head. Merged or closed: the poller
+   clears them on the transition from open. Unlinking the PR or linking another one deletes
+   the task's `pr` rows in the same transaction.
+5. **Liveness.** A `pr` reservation is live while its task's linked PR is open and the task is
+   neither done nor cancelled, whatever its status or lease. So a `delivering` task's PR
+   keeps its files reserved; a merged, closed or unlinked PR's do not, even before the clear.
+6. **Overlaps.** Step 1's rule and responses include `pr` reservations. Each overlap says
+   where the other task's overlapping paths come from: `sources` (`declared`, `pr` or both)
+   and `pr` (the PR number) in `task_claim` / `task_update`; "declared" / "in PR #N" in the UI.
+7. **Two open PRs overlap.** When a write changes a PR's reservations (a new head), the other
+   tasks in the project whose open PRs overlap it each get one high-importance system message
+   to the human (so it shows in Needs you), naming both PRs and tasks and up to 10 shared
+   paths, framed as information. Inserted in the same transaction, only when the event is
+   recorded, so once per pair per head commit, never on every poll or after a restart.
+8. **UI.** The Paths panel shows the PR's files under "From PR #N" (with "first 300 files"
+   when cut short), declared paths as before; overlap rows name the source. The cards'
+   `overlaps N` chip counts PR overlaps too. The panel now shows whenever either set exists.

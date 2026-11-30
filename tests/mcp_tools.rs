@@ -3207,10 +3207,88 @@ store_matrix!(claim_with_paths_reports_overlaps, |store: Arc<
         "{title}"
     );
     assert!(o["short_id"].as_str().unwrap().starts_with("axl-"));
+    // Declared by its holder, not from a PR.
+    assert_eq!(o["sources"], json!(["declared"]));
+    assert_eq!(o["pr"], json!(null));
     assert!(claimed["overlap_note"].as_str().unwrap().contains("thread"));
     a.cancel().await.unwrap();
     b.cancel().await.unwrap();
 });
+
+store_matrix!(
+    overlaps_with_a_pr_name_the_pr,
+    |store: Arc<dyn Store>| async move {
+        let server = start(store).await;
+        let a = server.agent("mac", "claude-code").await;
+        let b = server.agent("linux", "codex").await;
+        let shipped = ok(&a, "task_create", json!({"title": "Shipped", "body": ""})).await;
+        let shipped_id = shipped["id"].as_str().unwrap();
+        ok(&a, "task_claim", json!({"id": shipped_id})).await;
+        ok(
+            &a,
+            "task_update",
+            json!({"id": shipped_id, "pr": "https://github.com/reyemtech/axle/pull/7"}),
+        )
+        .await;
+        server
+            .store
+            .update_pr_snapshot(
+                &axle::store::PrSnapshot {
+                    repo: "reyemtech/axle".into(),
+                    number: 7,
+                    state: axle::domain::PrState::Open,
+                    title: "Change 7".into(),
+                    head_ref: "feat/x".into(),
+                    head_sha: "aa1".into(),
+                    base_ref: "main".into(),
+                    default_branch: Some("main".into()),
+                    merged_at: None,
+                    merge_commit_sha: None,
+                    mergeable: None,
+                },
+                server.clock.now(),
+            )
+            .await
+            .unwrap();
+        let id: axle::domain::TaskId = shipped_id.parse().unwrap();
+        let task = server.store.get_task(id).await.unwrap().unwrap();
+        let pr = server.store.task_pr(id).await.unwrap().unwrap();
+        let files = ["src/store/mod.rs".to_string()];
+        assert!(
+            server
+                .delivery
+                .apply_pr_files(&task, &pr, "aa1", &files, false)
+                .await
+                .unwrap()
+        );
+
+        let mine = ok(&b, "task_create", json!({"title": "Mine", "body": ""})).await;
+        let claimed = ok(
+            &b,
+            "task_claim",
+            json!({"id": mine["id"], "paths": ["src/store/**"]}),
+        )
+        .await;
+        let o = &claimed["overlaps"][0];
+        assert_eq!(o["task"], shipped_id, "{claimed}");
+        assert_eq!(o["sources"], json!(["pr"]));
+        assert_eq!(o["pr"], json!(7));
+        assert_eq!(o["yours"], json!(["src/store/**"]));
+        assert!(
+            o["paths"][0].as_str().unwrap().contains("src/store/mod.rs"),
+            "{o}"
+        );
+        assert!(
+            claimed["overlap_note"]
+                .as_str()
+                .unwrap()
+                .contains("open PR"),
+            "{claimed}"
+        );
+        a.cancel().await.unwrap();
+        b.cancel().await.unwrap();
+    }
+);
 
 store_matrix!(update_with_paths_replaces_the_set, |store: Arc<
     dyn Store,

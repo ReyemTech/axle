@@ -879,6 +879,14 @@ impl Store for PausingStore {
         self.inner.live_reservations(project, now).await
     }
 
+    async fn record_pr_paths(
+        &self,
+        w: &axle::store::PrPathsWrite,
+    ) -> StoreResult<Option<axle::store::PrPathsRecorded>> {
+        self.before("record_pr_paths").await;
+        self.inner.record_pr_paths(w).await
+    }
+
     async fn record_delegation(&self, d: &DelegationDispatch<'_>) -> StoreResult<Delegation> {
         self.before("record_delegation").await;
         self.inner.record_delegation(d).await
