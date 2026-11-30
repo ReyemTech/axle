@@ -27,6 +27,12 @@ pub const HINTS_MAX: usize = 10;
 /// The harness tools that dispatch a subagent (Claude Code's `Agent`, formerly `Task`).
 pub const AGENT_TOOLS: [&str; 2] = ["Agent", "Task"];
 
+/// The tool a Claude Code subagent ends its run with, handing its report back. Its
+/// PostToolUse (fired inside the subagent) finishes the delegation like SubagentStop: the
+/// harness may send no SubagentStop after it, and a stop that came earlier (the agent waited
+/// on background work, then resumed) must not leave the delegation open.
+pub const HANDBACK_TOOL: &str = "SubagentHandback";
+
 /// Which hook event a report is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -100,8 +106,9 @@ pub struct DelegationService;
 impl DelegationService {
     /// Records what one hook event says about the session's delegations (the heartbeat
     /// itself is the caller's): a compaction or resume marks open ones `lost`, an Agent tool
-    /// call records its dispatch and launch, and a subagent's own event bumps (or, on
-    /// SubagentStop, closes) its delegation.
+    /// call records its dispatch and launch, and a subagent's own event bumps its delegation
+    /// (SubagentStop and the PostToolUse of `SubagentHandback` close it, SubagentStart opens
+    /// a closed one again; SubagentStart carries no brief, so the task link stays).
     pub async fn record(
         store: &dyn Store,
         clock: &dyn Clock,
@@ -176,7 +183,10 @@ impl DelegationService {
                     harness_agent_id: &agent_id,
                     agent_type: agent_type.as_deref(),
                     tool: tool.as_deref(),
-                    finish: a.event == HookEvent::SubagentStop,
+                    start: a.event == HookEvent::SubagentStart,
+                    finish: a.event == HookEvent::SubagentStop
+                        || (a.event == HookEvent::PostToolUse
+                            && tool.as_deref() == Some(HANDBACK_TOOL)),
                     now,
                 })
                 .await?;

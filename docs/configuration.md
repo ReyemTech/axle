@@ -56,7 +56,7 @@ These are not configurable yet:
 |---|---|
 | Task lease | 15 minutes |
 | Heartbeat renewal stops after no tool call for (every `axl hook` event counts as one) | 2 hours |
-| A delegation reads as `quiet` after no activity for | 5 minutes (it shows in Needs you as stalled after the project's `work.stall_minutes`, a setting) |
+| A delegation reads as `quiet` after no activity for | 5 minutes (it shows in Needs you as stalled after the project's `work.stall_minutes`, a setting, unless its task is done or cancelled or its task's PR merged or closed) |
 | A delegation's brief | 64 KB |
 | Delegations listed per task in a resume block | 5 (open ones first) |
 | A session is stale after no heartbeat for | 90 seconds |

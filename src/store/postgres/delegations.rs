@@ -207,8 +207,10 @@ macro_rules! bump {
             "UPDATE delegations
                 SET last_activity_at = GREATEST(last_activity_at, $1),
                     last_tool = COALESCE($2, last_tool),
-                    status = CASE WHEN $3 THEN 'done' ELSE 'active' END,
-                    finished_at = CASE WHEN $3 AND finished_at IS NULL THEN $1 ELSE finished_at END,
+                    status = CASE WHEN $3 THEN 'done' WHEN $6 THEN 'active'
+                                  WHEN status = 'done' THEN 'done' ELSE 'active' END,
+                    finished_at = CASE WHEN $3 THEN COALESCE(finished_at, $1)
+                                       WHEN $6 THEN NULL ELSE finished_at END,
                     harness_agent_id = $4
               WHERE ",
             $where,
@@ -341,15 +343,17 @@ impl PostgresStore {
         &self,
         a: &DelegationActivity<'_>,
     ) -> StoreResult<Option<Delegation>> {
-        // The common case, one statement: the subagent's delegation is already known. No
+        // The common case, one statement: the subagent's delegation is already known (a done
+        // one only records the activity, unless this is a SubagentStart: a resume). No
         // project, agent or task id is stored, so neither MERGE_LOCK nor TASK_LOCK.
-        let known = bump!("session_id = $5 AND harness_agent_id = $4 AND status <> 'done'");
+        let known = bump!("session_id = $5 AND harness_agent_id = $4");
         let row = sqlx::query(known)
             .bind(a.now)
             .bind(a.tool)
             .bind(a.finish)
             .bind(a.harness_agent_id)
             .bind(a.session.as_uuid())
+            .bind(a.start)
             .fetch_optional(&self.pool)
             .await?;
         if let Some(row) = row {
@@ -366,6 +370,7 @@ impl PostgresStore {
             .bind(a.finish)
             .bind(a.harness_agent_id)
             .bind(a.session.as_uuid())
+            .bind(a.start)
             .fetch_optional(&mut *tx)
             .await?;
         if let Some(row) = row {
@@ -373,23 +378,11 @@ impl PostgresStore {
             tx.commit().await?;
             return Ok(Some(out));
         }
-        // A finished delegation already carries the id: nothing to attach.
-        let seen: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM delegations WHERE session_id = $1 AND harness_agent_id = $2 LIMIT 1",
-        )
-        .bind(a.session.as_uuid())
-        .bind(a.harness_agent_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if seen.is_some() {
-            tx.commit().await?;
-            return Ok(None);
-        }
         let attach = bump!(
             "id = (SELECT id FROM delegations
                     WHERE session_id = $5 AND harness_agent_id IS NULL
                       AND status IN ('active', 'lost')
-                      AND ($6::text IS NULL OR COALESCE(subagent_type, $7) = $6::text)
+                      AND ($7::text IS NULL OR COALESCE(subagent_type, $8) = $7::text)
                     ORDER BY created_at, id LIMIT 1 FOR UPDATE)"
         );
         let attached = sqlx::query(attach)
@@ -398,6 +391,7 @@ impl PostgresStore {
             .bind(a.finish)
             .bind(a.harness_agent_id)
             .bind(a.session.as_uuid())
+            .bind(a.start)
             .bind(a.agent_type)
             .bind(DEFAULT_SUBAGENT_TYPE)
             .fetch_optional(&mut *tx)
@@ -412,6 +406,7 @@ impl PostgresStore {
                     .bind(a.finish)
                     .bind(a.harness_agent_id)
                     .bind(a.session.as_uuid())
+                    .bind(a.start)
                     .fetch_optional(&self.pool)
                     .await?
                     .map(|r| delegation_from(&r, a.now))

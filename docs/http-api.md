@@ -302,7 +302,7 @@ curl -s -X POST http://127.0.0.1:7420/v1/activity \
 | `event` | `session_start`, `user_prompt_submit`, `pre_tool_use`, `post_tool_use`, `subagent_start`, `subagent_stop`, `stop`, `pre_compact` | The hook event. Any other word is a heartbeat only. |
 | `source` | string | SessionStart's source. `compact` or `resume` marks the session's open delegations `lost`. |
 | `tool_name`, `tool_use_id` | string | The tool, and the harness's id for this call (it pairs a dispatch's PreToolUse with its PostToolUse). |
-| `agent_id`, `agent_type` | string | Set when the event fired inside a subagent: bumps that subagent's delegation (SubagentStop closes it). |
+| `agent_id`, `agent_type` | string | Set when the event fired inside a subagent: bumps that subagent's delegation. `subagent_stop`, and `post_tool_use` with `tool_name: "SubagentHandback"`, close it; a later report only records the activity. `subagent_start` for a closed one opens it again (a resumed agent). |
 | `dispatch` | `{description, prompt, subagent_type, model, isolation}` | The `Agent`/`Task` tool's input. The prompt is kept up to 64 KB. |
 | `launch` | `{status, agent_id, output_file, worktree}` | The `Agent`/`Task` tool's response, on PostToolUse. `status: "completed"` (a foreground subagent) marks the delegation done. |
 

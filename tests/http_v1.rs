@@ -1619,6 +1619,41 @@ async fn activity_keeps_leases_and_records_delegations() {
     assert_eq!(d.status, DelegationStatus::Done);
     assert_eq!(d.last_tool.as_deref(), Some("Read"));
 
+    // Resumed with new work: SubagentStart opens it again; a late tool report keeps it open;
+    // the PostToolUse of its SubagentHandback closes it with no second SubagentStop.
+    let report = |body: Value| {
+        let (app, token) = (&app, &token);
+        async move {
+            let (status, _) = app.post(token, "/v1/activity", body).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+        }
+    };
+    report(
+        json!({"session_id": session, "event": "subagent_start", "agent_id": "ag-1",
+                  "agent_type": "general-purpose"}),
+    )
+    .await;
+    assert_eq!(list().await[0].status, DelegationStatus::Active);
+    report(
+        json!({"session_id": session, "event": "post_tool_use", "tool_name": "Bash",
+                  "agent_id": "ag-1"}),
+    )
+    .await;
+    assert_eq!(list().await[0].status, DelegationStatus::Active);
+    report(json!({"session_id": session, "event": "post_tool_use",
+                  "tool_name": "SubagentHandback", "agent_id": "ag-1"}))
+    .await;
+    let d = list().await.remove(0);
+    assert_eq!(d.status, DelegationStatus::Done);
+    assert_eq!(d.last_tool.as_deref(), Some("SubagentHandback"));
+    // A tool report landing after it changes nothing but the activity.
+    report(
+        json!({"session_id": session, "event": "post_tool_use", "tool_name": "Read",
+                  "agent_id": "ag-1"}),
+    )
+    .await;
+    assert_eq!(list().await[0].status, DelegationStatus::Done);
+
     // A brief over 64 KB is cut; another token cannot report for this session.
     let long = "x".repeat(70 * 1024);
     let (status, _) = app

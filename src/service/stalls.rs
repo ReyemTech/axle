@@ -2,18 +2,20 @@
 //! delegation or a claimed task with no activity for its project's `work.stall_minutes`.
 //! Computed on each read of Needs you, never stored; only the human's dismissals are.
 //!
-//! - A delegation's activity is its `last_activity_at`.
+//! - A delegation's activity is its `last_activity_at`. A delegation whose linked task is
+//!   `done` or `cancelled`, or whose task's PR is merged or closed, is finished work, not a
+//!   stall, whatever its stored status.
 //! - A claimed task's is the latest of its owner session's last tool call (an MCP call or a
 //!   hook event), its last event and its last thread post.
 //!
 //! A dismissed stall stays hidden until its target has activity after the dismissal.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use time::{Duration, OffsetDateTime};
 
 use crate::domain::{
-    Actor, Address, DelegationId, Importance, ProjectId, Task, TaskId, TaskStatus,
+    Actor, Address, DelegationId, Importance, PrState, ProjectId, Task, TaskId, TaskStatus,
 };
 use crate::service::messages::{MessageError, MessageService, NewMessage};
 use crate::service::settings::AllEffective;
@@ -56,8 +58,21 @@ pub async fn stalls(
     let limit = |project: Option<ProjectId>| all.get(project).stall_minutes();
     let mut out = Vec::new();
     let mut tasks: HashMap<TaskId, Option<Task>> = HashMap::new();
+    let open = store.open_delegations(now).await?;
+    let linked: Vec<TaskId> = open.iter().filter_map(|d| d.task_id).collect();
+    let pr_closed: HashSet<TaskId> = if linked.is_empty() {
+        HashSet::new()
+    } else {
+        store
+            .task_prs(&linked)
+            .await?
+            .into_iter()
+            .filter(|p| matches!(p.state, PrState::Merged | PrState::Closed))
+            .map(|p| p.task_id)
+            .collect()
+    };
 
-    for d in store.open_delegations(now).await? {
+    for d in open {
         let task = match d.task_id {
             Some(t) => match tasks.get(&t) {
                 Some(found) => found.clone(),
@@ -69,6 +84,13 @@ pub async fn stalls(
             },
             None => None,
         };
+        let finished = task
+            .as_ref()
+            .is_some_and(|t| matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled))
+            || d.task_id.is_some_and(|t| pr_closed.contains(&t));
+        if finished {
+            continue;
+        }
         let project = d.project_id.or(task.as_ref().map(|t| t.project_id));
         let minutes = limit(project);
         let since = d.last_activity_at;

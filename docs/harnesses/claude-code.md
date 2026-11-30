@@ -140,7 +140,7 @@ hook timeout; `session-end`, which only reports usage within 1 second, gets 3 se
 | `notification` | Registered for `idle_prompt` only (Claude Code is waiting for input): reports the session `idle` and prints nothing. |
 | `session-end` | Reports the last [token usage](#token-usage) only, within 1 second. Prints nothing on stdout. Register it with `"timeout": 3`. |
 | `pre-tool-use` | Registered for the `Agent` (formerly `Task`) tool only: records the subagent's dispatch (description, brief, type, model, isolation). Prints nothing and never blocks the call. |
-| `subagent-start` | Links the starting subagent (`agent_id`) to its dispatch. Prints nothing. |
+| `subagent-start` | Links the starting subagent (`agent_id`) to its dispatch, or opens its finished delegation again when the agent is resumed with new work. Prints nothing. |
 | `subagent-stop` | Marks the subagent's delegation done. Prints nothing. |
 
 The hooks also report the session's turn state to the server (`POST /v1/turn`), which is
@@ -158,8 +158,11 @@ leases keep renewing while it works with Bash and Edit and calls no Axle tool. I
 records the session's subagents as **delegations**: the dispatch (`pre-tool-use`), its
 launch (`post-tool-use` on the Agent tool: the subagent's id and, in the background, its
 output file; a foreground subagent that already finished is done), each tool call inside
-the subagent (its last activity and tool), and `subagent-stop`. A delegation with no
-activity for 5 minutes reads as `quiet`. A `session-start` after a compaction or resume
+the subagent (its last activity and tool), and `subagent-stop`. `subagent-stop` and the
+`post-tool-use` of the subagent's `SubagentHandback` mark it done; a tool report after that
+leaves it done, and only a `subagent-start` (a resume) opens it again. A task that becomes
+done or cancelled closes its delegations. A delegation with no activity for 5 minutes reads
+as `quiet`. A `session-start` after a compaction or resume
 marks the open ones `lost` until their subagent acts again. A dispatch whose brief names a
 task the agent owns (its id or `axl-` short id) is linked to it; otherwise to the session's
 only claimed task, if it has exactly one.

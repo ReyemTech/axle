@@ -52,6 +52,7 @@ async fn the_task_page_lists_delegations_with_status_words() {
             harness_agent_id: "c-done",
             agent_type: None,
             tool: None,
+            start: false,
             finish: true,
             now: app.clock.now(),
         })

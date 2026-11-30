@@ -187,8 +187,10 @@ macro_rules! bump {
             "UPDATE delegations
                 SET last_activity_at = MAX(last_activity_at, ?1),
                     last_tool = COALESCE(?2, last_tool),
-                    status = CASE WHEN ?3 THEN 'done' ELSE 'active' END,
-                    finished_at = CASE WHEN ?3 AND finished_at IS NULL THEN ?1 ELSE finished_at END,
+                    status = CASE WHEN ?3 THEN 'done' WHEN ?6 THEN 'active'
+                                  WHEN status = 'done' THEN 'done' ELSE 'active' END,
+                    finished_at = CASE WHEN ?3 THEN COALESCE(finished_at, ?1)
+                                       WHEN ?6 THEN NULL ELSE finished_at END,
                     harness_agent_id = ?4
               WHERE ",
             $where,
@@ -304,22 +306,24 @@ impl SqliteStore {
         &self,
         a: &DelegationActivity<'_>,
     ) -> StoreResult<Option<Delegation>> {
-        // The common case, one statement: the subagent's delegation is already known.
+        // The common case, one statement: the subagent's delegation is already known. A done
+        // one only records the activity, unless this is a SubagentStart (a resume).
         let now = ts::enc(a.now);
-        let known = bump!("session_id = ?5 AND harness_agent_id = ?4 AND status <> 'done'");
+        let known = bump!("session_id = ?5 AND harness_agent_id = ?4");
         let row = sqlx::query(known)
             .bind(&now)
             .bind(a.tool)
             .bind(a.finish)
             .bind(a.harness_agent_id)
             .bind(a.session.to_string())
+            .bind(a.start)
             .fetch_optional(&self.pool)
             .await?;
         if let Some(row) = row {
             return delegation_from(&row, a.now).map(Some);
         }
-        // Not known yet: attach it to the session's oldest open dispatch of its type that has
-        // no subagent id, unless a finished delegation already carries the id. Under the
+        // Not known yet (whatever its status, a row carrying the id is known): attach it to
+        // the session's oldest open dispatch of its type that has no subagent id. Under the
         // write lock, so a concurrent report for the same subagent has either attached it
         // (and this one bumps it) or waits; the unique index backs that up.
         let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
@@ -329,6 +333,7 @@ impl SqliteStore {
             .bind(a.finish)
             .bind(a.harness_agent_id)
             .bind(a.session.to_string())
+            .bind(a.start)
             .fetch_optional(&mut *tx)
             .await?;
         if let Some(row) = row {
@@ -336,21 +341,11 @@ impl SqliteStore {
             tx.commit().await?;
             return Ok(Some(out));
         }
-        let seen: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM delegations WHERE session_id = ? AND harness_agent_id = ? LIMIT 1",
-        )
-        .bind(a.session.to_string())
-        .bind(a.harness_agent_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if seen.is_some() {
-            return Ok(None);
-        }
         let attach = bump!(
             "id = (SELECT id FROM delegations
                     WHERE session_id = ?5 AND harness_agent_id IS NULL
                       AND status IN ('active', 'lost')
-                      AND (?6 IS NULL OR COALESCE(subagent_type, ?7) = ?6)
+                      AND (?7 IS NULL OR COALESCE(subagent_type, ?8) = ?7)
                     ORDER BY created_at, id LIMIT 1)"
         );
         let attached = sqlx::query(attach)
@@ -359,6 +354,7 @@ impl SqliteStore {
             .bind(a.finish)
             .bind(a.harness_agent_id)
             .bind(a.session.to_string())
+            .bind(a.start)
             .bind(a.agent_type)
             .bind(DEFAULT_SUBAGENT_TYPE)
             .fetch_optional(&mut *tx)
@@ -374,6 +370,7 @@ impl SqliteStore {
                     .bind(a.finish)
                     .bind(a.harness_agent_id)
                     .bind(a.session.to_string())
+                    .bind(a.start)
                     .fetch_optional(&self.pool)
                     .await?
                     .map(|r| delegation_from(&r, a.now))
