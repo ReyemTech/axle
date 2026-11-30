@@ -90,7 +90,9 @@ pub async fn opencode_wakes(bridge: Bridge, env: Env) {
     let mut tick = tokio::time::interval(CHAT_SCAN);
     loop {
         tick.tick().await;
-        let mapped: Vec<_> = chats.lock().expect("chats lock").keys().copied().collect();
+        // Only chats seen within the native idle window keep a worker (poll, turn reports
+        // and wake stream); an idle chat's worker stops, its mapping stays.
+        let mapped = bridge.active_chat_sessions();
         running.retain(|session, task| {
             let keep = mapped.contains(session);
             if !keep {

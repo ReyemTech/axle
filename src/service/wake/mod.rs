@@ -703,8 +703,13 @@ impl WakeService {
         let Some(s) = self.store.get_session(session).await? else {
             return Ok(None);
         };
-        let steerable = s.wake_channel == WakeChannel::CodexAppServer
-            && s.turn_state == TurnState::Busy
+        // Channels that can add input to a running turn: Codex's `turn/steer` and
+        // OpenCode's `delivery: "steer"`. `steer_ok` above still limits it to human mail
+        // and review or CI on the owned task.
+        let steerable = matches!(
+            s.wake_channel,
+            WakeChannel::CodexAppServer | WakeChannel::OpencodeApi
+        ) && s.turn_state == TurnState::Busy
             && s.last_heartbeat_at >= now - self.presence_stale;
         if !steerable || self.over_caps(session, Some(task.id), now).await? {
             return Ok(None);

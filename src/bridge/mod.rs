@@ -337,7 +337,35 @@ pub fn due_natives(
     (due, gone)
 }
 
+/// The mapped chat sessions seen within `idle`: the ones that keep a wake worker. A chat
+/// idle longer loses its worker (as it loses its heartbeat) but keeps its mapping, so its
+/// next request brings both back.
+pub fn active_chats(
+    chats: &HashMap<SessionId, String>,
+    seen: &HashMap<SessionId, NativeSeen>,
+    now: Instant,
+    idle: Duration,
+) -> Vec<SessionId> {
+    let mut active: Vec<_> = chats
+        .keys()
+        .filter(|id| {
+            seen.get(id)
+                .is_some_and(|s| now.saturating_duration_since(s.last_seen) < idle)
+        })
+        .copied()
+        .collect();
+    active.sort();
+    active
+}
+
 impl Bridge {
+    /// `active_chats` now.
+    pub fn active_chat_sessions(&self) -> Vec<SessionId> {
+        let chats = self.inner.chats.lock().expect("chats lock").clone();
+        let seen = self.inner.native_seen.lock().expect("seen lock");
+        active_chats(&chats, &seen, Instant::now(), self.inner.config.native_idle)
+    }
+
     pub fn new(config: Config) -> Self {
         let harness_pid = std::os::unix::process::parent_id();
         let turn_file = config
@@ -1200,5 +1228,31 @@ mod tests {
         let mut want = vec![(fresh, true), (new, false)];
         want.sort();
         assert_eq!(due_natives(&seen, now, NATIVE_IDLE), (want, vec![idle]));
+    }
+
+    #[test]
+    fn idle_chat_loses_its_wake_worker_but_keeps_its_mapping() {
+        let now = Instant::now();
+        let (fresh, idle, unseen) = (SessionId::new(), SessionId::new(), SessionId::new());
+        let chats = HashMap::from([
+            (fresh, "ses_fresh".to_string()),
+            (idle, "ses_idle".to_string()),
+            (unseen, "ses_unseen".to_string()),
+        ]);
+        let seen_at = |ago| NativeSeen {
+            last_seen: now - ago,
+            registered: true,
+        };
+        let mut seen = HashMap::from([
+            (fresh, seen_at(Duration::from_secs(60))),
+            (idle, seen_at(NATIVE_IDLE)),
+        ]);
+        assert_eq!(active_chats(&chats, &seen, now, NATIVE_IDLE), [fresh]);
+        // The chat calls again: same mapping, worker back.
+        seen.insert(idle, seen_at(Duration::ZERO));
+        let mut want = vec![fresh, idle];
+        want.sort();
+        assert_eq!(active_chats(&chats, &seen, now, NATIVE_IDLE), want);
+        assert_eq!(chats.len(), 3, "nothing is unmapped");
     }
 }
