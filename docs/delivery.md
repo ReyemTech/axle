@@ -1,8 +1,9 @@
 # Delivery stages
 
 A task is not finished when its agent says so. The pull request still has to merge, and
-perhaps ship. Delivery stages let Axle keep such a task visible, in its own board column,
-until the work lands where you care about. Stages are off by default; a project without them
+perhaps ship. Delivery stages let Axle keep such a task visible on the board (in the
+**Shipping** column, tagged with what it waits on, or in one column per stage; see
+[the board](web-ui.md#board)) until the work lands where you care about. Stages are off by default; a project without them
 behaves exactly as before.
 
 - [Stages](#stages)

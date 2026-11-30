@@ -166,6 +166,8 @@ impl KeySpec {
 pub const PAGES: &[&str] = &["board", "needs-you", "inbox", "tasks"];
 pub const LAYOUTS: &[&str] = &["full", "compact"];
 pub const THEMES: &[&str] = &["light", "dark", "system"];
+/// `ui.board_delivery_layout`: one Shipping column, or one column per delivery stage.
+pub const DELIVERY_LAYOUTS: &[&str] = &["single", "stages"];
 pub const USAGE_SHOW: &[&str] = &["tokens", "cost", "both"];
 /// The currencies costs can be shown in. The price table is in US dollars and the server
 /// has no exchange rates, so this is only USD until it does.
@@ -180,7 +182,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 14] = [
+pub static KEYS: [KeySpec; 15] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -209,6 +211,16 @@ pub static KEYS: [KeySpec; 14] = [
         per_project: true,
         enforced: true,
         default: || json!(12),
+    },
+    KeySpec {
+        key: "ui.board_delivery_layout",
+        label: "Board delivery layout",
+        help: "Work in delivery on the board: one Shipping column between Review and Done, each \
+               card tagged with what it waits on, or one column per delivery stage.",
+        kind: Kind::Choice(DELIVERY_LAYOUTS),
+        per_project: true,
+        enforced: true,
+        default: || json!("single"),
     },
     KeySpec {
         key: "ui.usage_display",
@@ -583,6 +595,12 @@ impl Effective {
         self.value("ui.board_column_cap").as_u64().unwrap_or(12) as usize
     }
 
+    /// `ui.board_delivery_layout` is `stages`: one board column per delivery stage instead of
+    /// the single Shipping column.
+    pub fn board_stage_columns(&self) -> bool {
+        self.value("ui.board_delivery_layout").as_str() == Some("stages")
+    }
+
     /// `ui.theme`: `light`, `dark` or `system`.
     pub fn theme(&self) -> &'static str {
         let v = self.value("ui.theme");
@@ -750,7 +768,7 @@ mod tests {
         let mut keys: Vec<_> = KEYS.iter().map(|s| s.key).collect();
         keys.sort_unstable();
         keys.dedup();
-        assert_eq!(keys.len(), 14);
+        assert_eq!(keys.len(), 15);
     }
 
     #[test]
@@ -793,6 +811,32 @@ mod tests {
             Err(SettingError::UserOnly("ui.theme"))
         );
         assert!(check(project, "ui.board_column_cap", &json!(20)).is_ok());
+    }
+
+    #[test]
+    fn board_delivery_layout_is_single_or_stages_per_project() {
+        let user = SettingScope::User;
+        let key = "ui.board_delivery_layout";
+        assert!(!Effective::defaults().board_stage_columns());
+        assert_eq!(
+            Effective::defaults().get(key).unwrap().value,
+            json!("single")
+        );
+        for bad in [json!("columns"), json!(""), json!(true), json!(["stages"])] {
+            assert!(check(user, key, &bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            check(user, key, &json!("stages")).unwrap().1,
+            json!("stages")
+        );
+        let project = SettingScope::Project(ProjectId::new());
+        assert!(check(project, key, &json!("single")).is_ok());
+        let e = Effective::resolve(
+            &[row(key, json!("stages"))],
+            Some(&[row(key, json!("single"))]),
+        );
+        assert!(!e.board_stage_columns(), "the project wins");
+        assert!(Effective::resolve(&[row(key, json!("stages"))], None).board_stage_columns());
     }
 
     #[test]
@@ -847,7 +891,7 @@ mod tests {
         assert_eq!(Effective::resolve(&user, None).board_column_cap(), 20);
         assert_eq!(Effective::defaults().board_column_cap(), 12);
         assert_eq!(e.to_json()["ui.board_column_cap"]["source"], "project");
-        assert_eq!(e.to_json().as_object().unwrap().len(), 14);
+        assert_eq!(e.to_json().as_object().unwrap().len(), 15);
     }
 
     #[test]

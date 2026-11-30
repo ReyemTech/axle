@@ -207,6 +207,8 @@ fn label_of(value: &str) -> String {
         "cost" => "Cost only".into(),
         "tokens" => "Tokens only".into(),
         "system" => "Follow the system".into(),
+        "single" => "One Shipping column".into(),
+        "stages" => "A column per stage".into(),
         "P1" | "P2" | "P3" | "USD" => value.into(),
         v => {
             let mut c = v.chars();

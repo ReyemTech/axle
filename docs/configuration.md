@@ -34,7 +34,8 @@ Invalid values stop the server at start with a message naming the variable, for 
 ### Settings in the database
 
 Preferences that the owner changes while the server runs live in the database, not in the
-environment: the board's column cap, the default view, the theme, review and wake-up rules
+environment: the board's column cap and delivery layout (one Shipping column or a column
+per stage), the default view, the theme, review and wake-up rules
 and more. Change them on the web UI's [Settings page](web-ui.md#settings); they take effect on
 the next request, with no restart, and agents read them with
 [`settings_get`](mcp-tools.md#settings_get). The Done column's auto-ack is the

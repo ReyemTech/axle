@@ -714,7 +714,7 @@ body.bare { display: grid; min-height: 100vh; align-content: center; }
 }
 .row-lease { font-size: 11.5px; }
 .row-lease .lease-left { font: 600 11.5px var(--mono); color: var(--text); }
-.chip, .row-lease:is([data-lease-state="low"], [data-lease-state="expired"]) {
+.chip, .key-tag, .row-lease:is([data-lease-state="low"], [data-lease-state="expired"]) {
   padding: 0 5px;
   border: 1px solid var(--warn);
   border-radius: 3px;
@@ -1244,6 +1244,13 @@ label.check:has(input:disabled) { color: var(--muted); cursor: default; }
 .chip[data-chip="ci-danger"] { border-color: var(--danger); background: var(--danger-soft); color: var(--danger); }
 .chip[data-chip="ci-ok"] { border-color: var(--ok); background: transparent; color: var(--ok); }
 .chip:is([data-chip="ci-quiet"], [data-chip="merged"]) { border-color: var(--rule); background: transparent; color: var(--muted); }
+/* Shipping tags: what a delivering card waits on, always in words. Waiting on you is the warn
+   chip; the rest are quiet outlines. A card's live re-render always carries its tag, so it
+   shows only inside the Shipping column (the stage columns say the stage in their head). */
+:is(.chip, .key-tag):is([data-chip="ship-working"], [data-chip="ship-release"], [data-chip="ship-deploy"], [data-chip="ship-deployed"], [data-chip="ship-shipping"]) { border-color: var(--rule-strong); background: transparent; color: var(--muted); }
+.ship-tag { display: none; }
+.column[data-shipping] .ship-tag { display: revert; }
+.column[data-shipping] .waiting-for { display: none; }
 a.chip { text-decoration: none; }
 a.chip:hover { text-decoration: underline; }
 .source-banner {
