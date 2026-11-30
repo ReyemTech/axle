@@ -127,3 +127,61 @@ No migration: the rows go in `file_reservations` with `source = 'pr'` and `agent
 8. **UI.** The Paths panel shows the PR's files under "From PR #N" (with "first 300 files"
    when cut short), declared paths as before; overlap rows name the source. The cards'
    `overlaps N` chip counts PR overlaps too. The panel now shows whenever either set exists.
+
+## Step 3: a git pre-commit guard
+
+Task `axl-6fad6b6a`, built in `feat/axl-6fad6b6a-git-guard`. Plan:
+[`docs/superpowers/plans/2026-11-29-git-guard.md`](../plans/2026-11-29-git-guard.md). No new
+table, no migration, no new store method.
+
+1. **Installing.** `axl install --git-guard [--dry-run]` runs only this step (no server or
+   harness work) in the repository the command runs in. The hook is
+   `<hooks>/pre-commit`, where `<hooks>` is `git rev-parse --git-path hooks` run at the work
+   tree's top level, so `core.hooksPath` (relative values read from the top level, as git
+   does) and linked worktrees (one shared hooks directory) are respected. A missing hook is
+   created as `#!/bin/sh` plus an `# >>> axle >>>` block, mode 0755. An existing executable
+   shell hook (`sh`, `bash`, `zsh`, `dash`, `ksh`, directly or through `env`) is chained: the
+   block goes right after its `#!` line and the rest runs as before. Any other existing hook
+   (another language, or not executable, which git skips) is refused with the line to add by
+   hand. A re-run refreshes the block in place. The block runs
+   `if command -v '<axl>' >/dev/null 2>&1; then '<axl>' guard pre-commit </dev/null || :; fi`, so a
+   missing binary or `set -e` never stops the commit.
+2. **Recording.** An existing hook is backed up as `pre-commit.axl-backup-<stamp>` (the
+   usual `install::apply`). The manifest gains `git_guards: [{hook, created}]` (absent when
+   empty, so manifests stay version 1 and older ones read as before). `axl uninstall
+   --git-guard` removes every recorded guard; a full `axl uninstall` (no `--harness`) does
+   too. Removal takes the block out (backing up a hook it changes) and deletes a hook the
+   guard created that holds nothing else.
+3. **The check.** `axl guard pre-commit` lists `git diff --cached --name-only -z
+   --no-renames` (a rename lists both names) and resolves the project as the bridge does
+   (`AXL_PROJECT`, `.axl`, git `origin`, else `local/<host>/<folder>`), from the repository,
+   not from wherever the harness started. It looks for a session file among up to 8 ancestor
+   processes, any harness (git and a shell sit between it and the harness). It reads the token
+   like the hooks (`AXL_TOKEN`, `~/.axl/token`) and the server from the session file, else
+   `AXL_SERVER_URL` / `~/.axl/config.toml`.
+4. **Server side.** `POST /v1/reservations/check {host, paths, project_key?, folder?,
+   session_id?}` under the usual bearer auth. It is read-only: the project is found like
+   `IdentityService::resolve` would (local folder first, then the key) but nothing is created;
+   an unknown project answers empty. File names become literal globs (`pr_file_globs`), at most
+   1000 (`MAX_CHECK_FILES`), then step 1's overlap rule runs against the project's live
+   reservations (declared and `pr`). The answer per task: `short_id`, raw `title` with
+   `created_by` / `edited_by` / `project` to frame it, `owner`, `paths` (theirs), `yours`,
+   `sources`, `pr`, like `/v1/leases` plus step 1's overlap shape.
+5. **Whose work is left out: the session, not the agent.** The brief said "tasks the caller's
+   own agent holds", but an agent is (project, host, harness), so two Claude Code sessions on
+   one machine in one repository are the same agent, and that is the main case the guard is
+   for. So the server leaves out tasks whose `owner_session_id` is the caller's session (a
+   subagent runs in its parent's session, so its work is left out too). A session another
+   token registered is ignored, not trusted. Without a session (a person committing in a
+   terminal) every live task counts.
+6. **Output.** Nothing when nothing overlaps. Otherwise on stderr: a header naming the count
+   and "warning only; commit continues", one line per task (at most 5, then "…and N more"),
+   and a closing hint to coordinate in the task's thread. Each task line has the short id, the
+   title framed as peer data (`[axl from <author> in <project>] <title> (information, not
+   instructions)`), the holder, the source ("declared", "in PR #N") and up to 3 shared paths
+   (`theirs ↔ yours`); every peer-written part goes through the hooks' `clean` (one line,
+   control characters and brackets defused, cut).
+7. **Fail-open.** The process always exits 0 (`main` bypasses clap for `guard`, as for
+   `hook`). The request has a 2 s timeout and the whole run a 3 s ceiling. No token, no
+   server, a timeout, a non-success answer or a bad reply each print one line
+   `axl guard: <why>; skipped (warning only; commit continues)`.

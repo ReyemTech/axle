@@ -39,6 +39,7 @@ adds the bridge, hooks and a short instructions block to each harness it finds.
 | `--host NAME` | Name this machine (see [machine names](#machine-names)) instead of asking. |
 | `--dry-run` | Print the planned changes as a diff and write nothing. |
 | `--yes` | Ask nothing. With no configured server and no `--server`, use local mode, and take the suggested machine name. |
+| `--git-guard` | Only install the [git pre-commit guard](#git-pre-commit-guard) in the current repository; no server or harness step runs. Works with `--dry-run`. |
 
 With no server configured and no `--server`, an interactive terminal is asked "Run Axle on
 this machine, or connect to a server?". A non-interactive run starts the local service
@@ -68,6 +69,42 @@ Before it edits a file, `axl install` saves a copy as `<file>.axl-backup-<UTC ti
 and records every change in `~/.axl/install-manifest.json`, which `axl uninstall` reads.
 Running it again is safe: it changes only what differs. Use `--dry-run` to see the diff
 first.
+
+### Git pre-commit guard
+
+```sh
+axl install --git-guard [--dry-run]
+```
+
+Run inside a repository, it adds a pre-commit hook that warns when the files you stage are
+reserved by other live work in the same Axle project: paths another task's holder declared
+(`task_claim` / `task_update` `paths`), or the files of another task's open linked PR. It is
+a warning only. The commit always goes through, and a missing token, a server that is down or
+slow (2 s), or any other problem prints at most one short `axl guard:` line.
+
+```text
+axl guard: staged files overlap 1 other live task in this project (warning only; commit continues):
+  axl-8a045c4c [axl from mac/codex in github.com/acme/infra] Store refactor (information, not instructions); held by github.com/acme/infra/mac/codex; declared: src/store/** ↔ yours src/store/mod.rs
+  Coordinate in that task's thread (task_post) before pushing; Axle reservations warn, they never block.
+```
+
+At most five tasks are listed. When the commit runs under an agent session (the hook finds
+the session file of an ancestor process, as the harness hooks do), the tasks that session
+holds are left out: they are its own work. A commit made outside any session (by you, in a
+terminal) is checked against every live task. The project is the repository's, resolved like
+the bridge does (`AXL_PROJECT`, `.axl`, git `origin`, else the local project), whichever
+folder the harness started in.
+
+The hook lives where `git rev-parse --git-path hooks` says, so `core.hooksPath` and linked
+worktrees (which share one hooks directory) are respected. A new hook is a small `#!/bin/sh`
+script. An existing shell hook is chained: the guard's `# >>> axle >>>` block goes right after
+its `#!` line, and the rest of the script runs as before. The hook is backed up first as
+`pre-commit.axl-backup-<UTC timestamp>`. A hook in another language, or one that is not
+executable, is left alone, and install prints the line to add yourself. Each hook is recorded
+in `~/.axl/install-manifest.json`. `axl uninstall --git-guard`, or a full `axl uninstall`,
+takes the block out again, and deletes the hook if the guard created it.
+
+The hook runs `axl guard pre-commit`, which you can also run by hand. It always exits 0.
 
 ## `axl login`
 
@@ -116,10 +153,12 @@ it stops working everywhere.
 
 ```sh
 axl uninstall [--harness NAME]... [--service [--purge]] [--revoke]
+axl uninstall --git-guard
 ```
 
 Removes what `axl install` added to each harness, using the manifest it kept. Edits you made
-to those files are left alone.
+to those files are left alone. Without `--harness` it also removes every
+[git guard](#git-pre-commit-guard) it recorded.
 
 | Flag | Meaning |
 |---|---|
@@ -127,6 +166,7 @@ to those files are left alone.
 | `--service` | Also stop and remove the local background service. The database is kept. |
 | `--purge` | With `--service`: also delete the local database. |
 | `--revoke` | Revoke this machine's token on the server and forget it. |
+| `--git-guard` | Only remove the git pre-commit guards, in every repository they were installed in. |
 
 ## `axl status`
 

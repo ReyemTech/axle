@@ -59,6 +59,14 @@ pub async fn uninstall(env: &mut InstallEnv<'_>, args: UninstallArgs) -> Result<
         }
     }
 
+    // Git guards belong to no harness: a full uninstall removes them too.
+    if args.harness.is_empty()
+        && !manifest.git_guards.is_empty()
+        && let Err(e) = super::git_guard::uninstall_git_guards(&env.home, env.now, env.out)
+    {
+        problems.push(e.to_string());
+    }
+
     // Before the service goes: a local server must still be up to revoke its own token.
     if args.revoke
         && let Err(e) = logout(&env.home, true, env.out).await

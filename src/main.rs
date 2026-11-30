@@ -48,6 +48,13 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// The git pre-commit guard `axl install --git-guard` installs: warns when staged files
+    /// are reserved by other live work in the project. Always exits 0 (never blocks a commit)
+    Guard {
+        /// pre-commit (anything else is ignored)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Connect this machine to an Axle server: with a one-time code, or by approving in the
     /// browser
     Login {
@@ -103,6 +110,13 @@ enum Command {
         /// Name this machine (the host part of its agents' labels) instead of asking
         #[arg(long, value_name = "NAME")]
         host: Option<String>,
+        /// Only install the git pre-commit guard in the current repository (it warns when
+        /// staged files are reserved by other live work; it never blocks a commit)
+        #[arg(
+            long,
+            conflicts_with_all = ["server", "code", "local", "port", "harness", "force", "host"]
+        )]
+        git_guard: bool,
     },
     /// Undo `axl install`: remove what it added to each harness (optionally also the local
     /// service and this machine's token)
@@ -119,6 +133,10 @@ enum Command {
         /// Revoke this machine's token on the server and forget it
         #[arg(long)]
         revoke: bool,
+        /// Only remove the git pre-commit guards `axl install --git-guard` installed (a full
+        /// uninstall removes them too)
+        #[arg(long, conflicts_with_all = ["harness", "service", "purge", "revoke"])]
+        git_guard: bool,
     },
     /// Forget this machine's token (optionally revoking it on the server)
     Logout {
@@ -297,6 +315,20 @@ async fn main() -> ExitCode {
         }
         std::process::exit(0);
     }
+    // The git guard runs inside `git commit`: like a hook, it never exits non-zero.
+    if std::env::args().nth(1).as_deref() == Some("guard") {
+        std::panic::set_hook(Box::new(|_| {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
+                "axl guard: internal error; commit continues"
+            );
+        }));
+        if std::env::args().nth(2).as_deref() == Some("pre-commit") {
+            guard_pre_commit().await;
+        }
+        std::process::exit(0);
+    }
     let result = match Cli::parse().command {
         Command::Bridge { harness } => {
             axle::bridge::run(&harness, stop_signal()).await;
@@ -304,7 +336,9 @@ async fn main() -> ExitCode {
             // shutdown after a signal. The bridge fails open, so this is always success.
             std::process::exit(0);
         }
-        Command::Hook { .. } => unreachable!("handled before argument parsing"),
+        Command::Hook { .. } | Command::Guard { .. } => {
+            unreachable!("handled before argument parsing")
+        }
         Command::Serve {
             bind,
             trusted_header,
@@ -338,7 +372,11 @@ async fn main() -> ExitCode {
             force,
             port,
             host,
+            git_guard,
         } => {
+            if git_guard {
+                return install_git_guard(dry_run);
+            }
             return install(axle::cli::InstallArgs {
                 server,
                 code,
@@ -357,7 +395,11 @@ async fn main() -> ExitCode {
             service,
             purge,
             revoke,
+            git_guard,
         } => {
+            if git_guard {
+                return uninstall_git_guard();
+            }
             return uninstall(axle::cli::UninstallArgs {
                 harness,
                 service,
@@ -406,6 +448,34 @@ async fn main() -> ExitCode {
 }
 
 /// Never fails: every problem is at most one stderr line, and stdout stays empty.
+/// `axl guard pre-commit`: the warning on stderr, under a hard ceiling; always exit 0.
+async fn guard_pre_commit() {
+    use std::io::Write;
+    let work = async {
+        let cwd = std::env::current_dir().ok()?;
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let env = axle::bridge::project::Env::from_process();
+        Some(axle::hook::guard::pre_commit(&cwd, home.as_deref(), &env).await)
+    };
+    let lines =
+        match tokio::time::timeout(axle::hook::guard::GUARD_CEILING, tokio::spawn(work)).await {
+            Ok(Ok(Some(lines))) => lines,
+            Ok(Ok(None)) => vec![format!(
+                "axl guard: no working directory; skipped ({})",
+                axle::hook::guard::TAIL
+            )],
+            Ok(Err(_)) => Vec::new(), // the panic hook already wrote the one line
+            Err(_) => vec![format!(
+                "axl guard: timed out; skipped ({})",
+                axle::hook::guard::TAIL
+            )],
+        };
+    let mut err = std::io::stderr().lock();
+    for l in lines {
+        let _ = writeln!(err, "{l}");
+    }
+}
+
 async fn hook(event: axle::hook::Event, harness: axle::hook::Harness) {
     use std::io::{Read, Write};
     let work = async move {
@@ -588,6 +658,50 @@ async fn host(command: HostCommand) -> CliResult {
             axle::cli::host::rename(&mut env, axle::cli::host::RenameArgs { name, no_browser })
                 .await?;
             Ok(())
+        }
+    }
+}
+
+/// `axl install --git-guard`: the pre-commit guard for the current repository only.
+fn install_git_guard(dry_run: bool) -> ExitCode {
+    let run = || -> Result<(), Box<dyn std::error::Error>> {
+        let home = home_dir()?;
+        let exe = std::env::current_exe()?;
+        let axl = axle::install::axl_path(&exe, std::env::var_os("PATH").as_deref());
+        axle::cli::git_guard::install_git_guard(
+            &home,
+            &std::env::current_dir()?,
+            &axl,
+            dry_run,
+            time::OffsetDateTime::now_utc(),
+            &mut std::io::stdout(),
+        )?;
+        Ok(())
+    };
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("axl: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `axl uninstall --git-guard`: removes every recorded guard and nothing else.
+fn uninstall_git_guard() -> ExitCode {
+    let run = || -> Result<(), Box<dyn std::error::Error>> {
+        axle::cli::git_guard::uninstall_git_guards(
+            &home_dir()?,
+            time::OffsetDateTime::now_utc(),
+            &mut std::io::stdout(),
+        )?;
+        Ok(())
+    };
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("axl: {e}");
+            ExitCode::FAILURE
         }
     }
 }

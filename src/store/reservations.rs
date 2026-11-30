@@ -463,11 +463,23 @@ pub fn overlaps_with(
     mine: &[String],
     live: &[LiveReservation],
 ) -> Vec<Overlap> {
+    overlaps_except(project, mine, live, |t| t.id == task)
+}
+
+/// The live tasks in `project` whose reservations overlap `mine`, leaving out every task
+/// `skip` picks, in `live`'s order (one entry per task, whatever the sources). The git guard
+/// skips the tasks the committing session holds.
+pub fn overlaps_except(
+    project: ProjectId,
+    mine: &[String],
+    live: &[LiveReservation],
+    skip: impl Fn(&Task) -> bool,
+) -> Vec<Overlap> {
     let compiled: Vec<(&String, Compiled)> = mine.iter().map(|m| (m, compile(m))).collect();
     let mut order = Vec::new();
     let mut by_task: BTreeMap<TaskId, Hit> = BTreeMap::new();
     for r in live {
-        if r.task.id == task || r.task.project_id != project {
+        if r.task.project_id != project || skip(&r.task) {
             continue;
         }
         for theirs in &r.paths {
@@ -527,6 +539,9 @@ pub fn source_paths(
 
 /// Most files of one PR kept as reservations; the rest are left out and the cut is recorded.
 pub const MAX_PR_FILES: usize = 300;
+
+/// Most staged files one git guard check (`POST /v1/reservations/check`) looks at.
+pub const MAX_CHECK_FILES: usize = 1000;
 
 /// A PR's changed file names as literal globs (see the spec's step 2, decision 3): `*`, `?`
 /// and `[` escaped as one-character classes, whitespace read as `?`. Names with a brace or a

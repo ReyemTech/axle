@@ -53,6 +53,7 @@ pub fn routes() -> Router<AppState> {
         .route("/whoami", get(whoami))
         .route("/settings", get(settings_get))
         .route("/token/revoke", post(revoke_self))
+        .route("/reservations/check", post(reservations_check))
 }
 
 // ---------------------------------------------------------------- whoami
@@ -77,6 +78,135 @@ async fn whoami(
         .into_response(),
     )
     .await)
+}
+
+// ---------------------------------------------------------------- reservations check
+
+#[derive(Debug, Deserialize)]
+pub struct ReservationsCheckRequest {
+    /// The committing agent's session, when the guard runs under one: tasks it holds are left
+    /// out. One this token did not register is ignored.
+    #[serde(default)]
+    pub session_id: Option<SessionId>,
+    /// The repository's project, resolved like the bridge does (`AXL_PROJECT`, `.axl`, git
+    /// `origin`, else `local/<host>/<folder>`).
+    #[serde(default)]
+    pub project_key: Option<String>,
+    /// The bridge's folder hash for the repository's top level.
+    #[serde(default)]
+    pub folder: Option<String>,
+    /// The machine name, as the bridge sends it.
+    pub host: String,
+    /// Repo-relative file names (the staged files); at most `MAX_CHECK_FILES` are looked at.
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CheckOverlap {
+    pub task: TaskId,
+    pub short_id: String,
+    /// Peer-written and not framed: clients frame it with `created_by`, `edited_by` and
+    /// `project`, like `LeaseItem::title`.
+    pub title: String,
+    pub created_by: String,
+    pub edited_by: Option<String>,
+    pub project: String,
+    /// The holder's agent label; `None` for an unheld task (a PR reservation).
+    pub owner: Option<String>,
+    /// The other task's overlapping globs, declared by its holder or taken from its PR; not
+    /// framed.
+    pub paths: Vec<String>,
+    /// The caller's files they overlap, as literal globs.
+    pub yours: Vec<String>,
+    /// `declared` and/or `pr`.
+    pub sources: Vec<&'static str>,
+    /// The open PR's number, when `sources` has `pr`.
+    pub pr: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReservationsCheckResponse {
+    /// The project's key; `null` when the repository has no project on this server yet.
+    pub project: Option<String>,
+    pub checked: usize,
+    pub skipped: usize,
+    pub overlaps: Vec<CheckOverlap>,
+}
+
+/// The git guard's read-only check: the other live tasks in the repository's project whose
+/// reservations (declared, or a linked open PR's files) overlap the staged files. Writes
+/// nothing, renews nothing, creates no project, agent or session.
+async fn reservations_check(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    Json(req): Json<ReservationsCheckRequest>,
+) -> Result<Json<ReservationsCheckResponse>, ApiError> {
+    let project = IdentityService::find_project(
+        &*state.store,
+        req.project_key.as_deref(),
+        req.folder.as_deref(),
+        &req.host,
+    )
+    .await
+    .map_err(identity_error)?;
+    let Some(project) = project else {
+        return Ok(Json(ReservationsCheckResponse {
+            project: None,
+            checked: 0,
+            skipped: 0,
+            overlaps: Vec::new(),
+        }));
+    };
+    let session = match req.session_id {
+        Some(id) => IdentityService::load(&*state.store, id)
+            .await
+            .map_err(identity_error)?
+            .filter(|r| r.session.token_id == token)
+            .map(|r| r.session.id),
+        None => None,
+    };
+    let check = state
+        .tasks
+        .check_files(project.id, &req.paths, session)
+        .await
+        .map_err(ApiError::internal)?;
+    let mut labels = crate::mcp::Labels::new(&*state.store);
+    let mut overlaps = Vec::with_capacity(check.overlaps.len());
+    for o in check.overlaps {
+        let (created_by, edited_by, project) = labels
+            .title_frame(&o.task)
+            .await
+            .map_err(|_| ApiError::internal("cannot label an overlapping task"))?;
+        let owner = match o.task.owner_agent_id {
+            Some(a) => Some(
+                labels
+                    .agent(a)
+                    .await
+                    .map_err(|_| ApiError::internal("cannot label a task's holder"))?,
+            ),
+            None => None,
+        };
+        let sources = o.sources();
+        overlaps.push(CheckOverlap {
+            task: o.task.id,
+            short_id: crate::domain::short_id(o.task.id),
+            title: o.task.title,
+            created_by,
+            edited_by,
+            project,
+            owner,
+            paths: o.theirs,
+            yours: o.mine,
+            sources,
+            pr: o.pr,
+        });
+    }
+    Ok(Json(ReservationsCheckResponse {
+        project: Some(project.key),
+        checked: check.checked,
+        skipped: check.skipped,
+        overlaps,
+    }))
 }
 
 // ---------------------------------------------------------------- settings
