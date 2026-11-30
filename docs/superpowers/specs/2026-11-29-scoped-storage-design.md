@@ -10,8 +10,9 @@ other's data. Each stored row belongs to exactly one scope, and every store oper
 exactly one scope. On PostgreSQL the database enforces the boundary as well (forced
 row-level security that fails closed), so a missing filter in Rust cannot leak rows.
 
-The `axl` binary serves **one scope**. Its behaviour does not change: no setting, MCP tool,
-`/v1` route or UI page changes. Serving several scopes from one process is for programs that
+The `axl` binary serves **one scope**. Its behaviour does not change: no setting, MCP tool or
+UI page changes, and the only `/v1` additions are the scope check and `GET /v1/scopes`
+(§2.2), which with one scope accept every request they accepted before. Serving several scopes from one process is for programs that
 embed the `axle` library. This spec defines what the library guarantees and the interfaces an
 embedder builds on. How an embedder routes requests, signs users in, stores credentials,
 schedules work and offboards a scope is the embedder's to implement.
@@ -104,9 +105,23 @@ A few unauthenticated inputs must map to a scope before any scoped query runs: t
 token hash, an enrollment's code hash and user-code hash, and later the deploy hook id
 (`delivery_hooks.hook_id`). They go into an **unscoped** table, `scope_keys (kind, hash,
 scope_id)`, primary key `(kind, hash)`, written in the same transaction as the token,
-enrollment or hook. It holds hashes only, the same values the scoped tables hold. A token is
-therefore bound to one scope, and no request header can choose the scope. The `axl` binary
-never calls `scope_of_key`; an embedder's router does.
+enrollment or hook. It holds hashes only, the same values the scoped tables hold. The `axl`
+binary never calls `scope_of_key`; an embedder's router does.
+
+**Tokens and grants.** A token is user-level, one per server, and carries a set of
+**granted scopes**, like an OAuth grant. Each request names its scope in `X-Axl-Scope` (by
+name or id). The server accepts the request only when the token grants that scope, and
+refuses it otherwise with 403 `scope_not_granted`. A token with a single grant needs no
+header; a token with several and no header is refused with 403 `scope_required`.
+`GET /v1/scopes` lists the caller's grants as `{id, name}`. The check is one function
+(`http::scope::granted_scopes` feeding `check_scope`), run by the bearer-token middleware
+on every `/mcp` and `/v1` request.
+
+Staging: PR 7 ships the header, the check and the route with one implicit grant per token,
+the server's single `default` scope. PR 3 adds the grants table (unscoped, like
+`scope_keys`; every existing token is granted the `default` scope by migration) and swaps
+it in behind `granted_scopes`, so enforcement against real grants lands there, with its
+test `one_token_many_granted_scopes`.
 
 ### 2.3 CLI: switching between servers
 
@@ -122,10 +137,19 @@ url = "http://127.0.0.1:7420"
 ```
 
 `axl server list`, `axl server add <name> <url>`, `axl server use <name>`, and `--server
-<name>` for one command. The existing top-level `server_url` stays as the unnamed default,
-so current configs keep working. Each named server has its own token file,
-`~/.axl/tokens/<name>`; the unnamed default keeps `~/.axl/token`. The bridge and hooks use
-the current server, as `server_url` works today.
+<name>` for one command. The existing top-level `server_url` stays as the server named
+`default`, so current configs keep working: a config with only `server_url` loads as one
+server with its single scope. Each named server has its own token file,
+`~/.axl/tokens/<name>` (one user-level token per server, §2.2); `default` keeps
+`~/.axl/token`.
+
+Scopes are chosen per request, not per token: `axl scope list` (from `GET /v1/scopes`),
+`axl scope use <name>` (stored as the server's `scope`), `axl scope bind <name>` (pins the
+current repository to the server and scope in the machine-local `~/.axl/projects.toml`), and
+`--scope <name>` for one command. The scope is `--scope`, then the repository binding, then
+the server's stored scope; the server is `--server`, then the binding, then `current`. The
+bridge resolves both at start, sends `X-Axl-Scope` on every request, and records them in
+its session file, so the hooks send the same scope with the same server's token.
 
 ## 3. Schema
 
