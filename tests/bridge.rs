@@ -708,7 +708,9 @@ store_matrix!(idle_chat_evicts_upstream_and_keeps_session, |store: Arc<
         ("AXL_SERVER_URL", server.as_str()),
         ("AXL_TOKEN", token.as_str()),
         ("AXL_HEARTBEAT_MS", "50"),
-        ("AXL_NATIVE_IDLE_MS", "400"),
+        // Wide enough that a loaded machine cannot evict before the checks that follow
+        // the calls; the eviction itself is polled for, never slept on.
+        ("AXL_NATIVE_IDLE_MS", "3000"),
         ("AXL_PROJECT", "github.com/reyemtech/oc-idle"),
     ]);
     let cfg = axle::bridge::Config::resolve("opencode", &home.0, &env);
@@ -733,7 +735,7 @@ store_matrix!(idle_chat_evicts_upstream_and_keeps_session, |store: Arc<
     let sid: axle::domain::SessionId = a.parse().unwrap();
     assert!(bridge.upstream_sessions().await.contains(&sid));
     let mut evicted = false;
-    for _ in 0..100 {
+    for _ in 0..600 {
         if !bridge.upstream_sessions().await.contains(&sid) {
             evicted = true;
             break;
