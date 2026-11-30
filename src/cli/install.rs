@@ -103,6 +103,8 @@ pub struct InstallArgs {
     pub port: Option<u16>,
     /// This machine's name (`--host`); otherwise the suggested one, which a person may edit.
     pub host: Option<String>,
+    /// Turn on Codex's daemon remote control without asking (`--codex-remote-control`).
+    pub codex_remote_control: bool,
 }
 
 /// Builds the service manager on demand, so runs that never need local mode never probe
@@ -594,6 +596,9 @@ fn configure_harnesses(
         dir.ensure()?;
         apply_and_record(&planned, dir, manifest, env.now)?;
     }
+    if planned.iter().any(|p| p.harness == Harness::Codex) {
+        codex_remote_control(env, dir, args, manifest)?;
+    }
 
     for p in &planned {
         let changed = changes_something(&p.plan);
@@ -609,6 +614,57 @@ fn configure_harnesses(
     }
     rows.sort_by_key(|r| Harness::ALL.iter().position(|h| *h == r.harness));
     Ok(rows)
+}
+
+/// The Codex remote-control step (harness adapters design, step 1): Axle wakes an idle
+/// Codex session through the managed app-server daemon, which needs remote control on.
+/// Turning it on changes Codex's own behaviour, so it happens only with
+/// `--codex-remote-control` or a yes on a terminal, never silently and never on `--yes`
+/// alone. What it changed goes in the manifest, so uninstall turns it off again.
+fn codex_remote_control(
+    env: &mut InstallEnv<'_>,
+    dir: &AxlDir,
+    args: &InstallArgs,
+    manifest: &mut Manifest,
+) -> Result<(), ClientError> {
+    // Only a `codex` on the PATH install was given: never a guess.
+    let Some(bin) = crate::bridge::adapters::codex::find_codex_in(
+        env.path_env.as_deref().and_then(|p| p.to_str()),
+    ) else {
+        return Ok(());
+    };
+    let codex_home = crate::bridge::adapters::codex::codex_home(
+        &env.home,
+        std::env::var("CODEX_HOME").ok().as_deref(),
+    );
+    let prompt = env.prompt;
+    let ask = |q: &str| prompt.ask(q);
+    let consent = codex::Consent {
+        flag: args.codex_remote_control,
+        interactive: env.interactive,
+        ask: &ask,
+    };
+    match codex::remote_control_step(&bin, &codex_home, &consent, args.dry_run) {
+        codex::RemoteControl::Enabled(entry) => {
+            manifest.record(entry);
+            manifest.save(dir)?;
+            let _ = writeln!(
+                env.out,
+                "Codex: turned on remote control for the app-server daemon (axl uninstall turns it off)"
+            );
+        }
+        codex::RemoteControl::AlreadyOn => {}
+        codex::RemoteControl::WouldEnable => {
+            let _ = writeln!(
+                env.out,
+                "would run: codex app-server daemon enable-remote-control"
+            );
+        }
+        codex::RemoteControl::Off(note) => {
+            let _ = writeln!(env.out, "note: {note}");
+        }
+    }
+    Ok(())
 }
 
 /// Applies each harness's plan one edit at a time, then records the manifest entries for

@@ -2084,8 +2084,9 @@ fn wake_file_is_written_0600_for_this_session() {
     assert_eq!(mode, 0o600);
     let wake = axle::bridge::session_file::read_wake(&path).unwrap();
     assert_eq!(wake.session_id, session);
-    assert_eq!(wake.socket, PathBuf::from(MSG_SOCKET));
-    assert_eq!(wake.token.as_deref(), Some(MSG_TOKEN));
+    let (socket, token) = wake.claude_socket().unwrap();
+    assert_eq!(socket, PathBuf::from(MSG_SOCKET));
+    assert_eq!(token, Some(MSG_TOKEN));
     assert!(!o.stdout.contains(MSG_TOKEN) && !o.stderr.contains(MSG_TOKEN));
 
     // A later hook of a new bridge session (same pid) rebinds the file to it.
@@ -2350,4 +2351,49 @@ fn subagent_hooks_fail_open() {
             );
         }
     }
+}
+
+#[test]
+fn codex_session_start_records_the_thread_per_session() {
+    use axle::bridge::session_file::{CodexVia, read_wake, session_wake_path};
+    let home = TempDir::new();
+    let session = SessionId::new();
+    write_session_for(&home.0, session, "http://127.0.0.1:9", "p", "codex");
+    let payload = r#"{"session_id":"019a-thread","source":"startup"}"#;
+    hook_envs(
+        &home.0,
+        &["session-start", "--harness", "codex"],
+        payload,
+        None,
+        &[],
+    );
+    let path = session_wake_path(&home.0, std::process::id(), session);
+    let wake = read_wake(&path).expect("a wake file for this session");
+    assert_eq!(wake.session_id, session);
+    let (thread, via, host) = wake.codex().unwrap();
+    assert_eq!(thread, "019a-thread");
+    assert_eq!(via, &CodexVia::Proxy {});
+    assert_eq!(host, None);
+
+    // Under `axl codex`, the app-server's URL; under Conductor, the host is recorded.
+    hook_envs(
+        &home.0,
+        &["session-start", "--harness", "codex"],
+        payload,
+        None,
+        &[
+            ("AXL_CODEX_APP_SERVER", "ws://127.0.0.1:4555"),
+            ("CONDUCTOR_SESSION_ID", "c-1"),
+        ],
+    );
+    let wake = read_wake(&path).unwrap();
+    let (_, via, host) = wake.codex().unwrap();
+    assert_eq!(via, &CodexVia::Url("ws://127.0.0.1:4555".into()));
+    assert_eq!(host, Some("conductor"));
+    assert_eq!(wake.channels.len(), 1, "one Codex record, replaced");
+
+    // Only SessionStart binds a thread: a later hook leaves the record alone.
+    std::fs::remove_file(&path).unwrap();
+    hook_envs(&home.0, &["stop", "--harness", "codex"], payload, None, &[]);
+    assert!(!path.exists());
 }

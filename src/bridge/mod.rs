@@ -8,6 +8,8 @@
 //! channel), each distinct problem once; the token is never logged.
 
 pub mod adapters;
+pub mod codex_rpc;
+pub mod embedding;
 pub mod natives;
 pub mod project;
 pub mod session_file;
@@ -40,7 +42,7 @@ use self::natives::{NativeMap, SessionSource};
 use self::project::{Env, detect};
 use self::session_file::{SessionFile, SessionInfo};
 use crate::client::{AxlDir, DEFAULT_SERVER, read_token_for, resolve_host, target_or_default};
-use crate::domain::{SessionId, WakeChannel};
+use crate::domain::{SessionId, TurnState, WakeChannel};
 use crate::mcp::{
     AxleMcp, FOLDER_HEADER, HARNESS_HEADER, HOST_HEADER, INSTRUCTIONS, PROJECT_HEADER,
     SESSION_HEADER, UNKNOWN,
@@ -295,6 +297,8 @@ struct Inner {
     turn_file: Option<PathBuf>,
     /// The wake channel the adapter last checked as working (`none` until it is).
     wake_channel: StdMutex<WakeChannel>,
+    /// The wake adapter, once the wake loop runs: its exact turn state beats the hooks'.
+    adapter: StdMutex<Option<Arc<dyn wake::WakeAdapter>>>,
     /// Set when the server refused this axl as too old (426): every tool call answers with
     /// it. Cleared by the next successful register.
     too_old: StdMutex<Option<String>>,
@@ -350,9 +354,27 @@ impl Bridge {
                 native_seen: StdMutex::new(HashMap::new()),
                 last_problem: StdMutex::new(None),
                 wake_channel: StdMutex::new(WakeChannel::None),
+                adapter: StdMutex::new(None),
                 too_old: StdMutex::new(None),
             }),
         }
+    }
+
+    fn set_adapter(&self, adapter: Arc<dyn wake::WakeAdapter>) {
+        *self.inner.adapter.lock().expect("adapter lock") = Some(adapter);
+    }
+
+    /// The adapter's exact turn state, while its channel is up.
+    async fn adapter_turn(&self) -> Option<TurnState> {
+        let channel = *self.inner.wake_channel.lock().expect("channel lock");
+        if channel == WakeChannel::None {
+            return None;
+        }
+        let adapter = self.inner.adapter.lock().expect("adapter lock").clone()?;
+        adapter
+            .turn_state()
+            .await
+            .filter(|t| *t != TurnState::Unknown)
     }
 
     fn set_wake_channel(&self, channel: WakeChannel) {
@@ -764,12 +786,20 @@ impl Bridge {
         let process = session == c.session_id;
         if registered {
             // The hooks' last turn report rides along, so one the server missed heals here.
-            let turn = self
-                .inner
-                .turn_file
-                .as_deref()
-                .filter(|_| process)
-                .and_then(session_file::read_turn_at);
+            let exact = if process {
+                self.adapter_turn().await
+            } else {
+                None
+            };
+            let turn = match exact {
+                Some(exact) => Some((exact, Some(time::OffsetDateTime::now_utc()))),
+                None => self
+                    .inner
+                    .turn_file
+                    .as_deref()
+                    .filter(|_| process)
+                    .and_then(session_file::read_turn_at),
+            };
             let mut body = json!({ "session_id": session });
             if let Some((turn, at)) = turn {
                 body["turn_state"] = json!(turn);

@@ -68,6 +68,8 @@ pub struct AppState {
     pub merger: Option<Arc<crate::delivery::github::client::GithubClient>>,
     /// Owner grants for the `axl move` admin routes (in memory, like UI sessions).
     pub admin_grants: Arc<admin::AdminGrants>,
+    /// Receiver leases for `axl watch` (in memory until the store holds them, step 1b).
+    pub receivers: Arc<dyn crate::service::receiver::ReceiverLeases>,
 }
 
 /// A one-way "the server is stopping" flag that any number of tasks can wait on.
@@ -201,6 +203,7 @@ impl AppState {
                 _ => None,
             },
             admin_grants: Arc::new(admin::AdminGrants::default()),
+            receivers: Arc::new(crate::service::receiver::MemoryLeases::new()),
             config: Arc::new(config),
             store,
             clock,

@@ -1,6 +1,7 @@
 //! Client commands that run on the user's machine (`axl install`, `axl login`, `axl logout`,
 //! `axl service`).
 
+pub mod codex;
 pub mod git_guard;
 pub mod host;
 pub mod install;

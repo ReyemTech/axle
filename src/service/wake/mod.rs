@@ -245,7 +245,8 @@ impl WakeService {
                 now,
             )
             .await?;
-            self.request_wake(session.id, Some(task), trigger).await;
+            self.request_wake(session.id, Some(task), trigger, false)
+                .await;
             return Ok(RouteOutcome::Routed {
                 session: session.id,
                 agent: agent.id,
@@ -456,7 +457,7 @@ impl WakeService {
         .await?;
         // This wake covers a deferred one about the same task.
         self.store.drop_pending_wake(session, task.id).await?;
-        self.request_wake(session, Some(task), trigger).await;
+        self.request_wake(session, Some(task), trigger, true).await;
         Ok(Some(session))
     }
 
@@ -704,7 +705,7 @@ impl WakeService {
                 at: now,
             })
             .await?;
-            self.request_wake(session.id, None, trigger).await;
+            self.request_wake(session.id, None, trigger, false).await;
             return Ok(Some(session.id));
         }
         Ok(None)
@@ -1204,8 +1205,15 @@ impl WakeService {
         Ok(())
     }
 
-    /// Publishes the `WakeRequested` prompt for `session`.
-    async fn request_wake(&self, session: SessionId, task: Option<&Task>, trigger: WakeTrigger) {
+    /// Publishes the `WakeRequested` prompt for `session`. `owns_task`: the session holds
+    /// `task` (a wake of its owner), which lets review and CI wakes steer a busy turn.
+    async fn request_wake(
+        &self,
+        session: SessionId,
+        task: Option<&Task>,
+        trigger: WakeTrigger,
+        owns_task: bool,
+    ) {
         if self.events.is_none() {
             return;
         }
@@ -1224,6 +1232,7 @@ impl WakeService {
             task: task.map(|t| t.id),
             trigger,
             text,
+            steer_ok: steer_ok(trigger, owns_task),
         })
         .await;
     }
@@ -1359,6 +1368,24 @@ pub fn human_trigger(trigger: WakeTrigger) -> bool {
             | WakeTrigger::StartNow
             | WakeTrigger::RequestApproved
     )
+}
+
+/// Whether a wake for `trigger` may add input to a session's running turn (owner decision,
+/// harness adapters design, "Steer and start"): mail from the human, or a review or CI wake
+/// on a task the session owns. Peer mail, child-closed notes and routed new work wait for
+/// the turn to end.
+pub fn steer_ok(trigger: WakeTrigger, owns_task: bool) -> bool {
+    match trigger {
+        WakeTrigger::HumanPost | WakeTrigger::HumanReply | WakeTrigger::HumanDecision => true,
+        WakeTrigger::ReviewActivity | WakeTrigger::CiFailing => owns_task,
+        WakeTrigger::StartNow
+        | WakeTrigger::ChildOfSanctioned
+        | WakeTrigger::RequestApproved
+        | WakeTrigger::AutoStart
+        | WakeTrigger::PeerPost
+        | WakeTrigger::ChildClosed
+        | WakeTrigger::Queue => false,
+    }
 }
 
 /// Whether the trigger hands the session a task it does not hold yet.

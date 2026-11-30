@@ -102,12 +102,17 @@ impl ClaudeSocketAdapter {
     fn target(&self) -> Option<Target> {
         let from_file =
             session_file::read_wake(&session_file::wake_path(&self.home, self.harness_pid))
-                .filter(|w| w.session_id == self.session && w.socket.is_absolute());
-        if let Some(w) = from_file {
-            return Some(Target {
-                socket: w.socket,
-                token: w.token,
-            });
+                .filter(|w| w.session_id == self.session)
+                .and_then(|w| {
+                    w.claude_socket()
+                        .filter(|(socket, _)| socket.is_absolute())
+                        .map(|(socket, token)| Target {
+                            socket: socket.to_path_buf(),
+                            token: token.map(str::to_string),
+                        })
+                });
+        if let Some(t) = from_file {
+            return Some(t);
         }
         self.env.socket.clone().map(|socket| Target {
             socket,

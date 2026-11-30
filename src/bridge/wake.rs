@@ -1,10 +1,11 @@
 //! The bridge's wake listener (wake-up spec, bridge side). It subscribes to the server's
-//! `/v1/events` stream for this session; on a `WakeRequested` it hands the text to the
+//! `/v1/events` stream for this session; on a `WakeRequested` it hands the wake to the
 //! harness's `WakeAdapter` and reports how that went to `POST /v1/wake/result`.
 //!
 //! It fails open like the rest of the bridge: a server outage, a bad stream or a panicking
 //! round only logs once and retries after the heartbeat interval; stdio proxying is never
-//! touched.
+//! touched. Adapters fail closed: a channel whose version gate or probe fails is `none`, and
+//! mail waits for the session's next turn.
 
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -42,6 +43,103 @@ pub enum PokeOutcome {
     Failed(String),
 }
 
+/// One wake to deliver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Delivery {
+    pub text: String,
+    pub task: Option<TaskId>,
+    /// The server allows this wake to add input to a running turn (`steer_ok` on
+    /// `WakeRequested`): human mail, or review or CI on a task the session owns.
+    pub steer_ok: bool,
+    /// Passed to the harness as its client message id where it has one (Codex
+    /// `clientUserMessageId`), so its items can be matched to this wake.
+    pub id: String,
+}
+
+impl Delivery {
+    /// A delivery of `text` with a fresh id.
+    pub fn new(text: impl Into<String>, task: Option<TaskId>, steer_ok: bool) -> Self {
+        Self {
+            text: text.into(),
+            task,
+            steer_ok,
+            id: format!("axl-{}", uuid::Uuid::now_v7()),
+        }
+    }
+}
+
+/// A harness version, `major.minor.patch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Version(pub u64, pub u64, pub u64);
+
+impl Version {
+    /// The first `N.N.N` (or `N.N`) in `text`, e.g. in `codex-cli 0.172.0`.
+    pub fn find(text: &str) -> Option<Version> {
+        text.split(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .find_map(|w| {
+                let mut parts = w.split('.');
+                let major = parts.next()?.parse().ok()?;
+                let minor = parts.next()?.parse().ok()?;
+                let patch = match parts.next() {
+                    Some(p) => p.parse().ok()?,
+                    None => 0,
+                };
+                Some(Version(major, minor, patch))
+            })
+    }
+}
+
+impl std::fmt::Display for Version {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{}", self.0, self.1, self.2)
+    }
+}
+
+/// A harness's version gate (harness adapters design, "Version gating"). Anything but
+/// `Supported` means `wake: none`: Axle never guesses at a protocol it has not verified.
+/// A version above the newest verified one is still supported (a minimum gate only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Gate {
+    Supported {
+        version: Version,
+    },
+    Unsupported {
+        found: Option<Version>,
+        minimum: Version,
+    },
+    ProbeFailed(String),
+}
+
+impl Gate {
+    /// The gate for `found` against `minimum`.
+    pub fn check(found: Option<Version>, minimum: Version) -> Gate {
+        match found {
+            Some(version) if version >= minimum => Gate::Supported { version },
+            found => Gate::Unsupported { found, minimum },
+        }
+    }
+
+    pub fn supported(&self) -> bool {
+        matches!(self, Gate::Supported { .. })
+    }
+
+    /// Why the channel is off, for `axl status` and the log; `None` when supported.
+    pub fn reason(&self) -> Option<String> {
+        match self {
+            Gate::Supported { .. } => None,
+            Gate::Unsupported {
+                found: Some(v),
+                minimum,
+            } => Some(format!("version {v} is below the minimum {minimum}")),
+            Gate::Unsupported {
+                found: None,
+                minimum,
+            } => Some(format!("unknown version (minimum {minimum})")),
+            Gate::ProbeFailed(why) => Some(why.clone()),
+        }
+    }
+}
+
 /// One harness's way of getting text in front of an idle session.
 #[async_trait]
 pub trait WakeAdapter: Send + Sync {
@@ -50,10 +148,29 @@ pub trait WakeAdapter: Send + Sync {
     /// Whether the channel works right now; the heartbeat carries `channel()` only when it
     /// does.
     async fn check(&self) -> bool;
-    /// The harness's own view of the turn, when it has one.
+    /// The harness's own view of the turn, when it has one. An adapter's exact state beats
+    /// the hooks' `<pid>.turn` report.
     async fn turn_state(&self) -> Option<TurnState>;
     /// Delivers `text` to the session.
     async fn poke(&self, text: &str) -> PokeOutcome;
+    /// Delivers one wake. An adapter with a controller picks start or steer here; the
+    /// default pokes the text.
+    async fn deliver(&self, delivery: &Delivery) -> PokeOutcome {
+        self.poke(&delivery.text).await
+    }
+    /// The longest one `deliver` may take before it counts as failed.
+    fn deliver_timeout(&self) -> Duration {
+        POKE_TIMEOUT
+    }
+    /// Resolves when the channel `check` found is gone (the harness side closed), so the
+    /// listener checks again at once. The default never resolves.
+    async fn closed(&self) {
+        std::future::pending::<()>().await
+    }
+    /// Why the last `check` found no channel, when the adapter knows.
+    fn reason(&self) -> Option<String> {
+        None
+    }
 }
 
 /// The adapter for a harness with no wake channel: never wakeable.
@@ -79,7 +196,7 @@ impl WakeAdapter for NoneAdapter {
 }
 
 /// The adapter for this bridge's harness (`adapters::select_adapter`): Claude Code's inbox
-/// socket, otherwise `NoneAdapter`.
+/// socket, Codex's app-server, otherwise `NoneAdapter`.
 pub fn select_adapter(config: &Config, env: &Env, harness_pid: u32) -> Box<dyn WakeAdapter> {
     super::adapters::select_adapter(config, env, harness_pid)
 }
@@ -90,11 +207,15 @@ struct WakeData {
     session: crate::domain::SessionId,
     task: Option<TaskId>,
     text: String,
+    /// Absent from older servers: never steer.
+    #[serde(default)]
+    steer_ok: bool,
 }
 
 /// Listens for wakes until the process ends; a failing (even panicking) round never ends
 /// the loop. A round that finds the adapter unusable opens no stream at all.
 pub async fn wake_loop(bridge: Bridge, adapter: Arc<dyn WakeAdapter>) {
+    bridge.set_adapter(adapter.clone());
     let delay = bridge.inner.config.heartbeat;
     let headers = bridge.inner.config.client_headers();
     let clients = reqwest::Client::builder()
@@ -116,14 +237,9 @@ pub async fn wake_loop(bridge: Bridge, adapter: Arc<dyn WakeAdapter>) {
         }
     };
     loop {
-        let round = AssertUnwindSafe(wake_round(
-            &bridge,
-            adapter.as_ref(),
-            &stream_http,
-            &post_http,
-        ))
-        .catch_unwind()
-        .await;
+        let round = AssertUnwindSafe(wake_round(&bridge, &adapter, &stream_http, &post_http))
+            .catch_unwind()
+            .await;
         match round {
             Ok(Ok(())) => {}
             Ok(Err(reason)) => bridge.problem(&reason),
@@ -133,10 +249,11 @@ pub async fn wake_loop(bridge: Bridge, adapter: Arc<dyn WakeAdapter>) {
     }
 }
 
-/// One subscription: re-checks the adapter, then reads the stream until it ends or fails.
+/// One subscription: re-checks the adapter, then reads the stream until it ends, fails, or
+/// the adapter's channel closes.
 async fn wake_round(
     bridge: &Bridge,
-    adapter: &dyn WakeAdapter,
+    adapter: &Arc<dyn WakeAdapter>,
     stream_http: &reqwest::Client,
     post_http: &reqwest::Client,
 ) -> Result<(), String> {
@@ -147,6 +264,9 @@ async fn wake_round(
         WakeChannel::None
     });
     if !usable {
+        if let Some(why) = adapter.reason() {
+            bridge.problem(&format!("wake: none ({why}); mail waits for the next turn"));
+        }
         return Ok(());
     }
     let config = &bridge.inner.config;
@@ -164,24 +284,53 @@ async fn wake_round(
     if !response.status().is_success() {
         return Err(format!("wake stream rejected ({})", response.status()));
     }
+    // Wakes are handled one at a time, in order, off the stream's task: a controller
+    // adapter may hold one until the turn ends, and the stream must keep being read.
+    let (queue, mut work) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let worker = {
+        let (bridge, adapter, http) = (bridge.clone(), adapter.clone(), post_http.clone());
+        tokio::spawn(async move {
+            while let Some(data) = work.recv().await {
+                let one = AssertUnwindSafe(handle(&bridge, adapter.as_ref(), &http, &data))
+                    .catch_unwind()
+                    .await;
+                if one.is_err() {
+                    bridge.problem("a wake failed unexpectedly; continuing");
+                }
+            }
+        })
+    };
     let mut parser = SseParser::default();
-    loop {
-        let chunk = tokio::time::timeout(STREAM_IDLE, response.chunk())
-            .await
-            .map_err(|_| "wake stream went silent; reconnecting".to_string())?
-            .map_err(|e| format!("wake stream dropped: {e}"))?;
-        let Some(chunk) = chunk else {
-            return Ok(());
-        };
-        for (event, data) in parser.push(&chunk) {
-            if event == "WakeRequested" {
-                handle(bridge, adapter, post_http, &data).await;
+    let read = async {
+        loop {
+            let chunk = tokio::time::timeout(STREAM_IDLE, response.chunk())
+                .await
+                .map_err(|_| "wake stream went silent; reconnecting".to_string())?
+                .map_err(|e| format!("wake stream dropped: {e}"))?;
+            let Some(chunk) = chunk else {
+                return Ok(());
+            };
+            for (event, data) in parser.push(&chunk) {
+                if event == "WakeRequested" {
+                    let _ = queue.send(data);
+                }
             }
         }
-    }
+    };
+    let ended = tokio::select! {
+        r = read => r,
+        () = adapter.closed() => {
+            bridge.set_wake_channel(WakeChannel::None);
+            Ok(())
+        }
+    };
+    // Wakes already taken off the stream are still delivered (or reported).
+    drop(queue);
+    let _ = worker.await;
+    ended
 }
 
-/// Pokes the adapter for one `WakeRequested` and reports the outcome.
+/// Delivers one `WakeRequested` through the adapter and reports the outcome.
 async fn handle(bridge: &Bridge, adapter: &dyn WakeAdapter, http: &reqwest::Client, data: &str) {
     let Ok(wake) = serde_json::from_str::<WakeData>(data) else {
         bridge.problem("a wake event could not be read; ignoring it");
@@ -191,9 +340,16 @@ async fn handle(bridge: &Bridge, adapter: &dyn WakeAdapter, http: &reqwest::Clie
     if wake.session != bridge.inner.config.session_id {
         return;
     }
-    let outcome = tokio::time::timeout(POKE_TIMEOUT, adapter.poke(&wake.text))
+    let delivery = Delivery::new(wake.text, wake.task, wake.steer_ok);
+    let limit = adapter.deliver_timeout();
+    let outcome = tokio::time::timeout(limit, adapter.deliver(&delivery))
         .await
-        .unwrap_or_else(|_| PokeOutcome::Failed("the wake did not finish within 30 s".into()));
+        .unwrap_or_else(|_| {
+            PokeOutcome::Failed(format!(
+                "the wake did not finish within {} s",
+                limit.as_secs()
+            ))
+        });
     let (name, detail) = match outcome {
         PokeOutcome::Sent => ("sent", None),
         PokeOutcome::Held(d) => ("held", Some(d)),
@@ -211,5 +367,27 @@ async fn handle(bridge: &Bridge, adapter: &dyn WakeAdapter, http: &reqwest::Clie
         Ok(()) => {}
         Err(Rejected::NotFound) => bridge.problem("wake result: the server has no such route"),
         Err(Rejected::Other(reason)) => bridge.problem(&reason),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_finds_the_first_triple() {
+        assert_eq!(Version::find("codex-cli 0.172.0"), Some(Version(0, 172, 0)));
+        assert_eq!(Version::find("v2.1"), Some(Version(2, 1, 0)));
+        assert_eq!(Version::find("codex"), None);
+    }
+
+    #[test]
+    fn gate_is_a_minimum_only() {
+        let min = Version(0, 147, 0);
+        assert!(Gate::check(Some(Version(0, 147, 0)), min).supported());
+        assert!(Gate::check(Some(Version(9, 0, 0)), min).supported());
+        assert!(!Gate::check(Some(Version(0, 146, 9)), min).supported());
+        assert!(!Gate::check(None, min).supported());
+        assert!(Gate::ProbeFailed("x".into()).reason().is_some());
     }
 }

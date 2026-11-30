@@ -49,6 +49,11 @@ pub enum Event {
         task: Option<TaskId>,
         trigger: WakeTrigger,
         text: String,
+        /// Whether the wake may add input to a running turn (`turn/steer` and the like):
+        /// the server sets it from the trigger (`service::wake::steer_ok`); the bridge never
+        /// decides it. Absent from older servers, which is `false`: wait for the turn to end.
+        #[serde(default)]
+        steer_ok: bool,
     },
     /// How a wake attempt turned out. A UI hint only; no agent sees it.
     WakeResult {
@@ -190,12 +195,14 @@ mod tests {
                 task: Some(TaskId::new()),
                 trigger: WakeTrigger::HumanPost,
                 text: "[axl from human] hello".into(),
+                steer_ok: true,
             },
             Event::WakeRequested {
                 session: SessionId::new(),
                 task: None,
                 trigger: WakeTrigger::Queue,
                 text: String::new(),
+                steer_ok: false,
             },
             Event::WakeResult {
                 session: SessionId::new(),
@@ -234,6 +241,7 @@ mod tests {
             task: None,
             trigger: WakeTrigger::PeerPost,
             text: "x".into(),
+            steer_ok: false,
         };
         assert_eq!(wake.name(), "WakeRequested");
         assert_eq!(wake.project_id(), None);

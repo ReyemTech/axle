@@ -1047,9 +1047,10 @@ use axle::bridge::wake::{PokeOutcome, WakeAdapter, wake_loop};
 use axle::domain::{TurnState, WakeChannel, WakeOutcome, WakeTrigger};
 use axle::events::Event;
 
-/// Records every poke and answers with `outcome`.
+/// Records every poke (and whether it might steer) and answers with `outcome`.
 struct Recording {
     pokes: Mutex<Vec<String>>,
+    steers: Mutex<Vec<bool>>,
     outcome: PokeOutcome,
 }
 
@@ -1067,6 +1068,10 @@ impl WakeAdapter for Recording {
     async fn poke(&self, text: &str) -> PokeOutcome {
         self.pokes.lock().unwrap().push(text.to_string());
         self.outcome.clone()
+    }
+    async fn deliver(&self, d: &axle::bridge::wake::Delivery) -> PokeOutcome {
+        self.steers.lock().unwrap().push(d.steer_ok);
+        self.poke(&d.text).await
     }
 }
 
@@ -1133,6 +1138,7 @@ store_matrix!(
         register(&server, &token, &cfg).await;
         let session = cfg.session_id;
         let adapter = Arc::new(Recording {
+            steers: Mutex::new(Vec::new()),
             pokes: Mutex::default(),
             outcome: PokeOutcome::Sent,
         });
@@ -1148,6 +1154,7 @@ store_matrix!(
             task: None,
             trigger: WakeTrigger::HumanPost,
             text: text.into(),
+            steer_ok: true,
         };
         state
             .bus
@@ -1165,6 +1172,8 @@ store_matrix!(
             *adapter.pokes.lock().unwrap(),
             ["[axl from human] hello".to_string()]
         );
+        // The server's steer permission reaches the adapter.
+        assert_eq!(*adapter.steers.lock().unwrap(), [true]);
         let got = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if let Event::WakeResult {
@@ -1239,6 +1248,7 @@ async fn bridge_survives_server_restart() {
     let cfg = wake_config(&server, "tok-1");
     let session = cfg.session_id;
     let adapter = Arc::new(Recording {
+        steers: Mutex::default(),
         pokes: Mutex::default(),
         outcome: PokeOutcome::Failed("boom".into()),
     });

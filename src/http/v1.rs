@@ -42,6 +42,7 @@ pub fn routes() -> Router<AppState> {
         .route("/turn", post(turn))
         .route("/activity", post(activity))
         .route("/wake/result", post(wake_result))
+        .route("/receiver", post(receiver))
         .route("/session", get(session_state))
         .route("/events", get(events))
         .route("/inbox/summary", get(inbox_summary))
@@ -588,6 +589,78 @@ async fn wake_result(
         ));
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Longest lease a watcher may ask for, and the shortest; `ttl_s` is clamped into it.
+const RECEIVER_TTL_MAX: u64 = 120;
+const RECEIVER_TTL_MIN: u64 = 5;
+/// Longest receiver id kept, in bytes.
+const RECEIVER_ID_MAX: usize = 128;
+
+#[derive(Debug, Deserialize)]
+pub struct ReceiverRequest {
+    pub session_id: SessionId,
+    pub receiver_id: String,
+    #[serde(default = "default_receiver_ttl")]
+    pub ttl_s: u64,
+    #[serde(default)]
+    pub replace: bool,
+}
+
+fn default_receiver_ttl() -> u64 {
+    30
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReceiverResponse {
+    /// True when the caller holds the lease now.
+    pub held: bool,
+    /// Seconds until the holder's lease ends, unless renewed.
+    pub ttl_s: i64,
+}
+
+/// Claims or renews the session's receiver lease for an `axl watch` process (harness
+/// adapters design, "Receiver lease"). In memory until the store holds it (step 1b). Only
+/// the session's own token may claim it. `409` when another receiver holds an unexpired
+/// lease.
+async fn receiver(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    Json(req): Json<ReceiverRequest>,
+) -> Result<Response, ApiError> {
+    use crate::service::receiver::{ClaimReceiver, ReceiverClaim};
+    let r = session_for(&state, token, req.session_id).await?;
+    let id = req.receiver_id.trim();
+    if id.is_empty() || id.len() > RECEIVER_ID_MAX {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "receiver_id must be 1 to 128 bytes",
+        ));
+    }
+    let now = state.clock.now();
+    let ttl = req.ttl_s.clamp(RECEIVER_TTL_MIN, RECEIVER_TTL_MAX);
+    let claim = ClaimReceiver {
+        session: r.session.id,
+        receiver: id.to_string(),
+        until: now + time::Duration::seconds(ttl as i64),
+        replace: req.replace,
+    };
+    let left = |until: time::OffsetDateTime| (until - now).whole_seconds();
+    Ok(match state.receivers.claim(claim, now) {
+        ReceiverClaim::Held { until } => Json(ReceiverResponse {
+            held: true,
+            ttl_s: left(until),
+        })
+        .into_response(),
+        ReceiverClaim::Taken { until, .. } => (
+            StatusCode::CONFLICT,
+            Json(ReceiverResponse {
+                held: false,
+                ttl_s: left(until),
+            }),
+        )
+            .into_response(),
+    })
 }
 
 #[derive(Debug, Serialize)]

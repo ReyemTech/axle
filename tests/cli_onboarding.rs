@@ -226,6 +226,7 @@ fn args() -> InstallArgs {
         force: false,
         port: None,
         host: None,
+        codex_remote_control: false,
     }
 }
 
