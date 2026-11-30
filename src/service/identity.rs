@@ -181,6 +181,34 @@ impl IdentityService {
         store.adopt_project(id, &name, clock.now()).await
     }
 
+    /// The project a caller in a folder belongs to, the way `resolve` finds it, but read-only:
+    /// nothing is created or recorded. A local key (or a git key whose folder still has its
+    /// local project) is found by `host` and `folder` first, then by the key itself. `None`
+    /// when there is no such project yet, or no key.
+    pub async fn find_project(
+        store: &dyn Store,
+        project_key: Option<&str>,
+        folder: Option<&str>,
+        host: &str,
+    ) -> Result<Option<Project>, IdentityError> {
+        let Some(key) = project_key.map(str::trim).filter(|k| !k.is_empty()) else {
+            return Ok(None);
+        };
+        check_label("project key", key, PROJECT_KEY_MAX, true)?;
+        let host = host.trim();
+        check_label("host", host, NAME_MAX, false)?;
+        let folder = folder
+            .map(str::trim)
+            .filter(|f| crate::bridge::project::is_folder_hash(f));
+        if let Some(folder) = folder
+            && !host.is_empty()
+            && let Some(local) = store.find_local_project(host, folder).await?
+        {
+            return Ok(Some(local));
+        }
+        Ok(store.get_project_by_key(key).await?)
+    }
+
     /// The identity of an already-registered session; `None` if the session is unknown.
     pub async fn load(store: &dyn Store, id: SessionId) -> Result<Option<Resolved>, IdentityError> {
         let Some(session) = store.get_session(id).await? else {

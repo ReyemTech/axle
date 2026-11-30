@@ -1716,3 +1716,144 @@ async fn resume_lists_delegations_lost_first() {
     assert_eq!(listed[1]["description"], "step 5");
     assert_eq!(listed[4]["description"], "step 2");
 }
+
+// ---------------------------------------------------------------- reservations check
+
+/// Creates a task in the test project, claims it as `session` and declares `paths` on it.
+async fn hold_with_paths(app: &App, session: SessionId, title: &str, paths: &[&str]) -> TaskId {
+    let project = app.project_id("github.com/acme/platform-infra").await;
+    let task = app
+        .state
+        .tasks
+        .create(
+            axle::service::tasks::Caller::Human,
+            axle::service::tasks::NewTask {
+                project_id: project,
+                title: title.into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let me = axle::service::identity::IdentityService::load(&*app.state.store, session)
+        .await
+        .unwrap()
+        .expect("registered session");
+    app.state.tasks.claim(&me, task.id).await.unwrap();
+    let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
+    app.state
+        .tasks
+        .declare_paths(&me, task.id, &paths)
+        .await
+        .unwrap();
+    task.id
+}
+
+#[tokio::test]
+async fn reservations_check_reports_other_sessions_overlaps_and_writes_nothing() {
+    let app = app().await;
+    let token = app.token().await;
+    let (mine, _) = app.register(&token, "github.com/acme/platform-infra").await;
+    let (other, _) = app.register(&token, "github.com/acme/platform-infra").await;
+    let my_task = hold_with_paths(&app, mine, "my store work", &["src/store/**"]).await;
+    let their_task =
+        hold_with_paths(&app, other, "their\nstore refactor", &["src/store/*.rs"]).await;
+    let projects_before = app.state.store.list_projects().await.unwrap().len();
+
+    let check = |session: Option<SessionId>, key: &str, paths: Value| {
+        let mut body = json!({"host": "mac", "project_key": key, "paths": paths});
+        if let Some(s) = session {
+            body["session_id"] = json!(s);
+        }
+        app.post(&token, "/v1/reservations/check", body)
+    };
+
+    // The caller's own session's task is left out; the other session's is reported.
+    let (status, body) = check(
+        Some(mine),
+        "github.com/acme/platform-infra",
+        json!(["src/store/mod.rs", "README.md"]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["project"], "github.com/acme/platform-infra");
+    assert_eq!(body["checked"], 2);
+    let overlaps = body["overlaps"].as_array().unwrap();
+    assert_eq!(overlaps.len(), 1, "{body}");
+    let o = &overlaps[0];
+    assert_eq!(o["task"], json!(their_task));
+    assert_eq!(o["short_id"], axle::domain::short_id(their_task));
+    // Raw, for the client to frame (with created_by and project).
+    assert_eq!(o["title"], "their\nstore refactor");
+    assert_eq!(o["created_by"], "human");
+    assert_eq!(o["project"], "github.com/acme/platform-infra");
+    assert_eq!(o["owner"], "github.com/acme/platform-infra/mac/claude-code");
+    assert_eq!(o["paths"], json!(["src/store/*.rs"]));
+    assert_eq!(o["yours"], json!(["src/store/mod.rs"]));
+    assert_eq!(o["sources"], json!(["declared"]));
+    assert_eq!(o["pr"], Value::Null);
+
+    // Without a session (a human's commit) every live task counts.
+    let (_, body) = check(
+        None,
+        "github.com/acme/platform-infra",
+        json!(["src/store/mod.rs"]),
+    )
+    .await;
+    let ids: Vec<&Value> = body["overlaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| &o["task"])
+        .collect();
+    assert_eq!(ids.len(), 2, "{body}");
+    assert!(ids.contains(&&json!(my_task)) && ids.contains(&&json!(their_task)));
+
+    // A session of another token is ignored rather than trusted.
+    let stranger = app.token().await;
+    let (status, body) = app
+        .post(
+            &stranger,
+            "/v1/reservations/check",
+            json!({"host": "mac", "project_key": "github.com/acme/platform-infra",
+                   "session_id": mine, "paths": ["src/store/mod.rs"]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["overlaps"].as_array().unwrap().len(), 2, "{body}");
+
+    // Disjoint files, and a file name no glob can hold, report nothing.
+    let (_, body) = check(
+        Some(mine),
+        "github.com/acme/platform-infra",
+        json!(["docs/cli.md", "bad\u{7}name"]),
+    )
+    .await;
+    assert_eq!(body["overlaps"], json!([]), "{body}");
+    assert_eq!((&body["checked"], &body["skipped"]), (&json!(1), &json!(1)));
+
+    // An unknown project is not created: nothing to report.
+    let (status, body) = check(Some(mine), "github.com/acme/unknown", json!(["src/a.rs"])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["project"], Value::Null);
+    assert_eq!(body["overlaps"], json!([]));
+    assert_eq!(
+        app.state.store.list_projects().await.unwrap().len(),
+        projects_before
+    );
+
+    // A key outside the identity charset is refused like everywhere else.
+    let (status, _) = check(None, "bad key", json!(["src/a.rs"])).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Bearer auth, as on every /v1 route.
+    let res = app
+        .call(
+            Request::post("/v1/reservations/check")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"host": "mac", "paths": []}).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+}

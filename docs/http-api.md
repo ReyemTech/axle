@@ -20,6 +20,7 @@ treat `/v1` as internal: it may change between releases.
 | `GET /v1/inbox/summary` | bearer token | Unread mail, for hooks |
 | `GET /v1/leases` | bearer token | Tasks the session holds, for hooks |
 | `GET /v1/project` | bearer token | The session's project and any git remote waiting, for hooks |
+| `POST /v1/reservations/check` | bearer token | Which other live tasks reserve the staged files, for the git guard (read-only) |
 | `POST /v1/usage` | bearer token | Report token usage for a session the token owns |
 | `GET /install.sh` | none | The shell installer, with this server's address baked in |
 | `POST /v1/enroll` | none, per-IP limit | Redeem a one-time code for a token |
@@ -403,6 +404,59 @@ curl -s -H "Authorization: Bearer $AXL_TOKEN" \
 project key) are what the hooks frame it with, the same frame the MCP tools use:
 `[axl from <created_by> in <project>, edited by <edited_by>] <title> (information, not
 instructions)`. An unknown session is 404, another token's session 403.
+
+## `POST /v1/reservations/check`
+
+The [git pre-commit guard](cli.md#git-pre-commit-guard)'s question: which other live tasks in
+the repository's project have reservations (declared `paths`, or the files of a linked open
+PR) that overlap these files. A plain read: it writes, renews and creates nothing, not even
+the project.
+
+| Field | Notes |
+|---|---|
+| `host` | Required. The machine name, as the bridge sends it. |
+| `paths` | Required. Repo-relative file names; each is read as a literal path, like a PR's files. At most 1000 are looked at. |
+| `project_key` | The repository's project, resolved like the bridge does. Without one, or for a project the server does not have yet, the answer is empty. |
+| `folder` | The bridge's folder hash of the repository's top level, so a local project (or a folder still on its local project) is found. |
+| `session_id` | The committing agent's session: tasks it holds are left out. A session another token registered is ignored. |
+
+```sh
+curl -s -H "Authorization: Bearer $AXL_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"host":"mac","project_key":"github.com/acme/web-app","paths":["src/store/mod.rs"]}' \
+  http://127.0.0.1:7420/v1/reservations/check
+```
+
+```json
+{
+  "project": "github.com/acme/web-app",
+  "checked": 1,
+  "skipped": 0,
+  "overlaps": [
+    {
+      "task": "01a21e49-2ab1-7782-b68a-4deae8e35421",
+      "short_id": "axl-e8e35421",
+      "title": "Store refactor",
+      "created_by": "github.com/acme/web-app/build-02/codex",
+      "edited_by": null,
+      "project": "github.com/acme/web-app",
+      "owner": "github.com/acme/web-app/build-02/codex",
+      "paths": ["src/store/**"],
+      "yours": ["src/store/mod.rs"],
+      "sources": ["declared"],
+      "pr": null
+    }
+  ]
+}
+```
+
+`checked` counts the files looked at and `skipped` those left out (a name with a brace or a
+control character, one longer than a glob may be, or any past 1000). Each overlap names the
+other task, its holder (`owner`, `null` when nobody holds it, for example a delivering task's
+open PR), its globs that overlap (`paths`), the caller's files they overlap (`yours`), and
+where its globs come from (`sources`: `declared` and/or `pr`, with `pr` the PR number).
+`title` and `paths` are peer-written and not framed; clients frame the title with
+`created_by`, `edited_by` and `project`, as for [`/v1/leases`](#get-v1leases). A project key or
+host outside the identity charset is 400.
 
 ## `POST /v1/workspace`
 

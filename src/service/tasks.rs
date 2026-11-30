@@ -30,7 +30,8 @@ use crate::store::{
     Moved, NewTaskPr, Overlap, ParentInserted, PathError, PathsDeclaration, PathsDeclared,
     RelateRequest, Related, RequestAdmission, RequestInsert, ReservationSource, Store, StoreError,
     TaskFilter, TaskInsert, TransitionRequest, Transitioned, UnblockRule, WorkspaceWrite,
-    claim_event, normalize_paths, overlaps_with, paths_of, source_paths,
+    claim_event, normalize_paths, overlaps_except, overlaps_with, paths_of, pr_file_globs,
+    source_paths,
 };
 
 /// A task's live reservations (see `TaskService::reservations`).
@@ -42,6 +43,16 @@ pub struct TaskReservations {
     pub pr_paths: Vec<String>,
     /// That PR's number (with `pr_paths`).
     pub pr: Option<i64>,
+    pub overlaps: Vec<Overlap>,
+}
+
+/// What the git guard's check found (see `TaskService::check_files`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FilesCheck {
+    /// The files looked at (as literal globs), at most `MAX_CHECK_FILES`.
+    pub checked: usize,
+    /// Files left out: names no glob can hold, and any past `MAX_CHECK_FILES`.
+    pub skipped: usize,
     pub overlaps: Vec<Overlap>,
 }
 
@@ -2758,6 +2769,40 @@ impl TaskService {
             declared,
             pr_paths,
             pr,
+            overlaps,
+        })
+    }
+
+    /// The git guard's check (`POST /v1/reservations/check`): the other live tasks in
+    /// `project` whose reservations overlap `files` (repo-relative file names, read as literal
+    /// paths like a PR's files). Tasks `session` holds are left out: they are the committer's
+    /// own work. Read-only; at most `MAX_CHECK_FILES` files are looked at.
+    pub async fn check_files(
+        &self,
+        project: ProjectId,
+        files: &[String],
+        session: Option<SessionId>,
+    ) -> Result<FilesCheck, TaskError> {
+        let over = files.len().saturating_sub(crate::store::MAX_CHECK_FILES);
+        let files = &files[..files.len() - over];
+        let (mine, skipped) = pr_file_globs(files);
+        if mine.is_empty() {
+            return Ok(FilesCheck {
+                checked: 0,
+                skipped: skipped + over,
+                overlaps: Vec::new(),
+            });
+        }
+        let live = self
+            .store
+            .live_reservations(Some(project), self.clock.now())
+            .await?;
+        let overlaps = overlaps_except(project, &mine, &live, |t| {
+            session.is_some() && t.owner_session_id == session
+        });
+        Ok(FilesCheck {
+            checked: mine.len(),
+            skipped: skipped + over,
             overlaps,
         })
     }
