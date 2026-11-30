@@ -288,7 +288,11 @@ so a folder with the same path on this machine gets this machine's own project; 
 project stays reachable from the renamed machine too), the release
 is recorded on the server, and the rename goes ahead. The renamed machine's still-running
 bridges keep reaching its renamed agents and local projects. `--reclaim` never takes a name
-another machine is using: that is refused as without it.
+another machine is using: that is refused as without it. It is also refused, and nothing
+changes, when the renamed machine would lose its way to a local project: its harnesses still
+send the old name, and under its new name another project holds the same folder (for
+example a revoked machine's). The message names the machine and the project; choose another
+name, or revoke that machine's token on the Tokens page first.
 
 **Restart Claude Code, Codex and OpenCode afterwards.** A running bridge read the name when
 it started and keeps sending the old one until its harness restarts. The server maps this

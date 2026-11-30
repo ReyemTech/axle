@@ -23,6 +23,10 @@ pub enum HostError {
     /// Not a usable machine name.
     #[error("{0}")]
     Invalid(String),
+    /// `--reclaim` refused: a renamed machine would lose its route to a project (see
+    /// `HostRelease::blocked`). Nothing changed.
+    #[error("{0}")]
+    Unreachable(String),
     #[error(transparent)]
     Store(#[from] StoreError),
 }
@@ -203,9 +207,23 @@ impl HostService {
                 HostRelease::default()
             }
             Some(Clash::Renamed(_)) => {
-                self.store
+                let released = self
+                    .store
                     .release_host(token, &to, self.clock.now())
-                    .await?
+                    .await?;
+                if let Some(b) = &released.blocked {
+                    return Err(HostError::Unreachable(format!(
+                        "cannot reclaim the host name {to}: machine {machine} still works in \
+                         project {project} under its old name {to}, and under its new name \
+                         {renamed} another project holds that folder, so it would lose its \
+                         project; choose another name, or revoke that machine's token on the \
+                         Tokens page first; nothing was changed",
+                        machine = b.machine,
+                        project = b.project,
+                        renamed = b.renamed_to,
+                    )));
+                }
+                released
             }
             None => HostRelease::default(),
         };

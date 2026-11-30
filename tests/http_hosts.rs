@@ -346,6 +346,59 @@ async fn admin_host_rename_reclaim_is_owner_only_and_releases_a_renamed_name() {
 }
 
 #[tokio::test]
+async fn admin_host_rename_reclaim_refused_when_a_project_would_be_cut_off() {
+    let app = app().await;
+    let folder = "0123456789abcdef";
+    let session = |token: axle::domain::TokenId, key: &str, host: &str| {
+        let state = app.state.clone();
+        let (key, host) = (key.to_string(), host.to_string());
+        async move {
+            IdentityService::resolve(
+                &*state.store,
+                &*state.clock,
+                IdentityInput {
+                    project_key: Some(key),
+                    folder: Some(folder.into()),
+                    host,
+                    harness: "claude-code".into(),
+                    session: SessionId::new(),
+                    token,
+                },
+            )
+            .await
+            .unwrap()
+        }
+    };
+    // A revoked "MBP" left a project at this path; "Mac" (same path) is renamed to "MBP".
+    let (gone, _) = app.state.auth.create("old-mbp").await.unwrap();
+    session(gone, "local/MBP/web", "MBP").await;
+    app.state
+        .store
+        .revoke_token(gone, app.state.clock.now())
+        .await
+        .unwrap();
+    let (mac, _) = app.state.auth.create("mac").await.unwrap();
+    session(mac, "local/Mac/web", "Mac").await;
+    app.state.hosts.rename(mac, "MBP").await.unwrap();
+    let (third, _) = app.machine("Studio").await;
+
+    let (status, body) = app
+        .post(
+            "/v1/admin/host/rename",
+            json!({"token": third, "host": "Mac", "reclaim": true}),
+            &[("x-axl-admin-secret", SECRET)],
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "reclaim_refused");
+    let detail = body["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("machine mac") && detail.contains("project local/Mac/web"),
+        "{detail}"
+    );
+}
+
+#[tokio::test]
 async fn logging_in_again_on_the_same_machine_never_clashes_with_itself() {
     let app = app().await;
     let mut current: Option<String> = None;

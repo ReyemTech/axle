@@ -1101,6 +1101,7 @@ pub async fn rename_host(
         Ok(_) => Ok(see_other(&format!("/ui/tokens#token-{id}"))),
         Err(HostError::Taken(why)) => Err(UiError::Conflict(capitalise(&why))),
         Err(HostError::Invalid(why)) => Err(UiError::Invalid(capitalise(&why))),
+        Err(HostError::Unreachable(why)) => Err(UiError::Conflict(capitalise(&why))),
         Err(HostError::Store(e)) => Err(e.into()),
     }
 }

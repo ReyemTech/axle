@@ -713,6 +713,91 @@ store_matrix!(
     }
 );
 
+store_matrix!(
+    reclaim_is_refused_when_the_renamed_machine_would_lose_its_project,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store).await;
+        // A revoked machine called "MBP" left a local project at this path.
+        let gone = common::token(&*env.store).await;
+        let theirs = env
+            .session_in(gone, "local/MBP/web", Some(FOLDER), "MBP", "claude-code")
+            .await
+            .project
+            .unwrap()
+            .id;
+        env.store.revoke_token(gone, env.clock.now()).await.unwrap();
+        // "Mac" is renamed to "MBP" with its own project at the same path: no folder alias
+        // under "MBP" can lead to it, so only "Mac" does.
+        let mac = common::token(&*env.store).await;
+        let a = env
+            .session_in(mac, "local/Mac/web", Some(FOLDER), "Mac", "claude-code")
+            .await;
+        let mine = a.project.clone().unwrap().id;
+        env.hosts.rename(mac, "MBP").await.unwrap();
+        let renamed = env.store.get_agent(a.agent.id).await.unwrap().unwrap().id;
+
+        // A third machine reclaims "Mac": refused, naming the machine and the project.
+        let third = common::token(&*env.store).await;
+        let t = env.session(third, KEY, "Studio", "claude-code").await;
+        let Err(HostError::Unreachable(why)) = env.hosts.rename_reclaiming(third, "Mac").await
+        else {
+            panic!("the reclaim cut the renamed machine off its project");
+        };
+        assert!(why.contains("project local/Mac/web"), "{why}");
+        assert!(why.contains("machine test"), "{why}");
+        assert!(why.contains("nothing was changed"), "{why}");
+
+        // Nothing moved: the reservation, the project's route, the agents and the bridge.
+        let uses = env
+            .store
+            .host_uses(env.clock.now() - HOST_RECENT)
+            .await
+            .unwrap();
+        assert!(
+            uses.iter()
+                .any(|u| u.host == "Mac" && u.token == mac && u.renamed_from),
+            "{uses:?}"
+        );
+        assert_eq!(
+            env.store
+                .find_local_project("Mac", FOLDER)
+                .await
+                .unwrap()
+                .map(|p| p.id),
+            Some(mine)
+        );
+        assert_eq!(
+            env.store
+                .find_local_project("MBP", FOLDER)
+                .await
+                .unwrap()
+                .map(|p| p.id),
+            Some(theirs)
+        );
+        let me = env.store.get_agent(t.agent.id).await.unwrap().unwrap();
+        assert_eq!(me.host, "Studio");
+        let stale = env
+            .call(
+                mac,
+                "local/Mac/web",
+                Some(FOLDER),
+                "Mac",
+                "claude-code",
+                a.session.id,
+            )
+            .await
+            .expect("the running session keeps working");
+        assert_eq!(stale.project.as_ref().unwrap().id, mine);
+        assert_eq!(stale.agent.id, renamed);
+
+        // Once that machine's token is revoked, nothing depends on the route: it goes ahead.
+        env.store.revoke_token(mac, env.clock.now()).await.unwrap();
+        let (_, _, released) = env.hosts.rename_reclaiming(third, "Mac").await.unwrap();
+        assert_eq!(released.projects, vec![mine]);
+        assert!(released.blocked.is_none());
+    }
+);
+
 store_matrix!(reclaim_does_not_release_a_name_in_use, |store: Arc<
     dyn Store,
 >| async move {

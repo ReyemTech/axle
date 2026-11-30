@@ -5,11 +5,46 @@ use time::OffsetDateTime;
 
 use crate::domain::{AgentId, ProjectId, TokenId};
 use crate::store::{
-    HostRelease, HostRename, HostUse, RenamedAgent, StoreError, StoreResult, machine_of,
+    HostRelease, HostRename, HostUse, ReleaseBlock, RenamedAgent, StoreError, StoreResult,
+    machine_of,
 };
 
 use super::SqliteStore;
 use super::common::{materialize_for, ts, uuid_of};
+
+/// The project `local_project` finds for (host `$h`, folder `$f`), as an SQL expression: the
+/// live local project, else the newest folder alias to a still-local project, else the newest
+/// folder alias of any kind (an adoption's). As `Store::local_route_is_mine`.
+macro_rules! local_route {
+    ($h:literal, $f:literal) => {
+        concat!(
+            "COALESCE(
+                (SELECT p.id FROM projects p
+                  WHERE p.local_host = ",
+            $h,
+            " AND p.local_folder = ",
+            $f,
+            "
+                    AND p.merged_into IS NULL),
+                (SELECT x.project_id FROM project_aliases x
+                   JOIN projects p ON p.id = x.project_id
+                  WHERE x.local_host = ",
+            $h,
+            " AND x.local_folder = ",
+            $f,
+            "
+                    AND p.merged_into IS NULL AND p.local_folder IS NOT NULL
+                  ORDER BY x.created_at DESC, x.id DESC LIMIT 1),
+                (SELECT x.project_id FROM project_aliases x
+                  WHERE x.local_host = ",
+            $h,
+            " AND x.local_folder = ",
+            $f,
+            "
+                  ORDER BY x.created_at DESC, x.id DESC LIMIT 1))"
+        )
+    };
+}
 
 /// The machine's tokens (`?1`, a JSON array: the token and every token it replaced, see
 /// `machine_family`), as a subquery.
@@ -532,28 +567,21 @@ impl SqliteStore {
         .fetch_all(&mut *tx)
         .await?;
         let mut out = HostRelease::default();
+        let mut agents: Vec<String> = Vec::new();
         for row in rows {
-            let id: String = row.try_get("id")?;
+            agents.push(row.try_get("id")?);
             let to: String = row.try_get("to_host")?;
-            sqlx::query("UPDATE agents SET host = ?2 WHERE id = ?1")
-                .bind(&id)
-                .bind(retired_host(host, &id))
-                .execute(&mut *tx)
-                .await?;
-            out.agents.push(uuid_of(&id)?);
             if !out.renamed_to.contains(&to) {
                 out.renamed_to.push(to);
             }
         }
         out.renamed_to.sort();
         // Local projects found by (host, folder): another machine's must not catch this
-        // machine's sessions in the same folder. Aliases under the name retire first (each to
-        // its own retired name); then each live local project gets a folder alias under the
-        // names it was renamed to (so the renamed machine's bridges still find it, see
-        // `IdentityService::resolve`) and retires too. Ids, keys and history stay.
-        // Folder aliases under the name (an adoption's, or an earlier rename's) are copied
-        // under each name it led to first, so the renamed machine's bridges, still sending the
-        // old name, find the same project there (see `IdentityService::resolve`).
+        // machine's sessions in the same folder, so the folder aliases under the name and the
+        // live local projects of the name retire too (ids, keys and history stay). First,
+        // each gets a folder alias under the names it led to (an alias is copied; a project
+        // follows, see `follow_local_project`), so the renamed machine's bridges, still
+        // sending the old name, find the same project there (see `IdentityService::resolve`).
         let aliases: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT a.key, a.project_id, a.local_folder FROM project_aliases a
               WHERE a.local_host = ?2 AND a.local_folder IS NOT NULL
@@ -561,6 +589,18 @@ impl SqliteStore {
                                  WHERE g.project_id = a.project_id
                                    AND s.token_id IN (SELECT value FROM json_each(?1)))
               ORDER BY a.created_at, a.id",
+        )
+        .bind(&fam)
+        .bind(host)
+        .fetch_all(&mut *tx)
+        .await?;
+        let projects: Vec<(String, String)> = sqlx::query_as(
+            "SELECT p.id, p.local_folder FROM projects p
+              WHERE p.local_host = ?2 AND p.local_folder IS NOT NULL AND p.merged_into IS NULL
+                AND NOT EXISTS (SELECT 1 FROM sessions s JOIN agents g ON g.id = s.agent_id
+                                 WHERE g.project_id = p.id
+                                   AND s.token_id IN (SELECT value FROM json_each(?1)))
+              ORDER BY p.created_at, p.id",
         )
         .bind(&fam)
         .bind(host)
@@ -586,6 +626,65 @@ impl SqliteStore {
                 .await?;
             }
         }
+        for (project, _) in &projects {
+            for to in &out.renamed_to {
+                follow_local_project(&mut tx, project, to, now).await?;
+            }
+        }
+        // Before anything retires: every live machine with a session in a project whose route
+        // retires must still reach it under the name its rename alias leads to. Otherwise
+        // (another project holds that folder there) the release is refused and rolled back.
+        let routes = projects
+            .iter()
+            .map(|(p, f)| (p, f))
+            .chain(aliases.iter().map(|(_, p, f)| (p, f)));
+        for (project, folder) in routes {
+            let machines: Vec<(String, String)> = sqlx::query_as(
+                "SELECT DISTINCT t.label, h.to_host
+                   FROM sessions s JOIN agents g ON g.id = s.agent_id
+                   JOIN tokens t ON t.id = s.token_id
+                   JOIN host_aliases h ON h.token_id = t.id AND h.host = ?3
+                  WHERE g.project_id = ?2 AND t.revoked_at IS NULL
+                    AND t.id NOT IN (SELECT value FROM json_each(?1))
+                  ORDER BY t.label, h.to_host",
+            )
+            .bind(&fam)
+            .bind(project)
+            .bind(host)
+            .fetch_all(&mut *tx)
+            .await?;
+            for (machine, to) in machines {
+                let reached: Option<String> =
+                    sqlx::query_scalar(concat!("SELECT ", local_route!("?1", "?2")))
+                        .bind(&to)
+                        .bind(folder)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                if reached.as_deref() != Some(project.as_str()) {
+                    let key: String = sqlx::query_scalar("SELECT key FROM projects WHERE id = ?")
+                        .bind(project)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                    // Dropping the transaction rolls the aliases above back: nothing changed.
+                    return Ok(HostRelease {
+                        blocked: Some(ReleaseBlock {
+                            machine,
+                            project: key,
+                            renamed_to: to,
+                        }),
+                        ..HostRelease::default()
+                    });
+                }
+            }
+        }
+        for id in &agents {
+            sqlx::query("UPDATE agents SET host = ?2 WHERE id = ?1")
+                .bind(id)
+                .bind(retired_host(host, id))
+                .execute(&mut *tx)
+                .await?;
+            out.agents.push(uuid_of(id)?);
+        }
         sqlx::query(
             "UPDATE project_aliases SET local_host = local_host || '~retired-' || id
               WHERE local_host = ?2
@@ -597,28 +696,13 @@ impl SqliteStore {
         .bind(host)
         .execute(&mut *tx)
         .await?;
-        let projects: Vec<String> = sqlx::query_scalar(
-            "SELECT p.id FROM projects p
-              WHERE p.local_host = ?2 AND p.local_folder IS NOT NULL AND p.merged_into IS NULL
-                AND NOT EXISTS (SELECT 1 FROM sessions s JOIN agents g ON g.id = s.agent_id
-                                 WHERE g.project_id = p.id
-                                   AND s.token_id IN (SELECT value FROM json_each(?1)))
-              ORDER BY p.created_at, p.id",
-        )
-        .bind(&fam)
-        .bind(host)
-        .fetch_all(&mut *tx)
-        .await?;
-        for project in projects {
-            for to in &out.renamed_to {
-                follow_local_project(&mut tx, &project, to, now).await?;
-            }
+        for (project, _) in &projects {
             sqlx::query("UPDATE projects SET local_host = ?2 WHERE id = ?1")
-                .bind(&project)
-                .bind(retired_host(host, &project))
+                .bind(project)
+                .bind(retired_host(host, project))
                 .execute(&mut *tx)
                 .await?;
-            out.projects.push(uuid_of(&project)?);
+            out.projects.push(uuid_of(project)?);
         }
         if !out.agents.is_empty() || !out.projects.is_empty() {
             sqlx::query(

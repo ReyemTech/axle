@@ -62,6 +62,21 @@ pub struct HostRelease {
     /// Local projects that were found under the name (`local_host`), now under a retired
     /// name, with a folder alias under each of `renamed_to` so the renamed machine finds them.
     pub projects: Vec<crate::domain::ProjectId>,
+    /// Set when the release was refused and nothing changed: retiring the name's route to a
+    /// project would leave a live machine that works in it without a route under the name
+    /// its rename leads to (another project holds that folder there).
+    pub blocked: Option<ReleaseBlock>,
+}
+
+/// Why `Store::release_host` refused (see `HostRelease::blocked`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseBlock {
+    /// The label of the machine's token that would lose its route.
+    pub machine: String,
+    /// The key of the project it would no longer reach.
+    pub project: String,
+    /// The name the machine was renamed to, where another project holds the folder.
+    pub renamed_to: String,
 }
 
 /// The live token `token` stands for: itself, or (a re-login on the same machine) the token

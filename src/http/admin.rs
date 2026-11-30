@@ -727,6 +727,11 @@ async fn host_rename(
             Json(json!({ "error": "invalid_host", "detail": why })),
         )
             .into_response(),
+        Err(HostError::Unreachable(why)) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "reclaim_refused", "detail": why })),
+        )
+            .into_response(),
         Err(e) => ApiError::internal(e).into_response(),
     }
 }
