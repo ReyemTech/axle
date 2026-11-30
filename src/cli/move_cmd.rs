@@ -892,7 +892,10 @@ pub async fn run_move(env: &mut MoveEnv<'_>, args: MoveArgs) -> Result<MoveRepor
     };
     if repoint {
         let mut cfg = load_config(&dir)?;
-        cfg.server_url = Some(target_url.clone());
+        cfg.set_url(
+            &crate::client::target_or_default(&dir, None).0.server,
+            &target_url,
+        )?;
         save_config(&dir, &cfg)?;
     }
     let mut stopped_source = false;

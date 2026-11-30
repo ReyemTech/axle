@@ -557,7 +557,7 @@ async fn report_activity(
     let Some((_, info)) = find_session(home, harness) else {
         return;
     };
-    let (Ok(token), Ok(client)) = (token(home, env_token), client()) else {
+    let (Ok(token), Ok(client)) = (token(home, env_token, &info), client(&info)) else {
         return;
     };
     body["session_id"] = json!(info.session_id);
@@ -671,8 +671,8 @@ async fn session_start_extra(
     let Some((pid, info)) = find_session(home, harness) else {
         return Ok((None, None));
     };
-    let token = token(home, env_token)?;
-    let client = client()?;
+    let token = token(home, env_token, &info)?;
+    let client = client(&info)?;
     let project_path = format!("project?session={}", info.session_id);
     let resuming = input.resuming();
     let (items, leases, project) = budget(async {
@@ -911,8 +911,8 @@ async fn pre_compact(
     let Some((_, info)) = find_session(home, harness) else {
         return Ok(());
     };
-    let token = token(home, env_token)?;
-    let client = client()?;
+    let token = token(home, env_token, &info)?;
+    let client = client(&info)?;
     let Some(folder) = StartInput::read(stdin).folder() else {
         return Ok(());
     };
@@ -1034,7 +1034,7 @@ async fn run_mail(
     let busy = matches!(event, Event::UserPromptSubmit | Event::PostToolUse);
     let busy_at = busy.then(|| record_turn(&turn_file, TurnState::Busy));
     let started = std::time::Instant::now();
-    let found = token(home, env_token).and_then(|t| Ok((t, client()?)));
+    let found = token(home, env_token, &info).and_then(|t| Ok((t, client(&info)?)));
     let result = match &found {
         Ok((token, client)) => {
             let file = session_file::path(home, pid);
@@ -1310,8 +1310,13 @@ fn rank(importance: &str) -> u8 {
     }
 }
 
-fn token(home: &Path, env_token: Option<&str>) -> Result<String, String> {
-    crate::client::read_token(env_token, &crate::client::AxlDir::new(home))
+/// `AXL_TOKEN`, else the token file of the server the session's bridge uses.
+fn token(home: &Path, env_token: Option<&str>, info: &SessionInfo) -> Result<String, String> {
+    crate::client::read_token_for(
+        env_token,
+        &crate::client::AxlDir::new(home),
+        info.server_name(),
+    )
 }
 
 /// Writes the turn file the bridge sends with its heartbeat and returns the report time
@@ -1347,7 +1352,7 @@ async fn report_idle(harness: Harness, home: Option<&Path>, env_token: Option<&s
         return;
     };
     let at = record_turn(&session_file::turn_path(home, pid), TurnState::Idle);
-    let (Ok(token), Ok(client)) = (token(home, env_token), client()) else {
+    let (Ok(token), Ok(client)) = (token(home, env_token, &info), client(&info)) else {
         return;
     };
     let _ = budget(report_turn(&client, &info, &token, TurnState::Idle, at)).await;
@@ -1400,9 +1405,10 @@ fn refused(status: reqwest::StatusCode) -> String {
     }
 }
 
-fn client() -> Result<reqwest::Client, String> {
+/// The HTTP client for `info`'s server: the client version and the session's scope.
+fn client(info: &SessionInfo) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .default_headers(crate::version::client_headers())
+        .default_headers(info.client_headers())
         .timeout(HTTP_TIMEOUT)
         .build()
         .map_err(|e| format!("http client: {e}"))

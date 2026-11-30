@@ -401,6 +401,7 @@ async fn moves_server_to_server_and_repoints_this_machine() {
             server_url: Some(src.url.clone()),
             port: None,
             usage: None,
+            ..ClientConfig::default()
         },
     )
     .unwrap();
@@ -457,6 +458,7 @@ async fn moves_from_local_with_an_owner_grant_and_stops_it() {
             server_url: None,
             port: Some(src.port),
             usage: None,
+            ..ClientConfig::default()
         },
     )
     .unwrap();
@@ -651,6 +653,7 @@ async fn version_check_is_against_the_moves_servers() {
             server_url: Some(strict.clone()),
             port: Some(9),
             usage: None,
+            ..ClientConfig::default()
         },
     )
     .unwrap();

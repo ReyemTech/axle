@@ -1,5 +1,6 @@
 //! `~/.axl/config.toml` and `~/.axl/token`: paths, private modes, and precedence.
 
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -45,6 +46,20 @@ impl AxlDir {
 
     pub fn token_path(&self) -> PathBuf {
         self.root.join("token")
+    }
+
+    /// The token of server `name`: `~/.axl/token` for `default`, else `~/.axl/tokens/<name>`.
+    pub fn token_path_for(&self, name: &str) -> PathBuf {
+        if name == DEFAULT_SERVER {
+            self.token_path()
+        } else {
+            self.root.join("tokens").join(name)
+        }
+    }
+
+    /// `~/.axl/projects.toml`: repository bindings (`axl scope bind`).
+    pub fn local_projects_path(&self) -> PathBuf {
+        self.root.join("projects.toml")
     }
 
     pub fn config_path(&self) -> PathBuf {
@@ -102,8 +117,23 @@ impl UsageConfig {
     }
 }
 
-#[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
+/// The name of the unnamed server: the top-level `server_url` with `~/.axl/token`, as every
+/// config before named servers has it.
+pub const DEFAULT_SERVER: &str = "default";
+
+/// One named server (`[servers.<name>]`). Its token is `~/.axl/tokens/<name>`.
+#[derive(Serialize, Deserialize, Default, Debug, PartialEq, Clone)]
+pub struct ServerEntry {
+    pub url: String,
+    /// The scope this server's requests name (`axl scope use`); `None` sends no scope, which
+    /// a credential with a single grant accepts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Default, Debug, PartialEq, Clone)]
 pub struct ClientConfig {
+    /// The unnamed `default` server's URL (see [`DEFAULT_SERVER`]).
     pub server_url: Option<String>,
     pub port: Option<u16>,
     /// This machine's name, the host part of every agent label. Written by `axl install`,
@@ -111,8 +141,255 @@ pub struct ClientConfig {
     /// which keep the system host name (see [`resolve_host`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// The `default` server's scope (`axl scope use` while it is current).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// The server commands, the bridge and the hooks use (`axl server use`); `None` is
+    /// `default`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<UsageConfig>,
+    /// Named servers (`axl server add`), by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub servers: BTreeMap<String, ServerEntry>,
+}
+
+impl ClientConfig {
+    /// Every server name this config knows: `default` first, then the named ones.
+    pub fn server_names(&self) -> Vec<String> {
+        std::iter::once(DEFAULT_SERVER.to_string())
+            .chain(self.servers.keys().cloned())
+            .collect()
+    }
+
+    /// The name of the current server (`current`, else `default`).
+    pub fn current_name(&self) -> &str {
+        self.current.as_deref().unwrap_or(DEFAULT_SERVER)
+    }
+
+    /// The URL of server `name`: for `default`, `server_url` or the localhost default.
+    /// An unknown name is an error that lists the configured ones.
+    pub fn url_of(&self, name: &str) -> Result<String, ClientError> {
+        if name == DEFAULT_SERVER {
+            return Ok(self
+                .server_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .unwrap_or(DEFAULT_SERVER_URL)
+                .trim_end_matches('/')
+                .to_string());
+        }
+        self.servers
+            .get(name)
+            .map(|s| s.url.trim().trim_end_matches('/').to_string())
+            .ok_or_else(|| unknown_server(self, name))
+    }
+
+    /// Points server `name` at `url` (for `default`, `server_url`). `name` must exist.
+    pub fn set_url(&mut self, name: &str, url: &str) -> Result<(), ClientError> {
+        if name == DEFAULT_SERVER {
+            self.server_url = Some(url.to_string());
+            return Ok(());
+        }
+        if !self.servers.contains_key(name) {
+            return Err(unknown_server(self, name));
+        }
+        if let Some(s) = self.servers.get_mut(name) {
+            s.url = url.to_string();
+        }
+        Ok(())
+    }
+
+    /// The scope stored for server `name` (`axl scope use`).
+    pub fn scope_of(&self, name: &str) -> Option<&str> {
+        if name == DEFAULT_SERVER {
+            self.scope.as_deref()
+        } else {
+            self.servers.get(name).and_then(|s| s.scope.as_deref())
+        }
+    }
+
+    /// Stores `scope` as server `name`'s scope. `name` must exist.
+    pub fn set_scope(&mut self, name: &str, scope: Option<String>) -> Result<(), ClientError> {
+        if name == DEFAULT_SERVER {
+            self.scope = scope;
+            return Ok(());
+        }
+        if !self.servers.contains_key(name) {
+            return Err(unknown_server(self, name));
+        }
+        if let Some(s) = self.servers.get_mut(name) {
+            s.scope = scope;
+        }
+        Ok(())
+    }
+}
+
+/// `unknown server "x"; configured: default, home, work`.
+pub fn unknown_server(cfg: &ClientConfig, name: &str) -> ClientError {
+    ClientError::Usage(format!(
+        "unknown server {name:?}; configured: {} (add one with `axl server add <name> <url>`)",
+        cfg.server_names().join(", ")
+    ))
+}
+
+/// What one command was asked to use instead of the configured choice: the global
+/// `--server` and `--scope` flags. Never written to the config.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Selection {
+    pub server: Option<String>,
+    pub scope: Option<String>,
+}
+
+static PROCESS_SELECTION: std::sync::OnceLock<Selection> = std::sync::OnceLock::new();
+
+/// Records this process's `--server` / `--scope` (once, at startup) for every resolver
+/// below that reads the configured server.
+pub fn select_for_process(selection: Selection) {
+    let _ = PROCESS_SELECTION.set(selection);
+}
+
+/// This process's `--server` / `--scope`, or none.
+pub fn process_selection() -> Selection {
+    PROCESS_SELECTION.get().cloned().unwrap_or_default()
+}
+
+/// `~/.axl/projects.toml`: repositories on this machine bound to a server and scope
+/// (`axl scope bind`). Machine-local, unlike a repository's `.axl` pin.
+#[derive(Serialize, Deserialize, Default, Debug, PartialEq, Clone)]
+pub struct LocalProjects {
+    /// Absolute repository root -> its binding.
+    #[serde(default)]
+    pub repos: BTreeMap<String, RepoBinding>,
+}
+
+/// A repository's server and scope.
+#[derive(Serialize, Deserialize, Default, Debug, PartialEq, Eq, Clone)]
+pub struct RepoBinding {
+    pub server: String,
+    pub scope: String,
+}
+
+/// A missing file is no bindings; a malformed one is an error.
+pub fn load_local_projects(dir: &AxlDir) -> Result<LocalProjects, ClientError> {
+    match std::fs::read_to_string(dir.local_projects_path()) {
+        Ok(text) => toml::from_str(&text).map_err(|e| ClientError::Toml(e.to_string())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(LocalProjects::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn save_local_projects(dir: &AxlDir, projects: &LocalProjects) -> Result<(), ClientError> {
+    let text = toml::to_string(projects).map_err(|e| ClientError::Toml(e.to_string()))?;
+    dir.ensure()?;
+    write_private(&dir.local_projects_path(), text.as_bytes())?;
+    Ok(())
+}
+
+/// The binding of the repository that holds `cwd`: the bound root `cwd` is in, the deepest
+/// one when several are. Roots are stored canonical, so `cwd` is compared as given and
+/// canonicalized. An unreadable file is no binding.
+pub fn binding_for(dir: &AxlDir, cwd: &Path) -> Option<RepoBinding> {
+    let projects = load_local_projects(dir).ok()?;
+    let real = cwd.canonicalize().ok();
+    let inside = |root: &str| {
+        let root = Path::new(root);
+        cwd.starts_with(root) || real.as_deref().is_some_and(|r| r.starts_with(root))
+    };
+    projects
+        .repos
+        .iter()
+        .filter(|(root, _)| inside(root))
+        .max_by_key(|(root, _)| Path::new(root.as_str()).components().count())
+        .map(|(_, b)| b.clone())
+}
+
+/// The server and scope one command, bridge or hook talks to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    /// The server's name (`default` for the top-level `server_url`).
+    pub server: String,
+    /// Without a trailing `/`.
+    pub url: String,
+    /// Where this server's token lives.
+    pub token_path: PathBuf,
+    /// The scope to send in `X-Axl-Scope`; `None` sends none.
+    pub scope: Option<String>,
+}
+
+/// Picks the server and scope. Server: `--server`, then the repository binding, then
+/// `current`, then `default`. Scope: `--scope`, then the repository binding (when it is
+/// for the chosen server), then the scope stored for the chosen server.
+pub fn resolve_target(
+    cfg: &ClientConfig,
+    dir: &AxlDir,
+    selection: &Selection,
+    binding: Option<&RepoBinding>,
+) -> Result<Target, ClientError> {
+    let server = selection
+        .server
+        .clone()
+        .or_else(|| binding.map(|b| b.server.clone()))
+        .unwrap_or_else(|| cfg.current_name().to_string());
+    let url = cfg.url_of(&server)?;
+    let scope = selection
+        .scope
+        .clone()
+        .or_else(|| {
+            binding
+                .filter(|b| b.server == server)
+                .map(|b| b.scope.clone())
+        })
+        .or_else(|| cfg.scope_of(&server).map(str::to_string));
+    Ok(Target {
+        token_path: dir.token_path_for(&server),
+        server,
+        url,
+        scope,
+    })
+}
+
+/// [`resolve_target`] for this process: its `--server` / `--scope`, and the binding of the
+/// repository `cwd` is in (`None`: the process's working directory).
+pub fn target_for(dir: &AxlDir, cwd: Option<&Path>) -> Result<Target, ClientError> {
+    let cfg = load_config(dir)?;
+    let here = match cwd {
+        Some(c) => Some(c.to_path_buf()),
+        None => std::env::current_dir().ok(),
+    };
+    let binding = here.as_deref().and_then(|c| binding_for(dir, c));
+    resolve_target(&cfg, dir, &process_selection(), binding.as_ref())
+}
+
+/// [`target_for`], failing open: a broken config or an unknown server name gives the
+/// `default` server (as `server_url` worked before named servers), with a warning.
+pub fn target_or_default(dir: &AxlDir, cwd: Option<&Path>) -> (Target, Option<String>) {
+    match target_for(dir, cwd) {
+        Ok(t) => (t, None),
+        Err(e) => {
+            let warning = match &e {
+                ClientError::Toml(_) | ClientError::Io(_) => {
+                    format!("axl: ignoring ~/.axl/config.toml: {e}")
+                }
+                _ => format!("axl: {e}; using the default server"),
+            };
+            let url = load_config(dir)
+                .ok()
+                .and_then(|c| c.url_of(DEFAULT_SERVER).ok())
+                .unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
+            (
+                Target {
+                    server: DEFAULT_SERVER.to_string(),
+                    url,
+                    token_path: dir.token_path(),
+                    scope: process_selection().scope,
+                },
+                Some(warning),
+            )
+        }
+    }
 }
 
 /// Why usage collection is off: `Some("AXL_USAGE=off")`, `Some("[usage] enabled = false")`,
@@ -149,9 +426,10 @@ pub fn save_config(dir: &AxlDir, cfg: &ClientConfig) -> Result<(), ClientError> 
     Ok(())
 }
 
-/// `AXL_SERVER_URL` (when not blank), then `config.toml`'s `server_url`, then the default.
-/// Never ends in `/`. An unreadable or malformed config fails open to the default, with a
-/// one-line warning on stderr (stdout is the bridge's MCP channel).
+/// `AXL_SERVER_URL` (when not blank), then the selected server's URL ([`target_for`]:
+/// `--server`, the repository binding, `current`, else `config.toml`'s `server_url`), then
+/// the default. Never ends in `/`. An unreadable or malformed config fails open to the
+/// default, with a one-line warning on stderr (stdout is the bridge's MCP channel).
 pub fn resolve_server_url(env_url: Option<&str>, dir: &AxlDir) -> String {
     let (url, warning) = resolve_server_url_with_warning(env_url, dir);
     if let Some(w) = warning {
@@ -170,18 +448,11 @@ pub fn resolve_server_url_with_warning(
         let s = s.trim();
         (!s.is_empty()).then(|| s.to_string())
     };
-    let mut warning = None;
-    let url = env_url
-        .and_then(non_blank)
-        .or_else(|| match load_config(dir) {
-            Ok(c) => c.server_url.as_deref().and_then(non_blank),
-            Err(e) => {
-                warning = Some(format!("axl: ignoring ~/.axl/config.toml: {e}"));
-                None
-            }
-        })
-        .unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
-    (url.trim_end_matches('/').to_string(), warning)
+    if let Some(url) = env_url.and_then(non_blank) {
+        return (url.trim_end_matches('/').to_string(), None);
+    }
+    let (target, warning) = target_or_default(dir, None);
+    (target.url, warning)
 }
 
 /// Where this machine's name came from.
@@ -240,29 +511,67 @@ pub fn host_from_process() -> String {
     resolve_host(env_host.as_deref(), dir.as_ref()).0
 }
 
-/// `AXL_TOKEN` (when not blank), then `~/.axl/token`.
+/// The selected server's name ([`target_or_default`]), for the token functions below.
+fn selected_server(dir: &AxlDir) -> String {
+    target_or_default(dir, None).0.server
+}
+
+/// `AXL_TOKEN` (when not blank), then the selected server's token file (`~/.axl/token` for
+/// `default`, `~/.axl/tokens/<name>` for a named server).
 pub fn read_token(env_token: Option<&str>, dir: &AxlDir) -> Result<String, String> {
     if let Some(t) = env_token.map(str::trim).filter(|t| !t.is_empty()) {
         return Ok(t.to_string());
     }
-    let missing = "no token (set AXL_TOKEN or write ~/.axl/token)".to_string();
-    match std::fs::read_to_string(dir.token_path()) {
+    read_token_for(None, dir, &selected_server(dir))
+}
+
+/// `AXL_TOKEN` (when not blank), then server `server`'s token file.
+pub fn read_token_for(
+    env_token: Option<&str>,
+    dir: &AxlDir,
+    server: &str,
+) -> Result<String, String> {
+    if let Some(t) = env_token.map(str::trim).filter(|t| !t.is_empty()) {
+        return Ok(t.to_string());
+    }
+    let shown = if server == DEFAULT_SERVER {
+        "~/.axl/token".to_string()
+    } else {
+        format!("~/.axl/tokens/{server}")
+    };
+    let missing = format!("no token (set AXL_TOKEN or write {shown})");
+    match std::fs::read_to_string(dir.token_path_for(server)) {
         Ok(t) if !t.trim().is_empty() => Ok(t.trim().to_string()),
         Ok(_) => Err(missing),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Err(missing),
-        Err(e) => Err(format!("cannot read ~/.axl/token: {e}")),
+        Err(e) => Err(format!("cannot read {shown}: {e}")),
     }
 }
 
+/// Writes the selected server's token file.
 pub fn write_token(dir: &AxlDir, token: &str) -> Result<(), ClientError> {
+    write_token_for(dir, &selected_server(dir), token)
+}
+
+/// Writes server `server`'s token file (mode 0600, its directory 0700).
+pub fn write_token_for(dir: &AxlDir, server: &str, token: &str) -> Result<(), ClientError> {
     dir.ensure()?;
-    write_private(&dir.token_path(), token.as_bytes())?;
+    let path = dir.token_path_for(server);
+    if let Some(parent) = path.parent()
+        && parent != dir.root
+    {
+        AxlDir {
+            root: parent.to_path_buf(),
+        }
+        .ensure()?;
+    }
+    write_private(&path, token.as_bytes())?;
     Ok(())
 }
 
-/// Whether a token file existed.
+/// Whether the selected server's token file existed.
 pub fn remove_token(dir: &AxlDir) -> Result<bool, ClientError> {
-    match std::fs::remove_file(dir.token_path()) {
+    match std::fs::remove_file(dir.token_path_for(&selected_server(dir))) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),

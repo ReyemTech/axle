@@ -16,6 +16,28 @@ pub struct SessionInfo {
     pub project_key: Option<String>,
     pub server_url: String,
     pub harness: String,
+    /// The configured server's name, whose token file the hooks read; absent in files from
+    /// before named servers (the `default` server).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    /// The scope the hooks send in `X-Axl-Scope`, as the bridge does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+
+impl SessionInfo {
+    /// The headers of every hook request to this session's server: the client version and
+    /// the scope.
+    pub fn client_headers(&self) -> reqwest::header::HeaderMap {
+        crate::version::scoped_client_headers(self.scope.as_deref())
+    }
+
+    /// The server whose token file the hooks read.
+    pub fn server_name(&self) -> &str {
+        self.server
+            .as_deref()
+            .unwrap_or(crate::client::DEFAULT_SERVER)
+    }
 }
 
 /// `<home>/.axl/sessions/<harness_pid>.json`.

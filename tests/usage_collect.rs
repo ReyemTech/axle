@@ -93,6 +93,8 @@ fn session_at(url: &str, mtime: SystemTime) -> Option<(SessionInfo, SystemTime)>
             project_key: None,
             server_url: url.to_string(),
             harness: "claude-code".into(),
+            server: None,
+            scope: None,
         },
         mtime,
     ))
@@ -871,6 +873,8 @@ async fn end_to_end_against_the_server() {
             project_key: Some("github.com/reyemtech/axle".into()),
             server_url: url,
             harness: "claude-code".into(),
+            server: None,
+            scope: None,
         },
         SystemTime::UNIX_EPOCH,
     ));

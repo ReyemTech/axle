@@ -1,0 +1,136 @@
+//! Which scope a request runs in. A token carries a set of granted scopes; a request names
+//! one in `X-Axl-Scope`, and the server accepts it only when the token grants that scope.
+//! With a single grant the header may be left out.
+//!
+//! Until the scopes table and token grants exist, every token is granted one implicit scope,
+//! the server's `default`. [`granted_scopes`] is the one place that answers "what does this
+//! token grant", so the grants table replaces only its body.
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::{Extension, extract::Request};
+use serde::Serialize;
+use serde_json::json;
+
+use super::{ApiError, AppState, AuthToken};
+use crate::domain::TokenId;
+
+/// The request header that names the scope.
+pub const SCOPE_HEADER: &str = "x-axl-scope";
+
+/// The name (and, until scopes have ids, the id) of the server's single scope.
+pub const DEFAULT_SCOPE: &str = "default";
+
+/// A scope a token is granted: `{id, name}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GrantedScope {
+    pub id: String,
+    pub name: String,
+}
+
+/// The scope a request runs in, set by `require_token` once the check passed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestScope(pub GrantedScope);
+
+/// The scopes `token` is granted. Today: the server's one scope, for every token.
+pub async fn granted_scopes(
+    _state: &AppState,
+    _token: TokenId,
+) -> Result<Vec<GrantedScope>, ApiError> {
+    Ok(vec![GrantedScope {
+        id: DEFAULT_SCOPE.to_string(),
+        name: DEFAULT_SCOPE.to_string(),
+    }])
+}
+
+/// Why a request's scope was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScopeRefusal {
+    /// The header names a scope the token is not granted (or is not valid text).
+    NotGranted {
+        requested: String,
+        granted: Vec<String>,
+    },
+    /// No header, and the token is granted more than one scope.
+    Ambiguous { granted: Vec<String> },
+}
+
+impl ScopeRefusal {
+    pub fn detail(&self) -> String {
+        match self {
+            Self::NotGranted { requested, granted } => format!(
+                "this token is not granted scope {requested:?}; it is granted: {}",
+                granted.join(", ")
+            ),
+            Self::Ambiguous { granted } => format!(
+                "this token is granted several scopes ({}); name one in X-Axl-Scope",
+                granted.join(", ")
+            ),
+        }
+    }
+}
+
+impl IntoResponse for ScopeRefusal {
+    fn into_response(self) -> Response {
+        let error = match self {
+            Self::NotGranted { .. } => "scope_not_granted",
+            Self::Ambiguous { .. } => "scope_required",
+        };
+        (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": error, "detail": self.detail() })),
+        )
+            .into_response()
+    }
+}
+
+/// The scope a request with these headers runs in, from `granted`: the one the header
+/// names (by name or id), or the only grant when there is no header.
+pub fn check_scope(
+    headers: &HeaderMap,
+    granted: &[GrantedScope],
+) -> Result<GrantedScope, ScopeRefusal> {
+    let names = || granted.iter().map(|g| g.name.clone()).collect::<Vec<_>>();
+    let Some(raw) = headers.get(SCOPE_HEADER) else {
+        return match granted {
+            [only] => Ok(only.clone()),
+            _ => Err(ScopeRefusal::Ambiguous { granted: names() }),
+        };
+    };
+    let requested = raw.to_str().map(str::trim).unwrap_or_default();
+    granted
+        .iter()
+        .find(|g| !requested.is_empty() && (g.name == requested || g.id == requested))
+        .cloned()
+        .ok_or_else(|| ScopeRefusal::NotGranted {
+            requested: String::from_utf8_lossy(raw.as_bytes()).trim().to_string(),
+            granted: names(),
+        })
+}
+
+/// `GET /v1/scopes`: the scopes the caller's token is granted, `{"scopes": [{id, name}]}`.
+pub async fn list(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+) -> Result<Response, ApiError> {
+    let scopes = granted_scopes(&state, token).await?;
+    Ok(Json(json!({ "scopes": scopes })).into_response())
+}
+
+/// Checks the request's scope for `token`: on success the request carries a
+/// `RequestScope` and this is `None`; otherwise it is the refusal to send.
+pub(crate) async fn admit(state: &AppState, token: TokenId, req: &mut Request) -> Option<Response> {
+    let granted = match granted_scopes(state, token).await {
+        Ok(g) => g,
+        Err(e) => return Some(e.into_response()),
+    };
+    match check_scope(req.headers(), &granted) {
+        Ok(scope) => {
+            req.extensions_mut().insert(RequestScope(scope));
+            None
+        }
+        Err(refused) => Some(refused.into_response()),
+    }
+}

@@ -196,6 +196,16 @@ pub fn client_headers() -> HeaderMap {
     h
 }
 
+/// [`client_headers`] plus `X-Axl-Scope: <scope>` when there is a scope to name (a value
+/// that is not a valid header is left out, and the server then uses the single grant).
+pub fn scoped_client_headers(scope: Option<&str>) -> HeaderMap {
+    let mut h = client_headers();
+    if let Some(v) = scope.and_then(|s| HeaderValue::from_str(s.trim()).ok()) {
+        h.insert(HeaderName::from_static(crate::http::scope::SCOPE_HEADER), v);
+    }
+    h
+}
+
 /// The text for a client below the server's minimum, naming `axl upgrade`.
 pub fn too_old_text(client: &str, server_url: &str, min_client: &str) -> String {
     format!(

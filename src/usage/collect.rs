@@ -16,7 +16,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::bridge::session_file::SessionInfo;
-use crate::client::{AxlDir, ClientConfig, load_config, read_token, usage_off};
+use crate::client::{AxlDir, ClientConfig, load_config, read_token, read_token_for, usage_off};
 use crate::hook::Harness;
 use crate::store::UsageCounts;
 use crate::usage::billing;
@@ -111,7 +111,17 @@ async fn run(c: Collect<'_>, cfg: &crate::client::UsageConfig, limits: Limits) -
             (m.session_id?, m.server_url.clone()?, None)
         }
     };
-    let token = read_token((c.env)("AXL_TOKEN").as_deref(), &AxlDir::new(c.home)).ok()?;
+    // The session's server and scope; a cursor alone (the session ended) has neither, so
+    // the selected server's token is used, as before named servers.
+    let dir = AxlDir::new(c.home);
+    let env_token = (c.env)("AXL_TOKEN");
+    let (token, scope) = match &c.session {
+        Some((info, _)) => (
+            read_token_for(env_token.as_deref(), &dir, info.server_name()).ok()?,
+            info.scope.clone(),
+        ),
+        None => (read_token(env_token.as_deref(), &dir).ok()?, None),
+    };
     let billing = cfg
         .billing_for(c.harness.name())
         .or_else(|| main.as_ref().and_then(|m| m.billing))
@@ -186,7 +196,7 @@ async fn run(c: Collect<'_>, cfg: &crate::client::UsageConfig, limits: Limits) -
             .ok()?,
     };
     let client = reqwest::Client::builder()
-        .default_headers(crate::version::client_headers())
+        .default_headers(crate::version::scoped_client_headers(scope.as_deref()))
         .timeout(SEND_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()

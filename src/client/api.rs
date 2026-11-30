@@ -81,6 +81,13 @@ pub struct WhoAmI {
     pub min_client: Option<String>,
 }
 
+/// One scope from `GET /v1/scopes`.
+#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ScopeInfo {
+    pub id: String,
+    pub name: String,
+}
+
 impl Api {
     pub fn new(base: &str) -> Self {
         let client = reqwest::Client::builder()
@@ -264,6 +271,23 @@ impl Api {
         let body = ok_body(res).await?;
         serde_json::from_value(body)
             .map_err(|_| ClientError::Server("malformed session reply".into()))
+    }
+
+    /// `GET /v1/scopes`: the scopes this token is granted. A server from before scopes
+    /// (404) has one, `default`.
+    pub async fn scopes(&self, token: &str) -> Result<Vec<ScopeInfo>, ClientError> {
+        let res = self
+            .send(self.client.get(self.url("/v1/scopes")).bearer_auth(token))
+            .await?;
+        if res.status() == StatusCode::NOT_FOUND {
+            return Ok(vec![ScopeInfo {
+                id: crate::http::scope::DEFAULT_SCOPE.to_string(),
+                name: crate::http::scope::DEFAULT_SCOPE.to_string(),
+            }]);
+        }
+        let body = ok_body(res).await?;
+        serde_json::from_value(body.get("scopes").cloned().unwrap_or(Value::Null))
+            .map_err(|_| ClientError::Server("malformed scopes reply".into()))
     }
 
     /// Revokes the calling token on the server.

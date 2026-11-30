@@ -27,6 +27,7 @@ treat `/v1` as internal: it may change between releases.
 | `POST /v1/login/start` | none, per-IP limit | Begin a device login |
 | `POST /v1/login/poll` | none, per-IP limit | Collect the token once the login is approved |
 | `GET /v1/whoami` | bearer token | The token's label and the server version |
+| `GET /v1/scopes` | bearer token | The scopes the token is granted |
 | `GET /v1/settings` | bearer token | The effective settings, for the owner or one project (read-only) |
 | `POST /v1/token/revoke` | bearer token | Revoke the calling token |
 | `/ui/…` | UI sign-in | The [web UI](web-ui.md) (HTML, not an API) |
@@ -44,6 +45,25 @@ Every `/mcp` and `/v1` request needs `Authorization: Bearer <token>`, with a tok
 
 A session can only be used with the token that registered it. Another token gets 403
 `session <id> was registered with a different token`.
+
+### Scopes
+
+A token is granted a set of scopes. A request names the one it runs in with
+`X-Axl-Scope: <name>` (a scope's id works too), and the server accepts it only when the
+token grants that scope. A token with a single grant needs no header. The check runs on
+every `/mcp` and `/v1` request, after the token check:
+
+| Status | Body | When |
+|---|---|---|
+| 403 | `{"error":"scope_not_granted","detail":"this token is not granted scope \"x\"; it is granted: default"}` | `X-Axl-Scope` names a scope the token is not granted. |
+| 403 | `{"error":"scope_required","detail":"…"}` | No header, and the token is granted several scopes. |
+
+Today every token is granted one scope, the server's `default`, so requests without the
+header, and requests that name `default`, behave exactly as before. The bridge and the hooks
+send the header when a scope is chosen ([`axl scope`](cli.md#axl-scope)).
+
+`GET /v1/scopes` returns the scopes the calling token is granted, as
+`{"scopes": [{"id": "default", "name": "default"}]}`. `axl scope list` reads it.
 
 ## Health probes
 

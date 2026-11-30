@@ -15,6 +15,8 @@ set up a machine. This page covers the setup commands and the server and token c
 | [`axl service`](#axl-service) | Run the server in the background on this machine |
 | [`axl host`](#axl-host) | Show or rename this machine's name |
 | [`axl project`](#axl-project) | Pin this folder to a project, or show which one it uses |
+| [`axl server`](#axl-server) | List, add and switch between the servers this machine talks to |
+| [`axl scope`](#axl-scope) | List and choose the scopes a server grants this machine's token |
 | [`axl move`](#moving-to-another-server) | Move all Axle data to another server |
 | [`axl serve`](#server-and-tokens) | Run the server in the foreground |
 | [`axl token`](#server-and-tokens) | Create, list and revoke tokens by hand |
@@ -316,6 +318,53 @@ to a different server is listed as `another server (<url>)` and not asked about,
 token only ever goes to the configured server. These lines are information only and never
 carry a fix.
 
+## `axl server`
+
+```sh
+axl server list
+axl server add <name> <url>
+axl server use <name>
+axl --server <name> <command>
+```
+
+A machine can talk to more than one server, with one token per server. The server in
+`server_url` is always there, under the name `default`, with its token in `~/.axl/token`;
+a config from before named servers is exactly that one server and keeps working unchanged.
+`add` records another server under `<name>` (letters, digits and `. _ -`, at most 64), whose
+token lives in `~/.axl/tokens/<name>`. Connect it with `axl --server <name> login`.
+
+`use` makes a server the current one: later commands, and the bridge and hooks of harnesses
+started afterwards, talk to it with its token. Restart running harnesses to switch them.
+`list` prints every server with its URL; `*` marks the one this command uses, and the notes
+say which is `current`, its chosen scope and whether this machine has a token for it.
+
+`--server <name>`, before the command, uses that server for that one command and changes
+nothing on disk: `axl --server home status`, `axl --server home login`. An unknown name is
+an error that lists the configured ones.
+
+## `axl scope`
+
+```sh
+axl scope list
+axl scope use <name>
+axl scope bind <name>
+axl --scope <name> <command>
+```
+
+A token is granted one or more scopes on its server, and each request names the scope it
+runs in (`X-Axl-Scope`, see the [HTTP API](http-api.md#scopes)). With a single grant no
+scope needs choosing. Today every token is granted the server's one scope, `default`.
+
+`list` asks the selected server which scopes this machine's token is granted; `*` marks the
+one its requests name. `use` makes `<name>` the scope of the selected server's requests from
+now on; it must be granted. `bind` records the current repository (its git top level, else
+the current directory) in `~/.axl/projects.toml` with the selected server and `<name>`, so
+sessions started in it use that server and scope whatever the current server is. The file
+is this machine's own; unlike `.axl`, it is not committed.
+
+The scope of a request is `--scope`, then the repository's binding, then the scope chosen
+with `use`. The server is `--server`, then the binding, then `current`.
+
 ## `axl service`
 
 ```sh
@@ -503,8 +552,10 @@ or the prices file; the server does not need to stop.
 
 | Path | Contents |
 |---|---|
-| `~/.axl/config.toml` | `server_url` and `port`, written by `login`, `install` and `service`; `host`, this machine's name, written by `login`, `install` and `axl host rename`. |
-| `~/.axl/token` | This machine's token, mode 0600. |
+| `~/.axl/config.toml` | `server_url` and `port`, written by `login`, `install` and `service`; `host`, this machine's name, written by `login`, `install` and `axl host rename`; `current`, `scope` and `[servers.<name>]`, written by `axl server` and `axl scope`. |
+| `~/.axl/token` | This machine's token for the `default` server, mode 0600. |
+| `~/.axl/tokens/<name>` | This machine's token for the named server `<name>` (`axl server add`), mode 0600. |
+| `~/.axl/projects.toml` | Repositories bound to a server and scope (`axl scope bind`). |
 | `~/.axl/install-manifest.json` | What `axl install` changed, for `axl uninstall`. |
 | `~/.axl/sessions/<pid>.json` | The bridge's session, for the hooks to find. `<pid>.seen` lists messages the hooks already surfaced; `<pid>.<session>.nudged` marks the one-time "working without an axle task" reminder as given, and `<pid>.<session>.leases` caches "holds a task" for 5 minutes. The bridge removes them with the session file. |
 | `<file>.axl-backup-<UTC timestamp>` | A copy of a harness file from before it was edited. |

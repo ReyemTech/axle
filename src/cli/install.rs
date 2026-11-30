@@ -231,7 +231,9 @@ async fn ensure_server(
         return local_mode(env, dir, args, args.port).await.map(|()| None);
     }
     let has_token = read_token(None, dir).is_ok();
-    let configured_url = load_config(dir)?.server_url;
+    let cfg = load_config(dir)?;
+    let configured =
+        cfg.server_url.is_some() || cfg.current_name() != crate::client::DEFAULT_SERVER;
     let (current, _) = resolve_server_url_with_warning(None, dir);
 
     if let Some(server) = &args.server {
@@ -302,7 +304,7 @@ async fn ensure_server(
             .map(|()| None);
     }
 
-    if has_token || configured_url.is_some() {
+    if has_token || configured {
         let mut warning = check_server(&current).await;
         if !has_token {
             let no_token =
@@ -456,7 +458,7 @@ async fn local_mode(
     write_token(dir, &token)?;
     // Load, modify, save: the port install_unit recorded stays.
     let mut cfg = load_config(dir)?;
-    cfg.server_url = Some(url.clone());
+    cfg.set_url(&crate::client::target_or_default(dir, None).0.server, &url)?;
     cfg.host = Some(host.clone());
     save_config(dir, &cfg)?;
     let _ = writeln!(env.out, "Connected to {url} as {host}");

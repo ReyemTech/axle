@@ -96,13 +96,14 @@ struct WakeData {
 /// the loop. A round that finds the adapter unusable opens no stream at all.
 pub async fn wake_loop(bridge: Bridge, adapter: Arc<dyn WakeAdapter>) {
     let delay = bridge.inner.config.heartbeat;
+    let headers = bridge.inner.config.client_headers();
     let clients = reqwest::Client::builder()
-        .default_headers(crate::version::client_headers())
+        .default_headers(headers.clone())
         .connect_timeout(CONNECT_TIMEOUT)
         .build()
         .and_then(|stream| {
             reqwest::Client::builder()
-                .default_headers(crate::version::client_headers())
+                .default_headers(headers)
                 .timeout(HTTP_TIMEOUT)
                 .build()
                 .map(|post| (stream, post))

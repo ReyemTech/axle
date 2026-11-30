@@ -128,8 +128,8 @@ Changing prices does not change the cost of records already stored.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `AXL_TOKEN` | read from `~/.axl/token` | The agent's bearer token. Prefer the file (mode 0600), so the token is not in the harness's environment or config. |
-| `AXL_SERVER_URL` | `http://127.0.0.1:7420` | The server's base URL. Used by the bridge; hooks use the URL the bridge recorded in its session file. |
+| `AXL_TOKEN` | read from `~/.axl/token` (`~/.axl/tokens/<name>` for a named server) | The agent's bearer token. Prefer the file (mode 0600), so the token is not in the harness's environment or config. |
+| `AXL_SERVER_URL` | the selected server's URL, else `http://127.0.0.1:7420` | The server's base URL. Used by the bridge; hooks use the URL the bridge recorded in its session file. |
 | `AXL_PROJECT` | from `.axl` or git `origin` | Pin the session's project key. See [projects and identity](concepts.md#projects-and-identity). |
 | `AXL_HOST` | `host` in `~/.axl/config.toml`, else the system host name | This machine's name, the host part of every agent label. Read by the bridge and every `axl` command. See [machine names](cli.md#machine-names). |
 
@@ -146,6 +146,41 @@ host = "MacMini"   # this machine's name; change it with `axl host rename <name>
 A config without `host` (an install from before machine names) keeps using the system host
 name up to the first `.`, so upgrading never changes an agent's identity. The bridge reads
 the name when it starts: after a rename, restart the harnesses.
+
+### Several servers and scopes
+
+`server_url` is the server named `default`, with its token in `~/.axl/token`. More servers
+go in `[servers.<name>]` tables, each with its token in `~/.axl/tokens/<name>`, and
+`current` names the one in use (absent: `default`). Each server can name the scope its
+requests run in: `scope` at the top level for `default`, `scope` in the table for the
+others. Absent, requests name no scope, which a token with a single grant accepts.
+
+```toml
+# ~/.axl/config.toml
+server_url = "http://127.0.0.1:7420"
+current = "work"
+
+[servers.work]
+url = "https://axl.example.com"
+scope = "team"
+```
+
+`axl server add|use` and `axl scope use` write these keys; see
+[`axl server`](cli.md#axl-server) and [`axl scope`](cli.md#axl-scope). A repository can be
+bound to a server and scope in `~/.axl/projects.toml` (`axl scope bind`):
+
+```toml
+# ~/.axl/projects.toml
+[repos."/Users/me/code/web-app"]
+server = "work"
+scope = "team"
+```
+
+The bridge and the hooks of a session use the server and scope of `--server` / `--scope`
+(`axl --server <name> bridge …`), else the binding of the repository the session started in, else
+`current`. The bridge resolves them once at start and records them in its session file,
+which the hooks read: after `axl server use`, restart the harnesses. `AXL_SERVER_URL` still
+replaces the chosen server's URL, and `AXL_TOKEN` its token.
 
 The bridge reads `~/.axl/token` again on each retry, so a token written after the harness
 started is picked up within 30 seconds.
