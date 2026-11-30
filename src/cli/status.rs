@@ -156,6 +156,9 @@ pub async fn status_with(
     if let Some(l) = codex_wake_line(env) {
         lines.push(l);
     }
+    if let Some(l) = opencode_wake_line(env).await {
+        lines.push(l);
+    }
     let cfg = load_config(&dir).map_err(|e| {
         (
             e.to_string(),
@@ -410,6 +413,28 @@ pub fn codex_wake_line(env: &InstallEnv<'_>) -> Option<StatusLine> {
         ),
     };
     Some(line("Codex wake", value, None))
+}
+
+/// How Axle can wake OpenCode chats on this machine, when OpenCode is installed:
+/// `opencode-api` with the version, or `none` with the reason (the bridge applies the same
+/// gate). Information only: pull only is a working setup, so it never fails status.
+pub async fn opencode_wake_line(env: &InstallEnv<'_>) -> Option<StatusLine> {
+    use crate::bridge::adapters::opencode;
+    use crate::bridge::opencode_api;
+    if !Harness::Opencode.detect(&env.home, env.path_env.as_deref()) {
+        return None;
+    }
+    let bin = std::env::var_os(opencode_api::BIN_ENV)
+        .filter(|b| !b.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| opencode_api::find_on_path(env.path_env.as_deref()));
+    let value = match bin {
+        None => "none: no opencode binary on PATH; chats stay pull only".to_string(),
+        Some(bin) => opencode::gate_status(&opencode::gate_for(
+            opencode_api::version_output(&bin).await,
+        )),
+    };
+    Some(line("OpenCode wake", value, None))
 }
 
 fn harness_lines(lines: &mut Vec<StatusLine>, env: &InstallEnv<'_>, dir: &AxlDir) {

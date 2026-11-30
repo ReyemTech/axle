@@ -19,7 +19,7 @@ use serde_json::json;
 use super::project::Env;
 use super::sse::SseParser;
 use super::{Bridge, Config, HTTP_TIMEOUT, Rejected};
-use crate::domain::{TaskId, TurnState, WakeChannel};
+use crate::domain::{SessionId, TaskId, TurnState, WakeChannel};
 
 /// The longest one poke may take before it counts as failed.
 const POKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -214,8 +214,12 @@ struct WakeData {
 
 /// Listens for wakes until the process ends; a failing (even panicking) round never ends
 /// the loop. A round that finds the adapter unusable opens no stream at all.
-pub async fn wake_loop(bridge: Bridge, adapter: Arc<dyn WakeAdapter>) {
-    bridge.set_adapter(adapter.clone());
+pub async fn wake_loop(bridge: Bridge, adapter: Arc<dyn WakeAdapter>, session: SessionId) {
+    // The process session's adapter also reports its turn state on the heartbeat; a chat
+    // session's adapter (OpenCode) reports its own through `/v1/turn`.
+    if session == bridge.inner.config.session_id {
+        bridge.set_adapter(adapter.clone());
+    }
     let delay = bridge.inner.config.heartbeat;
     let headers = bridge.inner.config.client_headers();
     let clients = reqwest::Client::builder()
@@ -237,9 +241,15 @@ pub async fn wake_loop(bridge: Bridge, adapter: Arc<dyn WakeAdapter>) {
         }
     };
     loop {
-        let round = AssertUnwindSafe(wake_round(&bridge, &adapter, &stream_http, &post_http))
-            .catch_unwind()
-            .await;
+        let round = AssertUnwindSafe(wake_round(
+            &bridge,
+            &adapter,
+            session,
+            &stream_http,
+            &post_http,
+        ))
+        .catch_unwind()
+        .await;
         match round {
             Ok(Ok(())) => {}
             Ok(Err(reason)) => bridge.problem(&reason),
@@ -254,15 +264,19 @@ pub async fn wake_loop(bridge: Bridge, adapter: Arc<dyn WakeAdapter>) {
 async fn wake_round(
     bridge: &Bridge,
     adapter: &Arc<dyn WakeAdapter>,
+    session: SessionId,
     stream_http: &reqwest::Client,
     post_http: &reqwest::Client,
 ) -> Result<(), String> {
     let usable = adapter.check().await;
-    bridge.set_wake_channel(if usable {
-        adapter.channel()
-    } else {
-        WakeChannel::None
-    });
+    bridge.set_wake_channel(
+        session,
+        if usable {
+            adapter.channel()
+        } else {
+            WakeChannel::None
+        },
+    );
     if !usable {
         if let Some(why) = adapter.reason() {
             bridge.problem(&format!("wake: none ({why}); mail waits for the next turn"));
@@ -271,10 +285,7 @@ async fn wake_round(
     }
     let config = &bridge.inner.config;
     let token = config.token()?;
-    let url = format!(
-        "{}/v1/events?session={}",
-        config.server_url, config.session_id
-    );
+    let url = format!("{}/v1/events?session={session}", config.server_url);
     let mut response = stream_http
         .get(&url)
         .bearer_auth(token)
@@ -288,8 +299,8 @@ async fn wake_round(
     // order: a controller adapter may hold a wake that may not steer until the turn ends
     // (up to 15 minutes), so wakes that may steer have their own lane and go ahead of it.
     // One lane each means at most one steer in flight per session.
-    let (steer_queue, steer_worker) = lane(bridge, adapter, post_http);
-    let (queue, worker) = lane(bridge, adapter, post_http);
+    let (steer_queue, steer_worker) = lane(bridge, adapter, session, post_http);
+    let (queue, worker) = lane(bridge, adapter, session, post_http);
     let mut parser = SseParser::default();
     let read = async {
         loop {
@@ -315,7 +326,7 @@ async fn wake_round(
     let ended = tokio::select! {
         r = read => r,
         () = adapter.closed() => {
-            bridge.set_wake_channel(WakeChannel::None);
+            bridge.set_wake_channel(session, WakeChannel::None);
             Ok(())
         }
     };
@@ -331,6 +342,7 @@ async fn wake_round(
 fn lane(
     bridge: &Bridge,
     adapter: &Arc<dyn WakeAdapter>,
+    session: SessionId,
     http: &reqwest::Client,
 ) -> (
     tokio::sync::mpsc::UnboundedSender<String>,
@@ -340,7 +352,7 @@ fn lane(
     let (bridge, adapter, http) = (bridge.clone(), adapter.clone(), http.clone());
     let worker = tokio::spawn(async move {
         while let Some(data) = work.recv().await {
-            let one = AssertUnwindSafe(handle(&bridge, adapter.as_ref(), &http, &data))
+            let one = AssertUnwindSafe(handle(&bridge, adapter.as_ref(), session, &http, &data))
                 .catch_unwind()
                 .await;
             if one.is_err() {
@@ -357,13 +369,19 @@ fn steer_requested(data: &str) -> bool {
 }
 
 /// Delivers one `WakeRequested` through the adapter and reports the outcome.
-async fn handle(bridge: &Bridge, adapter: &dyn WakeAdapter, http: &reqwest::Client, data: &str) {
+async fn handle(
+    bridge: &Bridge,
+    adapter: &dyn WakeAdapter,
+    session: SessionId,
+    http: &reqwest::Client,
+    data: &str,
+) {
     let Ok(wake) = serde_json::from_str::<WakeData>(data) else {
         bridge.problem("a wake event could not be read; ignoring it");
         return;
     };
     // The server only sends a session its own wakes; this guards a confused one.
-    if wake.session != bridge.inner.config.session_id {
+    if wake.session != session {
         return;
     }
     let delivery = Delivery::new(wake.text, wake.task, wake.steer_ok);

@@ -1,0 +1,247 @@
+//! OpenCode's wake channel (`opencode-api`), through OpenCode's experimental `/api` routes
+//! reached with `opencode api` (`bridge::opencode_api`).
+//!
+//! One OpenCode bridge serves many chats, each its own Axle session (`bridge::natives`).
+//! Each mapped chat gets its own `OpencodeSession`, which wakes that chat by its own
+//! OpenCode session id and no other:
+//!
+//! - busy or idle: `GET /api/session/active` lists the chats with a running turn;
+//! - idle: `POST /api/session/<id>/prompt {text, delivery:"queue"}` starts a turn;
+//! - busy, when the wake may steer (human mail, or review/CI on a task the session owns):
+//!   the same call with `delivery:"steer"`; any other wake is sent with `delivery:"queue"`,
+//!   which OpenCode keeps until the running turn ends, so it is never dropped.
+//!
+//! The bridge polls each chat (`OpencodeSession::poll`) and reports its turn state to the
+//! server as that chat's own (`POST /v1/turn`), so the server routes idle chats and defers
+//! wakes for busy ones (`pending_wakes`); the same polls turn the channel off when the API
+//! is gone.
+//!
+//! It fails closed: below OpenCode 2.0.0, with an unreadable version, or after three
+//! failed probes in a row the channel reports `none` and the chat stays pull only.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+
+use async_trait::async_trait;
+use reqwest::Method;
+use serde_json::{Value, json};
+
+use crate::bridge::opencode_api::{ApiError, OpencodeRequest};
+use crate::bridge::wake::{Delivery, Gate, PokeOutcome, Version, WakeAdapter};
+use crate::domain::{SessionId, TurnState, WakeChannel};
+
+/// The oldest OpenCode whose `/api/session` routes Axle uses.
+pub const MINIMUM: Version = Version(2, 0, 0);
+/// Failed probes in a row after which the channel is off until a probe works again.
+pub const MAX_FAILED_POLLS: u32 = 3;
+
+/// The gate for `opencode --version`'s output (`wake::Gate`, fail closed).
+pub fn gate_for(output: Result<String, ApiError>) -> Gate {
+    match output {
+        Err(e) => Gate::ProbeFailed(e.to_string()),
+        Ok(text) => Gate::check(Version::find(&text), MINIMUM),
+    }
+}
+
+/// The `OpenCode wake` value of `axl status`, in the Codex row's shape.
+pub fn gate_status(gate: &Gate) -> String {
+    match gate {
+        Gate::Supported { version } => {
+            format!("opencode-api (OpenCode {version}, minimum {MINIMUM})")
+        }
+        other => format!(
+            "none: {}; chats stay pull only",
+            other.reason().unwrap_or_default()
+        ),
+    }
+}
+
+/// The OpenCode session id each Axle chat session was mapped from in this process. Filled
+/// only from a chat's own MCP requests, so a session is woken only through its own chat.
+pub type Chats = Arc<StdMutex<HashMap<SessionId, String>>>;
+
+/// Whether `id` is an OpenCode session id Axle will put in a path: `ses` and then only
+/// ASCII letters, digits, `_` or `-`.
+pub fn plausible_session_id(id: &str) -> bool {
+    id.starts_with("ses")
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// What `GET /api/session/active` says about one chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Probe {
+    Busy,
+    Idle,
+}
+
+/// Reads `/api/session/active`'s reply (`{"data": {"<session id>": …}}`) for `id`.
+pub fn parse_active(reply: &str, id: &str) -> Result<Probe, ApiError> {
+    let value: Value =
+        serde_json::from_str(reply).map_err(|e| ApiError::BadReply(e.to_string()))?;
+    let data = value
+        .get("data")
+        .and_then(Value::as_object)
+        .ok_or_else(|| ApiError::BadReply("no `data` object".into()))?;
+    Ok(if data.contains_key(id) {
+        Probe::Busy
+    } else {
+        Probe::Idle
+    })
+}
+
+/// The wake channel of one OpenCode chat (one Axle session).
+pub struct OpencodeSession {
+    session: SessionId,
+    chats: Chats,
+    request: OpencodeRequest,
+    gate: Arc<Gate>,
+    failed_polls: AtomicU32,
+}
+
+impl OpencodeSession {
+    pub fn new(
+        session: SessionId,
+        chats: Chats,
+        request: OpencodeRequest,
+        gate: Arc<Gate>,
+    ) -> Self {
+        Self {
+            session,
+            chats,
+            request,
+            gate,
+            failed_polls: AtomicU32::new(0),
+        }
+    }
+
+    /// The OpenCode session id this Axle session was mapped from, when it is one.
+    fn native(&self) -> Option<String> {
+        self.chats
+            .lock()
+            .expect("chats lock")
+            .get(&self.session)
+            .filter(|id| plausible_session_id(id))
+            .cloned()
+    }
+
+    /// Whether the chat has a running turn; counts failures toward closing the channel.
+    pub async fn probe(&self, native: &str) -> Result<Probe, ApiError> {
+        let reply = (self.request)(Method::GET, "/api/session/active", None).await;
+        let probe = reply.and_then(|r| parse_active(&r, native));
+        match &probe {
+            Ok(_) => self.failed_polls.store(0, Ordering::Relaxed),
+            Err(_) => {
+                self.failed_polls.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        probe
+    }
+
+    /// Delivers `text`: starts a turn when the chat is idle, steers a busy one when
+    /// `steer_ok`, and otherwise queues it behind the running turn.
+    pub async fn send(&self, text: &str, steer_ok: bool) -> PokeOutcome {
+        if let Some(reason) = self.gate.reason() {
+            return PokeOutcome::Refused(format!("OpenCode wake is off: {reason}"));
+        }
+        let Some(native) = self.native() else {
+            return PokeOutcome::Refused("no OpenCode chat is mapped to this session".into());
+        };
+        let delivery = match self.probe(&native).await {
+            Err(e) => return PokeOutcome::Failed(e.to_string()),
+            Ok(Probe::Idle) => "queue",
+            Ok(Probe::Busy) if steer_ok => "steer",
+            // OpenCode holds a queued prompt until the turn ends: it waits, never steers.
+            Ok(Probe::Busy) => "queue",
+        };
+        let path = format!("/api/session/{native}/prompt");
+        let body = json!({ "text": text, "delivery": delivery }).to_string();
+        match (self.request)(Method::POST, &path, Some(body)).await {
+            Ok(_) => PokeOutcome::Sent,
+            Err(e) => PokeOutcome::Failed(e.to_string()),
+        }
+    }
+}
+
+impl OpencodeSession {
+    /// One poll of the chat's turn state: `None` when the chat is unmapped, the version is
+    /// unsupported or the API did not answer (which counts toward turning the channel off).
+    pub async fn poll(&self) -> Option<TurnState> {
+        if !self.gate.supported() {
+            return None;
+        }
+        let native = self.native()?;
+        match self.probe(&native).await.ok()? {
+            Probe::Busy => Some(TurnState::Busy),
+            Probe::Idle => Some(TurnState::Idle),
+        }
+    }
+
+    /// Whether the channel is on: supported, mapped, and fewer than three failed probes in
+    /// a row. Reads no API.
+    pub fn healthy(&self) -> bool {
+        self.gate.supported()
+            && self.native().is_some()
+            && self.failed_polls.load(Ordering::Relaxed) < MAX_FAILED_POLLS
+    }
+}
+
+#[async_trait]
+impl WakeAdapter for OpencodeSession {
+    fn channel(&self) -> WakeChannel {
+        WakeChannel::OpencodeApi
+    }
+
+    /// On when the version is supported, the chat is mapped and the API answers (or has
+    /// failed fewer than three times in a row).
+    async fn check(&self) -> bool {
+        if !self.gate.supported() {
+            return false;
+        }
+        let Some(native) = self.native() else {
+            return false;
+        };
+        let _ = self.probe(&native).await;
+        self.healthy()
+    }
+
+    async fn turn_state(&self) -> Option<TurnState> {
+        self.poll().await
+    }
+
+    async fn poke(&self, text: &str) -> PokeOutcome {
+        self.send(text, false).await
+    }
+
+    /// Starts a turn when idle; steers a busy turn only when the server set `steer_ok`,
+    /// otherwise queues behind it.
+    async fn deliver(&self, d: &Delivery) -> PokeOutcome {
+        self.send(&d.text, d.steer_ok).await
+    }
+
+    fn reason(&self) -> Option<String> {
+        if let Some(why) = self.gate.reason() {
+            return Some(format!("OpenCode: {why}"));
+        }
+        if self.native().is_none() {
+            return Some("no OpenCode chat is mapped to this session".into());
+        }
+        (!self.healthy()).then(|| "the OpenCode API stopped answering".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_ids_with_path_characters_are_refused() {
+        assert!(plausible_session_id("ses_abc123XYZ"));
+        assert!(!plausible_session_id("ses/../x"));
+        assert!(!plausible_session_id("ses?x=1"));
+        assert!(!plausible_session_id("abc"));
+    }
+}

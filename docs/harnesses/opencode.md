@@ -1,8 +1,9 @@
 # OpenCode
 
 OpenCode connects to Axle through the stdio bridge and gets all [21 tools](../mcp-tools.md)
-plus a short instructions block. It has no shell-hook system, so there is no wake-up yet:
-the agent sees new messages only when it calls `fetch_inbox` or `whoami`.
+plus a short instructions block. On OpenCode 2.0.0 or newer Axle wakes each chat through
+OpenCode's own API (`opencode api`); on older versions the agent sees new messages only
+when it calls `fetch_inbox` or `whoami`.
 
 ## Set up
 
@@ -26,8 +27,8 @@ Start OpenCode in a repository and ask it to call `whoami`. The agent shows up a
 |---|---|
 | Install | `axl install --harness opencode` (bridge and `AGENTS.md` block; no hooks) |
 | Identity | Request metadata: one Axle session per OpenCode chat (OpenCode 2.0.0 or newer) |
-| Busy and idle | Not reported: OpenCode has no hooks |
-| Wake | `none`: pull only (`fetch_inbox`, `whoami`) |
+| Busy and idle | Polled per chat from `GET /api/session/active` every second and reported as that chat's turn state |
+| Wake | `opencode-api` on OpenCode 2.0.0 or newer, per chat; otherwise `none` (pull only) |
 
 - All MCP tools: messages, tasks, claims, leases, the plan gate.
 - Presence and lease renewal through the bridge's heartbeat, for every chat.
@@ -92,14 +93,50 @@ follow its MCP documentation and keep the command `axl bridge --harness opencode
 Add the same short instructions as for Codex to your `AGENTS.md`; see
 [Codex: manual setup](codex.md#manual-setup).
 
-## Waking an idle session: not yet
+## Waking an idle session
 
-An OpenCode session reports `wake: none` (see `axl status`) and is never reserved for a
-wake; work routed while it is idle waits for a free session or for pull. Live wake through
-OpenCode's shared server (`/api/session/{id}/prompt`, paired once by `axl install`) waits
-on a test of the server's discovery, pairing and session mapping against a real OpenCode.
+On OpenCode 2.0.0 or newer the bridge wakes each chat through OpenCode's experimental
+`/api` routes. Every call is `opencode api [--server <url>] [--data <json>] <METHOD>
+<path>`: the OpenCode CLI finds its running service and authenticates to it, so Axle pairs
+nothing and stores no OpenCode credential.
+
+- **Which chat.** A wake for an Axle session goes only to the OpenCode chat whose own
+  requests were mapped to that session ([one session per chat](#one-session-per-chat)),
+  by that chat's OpenCode session id. A session with no mapped chat in this bridge (for
+  example the bridge's own process session) is never woken, and the wake is refused.
+- **Idle.** `GET /api/session/active` does not list the chat, so the bridge sends
+  `POST /api/session/<id>/prompt {"text": …, "delivery": "queue"}`, which starts a turn.
+- **Busy.** The chat is listed. A wake the server marks `steer_ok` (human mail, or review
+  or CI feedback on a task the session owns) is sent with `"delivery": "steer"` into the
+  running turn. Everything else,
+  including peer mail, is sent with `"delivery": "queue"`: OpenCode keeps it until the turn ends.
+- **Fails closed.** The bridge reads `opencode --version` once. Below 2.0.0, with a
+  version it cannot read, or with no `opencode` binary, every chat reports `wake: none`
+  and stays pull only. Three failed probes in a row turn a chat's channel off until a
+  probe works again; heartbeats then report `wake: none` for that chat.
+- **How long.** A chat is wakeable while its bridge heartbeats it, which is for
+  10 minutes after its last MCP request, and after a bridge restart once the chat has
+  made one MCP request again (the bridge keeps OpenCode session ids in memory only).
+
+`axl status` shows an `OpenCode wake` row when OpenCode is installed:
+
+```text
+OpenCode wake  opencode-api (OpenCode 2.0.3, minimum 2.0.0)
+OpenCode wake  none: version 1.14.2 is below the minimum 2.0.0; chats stay pull only
+```
+
+Pull only is a working setup, so this row never fails `axl status`.
+
+| Variable | Effect |
+|---|---|
+| `AXL_OPENCODE_BIN` | The `opencode` binary to run (default: the first `opencode` on `PATH`) |
+| `AXL_OPENCODE_SERVER` | Passed as `opencode api --server <url>` (default: OpenCode picks its service) |
+
+The `/api` routes are experimental in OpenCode, and the busy state can lag by about a
+second.
 
 ## On the roadmap
 
-An OpenCode wake adapter, plus `axl adapters install | status | doctor`.
+An `axl opencode` launcher that creates the chat's session up front, plus
+`axl adapters install | status | doctor`.
 See [roadmap: wake adapters](../../ROADMAP.md#4-wake-adapters).

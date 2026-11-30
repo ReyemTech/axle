@@ -12,6 +12,7 @@ pub mod codex_binding;
 pub mod codex_rpc;
 pub mod embedding;
 pub mod natives;
+pub mod opencode_api;
 pub mod project;
 pub mod session_file;
 pub mod sse;
@@ -296,8 +297,11 @@ struct Inner {
     last_problem: StdMutex<Option<String>>,
     /// Where this harness's hooks record their last turn report (`<harness-pid>.turn`).
     turn_file: Option<PathBuf>,
-    /// The wake channel the adapter last checked as working (`none` until it is).
-    wake_channel: StdMutex<WakeChannel>,
+    /// The wake channel each session's adapter last checked as working (absent: `none`).
+    wake_channels: StdMutex<HashMap<SessionId, WakeChannel>>,
+    /// The OpenCode session id each chat session was mapped from in this process; only
+    /// these sessions are woken, each through its own chat.
+    chats: adapters::opencode::Chats,
     /// The wake adapter, once the wake loop runs: its exact turn state beats the hooks'.
     adapter: StdMutex<Option<Arc<dyn wake::WakeAdapter>>>,
     /// Set when the server refused this axl as too old (426): every tool call answers with
@@ -354,7 +358,8 @@ impl Bridge {
                 natives: StdMutex::new(natives),
                 native_seen: StdMutex::new(HashMap::new()),
                 last_problem: StdMutex::new(None),
-                wake_channel: StdMutex::new(WakeChannel::None),
+                wake_channels: StdMutex::new(HashMap::new()),
+                chats: Default::default(),
                 adapter: StdMutex::new(None),
                 too_old: StdMutex::new(None),
             }),
@@ -367,8 +372,7 @@ impl Bridge {
 
     /// The adapter's exact turn state, while its channel is up.
     async fn adapter_turn(&self) -> Option<TurnState> {
-        let channel = *self.inner.wake_channel.lock().expect("channel lock");
-        if channel == WakeChannel::None {
+        if self.wake_channel(self.inner.config.session_id) == WakeChannel::None {
             return None;
         }
         let adapter = self.inner.adapter.lock().expect("adapter lock").clone()?;
@@ -378,8 +382,28 @@ impl Bridge {
             .filter(|t| *t != TurnState::Unknown)
     }
 
-    fn set_wake_channel(&self, channel: WakeChannel) {
-        *self.inner.wake_channel.lock().expect("channel lock") = channel;
+    fn set_wake_channel(&self, session: SessionId, channel: WakeChannel) {
+        self.inner
+            .wake_channels
+            .lock()
+            .expect("channel lock")
+            .insert(session, channel);
+    }
+
+    /// The wake channel `session`'s adapter last checked as working.
+    fn wake_channel(&self, session: SessionId) -> WakeChannel {
+        self.inner
+            .wake_channels
+            .lock()
+            .expect("channel lock")
+            .get(&session)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// The chat sessions this process has mapped, with their OpenCode session ids.
+    pub fn chats(&self) -> adapters::opencode::Chats {
+        self.inner.chats.clone()
     }
 
     /// Logs `reason` unless it is the problem logged last.
@@ -434,6 +458,11 @@ impl Bridge {
             self.problem(&format!("cannot write the chat session map: {e}"));
         }
         self.drop_natives(&dropped).await;
+        self.inner
+            .chats
+            .lock()
+            .expect("chats lock")
+            .insert(id, native);
         let now = Instant::now();
         self.inner
             .native_seen
@@ -455,8 +484,10 @@ impl Bridge {
         }
         {
             let mut seen = self.inner.native_seen.lock().expect("seen lock");
+            let mut chats = self.inner.chats.lock().expect("chats lock");
             for s in sessions {
                 seen.remove(s);
+                chats.remove(s);
             }
         }
         self.evict(sessions).await;
@@ -848,8 +879,8 @@ impl Bridge {
                     body["turn_state_at"] = json!(at);
                 }
             }
-            let channel = *self.inner.wake_channel.lock().expect("channel lock");
-            if process && channel != WakeChannel::None {
+            let channel = self.wake_channel(session);
+            if channel != WakeChannel::None {
                 body["wake_channel"] = json!(channel);
             }
             match self.post(http, "heartbeat", body).await {
@@ -1057,7 +1088,12 @@ pub async fn run(harness: &str, stop: impl Future<Output = ()>) {
     ));
     let bridge = Bridge::new(config);
     let presence = tokio::spawn(bridge.clone().presence_loop());
-    let wakes = tokio::spawn(wake::wake_loop(bridge.clone(), adapter));
+    let wakes = if bridge.inner.config.harness == "opencode" {
+        tokio::spawn(adapters::opencode_wakes(bridge.clone(), env))
+    } else {
+        let session = bridge.inner.config.session_id;
+        tokio::spawn(wake::wake_loop(bridge.clone(), adapter, session))
+    };
 
     tokio::select! {
         served = serve_stdio(bridge) => {
