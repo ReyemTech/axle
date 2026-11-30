@@ -47,11 +47,12 @@ enum Command {
     },
     /// Claude Code or Codex hook: reads the hook JSON on stdin, prints hook JSON on stdout.
     /// Always exits 0 (fail-open); problems are one line on stderr. Codex's commands add
-    /// `--harness codex`.
+    /// `--harness codex`. `rewake` (Claude Code's asyncRewake Stop handler) exits 2 when it
+    /// wakes an idle Claude Agent SDK session.
     Hook {
         /// session-start | user-prompt-submit | pre-tool-use | post-tool-use | stop | session-end |
-        /// notification | pre-compact | subagent-start | subagent-stop (anything else is
-        /// ignored)
+        /// notification | pre-compact | subagent-start | subagent-stop | rewake (anything else
+        /// is ignored)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -366,6 +367,10 @@ async fn main() -> ExitCode {
         let event = std::env::args()
             .nth(2)
             .and_then(|a| <axle::hook::Event as clap::ValueEnum>::from_str(&a, true).ok());
+        if event == Some(axle::hook::Event::Rewake) {
+            // The asyncRewake waiter: exit 2 wakes the idle session, anything else is 0.
+            std::process::exit(rewake_hook().await);
+        }
         if let Some(event) = event {
             let rest: Vec<String> = std::env::args().skip(3).collect();
             hook(event, axle::hook::Harness::from_args(&rest)).await;
@@ -590,6 +595,38 @@ async fn hook(event: axle::hook::Event, harness: axle::hook::Harness) {
         Err(_) => {
             let _ = writeln!(std::io::stderr(), "axl hook: timed out");
         }
+    }
+}
+
+/// `axl hook rewake`: Claude Code's `asyncRewake` Stop handler. It runs as long as it waits
+/// (Claude Code allows it 86400 s), so it is not under the hook ceiling; only its stdin
+/// read is bounded. Exit 2 with the wake on stderr, or 0 with nothing; a panic is 0.
+async fn rewake_hook() -> i32 {
+    use std::io::{Read, Write};
+    let read = tokio::task::spawn_blocking(|| {
+        let mut buf = String::new();
+        let _ = std::io::stdin().take(1 << 20).read_to_string(&mut buf);
+        buf
+    });
+    // Waits for the payload as long as SessionStart does.
+    let stdin = tokio::time::timeout(axle::hook::START_STDIN, read)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    let work = async move {
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let env = |k: &str| std::env::var(k).ok();
+        axle::hook::rewake::run(&stdin, home.as_deref(), &env).await
+    };
+    match tokio::spawn(work).await {
+        Ok((code, text)) => {
+            if let Some(text) = text {
+                let _ = writeln!(std::io::stderr(), "{text}");
+            }
+            code
+        }
+        Err(_) => 0,
     }
 }
 

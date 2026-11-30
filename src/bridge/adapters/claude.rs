@@ -209,3 +209,142 @@ impl WakeAdapter for ClaudeSocketAdapter {
         }
     }
 }
+
+/// How long a rewake poke waits for the waiter to take the wake before reporting it held.
+const HANDOFF_WAIT: Duration = Duration::from_secs(5);
+const HANDOFF_POLL: Duration = Duration::from_millis(100);
+
+/// The wake channel a Claude Code bridge reports, in the order the harness design gives:
+/// the inbox socket when it accepts a connection, else the Agent SDK host's `asyncRewake`
+/// waiter when `axl hook rewake` armed one for this session, else none (pull).
+pub fn choose(socket_live: bool, rewake_armed: bool) -> WakeChannel {
+    if socket_live {
+        WakeChannel::ClaudeSocket
+    } else if rewake_armed {
+        WakeChannel::ClaudeMonitor
+    } else {
+        WakeChannel::None
+    }
+}
+
+/// Wakes an idle Claude Agent SDK session (Conductor, T3 Code) through its `asyncRewake`
+/// Stop hook. The bridge cannot start a turn there itself: it hands the wake to the waiter
+/// `axl hook rewake` runs, through `<pid>.rewake.wake`, and the waiter exits 2 with it.
+pub struct ClaudeRewake {
+    home: PathBuf,
+    harness_pid: u32,
+    session: SessionId,
+}
+
+impl ClaudeRewake {
+    pub fn new(home: PathBuf, harness_pid: u32, session: SessionId) -> Self {
+        Self {
+            home,
+            harness_pid,
+            session,
+        }
+    }
+
+    /// Whether a rewake hook armed a waiter for this bridge's session. Fails closed: a
+    /// missing, unreadable or other session's file, or one that is not armed, is `false`.
+    pub fn armed(&self) -> bool {
+        session_file::read_json::<session_file::RewakeFile>(&session_file::rewake_path(
+            &self.home,
+            self.harness_pid,
+        ))
+        .is_some_and(|r| r.session_id == self.session && r.armed)
+    }
+
+    /// Writes the wake for the waiter and waits briefly for it to be taken. A running
+    /// waiter takes it within a second; otherwise the session is mid-turn (the waiter of its
+    /// last stop already woke it), and the next stop's waiter takes it at once.
+    pub async fn poke(&self, text: &str) -> PokeOutcome {
+        let path = session_file::rewake_wake_path(&self.home, self.harness_pid);
+        let wake = session_file::HandoffWake {
+            session_id: self.session,
+            text: text.to_string(),
+        };
+        if let Err(e) = session_file::write_private_json(&path, &wake) {
+            return PokeOutcome::Failed(format!("cannot hand the wake to the rewake hook: {e}"));
+        }
+        let deadline = tokio::time::Instant::now() + HANDOFF_WAIT;
+        while tokio::time::Instant::now() < deadline {
+            if !path.exists() {
+                return PokeOutcome::Sent;
+            }
+            tokio::time::sleep(HANDOFF_POLL).await;
+        }
+        PokeOutcome::Held(
+            "no asyncRewake waiter took the wake yet; it waits for the session's next stop".into(),
+        )
+    }
+}
+
+/// Claude Code's wake adapter: the inbox socket first, then the Agent SDK rewake, chosen
+/// again at every `check`. Before the first check it names the socket, the channel it
+/// tries first.
+pub struct ClaudeAdapter {
+    socket: ClaudeSocketAdapter,
+    rewake: ClaudeRewake,
+    current: std::sync::Mutex<WakeChannel>,
+}
+
+impl ClaudeAdapter {
+    pub fn new(socket: ClaudeSocketAdapter, rewake: ClaudeRewake) -> Self {
+        Self {
+            socket,
+            rewake,
+            current: std::sync::Mutex::new(WakeChannel::ClaudeSocket),
+        }
+    }
+
+    fn current(&self) -> WakeChannel {
+        *self
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+#[async_trait]
+impl WakeAdapter for ClaudeAdapter {
+    fn channel(&self) -> WakeChannel {
+        self.current()
+    }
+
+    async fn check(&self) -> bool {
+        let socket = self.socket.check().await;
+        let channel = choose(socket, !socket && self.rewake.armed());
+        *self
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = channel;
+        channel != WakeChannel::None
+    }
+
+    async fn turn_state(&self) -> Option<TurnState> {
+        // The hooks report Claude Code's turn state.
+        None
+    }
+
+    async fn poke(&self, text: &str) -> PokeOutcome {
+        match self.current() {
+            WakeChannel::ClaudeSocket => self.socket.poke(text).await,
+            WakeChannel::ClaudeMonitor => self.rewake.poke(text).await,
+            _ => PokeOutcome::Failed("no wake channel".into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_order_is_socket_then_rewake_then_pull() {
+        assert_eq!(choose(true, true), WakeChannel::ClaudeSocket);
+        assert_eq!(choose(true, false), WakeChannel::ClaudeSocket);
+        assert_eq!(choose(false, true), WakeChannel::ClaudeMonitor);
+        assert_eq!(choose(false, false), WakeChannel::None);
+    }
+}

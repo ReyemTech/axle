@@ -2256,6 +2256,88 @@ async fn status_shows_wake_channel_and_turn() {
 }
 
 #[tokio::test]
+async fn status_names_the_sdk_rewake_channel_and_why_it_is_off() {
+    let srv = server().await;
+    let home = full_home(&srv).await;
+    let service = FakeService::default();
+    let (installed, _) = run(&home, args(), &NoPrompt, false, &service, T1).await;
+    installed.unwrap();
+    let token = std::fs::read_to_string(AxlDir::new(home.path()).token_path()).unwrap();
+    let token = token.trim();
+    let session = axle::domain::SessionId::new();
+    let http = reqwest::Client::new();
+    let post = |path: &str, body: serde_json::Value| {
+        http.post(format!("{}/v1/{path}", srv.base))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+    };
+    let res = post(
+        "register",
+        serde_json::json!({"session_id": session, "host": "mac", "harness": "claude-code",
+            "project_key": "github.com/acme/web"}),
+    )
+    .await
+    .unwrap();
+    assert!(res.status().is_success());
+    let info = serde_json::json!({"session_id": session, "project_key": "github.com/acme/web",
+        "server_url": srv.base, "harness": "claude-code"})
+    .to_string();
+    let pid = std::process::id();
+    home.write(&format!(".axl/sessions/{pid}.json"), &info);
+    let rewake = |armed: bool, reason: Option<&str>| {
+        serde_json::json!({"session_id": session, "host": "Conductor", "version": "2.1.329",
+            "armed": armed, "reason": reason})
+        .to_string()
+    };
+    let session_line = |report: &StatusReport| {
+        report
+            .lines
+            .iter()
+            .find(|l| l.label == "session")
+            .unwrap()
+            .value
+            .clone()
+    };
+
+    // Armed: the bridge heartbeats `claude-monitor`.
+    home.write(
+        &format!(".axl/sessions/{pid}.rewake.json"),
+        &rewake(true, None),
+    );
+    post(
+        "heartbeat",
+        serde_json::json!({"session_id": session, "wake_channel": "claude-monitor"}),
+    )
+    .await
+    .unwrap();
+    let (report, text) = run_status(&home, &service, home.exe("bin/axl")).await;
+    assert_eq!(
+        session_line(&report),
+        "claude-code · github.com/acme/web · wake: claude-monitor (asyncRewake in Conductor) · turn: unknown",
+        "{text}"
+    );
+
+    // Failed closed: no channel, and the reason.
+    home.write(
+        &format!(".axl/sessions/{pid}.rewake.json"),
+        &rewake(false, Some("Claude Code 2.1.104 is older than 2.1.105")),
+    );
+    post(
+        "heartbeat",
+        serde_json::json!({"session_id": session, "wake_channel": "none"}),
+    )
+    .await
+    .unwrap();
+    let (report, text) = run_status(&home, &service, home.exe("bin/axl")).await;
+    assert_eq!(
+        session_line(&report),
+        "claude-code · github.com/acme/web · wake: none (asyncRewake off in Conductor: Claude Code 2.1.104 is older than 2.1.105) · turn: unknown",
+        "{text}"
+    );
+}
+
+#[tokio::test]
 async fn status_never_sends_the_token_to_another_server() {
     let srv = server().await;
     let home = full_home(&srv).await;

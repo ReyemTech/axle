@@ -14,6 +14,7 @@ use crate::client::{
     resolve_server_url_with_warning, usage_off,
 };
 use crate::daemon::ServiceState;
+use crate::domain::WakeChannel;
 use crate::install::{
     EditError, Harness, Manifest, Plan, axl_path, claude_code, codex, deepseek, goose, opencode,
     qwen,
@@ -332,7 +333,7 @@ async fn session_lines(lines: &mut Vec<StatusLine>, home: &Path, server: &str, t
         })
         .collect();
     live.sort_by_key(|(pid, _)| *pid);
-    for (_, info) in live {
+    for (pid, info) in live {
         let project = info.project_key.as_deref().unwrap_or("no project");
         // The token belongs to the configured server: never send it anywhere else.
         if !same_server(&info.server_url, server) {
@@ -350,12 +351,39 @@ async fn session_lines(lines: &mut Vec<StatusLine>, home: &Path, server: &str, t
             .await;
         let value = match state {
             Ok(s) => format!(
-                "{} · {project} · wake: {} · turn: {}",
-                info.harness, s.wake_channel, s.turn_state
+                "{} · {project} · wake: {}{} · turn: {}",
+                info.harness,
+                s.wake_channel,
+                rewake_note(home, pid, &info, s.wake_channel),
+                s.turn_state
             ),
             Err(e) => format!("{} · {project} · could not check ({e})", info.harness),
         };
         lines.push(line("session", value, None));
+    }
+}
+
+/// What the Claude Agent SDK rewake hook recorded for this session, after its wake channel:
+/// ` (asyncRewake in Conductor)` while it is the channel, ` (asyncRewake off in T3 Code: <why>)`
+/// when the session has no channel because the rewake failed closed, and nothing otherwise
+/// (a terminal session, or the socket is the channel).
+fn rewake_note(home: &Path, pid: u32, info: &SessionInfo, channel: WakeChannel) -> String {
+    let Some(r) =
+        crate::bridge::session_file::read_json::<crate::bridge::session_file::RewakeFile>(
+            &crate::bridge::session_file::rewake_path(home, pid),
+        )
+        .filter(|r| r.session_id == info.session_id)
+    else {
+        return String::new();
+    };
+    match channel {
+        WakeChannel::ClaudeMonitor => format!(" (asyncRewake in {})", r.host),
+        WakeChannel::None if !r.armed => format!(
+            " (asyncRewake off in {}: {})",
+            r.host,
+            r.reason.as_deref().unwrap_or("unknown")
+        ),
+        _ => String::new(),
     }
 }
 

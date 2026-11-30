@@ -4,10 +4,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use axle::bridge::Config;
-use axle::bridge::adapters::claude::{ClaudeSocketAdapter, EnvSocket, wire_lines};
+use axle::bridge::adapters::claude::{
+    ClaudeAdapter, ClaudeRewake, ClaudeSocketAdapter, EnvSocket, wire_lines,
+};
 use axle::bridge::adapters::select_adapter;
 use axle::bridge::project::Env;
-use axle::bridge::session_file::{self, ChannelRecord, WakeFile};
+use axle::bridge::session_file::{self, ChannelRecord, RewakeFile, WakeFile};
 use axle::bridge::wake::{PokeOutcome, WakeAdapter};
 use axle::domain::{SessionId, WakeChannel};
 use tokio::io::AsyncReadExt;
@@ -229,4 +231,111 @@ async fn select_adapter_picks_each_harness_channel() {
     let opencode = select_adapter(&Config::resolve("opencode", &dir.0, &env), &env, PID);
     assert_eq!(opencode.channel(), WakeChannel::None);
     assert!(!opencode.check().await);
+}
+
+fn write_rewake(home: &Path, session: SessionId, armed: bool) {
+    session_file::write_private_json(
+        &session_file::rewake_path(home, PID),
+        &RewakeFile {
+            session_id: session,
+            host: "Conductor".into(),
+            version: Some("2.1.329".into()),
+            armed,
+            reason: None,
+        },
+    )
+    .unwrap();
+}
+
+fn claude(home: &Path, session: SessionId) -> ClaudeAdapter {
+    ClaudeAdapter::new(
+        adapter(home, session),
+        ClaudeRewake::new(home.to_path_buf(), PID, session),
+    )
+}
+
+#[tokio::test]
+async fn sdk_rewake_is_the_channel_when_no_socket_answers() {
+    let dir = Scratch::new();
+    let session = SessionId::new();
+    let a = claude(&dir.0, session);
+    // Nothing armed, no socket: pull.
+    assert!(!a.check().await);
+    assert_eq!(a.channel(), WakeChannel::None);
+    // A rewake file that says not armed (version gate failed) still means pull.
+    write_rewake(&dir.0, session, false);
+    assert!(!a.check().await);
+    assert_eq!(a.channel(), WakeChannel::None);
+    write_rewake(&dir.0, session, true);
+    assert!(a.check().await);
+    assert_eq!(a.channel(), WakeChannel::ClaudeMonitor);
+}
+
+#[tokio::test]
+async fn the_socket_wins_over_an_armed_rewake() {
+    let dir = Scratch::new();
+    let rec = Recorder::bind(&dir.socket());
+    let session = SessionId::new();
+    write_wake(&dir.0, session, &dir.socket(), None);
+    write_rewake(&dir.0, session, true);
+    let a = claude(&dir.0, session);
+    assert!(a.check().await);
+    assert_eq!(a.channel(), WakeChannel::ClaudeSocket);
+    let _ = rec.next(Duration::from_secs(5)).await;
+    let (outcome, sent) = tokio::join!(a.poke("hi"), rec.next(Duration::from_secs(5)));
+    assert_eq!(outcome, PokeOutcome::Sent);
+    assert!(sent.unwrap().contains("\"content\":\"hi\""));
+    assert!(
+        !session_file::rewake_wake_path(&dir.0, PID).exists(),
+        "no handoff when the socket took it"
+    );
+}
+
+#[tokio::test]
+async fn another_sessions_rewake_file_is_ignored() {
+    let dir = Scratch::new();
+    write_rewake(&dir.0, SessionId::new(), true);
+    let a = claude(&dir.0, SessionId::new());
+    assert!(!a.check().await);
+    assert_eq!(a.channel(), WakeChannel::None);
+}
+
+#[tokio::test]
+async fn rewake_poke_is_sent_once_the_waiter_takes_it() {
+    let dir = Scratch::new();
+    let session = SessionId::new();
+    write_rewake(&dir.0, session, true);
+    let a = claude(&dir.0, session);
+    assert!(a.check().await);
+    let path = session_file::rewake_wake_path(&dir.0, PID);
+    let waiter = async {
+        // The waiter polls for the handoff and takes it.
+        for _ in 0..50 {
+            if let Some(w) = session_file::take_handoff(&path, session) {
+                return Some(w.text);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        None
+    };
+    let (outcome, taken) = tokio::join!(a.poke("[axl wake] go"), waiter);
+    assert_eq!(outcome, PokeOutcome::Sent);
+    assert_eq!(taken.as_deref(), Some("[axl wake] go"));
+}
+
+#[tokio::test]
+async fn rewake_poke_with_no_waiter_is_held_and_kept_for_the_next_stop() {
+    let dir = Scratch::new();
+    let session = SessionId::new();
+    write_rewake(&dir.0, session, true);
+    let a = claude(&dir.0, session);
+    assert!(a.check().await);
+    let outcome = a.poke("[axl wake] later").await;
+    assert!(matches!(outcome, PokeOutcome::Held(_)), "{outcome:?}");
+    let path = session_file::rewake_wake_path(&dir.0, PID);
+    // Another session's taker gets nothing; this session's next waiter gets it.
+    assert_eq!(session_file::take_handoff(&path, SessionId::new()), None);
+    let w = session_file::take_handoff(&path, session).unwrap();
+    assert_eq!(w.text, "[axl wake] later");
+    assert!(!path.exists());
 }

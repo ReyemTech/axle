@@ -196,7 +196,7 @@ impl WakeAdapter for NoneAdapter {
 }
 
 /// The adapter for this bridge's harness (`adapters::select_adapter`): Claude Code's inbox
-/// socket, Codex's app-server, otherwise `NoneAdapter`.
+/// socket or Agent SDK rewake, Codex's app-server, otherwise `NoneAdapter`.
 pub fn select_adapter(config: &Config, env: &Env, harness_pid: u32) -> Box<dyn WakeAdapter> {
     super::adapters::select_adapter(config, env, harness_pid)
 }
