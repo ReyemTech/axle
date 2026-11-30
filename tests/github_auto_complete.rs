@@ -831,3 +831,41 @@ async fn a_finding_past_the_first_hundred_threads_reopens() {
     assert_eq!(f.task(&t).await.status, TaskStatus::Claimed);
     assert_eq!(f.count(&t, BACK).await, 1);
 }
+
+#[tokio::test]
+async fn a_merge_completion_that_loses_a_race_is_tried_again() {
+    let pausing: Arc<std::sync::Mutex<Option<Arc<common::pausing_store::PausingStore>>>> =
+        Arc::default();
+    let hold = pausing.clone();
+    // Merged is the last stage: once recorded, the task leaves the poller's work, so the
+    // completion must not be left to a later cycle.
+    let f = fx_on(&[DeliveryStage::InPr, DeliveryStage::Merged], |s| {
+        let p = common::pausing_store::PausingStore::new(s);
+        *hold.lock().unwrap() = Some(p.clone());
+        p
+    })
+    .await;
+    let pausing = pausing.lock().unwrap().clone().unwrap();
+    let t = f.linked().await;
+    // Only the single-PR read reports the merge (the list still shows it open), so one apply
+    // in the cycle sees it: no later read in the same cycle would make up for a miss.
+    f.merged_pr();
+    f.stub
+        .get(LIST, vec![StubResponse::ok(json!([pull(HEAD, false)]))]);
+    // The completion is held after the Merged move; meanwhile the task is edited.
+    let mut paused = pausing.pause_at("complete_task");
+    let poller = f.poller.clone();
+    let run = tokio::spawn(async move { poller.cycle().await });
+    paused.reached().await;
+    f.state
+        .tasks
+        .edit(&f.owner, t.id, Some("task 12, renamed".into()), None)
+        .await
+        .unwrap();
+    paused.resume();
+    run.await.unwrap();
+    let now = f.task(&t).await;
+    assert_eq!(now.status, TaskStatus::Done, "completed on a fresh read");
+    assert_eq!(now.title, "task 12, renamed");
+    assert_eq!(f.count(&t, MERGED).await, 1);
+}

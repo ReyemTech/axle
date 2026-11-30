@@ -21,6 +21,7 @@ use crate::domain::{
     WakeTrigger,
 };
 use crate::service::settings;
+use crate::service::tasks::TaskError;
 use crate::store::{CompleteRequest, LeaseUpdate, TransitionRequest, completes_into_delivering};
 
 /// What one GraphQL read says of a PR's review state, reduced to what the rules need.
@@ -170,6 +171,9 @@ pub fn receipt_commits(body: &str) -> Vec<String> {
     out
 }
 
+/// How often a merge's completion is tried again after its guard lost a race.
+const MERGE_RETRIES: usize = 3;
+
 /// What `apply_pr_verdict` did.
 #[derive(Debug, Clone)]
 pub enum AutoOutcome {
@@ -249,6 +253,12 @@ impl DeliveryService {
     /// A merge of `task`'s PR into the default branch: a `claimed` or `blocked` task is
     /// completed (into `delivering` at Merged, or `done` when Merged is the last stage),
     /// whatever its review said. `None` when the setting is off or the task is elsewhere.
+    ///
+    /// The merge is read once: a task already at the project's last stage leaves the
+    /// poller's work, so a completion whose guard lost a race (the task changed since it was
+    /// read, an edit say) is not left to a later cycle. It is tried again here on a fresh
+    /// read, while the task is still `claimed` or `blocked`, up to `MERGE_RETRIES` times;
+    /// past that the error keeps the PR's ETag uncommitted.
     pub(super) async fn complete_on_merge(
         &self,
         task: &Task,
@@ -256,26 +266,40 @@ impl DeliveryService {
         url: &str,
         merge_sha: Option<&str>,
     ) -> Result<Option<Task>, DeliveryError> {
-        if !matches!(task.status, TaskStatus::Claimed | TaskStatus::Blocked)
-            || !self.auto_complete_on(task).await?
-        {
+        if !self.auto_complete_on(task).await? {
             return Ok(None);
         }
-        self.system_complete(
-            task,
-            &[TaskStatus::Claimed, TaskStatus::Blocked],
-            "Auto-completed: PR merged".into(),
-            format!(
-                "Auto-completed: PR merged. PR #{number} ({url}) was merged into the default \
-                 branch while this task was still {}, so Axle completed it. Delivery tracking \
-                 (release, deploy) carries on from here.",
-                task.status
-            ),
-            format!("Auto-completed by Axle: PR #{number} was merged. {url}"),
-            serde_json::json!({ "auto": "merged", "merge_commit_sha": merge_sha }),
-            url,
-        )
-        .await
+        let mut current = task.clone();
+        for _ in 0..MERGE_RETRIES {
+            if !matches!(current.status, TaskStatus::Claimed | TaskStatus::Blocked) {
+                return Ok(None);
+            }
+            if let Some(done) = self
+                .system_complete(
+                    &current,
+                    &[TaskStatus::Claimed, TaskStatus::Blocked],
+                    "Auto-completed: PR merged".into(),
+                    format!(
+                        "Auto-completed: PR merged. PR #{number} ({url}) was merged into the \
+                         default branch while this task was still {}, so Axle completed it. \
+                         Delivery tracking (release, deploy) carries on from here.",
+                        current.status
+                    ),
+                    format!("Auto-completed by Axle: PR #{number} was merged. {url}"),
+                    serde_json::json!({ "auto": "merged", "merge_commit_sha": merge_sha }),
+                    url,
+                )
+                .await?
+            {
+                return Ok(Some(done));
+            }
+            current = self
+                .store
+                .get_task(task.id)
+                .await?
+                .ok_or(TaskError::NotFound)?;
+        }
+        Err(TaskError::LeaseLost.into())
     }
 
     /// `task_complete`'s write on the owner's behalf: guarded by `from`, the owner session
