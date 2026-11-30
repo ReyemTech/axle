@@ -29,10 +29,23 @@ pub struct ManifestEntry {
     pub original: Option<serde_json::Value>,
 }
 
+/// A git pre-commit hook `axl install --git-guard` put its block into.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitGuardEntry {
+    /// The hook file, absolute.
+    pub hook: PathBuf,
+    /// The guard created the file (so uninstall deletes it once the block is gone); otherwise
+    /// it chained into an existing hook and uninstall only takes the block out.
+    pub created: bool,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Manifest {
     pub version: u32,
     pub entries: Vec<ManifestEntry>,
+    /// Git guards, one per hook file. Absent in manifests written before step 3.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub git_guards: Vec<GitGuardEntry>,
 }
 
 impl Default for Manifest {
@@ -40,6 +53,7 @@ impl Default for Manifest {
         Self {
             version: 1,
             entries: Vec::new(),
+            git_guards: Vec::new(),
         }
     }
 }
@@ -108,9 +122,17 @@ impl Manifest {
         before - self.entries.len()
     }
 
+    /// Records a git guard unless its hook is already recorded (the first record holds
+    /// whether the guard created the file).
+    pub fn record_git_guard(&mut self, e: GitGuardEntry) {
+        if !self.git_guards.iter().any(|g| g.hook == e.hook) {
+            self.git_guards.push(e);
+        }
+    }
+
     /// Saves the manifest, or deletes the file once nothing is left to record.
     pub fn persist(&self, dir: &AxlDir) -> io::Result<()> {
-        if !self.entries.is_empty() {
+        if !self.entries.is_empty() || !self.git_guards.is_empty() {
             return self.save(dir);
         }
         match std::fs::remove_file(dir.manifest_path()) {

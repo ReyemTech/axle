@@ -1,0 +1,135 @@
+//! `axl install --git-guard` and its undo: the git pre-commit guard for the repository the
+//! command runs in (see `install::git_guard`). Writes go through `install::apply`, so an
+//! existing hook is backed up (`pre-commit.axl-backup-<stamp>`) before it changes, and every
+//! hook is recorded in the install manifest for `axl uninstall`.
+
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+use time::OffsetDateTime;
+
+use crate::client::{AxlDir, ClientError};
+use crate::install::{EditError, GitGuardEntry, Manifest, Plan, apply, git_guard, render_diff};
+
+fn usage(msg: impl Into<String>) -> ClientError {
+    ClientError::Usage(msg.into())
+}
+
+/// Installs (or refreshes) the guard in the repository `cwd` is in, pointing at `axl`. With
+/// `dry_run`, prints the diff and writes nothing.
+pub fn install_git_guard(
+    home: &Path,
+    cwd: &Path,
+    axl: &Path,
+    dry_run: bool,
+    now: OffsetDateTime,
+    out: &mut dyn Write,
+) -> Result<(), ClientError> {
+    let dir = AxlDir::new(home);
+    // Never save over a manifest that could not be read: it is the only record.
+    let mut manifest = Manifest::load(&dir).map_err(|e| usage(e.to_string()))?;
+    let hooks = git_guard::hooks_dir(cwd).map_err(usage)?;
+    let hook = hooks.join("pre-commit");
+    let (edit, created) = git_guard::plan_install(&hook, axl).map_err(|e| match e {
+        EditError::NeedsManual { .. } => usage(e.to_string()),
+        EditError::Io(e) => ClientError::Io(e),
+    })?;
+    let changed = edit.before != edit.after;
+    let chained = edit.before.is_some() && !created;
+    let plan = Plan {
+        edits: vec![edit],
+        links: Vec::new(),
+        notes: Vec::new(),
+    };
+    if dry_run {
+        let _ = write!(out, "{}", render_diff(&plan));
+        let _ = writeln!(out, "dry run: nothing written");
+        return Ok(());
+    }
+    apply(&plan, now)?;
+    if created {
+        // A new file is written 0644; git only runs an executable hook.
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
+    }
+    // A guard already recorded keeps its first record (whether the guard created the file).
+    manifest.record_git_guard(GitGuardEntry {
+        hook: hook.clone(),
+        created,
+    });
+    manifest.save(&dir)?;
+    let what = match (changed, chained) {
+        (false, _) => "already installed",
+        (true, true) => "installed, chained before the existing hook",
+        (true, false) => "installed",
+    };
+    let _ = writeln!(out, "Git guard: {what} ({})", hook.display());
+    let _ = writeln!(
+        out,
+        "It warns when staged files are reserved by other live work and never blocks a commit."
+    );
+    Ok(())
+}
+
+/// Removes every recorded guard: takes the block out of each hook (deleting a hook the guard
+/// created), backing up a hook it changes, and drops the record. Returns a line per hook; a
+/// hook that could not be changed keeps its record and is reported as the error.
+pub fn uninstall_git_guards(
+    home: &Path,
+    now: OffsetDateTime,
+    out: &mut dyn Write,
+) -> Result<(), ClientError> {
+    let dir = AxlDir::new(home);
+    let mut manifest = Manifest::load(&dir).map_err(|e| usage(e.to_string()))?;
+    let mut first_problem = None;
+    for g in manifest.git_guards.clone() {
+        let result = git_guard::plan_uninstall(&g.hook, g.created).and_then(|edit| {
+            let Some(edit) = edit else {
+                return Ok(false);
+            };
+            if edit.after.is_none() {
+                // Axle's own file, holding nothing else: deleted outright, no backup.
+                match std::fs::remove_file(&edit.path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+                return Ok(true);
+            }
+            apply(
+                &Plan {
+                    edits: vec![edit],
+                    links: Vec::new(),
+                    notes: Vec::new(),
+                },
+                now,
+            )?;
+            Ok(true)
+        });
+        match result {
+            Ok(changed) => {
+                manifest.git_guards.retain(|x| x.hook != g.hook);
+                manifest.persist(&dir)?;
+                let _ = writeln!(
+                    out,
+                    "Git guard: {} ({})",
+                    if changed {
+                        "removed"
+                    } else {
+                        "nothing to remove"
+                    },
+                    g.hook.display()
+                );
+            }
+            Err(e) => {
+                let msg = format!("Git guard ({}): {e}", g.hook.display());
+                let _ = writeln!(out, "needs manual step: {msg}");
+                first_problem.get_or_insert(msg);
+            }
+        }
+    }
+    match first_problem {
+        None => Ok(()),
+        Some(m) => Err(usage(m)),
+    }
+}

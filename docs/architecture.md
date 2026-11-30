@@ -42,7 +42,7 @@ flowchart TB
 
 | Component | Source | Role |
 |---|---|---|
-| CLI | `src/main.rs`, `src/cli/` | Subcommands `serve`, `bridge`, `hook`, `migrate`, `project`, `token`, and the onboarding set `install`, `uninstall`, `login`, `logout`, `status`, `service`, `upgrade`. |
+| CLI | `src/main.rs`, `src/cli/` | Subcommands `serve`, `bridge`, `hook`, `guard`, `migrate`, `project`, `token`, and the onboarding set `install`, `uninstall`, `login`, `logout`, `status`, `service`, `upgrade`. |
 | HTTP server | `src/http/` | axum router: probes, `/v1`, `/mcp`, `/ui`; bearer-token middleware and rate limit; the version headers on every response and the 426 for a client below `MIN_CLIENT`. |
 | Versions | `src/version.rs`, `src/cli/upgrade.rs` | The version handshake (semver comparison, `MIN_CLIENT`, the `X-Axl-*-Version` headers every client sends and the server returns) and `axl upgrade` (install-method detection). |
 | MCP tools | `src/mcp/` | The 21 tools on rmcp, identity resolution per call, peer-data framing. |
@@ -52,11 +52,11 @@ flowchart TB
 | Event bus | `src/events.rs` | Publishes changes after each commit. |
 | Web UI | `src/ui/`, `templates/`, `static/` | Server-rendered pages and fragments, embedded in the binary. |
 | Bridge | `src/bridge/` | Stdio MCP proxy, project detection, presence loop, session file, wake listener and per-harness wake adapters (`adapters/`). |
-| Hook | `src/hook/` | Claude Code and Codex hooks; strictly fail-open. Each sends an activity report (`POST /v1/activity`): a heartbeat, plus what it saw of subagents. |
+| Hook | `src/hook/` | Claude Code and Codex hooks; strictly fail-open. Each sends an activity report (`POST /v1/activity`): a heartbeat, plus what it saw of subagents. `guard.rs` is the git pre-commit guard (`axl guard pre-commit`, `POST /v1/reservations/check`), also fail-open. |
 | Delegations | `src/service/delegations.rs`, `src/store/delegations.rs` | The subagents a session dispatched, recorded from the hooks' activity reports. |
 | File reservations | `src/store/reservations.rs` (validation and the overlap rule), `src/service/tasks.rs` (`declare_paths`) | The paths a task declares it touches; overlaps with other live tasks are reported, never blocked. |
 | Token usage | `src/usage/`, `src/service/usage.rs` | `src/usage/` runs on agent machines (log parsers, cursor, billing detection, report) and holds the price table; `src/service/usage.rs` validates and stores what `POST /v1/usage` receives. |
-| Install | `src/install/`, `src/service/` (service units) | Edits each harness's config with backups and a manifest; writes the launchd or systemd unit. |
+| Install | `src/install/`, `src/service/` (service units) | Edits each harness's config with backups and a manifest; writes the launchd or systemd unit. `git_guard.rs` (with `src/cli/git_guard.rs`) writes and removes the git pre-commit guard. |
 | Enrollment | `src/http/enroll.rs`, `src/http/install_script.rs`, `src/ui/connect.rs` | Unauthenticated `/v1/enroll` and `/v1/login/*` (per-IP limited), `GET /install.sh`, and the Connect a machine and `/ui/connect` pages. |
 
 ### Token usage

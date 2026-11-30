@@ -46,6 +46,8 @@ use serde_json::{Value, json};
 use crate::bridge::session_file::{self, SessionInfo};
 use crate::domain::TurnState;
 
+pub mod guard;
+
 /// The whole HTTP exchange (connect included) gives up after this.
 pub const HTTP_TIMEOUT: Duration = Duration::from_secs(2);
 /// The binary's hard ceiling on one hook run, stdin included; the harnesses allow 5 s.

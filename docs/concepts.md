@@ -244,6 +244,11 @@ is open, whatever the task's lease, so work that is `delivering` still warns oth
 files until the PR merges or closes. Overlaps say which kind they are (`declared` or `pr`
 with the PR number), and two open PRs changing the same files raise one note for the human.
 
+The optional [git guard](cli.md#git-pre-commit-guard) (`axl install --git-guard`) checks at
+commit time too: a pre-commit hook warns when the staged files overlap another live task's
+reservations, leaving out the tasks the committing session holds. It warns and the commit
+always goes through.
+
 ## Wake-ups
 
 Axle can start a turn in an idle session instead of waiting for it to poll. A session is
