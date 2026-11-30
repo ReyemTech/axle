@@ -626,3 +626,67 @@ fn goose_removes_the_created_key_despite_trailing_comments() {
     uninstall(goose_kind(), home.path(), &m);
     assert_eq!(home.read(".config/goose/config.yaml"), original);
 }
+
+/// Indent of the first line containing `needle`.
+fn col(text: &str, needle: &str) -> usize {
+    let line = text.lines().find(|l| l.contains(needle)).unwrap();
+    line.len() - line.trim_start().len()
+}
+
+#[test]
+fn goose_keeps_the_indent_the_config_already_uses() {
+    for unit in [1usize, 3, 4] {
+        let pad = " ".repeat(unit);
+        let original =
+            format!("A: 1\nextensions:\n{pad}developer:\n{pad}{pad}type: builtin\nB: 2\n");
+        let home = Temp::new();
+        home.write(".config/goose/config.yaml", &original);
+        let mut m = Manifest::default();
+        install(goose_kind(), home.path(), &mut m).unwrap();
+        let cfg = home.read(".config/goose/config.yaml");
+        // The managed entry is level with the user's sibling, and so are its markers.
+        assert_eq!(col(&cfg, "axle:"), unit, "{cfg}");
+        assert_eq!(col(&cfg, "developer:"), unit);
+        assert_eq!(col(&cfg, START), unit);
+        assert_eq!(col(&cfg, END), unit);
+        // Reinstall (and a moved axl) keep the indent and report no drift.
+        let again = install(goose_kind(), home.path(), &mut m).unwrap();
+        assert!(!changes(&again), "drift at indent {unit}");
+        let plan = (goose_kind().plan_install)(home.path(), Path::new("/new/axl"), &m).unwrap();
+        apply(&plan, datetime!(2026-11-30 13:00:00 UTC)).unwrap();
+        let moved = home.read(".config/goose/config.yaml");
+        assert_eq!(col(&moved, "axle:"), unit);
+        assert!(moved.contains("cmd: /new/axl"));
+        // Uninstall restores the original.
+        uninstall(goose_kind(), home.path(), &m);
+        assert_eq!(home.read(".config/goose/config.yaml"), original);
+    }
+}
+
+#[test]
+fn goose_hands_back_tabs_and_list_extensions() {
+    for cfg in [
+        "extensions:\n\tdeveloper:\n\t\ttype: builtin\n",
+        "extensions:\n- a\n- b\n",
+    ] {
+        let home = Temp::new();
+        home.write(".config/goose/config.yaml", cfg);
+        let err = install(goose_kind(), home.path(), &mut Manifest::default()).unwrap_err();
+        assert!(matches!(err, EditError::NeedsManual { .. }), "{cfg:?}");
+        assert_eq!(home.read(".config/goose/config.yaml"), cfg);
+    }
+}
+
+#[test]
+fn goose_quotes_awkward_axl_paths() {
+    let home = Temp::new();
+    let plan = (goose_kind().plan_install)(
+        home.path(),
+        Path::new("/Users/me x/it's #1/axl"),
+        &Manifest::default(),
+    )
+    .unwrap();
+    apply(&plan, datetime!(2026-11-30 13:00:00 UTC)).unwrap();
+    let cfg = home.read(".config/goose/config.yaml");
+    assert!(cfg.contains("cmd: '/Users/me x/it''s #1/axl'"), "{cfg}");
+}

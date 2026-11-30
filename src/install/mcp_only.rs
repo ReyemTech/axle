@@ -226,11 +226,19 @@ pub fn upsert_extension(
     };
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     if let Some((start, end)) = range(&lines).map_err(|l| orphan(file, l, snippet))? {
-        let block = marked(body, indent_of(lines[start]).max(2));
+        // Keep the indent the block already has, so it stays level with its siblings.
+        // Only a block at column 0 (never written by axl) falls back to the default.
+        let indent = indent_of(lines[start]);
+        let block = marked(body, if indent == 0 { 2 } else { indent });
         let mut out: String = lines[..start].concat();
         out.push_str(&block);
         out.push_str(&lines[end + 1..].concat());
         return Ok((out, false));
+    }
+    if lines.iter().any(|l| significant(l) && l.starts_with('\t')) {
+        return Err(manual(
+            "it indents with a tab, which YAML does not allow; axl will not edit it",
+        ));
     }
     if let Some(first) = lines.iter().find(|l| significant(l))
         && (first.starts_with('{') || first.starts_with('[') || first.starts_with("---"))
@@ -298,6 +306,16 @@ pub fn upsert_extension(
                         ));
                     }
                 }
+            }
+            if child_indent.is_none()
+                && lines[h + 1..]
+                    .iter()
+                    .find(|l| significant(l))
+                    .is_some_and(|l| l.starts_with("- ") || l.trim_end() == "-")
+            {
+                return Err(manual(
+                    "`extensions` is a list, not a mapping; axl will not edit it",
+                ));
             }
             let mut out = with_newline(lines[..=h].concat());
             out.push_str(&marked(body, child_indent.unwrap_or(2)));
