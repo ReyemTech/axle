@@ -669,6 +669,13 @@ pub trait Store: Send + Sync {
     /// expired at `now`, and no unexpired reservation pointing at them. FIFO by the latest
     /// `queued` event (else the lease expiry, else creation), then id.
     async fn list_queued(&self, now: OffsetDateTime) -> StoreResult<Vec<Task>>;
+    /// Records a wake deferred because its session was busy: inserts the `(session, task)`
+    /// row, or replaces its trigger, sender and time. `true` when the row is new.
+    async fn defer_wake(&self, w: &PendingWake) -> StoreResult<bool>;
+    /// Deferred wakes of `session` (every session's with `None`), oldest first, then by task.
+    async fn pending_wakes(&self, session: Option<SessionId>) -> StoreResult<Vec<PendingWake>>;
+    /// Deletes the deferred wake of `session` about `task`; `false` when there was none.
+    async fn drop_pending_wake(&self, session: SessionId, task: TaskId) -> StoreResult<bool>;
 
     /// The extra participating projects listed for `id` (not its home project).
     async fn task_projects(&self, id: TaskId) -> StoreResult<Vec<ProjectId>>;

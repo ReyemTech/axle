@@ -2,7 +2,7 @@
 
 use time::OffsetDateTime;
 
-use crate::domain::{SessionId, TaskId};
+use crate::domain::{AgentId, SessionId, TaskId, WakeTrigger};
 
 /// One guarded reservation of a session for a wake (`Store::reserve_session`). It applies
 /// only while the session is wakeable, `idle` since at or before `idle_before`, heartbeating
@@ -20,4 +20,19 @@ pub struct Reservation {
     pub idle_before: OffsetDateTime,
     /// A wake for work the session does not already hold.
     pub new_job: bool,
+}
+
+/// A wake for the holder of `task` that arrived while `session` was busy
+/// (`Store::defer_wake`). One per session and task; the wake service sends them, coalesced,
+/// once the session is idle again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingWake {
+    pub session: SessionId,
+    pub task: TaskId,
+    /// The newest trigger for this task.
+    pub trigger: WakeTrigger,
+    /// The peer whose post caused a `PeerPost` wake.
+    pub from: Option<AgentId>,
+    /// When the newest trigger arrived.
+    pub at: OffsetDateTime,
 }

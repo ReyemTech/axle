@@ -4,10 +4,12 @@ use sqlx::Row;
 use time::OffsetDateTime;
 
 use crate::domain::{Agent, Session, SessionId, Task, TaskId, TurnState, WakeChannel};
-use crate::store::{Reservation, StoreError, StoreResult};
+use crate::store::{PendingWake, Reservation, StoreError, StoreResult};
 
 use super::SqliteStore;
-use super::common::{BEGIN_WRITE, agent_from, opt_uuid, session_from, task_from, ts, uuid_of};
+use super::common::{
+    BEGIN_WRITE, agent_from, opt_uuid, parse_text, session_from, task_from, ts, uuid_of,
+};
 
 impl SqliteStore {
     pub(super) async fn report_turn_at(
@@ -224,5 +226,77 @@ impl SqliteStore {
         .iter()
         .map(task_from)
         .collect()
+    }
+
+    pub(super) async fn defer_wake(&self, w: &PendingWake) -> StoreResult<bool> {
+        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let from = w.from.map(|a| a.to_string());
+        let inserted = sqlx::query(
+            "INSERT INTO pending_wakes (session_id, task_id, trigger, from_agent_id, at)
+             VALUES (?, ?, ?, ?, ?) ON CONFLICT (session_id, task_id) DO NOTHING",
+        )
+        .bind(w.session.to_string())
+        .bind(w.task.to_string())
+        .bind(w.trigger.as_str())
+        .bind(&from)
+        .bind(ts::enc(w.at))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        if !inserted {
+            sqlx::query(
+                "UPDATE pending_wakes SET trigger = ?, from_agent_id = ?, at = ?
+                  WHERE session_id = ? AND task_id = ?",
+            )
+            .bind(w.trigger.as_str())
+            .bind(&from)
+            .bind(ts::enc(w.at))
+            .bind(w.session.to_string())
+            .bind(w.task.to_string())
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(inserted)
+    }
+
+    pub(super) async fn pending_wakes(
+        &self,
+        session: Option<SessionId>,
+    ) -> StoreResult<Vec<PendingWake>> {
+        sqlx::query(
+            "SELECT session_id, task_id, trigger, from_agent_id, at FROM pending_wakes
+              WHERE ? IS NULL OR session_id = ?
+              ORDER BY at, session_id, task_id",
+        )
+        .bind(session.map(|s| s.to_string()))
+        .bind(session.map(|s| s.to_string()))
+        .fetch_all(&self.pool)
+        .await?
+        .iter()
+        .map(|row| {
+            Ok(PendingWake {
+                session: uuid_of(row.try_get("session_id")?)?,
+                task: uuid_of(row.try_get("task_id")?)?,
+                trigger: parse_text(row.try_get("trigger")?)?,
+                from: opt_uuid(row, "from_agent_id")?,
+                at: ts::dec(row.try_get("at")?)?,
+            })
+        })
+        .collect()
+    }
+
+    pub(super) async fn drop_pending_wake(
+        &self,
+        session: SessionId,
+        task: TaskId,
+    ) -> StoreResult<bool> {
+        let done = sqlx::query("DELETE FROM pending_wakes WHERE session_id = ? AND task_id = ?")
+            .bind(session.to_string())
+            .bind(task.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected() == 1)
     }
 }

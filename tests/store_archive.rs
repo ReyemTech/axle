@@ -411,6 +411,11 @@ async fn seed(raw: &RawDb) {
             ts(19)
         ),
         format!(
+            "INSERT INTO pending_wakes (session_id, task_id, trigger, from_agent_id, at) VALUES \
+             ('{S1}', '{K1}', 'peer_post', '{A3}', {})",
+            ts(19)
+        ),
+        format!(
             "INSERT INTO server_settings (id, wake_paused, headless_paused, updated_at) VALUES \
              (1, TRUE, FALSE, {})",
             ts(20)

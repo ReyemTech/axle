@@ -285,6 +285,12 @@ pub const TABLES: &[TableSpec] = &[
         "run_id" => Uuid, "outcome" => Text, "detail" => Text, "pr_url" => Text,
         "created_at" => Ts,
     ]),
+    // Wakes deferred while their session was busy; sent once it is idle again.
+    export!("pending_wakes", key: ["session_id", "task_id"], order: "session_id, task_id",
+        deferred: [], identity: None, columns: [
+        "session_id" => Uuid, "task_id" => Uuid, "trigger" => Text, "from_agent_id" => Uuid,
+        "at" => Ts,
+    ]),
     export!("server_settings", key: ["id"], order: "id", deferred: [], identity: None,
         columns: [
         "id" => Int, "wake_paused" => Bool, "headless_paused" => Bool, "updated_at" => Ts,

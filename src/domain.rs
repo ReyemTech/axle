@@ -320,6 +320,9 @@ pub enum WakeOutcome {
     Held,
     Refused,
     Skipped,
+    /// The session was busy: the wake waits in `pending_wakes` and is sent, coalesced with
+    /// any others for that session, once it goes idle.
+    Deferred,
 }
 
 text_enum!(WakeOutcome {
@@ -331,6 +334,7 @@ text_enum!(WakeOutcome {
     Held => "held",
     Refused => "refused",
     Skipped => "skipped",
+    Deferred => "deferred",
 });
 
 /// Where a work request stands when it is created (carried by `RequestCreated`).
@@ -1095,8 +1099,12 @@ pub enum TaskEventKind {
     /// Axle reserved a free session for the task and asked it to wake (payload: the session
     /// and agent).
     Routed,
-    /// The session's bridge reported that it delivered the wake prompt.
+    /// The session's bridge reported that it delivered the wake prompt, or (payload
+    /// `deferred: true`) Axle sent a wake it had deferred while the session was busy.
     WakeSent,
+    /// The holder's session was busy, so a wake about this task waits until it goes idle
+    /// (the note says why).
+    WakeDeferred,
     /// The wake could not be delivered (failed, held or refused); that session is not tried
     /// again for this task.
     WakeFailed,
@@ -1165,6 +1173,7 @@ text_enum!(TaskEventKind {
     Routed => "routed",
     WakeSent => "wake_sent",
     WakeFailed => "wake_failed",
+    WakeDeferred => "wake_deferred",
     Acked => "acked",
     PrLinked => "pr_linked",
     PrRelinked => "pr_relinked",
@@ -1562,6 +1571,7 @@ mod tests {
             WakeOutcome::Held,
             WakeOutcome::Refused,
             WakeOutcome::Skipped,
+            WakeOutcome::Deferred,
         ] {
             assert_eq!(o.as_str().parse::<WakeOutcome>().unwrap(), o);
         }

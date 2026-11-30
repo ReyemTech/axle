@@ -527,6 +527,21 @@ impl Store for PausingStore {
         self.inner.list_queued(now).await
     }
 
+    async fn defer_wake(&self, w: &PendingWake) -> StoreResult<bool> {
+        self.before("defer_wake").await;
+        self.inner.defer_wake(w).await
+    }
+
+    async fn pending_wakes(&self, session: Option<SessionId>) -> StoreResult<Vec<PendingWake>> {
+        self.before("pending_wakes").await;
+        self.inner.pending_wakes(session).await
+    }
+
+    async fn drop_pending_wake(&self, session: SessionId, task: TaskId) -> StoreResult<bool> {
+        self.before("drop_pending_wake").await;
+        self.inner.drop_pending_wake(session, task).await
+    }
+
     async fn task_projects(&self, id: TaskId) -> StoreResult<Vec<ProjectId>> {
         self.before("task_projects").await;
         self.inner.task_projects(id).await

@@ -46,7 +46,8 @@ time zone of the machine `axl serve` runs on, daylight saving included: set `TZ`
 `TZ=Europe/Berlin`) in the server's environment to choose it. With `TZ` unset a container
 usually runs in UTC. The official image includes the zone database. A range includes its
 start and excludes its end, and one whose end is earlier than its start runs past midnight
-(`22:00`-`07:00`).
+(`22:00`-`07:00`). A wake that was deferred because its session was busy (see
+[wake-ups](concepts.md#wake-ups)) is held by quiet hours too and stays pending until they end.
 
 ### Fixed in this release
 
