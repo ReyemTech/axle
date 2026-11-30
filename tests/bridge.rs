@@ -335,21 +335,7 @@ impl Bridge {
 
     /// `whoami`'s session, sent with `_meta[key] = native` when `native` is given.
     async fn session_with_meta(&self, key: &str, native: Option<&str>) -> String {
-        let mut params = CallToolRequestParams::new("whoami");
-        if let Some(native) = native {
-            let mut meta = rmcp::model::RequestMetaObject::new();
-            meta.insert(key.to_string(), Value::from(native));
-            params.meta = Some(meta);
-        }
-        let r = self.client.call_tool(params).await.unwrap();
-        let text: String = r
-            .content
-            .iter()
-            .filter_map(|c| c.as_text().map(|t| t.text.clone()))
-            .collect();
-        assert_ne!(r.is_error, Some(true), "{text}");
-        let me: Value = serde_json::from_str(&text).unwrap();
-        me["session"].as_str().unwrap().to_string()
+        session_with_meta(&self.client, key, native).await
     }
 
     /// Closes stdin, waits for exit; returns the exit status success and stderr.
@@ -369,6 +355,26 @@ impl Bridge {
             .unwrap();
         (status.success(), stderr)
     }
+}
+
+/// `whoami`'s session through `client`, sent with `_meta[key] = native` when `native` is
+/// given.
+async fn session_with_meta(client: &Client, key: &str, native: Option<&str>) -> String {
+    let mut params = CallToolRequestParams::new("whoami");
+    if let Some(native) = native {
+        let mut meta = rmcp::model::RequestMetaObject::new();
+        meta.insert(key.to_string(), Value::from(native));
+        params.meta = Some(meta);
+    }
+    let r = client.call_tool(params).await.unwrap();
+    let text: String = r
+        .content
+        .iter()
+        .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+        .collect();
+    assert_ne!(r.is_error, Some(true), "{text}");
+    let me: Value = serde_json::from_str(&text).unwrap();
+    me["session"].as_str().unwrap().to_string()
 }
 
 fn session_file(home: &Path) -> PathBuf {
@@ -688,6 +694,65 @@ store_matrix!(
         assert!(!stderr.contains("axle unavailable"), "{stderr}");
     }
 );
+
+// A chat idle past the window loses its upstream connection, so a long-running OpenCode
+// service does not keep one client per chat it ever saw; the chat keeps its session and
+// reconnects as it when it calls again.
+store_matrix!(idle_chat_evicts_upstream_and_keeps_session, |store: Arc<
+    dyn Store,
+>| async move {
+    let home = TempDir::new();
+    let (server, token) = live_server(store, &home.0).await;
+    let env = Env::from_pairs([
+        ("HOME", home.0.to_str().unwrap()),
+        ("AXL_SERVER_URL", server.as_str()),
+        ("AXL_TOKEN", token.as_str()),
+        ("AXL_HEARTBEAT_MS", "50"),
+        ("AXL_NATIVE_IDLE_MS", "400"),
+        ("AXL_PROJECT", "github.com/reyemtech/oc-idle"),
+    ]);
+    let cfg = axle::bridge::Config::resolve("opencode", &home.0, &env);
+    let bridge = axle::bridge::Bridge::new(cfg);
+    let presence = tokio::spawn(bridge.clone().presence_loop());
+    let (ours, theirs) = tokio::io::duplex(1 << 16);
+    let server_side = bridge.clone();
+    tokio::spawn(async move {
+        if let Ok(running) = server_side.serve(tokio::io::split(theirs)).await {
+            let _ = running.waiting().await;
+        }
+    });
+    let client = ClientConfig::new(
+        ClientCapabilities::default(),
+        Implementation::new("axle-bridge-test", "0"),
+    )
+    .serve(tokio::io::split(ours))
+    .await
+    .unwrap();
+
+    let a = session_with_meta(&client, OPENCODE_META, Some("ses_idle")).await;
+    let sid: axle::domain::SessionId = a.parse().unwrap();
+    assert!(bridge.upstream_sessions().await.contains(&sid));
+    let mut evicted = false;
+    for _ in 0..100 {
+        if !bridge.upstream_sessions().await.contains(&sid) {
+            evicted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(evicted, "an idle chat's upstream connection is closed");
+    assert_eq!(
+        session_with_meta(&client, OPENCODE_META, Some("ses_idle")).await,
+        a,
+        "the chat comes back as the same session"
+    );
+    assert!(
+        bridge.upstream_sessions().await.contains(&sid),
+        "and reconnects"
+    );
+    presence.abort();
+    let _ = client.cancel().await;
+});
 
 store_matrix!(non_opencode_harness_ignores_meta, |store: Arc<
     dyn Store,

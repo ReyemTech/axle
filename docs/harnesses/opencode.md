@@ -42,8 +42,9 @@ OpenCode 2.0.0 and newer send the chat's id with each MCP request, in
 
 - gives each chat its own Axle session, registered the first time that chat calls a tool;
 - keeps the same session for the same chat, also when OpenCode restarts the bridge;
-- heartbeats each chat seen in the last 10 minutes; a chat idle longer stops heartbeating
-  until it calls a tool again, and its leases then follow the usual expiry rules;
+- heartbeats each chat seen in the last 10 minutes. A chat idle for longer stops
+  heartbeating, the bridge closes its connection to the server, and its leases follow the
+  usual expiry rules. When the chat calls a tool again it reconnects as the same session;
 - uses the bridge's own session (the one in `~/.axl/sessions/<pid>.json`) for any request
   without the id, which is what every OpenCode chat shared before OpenCode 2.
 

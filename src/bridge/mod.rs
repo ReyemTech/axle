@@ -58,8 +58,11 @@ pub const UNAVAILABLE: &str = "axle unavailable";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
-/// A chat session (`SessionSource::RequestMeta`) not seen for this long stops heartbeating.
+/// A chat session (`SessionSource::RequestMeta`) not seen for this long stops heartbeating
+/// and loses its upstream connection.
 pub const NATIVE_IDLE: Duration = Duration::from_secs(10 * 60);
+/// Overrides `NATIVE_IDLE`, in milliseconds. For tests only; not a user setting.
+pub const NATIVE_IDLE_ENV: &str = "AXL_NATIVE_IDLE_MS";
 
 /// Everything the bridge resolved at startup.
 #[derive(Debug, Clone)]
@@ -82,6 +85,8 @@ pub struct Config {
     pub cwd: PathBuf,
     /// Whether requests name their own session (OpenCode) or the process is the session.
     pub session_source: SessionSource,
+    /// `NATIVE_IDLE`, unless `AXL_NATIVE_IDLE_MS` (tests only) sets another.
+    pub native_idle: Duration,
 }
 
 impl Config {
@@ -119,6 +124,11 @@ impl Config {
             home: env.get("HOME").map(PathBuf::from),
             cwd: cwd.to_path_buf(),
             session_source: SessionSource::for_harness(&harness_label),
+            native_idle: env
+                .get(NATIVE_IDLE_ENV)
+                .and_then(|ms| ms.parse::<u64>().ok())
+                .filter(|&ms| ms > 0)
+                .map_or(NATIVE_IDLE, Duration::from_millis),
             harness: harness_label,
         }
     }
@@ -277,16 +287,25 @@ pub struct NativeSeen {
     pub registered: bool,
 }
 
-/// The chat sessions due a presence round at `now` (seen within `NATIVE_IDLE`), with whether
-/// each is registered. An idle one stops heartbeating until its chat sends again.
-pub fn due_natives(seen: &HashMap<SessionId, NativeSeen>, now: Instant) -> Vec<(SessionId, bool)> {
-    let mut due: Vec<_> = seen
-        .iter()
-        .filter(|(_, s)| now.saturating_duration_since(s.last_seen) < NATIVE_IDLE)
-        .map(|(id, s)| (*id, s.registered))
-        .collect();
+/// The chat sessions due a presence round at `now` (seen within `idle`), with whether each
+/// is registered, and the idle ones, which stop heartbeating and lose their upstream
+/// connection until their chat sends again (their session id is kept).
+pub fn due_natives(
+    seen: &HashMap<SessionId, NativeSeen>,
+    now: Instant,
+    idle: Duration,
+) -> (Vec<(SessionId, bool)>, Vec<SessionId>) {
+    let (mut due, mut gone) = (Vec::new(), Vec::new());
+    for (id, s) in seen {
+        if now.saturating_duration_since(s.last_seen) < idle {
+            due.push((*id, s.registered));
+        } else {
+            gone.push(*id);
+        }
+    }
     due.sort();
-    due
+    gone.sort();
+    (due, gone)
 }
 
 impl Bridge {
@@ -546,6 +565,32 @@ impl Bridge {
             .flatten()
     }
 
+    /// The sessions that have a cached upstream connection now. For tests.
+    #[doc(hidden)]
+    pub async fn upstream_sessions(&self) -> Vec<SessionId> {
+        let mut ids: Vec<_> = self.inner.upstream.lock().await.keys().copied().collect();
+        ids.sort();
+        ids
+    }
+
+    /// Closes and drops the upstream connections of `sessions` (idle chats). Their session
+    /// ids stay mapped, so a chat that comes back reconnects as the same session.
+    async fn evict(&self, sessions: &[SessionId]) {
+        if sessions.is_empty() {
+            return;
+        }
+        let mut slots = self.inner.upstream.lock().await;
+        for session in sessions {
+            if let Some((old, _)) = slots.remove(session) {
+                tokio::spawn(async move {
+                    if let Ok(old) = Arc::try_unwrap(old) {
+                        let _ = old.cancel().await;
+                    }
+                });
+            }
+        }
+    }
+
     /// Drops `client` as the cached connection (the next call reconnects).
     async fn discard(&self, client: &Arc<Upstream>) {
         self.inner
@@ -612,10 +657,12 @@ impl Bridge {
         loop {
             tick.tick().await;
             registered = self.guarded_round(&http, process, registered).await;
-            let due = due_natives(
+            let (due, idle) = due_natives(
                 &self.inner.native_seen.lock().expect("seen lock"),
                 Instant::now(),
+                self.inner.config.native_idle,
             );
+            self.evict(&idle).await;
             for (session, was) in due {
                 let now = self.guarded_round(&http, session, was).await;
                 self.mark_registered(session, now);
@@ -958,6 +1005,6 @@ mod tests {
         ]);
         let mut want = vec![(fresh, true), (new, false)];
         want.sort();
-        assert_eq!(due_natives(&seen, now), want);
+        assert_eq!(due_natives(&seen, now, NATIVE_IDLE), (want, vec![idle]));
     }
 }
