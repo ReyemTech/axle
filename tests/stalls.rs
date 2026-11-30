@@ -9,16 +9,17 @@ use std::sync::Arc;
 
 use axle::clock::{Clock, TestClock};
 use axle::config::ServerConfig;
-use axle::domain::{Address, MessageKind, SessionId, Task};
+use axle::domain::{Address, MessageKind, PrState, SessionId, Task, TaskStatus};
 use axle::http::AppState;
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::messages::NewMessage;
 use axle::service::settings;
 use axle::service::stalls::{Stall, redispatch, release, stalls};
-use axle::service::tasks::{Caller, ClaimOutcome, NewTask};
+use axle::service::tasks::{Caller, ClaimOutcome, Completion, NewTask};
 use axle::settings::SettingScope;
 use axle::store::{
-    Delegation, DelegationActivity, DelegationDispatch, DelegationStatus, StallKind, Store,
+    Delegation, DelegationActivity, DelegationDispatch, DelegationStatus, PrSnapshot, StallKind,
+    Store,
 };
 use serde_json::json;
 use time::macros::datetime;
@@ -117,6 +118,7 @@ impl Env {
                 harness_agent_id: agent,
                 agent_type: None,
                 tool: Some("Read"),
+                start: false,
                 finish: false,
                 now: self.clock.now(),
             })
@@ -346,4 +348,157 @@ store_matrix!(release_and_redispatch_act_on_stalled_work, |store: Arc<
     .unwrap();
     let task = env.store().get_task(t.id).await.unwrap().unwrap();
     assert_eq!(task.status, axle::domain::TaskStatus::Open);
+});
+
+store_matrix!(
+    a_finished_task_closes_its_delegations_and_never_stalls_them,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session(PROJECT).await;
+        let t = env.claimed(&a).await;
+        let d = env.dispatch(&a, "c1").await;
+        assert_eq!(d.task_id, Some(t.id));
+        env.act(&a, "ag-1").await;
+        // An unlinked delegation of another session is not touched.
+        let b = env.session(OTHER).await;
+        let loose = env.dispatch(&b, "c9").await;
+
+        env.wait(1, &[&a]).await;
+        env.state
+            .tasks
+            .complete(
+                &a,
+                t.id,
+                Completion {
+                    summary: "shipped".into(),
+                    ..Completion::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            env.store().get_task(t.id).await.unwrap().unwrap().status,
+            TaskStatus::Done
+        );
+        let got = env
+            .store()
+            .get_delegation(d.id, env.clock.now())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.status, DelegationStatus::Done);
+        assert_eq!(got.finished_at, Some(env.clock.now()));
+        let other = env
+            .store()
+            .get_delegation(loose.id, env.clock.now())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(other.status, DelegationStatus::Active);
+        env.wait(60, &[&a, &b]).await;
+        assert_eq!(
+            kinds(&env.stalls().await),
+            vec![(StallKind::Delegation, loose.id.as_uuid())]
+        );
+
+        // Cancelling a task closes its delegations too.
+        let t2 = env.claimed(&b).await;
+        let d2 = env.dispatch(&b, "c10").await;
+        assert_eq!(d2.task_id, Some(t2.id));
+        env.state.tasks.cancel(Caller::Human, t2.id).await.unwrap();
+        let got = env
+            .store()
+            .get_delegation(d2.id, env.clock.now())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.status, DelegationStatus::Done);
+    }
+);
+
+store_matrix_raw!(
+    a_delegation_of_finished_work_left_open_is_not_a_stall,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let env = Env::new(store);
+        let a = env.session(PROJECT).await;
+        let t = env.claimed(&a).await;
+        let d = env.dispatch(&a, "c1").await;
+        env.act(&a, "ag-1").await;
+        env.state
+            .tasks
+            .complete(
+                &a,
+                t.id,
+                Completion {
+                    summary: "shipped".into(),
+                    ..Completion::default()
+                },
+            )
+            .await
+            .unwrap();
+        // A row written before a task's outcome closed its delegations: still `active`.
+        raw.execute(&format!(
+            "UPDATE delegations SET status = 'active', finished_at = NULL WHERE id = '{}'",
+            d.id
+        ))
+        .await;
+        env.wait(60, &[&a]).await;
+        let open = env.store().open_delegations(env.clock.now()).await.unwrap();
+        assert_eq!(open.len(), 1, "still stored open");
+        assert!(env.stalls().await.is_empty(), "its task is done");
+    }
+);
+
+store_matrix!(a_delegation_whose_pr_merged_is_not_a_stall, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session(PROJECT).await;
+    let t = env.claimed(&a).await;
+    let d = env.dispatch(&a, "c1").await;
+    assert_eq!(d.task_id, Some(t.id));
+    env.act(&a, "ag-1").await;
+    env.state
+        .delivery
+        .link_pr(
+            Caller::Agent(&a),
+            t.id,
+            "https://github.com/reyemtech/axle/pull/12",
+        )
+        .await
+        .unwrap();
+    env.wait(31, &[&a]).await;
+    let delegation_stalls = |s: Vec<Stall>| {
+        s.into_iter()
+            .filter(|s| s.kind == StallKind::Delegation)
+            .map(|s| s.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        delegation_stalls(env.stalls().await),
+        vec![d.id.as_uuid()],
+        "an open PR: still stalls"
+    );
+    let merged_at = env.clock.now();
+    env.store()
+        .update_pr_snapshot(
+            &PrSnapshot {
+                repo: "reyemtech/axle".into(),
+                number: 12,
+                state: PrState::Merged,
+                title: "Change".into(),
+                head_ref: "feat/x".into(),
+                head_sha: "aa1".into(),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: Some(merged_at),
+                merge_commit_sha: Some("bb2".into()),
+                mergeable: None,
+            },
+            merged_at,
+        )
+        .await
+        .unwrap()
+        .expect("the task holds the PR");
+    assert!(delegation_stalls(env.stalls().await).is_empty());
 });

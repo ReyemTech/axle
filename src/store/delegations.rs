@@ -141,10 +141,13 @@ pub struct DelegationDispatch<'a> {
     pub now: OffsetDateTime,
 }
 
-/// A subagent's own hook event (`agent_id` set): bumps its delegation's activity, revives a
-/// `lost` one, and with `finish` (SubagentStop) marks it `done`. A subagent id no delegation
-/// of the session has yet is attached to the session's oldest active dispatch with no
-/// subagent id and the same type (SubagentStart usually arrives before the launch report).
+/// A subagent's own hook event (`agent_id` set): bumps its delegation's activity and last
+/// tool, revives a `lost` one, and with `finish` (SubagentStop, or the PostToolUse of its
+/// `SubagentHandback`) marks it `done`. A `done` delegation stays done under later activity
+/// (a tool report that lands after the stop); only `start` (SubagentStart: the agent was
+/// resumed with new work) opens it again. A subagent id no delegation of the session has yet
+/// is attached to the session's oldest active dispatch with no subagent id and the same type
+/// (SubagentStart usually arrives before the launch report).
 #[derive(Debug, Clone)]
 pub struct DelegationActivity<'a> {
     pub session: SessionId,
@@ -153,6 +156,8 @@ pub struct DelegationActivity<'a> {
     /// (`general-purpose` when the dispatch named none).
     pub agent_type: Option<&'a str>,
     pub tool: Option<&'a str>,
+    /// SubagentStart: a `done` delegation of this subagent is open again.
+    pub start: bool,
     pub finish: bool,
     pub now: OffsetDateTime,
 }

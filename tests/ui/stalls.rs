@@ -32,6 +32,7 @@ async fn dispatch(app: &App, by: &Resolved) -> axle::store::Delegation {
             harness_agent_id: "ag-1",
             agent_type: None,
             tool: Some("Grep"),
+            start: false,
             finish: false,
             now: app.clock.now(),
         })

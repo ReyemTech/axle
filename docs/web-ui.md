@@ -220,7 +220,8 @@ oldest first. It appears only when it has items, and its length is the top bar's
   or merges, or the task ends.
 - **Stalled**: a subagent (a [delegation](architecture.md#delegations)) or a claimed task
   with no activity for its project's [`work.stall_minutes`](#settings) (30 by default). A
-  subagent's activity is its last hook event; a task's is the latest of its owner session's
+  subagent's activity is its last hook event. A subagent whose task is done or cancelled, or
+  whose task's PR merged or closed, never shows as stalled: the task's outcome closes it; a task's is the latest of its owner session's
   last Axle tool call or hook event, its last event and its last thread post. The card says
   what went quiet and for how long ("Subagent, Explore, last tool Grep · No activity for 42m
   (stall after 30m)"), with:

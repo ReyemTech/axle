@@ -335,6 +335,28 @@ pub(super) async fn insert_event(
     .bind(ts::enc(event.at))
     .execute(&mut *conn)
     .await?;
+    close_task_delegations(conn, event.task_id, event.at).await
+}
+
+/// The task's outcome closes its delegations: when `task` is `done` or `cancelled`, every
+/// `active` delegation linked to it becomes `done` (finished at `at`). Every status change
+/// records an event, so `insert_event` runs this inside the change's transaction.
+async fn close_task_delegations(
+    conn: &mut SqliteConnection,
+    task: TaskId,
+    at: OffsetDateTime,
+) -> StoreResult<()> {
+    sqlx::query(
+        "UPDATE delegations
+            SET status = 'done', finished_at = COALESCE(finished_at, ?1), finished_by = 'task'
+          WHERE task_id = ?2 AND status = 'active'
+            AND EXISTS (SELECT 1 FROM tasks
+                         WHERE id = ?2 AND status IN ('done', 'cancelled'))",
+    )
+    .bind(ts::enc(at))
+    .bind(task.to_string())
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 

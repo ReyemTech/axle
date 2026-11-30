@@ -116,8 +116,10 @@ fn is_unique(e: &sqlx::Error) -> bool {
 /// Applies a launch report to an existing row (a `done` row stays done). The launch's
 /// subagent id is authoritative: another row of the session that SubagentStart attached it
 /// to by guess gives it up first, with what that subagent did to it. A `done` it got from
-/// the subagent's SubagentStop goes back to `active` (its own subagent still runs) and moves,
-/// with its `finished_at`, to this row. Its call id stays.
+/// the subagent (`finished_by` `subagent`, or unset on an older row) goes back to `active`
+/// (its own subagent still runs) and moves, with its `finished_at`, to this row. A `done`
+/// its task caused (`finished_by = 'task'`) stays: that row's task ended, and this one's
+/// subagent may still run. Its call id stays.
 async fn apply_launch(
     c: &mut SqliteConnection,
     session: SessionId,
@@ -127,7 +129,7 @@ async fn apply_launch(
 ) -> StoreResult<()> {
     if let Some(agent) = l.harness_agent_id {
         let guessed = sqlx::query(
-            "SELECT id, status, finished_at FROM delegations
+            "SELECT id, status, finished_at, finished_by FROM delegations
               WHERE session_id = ? AND harness_agent_id = ? AND id <> ?",
         )
         .bind(session.to_string())
@@ -139,19 +141,25 @@ async fn apply_launch(
             let other: String = g.try_get("id")?;
             let status: String = g.try_get("status")?;
             let finished: Option<String> = g.try_get("finished_at")?;
+            let by: Option<String> = g.try_get("finished_by")?;
+            let moves = status == "done" && by.as_deref() != Some("task");
             sqlx::query(
                 "UPDATE delegations
-                    SET harness_agent_id = NULL, finished_at = NULL,
-                        status = CASE WHEN status = 'done' THEN 'active' ELSE status END
-                  WHERE id = ?",
+                    SET harness_agent_id = NULL,
+                        finished_at = CASE WHEN ?1 THEN NULL ELSE finished_at END,
+                        finished_by = CASE WHEN ?1 THEN NULL ELSE finished_by END,
+                        status = CASE WHEN ?1 THEN 'active' ELSE status END
+                  WHERE id = ?2",
             )
+            .bind(moves)
             .bind(&other)
             .execute(&mut *c)
             .await?;
-            if status == "done" {
+            if moves {
                 sqlx::query(
                     "UPDATE delegations
-                        SET status = 'done', finished_at = COALESCE(finished_at, ?)
+                        SET status = 'done', finished_at = COALESCE(finished_at, ?),
+                            finished_by = 'subagent'
                       WHERE id = ?",
                 )
                 .bind(finished)
@@ -168,6 +176,7 @@ async fn apply_launch(
                 output_path = COALESCE(?2, output_path),
                 status = CASE WHEN status = 'done' OR ?3 THEN 'done' ELSE 'active' END,
                 finished_at = CASE WHEN ?3 AND finished_at IS NULL THEN ?4 ELSE finished_at END,
+                finished_by = CASE WHEN ?3 THEN 'subagent' ELSE finished_by END,
                 last_activity_at = MAX(last_activity_at, ?4)
           WHERE id = ?5",
     )
@@ -187,8 +196,13 @@ macro_rules! bump {
             "UPDATE delegations
                 SET last_activity_at = MAX(last_activity_at, ?1),
                     last_tool = COALESCE(?2, last_tool),
-                    status = CASE WHEN ?3 THEN 'done' ELSE 'active' END,
-                    finished_at = CASE WHEN ?3 AND finished_at IS NULL THEN ?1 ELSE finished_at END,
+                    status = CASE WHEN ?3 THEN 'done' WHEN ?6 THEN 'active'
+                                  WHEN status = 'done' THEN 'done' ELSE 'active' END,
+                    finished_at = CASE WHEN ?3 AND (finished_at IS NULL OR finished_by = 'task')
+                                       THEN ?1
+                                       WHEN ?3 OR NOT ?6 THEN finished_at ELSE NULL END,
+                    finished_by = CASE WHEN ?3 THEN 'subagent' WHEN ?6 THEN NULL
+                                       ELSE finished_by END,
                     harness_agent_id = ?4
               WHERE ",
             $where,
@@ -270,8 +284,8 @@ impl SqliteStore {
                     "INSERT INTO delegations
                          (id, session_id, agent_id, project_id, task_id, call_id,
                           harness_agent_id, description, brief, model, subagent_type, isolation,
-                          output_path, status, created_at, last_activity_at, finished_at)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                          output_path, status, created_at, last_activity_at, finished_at, finished_by)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 )
                 .bind(&id)
                 .bind(d.session.to_string())
@@ -290,6 +304,7 @@ impl SqliteStore {
                 .bind(&now)
                 .bind(&now)
                 .bind(completed.then(|| now.clone()))
+                .bind(completed.then_some("subagent"))
                 .execute(&mut *tx)
                 .await?;
                 id
@@ -304,22 +319,24 @@ impl SqliteStore {
         &self,
         a: &DelegationActivity<'_>,
     ) -> StoreResult<Option<Delegation>> {
-        // The common case, one statement: the subagent's delegation is already known.
+        // The common case, one statement: the subagent's delegation is already known. A done
+        // one only records the activity, unless this is a SubagentStart (a resume).
         let now = ts::enc(a.now);
-        let known = bump!("session_id = ?5 AND harness_agent_id = ?4 AND status <> 'done'");
+        let known = bump!("session_id = ?5 AND harness_agent_id = ?4");
         let row = sqlx::query(known)
             .bind(&now)
             .bind(a.tool)
             .bind(a.finish)
             .bind(a.harness_agent_id)
             .bind(a.session.to_string())
+            .bind(a.start)
             .fetch_optional(&self.pool)
             .await?;
         if let Some(row) = row {
             return delegation_from(&row, a.now).map(Some);
         }
-        // Not known yet: attach it to the session's oldest open dispatch of its type that has
-        // no subagent id, unless a finished delegation already carries the id. Under the
+        // Not known yet (whatever its status, a row carrying the id is known): attach it to
+        // the session's oldest open dispatch of its type that has no subagent id. Under the
         // write lock, so a concurrent report for the same subagent has either attached it
         // (and this one bumps it) or waits; the unique index backs that up.
         let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
@@ -329,6 +346,7 @@ impl SqliteStore {
             .bind(a.finish)
             .bind(a.harness_agent_id)
             .bind(a.session.to_string())
+            .bind(a.start)
             .fetch_optional(&mut *tx)
             .await?;
         if let Some(row) = row {
@@ -336,21 +354,11 @@ impl SqliteStore {
             tx.commit().await?;
             return Ok(Some(out));
         }
-        let seen: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM delegations WHERE session_id = ? AND harness_agent_id = ? LIMIT 1",
-        )
-        .bind(a.session.to_string())
-        .bind(a.harness_agent_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if seen.is_some() {
-            return Ok(None);
-        }
         let attach = bump!(
             "id = (SELECT id FROM delegations
                     WHERE session_id = ?5 AND harness_agent_id IS NULL
                       AND status IN ('active', 'lost')
-                      AND (?6 IS NULL OR COALESCE(subagent_type, ?7) = ?6)
+                      AND (?7 IS NULL OR COALESCE(subagent_type, ?8) = ?7)
                     ORDER BY created_at, id LIMIT 1)"
         );
         let attached = sqlx::query(attach)
@@ -359,6 +367,7 @@ impl SqliteStore {
             .bind(a.finish)
             .bind(a.harness_agent_id)
             .bind(a.session.to_string())
+            .bind(a.start)
             .bind(a.agent_type)
             .bind(DEFAULT_SUBAGENT_TYPE)
             .fetch_optional(&mut *tx)
@@ -374,6 +383,7 @@ impl SqliteStore {
                     .bind(a.finish)
                     .bind(a.harness_agent_id)
                     .bind(a.session.to_string())
+                    .bind(a.start)
                     .fetch_optional(&self.pool)
                     .await?
                     .map(|r| delegation_from(&r, a.now))
