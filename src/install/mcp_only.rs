@@ -124,6 +124,35 @@ fn significant(line: &str) -> bool {
     !t.is_empty() && !t.starts_with('#')
 }
 
+/// The key of a column-0 `key: rest` line, plain or quoted (`"key":`, `'key':`), and what
+/// follows the colon. `None` for anything else: comments, indented lines, list items,
+/// anchors, tags, `? ` keys and flow collections.
+fn top_key(line: &str) -> Option<(String, &str)> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let first = line.chars().next()?;
+    if first == ' ' || first == '\t' || first == '#' {
+        return None;
+    }
+    let (key, after) = if first == '"' || first == '\'' {
+        let close = line[1..].find(first)? + 1;
+        (
+            line[1..close].to_string(),
+            line[close + 1..].trim_start_matches(' '),
+        )
+    } else {
+        if "-?&*!{[|>%@`".contains(first) {
+            return None;
+        }
+        let colon = line
+            .char_indices()
+            .find(|&(i, c)| c == ':' && line[i + 1..].chars().next().is_none_or(|n| n == ' '))?
+            .0;
+        (line[..colon].trim_end().to_string(), &line[colon..])
+    };
+    let rest = after.strip_prefix(':')?;
+    (rest.is_empty() || rest.starts_with(' ')).then_some((key, rest))
+}
+
 /// `(start, end)` line indexes of the managed block, `Err(line)` for an orphan start.
 fn range(lines: &[&str]) -> Result<Option<(usize, usize)>, usize> {
     let Some(start) = lines.iter().position(|l| is_marker(l, YAML_START)) else {
@@ -203,11 +232,35 @@ pub fn upsert_extension(
         out.push_str(&lines[end + 1..].concat());
         return Ok((out, false));
     }
-    match lines.iter().position(|l| l.starts_with("extensions:")) {
+    if let Some(first) = lines.iter().find(|l| significant(l))
+        && (first.starts_with('{') || first.starts_with('[') || first.starts_with("---"))
+    {
+        return Err(manual(
+            "its top level is not a plain block mapping (flow style or a document marker); axl will not edit it",
+        ));
+    }
+    let mut headers = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| top_key(l).is_some_and(|(k, _)| k == "extensions"));
+    let header = headers.next().map(|(i, _)| i);
+    if headers.next().is_some() {
+        return Err(manual(
+            "`extensions` appears more than once at the top level",
+        ));
+    }
+    // A top-level line naming `extensions` in a form top_key cannot read (an anchor, a
+    // tag, a `? ` complex key) is never guessed at: appending a second key would break
+    // the file.
+    if lines.iter().any(|l| {
+        indent_of(l) == 0 && significant(l) && top_key(l).is_none() && l.contains("extensions")
+    }) {
+        return Err(manual(
+            "`extensions` is written in a form axl cannot read; axl will not edit it",
+        ));
+    }
+    match header {
         None => {
-            if lines.iter().any(|l| l.starts_with("extensions")) {
-                return Err(manual("`extensions` is not a plain top-level key"));
-            }
             let mut out = with_newline(text.to_string());
             if !out.is_empty() {
                 out.push('\n');
@@ -217,7 +270,7 @@ pub fn upsert_extension(
             Ok((out, true))
         }
         Some(h) => {
-            let rest = lines[h]["extensions:".len()..].trim();
+            let rest = top_key(lines[h]).map_or("?", |(_, r)| r).trim();
             if !(rest.is_empty() || rest.starts_with('#')) {
                 return Err(manual(
                     "`extensions` is not a block mapping (it is empty, inline or null); axl will not rewrite it",
@@ -259,10 +312,10 @@ pub fn upsert_extension(
 pub fn remove_empty_extensions(text: &str) -> String {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let Some(h) = lines.iter().position(|l| {
-        l.starts_with("extensions:") && {
-            let rest = l["extensions:".len()..].trim();
-            rest.is_empty() || rest.starts_with('#')
-        }
+        top_key(l).is_some_and(|(k, rest)| {
+            let rest = rest.trim();
+            k == "extensions" && (rest.is_empty() || rest.starts_with('#'))
+        })
     }) else {
         return text.to_string();
     };

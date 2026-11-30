@@ -554,3 +554,43 @@ fn goose_does_not_remove_an_extensions_key_the_user_owned() {
     uninstall(goose_kind(), home.path(), &m);
     assert_eq!(home.read(".config/goose/config.yaml"), original);
 }
+
+#[test]
+fn goose_recognises_quoted_extensions_keys() {
+    for key in ["\"extensions\"", "'extensions'"] {
+        let original = format!("A: 1\n{key}:\n  developer:\n    type: builtin\nB: 2\n");
+        let home = Temp::new();
+        home.write(".config/goose/config.yaml", &original);
+        let mut m = Manifest::default();
+        install(goose_kind(), home.path(), &mut m).unwrap();
+        let cfg = home.read(".config/goose/config.yaml");
+        assert_eq!(cfg.matches("extensions").count(), 1, "{cfg}");
+        assert!(cfg.contains("  developer:") && cfg.contains("B: 2"));
+        let pos = |s: &str| cfg.find(s).unwrap();
+        assert!(pos(key) < pos(START) && pos(END) < pos("B: 2"));
+        // Idempotent, and uninstall restores the original.
+        let again = install(goose_kind(), home.path(), &mut m).unwrap();
+        assert!(!changes(&again));
+        uninstall(goose_kind(), home.path(), &m);
+        assert_eq!(home.read(".config/goose/config.yaml"), original);
+    }
+}
+
+#[test]
+fn goose_hands_back_unparseable_extensions_forms() {
+    for cfg in [
+        "extensions: {developer: {type: builtin}}\n",
+        "{extensions: {}}\n",
+        "\"extensions\": {}\n",
+        "extensions: &ext\n  a: 1\n",
+        "&x extensions:\n  a: 1\n",
+        "? extensions\n: {}\n",
+        "extensions:\n  a: 1\nextensions:\n  b: 2\n",
+    ] {
+        let home = Temp::new();
+        home.write(".config/goose/config.yaml", cfg);
+        let err = install(goose_kind(), home.path(), &mut Manifest::default()).unwrap_err();
+        assert!(matches!(err, EditError::NeedsManual { .. }), "{cfg:?}");
+        assert_eq!(home.read(".config/goose/config.yaml"), cfg);
+    }
+}
