@@ -123,6 +123,9 @@ pub struct WakeService {
     /// Serialises routing decisions in this (single-replica) server, so the check that a
     /// task has no reservation and the reservation itself cannot interleave.
     routing: Mutex<()>,
+    /// Steer reservations: a busy session with an outstanding steer, until when. In memory
+    /// (single replica), checked and set under `routing`; at most one per session.
+    steers: std::sync::Mutex<std::collections::HashMap<SessionId, OffsetDateTime>>,
 }
 
 impl WakeService {
@@ -134,6 +137,7 @@ impl WakeService {
             max_depth: cfg.wake_max_depth,
             events: None,
             routing: Mutex::new(()),
+            steers: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -429,10 +433,10 @@ impl WakeService {
         {
             return Ok(None);
         }
-        // Busy first: the caps are checked again when a deferred wake is sent.
+        // Busy first: a steer-eligible wake may steer the running turn; anything else is
+        // deferred (the caps are checked again when a deferred wake is sent).
         if self.busy(session, now).await? {
-            self.defer(task, session, trigger, from, now).await?;
-            return Ok(None);
+            return self.steer_or_defer(task, session, trigger, from, now).await;
         }
         if self.over_caps(session, Some(task.id), now).await? {
             return Ok(None);
@@ -441,7 +445,7 @@ impl WakeService {
         if !self.store.reserve_session(&reservation).await? {
             // It went busy (or was reserved) since it was read.
             if self.busy(session, now).await? {
-                self.defer(task, session, trigger, from, now).await?;
+                return self.steer_or_defer(task, session, trigger, from, now).await;
             }
             return Ok(None);
         }
@@ -662,6 +666,71 @@ impl WakeService {
         Ok(())
     }
 
+    /// A busy owner session: steered when [`Self::steer_owner`] allows it, else the wake is
+    /// deferred to `pending_wakes` and sent when the session goes idle.
+    async fn steer_or_defer(
+        &self,
+        task: &Task,
+        session: SessionId,
+        trigger: WakeTrigger,
+        from: Option<AgentId>,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<SessionId>> {
+        if let Some(s) = self.steer_owner(task, session, trigger, from, now).await? {
+            return Ok(Some(s));
+        }
+        self.defer(task, session, trigger, from, now).await?;
+        Ok(None)
+    }
+
+    /// The steer path (harness adapters design, "Steer and start"): the owner session is
+    /// busy. A steer-eligible wake (human mail, or review or
+    /// CI on this owned task) still reaches a live session whose channel can add input to a
+    /// running turn (`codex-app-server`), as `WakeRequested { steer_ok: true }` under its own
+    /// steer reservation: one outstanding steer per session, logged `sent` with detail
+    /// `steer`. Anything else is left to the idle path (`None`). Called with `routing` held.
+    async fn steer_owner(
+        &self,
+        task: &Task,
+        session: SessionId,
+        trigger: WakeTrigger,
+        from: Option<AgentId>,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<SessionId>> {
+        if !steer_ok(trigger, true) {
+            return Ok(None);
+        }
+        let Some(s) = self.store.get_session(session).await? else {
+            return Ok(None);
+        };
+        let steerable = s.wake_channel == WakeChannel::CodexAppServer
+            && s.turn_state == TurnState::Busy
+            && s.last_heartbeat_at >= now - self.presence_stale;
+        if !steerable || self.over_caps(session, Some(task.id), now).await? {
+            return Ok(None);
+        }
+        {
+            let mut steers = self.steers.lock().expect("steer lock");
+            steers.retain(|_, until| *until > now);
+            if steers.contains_key(&session) {
+                return Ok(None);
+            }
+            steers.insert(session, now + RESERVATION);
+        }
+        self.log(Attempt {
+            trigger,
+            task: Some(task.id),
+            session: Some(session),
+            from,
+            outcome: WakeOutcome::Sent,
+            detail: Some("steer".into()),
+            at: now,
+        })
+        .await?;
+        self.request_wake(session, Some(task), trigger, true).await;
+        Ok(Some(session))
+    }
+
     /// Wakes one live idle session of `agent` (least recently woken first) with no task, to
     /// read its inbox.
     pub async fn wake_agent(
@@ -851,6 +920,8 @@ impl WakeService {
     ) -> StoreResult<bool> {
         let _routing = self.routing.lock().await;
         let now = self.clock.now();
+        // The bridge answered: any outstanding steer for the session is settled.
+        self.steers.lock().expect("steer lock").remove(&session);
         if let Some(t) = task {
             let reserved = self
                 .store

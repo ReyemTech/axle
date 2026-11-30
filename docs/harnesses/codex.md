@@ -63,6 +63,11 @@ app-server that serves the thread:
    on a task the session owns. Any other wake (peer mail, routed work) waits until the
    turn ends, then starts a turn (at most 15 minutes; after that it is reported `held`).
    A steer that loses a race with the turn's end starts a turn instead, once.
+   The server sends such a wake to a session that reports `busy` only when its channel is
+   `codex-app-server`. It is logged `sent` with the detail `steer`, and each session has at
+   most one steer outstanding: it is cleared when the bridge reports back, or after
+   2 minutes. A busy session that cannot be steered gets no wake; its mail waits for the
+   idle path.
 
 There are two ways to the app-server.
 
