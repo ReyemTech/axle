@@ -12,11 +12,11 @@ use sqlx::{AssertSqlSafe, Row, Sqlite, SqliteConnection};
 use super::SqliteStore;
 use super::common::BEGIN_WRITE;
 use crate::store::archive::{
-    ArchiveFault, ArchiveRow, ArchiveSchema, ArchiveSink, ArchiveSnapshot, ArchiveSource, Col,
-    Deferred, Exported, ImportOutcome, ImportPlan, MergeDb, Merger, Step, adjust_on_import,
-    blocking_rows, check_order, exported_tables, field_bool, field_f64, field_i64, field_json,
-    field_str, field_ts, field_uuid, insert_fault, is_null, json_value, replace_values,
-    setting_events_spec, ts_text, verify_counts,
+    AgentMove, ArchiveFault, ArchiveRow, ArchiveSchema, ArchiveSink, ArchiveSnapshot,
+    ArchiveSource, Col, Deferred, Exported, HostTask, ImportOutcome, ImportPlan, MergeDb, Merger,
+    Step, adjust_on_import, blocking_rows, check_order, count_delta, exported_tables, field_bool,
+    field_f64, field_i64, field_json, field_str, field_ts, field_uuid, insert_fault, is_null,
+    json_value, replace_values, setting_events_spec, ts_text, verify_counts,
 };
 use crate::store::{StoreError, StoreResult};
 
@@ -164,6 +164,73 @@ impl MergeDb for MergeConn<'_> {
         super::common::materialize_for(&mut *self.0, Some(agent)).await?;
         let after: i64 = sqlx::query_scalar(count).fetch_one(&mut *self.0).await?;
         Ok((after - before).max(0) as u64)
+    }
+
+    async fn live_agents_of(&mut self, token: &str, host: &str) -> StoreResult<Vec<ArchiveRow>> {
+        let cols: &[(&str, Col)] = &[
+            ("id", Col::Uuid),
+            ("project_id", Col::Uuid),
+            ("host", Col::Text),
+            ("harness", Col::Text),
+        ];
+        let rows = sqlx::query(
+            "SELECT DISTINCT a.id, a.project_id, a.host, a.harness
+               FROM agents a JOIN sessions s ON s.agent_id = a.id
+              WHERE s.token_id = ? AND a.host = ? AND a.merged_into IS NULL
+              ORDER BY a.id",
+        )
+        .bind(token)
+        .bind(host)
+        .fetch_all(&mut *self.0)
+        .await?;
+        rows.iter()
+            .map(|r| row_to_record("agents", cols, r))
+            .collect()
+    }
+
+    async fn rename_agent(
+        &mut self,
+        a: &AgentMove,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<(String, BTreeMap<String, i64>)> {
+        let tokens = serde_json::to_string(&a.tokens)
+            .map_err(|e| StoreError::Corrupt(format!("token list: {e}")))?;
+        let before = counts(&mut *self.0).await?;
+        let into = super::hosts::rename_agent(
+            &mut *self.0,
+            super::hosts::RenameAgent {
+                from: &a.from,
+                project: a.project.as_deref(),
+                host: &a.host,
+                harness: &a.harness,
+                to: &a.to,
+                tokens: &tokens,
+                shared: a.shared,
+                retarget: false,
+                free_slot: true,
+            },
+            now,
+        )
+        .await?;
+        let after = counts(&mut *self.0).await?;
+        Ok((into, count_delta(&before, &after)))
+    }
+
+    async fn tasks_asking_for(&mut self, host: &str) -> StoreResult<Vec<HostTask>> {
+        let tasks = super::hosts::tasks_asking_for(&mut *self.0, host).await?;
+        Ok(tasks
+            .into_iter()
+            .map(|(id, harness, projects)| HostTask {
+                id,
+                harness,
+                projects,
+            })
+            .collect())
+    }
+
+    async fn retarget_task_host(&mut self, task: &str, from: &str, to: &str) -> StoreResult<()> {
+        let scope = super::hosts::EligibleScope::Task(task);
+        super::hosts::retarget_eligible_host(&mut *self.0, from, to, scope).await
     }
 
     async fn agent_tokens(&mut self, agent: &str) -> StoreResult<Vec<String>> {

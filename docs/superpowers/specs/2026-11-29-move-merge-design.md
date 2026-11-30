@@ -107,7 +107,66 @@ agents' due mail becomes receipts, then the store's own `fold_agent` (extracted 
 `rename_host` and shared by both) sets `merged_into`, moves sessions, delegations,
 reservations and task ownership, drops its cursor and acks its own mail. The dropped cursors are
 reported in `removed` and the pre-COMMIT count check is `before + imported + added - removed`.
-An agent whose tokens disagree (one machine renamed, another not) keeps its name.
+**Follow-up `axl-e1efcd32` (review round 5 on #53).** The rule now covers every agent and both
+sides, through the code `rename_host` itself runs (its per-agent step is extracted into
+`rename_agent` and `retarget_eligible_host` in `src/store/{sqlite,postgres}/hosts.rs`, shared
+by `rename_host` and the merge):
+
+- **Aliases the merge adds.** When the source renamed a machine the target also has, the
+  merge imports its alias `old → new`; every live agent named `old` with sessions of that
+  token (the target's own, or one an imported agent matched) then moves as a rename on the
+  target would move it: `rename_agent` finds, revives or creates the agent named `new` and
+  folds the old one into it, so the target's running sessions resolve without a mismatch.
+  Reported as `target agent old → new (alias from source)`.
+- **Host eligibility.** Whenever an agent's old name leaves (an in-place rename, a fold, a
+  whole-agent move), open tasks that asked for the old host ask for the new one, with the
+  same guard `rename_host` uses (no live agent left under the old name).
+- **Tokens that disagree.** An agent whose tokens give it different names is split, as a
+  rename splits an agent shared by two machines: each group of tokens that names it
+  differently has its sessions, claims, delegations and reservations moved to the agent of
+  that name (`rename_agent` with `shared`); the rest stay. Reported as `split: the sessions
+  of k of its n tokens → new`.
+
+**Order-independent** (review round 1 on #55). Every token group's destination is planned
+before anything moves, from the aliases (which settling never changes) and the sessions as
+imported. An agent that any group moves to is never folded away: only the sessions leaving it
+move, so its row stays live. With overlapping aliases (machine A `mac → macbook`, machine B
+`macbook → desktop`), A ends on a live `macbook` and B on `desktop` whichever is settled
+first, and a task that asked for `mac` asks for `macbook`, the name A's bridge resolves to.
+
+**Host eligibility per project** (review round 2 on #55). A merge can rename two machines
+that shared an old name to different names in different projects (A `mac → macbook` in one,
+B `mac → desktop` in another). So the merge does not retarget eligibility as each agent
+moves; once every move is done it retargets per task (review round 3 on #55): a task runs in
+its own project and in those of `task_projects`, and any of them may claim it, so it takes
+the new name when every one of its projects that moved the old name moved it to one and the
+same name, guarded by no live agent of the old name in any of its projects. If they disagree
+it keeps the old name. A host rename (`rename_host`) still retargets every task at once, as
+before.
+
+**A destination is always a live agent of its name** (review rounds 3 and 4 on #55). When the
+agent a token's alias names (`(project, macbook, harness)`) is a tombstone another machine's
+rename left (folded into `desktop`), the merge neither follows it to that machine's survivor
+nor revives it (which would hand that machine's history to another one). It frees the slot:
+the tombstone keeps its id, history and fold but moves to a retired name,
+`macbook~retired-<first 8 hex of its id>`, so that machine's old id still resolves to
+`desktop`; then a fresh live agent takes the name (`rename_agent` with `free_slot`). The
+retired name never surfaces as a live choice: `~` is outside the host-name alphabet, so no
+bridge can send it and no one can pick it; agent lists show only live agents; and the
+Machines page skips folded names. `rename_host` keeps following such a fold, as before.
+
+**Harness** (review round 4 on #55). Each move records the moved agent's harness, and a task
+that asks for a harness (`eligible_harness`) only counts destinations of agents of that
+harness; the live-agent guard counts only agents of that harness too. Two `mac` machines with
+different harnesses, moved apart, leave a Codex-only task on the Codex machine's new name.
+
+Every move is in the dry run, which is the same import rolled back. Row changes a move makes
+(an agent created, cursors dropped, receipts materialised) are measured per table and
+reported in `added` and `removed`.
+
+Left out: a local project of a moved agent does not get the folder alias `rename_host`
+records for it (`follow_local_project`), so a bridge in that folder under the old name opens
+the project by key as before.
 
 ### Unique keys over remapped references (review round 2 on #53)
 

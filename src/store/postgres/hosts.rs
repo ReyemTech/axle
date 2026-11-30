@@ -58,6 +58,7 @@ async fn rename_target(
     project: Option<Uuid>,
     to: &str,
     harness: &str,
+    free_slot: bool,
     now: OffsetDateTime,
 ) -> StoreResult<Uuid> {
     let row = sqlx::query(
@@ -70,7 +71,37 @@ async fn rename_target(
     .bind(harness)
     .fetch_optional(&mut *c)
     .await?;
-    let Some(row) = row else {
+    if let Some(row) = row {
+        let id: Uuid = row.try_get("id")?;
+        let merged: Option<Uuid> = row.try_get("merged_into")?;
+        match merged {
+            None => return Ok(id),
+            Some(m) if m == from => {
+                sqlx::query("UPDATE agents SET merged_into = NULL WHERE id = $1")
+                    .bind(id)
+                    .execute(&mut *c)
+                    .await?;
+                if project.is_some() {
+                    sqlx::query(CURSOR)
+                        .bind(id)
+                        .bind(project)
+                        .bind(now)
+                        .execute(&mut *c)
+                        .await?;
+                }
+                return Ok(id);
+            }
+            Some(_) if free_slot => {
+                sqlx::query("UPDATE agents SET host = $2 WHERE id = $1")
+                    .bind(id)
+                    .bind(retired_host(to, &id.to_string()))
+                    .execute(&mut *c)
+                    .await?;
+            }
+            Some(m) => return Ok(m),
+        }
+    }
+    {
         let id = AgentId::new().as_uuid();
         sqlx::query(
             "INSERT INTO agents (id, project_id, host, harness, created_at)
@@ -91,29 +122,14 @@ async fn rename_target(
                 .execute(&mut *c)
                 .await?;
         }
-        return Ok(id);
-    };
-    let id: Uuid = row.try_get("id")?;
-    let merged: Option<Uuid> = row.try_get("merged_into")?;
-    match merged {
-        None => Ok(id),
-        Some(m) if m == from => {
-            sqlx::query("UPDATE agents SET merged_into = NULL WHERE id = $1")
-                .bind(id)
-                .execute(&mut *c)
-                .await?;
-            if project.is_some() {
-                sqlx::query(CURSOR)
-                    .bind(id)
-                    .bind(project)
-                    .bind(now)
-                    .execute(&mut *c)
-                    .await?;
-            }
-            Ok(id)
-        }
-        Some(m) => Ok(m),
+        Ok(id)
     }
+}
+
+/// As SQLite's `retired_host`.
+fn retired_host(host: &str, id: &str) -> String {
+    let short: String = id.chars().filter(|c| *c != '-').take(8).collect();
+    format!("{host}~retired-{short}")
 }
 
 /// As SQLite's `follow_local_project`.
@@ -144,7 +160,165 @@ async fn follow_local_project(
     Ok(added as u32)
 }
 
-/// As SQLite's `ack_own_mail`.
+/// One agent of a machine being renamed (see [`rename_agent`]).
+pub(super) struct RenameAgent<'a> {
+    pub from: Uuid,
+    pub project: Option<Uuid>,
+    /// Its current host name.
+    pub host: &'a str,
+    pub harness: &'a str,
+    /// The new host name.
+    pub to: &'a str,
+    /// The machine's tokens: whose sessions move when `shared`.
+    pub tokens: &'a [Uuid],
+    /// Another machine's live sessions also use this agent: only `tokens`' sessions move.
+    pub shared: bool,
+    /// After a fold, retarget host eligibility everywhere (`rename_host`). `false` leaves it
+    /// to the caller (`axl move --merge` settles it per task).
+    pub retarget: bool,
+    /// When another machine's fold retired the agent named `to`, move that row to a retired
+    /// name and create a live one (see `rename_target`); `rename_host` follows the fold.
+    pub free_slot: bool,
+}
+
+/// Which open tasks [`retarget_eligible_host`] retargets (as SQLite's).
+#[derive(Debug, Clone, Copy)]
+pub(super) enum EligibleScope {
+    Everywhere,
+    Task(Uuid),
+}
+
+/// As SQLite's `tasks_asking_for`.
+pub(super) async fn tasks_asking_for(
+    c: &mut PgConnection,
+    host: &str,
+) -> StoreResult<Vec<(Uuid, Option<String>, Vec<Uuid>)>> {
+    let rows: Vec<(Uuid, Option<String>, Uuid, Option<Uuid>)> = sqlx::query_as(
+        "SELECT t.id, t.eligible_harness, t.project_id, p.project_id
+           FROM tasks t LEFT JOIN task_projects p ON p.task_id = t.id
+          WHERE t.eligible_host = $1 AND t.status NOT IN ('done', 'cancelled')
+          ORDER BY t.id, p.project_id",
+    )
+    .bind(host)
+    .fetch_all(&mut *c)
+    .await?;
+    let mut out: Vec<(Uuid, Option<String>, Vec<Uuid>)> = Vec::new();
+    for (task, harness, home, also) in rows {
+        if out.last().is_none_or(|(t, _, _)| *t != task) {
+            out.push((task, harness, vec![home]));
+        }
+        if let (Some(p), Some((_, _, projects))) = (also, out.last_mut())
+            && !projects.contains(&p)
+        {
+            projects.push(p);
+        }
+    }
+    Ok(out)
+}
+
+/// Moves one agent of a machine to host name `to`, as a host rename does: the agent
+/// `(project, to, harness)` is found, revived or created; both agents' due mail becomes
+/// receipts (see `merge_project`); then either only `tokens`' live state moves to it
+/// (`shared`) or the agent folds into it (`fold_agent`) and open tasks that asked for the old
+/// name ask for the new one (`retarget_eligible_host`); the moved tasks' workspaces follow.
+/// Returns the agent it now is. Used by `rename_host` and by `axl move --merge`.
+pub(super) async fn rename_agent(
+    c: &mut PgConnection,
+    a: RenameAgent<'_>,
+    now: OffsetDateTime,
+) -> StoreResult<Uuid> {
+    let target = rename_target(c, a.from, a.project, a.to, a.harness, a.free_slot, now).await?;
+    materialize_for(c, Some(a.from)).await?;
+    materialize_for(c, Some(target)).await?;
+    if a.shared {
+        for sql in [
+            // Before the tasks move: the reservations of the tasks that move.
+            "UPDATE file_reservations SET agent_id = $2
+              WHERE agent_id = $1
+                AND task_id IN (SELECT t.id FROM tasks t
+                                 WHERE t.owner_agent_id = $1
+                                   AND t.owner_session_id IN (SELECT id FROM sessions
+                                          WHERE agent_id = $1 AND token_id = ANY($3)))",
+            "UPDATE tasks SET owner_agent_id = $2
+              WHERE owner_agent_id = $1
+                AND owner_session_id IN (SELECT id FROM sessions
+                                          WHERE agent_id = $1 AND token_id = ANY($3))",
+            "UPDATE delegations SET agent_id = $2
+              WHERE agent_id = $1
+                AND session_id IN (SELECT id FROM sessions
+                                    WHERE agent_id = $1 AND token_id = ANY($3))",
+            "UPDATE sessions SET agent_id = $2 WHERE agent_id = $1 AND token_id = ANY($3)",
+        ] {
+            sqlx::query(sql)
+                .bind(a.from)
+                .bind(target)
+                .bind(a.tokens)
+                .execute(&mut *c)
+                .await?;
+        }
+    } else {
+        fold_agent(c, a.from, target, now).await?;
+        if a.retarget {
+            retarget_eligible_host(c, a.host, a.to, EligibleScope::Everywhere).await?;
+        }
+    }
+    sqlx::query(
+        "UPDATE task_workspaces SET host = $2
+          WHERE host = $1 AND task_id IN (SELECT id FROM tasks WHERE owner_agent_id = $3)",
+    )
+    .bind(a.host)
+    .bind(a.to)
+    .bind(target)
+    .execute(&mut *c)
+    .await?;
+    Ok(target)
+}
+
+/// Once no live agent has the name `from`, only the renamed machine answers to it: open
+/// tasks that asked for host `from` ask for `to`.
+pub(super) async fn retarget_eligible_host(
+    c: &mut PgConnection,
+    from: &str,
+    to: &str,
+    scope: EligibleScope,
+) -> StoreResult<()> {
+    match scope {
+        EligibleScope::Everywhere => {
+            sqlx::query(
+                "UPDATE tasks SET eligible_host = $2
+                  WHERE eligible_host = $1 AND status NOT IN ('done', 'cancelled')
+                    AND NOT EXISTS (SELECT 1 FROM agents g
+                                     WHERE g.host = $1 AND g.merged_into IS NULL)",
+            )
+            .bind(from)
+            .bind(to)
+            .execute(&mut *c)
+            .await?;
+        }
+        EligibleScope::Task(task) => {
+            sqlx::query(
+                "UPDATE tasks SET eligible_host = $2
+                  WHERE eligible_host = $1 AND status NOT IN ('done', 'cancelled')
+                    AND id = $3
+                    AND NOT EXISTS (SELECT 1 FROM agents g
+                                     WHERE g.host = $1 AND g.merged_into IS NULL
+                                       AND (tasks.eligible_harness IS NULL
+                                            OR g.harness = tasks.eligible_harness)
+                                       AND (g.project_id = tasks.project_id
+                                            OR g.project_id IN (SELECT p.project_id
+                                                                  FROM task_projects p
+                                                                 WHERE p.task_id = tasks.id)))",
+            )
+            .bind(from)
+            .bind(to)
+            .bind(task)
+            .execute(&mut *c)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 /// Folds agent `from` into `target` as a host rename does (the caller materialised both
 /// agents' due mail first): the old id, and ids folded into it, resolve to `target`; live
 /// state (sessions, delegations, reservations, task ownership and creation) moves; its
@@ -183,6 +357,7 @@ pub(super) async fn fold_agent(
     ack_own_mail(c, target, &own, now).await
 }
 
+/// As SQLite's `ack_own_mail`.
 async fn ack_own_mail(
     c: &mut PgConnection,
     target: Uuid,
@@ -277,59 +452,24 @@ impl PostgresStore {
             old_hosts.push(host.clone());
             let harness: String = row.try_get("harness")?;
             let shared: bool = row.try_get("shared")?;
-            let target = rename_target(&mut tx, from, project, to, &harness, now).await?;
-            materialize_for(&mut tx, Some(from)).await?;
-            materialize_for(&mut tx, Some(target)).await?;
             if let Some(p) = project {
                 projects.push((p, host.clone()));
             }
-            if shared {
-                for sql in [
-                    // Before the tasks move: the reservations of the tasks that move.
-                    "UPDATE file_reservations SET agent_id = $2
-                      WHERE agent_id = $1
-                        AND task_id IN (SELECT t.id FROM tasks t
-                                         WHERE t.owner_agent_id = $1
-                                           AND t.owner_session_id IN (SELECT id FROM sessions
-                                                  WHERE agent_id = $1 AND token_id = ANY($3)))",
-                    "UPDATE tasks SET owner_agent_id = $2
-                      WHERE owner_agent_id = $1
-                        AND owner_session_id IN (SELECT id FROM sessions
-                                                  WHERE agent_id = $1 AND token_id = ANY($3))",
-                    "UPDATE delegations SET agent_id = $2
-                      WHERE agent_id = $1
-                        AND session_id IN (SELECT id FROM sessions
-                                            WHERE agent_id = $1 AND token_id = ANY($3))",
-                    "UPDATE sessions SET agent_id = $2 WHERE agent_id = $1 AND token_id = ANY($3)",
-                ] {
-                    sqlx::query(sql)
-                        .bind(from)
-                        .bind(target)
-                        .bind(&family)
-                        .execute(&mut *tx)
-                        .await?;
-                }
-            } else {
-                fold_agent(&mut tx, from, target, now).await?;
-                sqlx::query(
-                    "UPDATE tasks SET eligible_host = $2
-                      WHERE eligible_host = $1 AND status NOT IN ('done', 'cancelled')
-                        AND NOT EXISTS (SELECT 1 FROM agents g
-                                         WHERE g.host = $1 AND g.merged_into IS NULL)",
-                )
-                .bind(&host)
-                .bind(to)
-                .execute(&mut *tx)
-                .await?;
-            }
-            sqlx::query(
-                "UPDATE task_workspaces SET host = $2
-                  WHERE host = $1 AND task_id IN (SELECT id FROM tasks WHERE owner_agent_id = $3)",
+            let target = rename_agent(
+                &mut tx,
+                RenameAgent {
+                    from,
+                    project,
+                    host: &host,
+                    harness: &harness,
+                    to,
+                    tokens: &family,
+                    shared,
+                    retarget: true,
+                    free_slot: false,
+                },
+                now,
             )
-            .bind(&host)
-            .bind(to)
-            .bind(target)
-            .execute(&mut *tx)
             .await?;
             out.agents.push(RenamedAgent {
                 from: from.into(),
