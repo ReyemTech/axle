@@ -100,6 +100,9 @@ async fn delivery_panel_timeline() {
         "{notes:?}"
     );
     assert_eq!(select_texts(&page, PR_LINK), ["PR #12"]);
+    // External links open in a new tab, so the task page stays open.
+    let new_tab = format!("{PR_LINK}[target=\"_blank\"]");
+    assert_eq!(select_texts(&page, &new_tab), ["PR #12"]);
 
     // A stage not yet reached reads waiting.
     let (app, cookie, _csrf, web) = setup(&[InPr, Merged]).await;
