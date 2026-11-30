@@ -228,13 +228,39 @@ impl MergeDb for MergeConn<'_> {
             .collect())
     }
 
-    async fn relink_aliases(
+    async fn token_aliases(&mut self, token: &str) -> StoreResult<Vec<(String, String)>> {
+        Ok(sqlx::query_as(
+            "SELECT host, to_host FROM host_aliases WHERE token_id = ? ORDER BY host",
+        )
+        .bind(token)
+        .fetch_all(&mut *self.0)
+        .await?)
+    }
+
+    async fn set_token_alias(
         &mut self,
         token: &str,
-        from: &str,
-        to: &str,
-    ) -> StoreResult<Vec<String>> {
-        super::hosts::relink_aliases(&mut *self.0, token, from, to).await
+        host: &str,
+        to: Option<&str>,
+    ) -> StoreResult<()> {
+        match to {
+            Some(to) => {
+                sqlx::query("UPDATE host_aliases SET to_host = ? WHERE token_id = ? AND host = ?")
+                    .bind(to)
+                    .bind(token)
+                    .bind(host)
+                    .execute(&mut *self.0)
+                    .await?;
+            }
+            None => {
+                sqlx::query("DELETE FROM host_aliases WHERE token_id = ? AND host = ?")
+                    .bind(token)
+                    .bind(host)
+                    .execute(&mut *self.0)
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     async fn retarget_task_host(&mut self, task: &str, from: &str, to: &str) -> StoreResult<()> {

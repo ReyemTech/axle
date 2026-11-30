@@ -161,12 +161,23 @@ that asks for a harness (`eligible_harness`) only counts destinations of agents 
 harness; the live-agent guard counts only agents of that harness too. Two `mac` machines with
 different harnesses, moved apart, leave a Codex-only task on the Codex machine's new name.
 
-**Alias chains** (review round 5 on #55, follow-up `axl-0e99880d`). Whenever settling moves
-a machine (a token) from name X to Y, that token's aliases that led to X lead to Y, in the
-same transaction (`relink_aliases`, both backends): with the target's `mac → macbook` and the
-source's `macbook → desktop`, the alias `mac` leads to `desktop`, so a bridge still sending
-its oldest name resolves to the agent its session is on. Each rewrite is in the report as a
-`host_aliases` note (`mac`: `now leads to desktop …`). An alias of Y itself is dropped.
+**Alias chains, from one map per token** (review round 5 on #55 and round 1 on #59,
+follow-up `axl-0e99880d`). Each token's aliases (the target's and the source's together)
+are read once, as one map, before anything is planned, and everything follows from that
+map: an agent's destination is the end of its name's chain, and after every move each
+alias is pointed straight at the end of its chain (an alias of a name to itself goes), in
+the same transaction. With the target's `mac → macbook` and the source's `macbook →
+desktop`, the machine ends on `desktop` and the alias `mac` leads there, so a bridge still
+sending its oldest name resolves to the agent its session is on. Each rewrite is in the
+report as a `host_aliases` note (`mac`: `now leads to desktop …`).
+
+**Contradicting histories.** If a token's two histories contradict each other (the target
+renamed it `A → B`, the source `B → A`), the map has a cycle. The merge does not guess: the
+source's aliases on the cycle are removed again, the target's kept, and the report says
+`contradiction for token …: the two servers' renames form the cycle B → A → B; the source's
+alias is dropped and the target's kept`. Planning then runs on the target's aliases, so an
+imported agent named `A` takes the target's name `B` and its bridge, still sending `A`,
+resolves to it.
 
 Every move is in the dry run, which is the same import rolled back. Row changes a move makes
 (an agent created, cursors dropped, receipts materialised) are measured per table and

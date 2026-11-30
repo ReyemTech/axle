@@ -2423,3 +2423,82 @@ store_matrix_raw!(
         assert_eq!(c_row["merged_into"], Value::Null);
     }
 );
+
+/// One machine (one token) with opposite rename histories: on the target it went
+/// `old → new` (alias `old → new`, a live `new` in project web), on the source `new → old`
+/// (alias `new → old`, a live `old` in project api). Together the aliases form a cycle, which
+/// the merge does not guess at: the target's alias is kept, the source's dropped, the
+/// contradiction reported, and every running bridge still resolves to the agent its session
+/// is on. `(old, new)` is `(A, B)` or `(B, A)`, so the cycle is entered from either name.
+async fn opposite_histories(dst: Arc<dyn Store>, raw: RawDb, old: &str, new: &str) {
+    seed(
+        &raw,
+        &[
+            project(TP, "github.com/acme/web", 0),
+            project(TP2, "github.com/acme/api", 0),
+            token(TTK, "mac", "hash-mac"),
+            agent(TA, Some(TP), old, "claude-code"),
+            session(TS, TA, TTK),
+        ],
+    )
+    .await;
+    let token_id = axle::domain::TokenId::from(uuid::Uuid::parse_str(TTK).unwrap());
+    dst.rename_host(token_id, new, NOW).await.unwrap();
+    let archive = archive_of(&[
+        project(SP2, "github.com/acme/api", 5),
+        token(STK, "mac", "hash-mac"),
+        host_alias(STK, new, old),
+        agent(SA, Some(SP2), old, "claude-code"),
+        session(SS, SA, STK),
+    ])
+    .await;
+    let preview = try_merge(&*dst, &archive, true).await.unwrap();
+    let contradiction = |r: &MergeReport| {
+        note(r, "host_aliases")
+            .iter()
+            .any(|n| n.key == new && n.detail.starts_with("contradiction for token"))
+    };
+    assert!(
+        contradiction(&preview),
+        "the dry run reports it: {:?}",
+        preview.notes
+    );
+    let report = merge(&*dst, &archive).await;
+    assert!(contradiction(&report), "{:?}", report.notes);
+    // The target's alias stands, alone.
+    assert_eq!(
+        dst.host_alias(token_id, old).await.unwrap().as_deref(),
+        Some(new)
+    );
+    assert_eq!(dst.host_alias(token_id, new).await.unwrap(), None);
+    // Every bridge resolves to the agent its session is on: web's (sending the new name, or
+    // the old one it started with) and api's imported one (sending the old name).
+    for (host, key, session) in [
+        (new, "github.com/acme/web", TS),
+        (old, "github.com/acme/web", TS),
+        (old, "github.com/acme/api", SS),
+    ] {
+        let me = resolve_as(&*dst, TTK, host, key, session_id(session))
+            .await
+            .unwrap_or_else(|e| panic!("{host} in {key}: {e}"));
+        assert_eq!(me.agent.host, new, "{host} in {key}");
+        assert_eq!(
+            s(&row(&*dst, "sessions", "id", session).await, "agent_id"),
+            Some(me.agent.id.to_string().as_str())
+        );
+    }
+}
+
+store_matrix_raw!(
+    opposite_rename_histories_keep_the_targets_alias_a_to_b,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        opposite_histories(dst, raw, "A", "B").await;
+    }
+);
+
+store_matrix_raw!(
+    opposite_rename_histories_keep_the_targets_alias_b_to_a,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        opposite_histories(dst, raw, "B", "A").await;
+    }
+);
