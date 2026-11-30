@@ -7,6 +7,48 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.1.6](https://github.com/ReyemTech/axle/compare/v0.1.5...v0.1.6) - 2026-11-30
+
+### Added
+
+- *(hook)* install the asyncRewake Stop handler and question matcher
+- *(hook)* wake idle Claude Agent SDK sessions through asyncRewake
+- *(bridge)* wake OpenCode chats through opencode api
+- *(install)* Qwen Code, Goose and DeepSeek Harness, pull only
+- *(bridge)* wake Codex through the app-server daemon proxy
+- *(cli)* switch between servers and scopes
+
+### Fixed
+
+- *(hook)* close and explain the SDK rewake channel through the wake adapter trait
+- *(hook)* only the winner of the handoff take may show a wake
+- *(hook)* withdraw an untaken rewake handoff before reporting it held
+- *(hook)* a replaced or timed-out rewake waiter never wakes or advertises
+- *(bridge)* steer busy OpenCode chats and stop idle chats' wake workers
+- *(install)* keep the Goose block at the indent its siblings use
+- *(install)* keep Goose's extensions key when a comment precedes a sibling
+- *(install)* read quoted and odd top-level Goose keys instead of duplicating them
+- *(install)* keep Goose's extensions key outside the managed block
+- *(hook)* add a test-only network budget override and de-flake hook and bridge tests
+- *(wake)* defer a busy owner's wake it cannot steer, and give steers their own lane
+- *(wake)* steer a busy Codex owner for human mail and review or CI
+- *(bridge)* end the Codex wake round when the connection already dropped
+- *(bridge)* bind a Codex thread only on evidence for one bridge
+- *(bridge)* key OpenCode chat sessions by scope, match token mismatch by code
+- *(bridge)* tie OpenCode chat sessions to the token that made them
+- *(wake)* skip over-budget peer rows only once the session takes the wake
+- *(bridge)* close an idle OpenCode chat's upstream connection
+- *(wake)* charge deferred wakes per prompt and per peer pair
+- *(bridge)* one Axle session per OpenCode chat
+- *(wake)* defer owner wakes while the session is busy
+- *(cli)* keep each server's credential with its URL, send the scope everywhere
+
+### Other
+
+- Merge pull request #69 from ReyemTech/fix/axl-a25ae48c-opencode-scope
+- Merge pull request #66 from ReyemTech/feat/axl-0e02f7be-codex-wake
+- Merge pull request #65 from ReyemTech/fix/axl-5d6d66de-opencode-identity
+
 ## [0.1.5](https://github.com/ReyemTech/axle/compare/v0.1.4...v0.1.5) - 2026-11-30
 
 ### Added
