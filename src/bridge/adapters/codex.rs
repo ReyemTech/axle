@@ -547,15 +547,14 @@ impl WakeAdapter for CodexAdapter {
 
     async fn closed(&self) {
         let mut off = self.off.subscribe();
-        let conn = self.current().await;
+        // The connection as `check` left it, closed or not: a connection that already
+        // dropped resolves at once, and no connection at all means the round is over.
+        let Some(conn) = self.conn.lock().await.clone() else {
+            return;
+        };
         tokio::select! {
             _ = off.wait_for(|o| *o) => {}
-            () = async {
-                match conn {
-                    Some(conn) => conn.rpc.closed().await,
-                    None => std::future::pending::<()>().await,
-                }
-            } => {}
+            () = conn.rpc.closed() => {}
         }
     }
 

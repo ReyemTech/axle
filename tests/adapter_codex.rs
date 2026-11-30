@@ -622,3 +622,26 @@ async fn codex_checks_the_binding_before_every_turn() {
     assert!(stub.last("turn/start").is_none() && stub.last("turn/steer").is_none());
     assert!(!a.check().await);
 }
+
+#[tokio::test]
+async fn codex_closed_resolves_for_a_connection_that_dropped_before_polling() {
+    let (_dir, stub, a) = connected().await;
+    drop(stub);
+    // The connection is gone before anyone waits on `closed()`.
+    for _ in 0..200 {
+        if a.turn_state().await.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        a.turn_state().await,
+        None,
+        "no exact turn state for the heartbeat"
+    );
+    tokio::time::timeout(Duration::from_secs(2), a.closed())
+        .await
+        .expect("closed() resolves at once, so the round ends");
+    // The next round finds no app-server: the heartbeat carries no channel.
+    assert!(!a.check().await);
+}
