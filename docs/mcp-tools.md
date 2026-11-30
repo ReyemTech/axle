@@ -22,7 +22,9 @@ errors, and an example.
 - **Results are JSON text.** A successful call returns one text block holding a JSON object.
   A refused call returns `isError: true` with a one-line explanation, for example
   `not the owner of this task`. Unexpected failures return `internal error` and are logged on
-  the server.
+  the server. A refusal that clients act on also carries a stable code in the result's
+  `_meta["ai.axle/errorCode"]`: today only `session_token_mismatch`, for a session that
+  another token registered.
 - **Names, not ids, for projects and agents.** A project is its key
   (`github.com/acme/web-app`) or its display name (`acme/web-app`); an ambiguous display
   name is refused with the matching keys. An agent is `<project>/<host>/<harness>`, or

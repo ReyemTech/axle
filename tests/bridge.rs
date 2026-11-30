@@ -828,7 +828,7 @@ store_matrix!(
             .unwrap();
         assert!(res.status().is_success(), "{}", res.status());
         let map = serde_json::json!({
-            "context": axle::bridge::natives::context(&server, Some(project), &two),
+            "context": axle::bridge::natives::context(&server, None, Some(project), &two),
             "sessions": { axle::bridge::natives::hash_native("ses_m"): foreign },
         });
         std::fs::write(&natives, map.to_string()).unwrap();
@@ -839,6 +839,47 @@ store_matrix!(
             bridge.session_with_meta(OPENCODE_META, Some("ses_m")).await,
             m,
             "and keeps the new one"
+        );
+        let (ok, stderr) = bridge.close().await;
+        assert!(ok, "{stderr}");
+    }
+);
+
+// The chat map also belongs to the scope (`X-Axl-Scope`): after `axl scope use` (here,
+// `scope` in config.toml) a restarted bridge gives each chat a new session, and keeps it.
+store_matrix!(
+    opencode_scope_switch_gives_chats_new_sessions,
+    |store: Arc<dyn Store>| async move {
+        let home = TempDir::new();
+        let (server, _token) = live_server(store, &home.0).await;
+        let work = TempDir::new();
+        std::fs::write(
+            work.0.join(".axl"),
+            "project = \"github.com/reyemtech/oc-scope\"\n",
+        )
+        .unwrap();
+        let env = [
+            ("HOME", home.0.to_str().unwrap()),
+            ("AXL_SERVER_URL", server.as_str()),
+        ];
+        let bridge = spawn_bridge_as("opencode", &work.0, &env).await;
+        let unscoped = bridge.session_with_meta(OPENCODE_META, Some("ses_s")).await;
+        bridge.close().await;
+
+        std::fs::write(
+            home.0.join(".axl").join("config.toml"),
+            format!("server_url = \"{server}\"\nscope = \"default\"\n"),
+        )
+        .unwrap();
+        let bridge = spawn_bridge_as("opencode", &work.0, &env).await;
+        let scoped = bridge.session_with_meta(OPENCODE_META, Some("ses_s")).await;
+        assert_ne!(
+            scoped, unscoped,
+            "another scope: a new session for the chat"
+        );
+        assert_eq!(
+            bridge.session_with_meta(OPENCODE_META, Some("ses_s")).await,
+            scoped
         );
         let (ok, stderr) = bridge.close().await;
         assert!(ok, "{stderr}");

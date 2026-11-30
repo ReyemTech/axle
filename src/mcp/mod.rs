@@ -324,6 +324,8 @@ fn header(headers: &HeaderMap, name: &str) -> Option<String> {
 pub enum ToolError {
     /// Something the caller can act on: a guard miss, bad input, an unknown name.
     Invalid(String),
+    /// `Invalid`, plus a stable code clients match on (`_meta[ERROR_CODE_META]`).
+    Coded { code: &'static str, message: String },
     /// A server fault; the detail goes to the log, the model sees "internal error".
     Internal,
 }
@@ -377,9 +379,28 @@ impl From<IdentityError> for ToolError {
     fn from(e: IdentityError) -> Self {
         match e {
             IdentityError::Store(e) => e.into(),
+            e @ IdentityError::SessionTokenMismatch { .. } => Self::Coded {
+                code: SESSION_TOKEN_MISMATCH,
+                message: e.to_string(),
+            },
             e => Self::Invalid(e.to_string()),
         }
     }
+}
+
+/// The `_meta` key of an `isError` result that carries a stable error code, for clients
+/// (the bridge) to match on instead of the message.
+pub const ERROR_CODE_META: &str = "ai.axle/errorCode";
+/// The session in `X-Axl-Session` was registered with another token
+/// (`IdentityError::SessionTokenMismatch`).
+pub const SESSION_TOKEN_MISMATCH: &str = "session_token_mismatch";
+
+/// The stable error code of `result` (`_meta[ERROR_CODE_META]`), if it has one.
+pub fn error_code(result: &CallToolResult) -> Option<&str> {
+    if result.is_error != Some(true) {
+        return None;
+    }
+    result.meta.as_ref()?.get(ERROR_CODE_META)?.as_str()
 }
 
 /// A tool's JSON output as text, or its error as an `isError` result.
@@ -388,6 +409,13 @@ pub fn render(result: Result<Value, ToolError>) -> CallToolResult {
         Ok(value) => CallToolResult::success(vec![ContentBlock::text(value.to_string())]),
         Err(ToolError::Invalid(message)) => {
             CallToolResult::error(vec![ContentBlock::text(message)])
+        }
+        Err(ToolError::Coded { code, message }) => {
+            let mut result = CallToolResult::error(vec![ContentBlock::text(message)]);
+            let mut meta = serde_json::Map::new();
+            meta.insert(ERROR_CODE_META.to_string(), Value::from(code));
+            result.meta = Some(rmcp::model::MetaObject(meta));
+            result
         }
         Err(ToolError::Internal) => {
             CallToolResult::error(vec![ContentBlock::text("internal error")])
@@ -749,6 +777,17 @@ pub fn project_view(p: &Project) -> Value {
 #[cfg(test)]
 mod tests {
     use axum::http::{HeaderMap, HeaderValue};
+
+    #[test]
+    fn token_mismatch_carries_a_stable_code() {
+        let session = SessionId::new();
+        let r = render(Err(IdentityError::SessionTokenMismatch { session }.into()));
+        assert_eq!(r.is_error, Some(true));
+        assert_eq!(error_code(&r), Some(SESSION_TOKEN_MISMATCH));
+        let other = render(Err(ToolError::invalid("nope")));
+        assert_eq!(error_code(&other), None);
+        assert_eq!(error_code(&render(Ok(serde_json::json!({})))), None);
+    }
 
     use super::*;
 

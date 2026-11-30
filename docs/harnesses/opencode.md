@@ -58,10 +58,12 @@ characters), with the Axle session each maps to, in `~/.axl/sessions/<pid>.nativ
 to the server or logged.
 
 A session belongs to the token that registered it, so the map is tied to the server URL,
-the project and a hash of the token (never the token itself). After `axl login`, a new
-`~/.axl/token` or a switch to another server, each chat starts a new session the next
-time it calls a tool, even while OpenCode keeps running. If the server still refuses a
-mapped session as another token's, the bridge drops it and registers the chat once more.
+the scope (`axl scope use` / `bind`), the project and a hash of the token (never the token
+itself). After `axl login` or a new `~/.axl/token`, each chat starts a new session the next
+time it calls a tool, even while OpenCode keeps running; after `axl server use` or a scope
+change, it does so once OpenCode restarts the bridge. If the server still refuses a mapped
+session as another token's (`session_token_mismatch`), the bridge drops it and registers
+the chat once more.
 
 ## Manual setup
 

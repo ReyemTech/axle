@@ -402,7 +402,8 @@ impl Bridge {
     /// The Axle session a request belongs to. For a `RequestMeta` harness, a request whose
     /// `_meta` names its chat gets that chat's session (minted and saved on first sight);
     /// every other request is the process session. The map belongs to the current server,
-    /// project and token (`natives::context`): after a token or server change its chats get
+    /// scope, project and token (`natives::context`): after a token, server or scope change
+    /// its chats get
     /// fresh sessions, and the old ones are dropped.
     async fn session_for(&self, meta: &serde_json::Map<String, serde_json::Value>) -> SessionId {
         let c = &self.inner.config;
@@ -416,7 +417,12 @@ impl Bridge {
         let Ok(token) = c.token() else {
             return c.session_id;
         };
-        let ctx = natives::context(&c.server_url, c.project_key.as_deref(), &token);
+        let ctx = natives::context(
+            &c.server_url,
+            c.scope.as_deref(),
+            c.project_key.as_deref(),
+            &token,
+        );
         let (id, dropped, saved) = {
             let mut map = self.inner.natives.lock().expect("natives lock");
             let dropped = map.ensure_context(&ctx);
@@ -492,7 +498,7 @@ impl Bridge {
             return;
         }
         let Ok(http) = reqwest::Client::builder()
-            .default_headers(crate::version::client_headers())
+            .default_headers(self.inner.config.client_headers())
             .timeout(HTTP_TIMEOUT)
             .build()
         else {
@@ -985,7 +991,7 @@ impl ServerHandler for Bridge {
         // A mapped chat session the server says belongs to another token (one left from
         // before a token change): forget it and retry once as a new session.
         if session != self.inner.config.session_id
-            && is_token_mismatch(&result)
+            && crate::mcp::error_code(&result) == Some(crate::mcp::SESSION_TOKEN_MISMATCH)
             && self.forget_native(session).await
         {
             session = self.session_for(&meta).await;
@@ -994,19 +1000,6 @@ impl ServerHandler for Bridge {
         Ok(result.into())
     }
 }
-
-/// Whether `result` is the server refusing the session as another token's
-/// (`IdentityError::SessionTokenMismatch`).
-fn is_token_mismatch(result: &CallToolResult) -> bool {
-    result.is_error == Some(true)
-        && result
-            .content
-            .iter()
-            .any(|c| c.as_text().is_some_and(|t| t.text.contains(TOKEN_MISMATCH)))
-}
-
-/// What the server's `SessionTokenMismatch` error says.
-const TOKEN_MISMATCH: &str = "was registered with a different token";
 
 impl Bridge {
     /// Registers `session` if it is a new chat session, then forwards one call as it.
