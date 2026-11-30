@@ -195,7 +195,7 @@ pub const TABLES: &[TableSpec] = &[
         "task_id" => Uuid, "call_id" => Text, "harness_agent_id" => Text,
         "description" => Text, "brief" => Text, "model" => Text, "subagent_type" => Text,
         "isolation" => Text, "output_path" => Text, "status" => Text, "created_at" => Ts,
-        "last_activity_at" => Ts, "last_tool" => Text, "finished_at" => Ts,
+        "last_activity_at" => Ts, "last_tool" => Text, "finished_at" => Ts, "finished_by" => Text,
     ]),
     // The human's dismissed stalls: `target_id` names a delegation or a task (no foreign key),
     // so it travels after both.

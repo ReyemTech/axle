@@ -219,7 +219,8 @@ async fn close_task_delegations(
     at: OffsetDateTime,
 ) -> StoreResult<()> {
     sqlx::query(
-        "UPDATE delegations SET status = 'done', finished_at = COALESCE(finished_at, $1)
+        "UPDATE delegations
+            SET status = 'done', finished_at = COALESCE(finished_at, $1), finished_by = 'task'
           WHERE task_id = $2 AND status = 'active'
             AND EXISTS (SELECT 1 FROM tasks
                          WHERE id = $2 AND status IN ('done', 'cancelled'))",

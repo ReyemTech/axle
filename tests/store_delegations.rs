@@ -11,7 +11,7 @@ use axle::clock::{Clock, TestClock};
 use axle::domain::{Adoption, Eligibility, ProjectId, SessionId, Task, short_id};
 use axle::service::delegations::task_hints;
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
-use axle::service::tasks::{Caller, ClaimOutcome, NewTask, TaskService};
+use axle::service::tasks::{Caller, ClaimOutcome, Completion, NewTask, TaskService};
 use axle::store::{
     Delegation, DelegationActivity, DelegationDispatch, DelegationLaunch, DelegationQuery,
     DelegationStatus, Store, TaskHint,
@@ -986,5 +986,78 @@ store_matrix!(
         assert_eq!(handed.finished_at, Some(T0 + Duration::seconds(80)));
         assert_eq!(handed.last_tool.as_deref(), Some("SubagentHandback"));
         assert_eq!(env.of_session(&a).await.len(), 1);
+    }
+);
+
+store_matrix!(
+    a_guessed_row_closed_by_its_task_keeps_the_real_dispatch_open,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac").await;
+        let t1 = env.claimed(&a).await;
+        let t2 = env.claimed(&a).await;
+        let first = env
+            .dispatch(&a, Some("c1"), &short_id(t1.id), None, None)
+            .await;
+        let second = env
+            .dispatch(&a, Some("c2"), &short_id(t2.id), None, None)
+            .await;
+        assert_eq!((first.task_id, second.task_id), (Some(t1.id), Some(t2.id)));
+        // The subagents start out of order: ag-2 (the second dispatch's) is guessed onto the
+        // first row.
+        let got = env.activity(&a, "ag-2", None, None, false).await.unwrap();
+        assert_eq!(got.id, first.id, "the guess");
+        // The first task completes: its delegation (carrying ag-2 by guess) closes with it.
+        env.clock.advance(Duration::seconds(10));
+        env.svc
+            .complete(
+                &a,
+                t1.id,
+                Completion {
+                    summary: "shipped".into(),
+                    ..Completion::default()
+                },
+            )
+            .await
+            .unwrap();
+        let rows = env.of_session(&a).await;
+        let one = rows.iter().find(|d| d.id == first.id).unwrap();
+        assert_eq!(one.status, DelegationStatus::Done);
+        // The second dispatch's background launch report names ag-2: the id moves, but the
+        // task's close stays with the first row, and the running subagent stays open.
+        env.clock.advance(Duration::seconds(1));
+        let launched = env
+            .dispatch(
+                &a,
+                Some("c2"),
+                &short_id(t2.id),
+                None,
+                Some(DelegationLaunch {
+                    harness_agent_id: Some("ag-2"),
+                    output_path: Some("/tmp/ag-2.output"),
+                    completed: false,
+                }),
+            )
+            .await;
+        assert_eq!(launched.id, second.id);
+        assert_eq!(launched.harness_agent_id.as_deref(), Some("ag-2"));
+        assert_eq!(launched.status, DelegationStatus::Active);
+        assert_eq!(launched.finished_at, None);
+        let rows = env.of_session(&a).await;
+        let one = rows.iter().find(|d| d.id == first.id).unwrap();
+        assert_eq!(one.status, DelegationStatus::Done);
+        assert_eq!(one.task_id, Some(t1.id));
+        assert_eq!(one.harness_agent_id, None);
+        assert_eq!(one.finished_at, Some(T0 + Duration::seconds(10)));
+        // It can still go quiet and stall.
+        env.clock.advance(Duration::minutes(31));
+        let open = env.store.open_delegations(env.clock.now()).await.unwrap();
+        assert_eq!(
+            open.iter().map(|d| (d.id, d.status)).collect::<Vec<_>>(),
+            vec![(second.id, DelegationStatus::Quiet)]
+        );
+        // Its own SubagentStop still finishes it.
+        let done = env.activity(&a, "ag-2", None, None, true).await.unwrap();
+        assert_eq!((done.id, done.status), (second.id, DelegationStatus::Done));
     }
 );
