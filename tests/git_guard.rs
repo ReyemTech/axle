@@ -477,3 +477,77 @@ async fn warns_on_another_sessions_reservation_and_is_silent_otherwise() {
         .unwrap();
     assert_eq!(check["overlaps"].as_array().unwrap().len(), 2, "{check}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warns_with_stacking_advice_when_the_other_task_has_a_branch() {
+    let (state, token, server, mine, other, _db) = live().await;
+    let t = Temp::new();
+    let repo = repo(&t);
+    install(&t, &repo).unwrap();
+    let session_file = axle::bridge::session_file::path(&t.home(), std::process::id());
+    std::fs::create_dir_all(session_file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &session_file,
+        json!({
+            "session_id": mine,
+            "project_key": PROJECT,
+            "server_url": server,
+            "harness": "claude-code",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let their_task = hold(&state, other, "store refactor", &["src/store/*.rs"]).await;
+    let them = axle::service::identity::IdentityService::load(&*state.store, other)
+        .await
+        .unwrap()
+        .unwrap();
+    state
+        .tasks
+        .set_workspace(
+            &them,
+            their_task,
+            &axle::service::tasks::WorkspaceInput::new("/work/store", Some("feat/store-refactor"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let envs = [("AXL_TOKEN", token.as_str()), ("AXL_HOST", "mac")];
+    let c = commit_async(&t, &["src/store/mod.rs"], &envs).await;
+    ok(&c);
+    let err = String::from_utf8_lossy(&c.stderr).to_string();
+    let lines: Vec<&str> = err.lines().collect();
+    assert_eq!(lines.len(), 3, "{err}");
+    let advice = lines[2];
+    assert!(
+        advice.contains(&format!(
+            "start your branch from `feat/store-refactor` ({}, no PR yet)",
+            axle::domain::short_id(their_task)
+        )),
+        "{err}"
+    );
+    assert!(
+        advice.contains("git switch -c <your-branch> origin/feat/store-refactor"),
+        "{err}"
+    );
+    assert!(advice.contains("gh stack rebase"), "{err}");
+    assert!(!advice.contains("before pushing"), "{err}");
+
+    // The check reply carries the branch.
+    let check: Value = reqwest::Client::new()
+        .post(format!("{server}/v1/reservations/check"))
+        .bearer_auth(&token)
+        .json(&json!({"host": "mac", "project_key": PROJECT, "paths": ["src/store/x.rs"]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        check["overlaps"][0]["branch"], "feat/store-refactor",
+        "{check}"
+    );
+    assert_eq!(check["overlaps"][0]["open_pr"], Value::Null, "{check}");
+}

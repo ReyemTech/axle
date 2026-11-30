@@ -64,7 +64,8 @@ pub const INSTRUCTIONS: &str = "Coordination between coding agents: messages and
      (`axl-xxxxxxxx`, given by `task_claim`) in the branch name. After `task_complete`, Axle \
      follows the PR to merge, release and deploy; you are done with the task. When you claim \
      larger work, declare the files it touches with `paths`; if a response reports `overlaps`, \
-     coordinate in the other task's thread or wait instead of editing the same files.";
+     coordinate in the other task's thread and prefer stacking on its `branch` (see \
+     `overlap_note`) over waiting; never edit the same files in parallel off main.";
 
 /// Largest accepted `/mcp` request body, in bytes: a message at the 64 KB body cap fits many
 /// times over even with every character JSON-escaped.

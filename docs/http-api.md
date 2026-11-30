@@ -478,7 +478,9 @@ curl -s -H "Authorization: Bearer $AXL_TOKEN" -H 'Content-Type: application/json
       "paths": ["src/store/**"],
       "yours": ["src/store/mod.rs"],
       "sources": ["declared"],
-      "pr": null
+      "pr": null,
+      "branch": "feat/axl-e8e35421-store",
+      "open_pr": null
     }
   ]
 }
@@ -489,6 +491,10 @@ control character, one longer than a glob may be, or any past 1000). Each overla
 other task, its holder (`owner`, `null` when nobody holds it, for example a delivering task's
 open PR), its globs that overlap (`paths`), the caller's files they overlap (`yours`), and
 where its globs come from (`sources`: `declared` and/or `pr`, with `pr` the PR number).
+`branch` is the branch to stack on (its open PR's head branch, else its recorded workspace
+branch; `null` when unknown, a default branch, or not a plain git branch name) and `open_pr`
+its open PR's number whichever files it changes; the guard builds its stacking advice from
+them.
 `title` and `paths` are peer-written and not framed; clients frame the title with
 `created_by`, `edited_by` and `project`, as for [`/v1/leases`](#get-v1leases). A project key or
 host outside the identity charset is 400.
