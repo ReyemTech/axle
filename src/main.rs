@@ -558,7 +558,7 @@ async fn hook(event: axle::hook::Event, harness: axle::hook::Harness) {
     };
     // Hard ceiling on total runtime, including a stdin that never closes: below the
     // harnesses' 5 s hook timeout, so the hook ends on its own terms.
-    match tokio::time::timeout(axle::hook::CEILING, tokio::spawn(work)).await {
+    match tokio::time::timeout(axle::hook::ceiling(), tokio::spawn(work)).await {
         Ok(Ok(out)) => {
             if let Some(stdout) = out.stdout {
                 let _ = writeln!(std::io::stdout(), "{stdout}");

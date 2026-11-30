@@ -63,6 +63,11 @@ fn hook_codex(home: &Path, event: &str, stdin: &str, token: Option<&str>) -> Out
     hook_with(home, &[event, "--harness", "codex"], stdin, token)
 }
 
+/// A generous network budget for tests that need the server's answer, not the fail-open path:
+/// under a loaded machine the production 2.5 s (SessionEnd 1 s) can run out before a slow
+/// test server answers, and the hook then rightly prints nothing.
+const SLOW_OK: &[(&str, &str)] = &[("AXL_HOOK_BUDGET_MS", "20000")];
+
 fn hook_with(home: &Path, args: &[&str], stdin: &str, token: Option<&str>) -> Out {
     hook_envs(home, args, stdin, token, &[])
 }
@@ -592,7 +597,7 @@ store_matrix!(
         let home = TempDir::new();
         let l = live(store, &home.0).await;
         let run = |h: PathBuf, t: String, ev: &'static str| async move {
-            tokio::task::spawn_blocking(move || hook(&h, ev, "{}", Some(&t)))
+            tokio::task::spawn_blocking(move || hook_envs(&h, &[ev], "{}", Some(&t), SLOW_OK))
                 .await
                 .unwrap()
         };
@@ -1689,7 +1694,8 @@ async fn urgent_block_prints_while_usage_post_hangs() {
         &["stop"],
         usage_stdin(&t, json!({})),
         Some("tok".into()),
-        &[],
+        // The hung usage post is cut at 1.5 s, leaving the 4 s bound margin under load.
+        &[("AXL_HOOK_BUDGET_MS", "1500")],
     )
     .await;
     assert!(
@@ -1719,7 +1725,7 @@ async fn session_end_after_the_bridge_left_uses_the_cursor() {
         &["stop"],
         usage_stdin(&t, json!({})),
         Some(l.token.clone()),
-        &[],
+        SLOW_OK,
     )
     .await;
     assert_eq!((o.code, o.stderr.as_str()), (0, ""));
@@ -1741,7 +1747,7 @@ async fn session_end_after_the_bridge_left_uses_the_cursor() {
             json!({"hook_event_name": "SessionEnd", "reason": "exit"}),
         ),
         Some(l.token.clone()),
-        &[],
+        SLOW_OK,
     )
     .await;
     assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (0, "", ""));

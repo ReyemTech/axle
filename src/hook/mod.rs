@@ -59,6 +59,33 @@ pub const START_STDIN: Duration = Duration::from_millis(500);
 const NETWORK_BUDGET: Duration = Duration::from_millis(2500);
 /// SessionEnd runs the usage collector alone, under this budget.
 pub const SESSION_END_BUDGET: Duration = Duration::from_secs(1);
+/// Tests only: `AXL_HOOK_BUDGET_MS` replaces `NETWORK_BUDGET` and `SESSION_END_BUDGET`, and
+/// stretches `HTTP_TIMEOUT` and `CEILING` to stay above it. Unset, empty or unparsable
+/// means the production values above.
+pub const BUDGET_ENV: &str = "AXL_HOOK_BUDGET_MS";
+
+fn budget_override() -> Option<Duration> {
+    let ms: u64 = std::env::var(BUDGET_ENV).ok()?.parse().ok()?;
+    Some(Duration::from_millis(ms))
+}
+
+fn network_budget() -> Duration {
+    budget_override().unwrap_or(NETWORK_BUDGET)
+}
+
+fn session_end_budget() -> Duration {
+    budget_override().unwrap_or(SESSION_END_BUDGET)
+}
+
+fn http_timeout() -> Duration {
+    budget_override().map_or(HTTP_TIMEOUT, |b| HTTP_TIMEOUT.max(b))
+}
+
+/// The binary's hard ceiling on one run (`CEILING`, or well above a test's override).
+pub fn ceiling() -> Duration {
+    budget_override().map_or(CEILING, |b| CEILING.max(b + Duration::from_secs(2)))
+}
+
 /// The stderr line when the usage collector runs out of its budget.
 const USAGE_TIMED_OUT: &str = "usage report not sent (timed out); will retry";
 /// At most this many messages are listed in one injection.
@@ -449,14 +476,14 @@ async fn handle(
         }
         Event::SessionEnd => Output {
             stdout: None,
-            stderr: usage(harness, stdin, home, env, true, SESSION_END_BUDGET).await,
+            stderr: usage(harness, stdin, home, env, true, session_end_budget()).await,
         },
         Event::Stop => {
             // A slow usage report delays the urgent-mail block by at most the shared budget.
             // Usage is collected even when the loop guard (inside `run_mail`) stays silent.
             let (mail, usage) = tokio::join!(
                 run_mail(event, harness, stdin, home, env_token),
-                usage(harness, stdin, home, env, false, NETWORK_BUDGET),
+                usage(harness, stdin, home, env, false, network_budget()),
             );
             match mail {
                 Ok(stdout) => Output {
@@ -1047,7 +1074,7 @@ async fn run_mail(
     if event == Event::Stop && !matches!(result, Ok(Some(_))) {
         let at = record_turn(&turn_file, TurnState::Idle);
         if let (Ok(_), Ok((token, client))) = (&result, &found) {
-            let left = NETWORK_BUDGET.saturating_sub(started.elapsed());
+            let left = network_budget().saturating_sub(started.elapsed());
             let report = report_turn(client, &info, token, TurnState::Idle, at);
             let _ = tokio::time::timeout(left, report).await;
         }
@@ -1409,7 +1436,7 @@ fn refused(status: reqwest::StatusCode) -> String {
 fn client(info: &SessionInfo) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .default_headers(info.client_headers())
-        .timeout(HTTP_TIMEOUT)
+        .timeout(http_timeout())
         .build()
         .map_err(|e| format!("http client: {e}"))
 }
@@ -1417,7 +1444,7 @@ fn client(info: &SessionInfo) -> Result<reqwest::Client, String> {
 /// Bounds all of one run's requests (they run concurrently) well inside the harness's hook
 /// timeout and the binary's own ceiling, so SessionStart can still print the rules.
 async fn budget<T>(work: impl std::future::Future<Output = T>) -> Result<T, String> {
-    tokio::time::timeout(NETWORK_BUDGET, work)
+    tokio::time::timeout(network_budget(), work)
         .await
         .map_err(|_| "axle server timed out".to_string())
 }
