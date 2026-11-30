@@ -161,7 +161,7 @@ use, with these repository permissions, all **Read-only**:
 | Permission | Used for |
 |---|---|
 | Metadata | Required by GitHub for every fine-grained token |
-| Pull requests | PR state, head SHA, merge commit, branch, title, changed files, reviews, review comments and the PR's conversation comments (review rounds) |
+| Pull requests | PR state, head SHA, merge commit, branch, title, changed files, reviews, review comments, review threads (resolved or not, through GraphQL) and the PR's conversation comments (review rounds) |
 | Checks | Check runs on the head SHA |
 | Commit statuses | Legacy commit statuses on the head SHA |
 | Contents | Releases, tags, commits, compare (used by the releases source, later) |
@@ -189,6 +189,11 @@ Every `AXL_GITHUB_POLL_SECS` (default 90 s), per repository:
    to 300 files), which become the task's
    [file reservations](mcp-tools.md#file-reservations) from the PR; they end when the PR
    merges or closes.
+3. Last, for a PR whose task [auto-complete](#auto-complete) could move (a `claimed` task
+   with passing CI, or a `delivering` one after new review activity), one GraphQL query for
+   its review state: reviews and their commits, the conversation, and whether each review
+   thread is resolved (REST does not say). It needs no permission beyond **Pull requests**
+   and counts against the cycle's cap like any request.
 
 Every request is conditional (`If-None-Match` with the stored ETag); a `304` changes nothing
 and does not count against GitHub's rate limit. A `304` is trusted only when the task's PR link already
@@ -213,8 +218,10 @@ step nor any PR. A project without stages never causes a request.
 
 - **Merged.** A PR whose `merged_at` is set **and** whose base is the repository's default
   branch moves the task to Merged (recorded as a `github` signal, with the merge commit). At
-  the project's last stage the task becomes `done`. A PR merged during review records the
-  stage; the task's status is unchanged.
+  the project's last stage the task becomes `done`. A task still `claimed` or `blocked` when
+  its PR merges is completed by the merge ([auto-complete](#auto-complete)); with that
+  setting off, or for a task in another status, the stage is recorded and the status is
+  unchanged.
 - **Stalls.** A PR closed without merging, or merged into another branch (`release/1.4`),
   leaves the task in In PR with a chip "PR closed unmerged" or "merged into release/1.4"
   and a **Needs you** card. Link another PR, **Mark done** or **Force release** on the task
@@ -240,6 +247,47 @@ the owner, as your own post in the thread does: its session if it is idle (or, w
 session holds the task, one idle session of the owner's agent), within the usual wake caps.
 Failing CI wakes the owner the same way, once per head commit (the same moment the note is posted).
 The wake prompt only points at the task; the reviewers' words stay in the framed note.
+
+**Conflicts.** CI runs little or nothing on a PR that conflicts with its base, so failing CI
+never wakes anyone for it. When the single-PR read first sees a `claimed` or `delivering`
+task's open PR conflicting (`mergeable_state: dirty`), Axle posts "PR #12 conflicts with
+main" into the thread at high importance ("rebase onto it, never merge `main` in") and wakes
+the owner (trigger `pr_conflict`). Once per head commit and conflict episode: the same state
+polled again does nothing, a later read that sees it no longer conflicting ends the episode
+(a `pr_conflict` event with `conflicting: false`), and a new conflict after that, or a new
+head that still conflicts, starts another. `unknown` (GitHub still computing) says nothing
+either way. A conflicting PR is never [auto-completed](#auto-complete).
+
+### Auto-complete
+
+With the project setting [`delivery.auto_complete`](web-ui.md#settings) on (the default),
+the poller finishes work its agent left `claimed`:
+
+- **Clean PR.** A `claimed` task is completed, exactly as `task_complete` would (into
+  `delivering`, with a `done` event whose summary links the PR, and delivery tracking going
+  on as usual), once all of these hold on the PR's **current head**: CI is `passing`; the
+  head was reviewed (a review left on that commit by someone other than the PR's author, or
+  a bot's review receipt for it in the conversation, such as Codex's "Reviewed commit"
+  comment); no reviewer's latest decision is a change request; every review thread is
+  resolved, outdated ones included; and the PR is open, not a draft and not conflicting.
+  The thread gets "Auto-completed: review clean, CI green". A new push resets everything:
+  the new head needs its own CI and review.
+- **Merged PR.** A `claimed` or `blocked` task whose PR is merged into the default branch is
+  completed (into `delivering` at Merged, or `done` at the last stage), with "Auto-completed:
+  PR merged", whatever the review said: the merge is the owner's decision.
+- **Back to claimed.** A `delivering` task before Merged whose open PR gets a review thread
+  after the completion that is unresolved and still on the diff goes back to `claimed` for
+  its owner (a fresh lease), with a high-importance note "Back to claimed: new review
+  findings on PR #12", a `reopened` event, and the usual review wake. Threads already open
+  when the task was completed never send it back, and a merge never does.
+
+`blocked`, `planning`, `review`, `requested` and `open` tasks are never completed by a clean
+PR. Every move is a guarded write, so polling the same state twice does nothing the second
+time. Whether review threads are resolved is read with one GraphQL request per candidate PR
+(`POST /graphql`, `/api/graphql` on GitHub Enterprise; the same token and permissions),
+under the cycle's cap: each cycle for a `claimed` task with passing CI, and for a
+`delivering` one only after new review activity. A repository without reviewers turns the
+setting off; there is no "CI alone" mode.
 
 ### Review rounds and findings
 

@@ -506,6 +506,7 @@ that project's row on **Projects**, where they are set.
 | `ui.usage_display` | both, tokens, cost; currency USD | What a task page's usage line shows. Prices are in US dollars, the only currency for now. |
 | `review.max_rounds` | 1 to 20, default 5 | Review rounds (`@codex review` comments) on one pull request. At the cap agents stop requesting reviews and tell you, and the task shows in Needs you as "Review cap reached" until you raise it above the count. |
 | `review.blocking_severity` | P2, P1, P3 | Review findings at this severity or worse (P1 is worse than P2) must be fixed before merge; agents file the rest as follow-up subtasks. The task page splits a PR's open findings into blocking and not blocking by it. |
+| `delivery.auto_complete` | on, off | The GitHub poller completes a `claimed` task by itself once its PR's head has passing CI, a review and no unresolved review threads, or once the PR is merged (a `blocked` task too), and sends a `delivering` task back to its owner when a later review leaves new findings before merge. See [Auto-complete](delivery.md#auto-complete). |
 | `delivery.allow_ui_merge` | off, on | Show **Merge PR** on the task page (needs `AXL_GITHUB_MERGE_TOKEN`). It can be pressed only for a ready PR: CI passing, mergeable and clean, not a draft, no open finding at or above `review.blocking_severity`. |
 | `work.auto_start_peer_requests` | off, on | Peers' work requests start without your approval and are routed at once. The **Wake-ups** panel on Projects shows it and links here. |
 | `work.quiet_hours` | none; ranges like `22:00-07:00` (at most 8), plus "still wake agents for your own mail" | No wake-ups inside the ranges, in the server's local time (see [configuration](configuration.md#settings-in-the-database)). Work that would have been routed waits in the queue and is placed when the hours end. With "your own mail" on, your posts, replies, plan decisions, **Start now** and approved requests still wake agents. |
@@ -515,7 +516,8 @@ that project's row on **Projects**, where they are set.
 | `done.auto_ack_days` | 0 to 90, default 7 (0 is off) | Days before finished work leaves the Done column on its own, by each task's own project. Replaces `AXL_DONE_AUTO_ACK_DAYS`. |
 | `needs_you.min_importance` | high, normal, urgent | The least important mail that makes a Needs you card, by the sending project (your default for mail with no project). A question with quick replies shows whatever its importance. |
 
-The `ui.*`, `review.*`, `delivery.allow_ui_merge`, `work.auto_start_peer_requests`,
+The `ui.*`, `review.*`, `delivery.auto_complete`, `delivery.allow_ui_merge`,
+`work.auto_start_peer_requests`,
 `work.quiet_hours`, `work.require_plan_default`, `work.stall_minutes`, `done.auto_ack_days` and
 `needs_you.min_importance` keys work now
 (the review keys partly through the agents' rules: the server counts rounds and sorts findings,
