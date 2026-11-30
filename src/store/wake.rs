@@ -43,4 +43,7 @@ pub struct AttemptQuery {
     pub from_agent: Option<AgentId>,
     pub triggers: Option<Vec<WakeTrigger>>,
     pub since: OffsetDateTime,
+    /// Count prompts, not tasks: skip the `coalesced` rows a deferred wake naming several
+    /// tasks logs for every task after its first.
+    pub per_prompt: bool,
 }

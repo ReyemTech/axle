@@ -849,6 +849,7 @@ async fn wakes(f: &Fx, trigger: axle::domain::WakeTrigger) -> u32 {
             from_agent: None,
             triggers: Some(vec![trigger]),
             since: T0 - time::Duration::days(1),
+            per_prompt: false,
         })
         .await
         .unwrap()

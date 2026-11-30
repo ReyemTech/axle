@@ -1,0 +1,807 @@
+//! Deferred wakes: a wake for a task's holder that arrives while its session is busy is
+//! recorded in `pending_wakes` and sent, as one wake naming every task, once the session is
+//! idle again (paused wake-ups, quiet hours and the caps still apply then).
+
+#[macro_use]
+mod common;
+
+use std::sync::Arc;
+
+use axle::clock::{Clock, TestClock};
+use axle::config::ServerConfig;
+use axle::domain::{
+    Actor, Address, AgentId, Importance, SessionId, Task, TaskEventKind, TaskId, TaskStatus,
+    TurnState, WakeAttempt, WakeChannel, WakeKind, WakeOutcome, WakeTrigger,
+};
+use axle::events::{Event, EventBus};
+use axle::service::identity::{IdentityInput, IdentityService, Resolved};
+use axle::service::messages::{MessageService, NewMessage};
+use axle::service::tasks::{Caller, ClaimOutcome, Completion, NewTask, TaskService};
+use axle::service::wake::WakeService;
+use axle::store::{AttemptQuery, PendingWake, Store};
+use time::macros::datetime;
+use time::{Duration, OffsetDateTime};
+use tokio::sync::broadcast;
+
+const T0: OffsetDateTime = datetime!(2026-11-28 9:00 UTC);
+const PA: &str = "github.com/acme/a";
+const PB: &str = "github.com/acme/b";
+
+struct Env {
+    store: Arc<dyn Store>,
+    clock: Arc<TestClock>,
+    wake: Arc<WakeService>,
+    tasks: Arc<TaskService>,
+    messages: Arc<MessageService>,
+    events: broadcast::Receiver<Event>,
+}
+
+fn config() -> ServerConfig {
+    ServerConfig::from_lookup(|k| match k {
+        "DATABASE_URL" => Some("sqlite::memory:".into()),
+        "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
+        _ => None,
+    })
+    .unwrap()
+}
+
+impl Env {
+    fn new(store: Arc<dyn Store>) -> Self {
+        let clock = Arc::new(TestClock::new(T0));
+        let bus = EventBus::new(store.clone(), clock.clone());
+        let events = bus.subscribe();
+        let cfg = config();
+        let wake =
+            Arc::new(WakeService::new(store.clone(), clock.clone(), &cfg).with_events(bus.clone()));
+        let tasks = Arc::new(
+            TaskService::from_config(store.clone(), clock.clone(), &cfg)
+                .with_events(bus.clone())
+                .with_wake(wake.clone()),
+        );
+        let messages = Arc::new(
+            MessageService::new(store.clone(), clock.clone())
+                .with_events(bus)
+                .with_wake(wake.clone()),
+        );
+        Self {
+            store,
+            clock,
+            wake,
+            tasks,
+            messages,
+            events,
+        }
+    }
+
+    fn now(&self) -> OffsetDateTime {
+        self.clock.now()
+    }
+
+    async fn session_of(&self, project: &str, host: &str) -> Resolved {
+        IdentityService::resolve(
+            &*self.store,
+            &*self.clock,
+            IdentityInput {
+                project_key: Some(project.into()),
+                host: host.into(),
+                harness: "claude-code".into(),
+                session: SessionId::new(),
+                token: common::token(&*self.store).await,
+                folder: None,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Makes `s` wakeable, heartbeating now and idle for the last 10 s.
+    async fn idle(&self, s: &Resolved) {
+        self.store
+            .report_turn(
+                s.session.id,
+                Some(TurnState::Idle),
+                Some(WakeChannel::ClaudeSocket),
+                self.now() - Duration::seconds(10),
+            )
+            .await
+            .unwrap();
+        self.beat(s).await;
+    }
+
+    async fn beat(&self, s: &Resolved) {
+        self.store
+            .touch_heartbeat(s.session.id, self.now())
+            .await
+            .unwrap();
+    }
+
+    /// A live, wakeable session in the middle of a turn.
+    async fn busy(&self, s: &Resolved) {
+        self.idle(s).await;
+        self.wake
+            .on_turn(s.session.id, TurnState::Busy)
+            .await
+            .unwrap();
+    }
+
+    /// The hook's report that the turn ended, then 6 s of idling (past the settle time) with a
+    /// heartbeat, then the ticker.
+    async fn go_idle_and_tick(&self, s: &Resolved) {
+        self.wake
+            .on_turn(s.session.id, TurnState::Idle)
+            .await
+            .unwrap();
+        self.clock.advance(Duration::seconds(6));
+        self.beat(s).await;
+        self.wake.tick().await.unwrap();
+    }
+
+    async fn task(&self, key: &str, title: &str, requires_plan: bool) -> Task {
+        let project_id = self
+            .store
+            .upsert_project(key, key, self.now())
+            .await
+            .unwrap()
+            .id;
+        self.tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id,
+                    title: title.into(),
+                    requires_plan: Some(requires_plan),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn claim(&self, s: &Resolved, id: TaskId) {
+        assert!(matches!(
+            self.tasks.claim(s, id).await.unwrap(),
+            ClaimOutcome::Claimed(_)
+        ));
+    }
+
+    async fn human_post(&self, task: TaskId, body: &str) {
+        self.messages
+            .send(&Actor::Human, message(Address::Task(task), body))
+            .await
+            .unwrap();
+    }
+
+    async fn post(&self, by: &Resolved, task: TaskId, body: &str) {
+        self.messages
+            .send(
+                &Actor::Agent(by.agent.id, by.session.id),
+                message(Address::Task(task), body),
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn count(
+        &self,
+        outcome: WakeOutcome,
+        session: Option<SessionId>,
+        task: Option<TaskId>,
+    ) -> u32 {
+        self.store
+            .count_wake_attempts(&AttemptQuery {
+                kind: WakeKind::Wake,
+                outcome,
+                session,
+                task,
+                from_agent: None,
+                triggers: None,
+                since: T0 - Duration::days(1),
+                per_prompt: false,
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn pending(&self, s: &Resolved) -> Vec<PendingWake> {
+        self.store.pending_wakes(Some(s.session.id)).await.unwrap()
+    }
+
+    async fn history(&self, task: TaskId, kind: TaskEventKind) -> usize {
+        self.store
+            .task_events(task)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == kind)
+            .count()
+    }
+
+    /// The `WakeRequested` prompts published so far, for `session`.
+    fn wakes(&mut self, session: SessionId) -> Vec<(Option<TaskId>, String)> {
+        let mut out = Vec::new();
+        while let Ok(e) = self.events.try_recv() {
+            if let Event::WakeRequested {
+                session: s,
+                task,
+                text,
+                ..
+            } = e
+                && s == session
+            {
+                out.push((task, text));
+            }
+        }
+        out
+    }
+
+    async fn quiet(&self, key: &str, ranges: &[(&str, &str)]) {
+        let project = self
+            .store
+            .upsert_project(key, key, self.now())
+            .await
+            .unwrap();
+        let ranges: Vec<_> = ranges
+            .iter()
+            .map(|(start, end)| serde_json::json!({"start": start, "end": end}))
+            .collect();
+        axle::service::settings::set(
+            &*self.store,
+            self.now(),
+            axle::settings::SettingScope::Project(project.id),
+            "work.quiet_hours",
+            &serde_json::json!({"ranges": ranges, "human_mail_only": false}),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+fn message(to: Address, body: &str) -> NewMessage {
+    NewMessage {
+        to,
+        subject: None,
+        body: body.into(),
+        importance: Importance::Normal,
+        reply_to: None,
+    }
+}
+
+store_matrix!(
+    busy_session_leaves_a_pending_row_and_no_wake,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let owner = env.session_of(PA, "a").await;
+        let task = env.task(PA, "fix the build", false).await;
+        env.claim(&owner, task.id).await;
+        env.busy(&owner).await;
+
+        env.human_post(task.id, "busy?").await;
+        env.human_post(task.id, "still busy?").await;
+        let s = Some(owner.session.id);
+        assert_eq!(env.count(WakeOutcome::Sent, s, None).await, 0);
+        assert_eq!(env.count(WakeOutcome::Deferred, s, Some(task.id)).await, 2);
+        assert!(env.wakes(owner.session.id).is_empty());
+        let pending = env.pending(&owner).await;
+        assert_eq!(pending.len(), 1, "one row per session and task");
+        assert_eq!(pending[0].task, task.id);
+        assert_eq!(pending[0].trigger, WakeTrigger::HumanPost);
+        assert_eq!(pending[0].at, env.now());
+        // The task page shows the deferral once, with why.
+        assert_eq!(env.history(task.id, TaskEventKind::WakeDeferred).await, 1);
+        let events = env.store.task_events(task.id).await.unwrap();
+        let deferred = events
+            .iter()
+            .find(|e| e.kind == TaskEventKind::WakeDeferred)
+            .unwrap();
+        assert_eq!(deferred.note.as_deref(), Some("busy"));
+
+        // Ticks while it is still busy send nothing.
+        env.clock.advance(Duration::seconds(30));
+        env.beat(&owner).await;
+        env.wake.tick().await.unwrap();
+        assert_eq!(env.count(WakeOutcome::Sent, s, None).await, 0);
+        assert_eq!(env.pending(&owner).await.len(), 1);
+    }
+);
+
+store_matrix!(
+    going_idle_sends_one_wake_naming_every_pending_task,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let owner = env.session_of(PA, "a").await;
+        let posted = env.task(PA, "fix the build", false).await;
+        let planned = env.task(PA, "plan the release", true).await;
+        env.claim(&owner, posted.id).await;
+        env.claim(&owner, planned.id).await;
+        let (_, plan) = env
+            .tasks
+            .propose_plan(&owner, planned.id, "step 1".into())
+            .await
+            .unwrap();
+        env.busy(&owner).await;
+
+        env.human_post(posted.id, "look at this").await;
+        env.clock.advance(Duration::seconds(1));
+        env.tasks
+            .request_plan_changes(planned.id, plan.id, "split step 1")
+            .await
+            .unwrap();
+        let pending = env.pending(&owner).await;
+        assert_eq!(
+            pending
+                .iter()
+                .map(|p| (p.task, p.trigger))
+                .collect::<Vec<_>>(),
+            vec![
+                (posted.id, WakeTrigger::HumanPost),
+                (planned.id, WakeTrigger::HumanDecision)
+            ]
+        );
+
+        // The turn ends: idle for under the settle time is not free yet.
+        env.wake
+            .on_turn(owner.session.id, TurnState::Idle)
+            .await
+            .unwrap();
+        let s = Some(owner.session.id);
+        assert_eq!(env.count(WakeOutcome::Sent, s, None).await, 0);
+        assert_eq!(env.pending(&owner).await.len(), 2);
+
+        env.clock.advance(Duration::seconds(6));
+        env.beat(&owner).await;
+        env.wake.tick().await.unwrap();
+        // One wake (one prompt), logged `sent` for each task it names.
+        let wakes = env.wakes(owner.session.id);
+        assert_eq!(wakes.len(), 1, "{wakes:?}");
+        let (task, text) = &wakes[0];
+        assert_eq!(*task, None);
+        assert!(text.contains(&posted.id.to_string()), "{text}");
+        assert!(text.contains(&planned.id.to_string()), "{text}");
+        assert!(text.contains("the human posted in your task"), "{text}");
+        assert!(text.contains("the human decided on your plan"), "{text}");
+        assert!(text.contains("2 of your tasks"), "{text}");
+        assert_eq!(env.count(WakeOutcome::Sent, s, Some(posted.id)).await, 1);
+        assert_eq!(env.count(WakeOutcome::Sent, s, Some(planned.id)).await, 1);
+        assert!(env.pending(&owner).await.is_empty());
+        assert_eq!(env.history(posted.id, TaskEventKind::WakeSent).await, 1);
+        assert_eq!(env.history(planned.id, TaskEventKind::WakeSent).await, 1);
+
+        // Sent once: later idle reports and ticks send nothing more.
+        env.wake.tick().await.unwrap();
+        env.wake
+            .on_turn(owner.session.id, TurnState::Idle)
+            .await
+            .unwrap();
+        assert!(env.wakes(owner.session.id).is_empty());
+        assert_eq!(env.count(WakeOutcome::Sent, s, None).await, 2);
+    }
+);
+
+store_matrix!(a_single_pending_task_reads_as_a_plain_wake, |store: Arc<
+    dyn Store,
+>| async move {
+    let mut env = Env::new(store);
+    let owner = env.session_of(PA, "a").await;
+    let task = env.task(PA, "fix the build", false).await;
+    env.claim(&owner, task.id).await;
+    env.busy(&owner).await;
+    env.human_post(task.id, "look at this").await;
+    env.go_idle_and_tick(&owner).await;
+    let wakes = env.wakes(owner.session.id);
+    assert_eq!(wakes.len(), 1);
+    assert!(
+        wakes[0].1.starts_with(
+            "[axl wake] Axle started this turn because the human posted in your task."
+        ),
+        "{}",
+        wakes[0].1
+    );
+    assert!(
+        wakes[0].1.ends_with(&format!(
+            "Next: call task_get with id {} and read the newest posts in its thread.",
+            task.id
+        )),
+        "{}",
+        wakes[0].1
+    );
+});
+
+store_matrix!(
+    a_pending_row_is_dropped_once_its_task_is_done,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let owner = env.session_of(PA, "a").await;
+        let task = env.task(PA, "fix the build", false).await;
+        env.claim(&owner, task.id).await;
+        env.busy(&owner).await;
+        env.human_post(task.id, "look at this").await;
+        assert_eq!(env.pending(&owner).await.len(), 1);
+
+        let done = env
+            .tasks
+            .complete(
+                &owner,
+                task.id,
+                Completion {
+                    summary: "fixed".into(),
+                    ..Completion::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(done.status, TaskStatus::Done);
+        env.go_idle_and_tick(&owner).await;
+        assert!(env.pending(&owner).await.is_empty());
+        assert_eq!(
+            env.count(WakeOutcome::Sent, Some(owner.session.id), None)
+                .await,
+            0
+        );
+        assert!(env.wakes(owner.session.id).is_empty());
+    }
+);
+
+store_matrix!(
+    quiet_hours_keep_a_pending_row_until_they_end,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let owner = env.session_of(PA, "a").await;
+        let task = env.task(PA, "fix the build", false).await;
+        env.claim(&owner, task.id).await;
+        env.busy(&owner).await;
+        env.human_post(task.id, "look at this").await;
+
+        // T0 is 09:00 (the server's local time is UTC here): quiet until 10:00.
+        env.quiet(PA, &[("08:00", "10:00")]).await;
+        env.go_idle_and_tick(&owner).await;
+        let s = Some(owner.session.id);
+        assert_eq!(env.count(WakeOutcome::Sent, s, None).await, 0);
+        assert_eq!(env.pending(&owner).await.len(), 1, "still pending");
+        assert!(env.wakes(owner.session.id).is_empty());
+
+        env.clock.advance(Duration::hours(1));
+        env.beat(&owner).await;
+        env.wake.tick().await.unwrap();
+        assert_eq!(env.count(WakeOutcome::Sent, s, Some(task.id)).await, 1);
+        assert!(env.pending(&owner).await.is_empty());
+        assert_eq!(env.wakes(owner.session.id).len(), 1);
+    }
+);
+
+store_matrix!(
+    a_deferred_peer_wake_counts_against_the_peer_budget,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session_of(PA, "a").await;
+        let b = env.session_of(PB, "b").await;
+        let ta = env.task(PA, "a's task", false).await;
+        let tb = env.task(PB, "b's task", false).await;
+        env.claim(&a, ta.id).await;
+        env.claim(&b, tb.id).await;
+        env.busy(&b).await;
+
+        env.post(&a, tb.id, "your build broke mine").await;
+        let pending = env.pending(&b).await;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].trigger, WakeTrigger::PeerPost);
+        assert_eq!(pending[0].from, Some(a.agent.id));
+
+        env.go_idle_and_tick(&b).await;
+        let peer_sent = env
+            .store
+            .count_wake_attempts(&AttemptQuery {
+                kind: WakeKind::Wake,
+                outcome: WakeOutcome::Sent,
+                session: Some(b.session.id),
+                task: None,
+                from_agent: Some(a.agent.id),
+                triggers: Some(vec![WakeTrigger::PeerPost]),
+                since: T0 - Duration::days(1),
+                per_prompt: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(peer_sent, 1, "sent as a peer wake from a");
+    }
+);
+
+store_matrix!(
+    a_peer_wake_over_budget_is_skipped_not_deferred,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session_of(PA, "a").await;
+        let b = env.session_of(PB, "b").await;
+        let ta = env.task(PA, "a's task", false).await;
+        let tb = env.task(PB, "b's task", false).await;
+        env.claim(&a, ta.id).await;
+        env.claim(&b, tb.id).await;
+        // a has already woken b three times this hour: the pair budget is spent.
+        for i in 0..3 {
+            spent_peer_wake(&env, b.session.id, a.agent.id, tb.id, i).await;
+        }
+        env.busy(&b).await;
+
+        env.post(&a, tb.id, "one more thing").await;
+        let s = Some(b.session.id);
+        assert!(env.pending(&b).await.is_empty(), "not deferred");
+        assert_eq!(env.count(WakeOutcome::Deferred, s, None).await, 0);
+        assert_eq!(env.count(WakeOutcome::Skipped, s, Some(tb.id)).await, 1);
+        env.go_idle_and_tick(&b).await;
+        assert_eq!(env.count(WakeOutcome::Sent, s, None).await, 3);
+    }
+);
+
+store_matrix!(
+    a_peer_row_whose_budget_ran_out_while_pending_is_skipped,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session_of(PA, "a").await;
+        let b = env.session_of(PB, "b").await;
+        let ta = env.task(PA, "a's task", false).await;
+        let tb = env.task(PB, "b's task", false).await;
+        env.claim(&a, ta.id).await;
+        env.claim(&b, tb.id).await;
+        env.busy(&b).await;
+        env.post(&a, tb.id, "your build broke mine").await;
+        assert_eq!(env.pending(&b).await.len(), 1);
+        // Before b is free, a spends its budget on b's other sessions' wakes.
+        for i in 0..3 {
+            spent_peer_wake(&env, b.session.id, a.agent.id, tb.id, i).await;
+        }
+
+        env.go_idle_and_tick(&b).await;
+        let s = Some(b.session.id);
+        assert!(env.pending(&b).await.is_empty());
+        assert_eq!(env.count(WakeOutcome::Sent, s, None).await, 3);
+        assert_eq!(env.count(WakeOutcome::Skipped, s, Some(tb.id)).await, 1);
+    }
+);
+
+store_matrix!(
+    a_direct_wake_covers_the_pending_row_for_its_task,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let owner = env.session_of(PA, "a").await;
+        let task = env.task(PA, "fix the build", false).await;
+        env.claim(&owner, task.id).await;
+        env.busy(&owner).await;
+        env.human_post(task.id, "busy?").await;
+        assert_eq!(env.pending(&owner).await.len(), 1);
+
+        // Idle long enough (as an idle report would leave it), then another post wakes it.
+        env.idle(&owner).await;
+        env.human_post(task.id, "now?").await;
+        let s = Some(owner.session.id);
+        assert_eq!(env.count(WakeOutcome::Sent, s, Some(task.id)).await, 1);
+        assert!(env.pending(&owner).await.is_empty());
+    }
+);
+
+store_matrix!(
+    a_session_that_cannot_be_woken_defers_nothing,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let owner = env.session_of(PA, "a").await;
+        let task = env.task(PA, "fix the build", false).await;
+        env.claim(&owner, task.id).await;
+        // Never reported its turn and has no wake channel.
+        env.human_post(task.id, "hello?").await;
+        assert!(env.pending(&owner).await.is_empty());
+        // Busy, but its heartbeat went stale.
+        env.busy(&owner).await;
+        env.clock.advance(Duration::hours(1));
+        env.human_post(task.id, "anyone?").await;
+        assert!(env.pending(&owner).await.is_empty());
+        assert_eq!(
+            env.count(WakeOutcome::Deferred, Some(owner.session.id), None)
+                .await,
+            0
+        );
+    }
+);
+
+store_matrix!(
+    pending_rows_from_one_poster_share_its_pair_budget,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session_of(PA, "a").await;
+        let b = env.session_of(PB, "b").await;
+        let ta = env.task(PA, "a's task", false).await;
+        let tb1 = env.task(PB, "b's first", false).await;
+        let tb2 = env.task(PB, "b's second", false).await;
+        env.claim(&a, ta.id).await;
+        env.claim(&b, tb1.id).await;
+        env.claim(&b, tb2.id).await;
+        // a has woken b twice this hour: one more fits the pair budget of 3.
+        for i in 0..2 {
+            spent_peer_wake(&env, b.session.id, a.agent.id, tb1.id, i).await;
+        }
+        env.busy(&b).await;
+        env.post(&a, tb1.id, "first").await;
+        env.post(&a, tb2.id, "second").await;
+        assert_eq!(env.pending(&b).await.len(), 2, "both deferred");
+
+        env.go_idle_and_tick(&b).await;
+        let peer = |outcome| AttemptQuery {
+            kind: WakeKind::Wake,
+            outcome,
+            session: Some(b.session.id),
+            task: None,
+            from_agent: Some(a.agent.id),
+            triggers: Some(vec![WakeTrigger::PeerPost]),
+            since: env.now() - Duration::seconds(30),
+            per_prompt: false,
+        };
+        assert_eq!(
+            env.store
+                .count_wake_attempts(&peer(WakeOutcome::Sent))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            env.store
+                .count_wake_attempts(&peer(WakeOutcome::Skipped))
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(env.pending(&b).await.is_empty());
+    }
+);
+
+store_matrix!(a_coalesced_wake_uses_one_session_cap_slot, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let owner = env.session_of(PA, "a").await;
+    let t1 = env.task(PA, "one", false).await;
+    let t2 = env.task(PA, "two", false).await;
+    env.claim(&owner, t1.id).await;
+    env.claim(&owner, t2.id).await;
+    env.busy(&owner).await;
+    env.human_post(t1.id, "look").await;
+    env.human_post(t2.id, "look too").await;
+    env.go_idle_and_tick(&owner).await;
+
+    let sent = |per_prompt, task| AttemptQuery {
+        kind: WakeKind::Wake,
+        outcome: WakeOutcome::Sent,
+        session: Some(owner.session.id),
+        task,
+        from_agent: None,
+        triggers: None,
+        since: T0 - Duration::days(1),
+        per_prompt,
+    };
+    let store = &env.store;
+    let count = |q: AttemptQuery| async move { store.count_wake_attempts(&q).await.unwrap() };
+    assert_eq!(count(sent(false, None)).await, 2, "a row per task");
+    assert_eq!(count(sent(true, None)).await, 1, "one prompt");
+    // Each task's own gap still sees its wake.
+    assert_eq!(count(sent(false, Some(t1.id))).await, 1);
+    assert_eq!(count(sent(false, Some(t2.id))).await, 1);
+});
+
+store_matrix!(
+    peer_rows_over_the_batch_budget_stay_while_the_session_is_busy,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session_of(PA, "a").await;
+        let b = env.session_of(PB, "b").await;
+        let ta = env.task(PA, "a's task", false).await;
+        let tb1 = env.task(PB, "b's first", false).await;
+        let tb2 = env.task(PB, "b's second", false).await;
+        env.claim(&a, ta.id).await;
+        env.claim(&b, tb1.id).await;
+        env.claim(&b, tb2.id).await;
+        // One slot of a's pair budget to b is left.
+        for i in 0..2 {
+            spent_peer_wake(&env, b.session.id, a.agent.id, tb1.id, i).await;
+        }
+        env.busy(&b).await;
+        env.post(&a, tb1.id, "first").await;
+        env.post(&a, tb2.id, "second").await;
+        assert_eq!(env.pending(&b).await.len(), 2);
+
+        // A tick while b is still busy: the batch cannot be sent, so nothing is skipped.
+        env.clock.advance(Duration::seconds(30));
+        env.beat(&b).await;
+        env.wake.tick().await.unwrap();
+        let s = Some(b.session.id);
+        assert_eq!(env.pending(&b).await.len(), 2, "both rows stay");
+        assert_eq!(env.count(WakeOutcome::Skipped, s, None).await, 0);
+
+        // The old wakes age out of the hour; b goes idle: both are sent, in one prompt.
+        env.clock.advance(Duration::minutes(55));
+        env.beat(&b).await;
+        env.go_idle_and_tick(&b).await;
+        assert!(env.pending(&b).await.is_empty());
+        assert_eq!(env.count(WakeOutcome::Sent, s, Some(tb1.id)).await, 3);
+        assert_eq!(env.count(WakeOutcome::Sent, s, Some(tb2.id)).await, 1);
+        assert_eq!(env.count(WakeOutcome::Skipped, s, None).await, 0);
+    }
+);
+
+/// A `sent` peer wake of `session` from `from` about `task`, `i` minutes before now.
+async fn spent_peer_wake(env: &Env, session: SessionId, from: AgentId, task: TaskId, i: i64) {
+    env.store
+        .insert_wake_attempt(&WakeAttempt {
+            id: uuid::Uuid::now_v7(),
+            kind: WakeKind::Wake,
+            trigger: WakeTrigger::PeerPost,
+            task_id: Some(task),
+            session_id: Some(session),
+            from_agent_id: Some(from),
+            runner_id: None,
+            run_id: None,
+            outcome: WakeOutcome::Sent,
+            detail: None,
+            pr_url: None,
+            at: env.now() - Duration::minutes(10 + i),
+        })
+        .await
+        .unwrap();
+}
+
+store_matrix!(
+    pending_wakes_round_trip,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session_of(PA, "a").await;
+        let b = env.session_of(PB, "b").await;
+        let t1 = env.task(PA, "one", false).await;
+        let t2 = env.task(PA, "two", false).await;
+        let row = |session: SessionId, task: TaskId, trigger, from, at| PendingWake {
+            session,
+            task,
+            trigger,
+            from,
+            at,
+        };
+        let s = &*env.store;
+        assert!(
+            s.defer_wake(&row(a.session.id, t1.id, WakeTrigger::HumanPost, None, T0))
+                .await
+                .unwrap()
+        );
+        assert!(
+            s.defer_wake(&row(b.session.id, t2.id, WakeTrigger::CiFailing, None, T0))
+                .await
+                .unwrap()
+        );
+        // A later trigger replaces the row's trigger, sender and time.
+        let later = T0 + Duration::seconds(5);
+        let replaced = row(
+            a.session.id,
+            t1.id,
+            WakeTrigger::PeerPost,
+            Some(b.agent.id),
+            later,
+        );
+        assert!(!s.defer_wake(&replaced).await.unwrap());
+        assert_eq!(
+            s.pending_wakes(Some(a.session.id)).await.unwrap(),
+            vec![replaced.clone()]
+        );
+        assert_eq!(
+            s.pending_wakes(None)
+                .await
+                .unwrap()
+                .iter()
+                .map(|w| w.task)
+                .collect::<Vec<_>>(),
+            vec![t2.id, t1.id],
+            "oldest first"
+        );
+        assert!(s.drop_pending_wake(a.session.id, t1.id).await.unwrap());
+        assert!(!s.drop_pending_wake(a.session.id, t1.id).await.unwrap());
+        assert!(
+            s.pending_wakes(Some(a.session.id))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(s.pending_wakes(None).await.unwrap().len(), 1);
+    }
+);

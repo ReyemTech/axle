@@ -178,6 +178,7 @@ impl Env {
                 from_agent: None,
                 triggers: None,
                 since: T0 - Duration::days(1),
+                per_prompt: false,
             })
             .await
             .unwrap()

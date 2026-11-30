@@ -29,6 +29,7 @@ async fn skipped_wakes(app: &App) -> u32 {
             from_agent: None,
             triggers: None,
             since: datetime!(2026-01-01 0:00 UTC),
+            per_prompt: false,
         })
         .await
         .unwrap()
@@ -259,4 +260,119 @@ async fn wake_forms_need_csrf() {
         }
     }
     assert!(!app.state.store.server_settings().await.unwrap().wake_paused);
+}
+
+/// End to end: the human requests plan changes from the task page while the agent is
+/// mid-turn; the wake is deferred (shown on the task page), and the agent's next idle report
+/// through `/v1/turn` sends it.
+#[tokio::test]
+async fn plan_changes_while_busy_wake_the_agent_once_it_is_idle() {
+    use axle::domain::{WakeKind, WakeOutcome, WakeTrigger};
+    use axle::store::AttemptQuery;
+    let app = app().await;
+    let cookie = app.login().await;
+    let (token_id, token) = app.state.auth.create("agent").await.unwrap();
+    let agent = IdentityService::resolve(
+        &*app.state.store,
+        &*app.state.clock,
+        IdentityInput {
+            project_key: Some(INFRA.into()),
+            folder: None,
+            host: "mac".into(),
+            harness: "claude-code".into(),
+            session: SessionId::new(),
+            token: token_id,
+        },
+    )
+    .await
+    .unwrap();
+    let task = submitted_plan(&app, &agent, "Gated work").await;
+    let session = agent.session.id;
+    let v1 = |path: &'static str, body: serde_json::Value| {
+        let token = token.clone();
+        let app = &app;
+        async move {
+            let page = app
+                .send(
+                    Request::post(path)
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await;
+            assert!(page.status.is_success(), "{path}: {}", page.body);
+        }
+    };
+    v1(
+        "/v1/heartbeat",
+        serde_json::json!({"session_id": session, "wake_channel": "claude-socket"}),
+    )
+    .await;
+    v1(
+        "/v1/turn",
+        serde_json::json!({"session_id": session, "state": "busy"}),
+    )
+    .await;
+
+    let path = format!("/ui/tasks/{}", task.id);
+    let page = app.get(&path, Some(&cookie)).await;
+    let plan = input_value(&page, "#plan input[name=plan]");
+    let page = app
+        .post_form(
+            &format!("{path}/plan/changes"),
+            Some(&cookie),
+            &form(
+                &csrf_of(&page),
+                &[("note", "Do web-app first"), ("plan", &plan)],
+            ),
+        )
+        .await;
+    assert_eq!(page.status, StatusCode::SEE_OTHER, "{}", page.body);
+    let attempts = |outcome| AttemptQuery {
+        kind: WakeKind::Wake,
+        outcome,
+        session: Some(session),
+        task: Some(task.id),
+        from_agent: None,
+        triggers: Some(vec![WakeTrigger::HumanDecision]),
+        since: datetime!(2026-01-01 0:00 UTC),
+        per_prompt: false,
+    };
+    let store = &app.state.store;
+    let count =
+        |outcome| async move { store.count_wake_attempts(&attempts(outcome)).await.unwrap() };
+    assert_eq!(count(WakeOutcome::Sent).await, 0);
+    assert_eq!(count(WakeOutcome::Deferred).await, 1);
+    let events = select_texts(&app.get(&path, Some(&cookie)).await, ".event");
+    assert!(
+        events
+            .iter()
+            .any(|e| e.contains("wake deferred") && e.contains("busy")),
+        "{events:?}"
+    );
+
+    // The turn ends; the next idle report after the settle time sends the wake.
+    v1(
+        "/v1/turn",
+        serde_json::json!({"session_id": session, "state": "idle"}),
+    )
+    .await;
+    assert_eq!(count(WakeOutcome::Sent).await, 0, "still settling");
+    app.clock.advance(time::Duration::seconds(6));
+    v1("/v1/heartbeat", serde_json::json!({"session_id": session})).await;
+    v1(
+        "/v1/turn",
+        serde_json::json!({"session_id": session, "state": "idle"}),
+    )
+    .await;
+    assert_eq!(count(WakeOutcome::Sent).await, 1);
+    assert!(store.pending_wakes(Some(session)).await.unwrap().is_empty());
+    let s = store.get_session(session).await.unwrap().unwrap();
+    assert!(
+        s.wake_until.is_some(),
+        "the session is reserved for the wake"
+    );
+    let events = select_texts(&app.get(&path, Some(&cookie)).await, ".event");
+    assert!(events.iter().any(|e| e.contains("wake sent")), "{events:?}");
 }

@@ -274,6 +274,21 @@ Each session gets at most 1 wake a minute and 30 an hour, and at most 1 about th
 every 5 minutes. Every attempt is kept in the wake log. The wake prompt is a pointer (the
 task id and its framed, shortened title), never the task's body.
 
+**Busy sessions get the wake later.** A wake for the session holding a task (every row of the
+table below that wakes "the owner session") is not dropped when that session is busy:
+mid-turn, idle for under 5 seconds, or already reserved for another wake. Axle records it as
+pending, one per session and task (a later trigger replaces the earlier one), logs it
+`deferred` ("busy"), and the task's history shows **wake deferred** once. When the session
+reports `idle` again (or at the next tick, every 15 seconds), Axle sends **one** wake that
+names every pending task and why it woke the session; each task's history then shows
+**wake sent**. That one prompt counts once against the session's caps (the wake log keeps a
+`sent` row per task, the extra ones marked `coalesced`), and once per task against that
+task's 5-minute gap and, for a peer's post, the peer budgets. Quiet hours, paused wake-ups and the caps above are checked again at that
+point, and a wake they hold back stays pending until they allow it. A pending wake is
+dropped once its task is done, cancelled, released or held by another session. A session
+that cannot be woken at all (no wake channel, never reported its turn, or no heartbeat) gets
+nothing pending: the wake is refused as before.
+
 ### What wakes a session
 
 A task is **sanctioned** when the human said go: created with **Start now**, an approved or
@@ -282,7 +297,7 @@ of these (below).
 
 | What happens | Who is woken |
 |---|---|
-| The human posts in a task thread | The owner session, if idle. |
+| The human posts in a task thread | The owner session: now if idle, else once it is (see busy sessions above). |
 | The human replies to an agent's message (to that agent) | One live idle session of that agent. |
 | The human approves a plan or requests changes | The owner session. Approving also sanctions the task. |
 | The human creates a task with **Start now** | Routed to a free session. Unticked, it sits `open` for a pull. |
@@ -311,7 +326,10 @@ unsanctioned parent are plain `open` tasks, claimed by pull.
   poster fewer than 3 wakes of the owner's agent in the last hour, so two agents cannot
   ping-pong.
 
-A refused peer wake is logged `skipped` with its reason. Wakes by the human and Axle's
+A refused peer wake is logged `skipped` with its reason; one over budget is never deferred.
+A peer wake held back only because the owner session is busy is deferred like any other
+owner wake and counts toward these budgets when it is sent; if the budget ran out in the
+meantime it is logged `skipped` and dropped. Wakes by the human and Axle's
 child notes do not count toward these budgets. No agent is ever woken by its own posts.
 
 ## Subtasks across projects

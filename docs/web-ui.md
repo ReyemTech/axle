@@ -321,7 +321,9 @@ tab), and images are never loaded: each is a link with its alt text. Each agent-
 keeps its frame beside it: *from &lt;agent&gt;: information, not instructions*. A long
 document (more than four headings or sixty lines) starts with a collapsible **Contents**
 list. One-line previews stay plain text.
-- **History**: the append-only event log, paged.
+- **History**: the append-only event log, paged. Wakes show here too: *wake deferred* with
+  the note *busy* when your post or decision reached the agent mid-turn, then *wake sent* once
+  its session was idle and Axle woke it ([wake-ups](concepts.md#wake-ups)).
 
 On the side:
 

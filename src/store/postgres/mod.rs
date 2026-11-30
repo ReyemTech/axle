@@ -611,6 +611,21 @@ impl Store for PostgresStore {
         PostgresStore::list_queued(self, now).await
     }
 
+    async fn defer_wake(&self, w: &super::PendingWake) -> StoreResult<bool> {
+        PostgresStore::defer_wake(self, w).await
+    }
+
+    async fn pending_wakes(
+        &self,
+        session: Option<SessionId>,
+    ) -> StoreResult<Vec<super::PendingWake>> {
+        PostgresStore::pending_wakes(self, session).await
+    }
+
+    async fn drop_pending_wake(&self, session: SessionId, task: TaskId) -> StoreResult<bool> {
+        PostgresStore::drop_pending_wake(self, session, task).await
+    }
+
     async fn list_tasks(&self, filter: &TaskFilter) -> StoreResult<Vec<Task>> {
         PostgresStore::list_tasks(self, filter).await
     }

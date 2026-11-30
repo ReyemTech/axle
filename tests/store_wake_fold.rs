@@ -143,6 +143,7 @@ impl Env {
             from_agent: Some(from.agent.id),
             triggers: None,
             since: T0 - Duration::hours(1),
+            per_prompt: false,
         }
     }
 

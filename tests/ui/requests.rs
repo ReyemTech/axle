@@ -257,6 +257,7 @@ async fn reply_keeps_card_and_wakes_requester() {
             from_agent: None,
             triggers: None,
             since: now - TimeDuration::minutes(1),
+            per_prompt: false,
         })
         .await
         .unwrap();

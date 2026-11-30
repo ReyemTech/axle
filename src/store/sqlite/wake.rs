@@ -277,7 +277,8 @@ impl SqliteStore {
                      OR COALESCE((SELECT merged_into FROM agents WHERE id = from_agent_id),
                                  from_agent_id)
                         = COALESCE((SELECT merged_into FROM agents WHERE id = ?), ?))
-                AND (? IS NULL OR instr(?, ',' || trigger || ',') > 0)",
+                AND (? IS NULL OR instr(?, ',' || trigger || ',') > 0)
+                AND (NOT ? OR detail IS NULL OR detail <> 'coalesced')",
         )
         .bind(q.kind.as_str())
         .bind(q.outcome.as_str())
@@ -291,6 +292,7 @@ impl SqliteStore {
         .bind(&from_agent)
         .bind(&triggers)
         .bind(&triggers)
+        .bind(q.per_prompt)
         .fetch_one(&self.pool)
         .await?;
         to_u32(n)
