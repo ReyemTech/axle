@@ -239,7 +239,8 @@ fn install_goose_round_trip_keeps_comments() {
     let mut m = Manifest::default();
     install(goose_kind(), home.path(), &mut m).unwrap();
     let cfg = home.read(".config/goose/config.yaml");
-    assert!(cfg.starts_with(&format!("{START}\nextensions:\n  axle:\n")));
+    assert!(cfg.starts_with(&format!("extensions:\n  {START}\n  axle:\n")));
+    assert!(cfg.trim_end().ends_with(&format!("  {END}")));
     for line in [
         "    type: stdio",
         "    cmd: /opt/axl/bin/axl",
@@ -487,4 +488,69 @@ fn deepseek_bridge_is_pull_only() {
     let cfg = home.read(".dsh/cordis.patch.yml");
     assert!(cfg.contains("- bridge\n          - --harness\n          - deepseek\n"));
     assert!(!cfg.contains("hook") && !cfg.contains("watch"));
+}
+
+#[test]
+fn goose_keeps_extensions_the_user_adds_after_install() {
+    let original = "# my goose\nGOOSE_MODE: auto\n";
+    let home = Temp::new();
+    home.write(".config/goose/config.yaml", original);
+    let mut m = Manifest::default();
+    install(goose_kind(), home.path(), &mut m).unwrap();
+    // The `extensions:` key sits outside the markers.
+    let cfg = home.read(".config/goose/config.yaml");
+    assert!(cfg.find("extensions:").unwrap() < cfg.find(START).unwrap());
+
+    // The user adds a sibling extension after the managed block.
+    let mut edited = cfg.clone();
+    edited.push_str("  mine:\n    type: stdio\n    cmd: mine\n");
+    home.write(".config/goose/config.yaml", &edited);
+
+    // A re-run (and a moved axl) leaves it alone.
+    let plan = (goose_kind().plan_install)(home.path(), Path::new("/new/axl"), &m).unwrap();
+    apply(&plan, datetime!(2026-11-30 13:00:00 UTC)).unwrap();
+    let after = home.read(".config/goose/config.yaml");
+    assert!(after.contains("  mine:\n    type: stdio\n    cmd: mine\n"));
+    assert!(after.contains("cmd: /new/axl"));
+
+    // Uninstall removes only the block; `extensions:` stays because it is not empty.
+    uninstall(goose_kind(), home.path(), &m);
+    let left = home.read(".config/goose/config.yaml");
+    assert_eq!(
+        left,
+        format!("{original}\nextensions:\n  mine:\n    type: stdio\n    cmd: mine\n")
+    );
+    assert!(!left.contains(START) && !left.contains("axle"));
+}
+
+#[test]
+fn goose_uninstall_removes_the_extensions_key_it_created() {
+    for original in ["", "a: 1\n", "# c\nb: 2\n\nc: 3\n"] {
+        let home = Temp::new();
+        if !original.is_empty() {
+            home.write(".config/goose/config.yaml", original);
+        }
+        let mut m = Manifest::default();
+        install(goose_kind(), home.path(), &mut m).unwrap();
+        // A second run keeps the record that axl made the key.
+        install(goose_kind(), home.path(), &mut m).unwrap();
+        uninstall(goose_kind(), home.path(), &m);
+        let cfg = std::fs::read_to_string(home.path().join(".config/goose/config.yaml"));
+        match (original.is_empty(), cfg) {
+            (true, Err(_)) => {}
+            (false, Ok(t)) => assert_eq!(t, original),
+            (_, other) => panic!("unexpected {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn goose_does_not_remove_an_extensions_key_the_user_owned() {
+    let original = "extensions:\n  developer:\n    type: builtin\n";
+    let home = Temp::new();
+    home.write(".config/goose/config.yaml", original);
+    let mut m = Manifest::default();
+    install(goose_kind(), home.path(), &mut m).unwrap();
+    uninstall(goose_kind(), home.path(), &m);
+    assert_eq!(home.read(".config/goose/config.yaml"), original);
 }

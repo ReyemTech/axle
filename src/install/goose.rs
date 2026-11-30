@@ -10,12 +10,14 @@ use std::path::{Path, PathBuf};
 
 use super::claude_code::read;
 use super::mcp_only::{
-    created, entry, files_of, mine, plan_instructions, plan_remove_instructions, remove_yaml_block,
-    upsert_extension, yaml_str,
+    created, entry, files_of, mine, plan_instructions, plan_remove_instructions,
+    remove_empty_extensions, remove_yaml_block, upsert_extension, yaml_str,
 };
 use super::{EditError, EntryKind, FileEdit, Harness, Manifest, ManifestEntry, Plan};
 
 const MCP_KEY: &str = "extensions.axle";
+/// Recorded when axl created the top-level `extensions:` key itself.
+const PARENT_KEY: &str = "extensions";
 
 fn dir(home: &Path) -> PathBuf {
     home.join(".config").join("goose")
@@ -45,7 +47,7 @@ fn snippet(axl: &str) -> String {
 pub fn plan_install(
     home: &Path,
     axl: &Path,
-    _manifest: &Manifest,
+    manifest: &Manifest,
 ) -> Result<(Plan, Vec<ManifestEntry>, Vec<String>), EditError> {
     let axl = axl.to_string_lossy().into_owned();
     let mut plan = Plan::default();
@@ -53,7 +55,7 @@ pub fn plan_install(
 
     let file = config_path(home);
     let before = read(&file)?;
-    let after = upsert_extension(
+    let (after, made_parent) = upsert_extension(
         &file,
         before.as_deref().unwrap_or(""),
         &body(&axl),
@@ -75,6 +77,20 @@ pub fn plan_install(
         MCP_KEY,
         None,
     ));
+    // A re-run keeps the record from the run that created the key.
+    let known = manifest
+        .entries
+        .iter()
+        .any(|e| e.harness == Harness::Goose && e.file == file && e.key == PARENT_KEY);
+    if made_parent || known {
+        entries.push(entry(
+            Harness::Goose,
+            &file,
+            EntryKind::Added,
+            PARENT_KEY,
+            None,
+        ));
+    }
     plan.edits.push(FileEdit {
         path: file,
         before,
@@ -92,7 +108,10 @@ pub fn plan_uninstall(home: &Path, manifest: &Manifest) -> Result<Plan, EditErro
     let mut plan = Plan::default();
     for file in files_of(&mine, MCP_KEY) {
         let Some(before) = read(&file)? else { continue };
-        let after = remove_yaml_block(&file, &before)?;
+        let mut after = remove_yaml_block(&file, &before)?;
+        if mine.iter().any(|e| e.file == file && e.key == PARENT_KEY) {
+            after = remove_empty_extensions(&after);
+        }
         let gone = created(&mine, &file) && after.trim().is_empty();
         plan.edits.push(FileEdit {
             path: file,

@@ -178,25 +178,18 @@ fn marked(body: &str, indent: usize) -> String {
     )
 }
 
-/// The block for a file with no `extensions:` key: it carries the key itself.
-fn full_extensions(body: &str) -> String {
-    format!(
-        "{YAML_START}\nextensions:\n{}{YAML_END}\n",
-        indented(body, 2)
-    )
-}
-
 /// Goose: puts `body` (the `axle:` mapping, at indent 0) under the top-level `extensions:`
 /// key as a marked block. Text is edited in place, so comments and every other key survive.
-/// A block that is already there is replaced at its own indent (and keeps its `extensions:`
-/// header if it carries one). A file whose `extensions` is not a plain block mapping, or
+/// A block that is already there is replaced at its own indent. When the file has no
+/// `extensions:` key, axl adds the key *outside* the markers (the returned flag is true),
+/// so extensions the user adds later sit beside the block, not inside it. A file whose `extensions` is not a plain block mapping, or
 /// that already has an unmanaged `axle` entry, is a manual step.
 pub fn upsert_extension(
     file: &Path,
     text: &str,
     body: &str,
     snippet: &str,
-) -> Result<String, EditError> {
+) -> Result<(String, bool), EditError> {
     let manual = |reason: &str| EditError::NeedsManual {
         file: file.to_path_buf(),
         reason: reason.into(),
@@ -204,16 +197,11 @@ pub fn upsert_extension(
     };
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     if let Some((start, end)) = range(&lines).map_err(|l| orphan(file, l, snippet))? {
-        let indent = indent_of(lines[start]);
-        let block = if indent == 0 {
-            full_extensions(body)
-        } else {
-            marked(body, indent)
-        };
+        let block = marked(body, indent_of(lines[start]).max(2));
         let mut out: String = lines[..start].concat();
         out.push_str(&block);
         out.push_str(&lines[end + 1..].concat());
-        return Ok(out);
+        return Ok((out, false));
     }
     match lines.iter().position(|l| l.starts_with("extensions:")) {
         None => {
@@ -224,8 +212,9 @@ pub fn upsert_extension(
             if !out.is_empty() {
                 out.push('\n');
             }
-            out.push_str(&full_extensions(body));
-            Ok(out)
+            out.push_str("extensions:\n");
+            out.push_str(&marked(body, 2));
+            Ok((out, true))
         }
         Some(h) => {
             let rest = lines[h]["extensions:".len()..].trim();
@@ -260,9 +249,37 @@ pub fn upsert_extension(
             let mut out = with_newline(lines[..=h].concat());
             out.push_str(&marked(body, child_indent.unwrap_or(2)));
             out.push_str(&lines[h + 1..].concat());
-            Ok(out)
+            Ok((out, false))
         }
     }
+}
+
+/// Removes the top-level `extensions:` key axl created, and the blank line before it, but
+/// only when nothing is left under it (not even a comment).
+pub fn remove_empty_extensions(text: &str) -> String {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let Some(h) = lines.iter().position(|l| {
+        l.starts_with("extensions:") && {
+            let rest = l["extensions:".len()..].trim();
+            rest.is_empty() || rest.starts_with('#')
+        }
+    }) else {
+        return text.to_string();
+    };
+    let used = lines[h + 1..]
+        .iter()
+        .take_while(|l| l.trim().is_empty() || indent_of(l) > 0)
+        .any(|l| !l.trim().is_empty());
+    if used {
+        return text.to_string();
+    }
+    let mut start = h;
+    if start > 0 && lines[start - 1].trim().is_empty() {
+        start -= 1;
+    }
+    let mut out: String = lines[..start].concat();
+    out.push_str(&lines[h + 1..].concat());
+    out
 }
 
 /// DeepSeek: appends `body` (a top-level patch, `- insert: ...`) as a marked block at the
