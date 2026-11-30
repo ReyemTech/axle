@@ -525,17 +525,53 @@ impl PostgresStore {
             }
         }
         out.renamed_to.sort();
-        if !out.agents.is_empty() {
+        // As SQLite's: local-project routing under the name retires too.
+        sqlx::query(
+            "UPDATE project_aliases SET local_host = local_host || '~retired-' || id::text
+              WHERE local_host = $2
+                AND NOT EXISTS (SELECT 1 FROM sessions s JOIN agents g ON g.id = s.agent_id
+                                 WHERE g.project_id = project_aliases.project_id
+                                   AND s.token_id = ANY($1))",
+        )
+        .bind(&family)
+        .bind(host)
+        .execute(&mut *tx)
+        .await?;
+        let projects: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT p.id FROM projects p
+              WHERE p.local_host = $2 AND p.local_folder IS NOT NULL AND p.merged_into IS NULL
+                AND NOT EXISTS (SELECT 1 FROM sessions s JOIN agents g ON g.id = s.agent_id
+                                 WHERE g.project_id = p.id AND s.token_id = ANY($1))
+              ORDER BY p.created_at, p.id
+              FOR UPDATE OF p",
+        )
+        .bind(&family)
+        .bind(host)
+        .fetch_all(&mut *tx)
+        .await?;
+        for project in projects {
+            for to in &out.renamed_to {
+                follow_local_project(&mut tx, project, to, now).await?;
+            }
+            sqlx::query("UPDATE projects SET local_host = $2 WHERE id = $1")
+                .bind(project)
+                .bind(retired_host(host, &project.to_string()))
+                .execute(&mut *tx)
+                .await?;
+            out.projects.push(project.into());
+        }
+        if !out.agents.is_empty() || !out.projects.is_empty() {
             sqlx::query(
                 "INSERT INTO host_releases
-                     (id, host, token_id, renamed_to, agents, released_at)
-                 VALUES ($1, $2, $3, $4, $5, $6)",
+                     (id, host, token_id, renamed_to, agents, projects, released_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
             )
             .bind(Uuid::now_v7())
             .bind(host)
             .bind(token.as_uuid())
             .bind(out.renamed_to.join(","))
             .bind(out.agents.len() as i64)
+            .bind(out.projects.len() as i64)
             .bind(now)
             .execute(&mut *tx)
             .await?;

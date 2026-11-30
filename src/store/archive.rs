@@ -130,7 +130,7 @@ pub const TABLES: &[TableSpec] = &[
     export!("host_releases", key: ["id"], order: "released_at, id", deferred: [],
         identity: None, columns: [
         "id" => Uuid, "host" => Text, "token_id" => Uuid, "renamed_to" => Text,
-        "agents" => Int, "released_at" => Ts,
+        "agents" => Int, "projects" => Int, "released_at" => Ts,
     ]),
     export!("agents", key: ["id"], order: "created_at, id", deferred: ["merged_into"],
         identity: None, columns: [

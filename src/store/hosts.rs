@@ -59,6 +59,9 @@ pub struct HostRelease {
     pub agents: Vec<AgentId>,
     /// The host names the released name led to, sorted.
     pub renamed_to: Vec<String>,
+    /// Local projects that were found under the name (`local_host`), now under a retired
+    /// name, with a folder alias under each of `renamed_to` so the renamed machine finds them.
+    pub projects: Vec<crate::domain::ProjectId>,
 }
 
 /// The live token `token` stands for: itself, or (a re-login on the same machine) the token

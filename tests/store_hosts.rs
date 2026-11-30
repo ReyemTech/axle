@@ -493,6 +493,69 @@ store_matrix!(reclaim_releases_a_renamed_reservation, |store: Arc<
     );
 });
 
+store_matrix!(
+    reclaim_releases_local_projects_in_the_same_folder,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store).await;
+        // The renamed machine had a local project in a folder that, on the reclaiming
+        // machine, has the same path (so the same folder hash).
+        let old = common::token(&*env.store).await;
+        let a = env
+            .session_in(old, "local/Mac/web", Some(FOLDER), "Mac", "claude-code")
+            .await;
+        let theirs = a.project.clone().unwrap().id;
+        env.hosts.rename(old, "MBP").await.unwrap();
+        let new = common::token(&*env.store).await;
+        let b = env
+            .session_in(
+                new,
+                "local/Studio/web",
+                Some(FOLDER),
+                "Studio",
+                "claude-code",
+            )
+            .await;
+        let mine = b.project.clone().unwrap().id;
+        assert_ne!(mine, theirs);
+
+        let (_, _, released) = env.hosts.rename_reclaiming(new, "Mac").await.unwrap();
+        assert_eq!(released.projects, vec![theirs]);
+
+        // This machine, restarted under its new name, finds its own project, not theirs.
+        let fresh = env
+            .session_in(new, "local/Mac/web", Some(FOLDER), "Mac", "claude-code")
+            .await;
+        assert_eq!(fresh.project.as_ref().unwrap().id, mine);
+        let me = env.store.get_agent(b.agent.id).await.unwrap().unwrap();
+        assert_eq!(fresh.agent.id, me.id);
+        assert_eq!(me.host, "Mac");
+        assert_eq!(
+            env.store
+                .find_local_project("Mac", FOLDER)
+                .await
+                .unwrap()
+                .map(|p| p.id),
+            Some(mine)
+        );
+
+        // The renamed machine keeps its project and agent: a bridge still on the old name,
+        // and one restarted under the new name.
+        let stale = env
+            .session_in(old, "local/Mac/web", Some(FOLDER), "Mac", "claude-code")
+            .await;
+        assert_eq!(stale.project.as_ref().unwrap().id, theirs);
+        let renamed = env.store.get_agent(a.agent.id).await.unwrap().unwrap();
+        assert_eq!(stale.agent.id, renamed.id);
+        let restarted = env
+            .session_in(old, "local/MBP/web", Some(FOLDER), "MBP", "claude-code")
+            .await;
+        assert_eq!(restarted.project.as_ref().unwrap().id, theirs);
+        // Its project keeps its id and key.
+        let p = env.store.get_project(theirs).await.unwrap().unwrap();
+        assert_eq!(p.key, a.project.as_ref().unwrap().key);
+    }
+);
+
 store_matrix!(reclaim_does_not_release_a_name_in_use, |store: Arc<
     dyn Store,
 >| async move {

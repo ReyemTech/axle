@@ -443,7 +443,10 @@ pub trait Store: Send + Sync {
     /// rename <host> --reclaim`): every agent named `host` that is folded into an agent with
     /// another host, where that agent has no session of `token`'s machine, moves to a retired
     /// name (`<host>~retired-<its id>`; id, fold and history unchanged), so `host` no longer
-    /// resolves to it, and a `host_releases` row records it (only when something was
+    /// resolves to it. Local-project routing under `host` that no session of `token`'s machine
+    /// uses retires the same way: folder aliases under `host`, and live local projects of
+    /// `host` (each first gets a folder alias under the names it led to, so the renamed
+    /// machine still finds it). A `host_releases` row records it (only when something was
     /// released). The renamed machine's own alias of `host` (`host_alias`, per token) stays:
     /// it only routes that machine's still-running bridges to its renamed agents. One
     /// transaction; the caller checks that no other machine actively uses `host`.
