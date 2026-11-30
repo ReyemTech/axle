@@ -106,6 +106,12 @@ the model never has to remember who it is, and `whoami` tells it after a restart
 also writes `~/.axl/sessions/<harness-pid>.json` (mode 0600) so that hooks, which are
 children of the same harness, can find the session without asking the model.
 
+OpenCode is the exception: its shared background service runs one bridge for every chat.
+OpenCode 2 names the chat on each MCP request (`_meta["ai.opencode/sessionID"]`), so the
+bridge gives each chat its own session, registered the first time the chat calls a tool. A
+request without that id uses the bridge's own session. See
+[OpenCode: one session per chat](harnesses/opencode.md#one-session-per-chat).
+
 A session belongs to the token that registered it. Another token cannot use it.
 
 A **machine** is a token: every enrollment mints one for the machine that asked. Two

@@ -8,6 +8,7 @@
 //! channel), each distinct problem once; the token is never logged.
 
 pub mod adapters;
+pub mod natives;
 pub mod project;
 pub mod session_file;
 pub mod sse;
@@ -19,7 +20,7 @@ use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use futures_util::FutureExt;
@@ -35,6 +36,7 @@ use rmcp::{ErrorData, RoleClient, RoleServer, ServerHandler, ServiceExt};
 use serde_json::json;
 use tokio::sync::Mutex;
 
+use self::natives::{NativeMap, SessionSource};
 use self::project::{Env, detect};
 use self::session_file::{SessionFile, SessionInfo};
 use crate::client::{AxlDir, read_token, resolve_host, resolve_server_url};
@@ -56,6 +58,8 @@ pub const UNAVAILABLE: &str = "axle unavailable";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+/// A chat session (`SessionSource::RequestMeta`) not seen for this long stops heartbeating.
+pub const NATIVE_IDLE: Duration = Duration::from_secs(10 * 60);
 
 /// Everything the bridge resolved at startup.
 #[derive(Debug, Clone)]
@@ -76,6 +80,8 @@ pub struct Config {
     pub home: Option<PathBuf>,
     /// The session's folder, where the workspace (`workspace::detect`) is looked up.
     pub cwd: PathBuf,
+    /// Whether requests name their own session (OpenCode) or the process is the session.
+    pub session_source: SessionSource,
 }
 
 impl Config {
@@ -91,7 +97,6 @@ impl Config {
         let detected = detect(cwd, env, &host);
         Self {
             session_id: SessionId::new(),
-            harness: harness_label,
             host,
             project_key: detected.key,
             folder: detected.folder,
@@ -113,6 +118,8 @@ impl Config {
             env_token: env.get("AXL_TOKEN").map(str::to_string),
             home: env.get("HOME").map(PathBuf::from),
             cwd: cwd.to_path_buf(),
+            session_source: SessionSource::for_harness(&harness_label),
+            harness: harness_label,
         }
     }
 
@@ -229,6 +236,8 @@ pub fn is_generic_host(host: &str) -> bool {
 // ---------------------------------------------------------------- the proxy
 
 type Upstream = RunningService<RoleClient, ClientConfig>;
+/// A live connection and the workspace its headers carry (`None`: none sent).
+type Slot = (Arc<Upstream>, Option<workspace::Detected>);
 
 /// The tools whose calls record a task's workspace: the bridge sends the workspace headers
 /// with them (reconnecting when the workspace changed since the connection was made).
@@ -242,8 +251,14 @@ pub struct Bridge {
 
 struct Inner {
     config: Config,
-    /// The live connection and the workspace its headers carry (`None`: none sent).
-    upstream: Mutex<Option<(Arc<Upstream>, Option<workspace::Detected>)>>,
+    /// Each session's live connection and the workspace its headers carry (`None`: none
+    /// sent). Headers are fixed per connection, so every session has its own.
+    upstream: Mutex<HashMap<SessionId, Slot>>,
+    /// Native chat id -> Axle session, for a `SessionSource::RequestMeta` harness.
+    natives: StdMutex<NativeMap>,
+    /// The chat sessions this process has served: when each was last seen, and whether it
+    /// is registered. The presence loop heartbeats those seen within `NATIVE_IDLE`.
+    native_seen: StdMutex<HashMap<SessionId, NativeSeen>>,
     /// The last problem logged, so each distinct one is logged once.
     last_problem: StdMutex<Option<String>>,
     /// Where this harness's hooks record their last turn report (`<harness-pid>.turn`).
@@ -255,17 +270,45 @@ struct Inner {
     too_old: StdMutex<Option<String>>,
 }
 
+/// One chat session's presence (`Inner::native_seen`).
+#[derive(Debug, Clone, Copy)]
+pub struct NativeSeen {
+    pub last_seen: Instant,
+    pub registered: bool,
+}
+
+/// The chat sessions due a presence round at `now` (seen within `NATIVE_IDLE`), with whether
+/// each is registered. An idle one stops heartbeating until its chat sends again.
+pub fn due_natives(seen: &HashMap<SessionId, NativeSeen>, now: Instant) -> Vec<(SessionId, bool)> {
+    let mut due: Vec<_> = seen
+        .iter()
+        .filter(|(_, s)| now.saturating_duration_since(s.last_seen) < NATIVE_IDLE)
+        .map(|(id, s)| (*id, s.registered))
+        .collect();
+    due.sort();
+    due
+}
+
 impl Bridge {
     pub fn new(config: Config) -> Self {
+        let harness_pid = std::os::unix::process::parent_id();
         let turn_file = config
             .home
             .as_deref()
-            .map(|h| session_file::turn_path(h, std::os::unix::process::parent_id()));
+            .map(|h| session_file::turn_path(h, harness_pid));
+        let natives = match (config.session_source, config.home.as_deref()) {
+            (SessionSource::RequestMeta(_), Some(home)) => {
+                NativeMap::load(Some(natives::path(home, harness_pid)))
+            }
+            _ => NativeMap::load(None),
+        };
         Self {
             inner: Arc::new(Inner {
                 turn_file,
                 config,
-                upstream: Mutex::new(None),
+                upstream: Mutex::new(HashMap::new()),
+                natives: StdMutex::new(natives),
+                native_seen: StdMutex::new(HashMap::new()),
                 last_problem: StdMutex::new(None),
                 wake_channel: StdMutex::new(WakeChannel::None),
                 too_old: StdMutex::new(None),
@@ -294,9 +337,90 @@ impl Bridge {
         }
     }
 
-    /// The identity headers plus, when given, the workspace headers (percent-encoded).
-    fn headers(&self, ws: Option<&workspace::Detected>) -> HashMap<HeaderName, HeaderValue> {
-        let mut headers = self.identity_headers();
+    /// The Axle session a request belongs to. For a `RequestMeta` harness, a request whose
+    /// `_meta` names its chat gets that chat's session (minted and saved on first sight);
+    /// every other request is the process session.
+    fn session_for(&self, meta: &serde_json::Map<String, serde_json::Value>) -> SessionId {
+        let c = &self.inner.config;
+        let SessionSource::RequestMeta(key) = c.session_source else {
+            return c.session_id;
+        };
+        let Some(native) = natives::request_native_id(meta, key) else {
+            return c.session_id;
+        };
+        let saved = {
+            let mut map = self.inner.natives.lock().expect("natives lock");
+            let (id, minted) = map.session_for(&native);
+            (id, minted.then(|| map.save()))
+        };
+        let id = match saved {
+            (id, Some(Err(e))) => {
+                self.problem(&format!("cannot write the chat session map: {e}"));
+                id
+            }
+            (id, _) => id,
+        };
+        let now = Instant::now();
+        self.inner
+            .native_seen
+            .lock()
+            .expect("seen lock")
+            .entry(id)
+            .and_modify(|s| s.last_seen = now)
+            .or_insert(NativeSeen {
+                last_seen: now,
+                registered: false,
+            });
+        id
+    }
+
+    /// Registers chat session `session` if this process has not yet; a failure is logged
+    /// and retried by the presence loop. The process session is the presence loop's.
+    async fn ensure_registered(&self, session: SessionId) {
+        if session == self.inner.config.session_id {
+            return;
+        }
+        let registered = self
+            .inner
+            .native_seen
+            .lock()
+            .expect("seen lock")
+            .get(&session)
+            .is_some_and(|s| s.registered);
+        if registered {
+            return;
+        }
+        let Ok(http) = reqwest::Client::builder()
+            .default_headers(crate::version::client_headers())
+            .timeout(HTTP_TIMEOUT)
+            .build()
+        else {
+            return;
+        };
+        let ok = self.presence_round(&http, session, false).await;
+        self.mark_registered(session, ok);
+    }
+
+    fn mark_registered(&self, session: SessionId, registered: bool) {
+        if let Some(s) = self
+            .inner
+            .native_seen
+            .lock()
+            .expect("seen lock")
+            .get_mut(&session)
+        {
+            s.registered = registered;
+        }
+    }
+
+    /// The identity headers for `session` plus, when given, the workspace headers
+    /// (percent-encoded).
+    fn headers(
+        &self,
+        session: SessionId,
+        ws: Option<&workspace::Detected>,
+    ) -> HashMap<HeaderName, HeaderValue> {
+        let mut headers = self.identity_headers(session);
         if let Some(ws) = ws {
             let mut put = |name: &'static str, value: &str| {
                 if let Ok(v) = HeaderValue::from_str(&workspace::encode(value)) {
@@ -314,7 +438,7 @@ impl Bridge {
         headers
     }
 
-    fn identity_headers(&self) -> HashMap<HeaderName, HeaderValue> {
+    fn identity_headers(&self, session: SessionId) -> HashMap<HeaderName, HeaderValue> {
         let c = &self.inner.config;
         let mut headers = HashMap::new();
         let mut put = |name: &'static str, value: &str| {
@@ -328,7 +452,7 @@ impl Bridge {
         );
         put(HARNESS_HEADER, &c.harness);
         put(HOST_HEADER, &c.host);
-        put(SESSION_HEADER, &c.session_id.to_string());
+        put(SESSION_HEADER, &session.to_string());
         if let Some(p) = &c.project_key {
             put(PROJECT_HEADER, p);
         }
@@ -338,24 +462,28 @@ impl Bridge {
         headers
     }
 
-    /// The live MCP client to `/mcp`, connecting first if there is none. With `ws`, the
-    /// connection must carry that workspace in its headers: one made with another (or none)
-    /// is replaced. Headers are fixed per connection, so a changed branch costs one
+    /// `session`'s live MCP client to `/mcp`, connecting first if there is none. With `ws`,
+    /// the connection must carry that workspace in its headers: one made with another (or
+    /// none) is replaced. Headers are fixed per connection, so a changed branch costs one
     /// reconnect; the session stays the same (`X-Axl-Session`).
-    async fn upstream(&self, ws: Option<workspace::Detected>) -> Result<Arc<Upstream>, String> {
+    async fn upstream(
+        &self,
+        session: SessionId,
+        ws: Option<workspace::Detected>,
+    ) -> Result<Arc<Upstream>, String> {
         if let Some(reason) = self.too_old() {
             return Err(reason);
         }
         let token = self.inner.config.token()?;
-        let mut slot = self.inner.upstream.lock().await;
-        if let Some((c, sent)) = slot.as_ref().filter(|(c, _)| !c.is_closed())
+        let mut slots = self.inner.upstream.lock().await;
+        if let Some((c, sent)) = slots.get(&session).filter(|(c, _)| !c.is_closed())
             && (ws.is_none() || ws == *sent)
         {
             return Ok(c.clone());
         }
         // Keep sending the last workspace on a plain reconnect.
-        let ws = ws.or_else(|| slot.as_ref().and_then(|(_, sent)| sent.clone()));
-        if let Some((old, _)) = slot.take() {
+        let ws = ws.or_else(|| slots.get(&session).and_then(|(_, sent)| sent.clone()));
+        if let Some((old, _)) = slots.remove(&session) {
             // Replaced, not failed: close the old session in the background.
             tokio::spawn(async move {
                 if let Ok(old) = Arc::try_unwrap(old) {
@@ -367,7 +495,7 @@ impl Bridge {
         let transport = StreamableHttpClientTransport::from_config(
             StreamableHttpClientTransportConfig::with_uri(url.as_str())
                 .auth_header(token)
-                .custom_headers(self.headers(ws.as_ref())),
+                .custom_headers(self.headers(session, ws.as_ref())),
         );
         let client = ClientConfig::new(
             ClientCapabilities::default(),
@@ -377,7 +505,7 @@ impl Bridge {
             Err(_) => return Err(format!("server at {url} did not answer within 10 s")),
             Ok(Err(e)) => {
                 // A 426 is one reason a connect fails: the probe says whether it was.
-                drop(slot);
+                drop(slots);
                 if let Some(reason) = self.probe_too_old().await {
                     return Err(reason);
                 }
@@ -386,7 +514,7 @@ impl Bridge {
             Ok(Ok(c)) => c,
         };
         let connected = Arc::new(connected);
-        *slot = Some((connected.clone(), ws));
+        slots.insert(session, (connected.clone(), ws));
         Ok(connected)
     }
 
@@ -420,21 +548,26 @@ impl Bridge {
 
     /// Drops `client` as the cached connection (the next call reconnects).
     async fn discard(&self, client: &Arc<Upstream>) {
-        let mut slot = self.inner.upstream.lock().await;
-        if slot.as_ref().is_some_and(|(c, _)| Arc::ptr_eq(c, client)) {
-            *slot = None;
-        }
+        self.inner
+            .upstream
+            .lock()
+            .await
+            .retain(|_, (c, _)| !Arc::ptr_eq(c, client));
     }
 
     /// Forwards one call. `Err` (the server is unusable) only for transport failures and
     /// timeouts, which also drop the connection.
-    async fn forward(&self, request: CallToolRequestParams) -> Result<CallToolResult, String> {
+    async fn forward(
+        &self,
+        session: SessionId,
+        request: CallToolRequestParams,
+    ) -> Result<CallToolResult, String> {
         let ws = if WORKSPACE_TOOLS.contains(&request.name.as_ref()) {
             Some(workspace::detect(&self.inner.config.cwd).await)
         } else {
             None
         };
-        let client = self.upstream(ws).await?;
+        let client = self.upstream(session, ws).await?;
         match tokio::time::timeout(CALL_TIMEOUT, client.call_tool(request)).await {
             Ok(Ok(result)) => Ok(result),
             // The server answered with a JSON-RPC error (an unknown tool, say): that is its
@@ -472,36 +605,63 @@ impl Bridge {
                 return;
             }
         };
+        let process = self.inner.config.session_id;
         let mut registered = false;
         let mut tick = tokio::time::interval(self.inner.config.heartbeat);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            registered = match AssertUnwindSafe(self.presence_round(&http, registered))
-                .catch_unwind()
-                .await
-            {
-                Ok(registered) => registered,
-                Err(_) => {
-                    self.problem("presence round failed unexpectedly; retrying");
-                    false
-                }
-            };
+            registered = self.guarded_round(&http, process, registered).await;
+            let due = due_natives(
+                &self.inner.native_seen.lock().expect("seen lock"),
+                Instant::now(),
+            );
+            for (session, was) in due {
+                let now = self.guarded_round(&http, session, was).await;
+                self.mark_registered(session, now);
+            }
         }
     }
 
-    /// One heartbeat (when `registered`) or registration; whether the session is now
-    /// registered.
-    async fn presence_round(&self, http: &reqwest::Client, registered: bool) -> bool {
+    /// `presence_round`, where a panic counts as unregistered.
+    async fn guarded_round(
+        &self,
+        http: &reqwest::Client,
+        session: SessionId,
+        registered: bool,
+    ) -> bool {
+        match AssertUnwindSafe(self.presence_round(http, session, registered))
+            .catch_unwind()
+            .await
+        {
+            Ok(registered) => registered,
+            Err(_) => {
+                self.problem("presence round failed unexpectedly; retrying");
+                false
+            }
+        }
+    }
+
+    /// One heartbeat (when `registered`) or registration of `session`; whether it is now
+    /// registered. The hooks' turn report and the wake channel belong to the process
+    /// session only.
+    async fn presence_round(
+        &self,
+        http: &reqwest::Client,
+        session: SessionId,
+        registered: bool,
+    ) -> bool {
         let c = &self.inner.config;
+        let process = session == c.session_id;
         if registered {
             // The hooks' last turn report rides along, so one the server missed heals here.
             let turn = self
                 .inner
                 .turn_file
                 .as_deref()
+                .filter(|_| process)
                 .and_then(session_file::read_turn_at);
-            let mut body = json!({ "session_id": c.session_id });
+            let mut body = json!({ "session_id": session });
             if let Some((turn, at)) = turn {
                 body["turn_state"] = json!(turn);
                 // Sent as written, so the server can drop it if a newer report arrived.
@@ -513,7 +673,7 @@ impl Bridge {
                 }
             }
             let channel = *self.inner.wake_channel.lock().expect("channel lock");
-            if channel != WakeChannel::None {
+            if process && channel != WakeChannel::None {
                 body["wake_channel"] = json!(channel);
             }
             match self.post(http, "heartbeat", body).await {
@@ -527,7 +687,7 @@ impl Bridge {
             }
         }
         let body = json!({
-            "session_id": c.session_id,
+            "session_id": session,
             "host": c.host,
             "harness": c.harness,
             "project_key": c.project_key,
@@ -620,7 +780,7 @@ impl ServerHandler for Bridge {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let remote = match self.upstream(None).await {
+        let remote = match self.upstream(self.inner.config.session_id, None).await {
             Ok(client) => match tokio::time::timeout(CALL_TIMEOUT, client.list_all_tools()).await {
                 Ok(Ok(tools)) => Some(tools),
                 _ => {
@@ -641,9 +801,16 @@ impl ServerHandler for Bridge {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let result = match self.forward(request).await {
+        // rmcp moves the request's `_meta` into the context; a client that kept it on the
+        // params is read too.
+        let session = match request.meta.as_ref() {
+            Some(meta) if context.meta.is_empty() => self.session_for(meta),
+            _ => self.session_for(&context.meta),
+        };
+        self.ensure_registered(session).await;
+        let result = match self.forward(session, request).await {
             Ok(result) => {
                 self.recovered();
                 result
@@ -754,5 +921,43 @@ mod tests {
         ]);
         let cfg = Config::resolve("claude", &home.0, &env);
         assert_eq!(cfg.server_url, "http://10.0.0.5:7420");
+        assert_eq!(cfg.session_source, SessionSource::Process);
+        let cfg = Config::resolve("opencode", &home.0, &env);
+        assert_eq!(
+            cfg.session_source,
+            SessionSource::RequestMeta(natives::OPENCODE_SESSION_META)
+        );
+    }
+
+    #[test]
+    fn idle_native_session_stops_heartbeat() {
+        let now = Instant::now();
+        let (fresh, idle, new) = (SessionId::new(), SessionId::new(), SessionId::new());
+        let seen = HashMap::from([
+            (
+                fresh,
+                NativeSeen {
+                    last_seen: now - Duration::from_secs(60),
+                    registered: true,
+                },
+            ),
+            (
+                idle,
+                NativeSeen {
+                    last_seen: now - NATIVE_IDLE,
+                    registered: true,
+                },
+            ),
+            (
+                new,
+                NativeSeen {
+                    last_seen: now,
+                    registered: false,
+                },
+            ),
+        ]);
+        let mut want = vec![(fresh, true), (new, false)];
+        want.sort();
+        assert_eq!(due_natives(&seen, now), want);
     }
 }

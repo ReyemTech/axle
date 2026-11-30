@@ -51,7 +51,7 @@ flowchart TB
 | Store | `src/store/` | A `Store` trait (`mod.rs`), the shared request and outcome types by area (`tasks.rs`, `delivery.rs`, …), and the `sqlite/` and `postgres/` implementations, each split into the same area modules plus `common.rs`; migrations in `migrations/`. |
 | Event bus | `src/events.rs` | Publishes changes after each commit. |
 | Web UI | `src/ui/`, `templates/`, `static/` | Server-rendered pages and fragments, embedded in the binary. |
-| Bridge | `src/bridge/` | Stdio MCP proxy, project detection, presence loop, session file, wake listener and per-harness wake adapters (`adapters/`). |
+| Bridge | `src/bridge/` | Stdio MCP proxy, project detection, presence loop, session file, per-request chat sessions for shared-process harnesses such as OpenCode (`natives.rs`), wake listener and per-harness wake adapters (`adapters/`). |
 | Hook | `src/hook/` | Claude Code and Codex hooks; strictly fail-open. Each sends an activity report (`POST /v1/activity`): a heartbeat, plus what it saw of subagents. `guard.rs` is the git pre-commit guard (`axl guard pre-commit`, `POST /v1/reservations/check`), also fail-open. |
 | Delegations | `src/service/delegations.rs`, `src/store/delegations.rs` | The subagents a session dispatched, recorded from the hooks' activity reports. |
 | File reservations | `src/store/reservations.rs` (validation and the overlap rule), `src/service/tasks.rs` (`declare_paths`) | The paths a task declares it touches; overlaps with other live tasks are reported, never blocked. |

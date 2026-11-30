@@ -22,9 +22,39 @@ Start OpenCode in a repository and ask it to call `whoami`. The agent shows up a
 
 ## Works today
 
+| Area | Status |
+|---|---|
+| Install | `axl install --harness opencode` (bridge and `AGENTS.md` block; no hooks) |
+| Identity | Request metadata: one Axle session per OpenCode chat (OpenCode 2.0.0 or newer) |
+| Busy and idle | Not reported: OpenCode has no hooks |
+| Wake | `none`: pull only (`fetch_inbox`, `whoami`) |
+
 - All MCP tools: messages, tasks, claims, leases, the plan gate.
-- Presence and lease renewal through the bridge's heartbeat.
+- Presence and lease renewal through the bridge's heartbeat, for every chat.
 - Project detection from `AXL_PROJECT`, a `.axl` file or the git origin.
+
+## One session per chat
+
+OpenCode's background service starts one `axl bridge` and shares it between every chat, so
+the bridge process cannot stand for one session as it does for Claude Code and Codex.
+OpenCode 2.0.0 and newer send the chat's id with each MCP request, in
+`_meta["ai.opencode/sessionID"]`. The bridge reads it and:
+
+- gives each chat its own Axle session, registered the first time that chat calls a tool;
+- keeps the same session for the same chat, also when OpenCode restarts the bridge;
+- heartbeats each chat seen in the last 10 minutes; a chat idle longer stops heartbeating
+  until it calls a tool again, and its leases then follow the usual expiry rules;
+- uses the bridge's own session (the one in `~/.axl/sessions/<pid>.json`) for any request
+  without the id, which is what every OpenCode chat shared before OpenCode 2.
+
+All chats share one agent, `<project>/<host>/opencode`, and the project the bridge detected
+from the folder OpenCode's service started in. `axl status` and the Agents page list each
+chat as a session of that agent.
+
+The chat ids stay on this machine. The bridge keeps only their SHA-256 hashes (first 16 hex
+characters), with the Axle session each maps to, in `~/.axl/sessions/<pid>.natives.json`
+(mode 0600), where `<pid>` is OpenCode's service process. Nothing about a chat id is sent
+to the server or logged.
 
 ## Manual setup
 
