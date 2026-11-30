@@ -151,12 +151,14 @@ async fn rename_target(
 }
 
 /// The name a retired agent moves to when its slot is freed (`rename_target` with
-/// `free_slot`): unique per row, and never a name a machine can send or be given (`~` is
+/// `free_slot`): `<host>~retired-<its full id>`, unique per row however often one slot is
+/// retired (a shortened UUIDv7 would not be: its leading digits are only the time, shared by
+/// ids made within about a minute), and never a name a machine can send or be given (`~` is
 /// outside the host-name alphabet), so neither identity resolution nor the Machines page
-/// offers it.
+/// offers it. The 64-character host limit is for names that are sent or chosen; a stored
+/// retired name may be longer.
 fn retired_host(host: &str, id: &str) -> String {
-    let short: String = id.chars().filter(|c| *c != '-').take(8).collect();
-    format!("{host}~retired-{short}")
+    format!("{host}~retired-{id}")
 }
 
 /// One agent of a machine being renamed (see [`rename_agent`]).

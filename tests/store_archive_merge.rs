@@ -2281,3 +2281,224 @@ store_matrix_raw!(
         assert!(a.claimed.is_some(), "{a:?}");
     }
 );
+
+// A two-hop chain: the target renamed the machine `mac → macbook` (alias `mac → macbook`),
+// the source renamed it again `macbook → desktop`. After the merge the machine is `desktop`,
+// and its alias `mac` leads there too, so a bridge that still sends its oldest name resolves
+// to the agent its session is on (no session/agent mismatch). The dry run lists the rewrite.
+store_matrix_raw!(
+    a_chain_of_aliases_leads_to_the_final_name,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        seed(
+            &raw,
+            &[
+                project(TP, "github.com/acme/web", 0),
+                token(TTK, "mac", "hash-mac"),
+                agent(TA, Some(TP), "mac", "claude-code"),
+                session(TS, TA, TTK),
+            ],
+        )
+        .await;
+        let token_id = axle::domain::TokenId::from(uuid::Uuid::parse_str(TTK).unwrap());
+        dst.rename_host(token_id, "macbook", NOW).await.unwrap();
+        assert_eq!(
+            dst.host_alias(token_id, "mac").await.unwrap().as_deref(),
+            Some("macbook")
+        );
+        let archive = archive_of(&[
+            token(STK, "mac", "hash-mac"),
+            host_alias(STK, "macbook", "desktop"),
+        ])
+        .await;
+        let rewrite = |r: &MergeReport| {
+            note(r, "host_aliases")
+                .iter()
+                .any(|n| n.key == "mac" && n.detail.starts_with("now leads to desktop"))
+        };
+        let preview = try_merge(&*dst, &archive, true).await.unwrap();
+        assert!(
+            rewrite(&preview),
+            "the dry run lists it: {:?}",
+            preview.notes
+        );
+        assert_eq!(
+            dst.host_alias(token_id, "mac").await.unwrap().as_deref(),
+            Some("macbook"),
+            "a dry run rewrites nothing"
+        );
+        let report = merge(&*dst, &archive).await;
+        assert!(rewrite(&report), "{:?}", report.notes);
+        assert_eq!(
+            dst.host_alias(token_id, "mac").await.unwrap().as_deref(),
+            Some("desktop")
+        );
+        assert_eq!(
+            dst.host_alias(token_id, "macbook")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("desktop")
+        );
+        for host in ["mac", "macbook"] {
+            let me = resolve_as(&*dst, TTK, host, "github.com/acme/web", session_id(TS))
+                .await
+                .unwrap_or_else(|e| panic!("a bridge sending {host}: {e}"));
+            assert_eq!(me.agent.host, "desktop", "{host}");
+        }
+    }
+);
+
+// One slot, `(web, macbook, claude-code)`, retired twice: first machine B's old `macbook`
+// (a tombstone of its rename to `desktop`) when machine A takes the name, then A's
+// `macbook` (a tombstone of A's later rename to `studio`) when machine C takes it. Both
+// retired agents are UUIDv7 ids made moments apart, so their leading digits match; their
+// retired names still differ and the second merge commits.
+store_matrix_raw!(
+    a_slot_retired_twice_keeps_distinct_retired_names,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        let (tb, tc) = (
+            "01900000-0000-7000-8000-000000002202",
+            "01900000-0000-7000-8000-000000002203",
+        );
+        let (agent_b, agent_c) = (
+            "01900000-0000-7000-8000-000000002103",
+            "01900000-0000-7000-8000-000000002104",
+        );
+        let (session_b, session_c) = (
+            "01900000-0000-7000-8000-000000002302",
+            "01900000-0000-7000-8000-000000002303",
+        );
+        seed(
+            &raw,
+            &[
+                project(TP, "github.com/acme/web", 0),
+                token(TTK, "A", "hash-a"),
+                token(tb, "B", "hash-b"),
+                token(tc, "C", "hash-c"),
+                agent(TA, Some(TP), "mac", "claude-code"),
+                agent(agent_b, Some(TP), "old", "claude-code"),
+                agent(agent_c, Some(TP), "mini", "claude-code"),
+                session(TS, TA, TTK),
+                session(session_b, agent_b, tb),
+                session(session_c, agent_c, tc),
+            ],
+        )
+        .await;
+        let id = |t: &str| axle::domain::TokenId::from(uuid::Uuid::parse_str(t).unwrap());
+        // B becomes `macbook` (a new agent, made now) and then `desktop`: the slot holds
+        // B's tombstone.
+        dst.rename_host(id(tb), "macbook", NOW).await.unwrap();
+        dst.rename_host(id(tb), "desktop", NOW).await.unwrap();
+        // First merge: A takes `macbook` (B's tombstone is retired, a fresh agent made).
+        let first =
+            archive_of(&[token(STK, "A", "hash-a"), host_alias(STK, "mac", "macbook")]).await;
+        merge(&*dst, &first).await;
+        // A moves on to `studio`: the slot now holds A's tombstone.
+        dst.rename_host(id(TTK), "studio", NOW).await.unwrap();
+        // Second merge: C takes `macbook`, retiring the same slot again.
+        let second = archive_of(&[
+            token(STK2, "C", "hash-c"),
+            host_alias(STK2, "mini", "macbook"),
+        ])
+        .await;
+        merge(&*dst, &second).await;
+
+        let agents = rows(&*dst, "agents").await;
+        let retired: Vec<&ArchiveRow> = agents
+            .iter()
+            .filter(|a| s(a, "host").is_some_and(|h| h.starts_with("macbook~retired-")))
+            .collect();
+        assert_eq!(retired.len(), 2, "{agents:?}");
+        for r in &retired {
+            let id = s(r, "id").unwrap();
+            assert_eq!(s(r, "host"), Some(format!("macbook~retired-{id}").as_str()));
+            assert!(!r["merged_into"].is_null(), "each keeps its fold: {r:?}");
+        }
+        // C's session is on the one live `macbook`.
+        let c = s(&row(&*dst, "sessions", "id", session_c).await, "agent_id")
+            .unwrap()
+            .to_string();
+        let c_row = row(&*dst, "agents", "id", &c).await;
+        assert_eq!(s(&c_row, "host"), Some("macbook"));
+        assert_eq!(c_row["merged_into"], Value::Null);
+    }
+);
+
+/// One machine (one token) with opposite rename histories: on the target it went
+/// `old → new` (alias `old → new`, a live `new` in project web), on the source `new → old`
+/// (alias `new → old`, a live `old` in project api). Together the aliases form a cycle, which
+/// the merge does not guess at: the target's alias is kept, the source's dropped, the
+/// contradiction reported, and every running bridge still resolves to the agent its session
+/// is on. `(old, new)` is `(A, B)` or `(B, A)`, so the cycle is entered from either name.
+async fn opposite_histories(dst: Arc<dyn Store>, raw: RawDb, old: &str, new: &str) {
+    seed(
+        &raw,
+        &[
+            project(TP, "github.com/acme/web", 0),
+            project(TP2, "github.com/acme/api", 0),
+            token(TTK, "mac", "hash-mac"),
+            agent(TA, Some(TP), old, "claude-code"),
+            session(TS, TA, TTK),
+        ],
+    )
+    .await;
+    let token_id = axle::domain::TokenId::from(uuid::Uuid::parse_str(TTK).unwrap());
+    dst.rename_host(token_id, new, NOW).await.unwrap();
+    let archive = archive_of(&[
+        project(SP2, "github.com/acme/api", 5),
+        token(STK, "mac", "hash-mac"),
+        host_alias(STK, new, old),
+        agent(SA, Some(SP2), old, "claude-code"),
+        session(SS, SA, STK),
+    ])
+    .await;
+    let preview = try_merge(&*dst, &archive, true).await.unwrap();
+    let contradiction = |r: &MergeReport| {
+        note(r, "host_aliases")
+            .iter()
+            .any(|n| n.key == new && n.detail.starts_with("contradiction for token"))
+    };
+    assert!(
+        contradiction(&preview),
+        "the dry run reports it: {:?}",
+        preview.notes
+    );
+    let report = merge(&*dst, &archive).await;
+    assert!(contradiction(&report), "{:?}", report.notes);
+    // The target's alias stands, alone.
+    assert_eq!(
+        dst.host_alias(token_id, old).await.unwrap().as_deref(),
+        Some(new)
+    );
+    assert_eq!(dst.host_alias(token_id, new).await.unwrap(), None);
+    // Every bridge resolves to the agent its session is on: web's (sending the new name, or
+    // the old one it started with) and api's imported one (sending the old name).
+    for (host, key, session) in [
+        (new, "github.com/acme/web", TS),
+        (old, "github.com/acme/web", TS),
+        (old, "github.com/acme/api", SS),
+    ] {
+        let me = resolve_as(&*dst, TTK, host, key, session_id(session))
+            .await
+            .unwrap_or_else(|e| panic!("{host} in {key}: {e}"));
+        assert_eq!(me.agent.host, new, "{host} in {key}");
+        assert_eq!(
+            s(&row(&*dst, "sessions", "id", session).await, "agent_id"),
+            Some(me.agent.id.to_string().as_str())
+        );
+    }
+}
+
+store_matrix_raw!(
+    opposite_rename_histories_keep_the_targets_alias_a_to_b,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        opposite_histories(dst, raw, "A", "B").await;
+    }
+);
+
+store_matrix_raw!(
+    opposite_rename_histories_keep_the_targets_alias_b_to_a,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        opposite_histories(dst, raw, "B", "A").await;
+    }
+);

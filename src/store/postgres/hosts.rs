@@ -128,8 +128,7 @@ async fn rename_target(
 
 /// As SQLite's `retired_host`.
 fn retired_host(host: &str, id: &str) -> String {
-    let short: String = id.chars().filter(|c| *c != '-').take(8).collect();
-    format!("{host}~retired-{short}")
+    format!("{host}~retired-{id}")
 }
 
 /// As SQLite's `follow_local_project`.

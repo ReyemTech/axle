@@ -299,6 +299,47 @@ impl MergeDb for MergeConn<'_> {
             .collect())
     }
 
+    async fn token_aliases(&mut self, token: &str) -> StoreResult<Vec<(String, String)>> {
+        let token = uuid::Uuid::parse_str(token)
+            .map_err(|e| ArchiveFault::Invalid(format!("token {token:?}: {e}")))?;
+        Ok(sqlx::query_as(
+            "SELECT host, to_host FROM host_aliases WHERE token_id = $1 ORDER BY host",
+        )
+        .bind(token)
+        .fetch_all(&mut *self.0)
+        .await?)
+    }
+
+    async fn set_token_alias(
+        &mut self,
+        token: &str,
+        host: &str,
+        to: Option<&str>,
+    ) -> StoreResult<()> {
+        let token = uuid::Uuid::parse_str(token)
+            .map_err(|e| ArchiveFault::Invalid(format!("token {token:?}: {e}")))?;
+        match to {
+            Some(to) => {
+                sqlx::query(
+                    "UPDATE host_aliases SET to_host = $1 WHERE token_id = $2 AND host = $3",
+                )
+                .bind(to)
+                .bind(token)
+                .bind(host)
+                .execute(&mut *self.0)
+                .await?;
+            }
+            None => {
+                sqlx::query("DELETE FROM host_aliases WHERE token_id = $1 AND host = $2")
+                    .bind(token)
+                    .bind(host)
+                    .execute(&mut *self.0)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn retarget_task_host(&mut self, task: &str, from: &str, to: &str) -> StoreResult<()> {
         let task = uuid::Uuid::parse_str(task)
             .map_err(|e| ArchiveFault::Invalid(format!("task {task:?}: {e}")))?;

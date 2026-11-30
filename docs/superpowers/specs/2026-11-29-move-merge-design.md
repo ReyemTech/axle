@@ -149,7 +149,8 @@ agent a token's alias names (`(project, macbook, harness)`) is a tombstone anoth
 rename left (folded into `desktop`), the merge neither follows it to that machine's survivor
 nor revives it (which would hand that machine's history to another one). It frees the slot:
 the tombstone keeps its id, history and fold but moves to a retired name,
-`macbook~retired-<first 8 hex of its id>`, so that machine's old id still resolves to
+`macbook~retired-<its full id>` (the full id, since a UUIDv7's leading digits are only the
+time and repeat within about a minute: review round 5 on #55), so that machine's old id still resolves to
 `desktop`; then a fresh live agent takes the name (`rename_agent` with `free_slot`). The
 retired name never surfaces as a live choice: `~` is outside the host-name alphabet, so no
 bridge can send it and no one can pick it; agent lists show only live agents; and the
@@ -159,6 +160,24 @@ Machines page skips folded names. `rename_host` keeps following such a fold, as 
 that asks for a harness (`eligible_harness`) only counts destinations of agents of that
 harness; the live-agent guard counts only agents of that harness too. Two `mac` machines with
 different harnesses, moved apart, leave a Codex-only task on the Codex machine's new name.
+
+**Alias chains, from one map per token** (review round 5 on #55 and round 1 on #59,
+follow-up `axl-0e99880d`). Each token's aliases (the target's and the source's together)
+are read once, as one map, before anything is planned, and everything follows from that
+map: an agent's destination is the end of its name's chain, and after every move each
+alias is pointed straight at the end of its chain (an alias of a name to itself goes), in
+the same transaction. With the target's `mac → macbook` and the source's `macbook →
+desktop`, the machine ends on `desktop` and the alias `mac` leads there, so a bridge still
+sending its oldest name resolves to the agent its session is on. Each rewrite is in the
+report as a `host_aliases` note (`mac`: `now leads to desktop …`).
+
+**Contradicting histories.** If a token's two histories contradict each other (the target
+renamed it `A → B`, the source `B → A`), the map has a cycle. The merge does not guess: the
+source's aliases on the cycle are removed again, the target's kept, and the report says
+`contradiction for token …: the two servers' renames form the cycle B → A → B; the source's
+alias is dropped and the target's kept`. Planning then runs on the target's aliases, so an
+imported agent named `A` takes the target's name `B` and its bridge, still sending `A`,
+resolves to it.
 
 Every move is in the dry run, which is the same import rolled back. Row changes a move makes
 (an agent created, cursors dropped, receipts materialised) are measured per table and

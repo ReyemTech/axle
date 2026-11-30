@@ -134,6 +134,15 @@ pub trait MergeDb: Send {
     /// claim it is named `from` (the store's `retarget_eligible_host`, which `rename_host`
     /// runs for every task at once).
     async fn retarget_task_host(&mut self, task: &str, from: &str, to: &str) -> StoreResult<()>;
+    /// `token`'s host aliases, `(old name, name)`.
+    async fn token_aliases(&mut self, token: &str) -> StoreResult<Vec<(String, String)>>;
+    /// Points `token`'s alias of `host` at `to`, or removes it (`None`).
+    async fn set_token_alias(
+        &mut self,
+        token: &str,
+        host: &str,
+        to: Option<&str>,
+    ) -> StoreResult<()>;
     /// Sets `col` (a `ty` column) of `table` to `to` wherever it is `from`.
     async fn replace(
         &mut self,
@@ -435,6 +444,37 @@ pub struct AgentMove {
     pub shared: bool,
 }
 
+/// The name `host` ends at, following `aliases` (old name → name); `host` itself when it has
+/// none. Stops after as many steps as there are aliases, so a cycle cannot loop.
+fn chain_end(aliases: &BTreeMap<String, String>, host: &str) -> String {
+    let mut at = host.to_string();
+    for _ in 0..=aliases.len() {
+        match aliases.get(&at) {
+            Some(next) if *next != at => at = next.clone(),
+            _ => break,
+        }
+    }
+    at
+}
+
+/// The cycle `host` lies on in `aliases`, in order from `host`, if it lies on one.
+fn alias_cycle(aliases: &BTreeMap<String, String>, host: &str) -> Option<Vec<String>> {
+    let mut path = vec![host.to_string()];
+    let mut at = host.to_string();
+    for _ in 0..=aliases.len() {
+        let next = aliases.get(&at)?;
+        if next == host {
+            return Some(path);
+        }
+        if path.contains(next) {
+            return None; // a cycle, but not through `host`
+        }
+        path.push(next.clone());
+        at = next.clone();
+    }
+    None
+}
+
 /// An agent's old name left its project as a whole ([`Merger::settle_hosts`]): the agent,
 /// of `harness`, is now named `to` there.
 struct NameLeft {
@@ -497,6 +537,8 @@ pub struct Merger {
     cursors: BTreeMap<(String, String), CursorCollapse>,
     /// Source agents inserted under their own id, for [`Self::settle_hosts`].
     new_agents: Vec<NewAgent>,
+    /// Per token, its aliases (old name → name) as the merge leaves them.
+    alias_maps: BTreeMap<String, BTreeMap<String, String>>,
     /// `(token, old host)` of each host alias the merge added, for [`Self::settle_hosts`].
     new_aliases: Vec<(String, String)>,
     removed: BTreeMap<String, u64>,
@@ -546,6 +588,7 @@ impl Merger {
             added: exported_tables().map(|(t, _)| (t.to_string(), 0)).collect(),
             cursors: BTreeMap::new(),
             new_agents: Vec::new(),
+            alias_maps: BTreeMap::new(),
             new_aliases: Vec::new(),
             removed: exported_tables().map(|(t, _)| (t.to_string(), 0)).collect(),
         })
@@ -1137,7 +1180,22 @@ impl Merger {
             .into_iter()
             .map(|a| (a, true))
             .collect();
-        for (token, host) in std::mem::take(&mut self.new_aliases) {
+        let new_aliases = std::mem::take(&mut self.new_aliases);
+        // Each token's final alias map, once, before anything is planned: the target's and the
+        // source's aliases together. Where the two histories contradict each other (a cycle,
+        // `A → B` on one side and `B → A` on the other) the source's aliases on the cycle are
+        // dropped and the target's kept, and the report says so: no name is guessed.
+        let mut imported: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (token, host) in &new_aliases {
+            imported
+                .entry(token.clone())
+                .or_default()
+                .insert(host.clone());
+        }
+        for (token, hosts) in &imported {
+            self.break_alias_cycles(db, token, hosts).await?;
+        }
+        for (token, host) in new_aliases {
             for r in db.live_agents_of(&token, &host).await? {
                 let Some(id) = s(&r, "id").map(str::to_string) else {
                     continue;
@@ -1161,7 +1219,7 @@ impl Merger {
         // depend on the order agents are settled in.
         let mut plans = Vec::new();
         for (a, imported) in todo {
-            if let Some(p) = Self::plan_agent(db, a, imported).await? {
+            if let Some(p) = self.plan_agent(db, a, imported).await? {
                 plans.push(p);
             }
         }
@@ -1192,6 +1250,9 @@ impl Merger {
                 left_names.push(left);
             }
         }
+        // Every alias now leads to the end of its chain, the name its machine's agent has
+        // after the moves, from the same map the moves were planned from.
+        self.flatten_aliases(db).await?;
         // Host eligibility, per task, once every move is done. In each project, the old name
         // of an agent that moved as a whole went to the name(s) it moved to there, for that
         // agent's harness. A task runs in its own project and in those of `task_projects`,
@@ -1226,9 +1287,10 @@ impl Merger {
         Ok(())
     }
 
-    /// Where each of `a`'s token groups goes: the name its tokens give it (an alias, else its
-    /// own name). `None` when every token keeps its name.
+    /// Where each of `a`'s token groups goes: the name its tokens' alias chains end at, else
+    /// its own name. `None` when every token keeps its name.
     async fn plan_agent(
+        &mut self,
         db: &mut dyn MergeDb,
         a: NewAgent,
         imported: bool,
@@ -1236,7 +1298,7 @@ impl Merger {
         let tokens = db.agent_tokens(&a.id).await?;
         let mut moves: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for t in &tokens {
-            let name = Self::alias_of(db, t, &a.host).await?;
+            let name = self.final_name(db, t, &a.host).await?;
             moves.entry(name).or_default().push(t.clone());
         }
         let staying = moves.remove(&a.host).map_or(0, |v| v.len());
@@ -1252,17 +1314,105 @@ impl Merger {
         }))
     }
 
-    /// The name `token` gives an agent named `host`: its alias, else `host`.
-    async fn alias_of(db: &mut dyn MergeDb, token: &str, host: &str) -> StoreResult<String> {
-        let by: &[(&str, Col)] = &[("token_id", Col::Uuid), ("host", Col::Text)];
-        let cols: &[(&str, Col)] = &[("to_host", Col::Text)];
-        let mut q = one("token_id", token);
-        q.insert("host".into(), Value::String(host.to_string()));
-        Ok(db
-            .find("host_aliases", cols, by, &q, false, "")
-            .await?
-            .and_then(|r| s(&r, "to_host").map(str::to_string))
-            .unwrap_or_else(|| host.to_string()))
+    /// `token`'s aliases (old name → name), read once per merge and kept in step with every
+    /// change the merge makes to them.
+    async fn alias_map(
+        &mut self,
+        db: &mut dyn MergeDb,
+        token: &str,
+    ) -> StoreResult<&mut BTreeMap<String, String>> {
+        if !self.alias_maps.contains_key(token) {
+            let map: BTreeMap<String, String> =
+                db.token_aliases(token).await?.into_iter().collect();
+            self.alias_maps.insert(token.to_string(), map);
+        }
+        Ok(self.alias_maps.entry(token.to_string()).or_default())
+    }
+
+    /// The end of `host`'s alias chain for `token` (itself when it has no alias). The map is
+    /// acyclic once [`Self::break_alias_cycles`] ran; the step limit only guards against a
+    /// map changed elsewhere.
+    async fn final_name(
+        &mut self,
+        db: &mut dyn MergeDb,
+        token: &str,
+        host: &str,
+    ) -> StoreResult<String> {
+        let map = self.alias_map(db, token).await?;
+        Ok(chain_end(map, host))
+    }
+
+    /// Where `token`'s aliases contradict each other, a cycle through an alias this merge
+    /// imported (`hosts`), the imported aliases on the cycle are removed again, the target's
+    /// kept, and the contradiction reported; repeated until no cycle is left.
+    async fn break_alias_cycles(
+        &mut self,
+        db: &mut dyn MergeDb,
+        token: &str,
+        hosts: &BTreeSet<String>,
+    ) -> StoreResult<()> {
+        loop {
+            let map = self.alias_map(db, token).await?.clone();
+            let Some(cycle) = hosts.iter().find_map(|h| alias_cycle(&map, h)) else {
+                return Ok(());
+            };
+            let drop: Vec<&String> = cycle.iter().filter(|h| hosts.contains(*h)).collect();
+            let shown = cycle
+                .iter()
+                .chain(cycle.first())
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" → ");
+            for h in drop {
+                db.set_token_alias(token, h, None).await?;
+                if let Some(map) = self.alias_maps.get_mut(token) {
+                    map.remove(h);
+                }
+                *self.removed.entry("host_aliases".into()).or_default() += 1;
+                self.note(
+                    "host_aliases",
+                    h.clone(),
+                    MergeAction::KeptTarget,
+                    format!(
+                        "contradiction for token {token}: the two servers' renames form the \
+                         cycle {shown}; the source's alias is dropped and the target's kept"
+                    ),
+                );
+            }
+        }
+    }
+
+    /// After every move: each alias leads straight to the end of its chain (an alias of a
+    /// name to itself goes), so every name a running bridge may still send resolves to the
+    /// agent its sessions are on. Each rewrite is in the report.
+    async fn flatten_aliases(&mut self, db: &mut dyn MergeDb) -> StoreResult<()> {
+        let maps = self.alias_maps.clone();
+        for (token, map) in maps {
+            for (host, to) in &map {
+                let end = chain_end(&map, host);
+                if end == *host {
+                    db.set_token_alias(&token, host, None).await?;
+                    *self.removed.entry("host_aliases".into()).or_default() += 1;
+                } else if end != *to {
+                    db.set_token_alias(&token, host, Some(&end)).await?;
+                    self.note(
+                        "host_aliases",
+                        host.clone(),
+                        MergeAction::TookSource,
+                        format!(
+                            "now leads to {end} (it led to {to}, which moved), for token {token}"
+                        ),
+                    );
+                }
+            }
+            let flat: BTreeMap<String, String> = map
+                .keys()
+                .map(|h| (h.clone(), chain_end(&map, h)))
+                .filter(|(h, end)| h != end)
+                .collect();
+            self.alias_maps.insert(token, flat);
+        }
+        Ok(())
     }
 
     fn apply_delta(&mut self, delta: &BTreeMap<String, i64>) {
