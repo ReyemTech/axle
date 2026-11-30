@@ -512,6 +512,54 @@ async fn pre_question_drain_denies_once_then_lets_the_question_through() {
     }
 }
 
+/// The drain and the bridge's withdrawal race for one handed-over wake: exactly one wins.
+/// If the bridge reports `held` (withdrawn), the denial carries no wake text; if the drain
+/// shows it, the bridge reports `sent`.
+#[tokio::test]
+async fn the_drain_and_the_bridge_never_both_have_a_wake() {
+    use axle::bridge::adapters::claude::ClaudeRewake;
+    use axle::bridge::wake::PokeOutcome;
+    const WAKE: &str = "[axl wake] the human replied to you; call fetch_inbox.";
+    for drain_first in [true, false] {
+        let home = TempDir::new();
+        // Mail waits too, so the drain denies either way.
+        let server = inbox_server(Arc::new(Mutex::new(vec![message("m1")]))).await;
+        let session = SessionId::new();
+        write_session(&home.0, session, &server);
+        let rewake = ClaudeRewake::new(home.0.clone(), std::process::id(), session);
+        let drain = async {
+            if !drain_first {
+                // Start after the bridge's 5 s wait has withdrawn the wake.
+                tokio::time::sleep(Duration::from_secs(6)).await;
+            }
+            let child = spawn(
+                &home.0,
+                &["pre-tool-use"],
+                &ask_payload("AskUserQuestion"),
+                &[],
+            );
+            finish(child, LONG).await.ok().unwrap()
+        };
+        let (outcome, o) = tokio::join!(rewake.poke(WAKE), drain);
+        let v: Value =
+            serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {}", o.stdout));
+        let reason = v["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap();
+        assert!(reason.contains("Heads up"), "{reason}");
+        let shown = reason.contains(WAKE);
+        match outcome {
+            PokeOutcome::Sent => assert!(shown, "sent, so the drain had it: {reason}"),
+            PokeOutcome::Held(_) => assert!(!shown, "held (withdrawn), so not shown: {reason}"),
+            other => panic!("{other:?}"),
+        }
+        if !drain_first {
+            assert!(matches!(outcome, PokeOutcome::Held(_)), "{outcome:?}");
+        }
+        assert!(!session_file::rewake_wake_path(&home.0, std::process::id()).exists());
+    }
+}
+
 #[tokio::test]
 async fn pre_question_drain_is_silent_with_nothing_unread_and_for_other_tools() {
     let home = TempDir::new();

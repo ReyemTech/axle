@@ -372,7 +372,7 @@ async fn wait(
             break (0, None);
         }
         let wake = if pending {
-            session_file::take_handoff(&handoff, info.session_id).map(|w| w.text)
+            claim_wake(&handoff, info.session_id)
         } else {
             None
         };
@@ -381,14 +381,8 @@ async fn wait(
             if !holds(&claim_path, &claim) {
                 // Lost the claim at the last moment: give the handoff back for the newer
                 // waiter, record nothing and wake nothing.
-                if let Some(w) = wake
-                    && !handoff.exists()
-                {
-                    let back = session_file::HandoffWake {
-                        session_id: info.session_id,
-                        text: w,
-                    };
-                    let _ = session_file::write_private_json(&handoff, &back);
+                if let Some(w) = wake {
+                    give_back(&handoff, info.session_id, w);
                 }
                 break (0, None);
             }
@@ -558,15 +552,18 @@ pub(super) async fn pre_question(home: Option<&Path>, env_token: Option<&str>) -
         .unwrap_or_default();
     let unread: Vec<&Item> = items.iter().filter(|i| !seen.contains(&i.id)).collect();
     let handoff = session_file::rewake_wake_path(home, pid);
-    let wake = session_file::read_json::<session_file::HandoffWake>(&handoff)
-        .filter(|w| w.session_id == info.session_id)
-        .map(|w| w.text);
+    // Only a consumer that wins the atomic take may deliver the wake: the bridge may have
+    // withdrawn it (and reported `held`) since it was written.
+    let wake = claim_wake(&handoff, info.session_id);
+    // `None` only when there is neither mail nor a won wake, so nothing is lost.
     let out = pre_question_drain(false, &unread, wake.as_deref())?;
-    // Claim the window first: if it cannot be recorded, let the question through rather
-    // than risk denying it again and again.
-    super::mark(&asked, &info, true).ok()?;
-    if wake.is_some() {
-        let _ = session_file::take_handoff(&handoff, info.session_id);
+    // Claim the window: if it cannot be recorded, let the question through rather than
+    // risk denying it again and again, and give back a wake this drain will not show.
+    if super::mark(&asked, &info, true).is_err() {
+        if let Some(text) = wake {
+            give_back(&handoff, info.session_id, text);
+        }
+        return None;
     }
     let picked = super::ordered(unread);
     for i in picked.iter().take(super::MAX_LISTED) {
@@ -576,9 +573,66 @@ pub(super) async fn pre_question(home: Option<&Path>, env_token: Option<&str>) -
     Some(out.to_string())
 }
 
+/// The handed-over wake's text, only when this caller wins the atomic take. A wake the
+/// bridge (or another consumer) took first is `None`, even if it was seen a moment ago.
+fn claim_wake(handoff: &Path, session: crate::domain::SessionId) -> Option<String> {
+    session_file::take_handoff(handoff, session).map(|w| w.text)
+}
+
+/// Puts back a wake this consumer took but will not deliver, unless a newer one is already
+/// waiting. The bridge saw it taken (`sent`), so the next consumer may deliver it.
+fn give_back(handoff: &Path, session: crate::domain::SessionId, text: String) {
+    if !handoff.exists() {
+        let back = session_file::HandoffWake {
+            session_id: session,
+            text,
+        };
+        let _ = session_file::write_private_json(handoff, &back);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The race the drain must survive: it sees a wake, the bridge withdraws it (reporting
+    /// `held`), then the drain tries to take it. The drain gets nothing to show, and only one
+    /// side ever holds the wake.
+    #[test]
+    fn a_withdrawn_wake_is_never_shown_by_the_drain() {
+        let dir = std::env::temp_dir().join(format!("axl-claim-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let handoff = dir.join("1.rewake.wake");
+        let session = crate::domain::SessionId::new();
+        let wake = session_file::HandoffWake {
+            session_id: session,
+            text: "[axl wake] x".into(),
+        };
+        session_file::write_private_json(&handoff, &wake).unwrap();
+        // The drain peeks: something is there.
+        assert!(session_file::read_json::<session_file::HandoffWake>(&handoff).is_some());
+        // The bridge's withdrawal wins.
+        assert_eq!(
+            session_file::take_handoff(&handoff, session),
+            Some(wake.clone())
+        );
+        // The drain's take loses: no wake text.
+        assert_eq!(claim_wake(&handoff, session), None);
+        let a = item("m1", "normal");
+        let out = pre_question_drain(false, &[&a], None).unwrap();
+        assert!(
+            !out.to_string().contains("[axl wake]"),
+            "the withdrawn wake is not shown: {out}"
+        );
+        // And when the drain wins, the bridge's withdrawal finds nothing (it reports sent).
+        session_file::write_private_json(&handoff, &wake).unwrap();
+        assert_eq!(
+            claim_wake(&handoff, session).as_deref(),
+            Some("[axl wake] x")
+        );
+        assert_eq!(session_file::take_handoff(&handoff, session), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn item(id: &str, importance: &str) -> Item {
         Item {
