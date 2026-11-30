@@ -209,8 +209,22 @@ fn empty_home_installs_plugin() {
         let want = if ev == "SessionEnd" { 3 } else { 5 };
         assert_eq!(h["timeout"], want, "{ev}");
     }
-    // PreToolUse runs for the subagent tool only.
-    assert_eq!(hooks["hooks"]["PreToolUse"][0]["matcher"], "Agent|Task");
+    // PreToolUse runs for the subagent tool and for questions to the user only.
+    assert_eq!(
+        hooks["hooks"]["PreToolUse"][0]["matcher"],
+        "Agent|Task|AskUserQuestion|mcp__conductor__AskUserQuestion"
+    );
+    // Stop's second handler is the asyncRewake waiter, in the same group (Concord's shape):
+    // `asyncRewake: true` and a 86400 s timeout.
+    let stop = hooks["hooks"]["Stop"][0]["hooks"].as_array().unwrap();
+    assert_eq!(stop.len(), 2, "{stop:?}");
+    assert_eq!(stop[1]["command"], format!("{AXL} hook rewake"));
+    assert_eq!(stop[1]["asyncRewake"], true);
+    assert_eq!(stop[1]["timeout"], 86_400);
+    assert!(
+        stop[0].get("asyncRewake").is_none(),
+        "the blocking stop stays sync"
+    );
     let skill = std::fs::read_to_string(dir.join("skills/axle/SKILL.md")).unwrap();
     assert!(skill.starts_with("---\nname: axle\n"));
     assert!(skill.contains(axle::install::INSTRUCTIONS));
@@ -418,6 +432,47 @@ fn uninstall_after_adoption_removes_managed_form_only() {
     }
 }
 
+/// A settings file written by an earlier `axl install` (one Stop handler, the Agent/Task
+/// matcher) gains the rewake handler and the question matcher, and uninstall still removes
+/// every Axle hook.
+#[test]
+fn older_userscope_hooks_upgrade_to_rewake_and_uninstall_cleanly() {
+    let home = Temp::new();
+    let settings = home.path().join(".claude/settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let old = serde_json::json!({"hooks": {
+        "PreToolUse": [{"matcher": "Agent|Task", "hooks": [
+            {"type": "command", "command": format!("{AXL} hook pre-tool-use"), "timeout": 5}]}],
+        "Stop": [{"hooks": [
+            {"type": "command", "command": format!("{AXL} hook stop"), "timeout": 5}]}],
+    }});
+    std::fs::write(&settings, serde_json::to_string_pretty(&old).unwrap()).unwrap();
+    let mut m = Manifest::default();
+    install(home.path(), &mut m, ClaudeMode::UserScope).unwrap();
+    let st: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    let stop = st["hooks"]["Stop"].as_array().unwrap();
+    assert_eq!(stop.len(), 1, "one Stop group: {stop:?}");
+    let handlers = stop[0]["hooks"].as_array().unwrap();
+    assert_eq!(handlers[0]["command"], format!("{AXL} hook stop"));
+    assert_eq!(handlers[1]["command"], format!("{AXL} hook rewake"));
+    assert_eq!(handlers[1]["asyncRewake"], true);
+    let pre = st["hooks"]["PreToolUse"].as_array().unwrap();
+    assert_eq!(pre.len(), 1, "{pre:?}");
+    assert_eq!(
+        pre[0]["matcher"],
+        "Agent|Task|AskUserQuestion|mcp__conductor__AskUserQuestion"
+    );
+    // A second install changes nothing.
+    let (plan, _, _) =
+        plan_install(home.path(), Path::new(AXL), &m, ClaudeMode::UserScope).unwrap();
+    assert_eq!(render_diff(&plan), "");
+    let plan = plan_uninstall(home.path(), &m).unwrap();
+    apply(&plan, datetime!(2026-11-27 12:10:00 UTC)).unwrap();
+    let st = std::fs::read_to_string(&settings).unwrap();
+    assert!(!st.contains("axl hook"), "{st}");
+}
+
 #[test]
 fn userscope_fallback_matches_golden() {
     for case in CASES {
@@ -432,7 +487,8 @@ fn userscope_has_no_plugin_and_runs_things_once() {
     install(home.path(), &mut m, ClaudeMode::UserScope).unwrap();
     assert!(!AxlDir::new(home.path()).integrations_dir().exists());
     let st = std::fs::read_to_string(home.path().join(".claude/settings.json")).unwrap();
-    assert_eq!(st.matches("axl hook").count(), 10);
+    // Ten events; Stop has two handlers (stop and the asyncRewake waiter).
+    assert_eq!(st.matches("axl hook").count(), 11);
     let cj = std::fs::read_to_string(home.path().join(".claude.json")).unwrap();
     assert_eq!(cj.matches("\"axle\"").count(), 1);
     assert!(!cj.contains("env"));

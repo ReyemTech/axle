@@ -12,6 +12,12 @@
                   "type": "command",
                   "command": "{{AXL}} hook stop",
                   "timeout": 5
+               },
+               {
+                  "type": "command",
+                  "command": "{{AXL}} hook rewake",
+                  "timeout": 86400,
+                  "asyncRewake": true
                }
             ]
          }
@@ -41,7 +47,7 @@
       ],
       "PreToolUse": [
          {
-            "matcher": "Agent|Task",
+            "matcher": "Agent|Task|AskUserQuestion|mcp__conductor__AskUserQuestion",
             "hooks": [
                {
                   "type": "command",
