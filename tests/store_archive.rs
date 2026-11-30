@@ -17,7 +17,7 @@ use axle::domain::{ProjectId, TaskId};
 use axle::settings::SettingScope;
 use axle::store::archive::{
     ArchiveFault, ArchiveRow, ArchiveSink, ArchiveSnapshot, ArchiveSource, Decision, ImportOutcome,
-    ImportPlan, TABLES, exported_tables, table_spec,
+    ImportPlan, MergeOptions, TABLES, exported_tables, table_spec,
 };
 use axle::store::{Store, StoreError, StoreResult};
 use common::RawDb;
@@ -131,6 +131,7 @@ fn plan(outbox_seq: i64) -> ImportPlan {
     ImportPlan {
         outbox_seq,
         require_empty: true,
+        merge: None,
     }
 }
 
@@ -770,6 +771,7 @@ async fn conflict_rolls_back(
             &ImportPlan {
                 outbox_seq: 3,
                 require_empty: false,
+                merge: None,
             },
             &mut VecSource(archive.rows.clone().into_iter()),
         )
@@ -1022,7 +1024,175 @@ macro_rules! pair_matrix {
     };
 }
 
+/// The whole dataset merged into a target that already holds the same project (by key), the
+/// same machine token (by hash), the same agent, an older value of one setting, the same
+/// usage line and messages of its own: every table's rows are imported or matched, and the
+/// table counts grow by exactly what the merge reports.
+async fn merge_round_trip(
+    src: Arc<dyn Store>,
+    src_raw: RawDb,
+    dst: Arc<dyn Store>,
+    dst_raw: RawDb,
+) {
+    seed_store(&*src, &src_raw).await;
+    let archive = export(&*src).await;
+    let counts = archive.snapshot.clone().unwrap().counts;
+    let (tp, tt, ta, ts_) = (
+        "01900000-0000-7000-8000-00000000f001",
+        "01900000-0000-7000-8000-00000000f101",
+        "01900000-0000-7000-8000-00000000f201",
+        "01900000-0000-7000-8000-00000000f301",
+    );
+    for s in [
+        format!(
+            "INSERT INTO projects (id, key, display_name, created_at) VALUES ('{tp}', \
+             'github.com/acme/web', 'Web (target)', {})",
+            ts(0)
+        ),
+        format!(
+            "INSERT INTO tokens (id, label, hash, created_at) VALUES ('{tt}', 'mac (target)', \
+             'hash-0', {})",
+            ts(0)
+        ),
+        format!(
+            "INSERT INTO agents (id, project_id, host, harness, created_at) VALUES ('{ta}', \
+             '{tp}', 'mac', 'claude-code', {})",
+            ts(0)
+        ),
+        format!(
+            "INSERT INTO sessions (id, agent_id, token_id, started_at, last_heartbeat_at, \
+             last_tool_call_at) VALUES ('{ts_}', '{ta}', '{tt}', {}, {}, {})",
+            ts(0),
+            ts(0),
+            ts(0)
+        ),
+        format!(
+            "INSERT INTO messages (id, project_id, to_kind, to_id, body, importance, \
+             created_at, kind) VALUES ('01900000-0000-7000-8000-00000000f401', '{tp}', \
+             'project', '{tp}', 'target hello', 'normal', {}, 'message')",
+            ts(1)
+        ),
+        format!(
+            "INSERT INTO settings (scope, key, value, updated_at, updated_by) VALUES \
+             ('user', 'done.auto_ack_days', '2', {}, 'human')",
+            ts(1)
+        ),
+        format!(
+            "INSERT INTO usage_records (id, harness, dedupe_key, session_id, agent_id, \
+             project_id, token_id, model, input_tokens, output_tokens, cache_write_5m_tokens, \
+             cache_write_1h_tokens, cache_read_tokens, reasoning_tokens, billing, parser, \
+             occurred_at, received_at) VALUES ('01900000-0000-7000-8000-00000000f501', \
+             'claude-code', 'req-1', '{ts_}', '{ta}', '{tp}', '{tt}', 'm', 1, 1, 0, 0, 0, 0, \
+             'api', 'p/1', {}, {})",
+            ts(1),
+            ts(1)
+        ),
+        format!(
+            "INSERT INTO server_settings (id, wake_paused, headless_paused, updated_at) VALUES \
+             (1, FALSE, FALSE, {})",
+            ts(1)
+        ),
+    ] {
+        dst_raw.execute(&s).await;
+    }
+    let before = all_counts(&*dst).await;
+    let outcome = dst
+        .archive_import(
+            &ImportPlan {
+                outbox_seq: 3,
+                require_empty: true,
+                merge: Some(MergeOptions {
+                    dry_run: false,
+                    now: datetime!(2026-11-29 12:00 UTC),
+                }),
+            },
+            &mut VecSource(archive.rows.clone().into_iter()),
+        )
+        .await
+        .unwrap();
+    let ImportOutcome::Merged(report) = outcome else {
+        panic!("a merge reports as merged: {outcome:?}");
+    };
+    for (table, sent) in &counts {
+        assert_eq!(
+            report.imported[table] + report.matched[table],
+            *sent,
+            "{table}: every archive row is imported or matched"
+        );
+    }
+    let after = all_counts(&*dst).await;
+    for (table, n) in &after {
+        assert_eq!(
+            *n,
+            before[table] + report.imported[table] + report.added[table],
+            "{table}"
+        );
+    }
+    for (table, n) in [
+        ("projects", 1),
+        ("tokens", 1),
+        ("agents", 1),
+        ("settings", 1),
+        ("usage_records", 1),
+        ("usage_allocations", 2),
+        ("server_settings", 1),
+    ] {
+        assert_eq!(report.matched[table], n, "{table}: {report:?}");
+    }
+    assert_eq!(report.message_seq_offset, 1);
+    assert_eq!(report.added["setting_events"], 1);
+    // References follow the folds: the source's session runs as the target's agent under
+    // the target's token, its task sits in the target's project, the folded project points
+    // at the target's.
+    assert_eq!(
+        dst_raw
+            .count(&format!(
+                "SELECT COUNT(*) FROM sessions WHERE id = '{S1}' AND agent_id = '{ta}' AND \
+                 token_id = '{tt}'"
+            ))
+            .await,
+        1
+    );
+    assert_eq!(
+        dst_raw
+            .count(&format!(
+                "SELECT COUNT(*) FROM tasks WHERE id = '{K1}' AND project_id = '{tp}'"
+            ))
+            .await,
+        1
+    );
+    assert_eq!(
+        dst_raw
+            .count(&format!(
+                "SELECT COUNT(*) FROM projects WHERE id = '{P2}' AND merged_into = '{tp}'"
+            ))
+            .await,
+        1
+    );
+    assert_eq!(
+        dst_raw
+            .count(&format!(
+                "SELECT COUNT(*) FROM agents WHERE id = '{A2}' AND merged_into = '{ta}'"
+            ))
+            .await,
+        1
+    );
+    // The source's messages follow the target's, in their own order.
+    assert_eq!(
+        dst_raw
+            .count(&format!("SELECT seq FROM messages WHERE id = '{M1}'"))
+            .await,
+        2
+    );
+    // Search still finds them (SQLite's FTS triggers, Postgres's generated column).
+    assert_eq!(
+        dst.search_messages("ship", None, 10).await.unwrap().len(),
+        1
+    );
+}
+
 pair_matrix!(round_trips, round_trip);
+pair_matrix!(merge_round_trips, merge_round_trip);
 pair_matrix!(non_empty_targets_refused, refuses_non_empty);
 pair_matrix!(conflicts_roll_back, conflict_rolls_back);
 pair_matrix!(truncation_rolls_back, truncated_rolls_back);

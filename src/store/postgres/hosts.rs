@@ -145,6 +145,44 @@ async fn follow_local_project(
 }
 
 /// As SQLite's `ack_own_mail`.
+/// Folds agent `from` into `target` as a host rename does (the caller materialised both
+/// agents' due mail first): the old id, and ids folded into it, resolve to `target`; live
+/// state (sessions, delegations, reservations, task ownership and creation) moves; its
+/// cursor goes; mail it sent is acked for `target`. History keeps the old id. Also used by
+/// `axl move --merge` for an imported agent the target knows under another host name.
+pub(super) async fn fold_agent(
+    c: &mut PgConnection,
+    from: Uuid,
+    target: Uuid,
+    now: OffsetDateTime,
+) -> StoreResult<()> {
+    let mut own: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM agents WHERE merged_into = $1")
+        .bind(from)
+        .fetch_all(&mut *c)
+        .await?;
+    own.push(from);
+    for sql in [
+        "UPDATE agents SET merged_into = $2
+          WHERE (id = $1 OR merged_into = $1) AND id <> $2",
+        "UPDATE sessions SET agent_id = $2 WHERE agent_id = $1",
+        "UPDATE delegations SET agent_id = $2 WHERE agent_id = $1",
+        "UPDATE file_reservations SET agent_id = $2 WHERE agent_id = $1",
+        "UPDATE tasks SET owner_agent_id = $2 WHERE owner_agent_id = $1",
+        "UPDATE tasks SET created_by_agent_id = $2 WHERE created_by_agent_id = $1",
+    ] {
+        sqlx::query(sql)
+            .bind(from)
+            .bind(target)
+            .execute(&mut *c)
+            .await?;
+    }
+    sqlx::query("DELETE FROM agent_cursors WHERE agent_id = $1")
+        .bind(from)
+        .execute(&mut *c)
+        .await?;
+    ack_own_mail(c, target, &own, now).await
+}
+
 async fn ack_own_mail(
     c: &mut PgConnection,
     target: Uuid,
@@ -272,32 +310,7 @@ impl PostgresStore {
                         .await?;
                 }
             } else {
-                let mut own: Vec<Uuid> =
-                    sqlx::query_scalar("SELECT id FROM agents WHERE merged_into = $1")
-                        .bind(from)
-                        .fetch_all(&mut *tx)
-                        .await?;
-                own.push(from);
-                for sql in [
-                    "UPDATE agents SET merged_into = $2
-                      WHERE (id = $1 OR merged_into = $1) AND id <> $2",
-                    "UPDATE sessions SET agent_id = $2 WHERE agent_id = $1",
-                    "UPDATE delegations SET agent_id = $2 WHERE agent_id = $1",
-                    "UPDATE file_reservations SET agent_id = $2 WHERE agent_id = $1",
-                    "UPDATE tasks SET owner_agent_id = $2 WHERE owner_agent_id = $1",
-                    "UPDATE tasks SET created_by_agent_id = $2 WHERE created_by_agent_id = $1",
-                ] {
-                    sqlx::query(sql)
-                        .bind(from)
-                        .bind(target)
-                        .execute(&mut *tx)
-                        .await?;
-                }
-                sqlx::query("DELETE FROM agent_cursors WHERE agent_id = $1")
-                    .bind(from)
-                    .execute(&mut *tx)
-                    .await?;
-                ack_own_mail(&mut tx, target, &own, now).await?;
+                fold_agent(&mut tx, from, target, now).await?;
                 sqlx::query(
                     "UPDATE tasks SET eligible_host = $2
                       WHERE eligible_host = $1 AND status NOT IN ('done', 'cancelled')

@@ -22,6 +22,7 @@ struct Server {
     state: AppState,
     url: String,
     port: u16,
+    db_url: String,
     _db: TempPath,
 }
 
@@ -55,6 +56,7 @@ async fn server() -> Server {
         state,
         url: format!("http://127.0.0.1:{port}"),
         port,
+        db_url: url,
         _db: TempPath(path),
     }
 }
@@ -124,7 +126,266 @@ fn args(from: &str, to: &str) -> MoveArgs {
         yes: true,
         stop_source: false,
         no_browser: true,
+        merge: false,
+        dry_run: false,
     }
+}
+
+/// Answers questions in order, and records them.
+struct Script {
+    answers: std::sync::Mutex<Vec<&'static str>>,
+    asked: std::sync::Mutex<Vec<String>>,
+}
+
+impl Script {
+    fn new(answers: &[&'static str]) -> Self {
+        Self {
+            answers: std::sync::Mutex::new(answers.iter().rev().copied().collect()),
+            asked: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl Prompt for Script {
+    fn choose(&self, q: &str, _: &[&str]) -> std::io::Result<usize> {
+        panic!("no choice expected: {q}")
+    }
+    fn ask(&self, q: &str) -> std::io::Result<String> {
+        self.asked.lock().unwrap().push(q.to_string());
+        let a = self.answers.lock().unwrap().pop();
+        Ok(a.unwrap_or_else(|| panic!("unexpected question: {q}"))
+            .to_string())
+    }
+}
+
+/// A target that already holds the source's project (same key) and one of its own, plus
+/// a setting; the source has its token, the project, a task in it and a newer setting.
+async fn overlapping(src: &Server, dst: &Server) -> String {
+    let token = seed(&src.state).await;
+    let at = datetime!(2026-11-27 9:00 UTC);
+    let project = src.state.store.list_projects().await.unwrap()[0].id;
+    let raw = sqlx::SqlitePool::connect(&src.db_url).await.unwrap();
+    sqlx::query(
+        "INSERT INTO tasks (id, project_id, title, status, created_at, updated_at, \
+         request_depth, request_chain) VALUES (?, ?, 'From the source', 'open', \
+         '2026-11-27T09:00:00.000000Z', '2026-11-27T09:00:00.000000Z', 0, '[]')",
+    )
+    .bind(uuid::Uuid::now_v7().to_string())
+    .bind(project.to_string())
+    .execute(&raw)
+    .await
+    .unwrap();
+    raw.close().await;
+    dst.state
+        .store
+        .upsert_project("github.com/acme/web", "Web", at)
+        .await
+        .unwrap();
+    dst.state
+        .store
+        .upsert_project("github.com/acme/api", "Api", at)
+        .await
+        .unwrap();
+    token
+}
+
+async fn task_titles(server: &Server) -> Vec<String> {
+    let mut sink = Titles::default();
+    server.state.store.archive_export(&mut sink).await.unwrap();
+    sink.0
+}
+
+#[derive(Default)]
+struct Titles(Vec<String>);
+
+#[async_trait::async_trait]
+impl axle::store::archive::ArchiveSink for Titles {
+    async fn begin(
+        &mut self,
+        _: &axle::store::archive::ArchiveSnapshot,
+    ) -> axle::store::StoreResult<()> {
+        Ok(())
+    }
+    async fn row(
+        &mut self,
+        table: &'static str,
+        row: axle::store::archive::ArchiveRow,
+    ) -> axle::store::StoreResult<()> {
+        if table == "tasks" {
+            self.0
+                .push(row["title"].as_str().unwrap_or_default().to_string());
+        }
+        Ok(())
+    }
+}
+
+fn secrets() -> Hooks {
+    Hooks {
+        secret_for: vec![Role::Source, Role::Target],
+        approver: None,
+        stopped: AtomicBool::new(false),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn merge_dry_run_writes_nothing_then_merge_folds_the_shared_project() {
+    let (src, dst) = (server().await, server().await);
+    let token = overlapping(&src, &dst).await;
+    let home = home();
+    let hooks = secrets();
+
+    // --merge --dry-run: the preview, and nothing written (no --yes needed).
+    let mut out = Vec::new();
+    let report = {
+        let mut env = MoveEnv {
+            home: home.0.clone(),
+            interactive: false,
+            prompt: &NoPrompt,
+            out: &mut out,
+            hooks: &hooks,
+        };
+        let mut a = args(&src.url, &dst.url);
+        a.yes = false;
+        a.merge = true;
+        a.dry_run = true;
+        run_move(&mut env, a).await.unwrap()
+    };
+    let text = String::from_utf8(out).unwrap();
+    assert!(report.dry_run && report.merged);
+    assert_eq!(report.matched["projects"], 1);
+    assert_eq!(report.imported["tasks"], 1);
+    assert!(
+        text.contains("Merge preview, nothing was written"),
+        "{text}"
+    );
+    assert!(
+        text.contains("project github.com/acme/web → existing"),
+        "{text}"
+    );
+    assert!(text.contains("already on the target: 1 projects"), "{text}");
+    assert!(text.contains("neither server changed"), "{text}");
+    assert!(task_titles(&dst).await.is_empty());
+    assert_eq!(dst.state.store.list_projects().await.unwrap().len(), 2);
+    assert!(
+        load_config(&AxlDir::new(&home.0))
+            .unwrap()
+            .server_url
+            .is_none()
+    );
+
+    // --merge --yes: merged, the shared project folded, the token works on the target.
+    let mut out = Vec::new();
+    let report = {
+        let mut env = MoveEnv {
+            home: home.0.clone(),
+            interactive: false,
+            prompt: &NoPrompt,
+            out: &mut out,
+            hooks: &hooks,
+        };
+        let mut a = args(&src.url, &dst.url);
+        a.merge = true;
+        run_move(&mut env, a).await.unwrap()
+    };
+    let text = String::from_utf8(out).unwrap();
+    assert!(report.merged && !report.dry_run);
+    assert_eq!(report.matched["projects"], 1);
+    assert_eq!(report.imported["tokens"], 1);
+    assert!(text.contains("Merged:"), "{text}");
+    assert!(text.contains("matched 1 already on the target"), "{text}");
+    assert_eq!(dst.state.store.list_projects().await.unwrap().len(), 2);
+    assert_eq!(task_titles(&dst).await, vec!["From the source".to_string()]);
+    assert_eq!(report.repoint.as_deref(), Some(dst.url.as_str()));
+    let who = axle::client::Api::new(&dst.url).whoami(&token).await;
+    assert!(who.is_ok(), "{who:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_non_empty_target_suggests_merge_and_interactive_mode_offers_it() {
+    let (src, dst) = (server().await, server().await);
+    overlapping(&src, &dst).await;
+    let home = home();
+    let hooks = secrets();
+
+    // Scripted: refused, naming --merge.
+    let mut out = Vec::new();
+    let err = {
+        let mut env = MoveEnv {
+            home: home.0.clone(),
+            interactive: false,
+            prompt: &NoPrompt,
+            out: &mut out,
+            hooks: &hooks,
+        };
+        run_move(&mut env, args(&src.url, &dst.url))
+            .await
+            .unwrap_err()
+    };
+    let msg = err.to_string();
+    assert!(msg.contains("--merge"), "{msg}");
+    assert!(msg.contains("--merge --dry-run"), "{msg}");
+
+    // --dry-run alone is a usage error.
+    let mut out = Vec::new();
+    let err = {
+        let mut env = MoveEnv {
+            home: home.0.clone(),
+            interactive: false,
+            prompt: &NoPrompt,
+            out: &mut out,
+            hooks: &hooks,
+        };
+        let mut a = args(&src.url, &dst.url);
+        a.dry_run = true;
+        run_move(&mut env, a).await.unwrap_err()
+    };
+    assert!(err.to_string().contains("--merge --dry-run"), "{err}");
+
+    // Interactive: the preview, then "merge?" (no), so nothing is written.
+    let script = Script::new(&["n"]);
+    let mut out = Vec::new();
+    let err = {
+        let mut env = MoveEnv {
+            home: home.0.clone(),
+            interactive: true,
+            prompt: &script,
+            out: &mut out,
+            hooks: &hooks,
+        };
+        let mut a = args(&src.url, &dst.url);
+        a.yes = false;
+        run_move(&mut env, a).await.unwrap_err()
+    };
+    assert!(err.to_string().contains("nothing was moved"), "{err}");
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("already holds 2 projects"), "{text}");
+    assert!(
+        text.contains("Merge preview, nothing was written"),
+        "{text}"
+    );
+    assert!(task_titles(&dst).await.is_empty());
+
+    // Interactive: yes to the merge, no to repointing.
+    let script = Script::new(&["y", "n"]);
+    let mut out = Vec::new();
+    let report = {
+        let mut env = MoveEnv {
+            home: home.0.clone(),
+            interactive: true,
+            prompt: &script,
+            out: &mut out,
+            hooks: &hooks,
+        };
+        let mut a = args(&src.url, &dst.url);
+        a.yes = false;
+        run_move(&mut env, a).await.unwrap()
+    };
+    let asked = script.asked.lock().unwrap().clone();
+    assert!(asked[0].starts_with("Merge all of it into"), "{asked:?}");
+    assert!(report.merged);
+    assert_eq!(report.repoint, None);
+    assert_eq!(task_titles(&dst).await, vec!["From the source".to_string()]);
+    assert_eq!(dst.state.store.list_projects().await.unwrap().len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

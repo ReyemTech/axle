@@ -301,6 +301,7 @@ remembered for later installs).
 ```sh
 axl move
 axl move --from local|URL --to URL|local --yes [--stop-source] [--no-browser]
+axl move --from local|URL --to URL|local --merge [--dry-run] [--yes]
 ```
 
 `axl move` copies every record from one Axle server to another: this machine's local
@@ -319,10 +320,11 @@ To:
 What it does, in order:
 
 1. **Checks both servers.** Both must answer, run the same Axle version with the same
-   migrations, and accept you as their owner. The target must be empty: no projects,
-   agents, sessions, tasks, messages, settings or any other record. Tokens are the one
-   exception (a fresh local service already holds this machine's own token). With
-   `--to local` and no local service running, it installs and starts one.
+   migrations, and accept you as their owner. The target must be empty (no projects,
+   agents, sessions, tasks, messages, settings or any other record; tokens are the one
+   exception, as a fresh local service already holds this machine's own token), unless
+   you merge into it (see [Merging into a server that has data](#merging-into-a-server-that-has-data)).
+   With `--to local` and no local service running, it installs and starts one.
 2. **Copies everything.** The source's export streams straight into the target's import,
    which runs in one transaction: either every record arrives with its id, timestamps and
    history, or nothing does. A record that clashes with one already on the target stops the
@@ -374,6 +376,50 @@ them on the new server).
 | `--yes` | Ask nothing: move, then point this machine at the target. Without a terminal it is required. |
 | `--stop-source` | With `--from local`, stop the local service afterwards. `--yes` alone leaves it running. |
 | `--no-browser` | Print the approval URL instead of opening it. |
+| `--merge` | Merge into a target that already holds data (below). Without a terminal, add `--yes`. |
+| `--dry-run` | With `--merge`: show what the merge would do and write nothing, on either server. Needs no `--yes`. |
+
+### Merging into a server that has data
+
+A target that already holds records is refused unless you merge:
+`axl move … --merge`. In a terminal, `axl move` offers the merge itself when it finds the
+target is not empty. Either way it first runs the merge as a **dry run** (the real import,
+rolled back) and shows what it would do, then asks `Merge all of it into URL? [y/N]`.
+`--merge --dry-run` stops after the preview; `--merge --yes` merges without asking.
+
+```text
+Merge preview, nothing was written:
+  project github.com/acme/web → existing 0193…
+  agent mac/claude-code in github.com/acme/web → existing 0193…
+  token "mac" → existing 0193…
+  setting user done.auto_ack_days: the source's newer value 7 replaces the target's 3
+  the source's messages are numbered after the target's (seq + 12), its setting history too (seq + 3)
+  new: 2 projects, 4 agents, 30 tasks, …
+  already on the target: 1 projects, 1 agents, 97 usage_records, …
+```
+
+What a merge does:
+
+- **The same thing on both sides is matched, not copied.** A project matches by its key
+  (or a key the target knows as an alias, or the same local folder), a token by its hash, an
+  agent by its project, host and harness, a usage record by its harness and request id. The
+  target's row stays; every source record that pointed at the source's row now points at
+  the target's. Everything else (tasks, events, messages, usage, delegations, reservations)
+  is added with its own id.
+- **Messages and the settings history are renumbered** after the target's, in their own
+  order. Each agent's read position moves with them; for an agent on both servers the one
+  further on wins.
+- **Settings: the newer value wins.** When both servers set the same setting, the value
+  changed last stays, and the merge adds an entry to the setting's history saying what it
+  replaced or kept. Per-project wake and delivery settings and the server switches are
+  compared the same way (newest wins, no history).
+- **Kept from the target:** a machine's name alias, a release record, and a PR link the
+  target already tracks (the source's task arrives without that link).
+- **All or nothing**, in one transaction, verified table by table like a plain move. A
+  record that matches nothing but clashes with one on the target (the target already holds
+  a copy of it, say from an earlier move of the same source) stops the whole merge.
+
+An older target that cannot merge is refused before anything is sent; upgrade it first.
 
 ## Server and tokens
 

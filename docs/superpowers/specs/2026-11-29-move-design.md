@@ -238,7 +238,9 @@ sessions and CSRF state (all in memory or configuration).
 
 1. **Owner auth** is the admin secret or a new in-memory owner grant approved at
    `/ui/move-grant` (above). Agent tokens are refused with 403.
-2. **"Empty"** means no rows in any exported table except `tokens` (above).
+2. **"Empty"** means no rows in any exported table except `tokens` (above). `axl move
+   --merge` later lifts this for a target that holds data, matching rows on their natural
+   keys: [`2026-11-29-move-merge-design.md`](2026-11-29-move-merge-design.md).
 3. **Conflicts abort.** Import uses plain INSERTs; any key or unique conflict (uuid, natural
    key, token hash) aborts and rolls back the whole transaction with an error naming the
    table and key. Nothing is ever skipped or overwritten. Tested by seeding a conflicting

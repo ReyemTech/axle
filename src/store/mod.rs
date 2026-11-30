@@ -974,7 +974,9 @@ pub trait Store: Send + Sync {
     /// Inserts every row `source` yields in one transaction with plain INSERTs, keeping ids,
     /// timestamps and seqs, then moves the identity and outbox counters past them. Any key
     /// conflict or bad row aborts the whole import (`StoreError::Archive`); a target holding
-    /// rows is refused first when `plan.require_empty`.
+    /// rows is refused first when `plan.require_empty`. With `plan.merge` the target may hold
+    /// rows: each archive row is matched on its natural key and remapped, seqs are shifted,
+    /// and a dry run rolls back (`archive::merge`).
     async fn archive_import(
         &self,
         plan: &archive::ImportPlan,
