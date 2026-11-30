@@ -144,11 +144,21 @@ same name, guarded by no live agent of the old name in any of its projects. If t
 it keeps the old name. A host rename (`rename_host`) still retargets every task at once, as
 before.
 
-**A destination is always a live agent of its name** (review round 3 on #55). When the agent
-a token's alias names (`(project, macbook, harness)`) is a tombstone another machine's
-rename left (folded into `desktop`), the merge revives it (`rename_agent` with `revive`)
-instead of following it to that machine's survivor; `rename_host` keeps following such a
-fold, as before.
+**A destination is always a live agent of its name** (review rounds 3 and 4 on #55). When the
+agent a token's alias names (`(project, macbook, harness)`) is a tombstone another machine's
+rename left (folded into `desktop`), the merge neither follows it to that machine's survivor
+nor revives it (which would hand that machine's history to another one). It frees the slot:
+the tombstone keeps its id, history and fold but moves to a retired name,
+`macbook~retired-<first 8 hex of its id>`, so that machine's old id still resolves to
+`desktop`; then a fresh live agent takes the name (`rename_agent` with `free_slot`). The
+retired name never surfaces as a live choice: `~` is outside the host-name alphabet, so no
+bridge can send it and no one can pick it; agent lists show only live agents; and the
+Machines page skips folded names. `rename_host` keeps following such a fold, as before.
+
+**Harness** (review round 4 on #55). Each move records the moved agent's harness, and a task
+that asks for a harness (`eligible_harness`) only counts destinations of agents of that
+harness; the live-agent guard counts only agents of that harness too. Two `mac` machines with
+different harnesses, moved apart, leave a Codex-only task on the Codex machine's new name.
 
 Every move is in the dry run, which is the same import rolled back. Row changes a move makes
 (an agent created, cursors dropped, receipts materialised) are measured per table and

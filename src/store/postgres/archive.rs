@@ -13,8 +13,8 @@ use time::OffsetDateTime;
 use super::PostgresStore;
 use crate::store::archive::{
     AgentMove, ArchiveFault, ArchiveRow, ArchiveSchema, ArchiveSink, ArchiveSnapshot,
-    ArchiveSource, Col, Deferred, Exported, ImportOutcome, ImportPlan, MergeDb, Merger, Step,
-    adjust_on_import, blocking_rows, check_order, count_delta, exported_tables, field_bool,
+    ArchiveSource, Col, Deferred, Exported, HostTask, ImportOutcome, ImportPlan, MergeDb, Merger,
+    Step, adjust_on_import, blocking_rows, check_order, count_delta, exported_tables, field_bool,
     field_f64, field_i64, field_json, field_str, field_ts, field_uuid, insert_fault, is_null,
     json_value, replace_values, setting_events_spec, ts_text, verify_counts,
 };
@@ -278,7 +278,7 @@ impl MergeDb for MergeConn<'_> {
                 tokens: &tokens,
                 shared: a.shared,
                 retarget: false,
-                revive: true,
+                free_slot: true,
             },
             now,
         )
@@ -287,15 +287,14 @@ impl MergeDb for MergeConn<'_> {
         Ok((into.to_string(), count_delta(&before, &after)))
     }
 
-    async fn tasks_asking_for(&mut self, host: &str) -> StoreResult<Vec<(String, Vec<String>)>> {
+    async fn tasks_asking_for(&mut self, host: &str) -> StoreResult<Vec<HostTask>> {
         let tasks = super::hosts::tasks_asking_for(&mut *self.0, host).await?;
         Ok(tasks
             .into_iter()
-            .map(|(t, ps)| {
-                (
-                    t.to_string(),
-                    ps.iter().map(uuid::Uuid::to_string).collect(),
-                )
+            .map(|(id, harness, projects)| HostTask {
+                id: id.to_string(),
+                harness,
+                projects: projects.iter().map(uuid::Uuid::to_string).collect(),
             })
             .collect())
     }

@@ -58,7 +58,7 @@ async fn rename_target(
     project: Option<Uuid>,
     to: &str,
     harness: &str,
-    revive: bool,
+    free_slot: bool,
     now: OffsetDateTime,
 ) -> StoreResult<Uuid> {
     let row = sqlx::query(
@@ -71,7 +71,37 @@ async fn rename_target(
     .bind(harness)
     .fetch_optional(&mut *c)
     .await?;
-    let Some(row) = row else {
+    if let Some(row) = row {
+        let id: Uuid = row.try_get("id")?;
+        let merged: Option<Uuid> = row.try_get("merged_into")?;
+        match merged {
+            None => return Ok(id),
+            Some(m) if m == from => {
+                sqlx::query("UPDATE agents SET merged_into = NULL WHERE id = $1")
+                    .bind(id)
+                    .execute(&mut *c)
+                    .await?;
+                if project.is_some() {
+                    sqlx::query(CURSOR)
+                        .bind(id)
+                        .bind(project)
+                        .bind(now)
+                        .execute(&mut *c)
+                        .await?;
+                }
+                return Ok(id);
+            }
+            Some(_) if free_slot => {
+                sqlx::query("UPDATE agents SET host = $2 WHERE id = $1")
+                    .bind(id)
+                    .bind(retired_host(to, &id.to_string()))
+                    .execute(&mut *c)
+                    .await?;
+            }
+            Some(m) => return Ok(m),
+        }
+    }
+    {
         let id = AgentId::new().as_uuid();
         sqlx::query(
             "INSERT INTO agents (id, project_id, host, harness, created_at)
@@ -92,29 +122,14 @@ async fn rename_target(
                 .execute(&mut *c)
                 .await?;
         }
-        return Ok(id);
-    };
-    let id: Uuid = row.try_get("id")?;
-    let merged: Option<Uuid> = row.try_get("merged_into")?;
-    match merged {
-        None => Ok(id),
-        Some(m) if m == from || revive => {
-            sqlx::query("UPDATE agents SET merged_into = NULL WHERE id = $1")
-                .bind(id)
-                .execute(&mut *c)
-                .await?;
-            if project.is_some() {
-                sqlx::query(CURSOR)
-                    .bind(id)
-                    .bind(project)
-                    .bind(now)
-                    .execute(&mut *c)
-                    .await?;
-            }
-            Ok(id)
-        }
-        Some(m) => Ok(m),
+        Ok(id)
     }
+}
+
+/// As SQLite's `retired_host`.
+fn retired_host(host: &str, id: &str) -> String {
+    let short: String = id.chars().filter(|c| *c != '-').take(8).collect();
+    format!("{host}~retired-{short}")
 }
 
 /// As SQLite's `follow_local_project`.
@@ -159,11 +174,11 @@ pub(super) struct RenameAgent<'a> {
     /// Another machine's live sessions also use this agent: only `tokens`' sessions move.
     pub shared: bool,
     /// After a fold, retarget host eligibility everywhere (`rename_host`). `false` leaves it
-    /// to the caller (`axl move --merge` settles it per project).
+    /// to the caller (`axl move --merge` settles it per task).
     pub retarget: bool,
-    /// Revive the agent named `to` even when another agent's fold retired it (see
-    /// `rename_target`); `rename_host` follows such a fold instead.
-    pub revive: bool,
+    /// When another machine's fold retired the agent named `to`, move that row to a retired
+    /// name and create a live one (see `rename_target`); `rename_host` follows the fold.
+    pub free_slot: bool,
 }
 
 /// Which open tasks [`retarget_eligible_host`] retargets (as SQLite's).
@@ -177,9 +192,9 @@ pub(super) enum EligibleScope {
 pub(super) async fn tasks_asking_for(
     c: &mut PgConnection,
     host: &str,
-) -> StoreResult<Vec<(Uuid, Vec<Uuid>)>> {
-    let rows: Vec<(Uuid, Uuid, Option<Uuid>)> = sqlx::query_as(
-        "SELECT t.id, t.project_id, p.project_id
+) -> StoreResult<Vec<(Uuid, Option<String>, Vec<Uuid>)>> {
+    let rows: Vec<(Uuid, Option<String>, Uuid, Option<Uuid>)> = sqlx::query_as(
+        "SELECT t.id, t.eligible_harness, t.project_id, p.project_id
            FROM tasks t LEFT JOIN task_projects p ON p.task_id = t.id
           WHERE t.eligible_host = $1 AND t.status NOT IN ('done', 'cancelled')
           ORDER BY t.id, p.project_id",
@@ -187,12 +202,12 @@ pub(super) async fn tasks_asking_for(
     .bind(host)
     .fetch_all(&mut *c)
     .await?;
-    let mut out: Vec<(Uuid, Vec<Uuid>)> = Vec::new();
-    for (task, home, also) in rows {
-        if out.last().is_none_or(|(t, _)| *t != task) {
-            out.push((task, vec![home]));
+    let mut out: Vec<(Uuid, Option<String>, Vec<Uuid>)> = Vec::new();
+    for (task, harness, home, also) in rows {
+        if out.last().is_none_or(|(t, _, _)| *t != task) {
+            out.push((task, harness, vec![home]));
         }
-        if let (Some(p), Some((_, projects))) = (also, out.last_mut())
+        if let (Some(p), Some((_, _, projects))) = (also, out.last_mut())
             && !projects.contains(&p)
         {
             projects.push(p);
@@ -212,7 +227,7 @@ pub(super) async fn rename_agent(
     a: RenameAgent<'_>,
     now: OffsetDateTime,
 ) -> StoreResult<Uuid> {
-    let target = rename_target(c, a.from, a.project, a.to, a.harness, a.revive, now).await?;
+    let target = rename_target(c, a.from, a.project, a.to, a.harness, a.free_slot, now).await?;
     materialize_for(c, Some(a.from)).await?;
     materialize_for(c, Some(target)).await?;
     if a.shared {
@@ -287,6 +302,8 @@ pub(super) async fn retarget_eligible_host(
                     AND id = $3
                     AND NOT EXISTS (SELECT 1 FROM agents g
                                      WHERE g.host = $1 AND g.merged_into IS NULL
+                                       AND (tasks.eligible_harness IS NULL
+                                            OR g.harness = tasks.eligible_harness)
                                        AND (g.project_id = tasks.project_id
                                             OR g.project_id IN (SELECT p.project_id
                                                                   FROM task_projects p
@@ -449,7 +466,7 @@ impl PostgresStore {
                     tokens: &family,
                     shared,
                     retarget: true,
-                    revive: false,
+                    free_slot: false,
                 },
                 now,
             )

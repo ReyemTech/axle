@@ -68,16 +68,18 @@ async fn machine_family(c: &mut SqliteConnection, token: TokenId) -> StoreResult
 
 /// The agent `(project, to, harness)` should fold into, creating it when there is none.
 /// A row folded into `from` (renaming back to an earlier name) is revived; a row folded
-/// elsewhere resolves to the agent it was folded into, unless `revive`: then it is revived
-/// too, so the agent named `to` is live (`axl move --merge`: the destination a token's alias
-/// names must be a live agent of that name, not another machine's survivor).
+/// elsewhere resolves to the agent it was folded into, unless `free_slot`: then that row,
+/// another machine's retired agent, keeps its id, history and fold but moves out of the way
+/// to a retired name (`retired_host`), and a new live agent named `to` is created
+/// (`axl move --merge`: the destination a token's alias names must be a live agent of that
+/// name, and the other machine's old id must keep resolving to its own survivor).
 async fn rename_target(
     c: &mut SqliteConnection,
     from: &str,
     project: Option<&str>,
     to: &str,
     harness: &str,
-    revive: bool,
+    free_slot: bool,
     now: OffsetDateTime,
 ) -> StoreResult<String> {
     let row = sqlx::query(
@@ -91,7 +93,39 @@ async fn rename_target(
     let cursor = "INSERT INTO agent_cursors (agent_id, project_id, acked_seq, updated_at)
                   VALUES (?1, ?2, (SELECT COALESCE(MAX(seq), 0) FROM messages), ?3)
                   ON CONFLICT DO NOTHING";
-    let Some(row) = row else {
+    if let Some(row) = row {
+        let id: String = row.try_get("id")?;
+        let merged: Option<String> = row.try_get("merged_into")?;
+        match merged {
+            None => return Ok(id),
+            Some(m) if m == from => {
+                // Renaming back: the old row comes back to life (its folded id was `from`'s
+                // survivor), starting after the newest message like a new agent.
+                sqlx::query("UPDATE agents SET merged_into = NULL WHERE id = ?")
+                    .bind(&id)
+                    .execute(&mut *c)
+                    .await?;
+                if project.is_some() {
+                    sqlx::query(cursor)
+                        .bind(&id)
+                        .bind(project)
+                        .bind(ts::enc(now))
+                        .execute(&mut *c)
+                        .await?;
+                }
+                return Ok(id);
+            }
+            Some(_) if free_slot => {
+                sqlx::query("UPDATE agents SET host = ?2 WHERE id = ?1")
+                    .bind(&id)
+                    .bind(retired_host(to, &id))
+                    .execute(&mut *c)
+                    .await?;
+            }
+            Some(m) => return Ok(m),
+        }
+    }
+    {
         let id = AgentId::new().to_string();
         sqlx::query(
             "INSERT INTO agents (id, project_id, host, harness, created_at)
@@ -112,31 +146,17 @@ async fn rename_target(
                 .execute(&mut *c)
                 .await?;
         }
-        return Ok(id);
-    };
-    let id: String = row.try_get("id")?;
-    let merged: Option<String> = row.try_get("merged_into")?;
-    match merged {
-        None => Ok(id),
-        Some(m) if m == from || revive => {
-            // Renaming back: the old row comes back to life (its folded id was `from`'s
-            // survivor), starting after the newest message like a new agent.
-            sqlx::query("UPDATE agents SET merged_into = NULL WHERE id = ?")
-                .bind(&id)
-                .execute(&mut *c)
-                .await?;
-            if project.is_some() {
-                sqlx::query(cursor)
-                    .bind(&id)
-                    .bind(project)
-                    .bind(ts::enc(now))
-                    .execute(&mut *c)
-                    .await?;
-            }
-            Ok(id)
-        }
-        Some(m) => Ok(m),
+        Ok(id)
     }
+}
+
+/// The name a retired agent moves to when its slot is freed (`rename_target` with
+/// `free_slot`): unique per row, and never a name a machine can send or be given (`~` is
+/// outside the host-name alphabet), so neither identity resolution nor the Machines page
+/// offers it.
+fn retired_host(host: &str, id: &str) -> String {
+    let short: String = id.chars().filter(|c| *c != '-').take(8).collect();
+    format!("{host}~retired-{short}")
 }
 
 /// One agent of a machine being renamed (see [`rename_agent`]).
@@ -154,11 +174,11 @@ pub(super) struct RenameAgent<'a> {
     pub shared: bool,
     /// After a fold, retarget host eligibility everywhere (`rename_host`: one new name for
     /// the machine in every project). `false` leaves it to the caller (`axl move --merge`
-    /// settles it per project, once every move is done).
+    /// settles it per task, once every move is done).
     pub retarget: bool,
-    /// Revive the agent named `to` even when another agent's fold retired it (see
-    /// `rename_target`); `rename_host` follows such a fold instead.
-    pub revive: bool,
+    /// When another machine's fold retired the agent named `to`, move that row to a retired
+    /// name and create a live one (see `rename_target`); `rename_host` follows the fold.
+    pub free_slot: bool,
 }
 
 /// Which open tasks [`retarget_eligible_host`] retargets.
@@ -176,9 +196,9 @@ pub(super) enum EligibleScope<'a> {
 pub(super) async fn tasks_asking_for(
     c: &mut SqliteConnection,
     host: &str,
-) -> StoreResult<Vec<(String, Vec<String>)>> {
-    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT t.id, t.project_id, p.project_id
+) -> StoreResult<Vec<(String, Option<String>, Vec<String>)>> {
+    let rows: Vec<(String, Option<String>, String, Option<String>)> = sqlx::query_as(
+        "SELECT t.id, t.eligible_harness, t.project_id, p.project_id
            FROM tasks t LEFT JOIN task_projects p ON p.task_id = t.id
           WHERE t.eligible_host = ? AND t.status NOT IN ('done', 'cancelled')
           ORDER BY t.id, p.project_id",
@@ -186,12 +206,12 @@ pub(super) async fn tasks_asking_for(
     .bind(host)
     .fetch_all(&mut *c)
     .await?;
-    let mut out: Vec<(String, Vec<String>)> = Vec::new();
-    for (task, home, also) in rows {
-        if out.last().is_none_or(|(t, _)| *t != task) {
-            out.push((task.clone(), vec![home]));
+    let mut out: Vec<(String, Option<String>, Vec<String>)> = Vec::new();
+    for (task, harness, home, also) in rows {
+        if out.last().is_none_or(|(t, _, _)| *t != task) {
+            out.push((task.clone(), harness, vec![home]));
         }
-        if let (Some(p), Some((_, projects))) = (also, out.last_mut())
+        if let (Some(p), Some((_, _, projects))) = (also, out.last_mut())
             && !projects.contains(&p)
         {
             projects.push(p);
@@ -211,7 +231,7 @@ pub(super) async fn rename_agent(
     a: RenameAgent<'_>,
     now: OffsetDateTime,
 ) -> StoreResult<String> {
-    let target = rename_target(c, a.from, a.project, a.to, a.harness, a.revive, now).await?;
+    let target = rename_target(c, a.from, a.project, a.to, a.harness, a.free_slot, now).await?;
     // Due mail becomes receipts while each agent is still a separate recipient (see
     // `merge_project`): the fold moves cursors and ownership.
     materialize_for(c, Some(a.from)).await?;
@@ -289,14 +309,17 @@ pub(super) async fn retarget_eligible_host(
             .await?;
         }
         EligibleScope::Task(task) => {
-            // Only agents that could claim the task count: its project's, or a project it
-            // also runs in (the claim's own eligibility rule).
+            // Only agents that could claim the task count (the claim's own eligibility rule):
+            // of its project or a project it also runs in, and of its harness when it asks
+            // for one.
             sqlx::query(
                 "UPDATE tasks SET eligible_host = ?2
                   WHERE eligible_host = ?1 AND status NOT IN ('done', 'cancelled')
                     AND id = ?3
                     AND NOT EXISTS (SELECT 1 FROM agents g
                                      WHERE g.host = ?1 AND g.merged_into IS NULL
+                                       AND (tasks.eligible_harness IS NULL
+                                            OR g.harness = tasks.eligible_harness)
                                        AND (g.project_id = tasks.project_id
                                             OR g.project_id IN (SELECT p.project_id
                                                                   FROM task_projects p
@@ -454,7 +477,7 @@ impl SqliteStore {
                     tokens: &fam,
                     shared,
                     retarget: true,
-                    revive: false,
+                    free_slot: false,
                 },
                 now,
             )

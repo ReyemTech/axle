@@ -1557,6 +1557,18 @@ async fn resolve_as(
     key: &str,
     session: axle::domain::SessionId,
 ) -> Result<axle::service::identity::Resolved, axle::service::identity::IdentityError> {
+    resolve_harness(dst, token, host, "claude-code", key, session).await
+}
+
+/// As [`resolve_as`], for a bridge of `harness`.
+async fn resolve_harness(
+    dst: &dyn Store,
+    token: &str,
+    host: &str,
+    harness: &str,
+    key: &str,
+    session: axle::domain::SessionId,
+) -> Result<axle::service::identity::Resolved, axle::service::identity::IdentityError> {
     use axle::service::identity::{IdentityInput, IdentityService};
     let clock = axle::clock::TestClock::new(NOW);
     IdentityService::resolve(
@@ -1566,7 +1578,7 @@ async fn resolve_as(
             project_key: Some(key.to_string()),
             folder: None,
             host: host.into(),
-            harness: "claude-code".into(),
+            harness: harness.into(),
             session,
             token: axle::domain::TokenId::from(uuid::Uuid::parse_str(token).unwrap()),
         },
@@ -1952,9 +1964,28 @@ async fn claim_as(
     key: &str,
     task: &str,
 ) -> axle::store::ClaimAttempt {
-    let me = resolve_as(dst, token, host, key, axle::domain::SessionId::new())
-        .await
-        .unwrap_or_else(|e| panic!("{host} in {key}: {e}"));
+    claim_harness(dst, token, host, "claude-code", key, task).await
+}
+
+/// As [`claim_as`], for a bridge of `harness`.
+async fn claim_harness(
+    dst: &dyn Store,
+    token: &str,
+    host: &str,
+    harness: &str,
+    key: &str,
+    task: &str,
+) -> axle::store::ClaimAttempt {
+    let me = resolve_harness(
+        dst,
+        token,
+        host,
+        harness,
+        key,
+        axle::domain::SessionId::new(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{host}/{harness} in {key}: {e}"));
     dst.claim_task(
         axle::domain::TaskId::from(uuid::Uuid::parse_str(task).unwrap()),
         &axle::store::ClaimRequest {
@@ -2029,10 +2060,11 @@ store_matrix_raw!(
 
 // On the target, machine B already renamed `macbook → desktop` (its `macbook` agent is a
 // tombstone folded into `desktop`). The source renamed machine A `mac → macbook`. A must end
-// on a live agent named `macbook` (the tombstone revived), not on B's `desktop`, and A's task
-// that asked for `mac` asks for `macbook` and is A's to claim.
+// on a live agent named `macbook`, not on B's `desktop`: B's tombstone moves to a retired name
+// that keeps its id, history and fold (B's old id still resolves to `desktop`), and a fresh
+// agent takes the name. A's task that asked for `mac` asks for `macbook` and is A's to claim.
 store_matrix_raw!(
-    a_destination_retired_by_another_machine_is_revived,
+    a_destination_retired_by_another_machine_gets_a_fresh_agent,
     |dst: Arc<dyn Store>, raw: RawDb| async move {
         let tb = "01900000-0000-7000-8000-000000002202";
         let (agent_b, session_b) = (
@@ -2075,6 +2107,37 @@ store_matrix_raw!(
         assert_eq!(s(&a_row, "host"), Some("macbook"), "{a_row:?}");
         assert_eq!(a_row["merged_into"], Value::Null, "{a_row:?}");
         assert_ne!(a_agent, desktop);
+        assert_ne!(a_agent, agent_b, "a fresh agent, not B's old one revived");
+        // B's old agent keeps its id and its fold: it still resolves to desktop, under a
+        // retired name nobody can send, and no list offers it as a live agent.
+        let old_b = row(&*dst, "agents", "id", agent_b).await;
+        assert_eq!(
+            s(&old_b, "merged_into"),
+            Some(desktop.as_str()),
+            "{old_b:?}"
+        );
+        let retired = s(&old_b, "host").unwrap();
+        assert!(retired.starts_with("macbook~retired-"), "{old_b:?}");
+        let live: Vec<String> = dst
+            .list_agents(100)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|a| a.host)
+            .collect();
+        assert!(!live.iter().any(|h| h.contains("~retired-")), "{live:?}");
+        assert!(
+            resolve_as(
+                &*dst,
+                tb,
+                retired,
+                "github.com/acme/web",
+                axle::domain::SessionId::new()
+            )
+            .await
+            .is_err(),
+            "the retired name is not a host a bridge can send"
+        );
         assert_eq!(
             s(&row(&*dst, "sessions", "id", session_b).await, "agent_id"),
             Some(desktop.as_str()),
@@ -2160,6 +2223,61 @@ store_matrix_raw!(
             "web and api disagree: the old name stays"
         );
         let a = claim_as(&*dst, TTK, "mac", "github.com/acme/api", SK).await;
+        assert!(a.claimed.is_some(), "{a:?}");
+    }
+);
+
+// Two machines named `mac` in one project, with different harnesses: A runs Codex and moves
+// to `macbook`, B runs Claude Code and moves to `desktop`. A task restricted to Codex can only
+// be A's, so it asks for `macbook` and A claims it there; a task any harness may take sees
+// both destinations and keeps `mac`.
+store_matrix_raw!(
+    host_eligibility_counts_only_destinations_of_the_tasks_harness,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        let tb = "01900000-0000-7000-8000-000000002202";
+        let (agent_b, session_b) = (
+            "01900000-0000-7000-8000-000000002103",
+            "01900000-0000-7000-8000-000000002302",
+        );
+        seed(
+            &raw,
+            &[
+                project(TP, "github.com/acme/web", 0),
+                token(TTK, "A", "hash-a"),
+                token(tb, "B", "hash-b"),
+                agent(TA, Some(TP), "mac", "codex"),
+                agent(agent_b, Some(TP), "mac", "claude-code"),
+                session(TS, TA, TTK),
+                session(session_b, agent_b, tb),
+                task(SK, TP, "[]"),
+                task(SK2, TP, "[]"),
+                format!(
+                    "UPDATE tasks SET eligible_host = 'mac', eligible_harness = 'codex' \
+                     WHERE id = '{SK}'"
+                ),
+                format!("UPDATE tasks SET eligible_host = 'mac' WHERE id = '{SK2}'"),
+            ],
+        )
+        .await;
+        let archive = archive_of(&[
+            token(STK, "A", "hash-a"),
+            token(STK2, "B", "hash-b"),
+            host_alias(STK, "mac", "macbook"),
+            host_alias(STK2, "mac", "desktop"),
+        ])
+        .await;
+        merge(&*dst, &archive).await;
+        assert_eq!(
+            s(&row(&*dst, "tasks", "id", SK).await, "eligible_host"),
+            Some("macbook"),
+            "only the Codex machine could take it"
+        );
+        assert_eq!(
+            s(&row(&*dst, "tasks", "id", SK2).await, "eligible_host"),
+            Some("mac"),
+            "either machine could take it, and they moved apart"
+        );
+        let a = claim_harness(&*dst, TTK, "mac", "codex", "github.com/acme/web", SK).await;
         assert!(a.claimed.is_some(), "{a:?}");
     }
 );
