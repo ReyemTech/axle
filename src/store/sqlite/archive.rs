@@ -228,6 +228,15 @@ impl MergeDb for MergeConn<'_> {
             .collect())
     }
 
+    async fn relink_aliases(
+        &mut self,
+        token: &str,
+        from: &str,
+        to: &str,
+    ) -> StoreResult<Vec<String>> {
+        super::hosts::relink_aliases(&mut *self.0, token, from, to).await
+    }
+
     async fn retarget_task_host(&mut self, task: &str, from: &str, to: &str) -> StoreResult<()> {
         let scope = super::hosts::EligibleScope::Task(task);
         super::hosts::retarget_eligible_host(&mut *self.0, from, to, scope).await

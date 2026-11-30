@@ -434,6 +434,7 @@ Merge preview, nothing was written:
   token "mac" → existing 0193…
   agent mac/claude-code in github.com/acme/web target agent mac → macbook (alias from source): its sessions and claims move to 0193…
   agent mac/claude-code in github.com/acme/api split: the sessions of 1 of its 2 tokens → macbook (0193…), as their alias names this machine
+  host alias mac: now leads to desktop (it led to macbook, which moved), for token 0193…
   setting user done.auto_ack_days: the source's newer value 7 replaces the target's 3
   the source's messages are numbered after the target's (seq + 12), its setting history too (seq + 3)
   new: 2 projects, 4 agents, 30 tasks, …
@@ -456,7 +457,9 @@ What a merge does:
   the new one, as a rename on the target would; and an agent whose sessions come from two
   machines that now disagree on its name is split, each machine's sessions following its own
   name. Open tasks that asked for the old name ask for the new one once no agent is left
-  under it. The preview lists every such move.
+  under it. A machine's older names follow it too: after `mac → macbook` on one server and
+  `macbook → desktop` on the other, a bridge still sending `mac` reaches `desktop`. The
+  preview lists every such move and alias.
 - **Messages and the settings history are renumbered** after the target's, in their own
   order. Each agent's read position moves with them; for an agent on both servers the one
   further on wins.

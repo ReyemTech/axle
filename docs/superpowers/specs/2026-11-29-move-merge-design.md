@@ -149,7 +149,8 @@ agent a token's alias names (`(project, macbook, harness)`) is a tombstone anoth
 rename left (folded into `desktop`), the merge neither follows it to that machine's survivor
 nor revives it (which would hand that machine's history to another one). It frees the slot:
 the tombstone keeps its id, history and fold but moves to a retired name,
-`macbook~retired-<first 8 hex of its id>`, so that machine's old id still resolves to
+`macbook~retired-<its full id>` (the full id, since a UUIDv7's leading digits are only the
+time and repeat within about a minute: review round 5 on #55), so that machine's old id still resolves to
 `desktop`; then a fresh live agent takes the name (`rename_agent` with `free_slot`). The
 retired name never surfaces as a live choice: `~` is outside the host-name alphabet, so no
 bridge can send it and no one can pick it; agent lists show only live agents; and the
@@ -159,6 +160,13 @@ Machines page skips folded names. `rename_host` keeps following such a fold, as 
 that asks for a harness (`eligible_harness`) only counts destinations of agents of that
 harness; the live-agent guard counts only agents of that harness too. Two `mac` machines with
 different harnesses, moved apart, leave a Codex-only task on the Codex machine's new name.
+
+**Alias chains** (review round 5 on #55, follow-up `axl-0e99880d`). Whenever settling moves
+a machine (a token) from name X to Y, that token's aliases that led to X lead to Y, in the
+same transaction (`relink_aliases`, both backends): with the target's `mac → macbook` and the
+source's `macbook → desktop`, the alias `mac` leads to `desktop`, so a bridge still sending
+its oldest name resolves to the agent its session is on. Each rewrite is in the report as a
+`host_aliases` note (`mac`: `now leads to desktop …`). An alias of Y itself is dropped.
 
 Every move is in the dry run, which is the same import rolled back. Row changes a move makes
 (an agent created, cursors dropped, receipts materialised) are measured per table and

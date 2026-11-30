@@ -299,6 +299,17 @@ impl MergeDb for MergeConn<'_> {
             .collect())
     }
 
+    async fn relink_aliases(
+        &mut self,
+        token: &str,
+        from: &str,
+        to: &str,
+    ) -> StoreResult<Vec<String>> {
+        let token = uuid::Uuid::parse_str(token)
+            .map_err(|e| ArchiveFault::Invalid(format!("token {token:?}: {e}")))?;
+        super::hosts::relink_aliases(&mut *self.0, token, from, to).await
+    }
+
     async fn retarget_task_host(&mut self, task: &str, from: &str, to: &str) -> StoreResult<()> {
         let task = uuid::Uuid::parse_str(task)
             .map_err(|e| ArchiveFault::Invalid(format!("task {task:?}: {e}")))?;

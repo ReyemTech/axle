@@ -128,8 +128,7 @@ async fn rename_target(
 
 /// As SQLite's `retired_host`.
 fn retired_host(host: &str, id: &str) -> String {
-    let short: String = id.chars().filter(|c| *c != '-').take(8).collect();
-    format!("{host}~retired-{short}")
+    format!("{host}~retired-{id}")
 }
 
 /// As SQLite's `follow_local_project`.
@@ -518,6 +517,33 @@ impl PostgresStore {
         .await?;
         Ok(())
     }
+}
+
+/// As SQLite's `relink_aliases`.
+pub(super) async fn relink_aliases(
+    c: &mut PgConnection,
+    token: Uuid,
+    from: &str,
+    to: &str,
+) -> StoreResult<Vec<String>> {
+    let mut hosts: Vec<String> = sqlx::query_scalar(
+        "UPDATE host_aliases SET to_host = $3
+          WHERE token_id = $1 AND to_host = $2 AND host <> $3
+         RETURNING host",
+    )
+    .bind(token)
+    .bind(from)
+    .bind(to)
+    .fetch_all(&mut *c)
+    .await?;
+    sqlx::query("DELETE FROM host_aliases WHERE token_id = $1 AND host = $2 AND to_host = $3")
+        .bind(token)
+        .bind(to)
+        .bind(from)
+        .execute(&mut *c)
+        .await?;
+    hosts.sort();
+    Ok(hosts)
 }
 
 /// As SQLite's `record_aliases`.

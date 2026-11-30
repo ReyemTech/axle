@@ -134,6 +134,14 @@ pub trait MergeDb: Send {
     /// claim it is named `from` (the store's `retarget_eligible_host`, which `rename_host`
     /// runs for every task at once).
     async fn retarget_task_host(&mut self, task: &str, from: &str, to: &str) -> StoreResult<()>;
+    /// Machine `token` moved from name `from` to `to`: its aliases leading to `from` lead to
+    /// `to` (the store's `relink_aliases`). Returns the old names whose alias changed.
+    async fn relink_aliases(
+        &mut self,
+        token: &str,
+        from: &str,
+        to: &str,
+    ) -> StoreResult<Vec<String>>;
     /// Sets `col` (a `ty` column) of `table` to `to` wherever it is `from`.
     async fn replace(
         &mut self,
@@ -1358,6 +1366,8 @@ impl Merger {
                     );
                 }
             }
+            let tokens = names.get(&name).cloned().unwrap_or_default();
+            self.relink_tokens(db, &tokens, &a.host, &name).await?;
             return Ok(left(&name));
         }
         let mut out = None;
@@ -1395,8 +1405,33 @@ impl Merger {
                 MergeAction::Matched
             };
             self.note("agents", key.clone(), action, detail);
+            self.relink_tokens(db, &group, &a.host, &name).await?;
         }
         Ok(out)
+    }
+
+    /// The tokens moved from name `from` to `to`: each one's aliases that led to `from` lead
+    /// to `to` now, so a bridge still sending an older name (`mac`, when the machine went
+    /// `mac → macbook → desktop`) reaches the agent its sessions are on. Each rewrite is in
+    /// the report.
+    async fn relink_tokens(
+        &mut self,
+        db: &mut dyn MergeDb,
+        tokens: &[String],
+        from: &str,
+        to: &str,
+    ) -> StoreResult<()> {
+        for t in tokens {
+            for host in db.relink_aliases(t, from, to).await? {
+                self.note(
+                    "host_aliases",
+                    host.clone(),
+                    MergeAction::TookSource,
+                    format!("now leads to {to} (it led to {from}, which moved), for token {t}"),
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Two source agents folded into one survivor (say both names of a renamed machine) can

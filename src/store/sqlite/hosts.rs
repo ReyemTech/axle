@@ -151,12 +151,14 @@ async fn rename_target(
 }
 
 /// The name a retired agent moves to when its slot is freed (`rename_target` with
-/// `free_slot`): unique per row, and never a name a machine can send or be given (`~` is
+/// `free_slot`): `<host>~retired-<its full id>`, unique per row however often one slot is
+/// retired (a shortened UUIDv7 would not be: its leading digits are only the time, shared by
+/// ids made within about a minute), and never a name a machine can send or be given (`~` is
 /// outside the host-name alphabet), so neither identity resolution nor the Machines page
-/// offers it.
+/// offers it. The 64-character host limit is for names that are sent or chosen; a stored
+/// retired name may be longer.
 fn retired_host(host: &str, id: &str) -> String {
-    let short: String = id.chars().filter(|c| *c != '-').take(8).collect();
-    format!("{host}~retired-{short}")
+    format!("{host}~retired-{id}")
 }
 
 /// One agent of a machine being renamed (see [`rename_agent`]).
@@ -528,6 +530,37 @@ impl SqliteStore {
         .await?;
         Ok(())
     }
+}
+
+/// Machine `token` moved from name `from` to `to` (`axl move --merge`): its aliases that led
+/// to `from` lead to `to`, so a bridge still sending an older name reaches the agent its
+/// sessions are on now. An alias of `to` itself is dropped (renaming back). Returns the old
+/// names whose alias now leads to `to`.
+pub(super) async fn relink_aliases(
+    c: &mut SqliteConnection,
+    token: &str,
+    from: &str,
+    to: &str,
+) -> StoreResult<Vec<String>> {
+    let hosts: Vec<String> = sqlx::query_scalar(
+        "UPDATE host_aliases SET to_host = ?3
+          WHERE token_id = ?1 AND to_host = ?2 AND host <> ?3
+         RETURNING host",
+    )
+    .bind(token)
+    .bind(from)
+    .bind(to)
+    .fetch_all(&mut *c)
+    .await?;
+    sqlx::query("DELETE FROM host_aliases WHERE token_id = ? AND host = ? AND to_host = ?")
+        .bind(token)
+        .bind(to)
+        .bind(from)
+        .execute(&mut *c)
+        .await?;
+    let mut hosts = hosts;
+    hosts.sort();
+    Ok(hosts)
 }
 
 /// After a rename, every old name of machine `token` (these, and earlier ones) maps to `to`;

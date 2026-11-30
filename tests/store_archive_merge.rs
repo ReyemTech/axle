@@ -2281,3 +2281,145 @@ store_matrix_raw!(
         assert!(a.claimed.is_some(), "{a:?}");
     }
 );
+
+// A two-hop chain: the target renamed the machine `mac → macbook` (alias `mac → macbook`),
+// the source renamed it again `macbook → desktop`. After the merge the machine is `desktop`,
+// and its alias `mac` leads there too, so a bridge that still sends its oldest name resolves
+// to the agent its session is on (no session/agent mismatch). The dry run lists the rewrite.
+store_matrix_raw!(
+    a_chain_of_aliases_leads_to_the_final_name,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        seed(
+            &raw,
+            &[
+                project(TP, "github.com/acme/web", 0),
+                token(TTK, "mac", "hash-mac"),
+                agent(TA, Some(TP), "mac", "claude-code"),
+                session(TS, TA, TTK),
+            ],
+        )
+        .await;
+        let token_id = axle::domain::TokenId::from(uuid::Uuid::parse_str(TTK).unwrap());
+        dst.rename_host(token_id, "macbook", NOW).await.unwrap();
+        assert_eq!(
+            dst.host_alias(token_id, "mac").await.unwrap().as_deref(),
+            Some("macbook")
+        );
+        let archive = archive_of(&[
+            token(STK, "mac", "hash-mac"),
+            host_alias(STK, "macbook", "desktop"),
+        ])
+        .await;
+        let rewrite = |r: &MergeReport| {
+            note(r, "host_aliases")
+                .iter()
+                .any(|n| n.key == "mac" && n.detail.starts_with("now leads to desktop"))
+        };
+        let preview = try_merge(&*dst, &archive, true).await.unwrap();
+        assert!(
+            rewrite(&preview),
+            "the dry run lists it: {:?}",
+            preview.notes
+        );
+        assert_eq!(
+            dst.host_alias(token_id, "mac").await.unwrap().as_deref(),
+            Some("macbook"),
+            "a dry run rewrites nothing"
+        );
+        let report = merge(&*dst, &archive).await;
+        assert!(rewrite(&report), "{:?}", report.notes);
+        assert_eq!(
+            dst.host_alias(token_id, "mac").await.unwrap().as_deref(),
+            Some("desktop")
+        );
+        assert_eq!(
+            dst.host_alias(token_id, "macbook")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("desktop")
+        );
+        for host in ["mac", "macbook"] {
+            let me = resolve_as(&*dst, TTK, host, "github.com/acme/web", session_id(TS))
+                .await
+                .unwrap_or_else(|e| panic!("a bridge sending {host}: {e}"));
+            assert_eq!(me.agent.host, "desktop", "{host}");
+        }
+    }
+);
+
+// One slot, `(web, macbook, claude-code)`, retired twice: first machine B's old `macbook`
+// (a tombstone of its rename to `desktop`) when machine A takes the name, then A's
+// `macbook` (a tombstone of A's later rename to `studio`) when machine C takes it. Both
+// retired agents are UUIDv7 ids made moments apart, so their leading digits match; their
+// retired names still differ and the second merge commits.
+store_matrix_raw!(
+    a_slot_retired_twice_keeps_distinct_retired_names,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        let (tb, tc) = (
+            "01900000-0000-7000-8000-000000002202",
+            "01900000-0000-7000-8000-000000002203",
+        );
+        let (agent_b, agent_c) = (
+            "01900000-0000-7000-8000-000000002103",
+            "01900000-0000-7000-8000-000000002104",
+        );
+        let (session_b, session_c) = (
+            "01900000-0000-7000-8000-000000002302",
+            "01900000-0000-7000-8000-000000002303",
+        );
+        seed(
+            &raw,
+            &[
+                project(TP, "github.com/acme/web", 0),
+                token(TTK, "A", "hash-a"),
+                token(tb, "B", "hash-b"),
+                token(tc, "C", "hash-c"),
+                agent(TA, Some(TP), "mac", "claude-code"),
+                agent(agent_b, Some(TP), "old", "claude-code"),
+                agent(agent_c, Some(TP), "mini", "claude-code"),
+                session(TS, TA, TTK),
+                session(session_b, agent_b, tb),
+                session(session_c, agent_c, tc),
+            ],
+        )
+        .await;
+        let id = |t: &str| axle::domain::TokenId::from(uuid::Uuid::parse_str(t).unwrap());
+        // B becomes `macbook` (a new agent, made now) and then `desktop`: the slot holds
+        // B's tombstone.
+        dst.rename_host(id(tb), "macbook", NOW).await.unwrap();
+        dst.rename_host(id(tb), "desktop", NOW).await.unwrap();
+        // First merge: A takes `macbook` (B's tombstone is retired, a fresh agent made).
+        let first =
+            archive_of(&[token(STK, "A", "hash-a"), host_alias(STK, "mac", "macbook")]).await;
+        merge(&*dst, &first).await;
+        // A moves on to `studio`: the slot now holds A's tombstone.
+        dst.rename_host(id(TTK), "studio", NOW).await.unwrap();
+        // Second merge: C takes `macbook`, retiring the same slot again.
+        let second = archive_of(&[
+            token(STK2, "C", "hash-c"),
+            host_alias(STK2, "mini", "macbook"),
+        ])
+        .await;
+        merge(&*dst, &second).await;
+
+        let agents = rows(&*dst, "agents").await;
+        let retired: Vec<&ArchiveRow> = agents
+            .iter()
+            .filter(|a| s(a, "host").is_some_and(|h| h.starts_with("macbook~retired-")))
+            .collect();
+        assert_eq!(retired.len(), 2, "{agents:?}");
+        for r in &retired {
+            let id = s(r, "id").unwrap();
+            assert_eq!(s(r, "host"), Some(format!("macbook~retired-{id}").as_str()));
+            assert!(!r["merged_into"].is_null(), "each keeps its fold: {r:?}");
+        }
+        // C's session is on the one live `macbook`.
+        let c = s(&row(&*dst, "sessions", "id", session_c).await, "agent_id")
+            .unwrap()
+            .to_string();
+        let c_row = row(&*dst, "agents", "id", &c).await;
+        assert_eq!(s(&c_row, "host"), Some("macbook"));
+        assert_eq!(c_row["merged_into"], Value::Null);
+    }
+);
