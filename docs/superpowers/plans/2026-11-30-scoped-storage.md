@@ -20,8 +20,8 @@ credentials, drive scheduling, archive and offboard scopes.
 
 - Every PR leaves the `axl` server working on an existing database, SQLite and Postgres.
 - PRs 2–6 touch `src/store/`: merge one at a time in the order below, stacked with
-  `gh stack`, rebasing only the head of the queue. PR 7 is client-only and can merge at any
-  point.
+  `gh stack`, rebasing only the head of the queue. PR 7 touches no store code (the CLI,
+  and the scope check in `src/http/`) and can merge at any point.
 - Migrations are `YYYYMMDDHHMM_name.sql`, the same name in `migrations/sqlite/` and
   `migrations/postgres/`, stamped when written, after every migration on `main`. PR 3's
   migration is the hot spot: nothing else with a migration stacks above it.
@@ -104,7 +104,9 @@ binds), `src/store/sqlite/common.rs` (scoped column macros, `ScopedConn`),
 `tests/store_archive.rs`, `tests/migrations.rs`.
 
 **Interfaces:** `Storage` backed by the `scopes` table; `scope_keys` written in the same
-transaction as a token, enrollment or hook; `StoreError::SingleScope`.
+transaction as a token, enrollment or hook; `StoreError::SingleScope`; the token grants
+table (spec §2.2), backfilled with the default scope for every token, read by
+`http::scope::granted_scopes` in place of PR 7's single implicit grant.
 
 - [ ] `migrate_creates_default_scope` (store_matrix_raw): a fresh database has one scope
   named `default` with a version-7 UUID.
@@ -112,6 +114,8 @@ transaction as a token, enrollment or hook; `StoreError::SingleScope`.
   version has every row in the default scope and every token hash in `scope_keys`.
 - [ ] `scope_keys_follow_tokens` (store_matrix): create, rotate and revoke a token and an
   enrollment; `scope_of_key` matches each time.
+- [ ] `one_token_many_granted_scopes`: a token granted two scopes is accepted in each with
+  `X-Axl-Scope`, refused with 403 in a third, and refused without the header.
 - [ ] `sqlite_second_scope_refused`: `create_scope` on SQLite returns `SingleScope`.
 - [ ] `sqlite_insert_without_scope_aborts`, `sqlite_scope_id_never_changes`: the two
   triggers, through raw SQL.
@@ -194,18 +198,44 @@ trait Storage { async fn disable_scope(&self, ScopeId, OffsetDateTime) -> StoreR
 - [ ] `last_active_scope_cannot_be_disabled` (store_matrix).
 - [ ] `purge_refuses_active_scope` (store_matrix).
 
-### Task 7 (PR 7): `feat(cli): switch between servers`
+### Task 7 (PR 7): `feat(cli): switch between servers and scopes`
 
-**Files:** `src/client/config.rs` (`servers`, `current`, per-server token path),
-`src/cli/server.rs` (new), `src/cli/mod.rs`, `src/main.rs`, `src/bridge/` and `src/hook/`
-(read the current server), `tests/cli_server.rs` (new), `docs/cli.md`,
-`docs/configuration.md`.
+**Files:** `src/client/config.rs` (`servers`, `current`, per-server token path, repository
+bindings, target resolution), `src/client/api.rs` (`scopes`), `src/cli/server.rs` (new),
+`src/cli/mod.rs`, `src/main.rs`, `src/http/scope.rs` (new), `src/http/mod.rs`,
+`src/http/v1.rs`, `src/bridge/` and `src/hook/` (read the resolved server and scope, send
+`X-Axl-Scope`), `tests/cli_server.rs` (new), `docs/cli.md`, `docs/configuration.md`,
+`docs/http-api.md`.
 
-**Interfaces:** `axl server list|add <name> <url>|use <name>`; global `--server <name>`;
-`ClientConfig { current: Option<String>, servers: BTreeMap<String, ServerEntry> }`.
+**Model:** one user-level token per server, carrying a set of granted scopes (spec §2.2).
+Each request names its scope in `X-Axl-Scope`; the server accepts it only when the token
+grants that scope, else 403. With a single grant no header is needed. This PR ships the
+check with one implicit grant, the server's `default` scope, behind one function
+(`granted_scopes`) that PR 3 backs with the grants table.
 
-- [ ] `old_config_still_loads`: a config with only `server_url` behaves as today.
-- [ ] `use_switches_bridge_target`: after `axl server use home`, the bridge and hooks talk to
-  `home` with `home`'s token.
-- [ ] `server_flag_overrides_once`: `--server` does not change `current`.
-- [ ] `unknown_server_names_choices`: the error lists the configured names.
+**Interfaces:**
+- `ClientConfig { current: Option<String>, servers: BTreeMap<String, ServerEntry> }`, one
+  token per server; `server_url` stays as the server named `default`.
+- `axl server list|add <name> <url>|use <name>`.
+- `axl scope list|use <name>` (list from `GET /v1/scopes`); `axl scope bind <name>` pins the
+  current repository in `~/.axl/projects.toml`, so its bridge and hooks send that scope.
+- `--server` and `--scope` before the command, for that one command.
+- Resolution: scope is `--scope`, then the repository binding, then the server's stored
+  scope; server is `--server`, then the binding, then `current`.
+- Server: `GET /v1/scopes` returns `{"scopes": [{id, name}]}`; the bearer middleware accepts
+  `X-Axl-Scope` when it names a granted scope, or is absent with a single grant, and
+  otherwise answers 403 `scope_not_granted` / `scope_required` with a message.
+
+- [x] `old_config_still_loads`: a config with only `server_url` loads as one server with its
+  single scope and behaves as today.
+- [x] `use_switches_bridge_target`: after `axl server use home`, the bridge and hooks talk to
+  `home` with `home`'s token and scope.
+- [x] `server_flag_overrides_once`: `--server` does not change `current`.
+- [x] `unknown_server_names_choices`: the error lists the configured names.
+- [x] `ungranted_scope_is_refused_403`: `X-Axl-Scope` naming an ungranted scope is a 403
+  with a clear message, on `/v1` and `/mcp`.
+- [x] `single_grant_needs_no_header`: a request without `X-Axl-Scope` is accepted.
+- [x] `repo_binding_wins_over_current`: in a bound repository, the binding's server and
+  scope win over `current`; `--scope` wins over the binding.
+- [x] `scopes_route_lists_grants`: `GET /v1/scopes` lists the token's grants.
+- `one_token_many_granted_scopes` belongs to PR 3 (Task 3), with the grants table.

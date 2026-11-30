@@ -18,7 +18,7 @@ use serde_json::json;
 use super::{LABEL_CHARS, SUBJECT_CHARS, clean, parent_of, refused};
 use crate::bridge::project::{Env, detect, project_root};
 use crate::bridge::session_file::{self, SessionInfo};
-use crate::client::{AxlDir, read_token, resolve_host, resolve_server_url_with_warning};
+use crate::client::{AxlDir, read_token_for, resolve_host, target_or_default};
 
 /// The whole exchange with the server (connect included) gives up after this.
 pub const GUARD_TIMEOUT: Duration = Duration::from_secs(2);
@@ -78,20 +78,31 @@ async fn check(cwd: &Path, home: Option<&Path>, env: &Env) -> Result<Vec<String>
     }
     let home = home.ok_or("no HOME, so no token")?;
     let dir = AxlDir::new(home);
-    let token = read_token(env.get("AXL_TOKEN"), &dir)?;
+    let session = find_any_session(home);
+    // The session's server, scope and token; without a session, this repository's.
+    let (server, server_name, scope) = match &session {
+        Some(s) => (
+            s.server_url.clone(),
+            s.server_name().to_string(),
+            s.scope.clone(),
+        ),
+        None => {
+            let (t, _) = target_or_default(&dir, Some(cwd));
+            let url = env
+                .get("AXL_SERVER_URL")
+                .map_or(t.url, |u| u.trim_end_matches('/').to_string());
+            (url, t.server, t.scope)
+        }
+    };
+    let token = read_token_for(env.get("AXL_TOKEN"), &dir, &server_name)?;
     let (host, _) = resolve_host(env.get("AXL_HOST"), Some(&dir));
     let root = project_root(cwd);
     let project = detect(&root, env, &host);
     if project.key.is_none() {
         return Ok(Vec::new());
     }
-    let session = find_any_session(home);
-    let server = match &session {
-        Some(s) => s.server_url.clone(),
-        None => resolve_server_url_with_warning(env.get("AXL_SERVER_URL"), &dir).0,
-    };
     let client = reqwest::Client::builder()
-        .default_headers(crate::version::client_headers())
+        .default_headers(crate::version::scoped_client_headers(scope.as_deref()))
         .timeout(GUARD_TIMEOUT)
         .build()
         .map_err(|e| format!("http client: {e}"))?;

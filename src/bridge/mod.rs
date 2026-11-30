@@ -37,7 +37,7 @@ use tokio::sync::Mutex;
 
 use self::project::{Env, detect};
 use self::session_file::{SessionFile, SessionInfo};
-use crate::client::{AxlDir, read_token, resolve_host, resolve_server_url};
+use crate::client::{AxlDir, DEFAULT_SERVER, read_token_for, resolve_host, target_or_default};
 use crate::domain::{SessionId, WakeChannel};
 use crate::mcp::{
     AxleMcp, FOLDER_HEADER, HARNESS_HEADER, HOST_HEADER, INSTRUCTIONS, PROJECT_HEADER,
@@ -68,6 +68,11 @@ pub struct Config {
     pub folder: Option<String>,
     /// Without a trailing `/`.
     pub server_url: String,
+    /// The configured server's name (`default` for the top-level `server_url`); its token
+    /// file is the one read.
+    pub server: String,
+    /// Sent as `X-Axl-Scope` on every request; `None` sends none.
+    pub scope: Option<String>,
     /// `HEARTBEAT`, unless `AXL_HEARTBEAT_MS` (tests and tuning only) sets another.
     pub heartbeat: Duration,
     /// `AXL_TOKEN`, if set; otherwise the token is read from `~/.axl/token` on use, so
@@ -89,22 +94,30 @@ impl Config {
         let home_dir = env.get("HOME").map(|h| AxlDir::new(Path::new(h)));
         let (host, _) = resolve_host(env.get("AXL_HOST"), home_dir.as_ref());
         let detected = detect(cwd, env, &host);
+        // The server and scope: `--server` / `--scope`, then this repository's binding,
+        // then the current server. Read once: `axl server use` applies on restart.
+        let target = home_dir.as_ref().map(|dir| {
+            let (target, warning) = target_or_default(dir, Some(cwd));
+            if let Some(w) = warning {
+                eprintln!("{w}");
+            }
+            target
+        });
         Self {
             session_id: SessionId::new(),
             harness: harness_label,
             host,
             project_key: detected.key,
             folder: detected.folder,
-            server_url: match env.get("HOME") {
-                Some(home) => {
-                    resolve_server_url(env.get("AXL_SERVER_URL"), &AxlDir::new(Path::new(home)))
-                }
-                None => env
-                    .get("AXL_SERVER_URL")
-                    .unwrap_or(DEFAULT_SERVER_URL)
-                    .trim_end_matches('/')
-                    .to_string(),
-            },
+            server_url: env
+                .get("AXL_SERVER_URL")
+                .map(|u| u.trim_end_matches('/').to_string())
+                .or_else(|| target.as_ref().map(|t| t.url.clone()))
+                .unwrap_or_else(|| DEFAULT_SERVER_URL.to_string()),
+            server: target
+                .as_ref()
+                .map_or_else(|| DEFAULT_SERVER.to_string(), |t| t.server.clone()),
+            scope: target.as_ref().and_then(|t| t.scope.clone()),
             heartbeat: env
                 .get(HEARTBEAT_ENV)
                 .and_then(|ms| ms.parse::<u64>().ok())
@@ -116,23 +129,30 @@ impl Config {
         }
     }
 
-    /// The bearer token, or why there is none.
-    fn token(&self) -> Result<String, String> {
+    /// The bearer token (`AXL_TOKEN`, else this server's token file), or why there is none.
+    pub fn token(&self) -> Result<String, String> {
         let Some(home) = &self.home else {
             return match &self.env_token {
                 Some(t) => Ok(t.clone()),
                 None => Err("no token (set AXL_TOKEN or write ~/.axl/token)".to_string()),
             };
         };
-        read_token(self.env_token.as_deref(), &AxlDir::new(home))
+        read_token_for(self.env_token.as_deref(), &AxlDir::new(home), &self.server)
     }
 
-    fn session_info(&self) -> SessionInfo {
+    /// The headers of every `/v1` request: the client version and the scope.
+    pub fn client_headers(&self) -> reqwest::header::HeaderMap {
+        crate::version::scoped_client_headers(self.scope.as_deref())
+    }
+
+    pub fn session_info(&self) -> SessionInfo {
         SessionInfo {
             session_id: self.session_id,
             project_key: self.project_key.clone(),
             server_url: self.server_url.clone(),
             harness: self.harness.clone(),
+            server: Some(self.server.clone()),
+            scope: self.scope.clone(),
         }
     }
 }
@@ -335,6 +355,9 @@ impl Bridge {
         if let Some(f) = &c.folder {
             put(FOLDER_HEADER, f);
         }
+        if let Some(s) = &c.scope {
+            put(crate::http::scope::SCOPE_HEADER, s);
+        }
         headers
     }
 
@@ -462,7 +485,7 @@ impl Bridge {
     /// failing (even panicking) round never ends the loop; it runs until the process ends.
     pub async fn presence_loop(self) {
         let http = match reqwest::Client::builder()
-            .default_headers(crate::version::client_headers())
+            .default_headers(self.inner.config.client_headers())
             .timeout(HTTP_TIMEOUT)
             .build()
         {

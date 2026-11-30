@@ -1476,6 +1476,8 @@ fn bridge_session_file_removal_takes_the_hook_files_with_it() {
         project_key: None,
         server_url: "http://127.0.0.1:9".into(),
         harness: "claude-code".into(),
+        server: None,
+        scope: None,
     };
     let file = SessionFile::write(path.clone(), &info).unwrap();
     let dir = path.parent().unwrap().to_path_buf();

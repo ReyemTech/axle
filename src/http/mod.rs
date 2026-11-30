@@ -5,6 +5,7 @@ pub mod admin;
 pub mod enroll;
 pub mod install_script;
 pub mod rate_limit;
+pub mod scope;
 pub mod v1;
 
 use std::future::{Future, IntoFuture};
@@ -319,7 +320,9 @@ pub async fn require_compatible_client(req: Request, next: Next) -> Response {
 /// Bearer-token middleware: a missing, unknown or revoked token is a 401
 /// `{"error":"unauthorized"}`; a token over its rate limit is a 429
 /// `{"error":"rate_limited"}` with `Retry-After` (opening an SSE stream counts as one
-/// request); otherwise the request carries an `AuthToken` extension.
+/// request); a request whose `X-Axl-Scope` names a scope the token is not granted is a 403
+/// (`scope::check_scope`); otherwise the request carries `AuthToken` and `RequestScope`
+/// extensions.
 pub async fn require_token(
     State(state): State<AppState>,
     mut req: Request,
@@ -337,6 +340,9 @@ pub async fn require_token(
         Ok(Some(token)) => {
             if let Err(retry_after) = state.rate_limit.check(token, state.clock.now()) {
                 return rate_limited(retry_after);
+            }
+            if let Some(refused) = scope::admit(&state, token, &mut req).await {
+                return refused;
             }
             req.extensions_mut().insert(AuthToken(token));
             next.run(req).await

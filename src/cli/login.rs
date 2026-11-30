@@ -9,7 +9,7 @@ use crate::bridge::{default_hostname, sanitize_label, short_hostname};
 use crate::client::{
     Api, AxlDir, ClientConfig, ClientError, HostSource, PollStatus, load_config, read_token,
     remove_token, resolve_host, resolve_server_url, resolve_server_url_with_warning, save_config,
-    write_token,
+    target_or_default, write_token,
 };
 use crate::mcp::UNKNOWN;
 
@@ -187,6 +187,21 @@ pub(crate) fn ask_host(
     }
 }
 
+/// `old` after a login to `url` as `host`: the selected server (`--server`, the repository
+/// binding, `current`, else `default`) now points at `url`; everything else is kept.
+fn connected_config(
+    dir: &AxlDir,
+    old: &ClientConfig,
+    url: &str,
+    host: &str,
+) -> Result<ClientConfig, ClientError> {
+    let mut cfg = old.clone();
+    let server = target_or_default(dir, None).0.server;
+    cfg.set_url(&server, url)?;
+    cfg.host = Some(host.to_string());
+    Ok(cfg)
+}
+
 pub async fn login_with(
     home: &Path,
     args: LoginArgs,
@@ -254,12 +269,7 @@ pub async fn login_with_prompt(
                 }
                 None => suggested_host(&dir, env_host.as_deref()),
             };
-            let cfg = ClientConfig {
-                server_url: Some(url.clone()),
-                port: old.port,
-                host: Some(host.clone()),
-                usage: old.usage.clone(),
-            };
+            let cfg = connected_config(&dir, &old, &url, &host)?;
             save_config(&dir, &cfg)?;
             let _ = writeln!(
                 out,
@@ -320,12 +330,7 @@ pub async fn login_with_prompt(
     };
 
     // The URL the user typed is what we saved, not whatever the server advertises.
-    let cfg = ClientConfig {
-        server_url: Some(url.clone()),
-        port: old.port,
-        host: Some(host.clone()),
-        usage: old.usage.clone(),
-    };
+    let cfg = connected_config(&dir, &old, &url, &host)?;
     save_config(&dir, &cfg)?;
     if let Err(e) = write_token(&dir, &token) {
         let _ = save_config(&dir, &old);
@@ -404,7 +409,7 @@ pub async fn logout(home: &Path, revoke: bool, out: &mut dyn Write) -> Result<()
     let token = read_token(None, &dir).ok();
     if revoke && let Some(token) = &token {
         let url = resolve_server_url(std::env::var("AXL_SERVER_URL").ok().as_deref(), &dir);
-        match Api::new(&url).revoke_self(token).await {
+        match Api::for_target(&dir, &url).revoke_self(token).await {
             Ok(()) => {
                 let _ = writeln!(out, "Revoked this machine's token on {url}");
             }

@@ -14,6 +14,13 @@ use time::format_description::well_known::Rfc3339;
 #[derive(Parser)]
 #[command(name = "axl", version, about = "MCP coordination server")]
 struct Cli {
+    /// Use this configured server for this one command (see `axl server list`); goes before
+    /// the command, e.g. `axl --server home status`
+    #[arg(long, value_name = "NAME")]
+    server: Option<String>,
+    /// Name this scope in this one command's requests (see `axl scope list`)
+    #[arg(long, value_name = "NAME")]
+    scope: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -165,6 +172,16 @@ enum Command {
         #[command(subcommand)]
         command: HostCommand,
     },
+    /// The servers this machine can talk to: list, add, switch
+    Server {
+        #[command(subcommand)]
+        command: ServerCommand,
+    },
+    /// The scopes the server grants this machine's token: list, choose, bind a repository
+    Scope {
+        #[command(subcommand)]
+        command: ScopeCommand,
+    },
     /// Manage this folder's project
     Project {
         #[command(subcommand)]
@@ -234,6 +251,32 @@ enum HostCommand {
         #[arg(long)]
         no_browser: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum ServerCommand {
+    /// List the configured servers; `*` marks the one this command would use
+    List,
+    /// Add a named server (connect it with `axl --server <name> login`)
+    Add {
+        /// Letters, digits and . _ - (its token is ~/.axl/tokens/<name>)
+        name: String,
+        /// The server URL, http:// or https://
+        url: String,
+    },
+    /// Make a server the current one, for later commands, bridges and hooks
+    Use { name: String },
+}
+
+#[derive(Subcommand)]
+enum ScopeCommand {
+    /// List the scopes the server grants this machine's token; `*` marks the one in use
+    List,
+    /// Name this scope in the server's requests from now on
+    Use { name: String },
+    /// Bind the current repository to the server and this scope (in ~/.axl/projects.toml),
+    /// so its sessions use them whatever the current server is
+    Bind { name: String },
 }
 
 #[derive(Subcommand)]
@@ -329,7 +372,19 @@ async fn main() -> ExitCode {
         }
         std::process::exit(0);
     }
-    let result = match Cli::parse().command {
+    let cli = Cli::parse();
+    if let Some(name) = &cli.server
+        && let Ok(home) = home_dir()
+        && let Some(e) = axle::cli::server::check_selected_server(&home, name)
+    {
+        eprintln!("axl: {e}");
+        return ExitCode::FAILURE;
+    }
+    axle::client::select_for_process(axle::client::Selection {
+        server: cli.server.map(|s| s.trim().to_string()),
+        scope: cli.scope.map(|s| s.trim().to_string()),
+    });
+    let result = match cli.command {
         Command::Bridge { harness } => {
             axle::bridge::run(&harness, stop_signal()).await;
             // Exit now: a pending blocking read of stdin would otherwise hold up runtime
@@ -415,6 +470,8 @@ async fn main() -> ExitCode {
         Command::Migrate => migrate().await,
         Command::Token { command } => token(command).await,
         Command::Project { command } => project(command),
+        Command::Server { command } => server_cmd(command),
+        Command::Scope { command } => scope_cmd(command).await,
         Command::Host { command } => host(command).await,
         Command::Usage { command } => usage(command).await,
         Command::Move {
@@ -620,6 +677,32 @@ fn home_dir() -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
         .map(std::path::PathBuf::from)
         .filter(|h| !h.as_os_str().is_empty())
         .ok_or_else(|| "HOME is not set".into())
+}
+
+fn server_cmd(command: ServerCommand) -> CliResult {
+    let home = home_dir()?;
+    let out = &mut std::io::stdout();
+    match command {
+        ServerCommand::List => axle::cli::server::list(&home, out)?,
+        ServerCommand::Add { name, url } => axle::cli::server::add(&home, &name, &url, out)?,
+        ServerCommand::Use { name } => axle::cli::server::use_server(&home, &name, out)?,
+    }
+    Ok(())
+}
+
+async fn scope_cmd(command: ScopeCommand) -> CliResult {
+    let home = home_dir()?;
+    let env = axle::cli::server::ClientEnv::from_process();
+    let out = &mut std::io::stdout();
+    match command {
+        ScopeCommand::List => axle::cli::server::scope_list(&home, &env, out).await?,
+        ScopeCommand::Use { name } => axle::cli::server::scope_use(&home, &env, &name, out).await?,
+        ScopeCommand::Bind { name } => {
+            let cwd = std::env::current_dir()?;
+            axle::cli::server::scope_bind(&home, &env, &cwd, &name, out).await?
+        }
+    }
+    Ok(())
 }
 
 async fn login(args: axle::cli::LoginArgs) -> CliResult {

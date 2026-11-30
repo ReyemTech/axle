@@ -16,7 +16,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::bridge::session_file::SessionInfo;
-use crate::client::{AxlDir, ClientConfig, load_config, read_token, usage_off};
+use crate::client::{AxlDir, ClientConfig, DEFAULT_SERVER, load_config, read_token_for, usage_off};
 use crate::hook::Harness;
 use crate::store::UsageCounts;
 use crate::usage::billing;
@@ -104,14 +104,35 @@ async fn run(c: Collect<'_>, cfg: &crate::client::UsageConfig, limits: Limits) -
     let files = parser.files(&transcript);
     let main = cursor::load(c.home, &transcript);
 
-    let (session_id, server_url, session_floor) = match &c.session {
-        Some((info, mtime)) => (info.session_id, info.server_url.clone(), rfc3339(*mtime)),
+    // Where to send, with which server's credential: the session's, else what the cursor
+    // recorded when the session was live. A URL is only ever paired with the token of the
+    // server it was recorded with.
+    let dir = AxlDir::new(c.home);
+    let (session_id, server_url, server, scope, session_floor) = match &c.session {
+        Some((info, mtime)) => (
+            info.session_id,
+            info.server_url.clone(),
+            info.server_name().to_string(),
+            info.scope.clone(),
+            rfc3339(*mtime),
+        ),
         None => {
             let m = main.as_ref()?;
-            (m.session_id?, m.server_url.clone()?, None)
+            let url = m.server_url.clone()?;
+            let server = match &m.server {
+                Some(s) => s.clone(),
+                // A cursor from before named servers: its token was `~/.axl/token`, so only
+                // send if the URL is still the default server's; otherwise skip, not guess.
+                None => {
+                    let cfg = load_config(&dir).ok()?;
+                    let default = cfg.url_of(DEFAULT_SERVER).ok()?;
+                    (default == url.trim_end_matches('/')).then(|| DEFAULT_SERVER.to_string())?
+                }
+            };
+            (m.session_id?, url, server, m.scope.clone(), None)
         }
     };
-    let token = read_token((c.env)("AXL_TOKEN").as_deref(), &AxlDir::new(c.home)).ok()?;
+    let token = read_token_for((c.env)("AXL_TOKEN").as_deref(), &dir, &server).ok()?;
     let billing = cfg
         .billing_for(c.harness.name())
         .or_else(|| main.as_ref().and_then(|m| m.billing))
@@ -128,6 +149,8 @@ async fn run(c: Collect<'_>, cfg: &crate::client::UsageConfig, limits: Limits) -
         billing: Some(billing),
         session_id: Some(session_id),
         server_url: Some(server_url.clone()),
+        server: Some(server.clone()),
+        scope: scope.clone(),
         floor: session_floor.or_else(|| main.as_ref().and_then(|m| m.floor.clone())),
         skip_partial: false,
         warned: false,
@@ -186,7 +209,7 @@ async fn run(c: Collect<'_>, cfg: &crate::client::UsageConfig, limits: Limits) -
             .ok()?,
     };
     let client = reqwest::Client::builder()
-        .default_headers(crate::version::client_headers())
+        .default_headers(crate::version::scoped_client_headers(scope.as_deref()))
         .timeout(SEND_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -364,6 +387,8 @@ fn read_file(
             billing: template.billing,
             session_id: template.session_id,
             server_url: template.server_url.clone(),
+            server: template.server.clone(),
+            scope: template.scope.clone(),
             updated_at: template.updated_at.clone(),
             ..c
         },

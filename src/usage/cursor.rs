@@ -25,6 +25,13 @@ pub struct Cursor {
     pub billing: Option<Billing>,
     pub session_id: Option<SessionId>,
     pub server_url: Option<String>,
+    /// The configured server whose token goes with `server_url` (`default` or a named one);
+    /// absent in cursors from before named servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    /// The scope the session's requests named, sent again with the same token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
     /// RFC 3339: records older than this are dropped (the session file's mtime at creation).
     pub floor: Option<String>,
     /// Discard bytes up to the next newline before parsing (a line over the size cap).

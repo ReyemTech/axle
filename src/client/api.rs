@@ -18,6 +18,8 @@ pub struct Api {
     client: reqwest::Client,
     /// Print the version notice (`version::notice_once`) for this server's replies.
     notices: bool,
+    /// Sent as `X-Axl-Scope` on every request (see [`Api::scoped`]).
+    scope: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -81,6 +83,13 @@ pub struct WhoAmI {
     pub min_client: Option<String>,
 }
 
+/// One scope from `GET /v1/scopes`.
+#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ScopeInfo {
+    pub id: String,
+    pub name: String,
+}
+
 impl Api {
     pub fn new(base: &str) -> Self {
         let client = reqwest::Client::builder()
@@ -93,7 +102,25 @@ impl Api {
             base: base.trim_end_matches('/').to_string(),
             client,
             notices: true,
+            scope: None,
         }
+    }
+
+    /// An `Api` for the selected server ([`crate::client::target_or_default`]): `url` (the
+    /// server's URL, or `AXL_SERVER_URL` in its place), with the selected scope on every
+    /// request.
+    pub fn for_target(dir: &crate::client::AxlDir, url: &str) -> Self {
+        let (target, _) = crate::client::target_or_default(dir, None);
+        Self::new(url).scoped(target.scope.as_deref())
+    }
+
+    /// Names `scope` in `X-Axl-Scope` on every request (`None`: no header).
+    pub fn scoped(mut self, scope: Option<&str>) -> Self {
+        self.scope = scope
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        self
     }
 
     /// No version notice: for `axl status`, which reports the versions in its own lines.
@@ -107,6 +134,10 @@ impl Api {
     }
 
     async fn send(&self, req: reqwest::RequestBuilder) -> Result<reqwest::Response, ClientError> {
+        let req = match &self.scope {
+            Some(s) => req.header(crate::http::scope::SCOPE_HEADER, s),
+            None => req,
+        };
         let res = req.send().await.map_err(|e| {
             // Without the URL: reqwest errors embed it, and this keeps one stable message.
             let why = if e.is_timeout() {
@@ -264,6 +295,23 @@ impl Api {
         let body = ok_body(res).await?;
         serde_json::from_value(body)
             .map_err(|_| ClientError::Server("malformed session reply".into()))
+    }
+
+    /// `GET /v1/scopes`: the scopes this token is granted. A server from before scopes
+    /// (404) has one, `default`.
+    pub async fn scopes(&self, token: &str) -> Result<Vec<ScopeInfo>, ClientError> {
+        let res = self
+            .send(self.client.get(self.url("/v1/scopes")).bearer_auth(token))
+            .await?;
+        if res.status() == StatusCode::NOT_FOUND {
+            return Ok(vec![ScopeInfo {
+                id: crate::http::scope::DEFAULT_SCOPE.to_string(),
+                name: crate::http::scope::DEFAULT_SCOPE.to_string(),
+            }]);
+        }
+        let body = ok_body(res).await?;
+        serde_json::from_value(body.get("scopes").cloned().unwrap_or(Value::Null))
+            .map_err(|_| ClientError::Server("malformed scopes reply".into()))
     }
 
     /// Revokes the calling token on the server.

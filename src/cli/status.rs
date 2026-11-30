@@ -133,7 +133,16 @@ pub async fn status_with(
     let service = service_line(env);
     let stopped = service.as_ref().is_some_and(|l| l.fix.is_some());
     let token = read_token(env_token, &dir);
-    server_lines(&mut lines, &url, token.clone(), service, stopped).await;
+    let scope = crate::client::target_or_default(&dir, None).0.scope;
+    server_lines(
+        &mut lines,
+        &url,
+        scope.as_deref(),
+        token.clone(),
+        service,
+        stopped,
+    )
+    .await;
     let reachable = lines
         .iter()
         .any(|l| l.label == "reachable" && l.fix.is_none() && l.value.starts_with("yes"));
@@ -167,11 +176,12 @@ fn http_status(e: &ClientError) -> Option<u16> {
 async fn server_lines(
     lines: &mut Vec<StatusLine>,
     url: &str,
+    scope: Option<&str>,
     token: Result<String, String>,
     service: Option<StatusLine>,
     service_stopped: bool,
 ) {
-    let api = Api::new(url).quiet();
+    let api = Api::new(url).scoped(scope).quiet();
     let login = format!("axl login {url}");
     let local = is_local(url);
     let reachable = api.readyz().await;
@@ -325,6 +335,7 @@ async fn session_lines(lines: &mut Vec<StatusLine>, home: &Path, server: &str, t
             continue;
         }
         let state = Api::new(&info.server_url)
+            .scoped(info.scope.as_deref())
             .quiet()
             .session_state(token, info.session_id)
             .await;
