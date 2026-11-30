@@ -12,6 +12,7 @@ pub mod codex_binding;
 pub mod codex_rpc;
 pub mod embedding;
 pub mod natives;
+pub mod opencode_api;
 pub mod project;
 pub mod session_file;
 pub mod sse;
@@ -296,8 +297,11 @@ struct Inner {
     last_problem: StdMutex<Option<String>>,
     /// Where this harness's hooks record their last turn report (`<harness-pid>.turn`).
     turn_file: Option<PathBuf>,
-    /// The wake channel the adapter last checked as working (`none` until it is).
-    wake_channel: StdMutex<WakeChannel>,
+    /// The wake channel each session's adapter last checked as working (absent: `none`).
+    wake_channels: StdMutex<HashMap<SessionId, WakeChannel>>,
+    /// The OpenCode session id each chat session was mapped from in this process; only
+    /// these sessions are woken, each through its own chat.
+    chats: adapters::opencode::Chats,
     /// The wake adapter, once the wake loop runs: its exact turn state beats the hooks'.
     adapter: StdMutex<Option<Arc<dyn wake::WakeAdapter>>>,
     /// Set when the server refused this axl as too old (426): every tool call answers with
@@ -333,7 +337,35 @@ pub fn due_natives(
     (due, gone)
 }
 
+/// The mapped chat sessions seen within `idle`: the ones that keep a wake worker. A chat
+/// idle longer loses its worker (as it loses its heartbeat) but keeps its mapping, so its
+/// next request brings both back.
+pub fn active_chats(
+    chats: &HashMap<SessionId, String>,
+    seen: &HashMap<SessionId, NativeSeen>,
+    now: Instant,
+    idle: Duration,
+) -> Vec<SessionId> {
+    let mut active: Vec<_> = chats
+        .keys()
+        .filter(|id| {
+            seen.get(id)
+                .is_some_and(|s| now.saturating_duration_since(s.last_seen) < idle)
+        })
+        .copied()
+        .collect();
+    active.sort();
+    active
+}
+
 impl Bridge {
+    /// `active_chats` now.
+    pub fn active_chat_sessions(&self) -> Vec<SessionId> {
+        let chats = self.inner.chats.lock().expect("chats lock").clone();
+        let seen = self.inner.native_seen.lock().expect("seen lock");
+        active_chats(&chats, &seen, Instant::now(), self.inner.config.native_idle)
+    }
+
     pub fn new(config: Config) -> Self {
         let harness_pid = std::os::unix::process::parent_id();
         let turn_file = config
@@ -354,7 +386,8 @@ impl Bridge {
                 natives: StdMutex::new(natives),
                 native_seen: StdMutex::new(HashMap::new()),
                 last_problem: StdMutex::new(None),
-                wake_channel: StdMutex::new(WakeChannel::None),
+                wake_channels: StdMutex::new(HashMap::new()),
+                chats: Default::default(),
                 adapter: StdMutex::new(None),
                 too_old: StdMutex::new(None),
             }),
@@ -367,8 +400,7 @@ impl Bridge {
 
     /// The adapter's exact turn state, while its channel is up.
     async fn adapter_turn(&self) -> Option<TurnState> {
-        let channel = *self.inner.wake_channel.lock().expect("channel lock");
-        if channel == WakeChannel::None {
+        if self.wake_channel(self.inner.config.session_id) == WakeChannel::None {
             return None;
         }
         let adapter = self.inner.adapter.lock().expect("adapter lock").clone()?;
@@ -378,8 +410,28 @@ impl Bridge {
             .filter(|t| *t != TurnState::Unknown)
     }
 
-    fn set_wake_channel(&self, channel: WakeChannel) {
-        *self.inner.wake_channel.lock().expect("channel lock") = channel;
+    fn set_wake_channel(&self, session: SessionId, channel: WakeChannel) {
+        self.inner
+            .wake_channels
+            .lock()
+            .expect("channel lock")
+            .insert(session, channel);
+    }
+
+    /// The wake channel `session`'s adapter last checked as working.
+    fn wake_channel(&self, session: SessionId) -> WakeChannel {
+        self.inner
+            .wake_channels
+            .lock()
+            .expect("channel lock")
+            .get(&session)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// The chat sessions this process has mapped, with their OpenCode session ids.
+    pub fn chats(&self) -> adapters::opencode::Chats {
+        self.inner.chats.clone()
     }
 
     /// Logs `reason` unless it is the problem logged last.
@@ -434,6 +486,11 @@ impl Bridge {
             self.problem(&format!("cannot write the chat session map: {e}"));
         }
         self.drop_natives(&dropped).await;
+        self.inner
+            .chats
+            .lock()
+            .expect("chats lock")
+            .insert(id, native);
         let now = Instant::now();
         self.inner
             .native_seen
@@ -455,8 +512,10 @@ impl Bridge {
         }
         {
             let mut seen = self.inner.native_seen.lock().expect("seen lock");
+            let mut chats = self.inner.chats.lock().expect("chats lock");
             for s in sessions {
                 seen.remove(s);
+                chats.remove(s);
             }
         }
         self.evict(sessions).await;
@@ -848,8 +907,8 @@ impl Bridge {
                     body["turn_state_at"] = json!(at);
                 }
             }
-            let channel = *self.inner.wake_channel.lock().expect("channel lock");
-            if process && channel != WakeChannel::None {
+            let channel = self.wake_channel(session);
+            if channel != WakeChannel::None {
                 body["wake_channel"] = json!(channel);
             }
             match self.post(http, "heartbeat", body).await {
@@ -1057,7 +1116,12 @@ pub async fn run(harness: &str, stop: impl Future<Output = ()>) {
     ));
     let bridge = Bridge::new(config);
     let presence = tokio::spawn(bridge.clone().presence_loop());
-    let wakes = tokio::spawn(wake::wake_loop(bridge.clone(), adapter));
+    let wakes = if bridge.inner.config.harness == "opencode" {
+        tokio::spawn(adapters::opencode_wakes(bridge.clone(), env))
+    } else {
+        let session = bridge.inner.config.session_id;
+        tokio::spawn(wake::wake_loop(bridge.clone(), adapter, session))
+    };
 
     tokio::select! {
         served = serve_stdio(bridge) => {
@@ -1164,5 +1228,31 @@ mod tests {
         let mut want = vec![(fresh, true), (new, false)];
         want.sort();
         assert_eq!(due_natives(&seen, now, NATIVE_IDLE), (want, vec![idle]));
+    }
+
+    #[test]
+    fn idle_chat_loses_its_wake_worker_but_keeps_its_mapping() {
+        let now = Instant::now();
+        let (fresh, idle, unseen) = (SessionId::new(), SessionId::new(), SessionId::new());
+        let chats = HashMap::from([
+            (fresh, "ses_fresh".to_string()),
+            (idle, "ses_idle".to_string()),
+            (unseen, "ses_unseen".to_string()),
+        ]);
+        let seen_at = |ago| NativeSeen {
+            last_seen: now - ago,
+            registered: true,
+        };
+        let mut seen = HashMap::from([
+            (fresh, seen_at(Duration::from_secs(60))),
+            (idle, seen_at(NATIVE_IDLE)),
+        ]);
+        assert_eq!(active_chats(&chats, &seen, now, NATIVE_IDLE), [fresh]);
+        // The chat calls again: same mapping, worker back.
+        seen.insert(idle, seen_at(Duration::ZERO));
+        let mut want = vec![fresh, idle];
+        want.sort();
+        assert_eq!(active_chats(&chats, &seen, now, NATIVE_IDLE), want);
+        assert_eq!(chats.len(), 3, "nothing is unmapped");
     }
 }

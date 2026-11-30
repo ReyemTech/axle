@@ -299,6 +299,8 @@ async fn spawn_bridge_as(harness: &str, cwd: &Path, env: &[(&str, &str)]) -> Bri
         .current_dir(cwd)
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
+        // Never the machine's own OpenCode: its wake stays off in these tests.
+        .env("AXL_OPENCODE_BIN", "/nonexistent/opencode")
         .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1186,7 +1188,7 @@ store_matrix!(
             outcome: PokeOutcome::Sent,
         });
         let bridge = axle::bridge::Bridge::new(cfg);
-        let looped = tokio::spawn(wake_loop(bridge, adapter.clone()));
+        let looped = tokio::spawn(wake_loop(bridge, adapter.clone(), session));
 
         // The results the server publishes (the UI's view of an attempt).
         let mut results = state.bus.subscribe();
@@ -1295,7 +1297,11 @@ async fn bridge_survives_server_restart() {
         pokes: Mutex::default(),
         outcome: PokeOutcome::Failed("boom".into()),
     });
-    let looped = tokio::spawn(wake_loop(axle::bridge::Bridge::new(cfg), adapter.clone()));
+    let looped = tokio::spawn(wake_loop(
+        axle::bridge::Bridge::new(cfg),
+        adapter.clone(),
+        session,
+    ));
 
     wait_for("the poke after the stream dropped and reconnected", || {
         !adapter.pokes.lock().unwrap().is_empty()
@@ -1415,7 +1421,7 @@ store_matrix!(
             done: Mutex::default(),
         });
         let bridge = axle::bridge::Bridge::new(cfg);
-        let looped = tokio::spawn(wake_loop(bridge, adapter.clone()));
+        let looped = tokio::spawn(wake_loop(bridge, adapter.clone(), session));
         tokio::time::sleep(Duration::from_millis(500)).await;
         let wake = |trigger, text: &str, steer_ok| Event::WakeRequested {
             session,

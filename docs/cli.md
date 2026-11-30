@@ -330,13 +330,17 @@ is `busy`, `idle` or `unknown`, as the hooks last reported it. Claude Code
 2.1.224 or later can be woken (`claude-socket`, through its inbox socket; see
 [Claude Code: waking an idle session](harnesses/claude-code.md#waking-an-idle-session)),
 and Codex 0.147.0 or later (`codex-app-server`; see
-[Codex: waking an idle session](harnesses/codex.md#waking-an-idle-session)). OpenCode,
-Qwen Code, Goose and DeepSeek sessions show `none` (`axl status` lists the last three as
-"pull only"). When a `codex` is on the `PATH`, a `Codex wake` line says whether this
-machine can wake Codex sessions, and why not when it cannot:
+[Codex: waking an idle session](harnesses/codex.md#waking-an-idle-session)), and OpenCode
+2.0.0 or later, per chat (`opencode-api`; see
+[OpenCode: waking an idle session](harnesses/opencode.md#waking-an-idle-session)). Qwen
+Code, Goose and DeepSeek sessions show `none` (`axl status` lists them as "pull only").
+When a `codex` is on the `PATH`, a `Codex wake` line says whether this machine can wake
+Codex sessions, and why not when it cannot; when OpenCode is installed, an `OpenCode wake`
+line does the same for OpenCode chats:
 
 ```text
-Codex wake  none: remote control off (run axl install --codex-remote-control); mail waits for the next turn (or start Codex with `axl codex`)
+Codex wake     none: remote control off (run axl install --codex-remote-control); mail waits for the next turn (or start Codex with `axl codex`)
+OpenCode wake  opencode-api (OpenCode 2.0.3, minimum 2.0.0)
 ```
  A new Claude Code session can show `none` until one of
 its hooks has run after the bridge started, and shows it again once its socket stops

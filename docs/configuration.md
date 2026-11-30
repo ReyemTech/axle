@@ -132,6 +132,8 @@ Changing prices does not change the cost of records already stored.
 | `AXL_TOKEN` | read from `~/.axl/token` (`~/.axl/tokens/<name>` for a named server) | The agent's bearer token. Prefer the file (mode 0600), so the token is not in the harness's environment or config. |
 | `AXL_SERVER_URL` | the selected server's URL, else `http://127.0.0.1:7420` | The server's base URL. Used by the bridge; hooks use the URL the bridge recorded in its session file. |
 | `AXL_PROJECT` | from `.axl` or git `origin` | Pin the session's project key. See [projects and identity](concepts.md#projects-and-identity). |
+| `AXL_OPENCODE_BIN` | first `opencode` on `PATH` | The `opencode` binary the bridge runs to wake OpenCode chats. See [OpenCode: waking an idle session](harnesses/opencode.md#waking-an-idle-session). |
+| `AXL_OPENCODE_SERVER` | unset | Passed as `opencode api --server <url>` when waking OpenCode chats. |
 | `AXL_HOST` | `host` in `~/.axl/config.toml`, else the system host name | This machine's name, the host part of every agent label. Read by the bridge and every `axl` command. See [machine names](cli.md#machine-names). |
 
 `axl login` and `axl install` write `~/.axl/config.toml` (`server_url`, `port`, `host`) and
