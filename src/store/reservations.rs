@@ -580,7 +580,8 @@ pub fn stack_advice(candidates: &[StackCandidate<'_>]) -> Option<String> {
         "Stack on it rather than wait: start your branch from `{branch}` ({}) with `gh stack` \
          or `git switch -c <your-branch> origin/{branch}`, open your PR with base `{branch}`, \
          and after theirs merges run `gh stack rebase` (or \
-         `git rebase --onto origin/main {branch}`).",
+         `git rebase --onto origin/main origin/{branch}` before a fetch prunes \
+         `origin/{branch}`).",
         what(&base)
     );
     if base.open_pr.is_none() {
@@ -1058,7 +1059,10 @@ mod tests {
         );
         assert!(s.contains("base `feat/one`"), "{s}");
         assert!(s.contains("gh stack rebase"), "{s}");
-        assert!(s.contains("git rebase --onto origin/main feat/one"), "{s}");
+        assert!(
+            s.contains("git rebase --onto origin/main origin/feat/one` before a fetch prunes"),
+            "{s}"
+        );
         assert!(s.contains("Never merge"), "{s}");
         assert!(!s.contains("push it"), "{s}");
         assert!(!s.contains("Also overlapping"), "{s}");

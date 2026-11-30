@@ -100,7 +100,7 @@ branch), the last line advises stacking on it instead, naming the branch, the sa
 `task_claim`'s [`overlap_note`](mcp-tools.md#file-reservations):
 
 ```text
-  Stack on it rather than wait: start your branch from `feat/axl-8a045c4c-store` (axl-8a045c4c, PR #41) with `gh stack` or `git switch -c <your-branch> origin/feat/axl-8a045c4c-store`, open your PR with base `feat/axl-8a045c4c-store`, and after theirs merges run `gh stack rebase` (or `git rebase --onto origin/main feat/axl-8a045c4c-store`). Never merge their PR yourself; reservations warn, they never block. Tell its holder in that task's thread (task_post).
+  Stack on it rather than wait: start your branch from `feat/axl-8a045c4c-store` (axl-8a045c4c, PR #41) with `gh stack` or `git switch -c <your-branch> origin/feat/axl-8a045c4c-store`, open your PR with base `feat/axl-8a045c4c-store`, and after theirs merges run `gh stack rebase` (or `git rebase --onto origin/main origin/feat/axl-8a045c4c-store` before a fetch prunes `origin/feat/axl-8a045c4c-store`). Never merge their PR yourself; reservations warn, they never block. Tell its holder in that task's thread (task_post).
 ```
 
 At most five tasks are listed. When the commit runs under an agent session (the hook finds
