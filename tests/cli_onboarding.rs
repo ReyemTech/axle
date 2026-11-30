@@ -911,7 +911,10 @@ async fn full_home(srv: &Server) -> TempHome {
         .write(
             ".config/opencode/opencode.json",
             "{\n  \"theme\": \"x\"\n}\n",
-        );
+        )
+        .write(".qwen/settings.json", "{\n  \"theme\": \"q\"\n}\n")
+        .write(".config/goose/config.yaml", "# goose\nGOOSE_MODE: auto\n")
+        .write(".dsh/cordis.patch.yml", "# dsh\n- remove: [x]\n");
     connect(&home, srv).await;
     home
 }

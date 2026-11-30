@@ -3,12 +3,16 @@
 
 pub mod claude_code;
 pub mod codex;
+pub mod deepseek;
 pub mod fsutil;
 pub mod git_guard;
+pub mod goose;
 pub mod jsonc;
 pub mod manifest;
+pub mod mcp_only;
 pub mod opencode;
 pub mod paths;
+pub mod qwen;
 
 use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
@@ -34,26 +38,59 @@ pub enum Harness {
     ClaudeCode,
     Codex,
     Opencode,
+    Qwen,
+    Goose,
+    Deepseek,
 }
 
 impl Harness {
-    pub const ALL: [Harness; 3] = [Harness::ClaudeCode, Harness::Codex, Harness::Opencode];
+    pub const ALL: [Harness; 6] = [
+        Harness::ClaudeCode,
+        Harness::Codex,
+        Harness::Opencode,
+        Harness::Qwen,
+        Harness::Goose,
+        Harness::Deepseek,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Harness::ClaudeCode => "claude-code",
             Harness::Codex => "codex",
             Harness::Opencode => "opencode",
+            Harness::Qwen => "qwen",
+            Harness::Goose => "goose",
+            Harness::Deepseek => "deepseek",
         }
+    }
+
+    /// True for harnesses axl installs and identifies but never wakes: no hooks, and mail
+    /// is read with `fetch_inbox` inside a turn. DeepSeek shares one MCP process across
+    /// its chats; Qwen and Goose have no receiver.
+    pub fn pull_only(self) -> bool {
+        matches!(self, Harness::Qwen | Harness::Goose | Harness::Deepseek)
     }
 
     /// True when the harness's config directory exists under `home`, or its binary is an
     /// executable file in a `path_env` directory.
     pub fn detect(self, home: &Path, path_env: Option<&OsStr>) -> bool {
+        self.detect_with(home, path_env, std::env::var("DSH_HOME").ok().as_deref())
+    }
+
+    /// `detect` with `$DSH_HOME` given, for DeepSeek's config directory.
+    pub fn detect_with(
+        self,
+        home: &Path,
+        path_env: Option<&OsStr>,
+        dsh_home_env: Option<&str>,
+    ) -> bool {
         let (dir, bin) = match self {
             Harness::ClaudeCode => (home.join(".claude"), "claude"),
             Harness::Codex => (home.join(".codex"), "codex"),
             Harness::Opencode => (home.join(".config").join("opencode"), "opencode"),
+            Harness::Qwen => (home.join(".qwen"), "qwen"),
+            Harness::Goose => (home.join(".config").join("goose"), "goose"),
+            Harness::Deepseek => (deepseek::dsh_home(home, dsh_home_env), "dsh"),
         };
         if dir.is_dir() {
             return true;

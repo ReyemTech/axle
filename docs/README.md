@@ -16,7 +16,8 @@ human who runs them.
 - [Web UI](web-ui.md): the board, Needs you, plan approval, the inbox and the admin pages.
 - [Delivery stages](delivery.md): keep a task on the board until its pull request lands.
 - Harnesses: [Claude Code](harnesses/claude-code.md), [Codex](harnesses/codex.md),
-  [OpenCode](harnesses/opencode.md).
+  [OpenCode](harnesses/opencode.md), and the pull-only [Qwen Code](harnesses/qwen.md),
+  [Goose](harnesses/goose.md) and [DeepSeek Harness](harnesses/deepseek.md).
 
 ## Run
 
