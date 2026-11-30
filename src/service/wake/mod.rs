@@ -515,8 +515,9 @@ impl WakeService {
 
     /// Sends `session` the wakes deferred while it was busy, as one wake naming every task.
     /// A row is dropped when its task is no longer held by this session (done, cancelled,
-    /// released or taken over), and a peer's row when the peer budget is now spent (logged
-    /// `skipped`). Rows held back by paused wake-ups, quiet hours or the task gap stay
+    /// released or taken over), and a peer's row when the peer budget is spent (counting the
+    /// rows ahead of it in this wake), logged `skipped`, but only once the session is
+    /// reserved for this wake (or, with nothing else to send, is no longer busy). Rows held back by paused wake-ups, quiet hours or the task gap stay
     /// pending, as do all of them while the session is over its caps or not free yet. Each
     /// task sent gets a `sent` attempt (a peer's counts against the peer budgets) and a
     /// `wake_sent` history event. Returns the session when it was woken.
@@ -537,6 +538,8 @@ impl WakeService {
         let mut due: Vec<(PendingWake, Task)> = Vec::new();
         // The (poster, owner) survivor pair of each peer row admitted to `due`.
         let mut peers: Vec<(AgentId, AgentId)> = Vec::new();
+        // Peer rows over a budget: (task, poster, why), skipped only once the session is free.
+        let mut over_budget: Vec<(TaskId, AgentId, String)> = Vec::new();
         for row in rows {
             let held = self
                 .store
@@ -566,30 +569,30 @@ impl WakeService {
                     .peer_budget_spent_with(session, owner, poster, now, earlier, earlier_pair)
                     .await?
                 {
-                    self.log(Attempt {
-                        trigger: row.trigger,
-                        task: Some(task.id),
-                        session: Some(session),
-                        from: Some(poster),
-                        outcome: WakeOutcome::Skipped,
-                        detail: Some(detail),
-                        at: now,
-                    })
-                    .await?;
-                    self.store.drop_pending_wake(session, task.id).await?;
+                    over_budget.push((task.id, poster, detail));
                     continue;
                 }
                 peers.push((poster, owner));
             }
             due.push((row, task));
         }
-        if due.is_empty() || self.over_caps(session, None, now).await? {
+        // A peer row over budget is skipped only once the session can take a wake: with a
+        // batch, once it is reserved for it (the batch is what spent the budget); with none,
+        // once it is not busy. Until then every row stays pending, as budgets age out.
+        if due.is_empty() {
+            if !over_budget.is_empty() && !self.busy(session, now).await? {
+                self.skip_over_budget(session, over_budget, now).await?;
+            }
+            return Ok(None);
+        }
+        if self.over_caps(session, None, now).await? {
             return Ok(None);
         }
         let reservation = self.reservation(session, None, now, false);
         if !self.store.reserve_session(&reservation).await? {
             return Ok(None);
         }
+        self.skip_over_budget(session, over_budget, now).await?;
         for (i, (row, task)) in due.iter().enumerate() {
             // One prompt, one session wake: the first task's row counts against the session
             // caps, the others are marked `coalesced` (they still count for their task's gap
@@ -616,6 +619,29 @@ impl WakeService {
         }
         self.request_deferred_wake(session, &due).await;
         Ok(Some(session))
+    }
+
+    /// Logs each peer row of `session` over its budget `skipped` (with why) and drops it.
+    async fn skip_over_budget(
+        &self,
+        session: SessionId,
+        rows: Vec<(TaskId, AgentId, String)>,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        for (task, poster, detail) in rows {
+            self.log(Attempt {
+                trigger: WakeTrigger::PeerPost,
+                task: Some(task),
+                session: Some(session),
+                from: Some(poster),
+                outcome: WakeOutcome::Skipped,
+                detail: Some(detail),
+                at: now,
+            })
+            .await?;
+            self.store.drop_pending_wake(session, task).await?;
+        }
+        Ok(())
     }
 
     /// Sends the deferred wakes of every session that has any (see [`Self::fire_pending`]).

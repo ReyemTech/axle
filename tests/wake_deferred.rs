@@ -683,6 +683,46 @@ store_matrix!(a_coalesced_wake_uses_one_session_cap_slot, |store: Arc<
     assert_eq!(count(sent(false, Some(t2.id))).await, 1);
 });
 
+store_matrix!(
+    peer_rows_over_the_batch_budget_stay_while_the_session_is_busy,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session_of(PA, "a").await;
+        let b = env.session_of(PB, "b").await;
+        let ta = env.task(PA, "a's task", false).await;
+        let tb1 = env.task(PB, "b's first", false).await;
+        let tb2 = env.task(PB, "b's second", false).await;
+        env.claim(&a, ta.id).await;
+        env.claim(&b, tb1.id).await;
+        env.claim(&b, tb2.id).await;
+        // One slot of a's pair budget to b is left.
+        for i in 0..2 {
+            spent_peer_wake(&env, b.session.id, a.agent.id, tb1.id, i).await;
+        }
+        env.busy(&b).await;
+        env.post(&a, tb1.id, "first").await;
+        env.post(&a, tb2.id, "second").await;
+        assert_eq!(env.pending(&b).await.len(), 2);
+
+        // A tick while b is still busy: the batch cannot be sent, so nothing is skipped.
+        env.clock.advance(Duration::seconds(30));
+        env.beat(&b).await;
+        env.wake.tick().await.unwrap();
+        let s = Some(b.session.id);
+        assert_eq!(env.pending(&b).await.len(), 2, "both rows stay");
+        assert_eq!(env.count(WakeOutcome::Skipped, s, None).await, 0);
+
+        // The old wakes age out of the hour; b goes idle: both are sent, in one prompt.
+        env.clock.advance(Duration::minutes(55));
+        env.beat(&b).await;
+        env.go_idle_and_tick(&b).await;
+        assert!(env.pending(&b).await.is_empty());
+        assert_eq!(env.count(WakeOutcome::Sent, s, Some(tb1.id)).await, 3);
+        assert_eq!(env.count(WakeOutcome::Sent, s, Some(tb2.id)).await, 1);
+        assert_eq!(env.count(WakeOutcome::Skipped, s, None).await, 0);
+    }
+);
+
 /// A `sent` peer wake of `session` from `from` about `task`, `i` minutes before now.
 async fn spent_peer_wake(env: &Env, session: SessionId, from: AgentId, task: TaskId, i: i64) {
     env.store
