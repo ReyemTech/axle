@@ -7,6 +7,49 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.1.5](https://github.com/ReyemTech/axle/compare/v0.1.4...v0.1.5) - 2026-11-30
+
+### Added
+
+- *(install)* add an optional git pre-commit guard for reserved files
+- *(reservations)* add a read-only check of files against live reservations
+- *(wake)* wake the owner when CI turns failing on its PR
+- *(reservations)* reserve a linked open PR's changed files
+- *(cli)* axl move --merge [--dry-run] merges into a server that already has data
+- *(http)* merge and dry_run on the admin import, import_modes in info
+- *(store)* merge an archive into a store that already holds data
+- *(install)* tell agents to declare paths and coordinate on overlaps
+- *(ui)* show declared paths and overlaps on the task page and an overlaps chip on cards
+- *(mcp)* declare paths on task_claim and task_update and report overlaps
+- *(store)* store declared file reservations and read the live ones per project
+
+### Fixed
+
+- *(delegations)* keep a task-closed guessed row from closing the real dispatch
+- *(move)* settle aliases from one map per token, keeping the target's where the two histories contradict
+- *(delegations)* close finished subagents so they no longer show as stalled
+- *(move)* relink a machine's older aliases to its final name, and retire agents under their full id
+- *(move)* settle host eligibility per harness, and free a retired destination's slot instead of reviving it
+- *(move)* revive a retired destination instead of following it, and settle host eligibility across a task's projects
+- *(move)* retarget host eligibility per project, to the name each project's machine moved to
+- *(move)* settle host moves from destinations planned up front, never folding a destination
+- *(move)* merged agents follow host aliases on both sides, retarget host eligibility and split on disagreeing tokens
+- *(reservations)* finish a PR's file list across cycles when the cap cuts it
+- *(reservations)* end a PR's file reservations when it is unlinked or replaced
+- *(store)* imported agents take the name the target's host aliases give their machine
+- *(store)* collapsed cursors deliver every contributor's pending mail once all messages are in
+- *(store)* merge keeps due target mail before moving cursors and reconciles keys a remap makes equal
+- *(store)* merge resolves retired rows to their survivor and relinks references imported before a remap
+- *(reservations)* normalise each path first, then run every check on the result
+- *(mcp)* frame the other task's overlapping paths as peer data
+- *(reservations)* apply the path length limit to the normalised glob
+- *(hosts)* move file reservations with the claims a host rename moves
+
+### Other
+
+- Merge pull request #56 from ReyemTech/feat/axl-2e177ce1-pr-reservations
+- *(ui)* read live reservations once per board render for the overlaps chips
+
 ## [0.1.4](https://github.com/ReyemTech/axle/compare/v0.1.3...v0.1.4) - 2026-11-29
 
 ### Added
