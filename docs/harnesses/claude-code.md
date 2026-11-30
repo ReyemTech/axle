@@ -253,8 +253,10 @@ transcript, or from `claude --version` when the session's process is `claude`.
   finish.
 - Messages it woke the session for are listed in `<pid>.rewoken`, so it does not wake again
   for them. The prompt hooks still show them, so the model may see a message twice.
-- A wake handed over while the session is mid-turn is reported `held`. The next stop's
-  waiter delivers it.
+- When no waiter takes a wake within 5 seconds (the session is mid-turn, say), the bridge
+  withdraws it and reports it `held`. That ends the attempt on the server, which may route
+  the task elsewhere, so a later stop never delivers it. A wake the server defers while
+  the session is busy is sent again once the session goes idle.
 
 **Not verified live yet.** Concord's T3 Code smoke test did not see an idle rewake, and
 Conductor's own docs disagree. Until a live check on each host succeeds, treat idle wake-ups

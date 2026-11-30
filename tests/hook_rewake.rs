@@ -33,18 +33,23 @@ impl Drop for TempDir {
 
 /// A server whose unread inbox is `items`; every other request answers `{}`.
 async fn inbox_server(items: Arc<Mutex<Vec<Value>>>) -> String {
-    slow_inbox_server(items, Duration::ZERO).await
+    let (_open, gate) = tokio::sync::watch::channel(true);
+    gated_inbox_server(items, gate).await
 }
 
-/// `inbox_server` whose inbox answers only after `delay`.
-async fn slow_inbox_server(items: Arc<Mutex<Vec<Value>>>, delay: Duration) -> String {
+/// `inbox_server` whose inbox answers only once `gate` is true.
+async fn gated_inbox_server(
+    items: Arc<Mutex<Vec<Value>>>,
+    gate: tokio::sync::watch::Receiver<bool>,
+) -> String {
     let app = axum::Router::new()
         .route(
             "/v1/inbox/summary",
             axum::routing::get(move || {
                 let items = items.clone();
+                let mut gate = gate.clone();
                 async move {
-                    tokio::time::sleep(delay).await;
+                    let _ = gate.wait_for(|open| *open).await;
                     axum::Json(Value::Array(items.lock().unwrap().clone()))
                 }
             }),
@@ -156,6 +161,32 @@ fn rewake_file(home: &Path) -> Option<RewakeFile> {
     session_file::read_json(&session_file::rewake_path(home, std::process::id()))
 }
 
+/// Generous: spawning, the version probe and the `ps` host lookup are slow on a loaded
+/// machine.
+const LONG: Duration = Duration::from_secs(30);
+
+/// Waits until `child` (a rewake waiter) holds the claim, so the test acts on an armed
+/// waiter rather than racing its start. Fails if it exits first.
+async fn claimed(home: &Path, child: Child) -> Child {
+    let path = session_file::rewake_waiter_path(home, std::process::id());
+    let mine = format!(" {}", child.id());
+    let deadline = std::time::Instant::now() + LONG;
+    let mut child = child;
+    loop {
+        if std::fs::read_to_string(&path).is_ok_and(|c| c.ends_with(&mine)) {
+            return child;
+        }
+        match finish(child, Duration::from_millis(50)).await {
+            Ok(o) => panic!("the waiter exited before claiming: {} {}", o.code, o.stderr),
+            Err(c) => child = c,
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the waiter never claimed"
+        );
+    }
+}
+
 /// Replaces the waiter's claim, as the next Stop's waiter does.
 fn supersede(home: &Path) {
     std::fs::write(
@@ -178,7 +209,7 @@ async fn rewake_outside_an_sdk_host_changes_nothing() {
             envs.push(("CLAUDE_CODE_ENTRYPOINT", e));
         }
         let child = spawn(&home.0, &["rewake"], &stop_payload(&t), &envs);
-        let o = finish(child, Duration::from_secs(5))
+        let o = finish(child, LONG)
             .await
             .unwrap_or_else(|_| panic!("{entry:?}: exits at once"));
         assert_eq!(
@@ -200,7 +231,7 @@ async fn rewake_with_mail_pending_exits_2_with_the_mail() {
     let t = transcript(&home.0, "2.1.329");
     let envs = [SDK, &[("CONDUCTOR_SESSION_ID", "c-1")]].concat();
     let child = spawn(&home.0, &["rewake"], &stop_payload(&t), &envs);
-    let o = finish(child, Duration::from_secs(10))
+    let o = finish(child, LONG)
         .await
         .unwrap_or_else(|_| panic!("mail wakes at once"));
     assert_eq!(o.code, 2, "{}", o.stderr);
@@ -222,12 +253,13 @@ async fn rewake_with_mail_pending_exits_2_with_the_mail() {
 
     // The next stop's waiter does not wake again for the same message.
     let child = spawn(&home.0, &["rewake"], &stop_payload(&t), SDK);
-    let child = finish(child, Duration::from_millis(1500))
+    let child = claimed(&home.0, child).await;
+    let child = finish(child, Duration::from_millis(1000))
         .await
         .err()
         .expect("nothing new: it keeps waiting");
     supersede(&home.0);
-    let o = finish(child, Duration::from_secs(5)).await.ok().unwrap();
+    let o = finish(child, LONG).await.ok().unwrap();
     assert_eq!((o.code, o.stderr.as_str()), (0, ""));
 }
 
@@ -239,13 +271,14 @@ async fn rewake_with_nothing_pending_waits_until_a_newer_waiter_supersedes_it() 
     write_session(&home.0, SessionId::new(), &server);
     let t = transcript(&home.0, "2.1.329");
     let child = spawn(&home.0, &["rewake"], &stop_payload(&t), SDK);
-    let child = finish(child, Duration::from_millis(1500))
+    let child = claimed(&home.0, child).await;
+    let child = finish(child, Duration::from_millis(1000))
         .await
         .err()
         .expect("no rewake while nothing is pending");
     assert!(rewake_file(&home.0).unwrap().armed);
     supersede(&home.0);
-    let o = finish(child, Duration::from_secs(5))
+    let o = finish(child, LONG)
         .await
         .unwrap_or_else(|_| panic!("a superseded waiter stands down"));
     assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (0, "", ""));
@@ -257,17 +290,19 @@ async fn rewake_with_nothing_pending_waits_until_a_newer_waiter_supersedes_it() 
 async fn a_waiter_superseded_mid_fetch_never_wakes() {
     let home = TempDir::new();
     let items = Arc::new(Mutex::new(vec![message("m1")]));
-    let server = slow_inbox_server(items, Duration::from_millis(1200)).await;
+    // The inbox holds every fetch until the gate opens.
+    let (open, gate) = tokio::sync::watch::channel(false);
+    let server = gated_inbox_server(items, gate).await;
     let file = write_session(&home.0, SessionId::new(), &server);
     let t = transcript(&home.0, "2.1.329");
     let older = spawn(&home.0, &["rewake"], &stop_payload(&t), SDK);
-    // The older waiter has claimed and is inside its first (slow) fetch.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The older waiter claims and starts its first fetch, which hangs on the gate.
+    let older = claimed(&home.0, older).await;
+    // The next stop's waiter takes over while that fetch is in flight.
     let newer = spawn(&home.0, &["rewake"], &stop_payload(&t), SDK);
-    let (older, newer) = tokio::join!(
-        finish(older, Duration::from_secs(10)),
-        finish(newer, Duration::from_secs(10))
-    );
+    let newer = claimed(&home.0, newer).await;
+    open.send(true).unwrap();
+    let (older, newer) = tokio::join!(finish(older, LONG), finish(newer, LONG));
     let (older, newer) = (
         older.unwrap_or_else(|_| panic!("older exits")),
         newer.unwrap_or_else(|_| panic!("newer exits")),
@@ -302,17 +337,14 @@ async fn a_timed_out_waiter_disarms_the_bridge() {
         ClaudeSocketAdapter::new(home.0.clone(), pid, session, EnvSocket::none()),
         ClaudeRewake::new(home.0.clone(), pid, session),
     );
-    let envs = [SDK, &[("AXL_REWAKE_MAX_WAIT_MS", "1500")]].concat();
+    let envs = [SDK, &[("AXL_REWAKE_MAX_WAIT_MS", "3000")]].concat();
     let child = spawn(&home.0, &["rewake"], &stop_payload(&t), &envs);
     // While it waits, the bridge advertises the rewake.
-    let child = finish(child, Duration::from_millis(700))
-        .await
-        .err()
-        .unwrap();
+    let child = claimed(&home.0, child).await;
     assert!(ClaudeRewake::new(home.0.clone(), pid, session).armed());
     assert!(adapter.check().await);
     assert_eq!(adapter.channel(), WakeChannel::ClaudeMonitor);
-    let o = finish(child, Duration::from_secs(5))
+    let o = finish(child, LONG)
         .await
         .unwrap_or_else(|_| panic!("the waiter times out"));
     assert_eq!((o.code, o.stderr.as_str()), (0, ""));
@@ -324,6 +356,43 @@ async fn a_timed_out_waiter_disarms_the_bridge() {
     assert_eq!(adapter.channel(), WakeChannel::None);
 }
 
+/// A poke no waiter took is reported `held`, which the server treats as the attempt
+/// ending (it clears the reservation). The next stop's waiter must not then deliver it.
+#[tokio::test]
+async fn a_held_poke_is_never_delivered_by_a_later_stop() {
+    use axle::bridge::adapters::claude::ClaudeRewake;
+    use axle::bridge::wake::PokeOutcome;
+    let home = TempDir::new();
+    let server = inbox_server(Arc::new(Mutex::new(Vec::new()))).await;
+    let session = SessionId::new();
+    write_session(&home.0, session, &server);
+    let pid = std::process::id();
+    let rewake = ClaudeRewake::new(home.0.clone(), pid, session);
+    // Mid-turn: no waiter runs, so nobody takes the wake.
+    let outcome = rewake
+        .poke("[axl wake] claim task axl-1 now; call task_claim.")
+        .await;
+    assert!(matches!(outcome, PokeOutcome::Held(_)), "{outcome:?}");
+    assert!(!session_file::rewake_wake_path(&home.0, pid).exists());
+    // The turn ends: the next stop's waiter finds nothing to deliver.
+    let t = transcript(&home.0, "2.1.329");
+    let child = spawn(&home.0, &["rewake"], &stop_payload(&t), SDK);
+    let child = claimed(&home.0, child).await;
+    let child = finish(child, Duration::from_millis(1000))
+        .await
+        .err()
+        .expect("nothing queued: it keeps waiting");
+    supersede(&home.0);
+    let o = finish(child, LONG)
+        .await
+        .unwrap_or_else(|_| panic!("stands down"));
+    assert_eq!(
+        (o.code, o.stderr.as_str()),
+        (0, ""),
+        "the held wake never arrives"
+    );
+}
+
 #[tokio::test]
 async fn rewake_delivers_a_wake_the_bridge_handed_over() {
     let home = TempDir::new();
@@ -332,10 +401,7 @@ async fn rewake_delivers_a_wake_the_bridge_handed_over() {
     write_session(&home.0, session, &server);
     let t = transcript(&home.0, "2.1.329");
     let child = spawn(&home.0, &["rewake"], &stop_payload(&t), SDK);
-    let child = finish(child, Duration::from_millis(800))
-        .await
-        .err()
-        .unwrap();
+    let child = claimed(&home.0, child).await;
     // The bridge's poke, for a wake the server fired (a deferred one included).
     let handoff = session_file::rewake_wake_path(&home.0, std::process::id());
     session_file::write_private_json(
@@ -346,7 +412,7 @@ async fn rewake_delivers_a_wake_the_bridge_handed_over() {
         },
     )
     .unwrap();
-    let o = finish(child, Duration::from_secs(5)).await.ok().unwrap();
+    let o = finish(child, LONG).await.ok().unwrap();
     assert_eq!(o.code, 2, "{}", o.stderr);
     assert_eq!(
         o.stderr.trim_end(),
@@ -362,7 +428,7 @@ async fn rewake_with_an_unknown_or_old_version_fails_closed() {
     write_session(&home.0, SessionId::new(), &server);
     // No transcript, and the hook's parent (this test) is not `claude`: version unknown.
     let child = spawn(&home.0, &["rewake"], "{}", SDK);
-    let o = finish(child, Duration::from_secs(5)).await.ok().unwrap();
+    let o = finish(child, LONG).await.ok().unwrap();
     assert_eq!((o.code, o.stderr.as_str()), (0, ""));
     let r = rewake_file(&home.0).unwrap();
     assert!(!r.armed);
@@ -370,7 +436,7 @@ async fn rewake_with_an_unknown_or_old_version_fails_closed() {
 
     let t = transcript(&home.0, "2.1.104");
     let child = spawn(&home.0, &["rewake"], &stop_payload(&t), SDK);
-    let o = finish(child, Duration::from_secs(5)).await.ok().unwrap();
+    let o = finish(child, LONG).await.ok().unwrap();
     assert_eq!((o.code, o.stderr.as_str()), (0, ""));
     let r = rewake_file(&home.0).unwrap();
     assert!(!r.armed);
@@ -394,7 +460,7 @@ async fn rewake_stands_down_when_the_inbox_socket_is_live() {
     ]
     .concat();
     let child = spawn(&home.0, &["rewake"], &stop_payload(&t), &envs);
-    let o = finish(child, Duration::from_secs(5)).await.ok().unwrap();
+    let o = finish(child, LONG).await.ok().unwrap();
     assert_eq!((o.code, o.stderr.as_str()), (0, ""));
     let r = rewake_file(&home.0).unwrap();
     assert!(!r.armed, "the socket wins");
@@ -422,7 +488,7 @@ async fn pre_question_drain_denies_once_then_lets_the_question_through() {
             }
         }
         let child = spawn(&home.0, &["pre-tool-use"], &ask_payload(tool), &[]);
-        let o = finish(child, Duration::from_secs(6)).await.ok().unwrap();
+        let o = finish(child, LONG).await.ok().unwrap();
         assert_eq!(o.code, 0, "{tool}: {}", o.stderr);
         let v: Value =
             serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {}", o.stdout));
@@ -437,7 +503,7 @@ async fn pre_question_drain_denies_once_then_lets_the_question_through() {
         // A new message within two minutes: the question still goes through.
         items.lock().unwrap().push(message(&format!("m-{tool}")));
         let child = spawn(&home.0, &["pre-tool-use"], &ask_payload(tool), &[]);
-        let o = finish(child, Duration::from_secs(6)).await.ok().unwrap();
+        let o = finish(child, LONG).await.ok().unwrap();
         assert_eq!(
             (o.code, o.stdout.as_str()),
             (0, ""),
@@ -458,11 +524,11 @@ async fn pre_question_drain_is_silent_with_nothing_unread_and_for_other_tools() 
         &ask_payload("AskUserQuestion"),
         &[],
     );
-    let o = finish(child, Duration::from_secs(6)).await.ok().unwrap();
+    let o = finish(child, LONG).await.ok().unwrap();
     assert_eq!((o.code, o.stdout.as_str()), (0, ""));
     // The subagent tool keeps its old behaviour: it records the dispatch and prints nothing.
     items.lock().unwrap().push(message("m1"));
     let child = spawn(&home.0, &["pre-tool-use"], &ask_payload("Agent"), &[]);
-    let o = finish(child, Duration::from_secs(6)).await.ok().unwrap();
+    let o = finish(child, LONG).await.ok().unwrap();
     assert_eq!((o.code, o.stdout.as_str()), (0, ""));
 }

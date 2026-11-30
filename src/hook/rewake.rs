@@ -507,12 +507,21 @@ fn ancestor_names(pid: u32) -> Vec<String> {
         if at <= 1 {
             break;
         }
-        if let Some(name) = ps_field(at, "comm=") {
-            names.push(name);
+        // One `ps` per level: the parent pid, then the command name (which may hold spaces).
+        let Some(line) = ps_field(at, "ppid=,comm=") else {
+            break;
+        };
+        let (ppid, name) = line
+            .trim()
+            .split_once(char::is_whitespace)
+            .unwrap_or((&line, ""));
+        let name = name.trim();
+        if !name.is_empty() {
+            names.push(name.to_string());
         }
-        match super::parent_of(at) {
-            Some(p) => at = p,
-            None => break,
+        match ppid.trim().parse() {
+            Ok(p) => at = p,
+            Err(_) => break,
         }
     }
     names

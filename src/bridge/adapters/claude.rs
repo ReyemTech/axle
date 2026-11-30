@@ -257,8 +257,10 @@ impl ClaudeRewake {
     }
 
     /// Writes the wake for the waiter and waits briefly for it to be taken. A running
-    /// waiter takes it within a second; otherwise the session is mid-turn (the waiter of its
-    /// last stop already woke it), and the next stop's waiter takes it at once.
+    /// waiter takes it within a second. When none does (the session is mid-turn, say), the
+    /// wake is withdrawn before `held` is reported: the server treats `held` as this attempt
+    /// ending, so no handoff may outlive it and be delivered by a later stop. Taking the file
+    /// back is atomic (`take_handoff`), so either the waiter has it (`sent`) or nobody does.
     pub async fn poke(&self, text: &str) -> PokeOutcome {
         let path = session_file::rewake_wake_path(&self.home, self.harness_pid);
         let wake = session_file::HandoffWake {
@@ -275,9 +277,21 @@ impl ClaudeRewake {
             }
             tokio::time::sleep(HANDOFF_POLL).await;
         }
-        PokeOutcome::Held(
-            "no asyncRewake waiter took the wake yet; it waits for the session's next stop".into(),
-        )
+        if session_file::take_handoff(&path, self.session).is_some() {
+            return PokeOutcome::Held(
+                "no asyncRewake waiter took the wake within 5 s; it was withdrawn".into(),
+            );
+        }
+        if path.exists() {
+            // Still there but not ours to take back (it could not be renamed): remove it,
+            // so it cannot be delivered after the attempt is reported over.
+            let _ = std::fs::remove_file(&path);
+            return PokeOutcome::Held(
+                "no asyncRewake waiter took the wake within 5 s; it was withdrawn".into(),
+            );
+        }
+        // The waiter took it between the last check and the withdrawal.
+        PokeOutcome::Sent
     }
 }
 

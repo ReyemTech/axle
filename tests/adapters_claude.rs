@@ -342,8 +342,10 @@ async fn rewake_poke_is_sent_once_the_waiter_takes_it() {
     assert_eq!(taken.as_deref(), Some("[axl wake] go"));
 }
 
+/// `held` ends the attempt on the server (the reservation is cleared), so the handoff is
+/// withdrawn with it: nothing is left for a later stop's waiter to deliver.
 #[tokio::test]
-async fn rewake_poke_with_no_waiter_is_held_and_kept_for_the_next_stop() {
+async fn rewake_poke_with_no_waiter_is_held_and_withdrawn() {
     let dir = Scratch::new();
     let session = SessionId::new();
     write_rewake(&dir.0, session, true);
@@ -352,9 +354,28 @@ async fn rewake_poke_with_no_waiter_is_held_and_kept_for_the_next_stop() {
     let outcome = a.poke("[axl wake] later").await;
     assert!(matches!(outcome, PokeOutcome::Held(_)), "{outcome:?}");
     let path = session_file::rewake_wake_path(&dir.0, PID);
-    // Another session's taker gets nothing; this session's next waiter gets it.
+    assert!(!path.exists(), "withdrawn");
+    assert_eq!(session_file::take_handoff(&path, session), None);
+}
+
+#[test]
+fn a_handoff_is_taken_only_by_its_own_session() {
+    let dir = Scratch::new();
+    let session = SessionId::new();
+    let path = session_file::rewake_wake_path(&dir.0, PID);
+    session_file::write_private_json(
+        &path,
+        &session_file::HandoffWake {
+            session_id: session,
+            text: "x".into(),
+        },
+    )
+    .unwrap();
     assert_eq!(session_file::take_handoff(&path, SessionId::new()), None);
-    let w = session_file::take_handoff(&path, session).unwrap();
-    assert_eq!(w.text, "[axl wake] later");
+    assert!(path.exists(), "another session's taker leaves it");
+    assert_eq!(
+        session_file::take_handoff(&path, session).map(|w| w.text),
+        Some("x".into())
+    );
     assert!(!path.exists());
 }
