@@ -167,7 +167,7 @@ pub struct MergeResult {
 pub const REVIEW_STATE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
-      state isDraft headRefOid author { login }
+      state isDraft mergeable headRefOid author { login }
       reviews(last: 100) { nodes { state author { login } commit { oid } } }
       comments(last: 50) { nodes { author { __typename login } body } }
       reviewThreads(first: 100) {
@@ -203,6 +203,9 @@ pub struct GqlPull {
     pub state: String,
     #[serde(default)]
     pub is_draft: bool,
+    /// `MERGEABLE`, `CONFLICTING` or `UNKNOWN` (still being computed).
+    #[serde(default)]
+    pub mergeable: Option<String>,
     pub head_ref_oid: String,
     pub author: Option<GqlActor>,
     pub reviews: GqlNodes<GqlReview>,

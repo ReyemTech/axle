@@ -1432,6 +1432,10 @@ fn reason(trigger: WakeTrigger) -> &'static str {
         WakeTrigger::ChildClosed => "a child task closed",
         WakeTrigger::ReviewActivity => "review feedback arrived on your task's PR",
         WakeTrigger::CiFailing => "CI is failing on your task's PR",
+        WakeTrigger::PrConflict => {
+            "your task's PR conflicts with its base branch; rebase onto it (never merge the \
+             base in)"
+        }
     }
 }
 
@@ -1455,7 +1459,7 @@ pub fn human_trigger(trigger: WakeTrigger) -> bool {
 pub fn steer_ok(trigger: WakeTrigger, owns_task: bool) -> bool {
     match trigger {
         WakeTrigger::HumanPost | WakeTrigger::HumanReply | WakeTrigger::HumanDecision => true,
-        WakeTrigger::ReviewActivity | WakeTrigger::CiFailing => owns_task,
+        WakeTrigger::ReviewActivity | WakeTrigger::CiFailing | WakeTrigger::PrConflict => owns_task,
         WakeTrigger::StartNow
         | WakeTrigger::ChildOfSanctioned
         | WakeTrigger::RequestApproved
@@ -1610,6 +1614,7 @@ mod tests {
             WakeTrigger::Queue,
             WakeTrigger::ReviewActivity,
             WakeTrigger::CiFailing,
+            WakeTrigger::PrConflict,
         ] {
             assert!(wake_text(t, None).ends_with('.'));
         }

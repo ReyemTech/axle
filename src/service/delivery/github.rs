@@ -263,6 +263,8 @@ impl DeliveryService {
                 return Ok(current);
             }
         }
+        // A conflict with the base wakes the owner once per head and episode.
+        self.track_conflict(&task, &s).await?;
         let changed = previous.state != s.state
             || previous.head_sha.as_deref() != Some(s.head_sha.as_str())
             || previous.title.as_deref() != Some(cap_chars(&s.title, 200).as_str())

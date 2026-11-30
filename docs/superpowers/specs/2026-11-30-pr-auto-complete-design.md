@@ -74,6 +74,20 @@ completed itself.
   completion the task is `delivering`, which the claimed rule ignores; after a reopen the
   thread is still unresolved, which the clean rule refuses.
 
+## Conflict wake (added by the owner, 2026-11-30)
+
+A PR that conflicts with its base gets almost no CI (only the CLA check), so the CI-failing
+wake never fires and nobody hears of the conflict. When the single-PR read
+(`mergeable_state`) first sees a `claimed` or `delivering` task's open PR as `dirty`, Axle
+posts "PR #N conflicts with <base>" (high importance: "rebase onto it, never merge <base>
+in") and wakes the owner with the new `WakeTrigger::PrConflict`, through the same routing as
+review and CI wakes. Once per head SHA and conflict episode, kept in the task's history as
+`pr_conflict` events (`conflicting: true` / `false`, `head_sha`): the same state polled again
+does nothing; a known non-conflicting word ends the episode; `unknown` (GitHub still
+computing) and the PR list (no word) are no information. A conflicting PR (stored `dirty`, or
+GraphQL `mergeable: CONFLICTING`) is never clean for auto-complete. Not gated by
+`delivery.auto_complete`: it is a wake, like the CI and review wakes, which have no setting.
+
 ## Setting
 
 `delivery.auto_complete` (renamed from the brief's `delivery.auto_complete_on_clean_pr` once

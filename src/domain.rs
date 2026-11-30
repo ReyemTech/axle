@@ -318,6 +318,9 @@ pub enum WakeTrigger {
     ReviewActivity,
     /// CI turned failing on the task's PR: sent once per head SHA, with the failing note.
     CiFailing,
+    /// The task's PR started conflicting with its base: sent once per head SHA and conflict
+    /// episode, with the conflict note.
+    PrConflict,
 }
 
 text_enum!(WakeTrigger {
@@ -333,6 +336,7 @@ text_enum!(WakeTrigger {
     Queue => "queue",
     ReviewActivity => "review_activity",
     CiFailing => "ci_failing",
+    PrConflict => "pr_conflict",
 });
 
 /// How an attempt turned out. Stored as unchecked text so later plans can add outcomes.
@@ -1172,6 +1176,10 @@ pub enum TaskEventKind {
     /// completion left unresolved findings on the PR's head (payload: `number`, `head_sha`,
     /// `threads`). Recorded by the GitHub poller (`delivery.auto_complete_on_clean_pr`).
     Reopened,
+    /// The linked PR started (payload `conflicting: true`) or stopped (`false`) conflicting
+    /// with its base, at `head_sha` (payload also `number`, `base`). Recorded by the GitHub
+    /// poller; a start wakes the owner once per head and conflict episode.
+    PrConflict,
 }
 
 text_enum!(TaskEventKind {
@@ -1220,6 +1228,7 @@ text_enum!(TaskEventKind {
     PathsDeclared => "paths_declared",
     PrPaths => "pr_paths",
     Reopened => "reopened",
+    PrConflict => "pr_conflict",
 });
 
 /// Where a task's work lives: the host, the absolute path (repo checkout or worktree root)
@@ -1587,6 +1596,7 @@ mod tests {
             WakeTrigger::Queue,
             WakeTrigger::ReviewActivity,
             WakeTrigger::CiFailing,
+            WakeTrigger::PrConflict,
         ] {
             assert_eq!(t.as_str().parse::<WakeTrigger>().unwrap(), t);
         }

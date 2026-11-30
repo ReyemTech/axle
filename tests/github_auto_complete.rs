@@ -1,7 +1,8 @@
 //! `delivery.auto_complete` end to end against the scripted GitHub stub: the poller completes a
 //! claimed task once its PR is clean on the head (CI green, reviewed, no unresolved review
 //! threads) or merged, and sends a delivering task back to its owner when a later review
-//! leaves new findings on the head before merge.
+//! leaves new findings on the head before merge. Also the conflict wake: a PR that starts
+//! conflicting with its base wakes the owner once per head and episode.
 
 #[allow(unused_macros)]
 mod common;
@@ -212,7 +213,9 @@ impl Fx {
         );
         self.stub.get(
             &format!("/repos/acme/web/commits/{sha}/status?per_page=100"),
-            vec![StubResponse::ok(json!({ "state": "pending", "statuses": [] }))],
+            vec![StubResponse::ok(
+                json!({ "state": "pending", "statuses": [] }),
+            )],
         );
         for p in [
             "/repos/acme/web/pulls/12/reviews?per_page=100",
@@ -316,7 +319,11 @@ async fn a_clean_pr_completes_its_claimed_task_once() {
     let now = f.task(&t).await;
     assert_eq!(now.status, TaskStatus::Delivering);
     assert_eq!(now.delivery_stage, Some(DeliveryStage::InPr));
-    assert_eq!(now.owner_session_id, Some(f.owner.session.id), "the owner is kept");
+    assert_eq!(
+        now.owner_session_id,
+        Some(f.owner.session.id),
+        "the owner is kept"
+    );
     assert_eq!(f.count(&t, CLEAN).await, 1);
     let events = f.store.task_events(t.id).await.unwrap();
     let done = events
@@ -443,6 +450,10 @@ async fn idle_owner(f: &Fx) {
 }
 
 async fn review_wakes(f: &Fx) -> u32 {
+    wakes(f, axle::domain::WakeTrigger::ReviewActivity).await
+}
+
+async fn wakes(f: &Fx, trigger: axle::domain::WakeTrigger) -> u32 {
     f.store
         .count_wake_attempts(&axle::store::AttemptQuery {
             kind: axle::domain::WakeKind::Wake,
@@ -450,7 +461,7 @@ async fn review_wakes(f: &Fx) -> u32 {
             session: Some(f.owner.session.id),
             task: None,
             from_agent: None,
-            triggers: Some(vec![axle::domain::WakeTrigger::ReviewActivity]),
+            triggers: Some(vec![trigger]),
             since: T0 - time::Duration::days(1),
             per_prompt: false,
         })
@@ -595,4 +606,122 @@ async fn a_merge_never_reopens() {
     assert_eq!(now.delivery_stage, Some(DeliveryStage::Merged));
     assert!(!f.kinds(&t).await.contains(&TaskEventKind::Reopened));
     assert_eq!(f.graphql_reads(), 0);
+}
+
+/// PR #12 open at `sha` as the single-PR endpoint reports it, with `mergeable_state` `word`.
+fn pull_word(sha: &str, word: &str) -> StubResponse {
+    let mut p = pull(sha, false);
+    p["mergeable_state"] = json!(word);
+    p["mergeable"] = match word {
+        "dirty" => json!(false),
+        "unknown" => Value::Null,
+        _ => json!(true),
+    };
+    StubResponse::ok(p)
+}
+
+impl Fx {
+    /// The single-PR reads, one per cycle, at `sha`.
+    fn words(&self, sha: &str, words: &[&str]) {
+        self.stub.get(
+            "/repos/acme/web/pulls/12",
+            words.iter().map(|w| pull_word(sha, w)).collect(),
+        );
+    }
+
+    /// Runs one cycle per scripted word, the owner idle before each and ten minutes apart
+    /// (so a wake's session reservation from the cycle before has lapsed).
+    async fn cycles(&self, n: usize) {
+        for _ in 0..n {
+            idle_owner(self).await;
+            self.cycle().await;
+            self.clock.advance(time::Duration::minutes(8));
+        }
+    }
+}
+
+async fn conflict_wakes(f: &Fx) -> u32 {
+    wakes(f, axle::domain::WakeTrigger::PrConflict).await
+}
+
+const CONFLICT: &str = "PR #12 conflicts with main";
+
+#[tokio::test]
+async fn a_conflict_wakes_the_owner_once_and_never_auto_completes() {
+    let f = stages_fx().await;
+    let t = f.linked().await;
+    f.open_pr(HEAD, vec![clean()]);
+    f.words(HEAD, &["dirty"]);
+    f.cycles(4).await;
+    assert_eq!(
+        conflict_wakes(&f).await,
+        1,
+        "one wake, however often it is polled"
+    );
+    assert_eq!(f.count(&t, CONFLICT).await, 1);
+    let note = f
+        .store
+        .task_thread(t.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.subject.as_deref() == Some(CONFLICT))
+        .unwrap();
+    assert!(
+        note.body.contains("rebase onto it (never merge `main` in)"),
+        "{}",
+        note.body
+    );
+    // CI green and the review clean, but conflicting: not completed.
+    assert_eq!(f.task(&t).await.status, TaskStatus::Claimed);
+}
+
+#[tokio::test]
+async fn a_cleared_conflict_resets_the_episode() {
+    let f = stages_fx().await;
+    let t = f.linked().await;
+    f.auto_complete(false).await;
+    f.open_pr(HEAD, vec![clean()]);
+    f.words(HEAD, &["dirty", "clean", "dirty", "dirty"]);
+    f.cycles(4).await;
+    assert_eq!(conflict_wakes(&f).await, 2);
+    assert_eq!(f.count(&t, CONFLICT).await, 2);
+    let events = f.store.task_events(t.id).await.unwrap();
+    let flips: Vec<bool> = events
+        .iter()
+        .filter(|e| e.kind == TaskEventKind::PrConflict)
+        .map(|e| e.payload.as_ref().unwrap()["conflicting"] == true)
+        .collect();
+    assert_eq!(flips, [true, false, true]);
+}
+
+#[tokio::test]
+async fn unknown_is_no_information() {
+    let f = stages_fx().await;
+    let t = f.linked().await;
+    f.auto_complete(false).await;
+    f.open_pr(HEAD, vec![clean()]);
+    f.words(HEAD, &["unknown", "unknown"]);
+    f.cycles(2).await;
+    assert_eq!(conflict_wakes(&f).await, 0);
+    // Unknown between two dirty reads neither clears nor restarts the episode.
+    f.words(HEAD, &["dirty", "unknown", "dirty"]);
+    f.cycles(3).await;
+    assert_eq!(conflict_wakes(&f).await, 1);
+    assert_eq!(f.count(&t, CONFLICT).await, 1);
+}
+
+#[tokio::test]
+async fn a_new_head_still_conflicting_wakes_again() {
+    let f = stages_fx().await;
+    f.auto_complete(false).await;
+    f.linked().await;
+    f.open_pr(HEAD, vec![clean()]);
+    f.words(HEAD, &["dirty"]);
+    f.cycles(2).await;
+    assert_eq!(conflict_wakes(&f).await, 1);
+    f.open_pr(OLD, vec![clean()]);
+    f.words(OLD, &["dirty"]);
+    f.cycles(2).await;
+    assert_eq!(conflict_wakes(&f).await, 2);
 }

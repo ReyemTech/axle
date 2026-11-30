@@ -23,5 +23,9 @@ Spec: `docs/superpowers/specs/2026-11-30-pr-auto-complete-design.md`. Task `axl-
    Merged move (and for a task whose Merged stage was recorded earlier): a claimed or blocked
    task completes. Tests in `tests/github_auto_complete.rs` (claimed, last stage, blocked,
    setting off, never reopens).
+7c. **Conflict wake.** `WakeTrigger::PrConflict` and `TaskEventKind::PrConflict`;
+   `DeliveryService::track_conflict` (`src/service/delivery/conflict.rs`) from `apply_pr`;
+   `mergeable` in the GraphQL read; tests in `tests/github_auto_complete.rs` (one wake, no
+   second, cleared then again, unknown, new head, never auto-completed). Own commit.
 8. **Docs.** `docs/delivery.md` (new section), `docs/web-ui.md` (settings table),
    `docs/configuration.md` if it lists settings.

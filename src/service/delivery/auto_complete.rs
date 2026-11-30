@@ -29,6 +29,8 @@ pub struct Verdict {
     pub head_sha: String,
     pub open: bool,
     pub draft: bool,
+    /// GitHub says the PR conflicts with its base (`UNKNOWN` is not a conflict).
+    pub conflicting: bool,
     /// A review on the head by someone other than the PR's author, or a bot's receipt for it.
     pub reviewed_on_head: bool,
     /// A reviewer's latest decision is `CHANGES_REQUESTED`.
@@ -48,11 +50,12 @@ pub struct ThreadSeen {
 }
 
 impl Verdict {
-    /// Clean on its head: open, not a draft, reviewed there, no change request, every thread
+    /// Clean on its head: open, not a draft, not conflicting with its base, reviewed there, no change request, every thread
     /// read and resolved (outdated ones too). CI is the caller's (the stored word).
     pub fn clean(&self) -> bool {
         self.open
             && !self.draft
+            && !self.conflicting
             && self.reviewed_on_head
             && !self.changes_requested
             && self.threads_complete
@@ -78,8 +81,7 @@ pub fn verdict(p: &GqlPull) -> Verdict {
         matches!(r.state.as_str(), "APPROVED" | "COMMENTED")
             && who.is_some()
             && who != author
-            && r
-                .commit
+            && r.commit
                 .as_ref()
                 .is_some_and(|c| c.oid.eq_ignore_ascii_case(&head))
     });
@@ -120,6 +122,7 @@ pub fn verdict(p: &GqlPull) -> Verdict {
         head_sha: head,
         open: p.state == "OPEN",
         draft: p.is_draft,
+        conflicting: p.mergeable.as_deref() == Some("CONFLICTING"),
         reviewed_on_head: reviewed_by_review || reviewed_by_receipt,
         changes_requested: latest.values().any(|s| *s == "CHANGES_REQUESTED"),
         threads_complete: !p.review_threads.page_info.has_next_page
@@ -141,7 +144,9 @@ pub fn receipt_commits(body: &str) -> Vec<String> {
     for (i, _) in body.match_indices("Reviewed commit:") {
         let rest = &body[i + "Reviewed commit:".len()..];
         if let Some(open) = rest.find('`')
-            && rest[..open].trim_matches(|c: char| c.is_whitespace() || c == '*').is_empty()
+            && rest[..open]
+                .trim_matches(|c: char| c.is_whitespace() || c == '*')
+                .is_empty()
             && let Some(len) = rest[open + 1..].find('`')
             && let Some(s) = sha(&rest[open + 1..open + 1 + len])
         {
@@ -205,7 +210,12 @@ impl DeliveryService {
         }
         let short = &head[..head.len().min(7)];
         match task.status {
-            TaskStatus::Claimed if pr.ci_state == CiState::Passing && v.clean() => {
+            // A PR the last single read saw conflicting (`dirty`) is never clean either.
+            TaskStatus::Claimed
+                if pr.ci_state == CiState::Passing
+                    && pr.mergeable.as_deref() != Some("dirty")
+                    && v.clean() =>
+            {
                 let done = self
                     .system_complete(
                         task,
@@ -522,7 +532,8 @@ mod tests {
         let v = verdict(&pull(json!([]), bot, json!([]), false));
         assert!(v.clean(), "{v:?}");
         // The same words from a user (an agent) do not count.
-        let user = json!([{ "author": { "__typename": "User", "login": "agent" }, "body": receipt }]);
+        let user =
+            json!([{ "author": { "__typename": "User", "login": "agent" }, "body": receipt }]);
         assert!(!verdict(&pull(json!([]), user, json!([]), false)).reviewed_on_head);
     }
 
@@ -566,6 +577,21 @@ mod tests {
             false,
         ));
         assert!(changes.changes_requested && !changes.clean());
+    }
+
+    #[test]
+    fn a_conflicting_pr_is_never_clean() {
+        let mut p = pull(
+            json!([review("codex", "APPROVED", HEAD)]),
+            json!([]),
+            json!([]),
+            false,
+        );
+        assert!(verdict(&p).clean());
+        p.mergeable = Some("CONFLICTING".into());
+        assert!(!verdict(&p).clean());
+        p.mergeable = Some("UNKNOWN".into());
+        assert!(verdict(&p).clean(), "unknown is not a conflict");
     }
 
     #[test]
