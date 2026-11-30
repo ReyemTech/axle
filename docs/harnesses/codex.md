@@ -46,14 +46,104 @@ Start Codex in a repository and ask it to call `whoami`. The agent shows up as
   payloads; other tools never trigger it.
 - Token usage, reported on `Stop` and `SessionEnd` (below).
 
-## Waking an idle session: not yet
+## Waking an idle session
 
-A plain `codex` TUI keeps its thread inside its own process, so nothing outside it can
-start a turn. A Codex session reports `wake: none` (see `axl status`) and is never reserved
-for a wake; it still gets mail through the hooks at its next turn, and work routed while
-it is idle waits for a free session or for pull. Live wake for Codex (`axl codex
---experimental-wake` over a shared `codex app-server`) waits on a test of app-server
-thread sharing that must be run against a signed-in Codex.
+Codex 0.147.0 or later can be woken through its app-server. The `SessionStart` hook records
+the session's thread id (the `session_id` in its payload) in
+`~/.axl/sessions/<pid>.<session>.wake.json` (mode 0600). The bridge then attaches to the
+app-server that serves the thread:
+
+1. `initialize` with `capabilities.experimentalApi: true`, the `initialized` notification,
+   then `thread/resume { threadId }`.
+2. It follows `turn/started` and `turn/completed` to know whether a turn is running, and
+   sends that turn state with its heartbeat.
+3. An idle thread gets `turn/start { threadId, input, clientUserMessageId }`.
+4. A running turn gets `turn/steer { threadId, expectedTurnId, input, clientUserMessageId }`
+   only for a wake the server allows to steer: mail from the human, or a review or CI wake
+   on a task the session owns. Any other wake (peer mail, routed work) waits until the
+   turn ends, then starts a turn (at most 15 minutes; after that it is reported `held`).
+   A steer that loses a race with the turn's end starts a turn instead, once.
+   The server sends such a wake to a session that reports `busy` only when its channel is
+   `codex-app-server`. It is logged `sent` with the detail `steer`, and each session has at
+   most one steer outstanding: it is cleared when the bridge reports back, or after
+   2 minutes. Any other wake for a busy session (peer mail, or a second steer while one is
+   outstanding) is deferred, and sent when the session goes idle (see deferred wakes). In
+   the bridge, wakes that may steer have their own lane, so one that is waiting for a turn
+   to end never holds up a steer behind it.
+
+There are two ways to the app-server.
+
+**Plain `codex` and `codex resume` (the main path).** The bridge runs `codex app-server
+proxy`, which relays to the managed daemon's control socket
+(`~/.codex/app-server-control/app-server-control.sock`). The daemon must be running with
+remote control on. `axl install` checks it with `codex app-server daemon version` and turns
+remote control on only when you say yes, or when you pass `--codex-remote-control`:
+
+```sh
+axl install --harness codex --codex-remote-control
+```
+
+That runs `codex app-server daemon enable-remote-control`, which changes Codex's own daemon
+settings, so it is never done silently: `--yes` alone does not count as consent. The change
+is recorded in `~/.axl/install-manifest.json`, and `axl uninstall --harness codex` runs
+`codex app-server daemon disable-remote-control` again. Remote control you turned on
+yourself is left alone.
+
+**`axl codex` (the fallback).** When the daemon or remote control is not available, start
+Codex through Axle:
+
+```sh
+axl codex [codex args…]
+```
+
+It starts `codex app-server --listen ws://127.0.0.1:<free port>`, waits for its `/readyz`,
+then runs the TUI as `codex --remote <url> [codex args…]`, with `AXL_CODEX_APP_SERVER=<url>`
+set for both. Only `-c`/`--config` flags also go to the app-server; `--profile` and the rest
+stay on the TUI. The app-server stops when the TUI exits. The listener is loopback
+WebSocket without authentication: any local user could drive it while it runs, so prefer the
+daemon path on a shared machine.
+
+**Embedding hosts.** Conductor runs its own `codex app-server` as the thread's only writer,
+so Axle never attaches there (`CONDUCTOR_SESSION_ID` is set). T3 Code is detected by any
+`T3CODE_*` variable and refused the same way; that marker is not confirmed yet. `axl codex`
+refuses to start under either. Mail still arrives through the hooks.
+
+**When it cannot wake.** Each of these means `wake: none`, and mail waits for the session's
+next turn through the hooks:
+
+- Codex below 0.147.0, or a version Axle cannot read;
+- `codex app-server daemon version` fails or does not say `running`;
+- remote control off (`remoteControlEnabled` in `~/.codex/app-server-daemon/settings.json`);
+- no thread recorded yet: the `SessionStart` hook has not run, or Codex has not trusted
+  Axle's hooks;
+- an ambiguous thread binding (below);
+- an embedding host owns the thread;
+- the app-server answers a request with "method not found" (at the handshake, `turn/start`
+  or `turn/steer`): the connection closes, the next heartbeat reports `none`, and the
+  channel stays off for that session, since Axle does not guess at a protocol it has not
+  verified.
+
+`axl status` shows a `Codex wake` line with the channel, or `none` and the reason. The
+bridge logs the reason once to its stderr.
+
+**Which thread is whose.** With the daemon, every Codex bridge on the machine is a child of
+the same daemon process, so a hook cannot tell which bridge is its own. A thread is bound to
+a session only on evidence that names exactly one live bridge:
+
+1. a tool call whose `_meta` names the thread (the keys Axle reads, `threadId`, `thread_id`
+   or `thread_id` inside `x-codex-turn-metadata`, are inferred, not documented);
+2. at `SessionStart`, exactly one live Codex bridge under the hook's process (a plain TUI,
+   or the app-server `axl codex` starts);
+3. a `PostToolUse` for an Axle tool whose name and arguments match the last call of exactly
+   one live bridge, within a minute.
+
+Otherwise nothing is bound, and the session reports `wake: none` with the reason
+"ambiguous thread binding": mail waits for its next turn. Each live bridge marks itself in
+`~/.axl/sessions/<pid>.<session>.codex-bridge.json` and keeps its last call in
+`….codex-call.json` (a tool name, a SHA-256 of the arguments and a time, never the
+arguments). Before every `turn/start` or `turn/steer` the bridge checks again that the
+thread is bound to its session and to no other; if not, the wake is refused and the channel
+turns off. A wake never starts a turn in another session's thread.
 
 ## Token usage
 

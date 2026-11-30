@@ -517,3 +517,126 @@ fn remove_mcp(doc: &mut DocumentMut) {
         doc.remove("mcp_servers");
     }
 }
+
+// ---------------------------------------------------------------- remote control
+
+/// The manifest key for the remote control `axl install` turned on.
+pub const REMOTE_CONTROL_KEY: &str = "codex-remote-control";
+
+/// What the remote-control step of `axl install` did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RemoteControl {
+    /// Turned on now; the manifest entry to record.
+    Enabled(ManifestEntry),
+    /// Already on (by the user, or an earlier install).
+    AlreadyOn,
+    /// The dry run would turn it on.
+    WouldEnable,
+    /// Not turned on: no consent, no daemon, or the command failed. The note says why and
+    /// what to do.
+    Off(String),
+}
+
+/// Whether a person agreed to turn remote control on: the flag, or a yes on a terminal.
+/// `--yes` alone is not consent, since this changes Codex's own behaviour.
+pub struct Consent<'a> {
+    pub flag: bool,
+    pub interactive: bool,
+    pub ask: &'a dyn Fn(&str) -> std::io::Result<String>,
+}
+
+pub const REMOTE_CONTROL_QUESTION: &str = "Turn on remote control for Codex's app-server \
+     daemon, so Axle can wake idle Codex sessions? It changes Codex's daemon settings; \
+     `axl uninstall` turns it off again. [y/N]";
+
+/// The remote-control step: with the daemon running and remote control off, runs
+/// `codex app-server daemon enable-remote-control` only with consent, and returns the
+/// manifest entry that lets uninstall turn it off again.
+pub fn remote_control_step(
+    bin: &Path,
+    codex_home: &Path,
+    consent: &Consent<'_>,
+    dry_run: bool,
+) -> RemoteControl {
+    use crate::bridge::adapters::codex::{
+        daemon_settings_path, daemon_status, remote_control_enabled,
+    };
+    match daemon_status(bin) {
+        Some(d) if d.running => {}
+        _ => {
+            return RemoteControl::Off(
+                "Codex's app-server daemon is not running, so Axle cannot wake idle Codex \
+                 sessions; start Codex with `axl codex` for that"
+                    .into(),
+            );
+        }
+    }
+    if remote_control_enabled(codex_home) {
+        return RemoteControl::AlreadyOn;
+    }
+    let agreed = consent.flag
+        || (consent.interactive
+            && (consent.ask)(REMOTE_CONTROL_QUESTION)
+                .map(|a| matches!(a.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
+                .unwrap_or(false));
+    if !agreed {
+        return RemoteControl::Off(
+            "Codex remote control is off, so Axle cannot wake idle Codex sessions; run \
+             `axl install --codex-remote-control` to turn it on"
+                .into(),
+        );
+    }
+    if dry_run {
+        return RemoteControl::WouldEnable;
+    }
+    match daemon_command(bin, "enable-remote-control") {
+        Ok(()) => RemoteControl::Enabled(ManifestEntry {
+            harness: Harness::Codex,
+            file: daemon_settings_path(codex_home),
+            kind: EntryKind::Setting,
+            key: REMOTE_CONTROL_KEY.to_string(),
+            original: Some(serde_json::json!({ "remoteControlEnabled": false })),
+        }),
+        Err(e) => RemoteControl::Off(format!(
+            "could not turn on Codex remote control ({e}); run \
+             `codex app-server daemon enable-remote-control` yourself"
+        )),
+    }
+}
+
+/// Turns remote control off again when the manifest says install turned it on. `Ok(true)`
+/// when it ran.
+pub fn undo_remote_control(bin: &Path, manifest: &Manifest) -> Result<bool, String> {
+    let ours = manifest
+        .entries
+        .iter()
+        .any(|e| e.harness == Harness::Codex && e.key == REMOTE_CONTROL_KEY);
+    if !ours {
+        return Ok(false);
+    }
+    daemon_command(bin, "disable-remote-control").map_err(|e| {
+        format!(
+            "could not turn off Codex remote control ({e}); run \
+             `codex app-server daemon disable-remote-control` yourself"
+        )
+    })?;
+    Ok(true)
+}
+
+/// `codex app-server daemon <command>`, which must exit 0.
+fn daemon_command(bin: &Path, command: &str) -> Result<(), String> {
+    let status = std::process::Command::new(bin)
+        .args(["app-server", "daemon", command])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| format!("cannot run {}: {e}", bin.display()))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "codex app-server daemon {command} exited with {status}"
+        ))
+    }
+}

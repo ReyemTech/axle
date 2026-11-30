@@ -150,6 +150,9 @@ pub async fn status_with(
         session_lines(&mut lines, &env.home, &url, token).await;
     }
     harness_lines(&mut lines, env, &dir);
+    if let Some(l) = codex_wake_line(env) {
+        lines.push(l);
+    }
     let cfg = load_config(&dir).map_err(|e| {
         (
             e.to_string(),
@@ -383,6 +386,27 @@ fn service_line(env: &InstallEnv<'_>) -> Option<StatusLine> {
         Ok(ServiceState::NotInstalled) => None,
         Err(e) => Some(line("service", format!("could not check ({e})"), None)),
     }
+}
+
+/// How Axle can wake an idle Codex session on this machine, when a `codex` is on the
+/// PATH: `codex-app-server` with the version, or `none` with the reason (harness adapters
+/// design, "Version gating"). Information only: without a wake channel, the hooks still
+/// deliver mail at the next turn.
+pub fn codex_wake_line(env: &InstallEnv<'_>) -> Option<StatusLine> {
+    use crate::bridge::adapters::codex;
+    let bin = codex::find_codex_in(env.path_env.as_deref().and_then(|p| p.to_str()))?;
+    let codex_home = codex::codex_home(&env.home, std::env::var("CODEX_HOME").ok().as_deref());
+    let value = match codex::machine_gate(&bin, &codex_home) {
+        crate::bridge::wake::Gate::Supported { version } => format!(
+            "codex-app-server (Codex {version}, minimum {}; daemon running, remote control on)",
+            codex::MINIMUM
+        ),
+        gate => format!(
+            "none: {}; mail waits for the next turn (or start Codex with `axl codex`)",
+            gate.reason().unwrap_or_default()
+        ),
+    };
+    Some(line("Codex wake", value, None))
 }
 
 fn harness_lines(lines: &mut Vec<StatusLine>, env: &InstallEnv<'_>, dir: &AxlDir) {

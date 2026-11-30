@@ -120,25 +120,162 @@ pub fn wake_path(home: &Path, harness_pid: u32) -> PathBuf {
     path(home, harness_pid).with_extension("wake.json")
 }
 
-/// What `<pid>.wake.json` holds. `session_id` is the bridge session the hook found for this
-/// pid, so a file left by a crashed session whose pid was reused is never used by another.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WakeFile {
-    pub session_id: SessionId,
-    pub socket: PathBuf,
-    /// `CLAUDE_CODE_MESSAGING_TOKEN`, when the harness exported one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub token: Option<String>,
+/// `<home>/.axl/sessions/<harness_pid>.<session>.wake.json`: the wake file for one session
+/// of a harness process that serves several. Codex's app-server daemon is the parent of
+/// every Codex bridge on the machine, so its records are kept per session.
+pub fn session_wake_path(home: &Path, harness_pid: u32, session: SessionId) -> PathBuf {
+    path(home, harness_pid).with_extension(format!("{session}.wake.json"))
 }
 
-impl std::fmt::Debug for WakeFile {
+/// What a wake file holds: the bridge session the hook found for this pid (so a file left
+/// by a crashed session whose pid was reused is never used by another) and the channels
+/// the hooks recorded for it, in the order the bridge tries them.
+///
+/// A file in the shape before channels (`socket`, `token`) reads as one `claude-socket`
+/// record, so an upgrade needs no rewrite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WakeFile {
+    pub session_id: SessionId,
+    pub channels: Vec<ChannelRecord>,
+}
+
+/// One way to reach the session.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum ChannelRecord {
+    /// Claude Code's inbox socket.
+    ClaudeSocket {
+        socket: PathBuf,
+        /// `CLAUDE_CODE_MESSAGING_TOKEN`, when the harness exported one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+    },
+    /// A Codex thread on an app-server.
+    CodexAppServer {
+        /// The Codex session id from the SessionStart payload, which is the thread id.
+        thread_id: String,
+        via: CodexVia,
+        /// The embedding host the hook ran under (`EmbeddingHost::name`); the adapter
+        /// refuses to attach under one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+    },
+}
+
+impl std::fmt::Debug for ChannelRecord {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The token never reaches a log line.
-        f.debug_struct("WakeFile")
-            .field("session_id", &self.session_id)
-            .field("socket", &self.socket)
-            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
-            .finish()
+        match self {
+            // The token never reaches a log line.
+            ChannelRecord::ClaudeSocket { socket, token } => f
+                .debug_struct("ClaudeSocket")
+                .field("socket", socket)
+                .field("token", &token.as_ref().map(|_| "<redacted>"))
+                .finish(),
+            ChannelRecord::CodexAppServer {
+                thread_id,
+                via,
+                host,
+            } => f
+                .debug_struct("CodexAppServer")
+                .field("thread_id", thread_id)
+                .field("via", via)
+                .field("host", host)
+                .finish(),
+        }
+    }
+}
+
+/// How the bridge reaches a Codex app-server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CodexVia {
+    /// `codex app-server proxy`, to the managed daemon's control socket.
+    Proxy {},
+    /// The app-server `axl codex` started (`AXL_CODEX_APP_SERVER`): `ws://` or `unix://`.
+    Url(String),
+}
+
+impl WakeFile {
+    pub fn new(session_id: SessionId) -> Self {
+        Self {
+            session_id,
+            channels: Vec::new(),
+        }
+    }
+
+    /// The Claude Code inbox socket record, if any.
+    pub fn claude_socket(&self) -> Option<(&Path, Option<&str>)> {
+        self.channels.iter().find_map(|c| match c {
+            ChannelRecord::ClaudeSocket { socket, token } => {
+                Some((socket.as_path(), token.as_deref()))
+            }
+            ChannelRecord::CodexAppServer { .. } => None,
+        })
+    }
+
+    /// The Codex app-server record, if any: `(thread_id, via, host)`.
+    pub fn codex(&self) -> Option<(&str, &CodexVia, Option<&str>)> {
+        self.channels.iter().find_map(|c| match c {
+            ChannelRecord::CodexAppServer {
+                thread_id,
+                via,
+                host,
+            } => Some((thread_id.as_str(), via, host.as_deref())),
+            ChannelRecord::ClaudeSocket { .. } => None,
+        })
+    }
+
+    /// Replaces the record of `record`'s kind (keeping every other kind), or adds it.
+    pub fn put(&mut self, record: ChannelRecord) {
+        let kind = std::mem::discriminant(&record);
+        match self
+            .channels
+            .iter_mut()
+            .find(|c| std::mem::discriminant(*c) == kind)
+        {
+            Some(c) => *c = record,
+            None => self.channels.push(record),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for WakeFile {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Union {
+                session_id: SessionId,
+                channels: Vec<serde_json::Value>,
+            },
+            Legacy {
+                session_id: SessionId,
+                socket: PathBuf,
+                #[serde(default)]
+                token: Option<String>,
+            },
+        }
+        Ok(match Raw::deserialize(d)? {
+            // A record of a kind this axl does not know (written by a newer one) is skipped.
+            Raw::Union {
+                session_id,
+                channels,
+            } => WakeFile {
+                session_id,
+                channels: channels
+                    .into_iter()
+                    .filter_map(|c| serde_json::from_value(c).ok())
+                    .collect(),
+            },
+            Raw::Legacy {
+                session_id,
+                socket,
+                token,
+            } => WakeFile {
+                session_id,
+                channels: vec![ChannelRecord::ClaudeSocket { socket, token }],
+            },
+        })
     }
 }
 
@@ -205,6 +342,11 @@ impl SessionFile {
 
     /// Deletes the file unless another bridge has since replaced it with its own session.
     pub fn remove(&self) {
+        // Named after this session, so it is ours whoever holds the pid's session file.
+        let _ = std::fs::remove_file(
+            self.path
+                .with_extension(format!("{}.wake.json", self.session_id)),
+        );
         let ours = std::fs::read(&self.path)
             .ok()
             .and_then(|b| serde_json::from_slice::<SessionInfo>(&b).ok())

@@ -62,6 +62,7 @@ jsonc-parser = { version = "0.34.0", features = ["cst", "serde_json"] }
 url = "2.5.9"
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 globset = "0.4"
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake"] }
 
 [features]
 pg-tests = []

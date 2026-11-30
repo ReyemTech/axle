@@ -15,6 +15,7 @@ treat `/v1` as internal: it may change between releases.
 | `POST /v1/turn` | bearer token | A hook's turn report (busy or idle) |
 | `POST /v1/activity` | bearer token | A hook event: a heartbeat that renews leases, and what it says about subagents |
 | `POST /v1/wake/result` | bearer token | A bridge's report of what its adapter did with a wake |
+| `POST /v1/receiver` | bearer token | Claim or renew a session's receiver lease (for `axl watch`) |
 | `GET /v1/session` | bearer token | One session's wake channel and turn state, for `axl status` |
 | `GET /v1/events` | bearer token | Server-sent events for one session |
 | `GET /v1/inbox/summary` | bearer token | Unread mail, for hooks |
@@ -339,9 +340,23 @@ not a wake outcome at all is 422 (the body does not parse); another known outcom
 reaches task history. Returns 204 with no body. An unknown session is 404, another token's
 session 403. A `task_id` must be the session's current reservation or the task of its newest
 `sent` wake; any other task, including one that does not exist, is 404
-(`this session was not woken for that task`) and nothing is recorded. The bridge waits at most 30 seconds for its adapter, then
-reports `failed`. A bridge whose adapter has no working channel (today: every bridge) opens
-no wake stream and reports no `wake_channel` in its heartbeat.
+(`this session was not woken for that task`) and nothing is recorded. The bridge waits at most 30 seconds for its adapter (the
+Codex adapter up to 16 minutes, since a wake that may not steer waits for the running turn
+to end), then reports `failed`. A bridge whose adapter has no working channel opens no wake
+stream and reports no `wake_channel` in its heartbeat.
+
+## `POST /v1/receiver`
+
+Claims, or renews, the receiver lease of one of the calling token's sessions: which
+`axl watch` process speaks for a session that its harness wakes from the inside. Body:
+`{"session_id", "receiver_id", "ttl_s", "replace"}`. `receiver_id` is 1 to 128 bytes;
+`ttl_s` (default 30) is clamped to 5–120 seconds; `replace` (default false) takes the lease
+over from another live holder. The claim is guarded: it succeeds when no other receiver
+holds an unexpired lease, when the caller already holds it, or with `replace`. `200
+{"held": true, "ttl_s"}` on success; `409 {"held": false, "ttl_s"}` (seconds left on the
+holder's lease) when another receiver holds it. Errors as for `/v1/turn`. The lease is kept
+in the server's memory: a restart drops every lease, and live watchers claim again on their
+next renewal.
 
 ## `GET /v1/session`
 
@@ -671,7 +686,7 @@ data: {"id":"01a21e49-812d-71b1-a958-8ed6820c5bc3","to":{"kind":"project","id":"
 |---|---|---|
 | `MessageCreated` | `id`, `to` (`kind` and `id`), `project_id` | The message is addressed to it: its session, its agent, its home project, or a task its agent owns or created. Never for its agent's own messages. |
 | `TaskChanged` | `id`, `project_id`, `status`, `kind` (the history event kind; delivery adds `pr_linked`, `pr_relinked`, `pr_unlinked`, `ci_changed` (CI or other PR state from the GitHub source), `stage_reached` and `delivered`, see [delivery](delivery.md#history)) | The task is in its home project, spans its home project, or its agent owns or created it. |
-| `WakeRequested` | `session`, `task` (or `null`), `trigger` (`human_post`, `peer_post`, `review_activity`, `ci_failing`, `queue`, …), `text` | The event names this session. No other session sees it. The bridge types `text` into the harness as the wake prompt. |
+| `WakeRequested` | `session`, `task` (or `null`), `trigger` (`human_post`, `peer_post`, `review_activity`, `ci_failing`, `queue`, …), `text`, `steer_ok` | The event names this session. No other session sees it. The bridge types `text` into the harness as the wake prompt. `steer_ok` is true for mail from the human (`human_post`, `human_reply`, `human_decision`) and for `review_activity` or `ci_failing` on a task the session owns: only those may be added to a running turn (Codex `turn/steer`); every other wake waits for the turn to end. |
 | `ProjectMerged` | `from`, `into` (project ids) | Its home project was a local project the owner just merged into `into` ([adopting a git remote](concepts.md#adopting-a-git-remote)). The stream now follows the session's surviving agent and project; re-read the inbox. |
 | `Lagged` | the number of dropped events | The subscriber fell behind. Re-read the inbox and tasks. The server re-resolves the session's agent and project, so the stream keeps following them even if a dropped event was a `ProjectMerged`. |
 

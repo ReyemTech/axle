@@ -24,7 +24,7 @@ set up a machine. This page covers the setup commands and the server and token c
 ## `axl install`
 
 ```sh
-axl install [--server URL] [--code CODE] [--harness NAME]... [--local] [--port PORT] [--host NAME] [--force] [--dry-run] [--yes]
+axl install [--server URL] [--code CODE] [--harness NAME]... [--local] [--port PORT] [--host NAME] [--force] [--dry-run] [--yes] [--codex-remote-control]
 ```
 
 Sets up this machine in one step: gets a token (logging in first when there is none), then
@@ -41,6 +41,7 @@ adds the bridge, hooks and a short instructions block to each harness it finds.
 | `--host NAME` | Name this machine (see [machine names](#machine-names)) instead of asking. |
 | `--dry-run` | Print the planned changes as a diff and write nothing. |
 | `--yes` | Ask nothing. With no configured server and no `--server`, use local mode, and take the suggested machine name. |
+| `--codex-remote-control` | Turn on remote control for Codex's app-server daemon (`codex app-server daemon enable-remote-control`) without asking, so Axle can [wake idle Codex sessions](harnesses/codex.md#waking-an-idle-session). Without it, an interactive terminal is asked; `--yes` alone never turns it on. `axl uninstall` turns it off again. |
 | `--git-guard` | Only install the [git pre-commit guard](#git-pre-commit-guard) in the current repository; no server or harness step runs. Works with `--dry-run`. |
 
 With no server configured and no `--server`, an interactive terminal is asked "Run Axle on
@@ -184,6 +185,19 @@ The `version` line compares this `axl` with the server's. A server newer than th
 the fix `axl upgrade`; this `axl` below the server's minimum client version says so, also with
 `axl upgrade`.
 
+## `axl codex`
+
+```sh
+axl codex [codex args…]
+```
+
+Starts Codex so Axle can wake it when the managed app-server daemon (or its remote control)
+is not available: it runs `codex app-server --listen ws://127.0.0.1:<free port>`, then
+`codex --remote <url> [codex args…]`, with `AXL_CODEX_APP_SERVER` set for both. Only
+`-c`/`--config` flags also go to the app-server. It refuses to run under Conductor or T3
+Code, whose own app-server owns the thread. Exits with the TUI's exit code. See
+[Codex: waking an idle session](harnesses/codex.md#waking-an-idle-session).
+
 ## `axl upgrade`
 
 ```sh
@@ -308,10 +322,18 @@ session  claude-code · github.com/acme/web-app · wake: claude-socket · turn: 
 ```
 
 `wake` is how Axle can wake the session when it is idle (`none` means it cannot); `turn`
-is `busy`, `idle` or `unknown`, as the hooks last reported it. Today only Claude Code
+is `busy`, `idle` or `unknown`, as the hooks last reported it. Claude Code
 2.1.224 or later can be woken (`claude-socket`, through its inbox socket; see
-[Claude Code: waking an idle session](harnesses/claude-code.md#waking-an-idle-session)).
-Codex and OpenCode sessions show `none`. A new Claude Code session can show `none` until one of
+[Claude Code: waking an idle session](harnesses/claude-code.md#waking-an-idle-session)),
+and Codex 0.147.0 or later (`codex-app-server`; see
+[Codex: waking an idle session](harnesses/codex.md#waking-an-idle-session)). OpenCode
+sessions show `none`. When a `codex` is on the `PATH`, a `Codex wake` line says whether this
+machine can wake Codex sessions, and why not when it cannot:
+
+```text
+Codex wake  none: remote control off (run axl install --codex-remote-control); mail waits for the next turn (or start Codex with `axl codex`)
+```
+ A new Claude Code session can show `none` until one of
 its hooks has run after the bridge started, and shows it again once its socket stops
 answering. A session whose bridge talks
 to a different server is listed as `another server (<url>)` and not asked about, so your

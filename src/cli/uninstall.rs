@@ -121,6 +121,13 @@ fn uninstall_harness(
         }
     }
 
+    if h == Harness::Codex {
+        let bin = crate::bridge::adapters::codex::find_codex(
+            env.path_env.as_deref().and_then(|p| p.to_str()),
+        );
+        codex::undo_remote_control(&bin, manifest)?;
+    }
+
     if manifest.remove_harness(h) > 0 {
         manifest.persist(dir).map_err(|e| {
             format!(

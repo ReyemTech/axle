@@ -8,6 +8,7 @@ pub mod enroll;
 pub mod hosts;
 pub mod identity;
 pub mod messages;
+pub mod receiver;
 pub mod settings;
 pub mod stalls;
 pub mod tasks;

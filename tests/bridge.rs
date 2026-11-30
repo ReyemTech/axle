@@ -1049,9 +1049,10 @@ use axle::bridge::wake::{PokeOutcome, WakeAdapter, wake_loop};
 use axle::domain::{TurnState, WakeChannel, WakeOutcome, WakeTrigger};
 use axle::events::Event;
 
-/// Records every poke and answers with `outcome`.
+/// Records every poke (and whether it might steer) and answers with `outcome`.
 struct Recording {
     pokes: Mutex<Vec<String>>,
+    steers: Mutex<Vec<bool>>,
     outcome: PokeOutcome,
 }
 
@@ -1069,6 +1070,10 @@ impl WakeAdapter for Recording {
     async fn poke(&self, text: &str) -> PokeOutcome {
         self.pokes.lock().unwrap().push(text.to_string());
         self.outcome.clone()
+    }
+    async fn deliver(&self, d: &axle::bridge::wake::Delivery) -> PokeOutcome {
+        self.steers.lock().unwrap().push(d.steer_ok);
+        self.poke(&d.text).await
     }
 }
 
@@ -1135,6 +1140,7 @@ store_matrix!(
         register(&server, &token, &cfg).await;
         let session = cfg.session_id;
         let adapter = Arc::new(Recording {
+            steers: Mutex::new(Vec::new()),
             pokes: Mutex::default(),
             outcome: PokeOutcome::Sent,
         });
@@ -1150,6 +1156,7 @@ store_matrix!(
             task: None,
             trigger: WakeTrigger::HumanPost,
             text: text.into(),
+            steer_ok: true,
         };
         state
             .bus
@@ -1167,6 +1174,8 @@ store_matrix!(
             *adapter.pokes.lock().unwrap(),
             ["[axl from human] hello".to_string()]
         );
+        // The server's steer permission reaches the adapter.
+        assert_eq!(*adapter.steers.lock().unwrap(), [true]);
         let got = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if let Event::WakeResult {
@@ -1241,6 +1250,7 @@ async fn bridge_survives_server_restart() {
     let cfg = wake_config(&server, "tok-1");
     let session = cfg.session_id;
     let adapter = Arc::new(Recording {
+        steers: Mutex::default(),
         pokes: Mutex::default(),
         outcome: PokeOutcome::Failed("boom".into()),
     });
@@ -1314,3 +1324,86 @@ async fn wake_result_rejects_other_token() {
         .as_u16();
     assert_eq!(status, 404);
 }
+
+/// Holds every wake that may not steer until `release` is notified (a Codex turn that has
+/// not ended), and records the order deliveries finish in.
+struct Holding {
+    release: tokio::sync::Notify,
+    done: Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl WakeAdapter for Holding {
+    fn channel(&self) -> WakeChannel {
+        WakeChannel::CodexAppServer
+    }
+    async fn check(&self) -> bool {
+        true
+    }
+    async fn turn_state(&self) -> Option<TurnState> {
+        None
+    }
+    async fn poke(&self, text: &str) -> PokeOutcome {
+        self.done.lock().unwrap().push(text.to_string());
+        PokeOutcome::Sent
+    }
+    async fn deliver(&self, d: &axle::bridge::wake::Delivery) -> PokeOutcome {
+        if !d.steer_ok {
+            self.release.notified().await;
+        }
+        self.poke(&d.text).await
+    }
+    fn deliver_timeout(&self) -> Duration {
+        Duration::from_secs(60)
+    }
+}
+
+store_matrix!(
+    steerable_wake_goes_ahead_of_one_waiting_for_idle,
+    |store: Arc<dyn Store>| async move {
+        let state = test_state(store);
+        let token = state.auth.create("wake").await.unwrap().1;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let _srv = serve(state.clone(), listener);
+        let cfg = wake_config(&server, &token);
+        register(&server, &token, &cfg).await;
+        let session = cfg.session_id;
+        let adapter = Arc::new(Holding {
+            release: tokio::sync::Notify::new(),
+            done: Mutex::default(),
+        });
+        let bridge = axle::bridge::Bridge::new(cfg);
+        let looped = tokio::spawn(wake_loop(bridge, adapter.clone()));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let wake = |trigger, text: &str, steer_ok| Event::WakeRequested {
+            session,
+            task: None,
+            trigger,
+            text: text.into(),
+            steer_ok,
+        };
+        // Peer mail waits on the busy turn; then human mail arrives.
+        state
+            .bus
+            .publish(wake(WakeTrigger::PeerPost, "peer", false))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        state
+            .bus
+            .publish(wake(WakeTrigger::HumanPost, "human", true))
+            .await
+            .unwrap();
+        wait_for("the steer", || !adapter.done.lock().unwrap().is_empty()).await;
+        assert_eq!(
+            *adapter.done.lock().unwrap(),
+            ["human"],
+            "steered at once; the peer wake still waits"
+        );
+        adapter.release.notify_one();
+        wait_for("the peer wake", || adapter.done.lock().unwrap().len() == 2).await;
+        assert_eq!(*adapter.done.lock().unwrap(), ["human", "peer"]);
+        looped.abort();
+    }
+);

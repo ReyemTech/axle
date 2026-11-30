@@ -1081,3 +1081,96 @@ async fn failed_task_less_wakes_clear_their_reservation() {
         assert_eq!(env.attempts(WakeOutcome::Expired, None).await, 0);
     }
 }
+
+/// The `WakeRequested` events published so far, as `(session, steer_ok)`.
+fn steer_flags(env: &mut Env) -> Vec<(SessionId, bool)> {
+    let mut out = Vec::new();
+    while let Ok(e) = env.events.try_recv() {
+        if let Event::WakeRequested {
+            session, steer_ok, ..
+        } = e
+        {
+            out.push((session, steer_ok));
+        }
+    }
+    out
+}
+
+async fn busy_on(env: &Env, s: &Resolved, channel: WakeChannel) {
+    env.store
+        .report_turn(
+            s.session.id,
+            Some(TurnState::Busy),
+            Some(channel),
+            env.now(),
+        )
+        .await
+        .unwrap();
+    env.store
+        .touch_heartbeat(s.session.id, env.now())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn busy_codex_owner_gets_one_steer_for_human_mail_and_peer_mail_waits() {
+    let mut env = Env::new().await;
+    let owner = env.session_of(PROJECT, "owner", "codex").await;
+    let peer = env.session("peer").await;
+    let task = env.task("owned").await;
+    let task = env.claim(&owner, task.id).await;
+    busy_on(&env, &owner, WakeChannel::CodexAppServer).await;
+    steer_flags(&mut env);
+
+    // Peer mail to the busy session is not steered: it waits for the idle path.
+    assert_eq!(
+        env.wake
+            .wake_owner(&task, WakeTrigger::PeerPost, Some(peer.agent.id))
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(steer_flags(&mut env).is_empty());
+
+    // Human mail steers, once.
+    assert_eq!(
+        env.wake
+            .wake_owner(&task, WakeTrigger::HumanPost, None)
+            .await
+            .unwrap(),
+        Some(owner.session.id)
+    );
+    assert_eq!(steer_flags(&mut env), [(owner.session.id, true)]);
+    assert_eq!(
+        env.wake
+            .wake_owner(&task, WakeTrigger::HumanPost, None)
+            .await
+            .unwrap(),
+        None,
+        "one outstanding steer per session"
+    );
+    assert!(steer_flags(&mut env).is_empty());
+    assert_eq!(
+        env.attempts(WakeOutcome::Sent, Some(owner.session.id))
+            .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn busy_owner_without_a_steer_channel_is_not_steered() {
+    let mut env = Env::new().await;
+    let owner = env.session("owner").await;
+    let task = env.task("owned").await;
+    let task = env.claim(&owner, task.id).await;
+    busy_on(&env, &owner, WakeChannel::ClaudeSocket).await;
+    steer_flags(&mut env);
+    assert_eq!(
+        env.wake
+            .wake_owner(&task, WakeTrigger::HumanPost, None)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(steer_flags(&mut env).is_empty());
+}

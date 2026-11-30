@@ -18,6 +18,9 @@ pub enum EntryKind {
     Block,
     Link,
     CreatedFile,
+    /// A harness setting changed through the harness's own CLI (Codex remote control),
+    /// undone the same way.
+    Setting,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

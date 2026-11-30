@@ -7,7 +7,7 @@ use axle::bridge::Config;
 use axle::bridge::adapters::claude::{ClaudeSocketAdapter, EnvSocket, wire_lines};
 use axle::bridge::adapters::select_adapter;
 use axle::bridge::project::Env;
-use axle::bridge::session_file::{self, WakeFile};
+use axle::bridge::session_file::{self, ChannelRecord, WakeFile};
 use axle::bridge::wake::{PokeOutcome, WakeAdapter};
 use axle::domain::{SessionId, WakeChannel};
 use tokio::io::AsyncReadExt;
@@ -69,8 +69,10 @@ fn write_wake(home: &Path, session: SessionId, socket: &Path, token: Option<&str
         &session_file::wake_path(home, PID),
         &WakeFile {
             session_id: session,
-            socket: socket.to_path_buf(),
-            token: token.map(str::to_string),
+            channels: vec![ChannelRecord::ClaudeSocket {
+                socket: socket.to_path_buf(),
+                token: token.map(str::to_string),
+            }],
         },
     )
     .unwrap();
@@ -211,7 +213,7 @@ async fn bridge_environment_is_the_fallback() {
 }
 
 #[tokio::test]
-async fn select_adapter_wakes_claude_code_only() {
+async fn select_adapter_picks_each_harness_channel() {
     let dir = Scratch::new();
     let home = dir.0.to_str().unwrap();
     let env = Env::from_pairs([("HOME", home)]);
@@ -220,10 +222,11 @@ async fn select_adapter_wakes_claude_code_only() {
         select_adapter(&claude, &env, PID).channel(),
         WakeChannel::ClaudeSocket
     );
-    for harness in ["codex", "opencode"] {
-        let config = Config::resolve(harness, &dir.0, &env);
-        let a = select_adapter(&config, &env, PID);
-        assert_eq!(a.channel(), WakeChannel::None, "{harness}");
-        assert!(!a.check().await, "{harness}");
-    }
+    // Codex has an app-server adapter; with no thread recorded it is not usable.
+    let codex = select_adapter(&Config::resolve("codex", &dir.0, &env), &env, PID);
+    assert_eq!(codex.channel(), WakeChannel::CodexAppServer);
+    assert!(!codex.check().await);
+    let opencode = select_adapter(&Config::resolve("opencode", &dir.0, &env), &env, PID);
+    assert_eq!(opencode.channel(), WakeChannel::None);
+    assert!(!opencode.check().await);
 }

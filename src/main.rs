@@ -55,6 +55,15 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Start Codex so Axle can wake it when the managed app-server daemon is not available:
+    /// runs `codex app-server --listen ws://127.0.0.1:<port>` and `codex --remote <url>
+    /// [args…]`. Only -c/--config flags also go to the app-server. Refused under Conductor
+    /// and T3 Code
+    Codex {
+        /// Arguments for the Codex TUI
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// The git pre-commit guard `axl install --git-guard` installs: warns when staged files
     /// are reserved by other live work in the project. Always exits 0 (never blocks a commit)
     Guard {
@@ -124,6 +133,11 @@ enum Command {
             conflicts_with_all = ["server", "code", "local", "port", "harness", "force", "host"]
         )]
         git_guard: bool,
+        /// Turn on remote control for Codex's app-server daemon without asking
+        /// (`codex app-server daemon enable-remote-control`), so Axle can wake idle Codex
+        /// sessions. `axl uninstall` turns it off again
+        #[arg(long)]
+        codex_remote_control: bool,
     },
     /// Undo `axl install`: remove what it added to each harness (optionally also the local
     /// service and this machine's token)
@@ -391,6 +405,9 @@ async fn main() -> ExitCode {
             // shutdown after a signal. The bridge fails open, so this is always success.
             std::process::exit(0);
         }
+        Command::Codex { args } => {
+            return axle::cli::codex::run(args, std::env::var_os("PATH")).await;
+        }
         Command::Hook { .. } | Command::Guard { .. } => {
             unreachable!("handled before argument parsing")
         }
@@ -428,6 +445,7 @@ async fn main() -> ExitCode {
             port,
             host,
             git_guard,
+            codex_remote_control,
         } => {
             if git_guard {
                 return install_git_guard(dry_run);
@@ -442,6 +460,7 @@ async fn main() -> ExitCode {
                 force,
                 port,
                 host,
+                codex_remote_control,
             })
             .await;
         }
@@ -864,6 +883,7 @@ async fn move_data(args: axle::cli::move_cmd::MoveArgs) -> ExitCode {
                 force: true,
                 port: None,
                 host: None,
+                codex_remote_control: false,
             })
             .await
         }
