@@ -4,7 +4,7 @@ use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqliteConnection};
 use time::OffsetDateTime;
 
-use crate::domain::{Adoption, Project, ProjectDelivery, ProjectId};
+use crate::domain::{Adoption, Project, ProjectDelivery, ProjectId, TokenId};
 use crate::store::{StoreError, StoreResult};
 
 use super::SqliteStore;
@@ -428,15 +428,35 @@ impl SqliteStore {
         .transpose()
     }
 
-    pub(super) async fn local_route_exists(&self, host: &str, folder: &str) -> StoreResult<bool> {
+    pub(super) async fn local_route_is_mine(
+        &self,
+        host: &str,
+        folder: &str,
+        token: TokenId,
+    ) -> StoreResult<bool> {
+        // The project `local_project` would find for (host, folder), in its order: the live
+        // local project, else the newest alias to a still-local project, else the newest
+        // alias of any kind (an adoption's).
         Ok(sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM projects
-                             WHERE local_host = ?1 AND local_folder = ?2 AND merged_into IS NULL)
-                 OR EXISTS (SELECT 1 FROM project_aliases
-                             WHERE local_host = ?1 AND local_folder = ?2)",
+            "SELECT EXISTS (
+                 SELECT 1 FROM sessions s JOIN agents g ON g.id = s.agent_id
+                  WHERE s.token_id = ?3
+                    AND g.project_id = COALESCE(
+                        (SELECT p.id FROM projects p
+                          WHERE p.local_host = ?1 AND p.local_folder = ?2
+                            AND p.merged_into IS NULL),
+                        (SELECT x.project_id FROM project_aliases x
+                           JOIN projects p ON p.id = x.project_id
+                          WHERE x.local_host = ?1 AND x.local_folder = ?2
+                            AND p.merged_into IS NULL AND p.local_folder IS NOT NULL
+                          ORDER BY x.created_at DESC, x.id DESC LIMIT 1),
+                        (SELECT x.project_id FROM project_aliases x
+                          WHERE x.local_host = ?1 AND x.local_folder = ?2
+                          ORDER BY x.created_at DESC, x.id DESC LIMIT 1)))",
         )
         .bind(host)
         .bind(folder)
+        .bind(token.to_string())
         .fetch_one(&mut *self.db.read().await?)
         .await?)
     }

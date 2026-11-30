@@ -307,9 +307,16 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<Project>;
     /// The un-adopted local project of `folder` on `host`, if there is one.
     async fn find_local_project(&self, host: &str, folder: &str) -> StoreResult<Option<Project>>;
-    /// Whether `folder` on `host` already leads somewhere: a live local project, or any folder
-    /// alias (a renamed machine's, or an adoption's), as `local_project` would follow.
-    async fn local_route_exists(&self, host: &str, folder: &str) -> StoreResult<bool>;
+    /// Whether `folder` on `host` leads to a project of machine `token`: the project
+    /// `local_project` would find there (the live local project, else the newest folder alias,
+    /// a rename's or an adoption's) has an agent with a session of `token`. Another machine's
+    /// project at the same path is not this machine's route.
+    async fn local_route_is_mine(
+        &self,
+        host: &str,
+        folder: &str,
+        token: TokenId,
+    ) -> StoreResult<bool>;
     /// Records that local project `id`'s folder now has git key `key`. No-op otherwise.
     async fn note_adoption(&self, id: ProjectId, key: &str) -> StoreResult<()>;
     /// Moves local project `id` to its recorded `adopt_key`: renames it in place when no

@@ -199,8 +199,13 @@ impl Store for PostgresStore {
         PostgresStore::find_local_project(self, host, folder).await
     }
 
-    async fn local_route_exists(&self, host: &str, folder: &str) -> StoreResult<bool> {
-        PostgresStore::local_route_exists(self, host, folder).await
+    async fn local_route_is_mine(
+        &self,
+        host: &str,
+        folder: &str,
+        token: TokenId,
+    ) -> StoreResult<bool> {
+        PostgresStore::local_route_is_mine(self, host, folder, token).await
     }
 
     async fn note_adoption(&self, id: ProjectId, key: &str) -> StoreResult<()> {

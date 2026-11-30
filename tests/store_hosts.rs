@@ -667,6 +667,52 @@ store_matrix!(
     }
 );
 
+store_matrix!(
+    a_stale_bridge_is_not_sent_into_another_machines_project_under_the_new_name,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store).await;
+        // A machine called "MBP" had a local project at this path; its token is revoked.
+        let gone = common::token(&*env.store).await;
+        let theirs = env
+            .session_in(gone, "local/MBP/web", Some(FOLDER), "MBP", "claude-code")
+            .await
+            .project
+            .unwrap()
+            .id;
+        env.store.revoke_token(gone, env.clock.now()).await.unwrap();
+        // "Mac", with its own project at the same path, is renamed to "MBP": the rename adds no
+        // folder alias, since (MBP, folder) is taken.
+        let mac = common::token(&*env.store).await;
+        let a = env
+            .session_in(mac, "local/Mac/web", Some(FOLDER), "Mac", "claude-code")
+            .await;
+        let mine = a.project.clone().unwrap().id;
+        assert_ne!(mine, theirs);
+        env.hosts.rename(mac, "MBP").await.unwrap();
+        let renamed = env.store.get_agent(a.agent.id).await.unwrap().unwrap().id;
+
+        // Mac's running bridge (old name) keeps its session, agent and own project.
+        let stale = env
+            .call(
+                mac,
+                "local/Mac/web",
+                Some(FOLDER),
+                "Mac",
+                "claude-code",
+                a.session.id,
+            )
+            .await
+            .expect("the running session keeps working");
+        assert_eq!(stale.project.as_ref().unwrap().id, mine);
+        assert_eq!(stale.agent.id, renamed);
+        // A new session of that bridge too.
+        let again = env
+            .session_in(mac, "local/Mac/web", Some(FOLDER), "Mac", "claude-code")
+            .await;
+        assert_eq!(again.project.as_ref().unwrap().id, mine);
+    }
+);
+
 store_matrix!(reclaim_does_not_release_a_name_in_use, |store: Arc<
     dyn Store,
 >| async move {

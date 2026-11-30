@@ -91,9 +91,16 @@ impl IdentityService {
         // under the name it was renamed to first (a rename leaves a folder alias there, see
         // `Store::rename_host`, and a reclaim copies adoptions' there, see
         // `Store::release_host`): once the owner gives the old name to another machine
-        // (`Store::release_host`), the old name finds that machine's projects instead.
+        // (`Store::release_host`), the old name finds that machine's projects instead. Only a
+        // route to this machine's own project counts: another machine's project at the same
+        // path under the new name (its alias was skipped, see `follow_local_project`) does
+        // not, and the old name is used as before.
         let project_host = match (renamed.as_deref(), folder) {
-            (Some(to), Some(folder)) if store.local_route_exists(to, folder).await? => to,
+            (Some(to), Some(folder))
+                if store.local_route_is_mine(to, folder, input.token).await? =>
+            {
+                to
+            }
             _ => host,
         };
         let project = match (key, folder) {
