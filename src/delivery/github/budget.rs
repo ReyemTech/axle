@@ -106,6 +106,11 @@ pub enum WorkKind {
     /// `GET /pulls/{n}/files` (its further pages budget permitting, up to `MAX_PR_FILES`
     /// files): the PR's changed files, read when its head moved, as `pr` reservations.
     Files(i64),
+    /// `POST /graphql`: the PR's review state (reviews and their commits, the conversation,
+    /// review threads and whether each is resolved), read for `delivery.auto_complete` only
+    /// for a task that could move: claimed with green CI, or delivering with new review
+    /// activity.
+    Verdict(i64),
 }
 
 impl WorkKind {

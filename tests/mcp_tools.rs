@@ -2955,7 +2955,7 @@ store_matrix!(
         assert_eq!(mine["project"]["key"], PROJECT);
         assert_eq!(mine["settings"]["review.max_rounds"]["value"], 3);
         assert_eq!(mine["settings"]["review.max_rounds"]["source"], "project");
-        assert_eq!(mine["settings"].as_object().unwrap().len(), 15);
+        assert_eq!(mine["settings"].as_object().unwrap().len(), 16);
         let theirs = ok(&other, "settings_get", json!({})).await;
         assert_eq!(theirs["settings"]["review.max_rounds"]["value"], 8);
         assert_eq!(theirs["settings"]["review.max_rounds"]["source"], "user");

@@ -161,6 +161,163 @@ pub struct MergeResult {
     pub sha: Option<String>,
 }
 
+/// The GraphQL read of one PR's review state (`GithubClient::pr_review_state`): what
+/// `delivery.auto_complete_on_clean_pr` decides from. GraphQL is needed because the REST API
+/// does not say whether a review thread is resolved.
+pub const REVIEW_STATE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      state isDraft mergeable headRefOid author { login }
+      reviews(last: 100) { nodes { state author { login } commit { oid } } }
+      comments(last: 50) { nodes { author { __typename login } body } }
+      reviewThreads(first: 100) {
+        totalCount pageInfo { hasNextPage endCursor }
+        nodes { isResolved isOutdated comments(first: 1) { nodes { createdAt } } }
+      }
+    }
+  }
+}";
+
+/// A further page of one PR's review threads, after `REVIEW_STATE_QUERY`'s first 100.
+pub const REVIEW_THREADS_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!, \
+                                        $after: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $after) {
+        totalCount pageInfo { hasNextPage endCursor }
+        nodes { isResolved isOutdated comments(first: 1) { nodes { createdAt } } }
+      }
+    }
+  }
+}";
+
+/// GraphQL's answer to `REVIEW_THREADS_QUERY`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct GqlThreadsResponse {
+    pub data: Option<GqlThreadsData>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GqlThreadsData {
+    pub repository: Option<GqlThreadsRepository>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GqlThreadsRepository {
+    pub pull_request: Option<GqlThreadsPull>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GqlThreadsPull {
+    pub review_threads: GqlThreads,
+}
+
+/// GraphQL's answer to `REVIEW_STATE_QUERY`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct GqlResponse {
+    pub data: Option<GqlData>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GqlData {
+    pub repository: Option<GqlRepository>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GqlRepository {
+    pub pull_request: Option<GqlPull>,
+}
+
+/// One PR's review state as GraphQL reports it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GqlPull {
+    /// `OPEN`, `CLOSED` or `MERGED`.
+    pub state: String,
+    #[serde(default)]
+    pub is_draft: bool,
+    /// `MERGEABLE`, `CONFLICTING` or `UNKNOWN` (still being computed).
+    #[serde(default)]
+    pub mergeable: Option<String>,
+    pub head_ref_oid: String,
+    pub author: Option<GqlActor>,
+    pub reviews: GqlNodes<GqlReview>,
+    pub comments: GqlNodes<GqlComment>,
+    pub review_threads: GqlThreads,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GqlNodes<T> {
+    #[serde(default = "Vec::new")]
+    pub nodes: Vec<T>,
+}
+
+/// A login, and for an issue comment's author whether it is a `Bot`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct GqlActor {
+    #[serde(rename = "__typename", default)]
+    pub typename: Option<String>,
+    pub login: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GqlReview {
+    /// `APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`, `DISMISSED` or `PENDING`.
+    pub state: String,
+    pub author: Option<GqlActor>,
+    /// The commit the review was left on.
+    pub commit: Option<GqlCommit>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GqlCommit {
+    pub oid: String,
+}
+
+/// A comment in the PR's conversation.
+#[derive(Debug, Clone, Deserialize)]
+pub struct GqlComment {
+    pub author: Option<GqlActor>,
+    #[serde(default)]
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GqlThreads {
+    pub total_count: i64,
+    pub page_info: GqlPageInfo,
+    #[serde(default = "Vec::new")]
+    pub nodes: Vec<GqlThread>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GqlPageInfo {
+    pub has_next_page: bool,
+    /// Where the next page starts.
+    #[serde(default)]
+    pub end_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GqlThread {
+    pub is_resolved: bool,
+    pub is_outdated: bool,
+    /// The thread's first comment (when it was opened).
+    pub comments: GqlNodes<GqlThreadComment>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GqlThreadComment {
+    pub created_at: Option<String>,
+}
+
 /// A GitHub timestamp (RFC 3339), `None` when absent or unreadable.
 pub fn parse_time(s: Option<&str>) -> Option<OffsetDateTime> {
     s.and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())

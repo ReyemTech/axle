@@ -182,7 +182,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 15] = [
+pub static KEYS: [KeySpec; 16] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -260,6 +260,18 @@ pub static KEYS: [KeySpec; 15] = [
         per_project: true,
         enforced: true,
         default: || json!(false),
+    },
+    KeySpec {
+        key: "delivery.auto_complete",
+        label: "Auto-complete tasks",
+        help: "Complete a claimed task by itself once its pull request's head has green CI, a \
+               review and no unresolved review threads, or once the pull request is merged \
+               (a blocked task too); a later review with new findings before merge sends it \
+               back to its agent.",
+        kind: Kind::Bool,
+        per_project: true,
+        enforced: true,
+        default: || json!(true),
     },
     KeySpec {
         key: "work.auto_start_peer_requests",
@@ -696,6 +708,13 @@ impl Effective {
             .unwrap_or(false)
     }
 
+    /// `delivery.auto_complete`.
+    pub fn auto_complete(&self) -> bool {
+        self.value("delivery.auto_complete")
+            .as_bool()
+            .unwrap_or(true)
+    }
+
     /// `work.stall_minutes`.
     pub fn stall_minutes(&self) -> i64 {
         self.value("work.stall_minutes").as_i64().unwrap_or(30)
@@ -768,7 +787,7 @@ mod tests {
         let mut keys: Vec<_> = KEYS.iter().map(|s| s.key).collect();
         keys.sort_unstable();
         keys.dedup();
-        assert_eq!(keys.len(), 15);
+        assert_eq!(keys.len(), 16);
     }
 
     #[test]
@@ -787,6 +806,8 @@ mod tests {
         );
         assert!(check(user, "ui.theme", &json!("blue")).is_err());
         assert!(check(user, "delivery.allow_ui_merge", &json!("yes")).is_err());
+        assert!(check(user, "delivery.auto_complete", &json!("on")).is_err());
+        assert!(check(user, "delivery.auto_complete", &json!(false)).is_ok());
         assert!(check(user, "done.auto_ack_days", &json!(0)).is_ok());
         assert!(check(user, "ui.usage_display", &json!({"show": "cost"})).is_err());
         assert!(
@@ -891,7 +912,7 @@ mod tests {
         assert_eq!(Effective::resolve(&user, None).board_column_cap(), 20);
         assert_eq!(Effective::defaults().board_column_cap(), 12);
         assert_eq!(e.to_json()["ui.board_column_cap"]["source"], "project");
-        assert_eq!(e.to_json().as_object().unwrap().len(), 15);
+        assert_eq!(e.to_json().as_object().unwrap().len(), 16);
     }
 
     #[test]

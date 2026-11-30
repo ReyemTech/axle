@@ -1,0 +1,871 @@
+//! `delivery.auto_complete` end to end against the scripted GitHub stub: the poller completes a
+//! claimed task once its PR is clean on the head (CI green, reviewed, no unresolved review
+//! threads) or merged, and sends a delivering task back to its owner when a later review
+//! leaves new findings on the head before merge. Also the conflict wake: a PR that starts
+//! conflicting with its base wakes the owner once per head and episode.
+
+#[allow(unused_macros)]
+mod common;
+
+use std::sync::Arc;
+
+use axle::clock::{Clock, TestClock};
+use axle::config::ServerConfig;
+use axle::delivery::github::client::GithubClient;
+use axle::delivery::github::credentials::{SecretToken, StaticToken};
+use axle::delivery::github::poller::{LogSink, Poller};
+use axle::domain::{
+    DeliveryStage, MessageKind, Project, SessionId, Task, TaskEventKind, TaskStatus,
+};
+use axle::http::AppState;
+use axle::service::identity::{IdentityInput, IdentityService, Resolved};
+use axle::service::tasks::{Caller, Completion, NewTask};
+use axle::settings::SettingScope;
+use axle::store::Store;
+use common::github_stub::{GithubStub, StubResponse};
+use serde_json::{Value, json};
+use time::macros::datetime;
+
+const T0: time::OffsetDateTime = datetime!(2026-11-28 10:00 UTC);
+const KEY: &str = "github.com/acme/web";
+const LIST: &str = "/repos/acme/web/pulls?state=all&sort=updated&direction=desc&per_page=50";
+const HEAD: &str = "aa11bb22cc33dd44";
+const OLD: &str = "99ff88ee77dd66cc";
+const URL: &str = "https://github.com/acme/web/pull/12";
+
+fn pull(sha: &str, merged: bool) -> Value {
+    json!({
+        "number": 12,
+        "state": if merged { "closed" } else { "open" },
+        "title": "Change 12",
+        "html_url": URL,
+        "merged_at": merged.then_some("2026-11-28T09:55:00Z"),
+        "merge_commit_sha": merged.then_some("abc123"),
+        "head": { "ref": "feat/x", "sha": sha },
+        "base": { "ref": "main", "repo": { "default_branch": "main" } },
+        "mergeable": true,
+        "mergeable_state": "clean",
+    })
+}
+
+/// GraphQL's review state of PR #12.
+fn gql(head: &str, reviews: Value, comments: Value, threads: Value) -> StubResponse {
+    let n = threads.as_array().map_or(0, Vec::len);
+    StubResponse::ok(json!({ "data": { "repository": { "pullRequest": {
+        "state": "OPEN", "isDraft": false, "headRefOid": head,
+        "author": { "login": "agent" },
+        "reviews": { "nodes": reviews },
+        "comments": { "nodes": comments },
+        "reviewThreads": { "totalCount": n, "pageInfo": { "hasNextPage": false }, "nodes": threads }
+    }}}}))
+}
+
+fn codex_review(sha: &str) -> Value {
+    json!([{ "state": "COMMENTED", "author": { "login": "chatgpt-codex-connector" },
+             "commit": { "oid": sha } }])
+}
+
+fn thread(resolved: bool, at: &str) -> Value {
+    json!({ "isResolved": resolved, "isOutdated": false,
+            "comments": { "nodes": [{ "createdAt": at }] } })
+}
+
+/// A clean head: a Codex review on it, every thread resolved.
+fn clean() -> StubResponse {
+    gql(
+        HEAD,
+        codex_review(HEAD),
+        json!([]),
+        json!([thread(true, "2026-11-28T09:30:00Z")]),
+    )
+}
+
+struct Fx {
+    stub: GithubStub,
+    store: Arc<dyn Store>,
+    _db: common::TempDb,
+    clock: Arc<TestClock>,
+    state: AppState,
+    poller: Arc<Poller>,
+    owner: Resolved,
+    project: Project,
+}
+
+async fn fx(stages: &[DeliveryStage]) -> Fx {
+    fx_on(stages, |s| s).await
+}
+
+/// `fx` with the store `wrap` makes of the test database (a `PausingStore`, say).
+async fn fx_on(
+    stages: &[DeliveryStage],
+    wrap: impl FnOnce(Arc<dyn Store>) -> Arc<dyn Store>,
+) -> Fx {
+    let stub = GithubStub::start().await;
+    let (store, db) = common::sqlite_store().await;
+    let store = wrap(store);
+    let clock = Arc::new(TestClock::new(T0));
+    let url = stub.url.clone();
+    let config = ServerConfig::from_lookup(|k| match k {
+        "DATABASE_URL" => Some("sqlite::memory:".into()),
+        "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
+        "AXL_GITHUB_TOKEN" => Some("t0k".into()),
+        "AXL_GITHUB_API_URL" => Some(url.clone()),
+        _ => None,
+    })
+    .unwrap();
+    let state = AppState::new(store.clone(), clock.clone(), config);
+    let client = GithubClient::new(
+        stub.url.clone(),
+        Arc::new(StaticToken(Some(SecretToken::new("t0k".into())))),
+        store.clone(),
+        clock.clone(),
+    );
+    let sink: LogSink = Arc::new(|_| {});
+    let poller = Arc::new(Poller::new(&state, client, sink));
+    let (tok, _) = state.auth.create("test").await.unwrap();
+    let owner = IdentityService::resolve(
+        &*store,
+        &*clock,
+        IdentityInput {
+            project_key: Some(KEY.into()),
+            host: "mac".into(),
+            harness: "claude-code".into(),
+            session: SessionId::new(),
+            token: tok,
+            folder: None,
+        },
+    )
+    .await
+    .unwrap();
+    let project = owner.project.clone().unwrap();
+    state
+        .delivery
+        .set_stages(&project, stages.to_vec())
+        .await
+        .unwrap();
+    Fx {
+        stub,
+        store,
+        _db: db,
+        clock,
+        state,
+        poller,
+        owner,
+        project,
+    }
+}
+
+impl Fx {
+    async fn claimed(&self) -> Task {
+        let t = self
+            .state
+            .tasks
+            .create(
+                Caller::Agent(&self.owner),
+                NewTask {
+                    project_id: self.project.id,
+                    title: "task 12".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        self.state.tasks.claim(&self.owner, t.id).await.unwrap();
+        t
+    }
+
+    /// A claimed task with PR #12 reported.
+    async fn linked(&self) -> Task {
+        let t = self.claimed().await;
+        self.state
+            .delivery
+            .link_pr(Caller::Agent(&self.owner), t.id, URL)
+            .await
+            .unwrap()
+    }
+
+    /// A task its agent completed into `delivering` with PR #12.
+    async fn delivering(&self) -> Task {
+        let t = self.claimed().await;
+        let done = self
+            .state
+            .tasks
+            .complete(
+                &self.owner,
+                t.id,
+                Completion {
+                    summary: "shipped".into(),
+                    links: vec![URL.into()],
+                    ..Completion::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(done.status, TaskStatus::Delivering);
+        done
+    }
+
+    /// An open PR #12 at `sha` with green CI and no REST reviews; `review` is the GraphQL
+    /// answer.
+    fn open_pr(&self, sha: &str, review: Vec<StubResponse>) {
+        self.stub
+            .get(LIST, vec![StubResponse::ok(json!([pull(sha, false)]))]);
+        self.stub.get(
+            "/repos/acme/web/pulls/12",
+            vec![StubResponse::ok(pull(sha, false))],
+        );
+        self.stub.get(
+            &format!("/repos/acme/web/commits/{sha}/check-runs?per_page=100"),
+            vec![StubResponse::ok(json!({ "check_runs": [
+                { "name": "test", "status": "completed", "conclusion": "success" }
+            ]}))],
+        );
+        self.stub.get(
+            &format!("/repos/acme/web/commits/{sha}/status?per_page=100"),
+            vec![StubResponse::ok(
+                json!({ "state": "pending", "statuses": [] }),
+            )],
+        );
+        for p in [
+            "/repos/acme/web/pulls/12/reviews?per_page=100",
+            "/repos/acme/web/pulls/12/comments?sort=created&direction=desc&per_page=100",
+            "/repos/acme/web/issues/12/comments?per_page=100",
+            "/repos/acme/web/pulls/12/files?per_page=100",
+        ] {
+            self.stub.get(p, vec![StubResponse::ok(json!([]))]);
+        }
+        self.stub.on("POST", "/graphql", review);
+    }
+
+    fn merged_pr(&self) {
+        let merged = pull(HEAD, true);
+        self.stub
+            .get(LIST, vec![StubResponse::ok(json!([merged.clone()]))]);
+        self.stub
+            .get("/repos/acme/web/pulls/12", vec![StubResponse::ok(merged)]);
+    }
+
+    async fn cycle(&self) {
+        self.poller.cycle().await;
+        self.clock.advance(time::Duration::minutes(2));
+    }
+
+    async fn auto_complete(&self, on: bool) {
+        axle::service::settings::set(
+            &*self.store,
+            self.clock.now(),
+            SettingScope::Project(self.project.id),
+            "delivery.auto_complete",
+            &json!(on),
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn task(&self, t: &Task) -> Task {
+        self.store.get_task(t.id).await.unwrap().unwrap()
+    }
+
+    async fn subjects(&self, t: &Task) -> Vec<String> {
+        self.store
+            .task_thread(t.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.kind == MessageKind::System)
+            .filter_map(|m| m.subject)
+            .collect()
+    }
+
+    async fn count(&self, t: &Task, subject: &str) -> usize {
+        self.subjects(t)
+            .await
+            .iter()
+            .filter(|s| s.as_str() == subject)
+            .count()
+    }
+
+    fn graphql_reads(&self) -> usize {
+        self.stub
+            .requests()
+            .iter()
+            .filter(|r| r.method == "POST" && r.path_and_query == "/graphql")
+            .count()
+    }
+
+    async fn kinds(&self, t: &Task) -> Vec<TaskEventKind> {
+        self.store
+            .task_events(t.id)
+            .await
+            .unwrap()
+            .iter()
+            .map(|e| e.kind)
+            .collect()
+    }
+}
+
+const CLEAN: &str = "Auto-completed: review clean, CI green";
+const MERGED: &str = "Auto-completed: PR merged";
+const BACK: &str = "Back to claimed: new review findings on PR #12";
+
+async fn stages_fx() -> Fx {
+    fx(&[
+        DeliveryStage::InPr,
+        DeliveryStage::Merged,
+        DeliveryStage::Released,
+    ])
+    .await
+}
+
+#[tokio::test]
+async fn a_clean_pr_completes_its_claimed_task_once() {
+    let f = stages_fx().await;
+    let t = f.linked().await;
+    f.open_pr(HEAD, vec![clean()]);
+    f.cycle().await; // reads the PR and its CI
+    assert_eq!(f.task(&t).await.status, TaskStatus::Claimed);
+    f.cycle().await; // CI is green: the review state is read and the task completes
+    let now = f.task(&t).await;
+    assert_eq!(now.status, TaskStatus::Delivering);
+    assert_eq!(now.delivery_stage, Some(DeliveryStage::InPr));
+    assert_eq!(
+        now.owner_session_id,
+        Some(f.owner.session.id),
+        "the owner is kept"
+    );
+    assert_eq!(f.count(&t, CLEAN).await, 1);
+    let events = f.store.task_events(t.id).await.unwrap();
+    let done = events
+        .iter()
+        .rev()
+        .find(|e| e.kind == TaskEventKind::Done)
+        .unwrap();
+    let payload = done.payload.as_ref().unwrap();
+    assert_eq!(payload["links"], json!([URL]));
+    assert_eq!(payload["auto"], "clean_pr");
+    assert_eq!(payload["delivering"], "in_pr");
+    assert!(done.note.as_deref().unwrap().contains(URL));
+
+    // Polling the same state again changes nothing, and a delivering PR without new review
+    // activity is not read again.
+    let reads = f.graphql_reads();
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    assert_eq!(f.task(&t).await.status, TaskStatus::Delivering);
+    assert_eq!(f.count(&t, CLEAN).await, 1);
+    assert_eq!(f.graphql_reads(), reads);
+}
+
+#[tokio::test]
+async fn a_codex_receipt_counts_as_the_review() {
+    let f = stages_fx().await;
+    let t = f.linked().await;
+    let receipt = json!([{ "author": { "__typename": "Bot", "login": "chatgpt-codex-connector" },
+        "body": "<!-- codex-review-receipt:v1 -->\n\nCodex Review: Didn't find any major issues.\n\n**Reviewed commit:** `aa11bb22cc`" }]);
+    f.open_pr(HEAD, vec![gql(HEAD, json!([]), receipt, json!([]))]);
+    f.cycle().await;
+    f.cycle().await;
+    assert_eq!(f.task(&t).await.status, TaskStatus::Delivering);
+}
+
+#[tokio::test]
+async fn only_the_head_counts() {
+    let f = stages_fx().await;
+    let t = f.linked().await;
+    // GitHub's head moved past the one whose CI Axle read, then a review of an older commit.
+    f.open_pr(
+        HEAD,
+        vec![
+            gql(OLD, codex_review(OLD), json!([]), json!([])),
+            gql(HEAD, codex_review(OLD), json!([]), json!([])),
+        ],
+    );
+    for _ in 0..4 {
+        f.cycle().await;
+    }
+    assert!(f.graphql_reads() >= 2);
+    assert_eq!(f.task(&t).await.status, TaskStatus::Claimed);
+    assert!(f.subjects(&t).await.iter().all(|s| s != CLEAN));
+}
+
+#[tokio::test]
+async fn an_unresolved_thread_holds_it_until_resolved() {
+    let f = stages_fx().await;
+    let t = f.linked().await;
+    let open = gql(
+        HEAD,
+        codex_review(HEAD),
+        json!([]),
+        json!([thread(false, "2026-11-28T09:30:00Z")]),
+    );
+    f.open_pr(HEAD, vec![open.clone(), open]);
+    f.cycle().await;
+    f.cycle().await;
+    f.cycle().await;
+    assert_eq!(f.task(&t).await.status, TaskStatus::Claimed);
+    // The agent resolves the thread; no REST read shows it, the next verdict does.
+    f.stub.on("POST", "/graphql", vec![clean()]);
+    f.cycle().await;
+    assert_eq!(f.task(&t).await.status, TaskStatus::Delivering);
+}
+
+#[tokio::test]
+async fn a_blocked_task_with_a_clean_pr_is_untouched() {
+    let f = stages_fx().await;
+    let t = f.linked().await;
+    f.state
+        .tasks
+        .block(&f.owner, t.id, "waiting on the human")
+        .await
+        .unwrap();
+    f.open_pr(HEAD, vec![clean()]);
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    assert_eq!(f.task(&t).await.status, TaskStatus::Blocked);
+    assert_eq!(f.graphql_reads(), 0, "nothing could move: nothing is read");
+}
+
+#[tokio::test]
+async fn the_setting_off_leaves_it_claimed() {
+    let f = stages_fx().await;
+    f.auto_complete(false).await;
+    let t = f.linked().await;
+    f.open_pr(HEAD, vec![clean()]);
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    assert_eq!(f.task(&t).await.status, TaskStatus::Claimed);
+    assert_eq!(f.graphql_reads(), 0);
+}
+
+/// Makes the owner's session wakeable: heartbeating and idle for the last 10 s.
+async fn idle_owner(f: &Fx) {
+    let now = f.clock.now();
+    f.store
+        .report_turn(
+            f.owner.session.id,
+            Some(axle::domain::TurnState::Idle),
+            Some(axle::domain::WakeChannel::ClaudeSocket),
+            now - time::Duration::seconds(10),
+        )
+        .await
+        .unwrap();
+    f.store
+        .touch_heartbeat(f.owner.session.id, now)
+        .await
+        .unwrap();
+}
+
+async fn review_wakes(f: &Fx) -> u32 {
+    wakes(f, axle::domain::WakeTrigger::ReviewActivity).await
+}
+
+async fn wakes(f: &Fx, trigger: axle::domain::WakeTrigger) -> u32 {
+    f.store
+        .count_wake_attempts(&axle::store::AttemptQuery {
+            kind: axle::domain::WakeKind::Wake,
+            outcome: axle::domain::WakeOutcome::Sent,
+            session: Some(f.owner.session.id),
+            task: None,
+            from_agent: None,
+            triggers: Some(vec![trigger]),
+            since: T0 - time::Duration::days(1),
+            per_prompt: false,
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_later_finding_sends_it_back_to_its_owner_once() {
+    let f = stages_fx().await;
+    let t = f.delivering().await; // completed at 10:00
+    // A thread left open before the completion, and one a later review opened.
+    let findings = gql(
+        HEAD,
+        codex_review(HEAD),
+        json!([]),
+        json!([
+            thread(false, "2026-11-28T09:30:00Z"),
+            thread(false, "2026-11-28T10:01:00Z")
+        ]),
+    );
+    f.open_pr(HEAD, vec![findings]);
+    f.cycle().await; // reads the PR's head
+    idle_owner(&f).await;
+    f.cycle().await;
+    let now = f.task(&t).await;
+    assert_eq!(now.status, TaskStatus::Claimed);
+    assert_eq!(now.owner_session_id, Some(f.owner.session.id));
+    assert!(now.lease_expires_at.is_some());
+    assert_eq!(now.delivery_stage, Some(DeliveryStage::InPr));
+    assert_eq!(f.count(&t, BACK).await, 1);
+    let kinds = f.kinds(&t).await;
+    assert!(kinds.contains(&TaskEventKind::Done), "history is kept");
+    assert_eq!(kinds.last(), Some(&TaskEventKind::Reopened));
+    assert_eq!(review_wakes(&f).await, 1, "the owner is woken");
+
+    // The same state again: still claimed, nothing more posted, not completed either.
+    for _ in 0..3 {
+        idle_owner(&f).await;
+        f.cycle().await;
+    }
+    let now = f.task(&t).await;
+    assert_eq!(now.status, TaskStatus::Claimed);
+    assert_eq!(f.count(&t, BACK).await, 1);
+    assert_eq!(f.count(&t, CLEAN).await, 0);
+}
+
+#[tokio::test]
+async fn findings_left_open_at_completion_do_not_reopen() {
+    let f = stages_fx().await;
+    let t = f.delivering().await;
+    f.open_pr(
+        HEAD,
+        vec![gql(
+            HEAD,
+            codex_review(HEAD),
+            json!([]),
+            json!([thread(false, "2026-11-28T09:30:00Z")]),
+        )],
+    );
+    f.cycle().await;
+    f.cycle().await;
+    assert_eq!(f.graphql_reads(), 1);
+    assert_eq!(f.task(&t).await.status, TaskStatus::Delivering);
+}
+
+#[tokio::test]
+async fn a_merge_completes_a_claimed_task() {
+    let f = stages_fx().await;
+    let t = f.linked().await;
+    f.merged_pr();
+    f.cycle().await;
+    let now = f.task(&t).await;
+    assert_eq!(now.status, TaskStatus::Delivering);
+    assert_eq!(now.delivery_stage, Some(DeliveryStage::Merged));
+    assert_eq!(f.count(&t, MERGED).await, 1);
+    f.cycle().await;
+    assert_eq!(f.count(&t, MERGED).await, 1, "once");
+}
+
+#[tokio::test]
+async fn a_merge_into_the_last_stage_finishes_it() {
+    let f = fx(&[DeliveryStage::InPr, DeliveryStage::Merged]).await;
+    let t = f.linked().await;
+    f.merged_pr();
+    f.cycle().await;
+    let now = f.task(&t).await;
+    assert_eq!(now.status, TaskStatus::Done);
+    assert_eq!(f.count(&t, MERGED).await, 1);
+}
+
+#[tokio::test]
+async fn a_merge_completes_a_blocked_task_too() {
+    let f = stages_fx().await;
+    let t = f.linked().await;
+    f.state
+        .tasks
+        .block(&f.owner, t.id, "waiting on the merge")
+        .await
+        .unwrap();
+    f.merged_pr();
+    f.cycle().await;
+    let now = f.task(&t).await;
+    assert_eq!(now.status, TaskStatus::Delivering);
+    assert_eq!(now.delivery_stage, Some(DeliveryStage::Merged));
+    assert!(now.block.is_none());
+}
+
+#[tokio::test]
+async fn a_merge_with_the_setting_off_only_records_the_stage() {
+    let f = stages_fx().await;
+    f.auto_complete(false).await;
+    let t = f.linked().await;
+    f.merged_pr();
+    f.cycle().await;
+    let now = f.task(&t).await;
+    assert_eq!(now.status, TaskStatus::Claimed);
+    assert_eq!(now.delivery_stage, Some(DeliveryStage::Merged));
+    assert!(f.subjects(&t).await.iter().all(|s| s != MERGED));
+}
+
+#[tokio::test]
+async fn a_merge_never_reopens() {
+    let f = stages_fx().await;
+    let t = f.delivering().await;
+    f.merged_pr();
+    f.stub.on(
+        "POST",
+        "/graphql",
+        vec![gql(
+            HEAD,
+            codex_review(HEAD),
+            json!([]),
+            json!([thread(false, "2026-11-28T10:01:00Z")]),
+        )],
+    );
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    let now = f.task(&t).await;
+    assert_eq!(now.status, TaskStatus::Delivering);
+    assert_eq!(now.delivery_stage, Some(DeliveryStage::Merged));
+    assert!(!f.kinds(&t).await.contains(&TaskEventKind::Reopened));
+    assert_eq!(f.graphql_reads(), 0);
+}
+
+/// PR #12 open at `sha` as the single-PR endpoint reports it, with `mergeable_state` `word`.
+fn pull_word(sha: &str, word: &str) -> StubResponse {
+    let mut p = pull(sha, false);
+    p["mergeable_state"] = json!(word);
+    p["mergeable"] = match word {
+        "dirty" => json!(false),
+        "unknown" => Value::Null,
+        _ => json!(true),
+    };
+    StubResponse::ok(p)
+}
+
+impl Fx {
+    /// The single-PR reads, one per cycle, at `sha`.
+    fn words(&self, sha: &str, words: &[&str]) {
+        self.stub.get(
+            "/repos/acme/web/pulls/12",
+            words.iter().map(|w| pull_word(sha, w)).collect(),
+        );
+    }
+
+    /// Runs one cycle per scripted word, the owner idle before each and ten minutes apart
+    /// (so a wake's session reservation from the cycle before has lapsed).
+    async fn cycles(&self, n: usize) {
+        for _ in 0..n {
+            idle_owner(self).await;
+            self.cycle().await;
+            self.clock.advance(time::Duration::minutes(8));
+        }
+    }
+}
+
+async fn conflict_wakes(f: &Fx) -> u32 {
+    wakes(f, axle::domain::WakeTrigger::PrConflict).await
+}
+
+const CONFLICT: &str = "PR #12 conflicts with main";
+
+#[tokio::test]
+async fn a_conflict_wakes_the_owner_once_and_never_auto_completes() {
+    let f = stages_fx().await;
+    let t = f.linked().await;
+    f.open_pr(HEAD, vec![clean()]);
+    f.words(HEAD, &["dirty"]);
+    f.cycles(4).await;
+    assert_eq!(
+        conflict_wakes(&f).await,
+        1,
+        "one wake, however often it is polled"
+    );
+    assert_eq!(f.count(&t, CONFLICT).await, 1);
+    let note = f
+        .store
+        .task_thread(t.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.subject.as_deref() == Some(CONFLICT))
+        .unwrap();
+    assert!(
+        note.body.contains("rebase onto it (never merge `main` in)"),
+        "{}",
+        note.body
+    );
+    // CI green and the review clean, but conflicting: not completed.
+    assert_eq!(f.task(&t).await.status, TaskStatus::Claimed);
+}
+
+#[tokio::test]
+async fn a_cleared_conflict_resets_the_episode() {
+    let f = stages_fx().await;
+    let t = f.linked().await;
+    f.auto_complete(false).await;
+    f.open_pr(HEAD, vec![clean()]);
+    f.words(HEAD, &["dirty", "clean", "dirty", "dirty"]);
+    f.cycles(4).await;
+    assert_eq!(conflict_wakes(&f).await, 2);
+    assert_eq!(f.count(&t, CONFLICT).await, 2);
+    let events = f.store.task_events(t.id).await.unwrap();
+    let flips: Vec<bool> = events
+        .iter()
+        .filter(|e| e.kind == TaskEventKind::PrConflict)
+        .map(|e| e.payload.as_ref().unwrap()["conflicting"] == true)
+        .collect();
+    assert_eq!(flips, [true, false, true]);
+}
+
+#[tokio::test]
+async fn unknown_is_no_information() {
+    let f = stages_fx().await;
+    let t = f.linked().await;
+    f.auto_complete(false).await;
+    f.open_pr(HEAD, vec![clean()]);
+    f.words(HEAD, &["unknown", "unknown"]);
+    f.cycles(2).await;
+    assert_eq!(conflict_wakes(&f).await, 0);
+    // Unknown between two dirty reads neither clears nor restarts the episode.
+    f.words(HEAD, &["dirty", "unknown", "dirty"]);
+    f.cycles(3).await;
+    assert_eq!(conflict_wakes(&f).await, 1);
+    assert_eq!(f.count(&t, CONFLICT).await, 1);
+}
+
+#[tokio::test]
+async fn a_new_head_still_conflicting_wakes_again() {
+    let f = stages_fx().await;
+    f.auto_complete(false).await;
+    f.linked().await;
+    f.open_pr(HEAD, vec![clean()]);
+    f.words(HEAD, &["dirty"]);
+    f.cycles(2).await;
+    assert_eq!(conflict_wakes(&f).await, 1);
+    f.open_pr(OLD, vec![clean()]);
+    f.words(OLD, &["dirty"]);
+    f.cycles(2).await;
+    assert_eq!(conflict_wakes(&f).await, 2);
+}
+
+#[tokio::test]
+async fn a_reopen_that_loses_a_race_is_tried_again() {
+    let pausing: Arc<std::sync::Mutex<Option<Arc<common::pausing_store::PausingStore>>>> =
+        Arc::default();
+    let hold = pausing.clone();
+    let f = fx_on(
+        &[
+            DeliveryStage::InPr,
+            DeliveryStage::Merged,
+            DeliveryStage::Released,
+        ],
+        |s| {
+            let p = common::pausing_store::PausingStore::new(s);
+            *hold.lock().unwrap() = Some(p.clone());
+            p
+        },
+    )
+    .await;
+    let pausing = pausing.lock().unwrap().clone().unwrap();
+    let t = f.delivering().await;
+    f.open_pr(
+        HEAD,
+        vec![gql(
+            HEAD,
+            codex_review(HEAD),
+            json!([]),
+            json!([thread(false, "2026-11-28T10:01:00Z")]),
+        )],
+    );
+    f.cycle().await; // reads the PR's head
+    // The reopen is held after the verdict was read; meanwhile the task is edited, which
+    // moves its version, so the guarded reopen misses.
+    let mut paused = pausing.pause_at("transition_task");
+    let poller = f.poller.clone();
+    let run = tokio::spawn(async move { poller.cycle().await });
+    paused.reached().await;
+    f.state
+        .tasks
+        .edit(&f.owner, t.id, Some("task 12, renamed".into()), None)
+        .await
+        .unwrap();
+    paused.resume();
+    run.await.unwrap();
+    assert_eq!(
+        f.task(&t).await.status,
+        TaskStatus::Delivering,
+        "the reopen lost the race"
+    );
+    assert_eq!(f.count(&t, BACK).await, 0);
+    // Nothing changed on GitHub, yet the next cycle tries again and reopens.
+    f.clock.advance(time::Duration::minutes(2));
+    f.cycle().await;
+    assert_eq!(f.task(&t).await.status, TaskStatus::Claimed);
+    assert_eq!(f.count(&t, BACK).await, 1);
+}
+
+/// `n` review threads opened before the completion, all unresolved.
+fn old_threads(n: usize) -> Vec<Value> {
+    (0..n)
+        .map(|_| thread(false, "2026-11-28T09:30:00Z"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_finding_past_the_first_hundred_threads_reopens() {
+    let f = stages_fx().await;
+    let t = f.delivering().await;
+    let first = StubResponse::ok(json!({ "data": { "repository": { "pullRequest": {
+        "state": "OPEN", "isDraft": false, "headRefOid": HEAD,
+        "author": { "login": "agent" },
+        "reviews": { "nodes": codex_review(HEAD) },
+        "comments": { "nodes": [] },
+        "reviewThreads": { "totalCount": 101,
+            "pageInfo": { "hasNextPage": true, "endCursor": "c100" },
+            "nodes": old_threads(100) }
+    }}}}));
+    let second = StubResponse::ok(json!({ "data": { "repository": { "pullRequest": {
+        "reviewThreads": { "totalCount": 101,
+            "pageInfo": { "hasNextPage": false, "endCursor": "c101" },
+            "nodes": [thread(false, "2026-11-28T10:01:00Z")] }
+    }}}}));
+    f.open_pr(HEAD, vec![first, second]);
+    f.cycle().await; // reads the PR's head
+    f.cycle().await;
+    let posts: Vec<String> = f
+        .stub
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "POST")
+        .map(|r| r.body)
+        .collect();
+    assert_eq!(posts.len(), 2, "{posts:?}");
+    assert!(posts[1].contains("\"after\":\"c100\""), "{}", posts[1]);
+    assert_eq!(f.task(&t).await.status, TaskStatus::Claimed);
+    assert_eq!(f.count(&t, BACK).await, 1);
+}
+
+#[tokio::test]
+async fn a_merge_completion_that_loses_a_race_is_tried_again() {
+    let pausing: Arc<std::sync::Mutex<Option<Arc<common::pausing_store::PausingStore>>>> =
+        Arc::default();
+    let hold = pausing.clone();
+    // Merged is the last stage: once recorded, the task leaves the poller's work, so the
+    // completion must not be left to a later cycle.
+    let f = fx_on(&[DeliveryStage::InPr, DeliveryStage::Merged], |s| {
+        let p = common::pausing_store::PausingStore::new(s);
+        *hold.lock().unwrap() = Some(p.clone());
+        p
+    })
+    .await;
+    let pausing = pausing.lock().unwrap().clone().unwrap();
+    let t = f.linked().await;
+    // Only the single-PR read reports the merge (the list still shows it open), so one apply
+    // in the cycle sees it: no later read in the same cycle would make up for a miss.
+    f.merged_pr();
+    f.stub
+        .get(LIST, vec![StubResponse::ok(json!([pull(HEAD, false)]))]);
+    // The completion is held after the Merged move; meanwhile the task is edited.
+    let mut paused = pausing.pause_at("complete_task");
+    let poller = f.poller.clone();
+    let run = tokio::spawn(async move { poller.cycle().await });
+    paused.reached().await;
+    f.state
+        .tasks
+        .edit(&f.owner, t.id, Some("task 12, renamed".into()), None)
+        .await
+        .unwrap();
+    paused.resume();
+    run.await.unwrap();
+    let now = f.task(&t).await;
+    assert_eq!(now.status, TaskStatus::Done, "completed on a fresh read");
+    assert_eq!(now.title, "task 12, renamed");
+    assert_eq!(f.count(&t, MERGED).await, 1);
+}

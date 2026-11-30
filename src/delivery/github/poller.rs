@@ -30,9 +30,13 @@ use super::budget::{Backoff, WorkItem, WorkKind, cycle_cap, plan};
 use super::client::{Fetched, GhError, GithubClient};
 use crate::clock::Clock;
 use crate::delivery::links::RepoRef;
-use crate::domain::{FindingState, HealthState, PrState, ProjectId, TaskId};
+use crate::domain::{
+    CiState, DeliveryStage, FindingState, HealthState, PrState, ProjectId, ReviewState, TaskId,
+    TaskStatus,
+};
 use crate::http::{AppState, Shutdown};
 use crate::service::delivery::DeliveryService;
+use crate::service::delivery::auto_complete::{AutoOutcome, verdict};
 use crate::service::delivery::github::{CandidatePr, ci_state};
 use crate::store::{InFlight, MAX_PR_FILES, Store};
 
@@ -161,6 +165,10 @@ struct PollState {
     /// Per linked PR (`pr_key`): the changed files read so far for a head whose list did not
     /// fit in one cycle's cap, and the page to go on from.
     files_partial: HashMap<String, FilesPartial>,
+    /// Per delivering task: its PR's head and review cursors (`verdict_key`) when its review
+    /// state was last read for `delivery.auto_complete`. It is read again only once they
+    /// move (and once after a restart), so a PR waiting for its merge costs nothing.
+    verdicts_seen: HashMap<TaskId, String>,
 }
 
 /// A PR's changed-files list read part way (see `PollState::files_partial`).
@@ -417,6 +425,7 @@ impl Poller {
         }
         // Phase 2's work as it stands now; phase 2 rebuilds it from what phase 1 writes.
         let open = self.open_findings(&in_flight).await;
+        let auto = self.auto_projects(&in_flight).await;
         items.extend(review_work(
             &in_flight,
             &repos,
@@ -425,6 +434,8 @@ impl Poller {
             &open,
             &st.finding_cursor,
             &st.files_applied,
+            &st.verdicts_seen,
+            &auto,
         ));
         for item in &mut items {
             item.serviced = st.serviced.get(&work_key(item)).copied();
@@ -440,6 +451,8 @@ impl Poller {
         }
         st.serviced.retain(|k, _| wanted.contains(k));
         st.finding_cursor.retain(|t, _| open.contains_key(t));
+        st.verdicts_seen
+            .retain(|t, _| in_flight.iter().any(|f| f.task.id == *t));
         let (batch, deferred) = plan(items, run.left());
         run.report.deferred += deferred;
         let chosen: HashSet<String> = batch.iter().map(work_key).collect();
@@ -563,6 +576,7 @@ impl Poller {
         let in_flight = self.in_flight().await;
         st.forget_unfilled(&in_flight);
         let open = self.open_findings(&in_flight).await;
+        let auto = self.auto_projects(&in_flight).await;
         let mut batch: Vec<WorkItem> = review_work(
             &in_flight,
             repos,
@@ -571,6 +585,8 @@ impl Poller {
             &open,
             &st.finding_cursor,
             &st.files_applied,
+            &st.verdicts_seen,
+            &auto,
         )
         .into_iter()
         .filter(|i| chosen.contains(&work_key(i)))
@@ -596,6 +612,8 @@ impl Poller {
         let mut read_findings: HashMap<TaskId, HashSet<i64>> = HashMap::new();
         // Per task: the head commit and the changed files read at it (cut short or not).
         let mut files: HashMap<TaskId, (String, Vec<String>, bool)> = HashMap::new();
+        // The tasks whose review state is read last, from the state this cycle wrote.
+        let mut verdicts: Vec<(TaskId, i64)> = Vec::new();
         for item in batch {
             if run.stopped {
                 return;
@@ -694,6 +712,7 @@ impl Poller {
                         _ => {}
                     }
                 }
+                WorkKind::Verdict(n) => verdicts.push((task, *n)),
                 WorkKind::Files(n) => {
                     let sha = in_flight
                         .iter()
@@ -811,6 +830,139 @@ impl Poller {
                     .apply_finding_reads(&f.task, &reads.fresh, &reads.gone)
                     .await,
             );
+        }
+        // Last: the verdicts read the CI and reviews just applied.
+        for (task, n) in verdicts {
+            if run.stopped {
+                return;
+            }
+            self.verdict(st, run, repos, task, n).await;
+        }
+    }
+
+    /// `delivery.auto_complete`: reads PR `n`'s review state for `task` and hands it to the
+    /// delivery service, which completes a clean claimed task or reopens a delivering one
+    /// with new findings. The task and PR are read again first, and nothing is sent unless
+    /// the task could still move and the setting is on. A GraphQL failure skips only this
+    /// read (a `404` never marks the repo as inaccessible); a rejected token or a rate limit
+    /// stops the cycle as for any request.
+    async fn verdict(
+        &self,
+        st: &mut PollState,
+        run: &mut Run,
+        repos: &BTreeMap<String, RepoWork>,
+        task: TaskId,
+        n: i64,
+    ) {
+        let (Ok(Some(t)), Ok(Some(pr))) = (
+            self.store.get_task(task).await,
+            self.store.task_pr(task).await,
+        ) else {
+            return;
+        };
+        let Some(repo) = RepoRef::parse(&pr.repo) else {
+            return;
+        };
+        if pr.number != Some(n) || run.skip.contains(&pr.repo) || !verdict_wanted(&t, &pr) {
+            return;
+        }
+        match self.delivery.auto_complete_on(&t).await {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => {
+                (self.log)(format!("cannot read settings: {e}"));
+                return;
+            }
+        }
+        if run.left() == 0 {
+            run.report.deferred += 1;
+            return;
+        }
+        run.report.requests += 1;
+        let mut gql = match self.client.pr_review_state(&repo, n).await {
+            Ok(Some(gql)) => gql,
+            Ok(None) => return,
+            Err(e) => {
+                self.graphql_failed(st, run, repos, &repo, e).await;
+                return;
+            }
+        };
+        run.ok_repos.insert(pr.repo.clone());
+        // Every review thread, page by page under the cap (a new finding can be on any
+        // page), up to `MAX_THREAD_PAGES`. A read cut short is applied as it stands (it can
+        // never look clean) and tried again next cycle.
+        let mut pages = 1;
+        let mut complete = true;
+        while gql.review_threads.page_info.has_next_page {
+            let Some(after) = gql.review_threads.page_info.end_cursor.clone() else {
+                break;
+            };
+            if pages >= MAX_THREAD_PAGES || run.left() == 0 {
+                complete = false;
+                if run.left() == 0 {
+                    run.report.deferred += 1;
+                }
+                break;
+            }
+            run.report.requests += 1;
+            pages += 1;
+            match self.client.pr_review_threads(&repo, n, &after).await {
+                Ok(Some(more)) => {
+                    gql.review_threads.nodes.extend(more.nodes);
+                    gql.review_threads.page_info = more.page_info;
+                    gql.review_threads.total_count = more.total_count;
+                }
+                Ok(None) => {
+                    complete = false;
+                    break;
+                }
+                Err(e) => {
+                    self.graphql_failed(st, run, repos, &repo, e).await;
+                    complete = false;
+                    break;
+                }
+            }
+        }
+        let v = verdict(&gql);
+        match self.delivery.apply_pr_verdict(&t, &pr, &v).await {
+            // A guarded write that lost a race wrote nothing: the same verdict is tried again
+            // next cycle, so nothing is remembered.
+            Ok(AutoOutcome::Missed) => {}
+            Ok(_) if complete => {
+                st.verdicts_seen.insert(task, verdict_key(&pr));
+            }
+            Ok(_) => {}
+            Err(e) => (self.log)(format!("cannot apply a GitHub result: {e}")),
+        }
+    }
+
+    /// A failed GraphQL read: a `404` or an answer Axle cannot read skips only this read (it
+    /// never marks the repo as inaccessible); a rejected token or a rate limit goes through
+    /// `on_error` as for any request.
+    async fn graphql_failed(
+        &self,
+        st: &mut PollState,
+        run: &mut Run,
+        repos: &BTreeMap<String, RepoWork>,
+        repo: &RepoRef,
+        e: GhError,
+    ) {
+        if matches!(
+            e,
+            GhError::NotFound | GhError::Decode | GhError::Unexpected(_)
+        ) {
+            (self.log)(format!("cannot read review threads: {e}"));
+            return;
+        }
+        let key = repo.to_string();
+        let projects = repos.get(&key).map_or(&[][..], |w| &w.projects[..]);
+        match self.on_error(st, repo, projects, e).await {
+            Flow::Stop => run.stopped = true,
+            Flow::SkipRepo => {
+                run.skip.insert(key.clone());
+                run.ok_repos.remove(&key);
+            }
+            Flow::Next => {}
         }
     }
 
@@ -1046,6 +1198,26 @@ impl Poller {
             }
         }
         open
+    }
+
+    /// The projects of `in_flight` with `delivery.auto_complete` on (a read failure is logged
+    /// and reads as off).
+    async fn auto_projects(&self, in_flight: &[InFlight]) -> HashSet<ProjectId> {
+        let mut on = HashSet::new();
+        let mut seen = HashSet::new();
+        for f in in_flight {
+            if !seen.insert(f.task.project_id) {
+                continue;
+            }
+            match self.delivery.auto_complete_on(&f.task).await {
+                Ok(true) => {
+                    on.insert(f.task.project_id);
+                }
+                Ok(false) => {}
+                Err(e) => (self.log)(format!("cannot read settings: {e}")),
+            }
+        }
+        on
     }
 
     async fn in_flight(&self) -> Vec<InFlight> {
@@ -1322,12 +1494,45 @@ fn work_key(item: &WorkItem) -> String {
         WorkKind::Conversation(n) => format!("conversation {repo}#{n}"),
         WorkKind::Finding(id) => finding_key(repo, *id),
         WorkKind::Files(n) => format!("files {repo}#{n}"),
+        WorkKind::Verdict(n) => format!("verdict {repo}#{n}"),
     }
+}
+
+/// Whether `task`'s PR could move it under `delivery.auto_complete` (the setting aside): open
+/// with a head, and the task claimed with green CI and no change request, or delivering
+/// before Merged.
+fn verdict_wanted(task: &crate::domain::Task, pr: &crate::domain::TaskPr) -> bool {
+    if pr.state != PrState::Open || !pr.head_sha.as_deref().is_some_and(hex) {
+        return false;
+    }
+    match task.status {
+        TaskStatus::Claimed => {
+            pr.ci_state == CiState::Passing && pr.review_state != ReviewState::ChangesRequested
+        }
+        TaskStatus::Delivering => task
+            .delivery_stage
+            .is_none_or(|s| s < DeliveryStage::Merged),
+        _ => false,
+    }
+}
+
+/// Review-thread pages one verdict reads at most (100 threads each).
+const MAX_THREAD_PAGES: u32 = 10;
+
+/// A delivering task's PR as `PollState::verdicts_seen` remembers it.
+fn verdict_key(pr: &crate::domain::TaskPr) -> String {
+    format!(
+        "{} {} {}",
+        pr.head_sha.as_deref().unwrap_or_default(),
+        pr.review_cursor,
+        pr.review_comment_cursor
+    )
 }
 
 /// Phase 2's work for the open linked PRs of `in_flight`: CI of the head commit, reviews,
 /// review comments, the conversation (review rounds) and, for a head not applied yet, the
 /// changed files.
+#[allow(clippy::too_many_arguments)]
 fn review_work(
     in_flight: &[InFlight],
     repos: &BTreeMap<String, RepoWork>,
@@ -1336,6 +1541,8 @@ fn review_work(
     open_findings: &HashMap<TaskId, Vec<i64>>,
     cursor: &HashMap<TaskId, i64>,
     files_applied: &HashMap<String, String>,
+    verdicts_seen: &HashMap<TaskId, String>,
+    auto: &HashSet<ProjectId>,
 ) -> Vec<WorkItem> {
     let mut items = Vec::new();
     for f in in_flight {
@@ -1375,6 +1582,16 @@ fn review_work(
         let ids = open_findings.get(&f.task.id).map_or(&[][..], Vec::as_slice);
         for id in finding_turn(ids, cursor.get(&f.task.id).copied()) {
             items.push(item(WorkKind::Finding(id)));
+        }
+        // The review state for `delivery.auto_complete`: every cycle for a claimed task with
+        // green CI (resolving a thread leaves no trace in the REST reads), and for a
+        // delivering one only after new review activity.
+        if auto.contains(&f.task.project_id)
+            && verdict_wanted(&f.task, &f.pr)
+            && (f.task.status == TaskStatus::Claimed
+                || verdicts_seen.get(&f.task.id) != Some(&verdict_key(&f.pr)))
+        {
+            items.push(item(WorkKind::Verdict(n)));
         }
     }
     items
