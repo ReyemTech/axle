@@ -308,7 +308,7 @@ pub fn upsert_extension(
 }
 
 /// Removes the top-level `extensions:` key axl created, and the blank line before it, but
-/// only when nothing is left under it (not even a comment).
+/// only when no entry is left under it.
 pub fn remove_empty_extensions(text: &str) -> String {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let Some(h) = lines.iter().position(|l| {
@@ -319,10 +319,12 @@ pub fn remove_empty_extensions(text: &str) -> String {
     }) else {
         return text.to_string();
     };
+    // Blank and comment lines (at any indent) say nothing; the first content line decides:
+    // indented means the mapping still has an entry, column 0 means it is empty.
     let used = lines[h + 1..]
         .iter()
-        .take_while(|l| l.trim().is_empty() || indent_of(l) > 0)
-        .any(|l| !l.trim().is_empty());
+        .find(|l| significant(l))
+        .is_some_and(|l| indent_of(l) > 0);
     if used {
         return text.to_string();
     }

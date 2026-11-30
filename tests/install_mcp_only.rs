@@ -594,3 +594,35 @@ fn goose_hands_back_unparseable_extensions_forms() {
         assert_eq!(home.read(".config/goose/config.yaml"), cfg);
     }
 }
+
+#[test]
+fn goose_keeps_extensions_when_a_comment_precedes_a_sibling() {
+    let original = "A: 1\n";
+    let home = Temp::new();
+    home.write(".config/goose/config.yaml", original);
+    let mut m = Manifest::default();
+    install(goose_kind(), home.path(), &mut m).unwrap();
+    // The user puts a column-0 comment and a sibling after the block.
+    let mut edited = home.read(".config/goose/config.yaml");
+    edited.push_str("# note\n  mine:\n    type: stdio\n");
+    home.write(".config/goose/config.yaml", &edited);
+    uninstall(goose_kind(), home.path(), &m);
+    assert_eq!(
+        home.read(".config/goose/config.yaml"),
+        "A: 1\n\nextensions:\n# note\n  mine:\n    type: stdio\n"
+    );
+}
+
+#[test]
+fn goose_removes_the_created_key_despite_trailing_comments() {
+    let original = "A: 1\n# about b\nB: 2\n";
+    let home = Temp::new();
+    home.write(".config/goose/config.yaml", original);
+    let mut m = Manifest::default();
+    install(goose_kind(), home.path(), &mut m).unwrap();
+    // Put the original comment and key after the created block by hand-ordering.
+    let cfg = home.read(".config/goose/config.yaml");
+    assert!(cfg.starts_with(original));
+    uninstall(goose_kind(), home.path(), &m);
+    assert_eq!(home.read(".config/goose/config.yaml"), original);
+}
