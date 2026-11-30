@@ -112,13 +112,15 @@ impl PostgresStore {
         hash: &str,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
         sqlx::query("INSERT INTO tokens (id, label, hash, created_at) VALUES ($1, $2, $3, $4)")
             .bind(id.as_uuid())
             .bind(label)
             .bind(hash)
             .bind(now)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -127,25 +129,29 @@ impl PostgresStore {
         hash: &str,
         now: OffsetDateTime,
     ) -> StoreResult<Option<TokenId>> {
+        let mut tx = self.db.write().await?;
         let id: Option<Uuid> = sqlx::query_scalar(
             "UPDATE tokens SET last_used_at = $1 WHERE hash = $2 AND revoked_at IS NULL
              RETURNING id",
         )
         .bind(now)
         .bind(hash)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(id.map(Into::into))
     }
 
     pub(super) async fn revoke_token(&self, id: TokenId, now: OffsetDateTime) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
         let found: Option<Uuid> = sqlx::query_scalar(
             "UPDATE tokens SET revoked_at = COALESCE(revoked_at, $1) WHERE id = $2 RETURNING id",
         )
         .bind(now)
         .bind(id.as_uuid())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
+        tx.commit().await?;
         found.map(|_| ()).ok_or(StoreError::NotFound("token"))
     }
 
@@ -154,7 +160,7 @@ impl PostgresStore {
             "SELECT id, label, created_at, last_used_at, revoked_at, replaced_by FROM tokens
              ORDER BY created_at, id",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(token_from)
@@ -162,7 +168,7 @@ impl PostgresStore {
     }
 
     pub(super) async fn insert_enrollment(&self, e: &NewEnrollment<'_>) -> StoreResult<()> {
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         sqlx::query(
             "UPDATE enrollments SET status = 'expired'
              WHERE status IN ('pending', 'approved') AND expires_at <= $1",
@@ -201,7 +207,7 @@ impl PostgresStore {
         now: OffsetDateTime,
         token: &NewToken<'_>,
     ) -> StoreResult<Option<Enrollment>> {
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         let enrollment = consume_row(
             &mut tx,
             "code",
@@ -230,7 +236,7 @@ impl PostgresStore {
         ))
         .bind(user_code_hash)
         .bind(now)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.db.read().await?)
         .await?
         .as_ref()
         .map(enrollment_from)
@@ -248,7 +254,8 @@ impl PostgresStore {
         } else {
             ("denied", None)
         };
-        sqlx::query(concat!(
+        let mut tx = self.db.write().await?;
+        let row = sqlx::query(concat!(
             "UPDATE enrollments SET status = $1, approved_at = $2
              WHERE id = $3 AND kind = 'device' AND status = 'pending' AND expires_at > $4
              RETURNING ",
@@ -258,11 +265,10 @@ impl PostgresStore {
         .bind(approved_at)
         .bind(id.as_uuid())
         .bind(now)
-        .fetch_optional(&self.pool)
-        .await?
-        .as_ref()
-        .map(enrollment_from)
-        .transpose()
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        row.as_ref().map(enrollment_from).transpose()
     }
 
     pub(super) async fn poll_device(
@@ -271,7 +277,7 @@ impl PostgresStore {
         now: OffsetDateTime,
         token: &NewToken<'_>,
     ) -> StoreResult<PollOutcome> {
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         if let Some(e) =
             consume_row(&mut tx, "device", "approved", secret_hash, None, now, token).await?
         {
@@ -299,6 +305,7 @@ impl PostgresStore {
         id: EnrollmentId,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
+        let mut tx = self.db.write().await?;
         let found: Option<Uuid> = sqlx::query_scalar(
             "UPDATE enrollments SET status = 'denied'
              WHERE id = $1 AND status = 'pending' AND expires_at > $2
@@ -306,8 +313,9 @@ impl PostgresStore {
         )
         .bind(id.as_uuid())
         .bind(now)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(found.is_some())
     }
 
@@ -323,7 +331,7 @@ impl PostgresStore {
              ORDER BY created_at DESC, id DESC"
         ))
         .bind(now)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(enrollment_from)

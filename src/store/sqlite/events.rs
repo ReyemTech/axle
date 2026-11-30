@@ -10,7 +10,9 @@ use super::common::ts;
 
 impl SqliteStore {
     pub(super) async fn ping(&self) -> StoreResult<()> {
-        sqlx::query("SELECT 1").execute(&self.pool).await?;
+        sqlx::query("SELECT 1")
+            .execute(&mut *self.db.read().await?)
+            .await?;
         Ok(())
     }
 
@@ -22,6 +24,7 @@ impl SqliteStore {
         now: OffsetDateTime,
     ) -> StoreResult<()> {
         let now = ts::enc(now);
+        let mut tx = self.db.write().await?;
         sqlx::query(
             "INSERT INTO outbox (kind, project_id, payload, created_at, published_at)
              VALUES (?, ?, ?, ?, ?)",
@@ -31,8 +34,9 @@ impl SqliteStore {
         .bind(payload.to_string())
         .bind(&now)
         .bind(&now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 }

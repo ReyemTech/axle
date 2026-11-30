@@ -11,7 +11,7 @@ use crate::store::{
 };
 
 use super::SqliteStore;
-use super::common::{BEGIN_WRITE, live_agent, live_project, opt_uuid, parse_text, ts, uuid_of};
+use super::common::{live_agent, live_project, opt_uuid, parse_text, ts, uuid_of};
 
 /// The aggregate statement for `group` (binds: from, to, project, agent, harness, host,
 /// model, billing, task mode 0 none / 1 no task / 2 task / 3 task and subtasks, task id).
@@ -118,7 +118,7 @@ impl SqliteStore {
         pricer: &dyn Pricer,
     ) -> StoreResult<UsageWritten> {
         let mut written = UsageWritten::default();
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         let agent = live_agent(&mut tx, batch.agent.id).await?;
         let project = match batch.agent.project_id {
             Some(p) => Some(live_project(&mut tx, p).await?),
@@ -229,7 +229,7 @@ impl SqliteStore {
         )
         .bind(harness)
         .bind(key)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.db.read().await?)
         .await?
         else {
             return Ok(None);
@@ -240,7 +240,7 @@ impl SqliteStore {
              WHERE usage_id = ? ORDER BY COALESCE(task_id, '')",
         )
         .bind(id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(|a| Ok((opt_uuid(a, "task_id")?, a.try_get("parts")?)))
@@ -286,7 +286,7 @@ impl SqliteStore {
             .bind(filter.billing.map(|b| b.as_str()))
             .bind(mode)
             .bind(task.map(|t| t.to_string()))
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *self.db.read().await?)
             .await?
             .iter()
             .map(|r| {
@@ -327,7 +327,7 @@ impl SqliteStore {
         .bind(unpriced_only)
         .bind(after.map(|a| a.to_string()))
         .bind(i64::from(limit))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(|r| {
@@ -345,7 +345,7 @@ impl SqliteStore {
         &self,
         costs: &[(UsageId, Option<Priced>)],
     ) -> StoreResult<()> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         for (id, priced) in costs {
             sqlx::query("UPDATE usage_records SET cost_micros = ?, price_ref = ? WHERE id = ?")
                 .bind(priced.as_ref().map(|p| p.cost_micros))

@@ -2,11 +2,13 @@
 //! recording and the shared transition and insert paths.
 
 use sqlx::postgres::PgRow;
-use sqlx::{PgConnection, PgPool, Row};
+use sqlx::{PgConnection, Row};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use std::sync::LazyLock;
+
+use super::scoped_pool::ScopedPool;
 
 use crate::delivery::stages::{ChildState, STAGE_RANK_SQL};
 use crate::domain::{
@@ -270,22 +272,48 @@ macro_rules! clear_block {
 ///
 /// The lock also keeps the wait rule sound: under READ COMMITTED, without it a task could
 /// start waiting on another that finished concurrently and never be unblocked.
-pub(super) const TASK_LOCK: i64 = 0x6178_6c5f_7761_6974; // "axl_wait"
+///
+/// Keyed per scope (`scope_lock`), so unrelated scopes do not serialise.
+pub(super) const TASK_LOCK: i32 = 0x6178_6c77; // "axlw"
 
 /// Serialises adoption (a project merge) with every other write: writes hold it shared
 /// for their whole transaction, taken first (before `TASK_LOCK` and any row lock); an
-/// adoption holds it exclusively. See `merge_project`'s rule.
-pub(super) const MERGE_LOCK: i64 = 0x6178_6c5f_6d72_6765; // "axl_mrge"
+/// adoption holds it exclusively. See `merge_project`'s rule. Keyed per scope
+/// (`scope_lock`).
+pub(super) const MERGE_LOCK: i32 = 0x6178_6c6d; // "axlm"
 
-/// A write transaction: `MERGE_LOCK` shared, before anything else.
-pub(super) async fn begin(
-    pool: &PgPool,
-) -> StoreResult<sqlx::Transaction<'static, sqlx::Postgres>> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
-        .bind(MERGE_LOCK)
-        .execute(&mut *tx)
+/// Takes the advisory lock `class` for this transaction's scope, exclusively: the two-key
+/// form `(class, hashtext(scope))`, so the same class in two scopes are two locks. The scope
+/// is the one `ScopedPool` bound, read back with `current_setting`, so a lock can never name
+/// another scope; outside a bound transaction `current_setting` raises.
+///
+/// The classes (`TASK_LOCK`, `MERGE_LOCK`, the settings lock) must differ from the other
+/// two-key classes: the import lock's and the delegation lock's.
+pub(super) async fn scope_lock(c: &mut PgConnection, class: i32) -> StoreResult<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext(current_setting('axl.scope_id')))")
+        .bind(class)
+        .execute(&mut *c)
         .await?;
+    Ok(())
+}
+
+/// `scope_lock`, shared.
+pub(super) async fn scope_lock_shared(c: &mut PgConnection, class: i32) -> StoreResult<()> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock_shared($1, hashtext(current_setting('axl.scope_id')))",
+    )
+    .bind(class)
+    .execute(&mut *c)
+    .await?;
+    Ok(())
+}
+
+/// A write transaction: bound to the scope, then `MERGE_LOCK` shared, before anything else.
+pub(super) async fn begin(
+    db: &ScopedPool,
+) -> StoreResult<sqlx::Transaction<'static, sqlx::Postgres>> {
+    let mut tx = db.write().await?;
+    scope_lock_shared(&mut tx, MERGE_LOCK).await?;
     Ok(tx)
 }
 
@@ -344,11 +372,7 @@ pub(super) async fn live_message(c: &mut PgConnection, m: &Message) -> StoreResu
 }
 
 pub(super) async fn task_lock(conn: &mut PgConnection) -> StoreResult<()> {
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(TASK_LOCK)
-        .execute(&mut *conn)
-        .await?;
-    Ok(())
+    scope_lock(conn, TASK_LOCK).await
 }
 
 /// Whether `task` is a subtask (its writes lock its parent too). `parent_id` only ever changes

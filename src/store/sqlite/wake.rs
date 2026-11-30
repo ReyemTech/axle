@@ -13,9 +13,7 @@ use crate::store::{
 };
 
 use super::SqliteStore;
-use super::common::{
-    BEGIN_WRITE, live_task, opt_uuid, parse_text, task_from, ts, uuid_of, write_task_rows,
-};
+use super::common::{live_task, opt_uuid, parse_text, task_from, ts, uuid_of, write_task_rows};
 
 fn attempt_from(row: &SqliteRow) -> StoreResult<WakeAttempt> {
     Ok(WakeAttempt {
@@ -125,7 +123,7 @@ impl SqliteStore {
               WHERE project_id = COALESCE((SELECT merged_into FROM projects WHERE id = ?1), ?1)",
         )
         .bind(project.to_string())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.db.read().await?)
         .await?;
         let Some(row) = row else {
             return Ok(ProjectWakeSettings::defaults(project));
@@ -146,6 +144,7 @@ impl SqliteStore {
         s: &ProjectWakeSettings,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
         sqlx::query(
             "INSERT INTO project_wake_settings
                  (project_id, headless_enabled, headless_harness,
@@ -170,15 +169,16 @@ impl SqliteStore {
         .bind(i64::from(s.max_run_minutes))
         .bind(s.max_budget_usd)
         .bind(ts::enc(now))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
     pub(super) async fn server_settings(&self) -> StoreResult<ServerSettings> {
         let row =
             sqlx::query("SELECT wake_paused, headless_paused FROM server_settings WHERE id = 1")
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *self.db.read().await?)
                 .await?;
         let Some(row) = row else {
             return Ok(ServerSettings::default());
@@ -194,6 +194,7 @@ impl SqliteStore {
         s: &ServerSettings,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
         sqlx::query(
             "INSERT INTO server_settings (id, wake_paused, headless_paused, updated_at)
              VALUES (1, ?, ?, ?)
@@ -205,12 +206,14 @@ impl SqliteStore {
         .bind(s.wake_paused)
         .bind(s.headless_paused)
         .bind(ts::enc(now))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
     pub(super) async fn insert_wake_attempt(&self, a: &WakeAttempt) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
         sqlx::query(
             "INSERT INTO wake_attempts
                  (id, kind, trigger, task_id, session_id, from_agent_id, runner_id, run_id,
@@ -231,8 +234,9 @@ impl SqliteStore {
         .bind(&a.detail)
         .bind(&a.pr_url)
         .bind(ts::enc(a.at))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -248,7 +252,7 @@ impl SqliteStore {
               ORDER BY created_at DESC, id DESC LIMIT 1",
         )
         .bind(session.to_string())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.db.read().await?)
         .await?
         .as_ref()
         .map(attempt_from)
@@ -293,7 +297,7 @@ impl SqliteStore {
         .bind(&triggers)
         .bind(&triggers)
         .bind(q.per_prompt)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *self.db.read().await?)
         .await?;
         to_u32(n)
     }
@@ -305,7 +309,14 @@ impl SqliteStore {
         dedupe_key: &str,
         since: OffsetDateTime,
     ) -> StoreResult<Option<Task>> {
-        find_request_in(&self.pool, from, project, dedupe_key, since).await
+        find_request_in(
+            &mut *self.db.read().await?,
+            from,
+            project,
+            dedupe_key,
+            since,
+        )
+        .await
     }
 
     pub(super) async fn count_requests_by(
@@ -313,7 +324,7 @@ impl SqliteStore {
         from: AgentId,
         since: OffsetDateTime,
     ) -> StoreResult<u32> {
-        count_requests_in(&self.pool, from, since).await
+        count_requests_in(&mut *self.db.read().await?, from, since).await
     }
 
     pub(super) async fn oldest_request_by(
@@ -321,11 +332,11 @@ impl SqliteStore {
         from: AgentId,
         since: OffsetDateTime,
     ) -> StoreResult<Option<OffsetDateTime>> {
-        oldest_request_in(&self.pool, from, since).await
+        oldest_request_in(&mut *self.db.read().await?, from, since).await
     }
 
     pub(super) async fn count_pending_requests(&self, project: ProjectId) -> StoreResult<u32> {
-        count_pending_in(&self.pool, project).await
+        count_pending_in(&mut *self.db.read().await?, project).await
     }
 
     pub(super) async fn insert_request(
@@ -340,7 +351,7 @@ impl SqliteStore {
             .request_dedupe_key
             .as_deref()
             .ok_or_else(|| StoreError::Corrupt(format!("request {} has no dedupe key", task.id)))?;
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         // BEGIN IMMEDIATE takes the write lock first, so concurrent requests see one another.
         // Project, sender and chain ids resolve through merges under it, so the caps count
         // the surviving agent's and project's requests.

@@ -23,6 +23,7 @@ mod links;
 mod messages;
 mod projects;
 mod reservations;
+mod scopes;
 mod tasks;
 mod usage;
 mod wake;
@@ -38,6 +39,7 @@ pub use links::*;
 pub use messages::*;
 pub use projects::*;
 pub use reservations::*;
+pub use scopes::{DEFAULT_SCOPE_NAME, Isolation, ScopeKeyKind};
 pub use tasks::*;
 pub use usage::*;
 pub use wake::*;
@@ -53,9 +55,9 @@ use crate::config::Backend;
 use crate::domain::{
     Actor, Adoption, Agent, AgentId, DelegationId, DeliverySignal, Enrollment, EnrollmentId,
     GithubHealth, HealthState, Importance, InboxItem, Message, MessageId, Project, ProjectDelivery,
-    ProjectId, ProjectWakeSettings, ServerSettings, Session, SessionId, Task, TaskEvent,
-    TaskEventKind, TaskId, TaskLink, TaskPr, TaskStageRow, TokenId, TokenInfo, TurnState, UsageId,
-    WakeAttempt, WakeChannel, Workspace,
+    ProjectId, ProjectWakeSettings, ScopeId, ScopeInfo, ServerSettings, Session, SessionId, Task,
+    TaskEvent, TaskEventKind, TaskId, TaskLink, TaskPr, TaskStageRow, TokenId, TokenInfo,
+    TurnState, UsageId, WakeAttempt, WakeChannel, Workspace,
 };
 use crate::settings::{SettingEvent, SettingScope, StoredSetting};
 
@@ -73,6 +75,12 @@ pub enum StoreError {
     /// An archive could not be imported (or written); nothing was committed.
     #[error(transparent)]
     Archive(#[from] archive::ArchiveFault),
+    /// `Storage::create_scope` on a database that holds one scope.
+    #[error("SQLite holds one scope; use PostgreSQL for several")]
+    SingleScope,
+    /// `open_store` on a database that holds several scopes.
+    #[error("the database holds several scopes; open it with open_storage")]
+    SeveralScopes,
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;
@@ -1000,9 +1008,46 @@ pub trait Store: Send + Sync {
 }
 
 /// Connects to the configured backend and runs its migrations.
-pub async fn open_store(backend: &Backend) -> StoreResult<Arc<dyn Store>> {
+/// Owns the database and hands out `Store` handles, each bound to one scope.
+#[async_trait]
+pub trait Storage: Send + Sync {
+    /// A `Store` whose every operation runs in `scope`. `None` if it does not exist or is
+    /// not active.
+    async fn scope(&self, scope: ScopeId) -> StoreResult<Option<Arc<dyn Store>>>;
+    async fn scope_by_name(&self, name: &str) -> StoreResult<Option<ScopeInfo>>;
+    /// Refused with `StoreError::SingleScope` while the database holds one scope.
+    async fn create_scope(&self, name: &str, now: OffsetDateTime) -> StoreResult<ScopeInfo>;
+    /// Keyset-paged, ordered by id: at most `limit` scopes whose id is after `after`.
+    async fn list_scopes(&self, after: Option<ScopeId>, limit: u32) -> StoreResult<Vec<ScopeInfo>>;
+    /// The scope of a token, enrollment or hook key: the only lookup across scopes.
+    async fn scope_of_key(&self, kind: ScopeKeyKind, hash: &str) -> StoreResult<Option<ScopeId>>;
+    /// Whether the PostgreSQL runtime role bypasses row-level security; always `Enforced` on
+    /// SQLite.
+    async fn isolation(&self) -> StoreResult<Isolation>;
+}
+
+/// Connects to `backend`, runs migrations and returns its storage.
+pub async fn open_storage(backend: &Backend) -> StoreResult<Arc<dyn Storage>> {
     Ok(match backend {
-        Backend::Sqlite(url) => Arc::new(sqlite::SqliteStore::connect(url).await?),
-        Backend::Postgres(url) => Arc::new(postgres::PostgresStore::connect(url).await?),
+        Backend::Sqlite(url) => Arc::new(scopes::SingleScope::new(
+            sqlite::SqliteStore::connect(url).await?,
+        )),
+        Backend::Postgres(url) => Arc::new(scopes::SingleScope::new(
+            postgres::PostgresStore::connect(url).await?,
+        )),
     })
+}
+
+/// The store of the database's only scope. `StoreError::SeveralScopes` when it holds more.
+pub async fn open_store(backend: &Backend) -> StoreResult<Arc<dyn Store>> {
+    let storage = open_storage(backend).await?;
+    let scopes = storage.list_scopes(None, 2).await?;
+    match scopes.as_slice() {
+        [only] => storage
+            .scope(only.id)
+            .await?
+            .ok_or(StoreError::NotFound("scope")),
+        [] => Err(StoreError::NotFound("scope")),
+        _ => Err(StoreError::SeveralScopes),
+    }
 }

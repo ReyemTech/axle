@@ -13,8 +13,8 @@ use crate::store::{
 
 use super::SqliteStore;
 use super::common::{
-    BEGIN_WRITE, insert_event, insert_message, live_project, parse_text, pr_of, task_from,
-    task_locked, ts, uuid_of,
+    insert_event, insert_message, live_project, parse_text, pr_of, task_from, task_locked, ts,
+    uuid_of,
 };
 
 /// The rule that makes a reservation live (`t` is the task, `r` the reservation, `?1` now): a
@@ -37,7 +37,7 @@ impl SqliteStore {
         &self,
         d: &PathsDeclaration<'_>,
     ) -> StoreResult<Option<PathsDeclared>> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         let now = ts::enc(d.now);
         let row = sqlx::query(concat!(
             "SELECT ",
@@ -130,7 +130,7 @@ impl SqliteStore {
         project: Option<ProjectId>,
         now: OffsetDateTime,
     ) -> StoreResult<Vec<LiveReservation>> {
-        let mut c = self.pool.acquire().await?;
+        let mut c = self.db.read().await?;
         // A folded project's id reads as its survivor's.
         let project = match project {
             Some(p) => Some(live_project(&mut c, p).await?.to_string()),
@@ -179,7 +179,7 @@ impl SqliteStore {
         &self,
         w: &PrPathsWrite,
     ) -> StoreResult<Option<PrPathsRecorded>> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         let Some(task) = task_locked(&mut tx, w.task).await? else {
             tx.rollback().await?;
             return Ok(None);

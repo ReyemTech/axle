@@ -1,7 +1,7 @@
 //! Messages, inboxes and receipts.
 
 use sqlx::sqlite::SqliteRow;
-use sqlx::{Row, SqliteConnection, SqlitePool};
+use sqlx::{Row, SqliteConnection};
 use time::OffsetDateTime;
 
 use crate::domain::{
@@ -13,9 +13,8 @@ use crate::store::{
 };
 
 use super::SqliteStore;
-use super::common::{
-    BEGIN_WRITE, insert_message, materialize_for, opt_uuid, parse_text, ts, uuid_of,
-};
+use super::common::{insert_message, materialize_for, opt_uuid, parse_text, ts, uuid_of};
+use super::scoped_pool::ScopedPool;
 
 /// Message columns (alias `m`) as a literal, so queries stay static SQL.
 macro_rules! message_cols {
@@ -99,7 +98,7 @@ async fn materialize(conn: &mut SqliteConnection, to: Recipient) -> StoreResult<
 /// Runs a per-id `UPDATE` (binds `?1` agent, `?2` session, `?3` now, `?4` message id) on the
 /// recipient's rows after materialising them; returns the rows changed.
 async fn update_owned(
-    pool: &SqlitePool,
+    db: &ScopedPool,
     to: Recipient,
     ids: &[MessageId],
     now: OffsetDateTime,
@@ -107,7 +106,7 @@ async fn update_owned(
 ) -> StoreResult<u64> {
     let (agent, session) = recipient_binds(to);
     let now = ts::enc(now);
-    let mut tx = pool.begin_with(BEGIN_WRITE).await?;
+    let mut tx = db.write().await?;
     materialize(&mut tx, to).await?;
     let mut changed = 0;
     for id in ids {
@@ -140,7 +139,7 @@ impl SqliteStore {
         message: &Message,
         token: Option<TokenId>,
     ) -> StoreResult<Message> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         let stored = insert_message(&mut tx, message, token).await?;
         tx.commit().await?;
         Ok(stored)
@@ -151,7 +150,7 @@ impl SqliteStore {
         message: &Message,
         now: OffsetDateTime,
     ) -> StoreResult<Message> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         let stored = insert_message(&mut tx, message, None).await?;
         if let Some(original) = message.reply_to {
             sqlx::query(
@@ -177,7 +176,7 @@ impl SqliteStore {
             " FROM messages m WHERE m.id = ?"
         ))
         .bind(id.to_string())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.db.read().await?)
         .await?
         .as_ref()
         .map(message_from)
@@ -192,7 +191,7 @@ impl SqliteStore {
     ) -> StoreResult<Vec<InboxItem>> {
         let (agent, session) = recipient_binds(to);
         let now = ts::enc(now);
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         materialize(&mut tx, to).await?;
         let rows = sqlx::query(concat!(
             "SELECT ",
@@ -250,7 +249,7 @@ impl SqliteStore {
         now: OffsetDateTime,
     ) -> StoreResult<u64> {
         update_owned(
-            &self.pool,
+            &self.db,
             to,
             ids,
             now,
@@ -272,7 +271,7 @@ impl SqliteStore {
         now: OffsetDateTime,
     ) -> StoreResult<u64> {
         update_owned(
-            &self.pool,
+            &self.db,
             to,
             ids,
             now,
@@ -304,7 +303,7 @@ impl SqliteStore {
         .bind(&agent)
         .bind(&session)
         .bind(importance.map(|i| i.as_str()))
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *self.db.read().await?)
         .await?;
         Ok(n as u64)
     }
@@ -325,7 +324,7 @@ impl SqliteStore {
         .bind(fts_query(query))
         .bind(project.map(|p| p.to_string()))
         .bind(i64::from(limit))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(message_from)
@@ -339,7 +338,7 @@ impl SqliteStore {
             " FROM messages m WHERE m.task_id = ? ORDER BY m.seq"
         ))
         .bind(task.to_string())
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(message_from)
@@ -363,7 +362,7 @@ impl SqliteStore {
         .bind(task.to_string())
         .bind(before.map(|b| b.to_string()))
         .bind(i64::from(limit))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(message_from)
@@ -387,7 +386,7 @@ impl SqliteStore {
         .bind(project.map(|p| p.to_string()))
         .bind(before.map(|b| b.to_string()))
         .bind(i64::from(limit))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(message_from)
@@ -423,7 +422,7 @@ impl SqliteStore {
         .bind(Option::<String>::None)
         .bind(i64::from(limit))
         .bind(min.to_json())
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(message_from)
@@ -443,7 +442,7 @@ impl SqliteStore {
              ORDER BY m.task_id"
         ))
         .bind(Option::<String>::None)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(|row| uuid_of(row.try_get("task_id")?))
@@ -463,7 +462,7 @@ impl SqliteStore {
                  FROM message_recipients WHERE message_id = ?1",
             )
             .bind(id.to_string())
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *self.db.read().await?)
             .await?;
             let count = |name: &str| -> StoreResult<u32> {
                 let n: i64 = row.try_get(name)?;

@@ -6,7 +6,7 @@ use crate::domain::{Agent, AgentId, ProjectId, Session, SessionId, TokenId};
 use crate::store::{StoreError, StoreResult};
 
 use super::SqliteStore;
-use super::common::{BEGIN_WRITE, agent_from, live_project, session_from, ts};
+use super::common::{agent_from, live_project, session_from, ts};
 
 impl SqliteStore {
     pub(super) async fn upsert_agent(
@@ -17,7 +17,7 @@ impl SqliteStore {
         now: OffsetDateTime,
     ) -> StoreResult<Agent> {
         let id = AgentId::new().to_string();
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         // A home project retired by a merge resolves to the project it moved into.
         let project = match project {
             Some(p) => Some(live_project(&mut tx, p).await?.to_string()),
@@ -67,7 +67,7 @@ impl SqliteStore {
              WHERE id = COALESCE((SELECT merged_into FROM agents WHERE id = ?1), ?1)",
         )
         .bind(id.to_string())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.db.read().await?)
         .await?
         .as_ref()
         .map(|row| agent_from(row, ""))
@@ -81,7 +81,7 @@ impl SqliteStore {
              ORDER BY created_at DESC, id DESC LIMIT ?",
         )
         .bind(i64::from(limit))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(|row| agent_from(row, ""))
@@ -98,6 +98,7 @@ impl SqliteStore {
         let now = ts::enc(now);
         // An agent folded away by a merge (between the caller's lookup and this insert)
         // never gets a new session: it goes to the agent it was folded into, in the insert.
+        let mut tx = self.db.write().await?;
         sqlx::query(
             "INSERT INTO sessions
                  (id, agent_id, token_id, started_at, last_heartbeat_at, last_tool_call_at)
@@ -111,8 +112,9 @@ impl SqliteStore {
         .bind(&now)
         .bind(&now)
         .bind(&now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         self.get_session(id)
             .await?
             .ok_or(StoreError::NotFound("session"))
@@ -123,11 +125,13 @@ impl SqliteStore {
         id: SessionId,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
         let done = sqlx::query("UPDATE sessions SET last_heartbeat_at = ? WHERE id = ?")
             .bind(ts::enc(now))
             .bind(id.to_string())
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         if done.rows_affected() == 0 {
             return Err(StoreError::NotFound("session"));
         }
@@ -140,14 +144,16 @@ impl SqliteStore {
         now: OffsetDateTime,
     ) -> StoreResult<()> {
         let now = ts::enc(now);
+        let mut tx = self.db.write().await?;
         let done = sqlx::query(
             "UPDATE sessions SET last_tool_call_at = ?, last_heartbeat_at = ? WHERE id = ?",
         )
         .bind(&now)
         .bind(&now)
         .bind(id.to_string())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         if done.rows_affected() == 0 {
             return Err(StoreError::NotFound("session"));
         }
@@ -161,7 +167,7 @@ impl SqliteStore {
             " FROM sessions s WHERE s.id = ?"
         ))
         .bind(id.to_string())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.db.read().await?)
         .await?
         .as_ref()
         .map(session_from)
@@ -185,7 +191,7 @@ impl SqliteStore {
         sqlx::query(sql)
             .bind(&project)
             .bind(&project)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *self.db.read().await?)
             .await?
             .iter()
             .map(|row| Ok((agent_from(row, "a_")?, session_from(row)?)))

@@ -10,7 +10,7 @@ use crate::store::{
 };
 
 use super::SqliteStore;
-use super::common::{BEGIN_WRITE, opt_uuid, parse_text, ts, uuid_of};
+use super::common::{opt_uuid, parse_text, ts, uuid_of};
 
 /// The columns `enrollment_from` reads (a macro so queries can `concat!` it statically).
 macro_rules! enrollment_cols {
@@ -112,13 +112,15 @@ impl SqliteStore {
         hash: &str,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
         sqlx::query("INSERT INTO tokens (id, label, hash, created_at) VALUES (?, ?, ?, ?)")
             .bind(id.to_string())
             .bind(label)
             .bind(hash)
             .bind(ts::enc(now))
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -127,25 +129,29 @@ impl SqliteStore {
         hash: &str,
         now: OffsetDateTime,
     ) -> StoreResult<Option<TokenId>> {
+        let mut tx = self.db.write().await?;
         let id: Option<String> = sqlx::query_scalar(
             "UPDATE tokens SET last_used_at = ? WHERE hash = ? AND revoked_at IS NULL
              RETURNING id",
         )
         .bind(ts::enc(now))
         .bind(hash)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
+        tx.commit().await?;
         id.as_deref().map(uuid_of).transpose()
     }
 
     pub(super) async fn revoke_token(&self, id: TokenId, now: OffsetDateTime) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
         let found: Option<String> = sqlx::query_scalar(
             "UPDATE tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ? RETURNING id",
         )
         .bind(ts::enc(now))
         .bind(id.to_string())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
+        tx.commit().await?;
         found.map(|_| ()).ok_or(StoreError::NotFound("token"))
     }
 
@@ -154,7 +160,7 @@ impl SqliteStore {
             "SELECT id, label, created_at, last_used_at, revoked_at, replaced_by FROM tokens
              ORDER BY created_at, id",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(token_from)
@@ -163,7 +169,7 @@ impl SqliteStore {
 
     pub(super) async fn insert_enrollment(&self, e: &NewEnrollment<'_>) -> StoreResult<()> {
         let now = ts::enc(e.now);
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         sqlx::query(
             "UPDATE enrollments SET status = 'expired'
              WHERE status IN ('pending', 'approved') AND expires_at <= ?",
@@ -202,7 +208,7 @@ impl SqliteStore {
         now: OffsetDateTime,
         token: &NewToken<'_>,
     ) -> StoreResult<Option<Enrollment>> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         let enrollment = consume_row(
             &mut tx,
             "code",
@@ -231,7 +237,7 @@ impl SqliteStore {
         ))
         .bind(user_code_hash)
         .bind(ts::enc(now))
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.db.read().await?)
         .await?
         .as_ref()
         .map(enrollment_from)
@@ -250,7 +256,8 @@ impl SqliteStore {
         } else {
             ("denied", None)
         };
-        sqlx::query(concat!(
+        let mut tx = self.db.write().await?;
+        let row = sqlx::query(concat!(
             "UPDATE enrollments SET status = ?, approved_at = ?
              WHERE id = ? AND kind = 'device' AND status = 'pending' AND expires_at > ?
              RETURNING ",
@@ -260,11 +267,10 @@ impl SqliteStore {
         .bind(approved_at)
         .bind(id.to_string())
         .bind(&now)
-        .fetch_optional(&self.pool)
-        .await?
-        .as_ref()
-        .map(enrollment_from)
-        .transpose()
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        row.as_ref().map(enrollment_from).transpose()
     }
 
     pub(super) async fn poll_device(
@@ -273,7 +279,7 @@ impl SqliteStore {
         now: OffsetDateTime,
         token: &NewToken<'_>,
     ) -> StoreResult<PollOutcome> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         if let Some(e) =
             consume_row(&mut tx, "device", "approved", secret_hash, None, now, token).await?
         {
@@ -301,6 +307,7 @@ impl SqliteStore {
         id: EnrollmentId,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
+        let mut tx = self.db.write().await?;
         let found: Option<String> = sqlx::query_scalar(
             "UPDATE enrollments SET status = 'denied'
              WHERE id = ? AND status = 'pending' AND expires_at > ?
@@ -308,8 +315,9 @@ impl SqliteStore {
         )
         .bind(id.to_string())
         .bind(ts::enc(now))
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(found.is_some())
     }
 
@@ -325,7 +333,7 @@ impl SqliteStore {
              ORDER BY created_at DESC, id DESC"
         ))
         .bind(ts::enc(now))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(enrollment_from)

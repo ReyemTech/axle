@@ -156,6 +156,16 @@ Both backends use the same layout: `<backend>/mod.rs` connects, runs migrations 
 `agents`, `hosts`, `auth`, `events`) is a module of inherent methods, and helpers more than one area
 uses live in `common.rs`.
 
+Every store handle is bound to one **scope** (`ScopeId`). A `Storage` (`open_storage`) owns
+the database and hands out the handles; `open_store` returns the handle of the database's
+only scope, which is all the `axl` binary uses. A backend reaches the database only through
+its `ScopedPool` (`<backend>/scoped_pool.rs`), whose `read()`, `snapshot()` and `write()`
+are the only ways to a connection. On Postgres each of them begins a transaction that first
+runs `set_config('axl.scope_id', <scope>, true)`, in the same batch as the `BEGIN`; the
+setting ends with the transaction. The advisory locks (`TASK_LOCK`, `MERGE_LOCK`, the
+settings lock) take the two-key form keyed by that scope. See
+`docs/superpowers/specs/2026-11-29-scoped-storage-design.md`.
+
 Migrations are embedded and run at every start. `0001`–`0015` are sequential; later ones
 are named `YYYYMMDDHHMM_name.sql` so parallel branches never collide, and sqlx applies a
 pending lower version even after a higher one ran (see `AGENTS.md`, "Migration versions").

@@ -7,7 +7,7 @@ use crate::settings::{SettingEvent, SettingScope, StoredSetting};
 use crate::store::{StoreError, StoreResult};
 
 use super::SqliteStore;
-use super::common::{BEGIN_WRITE, ts};
+use super::common::ts;
 
 /// The `scope` column value for `scope`, a project resolved to its survivor; `None` for an
 /// unknown project.
@@ -35,7 +35,7 @@ impl SqliteStore {
         &self,
         scope: SettingScope,
     ) -> StoreResult<Vec<StoredSetting>> {
-        let mut c = self.pool.acquire().await?;
+        let mut c = self.db.read().await?;
         let Some(scope) = setting_scope(&mut c, scope).await? else {
             return Ok(vec![]);
         };
@@ -62,7 +62,7 @@ impl SqliteStore {
         let rows = sqlx::query(
             "SELECT scope, key, value, updated_at, updated_by FROM settings ORDER BY scope, key",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?;
         rows.iter()
             .map(|r| {
@@ -87,7 +87,7 @@ impl SqliteStore {
         by: &str,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mut tx = self.db.write().await?;
         let scope = setting_scope(&mut tx, scope)
             .await?
             .ok_or(StoreError::NotFound("project"))?;
@@ -149,7 +149,7 @@ impl SqliteStore {
         scope: SettingScope,
         limit: u32,
     ) -> StoreResult<Vec<SettingEvent>> {
-        let mut c = self.pool.acquire().await?;
+        let mut c = self.db.read().await?;
         let Some(scope) = setting_scope(&mut c, scope).await? else {
             return Ok(vec![]);
         };

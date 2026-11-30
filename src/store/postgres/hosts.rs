@@ -8,7 +8,7 @@ use crate::domain::{AgentId, ProjectId, TokenId};
 use crate::store::{HostRename, HostUse, RenamedAgent, StoreResult, machine_of};
 
 use super::PostgresStore;
-use super::common::{MERGE_LOCK, materialize_for, task_lock};
+use super::common::{MERGE_LOCK, materialize_for, scope_lock, task_lock};
 
 /// As SQLite's `RENAME_SOURCES`, with the machine's tokens as `$1` (a uuid array).
 const RENAME_SOURCES: &str = "
@@ -405,7 +405,7 @@ impl PostgresStore {
              ORDER BY host, last_seen DESC, token_id",
         )
         .bind(since)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(|row| {
@@ -429,11 +429,8 @@ impl PostgresStore {
         // The lock order: `MERGE_LOCK` exclusive (a rename folds agents, like an adoption
         // folds projects, so no write may resolve an agent id while it runs), then
         // `TASK_LOCK` (it moves many task rows), then rows.
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(MERGE_LOCK)
-            .execute(&mut *tx)
-            .await?;
+        let mut tx = self.db.write().await?;
+        scope_lock(&mut tx, MERGE_LOCK).await?;
         task_lock(&mut tx).await?;
         let family = machine_family(&mut tx, token).await?;
         let sources = sqlx::query(RENAME_SOURCES)
@@ -500,12 +497,13 @@ impl PostgresStore {
             )
             .bind(token.as_uuid())
             .bind(host)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *self.db.read().await?)
             .await?,
         )
     }
 
     pub(super) async fn replace_token(&self, old: TokenId, new_hash: &str) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
         sqlx::query(
             "UPDATE tokens SET replaced_by = (SELECT n.id FROM tokens n WHERE n.hash = $2)
               WHERE id = $1 AND replaced_by IS NULL
@@ -513,8 +511,9 @@ impl PostgresStore {
         )
         .bind(old.as_uuid())
         .bind(new_hash)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 }

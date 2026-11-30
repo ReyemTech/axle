@@ -8,7 +8,7 @@ use crate::settings::{SettingEvent, SettingScope, StoredSetting};
 use crate::store::{StoreError, StoreResult};
 
 use super::PostgresStore;
-use super::common::begin;
+use super::common::{begin, scope_lock};
 
 /// The `scope` column value for `scope`, a project resolved to its survivor; `None` for an
 /// unknown project.
@@ -32,14 +32,15 @@ fn json_of(s: &str) -> StoreResult<serde_json::Value> {
 
 /// Serialises settings writes with each other (taken after `MERGE_LOCK` shared), so the
 /// previous value each change records is exact even when two first writes of a key race.
-const SETTINGS_LOCK: i64 = 0x6178_6c5f_7365_7474; // "axl_sett"
+/// Keyed per scope (`scope_lock`).
+const SETTINGS_LOCK: i32 = 0x6178_6c73; // "axls"
 
 impl PostgresStore {
     pub(super) async fn list_settings(
         &self,
         scope: SettingScope,
     ) -> StoreResult<Vec<StoredSetting>> {
-        let mut c = self.pool.acquire().await?;
+        let mut c = self.db.read().await?;
         let Some(scope) = setting_scope(&mut c, scope).await? else {
             return Ok(vec![]);
         };
@@ -67,7 +68,7 @@ impl PostgresStore {
             "SELECT scope, key, value::text AS value, updated_at, updated_by FROM settings
               ORDER BY scope, key",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?;
         rows.iter()
             .map(|r| {
@@ -94,11 +95,8 @@ impl PostgresStore {
     ) -> StoreResult<bool> {
         // `MERGE_LOCK` shared (in `begin`), then the settings lock: the project resolves
         // to its survivor and no fold can land before this commits.
-        let mut tx = begin(&self.pool).await?;
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(SETTINGS_LOCK)
-            .execute(&mut *tx)
-            .await?;
+        let mut tx = begin(&self.db).await?;
+        scope_lock(&mut tx, SETTINGS_LOCK).await?;
         let scope = setting_scope(&mut tx, scope)
             .await?
             .ok_or(StoreError::NotFound("project"))?;
@@ -160,7 +158,7 @@ impl PostgresStore {
         scope: SettingScope,
         limit: u32,
     ) -> StoreResult<Vec<SettingEvent>> {
-        let mut c = self.pool.acquire().await?;
+        let mut c = self.db.read().await?;
         let Some(scope) = setting_scope(&mut c, scope).await? else {
             return Ok(vec![]);
         };

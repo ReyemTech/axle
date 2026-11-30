@@ -9,7 +9,9 @@ use crate::domain::{Adoption, Project, ProjectDelivery, ProjectId};
 use crate::store::{StoreError, StoreResult};
 
 use super::PostgresStore;
-use super::common::{MERGE_LOCK, delivery_from, materialize_for, task_lock, upsert_delivery};
+use super::common::{
+    MERGE_LOCK, delivery_from, materialize_for, scope_lock, task_lock, upsert_delivery,
+};
 
 fn project_from(row: &PgRow) -> StoreResult<Project> {
     Ok(Project {
@@ -287,6 +289,7 @@ impl PostgresStore {
         if let Some(p) = self.get_project_by_key(key).await? {
             return Ok(p);
         }
+        let mut tx = self.db.write().await?;
         sqlx::query(
             "INSERT INTO projects (id, key, display_name, created_at) VALUES ($1, $2, $3, $4)
              ON CONFLICT (key) DO NOTHING",
@@ -295,8 +298,9 @@ impl PostgresStore {
         .bind(key)
         .bind(display_name)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         self.get_project_by_key(key)
             .await?
             .ok_or(StoreError::NotFound("project"))
@@ -313,7 +317,7 @@ impl PostgresStore {
                    ORDER BY created_at DESC, id DESC LIMIT 1))"
         ))
         .bind(key)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.db.read().await?)
         .await?
         .as_ref()
         .map(project_from)
@@ -329,7 +333,7 @@ impl PostgresStore {
              WHERE id = COALESCE((SELECT merged_into FROM projects WHERE id = $1), $1)"
         ))
         .bind(id.as_uuid())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.db.read().await?)
         .await?
         .as_ref()
         .map(project_from)
@@ -342,7 +346,7 @@ impl PostgresStore {
             project_cols!(),
             " FROM projects WHERE merged_into IS NULL ORDER BY key"
         ))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
         .map(project_from)
@@ -366,7 +370,7 @@ impl PostgresStore {
         )
         .bind(host)
         .bind(folder)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.db.read().await?)
         .await?;
         if let Some(id) = adopted {
             return self
@@ -380,6 +384,7 @@ impl PostgresStore {
             key.to_string(),
             crate::store::suffixed_local_key(key, folder),
         ] {
+            let mut tx = self.db.write().await?;
             sqlx::query(
                 "INSERT INTO projects (id, key, display_name, created_at, local_host, local_folder)
                  VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
@@ -390,8 +395,9 @@ impl PostgresStore {
             .bind(now)
             .bind(host)
             .bind(folder)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+            tx.commit().await?;
             if let Some(p) = self.find_local_project(host, folder).await? {
                 return Ok(p);
             }
@@ -420,7 +426,7 @@ impl PostgresStore {
         ))
         .bind(host)
         .bind(folder)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.db.read().await?)
         .await?
         .as_ref()
         .map(project_from)
@@ -428,6 +434,7 @@ impl PostgresStore {
     }
 
     pub(super) async fn note_adoption(&self, id: ProjectId, key: &str) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
         sqlx::query(
             "UPDATE projects SET adopt_key = $1
              WHERE id = $2 AND local_folder IS NOT NULL AND key <> $1
@@ -435,8 +442,9 @@ impl PostgresStore {
         )
         .bind(key)
         .bind(id.as_uuid())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -449,11 +457,8 @@ impl PostgresStore {
         let src = id.as_uuid();
         // Exclusive: no write is mid-transaction, none starts until this commits (the rule
         // at `merge_project`); then the task lock order, as it moves many task rows.
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(MERGE_LOCK)
-            .execute(&mut *tx)
-            .await?;
+        let mut tx = self.db.write().await?;
+        scope_lock(&mut tx, MERGE_LOCK).await?;
         task_lock(&mut tx).await?;
         let row = sqlx::query(
             "SELECT key, local_host, local_folder, adopt_key FROM projects
@@ -520,11 +525,13 @@ impl PostgresStore {
         id: ProjectId,
         display_name: &str,
     ) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
         let done = sqlx::query("UPDATE projects SET display_name = $1 WHERE id = $2")
             .bind(display_name)
             .bind(id.as_uuid())
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         if done.rows_affected() == 0 {
             return Err(StoreError::NotFound("project"));
         }

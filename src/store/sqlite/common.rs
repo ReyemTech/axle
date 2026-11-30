@@ -21,11 +21,6 @@ use crate::store::{
     recompute_parent, send_time_recipient, stages_from_json, stages_to_json, unblocked_records,
 };
 
-/// Write transactions take the write lock up front, so a read-then-update inside one is
-/// serialised against every other writer (and waits on `busy_timeout` instead of failing
-/// with a lock-upgrade error).
-pub(super) const BEGIN_WRITE: &str = "BEGIN IMMEDIATE";
-
 /// Fixed-width timestamp text: `2026-11-27T09:00:00.000000Z`.
 pub(super) mod ts {
     use time::format_description::well_known::Rfc3339;

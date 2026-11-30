@@ -113,8 +113,8 @@ async fn linked_task(
     }
 }
 
-/// The advisory-lock class of `session_lock` (two-key form, so it never meets the
-/// single-key `TASK_LOCK` and `MERGE_LOCK`).
+/// The advisory-lock class of `session_lock` (two-key form; a class apart from the per-scope
+/// `TASK_LOCK` and `MERGE_LOCK`, so it never meets them).
 const DELEGATION_LOCK_CLASS: i32 = 0x646c_6773; // "dlgs"
 
 /// Serialises the writes that set a subagent id on one session's delegations. Taken after
@@ -239,7 +239,7 @@ impl PostgresStore {
     ) -> StoreResult<Delegation> {
         // MERGE_LOCK shared first (`begin`): the agent and project resolved below stay live
         // until the commit.
-        let mut tx = begin(&self.pool).await?;
+        let mut tx = begin(&self.db).await?;
         // Then the session's delegation lock: this write may set a subagent id.
         session_lock(&mut tx, d.session).await?;
         let find = |sql: &'static str| sqlx::query_scalar::<_, Uuid>(sql);
@@ -360,6 +360,7 @@ impl PostgresStore {
         // one only records the activity, unless this is a SubagentStart: a resume). No
         // project, agent or task id is stored, so neither MERGE_LOCK nor TASK_LOCK.
         let known = bump!("session_id = $5 AND harness_agent_id = $4");
+        let mut tx = self.db.write().await?;
         let row = sqlx::query(known)
             .bind(a.now)
             .bind(a.tool)
@@ -367,15 +368,16 @@ impl PostgresStore {
             .bind(a.harness_agent_id)
             .bind(a.session.as_uuid())
             .bind(a.start)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *tx)
             .await?;
+        tx.commit().await?;
         if let Some(row) = row {
             return delegation_from(&row, a.now).map(Some);
         }
         // Not known yet: under the session's delegation lock, so of two reports for the same
         // new subagent one attaches it and the other bumps that row. The unique index
         // `delegations_session_agent` backs that up: a conflict is a plain bump.
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.db.write().await?;
         session_lock(&mut tx, a.session).await?;
         let row = sqlx::query(known)
             .bind(a.now)
@@ -413,17 +415,18 @@ impl PostgresStore {
             Ok(row) => row,
             Err(e) if is_unique(&e) => {
                 tx.rollback().await?;
-                return sqlx::query(known)
+                let mut tx = self.db.write().await?;
+                let row = sqlx::query(known)
                     .bind(a.now)
                     .bind(a.tool)
                     .bind(a.finish)
                     .bind(a.harness_agent_id)
                     .bind(a.session.as_uuid())
                     .bind(a.start)
-                    .fetch_optional(&self.pool)
-                    .await?
-                    .map(|r| delegation_from(&r, a.now))
-                    .transpose();
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+                return row.map(|r| delegation_from(&r, a.now)).transpose();
             }
             Err(e) => return Err(e.into()),
         };
@@ -437,12 +440,14 @@ impl PostgresStore {
         session: SessionId,
         _now: OffsetDateTime,
     ) -> StoreResult<u64> {
+        let mut tx = self.db.write().await?;
         let done = sqlx::query(
             "UPDATE delegations SET status = 'lost' WHERE session_id = $1 AND status = 'active'",
         )
         .bind(session.as_uuid())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(done.rows_affected())
     }
 
@@ -467,7 +472,7 @@ impl PostgresStore {
         .bind(q.session.map(|s| s.as_uuid()))
         .bind(q.agent.map(|a| a.as_uuid()))
         .bind(q.newest.map(i64::from))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?;
         let mut out = rows
             .iter()
@@ -488,7 +493,7 @@ impl PostgresStore {
             " FROM delegations WHERE id = $1"
         ))
         .bind(id.as_uuid())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.db.read().await?)
         .await?;
         row.map(|r| delegation_from(&r, now)).transpose()
     }
@@ -500,6 +505,7 @@ impl PostgresStore {
         now: OffsetDateTime,
     ) -> StoreResult<()> {
         // One row, no project, agent or task id: neither lock (like `touch_tool_call`).
+        let mut tx = self.db.write().await?;
         sqlx::query(
             "INSERT INTO session_tools (session_id, tool, at) VALUES ($1, $2, $3)
              ON CONFLICT (session_id) DO UPDATE SET tool = excluded.tool, at = excluded.at
@@ -508,8 +514,9 @@ impl PostgresStore {
         .bind(session.as_uuid())
         .bind(tool)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -522,7 +529,7 @@ impl PostgresStore {
             "SELECT session_id, tool, at FROM session_tools WHERE session_id = ANY($1)",
         )
         .bind(&ids)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?;
         rows.iter()
             .map(|r| {
@@ -544,7 +551,7 @@ impl PostgresStore {
             cols!(),
             " FROM delegations WHERE status = 'active' ORDER BY created_at, id"
         ))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.db.read().await?)
         .await?;
         rows.iter().map(|r| delegation_from(r, now)).collect()
     }
@@ -555,13 +562,15 @@ impl PostgresStore {
         now: OffsetDateTime,
     ) -> StoreResult<Option<Delegation>> {
         // One row, no project, agent or task id stored: neither lock (like the lost marking).
+        let mut tx = self.db.write().await?;
         let row = sqlx::query(concat!(
             "UPDATE delegations SET status = 'lost' WHERE id = $1 AND status = 'active' RETURNING ",
             cols!()
         ))
         .bind(id.as_uuid())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
+        tx.commit().await?;
         row.map(|r| delegation_from(&r, now)).transpose()
     }
 
@@ -571,6 +580,7 @@ impl PostgresStore {
         target: Uuid,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
         sqlx::query(
             "INSERT INTO stall_dismissals (kind, target_id, dismissed_at) VALUES ($1, $2, $3)
              ON CONFLICT (kind, target_id) DO UPDATE SET dismissed_at = excluded.dismissed_at
@@ -579,14 +589,15 @@ impl PostgresStore {
         .bind(kind.as_str())
         .bind(target)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
     pub(super) async fn stall_dismissals(&self) -> StoreResult<Vec<StallDismissal>> {
         let rows = sqlx::query("SELECT kind, target_id, dismissed_at FROM stall_dismissals")
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *self.db.read().await?)
             .await?;
         rows.iter()
             .map(|r| {
