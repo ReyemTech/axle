@@ -366,6 +366,7 @@ impl DeliveryService {
         if let Some(w) = written {
             if w.noted {
                 self.notifier().message_created(&note).await;
+                self.wake_for_github(task, WakeTrigger::CiFailing).await;
             }
             if w.changed {
                 self.notifier()
@@ -658,7 +659,8 @@ impl DeliveryService {
         if applied {
             if let Some(note) = &note {
                 self.notifier().message_created(note).await;
-                self.wake_for_review(task).await;
+                self.wake_for_github(task, WakeTrigger::ReviewActivity)
+                    .await;
             }
             self.notifier()
                 .changed(task, TaskEventKind::CiChanged)
@@ -727,12 +729,12 @@ impl DeliveryService {
         Ok(applied)
     }
 
-    /// After review feedback was posted into `task`'s thread: wakes the owner's session
-    /// (`ReviewActivity`, as a human post does), or, when no session holds the task, one idle
+    /// After review feedback or a failing-CI note was posted into `task`'s thread: wakes the
+    /// owner's session (`trigger`: `ReviewActivity` or `CiFailing`, as a human post does), or, when no session holds the task, one idle
     /// session of the owner's agent to read its inbox. The note is Axle's own, outside the
     /// peer-wake budget; the woken agent finds the reviewers' text framed as information.
     /// Runs after the commit: a failure is logged, never returned.
-    async fn wake_for_review(&self, task: &Task) {
+    async fn wake_for_github(&self, task: &Task, trigger: WakeTrigger) {
         let Some(wake) = &self.wake else {
             return;
         };
@@ -740,23 +742,23 @@ impl DeliveryService {
             Ok(Some(t)) => t,
             Ok(None) => return,
             Err(e) => {
-                eprintln!("axl: failed to wake for review on task {}: {e}", task.id);
+                eprintln!(
+                    "axl: failed to wake for GitHub activity on task {}: {e}",
+                    task.id
+                );
                 return;
             }
         };
         let woken = match (current.owner_session_id, current.owner_agent_id) {
-            (Some(_), _) => wake
-                .wake_owner(&current, WakeTrigger::ReviewActivity, None)
-                .await
-                .map(|_| ()),
-            (None, Some(agent)) => wake
-                .wake_agent(agent, WakeTrigger::ReviewActivity)
-                .await
-                .map(|_| ()),
+            (Some(_), _) => wake.wake_owner(&current, trigger, None).await.map(|_| ()),
+            (None, Some(agent)) => wake.wake_agent(agent, trigger).await.map(|_| ()),
             (None, None) => Ok(()),
         };
         if let Err(e) = woken {
-            eprintln!("axl: failed to wake for review on task {}: {e}", task.id);
+            eprintln!(
+                "axl: failed to wake for GitHub activity on task {}: {e}",
+                task.id
+            );
         }
     }
 

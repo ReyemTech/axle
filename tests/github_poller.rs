@@ -836,6 +836,10 @@ async fn idle_owner(f: &Fx) {
 }
 
 async fn review_wakes(f: &Fx) -> u32 {
+    wakes(f, axle::domain::WakeTrigger::ReviewActivity).await
+}
+
+async fn wakes(f: &Fx, trigger: axle::domain::WakeTrigger) -> u32 {
     f.store
         .count_wake_attempts(&axle::store::AttemptQuery {
             kind: axle::domain::WakeKind::Wake,
@@ -843,7 +847,7 @@ async fn review_wakes(f: &Fx) -> u32 {
             session: Some(f.owner.session.id),
             task: None,
             from_agent: None,
-            triggers: Some(vec![axle::domain::WakeTrigger::ReviewActivity]),
+            triggers: Some(vec![trigger]),
             since: T0 - time::Duration::days(1),
         })
         .await
@@ -898,6 +902,79 @@ async fn review_activity_wakes_the_owner() {
         review_wakes(&f).await,
         2,
         "a review comment wakes the owner"
+    );
+}
+
+fn failing_checks() -> StubResponse {
+    StubResponse::ok(checks(&[("lint", "completed", Some("failure"))]))
+}
+
+async fn ci_wakes(f: &Fx) -> u32 {
+    wakes(f, axle::domain::WakeTrigger::CiFailing).await
+}
+
+#[tokio::test]
+async fn ci_failing_wakes_the_owner_once_per_head() {
+    let f = fx(&[DeliveryStage::InPr, DeliveryStage::Merged]).await;
+    f.linked(12).await;
+    f.quiet(12, "aa1");
+    f.stub.get(&checks_path("aa1"), vec![failing_checks()]);
+    idle_owner(&f).await;
+    f.poller.cycle().await;
+    assert_eq!(ci_wakes(&f).await, 1, "a failing head wakes the owner");
+
+    // The same failing head, polled again, does not wake again.
+    f.clock.advance(time::Duration::minutes(10));
+    idle_owner(&f).await;
+    f.poller.cycle().await;
+    assert_eq!(ci_wakes(&f).await, 1, "no second wake for the same head");
+
+    // A new failing head wakes again.
+    f.quiet(12, "bb2");
+    f.stub.get(&checks_path("bb2"), vec![failing_checks()]);
+    f.clock.advance(time::Duration::minutes(10));
+    idle_owner(&f).await;
+    f.poller.cycle().await;
+    assert_eq!(ci_wakes(&f).await, 2, "a new failing head wakes again");
+}
+
+#[tokio::test]
+async fn passing_ci_does_not_wake() {
+    let f = fx(&[DeliveryStage::InPr, DeliveryStage::Merged]).await;
+    f.linked(12).await;
+    f.quiet(12, "aa1");
+    f.stub.get(
+        &checks_path("aa1"),
+        vec![StubResponse::ok(checks(&[(
+            "lint",
+            "completed",
+            Some("success"),
+        )]))],
+    );
+    idle_owner(&f).await;
+    f.poller.cycle().await;
+    assert_eq!(ci_wakes(&f).await, 0);
+}
+
+#[tokio::test]
+async fn ci_failing_wakes_the_owner_agent_without_a_session() {
+    let f = fx(&[DeliveryStage::InPr, DeliveryStage::Merged]).await;
+    let t = f.linked(12).await;
+    f.quiet(12, "aa1");
+    f.stub.get(&checks_path("aa1"), vec![failing_checks()]);
+    // No session holds the task now; the owner's agent still does.
+    let raw = common::RawDb::sqlite(&f._db).await;
+    raw.execute(&format!(
+        "UPDATE tasks SET owner_session_id = NULL WHERE id = '{}'",
+        t.id
+    ))
+    .await;
+    idle_owner(&f).await;
+    f.poller.cycle().await;
+    assert_eq!(
+        ci_wakes(&f).await,
+        1,
+        "one idle session of the owner's agent is woken"
     );
 }
 

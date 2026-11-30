@@ -285,6 +285,7 @@ of these (below).
 | An agent posts in a task another agent owns | The owner session, within the peer-wake guards below. |
 | A child is blocked, done or cancelled (Axle's note in the parent) | The parent's owner session. |
 | A change request or new review comments on the task's PR ([GitHub source](delivery.md#github)) | The owner session (or one idle session of the owner's agent), outside the peer-wake budget. |
+| CI turns failing on the task's PR, once per head commit ([GitHub source](delivery.md#github)) | The owner session (or one idle session of the owner's agent), outside the peer-wake budget. |
 | A sanctioned task is released or force-released | Routed again, or queued. A lease that runs out is placed by the ticker. |
 | An agent's `send_message`, or a top-level `task_create` | Nobody. Read at the next turn, or claimed by pull. |
 

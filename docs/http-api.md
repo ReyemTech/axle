@@ -597,7 +597,7 @@ data: {"id":"01a21e49-812d-71b1-a958-8ed6820c5bc3","to":{"kind":"project","id":"
 |---|---|---|
 | `MessageCreated` | `id`, `to` (`kind` and `id`), `project_id` | The message is addressed to it: its session, its agent, its home project, or a task its agent owns or created. Never for its agent's own messages. |
 | `TaskChanged` | `id`, `project_id`, `status`, `kind` (the history event kind; delivery adds `pr_linked`, `pr_relinked`, `pr_unlinked`, `ci_changed` (CI or other PR state from the GitHub source), `stage_reached` and `delivered`, see [delivery](delivery.md#history)) | The task is in its home project, spans its home project, or its agent owns or created it. |
-| `WakeRequested` | `session`, `task` (or `null`), `trigger` (`human_post`, `peer_post`, `review_activity`, `queue`, …), `text` | The event names this session. No other session sees it. The bridge types `text` into the harness as the wake prompt. |
+| `WakeRequested` | `session`, `task` (or `null`), `trigger` (`human_post`, `peer_post`, `review_activity`, `ci_failing`, `queue`, …), `text` | The event names this session. No other session sees it. The bridge types `text` into the harness as the wake prompt. |
 | `ProjectMerged` | `from`, `into` (project ids) | Its home project was a local project the owner just merged into `into` ([adopting a git remote](concepts.md#adopting-a-git-remote)). The stream now follows the session's surviving agent and project; re-read the inbox. |
 | `Lagged` | the number of dropped events | The subscriber fell behind. Re-read the inbox and tasks. The server re-resolves the session's agent and project, so the stream keeps following them even if a dropped event was a `ProjectMerged`. |
 
