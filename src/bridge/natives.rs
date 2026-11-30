@@ -64,14 +64,21 @@ pub fn hash_native(native: &str) -> String {
 }
 
 /// The credential context a map belongs to: the first 16 hex characters of a SHA-256 over
-/// the server URL, the project scope and a SHA-256 of the token (never the token itself).
-/// Sessions belong to the token that registered them, so a map made under another server,
-/// project or token is not reused.
-pub fn context(server_url: &str, project_key: Option<&str>, token: &str) -> String {
+/// the server URL, the scope (`X-Axl-Scope`), the project key and a SHA-256 of the token
+/// (never the token itself). Sessions belong to the token and scope that registered them,
+/// so a map made under another server, scope, project or token is not reused.
+pub fn context(
+    server_url: &str,
+    scope: Option<&str>,
+    project_key: Option<&str>,
+    token: &str,
+) -> String {
     let token_hash = Sha256::digest(token.as_bytes());
     let mut h = Sha256::new();
     h.update(b"axl-natives\n");
     h.update(server_url.as_bytes());
+    h.update(b"\nscope:");
+    h.update(scope.unwrap_or_default().as_bytes());
     h.update(b"\n");
     h.update(project_key.unwrap_or_default().as_bytes());
     h.update(b"\n");
@@ -235,14 +242,15 @@ mod tests {
 
     #[test]
     fn native_map_is_scoped_to_its_credentials() {
-        let one = context("http://a", Some("p"), "axl_one");
+        let one = context("http://a", None, Some("p"), "axl_one");
         assert_eq!(one.len(), 16);
-        assert_eq!(one, context("http://a", Some("p"), "axl_one"));
+        assert_eq!(one, context("http://a", None, Some("p"), "axl_one"));
         for other in [
-            context("http://b", Some("p"), "axl_one"),
-            context("http://a", Some("q"), "axl_one"),
-            context("http://a", None, "axl_one"),
-            context("http://a", Some("p"), "axl_two"),
+            context("http://b", None, Some("p"), "axl_one"),
+            context("http://a", Some("acme"), Some("p"), "axl_one"),
+            context("http://a", None, Some("q"), "axl_one"),
+            context("http://a", None, None, "axl_one"),
+            context("http://a", None, Some("p"), "axl_two"),
         ] {
             assert_ne!(one, other);
         }
@@ -251,7 +259,7 @@ mod tests {
         let (a, _) = map.session_for("ses_a");
         assert!(map.ensure_context(&one).is_empty());
         assert_eq!(map.session_for("ses_a"), (a, false));
-        let two = context("http://a", Some("p"), "axl_two");
+        let two = context("http://a", None, Some("p"), "axl_two");
         assert_eq!(map.ensure_context(&two), vec![a]);
         let (b, minted) = map.session_for("ses_a");
         assert!(minted && b != a);
