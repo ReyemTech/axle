@@ -332,7 +332,12 @@ is `busy`, `idle` or `unknown`, as the hooks last reported it. Claude Code
 and Codex 0.147.0 or later (`codex-app-server`; see
 [Codex: waking an idle session](harnesses/codex.md#waking-an-idle-session)), and OpenCode
 2.0.0 or later, per chat (`opencode-api`; see
-[OpenCode: waking an idle session](harnesses/opencode.md#waking-an-idle-session)). Qwen
+[OpenCode: waking an idle session](harnesses/opencode.md#waking-an-idle-session)). In a
+Claude Agent SDK host such as Conductor or T3 Code, Claude Code 2.1.105 or later uses the
+`asyncRewake` Stop hook instead (`claude-monitor (asyncRewake in <host>)`; see
+[Claude Agent SDK hosts](harnesses/claude-code.md#claude-agent-sdk-hosts-conductor-t3-code)).
+When the rewake is off there, the line says why, for example
+`wake: none (asyncRewake off in T3 Code: Claude Code 2.1.104 is older than 2.1.105)`. Qwen
 Code, Goose and DeepSeek sessions show `none` (`axl status` lists them as "pull only").
 When a `codex` is on the `PATH`, a `Codex wake` line says whether this machine can wake
 Codex sessions, and why not when it cannot; when OpenCode is installed, an `OpenCode wake`
@@ -342,8 +347,9 @@ line does the same for OpenCode chats:
 Codex wake     none: remote control off (run axl install --codex-remote-control); mail waits for the next turn (or start Codex with `axl codex`)
 OpenCode wake  opencode-api (OpenCode 2.0.3, minimum 2.0.0)
 ```
- A new Claude Code session can show `none` until one of
-its hooks has run after the bridge started, and shows it again once its socket stops
+
+A new Claude Code session can show `none` until one of its hooks has run after the bridge
+started (an SDK session: until its first stop), and shows it again once its socket stops
 answering. A session whose bridge talks
 to a different server is listed as `another server (<url>)` and not asked about, so your
 token only ever goes to the configured server. These lines are information only and never
@@ -588,7 +594,7 @@ or the prices file; the server does not need to stop.
 | `~/.axl/tokens/<name>` | This machine's token for the named server `<name>` (`axl server add`), mode 0600. |
 | `~/.axl/projects.toml` | Repositories bound to a server and scope (`axl scope bind`). |
 | `~/.axl/install-manifest.json` | What `axl install` changed, for `axl uninstall`. |
-| `~/.axl/sessions/<pid>.json` | The bridge's session, for the hooks to find. `<pid>.seen` lists messages the hooks already surfaced; `<pid>.<session>.nudged` marks the one-time "working without an axle task" reminder as given, and `<pid>.<session>.leases` caches "holds a task" for 5 minutes. The bridge removes them with the session file. |
+| `~/.axl/sessions/<pid>.json` | The bridge's session, for the hooks to find. `<pid>.seen` lists messages the hooks already surfaced; `<pid>.<session>.nudged` marks the one-time "working without an axle task" reminder as given, and `<pid>.<session>.leases` caches "holds a task" for 5 minutes. In a Claude Agent SDK host, `<pid>.rewake.json` records the asyncRewake gate, `<pid>.rewake.waiter` the newest waiter, `<pid>.rewake.wake` a wake handed to it, `<pid>.rewoken` the messages it woke the session for, and `<pid>.<session>.asked` the last pre-question deny. The bridge removes them with the session file. |
 | `<file>.axl-backup-<UTC timestamp>` | A copy of a harness file from before it was edited. |
 | `~/.axl/logs/axl.log` | The local service's log. |
 

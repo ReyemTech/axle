@@ -40,22 +40,49 @@ pub enum ClaudeMode {
 /// `strictKnownMarketplaces`) can silently skip it. Claude Code version: not run.
 pub const MODE: ClaudeMode = ClaudeMode::Plugin;
 
-/// Settings key, `axl hook` argument, group matcher and timeout in seconds for each event the
-/// hooks cover. `Notification` runs only for `idle_prompt` (the session waits for input: it is
-/// idle). SessionEnd gets 3 s: Claude Code cancels it when the session is already closing.
-/// PreToolUse runs only for the subagent tool (`Agent`, formerly `Task`), so ordinary tool
-/// calls wait on no extra hook; SubagentStart and SubagentStop track delegations.
-const EVENTS: [(&str, &str, Option<&str>, u32); 10] = [
-    ("SessionStart", "session-start", None, 5),
-    ("UserPromptSubmit", "user-prompt-submit", None, 5),
-    ("PreToolUse", "pre-tool-use", Some("Agent|Task"), 5),
-    ("PostToolUse", "post-tool-use", None, 5),
-    ("Stop", "stop", None, 5),
-    ("Notification", "notification", Some("idle_prompt"), 5),
-    ("SessionEnd", "session-end", None, 3),
-    ("PreCompact", "pre-compact", None, 5),
-    ("SubagentStart", "subagent-start", None, 5),
-    ("SubagentStop", "subagent-stop", None, 5),
+/// One hook handler: the `axl hook` argument, its timeout in seconds, and whether it is an
+/// `asyncRewake` handler.
+type Handler = (&'static str, u32, bool);
+
+/// An event's managed handlers as written (command and JSON value, in order), and its
+/// group matcher.
+type Desired = (Vec<(String, Value)>, Option<&'static str>);
+
+/// Settings key, group matcher and handlers for each event the hooks cover. `Notification`
+/// runs only for `idle_prompt` (the session waits for input: it is idle). SessionEnd gets
+/// 3 s: Claude Code cancels it when the session is already closing. PreToolUse runs only for
+/// the subagent tool (`Agent`, formerly `Task`) and for questions to the user
+/// (`AskUserQuestion`, and Conductor's own), so ordinary tool calls wait on no extra hook;
+/// SubagentStart and SubagentStop track delegations. Stop has a second handler, the
+/// `asyncRewake` waiter (`axl hook rewake`, 86400 s), which wakes an idle Claude Agent SDK
+/// session and exits at once anywhere else.
+const EVENTS: [(&str, Option<&str>, &[Handler]); 10] = [
+    ("SessionStart", None, &[("session-start", 5, false)]),
+    (
+        "UserPromptSubmit",
+        None,
+        &[("user-prompt-submit", 5, false)],
+    ),
+    (
+        "PreToolUse",
+        Some("Agent|Task|AskUserQuestion|mcp__conductor__AskUserQuestion"),
+        &[("pre-tool-use", 5, false)],
+    ),
+    ("PostToolUse", None, &[("post-tool-use", 5, false)]),
+    (
+        "Stop",
+        None,
+        &[("stop", 5, false), ("rewake", 86_400, true)],
+    ),
+    (
+        "Notification",
+        Some("idle_prompt"),
+        &[("notification", 5, false)],
+    ),
+    ("SessionEnd", None, &[("session-end", 3, false)]),
+    ("PreCompact", None, &[("pre-compact", 5, false)]),
+    ("SubagentStart", None, &[("subagent-start", 5, false)]),
+    ("SubagentStop", None, &[("subagent-stop", 5, false)]),
 ];
 
 const PLUGIN_FILES: [&str; 4] = [
@@ -123,22 +150,31 @@ fn mcp_entry(axl: &str) -> CstInputValue {
     ])
 }
 
-fn handler(command: &str, timeout: u32) -> CstInputValue {
-    object(vec![
+fn handler(command: &str, timeout: u32, async_rewake: bool) -> CstInputValue {
+    let mut props = vec![
         ("type", string("command")),
         ("command", string(command)),
         ("timeout", number(timeout)),
-    ])
+    ];
+    if async_rewake {
+        props.push(("asyncRewake", CstInputValue::Bool(true)));
+    }
+    object(props)
 }
 
-fn hook_group(command: &str, matcher: Option<&str>, timeout: u32) -> CstInputValue {
+fn hook_group(axl: &str, matcher: Option<&str>, handlers: &[Handler]) -> CstInputValue {
     let mut props = Vec::new();
     if let Some(m) = matcher {
         props.push(("matcher", string(m)));
     }
     props.push((
         "hooks",
-        CstInputValue::Array(vec![handler(command, timeout)]),
+        CstInputValue::Array(
+            handlers
+                .iter()
+                .map(|(arg, timeout, rewake)| handler(&hook_command(axl, arg), *timeout, *rewake))
+                .collect(),
+        ),
     ));
     object(props)
 }
@@ -149,12 +185,7 @@ fn hooks_snippet(axl: &str) -> String {
         object(
             EVENTS
                 .iter()
-                .map(|(e, a, m, t)| {
-                    (
-                        *e,
-                        CstInputValue::Array(vec![hook_group(&hook_command(axl, a), *m, *t)]),
-                    )
-                })
+                .map(|(e, m, h)| (*e, CstInputValue::Array(vec![hook_group(axl, *m, h)])))
                 .collect(),
         ),
     )]))
@@ -466,11 +497,18 @@ fn edit_settings(cx: &mut Ctx, mode: ClaudeMode) -> Result<Option<FileEdit>, Edi
         return Err(manual("`hooks` is not an object"));
     }
     let axl = cx.axl.clone();
-    let desired = |event: &str| -> Option<(String, Value, Option<&str>)> {
-        let (_, arg, matcher, timeout) = EVENTS.iter().find(|(e, _, _, _)| *e == event)?;
-        let cmd = hook_command(&axl, arg);
-        let value = jsonc::to_value(&handler(&cmd, *timeout));
-        Some((cmd, value, *matcher))
+    // The managed handlers of `event`, in order, and its matcher.
+    let desired = |event: &str| -> Option<Desired> {
+        let (_, matcher, handlers) = EVENTS.iter().find(|(e, _, _)| *e == event)?;
+        let wanted = handlers
+            .iter()
+            .map(|(arg, timeout, rewake)| {
+                let cmd = hook_command(&axl, arg);
+                let value = jsonc::to_value(&handler(&cmd, *timeout, *rewake));
+                (cmd, value)
+            })
+            .collect();
+        Some((wanted, *matcher))
     };
 
     // Which events already hold exactly the managed handler and nothing else of ours.
@@ -484,14 +522,14 @@ fn edit_settings(cx: &mut Ctx, mode: ClaudeMode) -> Result<Option<FileEdit>, Edi
     let kept: HashSet<&str> = if mode == ClaudeMode::UserScope {
         EVENTS
             .iter()
-            .map(|(e, _, _, _)| *e)
+            .map(|(e, _, _)| *e)
             .filter(|e| {
                 let mine: Vec<&Found> = seen.iter().filter(|f| f.event == *e).collect();
-                let (cmd, value, matcher) = desired(e).expect("known event");
-                mine.len() == 1
-                    && mine[0].command == cmd
-                    && mine[0].value == value
-                    && mine[0].matcher.as_deref() == matcher
+                let (wanted, matcher) = desired(e).expect("known event");
+                mine.len() == wanted.len()
+                    && mine.iter().zip(&wanted).all(|(f, (cmd, value))| {
+                        f.command == *cmd && f.value == *value && f.matcher.as_deref() == matcher
+                    })
             })
             .collect()
     } else {
@@ -536,7 +574,7 @@ fn edit_settings(cx: &mut Ctx, mode: ClaudeMode) -> Result<Option<FileEdit>, Edi
             p.remove();
         }
     } else {
-        for (event, arg, matcher, timeout) in EVENTS {
+        for (event, matcher, handlers) in EVENTS {
             let key = format!("hooks.{event}");
             if !kept.contains(event) {
                 let hooks = obj
@@ -545,7 +583,7 @@ fn edit_settings(cx: &mut Ctx, mode: ClaudeMode) -> Result<Option<FileEdit>, Edi
                 let arr = hooks
                     .array_value_or_create(event)
                     .ok_or_else(|| manual(&format!("`hooks.{event}` is not an array")))?;
-                arr.append(hook_group(&hook_command(&cx.axl, arg), matcher, timeout));
+                arr.append(hook_group(&cx.axl, matcher, handlers));
             }
             // An adoption above already recorded this key; the dedup keeps its original.
             cx.push(&file, EntryKind::Added, &key, None);
@@ -715,7 +753,7 @@ pub fn plan_uninstall(home: &Path, manifest: &Manifest) -> Result<Plan, EditErro
     // ~/.claude/settings.json: every `axl hook <event>` handler.
     let event_keys: Vec<&str> = EVENTS
         .iter()
-        .map(|(e, _, _, _)| *e)
+        .map(|(e, _, _)| *e)
         .filter(|e| has(&paths.settings, &format!("hooks.{e}")))
         .collect();
     if !event_keys.is_empty()

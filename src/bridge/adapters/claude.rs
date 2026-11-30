@@ -209,3 +209,202 @@ impl WakeAdapter for ClaudeSocketAdapter {
         }
     }
 }
+
+/// How long a rewake poke waits for the waiter to take the wake before reporting it held.
+const HANDOFF_WAIT: Duration = Duration::from_secs(5);
+const HANDOFF_POLL: Duration = Duration::from_millis(100);
+
+/// The wake channel a Claude Code bridge reports, in the order the harness design gives:
+/// the inbox socket when it accepts a connection, else the Agent SDK host's `asyncRewake`
+/// waiter when `axl hook rewake` armed one for this session, else none (pull).
+pub fn choose(socket_live: bool, rewake_armed: bool) -> WakeChannel {
+    if socket_live {
+        WakeChannel::ClaudeSocket
+    } else if rewake_armed {
+        WakeChannel::ClaudeMonitor
+    } else {
+        WakeChannel::None
+    }
+}
+
+/// Wakes an idle Claude Agent SDK session (Conductor, T3 Code) through its `asyncRewake`
+/// Stop hook. The bridge cannot start a turn there itself: it hands the wake to the waiter
+/// `axl hook rewake` runs, through `<pid>.rewake.wake`, and the waiter exits 2 with it.
+pub struct ClaudeRewake {
+    home: PathBuf,
+    harness_pid: u32,
+    session: SessionId,
+}
+
+impl ClaudeRewake {
+    pub fn new(home: PathBuf, harness_pid: u32, session: SessionId) -> Self {
+        Self {
+            home,
+            harness_pid,
+            session,
+        }
+    }
+
+    /// Whether a rewake hook armed a waiter for this bridge's session that has not expired.
+    /// Fails closed: a missing, unreadable or other session's file, one that is not armed,
+    /// or one past (or without) its expiry is `false`.
+    pub fn armed(&self) -> bool {
+        session_file::read_json::<session_file::RewakeFile>(&session_file::rewake_path(
+            &self.home,
+            self.harness_pid,
+        ))
+        .is_some_and(|r| r.live_for(self.session, session_file::now_unix()))
+    }
+
+    /// Why this session's rewake is off, when the hook left a record for it: the reason it
+    /// failed closed (version, live socket, timed out), or that its waiter expired. `None`
+    /// with no record (a terminal session) or while it is armed.
+    pub fn off_reason(&self) -> Option<String> {
+        let r = session_file::read_json::<session_file::RewakeFile>(&session_file::rewake_path(
+            &self.home,
+            self.harness_pid,
+        ))
+        .filter(|r| r.session_id == self.session)?;
+        if r.live_for(self.session, session_file::now_unix()) {
+            return None;
+        }
+        Some(format!(
+            "asyncRewake off in {}: {}",
+            r.host,
+            r.reason
+                .as_deref()
+                .unwrap_or("the waiter expired; the next stop arms a new one")
+        ))
+    }
+
+    /// Writes the wake for the waiter and waits briefly for it to be taken. A running
+    /// waiter takes it within a second. When none does (the session is mid-turn, say), the
+    /// wake is withdrawn before `held` is reported: the server treats `held` as this attempt
+    /// ending, so no handoff may outlive it and be delivered by a later stop. Taking the file
+    /// back is atomic (`take_handoff`), so either the waiter has it (`sent`) or nobody does.
+    pub async fn poke(&self, text: &str) -> PokeOutcome {
+        let path = session_file::rewake_wake_path(&self.home, self.harness_pid);
+        let wake = session_file::HandoffWake {
+            session_id: self.session,
+            text: text.to_string(),
+        };
+        if let Err(e) = session_file::write_private_json(&path, &wake) {
+            return PokeOutcome::Failed(format!("cannot hand the wake to the rewake hook: {e}"));
+        }
+        let deadline = tokio::time::Instant::now() + HANDOFF_WAIT;
+        while tokio::time::Instant::now() < deadline {
+            if !path.exists() {
+                return PokeOutcome::Sent;
+            }
+            tokio::time::sleep(HANDOFF_POLL).await;
+        }
+        if session_file::take_handoff(&path, self.session).is_some() {
+            return PokeOutcome::Held(
+                "no asyncRewake waiter took the wake within 5 s; it was withdrawn".into(),
+            );
+        }
+        if path.exists() {
+            // Still there but not ours to take back (it could not be renamed): remove it,
+            // so it cannot be delivered after the attempt is reported over.
+            let _ = std::fs::remove_file(&path);
+            return PokeOutcome::Held(
+                "no asyncRewake waiter took the wake within 5 s; it was withdrawn".into(),
+            );
+        }
+        // The waiter took it between the last check and the withdrawal.
+        PokeOutcome::Sent
+    }
+}
+
+/// Claude Code's wake adapter: the inbox socket first, then the Agent SDK rewake, chosen
+/// again at every `check`. Before the first check it names the socket, the channel it
+/// tries first.
+pub struct ClaudeAdapter {
+    socket: ClaudeSocketAdapter,
+    rewake: ClaudeRewake,
+    current: std::sync::Mutex<WakeChannel>,
+}
+
+impl ClaudeAdapter {
+    pub fn new(socket: ClaudeSocketAdapter, rewake: ClaudeRewake) -> Self {
+        Self {
+            socket,
+            rewake,
+            current: std::sync::Mutex::new(WakeChannel::ClaudeSocket),
+        }
+    }
+
+    fn current(&self) -> WakeChannel {
+        *self
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+#[async_trait]
+impl WakeAdapter for ClaudeAdapter {
+    fn channel(&self) -> WakeChannel {
+        self.current()
+    }
+
+    async fn check(&self) -> bool {
+        let socket = self.socket.check().await;
+        let channel = choose(socket, !socket && self.rewake.armed());
+        *self
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = channel;
+        channel != WakeChannel::None
+    }
+
+    async fn turn_state(&self) -> Option<TurnState> {
+        // The hooks report Claude Code's turn state.
+        None
+    }
+
+    async fn poke(&self, text: &str) -> PokeOutcome {
+        match self.current() {
+            WakeChannel::ClaudeSocket => self.socket.poke(text).await,
+            WakeChannel::ClaudeMonitor => self.rewake.poke(text).await,
+            _ => PokeOutcome::Failed("no wake channel".into()),
+        }
+    }
+
+    /// While the rewake is the channel, resolves once its armed record is gone or expired
+    /// (the waiter timed out, or the session ended), so the listener drops `claude-monitor`
+    /// at once rather than at its next round. The socket keeps the default (never).
+    async fn closed(&self) {
+        if self.current() != WakeChannel::ClaudeMonitor {
+            return std::future::pending().await;
+        }
+        while self.rewake.armed() {
+            tokio::time::sleep(REWAKE_RECHECK).await;
+        }
+    }
+
+    /// Why an SDK-hosted session has no channel (logged once by the listener); `None` for a
+    /// terminal session, which has no rewake record.
+    fn reason(&self) -> Option<String> {
+        if self.current() != WakeChannel::None {
+            return None;
+        }
+        self.rewake.off_reason()
+    }
+}
+
+/// How often an open rewake channel checks that its waiter is still armed.
+const REWAKE_RECHECK: Duration = Duration::from_secs(5);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_order_is_socket_then_rewake_then_pull() {
+        assert_eq!(choose(true, true), WakeChannel::ClaudeSocket);
+        assert_eq!(choose(true, false), WakeChannel::ClaudeSocket);
+        assert_eq!(choose(false, true), WakeChannel::ClaudeMonitor);
+        assert_eq!(choose(false, false), WakeChannel::None);
+    }
+}

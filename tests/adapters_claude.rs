@@ -4,10 +4,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use axle::bridge::Config;
-use axle::bridge::adapters::claude::{ClaudeSocketAdapter, EnvSocket, wire_lines};
+use axle::bridge::adapters::claude::{
+    ClaudeAdapter, ClaudeRewake, ClaudeSocketAdapter, EnvSocket, wire_lines,
+};
 use axle::bridge::adapters::select_adapter;
 use axle::bridge::project::Env;
-use axle::bridge::session_file::{self, ChannelRecord, WakeFile};
+use axle::bridge::session_file::{self, ChannelRecord, RewakeFile, WakeFile};
 use axle::bridge::wake::{PokeOutcome, WakeAdapter};
 use axle::domain::{SessionId, WakeChannel};
 use tokio::io::AsyncReadExt;
@@ -229,4 +231,202 @@ async fn select_adapter_picks_each_harness_channel() {
     let opencode = select_adapter(&Config::resolve("opencode", &dir.0, &env), &env, PID);
     assert_eq!(opencode.channel(), WakeChannel::None);
     assert!(!opencode.check().await);
+}
+
+fn write_rewake(home: &Path, session: SessionId, armed: bool) {
+    write_rewake_until(home, session, armed, Some(session_file::now_unix() + 3600));
+}
+
+fn write_rewake_until(home: &Path, session: SessionId, armed: bool, expires: Option<u64>) {
+    session_file::write_private_json(
+        &session_file::rewake_path(home, PID),
+        &RewakeFile {
+            session_id: session,
+            host: "Conductor".into(),
+            version: Some("2.1.329".into()),
+            armed,
+            reason: None,
+            expires_unix: expires,
+        },
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_expired_or_undated_armed_record_falls_back_to_none() {
+    let dir = Scratch::new();
+    let session = SessionId::new();
+    let a = claude(&dir.0, session);
+    write_rewake_until(&dir.0, session, true, Some(session_file::now_unix() - 1));
+    assert!(!ClaudeRewake::new(dir.0.clone(), PID, session).armed());
+    assert!(!a.check().await);
+    assert_eq!(a.channel(), WakeChannel::None);
+    write_rewake_until(&dir.0, session, true, None);
+    assert!(!a.check().await, "no expiry: fail closed");
+    assert_eq!(a.channel(), WakeChannel::None);
+}
+
+fn claude(home: &Path, session: SessionId) -> ClaudeAdapter {
+    ClaudeAdapter::new(
+        adapter(home, session),
+        ClaudeRewake::new(home.to_path_buf(), PID, session),
+    )
+}
+
+#[tokio::test]
+async fn sdk_rewake_is_the_channel_when_no_socket_answers() {
+    let dir = Scratch::new();
+    let session = SessionId::new();
+    let a = claude(&dir.0, session);
+    // Nothing armed, no socket: pull.
+    assert!(!a.check().await);
+    assert_eq!(a.channel(), WakeChannel::None);
+    // A rewake file that says not armed (version gate failed) still means pull.
+    write_rewake(&dir.0, session, false);
+    assert!(!a.check().await);
+    assert_eq!(a.channel(), WakeChannel::None);
+    write_rewake(&dir.0, session, true);
+    assert!(a.check().await);
+    assert_eq!(a.channel(), WakeChannel::ClaudeMonitor);
+}
+
+/// The listener's `closed` arm: an open rewake channel closes once its record stops being
+/// armed, so the bridge drops `claude-monitor` without waiting for its next round; the
+/// reason then says why.
+#[tokio::test]
+async fn an_open_rewake_channel_closes_when_the_waiter_is_disarmed() {
+    let dir = Scratch::new();
+    let session = SessionId::new();
+    let a = claude(&dir.0, session);
+    write_rewake(&dir.0, session, true);
+    assert!(a.check().await);
+    assert_eq!(a.reason(), None, "armed: no reason");
+    // Still armed: `closed` does not resolve.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), a.closed())
+            .await
+            .is_err()
+    );
+    // The waiter times out and marks the record off.
+    session_file::write_private_json(
+        &session_file::rewake_path(&dir.0, PID),
+        &RewakeFile {
+            session_id: session,
+            host: "T3 Code".into(),
+            version: Some("2.1.329".into()),
+            armed: false,
+            reason: Some("the rewake waiter timed out; the next stop arms a new one".into()),
+            expires_unix: None,
+        },
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), a.closed())
+        .await
+        .expect("closes once disarmed");
+    assert!(!a.check().await);
+    assert_eq!(a.channel(), WakeChannel::None);
+    assert_eq!(
+        a.reason().as_deref(),
+        Some(
+            "asyncRewake off in T3 Code: the rewake waiter timed out; the next stop arms a new one"
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_terminal_session_gives_no_rewake_reason() {
+    let dir = Scratch::new();
+    let a = claude(&dir.0, SessionId::new());
+    assert!(!a.check().await);
+    assert_eq!(a.reason(), None);
+}
+
+#[tokio::test]
+async fn the_socket_wins_over_an_armed_rewake() {
+    let dir = Scratch::new();
+    let rec = Recorder::bind(&dir.socket());
+    let session = SessionId::new();
+    write_wake(&dir.0, session, &dir.socket(), None);
+    write_rewake(&dir.0, session, true);
+    let a = claude(&dir.0, session);
+    assert!(a.check().await);
+    assert_eq!(a.channel(), WakeChannel::ClaudeSocket);
+    let _ = rec.next(Duration::from_secs(5)).await;
+    let (outcome, sent) = tokio::join!(a.poke("hi"), rec.next(Duration::from_secs(5)));
+    assert_eq!(outcome, PokeOutcome::Sent);
+    assert!(sent.unwrap().contains("\"content\":\"hi\""));
+    assert!(
+        !session_file::rewake_wake_path(&dir.0, PID).exists(),
+        "no handoff when the socket took it"
+    );
+}
+
+#[tokio::test]
+async fn another_sessions_rewake_file_is_ignored() {
+    let dir = Scratch::new();
+    write_rewake(&dir.0, SessionId::new(), true);
+    let a = claude(&dir.0, SessionId::new());
+    assert!(!a.check().await);
+    assert_eq!(a.channel(), WakeChannel::None);
+}
+
+#[tokio::test]
+async fn rewake_poke_is_sent_once_the_waiter_takes_it() {
+    let dir = Scratch::new();
+    let session = SessionId::new();
+    write_rewake(&dir.0, session, true);
+    let a = claude(&dir.0, session);
+    assert!(a.check().await);
+    let path = session_file::rewake_wake_path(&dir.0, PID);
+    let waiter = async {
+        // The waiter polls for the handoff and takes it.
+        for _ in 0..50 {
+            if let Some(w) = session_file::take_handoff(&path, session) {
+                return Some(w.text);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        None
+    };
+    let (outcome, taken) = tokio::join!(a.poke("[axl wake] go"), waiter);
+    assert_eq!(outcome, PokeOutcome::Sent);
+    assert_eq!(taken.as_deref(), Some("[axl wake] go"));
+}
+
+/// `held` ends the attempt on the server (the reservation is cleared), so the handoff is
+/// withdrawn with it: nothing is left for a later stop's waiter to deliver.
+#[tokio::test]
+async fn rewake_poke_with_no_waiter_is_held_and_withdrawn() {
+    let dir = Scratch::new();
+    let session = SessionId::new();
+    write_rewake(&dir.0, session, true);
+    let a = claude(&dir.0, session);
+    assert!(a.check().await);
+    let outcome = a.poke("[axl wake] later").await;
+    assert!(matches!(outcome, PokeOutcome::Held(_)), "{outcome:?}");
+    let path = session_file::rewake_wake_path(&dir.0, PID);
+    assert!(!path.exists(), "withdrawn");
+    assert_eq!(session_file::take_handoff(&path, session), None);
+}
+
+#[test]
+fn a_handoff_is_taken_only_by_its_own_session() {
+    let dir = Scratch::new();
+    let session = SessionId::new();
+    let path = session_file::rewake_wake_path(&dir.0, PID);
+    session_file::write_private_json(
+        &path,
+        &session_file::HandoffWake {
+            session_id: session,
+            text: "x".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(session_file::take_handoff(&path, SessionId::new()), None);
+    assert!(path.exists(), "another session's taker leaves it");
+    assert_eq!(
+        session_file::take_handoff(&path, session).map(|w| w.text),
+        Some("x".into())
+    );
+    assert!(!path.exists());
 }

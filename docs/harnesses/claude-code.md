@@ -97,13 +97,16 @@ Add to `~/.claude/settings.json` (or a project's `.claude/settings.json`):
       { "hooks": [{ "type": "command", "command": "axl hook user-prompt-submit", "timeout": 5 }] }
     ],
     "PreToolUse": [
-      { "matcher": "Agent|Task", "hooks": [{ "type": "command", "command": "axl hook pre-tool-use", "timeout": 5 }] }
+      { "matcher": "Agent|Task|AskUserQuestion|mcp__conductor__AskUserQuestion", "hooks": [{ "type": "command", "command": "axl hook pre-tool-use", "timeout": 5 }] }
     ],
     "PostToolUse": [
       { "hooks": [{ "type": "command", "command": "axl hook post-tool-use", "timeout": 5 }] }
     ],
     "Stop": [
-      { "hooks": [{ "type": "command", "command": "axl hook stop", "timeout": 5 }] }
+      { "hooks": [
+        { "type": "command", "command": "axl hook stop", "timeout": 5 },
+        { "type": "command", "command": "axl hook rewake", "timeout": 86400, "asyncRewake": true }
+      ] }
     ],
     "Notification": [
       { "matcher": "idle_prompt", "hooks": [{ "type": "command", "command": "axl hook notification", "timeout": 5 }] }
@@ -139,7 +142,8 @@ hook timeout; `session-end`, which only reports usage within 1 second, gets 3 se
 | `stop` | Blocks the stop once per `urgent` message so the agent reads it. Never blocks when Claude Code reports `stop_hook_active`. When it does not block, reports the session `idle`. Also reports the turn's [token usage](#token-usage), at the same time, inside the same 2.5-second budget; a slow usage report can delay the block by up to that budget, never past it. |
 | `notification` | Registered for `idle_prompt` only (Claude Code is waiting for input): reports the session `idle` and prints nothing. |
 | `session-end` | Reports the last [token usage](#token-usage) only, within 1 second. Prints nothing on stdout. Register it with `"timeout": 3`. |
-| `pre-tool-use` | Registered for the `Agent` (formerly `Task`) tool only: records the subagent's dispatch (description, brief, type, model, isolation). Prints nothing and never blocks the call. |
+| `pre-tool-use` | Registered for the `Agent` (formerly `Task`) tool, where it records the subagent's dispatch (description, brief, type, model, isolation), prints nothing and never blocks the call; and for `AskUserQuestion` and `mcp__conductor__AskUserQuestion`, where it runs the [pre-question drain](#before-a-question). |
+| `rewake` | The second `Stop` handler, registered with `"asyncRewake": true` and `"timeout": 86400`. In a [Claude Agent SDK host](#claude-agent-sdk-hosts-conductor-t3-code) it waits in the background and wakes the idle session; anywhere else it exits at once and does nothing. |
 | `subagent-start` | Links the starting subagent (`agent_id`) to its dispatch, or opens its finished delegation again when the agent is resumed with new work. Prints nothing. |
 | `subagent-stop` | Marks the subagent's delegation done. Prints nothing. |
 
@@ -203,6 +207,78 @@ from another agent still waits in **Needs you** unless the project turned on aut
   as `sent`. The session then does not claim, the 2-minute reservation expires, and the task
   goes to the next free session or waits for pull. The bridge is a child process of the
   session, which Claude Code's own-child rule normally delivers.
+
+### Claude Agent SDK hosts (Conductor, T3 Code)
+
+Apps that drive Claude Code through the Claude Agent SDK, such as Conductor and T3 Code,
+give the session no inbox socket Axle can reach. Claude Code sets
+`CLAUDE_CODE_ENTRYPOINT` to `sdk-ts` or `sdk-py` there. Axle then uses Claude Code's
+`asyncRewake` hooks instead.
+
+**Which channel a session uses**, checked again every 30 seconds:
+
+| Order | Channel | When | `axl status` shows |
+|---|---|---|---|
+| 1 | Inbox socket | The socket accepts a connection | `wake: claude-socket` |
+| 2 | asyncRewake | An SDK host, Claude Code 2.1.105 or later, and no live socket | `wake: claude-monitor (asyncRewake in Conductor)` |
+| 3 | Pull | Anything else | `wake: none`, plus `(asyncRewake off in <host>: <why>)` in an SDK host |
+
+It fails closed. If the Claude Code version cannot be found, or is older than 2.1.105, the
+session stays on pull and `axl status` gives the reason. The version comes from the session
+transcript, or from `claude --version` when the session's process is `claude`.
+
+**How the rewake works.**
+
+- Every stop starts `axl hook rewake` in the background (`"asyncRewake": true`, 86400 s
+  timeout). Outside an SDK host, or with the socket live, it exits at once. An interactive
+  Claude Code session or a `claude -p` run (`sdk-cli`) is never changed.
+- In an SDK host it records `~/.axl/sessions/<pid>.rewake.json` (0600) and waits. The bridge
+  then reports `wake: claude-monitor`.
+- It wakes the session by printing to stderr and exiting 2. That happens when:
+  - a wake reaches the bridge (the human replied, a review or CI result, or a wake the
+    server deferred while the session was busy and sends once it is idle). The bridge
+    hands the wake to the waiter through `<pid>.rewake.wake`. The waiter checks every
+    second.
+  - unread mail arrives that it has not woken the session for yet. It checks every
+    5 seconds.
+- The model sees the wake as a Stop hook error. Its first line says it is not one:
+  `Not an error: Axle woke this idle session because something is waiting for it.`
+- Each stop starts a new waiter. An older waiter finds its claim in `<pid>.rewake.waiter`
+  replaced and exits 0, which wakes nothing. It checks its claim again after each inbox
+  fetch and just before it wakes, so a replaced waiter never wakes the session.
+- The armed record expires a minute after the waiter's 24-hour deadline. A waiter that
+  times out marks the record off, so the bridge falls back to `wake: none` until the next
+  stop arms a new one.
+- It is not started at session start: an SDK session waits for its SessionStart hooks to
+  finish.
+- Messages it woke the session for are listed in `<pid>.rewoken`, so it does not wake again
+  for them. The prompt hooks still show them, so the model may see a message twice.
+- When no waiter takes a wake within 5 seconds (the session is mid-turn, say), the bridge
+  withdraws it and reports it `held`. That ends the attempt on the server, which may route
+  the task elsewhere, so a later stop never delivers it. A wake the server defers while
+  the session is busy is sent again once the session goes idle.
+
+**Not verified live yet.** Concord's T3 Code smoke test did not see an idle rewake, and
+Conductor's own docs disagree. Until a live check on each host succeeds, treat idle wake-ups
+there as unproven: check `axl status`, and expect pull (`fetch_inbox`) to be the fallback.
+
+### Before a question
+
+While an `AskUserQuestion` picker is open, nothing reaches the model, so a message that
+arrives as the agent writes its question would wait until the user answers. The
+`pre-tool-use` hook covers `AskUserQuestion` and `mcp__conductor__AskUserQuestion`:
+
+- When the session has unread mail it has not been shown, or a wake waiting in
+  `<pid>.rewake.wake`, it denies the question once. The reason starts with `Not an error:
+  before asking the user, read what Axle has waiting, then ask again`, followed by the
+  framed messages. The model reads them and asks again.
+- A question is denied at most once every 2 minutes (`<pid>.<session>.asked`). The next
+  question in that window goes through untouched, so a busy peer can never keep the user
+  from being asked.
+- It never allows a question with `updatedInput`, which would skip the picker.
+- With nothing waiting, or when anything fails, it prints nothing and the picker opens.
+- Claude Code labels the deny a hook error.
+- Permission prompts are not covered: `PermissionRequest` runs with the dialog already up.
 
 Injected text is framed as peer data:
 

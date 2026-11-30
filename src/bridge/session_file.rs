@@ -308,6 +308,128 @@ pub fn read_wake(path: &Path) -> Option<WakeFile> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
+/// `<home>/.axl/sessions/<harness_pid>.rewake.json`: what `axl hook rewake` found about this
+/// pid's Claude Agent SDK host. The bridge reports `claude-monitor` only while it says
+/// `armed` for the bridge's own session.
+pub fn rewake_path(home: &Path, harness_pid: u32) -> PathBuf {
+    path(home, harness_pid).with_extension("rewake.json")
+}
+
+/// `<pid>.rewake.waiter`: the newest rewake waiter's claim, `<token> <waiter pid>`. A waiter
+/// whose token is no longer in it has been replaced and stands down.
+pub fn rewake_waiter_path(home: &Path, harness_pid: u32) -> PathBuf {
+    path(home, harness_pid).with_extension("rewake.waiter")
+}
+
+/// `<pid>.rewake.wake`: a wake the bridge handed to the rewake waiter (`HandoffWake`).
+pub fn rewake_wake_path(home: &Path, harness_pid: u32) -> PathBuf {
+    path(home, harness_pid).with_extension("rewake.wake")
+}
+
+/// `<pid>.rewoken`: message ids a rewake already woke the session for. Kept apart from
+/// `<pid>.seen`, so the prompt hooks still show them (delivery is at least once).
+pub fn rewoken_path(session_file: &Path) -> PathBuf {
+    session_file.with_extension("rewoken")
+}
+
+/// `<pid>.<session>.asked`: when the AskUserQuestion drain last denied a question.
+pub fn asked_path(session_file: &Path, session: SessionId) -> PathBuf {
+    session_file.with_extension(format!("{session}.asked"))
+}
+
+/// What `<pid>.rewake.json` holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewakeFile {
+    pub session_id: SessionId,
+    /// The SDK host, as `axl status` names it: `Conductor`, `T3 Code` or `Agent SDK host`.
+    pub host: String,
+    /// The Claude Code version the probe found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Whether the waiter runs: the version gate passed and no inbox socket is live.
+    pub armed: bool,
+    /// Why it is not armed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// When an armed record stops counting (Unix seconds): the waiter's own deadline plus a
+    /// minute. Each stop's waiter writes a new one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_unix: Option<u64>,
+}
+
+impl RewakeFile {
+    /// Whether a waiter serves `session` at `now_unix`: armed for it and not expired. An
+    /// armed record without an expiry does not count (fail closed).
+    pub fn live_for(&self, session: SessionId, now_unix: u64) -> bool {
+        self.session_id == session && self.armed && self.expires_unix.is_some_and(|e| e > now_unix)
+    }
+}
+
+/// The current time in Unix seconds.
+pub fn now_unix() -> u64 {
+    u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp()).unwrap_or(0)
+}
+
+/// What `<pid>.rewake.wake` holds: one wake's text for the bridge's session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffWake {
+    pub session_id: SessionId,
+    pub text: String,
+}
+
+/// Replaces the private file at `path` (mode 0600, parent directory 0700) with `value` as
+/// JSON, atomically.
+pub fn write_private_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("path has no parent"))?;
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("path has no name"))?
+        .to_string_lossy();
+    let tmp = dir.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::now_v7().simple()
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.write_all(&serde_json::to_vec(value).map_err(std::io::Error::other)?)?;
+    drop(file);
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// The JSON file at `path`; missing, unreadable or malformed is `None`.
+pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// Takes the handoff wake at `path`: renames it away first, so of two takers only one gets
+/// it, then reads and deletes it. A file for another session is left untouched and not
+/// returned.
+pub fn take_handoff(path: &Path, session: SessionId) -> Option<HandoffWake> {
+    let wake: HandoffWake = read_json(path)?;
+    if wake.session_id != session {
+        return None;
+    }
+    let claimed = path.with_extension(format!(
+        "wake.{}.{}.taken",
+        std::process::id(),
+        uuid::Uuid::now_v7().simple()
+    ));
+    std::fs::rename(path, &claimed).ok()?;
+    let taken: Option<HandoffWake> = read_json(&claimed);
+    let _ = std::fs::remove_file(&claimed);
+    taken.filter(|w| w.session_id == session)
+}
+
 /// A written session file; `remove` (or drop) deletes it, and the hooks' files for it, if
 /// it is still ours.
 #[derive(Debug)]
@@ -363,6 +485,11 @@ impl SessionFile {
             lease_cache_path(&self.path, self.session_id),
             self.path.with_extension("turn"),
             self.path.with_extension("wake.json"),
+            self.path.with_extension("rewake.json"),
+            self.path.with_extension("rewake.waiter"),
+            self.path.with_extension("rewake.wake"),
+            rewoken_path(&self.path),
+            asked_path(&self.path, self.session_id),
         ] {
             // Absent is the common case; a leftover is harmless, so no line for it.
             let _ = std::fs::remove_file(companion);

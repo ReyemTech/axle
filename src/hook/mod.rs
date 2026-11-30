@@ -47,6 +47,7 @@ use crate::bridge::session_file::{self, SessionInfo};
 use crate::domain::{SessionId, TurnState};
 
 pub mod guard;
+pub mod rewake;
 
 /// The whole HTTP exchange (connect included) gives up after this.
 pub const HTTP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -114,13 +115,18 @@ pub enum Event {
     SessionEnd,
     /// Claude Code's `PreCompact`: records the session's workspace; prints nothing.
     PreCompact,
-    /// Claude Code's `PreToolUse`, registered for the Agent/Task tool only: records the
-    /// dispatch of a subagent; prints nothing.
+    /// Claude Code's `PreToolUse`, registered for the Agent/Task tool, where it records the
+    /// dispatch of a subagent and prints nothing, and for AskUserQuestion, where it runs the
+    /// pre-question drain (`rewake::pre_question`).
     PreToolUse,
     /// Claude Code's `SubagentStart`: links the subagent to its dispatch; prints nothing.
     SubagentStart,
     /// Claude Code's `SubagentStop`: marks the subagent's delegation done; prints nothing.
     SubagentStop,
+    /// The second Claude Code Stop handler, registered with `asyncRewake`: in a Claude Agent
+    /// SDK host it waits for the next wake or message and exits 2 with it (`rewake::run`).
+    /// It does not run under the hook ceiling; `main` drives it.
+    Rewake,
 }
 
 impl Event {
@@ -137,6 +143,7 @@ impl Event {
             Event::PreToolUse => "PreToolUse",
             Event::SubagentStart => "SubagentStart",
             Event::SubagentStop => "SubagentStop",
+            Event::Rewake => "Stop",
         }
     }
 
@@ -152,7 +159,8 @@ impl Event {
             Event::PreToolUse => "pre_tool_use",
             Event::SubagentStart => "subagent_start",
             Event::SubagentStop => "subagent_stop",
-            Event::Notification | Event::SessionEnd => return None,
+            // Rewake: the Stop handler beside it already reports the stop.
+            Event::Notification | Event::SessionEnd | Event::Rewake => return None,
         })
     }
 }
@@ -462,7 +470,14 @@ async fn handle(
 ) -> Output {
     match event {
         // Activity only (`report_activity`).
-        Event::PreToolUse | Event::SubagentStart | Event::SubagentStop => Output::default(),
+        Event::PreToolUse if harness == Harness::ClaudeCode && is_ask_tool(stdin) => Output {
+            stdout: rewake::pre_question(home, env_token).await,
+            stderr: None,
+        },
+        // `main` runs the rewake waiter itself (`rewake::run`), outside the hook ceiling.
+        Event::PreToolUse | Event::SubagentStart | Event::SubagentStop | Event::Rewake => {
+            Output::default()
+        }
         Event::SessionStart => session_start(harness, stdin, home, env_token).await,
         Event::PreCompact => Output {
             stdout: None,
@@ -1230,6 +1245,7 @@ async fn mail(
         | Event::PreToolUse
         | Event::SubagentStart
         | Event::SubagentStop
+        | Event::Rewake
         | Event::UserPromptSubmit
         | Event::PostToolUse
         | Event::Notification => {
@@ -1312,6 +1328,14 @@ fn ordered(picked: Vec<&Item>) -> Vec<&Item> {
         )
     });
     order.into_iter().map(|(_, i)| i).collect()
+}
+
+/// Whether a PreToolUse payload is for a question to the user (the pre-question drain).
+fn is_ask_tool(stdin: &str) -> bool {
+    let input: ToolInput = serde_json::from_str(stdin).unwrap_or_default();
+    input
+        .tool_name
+        .is_some_and(|t| rewake::ASK_TOOLS.contains(&t.as_str()))
 }
 
 fn is_work_tool(stdin: &str) -> bool {
