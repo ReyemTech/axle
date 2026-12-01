@@ -222,7 +222,7 @@ macro_rules! bump {
         concat!(
             "UPDATE delegations
                 SET last_activity_at = GREATEST(last_activity_at, $1),
-                    last_tool = COALESCE($2, last_tool),
+                    last_tool = CASE WHEN $6 THEN $2 ELSE COALESCE($2, last_tool) END,
                     status = CASE WHEN $3 THEN 'done' WHEN $6 THEN 'active'
                                   WHEN status = 'done' THEN 'done' ELSE 'active' END,
                     finished_at = CASE WHEN $3 AND (finished_at IS NULL OR finished_by = 'task')

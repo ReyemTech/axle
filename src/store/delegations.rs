@@ -171,7 +171,8 @@ pub struct DelegationDispatch<'a> {
 }
 
 /// A subagent's own hook event (`agent_id` set): bumps its delegation's activity and last
-/// tool, revives a `lost` one, and with `finish` (SubagentStop, or the PostToolUse of its
+/// tool (`start` clears a handback's: the resumed run has not handed back yet), revives a
+/// `lost` one, and with `finish` (SubagentStop, or the PostToolUse of its
 /// `SubagentHandback`) marks it `done`. A `done` delegation stays done under later activity
 /// (a tool report that lands after the stop); only `start` (SubagentStart: the agent was
 /// resumed with new work) opens it again. A subagent id no delegation of the session has yet

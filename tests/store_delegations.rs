@@ -1188,3 +1188,45 @@ store_matrix_raw!(
         );
     }
 );
+
+store_matrix!(
+    a_resumed_subagent_after_a_handback_is_open_again,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac").await;
+        let d = env.dispatch(&a, Some("c1"), "brief", None, None).await;
+        env.activity(&a, "ag-1", None, Some("Read"), false)
+            .await
+            .unwrap();
+        let done = env
+            .activity(&a, "ag-1", None, Some(HANDBACK), false)
+            .await
+            .unwrap();
+        assert_eq!(done.status, DelegationStatus::Done);
+        // Resumed with new work: open again, and it can go quiet and stall.
+        let back = env.start(&a, "ag-1").await.unwrap();
+        assert_eq!((back.id, back.status), (d.id, DelegationStatus::Active));
+        env.clock.advance(Duration::minutes(10));
+        assert_eq!(env.of_session(&a).await[0].status, DelegationStatus::Quiet);
+        let open: Vec<_> = env
+            .store
+            .open_delegations(env.clock.now())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|o| o.id)
+            .collect();
+        assert_eq!(open, vec![d.id]);
+        // A compaction now loses it; a second handback finishes it again.
+        env.store
+            .mark_delegations_lost(a.session.id, env.clock.now())
+            .await
+            .unwrap();
+        assert_eq!(env.of_session(&a).await[0].status, DelegationStatus::Lost);
+        let again = env
+            .activity(&a, "ag-1", None, Some(HANDBACK), false)
+            .await
+            .unwrap();
+        assert_eq!(again.status, DelegationStatus::Done);
+    }
+);
