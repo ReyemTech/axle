@@ -439,11 +439,14 @@ impl PostgresStore {
     ) -> StoreResult<bool> {
         // The project `local_project` would find for (host, folder), in its order: the live
         // local project, else the newest alias to a still-local project, else the newest
-        // alias of any kind (an adoption's).
+        // alias of any kind (an adoption's). A session of any token of the machine counts
+        // (a re-login's older tokens still run bridges).
+        let mut c = self.db.read().await?;
+        let family = super::hosts::machine_family(&mut c, token).await?;
         Ok(sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (
                  SELECT 1 FROM sessions s JOIN agents g ON g.id = s.agent_id
-                  WHERE s.token_id = $3
+                  WHERE s.token_id = ANY($3)
                     AND g.project_id = COALESCE(
                         (SELECT p.id FROM projects p
                           WHERE p.local_host = $1 AND p.local_folder = $2
@@ -459,8 +462,8 @@ impl PostgresStore {
         )
         .bind(host)
         .bind(folder)
-        .bind(token.as_uuid())
-        .fetch_one(&mut *self.db.read().await?)
+        .bind(family)
+        .fetch_one(&mut *c)
         .await?)
     }
 

@@ -436,11 +436,15 @@ impl SqliteStore {
     ) -> StoreResult<bool> {
         // The project `local_project` would find for (host, folder), in its order: the live
         // local project, else the newest alias to a still-local project, else the newest
-        // alias of any kind (an adoption's).
+        // alias of any kind (an adoption's). A session of any token of the machine counts
+        // (a re-login's older tokens still run bridges).
+        let mut c = self.db.read().await?;
+        let family = super::hosts::machine_family(&mut c, token).await?;
+        let fam = serde_json::to_string(&family).map_err(|e| StoreError::Corrupt(e.to_string()))?;
         Ok(sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (
                  SELECT 1 FROM sessions s JOIN agents g ON g.id = s.agent_id
-                  WHERE s.token_id = ?3
+                  WHERE s.token_id IN (SELECT value FROM json_each(?3))
                     AND g.project_id = COALESCE(
                         (SELECT p.id FROM projects p
                           WHERE p.local_host = ?1 AND p.local_folder = ?2
@@ -456,8 +460,8 @@ impl SqliteStore {
         )
         .bind(host)
         .bind(folder)
-        .bind(token.to_string())
-        .fetch_one(&mut *self.db.read().await?)
+        .bind(fam)
+        .fetch_one(&mut *c)
         .await?)
     }
 

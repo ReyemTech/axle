@@ -1389,3 +1389,206 @@ store_matrix!(chained_renames_keep_every_running_session, |store: Arc<
         }
     }
 });
+
+// The live shape of axl-d5362adf: "MacMini" is folded into the agent "MBP", which has
+// sessions of this machine (`mine`) and of the machine that was renamed (`peer`). The name
+// is that other machine's reservation, so `--reclaim` releases it; the other machine keeps
+// its agent and its old name's route.
+store_matrix!(
+    reclaim_releases_a_reservation_on_a_shared_agent,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store).await;
+        let peer = common::token(&*env.store).await;
+        let p = env.session(peer, KEY, "MacMini", "claude-code").await;
+        let (_, first) = env.hosts.rename(peer, "MBP").await.unwrap();
+        let mbp = first.agents[0].to;
+        // This machine works on the same agent "MBP".
+        let mine = common::token(&*env.store).await;
+        env.clock.advance(Duration::seconds(5));
+        let m = env.session(mine, KEY, "MBP", "claude-code").await;
+        assert_eq!(m.agent.id, mbp);
+        // The other machine's bridge (still sending the old name) is live too.
+        env.clock.advance(Duration::seconds(5));
+        let again = env
+            .call(peer, KEY, None, "MacMini", "claude-code", p.session.id)
+            .await
+            .unwrap();
+        assert_eq!(again.agent.id, mbp);
+        env.store
+            .touch_heartbeat(p.session.id, env.clock.now())
+            .await
+            .unwrap();
+
+        let (name, done, released) = env.hosts.rename_reclaiming(mine, "MacMini").await.unwrap();
+        assert_eq!(name, "MacMini");
+        assert_eq!(released.agents, vec![p.agent.id]);
+        assert_eq!(released.renamed_to, vec!["MBP".to_string()]);
+        assert_eq!(done.agents.len(), 1, "{done:?}");
+        assert_eq!(done.agents[0].from, mbp);
+        assert!(done.agents[0].shared, "{done:?}");
+        let ours = done.agents[0].to;
+        assert_ne!(ours, mbp);
+        assert_eq!(
+            env.store.get_agent(ours).await.unwrap().unwrap().host,
+            "MacMini"
+        );
+        let s = env.store.get_session(m.session.id).await.unwrap().unwrap();
+        assert_eq!(s.agent_id, ours);
+        let fresh = env.session(mine, KEY, "MacMini", "claude-code").await;
+        assert_eq!(fresh.agent.id, ours);
+        assert!(env.hosts.check("MacMini", Some(mine)).await.is_ok());
+
+        // The other machine keeps its agent, its sessions and its old name's route.
+        let theirs = env.store.get_agent(mbp).await.unwrap().unwrap();
+        assert_eq!(theirs.host, "MBP");
+        assert_eq!(theirs.id, mbp);
+        assert_eq!(
+            env.store.get_agent(p.agent.id).await.unwrap().unwrap().id,
+            mbp
+        );
+        let s = env.store.get_session(p.session.id).await.unwrap().unwrap();
+        assert_eq!(s.agent_id, mbp);
+        let stale = env
+            .call(peer, KEY, None, "MacMini", "claude-code", p.session.id)
+            .await
+            .expect("the other machine's running bridge keeps working");
+        assert_eq!(stale.agent.id, mbp);
+        let restarted = env.session(peer, KEY, "MBP", "claude-code").await;
+        assert_eq!(restarted.agent.id, mbp);
+    }
+);
+
+// As above, with this machine's sessions on the shared agent under a token it has since
+// replaced (a re-login): the whole token family is this machine.
+store_matrix!(reclaim_on_a_shared_agent_after_a_relogin, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store).await;
+    let peer = common::token(&*env.store).await;
+    let p = env.session(peer, KEY, "MacMini", "claude-code").await;
+    let (_, first) = env.hosts.rename(peer, "MBP").await.unwrap();
+    let mbp = first.agents[0].to;
+    let old = common::token(&*env.store).await;
+    env.clock.advance(Duration::seconds(5));
+    let m = env.session(old, KEY, "MBP", "claude-code").await;
+    assert_eq!(m.agent.id, mbp);
+    let new = common::token(&*env.store).await;
+    env.store
+        .replace_token(old, &format!("test-hash-{new}"))
+        .await
+        .unwrap();
+    env.clock.advance(Duration::seconds(5));
+    env.call(peer, KEY, None, "MacMini", "claude-code", p.session.id)
+        .await
+        .unwrap();
+    env.store
+        .touch_heartbeat(p.session.id, env.clock.now())
+        .await
+        .unwrap();
+
+    let (_, done, released) = env.hosts.rename_reclaiming(new, "MacMini").await.unwrap();
+    assert_eq!(released.agents, vec![p.agent.id]);
+    assert_eq!(done.agents.len(), 1, "{done:?}");
+    assert!(done.agents[0].shared);
+    let s = env.store.get_session(m.session.id).await.unwrap().unwrap();
+    assert_eq!(s.agent_id, done.agents[0].to);
+    assert_eq!(env.store.get_agent(mbp).await.unwrap().unwrap().host, "MBP");
+    assert!(env.hosts.check("MacMini", Some(old)).await.is_ok());
+});
+
+// A name only this machine renamed away from stays its own: a reclaim releases nothing for
+// it, it is no clash for this machine, and renaming back revives the original agent.
+store_matrix!(
+    reclaim_keeps_this_machines_own_renamed_away_name,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store).await;
+        let old = common::token(&*env.store).await;
+        let a = env.session(old, KEY, "MacMini", "claude-code").await;
+        let new = common::token(&*env.store).await;
+        env.store
+            .replace_token(old, &format!("test-hash-{new}"))
+            .await
+            .unwrap();
+        env.hosts.rename(new, "MBP").await.unwrap();
+        // Another machine still cannot take it.
+        let other = common::token(&*env.store).await;
+        assert!(matches!(
+            env.hosts.check("MacMini", Some(other)).await,
+            Err(HostError::Taken(_))
+        ));
+        let own = env
+            .store
+            .release_host(new, "MacMini", env.clock.now())
+            .await
+            .unwrap();
+        assert!(own.agents.is_empty(), "{own:?}");
+        assert!(env.hosts.check("MacMini", Some(new)).await.is_ok());
+        let (_, back, released) = env.hosts.rename_reclaiming(new, "MacMini").await.unwrap();
+        assert!(released.agents.is_empty(), "{released:?}");
+        assert_eq!(back.agents.len(), 1);
+        assert_eq!(back.agents[0].to, a.agent.id, "the original row came back");
+        let again = env.session(new, KEY, "MacMini", "claude-code").await;
+        assert_eq!(again.agent.id, a.agent.id);
+    }
+);
+
+// A local route registered under a token the machine has since replaced is still the
+// machine's route (axl-30e14dae).
+store_matrix!(local_route_is_mine_across_a_relogin, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store).await;
+    let old = common::token(&*env.store).await;
+    env.session_in(old, "local/Mac/web", Some(FOLDER), "Mac", "claude-code")
+        .await;
+    let new = common::token(&*env.store).await;
+    env.store
+        .replace_token(old, &format!("test-hash-{new}"))
+        .await
+        .unwrap();
+    assert!(
+        env.store
+            .local_route_is_mine("Mac", FOLDER, old)
+            .await
+            .unwrap()
+    );
+    assert!(
+        env.store
+            .local_route_is_mine("Mac", FOLDER, new)
+            .await
+            .unwrap()
+    );
+    let other = common::token(&*env.store).await;
+    assert!(
+        !env.store
+            .local_route_is_mine("Mac", FOLDER, other)
+            .await
+            .unwrap()
+    );
+});
+
+// The other way to reach the same shape: this machine was renamed into the agent of a
+// machine that had gone quiet (its name was free), and then wants its old name back.
+store_matrix!(
+    reclaim_after_renaming_into_an_idle_machines_agent,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store).await;
+        let idle = common::token(&*env.store).await;
+        env.session(idle, KEY, "MBP", "claude-code").await;
+        env.clock.advance(HOST_RECENT + Duration::days(1));
+        let mine = common::token(&*env.store).await;
+        env.session(mine, KEY, "MacMini", "claude-code").await;
+        env.hosts.rename(mine, "MBP").await.unwrap();
+        let Err(HostError::Taken(why)) = env.hosts.rename(mine, "MacMini").await else {
+            panic!("the other machine's sessions on the agent hold the name");
+        };
+        assert!(why.contains("--reclaim"), "{why}");
+        let (name, done, released) = env.hosts.rename_reclaiming(mine, "MacMini").await.unwrap();
+        assert_eq!(name, "MacMini");
+        assert_eq!(released.renamed_to, vec!["MBP".to_string()]);
+        assert_eq!(done.agents.len(), 1, "{done:?}");
+        let fresh = env.session(mine, KEY, "MacMini", "claude-code").await;
+        assert_eq!(fresh.agent.id, done.agents[0].to);
+        assert!(env.hosts.check("MacMini", Some(mine)).await.is_ok());
+    }
+);
