@@ -280,3 +280,33 @@ fn install_statusline_dry_run_writes_nothing() {
             .exists()
     );
 }
+
+#[test]
+fn reinstall_records_a_statusline_changed_since() {
+    let home = Home::new();
+    std::fs::create_dir_all(home.settings().parent().unwrap()).unwrap();
+    std::fs::write(
+        home.settings(),
+        r#"{"statusLine": {"type": "command", "command": "first"}}"#,
+    )
+    .unwrap();
+    install(&home);
+    // The user puts in another statusline by hand, then installs the reader again.
+    std::fs::write(
+        home.settings(),
+        r#"{"statusLine": {"type": "command", "command": "second"}}"#,
+    )
+    .unwrap();
+    let said = install(&home);
+    assert!(said.contains("Statusline reader: installed"), "{said}");
+    let manifest = Manifest::load(&axle::client::AxlDir::new(home.path())).unwrap();
+    // The wrapper runs, and uninstall restores, the line it just replaced.
+    assert_eq!(
+        axle::statusline::original_command(&manifest).as_deref(),
+        Some("second")
+    );
+    uninstall(&home);
+    let v: Value =
+        serde_json::from_str(&std::fs::read_to_string(home.settings()).unwrap()).unwrap();
+    assert_eq!(v["statusLine"]["command"], "second");
+}

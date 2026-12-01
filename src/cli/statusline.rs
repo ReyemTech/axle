@@ -63,13 +63,13 @@ pub fn install_statusline(
         std::fs::create_dir_all(parent)?;
     }
     // Record before writing: a crash between the two leaves a record of the user's line,
-    // never a rewritten line with no record. A first record is kept.
-    if manifest.statusline.is_none() {
-        manifest.statusline = Some(StatuslineEntry {
-            file: settings.clone(),
-            original,
-        });
-    }
+    // never a rewritten line with no record. `plan_install` only gets here when the line is
+    // not the reader's, so it is the user's current one (changed by hand since an earlier
+    // install, too): the wrapper runs it and uninstall restores it.
+    manifest.statusline = Some(StatuslineEntry {
+        file: settings.clone(),
+        original,
+    });
     manifest.save(&dir)?;
     apply(&plan, now)?;
     let _ = writeln!(out, "Statusline reader: installed ({})", settings.display());
