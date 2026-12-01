@@ -7,8 +7,8 @@ use time::OffsetDateTime;
 use crate::domain::{DelegationId, SessionId, TaskId};
 use crate::store::{
     DEFAULT_SUBAGENT_TYPE, Delegation, DelegationActivity, DelegationDispatch, DelegationLaunch,
-    DelegationQuery, SessionTool, StallDismissal, StallKind, StoreError, StoreResult, TaskHint,
-    delegation_status,
+    DelegationQuery, HANDBACK_TOOL, SessionTool, StallDismissal, StallKind, StoreError,
+    StoreResult, TaskHint, delegation_finished_at, delegation_status, handed_back,
 };
 
 use super::SqliteStore;
@@ -31,6 +31,13 @@ fn delegation_from(r: &SqliteRow, now: OffsetDateTime) -> StoreResult<Delegation
     let last: String = r.try_get("last_activity_at")?;
     let finished: Option<String> = r.try_get("finished_at")?;
     let last_activity_at = ts::dec(&last)?;
+    let last_tool: Option<String> = r.try_get("last_tool")?;
+    let status = delegation_status(
+        parse_text(&status)?,
+        last_tool.as_deref(),
+        last_activity_at,
+        now,
+    );
     Ok(Delegation {
         id: uuid_of(&id)?,
         session_id: uuid_of(&session)?,
@@ -45,11 +52,15 @@ fn delegation_from(r: &SqliteRow, now: OffsetDateTime) -> StoreResult<Delegation
         subagent_type: r.try_get("subagent_type")?,
         isolation: r.try_get("isolation")?,
         output_path: r.try_get("output_path")?,
-        status: delegation_status(parse_text(&status)?, last_activity_at, now),
+        status,
         created_at: ts::dec(&created)?,
         last_activity_at,
-        last_tool: r.try_get("last_tool")?,
-        finished_at: finished.as_deref().map(ts::dec).transpose()?,
+        last_tool,
+        finished_at: delegation_finished_at(
+            status,
+            finished.as_deref().map(ts::dec).transpose()?,
+            last_activity_at,
+        ),
     })
 }
 
@@ -319,6 +330,9 @@ impl SqliteStore {
         &self,
         a: &DelegationActivity<'_>,
     ) -> StoreResult<Option<Delegation>> {
+        // The handback is the subagent's last call: recording it finishes the delegation,
+        // whether or not its stop arrives.
+        let finish = a.finish || handed_back(a.tool);
         // The common case, one statement: the subagent's delegation is already known. A done
         // one only records the activity, unless this is a SubagentStart (a resume).
         let now = ts::enc(a.now);
@@ -327,7 +341,7 @@ impl SqliteStore {
         let row = sqlx::query(known)
             .bind(&now)
             .bind(a.tool)
-            .bind(a.finish)
+            .bind(finish)
             .bind(a.harness_agent_id)
             .bind(a.session.to_string())
             .bind(a.start)
@@ -345,7 +359,7 @@ impl SqliteStore {
         let row = sqlx::query(known)
             .bind(&now)
             .bind(a.tool)
-            .bind(a.finish)
+            .bind(finish)
             .bind(a.harness_agent_id)
             .bind(a.session.to_string())
             .bind(a.start)
@@ -366,7 +380,7 @@ impl SqliteStore {
         let attached = sqlx::query(attach)
             .bind(&now)
             .bind(a.tool)
-            .bind(a.finish)
+            .bind(finish)
             .bind(a.harness_agent_id)
             .bind(a.session.to_string())
             .bind(a.start)
@@ -383,7 +397,7 @@ impl SqliteStore {
                 let row = sqlx::query(known)
                     .bind(&now)
                     .bind(a.tool)
-                    .bind(a.finish)
+                    .bind(finish)
                     .bind(a.harness_agent_id)
                     .bind(a.session.to_string())
                     .bind(a.start)
@@ -405,6 +419,17 @@ impl SqliteStore {
         _now: OffsetDateTime,
     ) -> StoreResult<u64> {
         let mut tx = self.db.write().await?;
+        // A subagent that handed its report back finished; it did not die with the context.
+        sqlx::query(
+            "UPDATE delegations
+                SET status = 'done', finished_at = COALESCE(finished_at, last_activity_at),
+                    finished_by = 'subagent'
+              WHERE session_id = ?1 AND status IN ('active', 'lost') AND last_tool = ?2",
+        )
+        .bind(session.to_string())
+        .bind(HANDBACK_TOOL)
+        .execute(&mut *tx)
+        .await?;
         let done = sqlx::query(
             "UPDATE delegations SET status = 'lost' WHERE session_id = ? AND status = 'active'",
         )
@@ -512,7 +537,9 @@ impl SqliteStore {
         let rows = sqlx::query(concat!(
             "SELECT ",
             cols!(),
-            " FROM delegations WHERE status = 'active' ORDER BY created_at, id"
+            " FROM delegations WHERE status = 'active'
+              AND COALESCE(last_tool, '') <> 'SubagentHandback'
+              ORDER BY created_at, id"
         ))
         .fetch_all(&mut *self.db.read().await?)
         .await?;
@@ -526,7 +553,9 @@ impl SqliteStore {
     ) -> StoreResult<Option<Delegation>> {
         let mut tx = self.db.write().await?;
         let row = sqlx::query(concat!(
-            "UPDATE delegations SET status = 'lost' WHERE id = ? AND status = 'active' RETURNING ",
+            "UPDATE delegations SET status = 'lost'
+              WHERE id = ? AND status = 'active'
+                AND COALESCE(last_tool, '') <> 'SubagentHandback' RETURNING ",
             cols!()
         ))
         .bind(id.to_string())

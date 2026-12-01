@@ -20,7 +20,9 @@ use crate::domain::{
 use crate::service::messages::{MessageError, MessageService, NewMessage};
 use crate::service::settings::AllEffective;
 use crate::service::tasks::{TaskError, TaskService};
-use crate::store::{Delegation, StallKind, Store, StoreError, StoreResult, TaskFilter};
+use crate::store::{
+    Delegation, DelegationStatus, StallKind, Store, StoreError, StoreResult, TaskFilter,
+};
 
 /// One stalled delegation or task.
 #[derive(Debug, Clone)]
@@ -73,6 +75,11 @@ pub async fn stalls(
     };
 
     for d in open {
+        // A subagent that handed its report back is done, not stalled, even when its stop
+        // never arrived (`open_delegations` leaves it out already).
+        if d.status == DelegationStatus::Done {
+            continue;
+        }
         let task = match d.task_id {
             Some(t) => match tasks.get(&t) {
                 Some(found) => found.clone(),

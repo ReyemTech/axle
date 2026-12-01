@@ -57,18 +57,47 @@ impl fmt::Display for DelegationStatus {
     }
 }
 
-/// The status a delegation reads as at `now`: a stored `active` one is `quiet` once its
-/// last activity is `QUIET_AFTER` or more ago.
+/// The tool a Claude Code subagent ends its run with, handing its report back. A delegation
+/// whose last recorded tool is this one is `done`, finished when it was recorded, even when
+/// its SubagentStop (or the handback's PostToolUse) never reached Axle.
+pub const HANDBACK_TOOL: &str = "SubagentHandback";
+
+/// Whether `last_tool` says the subagent handed its report back.
+pub fn handed_back(last_tool: Option<&str>) -> bool {
+    last_tool == Some(HANDBACK_TOOL)
+}
+
+/// The status a delegation reads as at `now`: one whose last tool is the handback is
+/// `done`; a stored `active` one is `quiet` once its last activity is `QUIET_AFTER` or more
+/// ago.
 pub fn delegation_status(
     stored: DelegationStatus,
+    last_tool: Option<&str>,
     last_activity_at: OffsetDateTime,
     now: OffsetDateTime,
 ) -> DelegationStatus {
     match stored {
+        DelegationStatus::Active | DelegationStatus::Lost if handed_back(last_tool) => {
+            DelegationStatus::Done
+        }
         DelegationStatus::Active if now - last_activity_at >= QUIET_AFTER => {
             DelegationStatus::Quiet
         }
         s => s,
+    }
+}
+
+/// When a delegation read as `status` finished: the stored time, else (a row the handback
+/// closed at read time) its last activity, the handback itself.
+pub fn delegation_finished_at(
+    status: DelegationStatus,
+    stored: Option<OffsetDateTime>,
+    last_activity_at: OffsetDateTime,
+) -> Option<OffsetDateTime> {
+    match (stored, status) {
+        (Some(at), _) => Some(at),
+        (None, DelegationStatus::Done) => Some(last_activity_at),
+        (None, _) => None,
     }
 }
 

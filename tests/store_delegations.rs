@@ -1061,3 +1061,130 @@ store_matrix!(
         assert_eq!((done.id, done.status), (second.id, DelegationStatus::Done));
     }
 );
+
+/// The `SubagentHandback` tool's name, as a subagent's hook reports it.
+const HANDBACK: &str = "SubagentHandback";
+
+store_matrix!(a_handback_as_the_last_tool_is_done, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session("mac").await;
+    let d = env.dispatch(&a, Some("c1"), "brief", None, None).await;
+    env.activity(&a, "ag-1", None, Some("Read"), false)
+        .await
+        .unwrap();
+    env.clock.advance(Duration::minutes(1));
+    let handed_back = env.clock.now();
+    // Its PreToolUse: no stop and no PostToolUse follow (a compaction dropped them).
+    let row = env
+        .activity(&a, "ag-1", None, Some(HANDBACK), false)
+        .await
+        .unwrap();
+    assert_eq!((row.id, row.status), (d.id, DelegationStatus::Done));
+    assert_eq!(row.finished_at, Some(handed_back));
+    // Not quiet later, not lost after a compaction, not a stall.
+    env.clock.advance(Duration::hours(1));
+    assert_eq!(env.of_session(&a).await[0].status, DelegationStatus::Done);
+    assert_eq!(
+        env.store
+            .mark_delegations_lost(a.session.id, env.clock.now())
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(env.of_session(&a).await[0].status, DelegationStatus::Done);
+    assert!(
+        env.store
+            .open_delegations(env.clock.now())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+});
+
+store_matrix_raw!(
+    rows_left_open_after_a_handback_read_done_and_the_migration_settles_them,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let env = Env::new(store);
+        let a = env.session("mac").await;
+        let active = env.dispatch(&a, Some("c1"), "brief", None, None).await;
+        env.activity(&a, "ag-1", None, Some("Read"), false)
+            .await
+            .unwrap();
+        let lost = env.dispatch(&a, Some("c2"), "brief", None, None).await;
+        env.activity(&a, "ag-2", None, Some("Read"), false)
+            .await
+            .unwrap();
+        let running = env.dispatch(&a, Some("c3"), "brief", None, None).await;
+        env.activity(&a, "ag-3", None, Some("Read"), false)
+            .await
+            .unwrap();
+        let at = env.clock.now();
+        // Rows recorded before the rule: the handback was their last tool, the stop never
+        // came, and one was then marked lost.
+        for (id, status) in [(active.id, "active"), (lost.id, "lost")] {
+            raw.execute(&format!(
+                "UPDATE delegations SET last_tool = '{HANDBACK}', status = '{status}' \
+                 WHERE id = '{id}'"
+            ))
+            .await;
+        }
+        env.clock.advance(Duration::hours(1));
+        let rows = env.of_session(&a).await;
+        let find = |id| rows.iter().find(|d| d.id == id).unwrap().clone();
+        for id in [active.id, lost.id] {
+            let d = find(id);
+            assert_eq!(d.status, DelegationStatus::Done, "{id}");
+            assert_eq!(d.finished_at, Some(at), "{id}");
+        }
+        assert_eq!(find(running.id).status, DelegationStatus::Quiet);
+        let open: Vec<_> = env
+            .store
+            .open_delegations(env.clock.now())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        assert_eq!(open, vec![running.id], "only the running one can stall");
+        // Releasing one leaves it done.
+        assert!(
+            env.store
+                .release_delegation(active.id, env.clock.now())
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // The one-time migration stores them done.
+        let sql = match &raw {
+            common::RawDb::Sqlite(_) => {
+                include_str!("../migrations/sqlite/202612011834_handback_done.sql")
+            }
+            #[cfg(feature = "pg-tests")]
+            common::RawDb::Postgres(_) => {
+                include_str!("../migrations/postgres/202612011834_handback_done.sql")
+            }
+        };
+        raw.execute(sql).await;
+        assert_eq!(
+            raw.count(&format!(
+                "SELECT COUNT(*) FROM delegations WHERE status = 'done' \
+                 AND finished_by = 'subagent' AND finished_at IS NOT NULL \
+                 AND id IN ('{}', '{}')",
+                active.id, lost.id
+            ))
+            .await,
+            2
+        );
+        assert_eq!(
+            raw.count(&format!(
+                "SELECT COUNT(*) FROM delegations WHERE status = 'active' AND id = '{}'",
+                running.id
+            ))
+            .await,
+            1
+        );
+    }
+);
