@@ -19,6 +19,7 @@ mod autonomy;
 mod delegations;
 mod delivery;
 mod github;
+mod handoffs;
 mod hosts;
 mod links;
 mod messages;
@@ -37,6 +38,7 @@ pub use autonomy::*;
 pub use delegations::*;
 pub use delivery::*;
 pub use github::*;
+pub use handoffs::*;
 pub use hosts::*;
 pub use links::*;
 pub use messages::*;
@@ -1149,6 +1151,59 @@ pub trait Store: Send + Sync {
         &self,
         sessions: &[SessionId],
     ) -> StoreResult<Vec<(SessionId, Billing)>>;
+
+    // ---- session handoff (`store::handoffs`) ----
+
+    /// Requests a handoff (state `requested`). `None` when the session already holds a live
+    /// one (the `session_handoffs_live` index).
+    async fn create_handoff(&self, h: &NewHandoff) -> StoreResult<Option<Handoff>>;
+    /// The session's live handoff, if any.
+    async fn live_handoff(&self, session: SessionId) -> StoreResult<Option<Handoff>>;
+    async fn get_handoff(&self, id: crate::domain::HandoffId) -> StoreResult<Option<Handoff>>;
+    /// Moves the handoff to `c.to` when its state is one of `from` and the move is a legal
+    /// edge (`handoff_edge_ok`); one guarded UPDATE. `None` when it was not.
+    async fn transition_handoff(
+        &self,
+        id: crate::domain::HandoffId,
+        from: &[crate::domain::HandoffState],
+        c: &HandoffChange<'_>,
+    ) -> StoreResult<Option<Handoff>>;
+    /// Handoffs matching `q`, newest first.
+    async fn list_handoffs(&self, q: &HandoffQuery) -> StoreResult<Vec<Handoff>>;
+    /// For the ticker: `composing` handoffs asked before `composing_before`, and
+    /// `resetting` ones reset before `resetting_before`, oldest first.
+    async fn due_handoffs(
+        &self,
+        composing_before: OffsetDateTime,
+        resetting_before: OffsetDateTime,
+    ) -> StoreResult<Vec<Handoff>>;
+    /// Upserts the session's runtime row; `None` fields keep their value, and a context
+    /// reading older than the stored one is ignored.
+    async fn record_runtime(&self, r: &RuntimeReport<'_>) -> StoreResult<()>;
+    /// The runtime rows of these sessions (those that have one).
+    async fn session_runtime(&self, sessions: &[SessionId]) -> StoreResult<Vec<SessionRuntime>>;
+    /// The handoff a newly seen session continues (`RekeyMatch`).
+    async fn rekey_match(&self, m: &RekeyMatch<'_>) -> StoreResult<Option<Handoff>>;
+    /// Moves `from`'s work to `to` in one transaction (spec "Session re-keying"): held tasks
+    /// (lease untouched), pinned workspaces, open delegations, pending wakes, unacked
+    /// session mail and the wake reservation, with one `handed_off` event per held task
+    /// (also when `from == to`, which moves nothing). `None` when the two sessions belong to
+    /// different agents, or either is unknown.
+    async fn rekey_session(
+        &self,
+        from: SessionId,
+        to: SessionId,
+        handoff: crate::domain::HandoffId,
+        trigger: crate::domain::HandoffTrigger,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<RekeyOutcome>>;
+    /// `saved | resetting | awaiting_clear → consumed`, received by `to`; at most once.
+    async fn consume_handoff(
+        &self,
+        id: crate::domain::HandoffId,
+        to: SessionId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<Handoff>>;
 
     // ---- archive (`axl move`, see `store::archive`) ----
 

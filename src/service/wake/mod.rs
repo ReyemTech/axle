@@ -1742,6 +1742,10 @@ fn reason(trigger: WakeTrigger) -> &'static str {
             "autonomy is on and you finished your last task, so the next open task was routed \
              to you"
         }
+        WakeTrigger::HandoffCompose => {
+            "Axle needs a session handoff from you before this session is reset"
+        }
+        WakeTrigger::HandoffContinue => "you are continuing from a session handoff",
     }
 }
 
@@ -1776,6 +1780,9 @@ pub fn steer_ok(trigger: WakeTrigger, owns_task: bool) -> bool {
         | WakeTrigger::AutonomyResume
         | WakeTrigger::AutonomyPickup
         | WakeTrigger::AutonomyChain => false,
+        // Session handoff: a compose request mid-turn would cut into running work, and a
+        // continue prompt only goes to a fresh session.
+        WakeTrigger::HandoffCompose | WakeTrigger::HandoffContinue => false,
     }
 }
 
@@ -1937,6 +1944,8 @@ mod tests {
             WakeTrigger::AutonomyResume,
             WakeTrigger::AutonomyPickup,
             WakeTrigger::AutonomyChain,
+            WakeTrigger::HandoffCompose,
+            WakeTrigger::HandoffContinue,
         ] {
             assert!(wake_text(t, None).ends_with('.'));
         }
@@ -1982,5 +1991,15 @@ mod tests {
         assert!(new_job(WakeTrigger::AutonomyPickup));
         assert!(new_job(WakeTrigger::AutonomyChain));
         assert!(ignored_for_routing(TaskEventKind::AutonomyNudged));
+    }
+
+    #[test]
+    fn handoff_triggers_never_steer() {
+        for t in [WakeTrigger::HandoffCompose, WakeTrigger::HandoffContinue] {
+            assert!(!steer_ok(t, true));
+            assert!(!steer_ok(t, false));
+            assert!(!human_trigger(t));
+            assert!(!new_job(t));
+        }
     }
 }

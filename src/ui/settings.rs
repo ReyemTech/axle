@@ -213,6 +213,10 @@ fn label_of(value: &str) -> String {
         "pickup" => "Resume and pick up".into(),
         "chain" => "Resume, pick up and chain".into(),
         "P1" | "P2" | "P3" | "USD" => value.into(),
+        // handoff.driver
+        "herdr" => "herdr".into(),
+        "tmux" => "tmux (unverified)".into(),
+        "none" => "Nothing: I type /clear".into(),
         v => {
             let mut c = v.chars();
             c.next()
@@ -288,6 +292,7 @@ fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
             ("work.stall_minutes" | "work.autonomy_idle_minutes", Some(n)) => {
                 format!("{n} minutes")
             }
+            ("handoff.context_percent", Some(n)) => format!("{n}% context"),
             ("work.autonomy_max_nudges", Some(n)) => {
                 format!("{n} nudge{}", if n == 1 { "" } else { "s" })
             }

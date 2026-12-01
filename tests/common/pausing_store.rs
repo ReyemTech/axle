@@ -1324,4 +1324,86 @@ impl Store for PausingStore {
         self.before("hook_for_project").await;
         self.inner.hook_for_project(project).await
     }
+
+    // ---- session handoff ----
+
+    async fn create_handoff(&self, h: &NewHandoff) -> StoreResult<Option<Handoff>> {
+        self.before("create_handoff").await;
+        self.inner.create_handoff(h).await
+    }
+
+    async fn live_handoff(&self, session: SessionId) -> StoreResult<Option<Handoff>> {
+        self.before("live_handoff").await;
+        self.inner.live_handoff(session).await
+    }
+
+    async fn get_handoff(&self, id: HandoffId) -> StoreResult<Option<Handoff>> {
+        self.before("get_handoff").await;
+        self.inner.get_handoff(id).await
+    }
+
+    async fn transition_handoff(
+        &self,
+        id: HandoffId,
+        from: &[HandoffState],
+        c: &HandoffChange<'_>,
+    ) -> StoreResult<Option<Handoff>> {
+        self.before("transition_handoff").await;
+        self.inner.transition_handoff(id, from, c).await
+    }
+
+    async fn list_handoffs(&self, q: &HandoffQuery) -> StoreResult<Vec<Handoff>> {
+        self.before("list_handoffs").await;
+        self.inner.list_handoffs(q).await
+    }
+
+    async fn due_handoffs(
+        &self,
+        composing_before: OffsetDateTime,
+        resetting_before: OffsetDateTime,
+    ) -> StoreResult<Vec<Handoff>> {
+        self.before("due_handoffs").await;
+        self.inner
+            .due_handoffs(composing_before, resetting_before)
+            .await
+    }
+
+    async fn record_runtime(&self, r: &RuntimeReport<'_>) -> StoreResult<()> {
+        self.before("record_runtime").await;
+        self.inner.record_runtime(r).await
+    }
+
+    async fn session_runtime(&self, sessions: &[SessionId]) -> StoreResult<Vec<SessionRuntime>> {
+        self.before("session_runtime").await;
+        self.inner.session_runtime(sessions).await
+    }
+
+    async fn rekey_match(&self, m: &RekeyMatch<'_>) -> StoreResult<Option<Handoff>> {
+        self.before("rekey_match").await;
+        self.inner.rekey_match(m).await
+    }
+
+    async fn rekey_session(
+        &self,
+        from: SessionId,
+        to: SessionId,
+        handoff: HandoffId,
+        trigger: HandoffTrigger,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<RekeyOutcome>> {
+        self.before("rekey_session").await;
+        self.inner
+            .rekey_session(from, to, handoff, trigger, now)
+            .await
+    }
+
+    async fn consume_handoff(
+        &self,
+        id: HandoffId,
+        to: SessionId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<Handoff>> {
+        self.before("consume_handoff").await;
+        self.inner.consume_handoff(id, to, now).await
+    }
 }

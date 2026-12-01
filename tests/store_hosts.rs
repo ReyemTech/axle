@@ -1043,6 +1043,79 @@ store_matrix!(
     }
 );
 
+impl Env {
+    /// A requested session handoff of `by`'s session; its id.
+    async fn handoff(&self, by: &Resolved) -> axle::domain::HandoffId {
+        self.store
+            .create_handoff(&axle::store::NewHandoff {
+                session: by.session.id,
+                agent: by.agent.id,
+                project: by.project.as_ref().unwrap().id,
+                trigger: axle::domain::HandoffTrigger::Human,
+                by: axle::domain::HandoffBy::Human,
+                task: None,
+                context_percent: None,
+                now: self.clock.now(),
+            })
+            .await
+            .unwrap()
+            .unwrap()
+            .id
+    }
+
+    async fn handoffs_of(&self, agent: axle::domain::AgentId) -> Vec<axle::domain::HandoffId> {
+        self.store
+            .list_handoffs(&axle::store::HandoffQuery {
+                agent: Some(agent),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|h| h.id)
+            .collect()
+    }
+
+    async fn handoff_agent(&self, id: axle::domain::HandoffId) -> axle::domain::AgentId {
+        self.store.get_handoff(id).await.unwrap().unwrap().agent_id
+    }
+}
+
+store_matrix!(
+    handoffs_follow_the_rename,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store).await;
+        // A fold: every handoff of the agent moves, and reads by the old id still find it.
+        let mine = common::token(&*env.store).await;
+        let a = env.session(mine, KEY, "Mac", "claude-code").await;
+        let h1 = env.handoff(&a).await;
+        let (_, done) = env.hosts.rename(mine, "MacMini").await.unwrap();
+        let to = done.agents[0].to;
+        assert_eq!(env.handoff_agent(h1).await, to);
+        assert_eq!(env.handoffs_of(to).await, vec![h1]);
+        assert_eq!(env.handoffs_of(a.agent.id).await, vec![h1]);
+
+        // A split: only the moved sessions' handoffs move.
+        let first = common::token(&*env.store).await;
+        let second = common::token(&*env.store).await;
+        let x = env.session(first, KEY, "Mac", "codex").await;
+        env.clock.advance(Duration::seconds(5));
+        let y = env.session(second, KEY, "Mac", "codex").await;
+        let hx = env.handoff(&x).await;
+        let hy = env.handoff(&y).await;
+        env.clock.advance(Duration::seconds(5));
+        env.store
+            .touch_heartbeat(x.session.id, env.clock.now())
+            .await
+            .unwrap();
+        let (_, split) = env.hosts.rename(second, "build-02").await.unwrap();
+        assert!(split.agents[0].shared);
+        assert_eq!(env.handoff_agent(hy).await, split.agents[0].to);
+        assert_eq!(env.handoff_agent(hx).await, x.agent.id);
+        assert_eq!(env.handoffs_of(split.agents[0].to).await, vec![hy]);
+    }
+);
+
 // ------------------------------------------------- chained renames, table-driven
 
 const WEB_FOLDER: &str = "1111111111111111";
