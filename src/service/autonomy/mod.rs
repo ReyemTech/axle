@@ -329,7 +329,10 @@ impl AutonomyService {
             let Some(session) = self.store.get_session(owner).await? else {
                 continue;
             };
-            if session.turn_state != TurnState::Idle {
+            // Mid-turn, or reserved for a wake it has not started yet (a peer's post, say):
+            // neither nudged nor stopped until that wake is answered.
+            if session.turn_state != TurnState::Idle || session.wake_until.is_some_and(|u| u > now)
+            {
                 continue;
             }
             let pr = self.store.task_pr(task.id).await?;

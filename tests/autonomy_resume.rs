@@ -392,6 +392,14 @@ impl Env {
             .unwrap();
     }
 
+    /// Advances the clock to `minutes` after T0.
+    async fn to_minute(&self, minutes: i64) {
+        let target = T0 + Duration::minutes(minutes);
+        if target > self.now() {
+            self.clock.advance(target - self.now());
+        }
+    }
+
     /// Advances to `minutes` after T0, keeps `s` alive, and runs one pass.
     async fn at(&self, minutes: i64, s: &Resolved) -> TickReport {
         let target = T0 + Duration::minutes(minutes);
@@ -1154,3 +1162,38 @@ store_matrix!(one_pass_respects_the_machine_limit, |store: Arc<
     assert_eq!(report.nudged, 1);
     assert_eq!(env.nudges(task_a.id).await + env.nudges(task_b.id).await, 1);
 });
+
+store_matrix!(
+    reserved_owner_is_not_stopped,
+    |store: Arc<dyn Store>| async move {
+        // Just before the stop is due, another wake (a peer's post) reserved the owner: it has
+        // not started that turn yet, and the task must not be blocked under it.
+        let env = Env::new(store);
+        let (s, task) = env.holding("resume").await;
+        env.at(0, &s).await;
+        env.turn(&s).await;
+        env.at(16, &s).await;
+        env.turn(&s).await;
+        env.at(46, &s).await;
+        env.turn(&s).await;
+        env.to_minute(106).await;
+        env.alive(&s).await;
+        assert!(
+            env.store
+                .reserve_session(&axle::store::Reservation {
+                    session: s.session.id,
+                    task: None,
+                    now: env.now(),
+                    until: env.now() + Duration::minutes(2),
+                    live_since: env.now() - Duration::seconds(90),
+                    idle_before: env.now() - Duration::seconds(5),
+                    new_job: false,
+                })
+                .await
+                .unwrap()
+        );
+        let stop = env.autonomy.tick().await.unwrap();
+        assert_eq!(stop.blocked, 0);
+        assert_eq!(env.get(task.id).await.status, TaskStatus::Claimed);
+    }
+);
