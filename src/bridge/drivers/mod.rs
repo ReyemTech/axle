@@ -156,10 +156,20 @@ pub fn detect(
     harness_pid: u32,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Option<Box<dyn Driver>> {
+    locate(home, harness_pid, Locator::from_env(env))
+}
+
+/// The driver for this harness: the hook's `pane.json`, else `fallback` (the pane the
+/// process's environment named, read once at startup).
+pub fn locate(
+    home: Option<&Path>,
+    harness_pid: u32,
+    fallback: Option<Locator>,
+) -> Option<Box<dyn Driver>> {
     let from_file = home.and_then(|h| {
         crate::bridge::session_file::read_json::<Locator>(&pane_path(h, harness_pid))
     });
-    let locator = from_file.or_else(|| Locator::from_env(env))?;
+    let locator = from_file.or(fallback)?;
     Some(locator.driver(home, harness_pid))
 }
 

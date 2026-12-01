@@ -1794,9 +1794,9 @@ exit 2
 const PANE_SESSION: &str = "11111111-2222-4333-8444-555555555555";
 
 /// A fake `/v1`: register and heartbeat (recorded) answer 200, the event stream sends one
-/// `ResetRequested` for whichever session opens it (asking for `expect`), and
+/// `ResetRequested` (after `after`) for whichever session opens it (asking for `expect`), and
 /// `/v1/handoff/reset` reports are recorded.
-async fn reset_server(seen: Seen, expect: String, still_wanted: bool) -> String {
+async fn reset_server(seen: Seen, expect: String, still_wanted: bool, after: Duration) -> String {
     use axum::extract::Query;
     use axum::http::{HeaderMap, StatusCode};
     use axum::response::sse::{Event as Sse, KeepAlive};
@@ -1854,6 +1854,7 @@ async fn reset_server(seen: Seen, expect: String, still_wanted: bool) -> String 
                             "id": "reset-1",
                         });
                         let first = futures_util::stream::once(async move {
+                            tokio::time::sleep(after).await;
                             Ok::<_, std::convert::Infallible>(
                                 Sse::default()
                                     .event("ResetRequested")
@@ -1882,7 +1883,7 @@ async fn reset_round(
     still_wanted: bool,
 ) -> (Vec<(&'static str, String, Value)>, String) {
     let seen: Seen = Arc::default();
-    let server = reset_server(seen.clone(), expect, still_wanted).await;
+    let server = reset_server(seen.clone(), expect, still_wanted, Duration::ZERO).await;
     let home = TempDir::new();
     let work = TempDir::new();
     let bin_dir = home.0.join("herdr-bin");
@@ -1976,4 +1977,66 @@ async fn bridge_types_nothing_after_a_cancel() {
         .expect("a reset report");
     assert_eq!(report["outcome"], "refused", "{report}");
     assert!(!argv.contains("agent prompt"), "{argv}");
+}
+
+/// The pane's locator appears after the stream opened (SessionStart wrote `pane.json`
+/// later): a reset that arrives on that same stream still runs through the driver.
+#[tokio::test]
+async fn bridge_resets_when_the_pane_locator_arrives_later() {
+    let seen: Seen = Arc::default();
+    let expect = axle::bridge::natives::hash_native(PANE_SESSION);
+    let server = reset_server(seen.clone(), expect, true, Duration::from_millis(1500)).await;
+    let home = TempDir::new();
+    let bin_dir = home.0.join("herdr-bin");
+    let herdr = common::fake_bin::fake_bin(&bin_dir, "herdr", FAKE_HERDR);
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/herdr_pane_get.txt"),
+        bin_dir.join("pane.json"),
+    )
+    .unwrap();
+    let env = Env::from_pairs([
+        ("AXL_SERVER_URL", server.as_str()),
+        ("AXL_TOKEN", "tok-123"),
+        ("AXL_HEARTBEAT_MS", "50"),
+        ("AXL_PROJECT", "github.com/reyemtech/handoff"),
+        ("HOME", home.0.to_str().unwrap()),
+    ]);
+    let cfg = axle::bridge::Config::resolve("test-harness", Path::new("/"), &env);
+    let session = cfg.session_id;
+    let adapter = Arc::new(Recording {
+        steers: Mutex::new(Vec::new()),
+        pokes: Mutex::default(),
+        outcome: PokeOutcome::Sent,
+    });
+    let looped = tokio::spawn(wake_loop(axle::bridge::Bridge::new(cfg), adapter, session));
+    // The stream is open (with a usable wake channel) before the locator exists.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let locator = axle::bridge::drivers::Locator {
+        driver: axle::domain::PaneDriver::Herdr,
+        pane_id: "w1:p9".into(),
+        bin: Some(herdr),
+        socket: None,
+    };
+    let path = axle::bridge::drivers::pane_path(&home.0, std::os::unix::process::parent_id());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, serde_json::to_vec(&locator).unwrap()).unwrap();
+
+    wait_for("a reset report", || {
+        seen.lock().unwrap().iter().any(|(w, _, _)| *w == "reset")
+    })
+    .await;
+    let report = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(w, _, _)| *w == "reset")
+        .map(|(_, _, b)| b.clone())
+        .unwrap();
+    assert_eq!(report["outcome"], "sent", "{report}");
+    let argv = std::fs::read_to_string(bin_dir.join("argv.log")).unwrap_or_default();
+    assert!(
+        argv.lines().any(|l| l == "agent prompt w1:p9 /clear"),
+        "{argv}"
+    );
+    looped.abort();
 }

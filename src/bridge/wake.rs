@@ -276,8 +276,11 @@ async fn wake_round(
     lanes: &Lanes,
 ) -> Result<(), String> {
     let usable = adapter.check().await;
-    // A pane driver (session handoff) needs the stream even without a wake channel.
-    let resets = (session == bridge.inner.config.session_id && bridge.pane_driver().is_some())
+    // This session's resets are handled on every stream it opens: the pane's locator can
+    // appear after the stream did (SessionStart writes `pane.json`), and `reset` looks the
+    // driver up again for each request. A pane driver needs the stream even without a wake
+    // channel; with neither, the next round looks again.
+    let resets = (session == bridge.inner.config.session_id)
         .then(|| Resets::new(bridge, session, lanes.http()));
     bridge.set_wake_channel(
         session,
@@ -291,7 +294,7 @@ async fn wake_round(
         if let Some(why) = adapter.reason() {
             bridge.problem(&format!("wake: none ({why}); mail waits for the next turn"));
         }
-        if resets.is_none() {
+        if resets.is_none() || bridge.pane_driver().is_none() {
             return Ok(());
         }
     }

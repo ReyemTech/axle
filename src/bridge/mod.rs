@@ -97,6 +97,9 @@ pub struct Config {
     pub session_source: SessionSource,
     /// `NATIVE_IDLE`, unless `AXL_NATIVE_IDLE_MS` (tests only) sets another.
     pub native_idle: Duration,
+    /// The pane this process runs in, from its own environment (`HERDR_PANE_ID`,
+    /// `TMUX_PANE`); the hook's `pane.json` wins over it.
+    pub pane: Option<drivers::Locator>,
 }
 
 impl Config {
@@ -147,6 +150,7 @@ impl Config {
                 .and_then(|ms| ms.parse::<u64>().ok())
                 .filter(|&ms| ms > 0)
                 .map_or(NATIVE_IDLE, Duration::from_millis),
+            pane: drivers::Locator::from_env(&|k| env.get(k).map(str::to_string)),
             harness: harness_label,
         }
     }
@@ -370,13 +374,15 @@ pub fn active_chats(
 
 impl Bridge {
     /// The pane driver of this harness (session handoff): the SessionStart hook's
-    /// `<pid>.pane.json`, else this process's own `HERDR_PANE_ID` / `TMUX_PANE`. Read each
-    /// time, so a pane file written after start is picked up.
+    /// `<pid>.pane.json`, else this process's own `HERDR_PANE_ID` / `TMUX_PANE` (read at
+    /// startup into `Config::pane`). The file is read each time, so one written after start
+    /// is picked up.
     pub fn pane_driver(&self) -> Option<Box<dyn drivers::Driver>> {
-        drivers::detect(
-            self.inner.config.home.as_deref(),
+        let config = &self.inner.config;
+        drivers::locate(
+            config.home.as_deref(),
             std::os::unix::process::parent_id(),
-            &|k| std::env::var(k).ok(),
+            config.pane.clone(),
         )
     }
 
