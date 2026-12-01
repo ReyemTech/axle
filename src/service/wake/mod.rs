@@ -1564,6 +1564,7 @@ impl WakeService {
             live_since: now - self.presence_stale,
             idle_before: now - IDLE_SETTLE,
             new_job,
+            allow_unsanctioned: false,
         }
     }
 

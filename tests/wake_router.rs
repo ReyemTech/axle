@@ -354,6 +354,7 @@ async fn routes_least_recently_woken_first() {
                     live_since: at - Duration::seconds(90),
                     idle_before: at - Duration::seconds(5),
                     new_job: false,
+                    allow_unsanctioned: false,
                 })
                 .await
                 .unwrap()

@@ -88,7 +88,7 @@ impl SqliteStore {
                 AND (NOT ? OR ? IS NULL OR EXISTS (
                         SELECT 1 FROM tasks t
                          WHERE t.id = ?
-                           AND t.sanctioned = 1
+                           AND (t.sanctioned = 1 OR ?)
                            AND (t.status = 'open'
                                 OR (t.status IN ('claimed', 'planning')
                                     AND t.lease_expires_at <= ?))
@@ -107,6 +107,7 @@ impl SqliteStore {
         .bind(r.new_job)
         .bind(&task)
         .bind(&task)
+        .bind(r.allow_unsanctioned)
         .bind(ts::enc(r.now))
         .bind(ts::enc(r.now))
         .execute(&mut *tx)

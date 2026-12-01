@@ -77,7 +77,7 @@ impl PostgresStore {
             let routable = sqlx::query_scalar::<_, i32>(
                 "SELECT 1 FROM tasks t
                   WHERE t.id = $1
-                    AND t.sanctioned
+                    AND (t.sanctioned OR $4)
                     AND (t.status = 'open'
                          OR (t.status IN ('claimed', 'planning') AND t.lease_expires_at <= $2))
                     AND NOT EXISTS (SELECT 1 FROM sessions o
@@ -88,6 +88,7 @@ impl PostgresStore {
             .bind(task.as_uuid())
             .bind(r.now)
             .bind(r.session.as_uuid())
+            .bind(r.allow_unsanctioned)
             .fetch_optional(&mut *tx)
             .await?
             .is_some();
