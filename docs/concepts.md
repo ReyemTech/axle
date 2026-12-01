@@ -433,9 +433,19 @@ types "continue". The flow, one record per handoff, visible in the UI:
    [`session_handoff`](mcp-tools.md#session_handoff) tool. A save Axle did not ask for is
    refused. Unsaved after 20 minutes, it is asked once more, then the handoff expires.
 3. **Saved.** At the next safe point (idle for 5 seconds, no subagent open, no wake being
-   delivered) the session is reset. For now that is always you: Needs you shows **Handoff
-   ready — type /clear in claude-code on mac**; type `/clear` in that session. (Clearing in place
-   through herdr comes in a later release.) Nothing forces a reset: a busy session waits.
+   delivered) the session is reset. Nothing forces a reset: a busy session waits.
+   - **In a herdr pane** (`handoff.driver = herdr`, the default), the session's bridge clears
+     it in place: it checks that the pane still holds this exact Claude session (`herdr pane
+     get`, the session id compared hashed) and is not waiting on a prompt, waits for the pane
+     to be idle, checks again, then runs `herdr agent prompt <pane> /clear`. The SessionStart
+     of the clear confirms it.
+   - **In a tmux pane**, only with `handoff.driver = tmux` (opt-in, unverified): the pane's
+     process must be the harness or one of its ancestors and the hooks must report the turn
+     idle; then `tmux send-keys` types `/clear`.
+   - **Otherwise, or whenever anything is in doubt** (the pane holds another session, it is
+     blocked on a question, the driver fails, or no new session appears within 2 minutes),
+     it is you: Needs you shows **Handoff ready — type /clear in claude-code on mac**; type
+     `/clear` in that session. A driver never types anything but `/clear`.
 4. **Consumed.** The fresh session's SessionStart hook injects the handoff once, framed as the
    agent's words, after the rules; a body over 12 KiB is cut with a pointer to
    `session_handoff read`. Its tasks, leases, open subagents, pending wakes and unread session

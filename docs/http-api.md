@@ -284,6 +284,8 @@ and a missing field leaves the stored value as it is:
 | `turn_state` | `busy`, `idle` | The hooks' last turn report, read from `~/.axl/sessions/<harness-pid>.turn`, so a report the server missed heals within 30 seconds. |
 | `turn_state_at` | RFC 3339 time | When the hooks wrote that state, from the same file. A `turn_state` older than the last report the server applied is ignored, so a heartbeat cannot undo a newer hook report. A malformed time counts as absent. |
 | `wake_channel` | `none`, `claude-socket`, `claude-monitor`, `codex-app-server`, `opencode-api` | How Axle can wake the session when it is idle. |
+| `driver` | `{"driver": "herdr" \| "tmux", "pane_id": "w1:p3"}` | The terminal pane the bridge found its harness in, for a [session handoff](concepts.md#session-handoff) reset. Absent outside herdr and tmux. |
+| `driver_usable` | boolean | Whether that pane's driver can run on the machine. |
 
 ```json
 { "session_id": "0199a000-0000-7000-8000-000000000003", "turn_state": "idle", "turn_state_at": "2026-11-28T09:00:01Z", "wake_channel": "claude-socket" }
@@ -595,6 +597,21 @@ same pane), the answer carries it once, and the old session's work moves to this
 handoff continues: call `session_handoff` with `action: \"read\"` for the full text."
 (`truncated: true`). Older servers omit `handoff`.
 
+## `POST /v1/handoff/reset`
+
+The bridge reports how its pane driver handled a `ResetRequested` event.
+
+```json
+{ "session_id": "0199a000-…", "handoff_id": "01a2327b-…", "outcome": "refused", "detail": "the herdr pane w1:p3 does not hold this session" }
+```
+
+`outcome` is `sent` (`/clear` was typed; the handoff stays resetting until the SessionStart of
+the clear consumes it, or falls back to the human after 2 minutes), `refused` (nothing was
+typed: the pane did not verify or did not go idle) or `failed` (typing failed). `refused` and
+`failed` fall back to the human at once, with `detail` (at most 300 characters kept) in the
+handoff's history. `204`; `409` when the handoff is not this session's or not being reset; an
+unknown session is 404, another token's 403.
+
 ## `POST /v1/handoff/check`
 
 The Stop hook asks whether to block the ending turn with a session handoff request.
@@ -819,6 +836,7 @@ data: {"id":"01a21e49-812d-71b1-a958-8ed6820c5bc3","to":{"kind":"project","id":"
 |---|---|---|
 | `MessageCreated` | `id`, `to` (`kind` and `id`), `project_id` | The message is addressed to it: its session, its agent, its home project, or a task its agent owns or created. Never for its agent's own messages. |
 | `TaskChanged` | `id`, `project_id`, `status`, `kind` (the history event kind; delivery adds `pr_linked`, `pr_relinked`, `pr_unlinked`, `ci_changed` (CI or other PR state from the GitHub source), `stage_reached`, `delivered` and `environment_deployed` (a deploy to another environment than the required one), see [delivery](delivery.md#history)) | The task is in its home project, spans its home project, or its agent owns or created it. |
+| `ResetRequested` | `session`, `handoff`, `driver` (`herdr` or `tmux`), `expect` (the harness session id the pane must hold, hashed, or `null`), `id` | The event names this session. No other session sees it. The bridge clears the session in place through its pane driver, typing only `/clear` and only after the pane verified and went idle, then reports [`POST /v1/handoff/reset`](#post-v1handoffreset). `id` (`reset-<uuid>`) is unique to the request. |
 | `WakeRequested` | `session`, `task` (or `null`), `trigger` (`human_post`, `human_reply`, `direct_message`, `peer_post`, `peer_message`, `new_task`, `review_activity`, `ci_failing`, `pr_conflict`, `queue`, …), `text`, `steer_ok`, `id` | The event names this session. No other session sees it. The bridge types `text` into the harness as the wake prompt. `steer_ok` is true for mail from the human (`human_post`, `human_reply`, `human_decision`, `direct_message`) and for `review_activity`, `ci_failing` or `pr_conflict` on a task the session owns: only those may be added to a running turn (Codex `turn/steer`); every other wake waits for the turn to end. `id` (`wake-<uuid>`) is unique to the wake request: a bridge that sees the same `id` twice delivers it once. |
 | `ProjectMerged` | `from`, `into` (project ids) | Its home project was a local project the owner just merged into `into` ([adopting a git remote](concepts.md#adopting-a-git-remote)). The stream now follows the session's surviving agent and project; re-read the inbox. |
 | `Lagged` | the number of dropped events | The subscriber fell behind. Re-read the inbox and tasks. The server re-resolves the session's agent and project, so the stream keeps following them even if a dropped event was a `ProjectMerged`. |

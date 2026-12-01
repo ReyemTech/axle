@@ -920,6 +920,10 @@ steps."
 { "id": "01a2327b-…", "state": "saved", "next": "Saved. End your turn with one line for the human: `Handoff ready — type /clear to continue in a fresh session.` Axle loads the handoff in the new session." }
 ```
 
+When a pane driver will clear the session in place (herdr, or tmux when allowed), `next` is
+"Saved. Axle will clear this session and continue in a fresh one with this handoff. End your
+turn now."
+
 `read` returns one handoff of your agent or project, framed as the writer's words:
 
 ```json
