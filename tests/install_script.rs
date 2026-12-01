@@ -1,5 +1,7 @@
 //! `GET /install.sh`: the served script, and the script's own guard rails.
 
+mod common;
+
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -189,16 +191,13 @@ fn run_script_failing(
     fail: &str,
 ) -> Run {
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
     let dir = TempDir::new();
     let shims = dir.path().join("bin");
     std::fs::create_dir(&shims).unwrap();
     let shim = |name: &str, body: &str| {
-        let p = shims.join(name);
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        common::fake_bin::fake_bin(&shims, name, &format!("#!/bin/sh\n{body}\n"));
     };
     shim("id", &format!("echo {uid}"));
     shim(

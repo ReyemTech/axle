@@ -4,6 +4,12 @@ members = ["cargo:."]
 # Config for 'dist'
 [dist]
 cargo-dist-version = "0.34.0"
+# The same installer `cargo-dist-version` picks, with curl retries in front of it: dist
+# writes `curl ... -LsSf <this>/cargo-dist-installer.sh | sh` into every "Install dist" step
+# and has no option for curl flags, and GitHub's release download fails now and then (HTTP
+# 618), failing the `plan` job. `--retry-all-errors` because curl retries only 408/429/5xx
+# without it. Keep the version here in step with `cargo-dist-version`.
+cargo-dist-url-override = "--retry 5 --retry-all-errors https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0"
 ci = "github"
 installers = ["shell", "homebrew"]
 targets = [

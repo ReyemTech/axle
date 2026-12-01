@@ -2,6 +2,8 @@
 //! are steered only by wakes the owner allows, the version gate fails closed, and a session
 //! with no mapped chat is never woken.
 
+mod common;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -265,16 +267,12 @@ async fn opencode_three_failed_polls_close() {
 /// The real runner, against a stub `opencode` script that answers like the CLI.
 #[tokio::test]
 async fn opencode_api_runner_shells_out_to_the_cli() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = std::env::temp_dir().join(format!("axl-opencode-stub-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let bin = dir.join("opencode");
-    std::fs::write(
-        &bin,
+    let bin = common::fake_bin::fake_bin(
+        &dir,
+        "opencode",
         "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/args\"\nprintf '{\"data\":{}}'\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let request = opencode_api_runner(bin.clone(), Some("http://127.0.0.1:4096".into()));
     let reply = request(
         Method::POST,
@@ -297,7 +295,7 @@ async fn opencode_api_runner_shells_out_to_the_cli() {
             "/api/session/ses_a/prompt"
         ]
     );
-    std::fs::write(&bin, "#!/bin/sh\necho boom >&2\nexit 3\n").unwrap();
+    common::fake_bin::fake_bin(&dir, "opencode", "#!/bin/sh\necho boom >&2\nexit 3\n");
     let err = request(Method::GET, "/api/session/active", None)
         .await
         .unwrap_err();

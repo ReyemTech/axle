@@ -2,6 +2,8 @@
 //! with `--codex-remote-control` or a yes on a terminal, records it in the manifest, and
 //! `axl uninstall` turns it off again. A fake `codex` logs every call.
 
+mod common;
+
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
@@ -30,6 +32,22 @@ impl Drop for Temp {
     }
 }
 
+/// One `codex` body for every test: per-test state lives next to the link (`$0`), so the
+/// script is written once per process (see `common::fake_bin`). `state` says whether the
+/// daemon runs, every call is logged to `calls`, and the enable and disable commands flip
+/// `.codex/app-server-daemon/settings.json`.
+const FAKE_CODEX: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
+file="$dir/.codex/app-server-daemon/settings.json"
+echo "$*" >> "$dir/calls"
+case "$*" in
+'app-server daemon version') printf '{"status":"%s"}\n' "$(cat "$dir/state")" ;;
+'app-server daemon enable-remote-control') echo '{"remoteControlEnabled": true}' > "$file" ;;
+'app-server daemon disable-remote-control') echo '{"remoteControlEnabled": false}' > "$file" ;;
+*) exit 2 ;;
+esac
+"#;
+
 /// A fake `codex` whose daemon runs (or not) with remote control as its `settings.json`
 /// says; the enable and disable commands flip that file. Returns `(bin, codex_home)`.
 fn fake(dir: &Path, running: bool, enabled: bool) -> (PathBuf, PathBuf) {
@@ -39,21 +57,8 @@ fn fake(dir: &Path, running: bool, enabled: bool) -> (PathBuf, PathBuf) {
     let file = settings.join("settings.json");
     std::fs::write(&file, format!("{{\"remoteControlEnabled\": {enabled}}}")).unwrap();
     let status = if running { "running" } else { "stopped" };
-    let script = format!(
-        "#!/bin/sh\necho \"$*\" >> '{log}'\n\
-         case \"$*\" in\n\
-         'app-server daemon version') echo '{{\"status\":\"{status}\"}}' ;;\n\
-         'app-server daemon enable-remote-control') echo '{{\"remoteControlEnabled\": true}}' > '{file}' ;;\n\
-         'app-server daemon disable-remote-control') echo '{{\"remoteControlEnabled\": false}}' > '{file}' ;;\n\
-         *) exit 2 ;;\n\
-         esac\n",
-        log = dir.join("calls").display(),
-        file = file.display(),
-    );
-    let bin = dir.join("codex");
-    std::fs::write(&bin, script).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(dir.join("state"), status).unwrap();
+    let bin = common::fake_bin::fake_bin(dir, "codex", FAKE_CODEX);
     (bin, codex_home)
 }
 
