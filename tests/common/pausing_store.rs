@@ -1145,4 +1145,59 @@ impl Store for PausingStore {
         self.before("insert_signal").await;
         self.inner.insert_signal(s).await
     }
+
+    async fn record_version(&self, v: &DeliveryVersion) -> StoreResult<bool> {
+        self.before("record_version").await;
+        self.inner.record_version(v).await
+    }
+
+    async fn get_version(
+        &self,
+        project: ProjectId,
+        version: &str,
+    ) -> StoreResult<Option<DeliveryVersion>> {
+        self.before("get_version").await;
+        self.inner.get_version(project, version).await
+    }
+
+    async fn latest_versions(
+        &self,
+        project: ProjectId,
+        limit: u32,
+    ) -> StoreResult<Vec<DeliveryVersion>> {
+        self.before("latest_versions").await;
+        self.inner.latest_versions(project, limit).await
+    }
+
+    async fn tasks_by_merge_sha(
+        &self,
+        project: ProjectId,
+        sha_prefix: &str,
+    ) -> StoreResult<Vec<TaskId>> {
+        self.before("tasks_by_merge_sha").await;
+        self.inner.tasks_by_merge_sha(project, sha_prefix).await
+    }
+
+    async fn task_by_short_id(
+        &self,
+        project: ProjectId,
+        short: &str,
+    ) -> StoreResult<Option<TaskId>> {
+        self.before("task_by_short_id").await;
+        self.inner.task_by_short_id(project, short).await
+    }
+
+    async fn recent_signals(
+        &self,
+        project: ProjectId,
+        limit: u32,
+    ) -> StoreResult<Vec<DeliverySignal>> {
+        self.before("recent_signals").await;
+        self.inner.recent_signals(project, limit).await
+    }
+
+    async fn signal_seen(&self, project: ProjectId, delivery_id: &str) -> StoreResult<bool> {
+        self.before("signal_seen").await;
+        self.inner.signal_seen(project, delivery_id).await
+    }
 }

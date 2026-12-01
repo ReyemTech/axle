@@ -24,6 +24,7 @@ mod messages;
 mod projects;
 mod reservations;
 mod scopes;
+mod signals;
 mod tasks;
 mod usage;
 mod wake;
@@ -40,6 +41,7 @@ pub use messages::*;
 pub use projects::*;
 pub use reservations::*;
 pub use scopes::{DEFAULT_SCOPE_NAME, Isolation, ScopeKeyKind};
+pub(crate) use signals::*;
 pub use tasks::*;
 pub use usage::*;
 pub use wake::*;
@@ -53,11 +55,11 @@ use time::{Duration, OffsetDateTime};
 
 use crate::config::Backend;
 use crate::domain::{
-    Actor, Adoption, Agent, AgentId, DelegationId, DeliverySignal, Enrollment, EnrollmentId,
-    GithubHealth, HealthState, Importance, InboxItem, Message, MessageId, Project, ProjectDelivery,
-    ProjectId, ProjectWakeSettings, ScopeId, ScopeInfo, ServerSettings, Session, SessionId, Task,
-    TaskEvent, TaskEventKind, TaskId, TaskLink, TaskPr, TaskStageRow, TokenId, TokenInfo,
-    TurnState, UsageId, WakeAttempt, WakeChannel, Workspace,
+    Actor, Adoption, Agent, AgentId, DelegationId, DeliverySignal, DeliveryVersion, Enrollment,
+    EnrollmentId, GithubHealth, HealthState, Importance, InboxItem, Message, MessageId, Project,
+    ProjectDelivery, ProjectId, ProjectWakeSettings, ScopeId, ScopeInfo, ServerSettings, Session,
+    SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskLink, TaskPr, TaskStageRow, TokenId,
+    TokenInfo, TurnState, UsageId, WakeAttempt, WakeChannel, Workspace,
 };
 use crate::settings::{SettingEvent, SettingScope, StoredSetting};
 
@@ -294,6 +296,47 @@ pub trait Store: Send + Sync {
     /// Appends `s` to the delivery log. `Duplicate` (nothing written) when the project already
     /// logged a signal with the same `delivery_id`; signals without one never collide.
     async fn insert_signal(&self, s: &DeliverySignal) -> StoreResult<SignalInsert>;
+
+    // ---- delivery: generic signals ----
+
+    /// Records a released version. A new `(project, version)` is inserted (`true`); an
+    /// existing one keeps its row and gains the task ids of `v` it lacks (`false`). A project
+    /// folded by a merge records on the project it moved into.
+    async fn record_version(&self, v: &DeliveryVersion) -> StoreResult<bool>;
+    /// The project's recorded `version`.
+    async fn get_version(
+        &self,
+        project: ProjectId,
+        version: &str,
+    ) -> StoreResult<Option<DeliveryVersion>>;
+    /// The project's `limit` newest versions, newest `released_at` first.
+    async fn latest_versions(
+        &self,
+        project: ProjectId,
+        limit: u32,
+    ) -> StoreResult<Vec<DeliveryVersion>>;
+    /// The project's tasks that are not `done` / `cancelled` whose PR's `merge_commit_sha`
+    /// starts with `sha_prefix` (lowercase hex, 7 to 40), by task id.
+    async fn tasks_by_merge_sha(
+        &self,
+        project: ProjectId,
+        sha_prefix: &str,
+    ) -> StoreResult<Vec<TaskId>>;
+    /// The project's task whose id ends in the 8 hex digits of `short` (`axl-xxxxxxxx`,
+    /// lowercase); `None` when none or several do.
+    async fn task_by_short_id(
+        &self,
+        project: ProjectId,
+        short: &str,
+    ) -> StoreResult<Option<TaskId>>;
+    /// The project's `limit` newest delivery signals, newest `received_at` first.
+    async fn recent_signals(
+        &self,
+        project: ProjectId,
+        limit: u32,
+    ) -> StoreResult<Vec<DeliverySignal>>;
+    /// Whether the project already logged a signal with `delivery_id`.
+    async fn signal_seen(&self, project: ProjectId, delivery_id: &str) -> StoreResult<bool>;
     /// The local project of `folder` (a bridge folder hash) on `host`, creating it on first
     /// contact as `key`, or as `<key>-<first 6 of folder>` when another project already has
     /// `key`. A folder whose local project was adopted resolves to the adopted project.

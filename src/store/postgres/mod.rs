@@ -22,11 +22,11 @@ use super::{
 };
 use super::{LiveReservation, PathsDeclaration, PathsDeclared};
 use crate::domain::{
-    Actor, Adoption, Agent, AgentId, DeliverySignal, Enrollment, EnrollmentId, GithubHealth,
-    HealthState, Importance, InboxItem, Message, MessageId, Project, ProjectDelivery, ProjectId,
-    ProjectWakeSettings, ServerSettings, Session, SessionId, Task, TaskEvent, TaskEventKind,
-    TaskId, TaskLink, TaskPr, TaskStageRow, TokenId, TokenInfo, TurnState, UsageId, WakeAttempt,
-    WakeChannel, Workspace,
+    Actor, Adoption, Agent, AgentId, DeliverySignal, DeliveryVersion, Enrollment, EnrollmentId,
+    GithubHealth, HealthState, Importance, InboxItem, Message, MessageId, Project, ProjectDelivery,
+    ProjectId, ProjectWakeSettings, ServerSettings, Session, SessionId, Task, TaskEvent,
+    TaskEventKind, TaskId, TaskLink, TaskPr, TaskStageRow, TokenId, TokenInfo, TurnState, UsageId,
+    WakeAttempt, WakeChannel, Workspace,
 };
 use crate::settings::{SettingEvent, SettingScope, StoredSetting};
 use scoped_pool::ScopedPool;
@@ -49,6 +49,7 @@ mod reservations;
 mod scoped_pool;
 mod scopes;
 mod settings;
+mod signals;
 mod tasks;
 mod usage;
 mod wake;
@@ -300,6 +301,54 @@ impl Store for PostgresStore {
 
     async fn insert_signal(&self, s: &DeliverySignal) -> StoreResult<SignalInsert> {
         PostgresStore::insert_signal(self, s).await
+    }
+
+    async fn record_version(&self, v: &DeliveryVersion) -> StoreResult<bool> {
+        PostgresStore::record_version(self, v).await
+    }
+
+    async fn get_version(
+        &self,
+        project: ProjectId,
+        version: &str,
+    ) -> StoreResult<Option<DeliveryVersion>> {
+        PostgresStore::get_version(self, project, version).await
+    }
+
+    async fn latest_versions(
+        &self,
+        project: ProjectId,
+        limit: u32,
+    ) -> StoreResult<Vec<DeliveryVersion>> {
+        PostgresStore::latest_versions(self, project, limit).await
+    }
+
+    async fn tasks_by_merge_sha(
+        &self,
+        project: ProjectId,
+        sha_prefix: &str,
+    ) -> StoreResult<Vec<TaskId>> {
+        PostgresStore::tasks_by_merge_sha(self, project, sha_prefix).await
+    }
+
+    async fn task_by_short_id(
+        &self,
+        project: ProjectId,
+        short: &str,
+    ) -> StoreResult<Option<TaskId>> {
+        PostgresStore::task_by_short_id(self, project, short).await
+    }
+
+    async fn recent_signals(
+        &self,
+        project: ProjectId,
+        limit: u32,
+    ) -> StoreResult<Vec<DeliverySignal>> {
+        PostgresStore::recent_signals(self, project, limit).await
+    }
+
+    async fn signal_seen(&self, project: ProjectId, delivery_id: &str) -> StoreResult<bool> {
+        PostgresStore::signal_seen(self, project, delivery_id).await
     }
 
     async fn get_etag(&self, key: &str) -> StoreResult<Option<String>> {
