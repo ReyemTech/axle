@@ -1,0 +1,600 @@
+//! Autonomy's store reads: progress and re-arm marks, the open-task rule, and session
+//! billing.
+
+#[macro_use]
+mod common;
+
+use std::sync::Arc;
+
+use axle::clock::TestClock;
+use axle::domain::{
+    Actor, Address, Adoption, Billing, Eligibility, Importance, Message, MessageId, MessageKind,
+    PlanState, ProjectId, SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskStatus, TurnState,
+    WakeChannel,
+};
+use axle::service::identity::{IdentityInput, IdentityService, Resolved};
+use axle::store::{
+    AutonomyMarks, NewUsage, Priced, Pricer, Reservation, Store, TaskInsert, UsageBatch,
+    UsageCounts,
+};
+use time::macros::datetime;
+use time::{Duration, OffsetDateTime};
+
+const T0: OffsetDateTime = datetime!(2026-12-01 9:00 UTC);
+const PROJECT: &str = "github.com/reyemtech/axle";
+
+async fn agent_in(store: &Arc<dyn Store>, project: &str, host: &str) -> Resolved {
+    let token = common::token(&**store).await;
+    agent_at(store, project, host, None, token).await
+}
+
+async fn agent_at(
+    store: &Arc<dyn Store>,
+    project: &str,
+    host: &str,
+    folder: Option<&str>,
+    token: axle::domain::TokenId,
+) -> Resolved {
+    IdentityService::resolve(
+        &**store,
+        &TestClock::new(T0 - Duration::minutes(30)),
+        IdentityInput {
+            project_key: Some(project.into()),
+            host: host.into(),
+            harness: "claude-code".into(),
+            session: SessionId::new(),
+            token,
+            folder: folder.map(str::to_string),
+        },
+    )
+    .await
+    .unwrap()
+}
+
+fn task_in(project: ProjectId, title: &str, at: OffsetDateTime) -> Task {
+    Task {
+        id: TaskId::new(),
+        project_id: project,
+        parent_id: None,
+        title: title.into(),
+        body: String::new(),
+        status: TaskStatus::Open,
+        owner_session_id: None,
+        owner_agent_id: None,
+        lease_expires_at: None,
+        lease_epoch: 0,
+        lease_ttl: None,
+        eligibility: Eligibility::default(),
+        created_by: Actor::Human,
+        created_at: at,
+        updated_at: at,
+        done_at: None,
+        acked_at: None,
+        version: 0,
+        requires_plan: false,
+        plan_state: PlanState::None,
+        sanctioned: false,
+        request_depth: 0,
+        origin_task_id: None,
+        request_chain: Vec::new(),
+        request_dedupe_key: None,
+        delivery_stage: None,
+        block: None,
+    }
+}
+
+async fn insert(store: &Arc<dyn Store>, task: &Task) {
+    let event = TaskEvent {
+        id: uuid::Uuid::now_v7(),
+        task_id: task.id,
+        at: task.created_at,
+        actor: task.created_by,
+        kind: TaskEventKind::Created,
+        note: None,
+        payload: None,
+    };
+    let first = message(task, Actor::Human, MessageKind::Message, task.created_at);
+    assert!(matches!(
+        store
+            .insert_task(task, &[], None, None, &event, &first)
+            .await
+            .unwrap(),
+        TaskInsert::Inserted { .. }
+    ));
+}
+
+fn message(task: &Task, from: Actor, kind: MessageKind, at: OffsetDateTime) -> Message {
+    Message {
+        id: MessageId::new(),
+        project_id: Some(task.project_id),
+        from,
+        to: Address::Task(task.id),
+        subject: None,
+        body: "a post".into(),
+        importance: Importance::Normal,
+        task_id: Some(task.id),
+        reply_to: None,
+        created_at: at,
+        kind,
+        options: Vec::new(),
+    }
+}
+
+async fn event(
+    store: &Arc<dyn Store>,
+    task: TaskId,
+    actor: Actor,
+    kind: TaskEventKind,
+    at: OffsetDateTime,
+) {
+    store
+        .append_task_event(&TaskEvent {
+            id: uuid::Uuid::now_v7(),
+            task_id: task,
+            at,
+            actor,
+            kind,
+            note: None,
+            payload: None,
+        })
+        .await
+        .unwrap();
+}
+
+fn by(a: &Resolved) -> Actor {
+    Actor::Agent(a.agent.id, a.session.id)
+}
+
+// ---------------------------------------------------------------- marks
+
+store_matrix!(
+    autonomy_marks_progress,
+    |store: Arc<dyn Store>| async move {
+        let owner = agent_in(&store, PROJECT, "a").await;
+        let other = agent_in(&store, PROJECT, "b").await;
+        let project = owner.project.as_ref().unwrap().id;
+        let task = task_in(project, "work", T0);
+        insert(&store, &task).await;
+
+        // Nothing yet: the human's creation post re-arms, but nothing is progress.
+        let marks = store.autonomy_marks(task.id, owner.agent.id).await.unwrap();
+        assert_eq!(marks.progress_at, None);
+
+        // The owner's lease keep-alive and workspace are not progress; another agent's edit
+        // is not either.
+        event(
+            &store,
+            task.id,
+            by(&owner),
+            TaskEventKind::Renewed,
+            T0 + Duration::minutes(1),
+        )
+        .await;
+        event(
+            &store,
+            task.id,
+            by(&owner),
+            TaskEventKind::Workspace,
+            T0 + Duration::minutes(2),
+        )
+        .await;
+        event(
+            &store,
+            task.id,
+            by(&other),
+            TaskEventKind::Edited,
+            T0 + Duration::minutes(3),
+        )
+        .await;
+        // Axle's own notes (no agent) are not progress.
+        event(
+            &store,
+            task.id,
+            Actor::Human,
+            TaskEventKind::AutonomyNudged,
+            T0 + Duration::minutes(4),
+        )
+        .await;
+        let marks = store.autonomy_marks(task.id, owner.agent.id).await.unwrap();
+        assert_eq!(marks.progress_at, None);
+
+        // The owner declaring paths is.
+        let declared = T0 + Duration::minutes(5);
+        event(
+            &store,
+            task.id,
+            by(&owner),
+            TaskEventKind::PathsDeclared,
+            declared,
+        )
+        .await;
+        let marks = store.autonomy_marks(task.id, owner.agent.id).await.unwrap();
+        assert_eq!(marks.progress_at, Some(declared));
+
+        // So is the PR moving, whoever records it (Axle's `pr_paths` on a push).
+        let pushed = T0 + Duration::minutes(6);
+        event(
+            &store,
+            task.id,
+            Actor::Human,
+            TaskEventKind::PrPaths,
+            pushed,
+        )
+        .await;
+        let marks = store.autonomy_marks(task.id, owner.agent.id).await.unwrap();
+        assert_eq!(marks.progress_at, Some(pushed));
+
+        // A thread post by the owner is talk, not progress.
+        store
+            .insert_message(
+                &message(
+                    &task,
+                    by(&owner),
+                    MessageKind::Message,
+                    T0 + Duration::minutes(7),
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        let marks = store.autonomy_marks(task.id, owner.agent.id).await.unwrap();
+        assert_eq!(marks.progress_at, Some(pushed));
+
+        // Another task's events never count.
+        let elsewhere = task_in(project, "other", T0);
+        insert(&store, &elsewhere).await;
+        let marks = store
+            .autonomy_marks(elsewhere.id, owner.agent.id)
+            .await
+            .unwrap();
+        assert_eq!(marks.progress_at, None);
+    }
+);
+
+store_matrix!(autonomy_marks_rearm, |store: Arc<dyn Store>| async move {
+    let owner = agent_in(&store, PROJECT, "a").await;
+    let project = owner.project.as_ref().unwrap().id;
+    let task = task_in(project, "work", T0);
+    insert(&store, &task).await;
+    // The creation post is the human's.
+    let marks = store.autonomy_marks(task.id, owner.agent.id).await.unwrap();
+    assert_eq!(marks.rearm_at, Some(T0));
+
+    let claimed = T0 + Duration::minutes(1);
+    event(&store, task.id, by(&owner), TaskEventKind::Claimed, claimed).await;
+    assert_eq!(
+        store.autonomy_marks(task.id, owner.agent.id).await.unwrap(),
+        AutonomyMarks {
+            progress_at: Some(claimed),
+            rearm_at: Some(claimed),
+        }
+    );
+
+    // Axle's own `system` note and the owner's post do not re-arm.
+    store
+        .insert_message(
+            &message(
+                &task,
+                Actor::Human,
+                MessageKind::System,
+                T0 + Duration::minutes(2),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .insert_message(
+            &message(
+                &task,
+                by(&owner),
+                MessageKind::Message,
+                T0 + Duration::minutes(3),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    let marks = store.autonomy_marks(task.id, owner.agent.id).await.unwrap();
+    assert_eq!(marks.rearm_at, Some(claimed));
+
+    // A human post does.
+    let posted = T0 + Duration::minutes(4);
+    store
+        .insert_message(
+            &message(&task, Actor::Human, MessageKind::Message, posted),
+            None,
+        )
+        .await
+        .unwrap();
+    let marks = store.autonomy_marks(task.id, owner.agent.id).await.unwrap();
+    assert_eq!(marks.rearm_at, Some(posted));
+
+    // So do an unblock and a plan decision (Axle's or the human's).
+    let unblocked = T0 + Duration::minutes(5);
+    event(
+        &store,
+        task.id,
+        Actor::Human,
+        TaskEventKind::Unblocked,
+        unblocked,
+    )
+    .await;
+    assert_eq!(
+        store
+            .autonomy_marks(task.id, owner.agent.id)
+            .await
+            .unwrap()
+            .rearm_at,
+        Some(unblocked)
+    );
+    let approved = T0 + Duration::minutes(6);
+    event(
+        &store,
+        task.id,
+        Actor::Human,
+        TaskEventKind::PlanApproved,
+        approved,
+    )
+    .await;
+    assert_eq!(
+        store
+            .autonomy_marks(task.id, owner.agent.id)
+            .await
+            .unwrap()
+            .rearm_at,
+        Some(approved)
+    );
+    // A nudge note does not.
+    event(
+        &store,
+        task.id,
+        Actor::Human,
+        TaskEventKind::AutonomyNudged,
+        T0 + Duration::minutes(7),
+    )
+    .await;
+    assert_eq!(
+        store
+            .autonomy_marks(task.id, owner.agent.id)
+            .await
+            .unwrap()
+            .rearm_at,
+        Some(approved)
+    );
+});
+
+// ---------------------------------------------------------------- open tasks
+
+store_matrix!(
+    autonomy_open_tasks_rule,
+    |store: Arc<dyn Store>| async move {
+        let a = agent_in(&store, PROJECT, "a").await;
+        let b = agent_in(&store, PROJECT, "b").await;
+        let project = a.project.as_ref().unwrap().id;
+        let now = T0 + Duration::hours(1);
+        let at = |m: i64| T0 + Duration::minutes(m);
+
+        // Created out of order: the read sorts by `created_at`.
+        let newer = task_in(project, "newer open", at(5));
+        insert(&store, &newer).await;
+        let oldest = task_in(project, "oldest open", at(1));
+        insert(&store, &oldest).await;
+
+        // Excluded: sanctioned (the wake queue's), requested, a request (depth 1), a live claim.
+        let mut sanctioned = task_in(project, "sanctioned", at(0));
+        sanctioned.sanctioned = true;
+        insert(&store, &sanctioned).await;
+        let mut requested = task_in(project, "requested", at(0));
+        requested.status = TaskStatus::Requested;
+        insert(&store, &requested).await;
+        let mut request = task_in(project, "a request", at(0));
+        request.request_depth = 1;
+        insert(&store, &request).await;
+        let mut live = task_in(project, "live claim", at(0));
+        live.status = TaskStatus::Claimed;
+        live.owner_session_id = Some(b.session.id);
+        live.owner_agent_id = Some(b.agent.id);
+        live.lease_expires_at = Some(now + Duration::minutes(10));
+        insert(&store, &live).await;
+
+        // Included: a lapsed claim and a lapsed planning claim.
+        let mut lapsed = task_in(project, "lapsed claim", at(3));
+        lapsed.status = TaskStatus::Claimed;
+        lapsed.owner_session_id = Some(b.session.id);
+        lapsed.owner_agent_id = Some(b.agent.id);
+        lapsed.lease_expires_at = Some(now);
+        insert(&store, &lapsed).await;
+
+        // A parent with an open child is skipped; the child itself is a candidate. A parent whose
+        // children are all done or cancelled is a candidate.
+        let parent = task_in(project, "parent", at(0));
+        insert(&store, &parent).await;
+        let mut child = task_in(project, "child", at(4));
+        child.parent_id = Some(parent.id);
+        insert(&store, &child).await;
+        let finished = task_in(project, "finished parent", at(2));
+        insert(&store, &finished).await;
+        let mut done_child = task_in(project, "done child", at(0));
+        done_child.parent_id = Some(finished.id);
+        done_child.status = TaskStatus::Done;
+        done_child.done_at = Some(at(0));
+        insert(&store, &done_child).await;
+
+        // Another project's open task never shows.
+        let elsewhere = agent_in(&store, "github.com/reyemtech/other", "a").await;
+        insert(
+            &store,
+            &task_in(elsewhere.project.as_ref().unwrap().id, "elsewhere", at(0)),
+        )
+        .await;
+
+        let ids = |tasks: Vec<Task>| tasks.into_iter().map(|t| t.title).collect::<Vec<_>>();
+        assert_eq!(
+            ids(store.autonomy_open_tasks(project, now, 50).await.unwrap()),
+            vec![
+                "oldest open",
+                "finished parent",
+                "lapsed claim",
+                "child",
+                "newer open"
+            ]
+        );
+        assert_eq!(
+            ids(store.autonomy_open_tasks(project, now, 2).await.unwrap()),
+            vec!["oldest open", "finished parent"]
+        );
+
+        // A task a session is reserved for is skipped until the reservation lapses.
+        store
+            .report_turn(
+                a.session.id,
+                Some(TurnState::Idle),
+                Some(WakeChannel::ClaudeSocket),
+                now - Duration::minutes(1),
+            )
+            .await
+            .unwrap();
+        store.touch_heartbeat(a.session.id, now).await.unwrap();
+        assert!(
+            store
+                .reserve_session(&Reservation {
+                    session: a.session.id,
+                    task: Some(oldest.id),
+                    now,
+                    until: now + Duration::minutes(2),
+                    live_since: now - Duration::seconds(90),
+                    idle_before: now - Duration::seconds(5),
+                    new_job: false,
+                })
+                .await
+                .unwrap()
+        );
+        let open = ids(store.autonomy_open_tasks(project, now, 50).await.unwrap());
+        assert!(!open.contains(&"oldest open".to_string()), "{open:?}");
+        let later = ids(store
+            .autonomy_open_tasks(project, now + Duration::minutes(2), 50)
+            .await
+            .unwrap());
+        assert_eq!(later.first().map(String::as_str), Some("oldest open"));
+    }
+);
+
+store_matrix!(autonomy_open_tasks_folded_project, |store: Arc<
+    dyn Store,
+>| async move {
+    // The git project exists (another machine works in it); this machine's local project
+    // for the same folder is then adopted into it, so its id becomes a redirect.
+    let git = agent_in(&store, "github.com/acme/web", "Studio").await;
+    let git_id = git.project.as_ref().unwrap().id;
+    let token = common::token(&*store).await;
+    let local = agent_at(
+        &store,
+        "local/Mac/web",
+        "Mac",
+        Some("0123456789abcdef"),
+        token,
+    )
+    .await;
+    let local_id = local.project.as_ref().unwrap().id;
+    insert(&store, &task_in(local_id, "from the local project", T0)).await;
+    insert(
+        &store,
+        &task_in(git_id, "from the git project", T0 + Duration::minutes(1)),
+    )
+    .await;
+    store
+        .note_adoption(local_id, "github.com/acme/web")
+        .await
+        .unwrap();
+    match store.adopt_project(local_id, "web", T0).await.unwrap() {
+        Adoption::Merged(p) => assert_eq!(p.id, git_id),
+        Adoption::Renamed(p) => panic!("expected a merge, got a rename of {}", p.key),
+    }
+    let titles = |tasks: Vec<Task>| tasks.into_iter().map(|t| t.title).collect::<Vec<_>>();
+    let via_old = titles(store.autonomy_open_tasks(local_id, T0, 50).await.unwrap());
+    let via_new = titles(store.autonomy_open_tasks(git_id, T0, 50).await.unwrap());
+    assert_eq!(via_old, via_new);
+    assert_eq!(
+        via_new,
+        vec!["from the local project", "from the git project"]
+    );
+});
+
+// ---------------------------------------------------------------- billing
+
+struct NoPrice;
+
+impl Pricer for NoPrice {
+    fn price(&self, _model: &str, _speed: Option<&str>, _counts: &UsageCounts) -> Option<Priced> {
+        None
+    }
+}
+
+async fn usage(
+    store: &Arc<dyn Store>,
+    a: &Resolved,
+    key: &str,
+    billing: Billing,
+    at: OffsetDateTime,
+) {
+    let records = [NewUsage {
+        key: key.into(),
+        model: "m".into(),
+        counts: UsageCounts {
+            input: 1,
+            ..UsageCounts::default()
+        },
+        speed: None,
+        billing,
+        occurred_at: at,
+    }];
+    store
+        .insert_usage(
+            &UsageBatch {
+                session: a.session.id,
+                agent: &a.agent,
+                token: common::token(&**store).await,
+                parser: "test/1",
+                harness_session_id: None,
+                records: &records,
+                now: at,
+            },
+            &NoPrice,
+        )
+        .await
+        .unwrap();
+}
+
+store_matrix!(
+    session_billing_newest_record,
+    |store: Arc<dyn Store>| async move {
+        let a = agent_in(&store, PROJECT, "a").await;
+        let b = agent_in(&store, PROJECT, "b").await;
+        let none = agent_in(&store, PROJECT, "c").await;
+        // `a` switched from an API key to a subscription; the record that happened last wins,
+        // whatever order they were reported in.
+        usage(
+            &store,
+            &a,
+            "a2",
+            Billing::Subscription,
+            T0 + Duration::minutes(2),
+        )
+        .await;
+        usage(&store, &a, "a1", Billing::Api, T0 + Duration::minutes(1)).await;
+        usage(&store, &b, "b1", Billing::Api, T0).await;
+        let got = store
+            .session_billing(&[a.session.id, none.session.id, b.session.id])
+            .await
+            .unwrap();
+        assert_eq!(
+            got,
+            vec![
+                (a.session.id, Billing::Subscription),
+                (b.session.id, Billing::Api)
+            ]
+        );
+        assert!(store.session_billing(&[]).await.unwrap().is_empty());
+    }
+);

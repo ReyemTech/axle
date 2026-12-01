@@ -51,6 +51,12 @@ start and excludes its end, and one whose end is earlier than its start runs pas
 (`22:00`-`07:00`). A wake that was deferred because its session was busy (see
 [wake-ups](concepts.md#wake-ups)) is held by quiet hours too and stays pending until they end.
 
+**Autonomy settings are stored but not acted on yet.** The `work.autonomy*` keys (mode, idle
+time, nudges before stopping, the subscription limit percentage, and the daily API budgets,
+listed on the [Settings page](web-ui.md#settings)) are shown with "takes effect in a later
+release". The daily API budgets count from midnight in the server's local time, like quiet
+hours.
+
 ### Fixed in this release
 
 These are not configurable yet:

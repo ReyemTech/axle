@@ -1046,3 +1046,198 @@ async fn migrates_populated_tasks_table_postgres() {
     schema.drop().await;
     common::resume(outcome);
 }
+
+store_matrix!(
+    autonomy_triggers_round_trip,
+    |store: Arc<dyn Store>| async move {
+        let clock = TestClock::new(T0);
+        let a = agent(&store, &clock).await;
+        let session = a.session.id;
+        let triggers = [
+            WakeTrigger::AutonomyResume,
+            WakeTrigger::AutonomyPickup,
+            WakeTrigger::AutonomyChain,
+        ];
+        for t in triggers {
+            store
+                .insert_wake_attempt(&attempt(session, t, WakeOutcome::Sent, T0))
+                .await
+                .unwrap();
+        }
+        for t in triggers {
+            let q = AttemptQuery {
+                kind: WakeKind::Wake,
+                outcome: WakeOutcome::Sent,
+                session: Some(session),
+                task: None,
+                from_agent: None,
+                triggers: Some(vec![t]),
+                since: T0,
+                per_prompt: false,
+            };
+            assert_eq!(store.count_wake_attempts(&q).await.unwrap(), 1, "{t:?}");
+        }
+        let last = store.last_wake_sent(session).await.unwrap().unwrap();
+        assert!(triggers.contains(&last.trigger));
+        assert_eq!(WakeTrigger::AutonomyChain.as_str(), "autonomy_chain");
+        assert_eq!(
+            "autonomy_resume".parse::<WakeTrigger>().unwrap(),
+            WakeTrigger::AutonomyResume
+        );
+        assert_eq!(
+            "autonomy_nudged".parse::<TaskEventKind>().unwrap(),
+            TaskEventKind::AutonomyNudged
+        );
+    }
+);
+
+store_matrix!(wake_attempts_newest_first_filtered, |store: Arc<
+    dyn Store,
+>| async move {
+    let clock = TestClock::new(T0);
+    let a = agent(&store, &clock).await;
+    let session = a.session.id;
+    let project = a.project.as_ref().unwrap().id;
+    let t = task_in(project, "nudged", T0);
+    insert(&store, &t).await;
+    let other = task_in(project, "other", T0);
+    insert(&store, &other).await;
+    let task = t.id;
+    let row = |trigger, outcome, minute: i64, task: Option<TaskId>, detail: Option<&str>| {
+        let mut r = attempt(session, trigger, outcome, T0 + Duration::minutes(minute));
+        r.task_id = task;
+        r.detail = detail.map(str::to_string);
+        r
+    };
+    let rows = [
+        row(
+            WakeTrigger::AutonomyResume,
+            WakeOutcome::Sent,
+            0,
+            Some(task),
+            None,
+        ),
+        row(
+            WakeTrigger::AutonomyResume,
+            WakeOutcome::Sent,
+            10,
+            Some(task),
+            None,
+        ),
+        row(
+            WakeTrigger::AutonomyResume,
+            WakeOutcome::Sent,
+            20,
+            Some(task),
+            Some("coalesced"),
+        ),
+        row(
+            WakeTrigger::AutonomyResume,
+            WakeOutcome::Failed,
+            30,
+            Some(task),
+            None,
+        ),
+        row(
+            WakeTrigger::HumanPost,
+            WakeOutcome::Sent,
+            40,
+            Some(task),
+            None,
+        ),
+        row(
+            WakeTrigger::AutonomyResume,
+            WakeOutcome::Sent,
+            50,
+            Some(other.id),
+            None,
+        ),
+    ];
+    for r in &rows {
+        store.insert_wake_attempt(r).await.unwrap();
+    }
+    let q = AttemptQuery {
+        kind: WakeKind::Wake,
+        outcome: WakeOutcome::Sent,
+        session: Some(session),
+        task: Some(task),
+        from_agent: None,
+        triggers: Some(vec![WakeTrigger::AutonomyResume]),
+        since: T0,
+        per_prompt: false,
+    };
+    let ids = |got: Vec<WakeAttempt>| got.into_iter().map(|r| r.id).collect::<Vec<_>>();
+    // Newest first: trigger, task and outcome filter.
+    assert_eq!(
+        ids(store.wake_attempts(&q, 10).await.unwrap()),
+        vec![rows[2].id, rows[1].id, rows[0].id]
+    );
+    // The same rows the count counts.
+    assert_eq!(store.count_wake_attempts(&q).await.unwrap(), 3);
+    // `per_prompt` skips the coalesced row.
+    let per_prompt = AttemptQuery {
+        per_prompt: true,
+        ..q.clone()
+    };
+    assert_eq!(
+        ids(store.wake_attempts(&per_prompt, 10).await.unwrap()),
+        vec![rows[1].id, rows[0].id]
+    );
+    // `since` and `limit`.
+    let since = AttemptQuery {
+        since: T0 + Duration::minutes(5),
+        ..q.clone()
+    };
+    assert_eq!(
+        ids(store.wake_attempts(&since, 10).await.unwrap()),
+        vec![rows[2].id, rows[1].id]
+    );
+    assert_eq!(
+        ids(store.wake_attempts(&q, 1).await.unwrap()),
+        vec![rows[2].id]
+    );
+    // Every trigger, any task.
+    let all = AttemptQuery {
+        task: None,
+        triggers: None,
+        ..q
+    };
+    assert_eq!(
+        ids(store.wake_attempts(&all, 10).await.unwrap()),
+        vec![rows[5].id, rows[4].id, rows[2].id, rows[1].id, rows[0].id]
+    );
+    // Same instant: the id breaks the tie, newest id first.
+    let same = [
+        row(
+            WakeTrigger::AutonomyPickup,
+            WakeOutcome::Sent,
+            60,
+            None,
+            None,
+        ),
+        row(
+            WakeTrigger::AutonomyPickup,
+            WakeOutcome::Sent,
+            60,
+            None,
+            None,
+        ),
+    ];
+    for r in &same {
+        store.insert_wake_attempt(r).await.unwrap();
+    }
+    let pickups = AttemptQuery {
+        task: None,
+        triggers: Some(vec![WakeTrigger::AutonomyPickup]),
+        since: T0,
+        kind: WakeKind::Wake,
+        outcome: WakeOutcome::Sent,
+        session: Some(session),
+        from_agent: None,
+        per_prompt: false,
+    };
+    assert_eq!(
+        ids(store.wake_attempts(&pickups, 10).await.unwrap()),
+        vec![same[1].id, same[0].id]
+    );
+});

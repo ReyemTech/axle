@@ -1542,6 +1542,7 @@ fn ignored_for_routing(kind: TaskEventKind) -> bool {
             | TaskEventKind::ChildCancelled
             | TaskEventKind::ChildrenComplete
             | TaskEventKind::Acked
+            | TaskEventKind::AutonomyNudged
     )
 }
 
@@ -1563,6 +1564,14 @@ fn reason(trigger: WakeTrigger) -> &'static str {
         WakeTrigger::PrConflict => {
             "your task's PR conflicts with its base branch; rebase onto it (never merge the \
              base in)"
+        }
+        WakeTrigger::AutonomyResume => {
+            "autonomy is on and you were idle holding an unfinished task"
+        }
+        WakeTrigger::AutonomyPickup => "autonomy is on and an open task was routed to you",
+        WakeTrigger::AutonomyChain => {
+            "autonomy is on and you finished your last task, so the next open task was routed \
+             to you"
         }
     }
 }
@@ -1594,7 +1603,10 @@ pub fn steer_ok(trigger: WakeTrigger, owns_task: bool) -> bool {
         | WakeTrigger::AutoStart
         | WakeTrigger::PeerPost
         | WakeTrigger::ChildClosed
-        | WakeTrigger::Queue => false,
+        | WakeTrigger::Queue
+        | WakeTrigger::AutonomyResume
+        | WakeTrigger::AutonomyPickup
+        | WakeTrigger::AutonomyChain => false,
     }
 }
 
@@ -1607,6 +1619,8 @@ fn new_job(trigger: WakeTrigger) -> bool {
             | WakeTrigger::AutoStart
             | WakeTrigger::ChildOfSanctioned
             | WakeTrigger::Queue
+            | WakeTrigger::AutonomyPickup
+            | WakeTrigger::AutonomyChain
     )
 }
 
@@ -1751,8 +1765,53 @@ mod tests {
             WakeTrigger::ReviewActivity,
             WakeTrigger::CiFailing,
             WakeTrigger::PrConflict,
+            WakeTrigger::AutonomyResume,
+            WakeTrigger::AutonomyPickup,
+            WakeTrigger::AutonomyChain,
         ] {
             assert!(wake_text(t, None).ends_with('.'));
         }
+        assert_eq!(
+            reason(WakeTrigger::AutonomyResume),
+            "autonomy is on and you were idle holding an unfinished task"
+        );
+        assert_eq!(
+            reason(WakeTrigger::AutonomyPickup),
+            "autonomy is on and an open task was routed to you"
+        );
+        assert_eq!(
+            reason(WakeTrigger::AutonomyChain),
+            "autonomy is on and you finished your last task, so the next open task was routed \
+             to you"
+        );
+    }
+
+    const AUTONOMY: [WakeTrigger; 3] = [
+        WakeTrigger::AutonomyResume,
+        WakeTrigger::AutonomyPickup,
+        WakeTrigger::AutonomyChain,
+    ];
+
+    #[test]
+    fn autonomy_triggers_are_not_human() {
+        for t in AUTONOMY {
+            assert!(!human_trigger(t), "{t:?}");
+        }
+    }
+
+    #[test]
+    fn autonomy_never_steers() {
+        for t in AUTONOMY {
+            assert!(!steer_ok(t, true), "{t:?}");
+            assert!(!steer_ok(t, false), "{t:?}");
+        }
+    }
+
+    #[test]
+    fn pickup_and_chain_are_new_jobs() {
+        assert!(!new_job(WakeTrigger::AutonomyResume));
+        assert!(new_job(WakeTrigger::AutonomyPickup));
+        assert!(new_job(WakeTrigger::AutonomyChain));
+        assert!(ignored_for_routing(TaskEventKind::AutonomyNudged));
     }
 }

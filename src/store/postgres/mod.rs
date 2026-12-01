@@ -36,6 +36,7 @@ mod common;
 mod agents;
 mod archive;
 mod auth;
+mod autonomy;
 mod delegations;
 mod delivery;
 mod done_ack;
@@ -1074,6 +1075,36 @@ impl Store for PostgresStore {
 
     async fn set_usage_costs(&self, costs: &[(UsageId, Option<Priced>)]) -> StoreResult<()> {
         PostgresStore::set_usage_costs(self, costs).await
+    }
+
+    // ---- autonomy ----
+
+    async fn wake_attempts(&self, q: &AttemptQuery, limit: u32) -> StoreResult<Vec<WakeAttempt>> {
+        PostgresStore::wake_attempts(self, q, limit).await
+    }
+
+    async fn autonomy_marks(
+        &self,
+        task: TaskId,
+        owner: AgentId,
+    ) -> StoreResult<crate::store::AutonomyMarks> {
+        PostgresStore::autonomy_marks(self, task, owner).await
+    }
+
+    async fn autonomy_open_tasks(
+        &self,
+        project: ProjectId,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> StoreResult<Vec<Task>> {
+        PostgresStore::autonomy_open_tasks(self, project, now, limit).await
+    }
+
+    async fn session_billing(
+        &self,
+        sessions: &[SessionId],
+    ) -> StoreResult<Vec<(SessionId, crate::domain::Billing)>> {
+        PostgresStore::session_billing(self, sessions).await
     }
 
     async fn archive_schema(&self) -> StoreResult<super::archive::ArchiveSchema> {

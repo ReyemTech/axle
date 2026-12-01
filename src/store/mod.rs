@@ -15,6 +15,7 @@ pub mod postgres;
 pub mod sqlite;
 
 mod auth;
+mod autonomy;
 mod delegations;
 mod delivery;
 mod github;
@@ -32,6 +33,7 @@ mod wake_queue;
 mod workspace;
 
 pub use auth::*;
+pub use autonomy::*;
 pub use delegations::*;
 pub use delivery::*;
 pub use github::*;
@@ -55,11 +57,11 @@ use time::{Duration, OffsetDateTime};
 
 use crate::config::Backend;
 use crate::domain::{
-    Actor, Adoption, Agent, AgentId, DelegationId, DeliverySignal, DeliveryVersion, Enrollment,
-    EnrollmentId, GithubHealth, HealthState, Importance, InboxItem, Message, MessageId, Project,
-    ProjectDelivery, ProjectId, ProjectWakeSettings, ScopeId, ScopeInfo, ServerSettings, Session,
-    SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskLink, TaskPr, TaskStageRow, TokenId,
-    TokenInfo, TurnState, UsageId, WakeAttempt, WakeChannel, Workspace,
+    Actor, Adoption, Agent, AgentId, Billing, DelegationId, DeliverySignal, DeliveryVersion,
+    Enrollment, EnrollmentId, GithubHealth, HealthState, Importance, InboxItem, Message, MessageId,
+    Project, ProjectDelivery, ProjectId, ProjectWakeSettings, ScopeId, ScopeInfo, ServerSettings,
+    Session, SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskLink, TaskPr, TaskStageRow,
+    TokenId, TokenInfo, TurnState, UsageId, WakeAttempt, WakeChannel, Workspace,
 };
 use crate::settings::{SettingEvent, SettingScope, StoredSetting};
 
@@ -1118,6 +1120,31 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<Vec<RepriceRow>>;
     /// Sets `cost_micros` / `price_ref` (`None`: both NULL) for each id, in one transaction.
     async fn set_usage_costs(&self, costs: &[(UsageId, Option<Priced>)]) -> StoreResult<()>;
+
+    // ---- autonomy (reads only; see `store::autonomy`) ----
+
+    /// The rows `count_wake_attempts(q)` counts, newest first (`created_at`, then id), at most
+    /// `limit`.
+    async fn wake_attempts(&self, q: &AttemptQuery, limit: u32) -> StoreResult<Vec<WakeAttempt>>;
+    /// The progress and re-arm marks of `task` for its owner's agent `owner` (a folded agent
+    /// reads as its survivor, on either side).
+    async fn autonomy_marks(&self, task: TaskId, owner: AgentId) -> StoreResult<AutonomyMarks>;
+    /// The tasks of `project` (a folded id reads as its survivor) autonomy may route, oldest
+    /// first (`created_at`, then id), at most `limit`: `open`, or `claimed` / `planning` with
+    /// a lapsed lease; not sanctioned (those are the wake queue's); `request_depth = 0`; no
+    /// child that is not `done` or `cancelled`; no session reserved for it until after `now`.
+    async fn autonomy_open_tasks(
+        &self,
+        project: ProjectId,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> StoreResult<Vec<Task>>;
+    /// The billing of each session's newest usage record (by `occurred_at`, then id); a
+    /// session with no record is left out.
+    async fn session_billing(
+        &self,
+        sessions: &[SessionId],
+    ) -> StoreResult<Vec<(SessionId, Billing)>>;
 
     // ---- archive (`axl move`, see `store::archive`) ----
 

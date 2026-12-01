@@ -61,31 +61,9 @@ pub fn compact(n: f64) -> String {
     }
 }
 
-/// `1234567` as "1,234,567".
-fn thousands(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
-
-/// "$0.00", "<$0.01", "$3.40", "$1,234.56".
-pub fn usd(micros: f64) -> String {
-    let micros = micros.max(0.0);
-    if micros == 0.0 {
-        return "$0.00".into();
-    }
-    if micros < 10_000.0 {
-        return "<$0.01".into();
-    }
-    let cents = (micros / 10_000.0).round() as u64;
-    format!("${}.{:02}", thousands(cents / 100), cents % 100)
-}
+use crate::usage::money::thousands;
+/// The shared formatters; `usd` stays reachable here for the UI's callers.
+pub use crate::usage::money::usd;
 
 /// The exact cost for a `title`: dollars with 6 decimals.
 fn usd_exact(micros: f64) -> String {

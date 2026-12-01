@@ -174,6 +174,8 @@ pub const USAGE_SHOW: &[&str] = &["tokens", "cost", "both"];
 pub const CURRENCIES: &[&str] = &["USD"];
 pub const SEVERITIES: &[&str] = &["P1", "P2", "P3"];
 pub const IMPORTANCES: &[&str] = &["normal", "high", "urgent"];
+/// `work.autonomy`, each mode including the ones before it.
+pub const AUTONOMY_MODES: &[&str] = &["off", "resume", "pickup", "chain"];
 /// The most quiet-hours ranges a scope may set.
 pub const MAX_QUIET_RANGES: usize = 8;
 /// `done.auto_ack_days` when nothing sets it and `AXL_DONE_AUTO_ACK_DAYS` is unset.
@@ -182,7 +184,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 16] = [
+pub static KEYS: [KeySpec; 22] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -311,6 +313,74 @@ pub static KEYS: [KeySpec; 16] = [
         per_project: true,
         enforced: true,
         default: || json!(30),
+    },
+    // ------------------------------------------------------------ autonomy
+    KeySpec {
+        key: "work.autonomy",
+        label: "Autonomy",
+        help: "Whether Axle keeps this project's agents working on their own: resume wakes an \
+               idle agent holding an unfinished task, pick up also routes the oldest open task \
+               to an idle agent holding nothing, and chain also hands an agent the next task \
+               as soon as it finishes one. Limits, quiet hours, plans and review caps still \
+               hold.",
+        kind: Kind::Choice(AUTONOMY_MODES),
+        per_project: true,
+        enforced: false,
+        default: || json!("off"),
+    },
+    KeySpec {
+        key: "work.autonomy_idle_minutes",
+        label: "Autonomy idle time",
+        help: "Minutes an agent must be idle before autonomy nudges it or routes it a task; \
+               also the unit the gap between nudges doubles from.",
+        kind: Kind::Int { min: 5, max: 240 },
+        per_project: true,
+        enforced: false,
+        default: || json!(15),
+    },
+    KeySpec {
+        key: "work.autonomy_max_nudges",
+        label: "Autonomy nudges before stopping",
+        help: "Nudges without progress (a status change, declared paths or a push to its pull \
+               request) before Axle stops and the task goes to Needs you.",
+        kind: Kind::Int { min: 1, max: 10 },
+        per_project: true,
+        enforced: false,
+        default: || json!(3),
+    },
+    KeySpec {
+        key: "work.autonomy_limit_percent",
+        label: "Autonomy stops at",
+        help: "Percent of a subscription account's 5-hour or weekly limit at which autonomy \
+               stops waking its sessions until that window resets, leaving the rest to you.",
+        kind: Kind::Int { min: 50, max: 100 },
+        per_project: true,
+        enforced: false,
+        default: || json!(80),
+    },
+    KeySpec {
+        key: "work.autonomy_daily_budget",
+        label: "Autonomy API budget",
+        help: "US dollars of API-billed usage this project may spend a day (from midnight, \
+               server time) before autonomy stops waking its API-key sessions. Subscription \
+               sessions use the limit above instead.",
+        kind: Kind::Int { min: 1, max: 10000 },
+        per_project: true,
+        enforced: false,
+        default: || json!(20),
+    },
+    KeySpec {
+        key: "work.autonomy_daily_budget_all",
+        label: "Autonomy API budget, all projects",
+        help: "US dollars of API-billed usage all projects together may spend a day before \
+               autonomy stops waking any API-key session; 0 sets no such budget.",
+        kind: Kind::Int {
+            min: 0,
+            max: 100000,
+        },
+        per_project: false,
+        enforced: false,
+        default: || json!(0),
     },
     KeySpec {
         key: "work.max_parallel_builds",
@@ -552,6 +622,18 @@ pub struct UsageDisplay {
     pub cost: bool,
 }
 
+/// The autonomy keys of one project (`Effective::autonomy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutonomySettings {
+    /// `off`, `resume`, `pickup` or `chain`.
+    pub mode: &'static str,
+    pub idle_minutes: u32,
+    pub max_nudges: u32,
+    pub limit_percent: u32,
+    /// Whole US dollars a day for API-key sessions.
+    pub daily_budget_usd: u32,
+}
+
 impl Effective {
     /// Resolves the owner's rows and, for a project, its rows. Rows with unknown keys or
     /// values the registry no longer accepts are ignored, and so is a project row for a key
@@ -720,6 +802,37 @@ impl Effective {
         self.value("work.stall_minutes").as_i64().unwrap_or(30)
     }
 
+    /// The autonomy keys, read together.
+    pub fn autonomy(&self) -> AutonomySettings {
+        let int = |key: &str, fallback: u32| {
+            self.value(key)
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(fallback)
+        };
+        let mode = self.value("work.autonomy");
+        AutonomySettings {
+            mode: AUTONOMY_MODES
+                .iter()
+                .copied()
+                .find(|m| mode.as_str() == Some(*m))
+                .unwrap_or("off"),
+            idle_minutes: int("work.autonomy_idle_minutes", 15),
+            max_nudges: int("work.autonomy_max_nudges", 3),
+            limit_percent: int("work.autonomy_limit_percent", 80),
+            daily_budget_usd: int("work.autonomy_daily_budget", 20),
+        }
+    }
+
+    /// `work.autonomy_daily_budget_all` in whole US dollars: `None` when it is 0 (no
+    /// owner-wide budget).
+    pub fn autonomy_budget_all_usd(&self) -> Option<u32> {
+        self.value("work.autonomy_daily_budget_all")
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n > 0)
+    }
+
     /// `review.max_rounds`.
     pub fn review_max_rounds(&self) -> i64 {
         self.value("review.max_rounds").as_i64().unwrap_or(5)
@@ -787,7 +900,7 @@ mod tests {
         let mut keys: Vec<_> = KEYS.iter().map(|s| s.key).collect();
         keys.sort_unstable();
         keys.dedup();
-        assert_eq!(keys.len(), 16);
+        assert_eq!(keys.len(), 22);
     }
 
     #[test]
@@ -912,7 +1025,7 @@ mod tests {
         assert_eq!(Effective::resolve(&user, None).board_column_cap(), 20);
         assert_eq!(Effective::defaults().board_column_cap(), 12);
         assert_eq!(e.to_json()["ui.board_column_cap"]["source"], "project");
-        assert_eq!(e.to_json().as_object().unwrap().len(), 16);
+        assert_eq!(e.to_json().as_object().unwrap().len(), 22);
     }
 
     #[test]
@@ -1021,5 +1134,116 @@ mod tests {
             assert_eq!(SettingScope::from_db(&s.db_key()), Ok(s));
         }
         assert!(SettingScope::from_db("project:x").is_err());
+    }
+
+    // ------------------------------------------------------------ autonomy keys
+
+    #[test]
+    fn autonomy_keys_validate() {
+        let user = SettingScope::User;
+        let range = |key: &str, min: i64, max: i64| {
+            for ok in [min, max] {
+                assert_eq!(check(user, key, &json!(ok)).unwrap().1, json!(ok), "{key}");
+            }
+            for bad in [min - 1, max + 1] {
+                assert_eq!(
+                    check(user, key, &json!(bad)),
+                    Err(SettingError::Invalid {
+                        key: spec(key).unwrap().key,
+                        why: format!("must be a whole number from {min} to {max}"),
+                    }),
+                    "{key} {bad}"
+                );
+            }
+        };
+        range("work.autonomy_idle_minutes", 5, 240);
+        range("work.autonomy_max_nudges", 1, 10);
+        range("work.autonomy_limit_percent", 50, 100);
+        range("work.autonomy_daily_budget", 1, 10000);
+        range("work.autonomy_daily_budget_all", 0, 100000);
+        for mode in AUTONOMY_MODES {
+            assert!(check(user, "work.autonomy", &json!(mode)).is_ok(), "{mode}");
+        }
+        assert_eq!(
+            check(user, "work.autonomy", &json!("on")),
+            Err(SettingError::Invalid {
+                key: "work.autonomy",
+                why: "must be one of off, resume, pickup, chain".into(),
+            })
+        );
+        // None of them is acted on in this release.
+        for key in [
+            "work.autonomy",
+            "work.autonomy_idle_minutes",
+            "work.autonomy_max_nudges",
+            "work.autonomy_limit_percent",
+            "work.autonomy_daily_budget",
+            "work.autonomy_daily_budget_all",
+        ] {
+            assert!(!spec(key).unwrap().enforced, "{key}");
+        }
+    }
+
+    #[test]
+    fn autonomy_budget_all_is_owner_only() {
+        let project = SettingScope::Project(ProjectId::new());
+        assert_eq!(
+            check(project, "work.autonomy_daily_budget_all", &json!(50)),
+            Err(SettingError::UserOnly("work.autonomy_daily_budget_all"))
+        );
+        for key in [
+            "work.autonomy",
+            "work.autonomy_idle_minutes",
+            "work.autonomy_max_nudges",
+            "work.autonomy_limit_percent",
+            "work.autonomy_daily_budget",
+        ] {
+            assert!(spec(key).unwrap().per_project, "{key}");
+        }
+        assert!(
+            check(
+                SettingScope::User,
+                "work.autonomy_daily_budget_all",
+                &json!(50)
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn autonomy_defaults() {
+        let d = Effective::defaults();
+        assert_eq!(
+            d.autonomy(),
+            AutonomySettings {
+                mode: "off",
+                idle_minutes: 15,
+                max_nudges: 3,
+                limit_percent: 80,
+                daily_budget_usd: 20,
+            }
+        );
+        assert_eq!(d.autonomy_budget_all_usd(), None);
+        let user = [
+            row("work.autonomy", json!("chain")),
+            row("work.autonomy_idle_minutes", json!(30)),
+            row("work.autonomy_max_nudges", json!(5)),
+            row("work.autonomy_limit_percent", json!(90)),
+            row("work.autonomy_daily_budget", json!(7)),
+            row("work.autonomy_daily_budget_all", json!(40)),
+        ];
+        let project = [row("work.autonomy", json!("resume"))];
+        let e = Effective::resolve(&user, Some(&project));
+        assert_eq!(
+            e.autonomy(),
+            AutonomySettings {
+                mode: "resume",
+                idle_minutes: 30,
+                max_nudges: 5,
+                limit_percent: 90,
+                daily_budget_usd: 7,
+            }
+        );
+        assert_eq!(e.autonomy_budget_all_usd(), Some(40));
     }
 }

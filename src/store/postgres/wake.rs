@@ -290,6 +290,46 @@ impl PostgresStore {
         to_u32(n)
     }
 
+    pub(super) async fn wake_attempts(
+        &self,
+        q: &AttemptQuery,
+        limit: u32,
+    ) -> StoreResult<Vec<WakeAttempt>> {
+        let triggers: Option<Vec<&str>> = q
+            .triggers
+            .as_ref()
+            .map(|list| list.iter().map(|t| t.as_str()).collect());
+        // The same rows `count_wake_attempts` counts, newest first.
+        let rows = sqlx::query(
+            "SELECT id, kind, trigger, task_id, session_id, from_agent_id, runner_id, run_id,
+                    outcome, detail, pr_url, created_at
+               FROM wake_attempts
+              WHERE kind = $1 AND outcome = $2 AND created_at >= $3
+                AND ($4::uuid IS NULL OR session_id = $4)
+                AND ($5::uuid IS NULL OR task_id = $5)
+                AND ($6::uuid IS NULL
+                     OR COALESCE((SELECT merged_into FROM agents WHERE id = from_agent_id),
+                                 from_agent_id)
+                        = COALESCE((SELECT merged_into FROM agents WHERE id = $6), $6))
+                AND ($7::text[] IS NULL OR trigger = ANY($7::text[]))
+                AND (NOT $8 OR detail IS DISTINCT FROM 'coalesced')
+              ORDER BY created_at DESC, id DESC
+              LIMIT $9",
+        )
+        .bind(q.kind.as_str())
+        .bind(q.outcome.as_str())
+        .bind(q.since)
+        .bind(q.session.map(|s| s.as_uuid()))
+        .bind(q.task.map(|t| t.as_uuid()))
+        .bind(q.from_agent.map(|a| a.as_uuid()))
+        .bind(&triggers)
+        .bind(q.per_prompt)
+        .bind(i64::from(limit))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter().map(attempt_from).collect()
+    }
+
     pub(super) async fn find_request(
         &self,
         from: AgentId,
