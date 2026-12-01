@@ -203,6 +203,16 @@ pub const TABLES: &[TableSpec] = &[
         "isolation" => Text, "output_path" => Text, "status" => Text, "created_at" => Ts,
         "last_activity_at" => Ts, "last_tool" => Text, "finished_at" => Ts, "finished_by" => Text,
     ]),
+    // Session handoffs: the agent-written body stays readable after a move.
+    export!("session_handoffs", key: ["id"], order: "created_at, id", deferred: [],
+        identity: None, columns: [
+        "id" => Uuid, "project_id" => Uuid, "agent_id" => Uuid, "session_id" => Uuid,
+        "to_session_id" => Uuid, "trigger" => Text, "requested_by" => Text, "task_id" => Uuid,
+        "state" => Text, "context_percent" => Float, "body" => Text, "reset_mode" => Text,
+        "driver" => Text, "compose_count" => Int, "detail" => Text, "created_at" => Ts,
+        "composed_at" => Ts, "saved_at" => Ts, "reset_at" => Ts, "consumed_at" => Ts,
+        "updated_at" => Ts,
+    ]),
     // The human's dismissed stalls: `target_id` names a delegation or a task (no foreign key),
     // so it travels after both.
     export!("stall_dismissals", key: ["kind", "target_id"], order: "kind, target_id",
@@ -391,6 +401,12 @@ pub const TABLES: &[TableSpec] = &[
         name: "delivery_hooks",
         decision: Decision::Skipped(
             "sealed webhook secrets; rotate each generic deploy hook on the new server",
+        ),
+    },
+    TableSpec {
+        name: "session_runtime",
+        decision: Decision::Skipped(
+            "live session state; the next SessionStart and heartbeat rebuild it",
         ),
     },
     TableSpec {

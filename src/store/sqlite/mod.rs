@@ -45,6 +45,7 @@ mod delivery;
 mod done_ack;
 mod events;
 mod github;
+mod handoffs;
 mod hosts;
 mod links;
 mod messages;
@@ -1149,5 +1150,78 @@ impl Store for SqliteStore {
         source: &mut dyn super::archive::ArchiveSource,
     ) -> StoreResult<super::archive::ImportOutcome> {
         SqliteStore::archive_import(self, plan, source).await
+    }
+
+    // ---- session handoff ----
+
+    async fn create_handoff(&self, h: &super::NewHandoff) -> StoreResult<Option<super::Handoff>> {
+        SqliteStore::create_handoff(self, h).await
+    }
+
+    async fn live_handoff(&self, session: SessionId) -> StoreResult<Option<super::Handoff>> {
+        SqliteStore::live_handoff(self, session).await
+    }
+
+    async fn get_handoff(
+        &self,
+        id: crate::domain::HandoffId,
+    ) -> StoreResult<Option<super::Handoff>> {
+        SqliteStore::get_handoff(self, id).await
+    }
+
+    async fn transition_handoff(
+        &self,
+        id: crate::domain::HandoffId,
+        from: &[crate::domain::HandoffState],
+        c: &super::HandoffChange<'_>,
+    ) -> StoreResult<Option<super::Handoff>> {
+        SqliteStore::transition_handoff(self, id, from, c).await
+    }
+
+    async fn list_handoffs(&self, q: &super::HandoffQuery) -> StoreResult<Vec<super::Handoff>> {
+        SqliteStore::list_handoffs(self, q).await
+    }
+
+    async fn due_handoffs(
+        &self,
+        composing_before: OffsetDateTime,
+        resetting_before: OffsetDateTime,
+    ) -> StoreResult<Vec<super::Handoff>> {
+        SqliteStore::due_handoffs(self, composing_before, resetting_before).await
+    }
+
+    async fn record_runtime(&self, r: &super::RuntimeReport<'_>) -> StoreResult<()> {
+        SqliteStore::record_runtime(self, r).await
+    }
+
+    async fn session_runtime(
+        &self,
+        sessions: &[SessionId],
+    ) -> StoreResult<Vec<super::SessionRuntime>> {
+        SqliteStore::session_runtime(self, sessions).await
+    }
+
+    async fn rekey_match(&self, m: &super::RekeyMatch<'_>) -> StoreResult<Option<super::Handoff>> {
+        SqliteStore::rekey_match(self, m).await
+    }
+
+    async fn rekey_session(
+        &self,
+        from: SessionId,
+        to: SessionId,
+        handoff: crate::domain::HandoffId,
+        trigger: crate::domain::HandoffTrigger,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<super::RekeyOutcome>> {
+        SqliteStore::rekey_session(self, from, to, handoff, trigger, now).await
+    }
+
+    async fn consume_handoff(
+        &self,
+        id: crate::domain::HandoffId,
+        to: SessionId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<super::Handoff>> {
+        SqliteStore::consume_handoff(self, id, to, now).await
     }
 }

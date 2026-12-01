@@ -180,6 +180,8 @@ const U1: &str = "01900000-0000-7000-8000-000000000601";
 const R1: &str = "01900000-0000-7000-8000-000000000701";
 const DG1: &str = "01900000-0000-7000-8000-000000000e01";
 const DG2: &str = "01900000-0000-7000-8000-000000000e02";
+const HF1: &str = "01900000-0000-7000-8000-000000000f01";
+const HF2: &str = "01900000-0000-7000-8000-000000000f02";
 
 fn ts(min: u32) -> String {
     format!("'2026-11-27T09:{min:02}:00.123456Z'")
@@ -490,6 +492,25 @@ async fn seed(raw: &RawDb) {
             ts(28),
             ts(28)
         ),
+        // Session handoffs: one consumed by another session, one still live.
+        format!(
+            "INSERT INTO session_handoffs (id, project_id, agent_id, session_id, \
+             to_session_id, trigger, requested_by, task_id, state, context_percent, body, \
+             reset_mode, driver, compose_count, detail, created_at, composed_at, saved_at, \
+             reset_at, consumed_at, updated_at) VALUES \
+             ('{HF1}', '{P1}', '{A1}', '{S1}', '{S2}', 'context', 'axle', '{K1}', 'consumed', \
+             72.5, '## Goal\nShip it', 'driver', 'herdr', 1, NULL, {}, {}, {}, {}, {}, {}), \
+             ('{HF2}', '{P1}', '{A1}', '{S1}', NULL, 'human', 'human', NULL, 'requested', \
+             NULL, NULL, NULL, NULL, 0, NULL, {}, NULL, NULL, NULL, NULL, {})",
+            ts(26),
+            ts(27),
+            ts(28),
+            ts(28),
+            ts(29),
+            ts(29),
+            ts(30),
+            ts(30)
+        ),
         // A stall the human dismissed, on the running delegation and on a task.
         format!(
             "INSERT INTO stall_dismissals (kind, target_id, dismissed_at) VALUES \
@@ -507,6 +528,13 @@ async fn seed(raw: &RawDb) {
         ),
         format!(
             "INSERT INTO github_cache (key, etag, fetched_at) VALUES ('GET /x', 'W/1', {})",
+            ts(25)
+        ),
+        format!(
+            "INSERT INTO session_runtime (session_id, harness_pid, pane_id, context_percent, \
+             context_source, context_at, updated_at) VALUES ('{S1}', 4242, 'w1:p1', 41.0, \
+             'claude_transcript', {}, {})",
+            ts(25),
             ts(25)
         ),
     ];
