@@ -15,10 +15,11 @@ use crate::domain::{
     WaitingOn,
 };
 use crate::store::{
-    LeaseUpdate, ParentMove, ParentState, ParentStep, StoreError, StoreResult, TransitionRequest,
-    Transitioned, UnblockRule, Unblocked, block_previous_payload, child_event,
-    children_complete_event, closes_child, options_to, parent_move_event, push_moved,
-    recompute_parent, send_time_recipient, stages_from_json, stages_to_json, unblocked_records,
+    AutoFinish, LeaseUpdate, ParentMove, ParentState, ParentStep, StoreError, StoreResult,
+    TransitionRequest, Transitioned, UnblockRule, Unblocked, auto_finish, auto_finish_event,
+    block_previous_payload, child_event, children_complete_event, closes_child, options_to,
+    parent_move_event, push_moved, recompute_parent, send_time_recipient, stages_from_json,
+    stages_to_json, unblocked_records,
 };
 
 /// Fixed-width timestamp text: `2026-11-27T09:00:00.000000Z`.
@@ -356,15 +357,15 @@ async fn close_task_delegations(
 }
 
 /// Appends `event` to the task's history, then runs the parent rule up the tree (see
-/// `parent_step`). Runs inside the write transaction of the task's change. Returns the task
+/// `parent_step`). Runs inside the write transaction of the task's change. Returns the tasks
 /// on which this change recorded `children_complete` (it closed that task's last open
-/// child): the parent, or an ancestor the parent rule finished its way up to.
+/// child), lowest first (see `Transitioned::children_complete`).
 pub(super) async fn record_event(
     conn: &mut SqliteConnection,
     task: &Task,
     event: &TaskEvent,
     token: Option<TokenId>,
-) -> StoreResult<Option<TaskId>> {
+) -> StoreResult<Vec<TaskId>> {
     record_event_into(conn, task, event, token, &mut Vec::new()).await
 }
 
@@ -376,8 +377,9 @@ pub(super) async fn record_event_into(
     event: &TaskEvent,
     token: Option<TokenId>,
     moved: &mut Vec<Task>,
-) -> StoreResult<Option<TaskId>> {
+) -> StoreResult<Vec<TaskId>> {
     insert_event(conn, event, token).await?;
+    let mut closed = Vec::new();
     let (mut child, mut source) = (task.clone(), event.clone());
     while let Some(parent) = child.parent_id {
         match parent_step(conn, &child, parent, &source, token).await? {
@@ -386,7 +388,14 @@ pub(super) async fn record_event_into(
                 if let Some(p) = updated {
                     push_moved(moved, p);
                 }
-                return Ok(Some(parent));
+                closed.push(parent);
+                break;
+            }
+            ParentStep::Finished(p, ev) => {
+                closed.push(parent);
+                insert_event(conn, &ev, token).await?;
+                push_moved(moved, p.clone());
+                (child, source) = (p, ev);
             }
             ParentStep::Moved(p, ev) => {
                 insert_event(conn, &ev, token).await?;
@@ -395,13 +404,14 @@ pub(super) async fn record_event_into(
             }
         }
     }
-    Ok(None)
+    Ok(closed)
 }
 
 /// The parent rule for one change (`source`) of `child`: bubbles the event into the parent's
 /// thread; a `delivering` parent then follows its children (`recompute_parent`: forward to
 /// the minimum stage, or `done`); otherwise the last child closing records
-/// `children_complete` and moves a `claimed` parent to `review`. Under the write lock.
+/// `children_complete` and moves a `claimed` parent to `review`, or finishes a `claimed`
+/// parent Axle created (`auto_parent`, see `auto_finish`). Under the write lock.
 pub(super) async fn parent_step(
     conn: &mut SqliteConnection,
     child: &Task,
@@ -409,11 +419,12 @@ pub(super) async fn parent_step(
     source: &TaskEvent,
     token: Option<TokenId>,
 ) -> StoreResult<ParentStep> {
-    let Some(row) =
-        sqlx::query("SELECT status, delivery_stage, project_id FROM tasks WHERE id = ?")
-            .bind(parent.to_string())
-            .fetch_optional(&mut *conn)
-            .await?
+    let Some(row) = sqlx::query(
+        "SELECT status, delivery_stage, project_id, auto_parent FROM tasks WHERE id = ?",
+    )
+    .bind(parent.to_string())
+    .fetch_optional(&mut *conn)
+    .await?
     else {
         return Ok(ParentStep::Unchanged);
     };
@@ -441,6 +452,23 @@ pub(super) async fn parent_step(
     if open > 0 {
         return Ok(ParentStep::Unchanged);
     }
+    if status == TaskStatus::Claimed && row.try_get::<bool, _>("auto_parent")? {
+        let project = uuid_of(row.try_get("project_id")?)?;
+        let finish = auto_finish(
+            &project_stages(conn, project).await?,
+            own_stage(conn, parent).await?,
+            pr_of(conn, parent).await?.is_some(),
+            &child_states(conn, parent).await?,
+        );
+        if let Some(p) = auto_finish_row(conn, parent, finish, source).await? {
+            insert_event(conn, &children_complete_event(parent, source), token).await?;
+            return Ok(ParentStep::Finished(
+                p,
+                auto_finish_event(parent, finish, source),
+            ));
+        }
+        return Ok(ParentStep::Unchanged);
+    }
     let updated = match status {
         // Never a `done` row, so `done_at` / `acked_at` need no handling here.
         TaskStatus::Claimed => sqlx::query(concat!(
@@ -462,6 +490,36 @@ pub(super) async fn parent_step(
     };
     insert_event(conn, &children_complete_event(parent, source), token).await?;
     Ok(ParentStep::ChildrenComplete(updated))
+}
+
+/// Moves the `claimed` parent Axle created to where `finish` sends it, at the time of the
+/// change `source`: the row as updated (`None` when it is no longer `claimed`). Its lease
+/// ends; a `done` one gets `done_at`, a `delivering` one its stage.
+async fn auto_finish_row(
+    conn: &mut SqliteConnection,
+    parent: TaskId,
+    finish: AutoFinish,
+    source: &TaskEvent,
+) -> StoreResult<Option<Task>> {
+    sqlx::query(concat!(
+        "UPDATE tasks
+            SET status = ?3, lease_expires_at = NULL,
+                done_at = CASE WHEN ?3 = 'done' THEN ?1 ELSE NULL END,
+                delivery_stage = COALESCE(?4, delivery_stage),
+                version = version + 1, updated_at = ?1
+          WHERE id = ?2 AND status = 'claimed'
+          RETURNING ",
+        task_cols!()
+    ))
+    .bind(ts::enc(source.at))
+    .bind(parent.to_string())
+    .bind(finish.status().as_str())
+    .bind(finish.stage().map(|s| s.as_str()))
+    .fetch_optional(&mut *conn)
+    .await?
+    .as_ref()
+    .map(task_from)
+    .transpose()
 }
 
 /// `recompute_parent` applied to the `delivering` task `parent` (shown at `stage`), for the

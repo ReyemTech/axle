@@ -50,7 +50,10 @@ subtasks as a row of stops. When a subtask is added to a running task that alrea
 of its own, Axle puts a new parent above it (see
 [subtasks](concepts.md#subtasks-across-projects)): the new parent is held by the same
 session, so its card sits in **Claimed** with both subtasks as its stops, and the running
-task's page shows "Subtask of" the new parent and a "moved under new parent" event. Filter by
+task's page shows "Subtask of" the new parent and a "moved under new parent" event. Once its
+last subtask closes, that parent moves to **Done** by itself (or **Shipping** while a PR of
+its own delivers), and its thread gets a "subtasks finished" note from Axle listing each
+subtask's outcome. Filter by
 project with the chips above the columns. Every card also shows its short id (`axl-…`) and,
 once a pull request is linked, a `PR #123` link. With the [GitHub source](delivery.md#github)
 on, the card adds, as labelled chips: `CI passing`, `CI failing`, `CI pending` or `no CI`

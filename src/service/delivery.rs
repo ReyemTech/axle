@@ -219,7 +219,7 @@ impl DeliveryService {
                     Some(&note),
                     Actor::Human,
                     None,
-                    f.children_complete,
+                    &f.children_complete,
                     &ancestors,
                 )
                 .await;
@@ -437,7 +437,7 @@ impl DeliveryService {
                 None,
                 Actor::Human,
                 None,
-                moved.children_complete,
+                &moved.children_complete,
                 &moved.ancestors,
             )
             .await;
@@ -466,7 +466,7 @@ impl DeliveryService {
                 Some("marked done by the human"),
                 Actor::Human,
                 None,
-                done.children_complete,
+                &done.children_complete,
                 &done.ancestors,
             )
             .await;

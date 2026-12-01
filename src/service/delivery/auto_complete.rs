@@ -371,7 +371,7 @@ impl DeliveryService {
                 req.transition.event.note.as_deref(),
                 Actor::Human,
                 None,
-                t.children_complete,
+                &t.children_complete,
                 &t.ancestors,
             )
             .await;
@@ -477,7 +477,7 @@ impl DeliveryService {
                 req.event.note.as_deref(),
                 Actor::Human,
                 None,
-                back.children_complete,
+                &back.children_complete,
                 &back.ancestors,
             )
             .await;

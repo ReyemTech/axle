@@ -376,7 +376,8 @@ Work that spans repositories is a **parent** task with **children**:
   it with `task_create` and `parent`.
 - The owner of the parent is the **coordinator**. When a child is blocked, done or
   cancelled, Axle posts a note into the parent's thread, which reaches the parent's owner
-  and creator. When the last child closes, the parent moves to `review`.
+  and creator. When the last child closes, a `claimed` parent moves to `review`, except a
+  parent Axle created itself (below), which finishes on its own.
 
 A subtask asked for under a task that is already running (`claimed` or `blocked`), has work
 of its own and no subtasks yet goes **beside** it instead. Own work means a progress post by
@@ -387,8 +388,15 @@ a new parent with the running task's title, body and projects in the running tas
 held by the same owner and session, moves the running task under it (keeping its owner,
 lease, status, thread and history) and adds the subtask there. Otherwise the subtask
 finishing would move the running task to `review` before its own work is done. The new
-parent moves to `review` once both subtasks are done, like any claimed parent; its thread
-starts with server notes that name and link the running task and both subtasks (the body is
+parent has no work of its own, so it skips `review`: when its last subtask closes it
+finishes by itself, where `task_complete` would send it. That is `done` normally, or
+`delivering` if someone linked a pull request to the parent itself and that PR has not
+reached the last enabled stage. If every subtask was cancelled, the parent ends `cancelled`.
+A subtask still `delivering` keeps the parent open until it is done. Axle posts a note in
+the parent's thread listing each subtask's outcome (`- <id> "<title>": done`), and a task
+waiting on the parent is unblocked as for any task that becomes `done`. Such parents can
+nest: one finishing can finish the parent Axle created above it in turn. A parent created
+by the human or an agent keeps its `review` step. The new parent's thread starts with server notes that name and link the running task and both subtasks (the body is
 not reposted as a message), and it is credited to the running task's creator only while that
 task's title and body are the creator's own text, otherwise to the holding session. Later subtasks of the running task go under it
 too. The running task's history records a `moved_under_new_parent` event with its previous

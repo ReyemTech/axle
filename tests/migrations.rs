@@ -8,6 +8,9 @@
 //!   already applied (proved below), so two PRs merging in the other order than their
 //!   timestamps still migrate every database.
 
+#[macro_use]
+mod common;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -192,4 +195,185 @@ async fn a_pending_lower_version_is_still_applied() {
         ),
         "{err}"
     );
+}
+
+/// The `auto_parent` migration's version: the backfill tests build a database just before it.
+const AUTO_PARENT: i64 = 202612010537;
+
+/// A scratch copy of `migrations/<backend>/` holding the versions below `before`.
+fn migrations_below(backend: &str, before: i64) -> Scratch {
+    let dir = Scratch::new();
+    let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("migrations")
+        .join(backend);
+    for (version, name) in versions(&format!("migrations/{backend}")) {
+        if version < before {
+            std::fs::copy(src.join(&name), dir.0.join(&name)).expect("copy migration");
+        }
+    }
+    dir
+}
+
+/// Adds the migration of `backend` with `version` to `dir`.
+fn add_migration(dir: &Scratch, backend: &str, version: i64) {
+    let name = versions(&format!("migrations/{backend}"))
+        .remove(&version)
+        .expect("migration exists");
+    let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("migrations")
+        .join(backend)
+        .join(&name);
+    std::fs::copy(src, dir.0.join(&name)).expect("copy migration");
+}
+
+/// The `auto_parent` backfill marks the parents Axle created before the column existed (their
+/// `created` event names the task they were created `above`), and no other task.
+#[tokio::test]
+async fn auto_parent_backfill_marks_existing_containers() {
+    let dir = migrations_below("sqlite", AUTO_PARENT);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .expect("sqlite");
+    Migrator::new(dir.0.as_path())
+        .await
+        .expect("source")
+        .run(&pool)
+        .await
+        .expect("earlier migrations");
+
+    let project = uuid::Uuid::now_v7().to_string();
+    sqlx::query(
+        "INSERT INTO projects (id, key, display_name, created_at)
+         VALUES (?, 'p', 'p', '2026-11-01T00:00:00.000000Z')",
+    )
+    .bind(&project)
+    .execute(&pool)
+    .await
+    .expect("project");
+    let (auto, plain) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+    for (task, payload) in [
+        (
+            auto,
+            Some(format!(r#"{{"above":"{plain}","subtask":"{plain}"}}"#)),
+        ),
+        (plain, None),
+    ] {
+        sqlx::query(
+            "INSERT INTO tasks (id, project_id, title, status, created_at, updated_at)
+             VALUES (?, ?, 't', 'claimed', '2026-11-20T00:00:00.000000Z',
+                     '2026-11-20T00:00:00.000000Z')",
+        )
+        .bind(task.to_string())
+        .bind(&project)
+        .execute(&pool)
+        .await
+        .expect("task");
+        sqlx::query(
+            "INSERT INTO task_events (id, task_id, kind, payload, created_at)
+             VALUES (?, ?, 'created', ?, '2026-11-20T00:00:00.000000Z')",
+        )
+        .bind(uuid::Uuid::now_v7().to_string())
+        .bind(task.to_string())
+        .bind(payload)
+        .execute(&pool)
+        .await
+        .expect("event");
+    }
+
+    add_migration(&dir, "sqlite", AUTO_PARENT);
+    Migrator::new(dir.0.as_path())
+        .await
+        .expect("source")
+        .run(&pool)
+        .await
+        .expect("auto_parent migration");
+    for (task, expected) in [(auto, true), (plain, false)] {
+        let flag: bool = sqlx::query_scalar("SELECT auto_parent FROM tasks WHERE id = ?")
+            .bind(task.to_string())
+            .fetch_one(&pool)
+            .await
+            .expect("flag");
+        assert_eq!(flag, expected, "{task}");
+    }
+}
+
+/// `auto_parent_backfill_marks_existing_containers` on Postgres (`payload ? 'above'`).
+#[cfg(feature = "pg-tests")]
+#[tokio::test]
+async fn auto_parent_backfill_marks_existing_containers_postgres() {
+    let schema = common::pg_bare_schema().await;
+    let pool = schema.pool().await;
+    let dir = migrations_below("postgres", AUTO_PARENT);
+    let path = dir.0.clone();
+    let outcome = common::catch_body({
+        let pool = pool.clone();
+        async move {
+            Migrator::new(path.as_path())
+                .await
+                .expect("source")
+                .run(&pool)
+                .await
+                .expect("earlier migrations");
+            let project = uuid::Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO projects (id, key, display_name, created_at)
+                 VALUES ($1, 'p', 'p', '2026-11-01T00:00:00Z')",
+            )
+            .bind(project)
+            .execute(&pool)
+            .await
+            .expect("project");
+            let (auto, plain) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+            for (task, payload) in [
+                (
+                    auto,
+                    Some(serde_json::json!({ "above": plain.to_string() })),
+                ),
+                (plain, None),
+            ] {
+                sqlx::query(
+                    "INSERT INTO tasks (id, project_id, title, status, created_at, updated_at)
+                     VALUES ($1, $2, 't', 'claimed', '2026-11-20T00:00:00Z',
+                             '2026-11-20T00:00:00Z')",
+                )
+                .bind(task)
+                .bind(project)
+                .execute(&pool)
+                .await
+                .expect("task");
+                sqlx::query(
+                    "INSERT INTO task_events (id, task_id, kind, payload, created_at)
+                     VALUES ($1, $2, 'created', $3, '2026-11-20T00:00:00Z')",
+                )
+                .bind(uuid::Uuid::now_v7())
+                .bind(task)
+                .bind(payload)
+                .execute(&pool)
+                .await
+                .expect("event");
+            }
+            let full = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations/postgres");
+            Migrator::new(full.as_path())
+                .await
+                .expect("source")
+                .run(&pool)
+                .await
+                .expect("auto_parent migration");
+            for (task, expected) in [(auto, true), (plain, false)] {
+                let flag: bool = sqlx::query_scalar("SELECT auto_parent FROM tasks WHERE id = $1")
+                    .bind(task)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("flag");
+                assert_eq!(flag, expected, "{task}");
+            }
+        }
+    })
+    .await;
+    pool.close().await;
+    drop(dir);
+    schema.drop().await;
+    common::resume(outcome);
 }

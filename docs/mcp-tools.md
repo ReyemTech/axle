@@ -359,8 +359,11 @@ claim does not count), the new task is not put under it: when that subtask finis
 `review` before its own work is done. Instead, in one step, Axle creates a new parent task
 with the running task's title, body and projects, puts it where the running task was (under
 the running task's own parent, if any), moves the running task under it and adds the new
-subtask there too. The new parent is claimed by the running task's owner and session, so it
-moves to `review` once both subtasks are done. Its thread starts with server notes linking
+subtask there too. The new parent is claimed by the running task's owner and session. It
+skips `review`: once all its subtasks are done or cancelled it finishes on its own (`done`;
+`delivering` if a PR linked to the parent itself is short of the last stage; `cancelled` if
+every subtask was), records a `done` (or `cancelled`) event with the note "all subtasks
+finished", and posts a note listing each subtask's outcome. Its thread starts with server notes linking
 the running task, never with a copy of its body framed as the human's. The running task keeps its id, owner, lease,
 status, thread and history, so keep working on it and finish it as usual. Later subtasks
 asked for under it go under the new parent as well. The response then also carries:

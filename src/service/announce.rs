@@ -10,7 +10,7 @@ use crate::domain::{
 };
 use crate::events::{Event, EventBus};
 use crate::service::wake::WakeService;
-use crate::store::Store;
+use crate::store::{Store, TaskFilter};
 
 /// Publishes events and posts the automatic parent-thread messages. Every failure is logged:
 /// the change being announced has already committed.
@@ -70,11 +70,14 @@ impl Notifier {
     /// it and, for a child, tells the coordinator (spec section 8). A child that is blocked,
     /// done (also through delivery) or cancelled posts a message into the parent's thread
     /// (delivered to the parent's owner and creator), as does the closing of the last open
-    /// child (`children_complete`: the task the store recorded it on). `ancestors` are the
-    /// parents the store moved in the same change (to `review`, `delivering` or `done`), as
-    /// it left them: each is published, and one moved to `delivering` or `done` is announced
-    /// to its own parent in turn, up the tree as far as the change reached. A parent not in
-    /// `ancestors` did not move, whatever its timestamps say.
+    /// child (`children_complete`: the tasks the store recorded it on). `ancestors` are the
+    /// parents the store moved in the same change (to `review`, `delivering`, `done` or
+    /// `cancelled`), as it left them: each is published, and one moved to `delivering` or
+    /// `done` is announced to its own parent in turn, up the tree as far as the change
+    /// reached. A parent not in `ancestors` did not move, whatever its timestamps say. A
+    /// parent Axle created finishes on its own when its last child closes (closed and moved
+    /// to anything but `review`): its note lists each child's outcome, and the finish is
+    /// announced to its own parent like a child's.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn announce(
         &self,
@@ -83,7 +86,7 @@ impl Notifier {
         note: Option<&str>,
         actor: Actor,
         token: Option<TokenId>,
-        children_complete: Option<TaskId>,
+        children_complete: &[TaskId],
         ancestors: &[Task],
     ) {
         self.changed(task, kind).await;
@@ -113,10 +116,39 @@ impl Notifier {
                 self.child_status(&child, &parent, kind, note, actor, token)
                     .await;
             }
-            let closed = children_complete == Some(parent.id);
+            let closed = children_complete.contains(&parent.id);
             // The store recorded `children_complete` on a parent in review, moved or not.
             if closed && parent.status == TaskStatus::Review {
                 self.changed(&parent, TaskEventKind::ChildrenComplete).await;
+            }
+            // A parent Axle created, which the closing of its last child finished.
+            let finished = closed
+                && moved
+                && matches!(
+                    parent.status,
+                    TaskStatus::Done | TaskStatus::Delivering | TaskStatus::Cancelled
+                );
+            if finished {
+                // Announced to its own parent below as the event the store recorded.
+                kind = if parent.status == TaskStatus::Cancelled {
+                    TaskEventKind::Cancelled
+                } else {
+                    TaskEventKind::Done
+                };
+                self.changed(&parent, kind).await;
+                let body = self.outcomes_note(&parent).await;
+                self.notify_parent(
+                    &parent,
+                    actor,
+                    token,
+                    "subtasks finished",
+                    body,
+                    Importance::Normal,
+                )
+                .await;
+                child = parent;
+                note = None;
+                continue;
             }
             if moved {
                 match parent.status {
@@ -153,6 +185,42 @@ impl Notifier {
             };
             child = parent;
             note = None;
+        }
+    }
+
+    /// The note for a parent Axle created that finished on its own: its status and each
+    /// child's outcome (`- <id> "<title>": done | cancelled`).
+    async fn outcomes_note(&self, parent: &Task) -> String {
+        let head = match parent.status {
+            TaskStatus::Cancelled => {
+                "Every subtask was cancelled, so Axle cancelled this parent task it had created."
+                    .to_string()
+            }
+            TaskStatus::Delivering => "All subtasks finished. Axle completed this parent task it \
+                 had created; it is delivering until its own pull request finishes."
+                .to_string(),
+            _ => "All subtasks finished, so Axle marked this parent task it had created done."
+                .to_string(),
+        };
+        let filter = TaskFilter {
+            parent: Some(parent.id),
+            ..TaskFilter::default()
+        };
+        let children = match self.store.list_tasks(&filter).await {
+            Ok(children) => children,
+            Err(e) => {
+                eprintln!("axl: failed to list child tasks of {}: {e}", parent.id);
+                return head;
+            }
+        };
+        let lines: Vec<String> = children
+            .iter()
+            .map(|c| format!("- {} \"{}\": {}", c.id, c.title, c.status))
+            .collect();
+        if lines.is_empty() {
+            head
+        } else {
+            format!("{head}\n\n{}", lines.join("\n"))
         }
     }
 

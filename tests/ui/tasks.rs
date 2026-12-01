@@ -881,3 +881,66 @@ async fn task_thread_is_paged() {
     assert_eq!(bodies.last().unwrap(), "post 9");
     assert!(second.html().select(&earlier).next().is_none());
 }
+
+/// A parent Axle created above a running task finishes on its own once its subtasks do: its
+/// page shows it done, with a note from Axle listing each subtask's outcome.
+#[tokio::test]
+async fn auto_parent_page_shows_the_subtask_outcomes() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let x = app.task(&infra, "Build the API", None).await;
+    app.claim(&infra, x.id).await;
+    // Work of its own: a post after the claim.
+    app.clock.advance(time::Duration::seconds(1));
+    app.state
+        .messages
+        .send(
+            &Actor::Agent(infra.agent.id, infra.session.id),
+            NewMessage {
+                to: Address::Task(x.id),
+                subject: None,
+                body: "endpoints half done".into(),
+                importance: Importance::Normal,
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+    let docs = app.task(&infra, "Write the docs", Some(x.id)).await;
+    let p = docs.parent_id.unwrap();
+    assert_ne!(p, x.id, "a parent was created above the running task");
+    app.complete(&infra, docs.id).await;
+    app.state
+        .tasks
+        .complete(
+            &infra,
+            x.id,
+            Completion {
+                summary: "done".into(),
+                ..Completion::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let page = app.get(&format!("/ui/tasks/{p}"), Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    let subjects = select_texts(&page, ".thread .msg-subject");
+    assert!(
+        subjects.iter().any(|s| s == "subtasks finished"),
+        "{subjects:?}"
+    );
+    let bodies = select_texts(&page, ".thread .peer-text").join("\n");
+    assert!(bodies.contains("All subtasks finished"), "{bodies}");
+    for (id, title) in [(x.id, "Build the API"), (docs.id, "Write the docs")] {
+        assert!(
+            bodies.contains(&format!("{id} \"{title}\": done")),
+            "{bodies}"
+        );
+    }
+    assert_eq!(
+        app.state.store.get_task(p).await.unwrap().unwrap().status,
+        TaskStatus::Done
+    );
+}

@@ -291,7 +291,7 @@ async fn advance_locked(
         .await?;
         if let Some((p, ev)) = own {
             let closed = record_event_into(conn, &p, &ev, m.token, &mut moved).await?;
-            children_complete = children_complete.or(closed);
+            children_complete.extend(closed);
             updated = p;
         }
     }

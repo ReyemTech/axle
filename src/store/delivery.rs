@@ -134,9 +134,9 @@ pub struct StagesApplied {
 pub struct Finished {
     /// The task, as updated.
     pub task: Task,
-    /// The task on which finishing it recorded `children_complete` (see
+    /// The tasks on which finishing it recorded `children_complete` (see
     /// `Transitioned::children_complete`).
-    pub children_complete: Option<TaskId>,
+    pub children_complete: Vec<TaskId>,
     /// The ancestors the parent rule moved because this task finished, as it left them. A
     /// later sibling's finish can move one of them again; it is then in that list too.
     pub ancestors: Vec<Task>,
@@ -149,9 +149,9 @@ pub struct StageMoved {
     pub task: Task,
     /// Whether the move finished the task (`delivering → done`).
     pub delivered: bool,
-    /// The task on which the move recorded `children_complete` (it closed that task's last
-    /// open child): the parent, or an ancestor the parent rule finished its way up to.
-    pub children_complete: Option<TaskId>,
+    /// The tasks on which the move recorded `children_complete` (see
+    /// `Transitioned::children_complete`).
+    pub children_complete: Vec<TaskId>,
     /// Tasks unblocked because the move made a task `done` (see `StageMove::unblock`).
     pub unblocked: Vec<Unblocked>,
     /// The ancestors the parent rule moved, as it left them (see `Transitioned::ancestors`).
@@ -408,9 +408,98 @@ pub(crate) enum ParentStep {
     /// The last open child closed: `children_complete` was recorded on the parent, and a
     /// `claimed` parent moved to `review` (the row as updated, if it moved).
     ChildrenComplete(Option<Task>),
+    /// The last open child of a `claimed` parent Axle created (`auto_parent`) closed:
+    /// `children_complete` was recorded and the parent finished on its own (`done`,
+    /// `delivering` or `cancelled`, see `auto_finish`; the row as updated). The event
+    /// recording the finish has not been appended yet: the caller appends it and continues
+    /// with the grandparent, since such parents can nest.
+    Finished(Task, TaskEvent),
     /// The rule moved a `delivering` parent (as updated) and this event records it; it has
     /// not been appended yet, so the caller appends it and continues with the grandparent.
     Moved(Task, TaskEvent),
+}
+
+/// How a parent Axle created finishes when its last child closes (see
+/// `ParentStep::Finished`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AutoFinish {
+    Done,
+    /// Its own PR has not reached the last enabled stage yet.
+    Delivering(DeliveryStage),
+    /// Every child was cancelled.
+    Cancelled,
+}
+
+impl AutoFinish {
+    pub(crate) fn status(self) -> TaskStatus {
+        match self {
+            AutoFinish::Done => TaskStatus::Done,
+            AutoFinish::Delivering(_) => TaskStatus::Delivering,
+            AutoFinish::Cancelled => TaskStatus::Cancelled,
+        }
+    }
+
+    pub(crate) fn stage(self) -> Option<DeliveryStage> {
+        match self {
+            AutoFinish::Delivering(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+/// Where a parent Axle created goes once none of its `children` is open: `cancelled` when
+/// every child was cancelled, otherwise where `task_complete` would send it
+/// (`completion_target`: `done`, or `delivering` while a PR of its own is short of the last
+/// enabled stage).
+pub(crate) fn auto_finish(
+    stages: &[DeliveryStage],
+    own: Option<DeliveryStage>,
+    has_pr: bool,
+    children: &[ChildState],
+) -> AutoFinish {
+    if !children.is_empty() && children.iter().all(|c| c.status == TaskStatus::Cancelled) {
+        return AutoFinish::Cancelled;
+    }
+    match completion_target(stages, own, has_pr, children) {
+        CompletionTarget::Done => AutoFinish::Done,
+        CompletionTarget::Delivering(stage) => AutoFinish::Delivering(stage),
+    }
+}
+
+/// The event recording `finish` on `parent`, for the change `source` that closed its last
+/// child: `done` (with the `delivering` stage in its payload when it delivers, as
+/// `task_complete` records it) or `cancelled`.
+pub(crate) fn auto_finish_event(
+    parent: TaskId,
+    finish: AutoFinish,
+    source: &TaskEvent,
+) -> TaskEvent {
+    let (kind, note, payload) = match finish {
+        AutoFinish::Done => (
+            TaskEventKind::Done,
+            "all subtasks finished",
+            serde_json::json!({ "auto_parent": true }),
+        ),
+        AutoFinish::Delivering(stage) => (
+            TaskEventKind::Done,
+            "all subtasks finished",
+            serde_json::json!({ "auto_parent": true, "delivering": stage.as_str() }),
+        ),
+        AutoFinish::Cancelled => (
+            TaskEventKind::Cancelled,
+            "every subtask was cancelled",
+            serde_json::json!({ "auto_parent": true }),
+        ),
+    };
+    TaskEvent {
+        id: uuid::Uuid::now_v7(),
+        task_id: parent,
+        at: source.at,
+        actor: source.actor,
+        kind,
+        note: Some(note.to_string()),
+        payload: Some(payload),
+    }
 }
 
 /// Adds `task` to the tasks a write moved, replacing an earlier entry for the same task.
