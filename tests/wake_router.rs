@@ -701,6 +701,72 @@ async fn paused_records_skipped_and_queues() {
 }
 
 #[tokio::test]
+async fn wake_agent_steers_the_most_recent_busy_codex_session() {
+    let mut env = Env::new().await;
+    let earlier = env.session_of(PROJECT, "shared-agent", "codex").await;
+    busy_on(&env, &earlier, WakeChannel::CodexAppServer).await;
+    env.advance(Duration::seconds(1));
+    let latest = env.session_of(PROJECT, "shared-agent", "codex").await;
+    busy_on(&env, &latest, WakeChannel::CodexAppServer).await;
+
+    assert_eq!(
+        env.wake
+            .wake_agent(latest.agent.id, WakeTrigger::HumanReply)
+            .await
+            .unwrap(),
+        Some(latest.session.id)
+    );
+    assert_eq!(
+        steer_flags(&mut env),
+        [(latest.session.id, true)],
+        "an inbox wake steers the most recently active session that can accept it"
+    );
+}
+
+#[tokio::test]
+async fn wake_agent_defers_an_inbox_wake_until_a_busy_session_is_idle() {
+    let mut env = Env::new().await;
+    let recipient = env.session("recipient").await;
+    busy_on(&env, &recipient, WakeChannel::ClaudeSocket).await;
+
+    assert_eq!(
+        env.wake
+            .wake_agent(recipient.agent.id, WakeTrigger::HumanReply)
+            .await
+            .unwrap(),
+        None
+    );
+    let pending = env
+        .store
+        .pending_wakes(Some(recipient.session.id))
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1, "the inbox reply must be durable while busy");
+    assert_eq!(pending[0].trigger, WakeTrigger::HumanReply);
+
+    env.advance(Duration::seconds(6));
+    env.idle(&recipient).await;
+    assert_eq!(
+        env.wake
+            .fire_pending(recipient.session.id)
+            .await
+            .unwrap(),
+        Some(recipient.session.id)
+    );
+    let wakes = env.wakes();
+    assert_eq!(wakes.len(), 1);
+    assert_eq!((wakes[0].0, wakes[0].1), (recipient.session.id, None));
+    assert!(wakes[0].2.contains("human replied to you"), "{}", wakes[0].2);
+    assert!(
+        env.store
+            .pending_wakes(Some(recipient.session.id))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn session_caps_hold() {
     let env = Env::new().await;
     let s = env.session("s").await;

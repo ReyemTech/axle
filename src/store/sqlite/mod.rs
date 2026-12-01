@@ -669,7 +669,7 @@ impl Store for SqliteStore {
         SqliteStore::pending_wakes(self, session).await
     }
 
-    async fn drop_pending_wake(&self, session: SessionId, task: TaskId) -> StoreResult<bool> {
+    async fn drop_pending_wake(&self, session: SessionId, task: Option<TaskId>) -> StoreResult<bool> {
         SqliteStore::drop_pending_wake(self, session, task).await
     }
 

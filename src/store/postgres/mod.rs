@@ -649,7 +649,7 @@ impl Store for PostgresStore {
         PostgresStore::pending_wakes(self, session).await
     }
 
-    async fn drop_pending_wake(&self, session: SessionId, task: TaskId) -> StoreResult<bool> {
+    async fn drop_pending_wake(&self, session: SessionId, task: Option<TaskId>) -> StoreResult<bool> {
         PostgresStore::drop_pending_wake(self, session, task).await
     }
 

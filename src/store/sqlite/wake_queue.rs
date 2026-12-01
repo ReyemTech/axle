@@ -235,12 +235,13 @@ impl SqliteStore {
     pub(super) async fn defer_wake(&self, w: &PendingWake) -> StoreResult<bool> {
         let mut tx = self.db.write().await?;
         let from = w.from.map(|a| a.to_string());
+        let task = w.task.map(|t| t.to_string());
         let inserted = sqlx::query(
             "INSERT INTO pending_wakes (session_id, task_id, trigger, from_agent_id, at)
-             VALUES (?, ?, ?, ?, ?) ON CONFLICT (session_id, task_id) DO NOTHING",
+             VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
         )
         .bind(w.session.to_string())
-        .bind(w.task.to_string())
+        .bind(&task)
         .bind(w.trigger.as_str())
         .bind(&from)
         .bind(ts::enc(w.at))
@@ -251,13 +252,13 @@ impl SqliteStore {
         if !inserted {
             sqlx::query(
                 "UPDATE pending_wakes SET trigger = ?, from_agent_id = ?, at = ?
-                  WHERE session_id = ? AND task_id = ?",
+                  WHERE session_id = ? AND task_id IS ?",
             )
             .bind(w.trigger.as_str())
             .bind(&from)
             .bind(ts::enc(w.at))
             .bind(w.session.to_string())
-            .bind(w.task.to_string())
+            .bind(&task)
             .execute(&mut *tx)
             .await?;
         }
@@ -282,7 +283,7 @@ impl SqliteStore {
         .map(|row| {
             Ok(PendingWake {
                 session: uuid_of(row.try_get("session_id")?)?,
-                task: uuid_of(row.try_get("task_id")?)?,
+                task: opt_uuid(row, "task_id")?,
                 trigger: parse_text(row.try_get("trigger")?)?,
                 from: opt_uuid(row, "from_agent_id")?,
                 at: ts::dec(row.try_get("at")?)?,
@@ -294,12 +295,12 @@ impl SqliteStore {
     pub(super) async fn drop_pending_wake(
         &self,
         session: SessionId,
-        task: TaskId,
+        task: Option<TaskId>,
     ) -> StoreResult<bool> {
         let mut tx = self.db.write().await?;
-        let done = sqlx::query("DELETE FROM pending_wakes WHERE session_id = ? AND task_id = ?")
+        let done = sqlx::query("DELETE FROM pending_wakes WHERE session_id = ? AND task_id IS ?")
             .bind(session.to_string())
-            .bind(task.to_string())
+            .bind(task.map(|t| t.to_string()))
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;

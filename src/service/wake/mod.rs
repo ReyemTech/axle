@@ -489,7 +489,7 @@ impl WakeService {
         })
         .await?;
         // This wake covers a deferred one about the same task.
-        self.store.drop_pending_wake(session, task.id).await?;
+        self.store.drop_pending_wake(session, Some(task.id)).await?;
         self.request_wake(session, Some(task), trigger, true).await;
         Ok(Some(session))
     }
@@ -562,7 +562,7 @@ impl WakeService {
             .store
             .defer_wake(&PendingWake {
                 session,
-                task: task.id,
+                task: Some(task.id),
                 trigger,
                 from,
                 at: now,
@@ -615,46 +615,58 @@ impl WakeService {
         if rows.is_empty() || self.store.server_settings().await?.wake_paused {
             return Ok(None);
         }
-        let mut due: Vec<(PendingWake, Task)> = Vec::new();
+        let mut due: Vec<(PendingWake, Option<Task>)> = Vec::new();
         // The (poster, owner) survivor pair of each peer row admitted to `due`.
         let mut peers: Vec<(AgentId, AgentId)> = Vec::new();
         // Peer rows over a budget: (task, poster, why), skipped only once the session is free.
         let mut over_budget: Vec<(TaskId, AgentId, String)> = Vec::new();
         for row in rows {
-            let held = self
-                .store
-                .get_task(row.task)
-                .await?
-                .filter(|t| t.owner_session_id == Some(session) && HELD.contains(&t.status));
-            let Some(task) = held else {
-                self.store.drop_pending_wake(session, row.task).await?;
-                continue;
-            };
-            if self
-                .quiet_hours_hold(Some(task.project_id), row.trigger)
-                .await?
-                || self.task_gap(session, task.id, row.trigger, now).await?
-            {
-                continue;
-            }
-            if row.trigger == WakeTrigger::PeerPost
-                && let (Some(poster), Some(owner)) = (row.from, task.owner_agent_id)
-            {
-                let poster = survivor(&*self.store, poster).await?;
-                let owner = survivor(&*self.store, owner).await?;
-                let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-                let earlier = count(peers.len());
-                let earlier_pair = count(peers.iter().filter(|p| **p == (poster, owner)).count());
-                if let Some(detail) = self
-                    .peer_budget_spent_with(session, owner, poster, now, earlier, earlier_pair)
+            if let Some(task_id) = row.task {
+                let held = self
+                    .store
+                    .get_task(task_id)
                     .await?
+                    .filter(|t| t.owner_session_id == Some(session) && HELD.contains(&t.status));
+                let Some(task) = held else {
+                    self.store.drop_pending_wake(session, Some(task_id)).await?;
+                    continue;
+                };
+                if self
+                    .quiet_hours_hold(Some(task.project_id), row.trigger)
+                    .await?
+                    || self.task_gap(session, task.id, row.trigger, now).await?
                 {
-                    over_budget.push((task.id, poster, detail));
                     continue;
                 }
-                peers.push((poster, owner));
+                if row.trigger == WakeTrigger::PeerPost
+                    && let (Some(poster), Some(owner)) = (row.from, task.owner_agent_id)
+                {
+                    let poster = survivor(&*self.store, poster).await?;
+                    let owner = survivor(&*self.store, owner).await?;
+                    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+                    let earlier = count(peers.len());
+                    let earlier_pair =
+                        count(peers.iter().filter(|p| **p == (poster, owner)).count());
+                    if let Some(detail) = self
+                        .peer_budget_spent_with(session, owner, poster, now, earlier, earlier_pair)
+                        .await?
+                    {
+                        over_budget.push((task.id, poster, detail));
+                        continue;
+                    }
+                    peers.push((poster, owner));
+                }
+                due.push((row, Some(task)));
+            } else {
+                let home = match self.store.get_session(session).await? {
+                    Some(s) => self.store.get_agent(s.agent_id).await?.and_then(|a| a.project_id),
+                    None => None,
+                };
+                if self.quiet_hours_hold(home, row.trigger).await? {
+                    continue;
+                }
+                due.push((row, None));
             }
-            due.push((row, task));
         }
         // A peer row over budget is skipped only once the session can take a wake: with a
         // batch, once it is reserved for it (the batch is what spent the budget); with none,
@@ -673,7 +685,22 @@ impl WakeService {
             return Ok(None);
         }
         self.skip_over_budget(session, over_budget, now).await?;
+        let inbox_due = due.iter().any(|(row, _)| row.task.is_none());
         for (i, (row, task)) in due.iter().enumerate() {
+            let Some(task) = task else {
+                self.log(Attempt {
+                    trigger: row.trigger,
+                    task: None,
+                    session: Some(session),
+                    from: row.from,
+                    outcome: WakeOutcome::Sent,
+                    detail: (i > 0).then(|| COALESCED.to_string()),
+                    at: now,
+                })
+                .await?;
+                self.store.drop_pending_wake(session, None).await?;
+                continue;
+            };
             // One prompt, one session wake: the first task's row counts against the session
             // caps, the others are marked `coalesced` (they still count for their task's gap
             // and the peer budgets).
@@ -687,7 +714,7 @@ impl WakeService {
                 at: now,
             })
             .await?;
-            self.store.drop_pending_wake(session, task.id).await?;
+            self.store.drop_pending_wake(session, Some(task.id)).await?;
             self.note(
                 task.id,
                 TaskEventKind::WakeSent,
@@ -697,7 +724,7 @@ impl WakeService {
             )
             .await?;
         }
-        self.request_deferred_wake(session, &due).await;
+        self.request_deferred_wake(session, &due, inbox_due).await;
         Ok(Some(session))
     }
 
@@ -719,7 +746,7 @@ impl WakeService {
                 at: now,
             })
             .await?;
-            self.store.drop_pending_wake(session, task).await?;
+            self.store.drop_pending_wake(session, Some(task)).await?;
         }
         Ok(())
     }
@@ -863,7 +890,123 @@ impl WakeService {
             self.request_wake(session.id, None, trigger, false).await;
             return Ok(Some(session.id));
         }
+
+        let mut sessions: Vec<_> = self
+            .store
+            .list_sessions(None)
+            .await?
+            .into_iter()
+            .filter(|(a, s)| {
+                a.id == agent
+                    && s.last_heartbeat_at >= now - self.presence_stale
+                    && s.turn_state == TurnState::Busy
+            })
+            .collect();
+        sessions.sort_by(|(_, a), (_, b)| {
+            b.last_heartbeat_at
+                .cmp(&a.last_heartbeat_at)
+                .then_with(|| a.id.as_uuid().cmp(&b.id.as_uuid()))
+        });
+        for (_, session) in sessions {
+            if self
+                .steer_agent(session.id, trigger, now)
+                .await?
+                .is_some()
+            {
+                return Ok(Some(session.id));
+            }
+        }
+
+        let mut sessions: Vec<_> = self
+            .store
+            .list_sessions(None)
+            .await?
+            .into_iter()
+            .filter(|(a, _)| a.id == agent)
+            .collect();
+        sessions.sort_by(|(_, a), (_, b)| {
+            b.last_heartbeat_at
+                .cmp(&a.last_heartbeat_at)
+                .then_with(|| a.id.as_uuid().cmp(&b.id.as_uuid()))
+        });
+        if let Some((_, session)) = sessions.first() {
+            self.defer_inbox(session.id, trigger, DEFERRED_BUSY, now)
+                .await?;
+        }
         Ok(None)
+    }
+
+    /// Steers a busy, live session to read its inbox when its channel supports adding input
+    /// to the current turn. Called with the routing lock held.
+    async fn steer_agent(
+        &self,
+        session: SessionId,
+        trigger: WakeTrigger,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<SessionId>> {
+        if !steer_ok(trigger, false) {
+            return Ok(None);
+        }
+        let Some(s) = self.store.get_session(session).await? else {
+            return Ok(None);
+        };
+        let steerable = matches!(
+            s.wake_channel,
+            WakeChannel::CodexAppServer | WakeChannel::OpencodeApi
+        ) && s.turn_state == TurnState::Busy
+            && s.last_heartbeat_at >= now - self.presence_stale;
+        if !steerable || self.session_cap(session, now).await?.is_some() {
+            return Ok(None);
+        }
+        {
+            let mut steers = self.steers.lock().expect("steer lock");
+            steers.retain(|_, until| *until > now);
+            if steers.contains_key(&session) {
+                return Ok(None);
+            }
+            steers.insert(session, now + RESERVATION);
+        }
+        self.log(Attempt {
+            trigger,
+            task: None,
+            session: Some(session),
+            from: None,
+            outcome: WakeOutcome::Sent,
+            detail: Some("steer".into()),
+            at: now,
+        })
+        .await?;
+        self.request_wake(session, None, trigger, false).await;
+        Ok(Some(session))
+    }
+
+    /// Records a deferred, taskless wake asking `session` to check its inbox.
+    async fn defer_inbox(
+        &self,
+        session: SessionId,
+        trigger: WakeTrigger,
+        why: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        self.store
+            .defer_wake(&PendingWake {
+                session,
+                task: None,
+                trigger,
+                from: None,
+                at: now,
+            })
+            .await?;
+        self.log(Attempt {
+            trigger,
+            task: None,
+            session: Some(session),
+            from: None,
+            outcome: WakeOutcome::Deferred,
+            detail: Some(why.into()),
+            at: now,
+        })
+        .await
     }
 
     /// After `by` claimed `task`: clears every reservation for it, recording `claimed` for
@@ -1420,12 +1563,20 @@ impl WakeService {
     /// Publishes the `WakeRequested` prompt of a deferred wake naming every task in `due`.
     /// It carries no task: each one's `wake_sent` history event is already recorded, so the
     /// bridge's delivery report adds none.
-    async fn request_deferred_wake(&self, session: SessionId, due: &[(PendingWake, Task)]) {
+    async fn request_deferred_wake(
+        &self,
+        session: SessionId,
+        due: &[(PendingWake, Option<Task>)],
+        inbox_due: bool,
+    ) {
         if self.events.is_none() {
             return;
         }
         let mut labelled = Vec::with_capacity(due.len());
         for (row, task) in due {
+            let Some(task) = task else {
+                continue;
+            };
             match self.labels(task).await {
                 Ok((key, from)) => labelled.push((row.trigger, task, key, from)),
                 Err(e) => {
@@ -1438,14 +1589,28 @@ impl WakeService {
             .iter()
             .map(|(t, task, key, from)| (*t, *task, key.as_str(), from.as_str()))
             .collect();
+        if entries.is_empty() {
+            let trigger = due
+                .iter()
+                .find(|(_, task)| task.is_none())
+                .map(|(row, _)| row.trigger)
+                .unwrap_or(WakeTrigger::HumanReply);
+            self.request_wake(session, None, trigger, false)
+                .await;
+            return;
+        }
         let Some(&(trigger, ..)) = entries.first() else {
             return;
         };
+        let mut text = deferred_wake_text(&entries);
+        if inbox_due {
+            text.push_str("\nThere is also a taskless inbox wake; call fetch_inbox.");
+        }
         self.emit(Event::WakeRequested {
             session,
             task: None,
             trigger,
-            text: deferred_wake_text(&entries),
+            text,
             // Sent once the session is idle: nothing to steer.
             steer_ok: false,
             id: Some(new_wake_id()),

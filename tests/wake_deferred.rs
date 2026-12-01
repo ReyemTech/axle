@@ -283,7 +283,7 @@ store_matrix!(
         assert!(env.wakes(owner.session.id).is_empty());
         let pending = env.pending(&owner).await;
         assert_eq!(pending.len(), 1, "one row per session and task");
-        assert_eq!(pending[0].task, task.id);
+        assert_eq!(pending[0].task, Some(task.id));
         assert_eq!(pending[0].trigger, WakeTrigger::HumanPost);
         assert_eq!(pending[0].at, env.now());
         // The task page shows the deferral once, with why.
@@ -333,8 +333,8 @@ store_matrix!(
                 .map(|p| (p.task, p.trigger))
                 .collect::<Vec<_>>(),
             vec![
-                (posted.id, WakeTrigger::HumanPost),
-                (planned.id, WakeTrigger::HumanDecision)
+                (Some(posted.id), WakeTrigger::HumanPost),
+                (Some(planned.id), WakeTrigger::HumanDecision)
             ]
         );
 
@@ -754,7 +754,7 @@ store_matrix!(
         let t2 = env.task(PA, "two", false).await;
         let row = |session: SessionId, task: TaskId, trigger, from, at| PendingWake {
             session,
-            task,
+            task: Some(task),
             trigger,
             from,
             at,
@@ -791,11 +791,11 @@ store_matrix!(
                 .iter()
                 .map(|w| w.task)
                 .collect::<Vec<_>>(),
-            vec![t2.id, t1.id],
+            vec![Some(t2.id), Some(t1.id)],
             "oldest first"
         );
-        assert!(s.drop_pending_wake(a.session.id, t1.id).await.unwrap());
-        assert!(!s.drop_pending_wake(a.session.id, t1.id).await.unwrap());
+        assert!(s.drop_pending_wake(a.session.id, Some(t1.id)).await.unwrap());
+        assert!(!s.drop_pending_wake(a.session.id, Some(t1.id)).await.unwrap());
         assert!(
             s.pending_wakes(Some(a.session.id))
                 .await
@@ -803,6 +803,34 @@ store_matrix!(
                 .is_empty()
         );
         assert_eq!(s.pending_wakes(None).await.unwrap().len(), 1);
+    }
+);
+
+store_matrix!(
+    taskless_inbox_wakes_coalesce_per_session,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let session = env.session_of(PA, "a").await;
+        let first = PendingWake {
+            session: session.session.id,
+            task: None,
+            trigger: WakeTrigger::HumanReply,
+            from: None,
+            at: T0,
+        };
+        let s = &*env.store;
+        assert!(s.defer_wake(&first).await.unwrap());
+
+        let latest = PendingWake {
+            trigger: WakeTrigger::HumanReply,
+            at: T0 + Duration::seconds(5),
+            ..first.clone()
+        };
+        assert!(!s.defer_wake(&latest).await.unwrap());
+        assert_eq!(s.pending_wakes(Some(session.session.id)).await.unwrap(), [latest]);
+        assert!(s.drop_pending_wake(session.session.id, None).await.unwrap());
+        assert!(!s.drop_pending_wake(session.session.id, None).await.unwrap());
+        assert!(s.pending_wakes(Some(session.session.id)).await.unwrap().is_empty());
     }
 );
 

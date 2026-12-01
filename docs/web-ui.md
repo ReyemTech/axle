@@ -402,7 +402,9 @@ last activity (its last Axle tool call or hook event) and the last tool its hook
 </picture>
 
 - **For you** is the human inbox. Opening a message marks it read. Reply in place; a reply
-  to an agent's message goes to that agent or its task thread, and archives the original.
+  to an agent's message goes to that agent or its task thread, and archives the original. For
+  a direct reply, Axle tries an idle session first, then steers the agent's latest busy
+  Codex/OpenCode session or queues an inbox wake until its session is free.
 - **All projects** is the feed of every message, paged.
 - **Search** covers all history.
 - Every message shows a receipt: sent, delivered, read or acknowledged.
