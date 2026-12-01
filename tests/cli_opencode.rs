@@ -78,7 +78,12 @@ fn selected_server_is_shared_with_the_tui_and_api() {
     assert!(!user_selected);
     assert_eq!(
         tui_args("ses_axl1234", server.as_deref(), user_selected, &[]),
-        ["--session", "ses_axl1234", "--server", "http://127.0.0.1:4096"]
+        [
+            "--session",
+            "ses_axl1234",
+            "--server",
+            "http://127.0.0.1:4096"
+        ]
     );
 
     let args = ["--server".into(), "http://127.0.0.1:4096".into()];
@@ -87,7 +92,12 @@ fn selected_server_is_shared_with_the_tui_and_api() {
     assert!(user_selected);
     assert_eq!(
         tui_args("ses_axl1234", server.as_deref(), user_selected, &args),
-        ["--session", "ses_axl1234", "--server", "http://127.0.0.1:4096"]
+        [
+            "--session",
+            "ses_axl1234",
+            "--server",
+            "http://127.0.0.1:4096"
+        ]
     );
     assert!(resolve_server(&args, Some("http://127.0.0.1:4097".into())).is_err());
 }
