@@ -1471,3 +1471,46 @@ store_matrix!(rekey_moves_taskless_pending_wakes, |store: Arc<
     tasks.sort();
     assert_eq!(tasks, vec![None, Some(t.id)]);
 });
+
+store_matrix!(retarget_consumed_only, |store: Arc<dyn Store>| async move {
+    // A bridge that registers after the hook consumed the handoff takes it over: the
+    // destination moves once, guarded on the destination it had.
+    let env = Env::new(store);
+    let a = env.session("mac").await;
+    let b = env.session("mac").await;
+    let c = env.session("mac").await;
+    let h = env.awaiting(&a).await;
+    assert!(
+        env.store
+            .retarget_handoff(h.id, a.session.id, b.session.id, env.now())
+            .await
+            .unwrap()
+            .is_none(),
+        "not consumed yet"
+    );
+    env.store
+        .consume_handoff(h.id, a.session.id, env.now())
+        .await
+        .unwrap()
+        .unwrap();
+    env.advance(Duration::seconds(5));
+    let moved = env
+        .store
+        .retarget_handoff(h.id, a.session.id, b.session.id, env.now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(moved.to_session_id, Some(b.session.id));
+    assert_eq!(moved.state, HandoffState::Consumed);
+    assert_eq!(moved.updated_at, env.now());
+    // A stale `from` changes nothing.
+    assert!(
+        env.store
+            .retarget_handoff(h.id, a.session.id, c.session.id, env.now())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let read = env.store.get_handoff(h.id).await.unwrap().unwrap();
+    assert_eq!(read.to_session_id, Some(b.session.id));
+});

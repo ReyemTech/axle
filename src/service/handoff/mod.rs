@@ -327,6 +327,9 @@ impl HandoffService {
     /// A turn report of `session`: going idle moves its handoff on when it is at a safe
     /// point (the ticker catches the ones still settling).
     pub async fn on_turn(&self, session: SessionId, state: Option<TurnState>) -> StoreResult<()> {
+        if state == Some(TurnState::Busy) {
+            return self.started_work(session).await;
+        }
         if state != Some(TurnState::Idle) {
             return Ok(());
         }
@@ -440,6 +443,11 @@ impl HandoffService {
                 self.store
                     .rekey_session(to, session, h.id, h.trigger, now)
                     .await?;
+                // The registering session is where the handoff now continues: its continue
+                // prompt goes here, and a further restart moves the work from here.
+                if let Some(h) = self.store.retarget_handoff(h.id, to, session, now).await? {
+                    self.emit(&h).await;
+                }
                 break;
             }
         }
@@ -646,31 +654,72 @@ impl HandoffService {
         let Some(s) = self.store.get_session(to).await? else {
             return Ok(());
         };
-        if s.turn_state_at.is_some_and(|t| t > at) {
-            return Ok(());
-        }
         if h.trigger == HandoffTrigger::TaskDone && !self.holds_any(&s).await? {
             return Ok(());
         }
-        let sent = self
-            .store
-            .count_wake_attempts(&AttemptQuery {
-                kind: WakeKind::Wake,
-                outcome: WakeOutcome::Sent,
-                session: Some(to),
-                task: None,
-                from_agent: None,
-                triggers: Some(vec![WakeTrigger::HandoffContinue]),
-                since: at,
-                per_prompt: false,
-            })
-            .await?;
-        if sent > 0 || now - at > rules::CONTINUE_WINDOW {
+        if self.continue_settled(to, at).await? || now - at > rules::CONTINUE_WINDOW {
             return Ok(());
         }
         self.wake
             .wake_session(to, WakeTrigger::HandoffContinue, text::CONTINUE.to_string())
             .await?;
+        Ok(())
+    }
+
+    /// Whether the continue prompt for `session` since `at` was sent, or skipped because
+    /// the session started work first.
+    async fn continue_settled(&self, session: SessionId, at: OffsetDateTime) -> StoreResult<bool> {
+        for outcome in [WakeOutcome::Sent, WakeOutcome::Skipped] {
+            let n = self
+                .store
+                .count_wake_attempts(&AttemptQuery {
+                    kind: WakeKind::Wake,
+                    outcome,
+                    session: Some(session),
+                    task: None,
+                    from_agent: None,
+                    triggers: Some(vec![WakeTrigger::HandoffContinue]),
+                    since: at,
+                    per_prompt: false,
+                })
+                .await?;
+            if n > 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// `session` went busy: a handoff it received and was not yet sent the continue prompt
+    /// for gets none (the human, or another wake, started the work first).
+    async fn started_work(&self, session: SessionId) -> StoreResult<()> {
+        let Some(s) = self.store.get_session(session).await? else {
+            return Ok(());
+        };
+        let now = self.clock.now();
+        let consumed = self
+            .store
+            .list_handoffs(&HandoffQuery {
+                agent: Some(s.agent_id),
+                states: vec![HandoffState::Consumed],
+                limit: 5,
+                ..HandoffQuery::default()
+            })
+            .await?;
+        for h in consumed {
+            let Some(at) = h.consumed_at else { continue };
+            if h.to_session_id == Some(session)
+                && now - at <= rules::CONTINUE_WINDOW
+                && !self.continue_settled(session, at).await?
+            {
+                self.wake
+                    .skip_continue(
+                        session,
+                        "the session started work before the continue prompt",
+                    )
+                    .await?;
+            }
+        }
         Ok(())
     }
 

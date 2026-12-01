@@ -1397,6 +1397,17 @@ impl Store for PausingStore {
             .await
     }
 
+    async fn retarget_handoff(
+        &self,
+        id: HandoffId,
+        from: SessionId,
+        to: SessionId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<Handoff>> {
+        self.before("retarget_handoff").await;
+        self.inner.retarget_handoff(id, from, to, now).await
+    }
+
     async fn consume_handoff(
         &self,
         id: HandoffId,

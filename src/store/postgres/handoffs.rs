@@ -513,6 +513,31 @@ impl PostgresStore {
         Ok(Some(out))
     }
 
+    pub(super) async fn retarget_handoff(
+        &self,
+        id: HandoffId,
+        from: SessionId,
+        to: SessionId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<Handoff>> {
+        let mut tx = begin(&self.db).await?;
+        let row = sqlx::query(concat!(
+            "UPDATE session_handoffs SET to_session_id = $3, updated_at = $4
+              WHERE id = $1 AND state = 'consumed' AND to_session_id = $2
+              RETURNING ",
+            cols!()
+        ))
+        .bind(id.as_uuid())
+        .bind(from.as_uuid())
+        .bind(to.as_uuid())
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let out = row.as_ref().map(handoff_from).transpose()?;
+        tx.commit().await?;
+        Ok(out)
+    }
+
     pub(super) async fn consume_handoff(
         &self,
         id: HandoffId,

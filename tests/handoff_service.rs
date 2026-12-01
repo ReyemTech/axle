@@ -102,6 +102,7 @@ impl Env {
         self.beat(s).await;
     }
 
+    /// A busy report, as `/v1/turn` makes it: the wake service, then the handoff service.
     async fn busy(&self, s: &Resolved) {
         self.state
             .wake
@@ -111,6 +112,11 @@ impl Env {
                 Some(WakeChannel::ClaudeSocket),
                 None,
             )
+            .await
+            .unwrap();
+        self.state
+            .handoff
+            .on_turn(s.session.id, Some(TurnState::Busy))
             .await
             .unwrap();
     }
@@ -889,6 +895,25 @@ store_matrix!(
             .unwrap();
         let t = env.store().get_task(t.id).await.unwrap().unwrap();
         assert_eq!(t.owner_session_id, Some(fresh.session.id));
+        // The handoff now names the registering session: its continue goes there, and a
+        // further restart moves the work from it.
+        let consumed = env
+            .store()
+            .list_handoffs(&axle::store::HandoffQuery {
+                agent: Some(old.agent.id),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(consumed[0].to_session_id, Some(fresh.session.id));
+        let again = env.session().await;
+        env.state
+            .handoff
+            .on_register(&again, Some(4242))
+            .await
+            .unwrap();
+        let t2 = env.store().get_task(t.id).await.unwrap().unwrap();
+        assert_eq!(t2.owner_session_id, Some(again.session.id));
         // Another pid moves nothing.
         let stranger = env.session().await;
         env.state
@@ -897,7 +922,7 @@ store_matrix!(
             .await
             .unwrap();
         let t = env.store().get_task(t.id).await.unwrap().unwrap();
-        assert_eq!(t.owner_session_id, Some(fresh.session.id));
+        assert_eq!(t.owner_session_id, Some(again.session.id));
     }
 );
 
@@ -1152,3 +1177,55 @@ store_matrix!(saved_never_forced, |store: Arc<dyn Store>| async move {
     assert_eq!(env.get(&h).await.state, HandoffState::Saved);
     assert!(env.wakes().is_empty());
 });
+
+store_matrix!(
+    continue_after_first_idle_report,
+    |store: Arc<dyn Store>| async move {
+        // A fresh session that consumed the handoff before its first turn report: its
+        // unknown → idle report is not "started work", so the continue prompt still goes.
+        let mut env = Env::new(store);
+        let old = env.session().await;
+        env.claimed(&old).await;
+        env.store()
+            .record_runtime(&RuntimeReport {
+                harness_pid: Some(4242),
+                ..RuntimeReport::empty(old.session.id, env.now())
+            })
+            .await
+            .unwrap();
+        env.saved(&old).await;
+        env.idle(&old).await;
+        env.state
+            .handoff
+            .on_turn(old.session.id, Some(TurnState::Idle))
+            .await
+            .unwrap();
+        let fresh = env.session().await;
+        env.state
+            .handoff
+            .on_session_start(
+                &fresh,
+                &StartReport {
+                    source: Some("clear"),
+                    harness_pid: Some(4242),
+                    ..StartReport::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        env.advance(Duration::seconds(1));
+        env.idle(&fresh).await;
+        env.state
+            .handoff
+            .on_turn(fresh.session.id, Some(TurnState::Idle))
+            .await
+            .unwrap();
+        env.wakes();
+        env.state.handoff.tick().await.unwrap();
+        let wakes = env.wakes();
+        assert_eq!(wakes.len(), 1, "{wakes:?}");
+        assert_eq!(wakes[0].0, fresh.session.id);
+        assert_eq!(wakes[0].1, WakeTrigger::HandoffContinue);
+    }
+);

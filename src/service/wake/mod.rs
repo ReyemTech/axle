@@ -1050,13 +1050,20 @@ impl WakeService {
     ) -> StoreResult<Option<SessionId>> {
         let _routing = self.routing.lock().await;
         let now = self.clock.now();
-        if self.paused(trigger, None, Some(session), None, now).await? {
+        // A continue prompt is retried by the handoff ticker, so nothing that holds it back is
+        // logged: its only `skipped` row is `skip_continue`'s, which ends the retries.
+        let continuing = trigger == WakeTrigger::HandoffContinue;
+        if continuing {
+            if self.store.server_settings().await?.wake_paused {
+                return Ok(None);
+            }
+        } else if self.paused(trigger, None, Some(session), None, now).await? {
             return Ok(None);
         }
         let Some(s) = self.store.get_session(session).await? else {
             return Ok(None);
         };
-        if trigger != WakeTrigger::HandoffContinue {
+        if !continuing {
             let home = self
                 .store
                 .get_agent(s.agent_id)
@@ -1082,11 +1089,15 @@ impl WakeService {
             at: now,
         };
         if let Some(why) = self.unwakeable(session, now).await? {
-            self.log(skip(why)).await?;
+            if !continuing {
+                self.log(skip(why)).await?;
+            }
             return Ok(None);
         }
         if let Some(why) = self.session_cap(session, now).await? {
-            self.log(skip(why)).await?;
+            if !continuing {
+                self.log(skip(why)).await?;
+            }
             return Ok(None);
         }
         let reservation = self.reservation(session, None, now, false);
@@ -1113,6 +1124,22 @@ impl WakeService {
         })
         .await;
         Ok(Some(session))
+    }
+
+    /// Records that `session` will get no session-handoff continue prompt because it started
+    /// work first (`skipped`, with why). The handoff ticker sends no continue once this row
+    /// exists.
+    pub async fn skip_continue(&self, session: SessionId, why: &str) -> StoreResult<()> {
+        self.log(Attempt {
+            trigger: WakeTrigger::HandoffContinue,
+            task: None,
+            session: Some(session),
+            from: None,
+            outcome: WakeOutcome::Skipped,
+            detail: Some(why.into()),
+            at: self.clock.now(),
+        })
+        .await
     }
 
     /// After `by` claimed `task`: clears every reservation for it, recording `claimed` for
