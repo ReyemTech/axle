@@ -874,3 +874,186 @@ store_matrix!(
         assert!(env.pending(&owner).await.is_empty());
     }
 );
+
+/// The note of `task`'s newest `wake_deferred` history event (the wake log's detail too).
+async fn deferred_note(env: &Env, task: TaskId) -> Option<String> {
+    env.store
+        .task_events(task)
+        .await
+        .unwrap()
+        .into_iter()
+        .rfind(|e| e.kind == TaskEventKind::WakeDeferred)
+        .and_then(|e| e.note)
+}
+
+store_matrix!(
+    a_plan_approval_inside_the_task_gap_still_wakes,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let owner = env.session_of(PA, "a").await;
+        let task = env.task(PA, "plan the release", true).await;
+        env.claim(&owner, task.id).await;
+        let (_, first) = env
+            .tasks
+            .propose_plan(&owner, task.id, "step 1".into(), None)
+            .await
+            .unwrap();
+        env.idle(&owner).await;
+        let s = Some(owner.session.id);
+
+        // The human asks for changes: the idle session is woken.
+        env.tasks
+            .request_plan_changes(task.id, first.id, "split step 1")
+            .await
+            .unwrap();
+        assert_eq!(env.count(WakeOutcome::Sent, s, Some(task.id)).await, 1);
+        env.wake
+            .on_turn(owner.session.id, TurnState::Busy)
+            .await
+            .unwrap();
+        let (_, second) = env
+            .tasks
+            .propose_plan(&owner, task.id, "step 1a, step 1b".into(), None)
+            .await
+            .unwrap();
+        env.wakes(owner.session.id);
+
+        // Two minutes later, idle again, the human approves: inside the task gap, but a
+        // wake the human caused is not held by it.
+        env.clock.advance(Duration::minutes(2));
+        env.idle(&owner).await;
+        env.tasks.approve_plan(task.id, second.id).await.unwrap();
+        assert_eq!(env.count(WakeOutcome::Sent, s, Some(task.id)).await, 2);
+        assert_eq!(env.count(WakeOutcome::Deferred, s, Some(task.id)).await, 0);
+        let wakes = env.wakes(owner.session.id);
+        assert_eq!(wakes.len(), 1, "{wakes:?}");
+        assert!(
+            wakes[0].1.contains("the human decided on your plan"),
+            "{}",
+            wakes[0].1
+        );
+    }
+);
+
+store_matrix!(
+    a_peer_post_inside_the_task_gap_is_deferred_then_sent,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let owner = env.session_of(PA, "a").await;
+        let peer = env.session_of(PB, "b").await;
+        let task = env.task(PA, "fix the build", false).await;
+        env.claim(&owner, task.id).await;
+        env.idle(&owner).await;
+        let s = Some(owner.session.id);
+
+        env.human_post(task.id, "look at this").await;
+        assert_eq!(env.count(WakeOutcome::Sent, s, Some(task.id)).await, 1);
+        env.wake
+            .on_turn(owner.session.id, TurnState::Busy)
+            .await
+            .unwrap();
+        env.clock.advance(Duration::minutes(2));
+        env.idle(&owner).await;
+        env.wakes(owner.session.id);
+
+        // A peer post two minutes later: the task gap holds it, as a deferred wake.
+        env.post(&peer, task.id, "a note from a peer").await;
+        assert_eq!(env.count(WakeOutcome::Sent, s, Some(task.id)).await, 1);
+        assert_eq!(env.count(WakeOutcome::Deferred, s, Some(task.id)).await, 1);
+        let pending = env.pending(&owner).await;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].trigger, WakeTrigger::PeerPost);
+        assert_eq!(
+            deferred_note(&env, task.id).await.as_deref(),
+            Some("task gap: 1 wake per task per 5 minutes")
+        );
+
+        // The ticker leaves it while the gap holds ...
+        env.clock.advance(Duration::minutes(1));
+        env.beat(&owner).await;
+        env.wake.tick().await.unwrap();
+        assert!(env.wakes(owner.session.id).is_empty());
+        assert_eq!(env.pending(&owner).await.len(), 1);
+
+        // ... and sends it once the gap has passed, the session idle all along.
+        env.clock
+            .advance(Duration::minutes(2) + Duration::seconds(1));
+        env.beat(&owner).await;
+        env.wake.tick().await.unwrap();
+        let wakes = env.wakes(owner.session.id);
+        assert_eq!(wakes.len(), 1, "{wakes:?}");
+        assert!(
+            wakes[0].1.contains("a peer posted in your task"),
+            "{}",
+            wakes[0].1
+        );
+        assert_eq!(env.count(WakeOutcome::Sent, s, Some(task.id)).await, 2);
+        assert!(env.pending(&owner).await.is_empty());
+    }
+);
+
+store_matrix!(
+    a_human_wake_over_the_session_cap_is_deferred_then_sent,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let owner = env.session_of(PA, "a").await;
+        let first = env.task(PA, "fix the build", false).await;
+        let second = env.task(PA, "ship the release", false).await;
+        env.claim(&owner, first.id).await;
+        env.claim(&owner, second.id).await;
+        env.idle(&owner).await;
+        let s = Some(owner.session.id);
+
+        env.human_post(first.id, "look at this").await;
+        env.wake
+            .on_turn(owner.session.id, TurnState::Busy)
+            .await
+            .unwrap();
+        env.clock.advance(Duration::seconds(20));
+        env.idle(&owner).await;
+        env.wakes(owner.session.id);
+
+        // Within the minute the session cap holds a human wake too: deferred, not dropped.
+        env.human_post(second.id, "and this").await;
+        assert_eq!(env.count(WakeOutcome::Sent, s, Some(second.id)).await, 0);
+        assert_eq!(
+            deferred_note(&env, second.id).await.as_deref(),
+            Some("session cap: 1 wake per minute")
+        );
+        assert_eq!(env.history(second.id, TaskEventKind::WakeDeferred).await, 1);
+        env.clock.advance(Duration::seconds(15));
+        env.beat(&owner).await;
+        env.wake.tick().await.unwrap();
+        assert!(env.wakes(owner.session.id).is_empty());
+
+        // Past the minute the ticker sends it.
+        env.clock.advance(Duration::seconds(30));
+        env.beat(&owner).await;
+        env.wake.tick().await.unwrap();
+        let wakes = env.wakes(owner.session.id);
+        assert_eq!(wakes.len(), 1, "{wakes:?}");
+        assert!(
+            wakes[0].1.contains(&second.id.to_string()),
+            "{}",
+            wakes[0].1
+        );
+        assert_eq!(env.count(WakeOutcome::Sent, s, Some(second.id)).await, 1);
+        assert!(env.pending(&owner).await.is_empty());
+    }
+);
+
+store_matrix!(
+    an_unwakeable_owner_is_logged_skipped_with_why,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let owner = env.session_of(PA, "a").await;
+        let task = env.task(PA, "fix the build", false).await;
+        env.claim(&owner, task.id).await;
+        // The session never reported a wake channel.
+        env.human_post(task.id, "look at this").await;
+        let s = Some(owner.session.id);
+        assert_eq!(env.count(WakeOutcome::Sent, s, None).await, 0);
+        assert!(env.pending(&owner).await.is_empty());
+        assert_eq!(env.count(WakeOutcome::Skipped, s, Some(task.id)).await, 1);
+    }
+);

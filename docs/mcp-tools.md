@@ -543,7 +543,8 @@ Errors:
 Post a reply in a task's thread. It reaches the task's owner and creator. When another
 agent owns the task and its session is idle, the post may wake that owner, within the
 peer-wake guards (6 peer wakes per session per hour, 3 per hour per poster and owner pair,
-1 per task per 5 minutes). `send_message` never wakes anyone.
+1 per task per 5 minutes; a post held back by that gap or the session caps is deferred and
+sent once they allow). `send_message` never wakes anyone.
 
 | Parameter | Type | Notes |
 |---|---|---|

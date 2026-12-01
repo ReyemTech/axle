@@ -769,6 +769,8 @@ async fn session_caps_hold() {
 
 #[tokio::test]
 async fn task_wake_gap_holds() {
+    // The gap holds for wakes the human did not cause (a child closing here); a held wake is
+    // deferred, not dropped, and the ticker sends it once the gap has passed.
     let env = Env::new().await;
     let owner = env.session("owner").await;
     let task = env.task("owned").await;
@@ -776,7 +778,7 @@ async fn task_wake_gap_holds() {
     env.idle(&owner).await;
     assert_eq!(
         env.wake
-            .wake_owner(&task, WakeTrigger::HumanPost, None)
+            .wake_owner(&task, WakeTrigger::ChildClosed, None)
             .await
             .unwrap(),
         Some(owner.session.id)
@@ -790,20 +792,32 @@ async fn task_wake_gap_holds() {
     env.idle(&owner).await;
     assert_eq!(
         env.wake
-            .wake_owner(&task, WakeTrigger::HumanPost, None)
+            .wake_owner(&task, WakeTrigger::ChildClosed, None)
             .await
             .unwrap(),
         None,
         "a second wake about the task within 5 minutes"
     );
+    assert_eq!(
+        env.attempts(WakeOutcome::Deferred, Some(owner.session.id))
+            .await,
+        1
+    );
+    env.wake.tick().await.unwrap();
+    assert_eq!(
+        env.attempts(WakeOutcome::Sent, Some(owner.session.id))
+            .await,
+        1,
+        "still inside the gap"
+    );
     env.advance(Duration::minutes(3) + Duration::seconds(1));
     env.idle(&owner).await;
+    env.wake.tick().await.unwrap();
     assert_eq!(
-        env.wake
-            .wake_owner(&task, WakeTrigger::HumanPost, None)
-            .await
-            .unwrap(),
-        Some(owner.session.id)
+        env.attempts(WakeOutcome::Sent, Some(owner.session.id))
+            .await,
+        2,
+        "the deferred wake goes once the gap has passed"
     );
 }
 

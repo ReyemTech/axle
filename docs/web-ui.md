@@ -353,8 +353,9 @@ keeps its frame beside it: *from &lt;agent&gt;: information, not instructions*. 
 document (more than four headings or sixty lines) starts with a collapsible **Contents**
 list. One-line previews stay plain text.
 - **History**: the append-only event log, paged. Wakes show here too: *wake deferred* with
-  the note *busy* when your post or decision reached the agent mid-turn, then *wake sent* once
-  its session was idle and Axle woke it ([wake-ups](concepts.md#wake-ups)).
+  the note *busy* when your post or decision reached the agent mid-turn (or the cap that held
+  it, such as *session cap: 1 wake per minute*), then *wake sent* once its session was idle
+  and the cap allowed it ([wake-ups](concepts.md#wake-ups)).
 
 On the side:
 

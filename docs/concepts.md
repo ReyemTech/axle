@@ -282,7 +282,13 @@ the human's own posts, replies, plan decisions, **Start now** and approved reque
 wake.
 
 Each session gets at most 1 wake a minute and 30 an hour, and at most 1 about the same task
-every 5 minutes. Every attempt is kept in the wake log. The wake prompt is a pointer (the
+every 5 minutes. That task gap does not hold a wake the human caused (a post, a reply, a plan
+decision, **Start now** or an approved request), so approving a plan two minutes after
+asking for changes still wakes the agent; the session caps still apply to it. A wake for the
+owner session that a cap holds back is not dropped: it is deferred like a busy session's
+wake (below), logged `deferred` with the cap that held it (for example "task gap: 1 wake per
+task per 5 minutes"), and sent at the next tick once the cap allows. Every attempt is kept in
+the wake log. The wake prompt is a pointer (the
 task id and its framed, shortened title), never the task's body.
 
 **Busy sessions get the wake later.** A wake for the session holding a task (every row of the
@@ -298,7 +304,8 @@ task's 5-minute gap and, for a peer's post, the peer budgets. Quiet hours, pause
 point, and a wake they hold back stays pending until they allow it. A pending wake is
 dropped once its task is done, cancelled, released or held by another session. A session
 that cannot be woken at all (no wake channel, never reported its turn, or no heartbeat) gets
-nothing pending: the wake is refused as before.
+nothing pending: the wake is logged `skipped` with why (for example "session offline" or
+"session has no wake channel").
 
 ### What wakes a session
 

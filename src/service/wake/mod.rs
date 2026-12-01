@@ -44,6 +44,12 @@ const LABEL_CHARS: usize = 200;
 const EVENT_PAGE: u32 = 20;
 /// The wake-log detail and history note of a wake deferred because its session was busy.
 const DEFERRED_BUSY: &str = "busy";
+/// The wake-log detail and history note of a wake deferred by the per-minute session cap.
+const CAP_PER_MINUTE: &str = "session cap: 1 wake per minute";
+/// The wake-log detail and history note of a wake deferred by the per-hour session cap.
+const CAP_PER_HOUR: &str = "session cap: 30 wakes per hour";
+/// The wake-log detail and history note of a wake deferred by the task gap.
+const CAP_TASK_GAP: &str = "task gap: 1 wake per task per 5 minutes";
 /// The wake-log detail of a `sent` row for a further task of a deferred wake that names
 /// several: the session caps skip it (see `AttemptQuery::per_prompt`).
 pub const COALESCED: &str = "coalesced";
@@ -219,7 +225,10 @@ impl WakeService {
                 host: agent.host.clone(),
             };
             if !eligible(task, &extra, &claimant)
-                || self.over_caps(session.id, Some(task.id), now).await?
+                || self
+                    .cap_hold(session.id, Some(task.id), trigger, now)
+                    .await?
+                    .is_some()
                 || self.gave_up(session.id, task.id).await?
             {
                 continue;
@@ -267,9 +276,10 @@ impl WakeService {
     ///
     /// A live, wakeable session that is busy (mid-turn, idle for under [`IDLE_SETTLE`], or
     /// reserved) gets the wake deferred instead: a `pending_wakes` row and a `deferred`
-    /// attempt, sent by [`Self::fire_pending`] once the session is idle. Paused wake-ups,
-    /// quiet hours, a session that cannot be woken and (for an idle session) the caps still
-    /// refuse the wake as before.
+    /// attempt, sent by [`Self::fire_pending`] once the session is idle. An idle session over
+    /// its caps (see [`Self::cap_hold`]) gets the wake deferred the same way, with the cap as
+    /// the reason, and the ticker sends it once the cap allows. Paused wake-ups, quiet hours
+    /// and a session that cannot be woken refuse the wake, logged `skipped` with why.
     pub async fn wake_owner(
         &self,
         task: &Task,
@@ -438,7 +448,15 @@ impl WakeService {
         if self.busy(session, now).await? {
             return self.steer_or_defer(task, session, trigger, from, now).await;
         }
-        if self.over_caps(session, Some(task.id), now).await? {
+        if let Some(why) = self.unwakeable(session, now).await? {
+            self.skip_owner(task, session, trigger, from, why, now)
+                .await?;
+            return Ok(None);
+        }
+        // A cap defers the wake rather than dropping it: the ticker sends it once the cap
+        // allows (`fire_pending`).
+        if let Some(why) = self.cap_hold(session, Some(task.id), trigger, now).await? {
+            self.defer(task, session, trigger, from, why, now).await?;
             return Ok(None);
         }
         let reservation = self.reservation(session, None, now, false);
@@ -447,6 +465,12 @@ impl WakeService {
             if self.busy(session, now).await? {
                 return self.steer_or_defer(task, session, trigger, from, now).await;
             }
+            let why = self
+                .unwakeable(session, now)
+                .await?
+                .unwrap_or("reservation refused");
+            self.skip_owner(task, session, trigger, from, why, now)
+                .await?;
             return Ok(None);
         }
         self.log(Attempt {
@@ -474,15 +498,59 @@ impl WakeService {
         Ok(session_busy(&s, now, now - self.presence_stale))
     }
 
-    /// Defers a wake of `session` about `task`: one `pending_wakes` row per session and task
-    /// (a later trigger replaces it), a `deferred` attempt, and, when the row is new, a
-    /// `wake_deferred` history event.
+    /// Why `session` (not busy) cannot be woken at all now, if it cannot: gone, without a
+    /// wake channel, not heartbeating, or never reported an idle turn.
+    async fn unwakeable(
+        &self,
+        session: SessionId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<&'static str>> {
+        let Some(s) = self.store.get_session(session).await? else {
+            return Ok(Some("session gone"));
+        };
+        Ok(if s.wake_channel == WakeChannel::None {
+            Some("session has no wake channel")
+        } else if s.last_heartbeat_at < now - self.presence_stale {
+            Some("session offline")
+        } else if s.turn_state != TurnState::Idle {
+            Some("session turn state unknown")
+        } else {
+            None
+        })
+    }
+
+    /// Logs a wake of the owner `session` about `task` that cannot be sent `skipped`, with why.
+    async fn skip_owner(
+        &self,
+        task: &Task,
+        session: SessionId,
+        trigger: WakeTrigger,
+        from: Option<AgentId>,
+        why: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        self.log(Attempt {
+            trigger,
+            task: Some(task.id),
+            session: Some(session),
+            from,
+            outcome: WakeOutcome::Skipped,
+            detail: Some(why.into()),
+            at: now,
+        })
+        .await
+    }
+
+    /// Defers a wake of `session` about `task` for `why` (busy, or a cap): one `pending_wakes`
+    /// row per session and task (a later trigger replaces it), a `deferred` attempt, and,
+    /// when the row is new, a `wake_deferred` history event; both carry `why`.
     async fn defer(
         &self,
         task: &Task,
         session: SessionId,
         trigger: WakeTrigger,
         from: Option<AgentId>,
+        why: &str,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
         let new = self
@@ -501,7 +569,7 @@ impl WakeService {
             session: Some(session),
             from,
             outcome: WakeOutcome::Deferred,
-            detail: Some(DEFERRED_BUSY.into()),
+            detail: Some(why.into()),
             at: now,
         })
         .await?;
@@ -509,7 +577,7 @@ impl WakeService {
             self.note(
                 task.id,
                 TaskEventKind::WakeDeferred,
-                Some(DEFERRED_BUSY.into()),
+                Some(why.into()),
                 Some(json!({ "session_id": session.to_string() })),
                 now,
             )
@@ -522,8 +590,10 @@ impl WakeService {
     /// A row is dropped when its task is no longer held by this session (done, cancelled,
     /// released or taken over), and a peer's row when the peer budget is spent (counting the
     /// rows ahead of it in this wake), logged `skipped`, but only once the session is
-    /// reserved for this wake (or, with nothing else to send, is no longer busy). Rows held back by paused wake-ups, quiet hours or the task gap stay
-    /// pending, as do all of them while the session is over its caps or not free yet. Each
+    /// reserved for this wake (or, with nothing else to send, is no longer busy). Rows held
+    /// back by paused wake-ups, quiet hours or the task gap (which a human trigger skips)
+    /// stay pending, as do all of them while the session is over its caps or not free yet;
+    /// the ticker calls this for every session with rows, so they go once the cap allows. Each
     /// task sent gets a `sent` attempt (a peer's counts against the peer budgets) and a
     /// `wake_sent` history event. Returns the session when it was woken.
     pub async fn fire_pending(&self, session: SessionId) -> StoreResult<Option<SessionId>> {
@@ -558,7 +628,7 @@ impl WakeService {
             if self
                 .quiet_hours_hold(Some(task.project_id), row.trigger)
                 .await?
-                || self.task_gap(session, task.id, now).await?
+                || self.task_gap(session, task.id, row.trigger, now).await?
             {
                 continue;
             }
@@ -590,7 +660,7 @@ impl WakeService {
             }
             return Ok(None);
         }
-        if self.over_caps(session, None, now).await? {
+        if self.session_cap(session, now).await?.is_some() {
             return Ok(None);
         }
         let reservation = self.reservation(session, None, now, false);
@@ -679,7 +749,8 @@ impl WakeService {
         if let Some(s) = self.steer_owner(task, session, trigger, from, now).await? {
             return Ok(Some(s));
         }
-        self.defer(task, session, trigger, from, now).await?;
+        self.defer(task, session, trigger, from, DEFERRED_BUSY, now)
+            .await?;
         Ok(None)
     }
 
@@ -711,7 +782,12 @@ impl WakeService {
             WakeChannel::CodexAppServer | WakeChannel::OpencodeApi
         ) && s.turn_state == TurnState::Busy
             && s.last_heartbeat_at >= now - self.presence_stale;
-        if !steerable || self.over_caps(session, Some(task.id), now).await? {
+        if !steerable
+            || self
+                .cap_hold(session, Some(task.id), trigger, now)
+                .await?
+                .is_some()
+        {
             return Ok(None);
         }
         {
@@ -762,7 +838,7 @@ impl WakeService {
             .wake_candidates(now - self.presence_stale, now - IDLE_SETTLE, now)
             .await?;
         for (a, session) in candidates {
-            if a.id != agent || self.over_caps(session.id, None, now).await? {
+            if a.id != agent || self.session_cap(session.id, now).await?.is_some() {
                 continue;
             }
             let reservation = self.reservation(session.id, None, now, false);
@@ -1092,55 +1168,77 @@ impl WakeService {
         Ok(true)
     }
 
-    /// `sent` wakes to `session` counted against its per-minute and per-hour caps, and (with
-    /// `task`) against the gap between wakes of this session about the same task.
-    async fn over_caps(
+    /// Why a wake of `session` (about `task`, for `trigger`) is held back by a cap now, if it
+    /// is: the session caps (see [`Self::session_cap`]), then the gap between wakes of this
+    /// session about the same task (see [`Self::task_gap`]).
+    async fn cap_hold(
         &self,
         session: SessionId,
         task: Option<TaskId>,
+        trigger: WakeTrigger,
         now: OffsetDateTime,
-    ) -> StoreResult<bool> {
-        let sent = |task: Option<TaskId>, window: Duration| AttemptQuery {
+    ) -> StoreResult<Option<&'static str>> {
+        if let Some(why) = self.session_cap(session, now).await? {
+            return Ok(Some(why));
+        }
+        if let Some(t) = task
+            && self.task_gap(session, t, trigger, now).await?
+        {
+            return Ok(Some(CAP_TASK_GAP));
+        }
+        Ok(None)
+    }
+
+    /// Which session cap `session` is over, if any: `sent` prompts in the last minute and
+    /// hour (a coalesced deferred wake counts once).
+    async fn session_cap(
+        &self,
+        session: SessionId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<&'static str>> {
+        let sent = |window: Duration| AttemptQuery {
             kind: WakeKind::Wake,
             outcome: WakeOutcome::Sent,
             session: Some(session),
-            task,
+            task: None,
             from_agent: None,
             triggers: None,
             since: now - window,
-            // The session caps count prompts; the task gap counts every task's row.
-            per_prompt: task.is_none(),
+            per_prompt: true,
         };
         if self
             .store
-            .count_wake_attempts(&sent(None, Duration::minutes(1)))
+            .count_wake_attempts(&sent(Duration::minutes(1)))
             .await?
             >= SESSION_WAKES_PER_MINUTE
-            || self
-                .store
-                .count_wake_attempts(&sent(None, Duration::hours(1)))
-                .await?
-                >= SESSION_WAKES_PER_HOUR
         {
-            return Ok(true);
+            return Ok(Some(CAP_PER_MINUTE));
         }
-        match task {
-            Some(t) => Ok(self
-                .store
-                .count_wake_attempts(&sent(Some(t), TASK_WAKE_GAP))
-                .await?
-                > 0),
-            None => Ok(false),
+        if self
+            .store
+            .count_wake_attempts(&sent(Duration::hours(1)))
+            .await?
+            >= SESSION_WAKES_PER_HOUR
+        {
+            return Ok(Some(CAP_PER_HOUR));
         }
+        Ok(None)
     }
 
-    /// Whether `session` was sent a wake about `task` within the task gap.
+    /// Whether `session` was sent a wake about `task` within the task gap, for a wake caused
+    /// by `trigger`. A wake the human caused (see [`human_trigger`]) skips the gap: the gap
+    /// damps agent-driven repeats, and the human acting again is news the session needs (a
+    /// plan approved two minutes after changes were requested). The session caps still hold.
     async fn task_gap(
         &self,
         session: SessionId,
         task: TaskId,
+        trigger: WakeTrigger,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
+        if human_trigger(trigger) {
+            return Ok(false);
+        }
         Ok(self
             .store
             .count_wake_attempts(&AttemptQuery {
@@ -1597,6 +1695,14 @@ mod tests {
         let cut = flatten(&"x".repeat(100), 80);
         assert_eq!(cut.chars().count(), 80);
         assert!(cut.ends_with('…'));
+    }
+
+    #[test]
+    fn cap_details_match_the_caps() {
+        assert!(CAP_PER_MINUTE.contains(&format!(" {SESSION_WAKES_PER_MINUTE} wake ")));
+        assert!(CAP_PER_HOUR.contains(&format!(" {SESSION_WAKES_PER_HOUR} wakes ")));
+        let gap = TASK_WAKE_GAP.whole_minutes();
+        assert!(CAP_TASK_GAP.contains(&format!(" {gap} minutes")));
     }
 
     #[test]
