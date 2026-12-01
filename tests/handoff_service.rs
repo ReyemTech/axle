@@ -232,6 +232,44 @@ impl Env {
         .unwrap();
     }
 
+    /// Sets `key` to `value` in the owner's defaults.
+    async fn setting(&self, key: &str, value: serde_json::Value) {
+        axle::service::settings::set(
+            self.store(),
+            self.now(),
+            axle::settings::SettingScope::User,
+            key,
+            &value,
+        )
+        .await
+        .unwrap();
+    }
+
+    /// A context reading of `percent`, taken `age` ago.
+    fn reading(&self, percent: f64, age: Duration) -> axle::store::ContextReading {
+        axle::store::ContextReading {
+            percent,
+            tokens: Some((percent * 2000.0) as i64),
+            window: Some(200_000),
+            source: "claude_transcript".into(),
+            at: self.now() - age,
+        }
+    }
+
+    /// A Stop of `s` carrying `percent`: the compose text, if one was asked for.
+    async fn stop_at(&self, s: &Resolved, percent: f64) -> Option<String> {
+        self.state
+            .handoff
+            .on_stop(
+                s.session.id,
+                true,
+                Some(self.reading(percent, Duration::ZERO)),
+            )
+            .await
+            .unwrap()
+            .map(|(_, text)| text)
+    }
+
     /// The handoff states published since the last call.
     fn changes(&mut self) -> Vec<HandoffState> {
         let mut out = Vec::new();
@@ -1757,3 +1795,254 @@ store_matrix!(
         );
     }
 );
+
+// ---------------------------------------------------------------- PR 4: triggers
+
+store_matrix!(context_over_threshold_requests_at_stop, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    env.setting("handoff.enabled", serde_json::json!(true))
+        .await;
+    let a = env.session().await;
+    env.busy(&a).await;
+    assert!(env.stop_at(&a, 69.9).await.is_none(), "below the threshold");
+    let text = env.stop_at(&a, 72.4).await.expect("asked at once");
+    assert_eq!(
+        text,
+        text::compose_text(HandoffTrigger::Context, Some(72.4), None)
+    );
+    let h = env
+        .store()
+        .live_handoff(a.session.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(h.trigger, HandoffTrigger::Context);
+    assert_eq!(h.requested_by, HandoffBy::Axle);
+    assert_eq!(h.state, HandoffState::Composing);
+    assert_eq!(h.context_percent, Some(72.4));
+});
+
+store_matrix!(
+    context_threshold_is_the_setting,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        env.setting("handoff.enabled", serde_json::json!(true))
+            .await;
+        env.setting("handoff.context_percent", serde_json::json!(50))
+            .await;
+        let a = env.session().await;
+        env.busy(&a).await;
+        assert!(env.stop_at(&a, 51.0).await.is_some());
+        // `handoff.on_context` off: no context trigger.
+        env.setting("handoff.on_context", serde_json::json!(false))
+            .await;
+        let b = env.session().await;
+        env.busy(&b).await;
+        assert!(env.stop_at(&b, 95.0).await.is_none());
+    }
+);
+
+store_matrix!(
+    context_stale_reading_ignored,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        env.setting("handoff.enabled", serde_json::json!(true))
+            .await;
+        let a = env.session().await;
+        env.busy(&a).await;
+        let stale = env.reading(80.0, Duration::minutes(11));
+        assert!(
+            env.state
+                .handoff
+                .on_stop(a.session.id, true, Some(stale))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            env.store()
+                .live_handoff(a.session.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+);
+
+store_matrix!(
+    context_disabled_project,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session().await;
+        env.busy(&a).await;
+        assert!(env.stop_at(&a, 85.0).await.is_none());
+        assert!(
+            env.store()
+                .live_handoff(a.session.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+);
+
+store_matrix!(
+    context_once_per_episode,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        env.setting("handoff.enabled", serde_json::json!(true))
+            .await;
+        let a = env.session().await;
+        env.busy(&a).await;
+        assert!(env.stop_at(&a, 72.0).await.is_some());
+        // Compaction cancels it; the context keeps growing: not asked again.
+        env.state
+            .handoff
+            .on_pre_compact(a.session.id)
+            .await
+            .unwrap();
+        assert!(env.stop_at(&a, 75.0).await.is_none());
+        assert!(env.stop_at(&a, 80.0).await.is_none());
+        // Below the threshold (the compaction shrank it), then over it again: a new episode.
+        assert!(env.stop_at(&a, 20.0).await.is_none());
+        assert!(env.stop_at(&a, 71.0).await.is_some());
+    }
+);
+
+/// A claimed task of `by`, completed by `by`.
+async fn finished(env: &Env, by: &Resolved) -> Task {
+    let t = env.claimed(by).await;
+    env.state
+        .tasks
+        .complete(
+            by,
+            t.id,
+            axle::service::tasks::Completion {
+                summary: "done".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+}
+
+/// Every event published since the last call, handed to the handoff service as its
+/// subscriber would.
+async fn deliver_events(env: &mut Env) {
+    while let Ok(e) = env.events.try_recv() {
+        env.state.handoff.on_event(&e).await.unwrap();
+    }
+}
+
+store_matrix!(
+    task_done_requests_with_driver,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        env.setting("handoff.enabled", serde_json::json!(true))
+            .await;
+        env.setting("handoff.on_task_done", serde_json::json!(true))
+            .await;
+        let a = env.session().await;
+        env.pane(&a, PaneDriver::Herdr, true).await;
+        env.busy(&a).await;
+        deliver_events(&mut env).await;
+        let t = finished(&env, &a).await;
+        deliver_events(&mut env).await;
+        let h = env
+            .store()
+            .live_handoff(a.session.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(h.trigger, HandoffTrigger::TaskDone);
+        assert_eq!(h.task_id, Some(t.id));
+        // Its compose names the task.
+        let text = env
+            .state
+            .handoff
+            .on_stop(a.session.id, true, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .1;
+        assert!(text.contains(&axle::domain::short_id(t.id)), "{text}");
+    }
+);
+
+store_matrix!(task_done_skipped_in_c, |store: Arc<dyn Store>| async move {
+    let mut env = Env::new(store);
+    env.setting("handoff.enabled", serde_json::json!(true))
+        .await;
+    env.setting("handoff.on_task_done", serde_json::json!(true))
+        .await;
+    let a = env.session().await;
+    deliver_events(&mut env).await;
+    finished(&env, &a).await;
+    deliver_events(&mut env).await;
+    assert!(
+        env.store()
+            .live_handoff(a.session.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+});
+
+store_matrix!(task_done_skipped_when_holding_another, |store: Arc<
+    dyn Store,
+>| async move {
+    let mut env = Env::new(store);
+    env.setting("handoff.enabled", serde_json::json!(true))
+        .await;
+    env.setting("handoff.on_task_done", serde_json::json!(true))
+        .await;
+    let a = env.session().await;
+    env.pane(&a, PaneDriver::Herdr, true).await;
+    env.claimed(&a).await;
+    deliver_events(&mut env).await;
+    finished(&env, &a).await;
+    deliver_events(&mut env).await;
+    assert!(
+        env.store()
+            .live_handoff(a.session.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+});
+
+store_matrix!(
+    task_done_off_by_default,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        env.setting("handoff.enabled", serde_json::json!(true))
+            .await;
+        let a = env.session().await;
+        env.pane(&a, PaneDriver::Herdr, true).await;
+        deliver_events(&mut env).await;
+        finished(&env, &a).await;
+        deliver_events(&mut env).await;
+        assert!(
+            env.store()
+                .live_handoff(a.session.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+);
+
+store_matrix!(autonomy_sees_a_handoff_in_progress, |store: Arc<
+    dyn Store,
+>| async move {
+    // What autonomy's hold reads: a session with a live handoff is being handed off.
+    let env = Env::new(store);
+    let a = env.session().await;
+    assert!(!env.state.handoff.in_progress(a.session.id).await.unwrap());
+    let h = env.human(&a).await.unwrap();
+    assert!(env.state.handoff.in_progress(a.session.id).await.unwrap());
+    env.state.handoff.cancel(h.id, "no").await.unwrap();
+    assert!(!env.state.handoff.in_progress(a.session.id).await.unwrap());
+});
