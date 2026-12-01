@@ -1,0 +1,96 @@
+//! herdr (verified): `herdr pane get` names the Claude session the pane holds, `herdr agent
+//! wait` waits for idle, and `herdr agent prompt <pane> /clear` (never `--wait`: a clear
+//! never shows `working`) runs a real `/clear`.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use async_trait::async_trait;
+
+use super::{Driver, ResetOutcome, Verify};
+use crate::bridge::natives::hash_native;
+use crate::domain::PaneDriver;
+
+pub struct Herdr {
+    pub bin: PathBuf,
+    pub pane: String,
+    /// `HERDR_SOCKET_PATH` for every command, so it reaches the pane's herdr server.
+    pub socket: Option<String>,
+}
+
+impl Herdr {
+    async fn herdr(&self, args: &[&str]) -> Result<(i32, String, String), String> {
+        let envs: Vec<(&str, &str)> = self
+            .socket
+            .as_deref()
+            .map(|s| ("HERDR_SOCKET_PATH", s))
+            .into_iter()
+            .collect();
+        super::run(&self.bin, args, &envs).await
+    }
+}
+
+#[async_trait]
+impl Driver for Herdr {
+    fn kind(&self) -> PaneDriver {
+        PaneDriver::Herdr
+    }
+
+    fn pane(&self) -> &str {
+        &self.pane
+    }
+
+    async fn usable(&self) -> bool {
+        super::resolve_bin(&self.bin).is_some()
+    }
+
+    async fn verify(&self, expect: Option<&str>) -> Verify {
+        let (code, out, err) = match self.herdr(&["pane", "get", &self.pane]).await {
+            Ok(r) => r,
+            Err(e) => return Verify::Unavailable(e),
+        };
+        if code != 0 {
+            return Verify::Unavailable(format!("herdr pane get failed ({code}): {err}"));
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&out) else {
+            return Verify::Unavailable("herdr pane get answered something unreadable".into());
+        };
+        let pane = &v["result"]["pane"];
+        if pane["agent_status"].as_str() == Some("blocked") {
+            return Verify::Blocked;
+        }
+        let held = pane["agent_session"]["value"].as_str().map(hash_native);
+        match (held, expect) {
+            (Some(held), Some(expect)) if held == expect => Verify::Ok,
+            _ => Verify::Mismatch,
+        }
+    }
+
+    async fn wait_idle(&self, limit: Duration) -> bool {
+        let ms = limit.as_millis().to_string();
+        matches!(
+            self.herdr(&[
+                "agent",
+                "wait",
+                &self.pane,
+                "--until",
+                "idle",
+                "--timeout",
+                &ms
+            ])
+            .await,
+            Ok((0, _, _))
+        )
+    }
+
+    async fn clear(&self) -> ResetOutcome {
+        // Never `--wait`: a clear never shows `working`, so herdr would report it stalled.
+        match self.herdr(&["agent", "prompt", &self.pane, "/clear"]).await {
+            Ok((0, _, _)) => ResetOutcome::Sent,
+            Ok((code, _, err)) => {
+                ResetOutcome::Failed(format!("herdr agent prompt failed ({code}): {err}"))
+            }
+            Err(e) => ResetOutcome::Failed(e),
+        }
+    }
+}

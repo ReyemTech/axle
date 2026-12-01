@@ -276,6 +276,9 @@ async fn wake_round(
     lanes: &Lanes,
 ) -> Result<(), String> {
     let usable = adapter.check().await;
+    // A pane driver (session handoff) needs the stream even without a wake channel.
+    let resets = (session == bridge.inner.config.session_id && bridge.pane_driver().is_some())
+        .then(|| Resets::new(bridge, session, lanes.http()));
     bridge.set_wake_channel(
         session,
         if usable {
@@ -288,7 +291,9 @@ async fn wake_round(
         if let Some(why) = adapter.reason() {
             bridge.problem(&format!("wake: none ({why}); mail waits for the next turn"));
         }
-        return Ok(());
+        if resets.is_none() {
+            return Ok(());
+        }
     }
     let config = &bridge.inner.config;
     let token = config.token()?;
@@ -313,8 +318,14 @@ async fn wake_round(
                 return Ok(());
             };
             for (event, data) in parser.push(&chunk) {
-                if event == "WakeRequested" {
-                    lanes.send(data);
+                match event.as_str() {
+                    "WakeRequested" if usable => lanes.send(data),
+                    "ResetRequested" => {
+                        if let Some(r) = &resets {
+                            r.send(data);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -346,6 +357,7 @@ struct Lanes {
     steer: tokio::sync::mpsc::UnboundedSender<String>,
     idle: tokio::sync::mpsc::UnboundedSender<String>,
     pending: Pending,
+    http: reqwest::Client,
 }
 
 impl Lanes {
@@ -360,7 +372,12 @@ impl Lanes {
             steer: lane(bridge, adapter, session, http, &pending),
             idle: lane(bridge, adapter, session, http, &pending),
             pending,
+            http: http.clone(),
         }
+    }
+
+    fn http(&self) -> &reqwest::Client {
+        &self.http
     }
 
     /// Queues one `WakeRequested` payload on its lane, unless the same wake is already
@@ -456,6 +473,82 @@ async fn handle(
     match bridge.post(http, "wake/result", body).await {
         Ok(()) => {}
         Err(Rejected::NotFound) => bridge.problem("wake result: the server has no such route"),
+        Err(Rejected::Other(reason)) => bridge.problem(&reason),
+    }
+}
+
+/// What a `ResetRequested` event carries (session handoff).
+#[derive(Debug, Deserialize)]
+struct ResetData {
+    session: SessionId,
+    handoff: crate::domain::HandoffId,
+    driver: crate::domain::PaneDriver,
+    #[serde(default)]
+    expect: Option<String>,
+    id: String,
+}
+
+/// Pane resets, one at a time, each request once (by its id). Lives for one stream round;
+/// a reset in flight keeps running when the stream reconnects.
+struct Resets {
+    queue: tokio::sync::mpsc::UnboundedSender<String>,
+}
+
+impl Resets {
+    fn new(bridge: &Bridge, session: SessionId, http: &reqwest::Client) -> Self {
+        let (queue, mut work) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (bridge, http) = (bridge.clone(), http.clone());
+        tokio::spawn(async move {
+            let mut done = std::collections::HashSet::new();
+            while let Some(data) = work.recv().await {
+                let Ok(r) = serde_json::from_str::<ResetData>(&data) else {
+                    bridge.problem("a reset event could not be read; ignoring it");
+                    continue;
+                };
+                // Only this session's resets, each once.
+                if r.session != session || !done.insert(r.id.clone()) {
+                    continue;
+                }
+                let one = AssertUnwindSafe(reset(&bridge, &http, &r))
+                    .catch_unwind()
+                    .await;
+                if one.is_err() {
+                    bridge.problem("a reset failed unexpectedly; continuing");
+                }
+            }
+        });
+        Self { queue }
+    }
+
+    fn send(&self, data: String) {
+        let _ = self.queue.send(data);
+    }
+}
+
+/// Runs one reset through this pane's driver and reports it. Nothing is typed unless the
+/// pane verified as holding this session and went idle; any doubt is a refusal, and the
+/// server asks the human to type `/clear` instead.
+async fn reset(bridge: &Bridge, http: &reqwest::Client, r: &ResetData) {
+    use crate::bridge::drivers::{IDLE_WAIT, ResetOutcome, run_reset};
+    let outcome = match bridge.pane_driver() {
+        None => ResetOutcome::Refused("no pane driver here".into()),
+        Some(d) if d.kind() != r.driver => ResetOutcome::Refused(format!(
+            "this session runs in {}, not {}",
+            d.kind(),
+            r.driver
+        )),
+        Some(d) => run_reset(d.as_ref(), r.expect.as_deref(), IDLE_WAIT).await,
+    };
+    let (name, detail) = outcome.report();
+    let body = json!({
+        "session_id": r.session,
+        "handoff_id": r.handoff,
+        "outcome": name,
+        "detail": detail,
+    });
+    match bridge.post(http, "handoff/reset", body).await {
+        Ok(()) => {}
+        Err(Rejected::NotFound) => bridge.problem("handoff reset: the server has no such route"),
         Err(Rejected::Other(reason)) => bridge.problem(&reason),
     }
 }

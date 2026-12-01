@@ -10,6 +10,7 @@
 pub mod adapters;
 pub mod codex_binding;
 pub mod codex_rpc;
+pub mod drivers;
 pub mod embedding;
 pub mod natives;
 pub mod opencode_api;
@@ -368,6 +369,17 @@ pub fn active_chats(
 }
 
 impl Bridge {
+    /// The pane driver of this harness (session handoff): the SessionStart hook's
+    /// `<pid>.pane.json`, else this process's own `HERDR_PANE_ID` / `TMUX_PANE`. Read each
+    /// time, so a pane file written after start is picked up.
+    pub fn pane_driver(&self) -> Option<Box<dyn drivers::Driver>> {
+        drivers::detect(
+            self.inner.config.home.as_deref(),
+            std::os::unix::process::parent_id(),
+            &|k| std::env::var(k).ok(),
+        )
+    }
+
     /// `active_chats` now.
     pub fn active_chat_sessions(&self) -> Vec<SessionId> {
         let chats = self.inner.chats.lock().expect("chats lock").clone();
@@ -929,6 +941,10 @@ impl Bridge {
             let channel = self.wake_channel(session);
             if channel != WakeChannel::None {
                 body["wake_channel"] = json!(channel);
+            }
+            if process && let Some(d) = self.pane_driver() {
+                body["driver"] = json!({ "driver": d.kind(), "pane_id": d.pane() });
+                body["driver_usable"] = json!(d.usable().await);
             }
             match self.post(http, "heartbeat", body).await {
                 Ok(()) => {

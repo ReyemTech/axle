@@ -486,6 +486,7 @@ impl SessionFile {
             self.path.with_extension("turn"),
             // `axl statusline`'s rate-limit reading for this harness.
             self.path.with_extension("limits"),
+            self.path.with_extension("pane.json"),
             self.path.with_extension("wake.json"),
             self.path.with_extension("rewake.json"),
             self.path.with_extension("rewake.waiter"),
