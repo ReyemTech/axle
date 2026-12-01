@@ -30,6 +30,11 @@ pub fn refusal(args: &[String]) -> Option<String> {
             let _ = args.next();
             return Some("--session is managed by axl opencode".into());
         }
+        if arg == "--standalone" {
+            return Some(
+                "--standalone is unavailable because axl opencode prepares sessions on the shared server".into(),
+            );
+        }
         if arg.starts_with("--session=") {
             return Some("--session is managed by axl opencode".into());
         }

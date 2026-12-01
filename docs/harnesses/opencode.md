@@ -146,8 +146,10 @@ axl opencode [opencode args…]
 The launcher requires OpenCode 2.0.0 or newer. It creates an OpenCode session for the
 current directory, seeds an Axle identity notice without starting a model turn, and opens
 the full TUI in that session. Ordinary OpenCode options are forwarded. `--session` and
-`--continue` (including `-c`) are refused because the launcher owns the session id. If the
-version is unsupported or cannot be read, it exits without calling the API; run plain
+`--continue` (including `-c`) are refused because the launcher owns the session id;
+`--standalone` is refused because it would start a private server after preparing the session
+on the shared server. If the version is unsupported or cannot be read, it exits without
+calling the API; run plain
 `opencode` for pull-only use.
 
 `axl install --harness opencode` now prints an `OpenCode wake` line using the same version
