@@ -1089,7 +1089,9 @@ async fn install_warns_but_succeeds_when_opencode_is_below_wake_minimum() {
     assert_eq!(row(&report, Harness::Opencode).outcome, Outcome::Configured);
     assert_eq!(report.exit_code(), ExitCode::SUCCESS);
     assert!(
-        out.contains("OpenCode wake: none: version 1.16.0 is below the minimum 2.0.0; chats stay pull only"),
+        out.contains(
+            "OpenCode wake: none: version 1.16.0 is below the minimum 2.0.0; chats stay pull only"
+        ),
         "{out}"
     );
 }

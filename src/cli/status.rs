@@ -466,7 +466,8 @@ pub fn codex_wake_line(env: &InstallEnv<'_>) -> Option<StatusLine> {
 /// `opencode-api` with the version, or `none` with the reason (the bridge applies the same
 /// gate). Information only: pull only is a working setup, so it never fails status.
 pub async fn opencode_wake_line(env: &InstallEnv<'_>) -> Option<StatusLine> {
-    opencode_wake_value(&env.home, env.path_env.as_deref()).await
+    opencode_wake_value(&env.home, env.path_env.as_deref())
+        .await
         .map(|value| line("OpenCode wake", value, None))
 }
 
@@ -490,9 +491,9 @@ pub(crate) async fn opencode_wake_value_for_bin(bin: Option<&Path>) -> String {
     use crate::bridge::opencode_api;
     match bin {
         None => "none: no opencode binary on PATH; chats stay pull only".to_string(),
-        Some(bin) => opencode::gate_status(&opencode::gate_for(
-            opencode_api::version_output(bin).await,
-        )),
+        Some(bin) => {
+            opencode::gate_status(&opencode::gate_for(opencode_api::version_output(bin).await))
+        }
     }
 }
 
@@ -671,7 +672,8 @@ mod opencode_status_tests {
     use std::os::unix::fs::PermissionsExt;
 
     fn fake_opencode(body: &str) -> (PathBuf, PathBuf) {
-        let root = std::env::temp_dir().join(format!("axl-opencode-version-{}", uuid::Uuid::now_v7()));
+        let root =
+            std::env::temp_dir().join(format!("axl-opencode-version-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&root).unwrap();
         let bin = root.join("opencode");
         std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -689,15 +691,19 @@ mod opencode_status_tests {
         std::fs::remove_dir_all(root).unwrap();
 
         let (root, bin) = fake_opencode("echo OpenCode 1.16.0");
-        assert!(opencode_wake_value_for_bin(Some(&bin))
-            .await
-            .contains("below the minimum 2.0.0; chats stay pull only"));
+        assert!(
+            opencode_wake_value_for_bin(Some(&bin))
+                .await
+                .contains("below the minimum 2.0.0; chats stay pull only")
+        );
         std::fs::remove_dir_all(root).unwrap();
 
         let (root, bin) = fake_opencode("echo unavailable >&2; exit 1");
-        assert!(opencode_wake_value_for_bin(Some(&bin))
-            .await
-            .contains("chats stay pull only"));
+        assert!(
+            opencode_wake_value_for_bin(Some(&bin))
+                .await
+                .contains("chats stay pull only")
+        );
         std::fs::remove_dir_all(root).unwrap();
 
         assert_eq!(

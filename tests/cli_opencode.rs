@@ -1,8 +1,35 @@
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use axle::bridge::opencode_api::{ApiError, OpencodeRequest};
 use axle::cli::opencode::{new_session_id, prepare_session, refusal, tui_args};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let root = std::env::temp_dir()
+            .join(format!("axl-cli-opencode-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&root).unwrap();
+        Self(root)
+    }
+
+    fn fake_opencode(&self, script: &str) -> PathBuf {
+        let bin = self.0.join("opencode");
+        std::fs::write(&bin, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 #[test]
 fn session_id_uses_axl_namespace_and_refuses_overrides() {
@@ -24,9 +51,21 @@ fn session_id_uses_axl_namespace_and_refuses_overrides() {
     assert_eq!(
         tui_args(
             "ses_axl1234",
-            &["--model".into(), "openai/gpt".into(), "--".into(), "hello".into()]
+            &[
+                "--model".into(),
+                "openai/gpt".into(),
+                "--".into(),
+                "hello".into()
+            ]
         ),
-        ["--session", "ses_axl1234", "--model", "openai/gpt", "--", "hello"]
+        [
+            "--session",
+            "ses_axl1234",
+            "--model",
+            "openai/gpt",
+            "--",
+            "hello"
+        ]
     );
 }
 
@@ -39,7 +78,51 @@ fn clap_routes_session_override_to_axle_refusal() {
         .unwrap();
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("--session is managed by axl opencode"), "{stderr}");
+    assert!(
+        stderr.contains("--session is managed by axl opencode"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn unsupported_opencode_version_does_not_call_api_routes() {
+    let root = TempDir::new();
+    let bin = root.fake_opencode(
+        "if [ \"$1\" = --version ]; then echo 'OpenCode 1.16.0'; else echo called >> \"$AXL_TEST_LOG\"; fi",
+    );
+    let log = root.0.join("api.log");
+    let output = Command::new(env!("CARGO_BIN_EXE_axl"))
+        .arg("opencode")
+        .env_clear()
+        .env("AXL_OPENCODE_BIN", bin)
+        .env("AXL_TEST_LOG", &log)
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    assert!(
+        !log.exists(),
+        "unsupported OpenCode must not receive API calls"
+    );
+}
+
+#[test]
+fn launcher_returns_the_tui_exit_code_after_preparing_the_session() {
+    let root = TempDir::new();
+    let bin = root.fake_opencode(
+        "case \"$1\" in --version) echo 'OpenCode 2.1.0';; api) echo api >> \"$AXL_TEST_LOG\"; echo '{}';; --session) exit 7;; esac",
+    );
+    let log = root.0.join("api.log");
+    let output = Command::new(env!("CARGO_BIN_EXE_axl"))
+        .arg("opencode")
+        .env_clear()
+        .env("AXL_OPENCODE_BIN", bin)
+        .env("AXL_TEST_LOG", &log)
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(std::fs::read_to_string(log).unwrap().lines().count(), 2);
 }
 
 #[tokio::test]
@@ -55,9 +138,14 @@ async fn create_is_followed_by_non_resuming_identity_seed() {
         })
     });
 
-    prepare_session(&request, "ses_axl1234", Path::new("/work/tree"), "Axle identity")
-        .await
-        .unwrap();
+    prepare_session(
+        &request,
+        "ses_axl1234",
+        Path::new("/work/tree"),
+        "Axle identity",
+    )
+    .await
+    .unwrap();
 
     let calls = calls.lock().unwrap();
     assert_eq!(calls.len(), 2);
@@ -87,8 +175,10 @@ async fn failed_session_creation_does_not_seed_identity() {
             })
         })
     });
-    assert!(prepare_session(&request, "ses_axl1234", Path::new("/work"), "Axle identity")
-        .await
-        .is_err());
+    assert!(
+        prepare_session(&request, "ses_axl1234", Path::new("/work"), "Axle identity")
+            .await
+            .is_err()
+    );
     assert_eq!(*calls.lock().unwrap(), ["/api/session"]);
 }
