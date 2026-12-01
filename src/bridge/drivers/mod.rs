@@ -265,6 +265,11 @@ pub(crate) async fn run(
 
 /// The executable named `bin`: a path as given, else the first match on `PATH`.
 pub fn resolve_bin(bin: &Path) -> Option<PathBuf> {
+    resolve_bin_in(bin, std::env::var("PATH").ok().as_deref())
+}
+
+/// [`resolve_bin`] against the search path `path` (colon-separated) instead of `PATH`.
+pub fn resolve_bin_in(bin: &Path, path: Option<&str>) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let runnable = |p: &Path| {
         std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
@@ -272,8 +277,7 @@ pub fn resolve_bin(bin: &Path) -> Option<PathBuf> {
     if bin.components().count() > 1 {
         return runnable(bin).then(|| bin.to_path_buf());
     }
-    std::env::var_os("PATH")?
-        .to_str()?
+    path?
         .split(':')
         .map(|dir| Path::new(dir).join(bin))
         .find(|p| runnable(p))

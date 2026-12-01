@@ -160,6 +160,11 @@ pub async fn status_with(
     if let Some(l) = opencode_wake_line(env).await {
         lines.push(l);
     }
+    lines.push(handoff_driver_line(
+        &env.home,
+        env.path_env.as_deref(),
+        &|k| std::env::var(k).ok(),
+    ));
     let cfg = load_config(&dir).map_err(|e| {
         (
             e.to_string(),
@@ -459,6 +464,57 @@ pub fn codex_wake_line(env: &InstallEnv<'_>) -> Option<StatusLine> {
         ),
     };
     Some(line("Codex wake", value, None))
+}
+
+/// The session-handoff driver of the pane `axl status` runs in (session handoff design,
+/// "CLI"): herdr (verified), tmux (only with `handoff.driver = tmux`, unverified) or none,
+/// in which case you type `/clear`. Warns when herdr runs here without its Claude hook:
+/// herdr then never learns a cleared session's new id, the pane check fails and every
+/// reset falls back to you. Information only: it never fails status.
+pub fn handoff_driver_line(
+    home: &Path,
+    path_env: Option<&std::ffi::OsStr>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> StatusLine {
+    use crate::bridge::drivers::{Locator, resolve_bin_in};
+    use crate::domain::PaneDriver;
+    const LABEL: &str = "Handoff driver";
+    let Some(l) = Locator::from_env(env) else {
+        return line(LABEL, "none (you type /clear)", None);
+    };
+    let path = path_env.and_then(|p| p.to_str());
+    let value = match l.driver {
+        PaneDriver::Herdr => {
+            let bin = l.bin.clone().unwrap_or_else(|| PathBuf::from("herdr"));
+            if resolve_bin_in(&bin, path).is_none() {
+                format!(
+                    "herdr pane {}, but herdr cannot run here (you type /clear)",
+                    l.pane_id
+                )
+            } else if herdr_claude_hook(home) {
+                format!("herdr pane {}, usable", l.pane_id)
+            } else {
+                format!(
+                    "herdr pane {}, usable; herdr is running here but its Claude hook \
+                     (herdr-agent-state.sh) is not installed: Axle cannot verify the pane and \
+                     will ask you to type /clear.",
+                    l.pane_id
+                )
+            }
+        }
+        PaneDriver::Tmux => format!(
+            "tmux pane {}, only with handoff.driver = tmux (unverified); otherwise you type \
+             /clear",
+            l.pane_id
+        ),
+    };
+    line(LABEL, value, None)
+}
+
+/// Whether Claude Code's user settings run herdr's agent-state hook.
+fn herdr_claude_hook(home: &Path) -> bool {
+    std::fs::read_to_string(home.join(".claude").join("settings.json"))
+        .is_ok_and(|s| s.contains("herdr-agent-state"))
 }
 
 /// How Axle can wake OpenCode chats on this machine, when OpenCode is installed:
