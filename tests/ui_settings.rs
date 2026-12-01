@@ -208,7 +208,7 @@ async fn the_page_lists_every_key_with_its_source() {
         page.texts("nav.tabs a[aria-current=page]"),
         vec!["Settings"]
     );
-    assert_eq!(page.texts("li.setting").len(), 16);
+    assert_eq!(page.texts("li.setting").len(), 22);
     let tabs = page.texts("nav.settings-tabs a");
     assert_eq!(tabs, vec!["Your defaults", "acme/platform-infra"]);
     assert_eq!(
@@ -254,7 +254,8 @@ async fn the_page_lists_every_key_with_its_source() {
         page.texts(&format!("{} .setting-value", row("work.stall_minutes"))),
         vec!["30 minutes"]
     );
-    assert_eq!(page.texts(".setting-later").len(), 1);
+    // `work.max_parallel_builds` and the six autonomy keys.
+    assert_eq!(page.texts(".setting-later").len(), 7);
 
     let tab = app.get(&format!("/ui/settings?scope={project}")).await;
     assert_eq!(tab.status, StatusCode::OK);
@@ -570,4 +571,77 @@ async fn the_ui_keys_take_effect_on_the_next_page() {
         assert_eq!(saved.status, StatusCode::SEE_OTHER);
         assert_eq!(app.get("/ui").await.location.as_deref(), Some(to));
     }
+}
+
+#[tokio::test]
+async fn settings_page_labels_autonomy() {
+    let app = app().await;
+    let page = app.get("/ui/settings").await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let text = |key: &str, part: &str| page.texts(&format!("{} {part}", row(key)));
+    assert_eq!(text("work.autonomy", ".row-title"), vec!["Autonomy"]);
+    assert_eq!(text("work.autonomy", ".setting-value"), vec!["Off"]);
+    assert_eq!(
+        text("work.autonomy", "select option"),
+        vec![
+            "Off",
+            "Resume held tasks",
+            "Resume and pick up",
+            "Resume, pick up and chain"
+        ]
+    );
+    assert_eq!(
+        text("work.autonomy_idle_minutes", ".setting-value"),
+        vec!["15 minutes"]
+    );
+    assert_eq!(
+        text("work.autonomy_max_nudges", ".setting-value"),
+        vec!["3 nudges"]
+    );
+    assert_eq!(
+        text("work.autonomy_limit_percent", ".setting-value"),
+        vec!["80% of a 5-hour or weekly limit"]
+    );
+    assert_eq!(
+        text("work.autonomy_daily_budget", ".setting-value"),
+        vec!["$20 a day, API-key sessions"]
+    );
+    assert_eq!(
+        text("work.autonomy_daily_budget_all", ".setting-value"),
+        vec!["none"]
+    );
+    for key in [
+        "work.autonomy",
+        "work.autonomy_idle_minutes",
+        "work.autonomy_max_nudges",
+        "work.autonomy_limit_percent",
+        "work.autonomy_daily_budget",
+        "work.autonomy_daily_budget_all",
+    ] {
+        assert_eq!(
+            text(key, ".setting-later"),
+            vec!["Stored now; takes effect in a later release."],
+            "{key}"
+        );
+    }
+    // Set values read back in words too.
+    let user = SettingScope::User;
+    let now = datetime!(2026-11-28 9:00 UTC);
+    for (key, value) in [
+        ("work.autonomy", json!("chain")),
+        ("work.autonomy_daily_budget_all", json!(50)),
+        ("work.autonomy_max_nudges", json!(1)),
+    ] {
+        axle::service::settings::set(&*app.state.store, now, user, key, &value)
+            .await
+            .unwrap();
+    }
+    let page = app.get("/ui/settings").await;
+    let text = |key: &str| page.texts(&format!("{} .setting-value", row(key)));
+    assert_eq!(text("work.autonomy"), vec!["Resume, pick up and chain"]);
+    assert_eq!(
+        text("work.autonomy_daily_budget_all"),
+        vec!["$50 a day, all projects' API-key sessions"]
+    );
+    assert_eq!(text("work.autonomy_max_nudges"), vec!["1 nudge"]);
 }

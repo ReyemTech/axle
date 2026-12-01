@@ -209,6 +209,9 @@ fn label_of(value: &str) -> String {
         "system" => "Follow the system".into(),
         "single" => "One Shipping column".into(),
         "stages" => "A column per stage".into(),
+        "resume" => "Resume held tasks".into(),
+        "pickup" => "Resume and pick up".into(),
+        "chain" => "Resume, pick up and chain".into(),
         "P1" | "P2" | "P3" | "USD" => value.into(),
         v => {
             let mut c = v.chars();
@@ -282,7 +285,20 @@ fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
             ("done.auto_ack_days", Some(0)) => "Off (never auto-ack)".into(),
             ("done.auto_ack_days", Some(n)) => format!("{n} day{}", if n == 1 { "" } else { "s" }),
             ("ui.board_column_cap", Some(n)) => format!("{n} cards"),
-            ("work.stall_minutes", Some(n)) => format!("{n} minutes"),
+            ("work.stall_minutes" | "work.autonomy_idle_minutes", Some(n)) => {
+                format!("{n} minutes")
+            }
+            ("work.autonomy_max_nudges", Some(n)) => {
+                format!("{n} nudge{}", if n == 1 { "" } else { "s" })
+            }
+            ("work.autonomy_limit_percent", Some(n)) => {
+                format!("{n}% of a 5-hour or weekly limit")
+            }
+            ("work.autonomy_daily_budget", Some(n)) => format!("${n} a day, API-key sessions"),
+            ("work.autonomy_daily_budget_all", Some(0)) => "none".into(),
+            ("work.autonomy_daily_budget_all", Some(n)) => {
+                format!("${n} a day, all projects' API-key sessions")
+            }
             (_, Some(n)) => n.to_string(),
             _ => v.to_string(),
         },
