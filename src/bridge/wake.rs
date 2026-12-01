@@ -240,16 +240,13 @@ pub async fn wake_loop(bridge: Bridge, adapter: Arc<dyn WakeAdapter>, session: S
             return;
         }
     };
+    // The delivery lanes outlive every stream: a wake the adapter is holding (a Codex turn
+    // that has not ended, up to 15 minutes) keeps running while the stream reconnects.
+    let lanes = Lanes::new(&bridge, &adapter, session, &post_http);
     loop {
-        let round = AssertUnwindSafe(wake_round(
-            &bridge,
-            &adapter,
-            session,
-            &stream_http,
-            &post_http,
-        ))
-        .catch_unwind()
-        .await;
+        let round = AssertUnwindSafe(wake_round(&bridge, &adapter, session, &stream_http, &lanes))
+            .catch_unwind()
+            .await;
         match round {
             Ok(Ok(())) => {}
             Ok(Err(reason)) => bridge.problem(&reason),
@@ -266,7 +263,7 @@ async fn wake_round(
     adapter: &Arc<dyn WakeAdapter>,
     session: SessionId,
     stream_http: &reqwest::Client,
-    post_http: &reqwest::Client,
+    lanes: &Lanes,
 ) -> Result<(), String> {
     let usable = adapter.check().await;
     bridge.set_wake_channel(
@@ -295,12 +292,6 @@ async fn wake_round(
     if !response.status().is_success() {
         return Err(format!("wake stream rejected ({})", response.status()));
     }
-    // Wakes are handled off the stream's task, in two lanes, each one at a time and in
-    // order: a controller adapter may hold a wake that may not steer until the turn ends
-    // (up to 15 minutes), so wakes that may steer have their own lane and go ahead of it.
-    // One lane each means at most one steer in flight per session.
-    let (steer_queue, steer_worker) = lane(bridge, adapter, session, post_http);
-    let (queue, worker) = lane(bridge, adapter, session, post_http);
     let mut parser = SseParser::default();
     let read = async {
         loop {
@@ -313,12 +304,7 @@ async fn wake_round(
             };
             for (event, data) in parser.push(&chunk) {
                 if event == "WakeRequested" {
-                    let lane = if steer_requested(&data) {
-                        &steer_queue
-                    } else {
-                        &queue
-                    };
-                    let _ = lane.send(data);
+                    lanes.send(data);
                 }
             }
         }
@@ -330,27 +316,78 @@ async fn wake_round(
             Ok(())
         }
     };
-    // Wakes already taken off the stream are still delivered (or reported).
-    drop(queue);
-    drop(steer_queue);
-    let _ = steer_worker.await;
-    let _ = worker.await;
+    // Wakes already taken off the stream are still delivered (or reported) by their lanes,
+    // which do not hold up the next stream.
     ended
 }
 
-/// One delivery lane: a worker that handles the wakes sent to it one at a time, in order.
+/// The wakes a lane has taken but not yet reported, by what the harness would see. A
+/// server that sends the same wake again (after a reconnect, say) while the first is still
+/// queued or held gets it delivered once: the first one's report settles it.
+type Pending = Arc<std::sync::Mutex<std::collections::HashSet<(Option<TaskId>, String)>>>;
+
+/// A session's wakes are handled off the stream's task, in two lanes, each one at a time
+/// and in order: a controller adapter may hold a wake that may not steer until the turn
+/// ends (up to 15 minutes), so wakes that may steer have their own lane and go ahead of it.
+/// One lane each means at most one steer in flight per session. The lanes live as long as
+/// the listener, so no held wake delays the stream's reconnect.
+struct Lanes {
+    steer: tokio::sync::mpsc::UnboundedSender<String>,
+    idle: tokio::sync::mpsc::UnboundedSender<String>,
+    pending: Pending,
+}
+
+impl Lanes {
+    fn new(
+        bridge: &Bridge,
+        adapter: &Arc<dyn WakeAdapter>,
+        session: SessionId,
+        http: &reqwest::Client,
+    ) -> Self {
+        let pending = Pending::default();
+        Self {
+            steer: lane(bridge, adapter, session, http, &pending),
+            idle: lane(bridge, adapter, session, http, &pending),
+            pending,
+        }
+    }
+
+    /// Queues one `WakeRequested` payload on its lane, unless the same wake is already
+    /// queued or in flight. An unreadable payload still goes to a lane, which reports it.
+    fn send(&self, data: String) {
+        let wake = serde_json::from_str::<WakeData>(&data).ok();
+        if let Some(w) = &wake {
+            let key = (w.task, w.text.clone());
+            if !self.pending.lock().expect("pending lock").insert(key) {
+                return;
+            }
+        }
+        let lane = if wake.is_some_and(|w| w.steer_ok) {
+            &self.steer
+        } else {
+            &self.idle
+        };
+        let _ = lane.send(data);
+    }
+}
+
+/// One delivery lane: a worker that handles the wakes sent to it one at a time, in order,
+/// until every sender is gone.
 fn lane(
     bridge: &Bridge,
     adapter: &Arc<dyn WakeAdapter>,
     session: SessionId,
     http: &reqwest::Client,
-) -> (
-    tokio::sync::mpsc::UnboundedSender<String>,
-    tokio::task::JoinHandle<()>,
-) {
+    pending: &Pending,
+) -> tokio::sync::mpsc::UnboundedSender<String> {
     let (queue, mut work) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let (bridge, adapter, http) = (bridge.clone(), adapter.clone(), http.clone());
-    let worker = tokio::spawn(async move {
+    let (bridge, adapter, http, pending) = (
+        bridge.clone(),
+        adapter.clone(),
+        http.clone(),
+        pending.clone(),
+    );
+    tokio::spawn(async move {
         while let Some(data) = work.recv().await {
             let one = AssertUnwindSafe(handle(&bridge, adapter.as_ref(), session, &http, &data))
                 .catch_unwind()
@@ -358,14 +395,16 @@ fn lane(
             if one.is_err() {
                 bridge.problem("a wake failed unexpectedly; continuing");
             }
+            // Reported (or given up on): the same wake sent again is a new one.
+            if let Ok(w) = serde_json::from_str::<WakeData>(&data) {
+                pending
+                    .lock()
+                    .expect("pending lock")
+                    .remove(&(w.task, w.text));
+            }
         }
     });
-    (queue, worker)
-}
-
-/// Whether a `WakeRequested` payload may steer (`steer_ok`); an unreadable one may not.
-fn steer_requested(data: &str) -> bool {
-    serde_json::from_str::<WakeData>(data).is_ok_and(|w| w.steer_ok)
+    queue
 }
 
 /// Delivers one `WakeRequested` through the adapter and reports the outcome.

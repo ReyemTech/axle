@@ -1454,3 +1454,142 @@ store_matrix!(
         looped.abort();
     }
 );
+
+/// Holds every wake that may not steer until the gate opens (a Codex turn that has not
+/// ended); once open it stays open, so a duplicate held wake would also finish and show.
+struct Gated {
+    gate: tokio::sync::Semaphore,
+    done: Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl WakeAdapter for Gated {
+    fn channel(&self) -> WakeChannel {
+        WakeChannel::CodexAppServer
+    }
+    async fn check(&self) -> bool {
+        true
+    }
+    async fn turn_state(&self) -> Option<TurnState> {
+        None
+    }
+    async fn poke(&self, text: &str) -> PokeOutcome {
+        self.done.lock().unwrap().push(text.to_string());
+        PokeOutcome::Sent
+    }
+    async fn deliver(&self, d: &axle::bridge::wake::Delivery) -> PokeOutcome {
+        if !d.steer_ok {
+            let _open = self.gate.acquire().await.unwrap();
+        }
+        self.poke(&d.text).await
+    }
+    fn deliver_timeout(&self) -> Duration {
+        Duration::from_secs(60)
+    }
+}
+
+/// A fake `/v1/events` whose first stream sends a wake that must wait for idle and then
+/// drops; the second sends that same wake again (a server re-send) and a new one that may
+/// steer, then drops; later streams stay open and silent. `/v1/wake/result` is recorded.
+async fn fake_dropping_events(connections: Arc<Mutex<u32>>, reports: Seen) -> String {
+    use axum::extract::Query;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::{get, post};
+    use futures_util::StreamExt as _;
+
+    let app = axum::Router::new()
+        .route(
+            "/v1/events",
+            get(
+                move |Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                    let n = {
+                        let mut c = connections.lock().unwrap();
+                        *c += 1;
+                        *c
+                    };
+                    let wake = |text: &str, steer_ok: bool| {
+                        let data = serde_json::json!({
+                            "session": q["session"], "task": null, "trigger": "peer_post",
+                            "text": text, "steer_ok": steer_ok,
+                        });
+                        format!("event: WakeRequested\ndata: {data}\n\n")
+                    };
+                    let headers = [("content-type", "text/event-stream")];
+                    match n {
+                        1 => (headers, wake("held", false)).into_response(),
+                        2 => (
+                            headers,
+                            format!("{}{}", wake("held", false), wake("fresh", true)),
+                        )
+                            .into_response(),
+                        _ => {
+                            let silent = futures_util::stream::once(async {
+                                Ok::<_, std::convert::Infallible>(": hello\n\n".to_string())
+                            })
+                            .chain(futures_util::stream::pending());
+                            (headers, axum::body::Body::from_stream(silent)).into_response()
+                        }
+                    }
+                },
+            ),
+        )
+        .route(
+            "/v1/wake/result",
+            post(
+                move |headers: HeaderMap, body: axum::Json<Value>| async move {
+                    let auth = headers["authorization"].to_str().unwrap().to_string();
+                    reports.lock().unwrap().push(("result", auth, body.0));
+                    StatusCode::NO_CONTENT
+                },
+            ),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    url
+}
+
+/// The stream drops while a wake is held waiting for idle: the bridge reconnects at once,
+/// a new wake on the next stream is delivered without waiting for the held one, and the
+/// held wake the server sends again is delivered once.
+#[tokio::test]
+async fn held_wake_does_not_delay_reconnect_or_deliver_twice() {
+    let connections = Arc::new(Mutex::new(0));
+    let reports: Seen = Arc::default();
+    let server = fake_dropping_events(connections.clone(), reports.clone()).await;
+    let cfg = wake_config(&server, "tok-1");
+    let session = cfg.session_id;
+    let adapter = Arc::new(Gated {
+        gate: tokio::sync::Semaphore::new(0),
+        done: Mutex::default(),
+    });
+    let looped = tokio::spawn(wake_loop(
+        axle::bridge::Bridge::new(cfg),
+        adapter.clone(),
+        session,
+    ));
+
+    wait_for("the new wake while the held one waits", || {
+        !adapter.done.lock().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(*adapter.done.lock().unwrap(), ["fresh"]);
+    assert!(*connections.lock().unwrap() >= 2);
+    wait_for("the new wake's report", || {
+        reports.lock().unwrap().len() == 1
+    })
+    .await;
+
+    // The turn ends: the held wake goes out, once, though the server sent it twice.
+    adapter.gate.add_permits(100);
+    wait_for("the held wake", || adapter.done.lock().unwrap().len() >= 2).await;
+    wait_for("the held wake's report", || {
+        reports.lock().unwrap().len() >= 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(*adapter.done.lock().unwrap(), ["fresh", "held"]);
+    assert_eq!(reports.lock().unwrap().len(), 2);
+    looped.abort();
+}
