@@ -858,6 +858,10 @@ impl AutonomyService {
     /// unexpired wake reservation an autonomous wake left on the project's tasks (logged
     /// `expired`). Returns how many it cleared. A turn already started is not interrupted.
     pub async fn turn_off(&self, project: ProjectId) -> Result<u32, settings::SettingsError> {
+        // Waits out a running pass: it read the mode before this call and could still send
+        // wakes after it. The next pass reads `off`, and the reservations a finished pass
+        // left are all visible to the sweep below.
+        let _pass = self.pass.lock().await;
         let now = self.clock.now();
         settings::set(
             &*self.store,
@@ -1327,4 +1331,60 @@ fn api_holds(project: &ApiBudget, all: Option<&ApiBudget>) -> Vec<Hold> {
         });
     }
     holds
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::TestClock;
+    use crate::service::identity::{IdentityInput, IdentityService};
+    use crate::store::sqlite::SqliteStore;
+
+    /// The kill switch waits for a running pass, so no wake of that pass lands after it.
+    #[tokio::test]
+    async fn turn_off_waits_for_the_running_pass() {
+        let store: Arc<dyn Store> =
+            Arc::new(SqliteStore::connect("sqlite::memory:").await.unwrap());
+        let clock = Arc::new(TestClock::new(
+            time::macros::datetime!(2026-12-01 12:00 UTC),
+        ));
+        let config = ServerConfig::from_lookup(|k| match k {
+            "DATABASE_URL" => Some("sqlite::memory:".into()),
+            "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
+            _ => None,
+        })
+        .unwrap();
+        let token = crate::domain::TokenId::new();
+        store
+            .insert_token(token, "t", "test-hash", clock.now())
+            .await
+            .unwrap();
+        let a = IdentityService::resolve(
+            &*store,
+            &*clock,
+            IdentityInput {
+                project_key: Some("github.com/acme/a".into()),
+                folder: None,
+                host: "mbp".into(),
+                harness: "claude-code".into(),
+                session: SessionId::new(),
+                token,
+            },
+        )
+        .await
+        .unwrap();
+        let project = a.agent.project_id.unwrap();
+        let svc = Arc::new(AutonomyService::new(store.clone(), clock, &config));
+        let pass = svc.pass.lock().await;
+        let off = tokio::spawn({
+            let svc = svc.clone();
+            async move { svc.turn_off(project).await.unwrap() }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!off.is_finished(), "turn_off returned during a pass");
+        drop(pass);
+        off.await.unwrap();
+        let eff = settings::effective(&*store, Some(project)).await.unwrap();
+        assert_eq!(eff.autonomy().mode, "off");
+    }
 }
