@@ -123,9 +123,12 @@ impl ProjectStatus {
     /// Whether a subscription (or unknown-billing) session has no limit reading to go by:
     /// the statusline wrapper is not installed where it runs.
     pub fn needs_readings(&self) -> bool {
-        self.sessions
-            .iter()
-            .any(|s| matches!(s.verdict, GateVerdict::Hold(Hold::NoReading { .. })))
+        self.sessions.iter().any(|s| {
+            matches!(
+                s.verdict,
+                GateVerdict::Hold(Hold::NoReading { .. } | Hold::UnknownBilling { .. })
+            )
+        })
     }
 
     fn short(&self, h: &Hold, account: Option<&AccountKey>) -> String {
@@ -134,8 +137,8 @@ impl ProjectStatus {
                 .and_then(|k| self.accounts.iter().find(|a| &a.key == k))
                 .and_then(|a| limits::short_line(&a.limits, Some(self.limit_percent)))
                 .unwrap_or_else(|| label.clone()),
-            Hold::NoReading { .. } => "no limit reading".into(),
-            Hold::UnknownBilling { .. } => "billing unknown".into(),
+            // Unknown billing holds for want of a reading too: one would bound it.
+            Hold::NoReading { .. } | Hold::UnknownBilling { .. } => "no limit reading".into(),
             Hold::AmbiguousAccount { .. } => "account unclear".into(),
             Hold::ApiBudget { .. } | Hold::ApiBudgetAll { .. } => "API budget reached".into(),
             Hold::ApiUnpriced { .. } => "unpriced API usage".into(),

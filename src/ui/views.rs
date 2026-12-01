@@ -318,6 +318,8 @@ pub struct CardView {
     /// How many other live tasks in the project reserve paths overlapping this task's
     /// declared ones (advisory file reservations); shown as the "overlaps N" chip.
     pub overlaps: usize,
+    /// Autonomy's resume nudges of the idle holder: `(nudge, of)`, the "nudge 2 of 3" chip.
+    pub nudge: Option<(u32, u32)>,
 }
 
 /// What a delivering card in the Shipping column waits on, by the furthest stage its task has
@@ -643,12 +645,14 @@ async fn card(labels: &mut Labels<'_>, ctx: CardCtx, task: &Task) -> StoreResult
         project_id: task.project_id,
         // Set by the caller from one `OverlapCounts` snapshot per render.
         overlaps: 0,
+        nudge: None,
     })
 }
 
 /// How many other live tasks each task's reservations overlap (the cards' "overlaps N"
-/// chip), from one read of the live reservations per render rather than one per card.
-pub(super) struct OverlapCounts(HashMap<TaskId, usize>);
+/// chip), from one read of the live reservations per render rather than one per card; with
+/// autonomy's nudge counts (the "nudge 2 of 3" chip), read once per render too.
+pub(super) struct OverlapCounts(HashMap<TaskId, usize>, HashMap<TaskId, (u32, u32)>);
 
 impl OverlapCounts {
     /// The counts for every live task in `project` (or every project).
@@ -667,11 +671,26 @@ impl OverlapCounts {
             let n = crate::store::overlaps_with(r.task.id, r.task.project_id, &mine, &live).len();
             counts.insert(r.task.id, n);
         }
-        Ok(Self(counts))
+        Ok(Self(counts, HashMap::new()))
+    }
+
+    /// `load`, with the nudge counts of `project` (or every project).
+    pub(super) async fn with_nudges(
+        state: &AppState,
+        project: Option<ProjectId>,
+        now: OffsetDateTime,
+    ) -> StoreResult<Self> {
+        let mut me = Self::load(&*state.store, project, now).await?;
+        me.1 = state.autonomy.nudge_counts(project).await?;
+        Ok(me)
     }
 
     pub(super) fn of(&self, id: TaskId) -> usize {
         self.0.get(&id).copied().unwrap_or(0)
+    }
+
+    pub(super) fn nudge(&self, id: TaskId) -> Option<(u32, u32)> {
+        self.1.get(&id).copied()
     }
 }
 
@@ -750,9 +769,9 @@ pub async fn card_fragment(
     let mut labels = Labels::load(&*state.store).await?;
     let ctx = CardCtx::of(&state);
     let mut card = card(&mut labels, ctx, &task).await?;
-    card.overlaps = OverlapCounts::load(&*state.store, Some(task.project_id), ctx.now)
-        .await?
-        .of(task.id);
+    let marks = OverlapCounts::with_nudges(&state, Some(task.project_id), ctx.now).await?;
+    card.overlaps = marks.of(task.id);
+    card.nudge = marks.nudge(task.id);
     card.compact = compact(&state, &headers).await;
     card.ship = ship_tag_one(&state, &task).await?;
     card.ship_chips =
@@ -1009,6 +1028,36 @@ struct BoardPage {
     compact: bool,
     detailed_href: String,
     compact_href: String,
+    /// The board bar's autonomy chip and whether it is held.
+    autonomy_chip: Option<(String, bool)>,
+}
+
+/// The board bar's autonomy chip: the filtered project's ("Autonomy: pick up · Claude 5h 62%
+/// · week 81%", "Autonomy held · Claude week 81%"), or across projects ("Autonomy on in 2
+/// projects · 1 held"); `None` while autonomy is off everywhere it covers.
+async fn autonomy_chip(
+    state: &AppState,
+    project: Option<ProjectId>,
+) -> StoreResult<Option<(String, bool)>> {
+    use crate::service::autonomy::summary::State;
+    if let Some(p) = project {
+        let s = state.autonomy.status(p).await?;
+        return Ok(s.chip().map(|c| (c, s.state() == State::Held)));
+    }
+    let on = state.autonomy.status_on().await?;
+    if on.is_empty() {
+        return Ok(None);
+    }
+    let held = on.iter().filter(|s| s.state() == State::Held).count();
+    let mut text = format!(
+        "Autonomy on in {} project{}",
+        on.len(),
+        if on.len() == 1 { "" } else { "s" }
+    );
+    if held > 0 {
+        text.push_str(&format!(" · {held} held"));
+    }
+    Ok(Some((text, held > 0)))
 }
 
 #[derive(Template)]
@@ -1100,7 +1149,7 @@ async fn columns(
         .into_iter()
         .collect();
     // One snapshot of the live reservations for every card on the board.
-    let overlaps = OverlapCounts::load(&*state.store, project, ctx.now).await?;
+    let overlaps = OverlapCounts::with_nudges(state, project, ctx.now).await?;
     let mut out = Vec::with_capacity(COLUMNS.len());
     let stages = StageBoard::load(state, project, stage_columns).await?;
     for (status, label) in COLUMNS {
@@ -1201,6 +1250,7 @@ async fn columns(
             c.compact = compact;
             c.urgent = urgent.contains(&t.id);
             c.overlaps = overlaps.of(t.id);
+            c.nudge = overlaps.nudge(t.id);
             c.show_project = project.is_none();
             cards.push(c);
         }
@@ -1534,6 +1584,7 @@ impl StageBoard {
             c.compact = board.compact;
             c.urgent = board.urgent.contains(&t.id);
             c.overlaps = board.overlaps.of(t.id);
+            c.nudge = board.overlaps.nudge(t.id);
             c.show_project = board.project.is_none();
             let needs_you = *tag == ShipTag::NeedsMerge || c.urgent;
             ranked.push(((!needs_you, *tag), c));
@@ -1589,6 +1640,7 @@ impl StageBoard {
                     c.compact = compact;
                     c.urgent = urgent.contains(&t.id);
                     c.overlaps = overlaps.of(t.id);
+                    c.nudge = overlaps.nudge(t.id);
                     c.show_project = show_project;
                     cards.push(c);
                 }
@@ -1679,6 +1731,7 @@ pub async fn board(
         compact,
         detailed_href: density_href("detailed"),
         compact_href: density_href("compact"),
+        autonomy_chip: autonomy_chip(&state, filter_id).await?,
     })
 }
 
@@ -2004,6 +2057,8 @@ pub struct Pulse {
     pub need: usize,
     /// The wake-up kill switch is on.
     pub wake_paused: bool,
+    /// Autonomy is on and held in at least one project.
+    pub autonomy_held: bool,
     /// The owner's `ui.theme` (`light`, `dark` or `system`), set on every signed-in page
     /// with the top bar.
     pub theme: &'static str,
@@ -2034,6 +2089,12 @@ pub async fn pulse_counts(state: &AppState) -> StoreResult<Pulse> {
         blocked,
         need,
         wake_paused: state.store.server_settings().await?.wake_paused,
+        autonomy_held: state
+            .autonomy
+            .status_on()
+            .await?
+            .iter()
+            .any(|s| s.state() == crate::service::autonomy::summary::State::Held),
         theme: settings::effective_or_defaults(&*state.store, None)
             .await
             .theme(),
@@ -2178,9 +2239,9 @@ async fn task_frames(state: &AppState, event: &Event) -> UiResult<Frames> {
     let mut labels = Labels::load(&*state.store).await?;
     let ctx = CardCtx::of(state);
     let mut card = card(&mut labels, ctx, &root).await?;
-    card.overlaps = OverlapCounts::load(&*state.store, Some(root.project_id), ctx.now)
-        .await?
-        .of(root.id);
+    let marks = OverlapCounts::with_nudges(state, Some(root.project_id), ctx.now).await?;
+    card.overlaps = marks.of(root.id);
+    card.nudge = marks.nudge(root.id);
     decorate_one(state, &mut card, &root).await?;
     // SSE data must be one line per `data:` field; HTML does not care about the newlines.
     let html = CardFragment { card }.render()?.replace(['\r', '\n'], " ");

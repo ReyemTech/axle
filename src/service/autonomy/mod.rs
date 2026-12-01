@@ -768,6 +768,20 @@ impl AutonomyService {
         Ok(out)
     }
 
+    /// The status of every project whose autonomy is on (an off project is simply off).
+    pub async fn status_on(&self) -> StoreResult<Vec<ProjectStatus>> {
+        let all = settings::all_effective(&*self.store).await?;
+        let paused = self.store.server_settings().await?.wake_paused;
+        let mut out = Vec::new();
+        for p in self.store.list_projects().await? {
+            if Mode::parse(all.get(Some(p.id)).autonomy().mode) == Mode::Off {
+                continue;
+            }
+            out.push(self.status_with(p.id, &all, paused).await?);
+        }
+        Ok(out)
+    }
+
     /// The nudge reached by each task autonomy is resuming, in `project` or every project:
     /// task → (nudge, of). Projects whose mode does not resume have none.
     pub async fn nudge_counts(
