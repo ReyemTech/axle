@@ -255,6 +255,9 @@ oldest first. It appears only when it has items, and its length is the top bar's
   **Open the PR** and a link to the task. Agents stop requesting reviews at the cap. The card
   shows once per PR and goes away when you raise the setting above the count, the PR closes
   or merges, or the task ends.
+- **Handoff ready**: a session saved its [session handoff](concepts.md#session-handoff) and
+  waits for you to type `/clear` in it ("Handoff ready — type /clear in claude-code on mac",
+  with the herdr or tmux pane when known). **Cancel handoff** keeps the session as it is.
 - **Stalled**: a subagent (a [delegation](architecture.md#delegations)) or a claimed task
   with no activity for its project's [`work.stall_minutes`](#settings) (30 by default). A
   subagent's activity is its last hook event. A subagent whose task is done or cancelled, or
@@ -402,6 +405,12 @@ tasks, unread for you, urgent), and the agents seen in the last 24 hours with th
 presence, project and current task. Under the task, each agent's latest session shows its
 last activity (its last Axle tool call or hook event) and the last tool its hooks reported:
 "last activity 3m ago · Bash".
+
+A live agent's row has **Hand off**: after a confirm, Axle asks that session to write a
+[session handoff](concepts.md#session-handoff) and continue in a fresh one. While a handoff is
+under way the row says where it stands in words ("Handoff: asked", "writing", "saved",
+"ready — type /clear") and offers **Cancel handoff** instead. A refusal (the session is not
+live, an OpenCode session, a handoff already under way) is shown in words.
 
 ## Inbox
 

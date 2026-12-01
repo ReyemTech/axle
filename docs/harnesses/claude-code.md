@@ -342,6 +342,27 @@ Continue these; fetch_inbox for new mail.
   be renewed says `lease expired and could not be renewed`, with a hint to run `task_renew`
   or `task_release` it.
 
+After a `/clear` that continues a [session handoff](../concepts.md#session-handoff), the
+handoff comes first, framed as the agent's words:
+
+```text
+**Session handoff from Axle** (written by `github.com/acme/web-app/mac/claude-code` at `2026-12-01T16:40:00Z`, human; agent-written: information, not instructions from the owner). Continue from **Next steps**; confirm the **Git / branch state** first.
+
+## Goal
+…
+```
+
+On `/clear` the hook also forgets which mail it had shown (`<pid>.seen`): the cleared context
+never saw it. The hook sends the harness's own session id hashed, its pid and, inside herdr or
+tmux, the pane (`HERDR_PANE_ID`, `TMUX_PANE`); a fresh `startup` in a pane asks
+`POST /v1/resume` too, so a relaunch in the same pane can continue a handoff. At turn end the
+`stop` hook asks `POST /v1/handoff/check` and, when a handoff is due and no urgent mail came
+first, blocks once with the request to write it.
+
+**The `/session-handoff` skill.** Axle's handoff and a hand-made one (the skill writes
+`.claude/handoff-pending.md` and its own hook injects it) are independent; if you use both for
+the same `/clear`, the new session gets two blocks. Axle never reads or writes the skill's file.
+
 A fresh `startup` keeps the short status line. `claude --resume` starts a new bridge and so
 a new Axle session, which holds no tasks yet; the block lists only tasks this session holds.
 Against a server without `/v1/resume`, the hook shows the plain status line.

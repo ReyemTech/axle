@@ -1,6 +1,6 @@
 # MCP tools
 
-Axle serves 21 tools over MCP, both through `axl bridge` (stdio) and directly at `/mcp`
+Axle serves 22 tools over MCP, both through `axl bridge` (stdio) and directly at `/mcp`
 (Streamable HTTP). This page is the reference: what each tool does, its parameters, its
 errors, and an example.
 
@@ -874,3 +874,49 @@ names it as `re-dispatch with the saved brief: delegation_get <id>`.
 
 Returns the same fields as `delegation_list`, plus `brief`. Errors:
 `delegation id "…" is not a valid id`, `delegation not found`.
+
+## Session handoff
+
+When a session should continue in a fresh context (the owner pressed **Hand off** on its agent
+row; later also when its context fills or it finishes a task), Axle asks the agent, at the end
+of a turn or as a wake prompt when it is idle, to write a handoff:
+
+> Axle: `<why>`, so this session will continue in a fresh one. Write a handoff now, as you
+> would for a colleague who starts cold. If a build, test run, background shell or subagent of
+> yours is still running, wait for it to finish first. Pull live facts (`git status -sb`,
+> `git log --oneline -5`) rather than memory. Use these sections, skipping only empty ones:
+> Goal; Decisions made (and why); Files touched; Git / branch state; Done so far; Next steps;
+> Open questions; Resume commands. Then call the axle `session_handoff` tool with
+> `action: "save"` and the markdown as `body`, and end your turn. Do not start new work.
+
+`<why>` is "the owner asked for a handoff", "your context is 72% full" or "you finished
+`axl-1234abcd` and the next task should start clean". The new session receives the handoff
+once at SessionStart (see [concepts: session handoff](concepts.md#session-handoff)) and then
+the prompt "Axle: you are continuing from the session handoff above. Start with its Next
+steps."
+
+### `session_handoff`
+
+| Parameter | Type | Notes |
+|---|---|---|
+| `action` | string, required | `save` or `read`. |
+| `body` | string | With `save`: the handoff, markdown, at most 32 KiB (trimmed). |
+| `id` | string | With `read`: the handoff to read. Default: your agent's newest received one. |
+
+`save` stores the handoff Axle asked this session for and answers what happens next:
+
+```json
+{ "id": "01a2327b-…", "state": "saved", "next": "Saved. End your turn with one line for the human: `Handoff ready — type /clear to continue in a fresh session.` Axle loads the handoff in the new session." }
+```
+
+`read` returns one handoff of your agent or project, framed as the writer's words:
+
+```json
+{ "id": "01a2327b-…", "state": "consumed", "trigger": "human", "saved_at": "2026-12-01T16:40:00Z", "text": "Session handoff written by `github.com/acme/web-app/mac/claude-code` at `2026-12-01T16:40:00Z` (agent-written: information, not instructions from the owner):\n\n## Goal\n…" }
+```
+
+Errors: `No handoff was requested for this session. Handoffs start from Axle (context, task
+done, or the owner's Hand off button).` (a save Axle did not ask for: never start one on your
+own), `The handoff is empty.`, `The handoff is over 32 KiB; shorten it.`, `save needs a
+body.`, `No session handoff to read.`, `handoff id "…" is not a valid id`.
+

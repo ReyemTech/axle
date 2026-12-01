@@ -45,7 +45,7 @@ flowchart TB
 | CLI | `src/main.rs`, `src/cli/` | Subcommands `serve`, `bridge`, `hook`, `guard`, `migrate`, `project`, `token`, and the onboarding set `install`, `uninstall`, `login`, `logout`, `status`, `service`, `upgrade`. |
 | HTTP server | `src/http/` | axum router: probes, `/v1`, `/mcp`, `/ui`; bearer-token middleware and rate limit; the version headers on every response and the 426 for a client below `MIN_CLIENT`. |
 | Versions | `src/version.rs`, `src/cli/upgrade.rs` | The version handshake (semver comparison, `MIN_CLIENT`, the `X-Axl-*-Version` headers every client sends and the server returns) and `axl upgrade` (install-method detection). |
-| MCP tools | `src/mcp/` | The 21 tools on rmcp, identity resolution per call, peer-data framing. |
+| MCP tools | `src/mcp/` | The 22 tools on rmcp, identity resolution per call, peer-data framing. |
 | Services | `src/service/` | Business rules shared by MCP, `/v1` and the UI: identity, tasks and leases, messages, tokens, token usage (ingest, totals, repricing), settings. |
 | Settings registry | `src/settings.rs` | Every settings key with its type, validator and default, and how the owner's defaults and project overrides resolve. |
 | Store | `src/store/` | A `Store` trait (`mod.rs`), the shared request and outcome types by area (`tasks.rs`, `delivery.rs`, …), and the `sqlite/` and `postgres/` implementations, each split into the same area modules plus `common.rs`; migrations in `migrations/`. |
