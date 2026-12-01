@@ -1,0 +1,570 @@
+//! Autonomy's pick up and chain (`AutonomyService::tick`): open tasks that sit unclaimed go
+//! to idle agents holding nothing; an agent that just finished a task is handed the next one.
+//!
+//! With `work.wake_on_new_task` a new task already wakes every eligible session (#98), so
+//! pick up only takes tasks already **sitting**: open at least the idle minutes, and with no
+//! wake sent for them within that window (spec, "Ruling: pick up after new-task wakes").
+
+#[macro_use]
+mod common;
+
+use std::sync::Arc;
+
+use axle::clock::{Clock, TestClock};
+use axle::config::ServerConfig;
+use axle::domain::{
+    Billing, SessionId, Task, TaskId, TaskStatus, TurnState, WakeAttempt, WakeChannel, WakeKind,
+    WakeOutcome, WakeTrigger,
+};
+use axle::events::EventBus;
+use axle::service::autonomy::{AutonomyService, TickReport};
+use axle::service::identity::{IdentityInput, IdentityService, Resolved};
+use axle::service::tasks::{Caller, ClaimOutcome, Completion, NewTask, TaskService};
+use axle::service::wake::WakeService;
+use axle::settings::SettingScope;
+use axle::store::{
+    AccountKey, AttemptQuery, LimitReport, LimitSource, LimitWindow, NewUsage, Priced, Pricer,
+    Store, UsageBatch, UsageCounts,
+};
+use serde_json::{Value, json};
+use time::macros::datetime;
+use time::{Duration, OffsetDateTime};
+
+const T0: OffsetDateTime = datetime!(2026-12-01 9:00 UTC);
+const PA: &str = "github.com/acme/a";
+
+fn config() -> ServerConfig {
+    ServerConfig::from_lookup(|k| match k {
+        "DATABASE_URL" => Some("sqlite::memory:".into()),
+        "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
+        _ => None,
+    })
+    .unwrap()
+}
+
+struct NoPrice;
+
+impl Pricer for NoPrice {
+    fn price(&self, _: &str, _: Option<&str>, _: &UsageCounts) -> Option<Priced> {
+        None
+    }
+}
+
+struct Env {
+    store: Arc<dyn Store>,
+    clock: Arc<TestClock>,
+    tasks: Arc<TaskService>,
+    autonomy: Arc<AutonomyService>,
+}
+
+impl Env {
+    /// Starts an hour before `T0`, so tasks can be created well before the passes.
+    fn new(store: Arc<dyn Store>) -> Self {
+        let clock = Arc::new(TestClock::new(T0 - Duration::hours(1)));
+        let bus = EventBus::new(store.clone(), clock.clone());
+        let cfg = config();
+        let wake =
+            Arc::new(WakeService::new(store.clone(), clock.clone(), &cfg).with_events(bus.clone()));
+        let tasks = Arc::new(
+            TaskService::from_config(store.clone(), clock.clone(), &cfg)
+                .with_events(bus)
+                .with_wake(wake.clone()),
+        );
+        let autonomy = Arc::new(
+            AutonomyService::new(store.clone(), clock.clone(), &cfg)
+                .with_wake(wake)
+                .with_tasks(tasks.clone()),
+        );
+        Self {
+            store,
+            clock,
+            tasks,
+            autonomy,
+        }
+    }
+
+    fn now(&self) -> OffsetDateTime {
+        self.clock.now()
+    }
+
+    fn to(&self, at: OffsetDateTime) {
+        if at > self.now() {
+            self.clock.advance(at - self.now());
+        }
+    }
+
+    async fn session(&self, host: &str) -> Resolved {
+        let s = IdentityService::resolve(
+            &*self.store,
+            &*self.clock,
+            IdentityInput {
+                project_key: Some(PA.into()),
+                host: host.into(),
+                harness: "claude-code".into(),
+                session: SessionId::new(),
+                token: common::token(&*self.store).await,
+                folder: None,
+            },
+        )
+        .await
+        .unwrap();
+        self.usage(&s).await;
+        s
+    }
+
+    async fn usage(&self, s: &Resolved) {
+        let records = [NewUsage {
+            key: format!("u-{}", s.session.id),
+            model: "m".into(),
+            counts: UsageCounts {
+                input: 1,
+                ..UsageCounts::default()
+            },
+            speed: None,
+            billing: Billing::Subscription,
+            occurred_at: self.now(),
+        }];
+        self.store
+            .insert_usage(
+                &UsageBatch {
+                    session: s.session.id,
+                    agent: &s.agent,
+                    token: s.session.token_id,
+                    parser: "test/1",
+                    harness_session_id: None,
+                    records: &records,
+                    now: self.now(),
+                },
+                &NoPrice,
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn set(&self, s: &Resolved, key: &str, value: Value) {
+        axle::service::settings::set(
+            &*self.store,
+            self.now(),
+            SettingScope::Project(s.agent.project_id.unwrap()),
+            key,
+            &value,
+        )
+        .await
+        .unwrap();
+    }
+
+    /// A fresh reading of `s`'s account (its own `account`): both windows at `used`%.
+    async fn reading(&self, s: &Resolved, account: &str, used: f64) {
+        let now = self.now();
+        self.store
+            .record_account_limits(&LimitReport {
+                key: AccountKey {
+                    host: s.agent.host.clone(),
+                    harness: s.agent.harness.clone(),
+                    account_ref: account.into(),
+                },
+                source: LimitSource::ClaudeStatusline,
+                plan: None,
+                session: s.session.id,
+                observed_at: now,
+                received_at: now,
+                windows: [300, 10080]
+                    .into_iter()
+                    .map(|minutes| LimitWindow {
+                        minutes,
+                        used_percent: used,
+                        resets_at: Some(now + Duration::hours(4)),
+                    })
+                    .collect(),
+            })
+            .await
+            .unwrap();
+    }
+
+    /// `s` is live, idle since `minutes` ago, with a fresh reading under the limit.
+    async fn idle(&self, s: &Resolved, minutes: i64) {
+        self.store
+            .report_turn(
+                s.session.id,
+                Some(TurnState::Idle),
+                Some(WakeChannel::ClaudeSocket),
+                self.now() - Duration::minutes(minutes),
+            )
+            .await
+            .unwrap();
+        self.beat(s).await;
+    }
+
+    async fn beat(&self, s: &Resolved) {
+        self.store
+            .touch_heartbeat(s.session.id, self.now())
+            .await
+            .unwrap();
+        self.reading(s, &format!("acct-{}", s.agent.host), 10.0)
+            .await;
+    }
+
+    /// An open, unsanctioned task an agent of the project created (what pick up covers).
+    async fn open(&self, by: &Resolved, title: &str) -> Task {
+        let t = self
+            .tasks
+            .create(
+                Caller::Agent(by),
+                NewTask {
+                    project_id: by.agent.project_id.unwrap(),
+                    title: title.into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!t.sanctioned, "an agent's task waits for a pull");
+        t
+    }
+
+    async fn tick(&self) -> TickReport {
+        self.autonomy.tick().await.unwrap()
+    }
+
+    async fn reserved_task(&self, s: &Resolved) -> Option<TaskId> {
+        let session = self.store.get_session(s.session.id).await.unwrap().unwrap();
+        session
+            .wake_until
+            .filter(|u| *u > self.now())
+            .and(session.wake_task_id)
+    }
+
+    async fn routes(&self, task: TaskId, trigger: WakeTrigger) -> u32 {
+        self.store
+            .count_wake_attempts(&AttemptQuery {
+                kind: WakeKind::Wake,
+                outcome: WakeOutcome::Sent,
+                session: None,
+                task: Some(task),
+                from_agent: None,
+                triggers: Some(vec![trigger]),
+                since: T0 - Duration::days(1),
+                per_prompt: false,
+            })
+            .await
+            .unwrap()
+    }
+}
+
+store_matrix!(pickup_routes_oldest_eligible_first, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let author = env.session("author").await;
+    let older = env.open(&author, "older").await;
+    env.clock.advance(Duration::minutes(10));
+    let newer = env.open(&author, "newer").await;
+    env.to(T0);
+    let s = env.session("worker").await;
+    env.idle(&s, 20).await;
+    env.set(&s, "work.autonomy", json!("pickup")).await;
+    let report = env.tick().await;
+    assert_eq!(report.routed, 1);
+    assert_eq!(env.reserved_task(&s).await, Some(older.id));
+    assert_eq!(env.routes(older.id, WakeTrigger::AutonomyPickup).await, 1);
+    assert_eq!(env.routes(newer.id, WakeTrigger::AutonomyPickup).await, 0);
+});
+
+store_matrix!(pickup_mode_needed, |store: Arc<dyn Store>| async move {
+    let env = Env::new(store);
+    let author = env.session("author").await;
+    env.open(&author, "loose").await;
+    env.to(T0);
+    let s = env.session("worker").await;
+    env.idle(&s, 20).await;
+    env.set(&s, "work.autonomy", json!("resume")).await;
+    assert_eq!(env.tick().await.routed, 0);
+});
+
+store_matrix!(
+    pickup_waits_for_idle_minutes,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let author = env.session("author").await;
+        env.open(&author, "loose").await;
+        env.to(T0);
+        let s = env.session("worker").await;
+        env.idle(&s, 5).await;
+        env.set(&s, "work.autonomy", json!("pickup")).await;
+        assert_eq!(env.tick().await.routed, 0);
+        env.clock.advance(Duration::minutes(10));
+        env.beat(&s).await;
+        assert_eq!(env.tick().await.routed, 1);
+    }
+);
+
+store_matrix!(
+    pickup_takes_only_sitting_tasks,
+    |store: Arc<dyn Store>| async move {
+        // #98 wakes every eligible session when a task is created; pick up never doubles that.
+        let env = Env::new(store);
+        env.to(T0);
+        let author = env.session("author").await;
+        let s = env.session("worker").await;
+        env.set(&s, "work.autonomy", json!("pickup")).await;
+        // Created 5 minutes ago: still inside its new-task window.
+        let fresh = env.open(&author, "fresh").await;
+        env.clock.advance(Duration::minutes(5));
+        env.idle(&s, 20).await;
+        assert_eq!(env.tick().await.routed, 0);
+        // Old enough, but a wake went out for it 5 minutes ago (#98's fan-out, or the queue):
+        // still inside that window.
+        env.clock.advance(Duration::minutes(11));
+        env.store
+            .insert_wake_attempt(&WakeAttempt {
+                id: uuid::Uuid::now_v7(),
+                kind: WakeKind::Wake,
+                trigger: WakeTrigger::Queue,
+                task_id: Some(fresh.id),
+                session_id: Some(author.session.id),
+                from_agent_id: None,
+                runner_id: None,
+                run_id: None,
+                outcome: WakeOutcome::Sent,
+                detail: None,
+                pr_url: None,
+                at: env.now() - Duration::minutes(5),
+            })
+            .await
+            .unwrap();
+        env.beat(&s).await;
+        assert_eq!(env.tick().await.routed, 0);
+        // Once that wake went unanswered for the idle minutes, it is picked up.
+        env.clock.advance(Duration::minutes(11));
+        env.beat(&s).await;
+        assert_eq!(env.tick().await.routed, 1);
+        assert_eq!(env.reserved_task(&s).await, Some(fresh.id));
+    }
+);
+
+store_matrix!(sanctioned_tasks_left_to_the_queue, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let author = env.session("author").await;
+    let human = env
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: author.agent.project_id.unwrap(),
+                title: "the human's".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    // Sanctioned (Start now, an approval): the wake queue's, not autonomy's.
+    env.store
+        .transition_task(&axle::store::TransitionRequest {
+            task: human.id,
+            from: vec![TaskStatus::Open],
+            to: None,
+            owner: None,
+            lease: axle::store::LeaseUpdate::Keep,
+            clear_owner: false,
+            now: env.now(),
+            token: None,
+            event: axle::domain::TaskEvent {
+                id: uuid::Uuid::now_v7(),
+                task_id: human.id,
+                at: env.now(),
+                actor: axle::domain::Actor::Human,
+                kind: axle::domain::TaskEventKind::Edited,
+                note: None,
+                payload: None,
+            },
+            plan_from: None,
+            plan_to: None,
+            message: None,
+            latest_plan: None,
+            archive_plans: false,
+            block: None,
+            unblock: None,
+            version: None,
+            sanctioned: Some(true),
+        })
+        .await
+        .unwrap();
+    let human = env.store.get_task(human.id).await.unwrap().unwrap();
+    assert!(human.sanctioned);
+    env.to(T0);
+    let s = env.session("worker").await;
+    env.idle(&s, 20).await;
+    env.set(&s, "work.autonomy", json!("pickup")).await;
+    env.tick().await;
+    assert_eq!(env.routes(human.id, WakeTrigger::AutonomyPickup).await, 0);
+});
+
+store_matrix!(
+    two_sessions_one_task_one_winner,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let author = env.session("author").await;
+        let task = env.open(&author, "only one").await;
+        env.to(T0);
+        let a = env.session("a").await;
+        let b = env.session("b").await;
+        env.idle(&a, 20).await;
+        env.idle(&b, 30).await;
+        env.set(&a, "work.autonomy", json!("pickup")).await;
+        assert_eq!(env.tick().await.routed, 1);
+        let held = [env.reserved_task(&a).await, env.reserved_task(&b).await];
+        assert_eq!(held.iter().filter(|t| **t == Some(task.id)).count(), 1);
+        // A second pass does not route it again while it is reserved.
+        assert_eq!(env.tick().await.routed, 0);
+    }
+);
+
+store_matrix!(
+    held_account_not_picked_up,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let author = env.session("author").await;
+        let task = env.open(&author, "loose").await;
+        env.to(T0);
+        let full = env.session("full").await;
+        let free = env.session("free").await;
+        env.idle(&full, 40).await;
+        env.idle(&free, 20).await;
+        // `full`'s account is at 81% (a newer reading): skipped, though it idled longest.
+        env.clock.advance(Duration::seconds(1));
+        env.reading(&full, "acct-full", 81.0).await;
+        env.set(&free, "work.autonomy", json!("pickup")).await;
+        assert_eq!(env.tick().await.routed, 1);
+        assert_eq!(env.reserved_task(&free).await, Some(task.id));
+        assert_eq!(env.reserved_task(&full).await, None);
+    }
+);
+
+store_matrix!(release_loop_stops_after_k_pickups, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let author = env.session("author").await;
+    let task = env.open(&author, "nobody wants it").await;
+    env.to(T0);
+    let s = env.session("worker").await;
+    env.set(&s, "work.autonomy", json!("pickup")).await;
+    env.set(&s, "work.autonomy_max_nudges", json!(2)).await;
+    for round in 0..4 {
+        env.idle(&s, 20).await;
+        env.tick().await;
+        if env.reserved_task(&s).await == Some(task.id) {
+            // The agent claims it and gives it back.
+            assert!(matches!(
+                env.tasks.claim(&s, task.id).await.unwrap(),
+                ClaimOutcome::Claimed(_)
+            ));
+            env.tasks
+                .release(&s, task.id, Some("not for me".into()))
+                .await
+                .unwrap();
+        }
+        env.clock.advance(Duration::minutes(30 + round));
+    }
+    assert_eq!(env.routes(task.id, WakeTrigger::AutonomyPickup).await, 2);
+    let status = env
+        .autonomy
+        .status(s.agent.project_id.unwrap())
+        .await
+        .unwrap();
+    assert!(
+        status.not_offered.iter().any(|(t, _)| t.id == task.id),
+        "{:?}",
+        status.not_offered
+    );
+});
+
+// ---------------------------------------------------------------- chain
+
+/// `s` holds a task and completes it now.
+async fn finish(env: &Env, s: &Resolved) -> Task {
+    let task = env.open(s, "done soon").await;
+    assert!(matches!(
+        env.tasks.claim(s, task.id).await.unwrap(),
+        ClaimOutcome::Claimed(_)
+    ));
+    env.tasks
+        .complete(
+            s,
+            task.id,
+            Completion {
+                summary: "finished".into(),
+                changed_files: vec![],
+                tests: vec![],
+                links: vec![],
+            },
+        )
+        .await
+        .unwrap()
+}
+
+store_matrix!(chain_after_task_complete_without_idle_wait, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let author = env.session("author").await;
+    let next = env.open(&author, "next up").await;
+    env.to(T0);
+    let s = env.session("worker").await;
+    env.set(&s, "work.autonomy", json!("chain")).await;
+    let done = finish(&env, &s).await;
+    assert!(matches!(
+        done.status,
+        TaskStatus::Done | TaskStatus::Delivering
+    ));
+    // The turn ended a few seconds ago: no idle minutes to wait.
+    env.clock.advance(Duration::seconds(6));
+    env.idle(&s, 0).await;
+    env.clock.advance(Duration::seconds(6));
+    env.beat(&s).await;
+    assert_eq!(env.tick().await.routed, 1);
+    assert_eq!(env.reserved_task(&s).await, Some(next.id));
+    assert_eq!(env.routes(next.id, WakeTrigger::AutonomyChain).await, 1);
+});
+
+store_matrix!(
+    chain_only_in_chain_mode,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let author = env.session("author").await;
+        env.open(&author, "next up").await;
+        env.to(T0);
+        let s = env.session("worker").await;
+        env.set(&s, "work.autonomy", json!("pickup")).await;
+        finish(&env, &s).await;
+        env.clock.advance(Duration::seconds(6));
+        env.idle(&s, 0).await;
+        env.clock.advance(Duration::seconds(6));
+        env.beat(&s).await;
+        assert_eq!(
+            env.tick().await.routed,
+            0,
+            "pick up still waits the idle minutes"
+        );
+    }
+);
+
+store_matrix!(chain_window_expires, |store: Arc<dyn Store>| async move {
+    let env = Env::new(store);
+    let author = env.session("author").await;
+    env.open(&author, "next up").await;
+    env.to(T0);
+    let s = env.session("worker").await;
+    env.set(&s, "work.autonomy", json!("chain")).await;
+    finish(&env, &s).await;
+    env.idle(&s, 0).await;
+    // 11 minutes later it is a plain pick up, which waits the 15 idle minutes.
+    env.clock.advance(Duration::minutes(11));
+    env.beat(&s).await;
+    assert_eq!(env.tick().await.routed, 0);
+    env.clock.advance(Duration::minutes(5));
+    env.beat(&s).await;
+    assert_eq!(env.tick().await.routed, 1);
+});

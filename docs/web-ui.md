@@ -581,7 +581,7 @@ that project's row on **Projects**, where they are set.
 | `work.wake_on_new_task` | on, off | A new open task that nobody is routed to wakes every live session that may claim it (busy ones when their turn ends), except the creator's; the first claim wins. Off: agents find it by pull. See [new tasks](concepts.md#new-tasks). |
 | `work.require_plan_default` | off, on | Tasks an agent creates without saying whether they need a plan get the plan gate (subtasks and work requests too). An explicit `requires_plan` always wins, and the New task form always sends its **Plan first** box. |
 | `work.stall_minutes` | 5 to 240, default 30 | Minutes without activity before a subagent or a claimed task shows in Needs you as **Stalled**. |
-| `work.autonomy` | off, resume, pickup, chain | Whether Axle keeps the project's agents working on their own: **resume** wakes an idle agent holding an unfinished task and, after the nudges below with no progress, blocks the task on you; **pickup** (route the oldest open task to an idle agent) and **chain** (the next task as soon as one finishes) come in a later release and act as resume until then. See [autonomy](concepts.md#autonomy). |
+| `work.autonomy` | off, resume, pickup, chain | Whether Axle keeps the project's agents working on their own: **resume** wakes an idle agent holding an unfinished task and, after the nudges below with no progress, blocks the task on you; **pickup** also routes the oldest open task that has sat unclaimed to an idle agent holding nothing; **chain** also hands an agent the next task as soon as it finishes one. See [autonomy](concepts.md#autonomy). |
 | `work.autonomy_idle_minutes` | 5 to 240, default 15 | Minutes an agent must be idle before autonomy nudges it or routes it a task; the gap between nudges doubles from it. |
 | `work.autonomy_max_nudges` | 1 to 10, default 3 | Nudges without progress (a status change, declared paths or a push to its PR) before Axle stops and the task goes to Needs you. |
 | `work.autonomy_limit_percent` | 50 to 100, default 80 | A subscription account at or above this share of its 5-hour or weekly limit gets no autonomous wake until that window resets. |
@@ -599,7 +599,7 @@ that project's row on **Projects**, where they are set.
 The `ui.*`, `review.*`, `delivery.auto_complete`, `delivery.allow_ui_merge`,
 `work.auto_start_peer_requests`,
 `work.quiet_hours`, `work.require_plan_default`, `work.wake_on_new_task`, `work.stall_minutes`, the `work.autonomy*`
-keys (resume; pick up and chain later), `done.auto_ack_days`, `needs_you.min_importance` and
+keys, `done.auto_ack_days`, `needs_you.min_importance` and
 `handoff.*` keys work now
 (the review keys partly through the agents' rules: the server counts rounds and sorts findings,
 agents stop at the cap and fix or file findings). The others are stored and shown, marked
