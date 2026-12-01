@@ -4,7 +4,7 @@ use sqlx::Row;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::domain::{Agent, Session, SessionId, Task, TaskId, TurnState, WakeChannel};
+use crate::domain::{Agent, Session, SessionId, Task, TaskId, TurnState, WakeChannel, WakeTrigger};
 use crate::store::{PendingWake, Reservation, StoreError, StoreResult};
 
 use super::PostgresStore;
@@ -320,5 +320,20 @@ impl PostgresStore {
         .await?;
         tx.commit().await?;
         Ok(done.rows_affected() == 1)
+    }
+
+    pub(super) async fn drop_task_pending_wakes(
+        &self,
+        task: TaskId,
+        trigger: WakeTrigger,
+    ) -> StoreResult<u64> {
+        let mut tx = self.db.write().await?;
+        let done = sqlx::query("DELETE FROM pending_wakes WHERE task_id = $1 AND trigger = $2")
+            .bind(task.as_uuid())
+            .bind(trigger.as_str())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(done.rows_affected())
     }
 }

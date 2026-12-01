@@ -786,6 +786,14 @@ impl Store for SqliteStore {
         SqliteStore::drop_pending_wake(self, session, task).await
     }
 
+    async fn drop_task_pending_wakes(
+        &self,
+        task: TaskId,
+        trigger: crate::domain::WakeTrigger,
+    ) -> StoreResult<u64> {
+        SqliteStore::drop_task_pending_wakes(self, task, trigger).await
+    }
+
     async fn list_tasks(&self, filter: &TaskFilter) -> StoreResult<Vec<Task>> {
         SqliteStore::list_tasks(self, filter).await
     }

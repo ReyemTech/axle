@@ -231,6 +231,12 @@ Errors: `unknown project "…"`.
 Send a message to exactly one recipient. Messages you send are never shown back to you,
 including in your own other sessions. See [delivery rules](concepts.md#messages-and-delivery).
 
+A message to another agent or one of its sessions wakes one idle session of that agent (a
+busy one when its turn ends), within the peer-wake guards: 6 peer wakes per session per hour
+and 3 per hour from you to that agent, counted together with `task_post` wakes, so two agents
+cannot keep waking each other. Mail to a project wakes nobody; a post in a task thread
+follows [`task_post`](#task_post).
+
 | Parameter | Type | Notes |
 |---|---|---|
 | `to` | object, required | Exactly one of `project` (key or name), `agent` (label), `session` (id from `agent_list`), `task` (id) or `human: true`. |
@@ -382,10 +388,12 @@ and any open or `review` task take the subtask as asked; a `planning` task refus
 plan gate). The subtask's project must be the running task's or one it spans; when the
 running task itself has a parent, it must be the running task's own project.
 
-Returns the task object with `body`. `task_create` never wakes anyone, with one exception:
-when `parent` is a sanctioned task already past its plan gate and your session holds it, the
-child is routed to a free session of its project at once (no approval card). A child of a
-task you do not hold, and a top-level `task_create`, only queue an open task.
+Returns the task object with `body`. When `parent` is a sanctioned task already past its
+plan gate and your session holds it, the child is routed to a free session of its project at
+once (no approval card). Any other new task wakes every live session that may claim it (its
+project's agents, within its eligibility), except yours, when the project's
+`work.wake_on_new_task` setting is on (the default): idle ones now, busy ones when their turn
+ends. The first `task_claim` wins; the others get `already claimed` and stop.
 
 Errors: `a task needs a title`,
 ``you have no home project; pass `project` (key or display name)``,
@@ -551,7 +559,8 @@ Post a reply in a task's thread. It reaches the task's owner and creator. When a
 agent owns the task and its session is idle, the post may wake that owner, within the
 peer-wake guards (6 peer wakes per session per hour, 3 per hour per poster and owner pair,
 1 per task per 5 minutes; a post held back by that gap or the session caps is deferred and
-sent once they allow). `send_message` never wakes anyone.
+sent once they allow). A direct [`send_message`](#send_message) wakes within the same
+budgets.
 
 | Parameter | Type | Notes |
 |---|---|---|

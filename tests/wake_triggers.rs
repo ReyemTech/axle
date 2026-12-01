@@ -160,6 +160,21 @@ impl Env {
         .unwrap();
     }
 
+    /// Turns `work.wake_on_new_task` off for `key`: for tests about routing, where a new
+    /// pull-only task waking every free session would only add noise.
+    async fn no_new_task_wakes(&self, key: &str) {
+        let project = self.project(key).await;
+        axle::service::settings::set(
+            &*self.store,
+            self.now(),
+            axle::settings::SettingScope::Project(project),
+            "work.wake_on_new_task",
+            &serde_json::json!(false),
+        )
+        .await
+        .unwrap();
+    }
+
     async fn human_task(&self, key: &str, title: &str, start_now: bool) -> Task {
         self.human_task_with(
             key,
@@ -324,12 +339,19 @@ async fn human_inbox_reply_wakes_one_session_of_agent() {
     env.idle(&s1).await;
     env.idle(&s2).await;
 
-    // A fresh message from the human is not a reply: no wake.
+    // A fresh message from the human is a direct message: one session, not as a reply.
     env.messages
         .send_as_human(message(Address::Agent(s1.agent.id), "fyi", None))
         .await
         .unwrap();
-    assert_eq!(env.sent().await, 0);
+    let direct = env.woken(&s1, WakeTrigger::DirectMessage).await
+        + env.woken(&s2, WakeTrigger::DirectMessage).await;
+    assert_eq!(direct, 1, "exactly one session of the agent");
+    env.settle(&s1).await;
+    env.settle(&s2).await;
+    env.advance(Duration::minutes(2));
+    env.idle(&s1).await;
+    env.idle(&s2).await;
 
     let question = env
         .messages
@@ -350,7 +372,7 @@ async fn human_inbox_reply_wakes_one_session_of_agent() {
     let woken = env.woken(&s1, WakeTrigger::HumanReply).await
         + env.woken(&s2, WakeTrigger::HumanReply).await;
     assert_eq!(woken, 1, "exactly one session of the agent");
-    assert_eq!(env.sent().await, 1);
+    assert_eq!(env.sent().await, 2);
 }
 
 #[tokio::test]
@@ -411,6 +433,7 @@ async fn plan_decision_wakes_owner_and_sanctions() {
 #[tokio::test]
 async fn start_now_routes_and_unticked_does_not() {
     let env = Env::new().await;
+    env.no_new_task_wakes(PA).await;
     let free = env.session_of(PA, "f").await;
     env.idle(&free).await;
 
@@ -474,6 +497,8 @@ async fn child_of_sanctioned_routes_without_card() {
 #[tokio::test]
 async fn child_of_unsanctioned_is_pull_only() {
     let env = Env::new().await;
+    env.no_new_task_wakes(PA).await;
+    env.no_new_task_wakes(PB).await;
     let coordinator = env.session_of(PA, "c").await;
     let parent = env.human_task(PA, "epic", false).await;
     env.claim(&coordinator, parent.id).await;
@@ -533,6 +558,7 @@ async fn grandchild_is_covered() {
 #[tokio::test]
 async fn child_by_a_non_holder_is_pull_only() {
     let env = Env::new().await;
+    env.no_new_task_wakes(PA).await;
     let coordinator = env.session_of(PA, "c").await;
     let parent = env.human_task(PA, "epic", true).await;
     env.claim(&coordinator, parent.id).await;
@@ -980,8 +1006,9 @@ async fn expired_lease_is_requeued_by_tick() {
 }
 
 #[tokio::test]
-async fn peer_message_and_top_level_create_never_wake() {
+async fn project_mail_and_routing_off_top_level_create_never_wake() {
     let env = Env::new().await;
+    env.no_new_task_wakes(PB).await;
     let a = env.session_of(PA, "a").await;
     let b = env.session_of(PB, "b").await;
     let tb = env.human_task(PB, "b's task", false).await;
@@ -990,8 +1017,6 @@ async fn peer_message_and_top_level_create_never_wake() {
     let free = env.session_of(PB, "f").await;
     env.idle(&free).await;
 
-    env.send(&a, Address::Agent(b.agent.id), "fyi").await;
-    env.send(&a, Address::Session(b.session.id), "fyi").await;
     env.send(&a, Address::Project(tb.project_id), "fyi").await;
     let top = env
         .tasks

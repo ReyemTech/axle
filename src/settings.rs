@@ -186,7 +186,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 27] = [
+pub static KEYS: [KeySpec; 28] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -285,6 +285,16 @@ pub static KEYS: [KeySpec; 27] = [
         per_project: true,
         enforced: true,
         default: || json!(false),
+    },
+    KeySpec {
+        key: "work.wake_on_new_task",
+        label: "Wake agents for new tasks",
+        help: "A new open task wakes every live session of the project's agents that may claim \
+               it (busy ones when their turn ends); the first to claim it wins.",
+        kind: Kind::Bool,
+        per_project: true,
+        enforced: true,
+        default: || json!(true),
     },
     KeySpec {
         key: "work.quiet_hours",
@@ -805,6 +815,13 @@ impl Effective {
             .unwrap_or(false)
     }
 
+    /// `work.wake_on_new_task`.
+    pub fn wake_on_new_task(&self) -> bool {
+        self.value("work.wake_on_new_task")
+            .as_bool()
+            .unwrap_or(true)
+    }
+
     /// `work.require_plan_default`.
     pub fn require_plan_default(&self) -> bool {
         self.value("work.require_plan_default")
@@ -985,7 +1002,7 @@ mod tests {
         let mut keys: Vec<_> = KEYS.iter().map(|s| s.key).collect();
         keys.sort_unstable();
         keys.dedup();
-        assert_eq!(keys.len(), 27);
+        assert_eq!(keys.len(), KEYS.len(), "every key once");
     }
 
     #[test]
@@ -1110,7 +1127,7 @@ mod tests {
         assert_eq!(Effective::resolve(&user, None).board_column_cap(), 20);
         assert_eq!(Effective::defaults().board_column_cap(), 12);
         assert_eq!(e.to_json()["ui.board_column_cap"]["source"], "project");
-        assert_eq!(e.to_json().as_object().unwrap().len(), 27);
+        assert_eq!(e.to_json().as_object().unwrap().len(), KEYS.len());
     }
 
     #[test]
@@ -1152,6 +1169,7 @@ mod tests {
         let d = Effective::defaults();
         assert!(!d.auto_start_peer_requests());
         assert!(!d.require_plan_default());
+        assert!(d.wake_on_new_task());
         assert_eq!(d.quiet_hours(), QuietHours::default());
         assert_eq!(d.auto_ack_days(), Some(DEFAULT_AUTO_ACK_DAYS));
         assert_eq!(d.needs_you_min_importance(), Importance::High);
@@ -1160,6 +1178,7 @@ mod tests {
         let user = [
             row("work.auto_start_peer_requests", json!(true)),
             row("work.require_plan_default", json!(true)),
+            row("work.wake_on_new_task", json!(false)),
             row("done.auto_ack_days", json!(0)),
             row("needs_you.min_importance", json!("normal")),
             row(
@@ -1170,6 +1189,7 @@ mod tests {
         let e = Effective::resolve(&user, None);
         assert!(e.auto_start_peer_requests());
         assert!(e.require_plan_default());
+        assert!(!e.wake_on_new_task());
         assert_eq!(e.auto_ack_days(), None);
         assert_eq!(e.needs_you_min_importance(), Importance::Normal);
         let q = e.quiet_hours();

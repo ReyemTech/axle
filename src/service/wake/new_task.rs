@@ -1,0 +1,216 @@
+//! Wakes for new work and direct messages: a new open task wakes every live session that
+//! may claim it (the first claim wins), and a peer's direct message wakes the recipient
+//! within the peer guards.
+
+use time::OffsetDateTime;
+
+use crate::domain::{
+    Agent, AgentId, Session, SessionId, Task, TaskId, TaskStatus, TurnState, WakeChannel,
+    WakeOutcome, WakeTrigger,
+};
+use crate::store::{Claimant, PendingWake, StoreResult, eligible};
+
+use super::guards::{self, GuardError};
+use super::{Attempt, DEFERRED_BUSY, WakeService, held_origin, session_busy, survivor};
+
+/// Whether `t` can still be claimed by whoever a new-task wake reached: open and unheld.
+pub(super) fn claimable(t: &Task) -> bool {
+    t.status == TaskStatus::Open && t.owner_session_id.is_none()
+}
+
+/// The `Next:` line of a new-task wake.
+pub(super) fn next_line(id: TaskId, project: &str) -> String {
+    format!(
+        "New task {id} in {project}: `task_claim` it if you can take it. If the claim fails, \
+         someone else has it, so stop."
+    )
+}
+
+impl WakeService {
+    /// Announces `task`, just created, to the agents that may claim it
+    /// (`work.wake_on_new_task`, on by default): every live, wakeable session eligible for it
+    /// (its project or one it spans, its host and harness filters), except `creator` (the
+    /// session that created it). An idle session within its caps is woken now (`NewTask`,
+    /// a task-less reservation); a busy one, or one over its caps, gets a pending wake sent
+    /// when its turn ends, dropped once the task is claimed. Whoever claims first wins: the
+    /// claim is the guarded truth, the others are told "already claimed".
+    ///
+    /// Nothing is announced for a task that is not open and unheld (a work request still
+    /// `requested`), a subtask of a task in `planning`, while wake-ups are paused or in the
+    /// project's quiet hours. Returns how many sessions were woken now.
+    pub async fn announce_new_task(
+        &self,
+        task: &Task,
+        creator: Option<SessionId>,
+    ) -> StoreResult<u32> {
+        if !claimable(task) {
+            return Ok(0);
+        }
+        if let Some(parent) = task.parent_id
+            && self
+                .store
+                .get_task(parent)
+                .await?
+                .is_some_and(|p| p.status == TaskStatus::Planning)
+        {
+            return Ok(0);
+        }
+        if !crate::service::settings::effective(&*self.store, Some(task.project_id))
+            .await?
+            .wake_on_new_task()
+        {
+            return Ok(0);
+        }
+        let trigger = WakeTrigger::NewTask;
+        // Paused wake-ups and quiet hours announce nothing, and log nothing either: no wake
+        // was owed to anyone in particular, and the task waits for a pull as before.
+        if self.store.server_settings().await?.wake_paused
+            || self
+                .quiet_hours_hold(Some(task.project_id), trigger)
+                .await?
+        {
+            return Ok(0);
+        }
+        let _routing = self.routing.lock().await;
+        let now = self.clock.now();
+        let extra = self.store.task_projects(task.id).await?;
+        let live_since = now - self.presence_stale;
+        let mut woken = 0;
+        for (agent, session) in self.store.list_sessions(None).await? {
+            if Some(session.id) == creator
+                || session.last_heartbeat_at < live_since
+                || session.wake_channel == WakeChannel::None
+                || !eligible(task, &extra, &claimant(&agent, &session))
+                || !self.takes_new_work(&agent, &session)
+            {
+                continue;
+            }
+            if session_busy(&session, now, live_since) {
+                self.defer_new_task(task, session.id, DEFERRED_BUSY, now)
+                    .await?;
+                continue;
+            }
+            if session.turn_state != TurnState::Idle {
+                continue;
+            }
+            if let Some(why) = self.session_cap(session.id, now).await? {
+                self.defer_new_task(task, session.id, why, now).await?;
+                continue;
+            }
+            let reservation = self.reservation(session.id, None, now, false);
+            if !self.store.reserve_session(&reservation).await? {
+                // It went busy (or was reserved) since it was read.
+                self.defer_new_task(task, session.id, DEFERRED_BUSY, now)
+                    .await?;
+                continue;
+            }
+            self.log(Attempt {
+                trigger,
+                task: Some(task.id),
+                session: Some(session.id),
+                from: None,
+                outcome: WakeOutcome::Sent,
+                detail: None,
+                at: now,
+            })
+            .await?;
+            self.request_wake(session.id, Some(task), trigger, false)
+                .await;
+            woken += 1;
+        }
+        Ok(woken)
+    }
+
+    /// Whether `session` (of `agent`) takes wakes for new work at all.
+    ///
+    /// Hook point for the autonomy subscription gate: a session the gate holds will be
+    /// left out of new-task wakes here. Until it exists every session takes them.
+    fn takes_new_work(&self, _agent: &Agent, _session: &Session) -> bool {
+        true
+    }
+
+    /// Records a pending new-task wake of `session` (no history event: one per session
+    /// would flood the task's history) and a `deferred` attempt with `why`.
+    async fn defer_new_task(
+        &self,
+        task: &Task,
+        session: SessionId,
+        why: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        self.store
+            .defer_wake(&PendingWake {
+                session,
+                task: Some(task.id),
+                trigger: WakeTrigger::NewTask,
+                from: None,
+                at: now,
+            })
+            .await?;
+        self.log(Attempt {
+            trigger: WakeTrigger::NewTask,
+            task: Some(task.id),
+            session: Some(session),
+            from: None,
+            outcome: WakeOutcome::Deferred,
+            detail: Some(why.into()),
+            at: now,
+        })
+        .await
+    }
+
+    /// A peer's direct message (`send_message` to an agent or one of its sessions): wakes
+    /// one idle session of `recipient` (`PeerMessage`, as [`Self::wake_agent`], a busy one
+    /// later) only within the peer guards. The poster's chain of requests must be within the
+    /// depth limit, and the peer budgets hold, counted together with peers' task posts: a
+    /// session takes at most 6 peer wakes an hour and one agent at most 3 wakes an hour of
+    /// another, so two agents messaging each other cannot keep waking each other. A refused
+    /// wake is logged `skipped` with why; the message is delivered either way.
+    pub async fn peer_message(
+        &self,
+        recipient: AgentId,
+        poster: AgentId,
+        poster_session: SessionId,
+    ) -> StoreResult<Option<SessionId>> {
+        let recipient = survivor(&*self.store, recipient).await?;
+        let poster = survivor(&*self.store, poster).await?;
+        if recipient == poster {
+            return Ok(None);
+        }
+        let origin = held_origin(&*self.store, poster, poster_session).await?;
+        let lineage = guards::lineage_of(origin.as_ref());
+        let _routing = self.routing.lock().await;
+        let now = self.clock.now();
+        let refusal = if lineage.depth > self.max_depth {
+            Some(GuardError::DepthLimit(self.max_depth).to_string())
+        } else {
+            self.peer_pair_spent_with(recipient, poster, now, 0).await?
+        };
+        if let Some(detail) = refusal {
+            self.log(Attempt {
+                trigger: WakeTrigger::PeerMessage,
+                task: None,
+                session: None,
+                from: Some(poster),
+                outcome: WakeOutcome::Skipped,
+                detail: Some(detail),
+                at: now,
+            })
+            .await?;
+            return Ok(None);
+        }
+        self.wake_agent_locked(recipient, WakeTrigger::PeerMessage, Some(poster), now)
+            .await
+    }
+}
+
+fn claimant(agent: &Agent, session: &Session) -> Claimant {
+    Claimant {
+        agent: agent.id,
+        session: session.id,
+        token: session.token_id,
+        project: agent.project_id,
+        harness: agent.harness.clone(),
+        host: agent.host.clone(),
+    }
+}

@@ -57,6 +57,12 @@ listed on the [Settings page](web-ui.md#settings)) are shown with "takes effect 
 release". The daily API budgets count from midnight in the server's local time, like quiet
 hours.
 
+**New tasks wake agents.** `work.wake_on_new_task` (per project, on by default) makes a new
+open task that nobody is routed to wake every live session that may claim it, except its
+creator's; busy sessions get it when their turn ends, and the first claim wins (see
+[new tasks](concepts.md#new-tasks)). Turn it off for a project whose agents should only pull
+work.
+
 ### Fixed in this release
 
 These are not configurable yet:

@@ -6,6 +6,7 @@
 //! truth: a reservation only stops Axle waking two sessions for one task.
 
 pub mod guards;
+mod new_task;
 
 use std::sync::Arc;
 
@@ -58,6 +59,14 @@ pub const COALESCED: &str = "coalesced";
 pub const CAUSED_BY_OWNER: &str = "caused by the owner";
 /// The window the peer-wake budgets count over.
 const PEER_WINDOW: Duration = Duration::HOUR;
+/// The triggers the peer-wake budgets count: a peer's task post and its direct message.
+const PEER_TRIGGERS: [WakeTrigger; 2] = [WakeTrigger::PeerPost, WakeTrigger::PeerMessage];
+
+/// The wake-log detail of a peer wake over the per-session budget.
+fn peer_session_budget() -> String {
+    format!("peer wake budget: {PEER_WAKES_PER_SESSION_HOUR} per session per hour")
+}
+
 /// Statuses in which a session holds a task (its lineage source for requests and posts).
 pub(crate) const HELD: [TaskStatus; 4] = [
     TaskStatus::Planning,
@@ -412,30 +421,60 @@ impl WakeService {
         extra: u32,
         extra_pair: u32,
     ) -> StoreResult<Option<String>> {
-        let peer = |session: SessionId, from: Option<AgentId>| AttemptQuery {
-            kind: WakeKind::Wake,
-            outcome: WakeOutcome::Sent,
-            session: Some(session),
-            task: None,
-            from_agent: from,
-            triggers: Some(vec![WakeTrigger::PeerPost]),
-            since: now - PEER_WINDOW,
-            per_prompt: false,
-        };
-        if self.store.count_wake_attempts(&peer(session, None)).await? + extra
-            >= PEER_WAKES_PER_SESSION_HOUR
-        {
-            return Ok(Some(format!(
-                "peer wake budget: {PEER_WAKES_PER_SESSION_HOUR} per session per hour"
-            )));
+        if self.peer_sent(session, None, now).await? + extra >= PEER_WAKES_PER_SESSION_HOUR {
+            return Ok(Some(peer_session_budget()));
         }
+        self.peer_pair_spent_with(owner, poster, now, extra_pair)
+            .await
+    }
+
+    /// `sent` peer-triggered wakes (a peer's task post or direct message) of `session` in
+    /// the last hour, only those from `from` when given.
+    async fn peer_sent(
+        &self,
+        session: SessionId,
+        from: Option<AgentId>,
+        now: OffsetDateTime,
+    ) -> StoreResult<u32> {
+        self.store
+            .count_wake_attempts(&AttemptQuery {
+                kind: WakeKind::Wake,
+                outcome: WakeOutcome::Sent,
+                session: Some(session),
+                task: None,
+                from_agent: from,
+                triggers: Some(PEER_TRIGGERS.to_vec()),
+                since: now - PEER_WINDOW,
+                per_prompt: false,
+            })
+            .await
+    }
+
+    /// Why `session` is over its per-session peer-wake budget, if it is.
+    async fn peer_session_spent(
+        &self,
+        session: SessionId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<String>> {
+        Ok(
+            (self.peer_sent(session, None, now).await? >= PEER_WAKES_PER_SESSION_HOUR)
+                .then(peer_session_budget),
+        )
+    }
+
+    /// Why `poster` is over its budget of wakes of `owner`'s sessions, if it is, counting
+    /// `extra_pair` wakes already admitted.
+    async fn peer_pair_spent_with(
+        &self,
+        owner: AgentId,
+        poster: AgentId,
+        now: OffsetDateTime,
+        extra_pair: u32,
+    ) -> StoreResult<Option<String>> {
         let mut pair = extra_pair;
         for (agent, s) in self.store.list_sessions(None).await? {
             if agent.id == owner {
-                pair += self
-                    .store
-                    .count_wake_attempts(&peer(s.id, Some(poster)))
-                    .await?;
+                pair += self.peer_sent(s.id, Some(poster), now).await?;
             }
         }
         if pair >= PEER_WAKES_PER_PAIR_HOUR {
@@ -645,10 +684,14 @@ impl WakeService {
         let mut over_budget: Vec<(TaskId, AgentId, String)> = Vec::new();
         for row in rows {
             if let Some(task_id) = row.task {
-                let held =
-                    self.store.get_task(task_id).await?.filter(|t| {
+                let held = self.store.get_task(task_id).await?.filter(|t| {
+                    if row.trigger == WakeTrigger::NewTask {
+                        // A new-task wake stands while nobody has claimed the task.
+                        new_task::claimable(t)
+                    } else {
                         t.owner_session_id == Some(session) && HELD.contains(&t.status)
-                    });
+                    }
+                });
                 let Some(task) = held else {
                     self.store.drop_pending_wake(session, Some(task_id)).await?;
                     continue;
@@ -879,8 +922,20 @@ impl WakeService {
     ) -> StoreResult<Option<SessionId>> {
         let agent = survivor(&*self.store, agent).await?;
         let _routing = self.routing.lock().await;
-        let now = self.clock.now();
-        if self.paused(trigger, None, None, None, now).await? {
+        self.wake_agent_locked(agent, trigger, None, self.clock.now())
+            .await
+    }
+
+    /// `wake_agent` once the routing lock is held, for a wake `from` a peer (a direct
+    /// message, whose sessions must also be within the per-session peer budget) or not.
+    async fn wake_agent_locked(
+        &self,
+        agent: AgentId,
+        trigger: WakeTrigger,
+        from: Option<AgentId>,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<SessionId>> {
+        if self.paused(trigger, None, None, from, now).await? {
             return Ok(None);
         }
         let home = self
@@ -888,7 +943,7 @@ impl WakeService {
             .get_agent(agent)
             .await?
             .and_then(|a| a.project_id);
-        if self.quiet(home, trigger, None, None, None, now).await? {
+        if self.quiet(home, trigger, None, None, from, now).await? {
             return Ok(None);
         }
         let candidates = self
@@ -899,6 +954,9 @@ impl WakeService {
             if a.id != agent || self.session_cap(session.id, now).await?.is_some() {
                 continue;
             }
+            if from.is_some() && self.peer_session_spent(session.id, now).await?.is_some() {
+                continue;
+            }
             let reservation = self.reservation(session.id, None, now, false);
             if !self.store.reserve_session(&reservation).await? {
                 continue;
@@ -907,7 +965,7 @@ impl WakeService {
                 trigger,
                 task: None,
                 session: Some(session.id),
-                from: None,
+                from,
                 outcome: WakeOutcome::Sent,
                 detail: None,
                 at: now,
@@ -957,7 +1015,22 @@ impl WakeService {
             .find(|(_, session)| session.wake_channel != WakeChannel::None)
             .or_else(|| sessions.first())
         {
-            self.defer_inbox(session.id, trigger, DEFERRED_BUSY, now)
+            if from.is_some()
+                && let Some(detail) = self.peer_session_spent(session.id, now).await?
+            {
+                self.log(Attempt {
+                    trigger,
+                    task: None,
+                    session: Some(session.id),
+                    from,
+                    outcome: WakeOutcome::Skipped,
+                    detail: Some(detail),
+                    at: now,
+                })
+                .await?;
+                return Ok(None);
+            }
+            self.defer_inbox(session.id, trigger, from, DEFERRED_BUSY, now)
                 .await?;
         }
         Ok(None)
@@ -1013,6 +1086,7 @@ impl WakeService {
         &self,
         session: SessionId,
         trigger: WakeTrigger,
+        from: Option<AgentId>,
         why: &str,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
@@ -1021,7 +1095,7 @@ impl WakeService {
                 session,
                 task: None,
                 trigger,
-                from: None,
+                from,
                 at: now,
             })
             .await?;
@@ -1029,7 +1103,7 @@ impl WakeService {
             trigger,
             task: None,
             session: Some(session),
-            from: None,
+            from,
             outcome: WakeOutcome::Deferred,
             detail: Some(why.into()),
             at: now,
@@ -1041,6 +1115,10 @@ impl WakeService {
     /// `by` and `expired` for any other session.
     pub async fn on_claimed(&self, task: TaskId, by: SessionId) -> StoreResult<()> {
         let now = self.clock.now();
+        // Someone has it now: the new-task wakes still waiting for busy sessions go.
+        self.store
+            .drop_task_pending_wakes(task, WakeTrigger::NewTask)
+            .await?;
         for session in self.store.clear_task_reservations(task).await? {
             let outcome = if session == by {
                 WakeOutcome::Claimed
@@ -1746,6 +1824,9 @@ fn reason(trigger: WakeTrigger) -> &'static str {
             "Axle needs a session handoff from you before this session is reset"
         }
         WakeTrigger::HandoffContinue => "you are continuing from a session handoff",
+        WakeTrigger::NewTask => "a new task was created in a project you work in",
+        WakeTrigger::DirectMessage => "the human sent you a message; call fetch_inbox",
+        WakeTrigger::PeerMessage => "another agent sent you a message; call fetch_inbox",
     }
 }
 
@@ -1759,6 +1840,7 @@ pub fn human_trigger(trigger: WakeTrigger) -> bool {
             | WakeTrigger::HumanDecision
             | WakeTrigger::StartNow
             | WakeTrigger::RequestApproved
+            | WakeTrigger::DirectMessage
     )
 }
 
@@ -1768,7 +1850,10 @@ pub fn human_trigger(trigger: WakeTrigger) -> bool {
 /// the turn to end.
 pub fn steer_ok(trigger: WakeTrigger, owns_task: bool) -> bool {
     match trigger {
-        WakeTrigger::HumanPost | WakeTrigger::HumanReply | WakeTrigger::HumanDecision => true,
+        WakeTrigger::HumanPost
+        | WakeTrigger::HumanReply
+        | WakeTrigger::HumanDecision
+        | WakeTrigger::DirectMessage => true,
         WakeTrigger::ReviewActivity | WakeTrigger::CiFailing | WakeTrigger::PrConflict => owns_task,
         WakeTrigger::StartNow
         | WakeTrigger::ChildOfSanctioned
@@ -1779,7 +1864,9 @@ pub fn steer_ok(trigger: WakeTrigger, owns_task: bool) -> bool {
         | WakeTrigger::Queue
         | WakeTrigger::AutonomyResume
         | WakeTrigger::AutonomyPickup
-        | WakeTrigger::AutonomyChain => false,
+        | WakeTrigger::AutonomyChain
+        | WakeTrigger::NewTask
+        | WakeTrigger::PeerMessage => false,
         // Session handoff: a compose request mid-turn would cut into running work, and a
         // continue prompt only goes to a fresh session.
         WakeTrigger::HandoffCompose | WakeTrigger::HandoffContinue => false,
@@ -1813,7 +1900,9 @@ pub fn wake_text(trigger: WakeTrigger, task: Option<(&Task, &str, &str)>) -> Str
         return out;
     };
     let id = task.id;
-    let next = if new_job(trigger) {
+    let next = if trigger == WakeTrigger::NewTask {
+        new_task::next_line(id, &flatten(project, LABEL_CHARS))
+    } else if new_job(trigger) {
         let why = if trigger == WakeTrigger::RequestApproved {
             "The approval lets you take this task"
         } else {
@@ -1858,6 +1947,13 @@ pub fn deferred_wake_text(entries: &[(WakeTrigger, &Task, &str, &str)]) -> Strin
                     flatten(from, LABEL_CHARS),
                     flatten(&task.title, TITLE_CHARS),
                 ));
+                if *trigger == WakeTrigger::NewTask {
+                    out.push('\n');
+                    out.push_str(&new_task::next_line(
+                        task.id,
+                        &flatten(project, LABEL_CHARS),
+                    ));
+                }
             }
             out.push_str(
                 "\nNext: call task_get with each id above and read the newest posts in its thread.",
@@ -1946,6 +2042,9 @@ mod tests {
             WakeTrigger::AutonomyChain,
             WakeTrigger::HandoffCompose,
             WakeTrigger::HandoffContinue,
+            WakeTrigger::NewTask,
+            WakeTrigger::DirectMessage,
+            WakeTrigger::PeerMessage,
         ] {
             assert!(wake_text(t, None).ends_with('.'));
         }
