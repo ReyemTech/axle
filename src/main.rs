@@ -207,6 +207,13 @@ enum Command {
         #[command(subcommand)]
         command: TokenCommand,
     },
+    /// Tell Axle a version was released or deployed, so the tasks it ships move to Released
+    /// or Deployed (signed webhook with AXL_DELIVERY_URL and AXL_DELIVERY_SECRET, else this
+    /// machine's agent token)
+    Report {
+        #[command(subcommand)]
+        command: ReportCommand,
+    },
     /// Token usage maintenance (needs DATABASE_URL)
     Usage {
         #[command(subcommand)]
@@ -237,6 +244,46 @@ enum Command {
         /// With --merge: show what the merge would do, and write nothing
         #[arg(long, requires = "merge")]
         dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ReportCommand {
+    /// A version was released: `axl report released v1.4.2 --task axl-4deae8e3`
+    Released {
+        /// The released version (A-Z a-z 0-9 . _ + / -, at most 128)
+        version: String,
+        /// A merge commit the release ships (7 to 40 hex); tasks merged as it move
+        #[arg(long)]
+        sha: Option<String>,
+        /// The release page (https)
+        #[arg(long)]
+        url: Option<String>,
+        /// A task the release ships (task id or axl- short id); repeat for more
+        #[arg(long = "task")]
+        tasks: Vec<String>,
+        /// The project key (default: AXL_PROJECT, .axl, or the git origin)
+        #[arg(long)]
+        project: Option<String>,
+        /// Exit 0 on any Axle error, with one stderr line (for scripts)
+        #[arg(long)]
+        soft: bool,
+    },
+    /// A version (or merge SHA) was deployed: `axl report deployed production v1.4.2`
+    Deployed {
+        /// The environment (A-Z a-z 0-9 . _ -, at most 64)
+        environment: String,
+        /// A released version, or a merge commit SHA (7 to 40 hex)
+        version: String,
+        /// The deploy run or page (https)
+        #[arg(long)]
+        url: Option<String>,
+        /// The project key (default: AXL_PROJECT, .axl, or the git origin)
+        #[arg(long)]
+        project: Option<String>,
+        /// Exit 0 on any Axle error, with one stderr line (for scripts)
+        #[arg(long)]
+        soft: bool,
     },
 }
 
@@ -503,6 +550,7 @@ async fn main() -> ExitCode {
         Command::Scope { command } => scope_cmd(command).await,
         Command::Host { command } => host(command).await,
         Command::Usage { command } => usage(command).await,
+        Command::Report { command } => return report_cmd(command).await,
         Command::Move {
             from,
             to,
@@ -1091,6 +1139,50 @@ async fn migrate() -> CliResult {
     open_store(&backend_from_env()?).await?;
     eprintln!("axl: migrations applied");
     Ok(())
+}
+
+async fn report_cmd(command: ReportCommand) -> ExitCode {
+    use axle::cli::report::{ReportArgs, ReportEnv};
+    let args = match command {
+        ReportCommand::Released {
+            version,
+            sha,
+            url,
+            tasks,
+            project,
+            soft,
+        } => ReportArgs::Released {
+            version,
+            sha,
+            url,
+            tasks,
+            project,
+            soft,
+        },
+        ReportCommand::Deployed {
+            environment,
+            version,
+            url,
+            project,
+            soft,
+        } => ReportArgs::Deployed {
+            environment,
+            version,
+            url,
+            project,
+            soft,
+        },
+    };
+    let env = ReportEnv {
+        vars: axle::bridge::project::Env::from_process(),
+        cwd: std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+        home: home_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+        host: axle::client::host_from_process(),
+        now: time::OffsetDateTime::now_utc(),
+    };
+    let code =
+        axle::cli::report::report(args, &env, &mut std::io::stdout(), &mut std::io::stderr()).await;
+    ExitCode::from(code)
 }
 
 async fn usage(command: UsageCommand) -> CliResult {
