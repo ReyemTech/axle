@@ -1826,3 +1826,82 @@ async fn a_deferred_release_is_finished_after_it_drops_off_the_list() {
     let s = f.signals().await;
     assert_eq!(s[0].delivery_id.as_deref(), Some("github:release:7"));
 }
+
+/// Codex P2 (round 7): a task that reaches Released outside the poller (a generic report)
+/// while the release list is unchanged must still be checked against the releases already
+/// applied; the list's applied state names the released tasks, so it is read in full.
+#[tokio::test]
+async fn a_task_released_elsewhere_is_checked_against_applied_releases() {
+    let f = fx_key(
+        "github.com/acme/web",
+        &[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", "2")],
+        None,
+    )
+    .await;
+    f.sources(ReleaseSource::GithubReleases, None, DeploySource::Generic)
+        .await;
+    let a = f.merged(12, "a1a1").await;
+    f.script_list();
+    f.stub.get(
+        &f.p("/releases?per_page=20"),
+        vec![
+            StubResponse::ok(json!([fixtures::release(7, "v1.0.0", false, false)]))
+                .etag("\"r1\"")
+                .conditional(),
+        ],
+    );
+    f.commit("v1.0.0", "f0f0", "2026-11-28T10:59:00Z");
+    f.compare("a1a1", "f0f0", "ahead", &[], 4);
+    f.compare("b2b2", "f0f0", "ahead", &[], 3);
+    for _ in 0..8 {
+        f.cycle().await;
+        if f.stage(&a).await == Some(DeliveryStage::Released) {
+            break;
+        }
+    }
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Released));
+    // B's merge is read in a cycle whose cap leaves no room for the release list; before
+    // the list is read again, a generic report releases B.
+    let b = merged_task(&f.state, &f.owner, &f.project, &f.repo, 13).await;
+    f.merged.lock().unwrap().push((13, "b2b2".into()));
+    f.script_list();
+    let mut set_up = false;
+    for _ in 0..8 {
+        let paths = f.cycle().await;
+        if f.stage(&b).await == Some(DeliveryStage::Merged) {
+            assert_eq!(count(&paths, "/releases"), 0, "{paths:?}");
+            f.state
+                .delivery
+                .apply_release(axle::delivery::signal::ReleaseSignal {
+                    project: f.project.id,
+                    version: "build-2".into(),
+                    sha: None,
+                    url: None,
+                    tasks: vec![axle::delivery::signal::TaskRef::Id(b.id)],
+                    merge_shas: vec![],
+                    source: SignalSource::Cli,
+                    delivery_id: None,
+                })
+                .await
+                .unwrap();
+            set_up = true;
+            break;
+        }
+    }
+    assert!(set_up, "B's merge was never read on its own");
+    assert_eq!(f.stage(&b).await, Some(DeliveryStage::Released));
+    let mut all = Vec::new();
+    for _ in 0..8 {
+        all.extend(f.cycle().await);
+        if f.version("v1.0.0")
+            .await
+            .is_some_and(|v| v.task_ids.contains(&b.id))
+        {
+            break;
+        }
+    }
+    let v1 = f.version("v1.0.0").await.unwrap();
+    assert!(v1.task_ids.contains(&b.id), "{v1:?} {all:?}");
+    deploy_named(&f, "v1.0.0").await;
+    assert_eq!(f.stage(&b).await, Some(DeliveryStage::Deployed));
+}

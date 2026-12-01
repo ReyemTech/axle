@@ -200,6 +200,24 @@ pub(super) fn projects_sig(projects: &[(&ProjectDelivery, Vec<Waiting>)]) -> Str
     parts.join(" ")
 }
 
+/// `projects_sig` for a release or tag list, with each project's tasks at Released still
+/// waiting for Deployed: one that reaches Released outside this list (a generic report, an
+/// Advance stage) must be checked against the releases already applied, so its arrival
+/// reads the list in full rather than taking a `304`.
+fn release_sig(
+    projects: &[(&ProjectDelivery, Vec<Waiting>)],
+    released: &HashMap<ProjectId, Vec<Waiting>>,
+) -> String {
+    let mut tasks: Vec<String> = projects
+        .iter()
+        .flat_map(|(d, _)| released.get(&d.project_id).into_iter().flatten())
+        .map(|x| x.task.to_string())
+        .collect();
+    tasks.sort();
+    tasks.dedup();
+    format!("{} released:{}", projects_sig(projects), tasks.join(","))
+}
+
 /// Phase 3's work: per repo, one release, tag and deployment read for the projects with
 /// tasks waiting for it, waiting since the oldest such task's last stage.
 pub(super) fn stage_work(
@@ -410,7 +428,7 @@ impl Poller {
             .collect();
         let tags = matches!(kind, WorkKind::Tags);
         let path = if tags { TAGS_PATH } else { RELEASES_PATH };
-        let sig = projects_sig(&projects);
+        let sig = release_sig(&projects, &st.stages.released);
         let mut done = true;
         let (key, etag) = if tags {
             let Some((list, etag, key)) = self.stage_list::<Vec<Tag>>(st, run, w, path, &sig).await
@@ -440,7 +458,7 @@ impl Poller {
             (key, etag)
         };
         // Applied for the tasks still waiting: one that starts waiting reads the list again.
-        let applied = projects_sig(&projects);
+        let applied = release_sig(&projects, &st.stages.released);
         self.stage_list_done(st, &w.repo, path, &applied, done, &key, etag)
             .await;
     }
