@@ -69,8 +69,9 @@ impl IdentityService {
         // The project is found with the host the bridge sends, exactly as without renames, so
         // every alias recorded under that name (local folders, adoptions) keeps working. Only
         // the agent's identity follows a rename: a bridge started before its machine was
-        // renamed still sends the old name, and this token's alias maps it to the current
-        // one (`docs/superpowers/specs/2026-11-29-machine-names-design.md`).
+        // renamed still sends the old name, and this machine's alias (held by any token of
+        // its family, so a re-login keeps it) maps it to the current one
+        // (`docs/superpowers/specs/2026-11-29-machine-names-design.md`).
         let renamed = store.host_alias(input.token, host).await?;
         let agent_host = renamed.as_deref().unwrap_or(host);
 

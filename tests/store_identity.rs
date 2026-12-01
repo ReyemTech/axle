@@ -291,3 +291,46 @@ store_matrix!(
         );
     }
 );
+
+// A re-login after `axl host rename`: a bridge that still sends the old host with the new
+// token lands on the renamed agent, and a new project's agent takes the current name.
+store_matrix!(
+    resolve_with_relogin_token_reaches_renamed_agent,
+    |store: Arc<dyn Store>| async move {
+        let clock = TestClock::new(datetime!(2026-11-27 9:00 UTC));
+        let old = common::token(&*store).await;
+        let first =
+            IdentityService::resolve(&*store, &clock, input(old, Some("h/o/a"), SessionId::new()))
+                .await
+                .unwrap();
+        store
+            .rename_host(old, "macbook", datetime!(2026-11-27 9:05 UTC))
+            .await
+            .unwrap();
+        let new = common::token(&*store).await;
+        store
+            .replace_token(old, &format!("test-hash-{new}"))
+            .await
+            .unwrap();
+        // The rename folded the agent into one named `macbook`.
+        let renamed = store.get_agent(first.agent.id).await.unwrap().unwrap();
+        assert_eq!(renamed.host, "macbook");
+        let agents = store.list_agents(100).await.unwrap().len();
+
+        let again =
+            IdentityService::resolve(&*store, &clock, input(new, Some("h/o/a"), SessionId::new()))
+                .await
+                .unwrap();
+        assert_eq!(again.agent.id, renamed.id);
+        assert_eq!(again.agent.host, "macbook");
+        assert_eq!(store.list_agents(100).await.unwrap().len(), agents);
+
+        // A project this machine never used before: its agent takes the current name, not
+        // the old one the bridge still sends.
+        let fresh =
+            IdentityService::resolve(&*store, &clock, input(new, Some("h/o/b"), SessionId::new()))
+                .await
+                .unwrap();
+        assert_eq!(fresh.agent.host, "macbook");
+    }
+);

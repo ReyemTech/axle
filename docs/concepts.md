@@ -120,8 +120,10 @@ leases. Enrollment and login refuse a name another machine's token has used in t
 days, and the **Tokens** page warns when two tokens report the same host. `axl host rename`
 (or **Rename host** on that page) renames a machine: each of its agents is folded into the
 agent with the new host (`merged_into`, as in a project merge), so its history, mail and
-claims move and the old label still resolves to it. The old name stays reserved for that
-machine, until the owner gives it to another machine with `axl host rename <name> --reclaim`:
+claims move and the old label still resolves to it. A bridge that still sends the old name
+(its harness has not restarted) reaches the renamed agents, also after a re-login on that
+machine (`axl login` again), since the server keeps the old name per machine, not per token.
+The old name stays reserved for that machine, until the owner gives it to another machine with `axl host rename <name> --reclaim`:
 the renamed machine's old agents then move to a retired name (their ids still resolve, history
 stays), and the release is recorded.
 

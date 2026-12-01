@@ -87,6 +87,9 @@ halves of identity differently:
   host) → new host` for every token of the machine. Every earlier alias of the machine is
   repointed to the new name, and renaming back removes the alias of that name. `resolve`
   maps the header through it to pick the agent `(project, current host, harness)`.
+  *Erratum (Axle task `048a6ed5`):* the alias is per machine (the token family), not per
+  token: `host_alias` reads the rows of every token of the machine, so a re-login after the
+  rename still finds it.
 
 New sessions send the new name. For a git project that changes nothing. For a local folder,
 the rename's folder alias `(new host, folder)` finds the same project:
