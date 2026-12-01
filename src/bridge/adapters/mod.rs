@@ -122,8 +122,7 @@ pub async fn opencode_wakes(bridge: Bridge, env: Env) {
                     gate.clone(),
                 ));
                 let adapter: Arc<dyn WakeAdapter> = chat.clone();
-                let (bridge, http, active) =
-                    (bridge.clone(), http.clone(), active_rx.clone());
+                let (bridge, http, active) = (bridge.clone(), http.clone(), active_rx.clone());
                 tokio::spawn(async move {
                     tokio::join!(
                         wake_loop(bridge.clone(), adapter, session),
@@ -156,7 +155,7 @@ async fn poll_active_sessions(
         }
         let result = (request)(reqwest::Method::GET, "/api/session/active", None)
             .await
-        .and_then(|reply| opencode::parse_active_sessions(&reply));
+            .and_then(|reply| opencode::parse_active_sessions(&reply));
         let successful = result.is_ok();
         match result {
             Ok(ids) => {
