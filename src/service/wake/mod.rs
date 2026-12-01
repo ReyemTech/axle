@@ -928,7 +928,11 @@ impl WakeService {
                 .cmp(&a.last_heartbeat_at)
                 .then_with(|| a.id.as_uuid().cmp(&b.id.as_uuid()))
         });
-        if let Some((_, session)) = sessions.first() {
+        if let Some((_, session)) = sessions
+            .iter()
+            .find(|(_, session)| session.wake_channel != WakeChannel::None)
+            .or_else(|| sessions.first())
+        {
             self.defer_inbox(session.id, trigger, DEFERRED_BUSY, now)
                 .await?;
         }

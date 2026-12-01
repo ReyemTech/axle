@@ -772,6 +772,48 @@ async fn wake_agent_defers_an_inbox_wake_until_a_busy_session_is_idle() {
 }
 
 #[tokio::test]
+async fn wake_agent_defers_to_the_newest_session_with_a_wake_channel() {
+    let mut env = Env::new().await;
+    let earlier = env.session_of(PROJECT, "shared-agent", "claude-code").await;
+    busy_on(&env, &earlier, WakeChannel::ClaudeSocket).await;
+    env.advance(Duration::seconds(1));
+    let latest = env.session_of(PROJECT, "shared-agent", "claude-code").await;
+    busy_on(&env, &latest, WakeChannel::None).await;
+
+    assert_eq!(
+        env.wake
+            .wake_agent(latest.agent.id, WakeTrigger::HumanReply)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        env.store
+            .pending_wakes(Some(earlier.session.id))
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "queue on the newest session that can eventually receive the wake"
+    );
+    assert!(
+        env.store
+            .pending_wakes(Some(latest.session.id))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    env.advance(Duration::seconds(6));
+    env.idle(&earlier).await;
+    assert_eq!(
+        env.wake.fire_pending(earlier.session.id).await.unwrap(),
+        Some(earlier.session.id)
+    );
+    assert_eq!(env.wakes().len(), 1);
+}
+
+#[tokio::test]
 async fn session_caps_hold() {
     let env = Env::new().await;
     let s = env.session("s").await;
