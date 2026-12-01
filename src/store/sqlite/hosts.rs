@@ -329,6 +329,11 @@ pub(super) async fn rename_agent(
                 AND session_id IN (SELECT id FROM sessions
                                     WHERE agent_id = ?1
                                       AND token_id IN (SELECT value FROM json_each(?3)))",
+            "UPDATE session_handoffs SET agent_id = ?2
+              WHERE agent_id = ?1
+                AND session_id IN (SELECT id FROM sessions
+                                    WHERE agent_id = ?1
+                                      AND token_id IN (SELECT value FROM json_each(?3)))",
             "UPDATE sessions SET agent_id = ?2
               WHERE agent_id = ?1 AND token_id IN (SELECT value FROM json_each(?3))",
         ] {
@@ -429,6 +434,7 @@ pub(super) async fn fold_agent(
           WHERE (id = ?1 OR merged_into = ?1) AND id <> ?2",
         "UPDATE sessions SET agent_id = ?2 WHERE agent_id = ?1",
         "UPDATE delegations SET agent_id = ?2 WHERE agent_id = ?1",
+        "UPDATE session_handoffs SET agent_id = ?2 WHERE agent_id = ?1",
         "UPDATE file_reservations SET agent_id = ?2 WHERE agent_id = ?1",
         "UPDATE tasks SET owner_agent_id = ?2 WHERE owner_agent_id = ?1",
         "UPDATE tasks SET created_by_agent_id = ?2 WHERE created_by_agent_id = ?1",
