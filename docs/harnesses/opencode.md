@@ -155,7 +155,9 @@ gate as `axl status`. An unsupported or missing CLI leaves installation successf
 stay pull only until OpenCode 2.0.0 or newer is available.
 
 `AXL_OPENCODE_BIN` selects the CLI binary and `AXL_OPENCODE_SERVER` selects the API server,
-matching bridge configuration.
+matching bridge configuration. The launcher passes the selected server to both API requests
+and the TUI. A user `--server` option is also used for both; it must match
+`AXL_OPENCODE_SERVER` when that variable is set.
 
 ## On the roadmap
 

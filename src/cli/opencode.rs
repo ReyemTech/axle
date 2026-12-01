@@ -42,9 +42,58 @@ pub fn refusal(args: &[String]) -> Option<String> {
     }
     None
 }
-/// The OpenCode TUI arguments, with Axle's session selector before the user's arguments.
-pub fn tui_args(id: &str, args: &[String]) -> Vec<String> {
+/// Select one server for both API requests and the OpenCode TUI. A user-supplied CLI server
+/// may replace the environment default, but cannot disagree with it.
+pub fn resolve_server(
+    args: &[String],
+    configured: Option<String>,
+) -> Result<(Option<String>, bool), String> {
+    let mut user_server = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        let value = if arg == "--server" {
+            Some(
+                args.next()
+                    .filter(|value| !value.starts_with('-'))
+                    .ok_or_else(|| "--server requires a URL".to_string())?
+                    .clone(),
+            )
+        } else {
+            arg.strip_prefix("--server=").map(str::to_string)
+        };
+        if let Some(value) = value {
+            if value.is_empty() {
+                return Err("--server requires a URL".into());
+            }
+            if user_server.replace(value).is_some() {
+                return Err("--server may be specified only once".into());
+            }
+        }
+    }
+    let configured = configured.filter(|value| !value.is_empty());
+    if let (Some(configured), Some(user_server)) = (&configured, &user_server)
+        && configured != user_server
+    {
+        return Err("--server conflicts with AXL_OPENCODE_SERVER".into());
+    }
+    let user_selected_server = user_server.is_some();
+    Ok((configured.or(user_server), user_selected_server))
+}
+
+/// The OpenCode TUI arguments, with Axle's session selector and selected server first.
+pub fn tui_args(
+    id: &str,
+    server: Option<&str>,
+    user_selected_server: bool,
+    args: &[String],
+) -> Vec<String> {
     let mut result = vec!["--session".to_string(), id.to_string()];
+    if let Some(server) = server.filter(|_| !user_selected_server) {
+        result.extend(["--server".to_string(), server.to_string()]);
+    }
     result.extend(args.iter().cloned());
     result
 }
@@ -115,8 +164,15 @@ pub async fn run(args: Vec<String>, path_env: Option<OsString>) -> ExitCode {
         }
     };
     let directory = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-    let server = std::env::var(OPENCODE_SERVER_ENV).ok();
-    let request = opencode_api::opencode_api_runner(bin.clone(), server);
+    let configured_server = std::env::var(OPENCODE_SERVER_ENV).ok();
+    let (server, user_selected_server) = match resolve_server(&args, configured_server) {
+        Ok(server) => server,
+        Err(why) => {
+            eprintln!("axl opencode: {}", redact(&why));
+            return ExitCode::FAILURE;
+        }
+    };
+    let request = opencode_api::opencode_api_runner(bin.clone(), server.clone());
     if let Err(e) = prepare_session(&request, &id, &directory, IDENTITY_NOTICE).await {
         eprintln!(
             "{}",
@@ -127,7 +183,12 @@ pub async fn run(args: Vec<String>, path_env: Option<OsString>) -> ExitCode {
         return ExitCode::FAILURE;
     }
     match tokio::process::Command::new(&bin)
-        .args(tui_args(&id, &args))
+        .args(tui_args(
+            &id,
+            server.as_deref(),
+            user_selected_server,
+            &args,
+        ))
         .current_dir(directory)
         .status()
         .await

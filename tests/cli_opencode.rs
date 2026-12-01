@@ -5,14 +5,13 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use axle::bridge::opencode_api::{ApiError, OpencodeRequest};
-use axle::cli::opencode::{new_session_id, prepare_session, refusal, tui_args};
+use axle::cli::opencode::{new_session_id, prepare_session, refusal, resolve_server, tui_args};
 
 struct TempDir(PathBuf);
 
 impl TempDir {
     fn new() -> Self {
-        let root = std::env::temp_dir()
-            .join(format!("axl-cli-opencode-{}", uuid::Uuid::now_v7()));
+        let root = std::env::temp_dir().join(format!("axl-cli-opencode-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&root).unwrap();
         Self(root)
     }
@@ -51,6 +50,8 @@ fn session_id_uses_axl_namespace_and_refuses_overrides() {
     assert_eq!(
         tui_args(
             "ses_axl1234",
+            None,
+            false,
             &[
                 "--model".into(),
                 "openai/gpt".into(),
@@ -67,6 +68,28 @@ fn session_id_uses_axl_namespace_and_refuses_overrides() {
             "hello"
         ]
     );
+}
+
+#[test]
+fn selected_server_is_shared_with_the_tui_and_api() {
+    let configured = Some("http://127.0.0.1:4096".to_string());
+    let (server, user_selected) = resolve_server(&[], configured.clone()).unwrap();
+    assert_eq!(server.as_deref(), Some("http://127.0.0.1:4096"));
+    assert!(!user_selected);
+    assert_eq!(
+        tui_args("ses_axl1234", server.as_deref(), user_selected, &[]),
+        ["--session", "ses_axl1234", "--server", "http://127.0.0.1:4096"]
+    );
+
+    let args = ["--server".into(), "http://127.0.0.1:4096".into()];
+    let (server, user_selected) = resolve_server(&args, configured).unwrap();
+    assert_eq!(server.as_deref(), Some("http://127.0.0.1:4096"));
+    assert!(user_selected);
+    assert_eq!(
+        tui_args("ses_axl1234", server.as_deref(), user_selected, &args),
+        ["--session", "ses_axl1234", "--server", "http://127.0.0.1:4096"]
+    );
+    assert!(resolve_server(&args, Some("http://127.0.0.1:4097".into())).is_err());
 }
 
 #[test]
@@ -110,19 +133,25 @@ fn unsupported_opencode_version_does_not_call_api_routes() {
 fn launcher_returns_the_tui_exit_code_after_preparing_the_session() {
     let root = TempDir::new();
     let bin = root.fake_opencode(
-        "case \"$1\" in --version) echo 'OpenCode 2.1.0';; api) echo api >> \"$AXL_TEST_LOG\"; echo '{}';; --session) exit 7;; esac",
+        "case \"$1\" in --version) echo 'OpenCode 2.1.0';; api) echo \"$*\" >> \"$AXL_TEST_LOG\"; echo '{}';; --session) echo \"$*\" >> \"$AXL_TEST_LOG\"; exit 7;; esac",
     );
     let log = root.0.join("api.log");
     let output = Command::new(env!("CARGO_BIN_EXE_axl"))
         .arg("opencode")
         .env_clear()
         .env("AXL_OPENCODE_BIN", bin)
+        .env("AXL_OPENCODE_SERVER", "http://127.0.0.1:4096")
         .env("AXL_TEST_LOG", &log)
         .output()
         .unwrap();
 
     assert_eq!(output.status.code(), Some(7));
-    assert_eq!(std::fs::read_to_string(log).unwrap().lines().count(), 2);
+    let calls = std::fs::read_to_string(log).unwrap();
+    let lines = calls.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 3);
+    assert!(lines[0].starts_with("api --server http://127.0.0.1:4096 "));
+    assert!(lines[2].starts_with("--session ses_axl"));
+    assert!(lines[2].contains("--server http://127.0.0.1:4096"));
 }
 
 #[tokio::test]
