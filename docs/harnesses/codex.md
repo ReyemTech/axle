@@ -71,8 +71,9 @@ app-server that serves the thread:
    the bridge, wakes that may steer have their own lane, so one that is waiting for a turn
    to end never holds up a steer behind it. The lanes outlive the bridge's wake stream: when
    the stream drops, the bridge reconnects after its usual delay while a held wake keeps
-   waiting, so wakes sent after the reconnect are not late. A wake the server sends again
-   while the same one (same task and text) is still queued or held is delivered once.
+   waiting, so wakes sent after the reconnect are not late. If the same wake request (same
+   `id`) arrives again while it is still queued or held, it is delivered once; a new request
+   with the same text is a new wake.
 
 There are two ways to the app-server.
 

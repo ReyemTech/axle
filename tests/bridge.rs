@@ -1200,6 +1200,7 @@ store_matrix!(
             trigger: WakeTrigger::HumanPost,
             text: text.into(),
             steer_ok: true,
+            id: None,
         };
         state
             .bus
@@ -1429,6 +1430,7 @@ store_matrix!(
             trigger,
             text: text.into(),
             steer_ok,
+            id: None,
         };
         // Peer mail waits on the busy turn; then human mail arrives.
         state
@@ -1488,16 +1490,24 @@ impl WakeAdapter for Gated {
     }
 }
 
-/// A fake `/v1/events` whose first stream sends a wake that must wait for idle and then
-/// drops; the second sends that same wake again (a server re-send) and a new one that may
-/// steer, then drops; later streams stay open and silent. `/v1/wake/result` is recorded.
-async fn fake_dropping_events(connections: Arc<Mutex<u32>>, reports: Seen) -> String {
+/// One `WakeRequested` SSE frame for a fake `/v1/events`: `(id, text, steer_ok)`.
+type FakeWake = (&'static str, &'static str, bool);
+
+/// A fake `/v1/events` whose stream number `n` (from 1) sends the wakes in `streams[n - 1]`
+/// and then drops; streams past the list stay open and silent. `/v1/wake/result` reports
+/// are recorded.
+async fn fake_dropping_events(
+    streams: Vec<Vec<FakeWake>>,
+    connections: Arc<Mutex<u32>>,
+    reports: Seen,
+) -> String {
     use axum::extract::Query;
     use axum::http::{HeaderMap, StatusCode};
     use axum::response::IntoResponse;
     use axum::routing::{get, post};
     use futures_util::StreamExt as _;
 
+    let streams = Arc::new(streams);
     let app = axum::Router::new()
         .route(
             "/v1/events",
@@ -1506,24 +1516,25 @@ async fn fake_dropping_events(connections: Arc<Mutex<u32>>, reports: Seen) -> St
                     let n = {
                         let mut c = connections.lock().unwrap();
                         *c += 1;
-                        *c
-                    };
-                    let wake = |text: &str, steer_ok: bool| {
-                        let data = serde_json::json!({
-                            "session": q["session"], "task": null, "trigger": "peer_post",
-                            "text": text, "steer_ok": steer_ok,
-                        });
-                        format!("event: WakeRequested\ndata: {data}\n\n")
+                        *c as usize
                     };
                     let headers = [("content-type", "text/event-stream")];
-                    match n {
-                        1 => (headers, wake("held", false)).into_response(),
-                        2 => (
-                            headers,
-                            format!("{}{}", wake("held", false), wake("fresh", true)),
-                        )
-                            .into_response(),
-                        _ => {
+                    match streams.get(n - 1) {
+                        Some(wakes) => {
+                            let body: String = wakes
+                                .iter()
+                                .map(|(id, text, steer_ok)| {
+                                    let data = serde_json::json!({
+                                        "session": q["session"], "task": null,
+                                        "trigger": "human_post", "text": text,
+                                        "steer_ok": steer_ok, "id": id,
+                                    });
+                                    format!("event: WakeRequested\ndata: {data}\n\n")
+                                })
+                                .collect();
+                            (headers, body).into_response()
+                        }
+                        None => {
                             let silent = futures_util::stream::once(async {
                                 Ok::<_, std::convert::Infallible>(": hello\n\n".to_string())
                             })
@@ -1550,14 +1561,18 @@ async fn fake_dropping_events(connections: Arc<Mutex<u32>>, reports: Seen) -> St
     url
 }
 
-/// The stream drops while a wake is held waiting for idle: the bridge reconnects at once,
-/// a new wake on the next stream is delivered without waiting for the held one, and the
-/// held wake the server sends again is delivered once.
-#[tokio::test]
-async fn held_wake_does_not_delay_reconnect_or_deliver_twice() {
+/// Starts a wake listener on a fake `/v1/events` serving `streams`, with a `Gated` adapter.
+async fn gated_listener(
+    streams: Vec<Vec<FakeWake>>,
+) -> (
+    Arc<Gated>,
+    Arc<Mutex<u32>>,
+    Seen,
+    tokio::task::JoinHandle<()>,
+) {
     let connections = Arc::new(Mutex::new(0));
     let reports: Seen = Arc::default();
-    let server = fake_dropping_events(connections.clone(), reports.clone()).await;
+    let server = fake_dropping_events(streams, connections.clone(), reports.clone()).await;
     let cfg = wake_config(&server, "tok-1");
     let session = cfg.session_id;
     let adapter = Arc::new(Gated {
@@ -1569,6 +1584,19 @@ async fn held_wake_does_not_delay_reconnect_or_deliver_twice() {
         adapter.clone(),
         session,
     ));
+    (adapter, connections, reports, looped)
+}
+
+/// The stream drops while a wake is held waiting for idle: the bridge reconnects at once,
+/// a new wake on the next stream is delivered without waiting for the held one, and the
+/// held wake the server sends again (same id) is delivered once.
+#[tokio::test]
+async fn held_wake_does_not_delay_reconnect_or_deliver_twice() {
+    let (adapter, connections, reports, looped) = gated_listener(vec![
+        vec![("wake-1", "held", false)],
+        vec![("wake-1", "held", false), ("wake-2", "fresh", true)],
+    ])
+    .await;
 
     wait_for("the new wake while the held one waits", || {
         !adapter.done.lock().unwrap().is_empty()
@@ -1591,5 +1619,33 @@ async fn held_wake_does_not_delay_reconnect_or_deliver_twice() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(*adapter.done.lock().unwrap(), ["fresh", "held"]);
     assert_eq!(reports.lock().unwrap().len(), 2);
+    looped.abort();
+}
+
+/// Two wake requests with the same text are two wakes: the second, sent while the first is
+/// still held, is delivered too (successive human posts on one task read the same).
+#[tokio::test]
+async fn distinct_wakes_with_the_same_text_are_both_delivered() {
+    let (adapter, _connections, reports, looped) = gated_listener(vec![vec![
+        ("wake-1", "same text", false),
+        ("wake-2", "same text", false),
+        ("wake-3", "steer text", true),
+        ("wake-4", "steer text", true),
+    ]])
+    .await;
+
+    // Steers are not held: both go out while the idle lane waits.
+    wait_for("both steers", || adapter.done.lock().unwrap().len() == 2).await;
+    assert_eq!(*adapter.done.lock().unwrap(), ["steer text", "steer text"]);
+    adapter.gate.add_permits(100);
+    wait_for("both held wakes", || {
+        adapter.done.lock().unwrap().len() == 4
+    })
+    .await;
+    wait_for("four reports", || reports.lock().unwrap().len() == 4).await;
+    assert_eq!(
+        adapter.done.lock().unwrap()[2..],
+        ["same text".to_string(), "same text".to_string()]
+    );
     looped.abort();
 }

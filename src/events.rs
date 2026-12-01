@@ -54,6 +54,11 @@ pub enum Event {
         /// decides it. Absent from older servers, which is `false`: wait for the turn to end.
         #[serde(default)]
         steer_ok: bool,
+        /// Unique to this wake request (`wake-<uuid>`), so a bridge that sees the same
+        /// request twice delivers it once, while a new request with the same text is a new
+        /// wake. Absent from older servers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
     },
     /// How a wake attempt turned out. A UI hint only; no agent sees it.
     WakeResult {
@@ -196,6 +201,7 @@ mod tests {
                 trigger: WakeTrigger::HumanPost,
                 text: "[axl from human] hello".into(),
                 steer_ok: true,
+                id: Some("wake-1".into()),
             },
             Event::WakeRequested {
                 session: SessionId::new(),
@@ -203,6 +209,7 @@ mod tests {
                 trigger: WakeTrigger::Queue,
                 text: String::new(),
                 steer_ok: false,
+                id: None,
             },
             Event::WakeResult {
                 session: SessionId::new(),
@@ -242,6 +249,7 @@ mod tests {
             trigger: WakeTrigger::PeerPost,
             text: "x".into(),
             steer_ok: false,
+            id: None,
         };
         assert_eq!(wake.name(), "WakeRequested");
         assert_eq!(wake.project_id(), None);

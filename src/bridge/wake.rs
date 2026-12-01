@@ -210,6 +210,10 @@ struct WakeData {
     /// Absent from older servers: never steer.
     #[serde(default)]
     steer_ok: bool,
+    /// The server's id for this wake request; absent from older servers, whose wakes are
+    /// never taken for a re-send.
+    #[serde(default)]
+    id: Option<String>,
 }
 
 /// Listens for wakes until the process ends; a failing (even panicking) round never ends
@@ -321,10 +325,11 @@ async fn wake_round(
     ended
 }
 
-/// The wakes a lane has taken but not yet reported, by what the harness would see. A
-/// server that sends the same wake again (after a reconnect, say) while the first is still
-/// queued or held gets it delivered once: the first one's report settles it.
-type Pending = Arc<std::sync::Mutex<std::collections::HashSet<(Option<TaskId>, String)>>>;
+/// The wakes a lane has taken but not yet reported, by the server's wake id. The same
+/// request sent again (after a reconnect, say) while the first is still queued or held is
+/// delivered once: the first one's report settles it. A new request is a new wake, even
+/// with the same text.
+type Pending = Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
 
 /// A session's wakes are handled off the stream's task, in two lanes, each one at a time
 /// and in order: a controller adapter may hold a wake that may not steer until the turn
@@ -356,11 +361,10 @@ impl Lanes {
     /// queued or in flight. An unreadable payload still goes to a lane, which reports it.
     fn send(&self, data: String) {
         let wake = serde_json::from_str::<WakeData>(&data).ok();
-        if let Some(w) = &wake {
-            let key = (w.task, w.text.clone());
-            if !self.pending.lock().expect("pending lock").insert(key) {
-                return;
-            }
+        if let Some(id) = wake.as_ref().and_then(|w| w.id.clone())
+            && !self.pending.lock().expect("pending lock").insert(id)
+        {
+            return;
         }
         let lane = if wake.is_some_and(|w| w.steer_ok) {
             &self.steer
@@ -396,11 +400,8 @@ fn lane(
                 bridge.problem("a wake failed unexpectedly; continuing");
             }
             // Reported (or given up on): the same wake sent again is a new one.
-            if let Ok(w) = serde_json::from_str::<WakeData>(&data) {
-                pending
-                    .lock()
-                    .expect("pending lock")
-                    .remove(&(w.task, w.text));
+            if let Ok(WakeData { id: Some(id), .. }) = serde_json::from_str::<WakeData>(&data) {
+                pending.lock().expect("pending lock").remove(&id);
             }
         }
     });

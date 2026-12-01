@@ -102,6 +102,11 @@ pub async fn live_projects(store: &dyn Store, ids: &[ProjectId]) -> StoreResult<
     Ok(live)
 }
 
+/// A fresh id for one `WakeRequested` (its `id`), unique per request.
+fn new_wake_id() -> String {
+    format!("wake-{}", uuid::Uuid::now_v7())
+}
+
 /// What `WakeService::route` did with a task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteOutcome {
@@ -1407,6 +1412,7 @@ impl WakeService {
             trigger,
             text,
             steer_ok: steer_ok(trigger, owns_task),
+            id: Some(new_wake_id()),
         })
         .await;
     }
@@ -1442,6 +1448,7 @@ impl WakeService {
             text: deferred_wake_text(&entries),
             // Sent once the session is idle: nothing to steer.
             steer_ok: false,
+            id: Some(new_wake_id()),
         })
         .await;
     }
