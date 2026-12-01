@@ -846,6 +846,14 @@ pub struct ResumeRequest {
     /// The terminal pane the harness runs in (herdr or tmux).
     #[serde(default)]
     pub locator: Option<ResumeLocator>,
+    /// `false` when the hook cannot tell which session it runs for (a Codex thread not bound
+    /// to this bridge): no handoff is consumed. Absent (older hooks) is `true`.
+    #[serde(default = "yes")]
+    pub consume_handoff: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize)]
@@ -1120,6 +1128,7 @@ async fn resume_handoff(
         harness_session: harness_session.as_deref(),
         harness_pid: req.harness_pid,
         locator: locator.as_ref(),
+        consume: req.consume_handoff,
     };
     let Some(h) = state
         .handoff

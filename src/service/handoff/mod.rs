@@ -90,7 +90,7 @@ pub struct Locator {
 }
 
 /// What a SessionStart hook reports about the session that just started.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct StartReport<'a> {
     /// `startup`, `resume`, `clear` or `compact`.
     pub source: Option<&'a str>,
@@ -98,6 +98,21 @@ pub struct StartReport<'a> {
     pub harness_session: Option<&'a str>,
     pub harness_pid: Option<u32>,
     pub locator: Option<&'a Locator>,
+    /// Whether the hook is sure which session it runs for, so a handoff may be consumed
+    /// (a Codex thread not bound to this bridge is not).
+    pub consume: bool,
+}
+
+impl Default for StartReport<'_> {
+    fn default() -> Self {
+        Self {
+            source: None,
+            harness_session: None,
+            harness_pid: None,
+            locator: None,
+            consume: true,
+        }
+    }
 }
 
 pub struct HandoffService {
@@ -358,8 +373,9 @@ impl HandoffService {
                 ..RuntimeReport::empty(session, now)
             })
             .await?;
-        // A compaction is not a fresh session: it continues with the resume block.
-        if report.source == Some("compact") {
+        // A compaction is not a fresh session: it continues with the resume block. A hook
+        // unsure of its session (a Codex thread not bound to this bridge) consumes nothing.
+        if report.source == Some("compact") || !report.consume {
             return Ok(None);
         }
         let own = self

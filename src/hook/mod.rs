@@ -972,6 +972,13 @@ async fn session_start_extra(
             .map(crate::bridge::natives::hash_native),
         harness_pid: pid,
         locator,
+        // Codex threads under one app-server share this pid's session file, which names
+        // whichever bridge wrote it last: only a thread bound to exactly that bridge may
+        // receive its handoff.
+        consume_handoff: harness != Harness::Codex
+            || input.session_id.as_deref().is_some_and(|thread| {
+                crate::bridge::codex_binding::bound_to(home, pid, info.session_id, thread)
+            }),
     };
     let (items, leases, project) = budget(async {
         tokio::join!(
@@ -1238,6 +1245,7 @@ struct StartFacts {
     harness_session: Option<String>,
     harness_pid: u32,
     locator: Option<Value>,
+    consume_handoff: bool,
 }
 
 async fn post_resume(
@@ -1255,6 +1263,7 @@ async fn post_resume(
         "harness_session_id": start.harness_session,
         "harness_pid": start.harness_pid,
         "locator": start.locator,
+        "consume_handoff": start.consume_handoff,
     });
     let Some(res) = post_json(client, info, token, "resume", &body).await? else {
         return Ok(None);

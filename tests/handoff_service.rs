@@ -745,6 +745,7 @@ store_matrix!(same_session_consumes_and_records, |store: Arc<
                 harness_session: Some("0123456789abcdef"),
                 harness_pid: Some(4242),
                 locator: None,
+                consume: true,
             },
         )
         .await
@@ -1453,3 +1454,44 @@ store_matrix!(retarget_keeps_a_settled_continue, |store: Arc<
         .collect();
     assert!(again.is_empty(), "{again:?}");
 });
+
+store_matrix!(
+    session_start_without_consent_consumes_nothing,
+    |store: Arc<dyn Store>| async move {
+        // A hook that cannot tell which session it runs for (a Codex thread not bound to this
+        // bridge) says so; the handoff stays for the session it belongs to.
+        let env = Env::new(store);
+        let a = env.session().await;
+        let h = env.saved(&a).await;
+        assert!(
+            env.state
+                .handoff
+                .on_session_start(
+                    &a,
+                    &StartReport {
+                        source: Some("resume"),
+                        consume: false,
+                        ..StartReport::default()
+                    }
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(env.get(&h).await.state, HandoffState::Saved);
+        assert!(
+            env.state
+                .handoff
+                .on_session_start(
+                    &a,
+                    &StartReport {
+                        source: Some("clear"),
+                        ..StartReport::default()
+                    }
+                )
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+);

@@ -3112,3 +3112,87 @@ store_matrix!(locator_from_tmux_env, |store: Arc<dyn Store>| async move {
     assert_eq!(rt.driver, Some(axle::domain::PaneDriver::Tmux));
     assert_eq!(rt.pane_id.as_deref(), Some("%9"));
 });
+
+/// A stand-in server that records each `POST /v1/resume` body and answers with no tasks.
+async fn resume_server() -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
+    use axum::routing::{get, post};
+    let bodies: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+    let log = bodies.clone();
+    let app = axum::Router::new()
+        .route("/v1/inbox/summary", get(|| async { axum::Json(json!([])) }))
+        .route(
+            "/v1/resume",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let log = log.clone();
+                async move {
+                    log.lock().unwrap().push(body);
+                    axum::Json(json!({"tasks": [], "total": 0}))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    (server, bodies)
+}
+
+#[tokio::test]
+async fn codex_session_start_consumes_a_handoff_only_for_its_bound_thread() {
+    let (server, bodies) = resume_server().await;
+    let home = TempDir::new();
+    let session = SessionId::new();
+    write_session_for(&home.0, session, &server, "p", "codex");
+    let resume = CODEX_SESSION_START.replace("\"startup\"", "\"resume\"");
+    // The shared daemon's session file names some thread's bridge: without a binding of
+    // this thread to that bridge, the server must not hand it that session's handoff.
+    let o = tokio::task::spawn_blocking({
+        let (h, r) = (home.0.clone(), resume.clone());
+        move || {
+            hook_envs(
+                &h,
+                &["session-start", "--harness", "codex"],
+                &r,
+                Some("tok"),
+                SLOW_OK,
+            )
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(o.code, 0, "{o:?}");
+    let sent = bodies.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["consume_handoff"], false, "{}", sent[0]);
+    // Bound to exactly this bridge: it may.
+    axle::bridge::codex_binding::mark_bridge(&home.0, std::process::id(), session).unwrap();
+    axle::bridge::codex_binding::bind(
+        &home.0,
+        std::process::id(),
+        session,
+        "thr_123",
+        axle::bridge::session_file::CodexVia::Proxy {},
+        None,
+    );
+    let o = tokio::task::spawn_blocking({
+        let h = home.0.clone();
+        move || {
+            hook_envs(
+                &h,
+                &["session-start", "--harness", "codex"],
+                &resume,
+                Some("tok"),
+                SLOW_OK,
+            )
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(o.code, 0, "{o:?}");
+    let sent = bodies.lock().unwrap().clone();
+    assert_eq!(
+        sent.last().unwrap()["consume_handoff"],
+        true,
+        "{}",
+        sent.last().unwrap()
+    );
+}
