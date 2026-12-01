@@ -1,0 +1,31 @@
+{
+  "id": "cli:pane:get",
+  "result": {
+    "pane": {
+      "agent": "claude",
+      "agent_session": {
+        "agent": "claude",
+        "kind": "id",
+        "source": "herdr:claude",
+        "value": "11111111-2222-4333-8444-555555555555"
+      },
+      "agent_status": "idle",
+      "cwd": "/work/axle",
+      "focused": true,
+      "foreground_cwd": "/work/axle",
+      "pane_id": "w1:p1",
+      "revision": 7,
+      "scroll": {
+        "max_offset_from_bottom": 0,
+        "offset_from_bottom": 0,
+        "viewport_rows": 40
+      },
+      "tab_id": "w1:t1",
+      "terminal_id": "term_0000000000000",
+      "terminal_title": "\u2733 Claude Code",
+      "terminal_title_stripped": "Claude Code",
+      "workspace_id": "w1"
+    },
+    "type": "pane_info"
+  }
+}
