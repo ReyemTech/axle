@@ -819,7 +819,11 @@ pub trait Store: Send + Sync {
     /// Deferred wakes of `session` (every session's with `None`), oldest first, then by task.
     async fn pending_wakes(&self, session: Option<SessionId>) -> StoreResult<Vec<PendingWake>>;
     /// Deletes the deferred wake of `session` about `task`; `false` when there was none.
-    async fn drop_pending_wake(&self, session: SessionId, task: TaskId) -> StoreResult<bool>;
+    async fn drop_pending_wake(
+        &self,
+        session: SessionId,
+        task: Option<TaskId>,
+    ) -> StoreResult<bool>;
 
     /// The extra participating projects listed for `id` (not its home project).
     async fn task_projects(&self, id: TaskId) -> StoreResult<Vec<ProjectId>>;

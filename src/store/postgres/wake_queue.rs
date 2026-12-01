@@ -247,12 +247,13 @@ impl PostgresStore {
     pub(super) async fn defer_wake(&self, w: &PendingWake) -> StoreResult<bool> {
         let mut tx = begin(&self.db).await?;
         let from = w.from.map(|a| a.as_uuid());
+        let task = w.task.map(|t| t.as_uuid());
         let inserted = sqlx::query(
             "INSERT INTO pending_wakes (session_id, task_id, trigger, from_agent_id, at)
-             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (session_id, task_id) DO NOTHING",
+             VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
         )
         .bind(w.session.as_uuid())
-        .bind(w.task.as_uuid())
+        .bind(task)
         .bind(w.trigger.as_str())
         .bind(from)
         .bind(w.at)
@@ -263,13 +264,13 @@ impl PostgresStore {
         if !inserted {
             sqlx::query(
                 "UPDATE pending_wakes SET trigger = $1, from_agent_id = $2, at = $3
-                  WHERE session_id = $4 AND task_id = $5",
+                  WHERE session_id = $4 AND task_id IS NOT DISTINCT FROM $5",
             )
             .bind(w.trigger.as_str())
             .bind(from)
             .bind(w.at)
             .bind(w.session.as_uuid())
-            .bind(w.task.as_uuid())
+            .bind(task)
             .execute(&mut *tx)
             .await?;
         }
@@ -293,7 +294,7 @@ impl PostgresStore {
         .map(|row| {
             Ok(PendingWake {
                 session: row.try_get::<Uuid, _>("session_id")?.into(),
-                task: row.try_get::<Uuid, _>("task_id")?.into(),
+                task: row.try_get::<Option<Uuid>, _>("task_id")?.map(Into::into),
                 trigger: parse_text(row.try_get("trigger")?)?,
                 from: row
                     .try_get::<Option<Uuid>, _>("from_agent_id")?
@@ -307,14 +308,16 @@ impl PostgresStore {
     pub(super) async fn drop_pending_wake(
         &self,
         session: SessionId,
-        task: TaskId,
+        task: Option<TaskId>,
     ) -> StoreResult<bool> {
         let mut tx = self.db.write().await?;
-        let done = sqlx::query("DELETE FROM pending_wakes WHERE session_id = $1 AND task_id = $2")
-            .bind(session.as_uuid())
-            .bind(task.as_uuid())
-            .execute(&mut *tx)
-            .await?;
+        let done = sqlx::query(
+            "DELETE FROM pending_wakes WHERE session_id = $1 AND task_id IS NOT DISTINCT FROM $2",
+        )
+        .bind(session.as_uuid())
+        .bind(task.map(|t| t.as_uuid()))
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(done.rows_affected() == 1)
     }

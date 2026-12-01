@@ -28,7 +28,8 @@ pub struct Reservation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingWake {
     pub session: SessionId,
-    pub task: TaskId,
+    /// `None` is a taskless wake for the agent inbox.
+    pub task: Option<TaskId>,
     /// The newest trigger for this task.
     pub trigger: WakeTrigger,
     /// The peer whose post caused a `PeerPost` wake.

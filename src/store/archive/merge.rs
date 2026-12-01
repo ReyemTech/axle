@@ -332,6 +332,16 @@ pub const COLLISIONS: &[(&str, &[&str], &str)] = &[
         &["project_id"],
         "the newer row wins",
     ),
+    (
+        "pending_wakes",
+        &["session_id", "task_id"],
+        "the target's pending wake is kept",
+    ),
+    (
+        "pending_wakes",
+        &["session_id"],
+        "the target's taskless inbox wake is kept",
+    ),
     ("project_delivery", &["project_id"], "the newer row wins"),
     (
         "delivery_signals",
@@ -846,6 +856,14 @@ impl Merger {
                         );
                         Step::Skip
                     }
+                }
+            }
+            "pending_wakes" => {
+                let by: &[(&str, Col)] = &[("session_id", Col::Uuid), ("task_id", Col::Uuid)];
+                if db.find(table, by, by, row, true, "").await?.is_some() {
+                    Step::Skip
+                } else {
+                    Step::Insert
                 }
             }
             "task_prs" => self.task_pr(db, row).await?,
