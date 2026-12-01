@@ -180,7 +180,7 @@ async fn watch_chat(
     chat: Arc<OpencodeSession>,
     session: SessionId,
     http: reqwest::Client,
-    mut active: watch::Receiver<Option<opencode::ActivePoll>>,
+    active: watch::Receiver<Option<opencode::ActivePoll>>,
 ) {
     let Some(native) = chat.native_session_id() else {
         bridge.set_wake_channel(session, WakeChannel::None);
