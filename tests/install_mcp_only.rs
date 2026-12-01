@@ -596,6 +596,41 @@ fn goose_hands_back_unparseable_extensions_forms() {
 }
 
 #[test]
+fn goose_inserts_extension_before_a_trailing_document_marker() {
+    for (original, marker, before_marker) in [
+        ("A: 1\n...\n", "...", true),
+        ("---\nA: 1\n", "---", false),
+    ] {
+        let home = Temp::new();
+        home.write(".config/goose/config.yaml", original);
+        let mut manifest = Manifest::default();
+
+        install(goose_kind(), home.path(), &mut manifest).unwrap();
+
+        let config = home.read(".config/goose/config.yaml");
+        let marker_at = config.find(marker).unwrap();
+        let block_at = config.find(START).unwrap();
+        assert_eq!(block_at < marker_at, before_marker, "{config}");
+        assert_eq!(config.matches("extensions:").count(), 1, "{config}");
+
+        uninstall(goose_kind(), home.path(), &manifest);
+        assert_eq!(home.read(".config/goose/config.yaml"), original);
+    }
+}
+
+#[test]
+fn goose_hands_back_multiple_yaml_documents() {
+    let original = "---\nA: 1\n---\nB: 2\n";
+    let home = Temp::new();
+    home.write(".config/goose/config.yaml", original);
+
+    let error = install(goose_kind(), home.path(), &mut Manifest::default()).unwrap_err();
+
+    assert!(matches!(error, EditError::NeedsManual { .. }));
+    assert_eq!(home.read(".config/goose/config.yaml"), original);
+}
+
+#[test]
 fn goose_keeps_extensions_when_a_comment_precedes_a_sibling() {
     let original = "A: 1\n";
     let home = Temp::new();
