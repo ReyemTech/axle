@@ -4,6 +4,7 @@
 
 use time::{Duration, OffsetDateTime, Time, UtcOffset};
 
+use crate::settings::QuietHours;
 use crate::ui::usage::usd;
 
 /// How often the autonomy pass runs.
@@ -215,6 +216,22 @@ impl Hold {
     }
 }
 
+/// The end of the quiet range `local` falls in, as a time of day; `None` outside quiet
+/// hours. When ranges chain (one ends where the next starts), the end of the last.
+pub fn quiet_until(hours: &QuietHours, local: Time) -> Option<Time> {
+    let mut minute = u16::from(local.hour()) * 60 + u16::from(local.minute());
+    let mut end = None;
+    // At most one step per range, so chained ranges cannot loop.
+    for _ in 0..hours.ranges.len() {
+        let Some(r) = hours.ranges.iter().find(|r| r.contains(minute)) else {
+            break;
+        };
+        end = Some(r.end);
+        minute = r.end;
+    }
+    end.and_then(|m| Time::from_hms((m / 60) as u8, (m % 60) as u8, 0).ok())
+}
+
 /// The UTC instant of today's local midnight, for `local_now` (`Clock::local_now`).
 /// `offset_at` is the server's local offset at an instant (`Clock::local_offset`), so a
 /// day on which daylight saving changes starts at its real midnight, not at `local_now`'s
@@ -396,6 +413,33 @@ mod tests {
         for (hold, text) in cases {
             assert_eq!(hold.text(), text, "{hold:?}");
         }
+    }
+
+    #[test]
+    fn quiet_until_ends_the_current_range() {
+        use crate::settings::QuietRange;
+        let hours = QuietHours {
+            ranges: vec![
+                QuietRange {
+                    start: 22 * 60,
+                    end: 7 * 60,
+                },
+                QuietRange {
+                    start: 12 * 60,
+                    end: 13 * 60,
+                },
+                QuietRange {
+                    start: 13 * 60,
+                    end: 13 * 60 + 30,
+                },
+            ],
+            human_mail_only: true,
+        };
+        assert_eq!(quiet_until(&hours, time!(23:00)), Some(time!(7:00)));
+        assert_eq!(quiet_until(&hours, time!(3:15)), Some(time!(7:00)));
+        assert_eq!(quiet_until(&hours, time!(12:10)), Some(time!(13:30)));
+        assert_eq!(quiet_until(&hours, time!(7:00)), None);
+        assert_eq!(quiet_until(&QuietHours::default(), time!(3:00)), None);
     }
 
     #[test]
