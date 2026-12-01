@@ -724,6 +724,133 @@ async fn wake_agent_steers_the_most_recent_busy_codex_session() {
 }
 
 #[tokio::test]
+async fn wake_agent_later_steer_clears_covered_taskless_pending_wake() {
+    let env = Env::new().await;
+    let session = env.session_of(PROJECT, "shared-agent", "codex").await;
+    env.store
+        .report_turn(
+            session.session.id,
+            Some(TurnState::Idle),
+            Some(WakeChannel::CodexAppServer),
+            env.now() - Duration::seconds(10),
+        )
+        .await
+        .unwrap();
+    env.store
+        .touch_heartbeat(session.session.id, env.now())
+        .await
+        .unwrap();
+    assert!(env
+        .wake
+        .wake_agent(session.agent.id, WakeTrigger::HumanReply)
+        .await
+        .unwrap()
+        .is_some());
+
+    // The just-sent wake puts the session over its one-per-minute cap, so this reply is
+    // deferred while the session is busy.
+    busy_on(&env, &session, WakeChannel::CodexAppServer).await;
+    assert_eq!(
+        env.wake
+            .wake_agent(session.agent.id, WakeTrigger::HumanReply)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        env.store
+            .pending_wakes(Some(session.session.id))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    env.advance(Duration::seconds(61));
+    assert_eq!(
+        env.wake
+            .wake_agent(session.agent.id, WakeTrigger::HumanReply)
+            .await
+            .unwrap(),
+        Some(session.session.id)
+    );
+    assert!(env
+        .store
+        .pending_wakes(Some(session.session.id))
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn wake_agent_idle_delivery_clears_covered_taskless_pending_wake() {
+    let env = Env::new().await;
+    let session = env.session_of(PROJECT, "shared-agent", "codex").await;
+    env.store
+        .report_turn(
+            session.session.id,
+            Some(TurnState::Idle),
+            Some(WakeChannel::CodexAppServer),
+            env.now() - Duration::seconds(10),
+        )
+        .await
+        .unwrap();
+    env.store
+        .touch_heartbeat(session.session.id, env.now())
+        .await
+        .unwrap();
+    assert!(env
+        .wake
+        .wake_agent(session.agent.id, WakeTrigger::HumanReply)
+        .await
+        .unwrap()
+        .is_some());
+    busy_on(&env, &session, WakeChannel::CodexAppServer).await;
+    assert!(env
+        .wake
+        .wake_agent(session.agent.id, WakeTrigger::HumanReply)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        env.store
+            .pending_wakes(Some(session.session.id))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    env.advance(Duration::seconds(61));
+    env.store
+        .report_turn(
+            session.session.id,
+            Some(TurnState::Idle),
+            Some(WakeChannel::CodexAppServer),
+            env.now() - Duration::seconds(10),
+        )
+        .await
+        .unwrap();
+    env.store
+        .touch_heartbeat(session.session.id, env.now())
+        .await
+        .unwrap();
+    assert_eq!(
+        env.wake
+            .wake_agent(session.agent.id, WakeTrigger::HumanReply)
+            .await
+            .unwrap(),
+        Some(session.session.id)
+    );
+    assert!(env
+        .store
+        .pending_wakes(Some(session.session.id))
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
 async fn wake_agent_defers_an_inbox_wake_until_a_busy_session_is_idle() {
     let mut env = Env::new().await;
     let recipient = env.session("recipient").await;

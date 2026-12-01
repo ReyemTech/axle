@@ -890,6 +890,7 @@ impl WakeService {
                 at: now,
             })
             .await?;
+            self.store.drop_pending_wake(session.id, None).await?;
             self.request_wake(session.id, None, trigger, false).await;
             return Ok(Some(session.id));
         }
@@ -979,6 +980,7 @@ impl WakeService {
             at: now,
         })
         .await?;
+        self.store.drop_pending_wake(session, None).await?;
         self.request_wake(session, None, trigger, false).await;
         Ok(Some(session))
     }
