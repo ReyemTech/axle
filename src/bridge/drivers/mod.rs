@@ -31,6 +31,8 @@ pub enum Verify {
     Mismatch,
     /// The agent is waiting on a permission prompt or question: never touched.
     Blocked,
+    /// The pane holds the session but its agent is not idle (a turn started).
+    Busy,
     /// The driver could not tell (missing binary, unreadable answer).
     Unavailable(String),
 }
@@ -77,6 +79,8 @@ pub trait Driver: Send + Sync {
     async fn usable(&self) -> bool;
     /// Whether the pane still holds the harness session whose id hashes to `expect`.
     async fn verify(&self, expect: Option<&str>) -> Verify;
+    /// [`Self::verify`], and the agent is idle right now: the last check before typing.
+    async fn verify_idle(&self, expect: Option<&str>) -> Verify;
     /// Waits up to `limit` for the pane's agent to be idle; whether it is.
     async fn wait_idle(&self, limit: Duration) -> bool;
     /// Types `/clear` into the pane.
@@ -180,6 +184,11 @@ pub async fn run_reset(
             d.kind(),
             d.pane()
         ))),
+        Verify::Busy => Some(ResetOutcome::Refused(format!(
+            "the {} pane {} is not idle any more (a turn started)",
+            d.kind(),
+            d.pane()
+        ))),
         Verify::Unavailable(why) => Some(ResetOutcome::Refused(why)),
     };
     if let Some(no) = checked(d.verify(expect).await) {
@@ -193,8 +202,9 @@ pub async fn run_reset(
             idle_wait.as_secs()
         ));
     }
-    // Again: the pane may have changed hands while it was busy.
-    if let Some(no) = checked(d.verify(expect).await) {
+    // Again, and idle now: the pane may have changed hands, or a turn may have started,
+    // since the wait.
+    if let Some(no) = checked(d.verify_idle(expect).await) {
         return no;
     }
     // Last: the handoff may have been cancelled meanwhile.

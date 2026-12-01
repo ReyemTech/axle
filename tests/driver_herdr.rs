@@ -18,8 +18,11 @@ const FAKE_HERDR: &str = r#"#!/bin/sh
 d=$(dirname "$0")
 echo "$* | socket=$HERDR_SOCKET_PATH" >> "$d/argv.log"
 case "$1 $2" in
-  "pane get") cat "$d/pane.json"; exit 0 ;;
-  "agent wait") exit "$(cat "$d/wait.rc" 2>/dev/null || echo 0)" ;;
+  "pane get")
+    # After the idle wait, a later answer may differ (`pane.after.json`).
+    if [ -f "$d/waited" ] && [ -f "$d/pane.after.json" ]; then cat "$d/pane.after.json"; else cat "$d/pane.json"; fi
+    exit 0 ;;
+  "agent wait") touch "$d/waited"; exit "$(cat "$d/wait.rc" 2>/dev/null || echo 0)" ;;
   "agent prompt")
     if [ -f "$d/prompt.rc" ]; then echo "herdr: prompt failed" >&2; exit "$(cat "$d/prompt.rc")"; fi
     echo '{"id":"cli:agent:prompt","result":{"type":"agent_prompted"}}'; exit 0 ;;
@@ -282,4 +285,19 @@ async fn stalled_command_times_out() {
         "{:?}",
         started.elapsed()
     );
+}
+
+#[tokio::test]
+async fn busy_again_after_the_wait_types_nothing() {
+    // A turn started between the idle wait and the last check: the pane still holds the
+    // session but is working, so nothing is typed.
+    let dir = Dir::new();
+    let h = herdr(&dir, "working");
+    std::fs::write(dir.0.join("pane.after.json"), fixture("working")).unwrap();
+    let out = run_reset(&h, Some(&hash_native(CLAUDE_SESSION)), WAIT, &Yes).await;
+    match out {
+        ResetOutcome::Refused(d) => assert!(d.contains("not idle"), "{d}"),
+        other => panic!("expected Refused, got {other:?}"),
+    }
+    assert!(!typed(&dir), "{:?}", argv(&dir));
 }

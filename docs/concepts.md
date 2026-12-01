@@ -437,7 +437,8 @@ types "continue". The flow, one record per handoff, visible in the UI:
    - **In a herdr pane** (`handoff.driver = herdr`, the default), the session's bridge clears
      it in place: it checks that the pane still holds this exact Claude session (`herdr pane
      get`, the session id compared hashed) and is not waiting on a prompt, waits for the pane
-     to be idle, checks again, then runs `herdr agent prompt <pane> /clear`. The SessionStart
+     to be idle, checks again (the agent must be idle right then), then runs `herdr agent prompt
+     <pane> /clear`. The SessionStart
      of the clear confirms it.
    - **In a tmux pane**, only with `handoff.driver = tmux` (opt-in, unverified): the pane's
      process must be the harness or one of its ancestors and the hooks must report the turn

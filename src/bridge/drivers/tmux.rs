@@ -23,6 +23,18 @@ pub struct Tmux {
 }
 
 impl Tmux {
+    /// Whether the hooks' turn file says idle, settled for `IDLE_SETTLE`.
+    fn idle_now(&self) -> bool {
+        let Some(file) = &self.turn_file else {
+            return false;
+        };
+        matches!(
+            read_turn_at(file),
+            Some((TurnState::Idle, Some(at)))
+                if time::OffsetDateTime::now_utc() - at >= crate::service::wake::IDLE_SETTLE
+        )
+    }
+
     /// The pane's process id, as tmux reports it.
     async fn pane_pid(&self) -> Result<u32, String> {
         let (code, out, err) = super::run(
@@ -95,17 +107,23 @@ impl Driver for Tmux {
         }
     }
 
+    /// The pane check, and the hooks' turn file says idle (settled) right now.
+    async fn verify_idle(&self, expect: Option<&str>) -> Verify {
+        match self.verify(expect).await {
+            Verify::Ok if self.idle_now() => Verify::Ok,
+            Verify::Ok => Verify::Busy,
+            other => other,
+        }
+    }
+
     /// The hooks' turn file says idle, and has for `IDLE_SETTLE`.
     async fn wait_idle(&self, limit: Duration) -> bool {
-        let Some(file) = &self.turn_file else {
+        if self.turn_file.is_none() {
             return false;
-        };
-        let settle = crate::service::wake::IDLE_SETTLE;
+        }
         let until = std::time::Instant::now() + limit;
         loop {
-            if let Some((TurnState::Idle, Some(at))) = read_turn_at(file)
-                && time::OffsetDateTime::now_utc() - at >= settle
-            {
+            if self.idle_now() {
                 return true;
             }
             if std::time::Instant::now() >= until {

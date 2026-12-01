@@ -21,6 +21,36 @@ pub struct Herdr {
 }
 
 impl Herdr {
+    /// `pane get`: the session must be `expect`'s and the agent not blocked (and, with
+    /// `idle`, idle).
+    async fn check(&self, expect: Option<&str>, idle: bool) -> Verify {
+        let (code, out, err) = match self.herdr(&["pane", "get", &self.pane]).await {
+            Ok(r) => r,
+            Err(e) => return Verify::Unavailable(e),
+        };
+        if code != 0 {
+            return Verify::Unavailable(format!("herdr pane get failed ({code}): {err}"));
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&out) else {
+            return Verify::Unavailable("herdr pane get answered something unreadable".into());
+        };
+        let pane = &v["result"]["pane"];
+        if pane["agent_status"].as_str() == Some("blocked") {
+            return Verify::Blocked;
+        }
+        let held = pane["agent_session"]["value"].as_str().map(hash_native);
+        match (held, expect) {
+            (Some(held), Some(expect)) if held == expect => {
+                if idle && pane["agent_status"].as_str() != Some("idle") {
+                    Verify::Busy
+                } else {
+                    Verify::Ok
+                }
+            }
+            _ => Verify::Mismatch,
+        }
+    }
+
     async fn herdr(&self, args: &[&str]) -> Result<(i32, String, String), String> {
         self.herdr_within(args, self.limit).await
     }
@@ -55,25 +85,11 @@ impl Driver for Herdr {
     }
 
     async fn verify(&self, expect: Option<&str>) -> Verify {
-        let (code, out, err) = match self.herdr(&["pane", "get", &self.pane]).await {
-            Ok(r) => r,
-            Err(e) => return Verify::Unavailable(e),
-        };
-        if code != 0 {
-            return Verify::Unavailable(format!("herdr pane get failed ({code}): {err}"));
-        }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&out) else {
-            return Verify::Unavailable("herdr pane get answered something unreadable".into());
-        };
-        let pane = &v["result"]["pane"];
-        if pane["agent_status"].as_str() == Some("blocked") {
-            return Verify::Blocked;
-        }
-        let held = pane["agent_session"]["value"].as_str().map(hash_native);
-        match (held, expect) {
-            (Some(held), Some(expect)) if held == expect => Verify::Ok,
-            _ => Verify::Mismatch,
-        }
+        self.check(expect, false).await
+    }
+
+    async fn verify_idle(&self, expect: Option<&str>) -> Verify {
+        self.check(expect, true).await
     }
 
     async fn wait_idle(&self, limit: Duration) -> bool {

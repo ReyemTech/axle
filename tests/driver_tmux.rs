@@ -128,3 +128,24 @@ async fn tmux_busy_turn_waits() {
     assert!(matches!(out, ResetOutcome::Refused(_)), "{out:?}");
     assert!(argv(&dir).iter().all(|l| !l.starts_with("send-keys")));
 }
+
+#[tokio::test]
+async fn tmux_busy_after_the_wait_types_nothing() {
+    // The turn file says busy by the last check, though it was idle for the wait: the fake
+    // tmux rewrites it on its second `display-message`.
+    let dir = Dir::new();
+    let t = tmux(&dir, std::os::unix::process::parent_id(), TurnState::Idle);
+    let busy_after = format!(
+        "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/argv.log\"\ncase \"$1\" in\n  display-message)\n    n=$(grep -c display-message \"$d/argv.log\")\n    if [ \"$n\" -ge 2 ]; then printf 'busy %s\\n' \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" > \"{}\"; fi\n    cat \"$d/pane_pid\"; exit 0 ;;\n  send-keys) exit 0 ;;\nesac\nexit 2\n",
+        t.turn_file.as_ref().unwrap().display()
+    );
+    let bin = common::fake_bin::fake_bin(&dir.0, "tmux", &busy_after);
+    let t = Tmux { bin, ..t };
+    let out = run_reset(&t, None, WAIT, &Yes).await;
+    assert!(matches!(out, ResetOutcome::Refused(_)), "{out:?}");
+    assert!(
+        argv(&dir).iter().all(|l| !l.starts_with("send-keys")),
+        "{:?}",
+        argv(&dir)
+    );
+}
