@@ -1,0 +1,1154 @@
+//! `HandoffService` (docs/superpowers/specs/2026-12-01-session-handoff-design.md): requests
+//! and their refusals, the compose wake, cancel, save and read, the Stop-hook compose, the
+//! reset by the human at a safe point, SessionStart consumption with re-keying, PreCompact,
+//! expiry and the continue prompt.
+
+#[macro_use]
+mod common;
+
+use std::sync::Arc;
+
+use axle::clock::{Clock, TestClock};
+use axle::config::ServerConfig;
+use axle::domain::{
+    Eligibility, HandoffBy, HandoffState, HandoffTrigger, PaneDriver, ProjectId, ResetMode,
+    SessionId, Task, TaskEventKind, TurnState, WakeChannel, WakeKind, WakeOutcome, WakeTrigger,
+};
+use axle::events::Event;
+use axle::http::AppState;
+use axle::service::handoff::rules::{self, Mode};
+use axle::service::handoff::{Locator, RequestError, SaveError, StartReport, text};
+use axle::service::identity::{IdentityInput, IdentityService, Resolved};
+use axle::service::tasks::{Caller, ClaimOutcome, NewTask};
+use axle::store::{AttemptQuery, DelegationDispatch, Handoff, HandoffChange, RuntimeReport, Store};
+use time::macros::datetime;
+use time::{Duration, OffsetDateTime};
+use tokio::sync::broadcast::Receiver;
+
+const T0: OffsetDateTime = datetime!(2026-12-01 9:00 UTC);
+const PROJECT: &str = "github.com/reyemtech/axle";
+
+struct Env {
+    state: AppState,
+    clock: Arc<TestClock>,
+    events: Receiver<Event>,
+}
+
+impl Env {
+    fn new(store: Arc<dyn Store>) -> Self {
+        let clock = Arc::new(TestClock::new(T0));
+        let config = ServerConfig::from_lookup(|k| match k {
+            "DATABASE_URL" => Some("sqlite::memory:".into()),
+            "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
+            _ => None,
+        })
+        .unwrap();
+        let state = AppState::new(store, clock.clone(), config);
+        let events = state.bus.subscribe();
+        Self {
+            state,
+            clock,
+            events,
+        }
+    }
+
+    fn store(&self) -> &dyn Store {
+        &*self.state.store
+    }
+
+    fn now(&self) -> OffsetDateTime {
+        self.clock.now()
+    }
+
+    fn advance(&self, d: Duration) {
+        self.clock.advance(d);
+    }
+
+    async fn session_as(&self, host: &str, harness: &str) -> Resolved {
+        let (token, _) = self.state.auth.create("test").await.unwrap();
+        IdentityService::resolve(
+            self.store(),
+            &*self.clock,
+            IdentityInput {
+                project_key: Some(PROJECT.into()),
+                folder: None,
+                host: host.into(),
+                harness: harness.into(),
+                session: SessionId::new(),
+                token,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn session(&self) -> Resolved {
+        self.session_as("mac", "claude-code").await
+    }
+
+    /// Reports `s` idle with a Claude socket, then lets it settle.
+    async fn idle(&self, s: &Resolved) {
+        self.state
+            .wake
+            .on_turn_report(
+                s.session.id,
+                Some(TurnState::Idle),
+                Some(WakeChannel::ClaudeSocket),
+                None,
+            )
+            .await
+            .unwrap();
+        self.advance(Duration::seconds(10));
+        self.beat(s).await;
+    }
+
+    async fn busy(&self, s: &Resolved) {
+        self.state
+            .wake
+            .on_turn_report(
+                s.session.id,
+                Some(TurnState::Busy),
+                Some(WakeChannel::ClaudeSocket),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn beat(&self, s: &Resolved) {
+        self.store()
+            .touch_heartbeat(s.session.id, self.now())
+            .await
+            .unwrap();
+    }
+
+    async fn claimed(&self, by: &Resolved) -> Task {
+        let t = self
+            .state
+            .tasks
+            .create(
+                Caller::Agent(by),
+                NewTask {
+                    project_id: project_of(by),
+                    title: "hand off".into(),
+                    eligibility: Eligibility::default(),
+                    requires_plan: Some(false),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        match self.state.tasks.claim(by, t.id).await.unwrap() {
+            ClaimOutcome::Claimed(t) => t,
+            other => panic!("expected Claimed, got {other:?}"),
+        }
+    }
+
+    async fn human(&self, s: &Resolved) -> Result<Handoff, RequestError> {
+        self.state
+            .handoff
+            .request(s.session.id, HandoffTrigger::Human, HandoffBy::Human, None)
+            .await
+            .unwrap()
+    }
+
+    async fn get(&self, h: &Handoff) -> Handoff {
+        self.store().get_handoff(h.id).await.unwrap().unwrap()
+    }
+
+    /// The wake prompts published since the last call: `(session, trigger, text)`.
+    fn wakes(&mut self) -> Vec<(SessionId, WakeTrigger, String)> {
+        let mut out = Vec::new();
+        while let Ok(e) = self.events.try_recv() {
+            if let Event::WakeRequested {
+                session,
+                trigger,
+                text,
+                ..
+            } = e
+            {
+                out.push((session, trigger, text));
+            }
+        }
+        out
+    }
+
+    /// The handoff states published since the last call.
+    fn changes(&mut self) -> Vec<HandoffState> {
+        let mut out = Vec::new();
+        while let Ok(e) = self.events.try_recv() {
+            if let Event::HandoffChanged { state, .. } = e {
+                out.push(state);
+            }
+        }
+        out
+    }
+
+    async fn sent(&self, s: &Resolved, trigger: WakeTrigger) -> u32 {
+        self.store()
+            .count_wake_attempts(&AttemptQuery {
+                kind: WakeKind::Wake,
+                outcome: WakeOutcome::Sent,
+                session: Some(s.session.id),
+                task: None,
+                from_agent: None,
+                triggers: Some(vec![trigger]),
+                since: T0 - Duration::days(1),
+                per_prompt: false,
+            })
+            .await
+            .unwrap()
+    }
+
+    /// A requested handoff of `s` asked at its Stop and saved.
+    async fn saved(&self, s: &Resolved) -> Handoff {
+        self.human(s).await.unwrap();
+        let (h, _) = self
+            .state
+            .handoff
+            .save(s.session.id, "## Goal\nShip it\n## Next steps\nOpen the PR")
+            .await
+            .unwrap()
+            .unwrap();
+        h
+    }
+
+    async fn dispatch(&self, s: &Resolved) {
+        self.store()
+            .record_delegation(&DelegationDispatch {
+                session: s.session.id,
+                agent: s.agent.id,
+                project: Some(project_of(s)),
+                call_id: Some("c1"),
+                description: "sub",
+                brief: "brief",
+                model: None,
+                subagent_type: None,
+                isolation: None,
+                task_hints: &[],
+                launch: None,
+                now: self.now(),
+            })
+            .await
+            .unwrap();
+    }
+}
+
+fn project_of(r: &Resolved) -> ProjectId {
+    r.project.as_ref().expect("has a project").id
+}
+
+// ---------------------------------------------------------------- Task 9: request, cancel
+
+store_matrix!(request_refuses, |store: Arc<dyn Store>| async move {
+    let env = Env::new(store);
+    // Unknown and dead sessions.
+    let unknown = env
+        .state
+        .handoff
+        .request(
+            SessionId::new(),
+            HandoffTrigger::Human,
+            HandoffBy::Human,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(unknown.unwrap_err(), RequestError::NotLive);
+    let dead = env.session().await;
+    env.advance(Duration::minutes(5));
+    assert_eq!(env.human(&dead).await.unwrap_err(), RequestError::NotLive);
+    // OpenCode cannot start a fresh session from a handoff yet.
+    let oc = env.session_as("mac", "opencode").await;
+    assert!(matches!(
+        env.human(&oc).await.unwrap_err(),
+        RequestError::Unsupported(_)
+    ));
+    // Automatic triggers need `handoff.enabled`; the button does not.
+    let a = env.session().await;
+    let auto = env
+        .state
+        .handoff
+        .request(a.session.id, HandoffTrigger::Context, HandoffBy::Axle, None)
+        .await
+        .unwrap();
+    assert_eq!(auto.unwrap_err(), RequestError::Disabled);
+    let h = env.human(&a).await.unwrap();
+    assert_eq!(h.state, HandoffState::Requested);
+    assert_eq!(h.requested_by, HandoffBy::Human);
+    // One live handoff per session.
+    match env.human(&a).await.unwrap_err() {
+        RequestError::AlreadyLive(live) => assert_eq!(live.id, h.id),
+        other => panic!("expected AlreadyLive, got {other:?}"),
+    }
+});
+
+store_matrix!(human_request_on_idle_wakes_compose, |store: Arc<
+    dyn Store,
+>| async move {
+    let mut env = Env::new(store);
+    let a = env.session().await;
+    env.idle(&a).await;
+    env.wakes();
+    let h = env.human(&a).await.unwrap();
+    assert_eq!(h.state, HandoffState::Composing);
+    assert_eq!(h.compose_count, 1);
+    assert_eq!(h.composed_at, Some(env.now()));
+    let wakes = env.wakes();
+    assert_eq!(wakes.len(), 1, "{wakes:?}");
+    assert_eq!(wakes[0].0, a.session.id);
+    assert_eq!(wakes[0].1, WakeTrigger::HandoffCompose);
+    assert_eq!(
+        wakes[0].2,
+        text::compose_text(HandoffTrigger::Human, None, None)
+    );
+    assert_eq!(env.sent(&a, WakeTrigger::HandoffCompose).await, 1);
+});
+
+store_matrix!(
+    human_request_on_busy_waits,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let a = env.session().await;
+        env.idle(&a).await;
+        env.busy(&a).await;
+        env.wakes();
+        let h = env.human(&a).await.unwrap();
+        assert_eq!(h.state, HandoffState::Requested);
+        assert!(env.wakes().is_empty());
+        // Idle but settling, or with a subagent open: asked later, not now.
+        let b = env.session().await;
+        env.state
+            .wake
+            .on_turn_report(
+                b.session.id,
+                Some(TurnState::Idle),
+                Some(WakeChannel::ClaudeSocket),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(env.human(&b).await.unwrap().state, HandoffState::Requested);
+        let c = env.session().await;
+        env.idle(&c).await;
+        env.dispatch(&c).await;
+        assert_eq!(env.human(&c).await.unwrap().state, HandoffState::Requested);
+        // No wake channel: asked at the next Stop.
+        let d = env.session().await;
+        assert_eq!(env.human(&d).await.unwrap().state, HandoffState::Requested);
+        assert!(env.wakes().is_empty());
+    }
+);
+
+store_matrix!(cancel_live_only, |store: Arc<dyn Store>| async move {
+    let env = Env::new(store);
+    let a = env.session().await;
+    let h = env.human(&a).await.unwrap();
+    let c = env
+        .state
+        .handoff
+        .cancel(h.id, "cancelled by the owner")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(c.state, HandoffState::Cancelled);
+    assert_eq!(c.detail.as_deref(), Some("cancelled by the owner"));
+    assert!(
+        env.state
+            .handoff
+            .cancel(h.id, "again")
+            .await
+            .unwrap()
+            .is_none()
+    );
+});
+
+store_matrix!(events_emitted, |store: Arc<dyn Store>| async move {
+    let mut env = Env::new(store);
+    let a = env.session().await;
+    env.changes();
+    let h = env.human(&a).await.unwrap();
+    env.state.handoff.cancel(h.id, "no").await.unwrap();
+    assert_eq!(
+        env.changes(),
+        vec![HandoffState::Requested, HandoffState::Cancelled]
+    );
+});
+
+// ---------------------------------------------------------------- Task 10: save, read
+
+store_matrix!(
+    save_without_request_refused,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session().await;
+        let out = env
+            .state
+            .handoff
+            .save(a.session.id, "## Goal")
+            .await
+            .unwrap();
+        assert_eq!(out.unwrap_err(), SaveError::NotRequested);
+        assert_eq!(SaveError::NotRequested.message(), text::NOT_REQUESTED);
+    }
+);
+
+store_matrix!(save_from_composing_and_requested, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session().await;
+    // Requested (asked by nobody yet: the agent saw the button's wake text elsewhere).
+    let h = env.human(&a).await.unwrap();
+    assert_eq!(h.state, HandoffState::Requested);
+    let (saved, mode) = env
+        .state
+        .handoff
+        .save(a.session.id, "  ## Goal\nShip it  \n")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.state, HandoffState::Saved);
+    assert_eq!(saved.body.as_deref(), Some("## Goal\nShip it"));
+    assert_eq!(mode, Mode::Human);
+    // Composing.
+    let b = env.session().await;
+    env.idle(&b).await;
+    assert_eq!(env.human(&b).await.unwrap().state, HandoffState::Composing);
+    let (saved, _) = env
+        .state
+        .handoff
+        .save(b.session.id, "## Goal")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.state, HandoffState::Saved);
+    // Saved once: a second save is refused (nothing is live in requested/composing).
+    let again = env
+        .state
+        .handoff
+        .save(b.session.id, "## Goal 2")
+        .await
+        .unwrap();
+    assert_eq!(again.unwrap_err(), SaveError::NotRequested);
+});
+
+store_matrix!(
+    save_empty_and_long_refused,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session().await;
+        env.human(&a).await.unwrap();
+        let empty = env.state.handoff.save(a.session.id, " \n ").await.unwrap();
+        assert_eq!(empty.unwrap_err(), SaveError::Empty);
+        let long = "x".repeat(rules::BODY_MAX + 1);
+        let out = env.state.handoff.save(a.session.id, &long).await.unwrap();
+        assert_eq!(out.unwrap_err(), SaveError::TooLong);
+        let max = "x".repeat(rules::BODY_MAX);
+        assert!(
+            env.state
+                .handoff
+                .save(a.session.id, &max)
+                .await
+                .unwrap()
+                .is_ok()
+        );
+    }
+);
+
+store_matrix!(
+    save_answer_human_until_drivers,
+    |store: Arc<dyn Store>| async move {
+        // Pane drivers come with the drivers step: until then every reset is the human's,
+        // even with a usable herdr pane on record.
+        let env = Env::new(store);
+        let a = env.session().await;
+        env.store()
+            .record_runtime(&RuntimeReport {
+                driver: Some(Some(PaneDriver::Herdr)),
+                driver_usable: Some(true),
+                pane_id: Some(Some("w1:p1")),
+                ..RuntimeReport::empty(a.session.id, env.now())
+            })
+            .await
+            .unwrap();
+        env.human(&a).await.unwrap();
+        let (_, mode) = env
+            .state
+            .handoff
+            .save(a.session.id, "## Goal")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mode, Mode::Human);
+    }
+);
+
+store_matrix!(read_after_consume, |store: Arc<dyn Store>| async move {
+    let env = Env::new(store);
+    let a = env.session().await;
+    let h = env.saved(&a).await;
+    // Nothing consumed yet: no id reads nothing; the id reads it.
+    assert!(env.state.handoff.read(&a, None).await.unwrap().is_none());
+    assert_eq!(
+        env.state
+            .handoff
+            .read(&a, Some(h.id))
+            .await
+            .unwrap()
+            .map(|r| r.id),
+        Some(h.id)
+    );
+    env.state
+        .handoff
+        .on_session_start(
+            &a,
+            &StartReport {
+                source: Some("clear"),
+                ..StartReport::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let read = env.state.handoff.read(&a, None).await.unwrap().unwrap();
+    assert_eq!(read.id, h.id);
+    assert_eq!(read.state, HandoffState::Consumed);
+    assert!(read.body.unwrap().contains("Ship it"));
+});
+
+store_matrix!(
+    read_other_project_refused,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session().await;
+        let h = env.saved(&a).await;
+        let (token, _) = env.state.auth.create("other").await.unwrap();
+        let other = IdentityService::resolve(
+            env.store(),
+            &*env.clock,
+            IdentityInput {
+                project_key: Some("github.com/acme/other".into()),
+                folder: None,
+                host: "linux".into(),
+                harness: "codex".into(),
+                session: SessionId::new(),
+                token,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            env.state
+                .handoff
+                .read(&other, Some(h.id))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // Another agent of the same project may read it.
+        let peer = env.session_as("linux", "codex").await;
+        assert!(
+            env.state
+                .handoff
+                .read(&peer, Some(h.id))
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+);
+
+// ---------------------------------------------------------------- Task 11: Stop compose
+
+store_matrix!(
+    check_returns_compose_once,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session().await;
+        env.busy(&a).await;
+        let h = env.human(&a).await.unwrap();
+        let (id, compose) = env
+            .state
+            .handoff
+            .on_stop(a.session.id, true, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(id, h.id);
+        assert_eq!(
+            compose,
+            text::compose_text(HandoffTrigger::Human, None, None)
+        );
+        let h = env.get(&h).await;
+        assert_eq!(h.state, HandoffState::Composing);
+        assert_eq!(h.compose_count, 1);
+        assert!(
+            env.state
+                .handoff
+                .on_stop(a.session.id, true, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+);
+
+store_matrix!(check_not_deliverable_records_only, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session().await;
+    let h = env.human(&a).await.unwrap();
+    let reading = axle::store::ContextReading {
+        percent: 61.0,
+        tokens: Some(122_000),
+        window: Some(200_000),
+        source: "claude_transcript".into(),
+        at: env.now(),
+    };
+    assert!(
+        env.state
+            .handoff
+            .on_stop(a.session.id, false, Some(reading.clone()))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(env.get(&h).await.state, HandoffState::Requested);
+    let rt = env.store().session_runtime(&[a.session.id]).await.unwrap();
+    assert_eq!(rt[0].context, Some(reading));
+});
+
+store_matrix!(
+    check_holds_with_open_subagent,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session().await;
+        let h = env.human(&a).await.unwrap();
+        env.dispatch(&a).await;
+        assert!(
+            env.state
+                .handoff
+                .on_stop(a.session.id, true, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(env.get(&h).await.state, HandoffState::Requested);
+    }
+);
+
+// ---------------------------------------------------------------- Task 12: reset by the human
+
+store_matrix!(
+    reset_waits_for_safe_point,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        // Busy, settling, a subagent open: the saved handoff stays saved.
+        let busy = env.session().await;
+        let h_busy = env.saved(&busy).await;
+        env.busy(&busy).await;
+        let settling = env.session().await;
+        let h_settling = env.saved(&settling).await;
+        let sub = env.session().await;
+        let h_sub = env.saved(&sub).await;
+        env.idle(&sub).await;
+        env.dispatch(&sub).await;
+        env.state
+            .wake
+            .on_turn_report(
+                settling.session.id,
+                Some(TurnState::Idle),
+                Some(WakeChannel::ClaudeSocket),
+                None,
+            )
+            .await
+            .unwrap();
+        for s in [&busy, &settling, &sub] {
+            env.beat(s).await;
+        }
+        env.state.handoff.tick().await.unwrap();
+        for h in [&h_busy, &h_settling, &h_sub] {
+            assert_eq!(env.get(h).await.state, HandoffState::Saved);
+        }
+    }
+);
+
+store_matrix!(
+    idle_saved_goes_awaiting_clear,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let a = env.session().await;
+        let h = env.saved(&a).await;
+        env.idle(&a).await;
+        env.changes();
+        env.state
+            .handoff
+            .on_turn(a.session.id, Some(TurnState::Idle))
+            .await
+            .unwrap();
+        let h = env.get(&h).await;
+        assert_eq!(h.state, HandoffState::AwaitingClear);
+        assert_eq!(h.reset_mode, Some(ResetMode::Human));
+        assert_eq!(h.reset_at, Some(env.now()));
+        assert_eq!(env.changes(), vec![HandoffState::AwaitingClear]);
+    }
+);
+
+store_matrix!(
+    idle_requested_gets_compose_wake,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let a = env.session().await;
+        env.busy(&a).await;
+        let h = env.human(&a).await.unwrap();
+        env.idle(&a).await;
+        env.wakes();
+        env.state.handoff.tick().await.unwrap();
+        assert_eq!(env.get(&h).await.state, HandoffState::Composing);
+        let wakes = env.wakes();
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].1, WakeTrigger::HandoffCompose);
+    }
+);
+
+// ---------------------------------------------------------------- Task 13: SessionStart
+
+store_matrix!(same_session_consumes_and_records, |store: Arc<
+    dyn Store,
+>| async move {
+    // Claude Code's /clear keeps the bridge: the session that saved it receives it.
+    let env = Env::new(store);
+    let a = env.session().await;
+    let t = env.claimed(&a).await;
+    let h = env.saved(&a).await;
+    env.idle(&a).await;
+    env.state
+        .handoff
+        .on_turn(a.session.id, Some(TurnState::Idle))
+        .await
+        .unwrap();
+    let got = env
+        .state
+        .handoff
+        .on_session_start(
+            &a,
+            &StartReport {
+                source: Some("clear"),
+                harness_session: Some("0123456789abcdef"),
+                harness_pid: Some(4242),
+                locator: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.id, h.id);
+    assert_eq!(got.state, HandoffState::Consumed);
+    assert_eq!(got.to_session_id, Some(a.session.id));
+    let events = env.store().task_events(t.id).await.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.kind == TaskEventKind::HandedOff)
+            .count(),
+        1
+    );
+    let rt = &env.store().session_runtime(&[a.session.id]).await.unwrap()[0];
+    assert_eq!(rt.harness_session.as_deref(), Some("0123456789abcdef"));
+    assert_eq!(rt.harness_pid, Some(4242));
+});
+
+store_matrix!(
+    new_session_rekeys_by_pid,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let old = env.session().await;
+        let t = env.claimed(&old).await;
+        env.store()
+            .record_runtime(&RuntimeReport {
+                harness_pid: Some(4242),
+                ..RuntimeReport::empty(old.session.id, env.now())
+            })
+            .await
+            .unwrap();
+        let h = env.saved(&old).await;
+        env.idle(&old).await;
+        env.state
+            .handoff
+            .on_turn(old.session.id, Some(TurnState::Idle))
+            .await
+            .unwrap();
+        // A bridge restarted by the clear: a new Axle session, same harness pid.
+        let fresh = env.session().await;
+        let got = env
+            .state
+            .handoff
+            .on_session_start(
+                &fresh,
+                &StartReport {
+                    source: Some("clear"),
+                    harness_pid: Some(4242),
+                    ..StartReport::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.id, h.id);
+        assert_eq!(got.to_session_id, Some(fresh.session.id));
+        let t = env.store().get_task(t.id).await.unwrap().unwrap();
+        assert_eq!(t.owner_session_id, Some(fresh.session.id));
+    }
+);
+
+store_matrix!(startup_rekeys_by_pane, |store: Arc<dyn Store>| async move {
+    let env = Env::new(store);
+    let old = env.session().await;
+    let pane = Locator {
+        driver: PaneDriver::Herdr,
+        pane_id: "w1:p3".into(),
+    };
+    env.state
+        .handoff
+        .on_session_start(
+            &old,
+            &StartReport {
+                source: Some("startup"),
+                harness_pid: Some(100),
+                locator: Some(&pane),
+                ..StartReport::default()
+            },
+        )
+        .await
+        .unwrap();
+    let t = env.claimed(&old).await;
+    let h = env.saved(&old).await;
+    env.idle(&old).await;
+    env.state
+        .handoff
+        .on_turn(old.session.id, Some(TurnState::Idle))
+        .await
+        .unwrap();
+    // The human quit and relaunched in the same pane: another pid, same pane.
+    let fresh = env.session().await;
+    let got = env
+        .state
+        .handoff
+        .on_session_start(
+            &fresh,
+            &StartReport {
+                source: Some("startup"),
+                harness_pid: Some(200),
+                locator: Some(&pane),
+                ..StartReport::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.id, h.id);
+    let t = env.store().get_task(t.id).await.unwrap().unwrap();
+    assert_eq!(t.owner_session_id, Some(fresh.session.id));
+});
+
+store_matrix!(
+    register_rekeys_after_hook,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let old = env.session().await;
+        let t = env.claimed(&old).await;
+        env.saved(&old).await;
+        env.idle(&old).await;
+        env.state
+            .handoff
+            .on_turn(old.session.id, Some(TurnState::Idle))
+            .await
+            .unwrap();
+        // The hook ran while the old session file was still in place: the old session consumed
+        // it. Then the new bridge registers from the same harness process.
+        env.state
+            .handoff
+            .on_session_start(
+                &old,
+                &StartReport {
+                    source: Some("clear"),
+                    harness_pid: Some(4242),
+                    ..StartReport::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let fresh = env.session().await;
+        env.state
+            .handoff
+            .on_register(&fresh, Some(4242))
+            .await
+            .unwrap();
+        let t = env.store().get_task(t.id).await.unwrap().unwrap();
+        assert_eq!(t.owner_session_id, Some(fresh.session.id));
+        // Another pid moves nothing.
+        let stranger = env.session().await;
+        env.state
+            .handoff
+            .on_register(&stranger, Some(9))
+            .await
+            .unwrap();
+        let t = env.store().get_task(t.id).await.unwrap().unwrap();
+        assert_eq!(t.owner_session_id, Some(fresh.session.id));
+    }
+);
+
+store_matrix!(duplicate_session_start_injects_once, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session().await;
+    env.saved(&a).await;
+    let start = StartReport {
+        source: Some("clear"),
+        ..StartReport::default()
+    };
+    assert!(
+        env.state
+            .handoff
+            .on_session_start(&a, &start)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        env.state
+            .handoff
+            .on_session_start(&a, &start)
+            .await
+            .unwrap()
+            .is_none()
+    );
+});
+
+store_matrix!(continue_wake_sent, |store: Arc<dyn Store>| async move {
+    let mut env = Env::new(store);
+    let a = env.session().await;
+    env.claimed(&a).await;
+    env.saved(&a).await;
+    env.idle(&a).await;
+    env.state
+        .handoff
+        .on_turn(a.session.id, Some(TurnState::Idle))
+        .await
+        .unwrap();
+    env.state
+        .handoff
+        .on_session_start(
+            &a,
+            &StartReport {
+                source: Some("clear"),
+                ..StartReport::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    env.advance(Duration::seconds(15));
+    env.beat(&a).await;
+    env.wakes();
+    env.state.handoff.tick().await.unwrap();
+    let wakes = env.wakes();
+    assert_eq!(wakes.len(), 1, "{wakes:?}");
+    assert_eq!(wakes[0].1, WakeTrigger::HandoffContinue);
+    assert_eq!(wakes[0].2, text::CONTINUE);
+    // Once.
+    env.advance(Duration::minutes(2));
+    env.beat(&a).await;
+    env.state.handoff.tick().await.unwrap();
+    assert!(env.wakes().is_empty());
+    assert_eq!(env.sent(&a, WakeTrigger::HandoffContinue).await, 1);
+});
+
+store_matrix!(continue_skipped_when_the_human_went_first, |store: Arc<
+    dyn Store,
+>| async move {
+    let mut env = Env::new(store);
+    let a = env.session().await;
+    env.claimed(&a).await;
+    env.saved(&a).await;
+    env.idle(&a).await;
+    env.state
+        .handoff
+        .on_session_start(
+            &a,
+            &StartReport {
+                source: Some("clear"),
+                ..StartReport::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    // The human typed first: the session went busy after the handoff was consumed.
+    env.advance(Duration::seconds(1));
+    env.busy(&a).await;
+    env.idle(&a).await;
+    env.wakes();
+    env.state.handoff.tick().await.unwrap();
+    assert!(env.wakes().is_empty());
+});
+
+store_matrix!(task_done_nothing_held_no_continue, |store: Arc<
+    dyn Store,
+>| async move {
+    let mut env = Env::new(store);
+    let a = env.session().await;
+    let h = env
+        .store()
+        .create_handoff(&axle::store::NewHandoff {
+            session: a.session.id,
+            agent: a.agent.id,
+            project: project_of(&a),
+            trigger: HandoffTrigger::TaskDone,
+            by: HandoffBy::Axle,
+            task: None,
+            context_percent: None,
+            now: env.now(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    env.store()
+        .transition_handoff(
+            h.id,
+            &[HandoffState::Requested],
+            &HandoffChange {
+                body: Some("## Goal"),
+                ..HandoffChange::to(HandoffState::Saved, env.now())
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    env.idle(&a).await;
+    env.state
+        .handoff
+        .on_session_start(
+            &a,
+            &StartReport {
+                source: Some("clear"),
+                ..StartReport::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    env.advance(Duration::seconds(15));
+    env.beat(&a).await;
+    env.wakes();
+    env.state.handoff.tick().await.unwrap();
+    assert!(env.wakes().is_empty());
+});
+
+// ---------------------------------------------------------------- Task 14: PreCompact, ticker
+
+store_matrix!(pre_compact_cancels, |store: Arc<dyn Store>| async move {
+    let env = Env::new(store);
+    // Requested, composing and saved are cancelled; resetting (the clear is typed) is not.
+    let requested = env.session().await;
+    let h_req = env.human(&requested).await.unwrap();
+    let composing = env.session().await;
+    env.idle(&composing).await;
+    let h_comp = env.human(&composing).await.unwrap();
+    assert_eq!(h_comp.state, HandoffState::Composing);
+    let saved = env.session().await;
+    let h_saved = env.saved(&saved).await;
+    let resetting = env.session().await;
+    let h_reset = env.saved(&resetting).await;
+    env.store()
+        .transition_handoff(
+            h_reset.id,
+            &[HandoffState::Saved],
+            &HandoffChange::to(HandoffState::Resetting, env.now()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    for s in [&requested, &composing, &saved, &resetting] {
+        env.state
+            .handoff
+            .on_pre_compact(s.session.id)
+            .await
+            .unwrap();
+    }
+    for (h, why) in [
+        (&h_req, "Compacted before the handoff was saved"),
+        (&h_comp, "Compacted before the handoff was saved"),
+        (&h_saved, "Compacted before the reset"),
+    ] {
+        let h = env.get(h).await;
+        assert_eq!(h.state, HandoffState::Cancelled);
+        assert_eq!(h.detail.as_deref(), Some(why));
+    }
+    assert_eq!(env.get(&h_reset).await.state, HandoffState::Resetting);
+});
+
+store_matrix!(
+    compose_expires_after_two,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session().await;
+        env.busy(&a).await;
+        let h = env.human(&a).await.unwrap();
+        env.state
+            .handoff
+            .on_stop(a.session.id, true, None)
+            .await
+            .unwrap()
+            .unwrap();
+        env.advance(rules::COMPOSE_TIMEOUT + Duration::seconds(1));
+        env.beat(&a).await;
+        env.state.handoff.tick().await.unwrap();
+        let back = env.get(&h).await;
+        assert_eq!(back.state, HandoffState::Requested);
+        // Asked a second time, then never saved: expired.
+        env.state
+            .handoff
+            .on_stop(a.session.id, true, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(env.get(&h).await.compose_count, 2);
+        env.advance(rules::COMPOSE_TIMEOUT + Duration::seconds(1));
+        env.beat(&a).await;
+        env.state.handoff.tick().await.unwrap();
+        let done = env.get(&h).await;
+        assert_eq!(done.state, HandoffState::Expired);
+        assert_eq!(done.detail.as_deref(), Some("Not saved"));
+    }
+);
+
+store_matrix!(dead_session_cancelled, |store: Arc<dyn Store>| async move {
+    let env = Env::new(store);
+    let a = env.session().await;
+    let h = env.saved(&a).await;
+    env.advance(Duration::minutes(10));
+    env.state.handoff.tick().await.unwrap();
+    let h = env.get(&h).await;
+    assert_eq!(h.state, HandoffState::Cancelled);
+    assert_eq!(h.detail.as_deref(), Some("Session ended"));
+});
+
+store_matrix!(saved_never_forced, |store: Arc<dyn Store>| async move {
+    let mut env = Env::new(store);
+    let a = env.session().await;
+    let h = env.saved(&a).await;
+    env.busy(&a).await;
+    env.wakes();
+    for _ in 0..240 {
+        env.advance(Duration::seconds(15));
+        env.beat(&a).await;
+        env.state.handoff.tick().await.unwrap();
+    }
+    assert_eq!(env.get(&h).await.state, HandoffState::Saved);
+    assert!(env.wakes().is_empty());
+});

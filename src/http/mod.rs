@@ -54,6 +54,8 @@ pub struct AppState {
     pub hosts: Arc<crate::service::hosts::HostService>,
     /// The wake router; `serve` runs its ticker (`WakeService::spawn_ticker`).
     pub wake: Arc<WakeService>,
+    /// Session handoff; `serve` runs its ticker (`HandoffService::spawn_ticker`).
+    pub handoff: Arc<crate::service::handoff::HandoffService>,
     pub usage: Arc<UsageService>,
     /// Fired when the server starts shutting down; long-lived responses (SSE) end on it.
     pub shutdown: Shutdown,
@@ -143,6 +145,15 @@ impl AppState {
         let wake = Arc::new(
             WakeService::new(store.clone(), clock.clone(), &config).with_events(bus.clone()),
         );
+        let handoff = Arc::new(
+            crate::service::handoff::HandoffService::new(
+                store.clone(),
+                clock.clone(),
+                wake.clone(),
+                &config,
+            )
+            .with_events(bus.clone()),
+        );
         Self {
             auth: Arc::new(AuthService::new(store.clone(), clock.clone())),
             messages: Arc::new(
@@ -170,6 +181,7 @@ impl AppState {
                 clock.clone(),
             )),
             wake,
+            handoff,
             usage: Arc::new(UsageService::new(
                 store.clone(),
                 clock.clone(),

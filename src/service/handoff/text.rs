@@ -47,6 +47,28 @@ pub const NOT_REQUESTED: &str = "No handoff was requested for this session. Hand
 pub const CONTINUE: &str =
     "Axle: you are continuing from the session handoff above. Start with its Next steps.";
 
+/// The line that ends a handoff body cut for injection.
+pub const CONTINUES: &str =
+    "The handoff continues: call `session_handoff` with `action: \"read\"` for the full text.";
+
+/// `body` as SessionStart injects it: whole when it fits in `max` bytes, else cut at the last
+/// line boundary that fits, with the [`CONTINUES`] line. Returns the text and whether it was
+/// cut.
+pub fn inject_body(body: &str, max: usize) -> (String, bool) {
+    if body.len() <= max {
+        return (body.to_string(), false);
+    }
+    let mut end = max;
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    let cut = match body[..end].rfind('\n') {
+        Some(nl) => &body[..nl],
+        None => &body[..end],
+    };
+    (format!("{}\n\n{CONTINUES}", cut.trim_end()), true)
+}
+
 /// The Needs you card while the human is asked to type `/clear`.
 pub fn needs_you_ready(agent: &str, host: &str, pane: Option<(PaneDriver, &str)>) -> String {
     match pane {
@@ -60,6 +82,18 @@ pub fn needs_you_ready(agent: &str, host: &str, pane: Option<(PaneDriver, &str)>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inject_body_cuts_at_a_line() {
+        assert_eq!(inject_body("a\nb", 10), ("a\nb".to_string(), false));
+        let (cut, truncated) = inject_body("line one\nline two\nline three", 20);
+        assert!(truncated);
+        assert_eq!(cut, format!("line one\nline two\n\n{CONTINUES}"));
+        // No newline in reach: cut at a character boundary.
+        let (cut, truncated) = inject_body("ééééé", 3);
+        assert!(truncated);
+        assert_eq!(cut, format!("é\n\n{CONTINUES}"));
+    }
 
     #[test]
     fn texts_exact() {
