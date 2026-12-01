@@ -949,3 +949,138 @@ async fn tag_names_with_dot_segments_are_never_requested() {
     assert_eq!(count(&paths, "/compare/"), 0, "{paths:?}");
     assert_eq!(f.stage(&a).await, Some(DeliveryStage::Merged));
 }
+
+/// Codex P2: with a cap of 2, a stored previous release and a cut-off range compare, the
+/// range compare took the one request left after the list every cycle and no task ever got
+/// its own compare. It is read once per release now; retries go straight to the tasks.
+#[tokio::test]
+async fn low_cap_fallback_progresses_past_a_cut_off_range() {
+    let f = fx_key(
+        "github.com/acme/web",
+        &[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", "2")],
+        None,
+    )
+    .await;
+    f.store
+        .record_version(&DeliveryVersion {
+            project_id: f.project.id,
+            version: "v1.0.0".into(),
+            commit_sha: Some("1111".into()),
+            url: None,
+            released_at: T0 - time::Duration::hours(2),
+            task_ids: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let a = merged_task(&f.state, &f.owner, &f.project, &f.repo, 12).await;
+    let b = merged_task(&f.state, &f.owner, &f.project, &f.repo, 13).await;
+    f.merged.lock().unwrap().push((12, "a1a1".into()));
+    f.merged.lock().unwrap().push((13, "b2b2".into()));
+    f.script_list();
+    for _ in 0..10 {
+        f.cycle().await;
+        if f.stage(&a).await == Some(DeliveryStage::Merged)
+            && f.stage(&b).await == Some(DeliveryStage::Merged)
+        {
+            break;
+        }
+    }
+    assert_eq!(f.stage(&b).await, Some(DeliveryStage::Merged));
+    f.release_list(vec![fixtures::release(7, "v2.0.0", false, false)]);
+    f.commit("v2.0.0", "f0f0", "2026-11-28T10:59:00Z");
+    let listed: Vec<String> = (0..250).map(|i| format!("{i:040x}")).collect();
+    let refs: Vec<&str> = listed.iter().map(String::as_str).collect();
+    f.compare("1111", "f0f0", "ahead", &refs, 400);
+    f.compare("a1a1", "f0f0", "ahead", &[], 4);
+    f.compare("b2b2", "f0f0", "ahead", &[], 3);
+    let mut all = Vec::new();
+    for _ in 0..20 {
+        all.extend(f.cycle().await);
+        if f.stage(&b).await == Some(DeliveryStage::Released) {
+            break;
+        }
+    }
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Released), "{all:?}");
+    assert_eq!(f.stage(&b).await, Some(DeliveryStage::Released), "{all:?}");
+    assert_eq!(count(&all, "/compare/1111...f0f0"), 1, "{all:?}");
+    let v = f.version("v2.0.0").await.unwrap();
+    assert_eq!(v.task_ids, vec![a.id, b.id]);
+}
+
+/// Codex P2: a list applied for one project's releases answered `304` for a project that
+/// started reading it later, which then never saw it. The applied state names the projects
+/// (and settings) it was applied for; a new one reads the list in full.
+#[tokio::test]
+async fn a_project_joining_a_list_reads_it_in_full() {
+    let stub = Arc::new(GithubStub::start().await);
+    let web = fx_key("github.com/acme/mono/web", &[], Some(stub.clone())).await;
+    let api_owner = agent(
+        &web.state,
+        &*web.store,
+        &*web.clock,
+        "github.com/acme/mono/api",
+    )
+    .await;
+    let api = api_owner.project.clone().unwrap();
+    web.state
+        .delivery
+        .set_stages(&api, STAGES.to_vec())
+        .await
+        .unwrap();
+    web.sources(
+        ReleaseSource::GithubReleases,
+        Some("web-v*"),
+        DeploySource::None,
+    )
+    .await;
+    set_sources(
+        &*web.store,
+        &api,
+        ReleaseSource::None,
+        None,
+        DeploySource::None,
+    )
+    .await;
+    let w = web.merged(12, "a1a1").await;
+    let a = merged_task(&web.state, &api_owner, &api, "acme/mono", 13).await;
+    web.merged.lock().unwrap().push((13, "b2b2".into()));
+    web.script_list();
+    web.cycle().await;
+    assert_eq!(web.stage(&a).await, Some(DeliveryStage::Merged));
+    web.stub.get(
+        &web.p("/releases?per_page=20"),
+        vec![
+            StubResponse::ok(json!([
+                fixtures::release(10, "api-v2.0.0", false, false),
+                fixtures::release(9, "web-v2.0.0", false, false),
+            ]))
+            .etag("\"r1\"")
+            .conditional(),
+        ],
+    );
+    web.commit("web-v2.0.0", "f0f0", "2026-11-28T10:59:00Z");
+    web.commit("api-v2.0.0", "e0e0", "2026-11-28T10:59:00Z");
+    web.compare("a1a1", "f0f0", "ahead", &[], 2);
+    web.compare("b2b2", "e0e0", "ahead", &[], 2);
+    web.cycle().await;
+    assert_eq!(web.stage(&w).await, Some(DeliveryStage::Released));
+    assert_eq!(web.stage(&a).await, Some(DeliveryStage::Merged));
+    // `api` turns GitHub releases on: the list it never read must not answer `304`.
+    set_sources(
+        &*web.store,
+        &api,
+        ReleaseSource::GithubReleases,
+        Some("api-v*"),
+        DeploySource::None,
+    )
+    .await;
+    web.cycle().await;
+    let read = web
+        .stub
+        .requests()
+        .into_iter()
+        .find(|r| r.path_and_query.ends_with("/releases?per_page=20"))
+        .expect("the list is read for api");
+    assert_eq!(read.if_none_match, None, "read in full for the new project");
+    assert_eq!(web.stage(&a).await, Some(DeliveryStage::Released));
+}

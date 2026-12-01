@@ -41,6 +41,10 @@ pub struct Containment {
     pub deferred: Vec<TaskId>,
     /// Compares sent.
     pub requests: u32,
+    /// The range compare `{previous}...{target}` was answered (usable or not). What it
+    /// decided is in the lists above; the tasks it left open need compares of their own, so
+    /// a retry against the same target passes no `previous` and spends nothing on it again.
+    pub range_read: bool,
 }
 
 /// One compare's answer.
@@ -96,6 +100,7 @@ pub async fn contained<C: Comparer>(
             }
             CompareRead::Got(list) => {
                 out.requests += 1;
+                out.range_read = true;
                 if contains(&list.status) && !cut_off(&list) {
                     let listed: HashSet<String> = list
                         .commits
@@ -114,7 +119,11 @@ pub async fn contained<C: Comparer>(
                     }
                 }
             }
-            CompareRead::Missing | CompareRead::Failed => out.requests += 1,
+            CompareRead::Missing => {
+                out.requests += 1;
+                out.range_read = true;
+            }
+            CompareRead::Failed => out.requests += 1,
         }
     }
     for w in each {

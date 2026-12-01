@@ -200,3 +200,37 @@ async fn budget_defers() {
     assert_eq!(got.deferred.len(), 4);
     assert_eq!(got.requests, 0);
 }
+
+#[tokio::test]
+async fn range_read_says_whether_the_range_compare_was_answered() {
+    let ws = vec![waiting("a1", before())];
+    // Answered but unusable (cut off): read, and the task still needs its own compare.
+    let listed: Vec<String> = (0..250).map(|i| format!("{i:040x}")).collect();
+    let refs: Vec<&str> = listed.iter().map(String::as_str).collect();
+    let mut c = Scripted::new(1).on("pp", "ff", cmp("ahead", &refs, 400));
+    let got = contained(&mut c, &ws, Some(("pp", PREV_AT)), "ff", None).await;
+    assert!(got.range_read);
+    assert_eq!(got.deferred, vec![ws[0].task]);
+    // GitHub knows no such previous commit: read too.
+    let mut c = Scripted::new(1);
+    assert!(
+        contained(&mut c, &ws, Some(("pp", PREV_AT)), "ff", None)
+            .await
+            .range_read
+    );
+    // Failed, no room, or no previous: not read.
+    let mut c = Scripted::new(1).on("pp", "ff", CompareRead::Failed);
+    assert!(
+        !contained(&mut c, &ws, Some(("pp", PREV_AT)), "ff", None)
+            .await
+            .range_read
+    );
+    let mut c = Scripted::new(0);
+    assert!(
+        !contained(&mut c, &ws, Some(("pp", PREV_AT)), "ff", None)
+            .await
+            .range_read
+    );
+    let mut c = Scripted::new(1).on("a1", "ff", cmp("ahead", &[], 0));
+    assert!(!contained(&mut c, &ws, None, "ff", None).await.range_read);
+}

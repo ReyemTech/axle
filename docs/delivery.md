@@ -603,7 +603,10 @@ changed, which GitHub does not count), plus, for a new release, one read of its 
 and one compare against the previous release (one per waiting task when that cannot decide),
 and for a new deployment one status read per cycle until it settles and one compare per
 waiting task. Compares are never conditional. A release or deployment whose compares the cap
-cuts short moves the tasks it could check, and the rest are checked against it next cycle. A
+cuts short moves the tasks it could check, and the rest are checked against it next cycle,
+each with its own compare (the compare against the previous release is not repeated). A list
+is read in full again whenever the set of projects reading it, or their sources or prefixes,
+changes. A
 `404` on any of these reads skips only that read; it never marks the repository as
 inaccessible.
 

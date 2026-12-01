@@ -39,8 +39,10 @@ const TAG_SLACK: time::Duration = time::Duration::days(1);
 /// What phase 3 remembers between cycles (in memory; a restart only costs requests).
 #[derive(Default)]
 pub(in crate::delivery::github) struct StageState {
-    /// Lists (`fresh_key`) this process has applied: until then they are read in full.
-    pub(super) lists_applied: HashSet<String>,
+    /// Lists (`fresh_key`) this process has applied, with the projects (and their settings)
+    /// they were applied for: until then, or once those change, they are read in full (the
+    /// stored ETag answers `304` for what an earlier set of projects already handled).
+    pub(super) lists_applied: HashMap<String, String>,
     /// Per release (`"<repo> <id>"`): the commit its tag names.
     pub(super) release_shas: HashMap<String, String>,
     /// Per commit (`"<repo> <sha>"`): its committer date (tags).
@@ -48,6 +50,9 @@ pub(in crate::delivery::github) struct StageState {
     /// Per project and delivery id: the tasks found not contained, not compared again while
     /// that release or deployment is retried.
     pub(super) checked: HashMap<String, HashSet<TaskId>>,
+    /// Per project and delivery id: the range compare against the previous release was
+    /// answered, so a retry goes straight to the compares per task.
+    pub(super) range_read: HashSet<String>,
     /// Per deployment (`"<repo> <id>"`): its settled latest status and URL (`success`, or a
     /// failure that never counts).
     pub(super) deploy_states: HashMap<String, (String, Option<String>)>,
@@ -132,6 +137,27 @@ pub(super) fn waiting_projects<'a>(
         .map(|d| (d, waiting_for(in_flight, d, stage_of(kind))))
         .filter(|(_, waiting)| !waiting.is_empty())
         .collect()
+}
+
+/// The projects a phase 3 list is read for, with the settings that decide what they take
+/// from it. A list applied for one set says nothing for another: a project that starts
+/// reading it (a new source, a first waiting task, a new prefix) must see it in full.
+pub(super) fn projects_sig(projects: &[(&ProjectDelivery, Vec<Waiting>)]) -> String {
+    let mut parts: Vec<String> = projects
+        .iter()
+        .map(|(d, _)| {
+            format!(
+                "{}:{}:{}:{}:{}",
+                d.project_id,
+                d.release_source.as_str(),
+                d.tag_pattern.as_deref().unwrap_or_default(),
+                d.deploy_source.as_str(),
+                d.required_environment.to_ascii_lowercase()
+            )
+        })
+        .collect();
+    parts.sort();
+    parts.join(" ")
 }
 
 /// Phase 3's work: per repo, one release, tag and deployment read for the projects with
@@ -270,17 +296,19 @@ impl Poller {
         }
     }
 
-    /// Reads `path` for phase 3: in full until this process applied it; a `404` skips only
-    /// this read. `None` for nothing to do (a `304`, a failure, no room).
+    /// Reads `path` for phase 3: in full until this process applied it for the projects
+    /// `sig` names (see `projects_sig`); a `404` skips only this read. `None` for nothing to
+    /// do (a `304`, a failure, no room).
     pub(super) async fn stage_list<T: serde::de::DeserializeOwned>(
         &self,
         st: &mut PollState,
         run: &mut Run,
         w: &RepoWork,
         path: &str,
+        sig: &str,
     ) -> Option<(T, Option<String>, String)> {
         let fresh = fresh_key(&w.repo, path);
-        if !st.stages.lists_applied.contains(&fresh) {
+        if st.stages.lists_applied.get(&fresh).map(String::as_str) != Some(sig) {
             st.fresh_next.insert(fresh.clone());
         }
         match self
@@ -296,18 +324,20 @@ impl Poller {
 
     /// Commits a phase 3 list's ETag once everything on it was handled; otherwise the next
     /// read goes out in full.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn stage_list_done(
         &self,
         st: &mut PollState,
         repo: &RepoRef,
         path: &str,
+        sig: &str,
         done: bool,
         key: &str,
         etag: Option<String>,
     ) {
         let fresh = fresh_key(repo, path);
         if done {
-            st.stages.lists_applied.insert(fresh);
+            st.stages.lists_applied.insert(fresh, sig.to_string());
             self.commit(key, etag).await;
         } else {
             st.stages.lists_applied.remove(&fresh);
@@ -329,9 +359,10 @@ impl Poller {
         }
         let tags = matches!(kind, WorkKind::Tags);
         let path = if tags { TAGS_PATH } else { RELEASES_PATH };
+        let sig = projects_sig(&projects);
         let mut done = true;
         let (key, etag) = if tags {
-            let Some((list, etag, key)) = self.stage_list::<Vec<Tag>>(st, run, w, path).await
+            let Some((list, etag, key)) = self.stage_list::<Vec<Tag>>(st, run, w, path, &sig).await
             else {
                 return;
             };
@@ -343,7 +374,9 @@ impl Poller {
             }
             (key, etag)
         } else {
-            let Some((list, etag, key)) = self.stage_list::<Vec<Release>>(st, run, w, path).await
+            let Some((list, etag, key)) = self
+                .stage_list::<Vec<Release>>(st, run, w, path, &sig)
+                .await
             else {
                 return;
             };
@@ -355,7 +388,7 @@ impl Poller {
             }
             (key, etag)
         };
-        self.stage_list_done(st, &w.repo, path, done, &key, etag)
+        self.stage_list_done(st, &w.repo, path, &sig, done, &key, etag)
             .await;
     }
 
@@ -534,18 +567,25 @@ impl Poller {
             .filter(|x| !checked.contains(&x.task))
             .cloned()
             .collect();
-        let previous = match self.store.latest_versions(d.project_id, 10).await {
-            Ok(vs) => vs
-                .into_iter()
-                .filter(|v| v.version != c.version)
-                .find_map(|v| {
-                    v.commit_sha
-                        .filter(|s| hex(s))
-                        .map(|s| (s.to_ascii_lowercase(), v.released_at))
-                }),
-            Err(e) => {
-                (self.log)(format!("cannot read released versions: {e}"));
-                return false;
+        // Once the range compare was answered for this release, a retry only compares the
+        // tasks it left open, one by one: with a low cap, repeating it would take the one
+        // request left every cycle and no task would ever get its own compare.
+        let previous = if st.stages.range_read.contains(&checked_key) {
+            None
+        } else {
+            match self.store.latest_versions(d.project_id, 10).await {
+                Ok(vs) => vs
+                    .into_iter()
+                    .filter(|v| v.version != c.version)
+                    .find_map(|v| {
+                        v.commit_sha
+                            .filter(|s| hex(s))
+                            .map(|s| (s.to_ascii_lowercase(), v.released_at))
+                    }),
+                Err(e) => {
+                    (self.log)(format!("cannot read released versions: {e}"));
+                    return false;
+                }
             }
         };
         let found = contained(
@@ -567,6 +607,9 @@ impl Poller {
             .entry(checked_key.clone())
             .or_default()
             .extend(found.not_contained.iter().copied());
+        if found.range_read {
+            st.stages.range_read.insert(checked_key.clone());
+        }
         let complete = found.deferred.is_empty();
         if found.contained.is_empty() && !complete {
             return false;
@@ -587,6 +630,7 @@ impl Poller {
         waiting.retain(|x| !found.contained.contains(&x.task));
         if complete {
             st.stages.checked.remove(&checked_key);
+            st.stages.range_read.remove(&checked_key);
         }
         complete
     }

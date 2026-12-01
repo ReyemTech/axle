@@ -10,7 +10,7 @@
 
 use time::OffsetDateTime;
 
-use super::releases::{Gate, waiting_projects};
+use super::releases::{Gate, projects_sig, waiting_projects};
 use super::{PollState, Poller, RepoWork, Run, fresh_key, hex};
 use crate::delivery::github::api::{Deployment, DeploymentStatus};
 use crate::delivery::github::budget::WorkKind;
@@ -44,8 +44,9 @@ impl Poller {
         if projects.is_empty() {
             return;
         }
+        let sig = projects_sig(&projects);
         let Some((list, etag, key)) = self
-            .stage_list::<Vec<Deployment>>(st, run, w, DEPLOYMENTS_PATH)
+            .stage_list::<Vec<Deployment>>(st, run, w, DEPLOYMENTS_PATH, &sig)
             .await
         else {
             return;
@@ -57,7 +58,7 @@ impl Poller {
                 return;
             }
         }
-        self.stage_list_done(st, &w.repo, DEPLOYMENTS_PATH, done, &key, etag)
+        self.stage_list_done(st, &w.repo, DEPLOYMENTS_PATH, &sig, done, &key, etag)
             .await;
     }
 
