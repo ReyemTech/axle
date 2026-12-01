@@ -680,8 +680,9 @@ impl WakeService {
         let mut due: Vec<(PendingWake, Option<Task>)> = Vec::new();
         // The (poster, owner) survivor pair of each peer row admitted to `due`.
         let mut peers: Vec<(AgentId, AgentId)> = Vec::new();
-        // Peer rows over a budget: (task, poster, why), skipped only once the session is free.
-        let mut over_budget: Vec<(TaskId, AgentId, String)> = Vec::new();
+        // Peer rows over a budget: (task, trigger, poster, why), skipped only once the
+        // session is free.
+        let mut over_budget: Vec<(Option<TaskId>, WakeTrigger, AgentId, String)> = Vec::new();
         for row in rows {
             if let Some(task_id) = row.task {
                 let held = self.store.get_task(task_id).await?.filter(|t| {
@@ -716,7 +717,7 @@ impl WakeService {
                         .peer_budget_spent_with(session, owner, poster, now, earlier, earlier_pair)
                         .await?
                     {
-                        over_budget.push((task.id, poster, detail));
+                        over_budget.push((Some(task.id), row.trigger, poster, detail));
                         continue;
                     }
                     peers.push((poster, owner));
@@ -733,6 +734,27 @@ impl WakeService {
                 };
                 if self.quiet_hours_hold(home, row.trigger).await? {
                     continue;
+                }
+                // A peer's direct message counts against the same budgets as a peer's post,
+                // rechecked now that it would be sent.
+                if row.trigger == WakeTrigger::PeerMessage
+                    && let Some(poster) = row.from
+                    && let Some(s) = self.store.get_session(session).await?
+                {
+                    let poster = survivor(&*self.store, poster).await?;
+                    let owner = survivor(&*self.store, s.agent_id).await?;
+                    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+                    let earlier = count(peers.len());
+                    let earlier_pair =
+                        count(peers.iter().filter(|p| **p == (poster, owner)).count());
+                    if let Some(detail) = self
+                        .peer_budget_spent_with(session, owner, poster, now, earlier, earlier_pair)
+                        .await?
+                    {
+                        over_budget.push((None, row.trigger, poster, detail));
+                        continue;
+                    }
+                    peers.push((poster, owner));
                 }
                 due.push((row, None));
             }
@@ -801,13 +823,13 @@ impl WakeService {
     async fn skip_over_budget(
         &self,
         session: SessionId,
-        rows: Vec<(TaskId, AgentId, String)>,
+        rows: Vec<(Option<TaskId>, WakeTrigger, AgentId, String)>,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
-        for (task, poster, detail) in rows {
+        for (task, trigger, poster, detail) in rows {
             self.log(Attempt {
-                trigger: WakeTrigger::PeerPost,
-                task: Some(task),
+                trigger,
+                task,
                 session: Some(session),
                 from: Some(poster),
                 outcome: WakeOutcome::Skipped,
@@ -815,7 +837,7 @@ impl WakeService {
                 at: now,
             })
             .await?;
-            self.store.drop_pending_wake(session, Some(task)).await?;
+            self.store.drop_pending_wake(session, task).await?;
         }
         Ok(())
     }

@@ -166,9 +166,13 @@ impl WakeService {
     /// session takes at most 6 peer wakes an hour and one agent at most 3 wakes an hour of
     /// another, so two agents messaging each other cannot keep waking each other. A refused
     /// wake is logged `skipped` with why; the message is delivered either way.
+    ///
+    /// A message addressed to one `session` wakes that session only (no other session of
+    /// the agent can read it): now if it is idle, else when its turn ends.
     pub async fn peer_message(
         &self,
         recipient: AgentId,
+        session: Option<SessionId>,
         poster: AgentId,
         poster_session: SessionId,
     ) -> StoreResult<Option<SessionId>> {
@@ -199,8 +203,111 @@ impl WakeService {
             .await?;
             return Ok(None);
         }
-        self.wake_agent_locked(recipient, WakeTrigger::PeerMessage, Some(poster), now)
+        match session {
+            Some(s) => {
+                self.wake_session_locked(s, WakeTrigger::PeerMessage, Some(poster), now)
+                    .await
+            }
+            None => {
+                self.wake_agent_locked(recipient, WakeTrigger::PeerMessage, Some(poster), now)
+                    .await
+            }
+        }
+    }
+
+    /// Wakes `session` itself, with no task, to read its inbox: mail addressed to that
+    /// session, which only it can read. Idle and within its caps: woken now. Otherwise a
+    /// steerable busy turn is steered (for human mail), else the wake waits as a taskless
+    /// pending wake sent when its turn ends (or its caps allow). Paused wake-ups and quiet
+    /// hours refuse it, logged `skipped`.
+    pub async fn wake_session(
+        &self,
+        session: SessionId,
+        trigger: WakeTrigger,
+    ) -> StoreResult<Option<SessionId>> {
+        let _routing = self.routing.lock().await;
+        self.wake_session_locked(session, trigger, None, self.clock.now())
             .await
+    }
+
+    /// `wake_session` once the routing lock is held, for a wake `from` a peer (then the
+    /// session must also be within its per-session peer budget, else it is `skipped`) or not.
+    async fn wake_session_locked(
+        &self,
+        session: SessionId,
+        trigger: WakeTrigger,
+        from: Option<AgentId>,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<SessionId>> {
+        let Some(s) = self.store.get_session(session).await? else {
+            return Ok(None);
+        };
+        if self.paused(trigger, None, Some(session), from, now).await? {
+            return Ok(None);
+        }
+        let home = self
+            .store
+            .get_agent(s.agent_id)
+            .await?
+            .and_then(|a| a.project_id);
+        if self
+            .quiet(home, trigger, None, Some(session), from, now)
+            .await?
+        {
+            return Ok(None);
+        }
+        if from.is_some()
+            && let Some(detail) = self.peer_session_spent(session, now).await?
+        {
+            self.log(Attempt {
+                trigger,
+                task: None,
+                session: Some(session),
+                from,
+                outcome: WakeOutcome::Skipped,
+                detail: Some(detail),
+                at: now,
+            })
+            .await?;
+            return Ok(None);
+        }
+        let live_since = now - self.presence_stale;
+        if session_busy(&s, now, live_since) {
+            if self.steer_agent(session, trigger, now).await?.is_some() {
+                return Ok(Some(session));
+            }
+            self.defer_inbox(session, trigger, from, DEFERRED_BUSY, now)
+                .await?;
+            return Ok(None);
+        }
+        if let Some(why) = self.unwakeable(session, now).await? {
+            // It may come back: the wake waits for its next turn end, as for an agent.
+            self.defer_inbox(session, trigger, from, why, now).await?;
+            return Ok(None);
+        }
+        if let Some(why) = self.session_cap(session, now).await? {
+            self.defer_inbox(session, trigger, from, why, now).await?;
+            return Ok(None);
+        }
+        let reservation = self.reservation(session, None, now, false);
+        if !self.store.reserve_session(&reservation).await? {
+            self.defer_inbox(session, trigger, from, DEFERRED_BUSY, now)
+                .await?;
+            return Ok(None);
+        }
+        self.log(Attempt {
+            trigger,
+            task: None,
+            session: Some(session),
+            from,
+            outcome: WakeOutcome::Sent,
+            detail: None,
+            at: now,
+        })
+        .await?;
+        self.store.drop_pending_wake(session, None).await?;
+        self.request_wake(session, None, trigger, false).await;
+        Ok(Some(session))
     }
 }
 

@@ -326,8 +326,8 @@ of these (below).
 |---|---|
 | The human posts in a task thread | The owner session: now if idle, else once it is (see busy sessions above). |
 | The human replies to an agent's message (to that agent) | One live idle session of that agent. |
-| The human sends a new message to an agent or one of its sessions | One live idle session of that agent (`direct_message`); with none idle, the next one whose turn ends. |
-| An agent's `send_message` to another agent or one of its sessions | One live idle session of that agent (`peer_message`), within the peer-wake guards below; with none idle, the next one whose turn ends. |
+| The human sends a new message to an agent or one of its sessions | For an agent, one live idle session of it (`direct_message`), with none idle the next one whose turn ends. For a session, that session (only it can read the message): now if idle, else when its turn ends. |
+| An agent's `send_message` to another agent or one of its sessions | As for the human's message (`peer_message`), within the peer-wake guards below, which are checked again when a deferred wake is sent. |
 | An open task is created that nobody is routed to (not **Start now**, not a covered child, not a work request) | Every live session of the agents that may claim it: its project's (and any project it spans), passing its host and harness filters, except the session that created it (`new_task`). See [New tasks](#new-tasks). |
 | The human approves a plan or requests changes | The owner session. Approving also sanctions the task. |
 | The human creates a task with **Start now** | Routed to a free session. Unticked, it sits `open` for a pull. |

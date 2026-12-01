@@ -488,13 +488,14 @@ impl MessageService {
 
     /// - The human posts in a task thread: the owner session (`HumanPost`).
     /// - The human replies, outside a thread, to an agent's message, addressed to that agent
-    ///   or the session that wrote it: one live idle session of the agent (`HumanReply`).
-    /// - Any other message from the human to an agent or a session: one idle session of that
-    ///   agent (`DirectMessage`).
+    ///   or the session that wrote it (`HumanReply`); any other message from the human to an
+    ///   agent or a session (`DirectMessage`). Mail to an agent wakes one idle session of it;
+    ///   mail to a session wakes that session, which alone can read it.
     /// - An agent posts in a task another agent owns: the owner, within the peer guards
     ///   (`WakeService::peer_post`).
     /// - An agent's `send_message` to another agent or a session of one: one idle session of
-    ///   that agent, within the peer guards (`WakeService::peer_message`).
+    ///   that agent (or the addressed session), within the peer guards
+    ///   (`WakeService::peer_message`).
     ///
     /// In each case a busy recipient gets the wake when its turn ends. Project-wide mail
     /// wakes nobody.
@@ -506,14 +507,24 @@ impl MessageService {
                 }
             }
             (Actor::Human, to) => {
-                if let Some(id) = message.reply_to
+                let reply = if let Some(id) = message.reply_to
                     && let Some(original) = self.store.get_message(id).await?
                     && let Actor::Agent(agent, session) = original.from
                     && (to == Address::Agent(agent) || to == Address::Session(session))
                 {
-                    wake.wake_agent(agent, WakeTrigger::HumanReply).await?;
-                } else if let Some(agent) = self.recipient_agent(to).await? {
-                    wake.wake_agent(agent, WakeTrigger::DirectMessage).await?;
+                    WakeTrigger::HumanReply
+                } else {
+                    WakeTrigger::DirectMessage
+                };
+                // Mail to one session only that session can read: wake it, not a sibling.
+                match to {
+                    Address::Session(s) => {
+                        wake.wake_session(s, reply).await?;
+                    }
+                    Address::Agent(a) => {
+                        wake.wake_agent(a, reply).await?;
+                    }
+                    Address::Project(_) | Address::Task(_) | Address::Human => {}
                 }
             }
             (Actor::Agent(agent, session), Address::Task(t)) => {
@@ -522,8 +533,13 @@ impl MessageService {
                 }
             }
             (Actor::Agent(agent, session), to) => {
+                let addressed = match to {
+                    Address::Session(s) => Some(s),
+                    _ => None,
+                };
                 if let Some(recipient) = self.recipient_agent(to).await? {
-                    wake.peer_message(recipient, agent, session).await?;
+                    wake.peer_message(recipient, addressed, agent, session)
+                        .await?;
                 }
             }
         }

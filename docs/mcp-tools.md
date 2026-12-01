@@ -231,8 +231,9 @@ Errors: `unknown project "…"`.
 Send a message to exactly one recipient. Messages you send are never shown back to you,
 including in your own other sessions. See [delivery rules](concepts.md#messages-and-delivery).
 
-A message to another agent or one of its sessions wakes one idle session of that agent (a
-busy one when its turn ends), within the peer-wake guards: 6 peer wakes per session per hour
+A message to another agent wakes one idle session of that agent (a busy one when its turn
+ends); a message to a session wakes that session. Both stay within the peer-wake guards,
+checked again when a deferred wake is sent: 6 peer wakes per session per hour
 and 3 per hour from you to that agent, counted together with `task_post` wakes, so two agents
 cannot keep waking each other. Mail to a project wakes nobody; a post in a task thread
 follows [`task_post`](#task_post).

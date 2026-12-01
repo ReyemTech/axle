@@ -677,3 +677,108 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(
+    a_direct_message_to_a_session_wakes_that_session,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let addressed = env.session_of(PA, "a").await;
+        let sibling = env.session_of(PA, "a").await;
+        assert_eq!(addressed.agent.id, sibling.agent.id);
+        let peer = env.session_of(PB, "p").await;
+        env.busy(&addressed).await;
+        env.idle(&sibling).await;
+
+        // Only the addressed session can read it: its idle sibling is not woken, and the
+        // addressed one gets it when its turn ends.
+        env.messages
+            .send_as_human(message(Address::Session(addressed.session.id), "for you"))
+            .await
+            .unwrap();
+        env.send(&peer, Address::Session(addressed.session.id), "and you")
+            .await;
+        assert_eq!(env.woken(&sibling, WakeTrigger::DirectMessage).await, 0);
+        assert_eq!(env.woken(&sibling, WakeTrigger::PeerMessage).await, 0);
+        assert_eq!(env.pending(&addressed).await.len(), 1);
+        env.go_idle_and_tick(&addressed).await;
+        assert_eq!(
+            env.woken(&addressed, WakeTrigger::DirectMessage).await
+                + env.woken(&addressed, WakeTrigger::PeerMessage).await,
+            1,
+            "one coalesced wake of the addressed session"
+        );
+
+        // Idle, it is woken at once.
+        env.advance(Duration::minutes(2));
+        env.idle(&addressed).await;
+        env.idle(&sibling).await;
+        env.send(&peer, Address::Session(addressed.session.id), "again")
+            .await;
+        assert_eq!(env.woken(&sibling, WakeTrigger::PeerMessage).await, 0);
+        assert_eq!(
+            env.count(Count {
+                session: Some(addressed.session.id),
+                trigger: Some(WakeTrigger::PeerMessage),
+                ..Count::default()
+            })
+            .await,
+            2
+        );
+    }
+);
+
+store_matrix!(
+    deferred_direct_messages_stay_within_the_peer_budgets,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session_of(PA, "a").await;
+        let b = env.session_of(PB, "b").await;
+        // Two wakes of b by a already this hour.
+        for i in 0..2 {
+            env.idle(&b).await;
+            env.send(&a, Address::Agent(b.agent.id), &format!("ping {i}"))
+                .await;
+            env.wake
+                .on_turn(b.session.id, TurnState::Busy)
+                .await
+                .unwrap();
+            env.advance(Duration::minutes(2));
+        }
+        let task = env.human_task(PB, "b's work").await;
+        env.idle(&b).await;
+        assert!(matches!(
+            env.tasks.claim(&b, task.id).await.unwrap(),
+            ClaimOutcome::Claimed(_)
+        ));
+        // While b is busy a both messages it and posts in its task: each is within the budget
+        // alone, but only one more wake from a is allowed.
+        env.busy(&b).await;
+        env.send(&a, Address::Agent(b.agent.id), "one more").await;
+        env.send(&a, Address::Task(task.id), "and a post").await;
+        assert_eq!(env.pending(&b).await.len(), 2);
+        env.advance(Duration::minutes(2));
+        env.go_idle_and_tick(&b).await;
+        let from_a = |trigger| Count {
+            session: Some(b.session.id),
+            from: Some(a.agent.id),
+            trigger: Some(trigger),
+            ..Count::default()
+        };
+        assert_eq!(
+            env.count(from_a(WakeTrigger::PeerMessage)).await
+                + env.count(from_a(WakeTrigger::PeerPost)).await,
+            3,
+            "three wakes an hour from one agent to another"
+        );
+        let skipped = |trigger| Count {
+            outcome: Some(WakeOutcome::Skipped),
+            ..from_a(trigger)
+        };
+        assert_eq!(
+            env.count(skipped(WakeTrigger::PeerMessage)).await
+                + env.count(skipped(WakeTrigger::PeerPost)).await,
+            1
+        );
+        assert!(env.pending(&b).await.is_empty());
+    }
+);
