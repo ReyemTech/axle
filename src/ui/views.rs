@@ -1776,6 +1776,27 @@ pub struct AgentCard {
     /// `last activity 3m ago · Bash`: the latest session's last tool call (an MCP call or
     /// a hook event) and the last tool its hooks reported.
     pub activity: String,
+    /// The latest session (what Hand off acts on).
+    pub session_id: String,
+    /// The agent's label, for the Hand off confirm.
+    pub label: String,
+    /// The latest session's live handoff: its id and the state in words.
+    pub handoff: Option<(String, &'static str)>,
+}
+
+/// A live handoff's state on an agent row, in words.
+fn handoff_word(state: crate::domain::HandoffState) -> &'static str {
+    use crate::domain::HandoffState::*;
+    match state {
+        Requested => "asked",
+        Composing => "writing",
+        Saved => "saved",
+        Resetting => "clearing",
+        AwaitingClear => "ready — type /clear",
+        Consumed => "loaded",
+        Cancelled => "cancelled",
+        Expired => "expired",
+    }
 }
 
 #[derive(Template)]
@@ -1797,6 +1818,7 @@ struct OverviewPage {
 #[derive(Template)]
 #[template(path = "_overview_panel.html")]
 struct OverviewPanel {
+    csrf: Option<String>,
     counters: Counters,
     agents: Vec<AgentCard>,
 }
@@ -1916,7 +1938,16 @@ async fn overview_data(state: &AppState) -> UiResult<(Counters, Vec<AgentCard>)>
             })
             .max_by_key(|t| t.updated_at)
             .map(|t| t.title);
+        let handoff = state
+            .store
+            .live_handoff(session)
+            .await?
+            .map(|h| (h.id.to_string(), handoff_word(h.state)));
+        let label = labels.agent_label(agent.id).await?;
         agents.push(AgentCard {
+            session_id: session.to_string(),
+            label,
+            handoff,
             id: agent.id.to_string(),
             project: agent.project_id.map(|p| labels.project(p)),
             host: agent.host.clone(),
@@ -1952,9 +1983,16 @@ pub async fn overview(
     })
 }
 
-pub async fn overview_panel(State(state): State<AppState>) -> UiResult<Response> {
+pub async fn overview_panel(
+    State(state): State<AppState>,
+    Extension(session): Extension<SessionCtx>,
+) -> UiResult<Response> {
     let (counters, agents) = overview_data(&state).await?;
-    html(&OverviewPanel { counters, agents })
+    html(&OverviewPanel {
+        csrf: Some(session.csrf),
+        counters,
+        agents,
+    })
 }
 
 // ---------------------------------------------------------------- pulse
@@ -2082,6 +2120,10 @@ async fn task_frames(state: &AppState, event: &Event) -> UiResult<Frames> {
                 ("overview".to_string(), PING.to_string()),
                 ("board".into(), PING.into()),
             ]);
+        }
+        // A handoff changed: the agent rows and the Needs you cards re-read.
+        Event::HandoffChanged { .. } => {
+            return Ok(vec![("overview".to_string(), PING.to_string())]);
         }
         // Wake prompts and their results are for the bridge and the wake log, not a page.
         Event::WakeRequested { .. } | Event::WakeResult { .. } => return Ok(Vec::new()),

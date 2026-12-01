@@ -33,6 +33,7 @@ mod delegations;
 mod delivery_panel;
 mod delivery_signals;
 mod github_source;
+mod handoff;
 mod history;
 mod links;
 mod live;

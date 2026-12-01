@@ -213,6 +213,8 @@ pub fn routes(state: AppState) -> Router<AppState> {
             post(actions::stall_dismiss),
         )
         .route("/ui/tasks/{id}/cancel", post(actions::cancel))
+        .route("/ui/sessions/{id}/handoff", post(actions::hand_off))
+        .route("/ui/handoffs/{id}/cancel", post(actions::cancel_handoff))
         .route("/ui/tasks/{id}/pr", post(actions::link_pr))
         .route("/ui/tasks/{id}/pr/unlink", post(actions::unlink_pr))
         .route("/ui/tasks/{id}/advance", post(actions::advance_stage))
