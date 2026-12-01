@@ -722,8 +722,10 @@ store_matrix!(
                 ..Count::default()
             })
             .await,
-            2
+            1,
+            "the earlier coalesced wake went out as the human's"
         );
+        assert_eq!(env.woken(&addressed, WakeTrigger::DirectMessage).await, 1);
     }
 );
 
@@ -780,5 +782,41 @@ store_matrix!(
             1
         );
         assert!(env.pending(&b).await.is_empty());
+    }
+);
+
+store_matrix!(
+    a_peer_message_never_demotes_a_pending_human_wake,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let target = env.session_of(PA, "t").await;
+        let peer = env.session_of(PB, "p").await;
+        env.busy(&target).await;
+        env.messages
+            .send_as_human(message(
+                Address::Session(target.session.id),
+                "from the human",
+            ))
+            .await
+            .unwrap();
+        env.send(&peer, Address::Session(target.session.id), "from a peer")
+            .await;
+        let pending = env.pending(&target).await;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].trigger, WakeTrigger::DirectMessage);
+        assert_eq!(pending[0].from, None);
+
+        // Quiet hours that still let the human's own mail through: the coalesced inbox
+        // wake goes out as the human's.
+        env.setting(
+            PA,
+            "work.quiet_hours",
+            serde_json::json!({"ranges": [{"start": "08:00", "end": "10:00"}],
+                               "human_mail_only": true}),
+        )
+        .await;
+        env.go_idle_and_tick(&target).await;
+        assert_eq!(env.woken(&target, WakeTrigger::DirectMessage).await, 1);
+        assert!(env.pending(&target).await.is_empty());
     }
 );

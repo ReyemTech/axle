@@ -1103,7 +1103,8 @@ impl WakeService {
         Ok(Some(session))
     }
 
-    /// Records a deferred, taskless wake asking `session` to check its inbox.
+    /// Records a deferred, taskless wake asking `session` to check its inbox (keeping a
+    /// pending wake the human caused rather than replacing it with one they did not).
     async fn defer_inbox(
         &self,
         session: SessionId,
@@ -1112,15 +1113,27 @@ impl WakeService {
         why: &str,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
-        self.store
-            .defer_wake(&PendingWake {
-                session,
-                task: None,
-                trigger,
-                from,
-                at: now,
-            })
-            .await?;
+        // One taskless row per session: a wake the human caused is never replaced by one
+        // they did not, so the human's exemptions (quiet hours' `human_mail_only`, no peer
+        // budget) still hold for the coalesced inbox wake.
+        let human_pending = !human_trigger(trigger)
+            && self
+                .store
+                .pending_wakes(Some(session))
+                .await?
+                .iter()
+                .any(|w| w.task.is_none() && human_trigger(w.trigger));
+        if !human_pending {
+            self.store
+                .defer_wake(&PendingWake {
+                    session,
+                    task: None,
+                    trigger,
+                    from,
+                    at: now,
+                })
+                .await?;
+        }
         self.log(Attempt {
             trigger,
             task: None,
