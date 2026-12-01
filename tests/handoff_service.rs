@@ -1402,3 +1402,54 @@ store_matrix!(stale_busy_report_keeps_the_continue, |store: Arc<
     assert_eq!(wakes.len(), 1, "{wakes:?}");
     assert_eq!(wakes[0].1, WakeTrigger::HandoffContinue);
 });
+
+store_matrix!(retarget_keeps_a_settled_continue, |store: Arc<
+    dyn Store,
+>| async move {
+    // The continue went to the session that consumed the handoff; a bridge that then
+    // registers under the same harness pid takes the handoff over but gets no second one.
+    let mut env = Env::new(store);
+    let old = env.session().await;
+    env.claimed(&old).await;
+    env.saved(&old).await;
+    env.idle(&old).await;
+    env.state
+        .handoff
+        .on_turn(old.session.id, Some(TurnState::Idle))
+        .await
+        .unwrap();
+    env.state
+        .handoff
+        .on_session_start(
+            &old,
+            &StartReport {
+                source: Some("clear"),
+                harness_pid: Some(4242),
+                ..StartReport::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    env.advance(Duration::seconds(15));
+    env.beat(&old).await;
+    env.wakes();
+    env.state.handoff.tick().await.unwrap();
+    assert_eq!(env.wakes().len(), 1, "the first continue");
+    let fresh = env.session().await;
+    env.state
+        .handoff
+        .on_register(&fresh, Some(4242))
+        .await
+        .unwrap();
+    env.idle(&fresh).await;
+    env.advance(Duration::minutes(2));
+    env.beat(&fresh).await;
+    env.state.handoff.tick().await.unwrap();
+    let again: Vec<_> = env
+        .wakes()
+        .into_iter()
+        .filter(|w| w.1 == WakeTrigger::HandoffContinue)
+        .collect();
+    assert!(again.is_empty(), "{again:?}");
+});

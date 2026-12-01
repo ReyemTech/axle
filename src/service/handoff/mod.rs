@@ -455,8 +455,18 @@ impl HandoffService {
                     .rekey_session(to, session, h.id, h.trigger, now)
                     .await?;
                 // The registering session is where the handoff now continues: its continue
-                // prompt goes here, and a further restart moves the work from here.
+                // prompt goes here, and a further restart moves the work from here. A continue
+                // the previous session already got (or skipped) stays settled.
+                let settled = self.continue_settled(to, at).await?;
                 if let Some(h) = self.store.retarget_handoff(h.id, to, session, now).await? {
+                    if settled {
+                        self.wake
+                            .skip_continue(
+                                session,
+                                "the continue prompt was settled in the previous session",
+                            )
+                            .await?;
+                    }
                     self.emit(&h).await;
                 }
                 break;
