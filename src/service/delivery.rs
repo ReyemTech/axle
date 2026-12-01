@@ -7,6 +7,7 @@ pub mod auto_complete;
 pub mod conflict;
 pub mod github;
 pub mod merge;
+pub mod signals;
 
 use std::sync::Arc;
 
@@ -70,6 +71,9 @@ pub enum DeliveryError {
     NoNextStage,
     #[error("this task is not delivering")]
     NotDelivering,
+    /// A signal or setting field broke its rule; the message names the field.
+    #[error("{0}")]
+    BadField(String),
     #[error(transparent)]
     Task(#[from] TaskError),
     #[error(transparent)]

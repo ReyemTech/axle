@@ -1,0 +1,402 @@
+//! Generic released and deployed signals: the one path that applies every such signal,
+//! whatever reported it (`axl report`, the signed webhook, and later the GitHub releases and
+//! deployments source).
+//!
+//! A signal is validated (`crate::delivery::signal`), matched to tasks by explicit id, exact
+//! merge SHA or stored version, the tasks move with the core `advance_stage`, and the
+//! signal is logged in `delivery_signals` with its outcome.
+
+use uuid::Uuid;
+
+use crate::delivery::signal::{
+    DeploySignal, ReleaseSignal, SignalResult, TaskRef, deploy_message, is_sha, release_message,
+};
+use crate::delivery::stages::implied_between;
+use crate::domain::{
+    Actor, DeliverySignal, DeliveryStage, DeliveryVersion, DeploySource, Project, ProjectDelivery,
+    ReleaseSource, SignalKind, SignalOutcome, SignalSource, Task, TaskEvent, TaskEventKind, TaskId,
+    TaskStatus,
+};
+use crate::service::tasks::TaskError;
+use crate::store::StageMove;
+
+use super::{DeliveryError, DeliveryService};
+
+/// What a signal log row records besides its outcome.
+struct LogEntry<'a> {
+    id: Uuid,
+    project: &'a Project,
+    kind: SignalKind,
+    source: SignalSource,
+    version: &'a str,
+    sha: Option<&'a str>,
+    environment: Option<&'a str>,
+    url: Option<&'a str>,
+    delivery_id: Option<&'a str>,
+}
+
+impl DeliveryService {
+    /// Sets the project's release and deploy sources and its required environment (the
+    /// stages are kept). The environment must pass `check_environment`.
+    pub async fn set_sources(
+        &self,
+        project: &Project,
+        release: ReleaseSource,
+        deploy: DeploySource,
+        required_environment: &str,
+    ) -> Result<ProjectDelivery, DeliveryError> {
+        crate::delivery::signal::check_environment(required_environment)
+            .map_err(DeliveryError::BadField)?;
+        let project = self.live_project(project.id).await?;
+        let mut d = self.settings(&project).await?;
+        d.release_source = release;
+        d.deploy_source = deploy;
+        d.required_environment = required_environment.to_string();
+        d.updated_at = self.clock.now();
+        // The stages are unchanged, so the recompute moves nothing.
+        self.store
+            .set_project_delivery(&d, None, Some(self.unblock_rule()))
+            .await?;
+        Ok(d)
+    }
+
+    /// Applies a released signal: refused when the project's release source is `none` (or
+    /// it has no stages); otherwise matches `s.tasks`, the tasks merged as each of
+    /// `s.merge_shas` and, when given, as `s.sha` (a prefix), records the version with the
+    /// matched tasks, and moves each task before Released to Released (stages passed over
+    /// implied). A delivery id the project already logged is `duplicate` and moves nothing.
+    pub async fn apply_release(&self, s: ReleaseSignal) -> Result<SignalResult, DeliveryError> {
+        let project = self.live_project(s.project).await?;
+        let d = self.settings(&project).await?;
+        let log = LogEntry {
+            id: Uuid::now_v7(),
+            project: &project,
+            kind: SignalKind::Released,
+            source: s.source,
+            version: &s.version,
+            sha: s.sha.as_deref(),
+            environment: None,
+            url: s.url.as_deref(),
+            delivery_id: s.delivery_id.as_deref(),
+        };
+        if d.release_source == ReleaseSource::None || d.stages.is_empty() {
+            let message = if d.stages.is_empty() {
+                "delivery stages are off for this project"
+            } else {
+                "releases are turned off for this project"
+            };
+            return self.finish(&log, SignalOutcome::Refused, 0, message).await;
+        }
+        if let Some(done) = self.duplicate(&log, &s.version).await? {
+            return Ok(done);
+        }
+        let mut matched = self.resolve_refs(&project, &s.tasks).await?;
+        for sha in s.merge_shas.iter().chain(s.sha.as_ref()) {
+            let found = self
+                .store
+                .tasks_by_merge_sha(project.id, &sha.to_ascii_lowercase())
+                .await?;
+            extend_unique(&mut matched, found);
+        }
+        if !matched.is_empty() {
+            self.store
+                .record_version(&DeliveryVersion {
+                    project_id: project.id,
+                    version: s.version.clone(),
+                    commit_sha: s.sha.clone(),
+                    url: s.url.clone(),
+                    released_at: self.clock.now(),
+                    task_ids: matched.clone(),
+                })
+                .await?;
+        }
+        let detail = serde_json::json!({ "version": s.version, "url": s.url });
+        let mut moved = 0;
+        for &task in &matched {
+            if self
+                .move_task(task, DeliveryStage::Released, &detail, log.id, "released")
+                .await?
+            {
+                moved += 1;
+            }
+        }
+        let outcome = outcome_of(&matched);
+        let message = release_message(&s.version, !matched.is_empty(), moved);
+        self.finish(&log, outcome, moved, &message).await
+    }
+
+    /// Applies a deployed signal: refused when the project's deploy source is `none` (or it
+    /// has no stages). The version is tried as a stored release (its tasks), then, when it is
+    /// 7 to 40 hex, as a merge-SHA prefix; `s.sha` (a prefix) and `s.tasks` add to the match.
+    /// To the required environment (ASCII case ignored) the matched tasks move to Deployed;
+    /// to another one each gets an `environment_deployed` note and nothing moves.
+    pub async fn apply_deploy(&self, s: DeploySignal) -> Result<SignalResult, DeliveryError> {
+        let project = self.live_project(s.project).await?;
+        let d = self.settings(&project).await?;
+        let log = LogEntry {
+            id: Uuid::now_v7(),
+            project: &project,
+            kind: SignalKind::Deployed,
+            source: s.source,
+            version: &s.version,
+            sha: s.sha.as_deref(),
+            environment: Some(&s.environment),
+            url: s.url.as_deref(),
+            delivery_id: s.delivery_id.as_deref(),
+        };
+        if d.deploy_source == DeploySource::None || d.stages.is_empty() {
+            let message = if d.stages.is_empty() {
+                "delivery stages are off for this project"
+            } else {
+                "deploys are turned off for this project"
+            };
+            return self.finish(&log, SignalOutcome::Refused, 0, message).await;
+        }
+        let label = format!("{} {}", s.environment, s.version);
+        if let Some(done) = self.duplicate(&log, &label).await? {
+            return Ok(done);
+        }
+        let mut matched = Vec::new();
+        match self.store.get_version(project.id, &s.version).await? {
+            Some(v) => extend_unique(&mut matched, v.task_ids),
+            None if is_sha(&s.version) => {
+                let found = self
+                    .store
+                    .tasks_by_merge_sha(project.id, &s.version.to_ascii_lowercase())
+                    .await?;
+                extend_unique(&mut matched, found);
+            }
+            None => {}
+        }
+        if let Some(sha) = &s.sha {
+            let found = self.store.tasks_by_merge_sha(project.id, sha).await?;
+            extend_unique(&mut matched, found);
+        }
+        let named = self.resolve_refs(&project, &s.tasks).await?;
+        extend_unique(&mut matched, named);
+        // A version's tasks may since have closed; only open tasks of the project count.
+        let mut open = Vec::new();
+        for id in matched {
+            if let Some(t) = self.store.get_task(id).await?
+                && t.project_id == project.id
+                && !matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled)
+            {
+                open.push(t);
+            }
+        }
+        let required = s.environment.eq_ignore_ascii_case(&d.required_environment);
+        let mut count = 0;
+        if required {
+            let detail = serde_json::json!({
+                "version": s.version,
+                "environment": s.environment,
+                "url": s.url,
+            });
+            for t in &open {
+                if self
+                    .move_task(t.id, DeliveryStage::Deployed, &detail, log.id, "deployed")
+                    .await?
+                {
+                    count += 1;
+                }
+            }
+        } else {
+            for t in &open {
+                self.note_environment(t, &s).await?;
+                count += 1;
+            }
+        }
+        let ids: Vec<TaskId> = open.iter().map(|t| t.id).collect();
+        let message = deploy_message(&s.environment, &s.version, !ids.is_empty(), count, required);
+        self.finish(&log, outcome_of(&ids), count, &message).await
+    }
+
+    /// The project as it is now (a project folded by a merge resolves to the one it moved
+    /// into).
+    async fn live_project(&self, id: crate::domain::ProjectId) -> Result<Project, DeliveryError> {
+        Ok(self
+            .store
+            .get_project(id)
+            .await?
+            .ok_or(TaskError::UnknownProject)?)
+    }
+
+    /// The tasks `refs` name that belong to `project`, in order; unknown ones are skipped.
+    async fn resolve_refs(
+        &self,
+        project: &Project,
+        refs: &[TaskRef],
+    ) -> Result<Vec<TaskId>, DeliveryError> {
+        let mut out = Vec::new();
+        for r in refs {
+            let id = match r {
+                TaskRef::Id(id) => match self.store.get_task(*id).await? {
+                    Some(t) if t.project_id == project.id => Some(t.id),
+                    _ => None,
+                },
+                TaskRef::Short(short) => self.store.task_by_short_id(project.id, short).await?,
+            };
+            if let Some(id) = id {
+                extend_unique(&mut out, [id]);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `duplicate` when the signal's delivery id was logged before: the replay is logged
+    /// (without its id, which the first row holds) and nothing moves.
+    async fn duplicate(
+        &self,
+        log: &LogEntry<'_>,
+        label: &str,
+    ) -> Result<Option<SignalResult>, DeliveryError> {
+        let Some(id) = log.delivery_id else {
+            return Ok(None);
+        };
+        if !self.store.signal_seen(log.project.id, id).await? {
+            return Ok(None);
+        }
+        let replay = LogEntry {
+            delivery_id: None,
+            ..*log
+        };
+        let kind = log.kind.as_str();
+        let message = format!("{kind} {label}: delivery {id} was already applied; nothing moved");
+        Ok(Some(
+            self.finish(&replay, SignalOutcome::Duplicate, 0, &message)
+                .await?,
+        ))
+    }
+
+    /// Logs the signal with its outcome and returns the result.
+    async fn finish(
+        &self,
+        log: &LogEntry<'_>,
+        outcome: SignalOutcome,
+        matched: u32,
+        message: &str,
+    ) -> Result<SignalResult, DeliveryError> {
+        self.store
+            .insert_signal(&DeliverySignal {
+                id: log.id,
+                project_id: log.project.id,
+                kind: log.kind,
+                source: log.source,
+                version: Some(log.version.to_string()),
+                sha: log.sha.map(str::to_string),
+                environment: log.environment.map(str::to_string),
+                url: log.url.map(str::to_string),
+                delivery_id: log.delivery_id.map(str::to_string),
+                outcome,
+                matched,
+                received_at: self.clock.now(),
+            })
+            .await?;
+        Ok(SignalResult {
+            outcome,
+            matched,
+            message: message.to_string(),
+        })
+    }
+
+    /// Moves `task` forward to `to` (stages passed over implied) and announces it; `false`
+    /// when it is closed or already there.
+    async fn move_task(
+        &self,
+        task: TaskId,
+        to: DeliveryStage,
+        detail: &serde_json::Value,
+        signal: Uuid,
+        word: &str,
+    ) -> Result<bool, DeliveryError> {
+        let own = self
+            .store
+            .task_stages(task)
+            .await?
+            .iter()
+            .map(|r| r.stage)
+            .max();
+        if own >= Some(to) {
+            return Ok(false);
+        }
+        let Some(moved) = self
+            .store
+            .advance_stage(&StageMove {
+                task,
+                to,
+                implied: implied_between(own, to),
+                signal_id: Some(signal),
+                detail: Some(detail.clone()),
+                actor: Actor::Human,
+                token: None,
+                now: self.clock.now(),
+                unblock: Some(self.unblock_rule()),
+            })
+            .await?
+        else {
+            return Ok(false);
+        };
+        self.publish_unblocked(&moved.unblocked).await;
+        let kind = if moved.delivered {
+            TaskEventKind::Delivered
+        } else {
+            TaskEventKind::StageReached
+        };
+        let note = format!(
+            "{word} ({})",
+            detail["version"].as_str().unwrap_or_default()
+        );
+        self.notifier()
+            .announce(
+                &moved.task,
+                kind,
+                Some(&note),
+                Actor::Human,
+                None,
+                moved.children_complete,
+                &moved.ancestors,
+            )
+            .await;
+        Ok(true)
+    }
+
+    /// Records a deploy to another environment on `task`'s history; it moves nothing.
+    async fn note_environment(&self, task: &Task, s: &DeploySignal) -> Result<(), DeliveryError> {
+        let event = TaskEvent {
+            id: Uuid::now_v7(),
+            task_id: task.id,
+            at: self.clock.now(),
+            actor: Actor::Human,
+            kind: TaskEventKind::EnvironmentDeployed,
+            note: Some(format!("deployed to {} ({})", s.environment, s.version)),
+            payload: Some(serde_json::json!({
+                "environment": s.environment,
+                "version": s.version,
+                "url": s.url,
+            })),
+        };
+        self.store.append_task_event(&event).await?;
+        self.notifier()
+            .changed(task, TaskEventKind::EnvironmentDeployed)
+            .await;
+        Ok(())
+    }
+}
+
+/// `applied` when the signal matched a task, else `unmatched`.
+fn outcome_of(matched: &[TaskId]) -> SignalOutcome {
+    if matched.is_empty() {
+        SignalOutcome::Unmatched
+    } else {
+        SignalOutcome::Applied
+    }
+}
+
+/// Appends the ids of `more` that `out` lacks.
+fn extend_unique(out: &mut Vec<TaskId>, more: impl IntoIterator<Item = TaskId>) {
+    for id in more {
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+}

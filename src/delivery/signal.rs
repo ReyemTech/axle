@@ -259,22 +259,32 @@ impl ReportBody {
     }
 }
 
-/// The result line of a release: `released v1.4.2: 3 tasks moved to Released`, or
-/// `released v1.4.2: 0 tasks moved (unmatched)`.
-pub fn release_message(version: &str, moved: u32) -> String {
-    if moved == 0 {
-        format!("released {version}: 0 tasks moved (unmatched)")
-    } else {
+/// The result line of a release: `released v1.4.2: 3 tasks moved to Released`, or, when the
+/// signal matched no task, `released v1.4.2: 0 tasks moved (unmatched)`.
+pub fn release_message(version: &str, matched_any: bool, moved: u32) -> String {
+    if matched_any {
         format!("released {version}: {moved} tasks moved to Released")
+    } else {
+        format!("released {version}: 0 tasks moved (unmatched)")
     }
 }
 
-/// The result line of a deploy to the required environment (`to_required`) or another one.
-pub fn deploy_message(environment: &str, version: &str, matched: u32, to_required: bool) -> String {
-    match (matched, to_required) {
-        (0, _) => format!("deployed {environment} {version}: 0 tasks moved (unmatched)"),
-        (n, true) => format!("deployed {environment} {version}: {n} tasks moved to Deployed"),
-        (n, false) => format!("deployed {environment} {version}: {n} tasks noted"),
+/// The result line of a deploy: to the required environment (`to_required`) the tasks move
+/// (`deployed production v1.4.2: 2 tasks moved to Deployed`); to another one they are noted
+/// (`deployed staging v1.4.2: 2 tasks noted`).
+pub fn deploy_message(
+    environment: &str,
+    version: &str,
+    matched_any: bool,
+    count: u32,
+    to_required: bool,
+) -> String {
+    match (matched_any, to_required) {
+        (false, _) => format!("deployed {environment} {version}: 0 tasks moved (unmatched)"),
+        (true, true) => {
+            format!("deployed {environment} {version}: {count} tasks moved to Deployed")
+        }
+        (true, false) => format!("deployed {environment} {version}: {count} tasks noted"),
     }
 }
 
