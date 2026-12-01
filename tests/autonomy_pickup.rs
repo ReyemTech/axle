@@ -601,3 +601,142 @@ store_matrix!(pickup_respects_the_machine_limit, |store: Arc<
     env.set(&a, "work.max_parallel_builds", json!(1)).await;
     assert_eq!(env.tick().await.routed, 1);
 });
+
+// ---------------------------------------------------------------- review round 1 (#106)
+
+store_matrix!(stopped_tasks_never_hide_newer_ones, |store: Arc<
+    dyn Store,
+>| async move {
+    // 55 old tasks each already routed today (K = 1) and given back: none is offered again,
+    // and none of them hides the newer task behind the candidate limit.
+    let env = Env::new(store);
+    let author = env.session("author").await;
+    let mut stopped = Vec::new();
+    for i in 0..55 {
+        stopped.push(env.open(&author, &format!("stopped {i}")).await);
+    }
+    env.clock.advance(Duration::minutes(1));
+    let newer = env.open(&author, "newer").await;
+    env.to(T0);
+    let s = env.session("worker").await;
+    env.set(&s, "work.autonomy", json!("pickup")).await;
+    env.set(&s, "work.autonomy_max_nudges", json!(1)).await;
+    for t in &stopped {
+        env.store
+            .insert_wake_attempt(&WakeAttempt {
+                id: uuid::Uuid::now_v7(),
+                kind: WakeKind::Wake,
+                trigger: WakeTrigger::AutonomyPickup,
+                task_id: Some(t.id),
+                session_id: Some(author.session.id),
+                from_agent_id: None,
+                runner_id: None,
+                run_id: None,
+                outcome: WakeOutcome::Sent,
+                detail: None,
+                pr_url: None,
+                at: T0 - Duration::minutes(30),
+            })
+            .await
+            .unwrap();
+    }
+    env.idle(&s, 20).await;
+    assert_eq!(env.tick().await.routed, 1);
+    assert_eq!(env.reserved_task(&s).await, Some(newer.id));
+});
+
+store_matrix!(
+    chain_survives_an_early_ack,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let author = env.session("author").await;
+        let next = env.open(&author, "next up").await;
+        env.to(T0);
+        let s = env.session("worker").await;
+        env.set(&s, "work.autonomy", json!("chain")).await;
+        let done = finish(&env, &s).await;
+        if done.status == TaskStatus::Done {
+            // The human looks at it at once.
+            env.tasks.ack_done(&[done.id]).await.unwrap();
+        }
+        env.clock.advance(Duration::seconds(6));
+        env.idle(&s, 0).await;
+        env.clock.advance(Duration::seconds(6));
+        env.beat(&s).await;
+        assert_eq!(env.tick().await.routed, 1);
+        assert_eq!(env.reserved_task(&s).await, Some(next.id));
+    }
+);
+
+store_matrix!(chain_window_reads_entry_into_delivering, |store: Arc<
+    dyn Store,
+>| async move {
+    // A task that went `delivering` 30 minutes ago and whose stage just moved (its
+    // `updated_at` is now) is not a fresh finish.
+    let env = Env::new(store);
+    let author = env.session("author").await;
+    env.open(&author, "next up").await;
+    env.to(T0);
+    let s = env.session("worker").await;
+    env.set(&s, "work.autonomy", json!("chain")).await;
+    let old = env.open(&author, "shipped earlier").await;
+    let mut t = env.store.get_task(old.id).await.unwrap().unwrap();
+    assert!(matches!(
+        env.tasks.claim(&s, t.id).await.unwrap(),
+        ClaimOutcome::Claimed(_)
+    ));
+    t = env.store.get_task(t.id).await.unwrap().unwrap();
+    // Put it in `delivering` (as a completion with stages does) half an hour ago.
+    env.store
+        .transition_task(&axle::store::TransitionRequest {
+            task: t.id,
+            from: vec![TaskStatus::Claimed],
+            to: Some(TaskStatus::Delivering),
+            owner: Some(s.session.id),
+            lease: axle::store::LeaseUpdate::Clear,
+            clear_owner: false,
+            now: env.now() - Duration::minutes(30),
+            token: None,
+            event: axle::domain::TaskEvent {
+                id: uuid::Uuid::now_v7(),
+                task_id: t.id,
+                at: env.now() - Duration::minutes(30),
+                actor: axle::domain::Actor::Agent(s.agent.id, s.session.id),
+                kind: axle::domain::TaskEventKind::Done,
+                note: Some("shipped".into()),
+                payload: None,
+            },
+            plan_from: None,
+            plan_to: None,
+            message: None,
+            latest_plan: None,
+            archive_plans: false,
+            block: None,
+            unblock: None,
+            version: None,
+            sanctioned: None,
+        })
+        .await
+        .unwrap()
+        .expect("into delivering");
+    // A later write touches the row now (a delivery stage advancing does the same).
+    let touched = env
+        .tasks
+        .edit(
+            &author,
+            t.id,
+            Some("shipped earlier (renamed)".into()),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(touched.updated_at, env.now());
+    env.idle(&s, 0).await;
+    env.clock.advance(Duration::seconds(6));
+    env.beat(&s).await;
+    assert_eq!(
+        env.tick().await.routed,
+        0,
+        "no chain for a finish 30 minutes old"
+    );
+});

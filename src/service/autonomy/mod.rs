@@ -129,6 +129,11 @@ pub struct SessionGate {
     pub target: GateVerdict,
 }
 
+/// The most open tasks pick up reads per project and pass.
+const OPEN_TASKS_READ: u32 = 1000;
+/// The most open tasks pick up offers per project and pass.
+const OFFER_MAX: usize = 50;
+
 /// What the target check reads about machines: busy sessions per host, the project's
 /// limit, and the sessions with a subagent still open.
 struct HostLoad {
@@ -273,7 +278,16 @@ impl AutonomyService {
         let idle = Duration::minutes(i64::from(a.idle_minutes));
         let today = self.today_starts();
         let (mut offer, mut not_offered) = (Vec::new(), Vec::new());
-        for task in self.store.autonomy_open_tasks(project, now, 50).await? {
+        // The cap applies to what is offered, after the filters: tasks no longer offered (or
+        // not sitting yet) never hide newer ones.
+        for task in self
+            .store
+            .autonomy_open_tasks(project, now, OPEN_TASKS_READ)
+            .await?
+        {
+            if offer.len() >= OFFER_MAX {
+                break;
+            }
             if now - self.open_since(&task).await? < idle {
                 continue;
             }
@@ -460,27 +474,56 @@ impl AutonomyService {
     ) -> StoreResult<Vec<(SessionId, String)>> {
         let since = now - rules::CHAIN_WINDOW;
         let mut finished = Vec::new();
-        for (status, done) in [
-            (TaskStatus::Done, crate::store::DoneFilter::Unseen { since }),
-            (TaskStatus::Delivering, crate::store::DoneFilter::Any),
-        ] {
-            for t in self
-                .store
-                .list_tasks(&TaskFilter {
-                    project: Some(project),
-                    status: Some(status),
-                    done,
-                    ..TaskFilter::default()
-                })
-                .await?
+        // Done tasks newest first by `done_at`, whether the human has acknowledged them or not
+        // (an ack marks the result seen; it does not cancel the hand-over).
+        let done = self
+            .store
+            .list_tasks(&TaskFilter {
+                project: Some(project),
+                status: Some(TaskStatus::Done),
+                order: crate::store::TaskOrder::DoneNewest,
+                limit: Some(OFFER_MAX as u32),
+                ..TaskFilter::default()
+            })
+            .await?;
+        for t in done {
+            let Some(at) = t.done_at else { continue };
+            if at < since {
+                break;
+            }
+            if t.project_id == project
+                && let Some(owner) = t.owner_session_id.filter(|o| allow.contains(o))
             {
-                let at = t.done_at.unwrap_or(t.updated_at);
-                if t.project_id != project || at < since {
-                    continue;
-                }
-                if let Some(owner) = t.owner_session_id.filter(|o| allow.contains(o)) {
-                    finished.push((at, owner, crate::domain::short_id(t.id)));
-                }
+                finished.push((at, owner, crate::domain::short_id(t.id)));
+            }
+        }
+        // A `delivering` task finished when it entered `delivering`: its newest `done` event
+        // (a completion into delivering records one). Its `updated_at` moves with every stage.
+        let delivering = self
+            .store
+            .list_tasks(&TaskFilter {
+                project: Some(project),
+                status: Some(TaskStatus::Delivering),
+                ..TaskFilter::default()
+            })
+            .await?;
+        for t in delivering {
+            let Some(owner) = t
+                .owner_session_id
+                .filter(|o| t.project_id == project && allow.contains(o))
+            else {
+                continue;
+            };
+            let entered = self
+                .store
+                .task_events(t.id)
+                .await?
+                .into_iter()
+                .filter(|e| e.kind == crate::domain::TaskEventKind::Done)
+                .map(|e| e.at)
+                .max();
+            if let Some(at) = entered.filter(|at| *at >= since) {
+                finished.push((at, owner, crate::domain::short_id(t.id)));
             }
         }
         finished.sort_by_key(|f| std::cmp::Reverse(f.0));
