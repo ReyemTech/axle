@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 
-use crate::domain::{Importance, ProjectId, Severity};
+use crate::domain::{Importance, PaneDriver, ProjectId, Severity};
 
 /// Where a stored setting lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -176,6 +176,8 @@ pub const SEVERITIES: &[&str] = &["P1", "P2", "P3"];
 pub const IMPORTANCES: &[&str] = &["normal", "high", "urgent"];
 /// `work.autonomy`, each mode including the ones before it.
 pub const AUTONOMY_MODES: &[&str] = &["off", "resume", "pickup", "chain"];
+/// `handoff.driver`: the pane drivers a project allows (`none`: always ask the human).
+pub const HANDOFF_DRIVERS: &[&str] = &["herdr", "tmux", "none"];
 /// The most quiet-hours ranges a scope may set.
 pub const MAX_QUIET_RANGES: usize = 8;
 /// `done.auto_ack_days` when nothing sets it and `AXL_DONE_AUTO_ACK_DAYS` is unset.
@@ -184,7 +186,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 22] = [
+pub static KEYS: [KeySpec; 27] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -409,6 +411,57 @@ pub static KEYS: [KeySpec; 22] = [
         enforced: true,
         default: || json!("high"),
     },
+    // Session handoff (docs/superpowers/specs/2026-12-01-session-handoff-design.md).
+    // Stored and shown now; enforced by the PRs that act on them.
+    KeySpec {
+        key: "handoff.enabled",
+        label: "Session handoff",
+        help: "Axle asks a session to write a handoff and continues in a fresh one when its \
+               context fills or it finishes a task. The Hand off button works either way.",
+        kind: Kind::Bool,
+        per_project: true,
+        enforced: false,
+        default: || json!(false),
+    },
+    KeySpec {
+        key: "handoff.context_percent",
+        label: "Hand off at",
+        help: "How full a session's context is, in percent, before Axle asks for a handoff. \
+               Below the harness's own auto-compaction.",
+        kind: Kind::Int { min: 40, max: 90 },
+        per_project: true,
+        enforced: false,
+        default: || json!(70),
+    },
+    KeySpec {
+        key: "handoff.on_context",
+        label: "Hand off when context fills",
+        help: "Ask for a handoff when the context reaches the threshold above.",
+        kind: Kind::Bool,
+        per_project: true,
+        enforced: false,
+        default: || json!(true),
+    },
+    KeySpec {
+        key: "handoff.on_task_done",
+        label: "Hand off after each finished task (needs herdr or tmux)",
+        help: "Ask for a handoff when a session finishes a task and holds no other; only \
+               where herdr or tmux can clear the session in place.",
+        kind: Kind::Bool,
+        per_project: true,
+        enforced: false,
+        default: || json!(false),
+    },
+    KeySpec {
+        key: "handoff.driver",
+        label: "Reset with",
+        help: "What clears a session in place after its handoff is saved. Without one, Axle \
+               asks you to type /clear.",
+        kind: Kind::Choice(HANDOFF_DRIVERS),
+        per_project: true,
+        enforced: false,
+        default: || json!("herdr"),
+    },
 ];
 
 /// The registered key `key`.
@@ -613,6 +666,19 @@ pub struct DefaultView {
     pub compact: bool,
     /// The project key, or `None` for all projects.
     pub project: Option<String>,
+}
+
+/// The `handoff.*` keys, read (session handoff design, "Settings").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandoffSettings {
+    /// Gates the automatic triggers (the Hand off button works regardless).
+    pub enabled: bool,
+    pub context_percent: u32,
+    pub on_context: bool,
+    pub on_task_done: bool,
+    /// The driver the project allows: `Herdr` allows herdr, `Tmux` allows herdr and tmux,
+    /// `None` (`handoff.driver = none`) always asks the human.
+    pub driver: Option<PaneDriver>,
 }
 
 /// What the usage line shows.
@@ -856,6 +922,25 @@ impl Effective {
         }
     }
 
+    /// The `handoff.*` keys.
+    pub fn handoff(&self) -> HandoffSettings {
+        let flag = |key: &str, fallback: bool| self.value(key).as_bool().unwrap_or(fallback);
+        HandoffSettings {
+            enabled: flag("handoff.enabled", false),
+            context_percent: self
+                .value("handoff.context_percent")
+                .as_u64()
+                .map_or(70, |n| n as u32),
+            on_context: flag("handoff.on_context", true),
+            on_task_done: flag("handoff.on_task_done", false),
+            driver: match self.value("handoff.driver").as_str() {
+                Some("none") => None,
+                Some("tmux") => Some(PaneDriver::Tmux),
+                _ => Some(PaneDriver::Herdr),
+            },
+        }
+    }
+
     /// `{key: {"value", "source", "enforced"}}`, what agents read (`settings_get`,
     /// `whoami`, `GET /v1/settings`).
     pub fn to_json(&self) -> Value {
@@ -900,7 +985,7 @@ mod tests {
         let mut keys: Vec<_> = KEYS.iter().map(|s| s.key).collect();
         keys.sort_unstable();
         keys.dedup();
-        assert_eq!(keys.len(), 22);
+        assert_eq!(keys.len(), 27);
     }
 
     #[test]
@@ -1025,7 +1110,7 @@ mod tests {
         assert_eq!(Effective::resolve(&user, None).board_column_cap(), 20);
         assert_eq!(Effective::defaults().board_column_cap(), 12);
         assert_eq!(e.to_json()["ui.board_column_cap"]["source"], "project");
-        assert_eq!(e.to_json().as_object().unwrap().len(), 22);
+        assert_eq!(e.to_json().as_object().unwrap().len(), 27);
     }
 
     #[test]
@@ -1245,5 +1330,58 @@ mod tests {
             }
         );
         assert_eq!(e.autonomy_budget_all_usd(), Some(40));
+    }
+    #[test]
+    fn handoff_keys_validate() {
+        let user = SettingScope::User;
+        assert!(check(user, "handoff.context_percent", &json!(39)).is_err());
+        assert!(check(user, "handoff.context_percent", &json!(91)).is_err());
+        assert!(check(user, "handoff.context_percent", &json!(40)).is_ok());
+        assert!(check(user, "handoff.context_percent", &json!(90)).is_ok());
+        assert_eq!(
+            check(user, "handoff.driver", &json!("screen")),
+            Err(SettingError::Invalid {
+                key: "handoff.driver",
+                why: "must be one of herdr, tmux, none".into()
+            })
+        );
+        for key in [
+            "handoff.enabled",
+            "handoff.context_percent",
+            "handoff.on_context",
+            "handoff.on_task_done",
+            "handoff.driver",
+        ] {
+            let spec = spec(key).unwrap();
+            assert!(spec.per_project, "{key}");
+            assert!(!spec.enforced, "{key}");
+        }
+    }
+
+    #[test]
+    fn handoff_defaults() {
+        assert_eq!(
+            Effective::defaults().handoff(),
+            HandoffSettings {
+                enabled: false,
+                context_percent: 70,
+                on_context: true,
+                on_task_done: false,
+                driver: Some(PaneDriver::Herdr),
+            }
+        );
+        let e = Effective::resolve(
+            &[row("handoff.driver", json!("none"))],
+            Some(&[
+                row("handoff.enabled", json!(true)),
+                row("handoff.context_percent", json!(55)),
+            ]),
+        );
+        let h = e.handoff();
+        assert!(h.enabled);
+        assert_eq!(h.context_percent, 55);
+        assert_eq!(h.driver, None);
+        let tmux = Effective::resolve(&[row("handoff.driver", json!("tmux"))], None);
+        assert_eq!(tmux.handoff().driver, Some(PaneDriver::Tmux));
     }
 }

@@ -550,6 +550,11 @@ that project's row on **Projects**, where they are set.
 | `work.max_parallel_builds` | 1 to 16, default 3 | Builds an agent should run at once on one machine (advisory). |
 | `done.auto_ack_days` | 0 to 90, default 7 (0 is off) | Days before finished work leaves the Done column on its own, by each task's own project. Replaces `AXL_DONE_AUTO_ACK_DAYS`. |
 | `needs_you.min_importance` | high, normal, urgent | The least important mail that makes a Needs you card, by the sending project (your default for mail with no project). A question with quick replies shows whatever its importance. |
+| `handoff.enabled` | off, on | [Session handoff](superpowers/specs/2026-12-01-session-handoff-design.md): Axle asks a session to write a handoff and continues in a fresh one when its context fills or it finishes a task. The **Hand off** button works either way. |
+| `handoff.context_percent` | 40 to 90, default 70 | How full a session's context is, in percent, before Axle asks for a handoff; below the harness's own auto-compaction. |
+| `handoff.on_context` | on, off | Ask for a handoff when the context reaches `handoff.context_percent`. |
+| `handoff.on_task_done` | off, on | Ask for a handoff when a session finishes a task and holds no other; only where herdr or tmux can clear the session in place. |
+| `handoff.driver` | herdr, tmux, none | What clears a session in place after its handoff is saved: herdr; tmux as well (unverified); or nothing, and Axle asks you to type `/clear`. |
 
 The `ui.*`, `review.*`, `delivery.auto_complete`, `delivery.allow_ui_merge`,
 `work.auto_start_peer_requests`,

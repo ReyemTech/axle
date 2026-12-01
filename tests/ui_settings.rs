@@ -208,7 +208,7 @@ async fn the_page_lists_every_key_with_its_source() {
         page.texts("nav.tabs a[aria-current=page]"),
         vec!["Settings"]
     );
-    assert_eq!(page.texts("li.setting").len(), 22);
+    assert_eq!(page.texts("li.setting").len(), 27);
     let tabs = page.texts("nav.settings-tabs a");
     assert_eq!(tabs, vec!["Your defaults", "acme/platform-infra"]);
     assert_eq!(
@@ -254,8 +254,8 @@ async fn the_page_lists_every_key_with_its_source() {
         page.texts(&format!("{} .setting-value", row("work.stall_minutes"))),
         vec!["30 minutes"]
     );
-    // `work.max_parallel_builds` and the six autonomy keys.
-    assert_eq!(page.texts(".setting-later").len(), 7);
+    // `work.max_parallel_builds`, the six autonomy keys and the five handoff keys.
+    assert_eq!(page.texts(".setting-later").len(), 12);
 
     let tab = app.get(&format!("/ui/settings?scope={project}")).await;
     assert_eq!(tab.status, StatusCode::OK);
@@ -644,4 +644,47 @@ async fn settings_page_labels_autonomy() {
         vec!["$50 a day, all projects' API-key sessions"]
     );
     assert_eq!(text("work.autonomy_max_nudges"), vec!["1 nudge"]);
+}
+
+#[tokio::test]
+async fn settings_page_labels_handoff() {
+    let app = app().await;
+    let page = app.get("/ui/settings").await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert_eq!(
+        page.texts(&format!("{} .setting-value", row("handoff.enabled"))),
+        vec!["Off"]
+    );
+    assert_eq!(
+        page.texts(&format!(
+            "{} .setting-value",
+            row("handoff.context_percent")
+        )),
+        vec!["70% context"]
+    );
+    assert_eq!(
+        page.texts(&format!("{} .setting-value", row("handoff.driver"))),
+        vec!["herdr"]
+    );
+    assert_eq!(
+        page.texts(&format!("{} option", row("handoff.driver"))),
+        vec!["herdr", "tmux (unverified)", "Nothing: I type /clear"]
+    );
+    for key in [
+        "handoff.enabled",
+        "handoff.context_percent",
+        "handoff.on_context",
+        "handoff.on_task_done",
+        "handoff.driver",
+    ] {
+        assert_eq!(
+            page.texts(&format!("{} .setting-later", row(key))),
+            vec!["Stored now; takes effect in a later release."],
+            "{key}"
+        );
+    }
+    assert!(
+        page.body
+            .contains("Hand off after each finished task (needs herdr or tmux)")
+    );
 }
