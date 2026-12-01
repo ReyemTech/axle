@@ -63,6 +63,13 @@ pub(in crate::delivery::github) struct StageState {
     /// Per project, for the release list being applied: its tasks at Released that still
     /// wait for Deployed.
     pub(super) released: HashMap<ProjectId, HashSet<TaskId>>,
+    /// Per project, for the release list being applied: when the oldest of those tasks
+    /// merged (a release before it cannot carry them).
+    pub(super) released_since: HashMap<ProjectId, OffsetDateTime>,
+    /// Commit reads (`"<repo> <release id>"` for a release's tag, `"<repo> <sha>"` for a
+    /// tag's date) GitHub answered without a usable commit: passed over from then on, so
+    /// one cannot take the only read a low cap leaves every cycle.
+    pub(super) missing: HashSet<String>,
     /// Per deployment (`"<repo> <id>"`): its settled latest status and URL (`success`, or a
     /// failure that never counts).
     pub(super) deploy_states: HashMap<String, (String, Option<String>)>,
@@ -150,8 +157,16 @@ pub(super) fn waiting_projects<'a>(
         .iter()
         .filter(|d| reads(d, kind))
         .map(|d| (d, waiting_for(in_flight, d, stage_of(kind))))
-        .filter(|(_, waiting)| !waiting.is_empty())
+        .filter(|(d, waiting)| !waiting.is_empty() || carries(in_flight, d, kind))
         .collect()
+}
+
+/// Whether `d`'s releases are worth reading with no task waiting for Released: tasks at
+/// Released still wait for Deployed, and a new release that descends from theirs must
+/// record them in its version (`release_one`), so a deploy naming it moves them.
+fn carries(in_flight: &[InFlight], d: &ProjectDelivery, kind: &WorkKind) -> bool {
+    matches!(kind, WorkKind::Releases | WorkKind::Tags)
+        && !released_waiting(in_flight, d).is_empty()
 }
 
 /// The projects a phase 3 list is read for, with the settings that decide what they take
@@ -196,7 +211,14 @@ pub(super) fn stage_work(
         for kind in [WorkKind::Releases, WorkKind::Tags, WorkKind::Deployments] {
             let waiting: HashSet<TaskId> = waiting_projects(w, in_flight, &kind)
                 .into_iter()
-                .flat_map(|(_, ws)| ws.into_iter().map(|x| x.task))
+                .flat_map(|(d, ws)| {
+                    let carried = if carries(in_flight, d, &kind) {
+                        released_waiting(in_flight, d)
+                    } else {
+                        HashSet::new()
+                    };
+                    ws.into_iter().map(|x| x.task).chain(carried)
+                })
                 .collect();
             let since = in_flight
                 .iter()
@@ -381,6 +403,18 @@ impl Poller {
             .iter()
             .map(|(d, _)| (d.project_id, released_waiting(in_flight, d)))
             .collect();
+        st.stages.released_since = projects
+            .iter()
+            .filter_map(|(d, _)| {
+                let released = st.stages.released.get(&d.project_id)?;
+                in_flight
+                    .iter()
+                    .filter(|f| released.contains(&f.task.id))
+                    .map(|f| f.pr.merged_at.unwrap_or(f.waiting_since))
+                    .min()
+                    .map(|at| (d.project_id, at))
+            })
+            .collect();
         let tags = matches!(kind, WorkKind::Tags);
         let path = if tags { TAGS_PATH } else { RELEASES_PATH };
         let sig = projects_sig(&projects);
@@ -429,7 +463,14 @@ impl Poller {
         waiting: &mut Vec<Waiting>,
         list: &[Release],
     ) -> bool {
-        let Some(oldest) = waiting.iter().map(|x| x.merged_at).min() else {
+        // Releases after the oldest waiting merge, or after the oldest merge of a task a new
+        // release may carry (see `carries`).
+        let Some(oldest) = waiting
+            .iter()
+            .map(|x| x.merged_at)
+            .chain(st.stages.released_since.get(&d.project_id).copied())
+            .min()
+        else {
             return true;
         };
         let mut eligible: Vec<(&Release, OffsetDateTime)> = list
@@ -464,6 +505,9 @@ impl Poller {
                 }
             };
             let sha_key = format!("{} {}", w.repo, r.id);
+            if st.stages.missing.contains(&sha_key) {
+                continue;
+            }
             let sha = match st.stages.release_shas.get(&sha_key).cloned() {
                 Some(sha) => sha,
                 None => match self
@@ -475,7 +519,10 @@ impl Poller {
                         st.stages.release_shas.insert(sha_key, sha.clone());
                         sha
                     }
-                    Lookup::Missing => continue,
+                    Lookup::Missing => {
+                        st.stages.missing.insert(sha_key);
+                        continue;
+                    }
                     Lookup::Later => return false,
                 },
             };
@@ -613,7 +660,14 @@ impl Poller {
         waiting: &mut Vec<Waiting>,
         list: &[Tag],
     ) -> bool {
-        let Some(oldest) = waiting.iter().map(|x| x.merged_at).min() else {
+        // Releases after the oldest waiting merge, or after the oldest merge of a task a new
+        // release may carry (see `carries`).
+        let Some(oldest) = waiting
+            .iter()
+            .map(|x| x.merged_at)
+            .chain(st.stages.released_since.get(&d.project_id).copied())
+            .min()
+        else {
             return true;
         };
         let mut eligible: Vec<(&Tag, OffsetDateTime)> = Vec::new();
@@ -648,6 +702,9 @@ impl Poller {
             }
             let sha = t.commit.sha.to_ascii_lowercase();
             let date_key = format!("{} {sha}", w.repo);
+            if st.stages.missing.contains(&date_key) {
+                continue;
+            }
             let date = match st.stages.commit_dates.get(&date_key).copied() {
                 Some(date) => date,
                 None => match self.commit_of(st, run, w, &format!("/commits/{sha}")).await {
@@ -656,9 +713,15 @@ impl Poller {
                             st.stages.commit_dates.insert(date_key, date);
                             date
                         }
-                        None => continue,
+                        None => {
+                            st.stages.missing.insert(date_key);
+                            continue;
+                        }
                     },
-                    Lookup::Missing => continue,
+                    Lookup::Missing => {
+                        st.stages.missing.insert(date_key);
+                        continue;
+                    }
                     Lookup::Later => return false,
                 },
             };

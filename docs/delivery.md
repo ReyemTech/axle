@@ -541,8 +541,9 @@ repository at once.
 ## Released and Deployed from GitHub
 
 For a `github.com` project with stages that reach Released or Deployed, the poller reads
-GitHub's releases, tags and deployments, but only while a merged task waits for that stage:
-a repository with nothing waiting costs no request for them. It needs the **Contents** and
+GitHub's releases, tags and deployments, but only while a merged task waits for that stage
+(releases also while a released task waits for Deployed, so a newer release records it in its
+version): a repository with nothing waiting costs no request for them. It needs the **Contents** and
 **Deployments** read permissions ([the token](#the-token)) and GitHub PR polling on for the
 project (the merge commit comes from it).
 
