@@ -92,6 +92,9 @@ pub enum ResetReport {
     Refused,
     /// Typing failed.
     Failed,
+    /// Not an outcome: the bridge asks, just before typing, whether the reset is still
+    /// wanted (`true` while the handoff is resetting for this session).
+    Ready,
 }
 
 /// Where a session runs, as its SessionStart hook saw it.
@@ -538,7 +541,7 @@ impl HandoffService {
         if h.session_id != session || h.state != HandoffState::Resetting {
             return Ok(false);
         }
-        if report == ResetReport::Sent {
+        if matches!(report, ResetReport::Sent | ResetReport::Ready) {
             return Ok(true);
         }
         let why = detail

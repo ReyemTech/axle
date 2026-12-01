@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use axle::bridge::drivers::tmux::Tmux;
-use axle::bridge::drivers::{ResetOutcome, run_reset};
+use axle::bridge::drivers::{Authorize, ResetOutcome, run_reset};
 use axle::bridge::session_file::write_turn;
 use axle::domain::TurnState;
 
@@ -54,6 +54,7 @@ fn tmux(dir: &Dir, pane_pid: u32, state: TurnState) -> Tmux {
         pane: "%3".into(),
         harness_pid: std::process::id(),
         turn_file: Some(turn),
+        limit: Duration::from_secs(5),
     }
 }
 
@@ -67,12 +68,21 @@ fn argv(dir: &Dir) -> Vec<String> {
 
 const WAIT: Duration = Duration::from_millis(600);
 
+struct Yes;
+
+#[async_trait::async_trait]
+impl Authorize for Yes {
+    async fn still_wanted(&self) -> bool {
+        true
+    }
+}
+
 #[tokio::test]
 async fn tmux_own_pane_clears() {
     let dir = Dir::new();
     // The pane's process is an ancestor of the harness (this test's parent).
     let t = tmux(&dir, std::os::unix::process::parent_id(), TurnState::Idle);
-    assert_eq!(run_reset(&t, None, WAIT).await, ResetOutcome::Sent);
+    assert_eq!(run_reset(&t, None, WAIT, &Yes).await, ResetOutcome::Sent);
     assert_eq!(
         argv(&dir),
         [
@@ -93,14 +103,14 @@ async fn tmux_foreign_pane_refused() {
         .spawn()
         .unwrap();
     let t = tmux(&dir, other.id(), TurnState::Idle);
-    let out = run_reset(&t, None, WAIT).await;
+    let out = run_reset(&t, None, WAIT, &Yes).await;
     let _ = other.kill();
     let _ = other.wait();
     assert!(matches!(out, ResetOutcome::Refused(_)), "{out:?}");
     // pid 1 is everyone's ancestor: never taken as a match.
     let t = tmux(&dir, 1, TurnState::Idle);
     assert!(matches!(
-        run_reset(&t, None, WAIT).await,
+        run_reset(&t, None, WAIT, &Yes).await,
         ResetOutcome::Refused(_)
     ));
     assert!(
@@ -114,7 +124,7 @@ async fn tmux_foreign_pane_refused() {
 async fn tmux_busy_turn_waits() {
     let dir = Dir::new();
     let t = tmux(&dir, std::os::unix::process::parent_id(), TurnState::Busy);
-    let out = run_reset(&t, None, WAIT).await;
+    let out = run_reset(&t, None, WAIT, &Yes).await;
     assert!(matches!(out, ResetOutcome::Refused(_)), "{out:?}");
     assert!(argv(&dir).iter().all(|l| !l.starts_with("send-keys")));
 }

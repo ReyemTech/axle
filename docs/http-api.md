@@ -612,6 +612,12 @@ typed: the pane did not verify or did not go idle) or `failed` (typing failed). 
 handoff's history. `204`; `409` when the handoff is not this session's or not being reset; an
 unknown session is 404, another token's 403.
 
+Just before it types, the bridge sends `"outcome": "ready"` (no state change): `204` while
+the server still wants the reset, `409` once it does not (the owner cancelled the handoff
+meanwhile), and then nothing is typed. Every driver command has a deadline (10 seconds, the
+idle wait 30 seconds more); one that does not finish is killed and counts as a refusal or
+failure.
+
 ## `POST /v1/handoff/check`
 
 The Stop hook asks whether to block the ending turn with a session handoff request.

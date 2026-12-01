@@ -1723,3 +1723,37 @@ store_matrix!(
         assert_eq!(h.reset_mode, Some(ResetMode::Human));
     }
 );
+
+store_matrix!(
+    ready_check_follows_cancellation,
+    |store: Arc<dyn Store>| async move {
+        // Just before it types, the bridge asks whether the reset is still wanted.
+        let env = Env::new(store);
+        let a = env.session().await;
+        env.pane(&a, PaneDriver::Herdr, true).await;
+        let h = env.saved(&a).await;
+        env.idle(&a).await;
+        env.state.handoff.tick().await.unwrap();
+        assert!(
+            env.state
+                .handoff
+                .reset_result(a.session.id, h.id, ResetReport::Ready, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(env.get(&h).await.state, HandoffState::Resetting);
+        env.state
+            .handoff
+            .cancel(h.id, "Cancelled by the owner")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !env.state
+                .handoff
+                .reset_result(a.session.id, h.id, ResetReport::Ready, None)
+                .await
+                .unwrap()
+        );
+    }
+);

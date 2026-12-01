@@ -18,6 +18,8 @@ pub struct Tmux {
     pub harness_pid: u32,
     /// The hooks' turn file for that process.
     pub turn_file: Option<PathBuf>,
+    /// The deadline of each command (`COMMAND_LIMIT`).
+    pub limit: Duration,
 }
 
 impl Tmux {
@@ -27,6 +29,7 @@ impl Tmux {
             &self.bin,
             &["display-message", "-p", "-t", &self.pane, "#{pane_pid}"],
             &[],
+            self.limit,
         )
         .await?;
         if code != 0 {
@@ -39,7 +42,7 @@ impl Tmux {
 }
 
 /// Whether `ancestor` is `pid` or one of its ancestors (pid 1 never counts: it is everyone's).
-async fn is_ancestor(ancestor: u32, mut pid: u32) -> bool {
+async fn is_ancestor(ancestor: u32, mut pid: u32, limit: Duration) -> bool {
     if ancestor <= 1 {
         return false;
     }
@@ -54,6 +57,7 @@ async fn is_ancestor(ancestor: u32, mut pid: u32) -> bool {
             std::path::Path::new("ps"),
             &["-o", "ppid=", "-p", &pid.to_string()],
             &[],
+            limit,
         )
         .await
         else {
@@ -85,7 +89,7 @@ impl Driver for Tmux {
     /// is the harness or an ancestor of it (one reason tmux is opt-in).
     async fn verify(&self, _expect: Option<&str>) -> Verify {
         match self.pane_pid().await {
-            Ok(pid) if is_ancestor(pid, self.harness_pid).await => Verify::Ok,
+            Ok(pid) if is_ancestor(pid, self.harness_pid, self.limit).await => Verify::Ok,
             Ok(_) => Verify::Mismatch,
             Err(e) => Verify::Unavailable(e),
         }
@@ -115,7 +119,7 @@ impl Driver for Tmux {
         for keys in [&["-l", "/clear"][..], &["Enter"][..]] {
             let mut args = vec!["send-keys", "-t", self.pane.as_str()];
             args.extend_from_slice(keys);
-            match super::run(&self.bin, &args, &[]).await {
+            match super::run(&self.bin, &args, &[], self.limit).await {
                 Ok((0, _, _)) => {}
                 Ok((code, _, err)) => {
                     return ResetOutcome::Failed(format!("tmux send-keys failed ({code}): {err}"));

@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use axle::bridge::drivers::herdr::Herdr;
-use axle::bridge::drivers::{Driver, Locator, ResetOutcome, Verify, detect, pane_path, run_reset};
+use axle::bridge::drivers::{
+    Authorize, Driver, Locator, ResetOutcome, Verify, detect, pane_path, run_reset,
+};
 use axle::bridge::natives::hash_native;
 use axle::domain::PaneDriver;
 
@@ -63,6 +65,7 @@ fn herdr(dir: &Dir, status: &str) -> Herdr {
         bin,
         pane: "w1:p1".into(),
         socket: Some("/tmp/herdr-test.sock".into()),
+        limit: Duration::from_secs(5),
     }
 }
 
@@ -80,11 +83,31 @@ fn typed(dir: &Dir) -> bool {
 
 const WAIT: Duration = Duration::from_secs(2);
 
+/// The server still wants the reset.
+struct Yes;
+
+#[async_trait::async_trait]
+impl Authorize for Yes {
+    async fn still_wanted(&self) -> bool {
+        true
+    }
+}
+
+/// The handoff was cancelled while the driver waited.
+struct Cancelled;
+
+#[async_trait::async_trait]
+impl Authorize for Cancelled {
+    async fn still_wanted(&self) -> bool {
+        false
+    }
+}
+
 #[tokio::test]
 async fn verify_match_clears() {
     let dir = Dir::new();
     let h = herdr(&dir, "idle");
-    let out = run_reset(&h, Some(&hash_native(CLAUDE_SESSION)), WAIT).await;
+    let out = run_reset(&h, Some(&hash_native(CLAUDE_SESSION)), WAIT, &Yes).await;
     assert_eq!(out, ResetOutcome::Sent);
     let socket = " | socket=/tmp/herdr-test.sock";
     assert_eq!(
@@ -107,10 +130,10 @@ async fn verify_mismatch_types_nothing() {
         h.verify(Some(&hash_native("another-session"))).await,
         Verify::Mismatch
     );
-    let out = run_reset(&h, Some(&hash_native("another-session")), WAIT).await;
+    let out = run_reset(&h, Some(&hash_native("another-session")), WAIT, &Yes).await;
     assert!(matches!(out, ResetOutcome::Refused(_)), "{out:?}");
     // Without a session on record nothing can be verified, so nothing is typed either.
-    let out = run_reset(&h, None, WAIT).await;
+    let out = run_reset(&h, None, WAIT, &Yes).await;
     assert!(matches!(out, ResetOutcome::Refused(_)), "{out:?}");
     assert!(!typed(&dir), "{:?}", argv(&dir));
 }
@@ -123,7 +146,7 @@ async fn blocked_pane_refused() {
         h.verify(Some(&hash_native(CLAUDE_SESSION))).await,
         Verify::Blocked
     );
-    let out = run_reset(&h, Some(&hash_native(CLAUDE_SESSION)), WAIT).await;
+    let out = run_reset(&h, Some(&hash_native(CLAUDE_SESSION)), WAIT, &Yes).await;
     assert!(matches!(out, ResetOutcome::Refused(_)), "{out:?}");
     assert!(!typed(&dir));
     assert!(argv(&dir).iter().all(|l| !l.starts_with("agent wait")));
@@ -134,7 +157,7 @@ async fn waits_for_idle_before_clear() {
     let dir = Dir::new();
     let h = herdr(&dir, "working");
     std::fs::write(dir.0.join("wait.rc"), "1").unwrap();
-    let out = run_reset(&h, Some(&hash_native(CLAUDE_SESSION)), WAIT).await;
+    let out = run_reset(&h, Some(&hash_native(CLAUDE_SESSION)), WAIT, &Yes).await;
     assert!(matches!(out, ResetOutcome::Refused(_)), "{out:?}");
     assert!(!typed(&dir));
 }
@@ -146,13 +169,14 @@ async fn herdr_missing_unavailable() {
         bin: dir.0.join("no-such-herdr"),
         pane: "w1:p1".into(),
         socket: None,
+        limit: Duration::from_secs(5),
     };
     assert!(!h.usable().await);
     assert!(matches!(
         h.verify(Some(&hash_native(CLAUDE_SESSION))).await,
         Verify::Unavailable(_)
     ));
-    let out = run_reset(&h, Some(&hash_native(CLAUDE_SESSION)), WAIT).await;
+    let out = run_reset(&h, Some(&hash_native(CLAUDE_SESSION)), WAIT, &Yes).await;
     assert!(matches!(out, ResetOutcome::Refused(_)), "{out:?}");
     // An unreadable answer is not a match either.
     let h = herdr(&dir, "idle");
@@ -169,7 +193,7 @@ async fn command_failure_failed() {
     let h = herdr(&dir, "idle");
     assert!(h.usable().await);
     std::fs::write(dir.0.join("prompt.rc"), "3").unwrap();
-    match run_reset(&h, Some(&hash_native(CLAUDE_SESSION)), WAIT).await {
+    match run_reset(&h, Some(&hash_native(CLAUDE_SESSION)), WAIT, &Yes).await {
         ResetOutcome::Failed(d) => assert!(d.contains("prompt failed"), "{d}"),
         other => panic!("expected Failed, got {other:?}"),
     }
@@ -222,4 +246,40 @@ fn detect_prefers_the_hooks_pane_file() {
     .unwrap();
     let d = detect(Some(&dir.0), 4242, &from_env).unwrap();
     assert_eq!((d.kind(), d.pane()), (PaneDriver::Herdr, "w2:p1"));
+}
+
+#[tokio::test]
+async fn cancelled_before_clear_types_nothing() {
+    let dir = Dir::new();
+    let h = herdr(&dir, "idle");
+    let out = run_reset(&h, Some(&hash_native(CLAUDE_SESSION)), WAIT, &Cancelled).await;
+    match out {
+        ResetOutcome::Refused(d) => assert!(d.contains("no longer wanted"), "{d}"),
+        other => panic!("expected Refused, got {other:?}"),
+    }
+    assert!(!typed(&dir), "{:?}", argv(&dir));
+}
+
+#[tokio::test]
+async fn stalled_command_times_out() {
+    let dir = Dir::new();
+    let bin = common::fake_bin::fake_bin(&dir.0, "herdr", "#!/bin/sh\nexec sleep 5\n");
+    let h = Herdr {
+        bin,
+        pane: "w1:p1".into(),
+        socket: None,
+        limit: Duration::from_millis(300),
+    };
+    let started = std::time::Instant::now();
+    match h.verify(Some(&hash_native(CLAUDE_SESSION))).await {
+        Verify::Unavailable(why) => assert!(why.contains("did not finish"), "{why}"),
+        other => panic!("expected Unavailable, got {other:?}"),
+    }
+    assert!(!h.wait_idle(Duration::from_millis(200)).await);
+    assert!(matches!(h.clear().await, ResetOutcome::Failed(_)));
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
 }

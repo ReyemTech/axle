@@ -1796,7 +1796,7 @@ const PANE_SESSION: &str = "11111111-2222-4333-8444-555555555555";
 /// A fake `/v1`: register and heartbeat (recorded) answer 200, the event stream sends one
 /// `ResetRequested` for whichever session opens it (asking for `expect`), and
 /// `/v1/handoff/reset` reports are recorded.
-async fn reset_server(seen: Seen, expect: String) -> String {
+async fn reset_server(seen: Seen, expect: String, still_wanted: bool) -> String {
     use axum::extract::Query;
     use axum::http::{HeaderMap, StatusCode};
     use axum::response::sse::{Event as Sse, KeepAlive};
@@ -1827,6 +1827,15 @@ async fn reset_server(seen: Seen, expect: String) -> String {
         .route(
             "/v1/handoff/reset",
             post(move |body: axum::Json<Value>| async move {
+                // The bridge's last check before typing: still wanted, or cancelled.
+                if body.0["outcome"] == "ready" {
+                    record(&rep, "ready", body.0);
+                    return if still_wanted {
+                        StatusCode::NO_CONTENT
+                    } else {
+                        StatusCode::CONFLICT
+                    };
+                }
                 record(&rep, "reset", body.0);
                 StatusCode::NO_CONTENT
             }),
@@ -1868,9 +1877,12 @@ async fn reset_server(seen: Seen, expect: String) -> String {
 
 /// A bridge in herdr pane `w1:p9` (a fake herdr), against `reset_server`; returns what the
 /// server saw and the fake's argv log once a reset report arrived (or after 10 s).
-async fn reset_round(expect: String) -> (Vec<(&'static str, String, Value)>, String) {
+async fn reset_round(
+    expect: String,
+    still_wanted: bool,
+) -> (Vec<(&'static str, String, Value)>, String) {
     let seen: Seen = Arc::default();
-    let server = reset_server(seen.clone(), expect).await;
+    let server = reset_server(seen.clone(), expect, still_wanted).await;
     let home = TempDir::new();
     let work = TempDir::new();
     let bin_dir = home.0.join("herdr-bin");
@@ -1908,7 +1920,7 @@ async fn reset_round(expect: String) -> (Vec<(&'static str, String, Value)>, Str
 
 #[tokio::test]
 async fn bridge_clears_a_verified_herdr_pane() {
-    let (log, argv) = reset_round(axle::bridge::natives::hash_native(PANE_SESSION)).await;
+    let (log, argv) = reset_round(axle::bridge::natives::hash_native(PANE_SESSION), true).await;
     // The stream opens for the driver although the test harness has no wake channel.
     let report = log
         .iter()
@@ -1934,7 +1946,7 @@ async fn bridge_clears_a_verified_herdr_pane() {
 
 #[tokio::test]
 async fn bridge_types_nothing_into_another_session() {
-    let (log, argv) = reset_round(axle::bridge::natives::hash_native("someone-else")).await;
+    let (log, argv) = reset_round(axle::bridge::natives::hash_native("someone-else"), true).await;
     let report = log
         .iter()
         .find(|(w, _, _)| *w == "reset")
@@ -1948,5 +1960,20 @@ async fn bridge_types_nothing_into_another_session() {
             .contains("does not hold this session"),
         "{report}"
     );
+    assert!(!argv.contains("agent prompt"), "{argv}");
+}
+
+#[tokio::test]
+async fn bridge_types_nothing_after_a_cancel() {
+    // The owner cancelled while the pane was being checked: the server answers the last
+    // check with 409, so nothing is typed.
+    let (log, argv) = reset_round(axle::bridge::natives::hash_native(PANE_SESSION), false).await;
+    assert!(log.iter().any(|(w, _, _)| *w == "ready"), "{log:?}");
+    let report = log
+        .iter()
+        .find(|(w, _, _)| *w == "reset")
+        .map(|(_, _, b)| b.clone())
+        .expect("a reset report");
+    assert_eq!(report["outcome"], "refused", "{report}");
     assert!(!argv.contains("agent prompt"), "{argv}");
 }

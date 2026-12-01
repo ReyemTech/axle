@@ -16,17 +16,27 @@ pub struct Herdr {
     pub pane: String,
     /// `HERDR_SOCKET_PATH` for every command, so it reaches the pane's herdr server.
     pub socket: Option<String>,
+    /// The deadline of each command (`COMMAND_LIMIT`); the idle wait adds its own.
+    pub limit: Duration,
 }
 
 impl Herdr {
     async fn herdr(&self, args: &[&str]) -> Result<(i32, String, String), String> {
+        self.herdr_within(args, self.limit).await
+    }
+
+    async fn herdr_within(
+        &self,
+        args: &[&str],
+        limit: Duration,
+    ) -> Result<(i32, String, String), String> {
         let envs: Vec<(&str, &str)> = self
             .socket
             .as_deref()
             .map(|s| ("HERDR_SOCKET_PATH", s))
             .into_iter()
             .collect();
-        super::run(&self.bin, args, &envs).await
+        super::run(&self.bin, args, &envs, limit).await
     }
 }
 
@@ -69,15 +79,18 @@ impl Driver for Herdr {
     async fn wait_idle(&self, limit: Duration) -> bool {
         let ms = limit.as_millis().to_string();
         matches!(
-            self.herdr(&[
-                "agent",
-                "wait",
-                &self.pane,
-                "--until",
-                "idle",
-                "--timeout",
-                &ms
-            ])
+            self.herdr_within(
+                &[
+                    "agent",
+                    "wait",
+                    &self.pane,
+                    "--until",
+                    "idle",
+                    "--timeout",
+                    &ms
+                ],
+                limit + self.limit,
+            )
             .await,
             Ok((0, _, _))
         )

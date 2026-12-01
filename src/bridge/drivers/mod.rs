@@ -17,6 +17,9 @@ use crate::domain::PaneDriver;
 
 /// How long a driver waits for the pane to go idle before it refuses.
 pub const IDLE_WAIT: Duration = Duration::from_secs(30);
+/// How long one driver command (`pane get`, `send-keys`, …) may take before it counts as
+/// failed and is killed; the idle wait gets its own limit on top.
+pub const COMMAND_LIMIT: Duration = Duration::from_secs(10);
 /// The most of a driver's error output a report carries.
 pub const DETAIL_MAX: usize = 300;
 
@@ -56,6 +59,13 @@ impl ResetOutcome {
 
 fn cut(s: &str) -> String {
     s.chars().take(DETAIL_MAX).collect()
+}
+
+/// Asks the server, just before typing, whether the reset is still wanted (the owner may
+/// have cancelled the handoff while the driver waited).
+#[async_trait]
+pub trait Authorize: Send + Sync {
+    async fn still_wanted(&self) -> bool;
 }
 
 /// A terminal pane the harness runs in.
@@ -118,12 +128,14 @@ impl Locator {
                 bin: self.bin.clone().unwrap_or_else(|| PathBuf::from("herdr")),
                 pane: self.pane_id.clone(),
                 socket: self.socket.clone(),
+                limit: COMMAND_LIMIT,
             }),
             PaneDriver::Tmux => Box::new(tmux::Tmux {
                 bin: PathBuf::from("tmux"),
                 pane: self.pane_id.clone(),
                 harness_pid,
                 turn_file: home.map(|h| crate::bridge::session_file::turn_path(h, harness_pid)),
+                limit: COMMAND_LIMIT,
             }),
         }
     }
@@ -147,9 +159,15 @@ pub fn detect(
     Some(locator.driver(home, harness_pid))
 }
 
-/// Verifies the pane, waits for it to be idle, verifies it again, then types `/clear`.
-/// Nothing is typed unless every step passed.
-pub async fn run_reset(d: &dyn Driver, expect: Option<&str>, idle_wait: Duration) -> ResetOutcome {
+/// Verifies the pane, waits for it to be idle, verifies it again, asks the server whether
+/// the reset is still wanted, then types `/clear`. Nothing is typed unless every step
+/// passed.
+pub async fn run_reset(
+    d: &dyn Driver,
+    expect: Option<&str>,
+    idle_wait: Duration,
+    authorize: &dyn Authorize,
+) -> ResetOutcome {
     let checked = |v: Verify| match v {
         Verify::Ok => None,
         Verify::Mismatch => Some(ResetOutcome::Refused(format!(
@@ -179,6 +197,10 @@ pub async fn run_reset(d: &dyn Driver, expect: Option<&str>, idle_wait: Duration
     if let Some(no) = checked(d.verify(expect).await) {
         return no;
     }
+    // Last: the handoff may have been cancelled meanwhile.
+    if !authorize.still_wanted().await {
+        return ResetOutcome::Refused("the reset is no longer wanted (handoff cancelled)".into());
+    }
     d.clear().await
 }
 
@@ -189,15 +211,25 @@ pub(crate) async fn run(
     bin: &Path,
     args: &[&str],
     envs: &[(&str, &str)],
+    limit: Duration,
 ) -> Result<(i32, String, String), String> {
-    let out = tokio::process::Command::new(bin)
+    let child = tokio::process::Command::new(bin)
         .args(args)
         .envs(envs.iter().copied())
         .stdin(std::process::Stdio::null())
         .process_group(0)
-        .kill_on_drop(false)
-        .output()
+        // A command past its deadline is killed when its future is dropped.
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(limit, child)
         .await
+        .map_err(|_| {
+            format!(
+                "{} did not finish within {} ms",
+                bin.display(),
+                limit.as_millis()
+            )
+        })?
         .map_err(|e| format!("cannot run {}: {e}", bin.display()))?;
     let stderr = String::from_utf8_lossy(&out.stderr)
         .lines()

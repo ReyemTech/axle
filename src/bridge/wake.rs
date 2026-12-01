@@ -525,6 +525,29 @@ impl Resets {
     }
 }
 
+/// The bridge's last check before typing: `POST /v1/handoff/reset` with `ready` answers
+/// 204 while the server still wants the reset, else 409. Any other answer is a no.
+struct StillWanted<'a> {
+    bridge: &'a Bridge,
+    http: &'a reqwest::Client,
+    r: &'a ResetData,
+}
+
+#[async_trait]
+impl crate::bridge::drivers::Authorize for StillWanted<'_> {
+    async fn still_wanted(&self) -> bool {
+        let body = json!({
+            "session_id": self.r.session,
+            "handoff_id": self.r.handoff,
+            "outcome": "ready",
+        });
+        self.bridge
+            .post(self.http, "handoff/reset", body)
+            .await
+            .is_ok()
+    }
+}
+
 /// Runs one reset through this pane's driver and reports it. Nothing is typed unless the
 /// pane verified as holding this session and went idle; any doubt is a refusal, and the
 /// server asks the human to type `/clear` instead.
@@ -537,7 +560,10 @@ async fn reset(bridge: &Bridge, http: &reqwest::Client, r: &ResetData) {
             d.kind(),
             r.driver
         )),
-        Some(d) => run_reset(d.as_ref(), r.expect.as_deref(), IDLE_WAIT).await,
+        Some(d) => {
+            let ask = StillWanted { bridge, http, r };
+            run_reset(d.as_ref(), r.expect.as_deref(), IDLE_WAIT, &ask).await
+        }
     };
     let (name, detail) = outcome.report();
     let body = json!({
