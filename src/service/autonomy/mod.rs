@@ -402,6 +402,11 @@ impl AutonomyService {
         let mut routed = 0;
         if mode.chains() {
             for (session, finished) in self.chain_targets(project.id, &allow, now).await? {
+                // The list was read before this loop; an earlier chain may since have filled
+                // this session's machine.
+                if !allow.contains(&session) {
+                    continue;
+                }
                 let Some(task) = offer.first().cloned() else {
                     break;
                 };

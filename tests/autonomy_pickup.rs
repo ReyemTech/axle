@@ -740,3 +740,50 @@ store_matrix!(chain_window_reads_entry_into_delivering, |store: Arc<
         "no chain for a finish 30 minutes old"
     );
 });
+
+store_matrix!(
+    chain_respects_the_machine_limit,
+    |store: Arc<dyn Store>| async move {
+        // Two agents on one machine both just finished; `work.max_parallel_builds = 1` lets one
+        // chained turn start, not two.
+        let env = Env::new(store);
+        let author = env.session("author").await;
+        env.open(&author, "one").await;
+        env.open(&author, "two").await;
+        env.to(T0);
+        let mut workers = Vec::new();
+        for _ in 0..2 {
+            let w = IdentityService::resolve(
+                &*env.store,
+                &*env.clock,
+                IdentityInput {
+                    project_key: Some(PA.into()),
+                    host: "mbp".into(),
+                    harness: "claude-code".into(),
+                    session: SessionId::new(),
+                    token: common::token(&*env.store).await,
+                    folder: None,
+                },
+            )
+            .await
+            .unwrap();
+            env.usage(&w).await;
+            workers.push(w);
+        }
+        env.set(&workers[0], "work.autonomy", json!("chain")).await;
+        env.set(&workers[0], "work.max_parallel_builds", json!(1))
+            .await;
+        for w in &workers {
+            finish(&env, w).await;
+        }
+        env.clock.advance(Duration::seconds(6));
+        for w in &workers {
+            env.idle(w, 0).await;
+        }
+        env.clock.advance(Duration::seconds(6));
+        for w in &workers {
+            env.beat(w).await;
+        }
+        assert_eq!(env.tick().await.routed, 1);
+    }
+);
