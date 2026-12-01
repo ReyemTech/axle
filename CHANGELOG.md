@@ -7,6 +7,34 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.1.7](https://github.com/ReyemTech/axle/compare/v0.1.6...v0.1.7) - 2026-12-01
+
+### Added
+
+- *(plans)* one-click path buttons for plans that offer options
+- *(host)* axl host rename --reclaim releases a renamed-away name
+- *(delivery)* wake the owner when its PR starts conflicting with its base
+- *(delivery)* auto-complete a claimed task once its PR is clean or merged
+- *(tasks)* advise stacking on an overlapping task's branch
+- *(ui)* one Shipping column on the board, with tags for what each card waits on
+
+### Fixed
+
+- *(bridge)* wake Codex sessions with long threads
+- *(host)* refuse a reclaim that would cut a renamed machine off its project
+- *(host)* only send a stale bridge to its own project under the new name
+- *(store)* give a new local project a key when both plain ones are taken
+- *(host)* keep adopted projects reachable when a host name is reclaimed
+- *(host)* release local-project routing when a host name is reclaimed
+- *(delivery)* retry a merged PR's completion when its guard loses a race
+- *(delivery)* retry a verdict whose guarded move lost a race, and read every review-thread page
+- *(tasks)* rebase stacked work onto main from origin/<their-branch>
+- *(ui)* open PR, checks and merge-commit links in a new tab
+
+### Other
+
+- *(store)* scope-bound store handles
+
 ## [0.1.6](https://github.com/ReyemTech/axle/compare/v0.1.5...v0.1.6) - 2026-11-30
 
 ### Added
