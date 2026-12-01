@@ -3,4 +3,5 @@
 
 pub mod github;
 pub mod links;
+pub mod signal;
 pub mod stages;

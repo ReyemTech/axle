@@ -1180,6 +1180,9 @@ pub enum TaskEventKind {
     /// with its base, at `head_sha` (payload also `number`, `base`). Recorded by the GitHub
     /// poller; a start wakes the owner once per head and conflict episode.
     PrConflict,
+    /// A deploy to an environment other than the project's required one named this task
+    /// (payload `environment`, `version`, `url`). It never moves a stage.
+    EnvironmentDeployed,
 }
 
 text_enum!(TaskEventKind {
@@ -1229,6 +1232,8 @@ text_enum!(TaskEventKind {
     PrPaths => "pr_paths",
     Reopened => "reopened",
     PrConflict => "pr_conflict",
+
+    EnvironmentDeployed => "environment_deployed",
 });
 
 /// Where a task's work lives: the host, the absolute path (repo checkout or worktree root)
