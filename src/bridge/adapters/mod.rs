@@ -194,6 +194,9 @@ async fn watch_chat(
     loop {
         tick.tick().await;
         let snapshot = active.borrow().clone();
+        if snapshot.as_ref().is_some_and(|poll| poll.successful) {
+            chat.reset_failed_polls();
+        }
         let channel = if chat.healthy()
             && snapshot
                 .as_ref()

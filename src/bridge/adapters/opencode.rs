@@ -163,6 +163,12 @@ impl OpencodeSession {
         probe
     }
 
+    /// A successful bridge-wide poll confirms the same API is answering and recovers the
+    /// channel from failures accumulated by on-demand probes.
+    pub fn reset_failed_polls(&self) {
+        self.failed_polls.store(0, Ordering::Relaxed);
+    }
+
     /// Delivers `text`: starts a turn when the chat is idle, steers a busy one when
     /// `steer_ok`, and otherwise queues it behind the running turn.
     pub async fn send(&self, text: &str, steer_ok: bool) -> PokeOutcome {
