@@ -1372,9 +1372,12 @@ async fn run_mail(
         Err(e) => Err(e.clone()),
     };
     // Urgent mail wins the one block; without it, Axle may ask for a session handoff
-    // (fail-open: any error or an older server is no block).
+    // (fail-open: any error or an older server is no block). A Codex thread asks only when
+    // it is bound to exactly the bridge the shared session file names (else the request
+    // would be another thread's).
     if event == Event::Stop
         && matches!(result, Ok(None))
+        && knows_its_bridge(harness, stdin, home, pid, &info)
         && let Ok((token, client)) = &found
     {
         let left = network_budget().saturating_sub(started.elapsed());
@@ -1397,6 +1400,25 @@ async fn run_mail(
         }
     }
     result
+}
+
+/// Whether this hook knows which bridge its session is: always for Claude Code (one bridge
+/// per harness pid); for Codex, only when the payload's thread is bound to exactly the
+/// bridge the daemon pid's session file names.
+fn knows_its_bridge(
+    harness: Harness,
+    stdin: &str,
+    home: &Path,
+    pid: u32,
+    info: &SessionInfo,
+) -> bool {
+    if harness != Harness::Codex {
+        return true;
+    }
+    let thread = serde_json::from_str::<Value>(stdin)
+        .ok()
+        .and_then(|v| v["session_id"].as_str().map(str::to_string));
+    thread.is_some_and(|t| crate::bridge::codex_binding::bound_to(home, pid, info.session_id, &t))
 }
 
 /// `POST /v1/handoff/check` at a Stop that may block: the compose text when Axle wants a

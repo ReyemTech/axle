@@ -3196,3 +3196,78 @@ async fn codex_session_start_consumes_a_handoff_only_for_its_bound_thread() {
         sent.last().unwrap()
     );
 }
+
+/// A stand-in server: an empty inbox, and `/v1/handoff/check` recorded and answered with a
+/// compose text.
+async fn compose_server() -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
+    use axum::routing::{get, post};
+    let bodies: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+    let log = bodies.clone();
+    let app = axum::Router::new()
+        .route("/v1/inbox/summary", get(|| async { axum::Json(json!([])) }))
+        .route(
+            "/v1/handoff/check",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let log = log.clone();
+                async move {
+                    log.lock().unwrap().push(body);
+                    axum::Json(json!({"compose": "Axle: write a handoff"}))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    (server, bodies)
+}
+
+#[tokio::test]
+async fn codex_stop_asks_only_for_its_bound_thread() {
+    let (server, bodies) = compose_server().await;
+    let home = TempDir::new();
+    let session = SessionId::new();
+    write_session_for(&home.0, session, &server, "p", "codex");
+    // The shared session file names some bridge; this thread is not bound to it: no check.
+    let o = tokio::task::spawn_blocking({
+        let h = home.0.clone();
+        move || {
+            hook_envs(
+                &h,
+                &["stop", "--harness", "codex"],
+                CODEX_STOP,
+                Some("tok"),
+                SLOW_OK,
+            )
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!((o.code, o.stdout.as_str()), (0, ""), "{o:?}");
+    assert!(bodies.lock().unwrap().is_empty());
+    // Bound to exactly that bridge: it asks, and blocks with the compose text.
+    axle::bridge::codex_binding::mark_bridge(&home.0, std::process::id(), session).unwrap();
+    axle::bridge::codex_binding::bind(
+        &home.0,
+        std::process::id(),
+        session,
+        "thr_123",
+        axle::bridge::session_file::CodexVia::Proxy {},
+        None,
+    );
+    let o = tokio::task::spawn_blocking({
+        let h = home.0.clone();
+        move || {
+            hook_envs(
+                &h,
+                &["stop", "--harness", "codex"],
+                CODEX_STOP,
+                Some("tok"),
+                SLOW_OK,
+            )
+        }
+    })
+    .await
+    .unwrap();
+    assert!(o.stdout.contains("Axle: write a handoff"), "{o:?}");
+    assert_eq!(bodies.lock().unwrap().len(), 1);
+}
