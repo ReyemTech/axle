@@ -38,9 +38,9 @@ pub const IDLE_SETTLE: Duration = Duration::seconds(5);
 /// How often the ticker expires reservations and places queued work.
 pub const TICK: std::time::Duration = std::time::Duration::from_secs(15);
 /// Characters of peer-written title a wake prompt shows (an ellipsis included when cut).
-const TITLE_CHARS: usize = 80;
+pub(crate) const TITLE_CHARS: usize = 80;
 /// Characters of a label (project key, `<author> in <project>`) a wake prompt shows.
-const LABEL_CHARS: usize = 200;
+pub(crate) const LABEL_CHARS: usize = 200;
 /// History events fetched per page when looking for the task's latest routing event.
 const EVENT_PAGE: u32 = 20;
 /// The wake-log detail and history note of a wake deferred because its session was busy.
@@ -1728,7 +1728,7 @@ impl WakeService {
     }
 
     /// Whether a wake of `session` for `task` ever failed, was held or was refused.
-    async fn gave_up(&self, session: SessionId, task: TaskId) -> StoreResult<bool> {
+    pub(crate) async fn gave_up(&self, session: SessionId, task: TaskId) -> StoreResult<bool> {
         for outcome in [WakeOutcome::Failed, WakeOutcome::Held, WakeOutcome::Refused] {
             let n = self
                 .store
@@ -1943,7 +1943,7 @@ impl WakeService {
 
     /// The task's project key, and its author as `<label> in <project>` for the title's frame
     /// (an agent's own home project; the task's project for the human).
-    async fn labels(&self, task: &Task) -> StoreResult<(String, String)> {
+    pub(crate) async fn labels(&self, task: &Task) -> StoreResult<(String, String)> {
         let key = self.project_key(Some(task.project_id)).await?;
         let from = match task.created_by {
             Actor::Human => format!("human in {key}"),
@@ -2208,7 +2208,7 @@ fn session_busy(s: &Session, now: OffsetDateTime, live_since: OffsetDateTime) ->
 /// (bidi overrides, zero-width marks) become spaces, whitespace runs collapse, `[` / `]`
 /// become `(` / `)`, frame markers are defused, and the result is cut to `max` characters
 /// (the last an ellipsis).
-fn flatten(s: &str, max: usize) -> String {
+pub(crate) fn flatten(s: &str, max: usize) -> String {
     let flat: String = s
         .chars()
         .map(|c| match c {

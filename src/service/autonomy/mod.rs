@@ -9,6 +9,7 @@
 
 pub mod limits;
 pub mod rules;
+pub mod text;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
