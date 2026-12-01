@@ -393,10 +393,11 @@ types "continue". The flow, one record per handoff, visible in the UI:
    agent's words, after the rules; a body over 12 KiB is cut with a pointer to
    `session_handoff read`. Its tasks, leases, open subagents, pending wakes and unread session
    mail move to the fresh session if its Axle session changed (Claude Code's `/clear` keeps
-   it). Each held task records **handed off**. Within 15 seconds Axle sends the continue
+   it; a Codex thread is matched by its own session or pane only, since threads under one
+   app-server share a process). Each held task records **handed off**. Within 15 seconds Axle sends the continue
    prompt, unless you typed first.
 
-A compaction before the reset cancels the handoff (the compacted session continues with the
+A compaction before the reset, or before you type `/clear`, cancels the handoff (the compacted session continues with the
 [resume block](harnesses/claude-code.md#resuming-after-compaction)); so does the session
 ending. **Cancel handoff** on the row or the card cancels it by hand. The body stays readable
 with `session_handoff read` whatever happens.

@@ -1229,3 +1229,176 @@ store_matrix!(
         assert_eq!(wakes[0].1, WakeTrigger::HandoffContinue);
     }
 );
+
+store_matrix!(
+    codex_threads_never_rekey_by_pid,
+    |store: Arc<dyn Store>| async move {
+        // Codex threads under one app-server daemon share a parent pid: neither a register
+        // nor a SessionStart of another thread may take a handoff's work by pid.
+        let env = Env::new(store);
+        let old = env.session_as("mac", "codex").await;
+        let t = env.claimed(&old).await;
+        env.store()
+            .record_runtime(&RuntimeReport {
+                harness_pid: Some(4242),
+                ..RuntimeReport::empty(old.session.id, env.now())
+            })
+            .await
+            .unwrap();
+        env.saved(&old).await;
+        env.idle(&old).await;
+        env.state
+            .handoff
+            .on_turn(old.session.id, Some(TurnState::Idle))
+            .await
+            .unwrap();
+        let other = env.session_as("mac", "codex").await;
+        let got = env
+            .state
+            .handoff
+            .on_session_start(
+                &other,
+                &StartReport {
+                    source: Some("resume"),
+                    harness_pid: Some(4242),
+                    ..StartReport::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(got.is_none());
+        // The old thread consumes its own; another thread registering under the daemon pid
+        // takes nothing.
+        env.state
+            .handoff
+            .on_session_start(
+                &old,
+                &StartReport {
+                    source: Some("clear"),
+                    harness_pid: Some(4242),
+                    ..StartReport::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let third = env.session_as("mac", "codex").await;
+        env.state
+            .handoff
+            .on_register(&third, Some(4242))
+            .await
+            .unwrap();
+        let t = env.store().get_task(t.id).await.unwrap().unwrap();
+        assert_eq!(t.owner_session_id, Some(old.session.id));
+    }
+);
+
+store_matrix!(pre_compact_cancels_awaiting_clear, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session().await;
+    let h = env.saved(&a).await;
+    env.idle(&a).await;
+    env.state
+        .handoff
+        .on_turn(a.session.id, Some(TurnState::Idle))
+        .await
+        .unwrap();
+    assert_eq!(env.get(&h).await.state, HandoffState::AwaitingClear);
+    env.state
+        .handoff
+        .on_pre_compact(a.session.id)
+        .await
+        .unwrap();
+    let h = env.get(&h).await;
+    assert_eq!(h.state, HandoffState::Cancelled);
+    assert_eq!(h.detail.as_deref(), Some("Compacted before the clear"));
+    // A compaction's SessionStart never consumes a handoff, even one PreCompact missed.
+    let b = env.session().await;
+    let hb = env.saved(&b).await;
+    env.idle(&b).await;
+    env.state
+        .handoff
+        .on_turn(b.session.id, Some(TurnState::Idle))
+        .await
+        .unwrap();
+    assert!(
+        env.state
+            .handoff
+            .on_session_start(
+                &b,
+                &StartReport {
+                    source: Some("compact"),
+                    ..StartReport::default()
+                }
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(env.get(&hb).await.state, HandoffState::AwaitingClear);
+});
+
+store_matrix!(stale_busy_report_keeps_the_continue, |store: Arc<
+    dyn Store,
+>| async move {
+    // A heartbeat carrying a busy report older than the idle one is rejected by the wake
+    // service; it is not "started work".
+    let mut env = Env::new(store);
+    let a = env.session().await;
+    env.claimed(&a).await;
+    env.saved(&a).await;
+    // The hook's idle report carries its time, so an older one can be told apart.
+    env.state
+        .wake
+        .on_turn_report(
+            a.session.id,
+            Some(TurnState::Idle),
+            Some(WakeChannel::ClaudeSocket),
+            Some(env.now()),
+        )
+        .await
+        .unwrap();
+    env.advance(Duration::seconds(10));
+    env.beat(&a).await;
+    env.state
+        .handoff
+        .on_turn(a.session.id, Some(TurnState::Idle))
+        .await
+        .unwrap();
+    env.state
+        .handoff
+        .on_session_start(
+            &a,
+            &StartReport {
+                source: Some("clear"),
+                ..StartReport::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    env.state
+        .wake
+        .on_turn_report(
+            a.session.id,
+            Some(TurnState::Busy),
+            None,
+            Some(T0 - Duration::hours(1)),
+        )
+        .await
+        .unwrap();
+    env.state
+        .handoff
+        .on_turn(a.session.id, Some(TurnState::Busy))
+        .await
+        .unwrap();
+    env.advance(Duration::seconds(15));
+    env.beat(&a).await;
+    env.wakes();
+    env.state.handoff.tick().await.unwrap();
+    let wakes = env.wakes();
+    assert_eq!(wakes.len(), 1, "{wakes:?}");
+    assert_eq!(wakes[0].1, WakeTrigger::HandoffContinue);
+});

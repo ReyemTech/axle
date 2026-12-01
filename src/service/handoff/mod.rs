@@ -358,6 +358,10 @@ impl HandoffService {
                 ..RuntimeReport::empty(session, now)
             })
             .await?;
+        // A compaction is not a fresh session: it continues with the resume block.
+        if report.source == Some("compact") {
+            return Ok(None);
+        }
         let own = self
             .store
             .live_handoff(session)
@@ -368,14 +372,17 @@ impl HandoffService {
             None => {
                 let pane = report.locator.map(|l| l.pane_id.as_str());
                 // A relaunch has a new pid: only the pane can match it.
-                let (pid, pane) = if report.source == Some("startup") {
-                    (None, pane)
-                } else {
-                    (
-                        report.harness_pid,
-                        pane.filter(|_| report.harness_pid.is_none()),
-                    )
-                };
+                // Threads of a shared daemon (Codex's app-server) share its pid: only the pane
+                // can tell them apart.
+                let (pid, pane) =
+                    if report.source == Some("startup") || shares_harness_pid(&r.agent.harness) {
+                        (None, pane)
+                    } else {
+                        (
+                            report.harness_pid,
+                            pane.filter(|_| report.harness_pid.is_none()),
+                        )
+                    };
                 self.store
                     .rekey_match(&RekeyMatch {
                         to: session,
@@ -409,6 +416,10 @@ impl HandoffService {
         let Some(pid) = harness_pid else {
             return Ok(());
         };
+        // A shared daemon's pid names no one thread: registering under it proves nothing.
+        if shares_harness_pid(&r.agent.harness) {
+            return Ok(());
+        }
         let now = self.clock.now();
         let session = r.session.id;
         self.store
@@ -465,6 +476,7 @@ impl HandoffService {
                 "Compacted before the handoff was saved"
             }
             HandoffState::Saved => "Compacted before the reset",
+            HandoffState::AwaitingClear => "Compacted before the clear",
             _ => return Ok(()),
         };
         self.cancel(h.id, why).await?;
@@ -696,6 +708,11 @@ impl HandoffService {
         let Some(s) = self.store.get_session(session).await? else {
             return Ok(());
         };
+        // Only a busy state the store accepted counts (a stale report was dropped by
+        // `report_turn_at`), and only one it entered after the handoff was consumed.
+        let Some(busy_at) = s.turn_state_at.filter(|_| s.turn_state == TurnState::Busy) else {
+            return Ok(());
+        };
         let now = self.clock.now();
         let consumed = self
             .store
@@ -709,6 +726,7 @@ impl HandoffService {
         for h in consumed {
             let Some(at) = h.consumed_at else { continue };
             if h.to_session_id == Some(session)
+                && busy_at >= at
                 && now - at <= rules::CONTINUE_WINDOW
                 && !self.continue_settled(session, at).await?
             {
@@ -779,6 +797,12 @@ impl HandoffService {
             .await;
         }
     }
+}
+
+/// Whether sessions of `harness` share one harness pid (Codex threads under its app-server
+/// daemon), so a pid cannot identify the session that continues a handoff.
+fn shares_harness_pid(harness: &str) -> bool {
+    harness == "codex"
 }
 
 /// The compose text for `h`: its trigger, context reading and finished task.
