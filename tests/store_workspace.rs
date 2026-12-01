@@ -348,7 +348,7 @@ store_matrix!(
         let live = env.claimed(&a, false).await;
         let gated = env.claimed(&a, true).await;
         env.svc
-            .propose_plan(&a, gated.id, "the plan".into())
+            .propose_plan(&a, gated.id, "the plan".into(), None)
             .await
             .unwrap();
         // Twenty minutes later every 15-minute lease has expired; another agent takes one.

@@ -12,6 +12,7 @@ use axle::domain::{
     SessionId, Task, TaskEventKind, TaskStatus,
 };
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
+use axle::service::messages::MessageError;
 use axle::service::tasks::{Caller, ClaimOutcome, Completion, NewTask, TaskError, TaskService};
 use axle::store::{AttentionThresholds, InboxFilter, Recipient, Store};
 use time::macros::datetime;
@@ -209,6 +210,75 @@ store_matrix!(planning_refuses_work_but_allows_talk, |store: Arc<
         .unwrap();
 });
 
+store_matrix!(plan_options_are_explicit_or_parsed, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let lead = env.session("mac").await;
+    let gated = env.gated(project_of(&lead)).await;
+    env.claimed(&lead, &gated).await;
+    let text = "Pick one.\n\nOption A: keep it small\nOption B: go big\n";
+
+    // Without explicit options, the plan text's options are used.
+    let (_, plan) = env
+        .svc
+        .propose_plan(&lead, gated.id, text.into(), None)
+        .await
+        .unwrap();
+    assert_eq!(plan.options, ["A — keep it small", "B — go big"]);
+    // An empty set is the same as none.
+    let (_, plan) = env
+        .svc
+        .propose_plan(&lead, gated.id, text.into(), Some(vec![]))
+        .await
+        .unwrap();
+    assert_eq!(plan.options, ["A — keep it small", "B — go big"]);
+
+    // Explicit options win, trimmed.
+    let (_, plan) = env
+        .svc
+        .propose_plan(
+            &lead,
+            gated.id,
+            text.into(),
+            Some(vec![" Path 1 — small ".into(), "Path 2 — big".into()]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plan.options, ["Path 1 — small", "Path 2 — big"]);
+    let stored = env.store.task_thread(gated.id).await.unwrap();
+    assert_eq!(
+        env.store
+            .get_message(stored.last().unwrap().id)
+            .await
+            .unwrap()
+            .unwrap()
+            .options,
+        ["Path 1 — small", "Path 2 — big"]
+    );
+
+    // An invalid explicit set is refused, and the plan under review stays.
+    for bad in [
+        vec!["only one".to_string()],
+        (1..=5).map(|i| format!("path {i}")).collect(),
+        vec!["x".repeat(81), "y".into()],
+        vec!["same".into(), "Same".into()],
+        vec!["two\nlines".into(), "ok".into()],
+    ] {
+        assert!(
+            matches!(
+                env.svc
+                    .propose_plan(&lead, gated.id, "replacement".into(), Some(bad.clone()))
+                    .await,
+                Err(TaskError::Message(MessageError::BadOptions(_)))
+            ),
+            "{bad:?}"
+        );
+    }
+    let thread = env.store.task_thread(gated.id).await.unwrap();
+    assert_eq!(thread.last().unwrap().id, plan.id);
+});
+
 store_matrix!(proposing_a_plan_submits_it_to_the_human, |store: Arc<
     dyn Store,
 >| async move {
@@ -219,22 +289,28 @@ store_matrix!(proposing_a_plan_submits_it_to_the_human, |store: Arc<
 
     // Not while open, and only the owner.
     assert!(matches!(
-        env.svc.propose_plan(&lead, gated.id, "plan".into()).await,
+        env.svc
+            .propose_plan(&lead, gated.id, "plan".into(), None)
+            .await,
         Err(TaskError::NotPlanning(TaskStatus::Open))
     ));
     env.claimed(&lead, &gated).await;
     assert!(matches!(
-        env.svc.propose_plan(&other, gated.id, "plan".into()).await,
+        env.svc
+            .propose_plan(&other, gated.id, "plan".into(), None)
+            .await,
         Err(TaskError::NotOwner)
     ));
     assert!(matches!(
-        env.svc.propose_plan(&lead, gated.id, "  ".into()).await,
+        env.svc
+            .propose_plan(&lead, gated.id, "  ".into(), None)
+            .await,
         Err(TaskError::EmptyPlan)
     ));
 
     let (t, plan) = env
         .svc
-        .propose_plan(&lead, gated.id, "1. infra: x\n2. web_app: y".into())
+        .propose_plan(&lead, gated.id, "1. infra: x\n2. web_app: y".into(), None)
         .await
         .unwrap();
     assert_eq!(t.status, TaskStatus::Planning);
@@ -263,7 +339,7 @@ store_matrix!(proposing_a_plan_submits_it_to_the_human, |store: Arc<
     // A second plan supersedes the first; both stay in the thread.
     let (_, second) = env
         .svc
-        .propose_plan(&lead, gated.id, "revised".into())
+        .propose_plan(&lead, gated.id, "revised".into(), None)
         .await
         .unwrap();
     let plans: Vec<_> = env
@@ -292,7 +368,9 @@ store_matrix!(proposing_a_plan_submits_it_to_the_human, |store: Arc<
         .unwrap();
     env.claimed(&lead, &plain).await;
     assert!(matches!(
-        env.svc.propose_plan(&lead, plain.id, "plan".into()).await,
+        env.svc
+            .propose_plan(&lead, plain.id, "plan".into(), None)
+            .await,
         Err(TaskError::NotPlanning(TaskStatus::Claimed))
     ));
 });
@@ -306,7 +384,7 @@ store_matrix!(a_submitted_plan_lease_does_not_expire, |store: Arc<
     let gated = env.gated(project_of(&lead)).await;
     env.claimed(&lead, &gated).await;
     env.svc
-        .propose_plan(&lead, gated.id, "plan".into())
+        .propose_plan(&lead, gated.id, "plan".into(), None)
         .await
         .unwrap();
 
@@ -352,7 +430,7 @@ store_matrix!(
         ));
         let (_, plan) = env
             .svc
-            .propose_plan(&lead, gated.id, "plan".into())
+            .propose_plan(&lead, gated.id, "plan".into(), None)
             .await
             .unwrap();
 
@@ -409,7 +487,7 @@ store_matrix!(requesting_changes_keeps_planning, |store: Arc<
     env.claimed(&lead, &gated).await;
     let (_, plan) = env
         .svc
-        .propose_plan(&lead, gated.id, "plan".into())
+        .propose_plan(&lead, gated.id, "plan".into(), None)
         .await
         .unwrap();
     assert!(matches!(
@@ -446,7 +524,7 @@ store_matrix!(requesting_changes_keeps_planning, |store: Arc<
     assert_eq!(taken.plan_state, PlanState::ChangesRequested);
     assert_eq!(taken.owner_session_id, Some(other.session.id));
     env.svc
-        .propose_plan(&other, gated.id, "revised".into())
+        .propose_plan(&other, gated.id, "revised".into(), None)
         .await
         .unwrap();
 });
@@ -459,7 +537,7 @@ store_matrix!(release_resets_the_plan_but_keeps_the_gate, |store: Arc<
     let gated = env.gated(project_of(&lead)).await;
     env.claimed(&lead, &gated).await;
     env.svc
-        .propose_plan(&lead, gated.id, "plan".into())
+        .propose_plan(&lead, gated.id, "plan".into(), None)
         .await
         .unwrap();
 
@@ -610,12 +688,12 @@ store_matrix!(
         env.claimed(&lead, &gated).await;
         let (_, a) = env
             .svc
-            .propose_plan(&lead, gated.id, "plan A".into())
+            .propose_plan(&lead, gated.id, "plan A".into(), None)
             .await
             .unwrap();
         let (_, b) = env
             .svc
-            .propose_plan(&lead, gated.id, "plan B".into())
+            .propose_plan(&lead, gated.id, "plan B".into(), None)
             .await
             .unwrap();
 
@@ -661,13 +739,13 @@ store_matrix!(
         };
         let (_, a) = env
             .svc
-            .propose_plan(&lead, gated.id, "plan A".into())
+            .propose_plan(&lead, gated.id, "plan A".into(), None)
             .await
             .unwrap();
         assert_eq!(human(&env).await, vec![a.id]);
         let (_, b) = env
             .svc
-            .propose_plan(&lead, gated.id, "plan B".into())
+            .propose_plan(&lead, gated.id, "plan B".into(), None)
             .await
             .unwrap();
         assert_eq!(
@@ -682,7 +760,7 @@ store_matrix!(
         assert!(human(&env).await.is_empty(), "the decided plan is archived");
         let (_, c) = env
             .svc
-            .propose_plan(&lead, gated.id, "plan C".into())
+            .propose_plan(&lead, gated.id, "plan C".into(), None)
             .await
             .unwrap();
         env.svc.approve_plan(gated.id, c.id).await.unwrap();
@@ -699,7 +777,7 @@ store_matrix!(human_attention_is_a_read_only_peek, |store: Arc<
     env.claimed(&lead, &gated).await;
     let (_, plan) = env
         .svc
-        .propose_plan(&lead, gated.id, "plan".into())
+        .propose_plan(&lead, gated.id, "plan".into(), None)
         .await
         .unwrap();
     let messages =
@@ -866,7 +944,7 @@ async fn approval_queued_behind_a_resubmission_is_refused_on_postgres() {
         env.claimed(&lead, &gated).await;
         let (_, a) = env
             .svc
-            .propose_plan(&lead, gated.id, "plan A".into())
+            .propose_plan(&lead, gated.id, "plan A".into(), None)
             .await
             .unwrap();
 

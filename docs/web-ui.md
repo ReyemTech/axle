@@ -216,10 +216,14 @@ oldest first. It appears only when it has items, and its length is the top bar's
 "need you" count. A card is one of:
 
 - **Approve plan**: a planning task whose plan was submitted, with **Approve plan** and
-  **Request changes** inline and a link to the full plan. When the plan offers lettered
-  options (`A)`, `B)`, … or `**A** —`, 2 to 4 of them), the card shows them as **Approve
-  with:** quick replies, with an optional note box: picking one approves the plan and sends
-  your choice (and note) to the agent as the approval note. `Cmd+Enter` in that note box
+  **Request changes** inline and a link to the full plan. When the plan offers paths (the
+  agent's `options`, or lettered options in the plan such as `A)`, `Option A:` or a
+  `| **A** | … |` table row, 2 to 4 of them; see
+  [`task_propose_plan`](mcp-tools.md#task_propose_plan)), each path is a primary
+  **Approve &lt;path&gt;** button under **Paths in this plan:**, with an optional note box,
+  and the plain approval becomes the secondary **Approve as written**. Pressing a path
+  approves the plan and sends your choice (and note) to the agent as the approval note.
+  `Cmd+Enter` in that note box
   does nothing until you pick an option, and the server refuses an approval from it that
   names none. Free text under **Request changes** still asks for changes.
 - **Blocked on you**: a blocked task whose agent said it waits on you. The card shows what
@@ -284,8 +288,9 @@ The task page shows, top to bottom:
   unblocked when that task is done; one waiting on a cancelled task says so, since it will
   never be unblocked that way.
 - **Plan awaiting your approval** (when there is one): the latest plan as written, its
-  **Approve with:** quick replies when it offers lettered options, **Approve plan**, and
-  **Request changes** with a required note. Earlier plans stay in the thread.
+  path buttons when it offers paths (**Approve &lt;path&gt;**, primary, with an optional note,
+  and **Approve as written**, secondary), else **Approve plan**, and **Request changes**
+  with a required note. Earlier plans stay in the thread.
 - **Lease**: who holds it and for how long, or why it does not expire. Below it, once
   agents have reported token usage on the task, a **Usage** line (tokens, API-equivalent
   cost, sessions) linking to the Usage page for that task, grouped by agent over all time

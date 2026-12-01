@@ -378,12 +378,12 @@ async fn plan_decision_wakes_owner_and_sanctions() {
     env.claim(&b, revised.id).await;
     let (_, plan_a) = env
         .tasks
-        .propose_plan(&a, approved.id, "step 1".into())
+        .propose_plan(&a, approved.id, "step 1".into(), None)
         .await
         .unwrap();
     let (_, plan_b) = env
         .tasks
-        .propose_plan(&b, revised.id, "step 1".into())
+        .propose_plan(&b, revised.id, "step 1".into(), None)
         .await
         .unwrap();
     env.idle(&a).await;

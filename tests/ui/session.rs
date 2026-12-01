@@ -223,20 +223,53 @@ async fn plan_options_are_quick_replies_that_approve() {
             task.id,
             "Do it.\n\n## Questions\n- **A** — Do it all ← recommended\n- **B** — Only the core\n"
                 .into(),
+            None,
         )
         .await
         .unwrap();
     let path = format!("/ui/tasks/{}", task.id);
     let page = app.get(&path, Some(&cookie)).await;
+    // Each path is a primary button; the plain approval steps back to secondary.
     assert_eq!(
-        select_texts(&page, "#plan .plan-quick button"),
-        ["A — Do it all ← recommended", "B — Only the core"]
+        select_texts(&page, "#plan .plan-quick button:not(.secondary)"),
+        [
+            "Approve A — Do it all ← recommended",
+            "Approve B — Only the core"
+        ]
     );
+    assert_eq!(
+        select_texts(
+            &page,
+            "#plan .plan-actions > form:not(.plan-quick) button.secondary"
+        ),
+        ["Approve as written", "Request changes"]
+    );
+    assert!(!page.text().contains("Approve plan"));
     let board = app.get("/ui/board", Some(&cookie)).await;
     assert_eq!(
-        select_texts(&board, ".need-card[data-need=plan] .plan-quick button"),
-        ["A — Do it all ← recommended", "B — Only the core"]
+        select_texts(
+            &board,
+            ".need-card[data-need=plan] .plan-quick button:not(.secondary)"
+        ),
+        [
+            "Approve A — Do it all ← recommended",
+            "Approve B — Only the core"
+        ]
     );
+    assert_eq!(
+        select_texts(
+            &board,
+            ".need-card[data-need=plan] form[action$='/plan/approve']:not(.plan-quick) button.secondary"
+        ),
+        ["Approve as written"]
+    );
+    // The button's value is the option itself, so the approval note names it.
+    let values: Vec<String> = board
+        .html()
+        .select(&Selector::parse(".need-card .plan-quick button").unwrap())
+        .map(|b| b.value().attr("value").unwrap().to_string())
+        .collect();
+    assert_eq!(values, ["A — Do it all ← recommended", "B — Only the core"]);
     let csrf = csrf_of(&board);
     let plan = input_value(&board, ".need-card .plan-quick input[name=plan]");
     assert_eq!(
@@ -307,4 +340,83 @@ async fn plan_options_are_quick_replies_that_approve() {
         "{:?}",
         thread.last()
     );
+}
+
+/// Explicit `options` on a plan win over lettered lines in its text: they are the path
+/// buttons, and pressing one approves with it as the note. "Approve as written" approves
+/// without a choice.
+#[tokio::test]
+async fn explicit_plan_paths_are_primary_buttons() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let task = submitted_plan(&app, &infra, "Gated work").await;
+    app.state
+        .tasks
+        .propose_plan(
+            &infra,
+            task.id,
+            "Pick one.\n\nA) parsed one\nB) parsed two\n".into(),
+            Some(vec!["Path 1 — small".into(), "Path 2 — big".into()]),
+        )
+        .await
+        .unwrap();
+    let path = format!("/ui/tasks/{}", task.id);
+    let page = app.get(&path, Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, "#plan .plan-quick button:not(.secondary)"),
+        ["Approve Path 1 — small", "Approve Path 2 — big"]
+    );
+    let csrf = csrf_of(&page);
+    let plan = input_value(&page, "#plan .plan-quick input[name=plan]");
+    let done = app
+        .post_form(
+            &format!("{path}/plan/approve"),
+            Some(&cookie),
+            &form(
+                &csrf,
+                &[("choose", "1"), ("plan", &plan), ("option", "Path 2 — big")],
+            ),
+        )
+        .await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER);
+    let detail = app.state.tasks.get(task.id).await.unwrap();
+    assert_eq!(detail.task.status, TaskStatus::Claimed);
+    let approved = detail
+        .events
+        .iter()
+        .rev()
+        .find(|e| e.kind == axle::domain::TaskEventKind::PlanApproved)
+        .unwrap();
+    assert_eq!(approved.note.as_deref(), Some("Path 2 — big"));
+
+    // "Approve as written" on a plan with paths approves with no choice.
+    let other = submitted_plan(&app, &infra, "Other work").await;
+    app.state
+        .tasks
+        .propose_plan(
+            &infra,
+            other.id,
+            "Option A: one\nOption B: two".into(),
+            None,
+        )
+        .await
+        .unwrap();
+    let path = format!("/ui/tasks/{}", other.id);
+    let page = app.get(&path, Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, "#plan .plan-quick button"),
+        ["Approve A — one", "Approve B — two"]
+    );
+    let plan = input_value(&page, "#plan .plan-quick input[name=plan]");
+    let done = app
+        .post_form(
+            &format!("{path}/plan/approve"),
+            Some(&cookie),
+            &form(&csrf_of(&page), &[("plan", &plan)]),
+        )
+        .await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER);
+    let detail = app.state.tasks.get(other.id).await.unwrap();
+    assert_eq!(detail.task.status, TaskStatus::Claimed);
 }

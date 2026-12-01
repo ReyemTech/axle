@@ -1586,19 +1586,26 @@ impl TaskService {
     /// The owner submits (or resubmits) the plan of a `planning` task: it is stored as a `plan`
     /// message in the thread addressed to the human, the plan state becomes `submitted` and the
     /// lease stops running until the human decides. One transaction.
+    ///
+    /// `options` are the paths the plan offers, each a one-click approval in the UI: an
+    /// explicit set (checked like quick replies) wins; without one (or with an empty one) they
+    /// are read from the plan text by `plan_options`.
     pub async fn propose_plan(
         &self,
         caller: &Resolved,
         id: TaskId,
         plan: String,
+        options: Option<Vec<String>>,
     ) -> Result<(Task, Message), TaskError> {
         if plan.trim().is_empty() {
             return Err(TaskError::EmptyPlan);
         }
         check_body(&plan)?;
+        let options = match options.filter(|o| !o.is_empty()) {
+            Some(explicit) => crate::service::messages::check_options(&explicit)?,
+            None => crate::service::messages::plan_options(&plan),
+        };
         let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
-        // A plan that offers lettered options gets them as quick replies on its card.
-        let options = crate::service::messages::plan_options(&plan);
         let message = Message {
             id: MessageId::new(),
             project_id: Some(task.project_id),
