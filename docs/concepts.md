@@ -201,11 +201,13 @@ reaches `done` at the last enabled stage. A parent follows the **minimum** stage
 delivering children and is done only when all of them are.
 
 The chain: **In PR** when a PR is linked, **Merged** when it merges into the default branch
-(read from GitHub), **Released** and **Deployed** when a
-[signal](delivery.md#released-and-deployed-generic-signals) names the task, its merge commit
-or a released version (`axl report` or the project's signed webhook, for any project key).
-Only a deploy to the project's required environment moves a task to Deployed; others are
-noted on it.
+(read from GitHub), **Released** when a GitHub release or matching tag contains its merge
+commit, and **Deployed** when a successful GitHub deployment to the required environment
+contains it ([from GitHub](delivery.md#released-and-deployed-from-github), `github.com`
+projects), or when a [signal](delivery.md#released-and-deployed-generic-signals) names the
+task, its merge commit or a released version (`axl report` or the project's signed webhook,
+for any project key). Only a deploy to the project's required environment moves a task to
+Deployed; others are noted on it.
 
 **Eligibility** narrows who may claim a task: an optional harness (for example only
 `codex`), an optional host, and always the project. A caller is eligible when its home

@@ -198,17 +198,29 @@ async fn sources_and_environment_save() {
     assert_eq!(f.settings().await.release_source, ReleaseSource::None);
 }
 
-#[tokio::test]
-async fn github_source_is_kept() {
+/// A `github.com` project's Projects page, with the login cookie, CSRF token and project.
+async fn github_fx() -> (App, String, String, Project) {
     let app = app().await;
     let cookie = app.login().await;
     let web = app.agent("github.com/acme/api", "mac", "claude-code").await;
+    let project = app
+        .state
+        .store
+        .get_project(web.agent.project_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let csrf = csrf_for(&app, &cookie).await;
+    (app, cookie, csrf, project)
+}
+
+#[tokio::test]
+async fn github_sources_shown_for_github_keys() {
+    let (app, cookie, csrf, project) = github_fx().await;
     let page = app.get("/ui/projects", Some(&cookie)).await;
-    let _ = web;
-    // A github.com project's stored GitHub source stays selectable, so a save keeps it.
     assert_eq!(
         select_texts(&page, ".delivery-stages select[name=release_source] option"),
-        ["GitHub releases", "Generic only", "None"]
+        ["GitHub releases", "GitHub tags", "Generic only", "None"]
     );
     assert_eq!(
         selected(
@@ -217,6 +229,123 @@ async fn github_source_is_kept() {
         ),
         ["github_releases"]
     );
+    assert_eq!(
+        select_texts(&page, ".delivery-stages select[name=deploy_source] option"),
+        ["GitHub deployments", "Generic only", "None"]
+    );
+    assert_eq!(
+        input_value(&page, ".delivery-stages input[name=tag_pattern]"),
+        ""
+    );
+    let body = form(
+        &csrf,
+        &[
+            ("stage", "in_pr"),
+            ("stage", "merged"),
+            ("stage", "released"),
+            ("release_source", "github_tags"),
+            ("tag_pattern", "web-v*"),
+            ("deploy_source", "github_deployments"),
+            ("required_environment", "production"),
+        ],
+    );
+    let path = format!("/ui/projects/{}/delivery", project.id);
+    let r = app.post_form(&path, Some(&cookie), &body).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let d = app.state.delivery.settings(&project).await.unwrap();
+    assert_eq!(d.release_source, ReleaseSource::GithubTags);
+    assert_eq!(d.tag_pattern.as_deref(), Some("web-v*"));
+    assert_eq!(d.deploy_source, DeploySource::GithubDeployments);
+    let page = app.get("/ui/projects", Some(&cookie)).await;
+    assert_eq!(
+        input_value(&page, ".delivery-stages input[name=tag_pattern]"),
+        "web-v*"
+    );
+    // A blank prefix clears it; a form without the field keeps it.
+    let body = form(
+        &csrf,
+        &[("stage", "in_pr"), ("release_source", "github_releases")],
+    );
+    app.post_form(&path, Some(&cookie), &body).await;
+    let d = app.state.delivery.settings(&project).await.unwrap();
+    assert_eq!(d.tag_pattern.as_deref(), Some("web-v*"));
+    let body = form(&csrf, &[("stage", "in_pr"), ("tag_pattern", " ")]);
+    app.post_form(&path, Some(&cookie), &body).await;
+    let d = app.state.delivery.settings(&project).await.unwrap();
+    assert_eq!(d.tag_pattern, None);
+    assert_eq!(d.release_source, ReleaseSource::GithubReleases);
+}
+
+#[tokio::test]
+async fn github_sources_hidden_and_refused_elsewhere() {
+    let f = fx(app().await).await;
+    let page = f.projects().await;
+    assert_eq!(
+        select_texts(&page, ".delivery-stages select[name=release_source] option"),
+        ["Generic only", "None"]
+    );
+    assert_eq!(
+        select_texts(&page, ".delivery-stages select[name=deploy_source] option"),
+        ["Generic only", "None"]
+    );
+    let prefix = Selector::parse(".delivery-stages input[name=tag_pattern]").unwrap();
+    assert_eq!(page.html().select(&prefix).count(), 0);
+    for (field, value) in [
+        ("release_source", "github_releases"),
+        ("release_source", "github_tags"),
+        ("deploy_source", "github_deployments"),
+    ] {
+        let body = form(&f.csrf, &[("stage", "in_pr"), (field, value)]);
+        let r = f
+            .app
+            .post_form(&f.path("delivery"), Some(&f.cookie), &body)
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{field}={value}");
+    }
+    let d = f.settings().await;
+    assert_eq!(d.release_source, ReleaseSource::Generic);
+    assert_eq!(d.deploy_source, DeploySource::Generic);
+}
+
+#[tokio::test]
+async fn tag_prefix_validated() {
+    let (app, cookie, csrf, project) = github_fx().await;
+    let path = format!("/ui/projects/{}/delivery", project.id);
+    let long = format!("{}*", "v".repeat(64));
+    for bad in ["v*1", "*v", "v 1*", "v?*", "**", long.as_str()] {
+        let body = form(
+            &csrf,
+            &[
+                ("stage", "in_pr"),
+                ("release_source", "github_tags"),
+                ("tag_pattern", bad),
+            ],
+        );
+        let r = app.post_form(&path, Some(&cookie), &body).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad:?}");
+        assert!(r.body.contains("prefix"), "{}", r.body);
+    }
+    let d = app.state.delivery.settings(&project).await.unwrap();
+    assert_eq!(
+        d.release_source,
+        ReleaseSource::GithubReleases,
+        "nothing saved"
+    );
+    assert_eq!(d.tag_pattern, None);
+    for good in ["v*", "web-v*", "release/2026.*", "stable", "*"] {
+        let body = form(
+            &csrf,
+            &[
+                ("stage", "in_pr"),
+                ("release_source", "github_tags"),
+                ("tag_pattern", good),
+            ],
+        );
+        let r = app.post_form(&path, Some(&cookie), &body).await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{good:?}: {}", r.body);
+        let d = app.state.delivery.settings(&project).await.unwrap();
+        assert_eq!(d.tag_pattern.as_deref(), Some(good));
+    }
 }
 
 #[tokio::test]

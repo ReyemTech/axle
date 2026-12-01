@@ -987,13 +987,15 @@ pub async fn set_project_delivery(
         .settings(&project)
         .await
         .map_err(|e| UiError::Internal(e.to_string()))?;
+    let github = crate::delivery::links::is_github_key(&project.key);
     let sources = if field("release_source").is_some()
         || field("deploy_source").is_some()
+        || field("tag_pattern").is_some()
         || field("required_environment").is_some()
     {
         let release = match field("release_source") {
             None => current.release_source,
-            Some(v) => match super::signals::parse_release(v, current.release_source) {
+            Some(v) => match super::signals::parse_release(v, github) {
                 Some(r) => r,
                 None => {
                     return Ok((StatusCode::BAD_REQUEST, "Unknown release source.").into_response());
@@ -1002,7 +1004,7 @@ pub async fn set_project_delivery(
         };
         let deploy = match field("deploy_source") {
             None => current.deploy_source,
-            Some(v) => match super::signals::parse_deploy(v, current.deploy_source) {
+            Some(v) => match super::signals::parse_deploy(v, github) {
                 Some(d) => d,
                 None => {
                     return Ok((StatusCode::BAD_REQUEST, "Unknown deploy source.").into_response());
@@ -1016,14 +1018,31 @@ pub async fn set_project_delivery(
         if let Err(e) = crate::delivery::signal::check_environment(&environment) {
             return Ok((StatusCode::BAD_REQUEST, format!("Required {e}.")).into_response());
         }
-        Some((release, deploy, environment))
+        // A blank prefix clears it; a form without the field keeps it.
+        let tag_pattern = match field("tag_pattern").map(str::trim) {
+            None => current.tag_pattern.clone(),
+            Some("") => None,
+            Some(p) => Some(p.to_string()),
+        };
+        if let Some(p) = &tag_pattern
+            && let Err(e) = crate::delivery::signal::check_tag_pattern(p)
+        {
+            return Ok((StatusCode::BAD_REQUEST, format!("The {e}.")).into_response());
+        }
+        Some((release, deploy, tag_pattern, environment))
     } else {
         None
     };
-    if let Some((release, deploy, environment)) = &sources
+    if let Some((release, deploy, tag_pattern, environment)) = &sources
         && let Err(e) = state
             .delivery
-            .set_sources(&project, *release, *deploy, environment)
+            .set_sources(
+                &project,
+                *release,
+                *deploy,
+                tag_pattern.as_deref(),
+                environment,
+            )
             .await
     {
         return Err(UiError::Internal(e.to_string()));
