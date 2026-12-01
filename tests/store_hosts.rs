@@ -1592,3 +1592,130 @@ store_matrix!(
         assert!(env.hosts.check("MacMini", Some(mine)).await.is_ok());
     }
 );
+
+/// `old` re-logged in: the token minted by the re-login replaces it (one machine).
+async fn relogin(store: &dyn Store, old: TokenId) -> TokenId {
+    let new = common::token(store).await;
+    store
+        .replace_token(old, &format!("test-hash-{new}"))
+        .await
+        .unwrap();
+    new
+}
+
+// A re-login after the rename: the new token has no alias rows of its own, yet a bridge it
+// starts with the old name still reaches the renamed agents (aliases are per machine).
+store_matrix!(host_alias_follows_a_relogin_after_rename, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store).await;
+    let old = common::token(&*env.store).await;
+    env.session(old, KEY, "Mac", "claude-code").await;
+    env.hosts.rename(old, "MacMini").await.unwrap();
+    let new = relogin(&*env.store, old).await;
+    assert_eq!(
+        env.store.host_alias(new, "Mac").await.unwrap().as_deref(),
+        Some("MacMini")
+    );
+    assert_eq!(
+        env.store.host_alias(old, "Mac").await.unwrap().as_deref(),
+        Some("MacMini")
+    );
+    assert_eq!(env.store.host_alias(new, "MacMini").await.unwrap(), None);
+});
+
+// The rename came from the newer token: the older one (a bridge still running on it) finds
+// the alias too.
+store_matrix!(
+    host_alias_from_an_older_token_after_newer_rename,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store).await;
+        let old = common::token(&*env.store).await;
+        env.session(old, KEY, "Mac", "claude-code").await;
+        let new = relogin(&*env.store, old).await;
+        env.hosts.rename(new, "MacMini").await.unwrap();
+        assert_eq!(
+            env.store.host_alias(old, "Mac").await.unwrap().as_deref(),
+            Some("MacMini")
+        );
+        assert_eq!(
+            env.store.host_alias(new, "Mac").await.unwrap().as_deref(),
+            Some("MacMini")
+        );
+    }
+);
+
+// Another machine's token never sees this machine's alias, re-login or not.
+store_matrix!(host_alias_ignores_another_machines_alias, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store).await;
+    let mine = common::token(&*env.store).await;
+    env.session(mine, KEY, "Mac", "claude-code").await;
+    env.hosts.rename(mine, "MacMini").await.unwrap();
+    let other = common::token(&*env.store).await;
+    assert_eq!(env.store.host_alias(other, "Mac").await.unwrap(), None);
+    let other_relogin = relogin(&*env.store, other).await;
+    assert_eq!(
+        env.store.host_alias(other_relogin, "Mac").await.unwrap(),
+        None
+    );
+    let mine_relogin = relogin(&*env.store, mine).await;
+    assert_eq!(
+        env.store
+            .host_alias(mine_relogin, "Mac")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("MacMini")
+    );
+});
+
+// Chained renames across a re-login lead to the newest name; when the family's rows ever
+// disagree (two older tokens renamed the same name apart), the newest row wins.
+store_matrix!(host_alias_prefers_the_newest_family_row, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store).await;
+    let first = common::token(&*env.store).await;
+    env.session(first, KEY, "Mac", "claude-code").await;
+    env.hosts.rename(first, "MBP").await.unwrap();
+    env.clock.advance(Duration::seconds(5));
+    let second = relogin(&*env.store, first).await;
+    env.hosts.rename(second, "MacMini").await.unwrap();
+    for old in ["Mac", "MBP"] {
+        assert_eq!(
+            env.store.host_alias(second, old).await.unwrap().as_deref(),
+            Some("MacMini"),
+            "{old}"
+        );
+    }
+
+    // Two tokens both replaced by one re-login, each with its own alias of `Air`.
+    let a = common::token(&*env.store).await;
+    env.session(a, "github.com/acme/api", "Air", "codex").await;
+    env.hosts.rename(a, "AirOld").await.unwrap();
+    env.clock.advance(Duration::seconds(5));
+    let b = common::token(&*env.store).await;
+    // Another project: the first `Air` agent is folded into `AirOld` by now.
+    env.session(b, "github.com/acme/cli", "Air", "codex").await;
+    env.hosts.rename(b, "AirNew").await.unwrap();
+    let joined = relogin(&*env.store, a).await;
+    env.store
+        .replace_token(b, &format!("test-hash-{joined}"))
+        .await
+        .unwrap();
+    assert_eq!(
+        env.store.host_alias(a, "Air").await.unwrap().as_deref(),
+        Some("AirOld"),
+        "a token's own row comes first"
+    );
+    assert_eq!(
+        env.store
+            .host_alias(joined, "Air")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("AirNew")
+    );
+});

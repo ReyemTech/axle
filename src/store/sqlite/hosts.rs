@@ -790,13 +790,45 @@ impl SqliteStore {
         token: TokenId,
         host: &str,
     ) -> StoreResult<Option<String>> {
-        Ok(
+        let mut c = self.db.read().await?;
+        let exact: Option<String> =
             sqlx::query_scalar("SELECT to_host FROM host_aliases WHERE token_id = ? AND host = ?")
                 .bind(token.to_string())
                 .bind(host)
-                .fetch_optional(&mut *self.db.read().await?)
-                .await?,
+                .fetch_optional(&mut *c)
+                .await?;
+        if exact.is_some() {
+            return Ok(exact);
+        }
+        // Another token of the machine (a re-login before or after the rename) may hold the
+        // alias. Newest row first; the family's newest token wins over its older ones.
+        let rows = sqlx::query(
+            "SELECT token_id, to_host FROM host_aliases WHERE host = ?
+              ORDER BY created_at DESC, to_host DESC",
         )
+        .bind(host)
+        .fetch_all(&mut *c)
+        .await?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        // The machine is the token family (`machine_family`): every token mapped to its root.
+        let machines = machines(&mut c).await?;
+        let machine = |t: TokenId| machines.get(&t).copied().unwrap_or(t);
+        let root = machine(token);
+        let mut best: Option<String> = None;
+        for row in rows {
+            let t: TokenId = uuid_of(row.try_get("token_id")?)?;
+            if machine(t) != root {
+                continue;
+            }
+            let to: String = row.try_get("to_host")?;
+            if t == root {
+                return Ok(Some(to));
+            }
+            best.get_or_insert(to);
+        }
+        Ok(best)
     }
 
     pub(super) async fn replace_token(&self, old: TokenId, new_hash: &str) -> StoreResult<()> {

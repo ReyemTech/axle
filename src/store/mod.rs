@@ -461,7 +461,7 @@ pub trait Store: Send + Sync {
     /// it led to, so an adopted project stays reachable), and live local projects of
     /// `host` (each first gets a folder alias under the names it led to, so the renamed
     /// machine still finds it). A `host_releases` row records it (only when something was
-    /// released). The renamed machine's own alias of `host` (`host_alias`, per token) stays:
+    /// released). The renamed machine's own alias of `host` (`host_alias`, per machine) stays:
     /// it only routes that machine's still-running bridges to its renamed agents. One
     /// transaction; the caller checks that no other machine actively uses `host`.
     async fn release_host(
@@ -471,7 +471,9 @@ pub trait Store: Send + Sync {
         now: OffsetDateTime,
     ) -> StoreResult<HostRelease>;
     /// The host a rename moved machine `token`'s `host` to, if any: a bridge started before
-    /// the rename still sends the old name.
+    /// the rename still sends the old name. The machine is `token`'s family (every token a
+    /// re-login chain links to it), so a token minted after the rename finds the alias too:
+    /// `token`'s own row first, else the family's newest token's, else its newest row.
     async fn host_alias(&self, token: TokenId, host: &str) -> StoreResult<Option<String>>;
     /// Records that the token with hash `new_hash` replaced `old` on the same machine (a
     /// re-login that presented `old`). Only the first replacement is kept.

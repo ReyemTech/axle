@@ -306,7 +306,8 @@ name, or revoke that machine's token on the Tokens page first.
 **Restart Claude Code, Codex and OpenCode afterwards.** A running bridge read the name when
 it started and keeps sending the old one until its harness restarts. The server maps this
 machine's old name to the new one, so its sessions keep working on the renamed agents
-meanwhile. Without a token, `rename` only
+meanwhile. That holds across a re-login too: the old names belong to the machine, so a token
+`axl login` mints afterwards (or the one it replaced) keeps them working. Without a token, `rename` only
 changes the saved name.
 
 ### Machine names
