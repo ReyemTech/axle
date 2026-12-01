@@ -1147,3 +1147,37 @@ async fn slow_limits_never_hold_up_usage() {
     let size = std::fs::metadata(&rollout).unwrap().len();
     assert_eq!(h.offset(&rollout), size, "the cursors are saved");
 }
+
+#[tokio::test]
+async fn held_fallback_keeps_its_rate_limits() {
+    // A one-response legacy rollout: its `token_count` is both the usage fallback (held
+    // back on a Stop run, waiting for a real record) and the only rate-limit reading.
+    let h = TempHome::new();
+    let rollout = codex_rollout(&h);
+    let lines = [
+        json!({"timestamp": "2026-12-01T09:00:00.000Z", "type": "session_meta",
+               "payload": {"id": "0199a8f2-6c1e-7d30-9a41-0000legacy09"}}),
+        json!({"timestamp": "2026-12-01T09:00:00.100Z", "type": "turn_context",
+               "payload": {"model": "gpt-5.3-codex"}}),
+        json!({"timestamp": "2026-12-01T09:00:07.000Z", "type": "event_msg", "payload": {
+            "type": "token_count",
+            "info": {
+                "total_token_usage": {"input_tokens": 100, "output_tokens": 10, "total_tokens": 110},
+                "last_token_usage": {"input_tokens": 100, "output_tokens": 10, "total_tokens": 110}
+            },
+            "rate_limits": {
+                "primary": {"used_percent": 77.0, "window_minutes": 300, "resets_at": 1764838800}
+            }
+        }}),
+    ];
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    h.write(&rollout, &text);
+    let (url, usage, limits) = fake_usage_and_limits().await;
+    let e = env(&[]);
+    let stdin = stdin_for(&rollout);
+    let c = collect_args(Harness::Codex, h.path(), &stdin, session(&url), e.as_ref());
+    assert_eq!(collect(c).await, None);
+    assert_eq!(count(&usage), 0, "the trailing fallback is held");
+    assert_eq!(count(&limits), 1, "its rate limits are not");
+    assert_eq!(last(&limits)["windows"][0]["used_percent"], 77.0);
+}

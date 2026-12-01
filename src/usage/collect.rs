@@ -570,7 +570,11 @@ fn read_file(
         && let Some((at, before, i)) = last_fallback.filter(|(at, ..)| hold(*at))
     {
         out.records.truncate(i);
+        // The rate-limit snapshot is not part of what is re-read for: keep the newest one
+        // this run saw, even from the held line, so a reading is never held back with it.
+        let rate_limits = state.rate_limits.take();
         state = before;
+        state.rate_limits = rate_limits;
         pos = at;
     }
     parsers::drop_fallback(&mut out.records, &state);
