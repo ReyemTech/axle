@@ -14,7 +14,9 @@ use super::{DeliveryError, DeliveryService};
 /// What the project's Delivery panel shows of its webhook (never the secret).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookStatus {
-    pub url: String,
+    /// `None` when the server cannot tell its public address (bound beyond loopback without
+    /// `AXL_PUBLIC_URL`).
+    pub url: Option<String>,
     pub fingerprint: String,
     pub created_at: OffsetDateTime,
     pub rotated_at: Option<OffsetDateTime>,
@@ -92,7 +94,7 @@ impl DeliveryService {
             return Ok(None);
         };
         Ok(Some(HookStatus {
-            url: self.hook_url(&hook.hook_id)?,
+            url: self.hook_url(&hook.hook_id).ok(),
             fingerprint: hook.secret_fingerprint,
             created_at: hook.created_at,
             rotated_at: hook.rotated_at,

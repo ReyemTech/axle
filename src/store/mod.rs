@@ -335,30 +335,52 @@ pub trait Store: Send + Sync {
         project: ProjectId,
         limit: u32,
     ) -> StoreResult<Vec<DeliverySignal>>;
-    /// Claims `s.delivery_id` (which must be set) for the report logging `s`, in one write:
-    /// inserts `s` with `claim_expires_at = lease_until` unless the project already logged
-    /// that id (`Claimed(s.id)`). An existing row is `Settled` when its claim is cleared,
-    /// taken over (`Claimed(its id)`, `claim_expires_at = lease_until`) when its claim
-    /// expired at or before `now`, else `Busy`. Of two concurrent claims exactly one wins.
+    /// Claims `s.delivery_id` (which must be set) for the report logging `s`, under
+    /// `token`, in one write: inserts `s` with `claim_expires_at = lease_until` and
+    /// `claim_token = token` unless the project already logged that id (`Claimed(s.id)`). An
+    /// existing row is `Settled` when its claim is cleared, taken over (`Claimed(its id)`,
+    /// with this lease and token) when its claim expired at or before `now`, else `Busy`. Of
+    /// two concurrent claims exactly one wins.
     async fn claim_signal(
         &self,
         s: &DeliverySignal,
+        token: uuid::Uuid,
         lease_until: OffsetDateTime,
         now: OffsetDateTime,
     ) -> StoreResult<SignalClaim>;
     /// The tasks with a stage row recorded by signal `signal`, by task id (what a signal
     /// that is applied again already moved).
     async fn tasks_moved_by(&self, signal: uuid::Uuid) -> StoreResult<Vec<TaskId>>;
-    /// Gives back the unsettled claim on logged signal `id` (its report failed): its claim
-    /// expires at `now`, so the next report with that id takes it over.
-    async fn abandon_signal(&self, id: uuid::Uuid, now: OffsetDateTime) -> StoreResult<()>;
-    /// Settles logged signal `id`: sets its outcome and matched count and clears its claim.
+    /// Appends `event` (an `environment_deployed` note of signal `signal`) in one write that
+    /// first checks the report still holds the claim (`claim_token = token`, not settled)
+    /// and that the task has no note of that signal yet (payload `signal`). `false` (nothing
+    /// written) when the claim was taken over or settled; `true` otherwise, also when the
+    /// note was already there.
+    async fn append_signal_note(
+        &self,
+        event: &TaskEvent,
+        signal: uuid::Uuid,
+        token: uuid::Uuid,
+    ) -> StoreResult<bool>;
+    /// Gives back the claim `token` holds on logged signal `id` (its report failed): the
+    /// claim expires at `now`, so the next report with that id takes it over. Nothing when
+    /// the claim is no longer `token`'s.
+    async fn abandon_signal(
+        &self,
+        id: uuid::Uuid,
+        token: uuid::Uuid,
+        now: OffsetDateTime,
+    ) -> StoreResult<()>;
+    /// Settles logged signal `id` if `token` still holds its claim: sets its outcome and
+    /// matched count and clears the claim. `false` (nothing written) when it was taken over
+    /// or already settled.
     async fn settle_signal(
         &self,
         id: uuid::Uuid,
+        token: uuid::Uuid,
         outcome: crate::domain::SignalOutcome,
         matched: u32,
-    ) -> StoreResult<()>;
+    ) -> StoreResult<bool>;
     /// Whether the project logged and settled a signal with `delivery_id` (a claim still
     /// being applied does not count).
     async fn signal_seen(&self, project: ProjectId, delivery_id: &str) -> StoreResult<bool>;

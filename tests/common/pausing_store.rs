@@ -1218,11 +1218,12 @@ impl Store for PausingStore {
     async fn claim_signal(
         &self,
         s: &DeliverySignal,
+        token: uuid::Uuid,
         lease_until: OffsetDateTime,
         now: OffsetDateTime,
     ) -> StoreResult<SignalClaim> {
         self.before("claim_signal").await;
-        self.inner.claim_signal(s, lease_until, now).await
+        self.inner.claim_signal(s, token, lease_until, now).await
     }
 
     async fn tasks_moved_by(&self, signal: uuid::Uuid) -> StoreResult<Vec<TaskId>> {
@@ -1230,19 +1231,35 @@ impl Store for PausingStore {
         self.inner.tasks_moved_by(signal).await
     }
 
-    async fn abandon_signal(&self, id: uuid::Uuid, now: OffsetDateTime) -> StoreResult<()> {
+    async fn append_signal_note(
+        &self,
+        event: &TaskEvent,
+        signal: uuid::Uuid,
+        token: uuid::Uuid,
+    ) -> StoreResult<bool> {
+        self.before("append_signal_note").await;
+        self.inner.append_signal_note(event, signal, token).await
+    }
+
+    async fn abandon_signal(
+        &self,
+        id: uuid::Uuid,
+        token: uuid::Uuid,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
         self.before("abandon_signal").await;
-        self.inner.abandon_signal(id, now).await
+        self.inner.abandon_signal(id, token, now).await
     }
 
     async fn settle_signal(
         &self,
         id: uuid::Uuid,
+        token: uuid::Uuid,
         outcome: SignalOutcome,
         matched: u32,
-    ) -> StoreResult<()> {
+    ) -> StoreResult<bool> {
         self.before("settle_signal").await;
-        self.inner.settle_signal(id, outcome, matched).await
+        self.inner.settle_signal(id, token, outcome, matched).await
     }
 
     async fn signal_seen(&self, project: ProjectId, delivery_id: &str) -> StoreResult<bool> {

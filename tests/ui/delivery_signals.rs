@@ -466,3 +466,42 @@ async fn version_rendered_as_text() {
     let chip = format!("#task-{} [data-chip=release]", task.id);
     assert_eq!(select_texts(&board, &chip), ["<b>v1</b>"]);
 }
+
+#[tokio::test]
+async fn webhook_without_public_url_keeps_page() {
+    // Bound beyond loopback with no AXL_PUBLIC_URL: the server cannot tell the hook's URL.
+    let app = app_with(|c| {
+        c.secret_key = Some(axle::delivery::seal::SecretKey::from_base64(KEY_B64).unwrap());
+        c.public_url = None;
+        c.bind = "0.0.0.0:7420".parse().unwrap();
+    })
+    .await;
+    let f = fx(app).await;
+    f.app
+        .state
+        .store
+        .put_hook(&axle::store::DeliveryHook {
+            project_id: f.project.id,
+            hook_id: "0123456789abcdef0123456789abcdef".into(),
+            secret_sealed: vec![0; 40],
+            secret_fingerprint: "ba7816bf".into(),
+            created_at: axle::clock::Clock::now(&*f.app.clock),
+            rotated_at: None,
+        })
+        .await
+        .unwrap();
+    let page = f.projects().await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(
+        page.text()
+            .contains("Set AXL_PUBLIC_URL to show the webhook URL.")
+    );
+    assert!(page.text().contains("ba7816bf"));
+    // Creating one says why it cannot, without failing the page.
+    let r = f
+        .app
+        .post_form(&f.path("hook/rotate"), Some(&f.cookie), &form(&f.csrf, &[]))
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.body.contains("AXL_PUBLIC_URL"), "{}", r.body);
+}

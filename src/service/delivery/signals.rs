@@ -37,8 +37,10 @@ struct LogEntry<'a> {
     environment: Option<&'a str>,
     url: Option<&'a str>,
     delivery_id: Option<&'a str>,
-    /// The row was inserted up front to claim `delivery_id`; `finish` settles its outcome.
-    reserved: bool,
+    /// Set once this report holds the claim on `delivery_id` (the row `id`): every write it
+    /// makes under the claim (a deploy note, the settle) is fenced on this token, so a report
+    /// whose claim was taken over writes nothing more.
+    token: Option<Uuid>,
 }
 
 impl DeliveryService {
@@ -84,7 +86,7 @@ impl DeliveryService {
             environment: None,
             url: s.url.as_deref(),
             delivery_id: s.delivery_id.as_deref(),
-            reserved: false,
+            token: None,
         };
         if d.release_source == ReleaseSource::None || d.stages.is_empty() {
             let message = if d.stages.is_empty() {
@@ -165,7 +167,7 @@ impl DeliveryService {
             environment: Some(&s.environment),
             url: s.url.as_deref(),
             delivery_id: s.delivery_id.as_deref(),
-            reserved: false,
+            token: None,
         };
         if d.deploy_source == DeploySource::None || d.stages.is_empty() {
             let message = if d.stages.is_empty() {
@@ -180,7 +182,7 @@ impl DeliveryService {
             return Ok(done);
         }
         let applied = self
-            .deploy_effects(&s, &project, &d.required_environment, log.id)
+            .deploy_effects(&s, &project, &d.required_environment, log.id, log.token)
             .await;
         self.settle(&log, applied).await
     }
@@ -193,6 +195,7 @@ impl DeliveryService {
         project: &Project,
         required_environment: &str,
         signal: Uuid,
+        token: Option<Uuid>,
     ) -> Result<(SignalOutcome, u32, String), DeliveryError> {
         let mut matched = Vec::new();
         match self.store.get_version(project.id, &s.version).await? {
@@ -248,7 +251,7 @@ impl DeliveryService {
             }
         } else {
             for t in &open {
-                self.note_environment(t, s, signal).await?;
+                self.note_environment(t, s, signal, token).await?;
                 count += 1;
             }
         }
@@ -303,10 +306,12 @@ impl DeliveryService {
             return Ok(None);
         };
         let now = self.clock.now();
+        let token = Uuid::now_v7();
         let claim = self
             .store
             .claim_signal(
                 &self.signal_row(log, SignalOutcome::Unmatched, 0),
+                token,
                 now + CLAIM_LEASE,
                 now,
             )
@@ -316,7 +321,7 @@ impl DeliveryService {
                 // A take-over settles the expired claim's row, so its stage rows and notes
                 // (keyed by the row id) are the ones a re-apply finds.
                 log.id = row;
-                log.reserved = true;
+                log.token = Some(token);
                 return Ok(None);
             }
             SignalClaim::Settled => false,
@@ -325,7 +330,7 @@ impl DeliveryService {
         let replay = LogEntry {
             id: Uuid::now_v7(),
             delivery_id: None,
-            reserved: false,
+            token: None,
             ..*log
         };
         let kind = log.kind.as_str();
@@ -354,13 +359,32 @@ impl DeliveryService {
             Ok((outcome, matched, message)) => self.finish(log, outcome, matched, &message).await,
             Err(e) => Err(e),
         };
-        if done.is_err()
-            && log.reserved
-            && let Err(e) = self.store.abandon_signal(log.id, self.clock.now()).await
-        {
-            eprintln!("axl: could not give back delivery claim {}: {e}", log.id);
+        match done {
+            // Another report took over this claim (this one stalled past its lease): it
+            // applies the signal; this one stopped at its next fenced write.
+            Err(DeliveryError::ClaimLost) => Ok(SignalResult {
+                outcome: SignalOutcome::Duplicate,
+                matched: 0,
+                message: format!(
+                    "{} {}: delivery {} was taken over by another report; nothing more applied",
+                    log.kind.as_str(),
+                    log.version,
+                    log.delivery_id.unwrap_or_default()
+                ),
+            }),
+            Err(e) => {
+                if let Some(token) = log.token
+                    && let Err(a) = self
+                        .store
+                        .abandon_signal(log.id, token, self.clock.now())
+                        .await
+                {
+                    eprintln!("axl: could not give back delivery claim {}: {a}", log.id);
+                }
+                Err(e)
+            }
+            ok => ok,
         }
-        done
     }
 
     /// Whether `signal` moved `task` (one of its stage rows carries the signal's id).
@@ -405,8 +429,14 @@ impl DeliveryService {
         matched: u32,
         message: &str,
     ) -> Result<SignalResult, DeliveryError> {
-        if log.reserved {
-            self.store.settle_signal(log.id, outcome, matched).await?;
+        if let Some(token) = log.token {
+            if !self
+                .store
+                .settle_signal(log.id, token, outcome, matched)
+                .await?
+            {
+                return Err(DeliveryError::ClaimLost);
+            }
         } else {
             self.store
                 .insert_signal(&self.signal_row(log, outcome, matched))
@@ -483,15 +513,41 @@ impl DeliveryService {
         Ok(true)
     }
 
-    /// Records a deploy to another environment on `task`'s history; it moves nothing.
+    /// Records a deploy to another environment on `task`'s history; it moves nothing. Under
+    /// a claim (`token`) the note is written only while the claim is this report's and only
+    /// once per signal, both checked in the write itself; `ClaimLost` when it was taken over.
     async fn note_environment(
         &self,
         task: &Task,
         s: &DeploySignal,
         signal: Uuid,
+        token: Option<Uuid>,
     ) -> Result<(), DeliveryError> {
-        // Noted once per signal, however often a take-over re-applies it.
         let signal_text = signal.to_string();
+        let event = TaskEvent {
+            id: Uuid::now_v7(),
+            task_id: task.id,
+            at: self.clock.now(),
+            actor: Actor::Human,
+            kind: TaskEventKind::EnvironmentDeployed,
+            note: Some(format!("deployed to {} ({})", s.environment, s.version)),
+            payload: Some(serde_json::json!({
+                "environment": s.environment,
+                "version": s.version,
+                "url": s.url,
+                "signal": signal_text,
+            })),
+        };
+        if let Some(token) = token {
+            if !self.store.append_signal_note(&event, signal, token).await? {
+                return Err(DeliveryError::ClaimLost);
+            }
+            self.notifier()
+                .changed(task, TaskEventKind::EnvironmentDeployed)
+                .await;
+            return Ok(());
+        }
+        // Without a delivery id there is no claim and no re-apply: noted once per signal.
         let noted = self
             .store
             .task_events_page(
@@ -512,20 +568,6 @@ impl DeliveryService {
         if noted {
             return Ok(());
         }
-        let event = TaskEvent {
-            id: Uuid::now_v7(),
-            task_id: task.id,
-            at: self.clock.now(),
-            actor: Actor::Human,
-            kind: TaskEventKind::EnvironmentDeployed,
-            note: Some(format!("deployed to {} ({})", s.environment, s.version)),
-            payload: Some(serde_json::json!({
-                "environment": s.environment,
-                "version": s.version,
-                "url": s.url,
-                "signal": signal_text,
-            })),
-        };
         self.store.append_task_event(&event).await?;
         self.notifier()
             .changed(task, TaskEventKind::EnvironmentDeployed)

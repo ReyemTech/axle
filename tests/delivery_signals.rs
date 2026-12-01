@@ -550,7 +550,7 @@ store_matrix!(rotate_keeps_hook_id, |store: Arc<dyn Store>| async move {
         secret2.as_bytes()
     );
     let status = svc.hook_status(&f.project).await.unwrap().unwrap();
-    assert_eq!(status.url, url);
+    assert_eq!(status.url, Some(url.clone()));
     assert_eq!(
         status.fingerprint,
         axle::delivery::seal::fingerprint(&secret2)
@@ -801,3 +801,51 @@ store_matrix!(
         assert_eq!(deployed, 1);
     }
 );
+
+store_matrix!(taken_over_report_writes_nothing_more, |store: Arc<
+    dyn Store,
+>| async move {
+    use common::pausing_store::PausingStore;
+    let paused = PausingStore::new(store);
+    let store: Arc<dyn Store> = paused.clone();
+    let f = Fx::new(store.clone(), "github.com/acme/web", ALL).await;
+    let a = f.merged(1, SHA).await;
+    let svc = Arc::new(DeliveryService::new(store.clone(), f.clock.clone()));
+    let mut d = f.deploy("staging", SHA);
+    d.delivery_id = Some("ci-run-6".into());
+    // The first report stalls just before writing its note, past its lease.
+    let mut hold = paused.pause_at("append_signal_note");
+    let first = {
+        let (svc, d) = (svc.clone(), d.clone());
+        tokio::spawn(async move { svc.apply_deploy(d).await.unwrap() })
+    };
+    hold.reached().await;
+    f.clock.advance(time::Duration::minutes(2));
+    // A retry takes the claim over, notes the task and settles.
+    let second = svc.apply_deploy(d).await.unwrap();
+    assert_eq!(second.outcome, SignalOutcome::Applied);
+    assert_eq!(second.matched, 1);
+    // The first resumes: its fenced write finds the claim gone, and it stops.
+    hold.resume();
+    let first = first.await.unwrap();
+    assert_eq!(first.outcome, SignalOutcome::Duplicate);
+    assert_eq!(first.matched, 0);
+    let notes = f
+        .store
+        .task_events(a.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == TaskEventKind::EnvironmentDeployed)
+        .count();
+    assert_eq!(notes, 1);
+    // The row the retry settled keeps its outcome.
+    let log = f.store.recent_signals(f.project.id, 5).await.unwrap();
+    let mine: Vec<_> = log
+        .iter()
+        .filter(|s| s.delivery_id.as_deref() == Some("ci-run-6"))
+        .collect();
+    assert_eq!(mine.len(), 1);
+    assert_eq!(mine[0].outcome, SignalOutcome::Applied);
+    assert_eq!(mine[0].matched, 1);
+});

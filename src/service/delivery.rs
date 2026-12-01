@@ -77,6 +77,10 @@ pub enum DeliveryError {
     BadField(String),
     #[error("webhooks need AXL_SECRET_KEY")]
     NoSecretKey,
+    /// Another report took over this report's claim on its delivery id; `apply_*` answers it
+    /// as a duplicate.
+    #[error("the delivery was taken over by another report")]
+    ClaimLost,
     #[error("this project has no webhook; create one first")]
     NoHook,
     #[error("{0}")]

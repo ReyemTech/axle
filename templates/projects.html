@@ -62,7 +62,7 @@
         </div>
         {% endif %}
         {% if let Some(h) = p.signals.webhook.status %}
-        {% if p.signals.webhook.fresh.is_none() %}<p class="webhook-url">URL <code>{{ h.url }}</code></p>{% endif %}
+        {% if p.signals.webhook.fresh.is_none() %}{% if let Some(u) = h.url %}<p class="webhook-url">URL <code>{{ u }}</code></p>{% else %}<p class="webhook-url muted">Set AXL_PUBLIC_URL to show the webhook URL.</p>{% endif %}{% endif %}
         <p class="muted">Secret fingerprint <code>{{ h.fingerprint }}</code>, set {{ h.since }}.</p>
         <form class="inline-form" method="post" action="/ui/projects/{{ p.id }}/hook/rotate">
           <input type="hidden" name="csrf" value="{{ token }}">

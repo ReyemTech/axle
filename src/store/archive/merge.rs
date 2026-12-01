@@ -346,11 +346,18 @@ pub const COLLISIONS: &[(&str, &[&str], &str)] = &[
 ];
 
 /// UUID columns that name no row of an exported table, with why.
-pub const NOT_REFERENCES: &[(&str, &str, &str)] = &[(
-    "wake_attempts",
-    "run_id",
-    "the headless run's own id, which no table holds",
-)];
+pub const NOT_REFERENCES: &[(&str, &str, &str)] = &[
+    (
+        "wake_attempts",
+        "run_id",
+        "the headless run's own id, which no table holds",
+    ),
+    (
+        "delivery_signals",
+        "claim_token",
+        "the token of the report holding the claim, which no table holds",
+    ),
+];
 
 fn position(table: &str) -> usize {
     exported_tables()

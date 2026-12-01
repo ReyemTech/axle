@@ -6,5 +6,8 @@
 -- cleared when the row is settled with its outcome. Only a settled row (NULL) makes a later
 -- report with the same id a duplicate; a claim whose lease ran out (its report died, or gave
 -- the claim back after an error) is taken over by the next report. Every row logged before
--- this column existed is settled.
+-- this column existed is settled. claim_token names the report holding the claim; every
+-- write a report makes under its claim (a deploy note, the settle) checks it in the same
+-- transaction, so a report whose claim was taken over writes nothing more.
 ALTER TABLE delivery_signals ADD COLUMN claim_expires_at TEXT;
+ALTER TABLE delivery_signals ADD COLUMN claim_token TEXT;

@@ -332,21 +332,25 @@ impl PostgresStore {
     pub(super) async fn settle_signal(
         &self,
         id: Uuid,
+        token: Uuid,
         outcome: crate::domain::SignalOutcome,
         matched: u32,
-    ) -> StoreResult<()> {
+    ) -> StoreResult<bool> {
         let mut tx = begin(&self.db).await?;
-        sqlx::query(
-            "UPDATE delivery_signals SET outcome = $2, matched = $3, claim_expires_at = NULL
-              WHERE id = $1",
+        let done = sqlx::query(
+            "UPDATE delivery_signals
+                SET outcome = $2, matched = $3, claim_expires_at = NULL, claim_token = NULL
+              WHERE id = $1 AND claim_token = $4 AND claim_expires_at IS NOT NULL",
         )
         .bind(id)
         .bind(outcome.as_str())
         .bind(i32::try_from(matched).unwrap_or(i32::MAX))
+        .bind(token)
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
         tx.commit().await?;
-        Ok(())
+        Ok(done == 1)
     }
 }
 
@@ -354,6 +358,7 @@ impl PostgresStore {
     pub(super) async fn claim_signal(
         &self,
         s: &DeliverySignal,
+        token: Uuid,
         lease_until: time::OffsetDateTime,
         now: time::OffsetDateTime,
     ) -> StoreResult<SignalClaim> {
@@ -364,8 +369,8 @@ impl PostgresStore {
         let inserted = sqlx::query(
             "INSERT INTO delivery_signals
                  (id, project_id, kind, source, version, sha, environment, url, delivery_id,
-                  outcome, matched, received_at, claim_expires_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                  outcome, matched, received_at, claim_expires_at, claim_token)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
              ON CONFLICT (project_id, delivery_id) WHERE delivery_id IS NOT NULL DO NOTHING",
         )
         .bind(s.id)
@@ -381,6 +386,7 @@ impl PostgresStore {
         .bind(i32::try_from(s.matched).unwrap_or(i32::MAX))
         .bind(s.received_at)
         .bind(lease_until)
+        .bind(token)
         .execute(&mut *tx)
         .await?
         .rows_affected()
@@ -402,11 +408,15 @@ impl PostgresStore {
             match expires {
                 None => SignalClaim::Settled,
                 Some(at) if at <= now => {
-                    sqlx::query("UPDATE delivery_signals SET claim_expires_at = $2 WHERE id = $1")
-                        .bind(id)
-                        .bind(lease_until)
-                        .execute(&mut *tx)
-                        .await?;
+                    sqlx::query(
+                        "UPDATE delivery_signals SET claim_expires_at = $2, claim_token = $3
+                          WHERE id = $1",
+                    )
+                    .bind(id)
+                    .bind(lease_until)
+                    .bind(token)
+                    .execute(&mut *tx)
+                    .await?;
                     SignalClaim::Claimed(id)
                 }
                 Some(_) => SignalClaim::Busy,
@@ -419,15 +429,17 @@ impl PostgresStore {
     pub(super) async fn abandon_signal(
         &self,
         id: Uuid,
+        token: Uuid,
         now: time::OffsetDateTime,
     ) -> StoreResult<()> {
         let mut tx = begin(&self.db).await?;
         sqlx::query(
             "UPDATE delivery_signals SET claim_expires_at = $2
-              WHERE id = $1 AND claim_expires_at IS NOT NULL",
+              WHERE id = $1 AND claim_token = $3 AND claim_expires_at IS NOT NULL",
         )
         .bind(id)
         .bind(now)
+        .bind(token)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -444,5 +456,45 @@ impl PostgresStore {
         .fetch_all(&mut *self.db.read().await?)
         .await?;
         Ok(ids.into_iter().map(TaskId::from).collect())
+    }
+}
+
+impl PostgresStore {
+    pub(super) async fn append_signal_note(
+        &self,
+        event: &crate::domain::TaskEvent,
+        signal: Uuid,
+        token: Uuid,
+    ) -> StoreResult<bool> {
+        let mut tx = begin(&self.db).await?;
+        // The signal row's lock orders this against a take-over or settle of the claim.
+        let holds = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM delivery_signals
+              WHERE id = $1 AND claim_token = $2 AND claim_expires_at IS NOT NULL
+              FOR UPDATE",
+        )
+        .bind(signal)
+        .bind(token)
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_some();
+        if !holds {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let noted: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM task_events
+                             WHERE task_id = $1 AND kind = $2 AND payload->>'signal' = $3)",
+        )
+        .bind(event.task_id.as_uuid())
+        .bind(event.kind.as_str())
+        .bind(signal.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        if !noted {
+            super::common::insert_event(&mut tx, event, None).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 }

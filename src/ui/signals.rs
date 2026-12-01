@@ -103,7 +103,8 @@ pub struct WebhookView {
 }
 
 pub struct HookStatusView {
-    pub url: String,
+    /// `None` without a public address: the panel says to set `AXL_PUBLIC_URL`.
+    pub url: Option<String>,
     pub fingerprint: String,
     pub since: String,
 }

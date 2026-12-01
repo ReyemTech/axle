@@ -350,27 +350,43 @@ impl Store for PostgresStore {
     async fn claim_signal(
         &self,
         s: &DeliverySignal,
+        token: uuid::Uuid,
         lease_until: OffsetDateTime,
         now: OffsetDateTime,
     ) -> StoreResult<super::SignalClaim> {
-        PostgresStore::claim_signal(self, s, lease_until, now).await
+        PostgresStore::claim_signal(self, s, token, lease_until, now).await
     }
 
     async fn tasks_moved_by(&self, signal: uuid::Uuid) -> StoreResult<Vec<TaskId>> {
         PostgresStore::tasks_moved_by(self, signal).await
     }
 
-    async fn abandon_signal(&self, id: uuid::Uuid, now: OffsetDateTime) -> StoreResult<()> {
-        PostgresStore::abandon_signal(self, id, now).await
+    async fn append_signal_note(
+        &self,
+        event: &TaskEvent,
+        signal: uuid::Uuid,
+        token: uuid::Uuid,
+    ) -> StoreResult<bool> {
+        PostgresStore::append_signal_note(self, event, signal, token).await
+    }
+
+    async fn abandon_signal(
+        &self,
+        id: uuid::Uuid,
+        token: uuid::Uuid,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        PostgresStore::abandon_signal(self, id, token, now).await
     }
 
     async fn settle_signal(
         &self,
-        id: Uuid,
+        id: uuid::Uuid,
+        token: uuid::Uuid,
         outcome: crate::domain::SignalOutcome,
         matched: u32,
-    ) -> StoreResult<()> {
-        PostgresStore::settle_signal(self, id, outcome, matched).await
+    ) -> StoreResult<bool> {
+        PostgresStore::settle_signal(self, id, token, outcome, matched).await
     }
 
     async fn signal_seen(&self, project: ProjectId, delivery_id: &str) -> StoreResult<bool> {
