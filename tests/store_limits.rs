@@ -454,3 +454,49 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(
+    concurrent_identities_keep_the_newest_reading,
+    |store: Arc<dyn Store>| async move {
+        // A newer `default` (rollout) reading and an older named (app-server) one for the same
+        // login race each other: whatever order they commit in, the newest number survives.
+        for i in 0..25 {
+            let host = format!("host-{i}");
+            let rollout = session(&store, &host, "codex").await;
+            let app = session(&store, &host, "codex").await;
+            let named = "3f9a3f9a3f9a3f9a";
+            // The named account is already known on this host.
+            store
+                .record_account_limits(&report(
+                    &app,
+                    named,
+                    T0 - Duration::minutes(5),
+                    vec![window(300, 1.0)],
+                ))
+                .await
+                .unwrap();
+            let newer = report(
+                &rollout,
+                "default",
+                T0 + Duration::minutes(2),
+                vec![window(300, 90.0)],
+            );
+            let older = report(
+                &app,
+                named,
+                T0 + Duration::minutes(1),
+                vec![window(300, 10.0)],
+            );
+            let (s1, s2) = (store.clone(), store.clone());
+            let (a, b) = tokio::join!(
+                tokio::spawn(async move { s1.record_account_limits(&newer).await }),
+                tokio::spawn(async move { s2.record_account_limits(&older).await }),
+            );
+            a.unwrap().unwrap();
+            b.unwrap().unwrap();
+            let rows = store.account_limits(Some(&host)).await.unwrap();
+            assert_eq!(rows.len(), 1, "{host}: {rows:?}");
+            assert_eq!(rows[0].window.used_percent, 90.0, "{host}: {rows:?}");
+        }
+    }
+);

@@ -34,6 +34,10 @@ fn limit_from(row: &PgRow) -> StoreResult<AccountLimit> {
 impl PostgresStore {
     pub(super) async fn record_account_limits(&self, r: &LimitReport) -> StoreResult<u32> {
         let mut tx = begin(&self.db).await?;
+        // One host and harness at a time: reconciling identities reads, merges and deletes
+        // that machine's rows, and a concurrent report must not commit in between (SQLite's
+        // single writer already serialises them).
+        account_lock(&mut tx, &r.key.host, &r.key.harness).await?;
         let account = reconcile_account(&mut tx, r).await?;
         let mut written = 0;
         for w in &r.windows {
@@ -221,3 +225,21 @@ async fn reconcile_account(tx: &mut sqlx::PgConnection, r: &LimitReport) -> Stor
     .await?;
     Ok(r.key.account_ref.clone())
 }
+
+/// Serialises `account_limits` writes for one `(host, harness)` in the scope. Taken after
+/// MERGE_LOCK (`begin`); its holder takes no other advisory lock.
+async fn account_lock(tx: &mut sqlx::PgConnection, host: &str, harness: &str) -> StoreResult<()> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock($1,
+             hashtext(current_setting('axl.scope_id') || ':' || $2 || ':' || $3))",
+    )
+    .bind(LIMITS_LOCK)
+    .bind(host)
+    .bind(harness)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+/// The advisory lock class of [`account_lock`] ("axll").
+const LIMITS_LOCK: i32 = 0x6178_6c6c;
