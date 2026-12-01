@@ -2466,3 +2466,332 @@ fn codex_simultaneous_session_starts_never_cross_bind() {
     );
     assert!(read_wake(&session_wake_path(&home.0, pid, b)).is_none());
 }
+
+// ---- The Codex bind probe, against a stub daemon: a WebSocket JSON-RPC server on a Unix
+// socket, reached through a fake `codex` whose `app-server proxy` relays its stdio to it
+// (as the real one relays to the daemon's control socket). The stub stands in for Codex's
+// routing: a `mcpServer/tool/call` for a thread is delivered to that thread's bridge only,
+// which records the thread as its own.
+
+/// Relays stdin to the socket and the socket to stdout, like `codex app-server proxy`.
+const PROBE_RELAY: &str = r#"
+import os, socket, sys, threading
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sys.argv[1])
+def up():
+    while True:
+        b = os.read(0, 65536)
+        if not b:
+            try: s.shutdown(socket.SHUT_WR)
+            except OSError: pass
+            return
+        s.sendall(b)
+threading.Thread(target=up, daemon=True).start()
+while True:
+    b = s.recv(65536)
+    if not b:
+        break
+    os.write(1, b)
+"#;
+
+/// How the stub daemon answers `mcpServer/tool/call`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ProbeMode {
+    /// Deliver it to the thread's bridge (record its meta) and answer.
+    Route,
+    /// An older Codex: the method is unknown.
+    Unknown,
+    /// Never answer.
+    Silent,
+}
+
+/// A short directory under /tmp (Unix socket paths are limited to about 104 bytes) with
+/// the fake `codex` in `bin/`.
+struct ProbeScratch(PathBuf);
+
+impl ProbeScratch {
+    fn new() -> Self {
+        let id = uuid::Uuid::now_v7().simple().to_string();
+        let dir = PathBuf::from("/tmp").join(format!("axlp-{}", &id[id.len() - 10..]));
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join("relay.py"), PROBE_RELAY).unwrap();
+        let python = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|d| d.join("python3"))
+            .find(|p| p.is_file())
+            .expect("python3 on PATH");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1 $2\" = \"app-server proxy\" ]; then exec '{py}' -I '{relay}' '{sock}'; fi\nexit 2\n",
+            py = python.display(),
+            relay = dir.join("relay.py").display(),
+            sock = dir.join("d.sock").display(),
+        );
+        let bin = dir.join("bin").join("codex");
+        std::fs::write(&bin, script).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Self(dir)
+    }
+
+    fn path_env(&self) -> String {
+        self.0.join("bin").display().to_string()
+    }
+}
+
+impl Drop for ProbeScratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The stub daemon. `routes` maps a thread to the session whose bridge serves it; every
+/// `mcpServer/tool/call` params it got are kept in `calls`.
+struct StubDaemon {
+    mode: Arc<std::sync::Mutex<ProbeMode>>,
+    calls: Arc<std::sync::Mutex<Vec<Value>>>,
+}
+
+impl StubDaemon {
+    fn start(
+        scratch: &ProbeScratch,
+        home: &Path,
+        pid: u32,
+        routes: Vec<(&'static str, SessionId)>,
+        mode: ProbeMode,
+    ) -> Self {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = tokio::net::UnixListener::bind(scratch.0.join("d.sock")).unwrap();
+        let mode = Arc::new(std::sync::Mutex::new(mode));
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (m, c, home) = (mode.clone(), calls.clone(), home.to_path_buf());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (m, c, home, routes) = (m.clone(), c.clone(), home.clone(), routes.clone());
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        let v: Value = serde_json::from_str(&text).unwrap();
+                        let Some(id) = v.get("id").cloned() else {
+                            continue;
+                        };
+                        let answer = match v["method"].as_str().unwrap_or_default() {
+                            "initialize" => json!({"id": id, "result": {"userAgent": "stub"}}),
+                            "mcpServer/tool/call" => {
+                                c.lock().unwrap().push(v["params"].clone());
+                                let mode = *m.lock().unwrap();
+                                match mode {
+                                    ProbeMode::Silent => continue,
+                                    ProbeMode::Unknown => json!({"id": id, "error": {
+                                        "code": -32600,
+                                        "message": "Invalid request: unknown variant `mcpServer/tool/call`"
+                                    }}),
+                                    ProbeMode::Route => {
+                                        let thread = v["params"]["threadId"].as_str().unwrap();
+                                        let meta = v["params"]["_meta"].as_object().unwrap();
+                                        if let Some((_, s)) =
+                                            routes.iter().find(|(t, _)| *t == thread)
+                                        {
+                                            let named =
+                                                axle::bridge::codex_binding::meta_thread(meta)
+                                                    .unwrap();
+                                            axle::bridge::codex_binding::record_meta(
+                                                &home, pid, *s, &named,
+                                            );
+                                        }
+                                        json!({"id": id, "result": {"content": [
+                                            {"type": "text", "text": "axle: thread noted"}
+                                        ]}})
+                                    }
+                                }
+                            }
+                            _ => json!({"id": id, "error": {"code": -32601, "message": "nope"}}),
+                        };
+                        if ws.send(Message::text(answer.to_string())).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        Self { mode, calls }
+    }
+}
+
+/// A live process standing in for a bridge (its mark must name a live pid).
+fn live_bridge(home: &Path, pid: u32, session: SessionId) -> std::process::Child {
+    let child = Command::new("sleep").arg("60").spawn().unwrap();
+    let mark = json!({"session_id": session, "bridge_pid": child.id()});
+    std::fs::write(
+        axle::bridge::codex_binding::bridge_path(home, pid, session),
+        mark.to_string(),
+    )
+    .unwrap();
+    child
+}
+
+/// Runs a Codex hook off the async runtime (the stub daemon runs on it).
+async fn hook_codex_async(home: &Path, event: &'static str, stdin: String, path: String) -> Out {
+    let home = home.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        hook_envs(
+            &home,
+            &[event, "--harness", "codex"],
+            &stdin,
+            None,
+            &[("PATH", path.as_str())],
+        )
+    })
+    .await
+    .unwrap()
+}
+
+const WHOAMI_FIRST: &str = "Call the axle `whoami` tool once now";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_session_start_probe_binds_under_shared_daemon() {
+    use axle::bridge::session_file::{read_wake, session_wake_path};
+    let home = TempDir::new();
+    let scratch = ProbeScratch::new();
+    let pid = std::process::id();
+    let (a, b) = (SessionId::new(), SessionId::new());
+    std::fs::create_dir_all(home.0.join(".axl").join("sessions")).unwrap();
+    let mut bridges = [live_bridge(&home.0, pid, a), live_bridge(&home.0, pid, b)];
+    write_session_for(&home.0, a, "http://127.0.0.1:9", "p", "codex");
+    let stub = StubDaemon::start(
+        &scratch,
+        &home.0,
+        pid,
+        vec![("thread-a", a), ("thread-b", b)],
+        ProbeMode::Route,
+    );
+    let start = |t: &str| json!({"session_id": t, "source": "startup"}).to_string();
+
+    let o = hook_codex_async(
+        &home.0,
+        "session-start",
+        start("thread-b"),
+        scratch.path_env(),
+    )
+    .await;
+    assert_eq!(o.code, 0);
+    assert!(!o.stdout.contains(WHOAMI_FIRST), "{}", o.stdout);
+    let wake = read_wake(&session_wake_path(&home.0, pid, b)).expect("bound to b");
+    assert_eq!(wake.codex().unwrap().0, "thread-b");
+    assert!(read_wake(&session_wake_path(&home.0, pid, a)).is_none());
+    let calls = stub.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["server"], "axle");
+    assert_eq!(calls[0]["threadId"], "thread-b");
+    assert_eq!(calls[0]["tool"], "whoami");
+    assert_eq!(
+        calls[0]["_meta"],
+        json!({"threadId": "thread-b", "axl/bind": true})
+    );
+
+    // A thread whose MCP server was not up yet at SessionStart: unbound and ambiguous, so
+    // the model is asked to call whoami first; the Stop hook retries and binds it.
+    *stub.mode.lock().unwrap() = ProbeMode::Silent;
+    let o = hook_codex_async(
+        &home.0,
+        "session-start",
+        start("thread-a"),
+        scratch.path_env(),
+    )
+    .await;
+    assert_eq!(o.code, 0);
+    assert!(o.stdout.contains(WHOAMI_FIRST), "{}", o.stdout);
+    assert!(read_wake(&session_wake_path(&home.0, pid, a)).is_none());
+    *stub.mode.lock().unwrap() = ProbeMode::Route;
+    let o = hook_codex_async(&home.0, "stop", start("thread-a"), scratch.path_env()).await;
+    assert_eq!(o.code, 0);
+    let wake = read_wake(&session_wake_path(&home.0, pid, a)).expect("bound to a at Stop");
+    assert_eq!(wake.codex().unwrap().0, "thread-a");
+    // b's binding is untouched.
+    let wake = read_wake(&session_wake_path(&home.0, pid, b)).unwrap();
+    assert_eq!(wake.codex().unwrap().0, "thread-b");
+
+    // A bound thread is not probed again at Stop.
+    let before = stub.calls.lock().unwrap().len();
+    hook_codex_async(&home.0, "stop", start("thread-a"), scratch.path_env()).await;
+    assert_eq!(stub.calls.lock().unwrap().len(), before);
+    for c in &mut bridges {
+        let _ = (c.kill(), c.wait());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_probe_failure_stays_ambiguous() {
+    use axle::bridge::session_file::{read_wake, session_wake_path};
+    let home = TempDir::new();
+    let pid = std::process::id();
+    let (a, b) = (SessionId::new(), SessionId::new());
+    std::fs::create_dir_all(home.0.join(".axl").join("sessions")).unwrap();
+    let mut bridges = [live_bridge(&home.0, pid, a), live_bridge(&home.0, pid, b)];
+    write_session_for(&home.0, a, "http://127.0.0.1:9", "p", "codex");
+    let start = json!({"session_id": "thread-a", "source": "startup"}).to_string();
+    for mode in [ProbeMode::Unknown, ProbeMode::Silent] {
+        let scratch = ProbeScratch::new();
+        let stub = StubDaemon::start(&scratch, &home.0, pid, vec![("thread-a", a)], mode);
+        let began = std::time::Instant::now();
+        let o = hook_codex_async(&home.0, "session-start", start.clone(), scratch.path_env()).await;
+        let took = began.elapsed();
+        assert_eq!(o.code, 0, "{mode:?}");
+        assert!(
+            took < std::time::Duration::from_secs(4),
+            "{mode:?} took {took:?}"
+        );
+        assert_eq!(stub.calls.lock().unwrap().len(), 1, "{mode:?}");
+        // Nothing is bound, the rules are still printed, with the whoami-first line.
+        assert!(
+            read_wake(&session_wake_path(&home.0, pid, a)).is_none(),
+            "{mode:?}"
+        );
+        assert!(
+            read_wake(&session_wake_path(&home.0, pid, b)).is_none(),
+            "{mode:?}"
+        );
+        let out: Value = serde_json::from_str(&o.stdout).unwrap();
+        let ctx = out["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(ctx.ends_with(&format!(
+            "{WHOAMI_FIRST}, before other work, so Axle can tell which Codex session this is and wake it when mail arrives."
+        )), "{ctx}");
+    }
+    // No `codex` at all: the same, quietly.
+    let o = hook_codex_async(
+        &home.0,
+        "session-start",
+        start.clone(),
+        "/nonexistent".into(),
+    )
+    .await;
+    assert_eq!(o.code, 0);
+    assert!(o.stdout.contains(WHOAMI_FIRST));
+    for c in &mut bridges {
+        let _ = (c.kill(), c.wait());
+    }
+}
+
+#[test]
+fn codex_single_bridge_needs_no_probe_or_hint() {
+    let home = TempDir::new();
+    let pid = std::process::id();
+    let a = SessionId::new();
+    std::fs::create_dir_all(home.0.join(".axl").join("sessions")).unwrap();
+    let mut bridge = live_bridge(&home.0, pid, a);
+    write_session_for(&home.0, a, "http://127.0.0.1:9", "p", "codex");
+    let start = json!({"session_id": "thread-a", "source": "startup"}).to_string();
+    let o = hook_envs(
+        &home.0,
+        &["session-start", "--harness", "codex"],
+        &start,
+        None,
+        &[("PATH", "/nonexistent")],
+    );
+    assert_eq!(o.code, 0);
+    assert!(!o.stdout.contains(WHOAMI_FIRST));
+    let _ = (bridge.kill(), bridge.wait());
+}

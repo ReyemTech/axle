@@ -144,6 +144,15 @@ bridge logs the reason once to its stderr.
 the same daemon process, so a hook cannot tell which bridge is its own. A thread is bound to
 a session only on evidence that names exactly one live bridge:
 
+0. the bind probe: at `SessionStart`, when several bridges are live under the managed
+   daemon, the hook asks the daemon through `codex app-server proxy` to call `whoami` on
+   its own thread's MCP connection (`mcpServer/tool/call` with `threadId`, and `_meta`
+   `{"threadId": <thread>, "axl/bind": true}`). Codex delivers it to that thread's bridge
+   only, which records the thread as its own and answers locally. The probe has 2 seconds;
+   an older Codex without `mcpServer/tool/call`, a timeout or no daemon leaves the thread
+   unbound. While it is unbound, each `Stop` hook tries again (a thread's MCP server may
+   still be starting at `SessionStart`), and `SessionStart` adds one line asking the model
+   to call `whoami` first, which can bind it by (1.) or (3.);
 1. a tool call whose `_meta` names the thread (the keys Axle reads, `threadId`, `thread_id`
    or `thread_id` inside `x-codex-turn-metadata`, are inferred, not documented);
 2. at `SessionStart`, exactly one live Codex bridge under the hook's process (a plain TUI,
