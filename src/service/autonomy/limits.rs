@@ -100,7 +100,7 @@ pub fn account_label(limits: &[AccountLimit]) -> Option<String> {
 
 /// The rows of the account's newest snapshot: windows a later snapshot no longer names
 /// (Claude drops a window once it resets) are not read.
-fn newest(limits: &[AccountLimit]) -> Vec<&AccountLimit> {
+pub fn newest(limits: &[AccountLimit]) -> Vec<&AccountLimit> {
     let Some(at) = limits.iter().map(|l| l.observed_at).max() else {
         return Vec::new();
     };
@@ -185,6 +185,37 @@ pub fn account_line(
         windows.join(" · "),
         if holding { "holding" } else { "ok" }
     )
+}
+
+/// The chip form of an account's gated windows: "Claude 5h 62% · week 81%" (harness, then
+/// the five-hour and weekly windows of the newest snapshot, rounded down). With `at_least`,
+/// only the windows at or above it ("Claude week 81%"); `None` when no window is left.
+pub fn short_line(limits: &[AccountLimit], at_least: Option<u32>) -> Option<String> {
+    let first = limits.first()?;
+    let mut snapshot: Vec<_> = newest(limits)
+        .into_iter()
+        .filter(|l| classify(l.window.minutes).gated())
+        .filter(|l| at_least.is_none_or(|p| l.window.used_percent >= f64::from(p)))
+        .collect();
+    snapshot.sort_by_key(|l| l.window.minutes);
+    if snapshot.is_empty() {
+        return None;
+    }
+    let windows: Vec<String> = snapshot
+        .iter()
+        .map(|l| {
+            format!(
+                "{} {}%",
+                classify(l.window.minutes).label(),
+                l.window.used_percent.floor() as i64
+            )
+        })
+        .collect();
+    Some(format!(
+        "{} {}",
+        harness_name(&first.key.harness),
+        windows.join(" · ")
+    ))
 }
 
 /// "Tue 09:00" in `offset`.

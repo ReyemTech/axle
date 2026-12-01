@@ -16,6 +16,7 @@
 
 pub mod limits;
 pub mod rules;
+pub mod summary;
 pub mod text;
 
 use crate::http::Shutdown;
@@ -93,6 +94,8 @@ pub struct ProjectStatus {
     pub accounts: Vec<AccountStatus>,
     /// Each live session of the project and its spend gate.
     pub sessions: Vec<SessionGate>,
+    /// `work.autonomy_limit_percent`: the share of a window that holds.
+    pub limit_percent: u32,
 }
 
 /// One harness account and its subscription gate, for the project's limit.
@@ -107,6 +110,8 @@ pub struct AccountStatus {
     pub verdict: GateVerdict,
     /// The project's live sessions on it.
     pub sessions: Vec<SessionId>,
+    /// Its stored readings (every window, newest snapshot and older).
+    pub limits: Vec<AccountLimit>,
 }
 
 /// Whether one live session may take an autonomous turn, by its billing.
@@ -763,6 +768,114 @@ impl AutonomyService {
         Ok(out)
     }
 
+    /// The nudge reached by each task autonomy is resuming, in `project` or every project:
+    /// task → (nudge, of). Projects whose mode does not resume have none.
+    pub async fn nudge_counts(
+        &self,
+        project: Option<ProjectId>,
+    ) -> StoreResult<HashMap<crate::domain::TaskId, (u32, u32)>> {
+        let all = settings::all_effective(&*self.store).await?;
+        let projects = match project {
+            Some(p) => vec![p],
+            None => self
+                .store
+                .list_projects()
+                .await?
+                .into_iter()
+                .map(|p| p.id)
+                .collect(),
+        };
+        let mut out = HashMap::new();
+        for p in projects {
+            let a = all.get(Some(p)).autonomy();
+            if !Mode::parse(a.mode).resumes() {
+                continue;
+            }
+            for n in self.nudging(p, a.idle_minutes, a.max_nudges).await? {
+                out.insert(n.task.id, (n.nudge, n.of));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The newest autonomous wakes sent for `project`'s tasks, newest first, at most `limit`.
+    pub async fn recent_wakes(
+        &self,
+        project: ProjectId,
+        limit: u32,
+    ) -> StoreResult<Vec<(crate::domain::WakeAttempt, Task)>> {
+        let q = AttemptQuery {
+            kind: WakeKind::Wake,
+            outcome: WakeOutcome::Sent,
+            session: None,
+            task: None,
+            from_agent: None,
+            triggers: Some(vec![
+                WakeTrigger::AutonomyResume,
+                WakeTrigger::AutonomyPickup,
+                WakeTrigger::AutonomyChain,
+            ]),
+            since: OffsetDateTime::UNIX_EPOCH,
+            per_prompt: false,
+        };
+        let mut out = Vec::new();
+        // Other projects' wakes share the log: read a wider page and keep this project's.
+        for a in self.store.wake_attempts(&q, limit.saturating_mul(20)).await? {
+            let Some(id) = a.task_id else { continue };
+            let Some(task) = self.store.get_task(id).await? else {
+                continue;
+            };
+            if task.project_id != project {
+                continue;
+            }
+            out.push((a, task));
+            if out.len() >= limit as usize {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// The kill switch: sets `work.autonomy` to `off` for `project`, then clears every
+    /// unexpired wake reservation an autonomous wake left on the project's tasks (logged
+    /// `expired`). Returns how many it cleared. A turn already started is not interrupted.
+    pub async fn turn_off(&self, project: ProjectId) -> Result<u32, settings::SettingsError> {
+        let now = self.clock.now();
+        settings::set(
+            &*self.store,
+            now,
+            crate::settings::SettingScope::Project(project),
+            "work.autonomy",
+            &serde_json::json!("off"),
+        )
+        .await?;
+        let Some(wake) = &self.wake else {
+            return Ok(0);
+        };
+        let mut cleared = 0;
+        for (_, s) in self.store.list_sessions(None).await? {
+            let (Some(task), Some(until)) = (s.wake_task_id, s.wake_until) else {
+                continue;
+            };
+            if until <= now {
+                continue;
+            }
+            match self.store.get_task(task).await? {
+                Some(t) if t.project_id == project => {}
+                _ => continue,
+            }
+            let autonomous = self
+                .store
+                .last_wake_sent(s.id)
+                .await?
+                .is_some_and(|l| l.task_id == Some(task) && is_autonomy(l.trigger));
+            if autonomous && wake.expire_reservation(s.id, task).await? {
+                cleared += 1;
+            }
+        }
+        Ok(cleared)
+    }
+
     async fn status_with(
         &self,
         project: ProjectId,
@@ -820,6 +933,7 @@ impl AutonomyService {
             not_offered,
             accounts,
             sessions,
+            limit_percent: autonomy.limit_percent,
         })
     }
 
@@ -967,6 +1081,7 @@ impl AutonomyService {
                             line,
                             verdict: gate,
                             sessions: Vec::new(),
+                            limits: mine.clone(),
                         }
                     });
                     entry.sessions.push(session.id);
@@ -1120,6 +1235,14 @@ impl AutonomyService {
         }
         Ok(out)
     }
+}
+
+/// Whether `t` is one of autonomy's own wakes.
+pub fn is_autonomy(t: WakeTrigger) -> bool {
+    matches!(
+        t,
+        WakeTrigger::AutonomyResume | WakeTrigger::AutonomyPickup | WakeTrigger::AutonomyChain
+    )
 }
 
 /// The gates that hold every autonomous wake in a project with settings `eff`: off, then

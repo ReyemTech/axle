@@ -1387,6 +1387,25 @@ impl WakeService {
         .await
     }
 
+    /// Clears `session`'s wake reservation for `task` (the owner turned autonomy off) and logs
+    /// it `expired`; `false` when the session holds no such reservation.
+    pub async fn expire_reservation(&self, session: SessionId, task: TaskId) -> StoreResult<bool> {
+        let _routing = self.routing.lock().await;
+        if !self.store.clear_session_reservation(session, Some(task)).await? {
+            return Ok(false);
+        }
+        let now = self.clock.now();
+        self.follow_up(
+            session,
+            Some(task),
+            WakeOutcome::Expired,
+            Some("autonomy turned off".into()),
+            now,
+        )
+        .await?;
+        Ok(true)
+    }
+
     /// After `by` claimed `task`: clears every reservation for it, recording `claimed` for
     /// `by` and `expired` for any other session.
     pub async fn on_claimed(&self, task: TaskId, by: SessionId) -> StoreResult<()> {

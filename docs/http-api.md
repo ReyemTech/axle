@@ -33,6 +33,7 @@ treat `/v1` as internal: it may change between releases.
 | `GET /v1/whoami` | bearer token | The token's label and the server version |
 | `GET /v1/scopes` | bearer token | The scopes the token is granted |
 | `GET /v1/settings` | bearer token | The effective settings, for the owner or one project (read-only) |
+| `GET /v1/autonomy` | bearer token | What autonomy does per project and why not: mode, holds, limits, budget (read-only) |
 | `POST /v1/token/revoke` | bearer token | Revoke the calling token |
 | `/ui/…` | UI sign-in | The [web UI](web-ui.md) (HTML, not an API) |
 
@@ -215,6 +216,41 @@ without it: the same object the [`settings_get`](mcp-tools.md#settings_get) tool
 `{"project": {"key","display_name"} | null, "settings": {<key>: {"value","source","enforced"}}}`.
 An unknown project is 404. Settings are read-only here; only the web UI writes them, with a
 CSRF token.
+
+### `GET /v1/autonomy`
+
+What [autonomy](concepts.md#autonomy) does in every project, or in `?project=<key>` alone
+(an unknown key is 404), evaluated now and read-only:
+
+```json
+{"projects": [{
+  "project": {"key": "github.com/acme/web", "display_name": "acme/web"},
+  "mode": "pickup",
+  "state": "held",
+  "holds": ["Claude (mbp) 5h: 62% · week: 81% (resets Tue 09:00) — holding"],
+  "accounts": [{"label": "Claude (mbp)", "host": "mbp", "harness": "claude-code",
+                "plan": null, "line": "Claude (mbp) 5h: 62% · week: 81% (resets Tue 09:00) — holding",
+                "holding": true,
+                "windows": [{"kind": "5h", "used_percent": 62.0, "resets_at": "…",
+                             "observed_at": "…", "usable": true}, …]}],
+  "api_budget": {"spent_micros": 4100000, "limit_micros": 20000000, "unpriced": 0},
+  "api_budget_all": null,
+  "nudging": [{"task": "…", "short_id": "axl-1a2b3c4d", "nudge": 2, "of": 3, "next_at": "…"}],
+  "not_offered": [{"task": "…", "short_id": "axl-…", "why": "Routed 3 times today and given back each time; …"}]
+}]}
+```
+
+- `mode` is the `work.autonomy` value; `state` is `off`, `running`, or `held` (a project
+  gate holds, or every live session's spend gate holds).
+- `holds` are the sentences the Projects page shows: the project's gates (wake-ups paused,
+  quiet hours) and each distinct spend-gate hold of its live sessions.
+- `accounts` has one entry per harness account the project's live sessions use, with the
+  windows of its newest reading. A window is `usable` when it was observed at most 15 minutes
+  ago and its reset time has not passed; only usable readings let a subscription session be
+  woken.
+- `api_budget` is today's API-billed spend against `work.autonomy_daily_budget`, in
+  micro-dollars; `api_budget_all` is the owner-wide one when
+  `work.autonomy_daily_budget_all` is set.
 
 ### `GET /install.sh`
 

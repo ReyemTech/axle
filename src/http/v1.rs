@@ -55,6 +55,7 @@ pub fn routes() -> Router<AppState> {
         .route("/whoami", get(whoami))
         .route("/scopes", get(super::scope::list))
         .route("/settings", get(settings_get))
+        .route("/autonomy", get(autonomy_get))
         .route("/token/revoke", post(revoke_self))
         .route("/reservations/check", post(reservations_check))
         .route("/delivery/report", post(super::delivery::report))
@@ -259,6 +260,102 @@ async fn settings_get(
         }),
         "settings": effective.to_json(),
     })))
+}
+
+/// What autonomy does and why not, per project (`?project=<key>` for one): the mode, its
+/// state, holds in words, account limit readings, the API budget, the tasks it is nudging
+/// and those it stopped offering. Read-only.
+async fn autonomy_get(
+    State(state): State<AppState>,
+    Query(q): Query<SettingsQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let projects = match q.project.as_deref().map(str::trim) {
+        Some(key) if !key.is_empty() => vec![
+            state
+                .store
+                .get_project_by_key(key)
+                .await
+                .map_err(ApiError::internal)?
+                .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown project"))?,
+        ],
+        _ => state.store.list_projects().await.map_err(ApiError::internal)?,
+    };
+    let now = state.clock.now();
+    let mut out = Vec::with_capacity(projects.len());
+    for p in projects {
+        let s = state
+            .autonomy
+            .status(p.id)
+            .await
+            .map_err(ApiError::internal)?;
+        out.push(autonomy_json(&p, &s, now));
+    }
+    Ok(Json(serde_json::json!({ "projects": out })))
+}
+
+fn autonomy_json(
+    p: &crate::domain::Project,
+    s: &crate::service::autonomy::ProjectStatus,
+    now: time::OffsetDateTime,
+) -> serde_json::Value {
+    use crate::service::autonomy::limits;
+    use serde_json::json;
+    use time::format_description::well_known::Rfc3339;
+    let ts = |t: time::OffsetDateTime| t.format(&Rfc3339).ok();
+    let budget = |b: &crate::service::autonomy::ApiBudget| {
+        json!({
+            "spent_micros": b.spent_micros,
+            "limit_micros": b.limit_micros,
+            "unpriced": b.unpriced,
+        })
+    };
+    let accounts: Vec<_> = s
+        .accounts
+        .iter()
+        .map(|a| {
+            let mut rows = limits::newest(&a.limits);
+            rows.sort_by_key(|l| l.window.minutes);
+            json!({
+                "label": a.label,
+                "host": a.key.host,
+                "harness": a.key.harness,
+                "plan": rows.iter().find_map(|l| l.plan.clone()),
+                "line": a.line,
+                "holding": a.verdict.holds(),
+                "windows": rows.iter().map(|l| json!({
+                    "kind": limits::classify(l.window.minutes).label(),
+                    "used_percent": l.window.used_percent,
+                    "resets_at": l.window.resets_at.and_then(ts),
+                    "observed_at": ts(l.observed_at),
+                    "usable": limits::usable(l, now),
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    json!({
+        "project": ProjectView {
+            key: p.key.clone(),
+            display_name: p.display_name.clone(),
+        },
+        "mode": s.mode.as_str(),
+        "state": s.state().as_str(),
+        "holds": s.hold_sentences(),
+        "accounts": accounts,
+        "api_budget": budget(&s.api_budget),
+        "api_budget_all": s.api_budget_all.as_ref().map(budget),
+        "nudging": s.nudging.iter().map(|n| json!({
+            "task": n.task.id,
+            "short_id": crate::domain::short_id(n.task.id),
+            "nudge": n.nudge,
+            "of": n.of,
+            "next_at": n.next_at.and_then(ts),
+        })).collect::<Vec<_>>(),
+        "not_offered": s.not_offered.iter().map(|(t, why)| json!({
+            "task": t.id,
+            "short_id": crate::domain::short_id(t.id),
+            "why": why,
+        })).collect::<Vec<_>>(),
+    })
 }
 
 /// Revokes the calling token (`axl logout --revoke`); no other token is touched.

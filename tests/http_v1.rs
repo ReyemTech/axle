@@ -2385,3 +2385,118 @@ async fn handoff_reset_report() {
     let (status, _) = app.post(&token, "/v1/handoff/reset", body("failed")).await;
     assert_eq!(status, StatusCode::CONFLICT);
 }
+
+// ---------------------------------------------------------------- GET /v1/autonomy
+
+async fn get_json(app: &App, path: &str, token: Option<&str>) -> (StatusCode, Value) {
+    let mut req = Request::get(path);
+    if let Some(t) = token {
+        req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    let res = app.call(req.body(Body::empty()).unwrap()).await;
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+async fn set_autonomy(app: &App, key: &str, mode: &str) {
+    use axle::settings::SettingScope;
+    let project = app.project_id(key).await;
+    axle::service::settings::set(
+        &*app.state.store,
+        axle::clock::Clock::now(&*app.clock),
+        SettingScope::Project(project),
+        "work.autonomy",
+        &json!(mode),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn autonomy_status_shape() {
+    let app = app().await;
+    let token = app.token().await;
+    app.register(&token, "github.com/acme/a").await;
+    let (status, body) = get_json(&app, "/v1/autonomy", Some(&token)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let p = &body["projects"][0];
+    assert_eq!(p["project"]["key"], "github.com/acme/a");
+    assert_eq!(p["project"]["display_name"], "acme/a");
+    assert_eq!(p["mode"], "off");
+    assert_eq!(p["state"], "off");
+    assert_eq!(p["holds"], json!([]));
+    assert_eq!(p["accounts"], json!([]));
+    assert_eq!(p["api_budget"]["spent_micros"], 0.0);
+    assert!(p["api_budget"]["limit_micros"].as_f64().unwrap() > 0.0);
+    assert_eq!(p["api_budget"]["unpriced"], 0);
+    assert_eq!(p["api_budget_all"], Value::Null);
+    assert_eq!(p["nudging"], json!([]));
+    assert_eq!(p["not_offered"], json!([]));
+}
+
+#[tokio::test]
+async fn autonomy_status_accounts() {
+    let app = app().await;
+    let token = app.token().await;
+    let session = app.register_as(&token, "github.com/acme/a", "codex").await;
+    let (status, _) = app.post(&token, "/v1/limits", limits_body(session)).await;
+    assert_eq!(status, StatusCode::OK);
+    set_autonomy(&app, "github.com/acme/a", "pickup").await;
+    let (status, body) = get_json(&app, "/v1/autonomy", Some(&token)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let p = &body["projects"][0];
+    assert_eq!(p["mode"], "pickup");
+    assert_eq!(p["state"], "running", "{body}");
+    let a = &p["accounts"][0];
+    assert_eq!(a["label"], "Codex (mac, prolite)");
+    assert_eq!(a["host"], "mac");
+    assert_eq!(a["harness"], "codex");
+    assert_eq!(a["plan"], "prolite");
+    assert_eq!(a["holding"], false);
+    assert_eq!(a["line"], "Codex (mac, prolite) 5h: 12% · week: 34% — ok");
+    let windows = a["windows"].as_array().unwrap();
+    assert_eq!(windows.len(), 2);
+    assert_eq!(windows[0]["kind"], "5h");
+    assert_eq!(windows[0]["used_percent"], 12.5);
+    assert_eq!(windows[0]["resets_at"], Value::Null);
+    assert_eq!(windows[0]["usable"], true);
+    assert_eq!(windows[1]["kind"], "week");
+    assert_eq!(windows[1]["resets_at"], "2026-11-30T09:00:00Z");
+    assert_eq!(windows[1]["observed_at"], "2026-11-27T08:59:00Z");
+    // Twenty minutes on, the reading is stale: not usable, and the project holds.
+    app.clock.advance(time::Duration::minutes(20));
+    app.register_as(&token, "github.com/acme/a", "codex").await;
+    let (_, body) = get_json(&app, "/v1/autonomy", Some(&token)).await;
+    let p = &body["projects"][0];
+    assert_eq!(p["accounts"][0]["windows"][0]["usable"], false, "{body}");
+}
+
+#[tokio::test]
+async fn autonomy_status_project_filter() {
+    let app = app().await;
+    let token = app.token().await;
+    app.register(&token, "github.com/acme/a").await;
+    app.register(&token, "github.com/acme/b").await;
+    let (_, body) = get_json(&app, "/v1/autonomy", Some(&token)).await;
+    assert_eq!(body["projects"].as_array().unwrap().len(), 2);
+    let (status, body) =
+        get_json(&app, "/v1/autonomy?project=github.com/acme/b", Some(&token)).await;
+    assert_eq!(status, StatusCode::OK);
+    let projects = body["projects"].as_array().unwrap();
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0]["project"]["key"], "github.com/acme/b");
+    let (status, _) =
+        get_json(&app, "/v1/autonomy?project=github.com/acme/nope", Some(&token)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn autonomy_status_requires_token() {
+    let app = app().await;
+    let (status, _) = get_json(&app, "/v1/autonomy", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
