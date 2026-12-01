@@ -299,6 +299,11 @@ impl AutonomyService {
         }
         let (mut nudged, mut blocked) = (0, 0);
         for task in candidates {
+            // A task shared with this project is its home project's: only that project's
+            // autonomy setting, limits and thresholds apply to it.
+            if task.project_id != project.id {
+                continue;
+            }
             if task.status == TaskStatus::Planning
                 && !matches!(
                     task.plan_state,
@@ -421,6 +426,11 @@ impl AutonomyService {
                         // A planning task is not blocked: it just stops being nudged.
                         continue;
                     }
+                    // A subagent still working is delegated work, not an unanswered nudge:
+                    // never block a task (and drop its lease) under a running worker.
+                    if gate.target == GateVerdict::Hold(Hold::SubagentWorking) {
+                        continue;
+                    }
                     match tasks
                         .block_for_autonomy(task.id, owner, task.version, sent, since)
                         .await
@@ -521,13 +531,43 @@ impl AutonomyService {
             Some(p) => p.key,
             None => return Ok((Vec::new(), Vec::new())),
         };
-        let live: Vec<(Agent, Session)> = self
+        let mut live: Vec<(Agent, Session)> = self
             .store
             .list_sessions(Some(project))
             .await?
             .into_iter()
             .filter(|(_, s)| s.last_heartbeat_at >= now - self.presence_stale)
             .collect();
+        // The owners of the project's own held tasks are its targets too, wherever their
+        // agent lives (a task shared with another project is still this one's to resume).
+        for status in [TaskStatus::Claimed, TaskStatus::Planning] {
+            for task in self
+                .store
+                .list_tasks(&TaskFilter {
+                    project: Some(project),
+                    status: Some(status),
+                    ..TaskFilter::default()
+                })
+                .await?
+            {
+                let Some(owner) = task.owner_session_id.filter(|_| task.project_id == project)
+                else {
+                    continue;
+                };
+                if live.iter().any(|(_, s)| s.id == owner) {
+                    continue;
+                }
+                let Some(session) = self.store.get_session(owner).await? else {
+                    continue;
+                };
+                if session.last_heartbeat_at < now - self.presence_stale {
+                    continue;
+                }
+                if let Some(agent) = self.store.get_agent(session.agent_id).await? {
+                    live.push((agent, session));
+                }
+            }
+        }
         let ids: Vec<SessionId> = live.iter().map(|(_, s)| s.id).collect();
         let billing: BTreeMap<SessionId, Billing> = self
             .store

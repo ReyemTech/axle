@@ -902,3 +902,177 @@ store_matrix!(
         assert!(marks.progress_at.is_none_or(|p| p <= nudged[0].at));
     }
 );
+
+// ---------------------------------------------------------------- review round 1 (#103)
+
+store_matrix!(shared_task_follows_its_home_project, |store: Arc<
+    dyn Store,
+>| async move {
+    // A task of project A (autonomy off) spans project B (autonomy on) and is held by a B
+    // session: B's pass must not nudge it.
+    let env = Env::new(store);
+    let a = env.session(PA).await;
+    let b = env.session("github.com/acme/b").await;
+    env.subscription(&b).await;
+    let task = env.create(&a, "A's work", false).await;
+    env.tasks
+        .add_projects(Caller::Human, task.id, &[b.agent.project_id.unwrap()])
+        .await
+        .unwrap();
+    assert!(matches!(
+        env.tasks.claim(&b, task.id).await.unwrap(),
+        ClaimOutcome::Claimed(_)
+    ));
+    env.store
+        .report_turn(
+            b.session.id,
+            Some(TurnState::Idle),
+            Some(WakeChannel::ClaudeSocket),
+            env.now() - Duration::minutes(16),
+        )
+        .await
+        .unwrap();
+    env.mode(&b, "resume").await;
+    assert_eq!(env.at(0, &b).await.nudged, 0);
+    assert_eq!(env.nudges(task.id).await, 0);
+    // A's own opt-in does it.
+    env.mode(&a, "resume").await;
+    assert_eq!(env.at(1, &b).await.nudged, 1);
+});
+
+store_matrix!(
+    autonomy_block_guard_reads_marks_in_the_transaction,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let s = env.session(PA).await;
+        let task = env.held(&s, false).await;
+        let since = env.now();
+        env.clock.advance(Duration::minutes(5));
+        // A human post lands after the pass read the task: the block misses.
+        env.human_post(task.id).await;
+        assert_eq!(
+            env.tasks
+                .block_for_autonomy(task.id, s.session.id, task.version, 3, since)
+                .await
+                .unwrap(),
+            None
+        );
+        // The store write itself carries the guard: called with a stale `since` it refuses
+        // whatever the service read.
+        let t = env.get(task.id).await;
+        let req_since = since;
+        assert!(
+            env.store
+                .block_for_autonomy(
+                    &axle::store::AutonomyBlock {
+                        task: t.id,
+                        owner: s.session.id,
+                        owner_agent: s.agent.id,
+                        version: t.version,
+                        since: req_since,
+                    },
+                    &probe_request(&t, s.session.id, env.now()),
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // With `since` after the post, it applies.
+        assert!(
+            env.store
+                .block_for_autonomy(
+                    &axle::store::AutonomyBlock {
+                        task: t.id,
+                        owner: s.session.id,
+                        owner_agent: s.agent.id,
+                        version: t.version,
+                        since: env.now(),
+                    },
+                    &probe_request(&t, s.session.id, env.now()),
+                )
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(env.get(task.id).await.status, TaskStatus::Blocked);
+    }
+);
+
+/// A plain `claimed → blocked` request for the store-level guard test.
+fn probe_request(
+    t: &Task,
+    owner: SessionId,
+    now: OffsetDateTime,
+) -> axle::store::TransitionRequest {
+    axle::store::TransitionRequest {
+        task: t.id,
+        from: vec![TaskStatus::Claimed],
+        to: Some(TaskStatus::Blocked),
+        owner: Some(owner),
+        lease: axle::store::LeaseUpdate::Clear,
+        clear_owner: false,
+        now,
+        token: None,
+        event: axle::domain::TaskEvent {
+            id: uuid::Uuid::now_v7(),
+            task_id: t.id,
+            at: now,
+            actor: Actor::Human,
+            kind: TaskEventKind::Blocked,
+            note: Some("probe".into()),
+            payload: None,
+        },
+        plan_from: None,
+        plan_to: None,
+        message: None,
+        latest_plan: None,
+        archive_plans: false,
+        block: Some(axle::store::BlockWrite {
+            reason: Some("probe".into()),
+            waiting_on: Some(WaitingOn::Human),
+            unblock: None,
+            record_previous: false,
+        }),
+        unblock: None,
+        version: Some(t.version),
+        sanctioned: None,
+    }
+}
+
+store_matrix!(
+    open_subagent_holds_the_stop,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let (s, task) = env.holding("resume").await;
+        env.at(0, &s).await;
+        env.turn(&s).await;
+        env.at(16, &s).await;
+        env.turn(&s).await;
+        env.at(46, &s).await;
+        env.turn(&s).await;
+        // After the last nudge the agent started a background subagent, still working.
+        env.store
+            .record_delegation(&axle::store::DelegationDispatch {
+                session: s.session.id,
+                agent: s.agent.id,
+                project: s.agent.project_id,
+                call_id: Some("call-9"),
+                description: "run the suite",
+                brief: "…",
+                model: None,
+                subagent_type: Some("general-purpose"),
+                isolation: None,
+                task_hints: &[],
+                launch: None,
+                now: env.now(),
+            })
+            .await
+            .unwrap();
+        let stop = env.at(106, &s).await;
+        assert_eq!(
+            stop.blocked, 0,
+            "a working subagent is not an unanswered nudge"
+        );
+        assert_eq!(env.get(task.id).await.status, TaskStatus::Claimed);
+    }
+);
