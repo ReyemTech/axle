@@ -740,12 +740,13 @@ async fn wake_agent_later_steer_clears_covered_taskless_pending_wake() {
         .touch_heartbeat(session.session.id, env.now())
         .await
         .unwrap();
-    assert!(env
-        .wake
-        .wake_agent(session.agent.id, WakeTrigger::HumanReply)
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        env.wake
+            .wake_agent(session.agent.id, WakeTrigger::HumanReply)
+            .await
+            .unwrap()
+            .is_some()
+    );
 
     // The just-sent wake puts the session over its one-per-minute cap, so this reply is
     // deferred while the session is busy.
@@ -774,12 +775,13 @@ async fn wake_agent_later_steer_clears_covered_taskless_pending_wake() {
             .unwrap(),
         Some(session.session.id)
     );
-    assert!(env
-        .store
-        .pending_wakes(Some(session.session.id))
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        env.store
+            .pending_wakes(Some(session.session.id))
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -799,19 +801,21 @@ async fn wake_agent_idle_delivery_clears_covered_taskless_pending_wake() {
         .touch_heartbeat(session.session.id, env.now())
         .await
         .unwrap();
-    assert!(env
-        .wake
-        .wake_agent(session.agent.id, WakeTrigger::HumanReply)
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        env.wake
+            .wake_agent(session.agent.id, WakeTrigger::HumanReply)
+            .await
+            .unwrap()
+            .is_some()
+    );
     busy_on(&env, &session, WakeChannel::CodexAppServer).await;
-    assert!(env
-        .wake
-        .wake_agent(session.agent.id, WakeTrigger::HumanReply)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        env.wake
+            .wake_agent(session.agent.id, WakeTrigger::HumanReply)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         env.store
             .pending_wakes(Some(session.session.id))
@@ -842,12 +846,13 @@ async fn wake_agent_idle_delivery_clears_covered_taskless_pending_wake() {
             .unwrap(),
         Some(session.session.id)
     );
-    assert!(env
-        .store
-        .pending_wakes(Some(session.session.id))
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        env.store
+            .pending_wakes(Some(session.session.id))
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
