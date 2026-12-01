@@ -90,3 +90,87 @@ pub async fn report(
 fn cap(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
+
+/// The largest webhook body accepted.
+pub const HOOK_BODY_MAX: usize = 16 * 1024;
+/// Webhook requests a hook may make per minute.
+pub const HOOK_PER_MINUTE: u32 = 60;
+/// How far `X-Axl-Timestamp` may be from the server's clock, either way, in seconds.
+pub const HOOK_SKEW_SECS: i64 = 300;
+
+/// A status with no body.
+fn bare(status: StatusCode) -> Response {
+    status.into_response()
+}
+
+/// `POST /hooks/delivery/{hook_id}`: a released / deployed signal signed with the project's
+/// webhook secret. Checked in order: an unknown hook (or webhooks off) is `404`; a body over
+/// 16 KB is `413`; over 60 a minute is `429`; missing or garbled headers, a timestamp more
+/// than 300 s off, or a bad signature is `401` (no body, no detail); a bad report is `400`;
+/// a delivery id the project already logged is `409`; otherwise `202` with the result.
+pub async fn webhook(
+    State(state): State<AppState>,
+    axum::extract::Path(hook_id): axum::extract::Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Body,
+) -> Response {
+    match webhook_inner(&state, &hook_id, &headers, body).await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+async fn webhook_inner(
+    state: &AppState,
+    hook_id: &str,
+    headers: &HeaderMap,
+    body: axum::body::Body,
+) -> Result<Response, Response> {
+    let (project, secret) = state
+        .delivery
+        .open_hook(hook_id)
+        .await
+        .map_err(|e| ApiError::internal(e).into_response())?
+        .ok_or_else(|| bare(StatusCode::NOT_FOUND))?;
+    let bytes = axum::body::to_bytes(body, HOOK_BODY_MAX)
+        .await
+        .map_err(|_| bare(StatusCode::PAYLOAD_TOO_LARGE))?;
+    let now = state.clock.now();
+    if let Err(retry) = state.hook_limit.check(hook_id.to_string(), now) {
+        return Err(super::rate_limited(retry));
+    }
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let unauthorized = || bare(StatusCode::UNAUTHORIZED);
+    let ts: i64 = header("x-axl-timestamp")
+        .and_then(|v| v.trim().parse().ok())
+        .ok_or_else(unauthorized)?;
+    if (now.unix_timestamp() - ts).abs() > HOOK_SKEW_SECS {
+        return Err(unauthorized());
+    }
+    let signature = header("x-axl-signature").ok_or_else(unauthorized)?;
+    if !crate::delivery::seal::verify(&secret, ts, &bytes, signature) {
+        return Err(unauthorized());
+    }
+    let delivery_id = delivery_id(headers).map_err(IntoResponse::into_response)?;
+    let body = parse_body(&bytes).map_err(IntoResponse::into_response)?;
+    if body.project.is_some() {
+        return Err(
+            bad("project is not allowed on the webhook; its URL names the project").into_response(),
+        );
+    }
+    if let Some(id) = &delivery_id {
+        let seen = state
+            .store
+            .signal_seen(project, id)
+            .await
+            .map_err(|e| ApiError::internal(e).into_response())?;
+        if seen {
+            return Err(
+                ApiError::new(StatusCode::CONFLICT, "this delivery was already applied")
+                    .into_response(),
+            );
+        }
+    }
+    apply(state, body, project, SignalSource::Webhook, delivery_id)
+        .await
+        .map_err(IntoResponse::into_response)
+}

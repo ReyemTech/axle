@@ -60,6 +60,8 @@ pub struct AppState {
     pub rate_limit: Arc<RateLimiter>,
     /// Per-client-IP limit on the unauthenticated `/v1/enroll` and `/v1/login/*` endpoints.
     pub enroll_limit: Arc<RateLimiter<std::net::IpAddr>>,
+    /// Per-hook limit on the signed delivery webhook (60 a minute).
+    pub hook_limit: Arc<RateLimiter<String>>,
     /// Web UI sessions and login limits.
     pub ui: Arc<UiState>,
     /// The GitHub poller's handle (Recheck now, link candidates); `None` without a token.
@@ -180,6 +182,7 @@ impl AppState {
                 config.rate_limit_burst,
             )),
             enroll_limit: Arc::new(RateLimiter::per_minute(enroll::ENROLL_PER_MINUTE)),
+            hook_limit: Arc::new(RateLimiter::per_minute(delivery::HOOK_PER_MINUTE)),
             ui: Arc::new(UiState::new(crate::ui::cookie_name(
                 config.bind,
                 config.public_url.as_deref(),
@@ -263,6 +266,10 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/install.sh", get(install_script::install_sh))
+        .route(
+            "/hooks/delivery/{hook_id}",
+            axum::routing::post(delivery::webhook),
+        )
         .nest(
             "/v1",
             v1::routes()
