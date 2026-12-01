@@ -21,6 +21,7 @@ mod delivery;
 mod github;
 mod handoffs;
 mod hosts;
+mod limits;
 mod links;
 mod messages;
 mod projects;
@@ -40,6 +41,7 @@ pub use delivery::*;
 pub use github::*;
 pub use handoffs::*;
 pub use hosts::*;
+pub use limits::*;
 pub use links::*;
 pub use messages::*;
 pub use projects::*;
@@ -1221,6 +1223,23 @@ pub trait Store: Send + Sync {
         to: SessionId,
         now: OffsetDateTime,
     ) -> StoreResult<Option<Handoff>>;
+
+    // ---- limits (harness rate-limit readings; see `store::limits`) ----
+
+    /// Upserts one row per window of `r`, each only when `r.observed_at` is newer than the
+    /// stored row's. Returns the rows written.
+    async fn record_account_limits(&self, r: &LimitReport) -> StoreResult<u32>;
+    /// Every stored window, of one host when `host` is set, ordered by host, harness,
+    /// account and window length.
+    async fn account_limits(&self, host: Option<&str>) -> StoreResult<Vec<AccountLimit>>;
+    /// The account each of `sessions` last reported a reading for; a session that is not
+    /// the reporter of any stored row is left out.
+    async fn session_accounts(
+        &self,
+        sessions: &[SessionId],
+    ) -> StoreResult<Vec<(SessionId, AccountKey)>>;
+    /// Deletes rows observed before `before`; returns how many.
+    async fn sweep_account_limits(&self, before: OffsetDateTime) -> StoreResult<u64>;
 
     // ---- archive (`axl move`, see `store::archive`) ----
 

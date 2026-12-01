@@ -883,6 +883,31 @@ impl Store for PausingStore {
         self.inner.session_billing(sessions).await
     }
 
+    // ---- limits ----
+
+    async fn record_account_limits(&self, r: &LimitReport) -> StoreResult<u32> {
+        self.before("record_account_limits").await;
+        self.inner.record_account_limits(r).await
+    }
+
+    async fn account_limits(&self, host: Option<&str>) -> StoreResult<Vec<AccountLimit>> {
+        self.before("account_limits").await;
+        self.inner.account_limits(host).await
+    }
+
+    async fn session_accounts(
+        &self,
+        sessions: &[SessionId],
+    ) -> StoreResult<Vec<(SessionId, AccountKey)>> {
+        self.before("session_accounts").await;
+        self.inner.session_accounts(sessions).await
+    }
+
+    async fn sweep_account_limits(&self, before: OffsetDateTime) -> StoreResult<u64> {
+        self.before("sweep_account_limits").await;
+        self.inner.sweep_account_limits(before).await
+    }
+
     async fn archive_schema(&self) -> StoreResult<archive::ArchiveSchema> {
         self.before("archive_schema").await;
         self.inner.archive_schema().await

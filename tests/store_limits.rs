@@ -1,0 +1,213 @@
+//! `account_limits`: the latest harness rate-limit reading per account and window.
+
+#[macro_use]
+mod common;
+
+use std::sync::Arc;
+
+use axle::clock::TestClock;
+use axle::domain::SessionId;
+use axle::service::identity::{IdentityInput, IdentityService, Resolved};
+use axle::store::{AccountKey, LimitReport, LimitSource, LimitWindow, Store};
+use time::macros::datetime;
+use time::{Duration, OffsetDateTime};
+
+const T0: OffsetDateTime = datetime!(2026-12-01 12:00 UTC);
+
+async fn session(store: &Arc<dyn Store>, host: &str, harness: &str) -> Resolved {
+    IdentityService::resolve(
+        &**store,
+        &TestClock::new(T0),
+        IdentityInput {
+            project_key: Some("github.com/acme/a".into()),
+            host: host.into(),
+            harness: harness.into(),
+            session: SessionId::new(),
+            token: common::token(&**store).await,
+            folder: None,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+fn key(host: &str, harness: &str, account: &str) -> AccountKey {
+    AccountKey {
+        host: host.into(),
+        harness: harness.into(),
+        account_ref: account.into(),
+    }
+}
+
+fn window(minutes: i64, used: f64) -> LimitWindow {
+    LimitWindow {
+        minutes,
+        used_percent: used,
+        resets_at: Some(T0 + Duration::hours(3)),
+    }
+}
+
+fn report(
+    s: &Resolved,
+    account: &str,
+    observed: OffsetDateTime,
+    windows: Vec<LimitWindow>,
+) -> LimitReport {
+    LimitReport {
+        key: key(&s.agent.host, &s.agent.harness, account),
+        source: LimitSource::CodexAppServer,
+        plan: Some("prolite".into()),
+        session: s.session.id,
+        observed_at: observed,
+        received_at: observed + Duration::seconds(1),
+        windows,
+    }
+}
+
+store_matrix!(
+    limits_upsert_moves_forward_only,
+    |store: Arc<dyn Store>| async move {
+        let s = session(&store, "mbp", "codex").await;
+        let first = report(&s, "default", T0, vec![window(10080, 30.0)]);
+        assert_eq!(store.record_account_limits(&first).await.unwrap(), 1);
+        // An older reading leaves the row as it is.
+        let older = report(
+            &s,
+            "default",
+            T0 - Duration::minutes(1),
+            vec![window(10080, 90.0)],
+        );
+        assert_eq!(store.record_account_limits(&older).await.unwrap(), 0);
+        // So does the same instant again.
+        assert_eq!(store.record_account_limits(&first).await.unwrap(), 0);
+        let rows = store.account_limits(None).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].window.used_percent, 30.0);
+        assert_eq!(rows[0].observed_at, T0);
+        // A newer one replaces it, every field.
+        let mut newer = report(
+            &s,
+            "default",
+            T0 + Duration::minutes(1),
+            vec![LimitWindow {
+                minutes: 10080,
+                used_percent: 34.5,
+                resets_at: None,
+            }],
+        );
+        newer.plan = None;
+        newer.source = LimitSource::CodexRollout;
+        assert_eq!(store.record_account_limits(&newer).await.unwrap(), 1);
+        let row = store.account_limits(None).await.unwrap().remove(0);
+        assert_eq!(row.key, key("mbp", "codex", "default"));
+        assert_eq!(row.window, newer.windows[0]);
+        assert_eq!(row.plan, None);
+        assert_eq!(row.source, LimitSource::CodexRollout);
+        assert_eq!(row.session, Some(s.session.id));
+        assert_eq!(row.observed_at, newer.observed_at);
+        assert_eq!(row.received_at, newer.received_at);
+    }
+);
+
+store_matrix!(
+    limits_one_row_per_window,
+    |store: Arc<dyn Store>| async move {
+        let s = session(&store, "mbp", "claude-code").await;
+        let other = session(&store, "studio", "claude-code").await;
+        let r = report(
+            &s,
+            "3f9a3f9a3f9a3f9a",
+            T0,
+            vec![window(300, 62.0), window(10080, 81.0), window(1440, 5.0)],
+        );
+        assert_eq!(store.record_account_limits(&r).await.unwrap(), 3);
+        store
+            .record_account_limits(&report(&other, "default", T0, vec![window(300, 1.0)]))
+            .await
+            .unwrap();
+        let rows = store.account_limits(None).await.unwrap();
+        let got: Vec<_> = rows
+            .iter()
+            .map(|l| (l.key.host.as_str(), l.window.minutes, l.window.used_percent))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("mbp", 300, 62.0),
+                ("mbp", 1440, 5.0),
+                ("mbp", 10080, 81.0),
+                ("studio", 300, 1.0)
+            ]
+        );
+        // One host only.
+        let studio = store.account_limits(Some("studio")).await.unwrap();
+        assert_eq!(studio.len(), 1);
+        assert_eq!(studio[0].key, key("studio", "claude-code", "default"));
+    }
+);
+
+store_matrix!(
+    session_accounts_last_reported,
+    |store: Arc<dyn Store>| async move {
+        let a = session(&store, "mbp", "claude-code").await;
+        let b = session(&store, "mbp", "claude-code").await;
+        let quiet = session(&store, "mbp", "claude-code").await;
+        store
+            .record_account_limits(&report(&a, "aaaaaaaaaaaaaaaa", T0, vec![window(300, 1.0)]))
+            .await
+            .unwrap();
+        store
+            .record_account_limits(&report(&b, "bbbbbbbbbbbbbbbb", T0, vec![window(300, 2.0)]))
+            .await
+            .unwrap();
+        // `a` later reports the other account: it uses the one it reported last.
+        store
+            .record_account_limits(&report(
+                &a,
+                "cccccccccccccccc",
+                T0 + Duration::minutes(5),
+                vec![window(10080, 3.0)],
+            ))
+            .await
+            .unwrap();
+        let got = store
+            .session_accounts(&[a.session.id, b.session.id, quiet.session.id])
+            .await
+            .unwrap();
+        assert_eq!(
+            got,
+            vec![
+                (a.session.id, key("mbp", "claude-code", "cccccccccccccccc")),
+                (b.session.id, key("mbp", "claude-code", "bbbbbbbbbbbbbbbb")),
+            ]
+        );
+        assert!(store.session_accounts(&[]).await.unwrap().is_empty());
+    }
+);
+
+store_matrix!(limits_sweep, |store: Arc<dyn Store>| async move {
+    let s = session(&store, "mbp", "codex").await;
+    store
+        .record_account_limits(&report(
+            &s,
+            "old",
+            T0 - Duration::days(9),
+            vec![window(300, 1.0)],
+        ))
+        .await
+        .unwrap();
+    store
+        .record_account_limits(&report(&s, "new", T0, vec![window(300, 1.0)]))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .sweep_account_limits(T0 - Duration::days(8))
+            .await
+            .unwrap(),
+        1
+    );
+    let left = store.account_limits(None).await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].key.account_ref, "new");
+});

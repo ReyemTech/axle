@@ -44,6 +44,7 @@ mod events;
 mod github;
 mod handoffs;
 mod hosts;
+mod limits;
 mod links;
 mod messages;
 mod projects;
@@ -1118,6 +1119,30 @@ impl Store for PostgresStore {
         sessions: &[SessionId],
     ) -> StoreResult<Vec<(SessionId, crate::domain::Billing)>> {
         PostgresStore::session_billing(self, sessions).await
+    }
+
+    // ---- limits ----
+
+    async fn record_account_limits(&self, r: &crate::store::LimitReport) -> StoreResult<u32> {
+        PostgresStore::record_account_limits(self, r).await
+    }
+
+    async fn account_limits(
+        &self,
+        host: Option<&str>,
+    ) -> StoreResult<Vec<crate::store::AccountLimit>> {
+        PostgresStore::account_limits(self, host).await
+    }
+
+    async fn session_accounts(
+        &self,
+        sessions: &[SessionId],
+    ) -> StoreResult<Vec<(SessionId, crate::store::AccountKey)>> {
+        PostgresStore::session_accounts(self, sessions).await
+    }
+
+    async fn sweep_account_limits(&self, before: OffsetDateTime) -> StoreResult<u64> {
+        PostgresStore::sweep_account_limits(self, before).await
     }
 
     async fn archive_schema(&self) -> StoreResult<super::archive::ArchiveSchema> {

@@ -1,0 +1,132 @@
+//! Harness rate-limit readings (`account_limits`).
+
+use sqlx::Row;
+use sqlx::sqlite::SqliteRow;
+use time::OffsetDateTime;
+
+use crate::domain::SessionId;
+use crate::store::{AccountKey, AccountLimit, LimitReport, LimitWindow, StoreResult};
+
+use super::SqliteStore;
+use super::common::{opt_uuid, parse_text, ts};
+
+fn limit_from(row: &SqliteRow) -> StoreResult<AccountLimit> {
+    let opt_ts = |name: &str| -> StoreResult<Option<OffsetDateTime>> {
+        row.try_get::<Option<String>, _>(name)?
+            .map(|s| ts::dec(&s))
+            .transpose()
+    };
+    Ok(AccountLimit {
+        key: AccountKey {
+            host: row.try_get("host")?,
+            harness: row.try_get("harness")?,
+            account_ref: row.try_get("account_ref")?,
+        },
+        window: LimitWindow {
+            minutes: row.try_get("window_minutes")?,
+            used_percent: row.try_get("used_percent")?,
+            resets_at: opt_ts("resets_at")?,
+        },
+        plan: row.try_get("plan")?,
+        source: parse_text(row.try_get("source")?)?,
+        session: opt_uuid(row, "session_id")?,
+        observed_at: ts::dec(row.try_get("observed_at")?)?,
+        received_at: ts::dec(row.try_get("received_at")?)?,
+    })
+}
+
+impl SqliteStore {
+    pub(super) async fn record_account_limits(&self, r: &LimitReport) -> StoreResult<u32> {
+        let mut tx = self.db.write().await?;
+        let mut written = 0;
+        for w in &r.windows {
+            // The guard is the rule: a reading no newer than the stored one changes nothing.
+            written += sqlx::query(
+                "INSERT INTO account_limits (host, harness, account_ref, window_minutes,
+                     used_percent, resets_at, plan, source, session_id, observed_at, received_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT (host, harness, account_ref, window_minutes) DO UPDATE SET
+                     used_percent = excluded.used_percent, resets_at = excluded.resets_at,
+                     plan = excluded.plan, source = excluded.source,
+                     session_id = excluded.session_id, observed_at = excluded.observed_at,
+                     received_at = excluded.received_at
+                 WHERE excluded.observed_at > account_limits.observed_at",
+            )
+            .bind(&r.key.host)
+            .bind(&r.key.harness)
+            .bind(&r.key.account_ref)
+            .bind(w.minutes)
+            .bind(w.used_percent)
+            .bind(w.resets_at.map(ts::enc))
+            .bind(&r.plan)
+            .bind(r.source.as_str())
+            .bind(r.session.to_string())
+            .bind(ts::enc(r.observed_at))
+            .bind(ts::enc(r.received_at))
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
+        tx.commit().await?;
+        Ok(u32::try_from(written).unwrap_or(u32::MAX))
+    }
+
+    pub(super) async fn account_limits(
+        &self,
+        host: Option<&str>,
+    ) -> StoreResult<Vec<AccountLimit>> {
+        sqlx::query(
+            "SELECT host, harness, account_ref, window_minutes, used_percent, resets_at, plan,
+                    source, session_id, observed_at, received_at
+               FROM account_limits
+              WHERE ?1 IS NULL OR host = ?1
+              ORDER BY host, harness, account_ref, window_minutes",
+        )
+        .bind(host)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(limit_from)
+        .collect()
+    }
+
+    pub(super) async fn session_accounts(
+        &self,
+        sessions: &[SessionId],
+    ) -> StoreResult<Vec<(SessionId, AccountKey)>> {
+        let mut c = self.db.read().await?;
+        let mut out = Vec::with_capacity(sessions.len());
+        for s in sessions {
+            let row = sqlx::query(
+                "SELECT host, harness, account_ref FROM account_limits
+                  WHERE session_id = ?
+                  ORDER BY observed_at DESC, received_at DESC, account_ref DESC LIMIT 1",
+            )
+            .bind(s.to_string())
+            .fetch_optional(&mut *c)
+            .await?;
+            if let Some(row) = row {
+                out.push((
+                    *s,
+                    AccountKey {
+                        host: row.try_get("host")?,
+                        harness: row.try_get("harness")?,
+                        account_ref: row.try_get("account_ref")?,
+                    },
+                ));
+            }
+        }
+        Ok(out)
+    }
+
+    pub(super) async fn sweep_account_limits(&self, before: OffsetDateTime) -> StoreResult<u64> {
+        let mut tx = self.db.write().await?;
+        let n = sqlx::query("DELETE FROM account_limits WHERE observed_at < ?")
+            .bind(ts::enc(before))
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(n)
+    }
+}
