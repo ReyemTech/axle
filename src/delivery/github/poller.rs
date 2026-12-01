@@ -169,6 +169,11 @@ struct PollState {
     /// state was last read for `delivery.auto_complete`. It is read again only once they
     /// move (and once after a restart), so a PR waiting for its merge costs nothing.
     verdicts_seen: HashMap<TaskId, String>,
+    /// Per PR (`pr_key`): the login that opened it, from the last fresh PR read. Review
+    /// replies by it in existing threads do not wake the owner (the agent's own `gh` replies
+    /// post as that account). Unknown after a restart until the PR is read again: until
+    /// then every review comment wakes, as before.
+    pr_authors: HashMap<String, String>,
 }
 
 /// A PR's changed-files list read part way (see `PollState::files_partial`).
@@ -211,8 +216,12 @@ impl PollState {
     /// just cleared its CI).
     /// Also forgets its applied files once it is no longer open (the store has just cleared
     /// them), so a reopened PR's files are read again.
+    /// Remembers who opened it (`pr_authors`).
     fn head_seen(&mut self, repo: &RepoRef, pr: &PullRequest) {
         let key = pr_key(repo, pr.number);
+        if let Some(user) = &pr.user {
+            self.pr_authors.insert(key.clone(), user.login.clone());
+        }
         if self.ci_applied.get(&key) != Some(&pr.head.sha) {
             self.ci_applied.remove(&key);
         }
@@ -773,6 +782,10 @@ impl Poller {
             if r_body.is_none() && c_body.is_none() && i_body.is_none() {
                 continue;
             }
+            let author = RepoRef::parse(&f.pr.repo)
+                .zip(f.pr.number)
+                .and_then(|(repo, n)| st.pr_authors.get(&pr_key(&repo, n)))
+                .cloned();
             let applied = self
                 .delivery
                 .apply_reviews(
@@ -781,6 +794,7 @@ impl Poller {
                     r_body.as_deref(),
                     c_body.as_deref(),
                     i_body.as_deref(),
+                    author.as_deref(),
                 )
                 .await;
             if self.applied(applied) {

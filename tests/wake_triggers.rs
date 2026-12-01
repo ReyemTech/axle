@@ -785,6 +785,88 @@ async fn peer_ping_pong_is_capped() {
 }
 
 #[tokio::test]
+async fn child_closed_by_the_parents_own_session_does_not_wake_it() {
+    let env = Env::new().await;
+    let coordinator = env.session_of(PA, "c").await;
+    let worker = env.session_of(PA, "w").await;
+    let parent = env.human_task(PA, "epic", false).await;
+    env.claim(&coordinator, parent.id).await;
+    let own = env
+        .child(&coordinator, &parent, "done by the coordinator")
+        .await;
+    let dropped = env
+        .child(&coordinator, &parent, "cancelled by the coordinator")
+        .await;
+    let theirs = env.child(&coordinator, &parent, "done by the worker").await;
+    let human = env
+        .child(&coordinator, &parent, "cancelled by the human")
+        .await;
+    let skipped = Count {
+        outcome: Some(WakeOutcome::Skipped),
+        session: Some(coordinator.session.id),
+        trigger: Some(WakeTrigger::ChildClosed),
+        ..Count::default()
+    };
+    let notes = |env: &Env| {
+        let id = parent.id;
+        let store = env.store.clone();
+        async move {
+            store
+                .task_thread(id)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|m| m.kind == MessageKind::System)
+                .count()
+        }
+    };
+
+    // The coordinator closes children itself: the notes are posted, the wakes skipped.
+    env.settle(&coordinator).await;
+    env.claim(&coordinator, own.id).await;
+    env.tasks
+        .complete(
+            &coordinator,
+            own.id,
+            Completion {
+                summary: "done".into(),
+                ..Completion::default()
+            },
+        )
+        .await
+        .unwrap();
+    env.tasks
+        .cancel(Caller::Agent(&coordinator), dropped.id)
+        .await
+        .unwrap();
+    assert_eq!(env.woken(&coordinator, WakeTrigger::ChildClosed).await, 0);
+    assert_eq!(env.count(skipped).await, 2, "each skip is logged");
+    assert_eq!(notes(&env).await, 2, "the thread still hears about both");
+
+    // Another session closing a child still wakes the coordinator.
+    env.claim(&worker, theirs.id).await;
+    env.tasks
+        .complete(
+            &worker,
+            theirs.id,
+            Completion {
+                summary: "done".into(),
+                ..Completion::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(env.woken(&coordinator, WakeTrigger::ChildClosed).await, 1);
+
+    // So does the human.
+    env.advance(Duration::minutes(6));
+    env.settle(&coordinator).await;
+    env.tasks.cancel(Caller::Human, human.id).await.unwrap();
+    assert_eq!(env.woken(&coordinator, WakeTrigger::ChildClosed).await, 2);
+    assert_eq!(env.count(skipped).await, 2);
+}
+
+#[tokio::test]
 async fn child_closed_wakes_parent_owner_outside_budget() {
     let env = Env::new().await;
     let coordinator = env.session_of(PA, "c").await;

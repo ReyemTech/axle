@@ -28,6 +28,10 @@ pub struct PullRequest {
     pub mergeable_state: Option<String>,
     #[serde(default)]
     pub draft: bool,
+    /// Who opened the PR. An agent replying in its review threads with `gh` posts as this
+    /// account, so replies by it are the owner's own (see `only_author_replies`).
+    #[serde(default)]
+    pub user: Option<User>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

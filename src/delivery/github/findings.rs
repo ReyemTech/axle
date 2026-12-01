@@ -147,6 +147,24 @@ pub fn findings(
     (new, settled)
 }
 
+/// Whether the new review comments are only the PR author's own replies in existing review
+/// threads: an agent answering findings with `gh` posts as the human's account, which also
+/// opened the PR. Such replies do not wake the owner (it wrote them). `false` with no
+/// comments, with the author unknown, or as soon as one comment is someone else's (a bot
+/// such as `chatgpt-codex-connector` included) or opens a new thread.
+pub fn only_author_replies(comments: &[&ReviewComment], author: Option<&str>) -> bool {
+    let Some(author) = author.filter(|a| !a.is_empty()) else {
+        return false;
+    };
+    !comments.is_empty()
+        && comments.iter().all(|c| {
+            c.in_reply_to_id.is_some()
+                && c.user
+                    .as_ref()
+                    .is_some_and(|u| u.login.eq_ignore_ascii_case(author))
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,5 +253,36 @@ mod tests {
             settled,
             [(2, FindingState::Outdated), (9, FindingState::Answered)]
         );
+    }
+
+    fn comment(id: i64, login: &str, reply_to: Option<i64>) -> ReviewComment {
+        ReviewComment {
+            id,
+            user: user(login),
+            body: "ok".into(),
+            path: Some("src/a.rs".into()),
+            line: Some(1),
+            original_line: Some(1),
+            in_reply_to_id: reply_to,
+            html_url: None,
+        }
+    }
+
+    #[test]
+    fn only_author_replies_needs_every_comment_to_be_an_author_reply() {
+        let own = comment(2, "mario", Some(1));
+        let own_new_thread = comment(3, "mario", None);
+        let bot = comment(4, "chatgpt-codex-connector[bot]", Some(1));
+        let other = comment(5, "alice", Some(1));
+        assert!(only_author_replies(&[&own], Some("mario")));
+        assert!(
+            only_author_replies(&[&own], Some("Mario")),
+            "logins ignore case"
+        );
+        assert!(!only_author_replies(&[], Some("mario")), "nothing new");
+        assert!(!only_author_replies(&[&own], None), "author unknown");
+        assert!(!only_author_replies(&[&own_new_thread], Some("mario")));
+        assert!(!only_author_replies(&[&own, &bot], Some("mario")));
+        assert!(!only_author_replies(&[&own, &other], Some("mario")));
     }
 }

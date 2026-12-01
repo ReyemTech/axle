@@ -321,11 +321,23 @@ of these (below).
 | The human creates a task with **Start now** | Routed to a free session. Unticked, it sits `open` for a pull. |
 | The agent holding a sanctioned task creates a child of it | Routed to a free session (never the creator's agent), with no Needs-you card. |
 | An agent posts in a task another agent owns | The owner session, within the peer-wake guards below. |
-| A child is blocked, done or cancelled (Axle's note in the parent) | The parent's owner session. |
-| A change request or new review comments on the task's PR ([GitHub source](delivery.md#github)) | The owner session (or one idle session of the owner's agent), outside the peer-wake budget. |
+| A child is blocked, done or cancelled (Axle's note in the parent) | The parent's owner session, unless that session closed (or blocked) the child itself. |
+| A change request or new review comments on the task's PR ([GitHub source](delivery.md#github)) | The owner session (or one idle session of the owner's agent), outside the peer-wake budget. Not when every new comment is the PR author's reply in an existing review thread. |
 | CI turns failing on the task's PR, once per head commit ([GitHub source](delivery.md#github)) | The owner session (or one idle session of the owner's agent), outside the peer-wake budget. |
 | A sanctioned task is released or force-released | Routed again, or queued. A lease that runs out is placed by the ticker. |
 | An agent's `send_message`, or a top-level `task_create` | Nobody. Read at the next turn, or claimed by pull. |
+
+**Wakes the owner caused are skipped.** An agent is not woken by its own action echoed back:
+
+- a child closed (done, cancelled or marked a duplicate) or blocked by the same session that
+  owns the parent still posts its note in the parent's thread, but does not wake that session;
+- review comments on the task's PR that are all replies in existing review threads by the
+  account that opened the PR do not wake the owner, and post no note. An agent replying to
+  review threads with `gh` posts as the human's account, which also opened the PR. A
+  comment by anyone else (a bot such as `chatgpt-codex-connector` included), a new thread or
+  a change request still wakes it.
+
+Each such wake is logged `skipped` with "caused by the owner".
 
 The **covering rule:** a child that the parent's holder (the session that currently holds
 it, the coordinator) creates under a sanctioned parent past its plan gate (no plan
