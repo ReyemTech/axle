@@ -30,6 +30,9 @@ pub struct Waiting {
     pub task: TaskId,
     pub merge_sha: String,
     pub merged_at: OffsetDateTime,
+    /// When Axle recorded the task's current stage (its merge, for a task at Merged). A
+    /// release processed before then was never checked for it.
+    pub recorded_at: OffsetDateTime,
 }
 
 /// What `contained` decided, each list in the order the tasks were given.

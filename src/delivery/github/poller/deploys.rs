@@ -40,7 +40,7 @@ impl Poller {
         w: &RepoWork,
         in_flight: &[InFlight],
     ) {
-        let projects = waiting_projects(w, in_flight, &WorkKind::Deployments);
+        let mut projects = waiting_projects(w, in_flight, &WorkKind::Deployments);
         if projects.is_empty() {
             return;
         }
@@ -52,14 +52,22 @@ impl Poller {
             return;
         };
         let mut done = true;
-        for (d, waiting) in projects {
+        for (d, waiting) in projects.iter_mut() {
             done &= self.deploys_for(st, run, w, d, waiting, &list).await;
             if run.stopped {
                 return;
             }
         }
-        self.stage_list_done(st, &w.repo, DEPLOYMENTS_PATH, &sig, done, &key, etag)
-            .await;
+        self.stage_list_done(
+            st,
+            &w.repo,
+            DEPLOYMENTS_PATH,
+            &projects_sig(&projects),
+            done,
+            &key,
+            etag,
+        )
+        .await;
     }
 
     /// Applies `d`'s new successful deployments from `list`, oldest first; `false` while one
@@ -70,7 +78,7 @@ impl Poller {
         run: &mut Run,
         w: &RepoWork,
         d: &ProjectDelivery,
-        mut waiting: Vec<Waiting>,
+        waiting: &mut Vec<Waiting>,
         list: &[Deployment],
     ) -> bool {
         let Some(oldest) = waiting.iter().map(|x| x.merged_at).min() else {
@@ -103,7 +111,7 @@ impl Poller {
                 }
             };
             if !self
-                .deploy_one(st, run, w, d, &mut waiting, dep, at, url, delivery_id)
+                .deploy_one(st, run, w, d, waiting, dep, at, url, delivery_id)
                 .await
             {
                 return false;

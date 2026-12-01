@@ -1084,3 +1084,79 @@ async fn a_project_joining_a_list_reads_it_in_full() {
     assert_eq!(read.if_none_match, None, "read in full for the new project");
     assert_eq!(web.stage(&a).await, Some(DeliveryStage::Released));
 }
+
+/// Codex P2 (round 2): a task whose merge Axle records after a release was already applied
+/// for another task (its PR read deferred, or a merged PR linked late) is still checked
+/// against that release, and moves when the release contains it.
+#[tokio::test]
+async fn a_merge_recorded_after_a_release_is_checked_against_it() {
+    let f = fx().await;
+    let a = f.merged(12, "a1a1").await;
+    f.script_list();
+    f.stub.get(
+        &f.p("/releases?per_page=20"),
+        vec![
+            StubResponse::ok(json!([fixtures::release(7, "v2.0.0", false, false)]))
+                .etag("\"r1\"")
+                .conditional(),
+        ],
+    );
+    f.commit("v2.0.0", "f0f0", "2026-11-28T10:59:00Z");
+    f.compare("a1a1", "f0f0", "ahead", &[], 4);
+    f.cycle().await;
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Released));
+    assert_eq!(f.signals().await.len(), 1);
+    // B merged before v2.0.0 was published, but Axle records its merge only now.
+    let b = merged_task(&f.state, &f.owner, &f.project, &f.repo, 13).await;
+    f.merged.lock().unwrap().push((13, "b2b2".into()));
+    f.script_list();
+    f.compare("b2b2", "f0f0", "ahead", &[], 3);
+    let mut all = Vec::new();
+    for _ in 0..3 {
+        all.extend(f.cycle().await);
+        if f.stage(&b).await == Some(DeliveryStage::Released) {
+            break;
+        }
+    }
+    assert_eq!(f.stage(&b).await, Some(DeliveryStage::Released), "{all:?}");
+    assert_eq!(count(&all, "/compare/b2b2...f0f0"), 1, "{all:?}");
+    assert_eq!(count(&all, "/compare/a1a1"), 0, "{all:?}");
+    let v = f.version("v2.0.0").await.unwrap();
+    assert_eq!(v.task_ids, vec![a.id, b.id]);
+    // The release's own delivery id stays the one settled signal; the late move adds one
+    // without an id.
+    let s = f.signals().await;
+    assert_eq!(s.len(), 2, "{s:?}");
+    assert_eq!(s[0].delivery_id, None);
+    assert_eq!(s[0].outcome, SignalOutcome::Applied);
+    assert_eq!(s[1].delivery_id.as_deref(), Some("github:release:7"));
+}
+
+/// A task the release was already found not to contain is not compared again when the
+/// list is read in full for a late one.
+#[tokio::test]
+async fn a_late_merge_does_not_recheck_tasks_already_checked() {
+    let f = fx().await;
+    let a = f.merged(12, "a1a1").await;
+    let b = f.merged(13, "b2b2").await;
+    f.script_list();
+    f.release_list(vec![fixtures::release(7, "v2.0.0", false, false)]);
+    f.commit("v2.0.0", "f0f0", "2026-11-28T10:59:00Z");
+    f.compare("a1a1", "f0f0", "ahead", &[], 4);
+    f.compare("b2b2", "f0f0", "behind", &[], 0);
+    f.cycle().await;
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Released));
+    assert_eq!(f.stage(&b).await, Some(DeliveryStage::Merged));
+    let c = merged_task(&f.state, &f.owner, &f.project, &f.repo, 14).await;
+    f.merged.lock().unwrap().push((14, "c3c3".into()));
+    f.script_list();
+    f.compare("c3c3", "f0f0", "ahead", &[], 2);
+    let mut all = Vec::new();
+    for _ in 0..3 {
+        all.extend(f.cycle().await);
+    }
+    assert_eq!(f.stage(&c).await, Some(DeliveryStage::Released), "{all:?}");
+    assert_eq!(f.stage(&b).await, Some(DeliveryStage::Merged));
+    assert_eq!(count(&all, "/compare/b2b2"), 0, "{all:?}");
+    assert_eq!(count(&all, "/compare/c3c3...f0f0"), 1, "{all:?}");
+}

@@ -64,6 +64,7 @@ fn waiting(sha: &str, merged_at: OffsetDateTime) -> Waiting {
         task: TaskId::new(),
         merge_sha: sha.into(),
         merged_at,
+        recorded_at: merged_at,
     }
 }
 

@@ -559,7 +559,10 @@ project (the merge commit comes from it).
   and `api` the prefix `api-v*`, and a `web-v2.0.0` release never moves an `api` task.
 - Only releases published (or tags committed) after the oldest waiting task merged count, so
   turning the source on does not replay the repository's history. Each counts once: its
-  delivery id (`github:release:<id>`, `github:tag:<name>`) goes into the signal log.
+  delivery id (`github:release:<id>`, `github:tag:<name>`) goes into the signal log. A task
+  whose merge Axle records only later (its PR read waited for room under the cap, or an
+  already merged PR was linked late) is still checked against the releases already applied,
+  and moves with one that contains it.
 
 A release moves each waiting task whose merge commit it **contains**, records the version
 with those tasks (a later deploy of that version moves them), and logs a `released` signal
