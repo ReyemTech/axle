@@ -485,6 +485,84 @@ impl WakeService {
         Ok(None)
     }
 
+    /// Autonomy's resume wake of `task`'s owner session, with `text` as the prompt (spec
+    /// "Resume"). It goes only to a session that is live, wakeable, not reserved and idle since
+    /// at or before `idle_before`, outside quiet hours (an autonomous trigger is never the
+    /// human's) and wake-up pauses, and within the session caps and the task gap. Unlike
+    /// [`Self::wake_owner`] it is never deferred and never steers a running turn: when it
+    /// cannot go now it returns `Held(why)` and writes nothing (no pending wake, no wake-log
+    /// row), and the autonomy pass tries again on a later pass. When it goes: a task-less
+    /// reservation, a `sent` row (trigger, task, session) and a `WakeRequested` that may not
+    /// steer. The caller records the `autonomy_nudged` history event.
+    pub async fn nudge_owner(
+        &self,
+        task: &Task,
+        trigger: WakeTrigger,
+        idle_before: OffsetDateTime,
+        text: String,
+    ) -> StoreResult<NudgeOutcome> {
+        let Some(session) = task.owner_session_id else {
+            return Ok(NudgeOutcome::Held("no owner session"));
+        };
+        let _routing = self.routing.lock().await;
+        let now = self.clock.now();
+        if self.store.server_settings().await?.wake_paused {
+            return Ok(NudgeOutcome::Held("wake-ups paused"));
+        }
+        if self
+            .quiet_hours_hold(Some(task.project_id), trigger)
+            .await?
+        {
+            return Ok(NudgeOutcome::Held("quiet hours"));
+        }
+        if self.busy(session, now).await? {
+            return Ok(NudgeOutcome::Held("busy"));
+        }
+        if let Some(why) = self.unwakeable(session, now).await? {
+            return Ok(NudgeOutcome::Held(why));
+        }
+        let idle_since = self
+            .store
+            .get_session(session)
+            .await?
+            .and_then(|s| s.turn_state_at);
+        if idle_since.is_none_or(|at| at > idle_before) {
+            return Ok(NudgeOutcome::Held("not idle long enough"));
+        }
+        if let Some(why) = self.cap_hold(session, Some(task.id), trigger, now).await? {
+            return Ok(NudgeOutcome::Held(why));
+        }
+        let reservation = Reservation {
+            idle_before,
+            ..self.reservation(session, None, now, false)
+        };
+        if !self.store.reserve_session(&reservation).await? {
+            return Ok(NudgeOutcome::Held("reservation refused"));
+        }
+        self.log(Attempt {
+            trigger,
+            task: Some(task.id),
+            session: Some(session),
+            from: None,
+            outcome: WakeOutcome::Sent,
+            detail: None,
+            at: now,
+        })
+        .await?;
+        if self.events.is_some() {
+            self.emit(Event::WakeRequested {
+                session,
+                task: Some(task.id),
+                trigger,
+                text,
+                steer_ok: false,
+                id: Some(new_wake_id()),
+            })
+            .await;
+        }
+        Ok(NudgeOutcome::Sent(session))
+    }
+
     /// `wake_owner` once the routing lock is held.
     async fn wake_owner_locked(
         &self,
@@ -1901,6 +1979,15 @@ impl WakeService {
             bus.emit(event).await;
         }
     }
+}
+
+/// What [`WakeService::nudge_owner`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NudgeOutcome {
+    /// The owner session was reserved and asked to wake.
+    Sent(SessionId),
+    /// Not now, and nothing was written: why.
+    Held(&'static str),
 }
 
 /// One wake-log row to write.
