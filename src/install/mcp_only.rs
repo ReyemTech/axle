@@ -203,7 +203,7 @@ fn is_yaml_document_marker(line: &str, marker: &str) -> bool {
     let Some(suffix) = line.strip_prefix(marker) else {
         return false;
     };
-    suffix.is_empty()
+    suffix.chars().all(char::is_whitespace)
         || (suffix.chars().next().is_some_and(char::is_whitespace)
             && suffix.trim_start().starts_with('#'))
 }

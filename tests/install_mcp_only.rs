@@ -597,8 +597,12 @@ fn goose_hands_back_unparseable_extensions_forms() {
 
 #[test]
 fn goose_inserts_extension_before_a_trailing_document_marker() {
-    for (original, marker, before_marker) in
-        [("A: 1\n...\n", "...", true), ("---\nA: 1\n", "---", false)]
+    for (original, marker, before_marker) in [
+        ("A: 1\n...\n", "...", true),
+        ("A: 1\n... \n", "... \n", true),
+        ("---\nA: 1\n", "---", false),
+        ("--- \nA: 1\n", "--- \n", false),
+    ]
     {
         let home = Temp::new();
         home.write(".config/goose/config.yaml", original);
@@ -636,14 +640,15 @@ fn goose_does_not_treat_indented_scalar_content_as_document_markers() {
 
 #[test]
 fn goose_hands_back_a_flow_root_after_document_start() {
-    let original = "---\n{A: 1}\n";
-    let home = Temp::new();
-    home.write(".config/goose/config.yaml", original);
+    for original in ["---\n{A: 1}\n", "--- \n{A: 1}\n"] {
+        let home = Temp::new();
+        home.write(".config/goose/config.yaml", original);
 
-    let error = install(goose_kind(), home.path(), &mut Manifest::default()).unwrap_err();
+        let error = install(goose_kind(), home.path(), &mut Manifest::default()).unwrap_err();
 
-    assert!(matches!(error, EditError::NeedsManual { .. }));
-    assert_eq!(home.read(".config/goose/config.yaml"), original);
+        assert!(matches!(error, EditError::NeedsManual { .. }));
+        assert_eq!(home.read(".config/goose/config.yaml"), original);
+    }
 }
 
 #[test]
