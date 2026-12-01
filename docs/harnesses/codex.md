@@ -123,6 +123,16 @@ next turn through the hooks:
   channel stays off for that session, since Axle does not guess at a protocol it has not
   verified.
 
+**Long threads and retries.** The bridge resumes with `excludeTurns` and asks only for the
+newest turn (`initialTurnsPage`, limit 1, items not loaded), so the answer stays small however
+long the thread is. An older Codex that ignores those fields sends the whole thread; the
+bridge reads messages up to 1 GiB, with no per-frame limit, so a thread with a rollout of
+hundreds of MiB still resumes. When attaching fails for any other reason (the app-server
+cannot be reached, or `initialize` or `thread/resume` fails), the reason names the error, for
+example a transport error's own text, and the next attempt waits 30 s, then 60 s, 120 s and
+so on, doubling up to 10 min. A successful attach, or a new thread, starts over at 30 s. An
+attached connection is kept for the whole session and resumed again only after it drops.
+
 `axl status` shows a `Codex wake` line with the channel, or `none` and the reason. The
 bridge logs the reason once to its stderr.
 

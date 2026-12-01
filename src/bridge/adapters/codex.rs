@@ -44,6 +44,51 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const HOLD_MAX: Duration = Duration::from_secs(15 * 60);
 /// How long a refused steer waits for the turn's `turn/completed` before it gives up.
 const STALE_SETTLE: Duration = Duration::from_secs(2);
+/// The wait after the first failed attempt to attach (connect, `initialize`,
+/// `thread/resume`); it doubles with each further failure, up to `RETRY_MAX`.
+pub const RETRY_FIRST: Duration = Duration::from_secs(30);
+/// The longest wait between two attempts to attach.
+pub const RETRY_MAX: Duration = Duration::from_secs(10 * 60);
+
+/// When to try attaching again after failed attempts. Each attempt spawns a proxy and makes
+/// the daemon load and send the whole thread, so a thread that keeps failing is retried
+/// less and less often, not at every heartbeat. A success, or another thread, starts over.
+#[derive(Debug, Default)]
+pub struct Backoff {
+    failures: u32,
+    thread: Option<String>,
+    next: Option<std::time::Instant>,
+}
+
+impl Backoff {
+    /// The wait after `failures` failed attempts in a row (at least one).
+    pub fn delay(failures: u32) -> Duration {
+        let doublings = failures.saturating_sub(1).min(16);
+        RETRY_FIRST.saturating_mul(1 << doublings).min(RETRY_MAX)
+    }
+
+    /// Whether an attempt on `thread` must wait at `now`.
+    pub fn waiting(&self, thread: &str, now: std::time::Instant) -> bool {
+        self.thread.as_deref() == Some(thread) && self.next.is_some_and(|n| now < n)
+    }
+
+    /// Records a failed attempt on `thread` at `now`; returns the wait before the next.
+    pub fn failed(&mut self, thread: &str, now: std::time::Instant) -> Duration {
+        if self.thread.as_deref() != Some(thread) {
+            self.failures = 0;
+            self.thread = Some(thread.to_string());
+        }
+        self.failures = self.failures.saturating_add(1);
+        let wait = Self::delay(self.failures);
+        self.next = Some(now + wait);
+        wait
+    }
+
+    /// Records a success: the next failure waits `RETRY_FIRST` again.
+    pub fn succeeded(&mut self) {
+        *self = Self::default();
+    }
+}
 
 /// `codex --version`, parsed; `None` when it does not run or prints no version.
 pub fn codex_version(bin: &Path) -> Option<Version> {
@@ -200,6 +245,8 @@ pub struct CodexAdapter {
     reason: StdMutex<Option<String>>,
     /// Flips to true when the channel is turned off, so the active wake round ends.
     off: watch::Sender<bool>,
+    /// When the next attempt to attach may run, after failed ones.
+    retry: StdMutex<Backoff>,
 }
 
 impl CodexAdapter {
@@ -222,6 +269,7 @@ impl CodexAdapter {
             disabled: StdMutex::new(None),
             reason: StdMutex::new(None),
             off: watch::channel(false).0,
+            retry: StdMutex::new(Backoff::default()),
         }
     }
 
@@ -333,10 +381,7 @@ impl CodexAdapter {
             .map_err(|e| format!("Codex initialized failed: {e}"))?;
         // Subscribe before resuming, so no turn notification is missed.
         let mut notes = rpc.notifications();
-        let resumed = match rpc
-            .request("thread/resume", json!({ "threadId": thread }))
-            .await
-        {
+        let resumed = match rpc.request("thread/resume", resume_params(thread)).await {
             Ok(v) => v,
             Err(e) => {
                 if e.unsupported() {
@@ -398,11 +443,26 @@ impl CodexAdapter {
     }
 }
 
-/// The in-progress turn in a `thread/resume` answer, if any.
-fn active_turn(resumed: &Value) -> Option<String> {
-    resumed
-        .pointer("/thread/turns")
-        .and_then(Value::as_array)?
+/// `thread/resume` without the thread's history: `excludeTurns` leaves `thread.turns` empty,
+/// and `initialTurnsPage` asks for only the newest turn, without its items, which is all
+/// Axle reads (is a turn running?). The answer stays small however long the thread is; a
+/// full one runs to hundreds of MiB on a long thread. An older Codex that ignores these
+/// fields answers with `thread.turns`, which `active_turn` still reads.
+pub fn resume_params(thread: &str) -> Value {
+    json!({
+        "threadId": thread,
+        "excludeTurns": true,
+        "initialTurnsPage": { "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded" },
+    })
+}
+
+/// The in-progress turn in a `thread/resume` answer, if any: from `initialTurnsPage.data`
+/// when the answer has the page, else from `thread.turns`.
+pub fn active_turn(resumed: &Value) -> Option<String> {
+    let page = resumed
+        .pointer("/initialTurnsPage/data")
+        .and_then(Value::as_array);
+    page.or_else(|| resumed.pointer("/thread/turns").and_then(Value::as_array))?
         .iter()
         .rev()
         .find(|t| t.get("status").and_then(Value::as_str) == Some("inProgress"))
@@ -489,6 +549,15 @@ impl WakeAdapter for CodexAdapter {
             return true;
         }
         *conn = None;
+        // A failed attempt's reason stays until the backoff lets the next one run.
+        if self
+            .retry
+            .lock()
+            .expect("retry lock")
+            .waiting(&thread, std::time::Instant::now())
+        {
+            return false;
+        }
         if let Some(why) = self.version_gate().await.reason() {
             self.set_reason(format!("Codex {why}"));
             return false;
@@ -503,10 +572,20 @@ impl WakeAdapter for CodexAdapter {
             Ok(c) => {
                 *conn = Some(Arc::new(c));
                 *self.reason.lock().expect("reason lock") = None;
+                self.retry.lock().expect("retry lock").succeeded();
                 true
             }
-            Err(why) => {
+            Err(why) if self.is_disabled() => {
                 self.set_reason(why);
+                false
+            }
+            Err(why) => {
+                let wait = self
+                    .retry
+                    .lock()
+                    .expect("retry lock")
+                    .failed(&thread, std::time::Instant::now());
+                self.set_reason(format!("{why}; next attempt in {} s", wait.as_secs()));
                 false
             }
         }
@@ -618,5 +697,86 @@ impl CodexAdapter {
             };
         }
         self.start(conn, d).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn resume_asks_for_no_history() {
+        let p = resume_params("th");
+        assert_eq!(p["threadId"], "th");
+        assert_eq!(p["excludeTurns"], true);
+        assert_eq!(p["initialTurnsPage"]["limit"], 1);
+        assert_eq!(p["initialTurnsPage"]["sortDirection"], "desc");
+        assert_eq!(p["initialTurnsPage"]["itemsView"], "notLoaded");
+    }
+
+    #[test]
+    fn active_turn_reads_the_initial_page() {
+        let running = json!({
+            "thread": {"id": "th", "turns": []},
+            "initialTurnsPage": {"data": [{"id": "t-7", "status": "inProgress", "items": []}],
+                                 "nextCursor": null},
+        });
+        assert_eq!(active_turn(&running).as_deref(), Some("t-7"));
+        let idle = json!({
+            "thread": {"id": "th", "turns": []},
+            "initialTurnsPage": {"data": [{"id": "t-7", "status": "completed", "items": []}]},
+        });
+        assert_eq!(active_turn(&idle), None);
+    }
+
+    #[test]
+    fn active_turn_falls_back_to_thread_turns() {
+        // An older Codex ignores `excludeTurns` and `initialTurnsPage`.
+        let old = json!({"thread": {"id": "th", "turns": [
+            {"id": "t-1", "status": "completed"},
+            {"id": "t-2", "status": "inProgress"},
+        ]}});
+        assert_eq!(active_turn(&old).as_deref(), Some("t-2"));
+        let null_page = json!({"initialTurnsPage": null, "thread": {"turns": [
+            {"id": "t-3", "status": "inProgress"},
+        ]}});
+        assert_eq!(active_turn(&null_page).as_deref(), Some("t-3"));
+        assert_eq!(active_turn(&json!({"thread": {"id": "th"}})), None);
+    }
+
+    #[test]
+    fn backoff_doubles_to_the_cap() {
+        let waits: Vec<u64> = (1..=8).map(|n| Backoff::delay(n).as_secs()).collect();
+        assert_eq!(waits, [30, 60, 120, 240, 480, 600, 600, 600]);
+        assert_eq!(Backoff::delay(u32::MAX), RETRY_MAX);
+    }
+
+    #[test]
+    fn backoff_waits_then_lets_the_next_attempt_run() {
+        let t0 = Instant::now();
+        let mut b = Backoff::default();
+        assert!(!b.waiting("t", t0), "the first attempt never waits");
+        assert_eq!(b.failed("t", t0), Duration::from_secs(30));
+        assert!(b.waiting("t", t0 + Duration::from_secs(29)));
+        assert!(!b.waiting("t", t0 + Duration::from_secs(30)));
+        let t1 = t0 + Duration::from_secs(30);
+        assert_eq!(b.failed("t", t1), Duration::from_secs(60));
+        assert!(b.waiting("t", t1 + Duration::from_secs(59)));
+        // Another thread is not held back by this one's failures, and starts over.
+        assert!(!b.waiting("other", t1));
+        assert_eq!(b.failed("other", t1), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn backoff_resets_on_success() {
+        let t0 = Instant::now();
+        let mut b = Backoff::default();
+        for _ in 0..5 {
+            b.failed("t", t0);
+        }
+        b.succeeded();
+        assert!(!b.waiting("t", t0));
+        assert_eq!(b.failed("t", t0), RETRY_FIRST);
     }
 }

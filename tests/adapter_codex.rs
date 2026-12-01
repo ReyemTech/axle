@@ -144,6 +144,27 @@ struct Behaviour {
     steer_stale: bool,
     /// Answer `turn/start` with "method not found".
     start_unknown: bool,
+    /// Answer `thread/resume` with an error the app-server knows the method for.
+    resume_error: bool,
+    /// Pad the `thread/resume` answer with this many bytes, as a long thread's would be
+    /// (an older Codex that ignores `excludeTurns`).
+    resume_pad: usize,
+    /// The thread has a turn running when it is resumed.
+    resume_running: bool,
+}
+
+/// A `thread/resume` answer of a little over `pad` bytes, built in one buffer (no second
+/// copy through a `Value`).
+fn padded_resume(id: &Value, pad: usize) -> String {
+    let head = format!(
+        r#"{{"id":{id},"result":{{"thread":{{"id":"{THREAD}","turns":[{{"id":"t-0","status":"completed","pad":""#
+    );
+    let tail = r#""}]}}}"#;
+    let mut text = String::with_capacity(head.len() + pad + tail.len());
+    text.push_str(&head);
+    text.extend(std::iter::repeat_n('x', pad));
+    text.push_str(tail);
+    text
 }
 
 impl Stub {
@@ -165,14 +186,36 @@ impl Stub {
                         seen.lock().unwrap().push(v.clone());
                         let Some(id) = v.get("id").cloned() else { continue };
                         let method = v["method"].as_str().unwrap_or_default();
+                        if method == "thread/resume" && behaviour.resume_pad > 0 {
+                            let big = padded_resume(&id, behaviour.resume_pad);
+                            if ws.send(Message::text(big)).await.is_err() {
+                                return;
+                            }
+                            continue;
+                        }
                         let answer = match method {
                             "initialize" => json!({"id": id, "result": {"userAgent": "stub"}}),
                             "thread/resume" if behaviour.resume_unknown => json!({
                                 "id": id, "error": {"code": -32601, "message": "method not found"}
                             }),
-                            "thread/resume" => json!({
-                                "id": id, "result": {"thread": {"id": THREAD, "turns": []}}
+                            "thread/resume" if behaviour.resume_error => json!({
+                                "id": id, "error": {"code": -32000, "message": "thread busy"}
                             }),
+                            "thread/resume" => {
+                                // Codex honours `excludeTurns` and answers the page asked for.
+                                assert_eq!(v["params"]["excludeTurns"], true, "{v}");
+                                assert_eq!(v["params"]["initialTurnsPage"]["limit"], 1, "{v}");
+                                let data = if behaviour.resume_running {
+                                    turn = Some("t-run".into());
+                                    json!([{"id": "t-run", "status": "inProgress", "items": []}])
+                                } else {
+                                    json!([])
+                                };
+                                json!({"id": id, "result": {
+                                    "thread": {"id": THREAD, "turns": []},
+                                    "initialTurnsPage": {"data": data, "nextCursor": null},
+                                }})
+                            }
                             "turn/start" if behaviour.start_unknown => json!({
                                 "id": id, "error": {"code": -32601, "message": "method not found"}
                             }),
@@ -291,7 +334,14 @@ async fn codex_handshake_sends_experimental_api_then_resumes() {
         frames[1].get("id").is_none(),
         "initialized is a notification"
     );
-    assert_eq!(frames[2]["params"], json!({"threadId": THREAD}));
+    assert_eq!(
+        frames[2]["params"],
+        json!({
+            "threadId": THREAD,
+            "excludeTurns": true,
+            "initialTurnsPage": {"limit": 1, "sortDirection": "desc", "itemsView": "notLoaded"},
+        })
+    );
     assert_eq!(a.turn_state().await, Some(TurnState::Idle));
     // A second check reuses the connection.
     assert!(a.check().await);
@@ -644,4 +694,106 @@ async fn codex_closed_resolves_for_a_connection_that_dropped_before_polling() {
         .expect("closed() resolves at once, so the round ends");
     // The next round finds no app-server: the heartbeat carries no channel.
     assert!(!a.check().await);
+}
+
+/// A turn running at resume time is read from `initialTurnsPage`.
+#[tokio::test]
+async fn codex_running_turn_is_read_from_the_initial_page() {
+    let dir = Scratch::new();
+    let bin = fake_codex(
+        &dir,
+        Fake {
+            version: "0.172.0",
+            daemon: true,
+        },
+    );
+    let stub = Stub::start(
+        &dir.socket(),
+        Behaviour {
+            resume_running: true,
+            ..Behaviour::default()
+        },
+    );
+    let session = SessionId::new();
+    record(&dir, session, None);
+    let a = adapter(&dir, bin, session);
+    assert!(a.check().await, "check: {:?}", a.reason());
+    assert_eq!(a.turn_state().await, Some(TurnState::Busy));
+    let d = Delivery::new("from the human", None, true);
+    assert_eq!(a.deliver(&d).await, PokeOutcome::Sent);
+    assert_eq!(
+        stub.last("turn/steer").unwrap()["params"]["expectedTurnId"],
+        "t-run"
+    );
+}
+
+/// An older Codex that ignores `excludeTurns` sends the whole thread: a long one's answer is
+/// larger than tungstenite's default limits (16 MiB a frame, 64 MiB a message). The resume
+/// still succeeds and a wake goes through.
+#[tokio::test]
+async fn codex_resumes_a_thread_larger_than_64_mib() {
+    let dir = Scratch::new();
+    let bin = fake_codex(
+        &dir,
+        Fake {
+            version: "0.172.0",
+            daemon: true,
+        },
+    );
+    let stub = Stub::start(
+        &dir.socket(),
+        Behaviour {
+            resume_pad: (64 << 20) + (1 << 20),
+            ..Behaviour::default()
+        },
+    );
+    let session = SessionId::new();
+    record(&dir, session, None);
+    let a = adapter(&dir, bin, session);
+    assert!(a.check().await, "check: {:?}", a.reason());
+    assert_eq!(a.turn_state().await, Some(TurnState::Idle));
+    let d = Delivery::new("[axl wake] after a long thread", None, false);
+    assert_eq!(a.deliver(&d).await, PokeOutcome::Sent);
+    let start = stub.last("turn/start").unwrap();
+    assert_eq!(start["params"]["clientUserMessageId"], d.id);
+}
+
+/// A failed resume is not retried at every heartbeat: the next check waits out the backoff
+/// without touching the app-server, and the reason says when the next attempt runs.
+#[tokio::test]
+async fn codex_failed_resume_backs_off() {
+    let dir = Scratch::new();
+    let bin = fake_codex(
+        &dir,
+        Fake {
+            version: "0.172.0",
+            daemon: true,
+        },
+    );
+    let stub = Stub::start(
+        &dir.socket(),
+        Behaviour {
+            resume_error: true,
+            ..Behaviour::default()
+        },
+    );
+    let session = SessionId::new();
+    record(&dir, session, None);
+    let a = adapter(&dir, bin, session);
+    assert!(!a.check().await);
+    let why = a.reason().unwrap();
+    assert!(
+        why.contains("Codex thread/resume failed: thread busy")
+            && why.contains("next attempt in 30 s"),
+        "{why}"
+    );
+    let seen = stub.frames().len();
+    let started = std::time::Instant::now();
+    assert!(!a.check().await);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "a check in the backoff makes no attempt"
+    );
+    assert_eq!(stub.frames().len(), seen);
+    assert_eq!(a.reason().unwrap(), why, "the reason stays put for the log");
 }
