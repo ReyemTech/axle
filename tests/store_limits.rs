@@ -382,3 +382,75 @@ store_matrix!(
         assert_eq!(refs, ["aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb", "default"]);
     }
 );
+
+store_matrix!(named_reading_keeps_a_newer_default, |store: Arc<
+    dyn Store,
+>| async move {
+    // A rollout reported the login at 90% at 12:01 (as `default`); the app-server's reading
+    // of 10%, taken at 12:00, arrives late. The newer number must survive the merge.
+    let rollout = session(&store, "mbp", "codex").await;
+    let app = session(&store, "mbp", "codex").await;
+    store
+        .record_account_limits(&report(
+            &rollout,
+            "default",
+            T0 + Duration::minutes(1),
+            vec![window(300, 90.0)],
+        ))
+        .await
+        .unwrap();
+    let known = "3f9a3f9a3f9a3f9a";
+    store
+        .record_account_limits(&report(&app, known, T0, vec![window(300, 10.0)]))
+        .await
+        .unwrap();
+    let rows = store.account_limits(Some("mbp")).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].key.account_ref, known);
+    assert_eq!(rows[0].window.used_percent, 90.0);
+    assert_eq!(rows[0].observed_at, T0 + Duration::minutes(1));
+});
+
+store_matrix!(
+    default_kept_when_its_account_cannot_be_told,
+    |store: Arc<dyn Store>| async move {
+        let a = session(&store, "mbp", "codex").await;
+        let b = session(&store, "mbp", "codex").await;
+        let rollout = session(&store, "mbp", "codex").await;
+        store
+            .record_account_limits(&report(&rollout, "default", T0, vec![window(300, 50.0)]))
+            .await
+            .unwrap();
+        store
+            .record_account_limits(&report(&a, "aaaaaaaaaaaaaaaa", T0, vec![window(300, 1.0)]))
+            .await
+            .unwrap();
+        // A second named account: the `default` reading cannot be told to belong to either.
+        store
+            .record_account_limits(&report(&b, "bbbbbbbbbbbbbbbb", T0, vec![window(300, 2.0)]))
+            .await
+            .unwrap();
+        let refs: Vec<String> = store
+            .account_limits(Some("mbp"))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|l| l.key.account_ref)
+            .collect();
+        // The first named account took the `default` reading over (it was the only one then);
+        // the second leaves what is there alone.
+        assert_eq!(refs, ["aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"]);
+        assert_eq!(
+            store
+                .account_limits(Some("mbp"))
+                .await
+                .unwrap()
+                .iter()
+                .find(|l| l.key.account_ref == "aaaaaaaaaaaaaaaa")
+                .unwrap()
+                .window
+                .used_percent,
+            1.0
+        );
+    }
+);

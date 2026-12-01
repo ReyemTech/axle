@@ -791,7 +791,7 @@ curl -s -X POST -H "Authorization: Bearer $AXL_TOKEN" -H "Content-Type: applicat
 |---|---|
 | `session_id` | Required. The registered session; the token must own it. |
 | `harness` | Required. Must be the session's own harness: a session reports only its own host's and harness's account. |
-| `account_ref` | Required. The first 16 lowercase hex characters of the SHA-256 of the harness's account id, hashed on the machine, or `default`. Axle never sees the id itself. A `default` reading is stored under the one named account of the same host and harness when there is exactly one, and a named reading takes over that host's `default` readings, so a login reported both ways is one account. |
+| `account_ref` | Required. The first 16 lowercase hex characters of the SHA-256 of the harness's account id, hashed on the machine, or `default`. Axle never sees the id itself. A `default` reading is stored under the one named account of the same host and harness when there is exactly one, and a named reading that is the host's one named account takes over its `default` readings (the newest reading of each window wins), so a login reported both ways is one account. |
 | `source` | Required. `codex_app_server` or `codex_rollout` (Codex sessions), `claude_statusline` or `claude_sdk` (Claude sessions). |
 | `plan` | Optional, at most 64 characters: the plan label the harness reports, shown only. |
 | `observed_at` | Required. RFC 3339, when the harness read the numbers: not more than a day old nor more than 5 minutes ahead of the server. A time ahead of the server is stored as the time the server received it. |

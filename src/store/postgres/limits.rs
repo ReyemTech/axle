@@ -155,8 +155,8 @@ impl PostgresStore {
 /// The account a reading is stored under. A Codex rollout names no account (`default`) while
 /// the app-server names it, so one login would split in two: a `default` reading joins the
 /// one account already known for its host and harness (and stays `default` when there are
-/// none or several), and a named reading takes over the host's `default` rows and the
-/// sessions bound to them (those only while it is the one named account there).
+/// none or several), and a named reading that is the host's one named account takes over its
+/// `default` readings (the newest per window wins) and the sessions bound to them.
 async fn reconcile_account(tx: &mut sqlx::PgConnection, r: &LimitReport) -> StoreResult<String> {
     let named: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT account_ref FROM account_limits
@@ -172,6 +172,36 @@ async fn reconcile_account(tx: &mut sqlx::PgConnection, r: &LimitReport) -> Stor
             _ => r.key.account_ref.clone(),
         });
     }
+    // Only while this is the host's one named account: the `default` readings are then
+    // its own. Several named accounts leave them as they are.
+    if named.iter().any(|n| *n != r.key.account_ref) {
+        return Ok(r.key.account_ref.clone());
+    }
+    // Each `default` window moves to the named account unless this report has that window
+    // at least as recently; a newer stored row wins on conflict.
+    let windows: Vec<i64> = r.windows.iter().map(|w| w.minutes).collect();
+    sqlx::query(
+        "INSERT INTO account_limits (host, harness, account_ref, window_minutes, used_percent,
+             resets_at, plan, source, session_id, observed_at, received_at)
+         SELECT host, harness, $3, window_minutes, used_percent, resets_at, plan, source,
+                session_id, observed_at, received_at
+           FROM account_limits
+          WHERE host = $1 AND harness = $2 AND account_ref = 'default'
+            AND NOT (window_minutes = ANY($4) AND observed_at <= $5)
+         ON CONFLICT (host, harness, account_ref, window_minutes) DO UPDATE SET
+             used_percent = excluded.used_percent, resets_at = excluded.resets_at,
+             plan = excluded.plan, source = excluded.source,
+             session_id = excluded.session_id, observed_at = excluded.observed_at,
+             received_at = excluded.received_at
+         WHERE excluded.observed_at > account_limits.observed_at",
+    )
+    .bind(&r.key.host)
+    .bind(&r.key.harness)
+    .bind(&r.key.account_ref)
+    .bind(&windows)
+    .bind(r.observed_at)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(
         "DELETE FROM account_limits
           WHERE host = $1 AND harness = $2 AND account_ref = 'default'",
@@ -180,16 +210,14 @@ async fn reconcile_account(tx: &mut sqlx::PgConnection, r: &LimitReport) -> Stor
     .bind(&r.key.harness)
     .execute(&mut *tx)
     .await?;
-    if named.iter().all(|n| *n == r.key.account_ref) {
-        sqlx::query(
-            "UPDATE session_limit_accounts SET account_ref = $1
-              WHERE host = $2 AND harness = $3 AND account_ref = 'default'",
-        )
-        .bind(&r.key.account_ref)
-        .bind(&r.key.host)
-        .bind(&r.key.harness)
-        .execute(&mut *tx)
-        .await?;
-    }
+    sqlx::query(
+        "UPDATE session_limit_accounts SET account_ref = $1
+          WHERE host = $2 AND harness = $3 AND account_ref = 'default'",
+    )
+    .bind(&r.key.account_ref)
+    .bind(&r.key.host)
+    .bind(&r.key.harness)
+    .execute(&mut *tx)
+    .await?;
     Ok(r.key.account_ref.clone())
 }
