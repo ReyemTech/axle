@@ -4,7 +4,6 @@
 //! is `<this pid>.json`.
 
 use std::future::IntoFuture;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -110,26 +109,24 @@ const SDK: &[(&str, &str)] = &[
     ("AXL_REWAKE_POLL_MS", "100"),
 ];
 
+/// Runs `axl hook <args>` with `stdin` fed from a closed file, not a pipe: the hook reads its
+/// payload under a short timeout, and a pipe's EOF also waits for every sibling test's forked
+/// child to drop its inherited copy of the write end.
 fn spawn(home: &Path, args: &[&str], stdin: &str, envs: &[(&str, &str)]) -> Child {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_axl"))
+    let input = home.join(format!("stdin-{}.json", uuid::Uuid::now_v7()));
+    std::fs::write(&input, stdin).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_axl"))
         .arg("hook")
         .args(args)
         .env_clear()
         .env("HOME", home)
         .env("AXL_TOKEN", "tok")
         .envs(envs.iter().copied())
-        .stdin(Stdio::piped())
+        .stdin(Stdio::from(std::fs::File::open(&input).unwrap()))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
         .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
-    child
 }
 
 struct Out {
@@ -177,7 +174,16 @@ async fn claimed(home: &Path, child: Child) -> Child {
             return child;
         }
         match finish(child, Duration::from_millis(50)).await {
-            Ok(o) => panic!("the waiter exited before claiming: {} {}", o.code, o.stderr),
+            Ok(o) => {
+                // `rewake.json` says why a waiter stood down (its `reason`).
+                let record =
+                    std::fs::read_to_string(session_file::rewake_path(home, std::process::id()))
+                        .unwrap_or_else(|e| format!("(no rewake.json: {e})"));
+                panic!(
+                    "the waiter exited before claiming: {} {}; rewake.json: {record}",
+                    o.code, o.stderr
+                )
+            }
             Err(c) => child = c,
         }
         assert!(

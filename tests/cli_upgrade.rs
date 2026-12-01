@@ -1,6 +1,8 @@
 //! The client side of the version handshake: the check interactive commands run first, a
 //! 426 from the API, and `axl upgrade`.
 
+mod common;
+
 use std::cell::RefCell;
 use std::future::IntoFuture;
 use std::io;
@@ -475,7 +477,6 @@ fn a_failed_command_is_a_failure() {
 /// first on `PATH`. It must say so and exit non-zero, never "Upgraded."
 #[test]
 fn a_failed_installer_download_fails_the_upgrade() {
-    use std::os::unix::fs::PermissionsExt;
     let home = TempHome::new();
     let bin = home.0.join(".cargo").join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -487,13 +488,11 @@ fn a_failed_installer_download_fails_the_upgrade() {
     std::fs::create_dir_all(&receipt).unwrap();
     std::fs::write(receipt.join("axle-mcp-receipt.json"), "{}").unwrap();
     let fake = home.0.join("fakebin");
-    std::fs::create_dir_all(&fake).unwrap();
-    std::fs::write(
-        fake.join("curl"),
+    common::fake_bin::fake_bin(
+        &fake,
+        "curl",
         "#!/bin/sh\necho 'curl: (6) no network' >&2\nexit 6\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(fake.join("curl"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let out = Command::new(&axl)
         .args(["upgrade", "--yes"])

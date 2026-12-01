@@ -11,6 +11,7 @@
 //! Bodies run on a multi-threaded runtime inside a spawned task (so they must be `Send`).
 #![allow(dead_code)]
 
+pub mod fake_bin;
 pub mod github_stub;
 
 use std::future::Future;

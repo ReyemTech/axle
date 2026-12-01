@@ -33,6 +33,11 @@ Store tests are written once with `store_matrix!(name, |store| async move { … 
 with `--features pg-tests`, a fresh schema per test). New store behaviour gets a
 `store_matrix!` test, never a SQLite-only one.
 
+Fake executables that tests spawn (`codex`, `curl`, shims) go through
+`tests/common/fake_bin.rs` (`fake_bin(dir, name, body)`), never `fs::write` plus `chmod`:
+running a script this process just wrote fails now and then on Linux with `ETXTBSY`. Put
+per-test state next to the link (`$(dirname "$0")`), not in the body.
+
 ## Architecture (the parts that span files)
 
 `docs/architecture.md` maps the tree; the load-bearing ideas:

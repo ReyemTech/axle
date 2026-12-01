@@ -255,9 +255,13 @@ fn load_reads_the_override_file() {
 
 #[test]
 fn serve_refuses_a_bad_prices_file() {
-    use std::io::Read;
     use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
+
+    // `serve` must exit on the bad file before it binds. Holding its address makes it exit
+    // even if that check regressed (at bind, without `line 5` in stderr), so the test fails
+    // instead of hanging, and needs no deadline.
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = taken.local_addr().unwrap().to_string();
 
     let dir = std::env::temp_dir().join(format!("axl-prices-serve-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -275,30 +279,15 @@ fn serve_refuses_a_bad_prices_file() {
             "DATABASE_URL",
             format!("sqlite://{}", dir.join("a.db").display()),
         )
-        .env("AXL_BIND", "127.0.0.1:0")
+        .env("AXL_BIND", &addr)
         .env("AXL_ADMIN_SECRET", "test-secret-0123456789")
         .env("AXL_PRICES_FILE", &bad)
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().unwrap();
-    let start = Instant::now();
-    let status = loop {
-        if let Some(s) = child.try_wait().unwrap() {
-            break s;
-        }
-        if start.elapsed() > Duration::from_secs(10) {
-            child.kill().ok();
-            panic!("serve did not exit on a bad prices file");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    let mut stderr = String::new();
-    child
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut stderr)
-        .unwrap();
+    let out = cmd.output().unwrap();
+    drop(taken);
+    let status = out.status;
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!status.success(), "{stderr}");
     assert!(
         stderr.contains("bad.toml") && stderr.contains("line 5"),

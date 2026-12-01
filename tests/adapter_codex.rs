@@ -2,6 +2,8 @@
 //! server on a Unix socket, reached through a fake `codex` whose `app-server proxy` relays
 //! its stdio to that socket (as the real one relays to the daemon's control socket).
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -89,10 +91,7 @@ fn fake_codex(dir: &Scratch, fake: Fake<'_>) -> PathBuf {
         relay = dir.0.join("relay.py").display(),
         sock = dir.socket().display(),
     );
-    let bin = dir.0.join("bin").join("codex");
-    std::fs::write(&bin, script).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let bin = common::fake_bin::fake_bin(&dir.0.join("bin"), "codex", &script);
     let settings = dir.0.join(".codex").join("app-server-daemon");
     std::fs::create_dir_all(&settings).unwrap();
     std::fs::write(
