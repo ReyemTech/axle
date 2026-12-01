@@ -126,6 +126,12 @@ pub const TABLES: &[TableSpec] = &[
         identity: None, columns: [
         "token_id" => Uuid, "host" => Text, "to_host" => Text, "created_at" => Ts,
     ]),
+    // `axl host rename --reclaim`: the audit trail of released host names.
+    export!("host_releases", key: ["id"], order: "released_at, id", deferred: [],
+        identity: None, columns: [
+        "id" => Uuid, "host" => Text, "token_id" => Uuid, "renamed_to" => Text,
+        "agents" => Int, "projects" => Int, "released_at" => Ts,
+    ]),
     export!("agents", key: ["id"], order: "created_at, id", deferred: ["merged_into"],
         identity: None, columns: [
         "id" => Uuid, "project_id" => Uuid, "host" => Text, "harness" => Text,

@@ -246,6 +246,159 @@ async fn admin_host_rename_is_owner_only_and_folds_the_machine() {
 }
 
 #[tokio::test]
+async fn admin_host_rename_reclaim_is_owner_only_and_releases_a_renamed_name() {
+    let app = app().await;
+    // A machine that reported "Mac" was renamed to "MBP"; the name stays reserved.
+    let (old_token, _) = app.machine("Mac").await;
+    let (status, body) = app
+        .post(
+            "/v1/admin/host/rename",
+            json!({"token": old_token, "host": "MBP"}),
+            &[("x-axl-admin-secret", SECRET)],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (token, me) = app.machine("Studio").await;
+
+    // Without --reclaim: refused, naming the override.
+    let (status, body) = app
+        .post(
+            "/v1/admin/host/rename",
+            json!({"token": token, "host": "Mac"}),
+            &[("x-axl-admin-secret", SECRET)],
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["detail"]
+            .as_str()
+            .unwrap()
+            .contains("axl host rename Mac --reclaim"),
+        "{body}"
+    );
+
+    // The reclaim needs the owner: no credential, or an agent token, is refused.
+    let reclaim = json!({"token": token, "host": "Mac", "reclaim": true});
+    let (status, _) = app
+        .post("/v1/admin/host/rename", reclaim.clone(), &[])
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let agent_bearer = format!("Bearer {token}");
+    let (status, _) = app
+        .post(
+            "/v1/admin/host/rename",
+            reclaim.clone(),
+            &[("authorization", &agent_bearer)],
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let agent = app
+        .state
+        .store
+        .get_agent(me.agent.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(agent.host, "Studio", "renamed without the owner");
+
+    // With the owner's approval (a host-rename grant), the name is released and taken.
+    let grants = &app.state.admin_grants;
+    let now = app.state.clock.now();
+    let start = grants.start_for(GrantPurpose::HostRename, "Studio", None, now);
+    let card = grants.lookup(&start.user_code, now).unwrap();
+    assert!(grants.decide(card.id, true, now));
+    let GrantPoll::Grant(grant) = grants.poll(&start.device_code, now) else {
+        panic!("no grant");
+    };
+    let bearer = format!("Bearer {grant}");
+    let (status, body) = app
+        .post(
+            "/v1/admin/host/rename",
+            reclaim,
+            &[("authorization", &bearer)],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["host"], "Mac");
+    assert_eq!(body["released"], 1);
+    assert_eq!(body["released_to"], "MBP");
+    assert_eq!(body["agents"], 1);
+    let agent = app
+        .state
+        .store
+        .get_agent(me.agent.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(agent.host, "Mac");
+
+    // A name another machine actively uses is still refused with --reclaim.
+    let (_, _) = app.machine("build-01").await;
+    let (status, body) = app
+        .post(
+            "/v1/admin/host/rename",
+            json!({"token": token, "host": "build-01", "reclaim": true}),
+            &[("x-axl-admin-secret", SECRET)],
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "host_taken");
+}
+
+#[tokio::test]
+async fn admin_host_rename_reclaim_refused_when_a_project_would_be_cut_off() {
+    let app = app().await;
+    let folder = "0123456789abcdef";
+    let session = |token: axle::domain::TokenId, key: &str, host: &str| {
+        let state = app.state.clone();
+        let (key, host) = (key.to_string(), host.to_string());
+        async move {
+            IdentityService::resolve(
+                &*state.store,
+                &*state.clock,
+                IdentityInput {
+                    project_key: Some(key),
+                    folder: Some(folder.into()),
+                    host,
+                    harness: "claude-code".into(),
+                    session: SessionId::new(),
+                    token,
+                },
+            )
+            .await
+            .unwrap()
+        }
+    };
+    // A revoked "MBP" left a project at this path; "Mac" (same path) is renamed to "MBP".
+    let (gone, _) = app.state.auth.create("old-mbp").await.unwrap();
+    session(gone, "local/MBP/web", "MBP").await;
+    app.state
+        .store
+        .revoke_token(gone, app.state.clock.now())
+        .await
+        .unwrap();
+    let (mac, _) = app.state.auth.create("mac").await.unwrap();
+    session(mac, "local/Mac/web", "Mac").await;
+    app.state.hosts.rename(mac, "MBP").await.unwrap();
+    let (third, _) = app.machine("Studio").await;
+
+    let (status, body) = app
+        .post(
+            "/v1/admin/host/rename",
+            json!({"token": third, "host": "Mac", "reclaim": true}),
+            &[("x-axl-admin-secret", SECRET)],
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "reclaim_refused");
+    let detail = body["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("machine mac") && detail.contains("project local/Mac/web"),
+        "{detail}"
+    );
+}
+
+#[tokio::test]
 async fn logging_in_again_on_the_same_machine_never_clashes_with_itself() {
     let app = app().await;
     let mut current: Option<String> = None;

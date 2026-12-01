@@ -234,6 +234,16 @@ impl Store for PausingStore {
         self.inner.find_local_project(host, folder).await
     }
 
+    async fn local_route_is_mine(
+        &self,
+        host: &str,
+        folder: &str,
+        token: TokenId,
+    ) -> StoreResult<bool> {
+        self.before("local_route_is_mine").await;
+        self.inner.local_route_is_mine(host, folder, token).await
+    }
+
     async fn note_adoption(&self, id: ProjectId, key: &str) -> StoreResult<()> {
         self.before("note_adoption").await;
         self.inner.note_adoption(id, key).await
@@ -317,6 +327,16 @@ impl Store for PausingStore {
     ) -> StoreResult<axle::store::HostRename> {
         self.before("rename_host").await;
         self.inner.rename_host(token, to, now).await
+    }
+
+    async fn release_host(
+        &self,
+        token: TokenId,
+        host: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<axle::store::HostRelease> {
+        self.before("release_host").await;
+        self.inner.release_host(token, host, now).await
     }
 
     async fn host_alias(&self, token: TokenId, host: &str) -> StoreResult<Option<String>> {

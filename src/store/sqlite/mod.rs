@@ -219,6 +219,15 @@ impl Store for SqliteStore {
         SqliteStore::find_local_project(self, host, folder).await
     }
 
+    async fn local_route_is_mine(
+        &self,
+        host: &str,
+        folder: &str,
+        token: TokenId,
+    ) -> StoreResult<bool> {
+        SqliteStore::local_route_is_mine(self, host, folder, token).await
+    }
+
     async fn note_adoption(&self, id: ProjectId, key: &str) -> StoreResult<()> {
         SqliteStore::note_adoption(self, id, key).await
     }
@@ -428,6 +437,15 @@ impl Store for SqliteStore {
         now: OffsetDateTime,
     ) -> StoreResult<crate::store::HostRename> {
         SqliteStore::rename_host(self, token, to, now).await
+    }
+
+    async fn release_host(
+        &self,
+        token: TokenId,
+        host: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<crate::store::HostRelease> {
+        SqliteStore::release_host(self, token, host, now).await
     }
 
     async fn host_alias(&self, token: TokenId, host: &str) -> StoreResult<Option<String>> {

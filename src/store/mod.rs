@@ -307,6 +307,16 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<Project>;
     /// The un-adopted local project of `folder` on `host`, if there is one.
     async fn find_local_project(&self, host: &str, folder: &str) -> StoreResult<Option<Project>>;
+    /// Whether `folder` on `host` leads to a project of machine `token`: the project
+    /// `local_project` would find there (the live local project, else the newest folder alias,
+    /// a rename's or an adoption's) has an agent with a session of `token`. Another machine's
+    /// project at the same path is not this machine's route.
+    async fn local_route_is_mine(
+        &self,
+        host: &str,
+        folder: &str,
+        token: TokenId,
+    ) -> StoreResult<bool>;
     /// Records that local project `id`'s folder now has git key `key`. No-op otherwise.
     async fn note_adoption(&self, id: ProjectId, key: &str) -> StoreResult<()>;
     /// Moves local project `id` to its recorded `adopt_key`: renames it in place when no
@@ -439,6 +449,24 @@ pub trait Store: Send + Sync {
         to: &str,
         now: OffsetDateTime,
     ) -> StoreResult<HostRename>;
+    /// Releases the reservation a rename left on `host` for machine `token` (`axl host
+    /// rename <host> --reclaim`): every agent named `host` that is folded into an agent with
+    /// another host, where that agent has no session of `token`'s machine, moves to a retired
+    /// name (`<host>~retired-<its id>`; id, fold and history unchanged), so `host` no longer
+    /// resolves to it. Local-project routing under `host` that no session of `token`'s machine
+    /// uses retires the same way: folder aliases under `host` (each first copied under the names
+    /// it led to, so an adopted project stays reachable), and live local projects of
+    /// `host` (each first gets a folder alias under the names it led to, so the renamed
+    /// machine still finds it). A `host_releases` row records it (only when something was
+    /// released). The renamed machine's own alias of `host` (`host_alias`, per token) stays:
+    /// it only routes that machine's still-running bridges to its renamed agents. One
+    /// transaction; the caller checks that no other machine actively uses `host`.
+    async fn release_host(
+        &self,
+        token: TokenId,
+        host: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<HostRelease>;
     /// The host a rename moved machine `token`'s `host` to, if any: a bridge started before
     /// the rename still sends the old name.
     async fn host_alias(&self, token: TokenId, host: &str) -> StoreResult<Option<String>>;

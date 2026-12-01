@@ -5,7 +5,7 @@ use sqlx::{PgConnection, Row};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::domain::{Adoption, Project, ProjectDelivery, ProjectId};
+use crate::domain::{Adoption, Project, ProjectDelivery, ProjectId, TokenId};
 use crate::store::{StoreError, StoreResult};
 
 use super::PostgresStore;
@@ -378,12 +378,10 @@ impl PostgresStore {
                 .await?
                 .ok_or(StoreError::NotFound("project"));
         }
-        // The plain key first; if another project has it, the folder-suffixed one. Either
+        // The plain key first; if another project has it, the folder-suffixed one, then numbered
+        // ones (`local_key_candidates`). Either
         // insert may lose a race to the same folder, which the lookup below then finds.
-        for candidate in [
-            key.to_string(),
-            crate::store::suffixed_local_key(key, folder),
-        ] {
+        for candidate in crate::store::local_key_candidates(key, folder) {
             let mut tx = self.db.write().await?;
             sqlx::query(
                 "INSERT INTO projects (id, key, display_name, created_at, local_host, local_folder)
@@ -431,6 +429,39 @@ impl PostgresStore {
         .as_ref()
         .map(project_from)
         .transpose()
+    }
+
+    pub(super) async fn local_route_is_mine(
+        &self,
+        host: &str,
+        folder: &str,
+        token: TokenId,
+    ) -> StoreResult<bool> {
+        // The project `local_project` would find for (host, folder), in its order: the live
+        // local project, else the newest alias to a still-local project, else the newest
+        // alias of any kind (an adoption's).
+        Ok(sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (
+                 SELECT 1 FROM sessions s JOIN agents g ON g.id = s.agent_id
+                  WHERE s.token_id = $3
+                    AND g.project_id = COALESCE(
+                        (SELECT p.id FROM projects p
+                          WHERE p.local_host = $1 AND p.local_folder = $2
+                            AND p.merged_into IS NULL),
+                        (SELECT x.project_id FROM project_aliases x
+                           JOIN projects p ON p.id = x.project_id
+                          WHERE x.local_host = $1 AND x.local_folder = $2
+                            AND p.merged_into IS NULL AND p.local_folder IS NOT NULL
+                          ORDER BY x.created_at DESC, x.id DESC LIMIT 1),
+                        (SELECT x.project_id FROM project_aliases x
+                          WHERE x.local_host = $1 AND x.local_folder = $2
+                          ORDER BY x.created_at DESC, x.id DESC LIMIT 1)))",
+        )
+        .bind(host)
+        .bind(folder)
+        .bind(token.as_uuid())
+        .fetch_one(&mut *self.db.read().await?)
+        .await?)
     }
 
     pub(super) async fn note_adoption(&self, id: ProjectId, key: &str) -> StoreResult<()> {
