@@ -841,6 +841,7 @@ async fn wake_requested_reaches_only_its_session() {
             trigger: WakeTrigger::HumanPost,
             text: "[axl from the human] hi".into(),
             steer_ok: true,
+            id: None,
         })
         .await
         .unwrap();

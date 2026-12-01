@@ -1233,3 +1233,43 @@ async fn busy_owner_without_a_steer_channel_is_not_steered() {
     );
     assert!(steer_flags(&mut env).is_empty());
 }
+
+/// Every `WakeRequested` carries an id unique to that request, so a bridge can tell a new
+/// wake from a re-sent one even when the text is the same (successive human posts).
+#[tokio::test]
+async fn each_wake_request_has_its_own_id() {
+    let mut env = Env::new().await;
+    let owner = env.session_of(PROJECT, "owner", "codex").await;
+    let task = env.task("owned").await;
+    let task = env.claim(&owner, task.id).await;
+    busy_on(&env, &owner, WakeChannel::CodexAppServer).await;
+    steer_flags(&mut env);
+
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        assert_eq!(
+            env.wake
+                .wake_owner(&task, WakeTrigger::HumanPost, None)
+                .await
+                .unwrap(),
+            Some(owner.session.id)
+        );
+        while let Ok(e) = env.events.try_recv() {
+            if let Event::WakeRequested { text, id, .. } = e {
+                seen.push((text, id));
+            }
+        }
+        // The bridge answers, settling the steer; later, the human posts again.
+        env.wake
+            .report(owner.session.id, Some(task.id), WakeOutcome::Sent, None)
+            .await
+            .unwrap();
+        env.advance(Duration::minutes(6));
+        busy_on(&env, &owner, WakeChannel::CodexAppServer).await;
+    }
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].0, seen[1].0, "the same text");
+    let (a, b) = (seen[0].1.clone().unwrap(), seen[1].1.clone().unwrap());
+    assert!(a.starts_with("wake-"), "{a}");
+    assert_ne!(a, b, "a new request is a new id");
+}

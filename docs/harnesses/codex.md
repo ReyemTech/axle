@@ -69,7 +69,11 @@ app-server that serves the thread:
    2 minutes. Any other wake for a busy session (peer mail, or a second steer while one is
    outstanding) is deferred, and sent when the session goes idle (see deferred wakes). In
    the bridge, wakes that may steer have their own lane, so one that is waiting for a turn
-   to end never holds up a steer behind it.
+   to end never holds up a steer behind it. The lanes outlive the bridge's wake stream: when
+   the stream drops, the bridge reconnects after its usual delay while a held wake keeps
+   waiting, so wakes sent after the reconnect are not late. If the same wake request (same
+   `id`) arrives again while it is still queued or held, it is delivered once; a new request
+   with the same text is a new wake.
 
 There are two ways to the app-server.
 
