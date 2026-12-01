@@ -184,87 +184,98 @@ async fn run(c: Collect<'_>, cfg: &crate::client::UsageConfig, limits: Limits) -
         }
     };
 
-    // The newest rate-limit reading in the rollout, for autonomy's gate: sent on its own,
-    // fail-open (a refusal or an outage is not reported and does not hold the cursors).
-    if c.harness == Harness::Codex
-        && let Some(seen) = reads
-            .first()
-            .and_then(|r| r.cursor.state.rate_limits.clone())
-    {
-        send_limits(
-            &server_url,
-            &token,
-            scope.as_deref(),
-            rollout_limits(session_id, &seen),
-        )
-        .await;
-    }
-
-    let records = merge(reads.iter_mut().flat_map(|r| r.records.drain(..)));
-    if records.is_empty() {
-        let unrecognised = reads
-            .iter_mut()
-            .find(|r| r.shaped && !r.any_record && !r.cursor.warned);
-        let line = unrecognised.map(|r| {
-            r.cursor.warned = true;
-            format!("usage parser {} does not recognise this log", parser.id())
+    // The newest rate-limit reading in the rollout, for autonomy's gate: sent beside the
+    // usage report, never ahead of it, and waited for only once the report and the cursors
+    // are done, so a slow limits request cannot spend the hook's deadline. Fail-open: a
+    // refusal or an outage is not reported and does not hold the cursors.
+    let limits_task = (c.harness == Harness::Codex)
+        .then(|| {
+            reads
+                .first()
+                .and_then(|r| r.cursor.state.rate_limits.clone())
+        })
+        .flatten()
+        .and_then(|seen| rollout_limits(session_id, &seen))
+        .map(|body| {
+            tokio::spawn(send_limits(
+                server_url.clone(),
+                token.clone(),
+                scope.clone(),
+                body,
+            ))
         });
-        save_all(c.home, &reads);
-        return line;
-    }
+    let line = async {
+        let records = merge(reads.iter_mut().flat_map(|r| r.records.drain(..)));
+        if records.is_empty() {
+            let unrecognised = reads
+                .iter_mut()
+                .find(|r| r.shaped && !r.any_record && !r.cursor.warned);
+            let line = unrecognised.map(|r| {
+                r.cursor.warned = true;
+                format!("usage parser {} does not recognise this log", parser.id())
+            });
+            save_all(c.home, &reads);
+            return line;
+        }
 
-    let report = UsageReport {
-        session_id,
-        parser: parser.id().to_string(),
-        harness_version: None,
-        harness_session_id: stdin.session_id,
-        records: records
-            .iter()
-            .map(|r| serde_json::to_value(r.to_wire(billing)))
-            .collect::<Result<_, _>>()
-            .ok()?,
-    };
-    let client = reqwest::Client::builder()
-        .default_headers(crate::version::scoped_client_headers(scope.as_deref()))
-        .timeout(SEND_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .ok()?;
-    let sent = client
-        .post(format!("{}/v1/usage", server_url.trim_end_matches('/')))
-        .bearer_auth(&token)
-        .json(&report)
-        .send()
-        .await;
-    let res = match sent {
-        Ok(res) => res,
-        Err(e) => return Some(format!("usage report not sent ({}); will retry", reason(e))),
-    };
-    let status = res.status();
-    if status.is_success() {
-        save_all(c.home, &reads);
-        let mut s = cursor::load_status(c.home);
-        s.last_success_at = rfc3339(SystemTime::now());
-        s.billing.insert(c.harness.name().to_string(), billing);
-        let _ = cursor::save_status(c.home, &s);
-        let outcome: IngestOutcome = res.json().await.unwrap_or_default();
-        return outcome.rejected.first().map(|first| {
-            format!(
-                "usage report: {} of {} records rejected ({})",
-                outcome.rejected.len(),
-                records.len(),
-                first.reason
-            )
-        });
+        let report = UsageReport {
+            session_id,
+            parser: parser.id().to_string(),
+            harness_version: None,
+            harness_session_id: stdin.session_id,
+            records: records
+                .iter()
+                .map(|r| serde_json::to_value(r.to_wire(billing)))
+                .collect::<Result<_, _>>()
+                .ok()?,
+        };
+        let client = reqwest::Client::builder()
+            .default_headers(crate::version::scoped_client_headers(scope.as_deref()))
+            .timeout(SEND_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .ok()?;
+        let sent = client
+            .post(format!("{}/v1/usage", server_url.trim_end_matches('/')))
+            .bearer_auth(&token)
+            .json(&report)
+            .send()
+            .await;
+        let res = match sent {
+            Ok(res) => res,
+            Err(e) => return Some(format!("usage report not sent ({}); will retry", reason(e))),
+        };
+        let status = res.status();
+        if status.is_success() {
+            save_all(c.home, &reads);
+            let mut s = cursor::load_status(c.home);
+            s.last_success_at = rfc3339(SystemTime::now());
+            s.billing.insert(c.harness.name().to_string(), billing);
+            let _ = cursor::save_status(c.home, &s);
+            let outcome: IngestOutcome = res.json().await.unwrap_or_default();
+            return outcome.rejected.first().map(|first| {
+                format!(
+                    "usage report: {} of {} records rejected ({})",
+                    outcome.rejected.len(),
+                    records.len(),
+                    first.reason
+                )
+            });
+        }
+        let code = status.as_u16();
+        if matches!(code, 400 | 403 | 404) {
+            save_all(c.home, &reads);
+            return Some(format!(
+                "usage report refused by the server (HTTP {code}); skipped"
+            ));
+        }
+        Some(format!("usage report not sent (HTTP {code}); will retry"))
     }
-    let code = status.as_u16();
-    if matches!(code, 400 | 403 | 404) {
-        save_all(c.home, &reads);
-        return Some(format!(
-            "usage report refused by the server (HTTP {code}); skipped"
-        ));
+    .await;
+    if let Some(task) = limits_task {
+        let _ = task.await;
     }
-    Some(format!("usage report not sent (HTTP {code}); will retry"))
+    line
 }
 
 /// The `POST /v1/limits` body for a rollout's rate-limit snapshot; `None` when it names no
@@ -292,14 +303,13 @@ fn rollout_limits(
 
 /// Sends `body` to `POST /v1/limits`, ignoring the outcome.
 async fn send_limits(
-    server_url: &str,
-    token: &str,
-    scope: Option<&str>,
-    body: Option<crate::usage::limits::WireLimits>,
+    server_url: String,
+    token: String,
+    scope: Option<String>,
+    body: crate::usage::limits::WireLimits,
 ) {
-    let Some(body) = body else { return };
     let Ok(client) = reqwest::Client::builder()
-        .default_headers(crate::version::scoped_client_headers(scope))
+        .default_headers(crate::version::scoped_client_headers(scope.as_deref()))
         .timeout(SEND_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()

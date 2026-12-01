@@ -1097,3 +1097,53 @@ async fn codex_rollout_rate_limits_are_reported() {
     assert_eq!(run(&h, &h.stdin(), s, &e).await, None);
     assert_eq!(count(&limits), 1);
 }
+
+/// A server whose `/v1/usage` answers at once and whose `/v1/limits` never answers in time.
+async fn fake_with_slow_limits() -> (String, Bodies) {
+    let usage = Bodies::default();
+    let app = Router::new()
+        .route("/v1/usage", post(usage_handler))
+        .with_state(Fake {
+            status: 200,
+            rejected: json!([]),
+            bodies: usage.clone(),
+        })
+        .route(
+            "/v1/limits",
+            post(|| async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                StatusCode::OK
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    (url, usage)
+}
+
+#[tokio::test]
+async fn slow_limits_never_hold_up_usage() {
+    let h = TempHome::new();
+    let rollout = codex_rollout(&h);
+    let fixture =
+        std::fs::read_to_string(Path::new(FIXTURES).join("codex/0.172.0/mixed.jsonl")).unwrap();
+    let limits = json!({
+        "timestamp": "2026-12-01T09:05:00.000Z",
+        "type": "event_msg",
+        "payload": {"type": "token_count", "info": null, "rate_limits": {
+            "primary": {"used_percent": 34.0, "window_minutes": 10080, "resets_at": 1764838800}
+        }}
+    })
+    .to_string();
+    h.write(&rollout, &format!("{fixture}{limits}\n"));
+    let (url, usage) = fake_with_slow_limits().await;
+    let e = env(&[]);
+    let stdin = stdin_for(&rollout);
+    let mut c = collect_args(Harness::Codex, h.path(), &stdin, session(&url), e.as_ref());
+    // SessionEnd: the hook gives the whole run one second.
+    c.session_end = true;
+    let _ = tokio::time::timeout(Duration::from_millis(800), collect(c)).await;
+    assert_eq!(sent_keys(&usage), ["resp_mixed0001", "resp_mixed0002"]);
+    let size = std::fs::metadata(&rollout).unwrap().len();
+    assert_eq!(h.offset(&rollout), size, "the cursors are saved");
+}
