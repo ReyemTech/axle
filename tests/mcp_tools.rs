@@ -925,6 +925,53 @@ store_matrix!(plan_gate_via_mcp, |store: Arc<dyn Store>| async move {
     assert_eq!(last["to"], "human");
     assert!(last["body"].as_str().unwrap().contains(WRAP_TAIL));
 
+    // Paths: lettered options in the text are parsed; explicit `options` win; an invalid
+    // set is refused.
+    let parsed = ok(
+        &lead,
+        "task_propose_plan",
+        json!({"id": id, "plan": "Pick.\n| **A** | small |\n| **B** | big |"}),
+    )
+    .await;
+    let detail = ok(&lead, "task_get", json!({"id": id})).await;
+    let last = detail["thread"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["id"], parsed["plan_message"]);
+    let options = |last: &Value| -> Vec<String> {
+        last["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o.as_str().unwrap().to_string())
+            .collect()
+    };
+    let got = options(&last);
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(
+        got[0].contains("A — small") && got[1].contains("B — big"),
+        "{got:?}"
+    );
+    ok(
+        &lead,
+        "task_propose_plan",
+        json!({"id": id, "plan": "Pick.\nA) small\nB) big", "options": ["Path 1", "Path 2"]}),
+    )
+    .await;
+    let detail = ok(&lead, "task_get", json!({"id": id})).await;
+    let last = detail["thread"].as_array().unwrap().last().unwrap().clone();
+    let got = options(&last);
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(
+        got[0].contains("Path 1") && got[1].contains("Path 2"),
+        "{got:?}"
+    );
+    let (is_error, text) = call(
+        &lead,
+        "task_propose_plan",
+        json!({"id": id, "plan": "Pick.", "options": ["only one"]}),
+    )
+    .await;
+    assert!(is_error && text.contains("options"), "{text}");
+
     // Someone else cannot propose.
     let other = server.agent("linux", "codex").await;
     let (is_error, text) = call(

@@ -315,7 +315,7 @@ store_matrix!(
         env.claim(&owner, planned.id).await;
         let (_, plan) = env
             .tasks
-            .propose_plan(&owner, planned.id, "step 1".into())
+            .propose_plan(&owner, planned.id, "step 1".into(), None)
             .await
             .unwrap();
         env.busy(&owner).await;

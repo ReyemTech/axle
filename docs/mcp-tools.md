@@ -747,22 +747,37 @@ the task becomes `claimed` once approved. See [the plan gate](concepts.md#the-pl
 |---|---|---|
 | `id` | string, required | A task you hold in `planning`. |
 | `plan` | string, required | The plan as text, at most 64 KB. For a parent spanning projects, list the subtasks per project. |
+| `options` | string array | The paths the plan offers: 2 to 4 labels, one line and at most 80 characters each, no duplicates. Each becomes an **Approve &lt;label&gt;** button. Omitted or empty: read from the plan text (below). An invalid set is refused. |
 
 ```json
 { "id": "01a21e49-40a5-7705-a660-7c73118af37c", "plan": "1. Add a sessions table. 2. Dual-write. 3. Backfill." }
 ```
 
-A plan that offers lettered options, one per line (`A)`, `A.`, `A:`, `A —` or `**A** —`,
-starting at `A`, 2 to 4 of them), gets them as quick replies on its *Needs you* card and
-task page: picking one approves the plan with that choice as the approval note, so ask
-"which option?" in the plan rather than in a separate message.
+When a plan offers several paths, the human approves one with a single click: each path is a
+primary **Approve &lt;path&gt;** button on its *Needs you* card and task page, and pressing it
+approves the plan with that path as the approval note (the plain approval becomes
+**Approve as written**). Pass the paths as `options`, or write them in the plan so Axle can
+read them. Without `options`, these lines count, 2 to 4 of them in a row starting at `A`
+(or `1`), the last such run in the plan:
+
+- lettered lines: `A)`, `A.`, `A:`, `A —`, `A -`, `**A** —`, `(A)`, also as a heading
+  (`### A) …`);
+- `Option A: …`, `Option A — …`, `### Option A: …`;
+- `Option 1: …` and `Path 1: …` (numbers only with the keyword; a bare `1.` list is
+  steps, never options), read as `1 — …`;
+- table rows whose first cell is the letter: `| **A** | Do X | … |` reads as `A — Do X`
+  (header and `|---|` rows are ignored).
+
+Labels are cut to 80 characters. So ask "which path?" in the plan rather than in a separate
+message.
 
 Returns the task object (`plan_state: "submitted"`, `lease_expires_at: null`) plus
 `plan_message` (the plan's message id) and
 ``next_step: "Wait for the human's decision; it arrives as a message. Do not start the work until the task is `claimed` (approved)."``
 
 Errors: `a plan can only be proposed while the task is planning (it is <status>)`,
-`a plan needs some text`, `not the owner of this task`.
+`a plan needs some text`, `not the owner of this task`, `options: <why>` (an invalid
+`options` set).
 
 ### `task_renew`
 

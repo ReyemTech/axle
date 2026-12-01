@@ -142,7 +142,12 @@ async fn plan_is_approved_from_the_task_page() {
     // Resubmitted, then approved.
     app.state
         .tasks
-        .propose_plan(&infra, task.id, "web-app first, then platform-infra".into())
+        .propose_plan(
+            &infra,
+            task.id,
+            "web-app first, then platform-infra".into(),
+            None,
+        )
         .await
         .unwrap();
     let plan = input_value(
@@ -369,7 +374,7 @@ async fn a_stale_plan_decision_shows_the_new_plan() {
     // The agent replaces the plan while the human is reading the old one.
     app.state
         .tasks
-        .propose_plan(&infra, task.id, "A different plan".into())
+        .propose_plan(&infra, task.id, "A different plan".into(), None)
         .await
         .unwrap();
     for (action, extra) in [("approve", None), ("changes", Some("smaller"))] {

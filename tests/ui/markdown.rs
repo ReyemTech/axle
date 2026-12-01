@@ -56,7 +56,7 @@ async fn markdown_renders_in_plan_thread_inbox_and_needs_you() {
     app.claim(&infra, task.id).await;
     app.state
         .tasks
-        .propose_plan(&infra, task.id, HOSTILE_MD.into())
+        .propose_plan(&infra, task.id, HOSTILE_MD.into(), None)
         .await
         .unwrap();
     let to_human = app

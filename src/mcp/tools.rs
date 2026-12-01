@@ -386,6 +386,11 @@ pub struct TaskProposePlanParams {
     /// The spec or plan, as text (at most 64 KB). For a parent spanning projects, list the
     /// subtasks per project.
     pub plan: String,
+    /// The paths the plan offers, when it offers several: 2 to 4 labels (one line, at most 80
+    /// characters each, no duplicates), each shown to the human as a one-click "Approve
+    /// <label>" button; the approval note names the chosen label. Without it, lettered
+    /// options in the plan text (`A) …`, `Option A: …`, `| **A** | … |`) are used.
+    pub options: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -656,8 +661,9 @@ impl AxleMcp {
         "Submit the spec or plan of a task you hold in `planning` for the human's approval; \
          calling it again replaces the plan under review. Then wait: the approval (or a \
          request for changes) arrives as a message, and the task becomes `claimed` once \
-         approved. While planning you may post, renew or release, but not create subtasks, \
-         block, review or complete."
+         approved. When the plan offers paths, pass them as `options`: the human approves one \
+         with a single click. While planning you may post, renew or release, but not create \
+         subtasks, block, review or complete."
     ))]
     async fn task_propose_plan(
         &self,
@@ -1618,7 +1624,11 @@ impl AxleMcp {
 
     async fn task_propose_plan_impl(&self, me: &Resolved, p: TaskProposePlanParams) -> ToolResult {
         let id: TaskId = parse_id("task", &p.id)?;
-        let (task, plan) = self.state.tasks.propose_plan(me, id, p.plan).await?;
+        let (task, plan) = self
+            .state
+            .tasks
+            .propose_plan(me, id, p.plan, p.options)
+            .await?;
         let mut v = self.summary(&mut self.labels(), &task).await?;
         v["plan_message"] = json!(plan.id);
         v["next_step"] = json!(

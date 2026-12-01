@@ -124,48 +124,149 @@ pub fn check_options(options: &[String]) -> Result<Vec<String>, MessageError> {
     Ok(out)
 }
 
-/// The lettered options a plan offers the human (`A`, `B`, … each starting a line, as in
-/// `- **A** — Do all four parts`), as quick replies: `A — Do all four parts`, cut to
-/// `OPTION_MAX` characters. The last run of consecutive letters from `A` counts (a plan's
-/// questions usually come last); fewer than `OPTIONS_MIN` or more than `OPTIONS_MAX` give
-/// none, and so does anything `check_options` would refuse.
+/// The options a plan offers the human, as quick replies cut to `OPTION_MAX` characters.
+/// A line offers one when it starts (after a quote, list marker, heading `#`s or emphasis)
+/// with:
+/// - a capital letter and a separator: `- **A** — Do all four parts`, `A)`, `(A)`, `A:`;
+/// - `Option` or `Path` and a letter or number: `Option A: …`, `### Option B — …`,
+///   `Path 1: …` (numbers only count after the keyword; a bare `1.` list is steps);
+/// - or a table row whose first cell is such a letter or keyword: `| **A** | Do X | … |`,
+///   read with the first non-empty cell after it.
+///
+/// Each reads as `A — Do all four parts` (or `1 — …`). The last run of consecutive keys
+/// from `A` (or `1`) counts (a plan's questions usually come last); fewer than
+/// `OPTIONS_MIN` or more than `OPTIONS_MAX` give none, and so does anything
+/// `check_options` would refuse.
 pub fn plan_options(plan: &str) -> Vec<String> {
-    let mut groups: Vec<Vec<String>> = Vec::new();
+    let mut groups: Vec<(bool, Vec<String>)> = Vec::new();
     for line in plan.lines() {
-        let Some((letter, text)) = lettered(line) else {
+        let Some((key, text)) = option_line(line) else {
             continue;
         };
-        let expected = groups
-            .last()
-            .map_or(b'A', |g| b'A' + u8::try_from(g.len()).unwrap_or(u8::MAX));
-        let option = option_text(letter, text);
-        if letter == b'A' {
-            groups.push(vec![option]);
-        } else if letter == expected
-            && let Some(g) = groups.last_mut()
+        let (numbered, index, label) = match key {
+            OptionKey::Letter(c) => (false, u32::from(c - b'A'), (c as char).to_string()),
+            OptionKey::Number(n) => (true, n.wrapping_sub(1), n.to_string()),
+        };
+        let option = option_text(&label, &text);
+        if index == 0 {
+            groups.push((numbered, vec![option]));
+        } else if let Some((kind, g)) = groups.last_mut()
+            && *kind == numbered
+            && usize::try_from(index).is_ok_and(|i| i == g.len())
         {
             g.push(option);
         }
     }
-    let Some(group) = groups
+    let Some((_, group)) = groups
         .into_iter()
         .rev()
-        .find(|g| (OPTIONS_MIN..=OPTIONS_MAX).contains(&g.len()))
+        .find(|(_, g)| (OPTIONS_MIN..=OPTIONS_MAX).contains(&g.len()))
     else {
         return Vec::new();
     };
     check_options(&group).unwrap_or_default()
 }
 
-/// `(letter, rest)` for a line that starts (after a list marker, quote or emphasis) with a
-/// single capital letter and a separator: `A)`, `A.`, `A:`, `A —`, `A -`, `**A**`, `(A)`.
-fn lettered(line: &str) -> Option<(u8, &str)> {
+/// What names an option: `A`…`Z`, or a number after `Option` / `Path`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OptionKey {
+    Letter(u8),
+    Number(u32),
+}
+
+/// `(key, text)` for a line that offers an option (see `plan_options`).
+fn option_line(line: &str) -> Option<(OptionKey, String)> {
+    if let Some(row) = table_option(line) {
+        return Some(row);
+    }
+    let s = strip_line_prefix(line);
+    if let Some((key, after)) = keyword_key(s) {
+        return option_body(after).map(|b| (key, b.to_string()));
+    }
+    lettered(s).map(|(c, b)| (OptionKey::Letter(c), b.to_string()))
+}
+
+/// The line without leading quote markers, list markers and heading `#`s.
+fn strip_line_prefix(line: &str) -> &str {
     let mut s = line.trim_start();
-    for marker in ["> ", "- ", "* ", "+ "] {
-        if let Some(rest) = s.strip_prefix(marker) {
-            s = rest.trim_start();
+    loop {
+        let before = s.len();
+        for marker in ["> ", "- ", "* ", "+ "] {
+            if let Some(rest) = s.strip_prefix(marker) {
+                s = rest.trim_start();
+            }
+        }
+        let hashes = s.trim_start_matches('#');
+        if hashes.len() < s.len() && hashes.starts_with(' ') {
+            s = hashes.trim_start();
+        }
+        if s.len() == before {
+            return s;
         }
     }
+}
+
+/// A table row (`| **A** | Do X | … |`) whose first non-empty cell names an option: the key
+/// and the first non-empty cell after it. Header and `|---|` rows name none.
+fn table_option(line: &str) -> Option<(OptionKey, String)> {
+    let row = line.trim();
+    let row = row.strip_prefix('|')?;
+    let mut cells = row
+        .strip_suffix('|')
+        .unwrap_or(row)
+        .split('|')
+        .map(str::trim)
+        .filter(|c| !c.is_empty());
+    let first = cells.next()?;
+    let bare = first.trim_matches(['*', '_', '(', ')', '`']).trim();
+    let key = if let [c] = bare.as_bytes()
+        && c.is_ascii_uppercase()
+    {
+        OptionKey::Letter(*c)
+    } else {
+        let (key, rest) = keyword_key(bare)?;
+        if !rest
+            .trim_matches(['*', '_', ')', ':', '.'])
+            .trim()
+            .is_empty()
+        {
+            return None;
+        }
+        key
+    };
+    let text = cells.next()?;
+    Some((key, text.to_string()))
+}
+
+/// `Option A` / `Path 1` (any case, emphasis allowed before it) at the start of `s`: the key
+/// and what follows it. The key stands alone: `Option Alpha` does not count.
+fn keyword_key(s: &str) -> Option<(OptionKey, &str)> {
+    let s = s.trim_start_matches(['*', '_']);
+    let rest = ["option ", "path "].iter().find_map(|k| {
+        s.get(..k.len())
+            .filter(|head| head.eq_ignore_ascii_case(k))
+            .map(|_| s[k.len()..].trim_start())
+    })?;
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let (key, after) = if digits > 0 {
+        let n: u32 = rest[..digits].parse().ok()?;
+        (OptionKey::Number(n), &rest[digits..])
+    } else {
+        let c = *rest.as_bytes().first()?;
+        if !c.is_ascii_uppercase() {
+            return None;
+        }
+        (OptionKey::Letter(c), &rest[1..])
+    };
+    if after.starts_with(char::is_alphanumeric) {
+        return None;
+    }
+    Some((key, after))
+}
+
+/// `(letter, rest)` for a line (its prefix already stripped) that starts with a single
+/// capital letter and a separator: `A)`, `A.`, `A:`, `A —`, `A -`, `**A**`, `(A)`.
+fn lettered(s: &str) -> Option<(u8, &str)> {
     let s = s.trim_start_matches(['*', '_', '(']);
     let c = *s.as_bytes().first()?;
     if !c.is_ascii_uppercase() {
@@ -173,17 +274,22 @@ fn lettered(line: &str) -> Option<(u8, &str)> {
     }
     // The letter stands alone: emphasis or a closing parenthesis right after it, or a
     // separator. "A plan", "Approve" and "A.B" do not count.
-    let after = &s[1..];
+    option_body(&s[1..]).map(|b| (c, b))
+}
+
+/// The option text after its key: emphasis or a closing parenthesis, then a separator
+/// (`.`, `:`, `—`, `–`, `- `), or whitespace after a closing mark. `None` when the key does
+/// not stand alone or nothing follows.
+fn option_body(after: &str) -> Option<&str> {
     let rest = after.trim_start_matches(['*', '_', ')']);
     let closed = rest.len() < after.len();
     let sep = rest.trim_start();
-    let body = if let Some(b) = sep
-        .strip_prefix(['.', ':', '—', '–'])
-        .or_else(|| sep.strip_prefix("- "))
-    {
+    let body = if let Some(b) = sep.strip_prefix(['.', ':', '—', '–']) {
         if b.starts_with(char::is_alphanumeric) {
             return None;
         }
+        b
+    } else if let Some(b) = sep.strip_prefix("- ") {
         b
     } else if closed && rest.starts_with(char::is_whitespace) {
         sep
@@ -194,14 +300,14 @@ fn lettered(line: &str) -> Option<(u8, &str)> {
     if body.is_empty() {
         return None;
     }
-    Some((c, body))
+    Some(body)
 }
 
-/// `A — <text>` with emphasis markers dropped, cut to `OPTION_MAX` characters.
-fn option_text(letter: u8, text: &str) -> String {
+/// `<label> — <text>` with emphasis markers dropped, cut to `OPTION_MAX` characters.
+fn option_text(label: &str, text: &str) -> String {
     let text: String = text.replace("**", "").replace("__", "").replace('`', "");
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let full = format!("{} — {text}", letter as char);
+    let full = format!("{label} — {text}");
     match full.char_indices().nth(OPTION_MAX - 1) {
         Some((cut, _)) => format!("{}…", &full[..cut]),
         None => full,
@@ -616,6 +722,7 @@ mod tests {
             ("A) yes\nB) no", vec!["A — yes", "B — no"]),
             ("A. one\nB: two", vec!["A — one", "B — two"]),
             ("(A) one\n(B) two", vec!["A — one", "B — two"]),
+            ("A - one\nB - two", vec!["A — one", "B — two"]),
         ] {
             assert_eq!(plan_options(text), want, "{text}");
         }
@@ -633,5 +740,77 @@ mod tests {
         let long = plan_options(&format!("A) {}\nB) b", "word ".repeat(40)));
         assert_eq!(long[0].chars().count(), 80);
         assert!(long[0].ends_with('…'));
+    }
+
+    #[test]
+    fn plan_options_reads_table_rows() {
+        let plan = "## Paths\n\n\
+                    | Option | What | Cost |\n\
+                    |---|---|---|\n\
+                    | **A** | Ship the parser only | low |\n\
+                    | **B** | Parser and UI buttons | medium |\n\
+                    | C |  | Everything, docs too | high |\n";
+        assert_eq!(
+            plan_options(plan),
+            vec![
+                "A — Ship the parser only",
+                "B — Parser and UI buttons",
+                "C — Everything, docs too",
+            ]
+        );
+        assert_eq!(
+            plan_options("| Option A | Do X |\n| Option B | Do Y |"),
+            vec!["A — Do X", "B — Do Y"]
+        );
+        // A header row and a separator row name no option.
+        assert!(plan_options("| A | B |\n|---|---|").is_empty());
+        assert!(plan_options("| Step | What |\n|---|---|\n| 1 | x |\n| 2 | y |").is_empty());
+    }
+
+    #[test]
+    fn plan_options_reads_option_and_path_keywords() {
+        for (text, want) in [
+            (
+                "Option A: Keep it small\nOption B — Go big",
+                vec!["A — Keep it small", "B — Go big"],
+            ),
+            (
+                "### Option A: Keep it small\nwhy\n### Option B: Go big\nwhy",
+                vec!["A — Keep it small", "B — Go big"],
+            ),
+            (
+                "### A) Keep it small\n### B) Go big\n### C) Stop",
+                vec!["A — Keep it small", "B — Go big", "C — Stop"],
+            ),
+            (
+                "- **Option A:** Keep it small\n- **Option B:** Go big",
+                vec!["A — Keep it small", "B — Go big"],
+            ),
+            (
+                "Option 1: Keep it small\nOption 2: Go big",
+                vec!["1 — Keep it small", "2 — Go big"],
+            ),
+            (
+                "## Path 1: Keep it small\n## Path 2 - Go big",
+                vec!["1 — Keep it small", "2 — Go big"],
+            ),
+        ] {
+            assert_eq!(plan_options(text), want, "{text}");
+        }
+        // Bare numbered lists are steps, never options.
+        assert!(plan_options("1. Write the parser\n2. Add the UI\n3. Ship").is_empty());
+        assert!(plan_options("1) one\n2) two").is_empty());
+        // The keyword needs a separate key: "Option Alpha" and "Optional" do not count.
+        assert!(plan_options("Option Alpha: x\nOption Beta: y").is_empty());
+        assert!(plan_options("Optional: x\nPaths: y").is_empty());
+        // One option alone, or five, give none.
+        assert!(plan_options("Option A: only one").is_empty());
+        assert!(
+            plan_options("Option 1: a\nOption 2: b\nOption 3: c\nOption 4: d\nOption 5: e")
+                .is_empty()
+        );
+        assert!(plan_options("| A | a |\n| B | b |\n| C | c |\n| D | d |\n| E | e |").is_empty());
+        // Letters and numbers do not continue each other's runs.
+        assert!(plan_options("Option A: x\nOption 2: y").is_empty());
     }
 }
