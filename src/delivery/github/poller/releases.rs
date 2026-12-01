@@ -66,6 +66,10 @@ pub(in crate::delivery::github) struct StageState {
     /// Per deployment (`"<repo> <id>"`): its settled latest status and URL (`success`, or a
     /// failure that never counts).
     pub(super) deploy_states: HashMap<String, (String, Option<String>)>,
+    /// Per repo: the deployment whose status was last read and found still pending. The
+    /// next cycle starts after it, so a deployment pending forever cannot take the one
+    /// status read a low cap leaves every cycle.
+    pub(super) deploy_cursor: HashMap<String, i64>,
 }
 
 /// Whether `name` is safe in a request path (`/commits/{name}`): no empty, `.` or `..`

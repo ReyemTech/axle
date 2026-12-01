@@ -1,6 +1,7 @@
 //! Phase 3, deployments: for each repo with merged tasks waiting for Deployed, its
 //! deployment list, then for each new deployment created after the oldest waiting task
-//! merged, oldest first, its latest status. A deployment counts once that status is
+//! merged, oldest first (after the one last read still pending), its latest status. A
+//! deployment counts once that status is
 //! `success`: to the project's required environment (ASCII case ignored) the waiting tasks
 //! its commit contains move to Deployed, with the tasks of a stored version its `ref` names;
 //! another environment is handed over all the same and noted on its tasks. Earlier states are
@@ -90,6 +91,12 @@ impl Poller {
             .filter_map(|x| x.created().filter(|at| *at >= oldest).map(|at| (x, at)))
             .collect();
         eligible.sort_by_key(|(x, at)| (*at, x.id));
+        // Go on after the deployment last read still pending (see `deploy_cursor`).
+        if let Some(last) = st.stages.deploy_cursor.get(&w.repo.to_string())
+            && let Some(i) = eligible.iter().position(|(x, _)| x.id == *last)
+        {
+            eligible.rotate_left(i + 1);
+        }
         let mut done = true;
         for (dep, at) in eligible {
             let delivery_id = format!("github:deployment:{}", dep.id);
@@ -157,6 +164,7 @@ impl Poller {
             _ => return Status::Pending,
         };
         let Some(latest) = latest else {
+            st.stages.deploy_cursor.insert(w.repo.to_string(), id);
             return Status::Pending;
         };
         let url = latest
@@ -176,7 +184,10 @@ impl Poller {
                     .insert(key, (latest.state.clone(), None));
                 Status::Failed
             }
-            _ => Status::Pending,
+            _ => {
+                st.stages.deploy_cursor.insert(w.repo.to_string(), id);
+                Status::Pending
+            }
         }
     }
 

@@ -1297,3 +1297,35 @@ async fn a_release_that_does_not_descend_carries_nothing() {
     assert_eq!(v.task_ids, vec![b.id]);
     assert_eq!(f.stage(&a).await, Some(DeliveryStage::Released));
 }
+
+/// Codex P2 (round 3): with a cap of 2, an older deployment pending forever took the one
+/// status read left every cycle, so a newer successful one was never read. Status reads
+/// now go on after the deployment last read still pending.
+#[tokio::test]
+async fn a_deployment_pending_forever_does_not_block_newer_ones() {
+    let f = fx_key(
+        "github.com/acme/web",
+        &[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", "2")],
+        None,
+    )
+    .await;
+    f.deploy_fx().await;
+    let a = f.merged(12, "a1a1").await;
+    f.script_list();
+    f.deployments(vec![
+        fixtures::deployment(6, "f0f0", "main", "production"),
+        fixtures::deployment(5, "eeee", "main", "production"),
+    ]);
+    f.statuses(5, &["in_progress"]);
+    f.statuses(6, &["success"]);
+    f.compare("a1a1", "f0f0", "ahead", &[], 2);
+    let mut all = Vec::new();
+    for _ in 0..12 {
+        all.extend(f.cycle().await);
+        if f.stage(&a).await == Some(DeliveryStage::Deployed) {
+            break;
+        }
+    }
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Deployed), "{all:?}");
+    assert!(count(&all, "/deployments/6/statuses") >= 1, "{all:?}");
+}
