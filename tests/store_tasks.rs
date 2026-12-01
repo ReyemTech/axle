@@ -2564,3 +2564,58 @@ store_matrix!(auto_parent_closing_unblocks_waiters, |store: Arc<
     assert_eq!(w.block, None);
     assert!(kinds(&env, &w).await.contains(&TaskEventKind::Unblocked));
 });
+
+store_matrix!(
+    declining_the_last_child_request_unblocks_auto_parent_waiters,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac", "claude-code").await;
+        let peer = env
+            .session_in(Some("github.com/reyemtech/other"), "peer", "codex")
+            .await;
+        let (x, c, p) = auto_split(&env, &a).await;
+        let asked = env
+            .svc
+            .request(
+                &peer,
+                NewRequest {
+                    project_id: x.project_id,
+                    title: "a piece of the parent".into(),
+                    body: "please".into(),
+                    eligibility: Eligibility::default(),
+                    importance: Importance::Normal,
+                    parent_id: Some(p),
+                },
+            )
+            .await
+            .unwrap()
+            .task;
+        assert_eq!(asked.status, TaskStatus::Requested);
+        let w = just_claimed(&env, &a).await;
+        env.svc
+            .block_with(
+                &a,
+                w.id,
+                BlockInput {
+                    reason: Some("needs the api".into()),
+                    waiting_on: Some(WaitingOn::Task(p)),
+                    unblock: None,
+                },
+            )
+            .await
+            .unwrap();
+        env.svc.complete(&a, x.id, done("api")).await.unwrap();
+        env.svc.complete(&a, c.id, done("docs")).await.unwrap();
+        assert_eq!(task_of(&env, p).await.status, TaskStatus::Claimed);
+
+        // Declining the last open child finishes the parent, and that unblocks its waiter.
+        env.svc
+            .decline_request(asked.id, asked.version, None)
+            .await
+            .unwrap();
+        assert_eq!(task_of(&env, p).await.status, TaskStatus::Done);
+        let w = task_of(&env, w.id).await;
+        assert_eq!(w.status, TaskStatus::Claimed);
+        assert!(kinds(&env, &w).await.contains(&TaskEventKind::Unblocked));
+    }
+);

@@ -2993,7 +2993,9 @@ impl TaskService {
             latest_plan: None,
             archive_plans: false,
             block: None,
-            unblock: None,
+            // Declining the last open child can finish a parent Axle created (or a
+            // `delivering` parent) as `done`, which unblocks its waiters.
+            unblock: Some(self.unblock_rule()),
             version: Some(version),
             sanctioned,
         };

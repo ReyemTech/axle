@@ -122,8 +122,10 @@ pub struct TransitionRequest {
     /// Whenever the resulting status is not `blocked`, the detail is cleared regardless.
     pub block: Option<BlockWrite>,
     /// When the transition makes the task `done`: unblocks, in the same transaction, every
-    /// `blocked` task waiting on it (see `UnblockRule`), and likewise for every `delivering`
-    /// ancestor the parent rule finished. `None` leaves them alone.
+    /// `blocked` task waiting on it (see `UnblockRule`), and likewise for every ancestor the
+    /// parent rule finished as `done` (a `delivering` parent, or a parent Axle created), which
+    /// any change closing a child can do. `None` leaves them alone, so every transition that
+    /// can close a child passes the rule.
     pub unblock: Option<UnblockRule>,
     /// Required version: applies only while the task's `version` equals this.
     pub version: Option<i64>,
