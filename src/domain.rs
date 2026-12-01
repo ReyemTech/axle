@@ -321,6 +321,12 @@ pub enum WakeTrigger {
     /// The task's PR started conflicting with its base: sent once per head SHA and conflict
     /// episode, with the conflict note.
     PrConflict,
+    /// Autonomy: the owner was idle holding an unfinished task.
+    AutonomyResume,
+    /// Autonomy: the oldest open task was routed to an idle session holding nothing.
+    AutonomyPickup,
+    /// Autonomy: the session finished its task, so the next open task was routed to it.
+    AutonomyChain,
 }
 
 text_enum!(WakeTrigger {
@@ -337,6 +343,9 @@ text_enum!(WakeTrigger {
     ReviewActivity => "review_activity",
     CiFailing => "ci_failing",
     PrConflict => "pr_conflict",
+    AutonomyResume => "autonomy_resume",
+    AutonomyPickup => "autonomy_pickup",
+    AutonomyChain => "autonomy_chain",
 });
 
 /// How an attempt turned out. Stored as unchecked text so later plans can add outcomes.
@@ -1196,6 +1205,9 @@ pub enum TaskEventKind {
     /// A deploy to an environment other than the project's required one named this task
     /// (payload `environment`, `version`, `url`). It never moves a stage.
     EnvironmentDeployed,
+    /// Autonomy woke the owner to continue the task (Axle's note says why; payload
+    /// `session_id`, `nudge`, `of`).
+    AutonomyNudged,
 }
 
 text_enum!(TaskEventKind {
@@ -1247,6 +1259,7 @@ text_enum!(TaskEventKind {
     PrConflict => "pr_conflict",
 
     EnvironmentDeployed => "environment_deployed",
+    AutonomyNudged => "autonomy_nudged",
 });
 
 /// Where a task's work lives: the host, the absolute path (repo checkout or worktree root)

@@ -1046,3 +1046,44 @@ async fn migrates_populated_tasks_table_postgres() {
     schema.drop().await;
     common::resume(outcome);
 }
+
+store_matrix!(autonomy_triggers_round_trip, |store: Arc<dyn Store>| async move {
+    let clock = TestClock::new(T0);
+    let a = agent(&store, &clock).await;
+    let session = a.session.id;
+    let triggers = [
+        WakeTrigger::AutonomyResume,
+        WakeTrigger::AutonomyPickup,
+        WakeTrigger::AutonomyChain,
+    ];
+    for t in triggers {
+        store
+            .insert_wake_attempt(&attempt(session, t, WakeOutcome::Sent, T0))
+            .await
+            .unwrap();
+    }
+    for t in triggers {
+        let q = AttemptQuery {
+            kind: WakeKind::Wake,
+            outcome: WakeOutcome::Sent,
+            session: Some(session),
+            task: None,
+            from_agent: None,
+            triggers: Some(vec![t]),
+            since: T0,
+            per_prompt: false,
+        };
+        assert_eq!(store.count_wake_attempts(&q).await.unwrap(), 1, "{t:?}");
+    }
+    let last = store.last_wake_sent(session).await.unwrap().unwrap();
+    assert!(triggers.contains(&last.trigger));
+    assert_eq!(WakeTrigger::AutonomyChain.as_str(), "autonomy_chain");
+    assert_eq!(
+        "autonomy_resume".parse::<WakeTrigger>().unwrap(),
+        WakeTrigger::AutonomyResume
+    );
+    assert_eq!(
+        "autonomy_nudged".parse::<TaskEventKind>().unwrap(),
+        TaskEventKind::AutonomyNudged
+    );
+});
