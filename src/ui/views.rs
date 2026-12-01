@@ -2126,7 +2126,9 @@ async fn task_frames(state: &AppState, event: &Event) -> UiResult<Frames> {
             return Ok(vec![("overview".to_string(), PING.to_string())]);
         }
         // Wake prompts and their results are for the bridge and the wake log, not a page.
-        Event::WakeRequested { .. } | Event::WakeResult { .. } => return Ok(Vec::new()),
+        Event::WakeRequested { .. } | Event::WakeResult { .. } | Event::ResetRequested { .. } => {
+            return Ok(Vec::new());
+        }
         // Tasks, messages and agents changed project: every view re-reads.
         Event::ProjectMerged { .. } => return Ok(refresh_frames()),
         // The banner, the projects page's health line and the cards' stalled chips.

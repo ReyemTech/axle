@@ -422,7 +422,7 @@ pub static KEYS: [KeySpec; 28] = [
         default: || json!("high"),
     },
     // Session handoff (docs/superpowers/specs/2026-12-01-session-handoff-design.md).
-    // Stored and shown now; enforced by the PRs that act on them.
+    // `handoff.driver` acts (the pane drivers); the triggers' keys come with the triggers.
     KeySpec {
         key: "handoff.enabled",
         label: "Session handoff",
@@ -469,7 +469,7 @@ pub static KEYS: [KeySpec; 28] = [
                asks you to type /clear.",
         kind: Kind::Choice(HANDOFF_DRIVERS),
         per_project: true,
-        enforced: false,
+        enforced: true,
         default: || json!("herdr"),
     },
 ];
@@ -1374,7 +1374,8 @@ mod tests {
         ] {
             let spec = spec(key).unwrap();
             assert!(spec.per_project, "{key}");
-            assert!(!spec.enforced, "{key}");
+            // The pane drivers act on `handoff.driver`; the triggers come later.
+            assert_eq!(spec.enforced, key == "handoff.driver", "{key}");
         }
     }
 

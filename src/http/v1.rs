@@ -59,6 +59,7 @@ pub fn routes() -> Router<AppState> {
         .route("/reservations/check", post(reservations_check))
         .route("/delivery/report", post(super::delivery::report))
         .route("/handoff/check", post(handoff_check))
+        .route("/handoff/reset", post(handoff_reset))
 }
 
 // ---------------------------------------------------------------- whoami
@@ -463,6 +464,13 @@ pub struct HeartbeatRequest {
     /// How Axle can wake this session, as the bridge last checked; older bridges omit it.
     #[serde(default)]
     pub wake_channel: Option<WakeChannel>,
+    /// The terminal pane the bridge found its harness in (session handoff); older bridges,
+    /// and bridges outside herdr and tmux, omit it.
+    #[serde(default)]
+    pub driver: Option<ResumeLocator>,
+    /// Whether that pane's driver can run here.
+    #[serde(default)]
+    pub driver_usable: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -501,6 +509,17 @@ async fn heartbeat(
         .await
     {
         eprintln!("axl: wake routing after a heartbeat failed: {e}");
+    }
+    if req.driver.is_some() || req.driver_usable.is_some() {
+        let report = crate::store::RuntimeReport {
+            driver: req.driver.as_ref().map(|d| Some(d.driver)),
+            pane_id: req.driver.as_ref().map(|d| Some(d.pane_id.as_str())),
+            driver_usable: req.driver_usable,
+            ..crate::store::RuntimeReport::empty(r.session.id, state.clock.now())
+        };
+        if let Err(e) = state.store.record_runtime(&report).await {
+            eprintln!("axl: recording the pane driver failed: {e}");
+        }
     }
     if let Err(e) = state.handoff.on_turn(r.session.id, req.turn_state).await {
         eprintln!("axl: handoff after a heartbeat failed: {e}");
@@ -1330,8 +1349,10 @@ impl Watcher {
         let result = match *event {
             Event::MessageCreated { id, to, .. } => self.wants_message(id, to).await,
             Event::TaskChanged { id, project_id, .. } => self.wants_task(id, project_id).await,
-            // A wake prompt goes to the one session it names.
-            Event::WakeRequested { session, .. } => Ok(session == self.session),
+            // A wake prompt, and a pane reset, go to the one session they name.
+            Event::WakeRequested { session, .. } | Event::ResetRequested { session, .. } => {
+                Ok(session == self.session)
+            }
             // The human's inbox, wake results and work-request hints are not an agent's
             // business, nor is the GitHub source's health (it drives the UI banner only).
             Event::HumanArchived { .. }
@@ -1571,5 +1592,45 @@ mod tests {
             preview(&"x".repeat(PREVIEW_CHARS)).chars().count(),
             PREVIEW_CHARS
         );
+    }
+}
+
+// ---------------------------------------------------------------- handoff reset
+
+#[derive(Debug, Deserialize)]
+pub struct HandoffResetRequest {
+    pub session_id: SessionId,
+    pub handoff_id: crate::domain::HandoffId,
+    pub outcome: crate::service::handoff::ResetReport,
+    /// Why it was refused or failed (at most 300 characters are kept).
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+/// The bridge reports how its pane driver's reset went (session handoff, "Reset"). `204`;
+/// `409` when the handoff is not this session's or not being reset.
+async fn handoff_reset(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    Json(req): Json<HandoffResetRequest>,
+) -> Result<StatusCode, ApiError> {
+    let r = session_for(&state, token, req.session_id).await?;
+    let applied = state
+        .handoff
+        .reset_result(
+            r.session.id,
+            req.handoff_id,
+            req.outcome,
+            req.detail.as_deref(),
+        )
+        .await
+        .map_err(ApiError::internal)?;
+    if applied {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "that handoff is not being reset for this session",
+        ))
     }
 }

@@ -16,8 +16,8 @@ use time::{Duration, OffsetDateTime};
 use crate::clock::Clock;
 use crate::config::ServerConfig;
 use crate::domain::{
-    HandoffBy, HandoffId, HandoffState, HandoffTrigger, PaneDriver, ResetMode, Session, SessionId,
-    TaskId, TurnState, WakeChannel, WakeKind, WakeOutcome, WakeTrigger, short_id,
+    HandoffBy, HandoffId, HandoffState, HandoffTrigger, PaneDriver, ProjectId, ResetMode, Session,
+    SessionId, TaskId, TurnState, WakeChannel, WakeKind, WakeOutcome, WakeTrigger, short_id,
 };
 use crate::events::{Event, EventBus};
 use crate::http::Shutdown;
@@ -26,8 +26,8 @@ use crate::service::settings;
 use crate::service::wake::{HELD, WakeService};
 use crate::store::{
     AttemptQuery, CONSUMABLE, ContextReading, DelegationQuery, DelegationStatus, Handoff,
-    HandoffChange, HandoffQuery, NewHandoff, RekeyMatch, RuntimeReport, Store, StoreResult,
-    TaskFilter,
+    HandoffChange, HandoffQuery, NewHandoff, RekeyMatch, RuntimeReport, SessionRuntime, Store,
+    StoreResult, TaskFilter,
 };
 
 use rules::{Mode, SafeInput};
@@ -80,6 +80,18 @@ impl SaveError {
             Self::TooLong => "The handoff is over 32 KiB; shorten it.",
         }
     }
+}
+
+/// What a bridge reports about a pane reset (`POST /v1/handoff/reset`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResetReport {
+    /// `/clear` was typed; the SessionStart hook confirms it.
+    Sent,
+    /// Nothing was typed: the pane did not verify or did not go idle.
+    Refused,
+    /// Typing failed.
+    Failed,
 }
 
 /// Where a session runs, as its SessionStart hook saw it.
@@ -509,6 +521,44 @@ impl HandoffService {
         Ok(())
     }
 
+    /// The bridge of `session` reports how the reset of `handoff` went. `Sent` keeps it
+    /// `resetting` (the SessionStart of the clear consumes it, or `RESET_CONFIRM` falls
+    /// back); `Refused` and `Failed` fall back to the human at once, with the bridge's
+    /// detail. `false` when the handoff is not that session's, or not resetting.
+    pub async fn reset_result(
+        &self,
+        session: SessionId,
+        handoff: HandoffId,
+        report: ResetReport,
+        detail: Option<&str>,
+    ) -> StoreResult<bool> {
+        let Some(h) = self.store.get_handoff(handoff).await? else {
+            return Ok(false);
+        };
+        if h.session_id != session || h.state != HandoffState::Resetting {
+            return Ok(false);
+        }
+        if report == ResetReport::Sent {
+            return Ok(true);
+        }
+        let why = detail
+            .map(|d| d.chars().take(300).collect::<String>())
+            .unwrap_or_else(|| "the pane driver could not clear the session".to_string());
+        let change = HandoffChange {
+            reset_mode: Some(ResetMode::Human),
+            detail: Some(&why),
+            ..HandoffChange::to(HandoffState::AwaitingClear, self.clock.now())
+        };
+        let moved = self
+            .store
+            .transition_handoff(h.id, &[HandoffState::Resetting], &change)
+            .await?;
+        if let Some(m) = &moved {
+            self.emit(m).await;
+        }
+        Ok(moved.is_some())
+    }
+
     /// Expiry, dead sessions, the reset fallback, safe-point moves and continue prompts.
     pub async fn tick(&self) -> StoreResult<()> {
         let now = self.clock.now();
@@ -619,24 +669,74 @@ impl HandoffService {
     /// The reset of a saved handoff at a safe point. Until the pane drivers land every reset
     /// is the human's: `awaiting_clear`, shown in Needs you.
     async fn start_reset(&self, h: &Handoff, now: OffsetDateTime) -> StoreResult<()> {
-        let change = HandoffChange {
-            reset_mode: Some(ResetMode::Human),
-            ..HandoffChange::to(HandoffState::AwaitingClear, now)
+        let runtime = self.runtime(h.session_id).await?;
+        let mode = rules::mode(self.allowed_driver(h.project_id).await?, runtime.as_ref());
+        let change = match mode {
+            Mode::Driver(d) => HandoffChange {
+                reset_mode: Some(ResetMode::Driver),
+                driver: Some(d),
+                ..HandoffChange::to(HandoffState::Resetting, now)
+            },
+            Mode::Human => HandoffChange {
+                reset_mode: Some(ResetMode::Human),
+                ..HandoffChange::to(HandoffState::AwaitingClear, now)
+            },
         };
-        if let Some(h) = self
+        let Some(moved) = self
             .store
             .transition_handoff(h.id, &[HandoffState::Saved], &change)
             .await?
-        {
-            self.emit(&h).await;
+        else {
+            return Ok(());
+        };
+        self.emit(&moved).await;
+        if let (Mode::Driver(driver), Some(bus)) = (mode, &self.events) {
+            bus.emit(Event::ResetRequested {
+                session: moved.session_id,
+                handoff: moved.id,
+                driver,
+                expect: runtime.and_then(|r| r.harness_session),
+                id: format!("reset-{}", uuid::Uuid::now_v7()),
+            })
+            .await;
         }
         Ok(())
     }
 
-    /// How `session` will be reset. The drivers step chooses with `rules::mode`; until then
-    /// it is always the human.
-    async fn reset_mode(&self, _session: SessionId) -> StoreResult<Mode> {
-        Ok(Mode::Human)
+    /// The session's runtime row, if it has one.
+    async fn runtime(&self, session: SessionId) -> StoreResult<Option<SessionRuntime>> {
+        Ok(self
+            .store
+            .session_runtime(&[session])
+            .await?
+            .into_iter()
+            .next())
+    }
+
+    /// `handoff.driver` for `project` (`None`: always the human).
+    async fn allowed_driver(&self, project: ProjectId) -> StoreResult<Option<PaneDriver>> {
+        Ok(settings::effective(&*self.store, Some(project))
+            .await?
+            .handoff()
+            .driver)
+    }
+
+    /// How `session` will be reset (`rules::mode`): its pane driver when one is on record,
+    /// usable and allowed by `handoff.driver`, else the human.
+    async fn reset_mode(&self, session: SessionId) -> StoreResult<Mode> {
+        let Some(s) = self.store.get_session(session).await? else {
+            return Ok(Mode::Human);
+        };
+        let project = self
+            .store
+            .get_agent(s.agent_id)
+            .await?
+            .and_then(|a| a.project_id);
+        let allowed = match project {
+            Some(p) => self.allowed_driver(p).await?,
+            None => None,
+        };
+        Ok(rules::mode(allowed, self.runtime(session).await?.as_ref()))
     }
 
     /// Wakes an idle `requested` handoff's session with the compose text, when it has a wake
