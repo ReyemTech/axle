@@ -322,6 +322,132 @@ pub struct GqlThreadComment {
     pub created_at: Option<String>,
 }
 
+/// `GET /repos/{o}/{r}/releases`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Release {
+    pub id: i64,
+    pub tag_name: String,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
+    pub prerelease: bool,
+    #[serde(default)]
+    pub html_url: String,
+    /// `None` for a draft.
+    #[serde(default)]
+    pub published_at: Option<String>,
+}
+
+impl Release {
+    pub fn published(&self) -> Option<OffsetDateTime> {
+        parse_time(self.published_at.as_deref())
+    }
+}
+
+/// `GET /repos/{o}/{r}/tags`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Tag {
+    pub name: String,
+    pub commit: TagCommit,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TagCommit {
+    pub sha: String,
+}
+
+/// `GET /repos/{o}/{r}/commits/{ref}`: the commit a tag or SHA names, and when it was
+/// committed.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Commit {
+    pub sha: String,
+    #[serde(default)]
+    pub commit: Option<CommitDetail>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CommitDetail {
+    #[serde(default)]
+    pub committer: Option<CommitPerson>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CommitPerson {
+    #[serde(default)]
+    pub date: Option<String>,
+}
+
+impl Commit {
+    /// The committer date.
+    pub fn date(&self) -> Option<OffsetDateTime> {
+        parse_time(
+            self.commit
+                .as_ref()
+                .and_then(|c| c.committer.as_ref())
+                .and_then(|p| p.date.as_deref()),
+        )
+    }
+}
+
+/// `GET /repos/{o}/{r}/compare/{base}...{head}`: `head` contains `base` when `status` is
+/// `ahead` or `identical`. `commits` lists at most 250 of `total_commits`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Compare {
+    pub status: String,
+    #[serde(default)]
+    pub total_commits: u32,
+    #[serde(default)]
+    pub commits: Vec<CompareCommit>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CompareCommit {
+    pub sha: String,
+}
+
+/// `GET /repos/{o}/{r}/deployments`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Deployment {
+    pub id: i64,
+    pub sha: String,
+    #[serde(rename = "ref", default)]
+    pub ref_: String,
+    #[serde(default)]
+    pub environment: String,
+    #[serde(default)]
+    pub created_at: Option<String>,
+}
+
+impl Deployment {
+    pub fn created(&self) -> Option<OffsetDateTime> {
+        parse_time(self.created_at.as_deref())
+    }
+}
+
+/// `GET /repos/{o}/{r}/deployments/{id}/statuses`, newest first.
+#[derive(Debug, Clone, Deserialize)]
+pub struct DeploymentStatus {
+    /// `error`, `failure`, `inactive`, `in_progress`, `queued`, `pending` or `success`.
+    pub state: String,
+    #[serde(default)]
+    pub environment_url: Option<String>,
+    #[serde(default)]
+    pub log_url: Option<String>,
+    #[serde(default)]
+    pub target_url: Option<String>,
+}
+
+impl DeploymentStatus {
+    /// Where the deploy can be seen: the environment's URL, else the log, else the target.
+    pub fn url(&self) -> Option<&str> {
+        [&self.environment_url, &self.log_url, &self.target_url]
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .find(|u| !u.is_empty())
+    }
+}
+
 /// A GitHub timestamp (RFC 3339), `None` when absent or unreadable.
 pub fn parse_time(s: Option<&str>) -> Option<OffsetDateTime> {
     s.and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
