@@ -226,6 +226,33 @@ shown.
   rendered as text, and posted into task threads as system notes that agents receive framed
   as information, with any forged frame markers defused.
 
+## Delivery webhook
+
+A project's [delivery webhook](delivery.md#signed-webhook) lets CI move its tasks to
+Released and Deployed without an agent token.
+
+- **Off without `AXL_SECRET_KEY`.** Every webhook URL then answers `404` with no body, the
+  same as an unknown hook id, so a URL says nothing about whether a project or hook exists.
+  The URL's id is 16 random bytes, never the project key.
+- **Secret at rest.** HMAC needs the secret itself, so it cannot be stored hashed. It is 32
+  random bytes, shown once, and stored sealed with XChaCha20-Poly1305 under `AXL_SECRET_KEY`
+  (a random 24-byte nonce per seal). The UI then shows only its fingerprint (the first 8 hex
+  digits of its SHA-256). A database copy without the key does not reveal it. Rotating keeps
+  the URL and replaces the secret.
+- **Signature.** `X-Axl-Signature` is HMAC-SHA256 over `<timestamp>.<raw body>`, computed
+  on the exact bytes received and compared in constant time. Any failure (a missing or
+  garbled header, a wrong signature, a timestamp more than 300 s off) is the same empty
+  `401`.
+- **Replay.** The timestamp window bounds a replay to 300 s; an `X-Axl-Delivery` id the
+  project already logged is refused with `409`, and ids are kept for good.
+- **Limits.** Bodies over 16 KB are refused (`413`); each hook takes 60 requests a minute
+  (`429`).
+- **Signal fields** are validated (version, environment, SHA, `https` URLs of at most 2 KB),
+  rendered as text, and links carry `rel="noopener noreferrer"`. Every signal is logged with
+  its source (`cli`, `webhook`) and outcome.
+- `axl report` with an agent token can move stages too: the same trust as any agent on the
+  server. Agents still cannot move stages through MCP.
+
 ## Network
 
 Keep Axle private. Bind it to loopback, a VPN or tailnet address, or a private network, and

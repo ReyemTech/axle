@@ -318,7 +318,7 @@ mod tests {
         assert!(check_sha("abcdef").is_err());
         assert!(check_sha(&"a".repeat(41)).is_err());
         assert!(check_sha("abcdef1").is_ok());
-        assert!(check_sha(&"0123456789abcdef0123456789abcdef01234567").is_ok());
+        assert!(check_sha("0123456789abcdef0123456789abcdef01234567").is_ok());
         assert!(check_sha("xyz1234").is_err());
 
         assert!(check_url("http://example.com/run/1").is_err());

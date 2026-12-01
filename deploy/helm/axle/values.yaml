@@ -84,6 +84,14 @@ github:
     name: ""
     key: token
 
+# The key that seals delivery webhook secrets (docs/delivery.md#signed-webhook): 32 random
+# bytes, standard base64 (`openssl rand -base64 32`), in an existing Secret, mounted as
+# AXL_SECRET_KEY. Empty name: webhooks are off; `axl report` with an agent token still works.
+# Keep the same key across upgrades: secrets sealed under another key no longer open.
+secretKeySecret:
+  name: ""
+  key: secret-key
+
 service:
   type: ClusterIP
   port: 7420

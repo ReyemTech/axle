@@ -108,6 +108,15 @@ spec:
                   key: {{ .key }}
             {{- end }}
             {{- end }}
+            {{- with .Values.secretKeySecret }}
+            {{- if .name }}
+            - name: AXL_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .name }}
+                  key: {{ .key }}
+            {{- end }}
+            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

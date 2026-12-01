@@ -59,7 +59,11 @@ once a pull request is linked, a `PR #123` link. With the [GitHub source](delive
 on, the card adds, as labelled chips: `CI passing`, `CI failing`, `CI pending` or `no CI`
 (while the task is in PR or earlier, each linking to the PR's checks), `merged 2h ago`
 (linking to the merge commit), `PR closed unmerged` or `merged into <branch>`, and
-`stalled · GitHub token rejected` when the project's GitHub source is unhealthy. A held task
+`stalled · GitHub token rejected` when the project's GitHub source is unhealthy. A task a
+[generic signal](delivery.md#released-and-deployed-generic-signals) moved shows its version
+(`v1.4.2`, linking to the release) and `deployed production 20m ago` (linking to the
+deploy); `deployed staging` is a quiet extra on a card still waiting for the required
+environment. A held task
 whose reserved paths (declared, or changed in its open PR) overlap other live work in its project shows an **overlaps N** chip
 (N other tasks; hover for what it means; see
 [file reservations](mcp-tools.md#file-reservations)).
@@ -304,7 +308,9 @@ The task page shows, top to bottom:
   agent-reported text.
 - **Delivery** (when the project has [stages](delivery.md) on, or a PR is linked): the
   short id, the linked PR as a chip (on the In PR row, or above the stages when In PR is
-  off), and the stages with where the task is. **Link PR** takes
+  off), and the stages with where the task is; a Released or Deployed row reached by a
+  signal shows its version (and environment) linking to the release or deploy, and an
+  implied row reads "implied by …". **Link PR** takes
   a pull request URL, **Unlink PR** removes it (not after a merge), **Advance stage** moves a
   delivering task one stage forward (offered while its own stage has one left) and **Mark done** finishes it. These are human only.
   With the [GitHub source](delivery.md#github) on, an open PR GitHub has read adds the
@@ -428,10 +434,22 @@ answers are written by the agent, so they are shown as plain text, never as mark
 Projects appear here on first contact. Rename a project's display name; the key stays the
 same and is shown on hover. A key that is a plain `host/path` links to its repository.
 
-Each project row has a **Delivery stages** disclosure with four checkboxes (**In PR**,
+Each project row has a **Delivery** disclosure with four checkboxes (**In PR**,
 **Merged**, **Released**, **Deployed**) and **Save stages**. Tasks with a PR move through the
 ticked stages after the agent completes them; done means the last one ticked. Unticking all
 turns stages off and finishes any task still delivering. See [Delivery stages](delivery.md).
+The same form sets the **Release source** and **Deploy source** (**Generic only** or
+**None**; a `github.com` project keeps its GitHub source listed) and the **Required
+environment** (default `production`; letters, digits and `. _ -`, at most 64).
+
+Below it, the **Webhook** block (only when the server has `AXL_SECRET_KEY`; otherwise it
+reads "Webhooks need AXL_SECRET_KEY on the server."): **Create signing secret** shows the
+webhook URL and its secret once, with "Copy it now; it is not shown again."; afterwards
+only the URL, the secret's fingerprint, **Rotate** (a new secret, same URL, shown once) and
+**Delete**. **Recent signals** lists the last 10 released and deployed signals with their
+version, environment, source, outcome (`applied`, `unmatched`, `duplicate`, `refused`), how
+many tasks moved and when, so a mistyped environment is visible. See
+[generic signals](delivery.md#released-and-deployed-generic-signals).
 For a project using the GitHub source, the panel ends with a health line: "GitHub: ok,
 checked 40s ago" or the failure in words, and the token's expiry when GitHub reports one.
 

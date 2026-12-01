@@ -119,6 +119,9 @@ pub async fn webhook(
     }
 }
 
+// Both arms are finished responses (the error arm is the early answer), so boxing one only
+// adds noise.
+#[allow(clippy::result_large_err)]
 async fn webhook_inner(
     state: &AppState,
     hook_id: &str,

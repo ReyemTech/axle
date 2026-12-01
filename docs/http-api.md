@@ -23,6 +23,8 @@ treat `/v1` as internal: it may change between releases.
 | `GET /v1/project` | bearer token | The session's project and any git remote waiting, for hooks |
 | `POST /v1/reservations/check` | bearer token | Which other live tasks reserve the staged files, for the git guard (read-only) |
 | `POST /v1/usage` | bearer token | Report token usage for a session the token owns |
+| `POST /v1/delivery/report` | bearer token | A released or deployed signal (`axl report`) |
+| `POST /hooks/delivery/{hook_id}` | HMAC signature | A project's signed delivery webhook |
 | `GET /install.sh` | none | The shell installer, with this server's address baked in |
 | `POST /v1/enroll` | none, per-IP limit | Redeem a one-time code for a token |
 | `POST /v1/login/start` | none, per-IP limit | Begin a device login |
@@ -595,6 +597,50 @@ agent when its folder now has a git remote that the owner can
 `local_host` is set for a local project; `adopt_key` once its folder has a git remote, until
 the owner moves the project to it. An unknown session is 404, another token's session 403.
 
+## `POST /v1/delivery/report`
+
+A generic released or deployed signal ([delivery](delivery.md#released-and-deployed-generic-signals)),
+as `axl report` sends it with an agent token. Behind the bearer token and its rate limit.
+
+```json
+{ "kind": "released", "version": "v1.4.2", "tasks": ["axl-4deae8e3"], "project": "github.com/acme/web" }
+{ "kind": "deployed", "version": "v1.4.2", "environment": "production", "url": "https://ci.example.com/d/7", "project": "github.com/acme/web" }
+```
+
+Fields: `kind` (`released` or `deployed`), `version`, `sha`, `environment` (required for
+`deployed`), `url`, `tasks` (task ids or `axl-` short ids, at most 100) and `project` (the
+project key, required). Unknown fields are refused. An optional `X-Axl-Delivery` header
+names the delivery; a repeated one moves nothing and answers `outcome: "duplicate"`.
+
+| Status | Body |
+|---|---|
+| `202` | `{ "outcome": "applied" \| "unmatched" \| "duplicate" \| "refused", "matched": 2, "message": "released v1.4.2: 2 tasks moved to Released" }` |
+| `400` | `{ "error": "<message>" }`: a field that breaks its rule (the message names it), a missing `project`, or `unknown project <key>` |
+| `401` | No valid token |
+
+`refused` means the project's source for that stage is `None` (or it has no stages). The
+signal is logged with its source `cli`.
+
+## `POST /hooks/delivery/{hook_id}`
+
+A project's signed webhook ([setup and a shell signing recipe](delivery.md#signed-webhook)).
+The body is the report above without `project` (the URL names it; a `project` field is
+`400`). Headers: `X-Axl-Timestamp` (Unix seconds), `X-Axl-Signature: sha256=<hex>` (the
+HMAC-SHA256, under the project's secret, of `<timestamp>.<raw body>` as sent), optional
+`X-Axl-Delivery`.
+
+Checked in this order:
+
+| Status | When |
+|---|---|
+| `404`, empty | Unknown hook id, or the server has no `AXL_SECRET_KEY` |
+| `413` | Body over 16 KB |
+| `429` | Over 60 requests a minute for this hook (`Retry-After` set) |
+| `401`, empty | A missing or garbled header, a timestamp more than 300 s from the server's clock, or a wrong signature (no detail either way) |
+| `400` | A bad report (the message names the field) |
+| `409` | An `X-Axl-Delivery` id the project already logged (delivery ids are kept for good) |
+| `202` | Applied: `{ "outcome", "matched", "message" }` as above; the signal's source is `webhook` |
+
 ## `POST /v1/usage`
 
 Reports the token usage of one session: one record per model response. The hooks send it
@@ -692,7 +738,7 @@ data: {"id":"01a21e49-812d-71b1-a958-8ed6820c5bc3","to":{"kind":"project","id":"
 | Event | Data | Sent to the session when |
 |---|---|---|
 | `MessageCreated` | `id`, `to` (`kind` and `id`), `project_id` | The message is addressed to it: its session, its agent, its home project, or a task its agent owns or created. Never for its agent's own messages. |
-| `TaskChanged` | `id`, `project_id`, `status`, `kind` (the history event kind; delivery adds `pr_linked`, `pr_relinked`, `pr_unlinked`, `ci_changed` (CI or other PR state from the GitHub source), `stage_reached` and `delivered`, see [delivery](delivery.md#history)) | The task is in its home project, spans its home project, or its agent owns or created it. |
+| `TaskChanged` | `id`, `project_id`, `status`, `kind` (the history event kind; delivery adds `pr_linked`, `pr_relinked`, `pr_unlinked`, `ci_changed` (CI or other PR state from the GitHub source), `stage_reached`, `delivered` and `environment_deployed` (a deploy to another environment than the required one), see [delivery](delivery.md#history)) | The task is in its home project, spans its home project, or its agent owns or created it. |
 | `WakeRequested` | `session`, `task` (or `null`), `trigger` (`human_post`, `peer_post`, `review_activity`, `ci_failing`, `pr_conflict`, `queue`, …), `text`, `steer_ok`, `id` | The event names this session. No other session sees it. The bridge types `text` into the harness as the wake prompt. `steer_ok` is true for mail from the human (`human_post`, `human_reply`, `human_decision`) and for `review_activity`, `ci_failing` or `pr_conflict` on a task the session owns: only those may be added to a running turn (Codex `turn/steer`); every other wake waits for the turn to end. `id` (`wake-<uuid>`) is unique to the wake request: a bridge that sees the same `id` twice delivers it once. |
 | `ProjectMerged` | `from`, `into` (project ids) | Its home project was a local project the owner just merged into `into` ([adopting a git remote](concepts.md#adopting-a-git-remote)). The stream now follows the session's surviving agent and project; re-read the inbox. |
 | `Lagged` | the number of dropped events | The subscriber fell behind. Re-read the inbox and tasks. The server re-resolves the session's agent and project, so the stream keeps following them even if a dropped event was a `ProjectMerged`. |
