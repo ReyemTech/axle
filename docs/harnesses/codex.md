@@ -241,8 +241,9 @@ reads Codex's numbers two ways, and needs no setup for either:
 
 Windows are told apart by length, never by position: on some plans the only window is
 `primary` with 10080 minutes, the weekly one. The account id from the app-server is hashed on
-the machine (the first 16 hex characters of its SHA-256) before it is sent; a rollout names no
-account, so its readings go to the machine's `default` Codex account. No credential is read
+the machine (the first 16 hex characters of its SHA-256) before it is sent. A rollout names no
+account: its readings join the one Codex account the app-server named on that machine, so
+both ways update the same windows (with no named account, or several, they stay `default`). No credential is read
 and no Codex traffic goes through Axle. Sending a reading is fail-open: a refusal or an outage
 is dropped quietly, and the next reading follows.
 

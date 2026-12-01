@@ -770,3 +770,32 @@ store_matrix!(shared_account_keeps_each_session_bound, |store: Arc<
     assert_eq!(env.verdict(&a).await, GateVerdict::Ok);
     assert_eq!(env.verdict(&b).await, GateVerdict::Ok);
 });
+
+store_matrix!(
+    rollout_and_app_server_readings_are_one_account,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let rollout = env.agent(PA).await;
+        let app = env.agent(PA).await;
+        subscription(&env, &rollout).await;
+        subscription(&env, &app).await;
+        // The rollout-only session read its login under the limit, as `default`.
+        env.reading(&rollout, "default", &[(300, 10.0), (10080, 10.0)])
+            .await;
+        // A minute later the app-server poll of another session names the same login, over it.
+        env.clock.advance(Duration::minutes(1));
+        env.beat(&rollout).await;
+        env.beat(&app).await;
+        env.reading(&app, "3f9a3f9a3f9a3f9a", &[(300, 10.0), (10080, 85.0)])
+            .await;
+        for s in [&rollout, &app] {
+            assert!(
+                matches!(env.verdict(s).await, GateVerdict::Hold(Hold::Limit { .. })),
+                "{}",
+                s.session.id
+            );
+        }
+        let s = env.autonomy.status(project_of(&rollout)).await.unwrap();
+        assert_eq!(s.accounts.len(), 1, "{:?}", s.accounts);
+    }
+);

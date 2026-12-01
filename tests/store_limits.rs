@@ -269,3 +269,116 @@ store_matrix!(session_binding_survives_another_reporter, |store: Arc<
             .is_empty()
     );
 });
+
+// One Codex login is reported two ways: the app-server names its account (hashed), a rollout
+// names none (`default`). Both must land on one account.
+
+store_matrix!(default_reading_joins_the_known_account, |store: Arc<
+    dyn Store,
+>| async move {
+    let app = session(&store, "mbp", "codex").await;
+    let rollout = session(&store, "mbp", "codex").await;
+    let known = "3f9a3f9a3f9a3f9a";
+    store
+        .record_account_limits(&report(&app, known, T0, vec![window(10080, 90.0)]))
+        .await
+        .unwrap();
+    let written = store
+        .record_account_limits(&report(
+            &rollout,
+            "default",
+            T0 + Duration::minutes(1),
+            vec![window(10080, 91.0)],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(written, 1);
+    let rows = store.account_limits(Some("mbp")).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].key.account_ref, known);
+    assert_eq!(rows[0].window.used_percent, 91.0);
+    assert_eq!(
+        store.session_accounts(&[rollout.session.id]).await.unwrap(),
+        vec![(rollout.session.id, key("mbp", "codex", known))]
+    );
+});
+
+store_matrix!(known_account_absorbs_earlier_default, |store: Arc<
+    dyn Store,
+>| async move {
+    let rollout = session(&store, "mbp", "codex").await;
+    let app = session(&store, "mbp", "codex").await;
+    let other_host = session(&store, "studio", "codex").await;
+    store
+        .record_account_limits(&report(&rollout, "default", T0, vec![window(10080, 10.0)]))
+        .await
+        .unwrap();
+    store
+        .record_account_limits(&report(
+            &other_host,
+            "default",
+            T0,
+            vec![window(10080, 5.0)],
+        ))
+        .await
+        .unwrap();
+    let known = "3f9a3f9a3f9a3f9a";
+    store
+        .record_account_limits(&report(
+            &app,
+            known,
+            T0 + Duration::minutes(1),
+            vec![window(10080, 90.0)],
+        ))
+        .await
+        .unwrap();
+    // On this host only the named account is left, and the rollout session moved to it.
+    let mbp = store.account_limits(Some("mbp")).await.unwrap();
+    assert_eq!(
+        mbp.iter()
+            .map(|l| (l.key.account_ref.as_str(), l.window.used_percent))
+            .collect::<Vec<_>>(),
+        vec![(known, 90.0)]
+    );
+    assert_eq!(
+        store.session_accounts(&[rollout.session.id]).await.unwrap(),
+        vec![(rollout.session.id, key("mbp", "codex", known))]
+    );
+    // Another machine's `default` is its own login, untouched.
+    let studio = store.account_limits(Some("studio")).await.unwrap();
+    assert_eq!(studio.len(), 1);
+    assert_eq!(studio[0].key.account_ref, "default");
+});
+
+store_matrix!(
+    default_stays_apart_when_several_accounts_are_known,
+    |store: Arc<dyn Store>| async move {
+        let a = session(&store, "mbp", "codex").await;
+        let b = session(&store, "mbp", "codex").await;
+        let c = session(&store, "mbp", "codex").await;
+        for (s, acct) in [(&a, "aaaaaaaaaaaaaaaa"), (&b, "bbbbbbbbbbbbbbbb")] {
+            store
+                .record_account_limits(&report(s, acct, T0, vec![window(10080, 1.0)]))
+                .await
+                .unwrap();
+        }
+        // Which of the two a rollout is cannot be told: it stays `default`.
+        store
+            .record_account_limits(&report(
+                &c,
+                "default",
+                T0 + Duration::minutes(1),
+                vec![window(10080, 2.0)],
+            ))
+            .await
+            .unwrap();
+        let refs: Vec<String> = store
+            .account_limits(Some("mbp"))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|l| l.key.account_ref)
+            .collect();
+        assert_eq!(refs, ["aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb", "default"]);
+    }
+);

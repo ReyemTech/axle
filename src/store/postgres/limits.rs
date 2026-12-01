@@ -34,6 +34,7 @@ fn limit_from(row: &PgRow) -> StoreResult<AccountLimit> {
 impl PostgresStore {
     pub(super) async fn record_account_limits(&self, r: &LimitReport) -> StoreResult<u32> {
         let mut tx = begin(&self.db).await?;
+        let account = reconcile_account(&mut tx, r).await?;
         let mut written = 0;
         for w in &r.windows {
             // The guard is the rule: a reading no newer than the stored one changes nothing.
@@ -50,7 +51,7 @@ impl PostgresStore {
             )
             .bind(&r.key.host)
             .bind(&r.key.harness)
-            .bind(&r.key.account_ref)
+            .bind(&account)
             .bind(w.minutes)
             .bind(w.used_percent)
             .bind(w.resets_at)
@@ -76,7 +77,7 @@ impl PostgresStore {
         .bind(r.session.as_uuid())
         .bind(&r.key.host)
         .bind(&r.key.harness)
-        .bind(&r.key.account_ref)
+        .bind(&account)
         .bind(r.observed_at)
         .execute(&mut *tx)
         .await?;
@@ -149,4 +150,46 @@ impl PostgresStore {
         tx.commit().await?;
         Ok(n)
     }
+}
+
+/// The account a reading is stored under. A Codex rollout names no account (`default`) while
+/// the app-server names it, so one login would split in two: a `default` reading joins the
+/// one account already known for its host and harness (and stays `default` when there are
+/// none or several), and a named reading takes over the host's `default` rows and the
+/// sessions bound to them (those only while it is the one named account there).
+async fn reconcile_account(tx: &mut sqlx::PgConnection, r: &LimitReport) -> StoreResult<String> {
+    let named: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT account_ref FROM account_limits
+          WHERE host = $1 AND harness = $2 AND account_ref <> 'default'",
+    )
+    .bind(&r.key.host)
+    .bind(&r.key.harness)
+    .fetch_all(&mut *tx)
+    .await?;
+    if r.key.account_ref == "default" {
+        return Ok(match named.as_slice() {
+            [one] => one.clone(),
+            _ => r.key.account_ref.clone(),
+        });
+    }
+    sqlx::query(
+        "DELETE FROM account_limits
+          WHERE host = $1 AND harness = $2 AND account_ref = 'default'",
+    )
+    .bind(&r.key.host)
+    .bind(&r.key.harness)
+    .execute(&mut *tx)
+    .await?;
+    if named.iter().all(|n| *n == r.key.account_ref) {
+        sqlx::query(
+            "UPDATE session_limit_accounts SET account_ref = $1
+              WHERE host = $2 AND harness = $3 AND account_ref = 'default'",
+        )
+        .bind(&r.key.account_ref)
+        .bind(&r.key.host)
+        .bind(&r.key.harness)
+        .execute(&mut *tx)
+        .await?;
+    }
+    Ok(r.key.account_ref.clone())
 }
