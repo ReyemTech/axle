@@ -184,6 +184,22 @@ async fn run(c: Collect<'_>, cfg: &crate::client::UsageConfig, limits: Limits) -
         }
     };
 
+    // The newest rate-limit reading in the rollout, for autonomy's gate: sent on its own,
+    // fail-open (a refusal or an outage is not reported and does not hold the cursors).
+    if c.harness == Harness::Codex
+        && let Some(seen) = reads
+            .first()
+            .and_then(|r| r.cursor.state.rate_limits.clone())
+    {
+        send_limits(
+            &server_url,
+            &token,
+            scope.as_deref(),
+            rollout_limits(session_id, &seen),
+        )
+        .await;
+    }
+
     let records = merge(reads.iter_mut().flat_map(|r| r.records.drain(..)));
     if records.is_empty() {
         let unrecognised = reads
@@ -249,6 +265,53 @@ async fn run(c: Collect<'_>, cfg: &crate::client::UsageConfig, limits: Limits) -
         ));
     }
     Some(format!("usage report not sent (HTTP {code}); will retry"))
+}
+
+/// The `POST /v1/limits` body for a rollout's rate-limit snapshot; `None` when it names no
+/// window Axle can read.
+fn rollout_limits(
+    session: crate::domain::SessionId,
+    seen: &parsers::RateLimitsSeen,
+) -> Option<crate::usage::limits::WireLimits> {
+    use crate::usage::limits::{self, WireLimits};
+    let windows = limits::snapshot_windows(&seen.snapshot);
+    if windows.is_empty() {
+        return None;
+    }
+    Some(WireLimits {
+        session_id: session,
+        harness: Harness::Codex.name().to_string(),
+        // A rollout names no account; one Codex login per machine is the default one.
+        account_ref: limits::account_ref(None),
+        source: crate::store::LimitSource::CodexRollout.as_str().to_string(),
+        plan: limits::snapshot_plan(&seen.snapshot),
+        observed_at: seen.at.format(&Rfc3339).ok()?,
+        windows,
+    })
+}
+
+/// Sends `body` to `POST /v1/limits`, ignoring the outcome.
+async fn send_limits(
+    server_url: &str,
+    token: &str,
+    scope: Option<&str>,
+    body: Option<crate::usage::limits::WireLimits>,
+) {
+    let Some(body) = body else { return };
+    let Ok(client) = reqwest::Client::builder()
+        .default_headers(crate::version::scoped_client_headers(scope))
+        .timeout(SEND_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    else {
+        return;
+    };
+    let _ = client
+        .post(format!("{}/v1/limits", server_url.trim_end_matches('/')))
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await;
 }
 
 /// A send failure in a few words, without the URL.

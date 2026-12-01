@@ -49,6 +49,37 @@ const STALE_SETTLE: Duration = Duration::from_secs(2);
 pub const RETRY_FIRST: Duration = Duration::from_secs(30);
 /// The longest wait between two attempts to attach.
 pub const RETRY_MAX: Duration = Duration::from_secs(10 * 60);
+/// How often an attached adapter asks the app-server for the account's rate limits.
+pub const LIMIT_POLL: Duration = Duration::from_secs(5 * 60);
+/// How long `account/rateLimits/read` may take.
+const LIMIT_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The account's rate limits as the app-server last told them (`account/rateLimits/read`,
+/// merged with each `account/rateLimits/updated`).
+#[derive(Debug, Default)]
+struct RateLimits {
+    /// The merged `rateLimits` snapshot.
+    snapshot: Option<Value>,
+    /// The hashed `accountId` of the last read.
+    account_ref: Option<String>,
+    observed_at: Option<time::OffsetDateTime>,
+    last_read: Option<std::time::Instant>,
+    /// Changed since the bridge last took it.
+    fresh: bool,
+    /// The app-server does not know the method: no more reads this session.
+    unsupported: bool,
+}
+
+impl RateLimits {
+    fn merge(&mut self, update: &Value) {
+        match self.snapshot.as_mut() {
+            Some(base) => crate::usage::limits::merge_snapshot(base, update),
+            None => self.snapshot = Some(update.clone()),
+        }
+        self.observed_at = Some(time::OffsetDateTime::now_utc());
+        self.fresh = true;
+    }
+}
 
 /// When to try attaching again after failed attempts. Each attempt spawns a proxy and makes
 /// the daemon load and send the whole thread, so a thread that keeps failing is retried
@@ -247,6 +278,9 @@ pub struct CodexAdapter {
     off: watch::Sender<bool>,
     /// When the next attempt to attach may run, after failed ones.
     retry: StdMutex<Backoff>,
+    /// The account's rate limits; shared with the connection's notification watcher.
+    rate_limits: Arc<StdMutex<RateLimits>>,
+    limit_poll: Duration,
 }
 
 impl CodexAdapter {
@@ -270,7 +304,15 @@ impl CodexAdapter {
             reason: StdMutex::new(None),
             off: watch::channel(false).0,
             retry: StdMutex::new(Backoff::default()),
+            rate_limits: Arc::new(StdMutex::new(RateLimits::default())),
+            limit_poll: LIMIT_POLL,
         }
+    }
+
+    /// Asks for rate limits every `poll` instead of [`LIMIT_POLL`] (tests).
+    pub fn with_limit_poll(mut self, poll: Duration) -> Self {
+        self.limit_poll = poll;
+        self
     }
 
     fn set_reason(&self, why: impl Into<String>) {
@@ -392,6 +434,7 @@ impl CodexAdapter {
         };
         let (tx, turn) = watch::channel(active_turn(&resumed));
         let ours = thread.to_string();
+        let limits = self.rate_limits.clone();
         let watcher = tokio::spawn(async move {
             loop {
                 let note = match notes.recv().await {
@@ -400,6 +443,12 @@ impl CodexAdapter {
                     Err(_) => break,
                 };
                 track_turn(&note, &ours, &tx);
+                if note.get("method").and_then(Value::as_str) == Some("account/rateLimits/updated")
+                    && let Some(update) =
+                        note.pointer("/params/rateLimits").filter(|u| u.is_object())
+                {
+                    limits.lock().expect("limits lock").merge(update);
+                }
             }
         });
         Ok(Conn {
@@ -639,6 +688,70 @@ impl WakeAdapter for CodexAdapter {
 
     fn reason(&self) -> Option<String> {
         self.reason.lock().expect("reason lock").clone()
+    }
+
+    /// Reads the account's rate limits once after attaching and every `limit_poll` while
+    /// attached, and reports a snapshot once each time it changed (a read or an update). An
+    /// app-server without `account/rateLimits/read` stops the polling for the session and
+    /// leaves the wake channel alone.
+    async fn limits(&self) -> Option<crate::usage::limits::WireLimits> {
+        let due = {
+            let st = self.rate_limits.lock().expect("limits lock");
+            !st.unsupported && st.last_read.is_none_or(|t| t.elapsed() >= self.limit_poll)
+        };
+        if due && let Some(conn) = self.current().await {
+            self.rate_limits.lock().expect("limits lock").last_read =
+                Some(std::time::Instant::now());
+            let read = conn
+                .rpc
+                .request_within("account/rateLimits/read", json!({}), LIMIT_READ_TIMEOUT)
+                .await;
+            let mut st = self.rate_limits.lock().expect("limits lock");
+            match read {
+                Ok(v) => {
+                    if let Some(snapshot) = v.get("rateLimits").filter(|r| r.is_object()) {
+                        st.snapshot = Some(snapshot.clone());
+                        st.account_ref = Some(crate::usage::limits::account_ref(
+                            v.get("accountId").and_then(Value::as_str),
+                        ));
+                        st.observed_at = Some(time::OffsetDateTime::now_utc());
+                        st.fresh = true;
+                    }
+                }
+                Err(e) if e.unsupported() => {
+                    st.unsupported = true;
+                    return None;
+                }
+                // A failed read is tried again at the next poll.
+                Err(_) => {}
+            }
+        }
+        let mut st = self.rate_limits.lock().expect("limits lock");
+        if !st.fresh {
+            return None;
+        }
+        st.fresh = false;
+        let snapshot = st.snapshot.as_ref()?;
+        let windows = crate::usage::limits::snapshot_windows(snapshot);
+        if windows.is_empty() {
+            return None;
+        }
+        let observed = st
+            .observed_at?
+            .format(&time::format_description::well_known::Rfc3339)
+            .ok()?;
+        Some(crate::usage::limits::WireLimits {
+            session_id: self.session,
+            harness: "codex".into(),
+            account_ref: st
+                .account_ref
+                .clone()
+                .unwrap_or_else(|| crate::usage::limits::account_ref(None)),
+            source: crate::store::LimitSource::CodexAppServer.as_str().into(),
+            plan: crate::usage::limits::snapshot_plan(snapshot),
+            observed_at: observed,
+            windows,
+        })
     }
 }
 

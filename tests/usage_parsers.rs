@@ -507,3 +507,36 @@ fn codex_files_is_the_rollout() {
     let path = Path::new("rollout.jsonl");
     assert_eq!(p.files(path), vec![path.to_path_buf()]);
 }
+
+#[test]
+fn rollout_rate_limits_extracted() {
+    // Field names as Codex writes them in `~/.codex/sessions`; the values are invented. A
+    // rate-limit update re-sends a `token_count` with no `info`, and this account's only
+    // window is `primary`, weekly.
+    let p = parsers::by_id("codex/1").unwrap();
+    let mut s = ParserState::default();
+    let older = br#"{"timestamp":"2026-12-01T09:00:00.000Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"limit_id":"codex","primary":{"used_percent":30.0,"window_minutes":10080,"resets_at":1764838800},"secondary":null,"plan_type":"prolite"}}}"#;
+    let newer = br#"{"timestamp":"2026-12-01T09:05:00.000Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"limit_id":"codex","primary":{"used_percent":34.0,"window_minutes":10080,"resets_at":1764838800},"secondary":null,"plan_type":"prolite"}}}"#;
+    assert_eq!(p.line(older, &mut s), Line::Other);
+    assert_eq!(p.line(newer, &mut s), Line::Other);
+    let seen = s
+        .rate_limits
+        .clone()
+        .expect("the newest rate limits are kept");
+    assert_eq!(seen.at, time::macros::datetime!(2026-12-01 9:05 UTC));
+    let windows = axle::usage::limits::snapshot_windows(&seen.snapshot);
+    assert_eq!(windows.len(), 1);
+    assert_eq!((windows[0].minutes, windows[0].used_percent), (10080, 34.0));
+    assert_eq!(
+        axle::usage::limits::snapshot_plan(&seen.snapshot).as_deref(),
+        Some("prolite")
+    );
+    // An older line read later does not replace a newer reading.
+    assert_eq!(p.line(older, &mut s), Line::Other);
+    assert_eq!(s.rate_limits.unwrap().at, seen.at);
+    // Not kept in the cursor file.
+    let mut kept = ParserState::default();
+    p.line(newer, &mut kept);
+    let saved = serde_json::to_value(&kept).unwrap();
+    assert!(saved.get("rate_limits").is_none(), "{saved}");
+}

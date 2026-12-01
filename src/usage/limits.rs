@@ -156,3 +156,174 @@ pub fn validate(w: &WireLimits, harness: &str, now: OffsetDateTime) -> Result<Va
         windows,
     })
 }
+
+// ---------------------------------------------------------------- reading harness snapshots
+
+/// The account reference sent for a harness account id: the first 16 lowercase hex
+/// characters of its SHA-256, or `default` without one. The id itself never leaves the
+/// machine.
+pub fn account_ref(id: Option<&str>) -> String {
+    use sha2::{Digest, Sha256};
+    match id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => Sha256::digest(id.as_bytes())
+            .iter()
+            .take(8)
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+        None => "default".into(),
+    }
+}
+
+/// The windows of a Codex rate-limit snapshot: the app-server's camelCase `primary` /
+/// `secondary` (`{usedPercent, windowDurationMins, resetsAt}`) or the rollout's snake_case
+/// ones (`{used_percent, window_minutes, resets_at}`); `resetsAt` is Unix seconds (an RFC
+/// 3339 string is read too). A window without a length cannot be classified and is dropped;
+/// percentages are clamped to 0..=100. Position never decides the kind: a `primary` of 10080
+/// minutes is the weekly window.
+pub fn snapshot_windows(v: &serde_json::Value) -> Vec<WireWindow> {
+    let mut out: Vec<WireWindow> = Vec::new();
+    for slot in ["primary", "secondary"] {
+        let Some(w) = v.get(slot).filter(|w| w.is_object()) else {
+            continue;
+        };
+        let field = |camel: &str, snake: &str| w.get(camel).or_else(|| w.get(snake));
+        let Some(minutes) = field("windowDurationMins", "window_minutes")
+            .and_then(serde_json::Value::as_i64)
+            .filter(|m| *m > 0)
+        else {
+            continue;
+        };
+        let Some(used) = field("usedPercent", "used_percent").and_then(serde_json::Value::as_f64)
+        else {
+            continue;
+        };
+        if !used.is_finite() || out.iter().any(|o| o.minutes == minutes) {
+            continue;
+        }
+        let resets_at = field("resetsAt", "resets_at").and_then(|r| match r {
+            serde_json::Value::Number(n) => n
+                .as_i64()
+                .and_then(|s| OffsetDateTime::from_unix_timestamp(s).ok())
+                .and_then(|t| t.format(&Rfc3339).ok()),
+            serde_json::Value::String(s) => OffsetDateTime::parse(s, &Rfc3339)
+                .ok()
+                .and_then(|t| t.format(&Rfc3339).ok()),
+            _ => None,
+        });
+        out.push(WireWindow {
+            minutes,
+            used_percent: used.clamp(0.0, 100.0),
+            resets_at,
+        });
+    }
+    out
+}
+
+/// The plan label of a Codex snapshot (`planType` / `plan_type`), when it is a usable label.
+pub fn snapshot_plan(v: &serde_json::Value) -> Option<String> {
+    v.get("planType")
+        .or_else(|| v.get("plan_type"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|p| !p.is_empty() && p.chars().count() <= MAX_PLAN_CHARS)
+        .filter(|p| !p.chars().any(char::is_control))
+        .map(str::to_string)
+}
+
+/// Merges a sparse `account/rateLimits/updated` snapshot into the last one: every field the
+/// update names replaces the old one (a window field by field), the rest stays.
+pub fn merge_snapshot(base: &mut serde_json::Value, update: &serde_json::Value) {
+    let (Some(base), Some(update)) = (base.as_object_mut(), update.as_object()) else {
+        if update.is_object() {
+            *base = update.clone();
+        }
+        return;
+    };
+    for (k, v) in update {
+        match (base.get_mut(k), v) {
+            (Some(old @ serde_json::Value::Object(_)), serde_json::Value::Object(_)) => {
+                merge_snapshot(old, v)
+            }
+            _ => {
+                base.insert(k.clone(), v.clone());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn account_ref_hashes_on_the_machine() {
+        assert_eq!(account_ref(None), "default");
+        assert_eq!(account_ref(Some("  ")), "default");
+        let r = account_ref(Some("acct-123"));
+        assert_eq!(r.len(), 16);
+        assert!(valid_account_ref(&r));
+        assert!(!r.contains("acct"));
+        assert_eq!(r, account_ref(Some("acct-123")));
+        assert_ne!(r, account_ref(Some("acct-124")));
+    }
+
+    #[test]
+    fn app_server_windows_are_read_by_length() {
+        let v = json!({
+            "primary": {"usedPercent": 34, "windowDurationMins": 10080, "resetsAt": 1764838800},
+            "secondary": null,
+            "planType": "prolite"
+        });
+        let w = snapshot_windows(&v);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].minutes, 10080);
+        assert_eq!(w[0].used_percent, 34.0);
+        assert_eq!(w[0].resets_at.as_deref(), Some("2025-12-04T09:00:00Z"));
+        assert_eq!(snapshot_plan(&v).as_deref(), Some("prolite"));
+    }
+
+    #[test]
+    fn rollout_windows_are_read_too() {
+        let v = json!({
+            "limit_id": "codex",
+            "primary": {"used_percent": 12.5, "window_minutes": 300, "resets_at": 1764838800},
+            "secondary": {"used_percent": 101.0, "window_minutes": 10080},
+            "plan_type": "plus"
+        });
+        let w = snapshot_windows(&v);
+        assert_eq!(
+            w.iter()
+                .map(|w| (w.minutes, w.used_percent))
+                .collect::<Vec<_>>(),
+            vec![(300, 12.5), (10080, 100.0)]
+        );
+        assert_eq!(w[1].resets_at, None);
+        assert_eq!(snapshot_plan(&v).as_deref(), Some("plus"));
+    }
+
+    #[test]
+    fn window_without_duration_dropped() {
+        let v = json!({
+            "primary": {"usedPercent": 50},
+            "secondary": {"usedPercent": 10, "windowDurationMins": 0}
+        });
+        assert!(snapshot_windows(&v).is_empty());
+        assert!(snapshot_windows(&json!(null)).is_empty());
+    }
+
+    #[test]
+    fn sparse_updates_merge_into_the_last_read() {
+        let mut base = json!({
+            "primary": {"usedPercent": 30, "windowDurationMins": 300, "resetsAt": 1},
+            "secondary": {"usedPercent": 70, "windowDurationMins": 10080, "resetsAt": 2},
+            "planType": "plus"
+        });
+        merge_snapshot(&mut base, &json!({"primary": {"usedPercent": 31}}));
+        assert_eq!(base["primary"]["usedPercent"], 31);
+        assert_eq!(base["primary"]["windowDurationMins"], 300);
+        assert_eq!(base["secondary"]["usedPercent"], 70);
+        assert_eq!(base["planType"], "plus");
+        merge_snapshot(&mut base, &json!({"secondary": null}));
+        assert_eq!(base["secondary"], serde_json::Value::Null);
+    }
+}

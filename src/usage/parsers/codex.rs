@@ -74,6 +74,17 @@ impl Parser for Codex {
                 let Some(count) = payload::<TokenCount>(line) else {
                     return Line::UsageShaped;
                 };
+                // The newest rate-limit snapshot, whether or not the line counts usage.
+                if let (Some(limits), Some(at)) = (
+                    count.rate_limits.as_ref().filter(|l| l.is_object()),
+                    timestamp(head.timestamp.clone()),
+                ) && state.rate_limits.as_ref().is_none_or(|seen| seen.at < at)
+                {
+                    state.rate_limits = Some(super::RateLimitsSeen {
+                        at,
+                        snapshot: limits.clone(),
+                    });
+                }
                 let Some(info) = count.info else {
                     return Line::Other;
                 };
@@ -181,6 +192,10 @@ struct TokenUsageRecord {
 struct TokenCount {
     #[serde(default)]
     info: Option<TokenCountInfo>,
+    /// The account's rate-limit windows (`primary` / `secondary`, `plan_type`); read as
+    /// numbers only, by `usage::limits::snapshot_windows`.
+    #[serde(default)]
+    rate_limits: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]

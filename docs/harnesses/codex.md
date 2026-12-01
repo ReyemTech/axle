@@ -223,6 +223,29 @@ re-run `axl install` to add it (until then only `Stop` reports).
 
 A problem is at most one stderr line, after any mail error; the hook still exits 0.
 
+## Rate-limit readings
+
+Autonomy (a project setting that is off by default) wakes a subscription session only while
+its account is under `work.autonomy_limit_percent` of its 5-hour and weekly windows. Axle
+reads Codex's numbers two ways, and needs no setup for either:
+
+- **App-server sessions** (wake channel `codex-app-server`): once the bridge is attached it
+  asks `account/rateLimits/read` right away and every 5 minutes, merges each
+  `account/rateLimits/updated` notification into the last answer, and sends the result to
+  [`POST /v1/limits`](../http-api.md#post-v1limits) with its next heartbeat (source
+  `codex_app_server`). An app-server without the method stops the polling for that session;
+  the wake channel is not affected.
+- **Other sessions:** the Stop hook's usage collector keeps the newest `rate_limits` from the
+  rollout's `token_count` lines and sends it (source `codex_rollout`). It is only as fresh as
+  the session's last turn.
+
+Windows are told apart by length, never by position: on some plans the only window is
+`primary` with 10080 minutes, the weekly one. The account id from the app-server is hashed on
+the machine (the first 16 hex characters of its SHA-256) before it is sent; a rollout names no
+account, so its readings go to the machine's `default` Codex account. No credential is read
+and no Codex traffic goes through Axle. Sending a reading is fail-open: a refusal or an outage
+is dropped quietly, and the next reading follows.
+
 ## Manual setup
 
 Create a token on the server and put it in `~/.axl/token` on this machine (`axl login <url>`

@@ -1009,3 +1009,91 @@ async fn cursor_from_server_a_never_sends_server_b_token() {
     assert_eq!(seen_a.lock().unwrap().len(), 2);
     assert!(seen_b.lock().unwrap().is_empty());
 }
+
+async fn limits_handler(State(f): State<Fake>, headers: HeaderMap, body: String) -> StatusCode {
+    if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer tok") {
+        return StatusCode::UNAUTHORIZED;
+    }
+    f.bodies
+        .lock()
+        .unwrap()
+        .push(serde_json::from_str(&body).unwrap());
+    StatusCode::OK
+}
+
+/// A server taking `/v1/usage` (bodies in the first list) and `/v1/limits` (the second).
+async fn fake_usage_and_limits() -> (String, Bodies, Bodies) {
+    let (usage, limits) = (Bodies::default(), Bodies::default());
+    let app = Router::new()
+        .route("/v1/usage", post(usage_handler))
+        .with_state(Fake {
+            status: 200,
+            rejected: json!([]),
+            bodies: usage.clone(),
+        })
+        .merge(
+            Router::new()
+                .route("/v1/limits", post(limits_handler))
+                .with_state(Fake {
+                    status: 200,
+                    rejected: json!([]),
+                    bodies: limits.clone(),
+                }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    (url, usage, limits)
+}
+
+#[tokio::test]
+async fn codex_rollout_rate_limits_are_reported() {
+    let h = TempHome::new();
+    let rollout = codex_rollout(&h);
+    // Field names as in local rollouts; values invented. A rate-limit-only `token_count`.
+    let line = |minute: u32, used: f64| {
+        json!({
+            "timestamp": format!("2026-12-01T09:{minute:02}:00.000Z"),
+            "type": "event_msg",
+            "payload": {"type": "token_count", "info": null, "rate_limits": {
+                "limit_id": "codex",
+                "primary": {"used_percent": used, "window_minutes": 10080, "resets_at": 1764838800},
+                "secondary": null,
+                "plan_type": "prolite"
+            }}
+        })
+        .to_string()
+            + "\n"
+    };
+    h.write(&rollout, &(line(0, 30.0) + &line(5, 34.0)));
+    let (url, usage, limits) = fake_usage_and_limits().await;
+    let e = env(&[]);
+    let stdin = stdin_for(&rollout);
+    let s = session(&url);
+    let sid = s.as_ref().unwrap().0.session_id;
+
+    let c = collect_args(Harness::Codex, h.path(), &stdin, s.clone(), e.as_ref());
+    assert_eq!(collect(c).await, None);
+    assert_eq!(count(&usage), 0, "no usage in these lines");
+    assert_eq!(count(&limits), 1);
+    assert_eq!(
+        last(&limits),
+        json!({
+            "session_id": sid,
+            "harness": "codex",
+            "account_ref": "default",
+            "source": "codex_rollout",
+            "plan": "prolite",
+            "observed_at": "2026-12-01T09:05:00Z",
+            "windows": [{"minutes": 10080, "used_percent": 34.0, "resets_at": "2025-12-04T09:00:00Z"}]
+        })
+    );
+    // Nothing new: nothing sent again.
+    let c = collect_args(Harness::Codex, h.path(), &stdin, s.clone(), e.as_ref());
+    assert_eq!(collect(c).await, None);
+    assert_eq!(count(&limits), 1);
+    // A Claude transcript carries none.
+    h.write(&h.transcript(), &lines(&["r1"]));
+    assert_eq!(run(&h, &h.stdin(), s, &e).await, None);
+    assert_eq!(count(&limits), 1);
+}

@@ -128,6 +128,13 @@ fn adapter(dir: &Scratch, bin: PathBuf, session: SessionId) -> CodexAdapter {
     )
 }
 
+/// A JSON fixture under `tests/fixtures/codex/` (written from the app-server's generated
+/// schema; the values are invented).
+fn fixture(name: &str) -> Value {
+    let path = Path::new("tests/fixtures/codex").join(name);
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
 /// The stub app-server: records every frame it gets, answers the methods Axle uses, and
 /// sends the notifications a test pushes.
 struct Stub {
@@ -150,6 +157,9 @@ struct Behaviour {
     resume_pad: usize,
     /// The thread has a turn running when it is resumed.
     resume_running: bool,
+    /// Answer `account/rateLimits/read` with `tests/fixtures/codex/rate_limits_read.json`
+    /// (otherwise it is "method not found", as on an app-server without it).
+    rate_limits: bool,
 }
 
 /// A `thread/resume` answer of a little over `pad` bytes, built in one buffer (no second
@@ -193,6 +203,9 @@ impl Stub {
                             continue;
                         }
                         let answer = match method {
+                            "account/rateLimits/read" if behaviour.rate_limits => {
+                                json!({"id": id, "result": fixture("rate_limits_read.json")})
+                            }
                             "initialize" => json!({"id": id, "result": {"userAgent": "stub"}}),
                             "thread/resume" if behaviour.resume_unknown => json!({
                                 "id": id, "error": {"code": -32601, "message": "method not found"}
@@ -795,4 +808,99 @@ async fn codex_failed_resume_backs_off() {
     );
     assert_eq!(stub.frames().len(), seen);
     assert_eq!(a.reason().unwrap(), why, "the reason stays put for the log");
+}
+
+// ---------------------------------------------------------------- rate limits
+
+/// A connected adapter whose stub `behaviour` applies, polling limits every `poll`.
+async fn connected_with(behaviour: Behaviour, poll: Duration) -> (Scratch, Stub, CodexAdapter) {
+    let dir = Scratch::new();
+    let bin = fake_codex(
+        &dir,
+        Fake {
+            version: "0.172.0",
+            daemon: true,
+        },
+    );
+    let stub = Stub::start(&dir.socket(), behaviour);
+    let session = SessionId::new();
+    record(&dir, session, None);
+    let a = adapter(&dir, bin, session).with_limit_poll(poll);
+    assert!(a.check().await, "check: {:?}", a.reason());
+    (dir, stub, a)
+}
+
+fn reads(stub: &Stub) -> usize {
+    stub.methods()
+        .iter()
+        .filter(|m| *m == "account/rateLimits/read")
+        .count()
+}
+
+#[tokio::test]
+async fn codex_polls_rate_limits() {
+    let behaviour = Behaviour {
+        rate_limits: true,
+        ..Behaviour::default()
+    };
+    let (_dir, stub, a) = connected_with(behaviour, Duration::from_secs(300)).await;
+    let reading = a.limits().await.expect("a reading after the first poll");
+    assert_eq!(reading.harness, "codex");
+    assert_eq!(reading.source, "codex_app_server");
+    assert_eq!(reading.plan.as_deref(), Some("prolite"));
+    // The account id is hashed here; only the prefix leaves the machine.
+    assert_eq!(
+        reading.account_ref,
+        axle::usage::limits::account_ref(Some("acct-0000-synthetic"))
+    );
+    assert!(!serde_json::to_string(&reading).unwrap().contains("acct-"));
+    assert_eq!(reading.windows.len(), 1);
+    assert_eq!(reading.windows[0].minutes, 10080);
+    assert_eq!(reading.windows[0].used_percent, 34.0);
+    assert_eq!(reads(&stub), 1);
+    // Within the poll interval: no new request, and nothing new to report.
+    assert!(a.limits().await.is_none());
+    assert_eq!(reads(&stub), 1);
+}
+
+#[tokio::test]
+async fn codex_merges_sparse_update() {
+    let behaviour = Behaviour {
+        rate_limits: true,
+        ..Behaviour::default()
+    };
+    let (_dir, stub, a) = connected_with(behaviour, Duration::from_secs(300)).await;
+    assert!(a.limits().await.is_some());
+    stub.push.send(fixture("rate_limits_updated.json")).unwrap();
+    let mut merged = None;
+    for _ in 0..100 {
+        if let Some(r) = a.limits().await {
+            merged = Some(r);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let merged = merged.expect("the update is reported");
+    let windows: Vec<_> = merged
+        .windows
+        .iter()
+        .map(|w| (w.minutes, w.used_percent))
+        .collect();
+    // The weekly window keeps its length and reset from the read; only its percent moved.
+    assert_eq!(windows, vec![(10080, 41.0), (300, 12.5)]);
+    assert!(merged.windows[0].resets_at.is_some());
+    assert_eq!(reads(&stub), 1, "an update is not a new read");
+}
+
+#[tokio::test]
+async fn codex_unsupported_stops_polling() {
+    // The stub answers `account/rateLimits/read` with "method not found".
+    let (_dir, stub, a) = connected_with(Behaviour::default(), Duration::ZERO).await;
+    assert!(a.limits().await.is_none());
+    assert_eq!(reads(&stub), 1);
+    assert!(a.limits().await.is_none());
+    assert_eq!(reads(&stub), 1, "polling stopped for the session");
+    // The wake channel is not touched.
+    assert!(a.check().await);
+    assert_eq!(a.reason(), None);
 }

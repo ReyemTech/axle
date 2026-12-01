@@ -916,7 +916,12 @@ impl Bridge {
                 body["wake_channel"] = json!(channel);
             }
             match self.post(http, "heartbeat", body).await {
-                Ok(()) => return true,
+                Ok(()) => {
+                    if process {
+                        self.report_limits(http).await;
+                    }
+                    return true;
+                }
                 // The server forgot the session (e.g. a fresh database): register again.
                 Err(Rejected::NotFound) => {}
                 Err(Rejected::Other(reason)) => {
@@ -947,6 +952,19 @@ impl Bridge {
                 self.problem(&reason);
                 false
             }
+        }
+    }
+
+    /// Sends the harness's newest rate-limit reading, when there is one the server has not
+    /// had: the wake adapter's (the Codex app-server poll). Fail-open: a refusal or an outage
+    /// is not a bridge problem, and the reading is dropped (a newer one follows).
+    async fn report_limits(&self, http: &reqwest::Client) {
+        let adapter = self.inner.adapter.lock().expect("adapter lock").clone();
+        let Some(adapter) = adapter else { return };
+        if let Some(reading) = adapter.limits().await
+            && let Ok(body) = serde_json::to_value(&reading)
+        {
+            let _ = self.post(http, "limits", body).await;
         }
     }
 

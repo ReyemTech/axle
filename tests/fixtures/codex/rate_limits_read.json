@@ -1,0 +1,11 @@
+{
+  "accountId": "acct-0000-synthetic",
+  "rateLimits": {
+    "limitId": "codex",
+    "primary": { "usedPercent": 34, "windowDurationMins": 10080, "resetsAt": 1764838800 },
+    "secondary": null,
+    "planType": "prolite",
+    "rateLimitReachedType": null
+  },
+  "rateLimitsByLimitId": null
+}
