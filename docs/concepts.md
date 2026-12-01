@@ -425,9 +425,20 @@ agent to write a **handoff** (goal, decisions, files, git state, what is done, n
 questions), clears the session, and the fresh session starts from the handoff. The human never
 types "continue". The flow, one record per handoff, visible in the UI:
 
-1. **Requested.** The owner presses **Hand off** on a live agent's row on the Overview. (The
-   automatic triggers, context filling and a finished task, come in a later release, with the
-   `handoff.*` [settings](web-ui.md#settings).) OpenCode sessions are refused for now.
+1. **Requested**, by one of three triggers. OpenCode sessions are refused for now.
+   - **The owner** presses **Hand off** on a live agent's row on the Overview (always
+     available).
+   - **The context fills:** with `handoff.enabled` and `handoff.on_context`, the Stop hook
+     reads how full the context is from the transcript (Claude Code: the last main-chain
+     assistant turn's input, cache and output tokens over the model's window; Codex: the last
+     `token_count`) and asks for a handoff at `handoff.context_percent` (70% by default),
+     below the harness's own auto-compaction. Once per episode: a session that cancelled or
+     lost its context handoff to a compaction is asked again only after its context shrank
+     and filled up again.
+   - **A task finished:** with `handoff.enabled` and `handoff.on_task_done`, when a task a
+     session holds becomes done or delivering (whoever moved it) and the session holds no
+     other, but only where a pane driver can clear it in place (never "type /clear" after
+     every task).
 2. **Composing.** At the session's next turn end (its Stop hook) or, when it is idle and has a
    wake channel, right away, Axle asks the agent to write the handoff and save it with the
    [`session_handoff`](mcp-tools.md#session_handoff) tool. A save Axle did not ask for is

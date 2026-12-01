@@ -359,6 +359,12 @@ tmux, the pane (`HERDR_PANE_ID`, `TMUX_PANE`); a fresh `startup` in a pane asks
 `stop` hook asks `POST /v1/handoff/check` and, when a handoff is due and no urgent mail came
 first, blocks once with the request to write it.
 
+**How full the context is.** At each turn end the `stop` hook reads the last main-chain
+assistant turn's usage from the transcript's tail (input, cache read, cache creation and output
+tokens; a subagent's turns are skipped), divides by the model's window (1M for a `[1m]`
+model, else 200k) and sends the percent with `POST /v1/handoff/check`, even when urgent mail
+blocks the turn. A model Axle does not know sends no reading.
+
 **Clearing in place.** Inside herdr (`HERDR_PANE_ID`) or, opt-in, tmux (`TMUX_PANE`), the
 `session-start` hook writes `~/.axl/sessions/<pid>.pane.json` (0600: the pane, and for herdr
 its binary and socket paths, which never leave the machine), and the bridge heartbeats the
