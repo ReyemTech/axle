@@ -2,6 +2,7 @@
 //! endpoint and the web UI.
 
 pub mod admin;
+pub mod delivery;
 pub mod enroll;
 pub mod install_script;
 pub mod rate_limit;
