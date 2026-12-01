@@ -1197,3 +1197,56 @@ store_matrix!(
         assert_eq!(env.get(task.id).await.status, TaskStatus::Claimed);
     }
 );
+
+store_matrix!(autonomy_block_of_a_subtask_races_cleanly, |store: Arc<
+    dyn Store,
+>| async move {
+    // The block of a subtask and an ordinary transition of the same subtask take their
+    // locks in the same order: run together, both finish without a deadlock abort.
+    let env = Env::new(store);
+    let s = env.session(PA).await;
+    for round in 0..10 {
+        let parent = env.create(&s, &format!("parent {round}"), false).await;
+        let sub = env
+            .tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: s.agent.project_id.unwrap(),
+                    parent_id: Some(parent.id),
+                    title: format!("sub {round}"),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            env.tasks.claim(&s, sub.id).await.unwrap(),
+            ClaimOutcome::Claimed(_)
+        ));
+        let sub = env.get(sub.id).await;
+        let since = env.now();
+        env.clock.advance(Duration::seconds(1));
+        let (tasks_a, tasks_b) = (env.tasks.clone(), env.tasks.clone());
+        let s2 = s.clone();
+        let (blocked, edited) = tokio::join!(
+            tokio::spawn(async move {
+                tasks_a
+                    .block_for_autonomy(sub.id, s2.session.id, sub.version, 3, since)
+                    .await
+            }),
+            tokio::spawn(async move { tasks_b.force_release(sub.id).await }),
+        );
+        // Whichever wins, neither fails with a store error (a deadlock abort is one).
+        let blocked = blocked.unwrap();
+        assert!(
+            !matches!(blocked, Err(axle::service::tasks::TaskError::Store(_))),
+            "{blocked:?}"
+        );
+        let edited = edited.unwrap();
+        assert!(
+            !matches!(edited, Err(axle::service::tasks::TaskError::Store(_))),
+            "{edited:?}"
+        );
+    }
+});

@@ -7,7 +7,7 @@ use crate::domain::{AgentId, ProjectId, Task, TaskId};
 use crate::store::{AutonomyBlock, AutonomyMarks, StoreResult, TransitionRequest, Transitioned};
 
 use super::PostgresStore;
-use super::common::{begin, task_from, task_locked, transition_in};
+use super::common::{begin, is_subtask, task_from, task_lock, task_locked, transition_in};
 
 impl PostgresStore {
     pub(super) async fn autonomy_marks(
@@ -27,6 +27,11 @@ impl PostgresStore {
         // thread takes it `FOR SHARE`, so neither can commit between the marks read here and
         // the transition.
         let mut tx = begin(&self.db).await?;
+        // The lock order (see `TASK_LOCK`): a subtask's transition takes `TASK_LOCK`, and it
+        // comes before any row lock, so take it before locking the row.
+        if is_subtask(&mut tx, guard.task).await? {
+            task_lock(&mut tx).await?;
+        }
         let Some(task) = task_locked(&mut tx, guard.task).await? else {
             return Ok(None);
         };
