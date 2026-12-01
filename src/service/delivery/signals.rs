@@ -506,7 +506,7 @@ impl DeliveryService {
                 Some(&note),
                 Actor::Human,
                 None,
-                moved.children_complete,
+                &moved.children_complete,
                 &moved.ancestors,
             )
             .await;
