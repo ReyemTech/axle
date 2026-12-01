@@ -5,7 +5,7 @@
 use time::{Duration, OffsetDateTime, Time, UtcOffset};
 
 use crate::settings::QuietHours;
-use crate::ui::usage::usd;
+use crate::usage::money::usd;
 
 /// How often the autonomy pass runs.
 pub const AUTONOMY_TICK: Duration = Duration::seconds(30);

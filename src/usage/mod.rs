@@ -4,6 +4,7 @@
 pub mod billing;
 pub mod collect;
 pub mod cursor;
+pub mod money;
 pub mod parsers;
 pub mod prices;
 pub mod report;
