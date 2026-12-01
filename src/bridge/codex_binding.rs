@@ -7,6 +7,11 @@
 //! last, and a hook (also a child of the daemon) cannot tell which bridge is its own.
 //!
 //! The evidence, strongest first:
+//! 0. **The bind probe.** A hook that cannot tell the bridges apart asks the daemon to call
+//!    `whoami` on its thread's own MCP connection (`mcpServer/tool/call` with `threadId`),
+//!    with `_meta` `{threadId, "axl/bind": true}`. Codex routes it to that thread's bridge
+//!    only (verified on Codex 0.172), which records the meta like any call (1.) and answers
+//!    locally. The hook then resolves by meta.
 //! 1. **Per-request identity.** When a tool call's `_meta` names the Codex thread, the bridge
 //!    records it as its own (`<pid>.<session>.codex-meta.json`). Which keys Codex sends is
 //!    not verified; `meta_thread` lists the ones Axle accepts.
@@ -26,6 +31,13 @@ use sha2::{Digest, Sha256};
 
 use super::session_file::{self, ChannelRecord, CodexVia, WakeFile};
 use crate::domain::SessionId;
+
+/// The `_meta` key that marks a hook's bind probe (`true`).
+pub const PROBE_KEY: &str = "axl/bind";
+/// The tool a bind probe calls. It is answered by the bridge, never forwarded.
+pub const PROBE_TOOL: &str = "whoami";
+/// What the bridge answers a bind probe with.
+pub const PROBE_ANSWER: &str = "axle: thread noted";
 
 /// The reason a session without a unique binding reports.
 pub const AMBIGUOUS: &str = "ambiguous thread binding";
@@ -160,6 +172,34 @@ pub fn meta_thread(meta: &serde_json::Map<String, Value>) -> Option<String> {
         .filter(|t| valid_thread(t))
 }
 
+/// Whether a request is a hook's bind probe: `whoami` with `_meta` `axl/bind: true` and a
+/// valid thread.
+pub fn is_probe(tool: &str, meta: &serde_json::Map<String, Value>) -> bool {
+    tool == PROBE_TOOL
+        && meta.get(PROBE_KEY).and_then(Value::as_bool) == Some(true)
+        && meta_thread(meta).is_some()
+}
+
+/// The `mcpServer/tool/call` parameters of the bind probe for `thread`.
+pub fn probe_params(thread: &str) -> Value {
+    serde_json::json!({
+        "server": "axle",
+        "threadId": thread,
+        "tool": PROBE_TOOL,
+        "arguments": {},
+        "_meta": { "threadId": thread, PROBE_KEY: true },
+    })
+}
+
+/// The live session `thread` is bound to under `pid`, if any.
+pub fn bound_session(home: &Path, pid: u32, thread: &str) -> Option<SessionId> {
+    live_bridges(home, pid).into_iter().find(|s| {
+        session_file::read_wake(&session_file::session_wake_path(home, pid, *s))
+            .filter(|w| w.session_id == *s)
+            .is_some_and(|w| w.codex().is_some_and(|(t, _, _)| t == thread))
+    })
+}
+
 pub fn valid_thread(t: &str) -> bool {
     !t.is_empty() && t.len() <= 128 && !t.contains(char::is_whitespace)
 }
@@ -221,6 +261,9 @@ pub fn live_bridges(home: &Path, pid: u32) -> Vec<SessionId> {
 pub enum Evidence<'a> {
     /// SessionStart: no tool call yet.
     Start,
+    /// Only the bridges' own requests (a bind probe from a later hook, Stop): never the
+    /// "only one bridge" rule.
+    MetaOnly,
     /// PostToolUse of `tool` with `args`, at unix second `now`.
     ToolCall {
         tool: &'a str,
@@ -257,6 +300,7 @@ pub fn resolve(home: &Path, pid: u32, thread: &str, evidence: &Evidence<'_>) -> 
     }
     match evidence {
         Evidence::Start => (live.len() == 1).then(|| live[0]),
+        Evidence::MetaOnly => None,
         Evidence::ToolCall { tool, args, now } => {
             let sha = args_sha(args);
             let matches: Vec<SessionId> = live
@@ -370,6 +414,93 @@ mod tests {
             meta_thread(&m(serde_json::json!({"progressToken": 1}))),
             None
         );
+    }
+
+    #[test]
+    fn probe_needs_the_flag_a_thread_and_whoami() {
+        let m = |v: Value| v.as_object().unwrap().clone();
+        let probe = m(probe_params("t1")["_meta"].clone());
+        assert!(is_probe("whoami", &probe));
+        assert!(!is_probe("task_get", &probe));
+        assert!(!is_probe(
+            "whoami",
+            &m(serde_json::json!({"threadId": "t1"}))
+        ));
+        assert!(!is_probe(
+            "whoami",
+            &m(serde_json::json!({"axl/bind": true}))
+        ));
+        assert!(!is_probe(
+            "whoami",
+            &m(serde_json::json!({"threadId": "t1", "axl/bind": "yes"}))
+        ));
+    }
+
+    /// A short-lived child, so a bridge mark names a live pid other than the test's.
+    fn live_pid() -> (std::process::Child, u32) {
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        (child, pid)
+    }
+
+    fn mark_as(home: &Path, pid: u32, session: SessionId, bridge_pid: u32) {
+        write_json(
+            &bridge_path(home, pid, session),
+            &BridgeMark {
+                session_id: session,
+                bridge_pid,
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn probe_meta_binds_only_that_bridge() {
+        let dir = std::env::temp_dir().join(format!("axl-bind-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(dir.join(".axl").join("sessions")).unwrap();
+        let (mut c1, p1) = live_pid();
+        let (mut c2, p2) = live_pid();
+        let (a, b) = (SessionId::new(), SessionId::new());
+        let daemon = 4242;
+        mark_as(&dir, daemon, a, p1);
+        mark_as(&dir, daemon, b, p2);
+        // Two bridges, no probe yet: nothing names one.
+        assert_eq!(resolve(&dir, daemon, "thread-b", &Evidence::Start), None);
+        // The probe reached b's bridge only, which recorded the meta.
+        let probe = probe_params("thread-b");
+        let meta = probe["_meta"].as_object().unwrap();
+        record_meta(&dir, daemon, b, &meta_thread(meta).unwrap());
+        assert_eq!(resolve(&dir, daemon, "thread-b", &Evidence::Start), Some(b));
+        assert_eq!(
+            resolve(&dir, daemon, "thread-b", &Evidence::MetaOnly),
+            Some(b)
+        );
+        // The other thread gets nothing, and a's session is never named.
+        assert_eq!(resolve(&dir, daemon, "thread-a", &Evidence::Start), None);
+        assert_eq!(resolve(&dir, daemon, "thread-a", &Evidence::MetaOnly), None);
+        bind(&dir, daemon, b, "thread-b", CodexVia::Proxy {}, None);
+        assert_eq!(bound_session(&dir, daemon, "thread-b"), Some(b));
+        assert_eq!(bound_session(&dir, daemon, "thread-a"), None);
+        assert!(bound_to(&dir, daemon, b, "thread-b"));
+        assert!(!bound_to(&dir, daemon, a, "thread-b"));
+        let _ = (c1.kill(), c2.kill(), c1.wait(), c2.wait());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn meta_only_never_uses_the_single_bridge_rule() {
+        let dir = std::env::temp_dir().join(format!("axl-bind-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(dir.join(".axl").join("sessions")).unwrap();
+        let (mut c1, p1) = live_pid();
+        let a = SessionId::new();
+        mark_as(&dir, 77, a, p1);
+        assert_eq!(resolve(&dir, 77, "t", &Evidence::Start), Some(a));
+        assert_eq!(resolve(&dir, 77, "t", &Evidence::MetaOnly), None);
+        let _ = (c1.kill(), c1.wait());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

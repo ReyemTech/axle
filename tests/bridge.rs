@@ -1649,3 +1649,56 @@ async fn distinct_wakes_with_the_same_text_are_both_delivered() {
     );
     looped.abort();
 }
+
+#[tokio::test]
+async fn bind_probe_answers_locally() {
+    use axle::bridge::codex_binding::{PROBE_ANSWER, call_path, probe_params, read_meta};
+    let home = TempDir::new();
+    let work = TempDir::new();
+    // The server is down and no `codex` is on PATH (never the machine's own daemon).
+    let bridge = spawn_bridge_as(
+        "codex",
+        &work.0,
+        &[
+            ("HOME", home.0.to_str().unwrap()),
+            ("AXL_SERVER_URL", "http://127.0.0.1:9"),
+            ("PATH", "/nonexistent"),
+        ],
+    )
+    .await;
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(session_file(&home.0)).unwrap()).unwrap();
+    let session: axle::domain::SessionId = saved["session_id"].as_str().unwrap().parse().unwrap();
+    let pid = std::process::id();
+
+    // The probe is answered by the bridge itself: a forwarded call would be "unavailable".
+    let probe = probe_params("019a-probe-thread");
+    let mut params = CallToolRequestParams::new("whoami");
+    let mut meta = rmcp::model::RequestMetaObject::new();
+    for (k, v) in probe["_meta"].as_object().unwrap() {
+        meta.insert(k.clone(), v.clone());
+    }
+    params.meta = Some(meta);
+    let r = bridge.client.call_tool(params).await.unwrap();
+    let text: String = r
+        .content
+        .iter()
+        .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+        .collect();
+    assert_ne!(r.is_error, Some(true), "{text}");
+    assert_eq!(text, PROBE_ANSWER);
+    // It recorded the thread as the bridge's own, and is not a call a PostToolUse matches.
+    assert_eq!(
+        read_meta(&home.0, pid, session).as_deref(),
+        Some("019a-probe-thread")
+    );
+    assert!(!call_path(&home.0, pid, session).exists());
+
+    // Without the flag, `whoami` is forwarded as always.
+    let (is_error, text) = bridge.call("whoami").await;
+    assert!(is_error);
+    assert!(text.starts_with("axle unavailable:"), "{text}");
+    assert!(call_path(&home.0, pid, session).exists());
+    let (ok, _) = bridge.close().await;
+    assert!(ok);
+}

@@ -134,6 +134,10 @@ cannot wake it). `turn_state` is `unknown`, `busy` or `idle`, as the harness las
 `settings` is the same object [`settings_get`](#settings_get) returns for your home project
 (the owner's defaults when you have none).
 
+A `whoami` call whose `_meta` has `"axl/bind": true` and a `threadId` is the Codex hook's
+bind probe ([Which thread is whose](harnesses/codex.md)): the local bridge answers it with
+`axle: thread noted` and never forwards it to the server.
+
 ### `settings_get`
 
 The owner's settings that apply to a project: each key's value, where it comes from, and

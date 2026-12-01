@@ -768,6 +768,10 @@ impl Bridge {
         if let Some(thread) = codex_binding::meta_thread(meta) {
             codex_binding::record_meta(home, pid, c.session_id, &thread);
         }
+        // A hook's bind probe is not the model's call: a PostToolUse never matches it.
+        if codex_binding::is_probe(&request.name, meta) {
+            return;
+        }
         let args = request.arguments.clone().map_or(
             serde_json::Value::Object(Default::default()),
             serde_json::Value::Object,
@@ -1045,6 +1049,14 @@ impl ServerHandler for Bridge {
             _ => (**context.meta).clone(),
         };
         self.note_codex_call(&request, &meta);
+        // A hook's bind probe (codex_binding): the meta is recorded above; it is answered
+        // here, never forwarded, so it works with the server down and costs it nothing.
+        if codex_binding::is_probe(&request.name, &meta) {
+            return Ok(CallToolResult::success(vec![ContentBlock::text(
+                codex_binding::PROBE_ANSWER,
+            )])
+            .into());
+        }
         let mut session = self.session_for(&meta).await;
         let mut result = self.call_as(session, request.clone()).await;
         // A mapped chat session the server says belongs to another token (one left from

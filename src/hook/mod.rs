@@ -446,17 +446,52 @@ pub async fn run(
     if harness == Harness::ClaudeCode && event != Event::SessionEnd {
         remember_wake_socket(home, env);
     }
-    if harness == Harness::Codex && matches!(event, Event::SessionStart | Event::PostToolUse) {
-        remember_codex_thread(event, stdin, home, env);
-    }
-    // The activity report (heartbeat and delegations) runs alongside the event's own work,
-    // inside the same budget; it never changes what the hook prints.
+    // The Codex thread binding (and its bind probe, up to `PROBE_BUDGET`) and the activity
+    // report (heartbeat and delegations) run alongside the event's own work, inside the same
+    // budget; only an ambiguous SessionStart binding changes what the hook prints.
     let report = activity_body(event, stdin);
-    let (out, ()) = tokio::join!(
+    let codex = async {
+        if harness == Harness::Codex
+            && matches!(
+                event,
+                Event::SessionStart | Event::PostToolUse | Event::Stop
+            )
+        {
+            remember_codex_thread(event, stdin, home, env).await
+        } else {
+            CodexBinding::NotApplicable
+        }
+    };
+    let (mut out, (), binding) = tokio::join!(
         handle(event, harness, stdin, home, env, env_token),
         report_activity(harness, home, env_token, report),
+        codex,
     );
+    if event == Event::SessionStart && binding == CodexBinding::Ambiguous {
+        out.stdout = out.stdout.map(|s| add_context(&s, CODEX_WHOAMI_FIRST));
+    }
     out
+}
+
+/// The line SessionStart adds when its Codex thread could not be tied to one bridge
+/// (fallback C): the model's first Axle call names the thread in its `_meta`.
+pub const CODEX_WHOAMI_FIRST: &str = "Call the axle `whoami` tool once now, before other work, \
+     so Axle can tell which Codex session this is and wake it when mail arrives.";
+
+/// `line` appended to the `additionalContext` of a hook's JSON output; anything else is
+/// returned unchanged.
+fn add_context(stdout: &str, line: &str) -> String {
+    let Ok(mut v) = serde_json::from_str::<Value>(stdout) else {
+        return stdout.to_string();
+    };
+    let Some(ctx) = v
+        .pointer_mut("/hookSpecificOutput/additionalContext")
+        .filter(|c| c.is_string())
+    else {
+        return stdout.to_string();
+    };
+    *ctx = json!(format!("{}\n\n{line}", ctx.as_str().unwrap_or_default()));
+    v.to_string()
 }
 
 /// The event's own work: what it prints.
@@ -653,6 +688,23 @@ fn put_wake_record(path: &Path, session: SessionId, record: session_file::Channe
 /// The environment variable `axl codex` sets to the app-server it started.
 pub const CODEX_APP_SERVER_ENV: &str = "AXL_CODEX_APP_SERVER";
 
+/// What a Codex hook learned about its thread's binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodexBinding {
+    /// Not a Codex hook, no thread or no Codex session: nothing to say.
+    NotApplicable,
+    /// The thread is bound to one session (now or before).
+    Bound,
+    /// Not bound, and the evidence could not name one bridge.
+    Unbound,
+    /// Not bound with more than one live bridge after the bind probe failed: SessionStart
+    /// asks the model to call `whoami` first (fallback C).
+    Ambiguous,
+}
+
+/// The bind probe (handshake and call) gives up after this, inside the hook ceiling.
+pub const PROBE_BUDGET: Duration = Duration::from_secs(2);
+
 /// Ties the Codex thread this hook runs for (`session_id` in the payload is the thread id)
 /// to exactly one Axle session, and records it in `<harness-pid>.<session>.wake.json`, so
 /// the bridge can resume it on the app-server and start or steer turns.
@@ -663,15 +715,19 @@ pub const CODEX_APP_SERVER_ENV: &str = "AXL_CODEX_APP_SERVER";
 /// SessionStart, or a PostToolUse whose call matches one bridge's last call). Otherwise
 /// nothing is written, and the session stays at `wake: none` (ambiguous thread binding).
 ///
+/// Under the managed daemon with several live bridges, SessionStart (and Stop, while the
+/// thread is still unbound) sends the bind probe first (`probe_thread`): the daemon routes
+/// it to this thread's bridge only, which records the thread as its own.
+///
 /// `via` is the app-server `axl codex` started when it set `AXL_CODEX_APP_SERVER`, otherwise
 /// the managed daemon through `codex app-server proxy`. The embedding host, if any, is
 /// recorded so the adapter refuses to attach. Silent on any problem.
-fn remember_codex_thread(
+async fn remember_codex_thread(
     event: Event,
     stdin: &str,
     home: Option<&Path>,
     env: &(dyn Fn(&str) -> Option<String> + Sync),
-) {
+) -> CodexBinding {
     use crate::bridge::codex_binding::{self, Evidence};
     #[derive(Deserialize)]
     struct Payload {
@@ -681,19 +737,21 @@ fn remember_codex_thread(
         #[serde(default)]
         tool_input: Option<Value>,
     }
-    let Some(home) = home else { return };
+    let Some(home) = home else {
+        return CodexBinding::NotApplicable;
+    };
     let Ok(payload) = serde_json::from_str::<Payload>(stdin) else {
-        return;
+        return CodexBinding::NotApplicable;
     };
     let Some(thread) = payload
         .session_id
         .map(|t| t.trim().to_string())
         .filter(|t| codex_binding::valid_thread(t))
     else {
-        return;
+        return CodexBinding::NotApplicable;
     };
     let Some((pid, _)) = find_session(home, Harness::Codex) else {
-        return;
+        return CodexBinding::NotApplicable;
     };
     let empty = Value::Object(Default::default());
     let evidence = match (event, payload.tool_name.as_deref()) {
@@ -703,10 +761,8 @@ fn remember_codex_thread(
             args: payload.tool_input.as_ref().unwrap_or(&empty),
             now: time::OffsetDateTime::now_utc().unix_timestamp(),
         },
-        _ => return,
-    };
-    let Some(session) = codex_binding::resolve(home, pid, &thread, &evidence) else {
-        return;
+        (Event::Stop, _) => Evidence::MetaOnly,
+        _ => return CodexBinding::NotApplicable,
     };
     let via = match env(CODEX_APP_SERVER_ENV)
         .map(|u| u.trim().to_string())
@@ -714,6 +770,28 @@ fn remember_codex_thread(
     {
         Some(url) => session_file::CodexVia::Url(url),
         None => session_file::CodexVia::Proxy {},
+    };
+    // Stop only retries the probe for a thread no session holds yet.
+    if event == Event::Stop && codex_binding::bound_session(home, pid, &thread).is_some() {
+        return CodexBinding::Bound;
+    }
+    let mut session = codex_binding::resolve(home, pid, &thread, &evidence);
+    let several = || codex_binding::live_bridges(home, pid).len() > 1;
+    let probes = matches!(event, Event::SessionStart | Event::Stop)
+        && via == session_file::CodexVia::Proxy {}
+        && several();
+    if session.is_none() && probes {
+        let bin = crate::bridge::adapters::codex::find_codex(env("PATH").as_deref());
+        if probe_thread(&bin, &thread, PROBE_BUDGET).await {
+            session = codex_binding::resolve(home, pid, &thread, &Evidence::MetaOnly);
+        }
+    }
+    let Some(session) = session else {
+        return if probes {
+            CodexBinding::Ambiguous
+        } else {
+            CodexBinding::Unbound
+        };
     };
     // `env` answers for one name at a time; the T3 marker is a prefix, so it is looked up
     // in the process environment too.
@@ -724,6 +802,28 @@ fn remember_codex_thread(
     }
     .map(|h| h.name().to_string());
     codex_binding::bind(home, pid, session, &thread, via, host);
+    CodexBinding::Bound
+}
+
+/// Sends the bind probe for `thread` through `<bin> app-server proxy` (codex_binding): the
+/// daemon calls `whoami` on that thread's own MCP connection, whose bridge records the
+/// thread. `true` when the call was answered; a Codex without `mcpServer/tool/call`
+/// ("method not found"), a thread without an Axle server, a timeout or no daemon is
+/// `false`, and nothing changes.
+async fn probe_thread(bin: &Path, thread: &str, limit: Duration) -> bool {
+    use crate::bridge::codex_rpc::CodexRpc;
+    let probe = async {
+        let rpc = CodexRpc::proxy(bin).await.ok()?;
+        let init = json!({
+            "clientInfo": { "name": "axle-hook", "title": "Axle hook", "version": crate::version::VERSION },
+        });
+        rpc.request("initialize", init).await.ok()?;
+        rpc.notify("initialized", json!({})).ok()?;
+        let params = crate::bridge::codex_binding::probe_params(thread);
+        let answer = rpc.request("mcpServer/tool/call", params).await.ok()?;
+        (answer.get("isError").and_then(Value::as_bool) != Some(true)).then_some(())
+    };
+    matches!(tokio::time::timeout(limit, probe).await, Ok(Some(())))
 }
 
 /// One usage collector run under `limit`: `None` is silence, `Some` the one stderr line.
