@@ -22,11 +22,16 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 /// The WebSocket handshake and `initialize` together must finish within this.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// One request's answer must arrive within this.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// The largest message Axle reads from the app-server. A `thread/resume` answer carries the
+/// whole thread, and a long thread's runs to hundreds of MiB (tungstenite's default caps of
+/// 16 MiB a frame and 64 MiB a message closed the connection on every resume).
+pub const MAX_MESSAGE: usize = 1 << 30;
 /// The JSON-RPC code for an unknown method.
 const METHOD_NOT_FOUND: i64 = -32601;
 
@@ -37,6 +42,8 @@ pub enum RpcError {
     Remote { code: Option<i64>, message: String },
     /// The connection is gone.
     Closed,
+    /// The connection failed reading or writing; the transport's own error follows.
+    Transport(String),
     /// No answer in time.
     Timeout,
 }
@@ -53,7 +60,7 @@ impl RpcError {
                     || m.contains("unknown variant")
                     || m.contains("unknown method")
             }
-            RpcError::Closed | RpcError::Timeout => false,
+            RpcError::Closed | RpcError::Transport(_) | RpcError::Timeout => false,
         }
     }
 }
@@ -63,12 +70,23 @@ impl std::fmt::Display for RpcError {
         match self {
             RpcError::Remote { message, .. } => write!(f, "{message}"),
             RpcError::Closed => write!(f, "the Codex app-server connection closed"),
+            RpcError::Transport(why) => {
+                write!(f, "the Codex app-server connection failed: {why}")
+            }
             RpcError::Timeout => write!(f, "the Codex app-server did not answer in time"),
         }
     }
 }
 
 type Pending = Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>>>;
+
+/// The WebSocket limits for every app-server connection: no frame cap, `MAX_MESSAGE` a
+/// message.
+pub fn ws_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_frame_size(None)
+        .max_message_size(Some(MAX_MESSAGE))
+}
 
 /// One connection to an app-server. Dropping it closes the connection and stops the proxy.
 pub struct CodexRpc {
@@ -77,6 +95,8 @@ pub struct CodexRpc {
     next: AtomicU64,
     notes: broadcast::Sender<Value>,
     closed: watch::Receiver<bool>,
+    /// Why the connection ended, when a transport error ended it.
+    failure: Arc<StdMutex<Option<String>>>,
     tasks: Vec<JoinHandle<()>>,
     _child: Option<tokio::process::Child>,
 }
@@ -103,7 +123,7 @@ impl CodexRpc {
             return Err(std::io::Error::other("codex app-server proxy has no stdio"));
         };
         let stream = tokio::io::join(stdout, stdin);
-        Self::handshake(stream, Some(child)).await
+        Self::handshake(stream, Some(child), ws_config()).await
     }
 
     /// Connects to `ws://host:port` or `unix://PATH`.
@@ -118,27 +138,34 @@ impl CodexRpc {
                 tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::UnixStream::connect(path))
                     .await
                     .map_err(|_| timed_out())??;
-            return Self::handshake(stream, None).await;
+            return Self::handshake(stream, None, ws_config()).await;
         }
         if !url.starts_with("ws://") {
             return Err(std::io::Error::other(format!(
                 "{url}: only ws:// and unix:// app-servers are supported"
             )));
         }
-        let (ws, _) = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(url))
-            .await
-            .map_err(|_| timed_out())?
-            .map_err(std::io::Error::other)?;
+        let (ws, _) = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            tokio_tungstenite::connect_async_with_config(url, Some(ws_config()), false),
+        )
+        .await
+        .map_err(|_| timed_out())?
+        .map_err(std::io::Error::other)?;
         Ok(Self::start(ws, None))
     }
 
-    async fn handshake<S>(stream: S, child: Option<tokio::process::Child>) -> std::io::Result<Self>
+    async fn handshake<S>(
+        stream: S,
+        child: Option<tokio::process::Child>,
+        config: WebSocketConfig,
+    ) -> std::io::Result<Self>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let (ws, _) = tokio::time::timeout(
             CONNECT_TIMEOUT,
-            tokio_tungstenite::client_async("ws://localhost/", stream),
+            tokio_tungstenite::client_async_with_config("ws://localhost/", stream, Some(config)),
         )
         .await
         .map_err(|_| timed_out())?
@@ -159,11 +186,17 @@ impl CodexRpc {
         let (notes, _) = broadcast::channel(256);
         let (closed_tx, closed) = watch::channel(false);
         let closed_tx = Arc::new(closed_tx);
+        let failure: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
 
         let writer_closed = closed_tx.clone();
+        let writer_failure = failure.clone();
         let writer = tokio::spawn(async move {
             while let Some(text) = out_rx.recv().await {
-                if sink.send(Message::text(text)).await.is_err() {
+                if let Err(e) = sink.send(Message::text(text)).await {
+                    writer_failure
+                        .lock()
+                        .expect("failure lock")
+                        .get_or_insert_with(|| e.to_string());
                     break;
                 }
             }
@@ -173,18 +206,33 @@ impl CodexRpc {
 
         let reader_pending = pending.clone();
         let reader_notes = notes.clone();
+        let reader_failure = failure.clone();
         let reader = tokio::spawn(async move {
-            while let Some(Ok(msg)) = stream.next().await {
-                let text = match msg {
-                    Message::Text(t) => t.to_string(),
+            while let Some(read) = stream.next().await {
+                let msg = match read {
+                    Ok(msg) => msg,
+                    // A read error ends the connection; keep its text, so the requests it
+                    // fails say why (a message over the size limit, say).
+                    Err(e) => {
+                        reader_failure
+                            .lock()
+                            .expect("failure lock")
+                            .get_or_insert_with(|| e.to_string());
+                        break;
+                    }
+                };
+                let value = match &msg {
+                    Message::Text(t) => serde_json::from_str::<Value>(t.as_str()),
                     Message::Close(_) => break,
                     _ => continue,
                 };
-                let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                drop(msg);
+                let Ok(value) = value else {
                     continue;
                 };
                 route(value, &reader_pending, &reader_notes);
             }
+            let why = closed_error(&reader_failure);
             let _ = closed_tx.send(true);
             let waiting: Vec<_> = reader_pending
                 .lock()
@@ -192,7 +240,7 @@ impl CodexRpc {
                 .drain()
                 .collect();
             for (_, tx) in waiting {
-                let _ = tx.send(Err(RpcError::Closed));
+                let _ = tx.send(Err(why.clone()));
             }
         });
 
@@ -202,6 +250,7 @@ impl CodexRpc {
             next: AtomicU64::new(1),
             notes,
             closed,
+            failure,
             tasks: vec![writer, reader],
             _child: child,
         }
@@ -219,7 +268,7 @@ impl CodexRpc {
         limit: Duration,
     ) -> Result<Value, RpcError> {
         if self.is_closed() {
-            return Err(RpcError::Closed);
+            return Err(self.closed_error());
         }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
@@ -227,11 +276,11 @@ impl CodexRpc {
         let frame = json!({ "id": id, "method": method, "params": params }).to_string();
         if self.out.send(frame).is_err() {
             self.pending.lock().expect("pending lock").remove(&id);
-            return Err(RpcError::Closed);
+            return Err(self.closed_error());
         }
         match tokio::time::timeout(limit, rx).await {
             Ok(Ok(answer)) => answer,
-            Ok(Err(_)) => Err(RpcError::Closed),
+            Ok(Err(_)) => Err(self.closed_error()),
             Err(_) => {
                 self.pending.lock().expect("pending lock").remove(&id);
                 Err(RpcError::Timeout)
@@ -242,7 +291,13 @@ impl CodexRpc {
     /// Sends a notification (no answer).
     pub fn notify(&self, method: &str, params: Value) -> Result<(), RpcError> {
         let frame = json!({ "method": method, "params": params }).to_string();
-        self.out.send(frame).map_err(|_| RpcError::Closed)
+        self.out.send(frame).map_err(|_| self.closed_error())
+    }
+
+    /// The error for a request on a connection that is gone: the transport error that
+    /// ended it, else `Closed`.
+    fn closed_error(&self) -> RpcError {
+        closed_error(&self.failure)
     }
 
     /// Every notification from here on (`{"method", "params"}`).
@@ -290,9 +345,69 @@ fn route(value: Value, pending: &Pending, notes: &broadcast::Sender<Value>) {
     }
 }
 
+fn closed_error(failure: &StdMutex<Option<String>>) -> RpcError {
+    match failure.lock().expect("failure lock").clone() {
+        Some(why) => RpcError::Transport(why),
+        None => RpcError::Closed,
+    }
+}
+
 fn timed_out() -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::TimedOut,
         "the Codex app-server did not answer the WebSocket handshake in time",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_limits_admit_a_long_thread() {
+        let c = ws_config();
+        assert_eq!(c.max_frame_size, None);
+        assert_eq!(c.max_message_size, Some(1 << 30));
+    }
+
+    #[test]
+    fn a_transport_error_is_not_unsupported() {
+        let e = RpcError::Transport("Space limit exceeded: Message too long".into());
+        assert!(!e.unsupported());
+        assert!(e.to_string().contains("Message too long"), "{e}");
+    }
+
+    /// An answer over the reader's limit ends the connection, and the waiting request fails
+    /// with the read error's text, not a bare "closed".
+    #[tokio::test]
+    async fn the_read_error_reaches_the_request() {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move {
+            let mut ws = tokio_tungstenite::accept_async(server).await.unwrap();
+            let Some(Ok(Message::Text(text))) = ws.next().await else {
+                return;
+            };
+            let v: Value = serde_json::from_str(text.as_str()).unwrap();
+            let big = json!({"id": v["id"], "result": {"pad": "x".repeat(8 * 1024)}});
+            let _ = ws.send(Message::text(big.to_string())).await;
+            // Hold the socket open: only the size limit may end the connection.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let small = WebSocketConfig::default().max_message_size(Some(1024));
+        let rpc = CodexRpc::handshake(client, None, small).await.unwrap();
+        let err = rpc
+            .request_within("thread/resume", json!({}), Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RpcError::Transport(_)), "{err:?}");
+        let text = err.to_string();
+        assert!(
+            text.to_ascii_lowercase().contains("message too long"),
+            "{text}"
+        );
+        assert!(!err.unsupported());
+        // A later request on the dead connection says the same.
+        let again = rpc.request("turn/start", json!({})).await.unwrap_err();
+        assert_eq!(again, err);
+    }
 }
