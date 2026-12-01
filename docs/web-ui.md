@@ -581,12 +581,12 @@ that project's row on **Projects**, where they are set.
 | `work.wake_on_new_task` | on, off | A new open task that nobody is routed to wakes every live session that may claim it (busy ones when their turn ends), except the creator's; the first claim wins. Off: agents find it by pull. See [new tasks](concepts.md#new-tasks). |
 | `work.require_plan_default` | off, on | Tasks an agent creates without saying whether they need a plan get the plan gate (subtasks and work requests too). An explicit `requires_plan` always wins, and the New task form always sends its **Plan first** box. |
 | `work.stall_minutes` | 5 to 240, default 30 | Minutes without activity before a subagent or a claimed task shows in Needs you as **Stalled**. |
-| `work.autonomy` | off, resume, pickup, chain | Whether Axle keeps the project's agents working on their own: **resume** wakes an idle agent holding an unfinished task, **pickup** also routes the oldest open task to an idle agent holding nothing, **chain** also hands an agent the next task as soon as it finishes one. Takes effect in a later release. |
-| `work.autonomy_idle_minutes` | 5 to 240, default 15 | Minutes an agent must be idle before autonomy nudges it or routes it a task; the gap between nudges doubles from it. Takes effect in a later release. |
-| `work.autonomy_max_nudges` | 1 to 10, default 3 | Nudges without progress (a status change, declared paths or a push to its PR) before Axle stops and the task goes to Needs you. Takes effect in a later release. |
-| `work.autonomy_limit_percent` | 50 to 100, default 80 | A subscription account at or above this share of its 5-hour or weekly limit gets no autonomous wake until that window resets. Takes effect in a later release. |
-| `work.autonomy_daily_budget` | 1 to 10000 US dollars, default 20 | API-billed usage of the project today (from midnight, server time) above which autonomy stops waking its API-key sessions. Takes effect in a later release. |
-| `work.autonomy_daily_budget_all` | 0 to 100000 US dollars, default 0 (none) | The same across all projects. Your defaults only. Takes effect in a later release. |
+| `work.autonomy` | off, resume, pickup, chain | Whether Axle keeps the project's agents working on their own: **resume** wakes an idle agent holding an unfinished task and, after the nudges below with no progress, blocks the task on you; **pickup** (route the oldest open task to an idle agent) and **chain** (the next task as soon as one finishes) come in a later release and act as resume until then. See [autonomy](concepts.md#autonomy). |
+| `work.autonomy_idle_minutes` | 5 to 240, default 15 | Minutes an agent must be idle before autonomy nudges it or routes it a task; the gap between nudges doubles from it. |
+| `work.autonomy_max_nudges` | 1 to 10, default 3 | Nudges without progress (a status change, declared paths or a push to its PR) before Axle stops and the task goes to Needs you. |
+| `work.autonomy_limit_percent` | 50 to 100, default 80 | A subscription account at or above this share of its 5-hour or weekly limit gets no autonomous wake until that window resets. |
+| `work.autonomy_daily_budget` | 1 to 10000 US dollars, default 20 | API-billed usage of the project today (from midnight, server time) above which autonomy stops waking its API-key sessions. |
+| `work.autonomy_daily_budget_all` | 0 to 100000 US dollars, default 0 (none) | The same across all projects. Your defaults only. |
 | `work.max_parallel_builds` | 1 to 16, default 3 | Builds an agent should run at once on one machine (advisory). |
 | `done.auto_ack_days` | 0 to 90, default 7 (0 is off) | Days before finished work leaves the Done column on its own, by each task's own project. Replaces `AXL_DONE_AUTO_ACK_DAYS`. |
 | `needs_you.min_importance` | high, normal, urgent | The least important mail that makes a Needs you card, by the sending project (your default for mail with no project). A question with quick replies shows whatever its importance. |
@@ -598,8 +598,9 @@ that project's row on **Projects**, where they are set.
 
 The `ui.*`, `review.*`, `delivery.auto_complete`, `delivery.allow_ui_merge`,
 `work.auto_start_peer_requests`,
-`work.quiet_hours`, `work.require_plan_default`, `work.wake_on_new_task`, `work.stall_minutes`, `done.auto_ack_days`,
-`needs_you.min_importance` and `handoff.*` keys work now
+`work.quiet_hours`, `work.require_plan_default`, `work.wake_on_new_task`, `work.stall_minutes`, the `work.autonomy*`
+keys (resume; pick up and chain later), `done.auto_ack_days`, `needs_you.min_importance` and
+`handoff.*` keys work now
 (the review keys partly through the agents' rules: the server counts rounds and sorts findings,
 agents stop at the cap and fix or file findings). The others are stored and shown, marked
 "takes effect in a later release", and change nothing yet.

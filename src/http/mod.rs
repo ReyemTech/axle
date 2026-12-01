@@ -56,6 +56,8 @@ pub struct AppState {
     pub wake: Arc<WakeService>,
     /// Session handoff; `serve` runs its ticker (`HandoffService::spawn_ticker`).
     pub handoff: Arc<crate::service::handoff::HandoffService>,
+    /// Autonomy (resume): `serve` runs its ticker (`AutonomyService::spawn_ticker`).
+    pub autonomy: Arc<crate::service::autonomy::AutonomyService>,
     pub usage: Arc<UsageService>,
     /// Fired when the server starts shutting down; long-lived responses (SSE) end on it.
     pub shutdown: Shutdown,
@@ -154,6 +156,16 @@ impl AppState {
             )
             .with_events(bus.clone()),
         );
+        let tasks = Arc::new(
+            TaskService::from_config(store.clone(), clock.clone(), &config)
+                .with_events(bus.clone())
+                .with_wake(wake.clone()),
+        );
+        let autonomy = Arc::new(
+            crate::service::autonomy::AutonomyService::new(store.clone(), clock.clone(), &config)
+                .with_wake(wake.clone())
+                .with_tasks(tasks.clone()),
+        );
         Self {
             auth: Arc::new(AuthService::new(store.clone(), clock.clone())),
             messages: Arc::new(
@@ -161,11 +173,8 @@ impl AppState {
                     .with_events(bus.clone())
                     .with_wake(wake.clone()),
             ),
-            tasks: Arc::new(
-                TaskService::from_config(store.clone(), clock.clone(), &config)
-                    .with_events(bus.clone())
-                    .with_wake(wake.clone()),
-            ),
+            tasks,
+            autonomy,
             delivery: Arc::new(
                 DeliveryService::from_config(store.clone(), clock.clone(), &config)
                     .with_events(bus.clone())

@@ -2,14 +2,26 @@
 //! up, chain), inside the subscription gate, the API budget and every existing wake gate.
 //! See `docs/superpowers/specs/2026-12-01-autonomy-design.md`.
 //!
-//! This release only reads: [`AutonomyService::status`] evaluates a project's mode, its
-//! gates, its API budget and each live session's spend gate (the subscription limits of its
-//! account, or the API budget) from the store, the same evaluation the autonomy pass will
-//! act on. Nothing here wakes a session yet.
+//! [`AutonomyService::status`] evaluates a project's mode, its gates, its API budget and each
+//! live session's target check (machine busy limit, open subagents, then the spend gate:
+//! the subscription limits of its account, or the API budget) from the store.
+//! [`AutonomyService::tick`] acts on the same evaluation every [`rules::AUTONOMY_TICK`]:
+//! the **resume** pass wakes an idle owner holding an unfinished task, with backoff, and
+//! after K nudges without progress hands the task to the human. Everything is derived from
+//! the store on each pass (wake log, history, usage, readings, settings), so a restart loses
+//! nothing; holding writes nothing.
+//!
+//! TODO(#98, axl-162822b2): `WakeService::takes_new_work` in `src/service/wake/new_task.rs`
+//! is the hook point for this target check on new-task wakes; wire it to
+//! `SessionGate::target` once #98 merges.
 
 pub mod limits;
 pub mod rules;
 pub mod text;
+
+use crate::http::Shutdown;
+use crate::service::tasks::TaskService;
+use crate::service::wake::{NudgeOutcome, WakeService};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -131,11 +143,30 @@ enum Resolved {
     Ambiguous(usize),
 }
 
+/// What one pass did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TickReport {
+    /// Resume nudges sent.
+    pub nudged: u32,
+    /// Tasks blocked on the human after K nudges without progress.
+    pub blocked: u32,
+    /// Open tasks routed (pick up and chain, a later release).
+    pub routed: u32,
+}
+
 pub struct AutonomyService {
     store: Arc<dyn Store>,
     clock: Arc<dyn Clock>,
     /// Sessions whose last heartbeat is older than this are not live.
     presence_stale: Duration,
+    /// Wakes go through it; without it a pass does nothing.
+    wake: Option<Arc<WakeService>>,
+    /// The Axle block goes through it; without it a pass does nothing.
+    tasks: Option<Arc<TaskService>>,
+    /// One pass at a time: an overrunning pass makes the next one skip.
+    pass: tokio::sync::Mutex<()>,
+    /// When `account_limits` was last swept (once a day).
+    swept: std::sync::Mutex<Option<OffsetDateTime>>,
 }
 
 impl AutonomyService {
@@ -144,7 +175,265 @@ impl AutonomyService {
             store,
             clock,
             presence_stale: cfg.presence_stale,
+            wake: None,
+            tasks: None,
+            pass: tokio::sync::Mutex::new(()),
+            swept: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Wakes go through `wake`.
+    pub fn with_wake(mut self, wake: Arc<WakeService>) -> Self {
+        self.wake = Some(wake);
+        self
+    }
+
+    /// The Axle block goes through `tasks`.
+    pub fn with_tasks(mut self, tasks: Arc<TaskService>) -> Self {
+        self.tasks = Some(tasks);
+        self
+    }
+
+    /// Runs `tick` every [`rules::AUTONOMY_TICK`] until `shutdown` fires; a failed pass is
+    /// logged and the next one runs as usual.
+    pub fn spawn_ticker(self: Arc<Self>, shutdown: Shutdown) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let period = std::time::Duration::from_secs(
+                u64::try_from(rules::AUTONOMY_TICK.whole_seconds()).unwrap_or(30),
+            );
+            let mut every = tokio::time::interval(period);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = every.tick() => {
+                        if let Err(e) = self.tick().await {
+                            eprintln!("axl: autonomy pass failed: {e}");
+                        }
+                    }
+                    () = shutdown.wait() => break,
+                }
+            }
+        })
+    }
+
+    /// One autonomy pass: the daily sweep of old limit readings, then, for every project
+    /// whose `work.autonomy` resumes and whose project gates (wake-ups paused, quiet hours)
+    /// do not hold, the resume pass. A pass already running makes this one return at once.
+    pub async fn tick(&self) -> StoreResult<TickReport> {
+        let Ok(_pass) = self.pass.try_lock() else {
+            return Ok(TickReport::default());
+        };
+        let (Some(wake), Some(tasks)) = (self.wake.clone(), self.tasks.clone()) else {
+            return Ok(TickReport::default());
+        };
+        let now = self.clock.now();
+        self.sweep(now).await?;
+        let all = settings::all_effective(&*self.store).await?;
+        let paused = self.store.server_settings().await?.wake_paused;
+        let mut report = TickReport::default();
+        if paused {
+            return Ok(report);
+        }
+        for p in self.store.list_projects().await? {
+            let eff = all.get(Some(p.id));
+            if !Mode::parse(eff.autonomy().mode).resumes() {
+                continue;
+            }
+            let status = self.status_with(p.id, &all, paused).await?;
+            if !status.holds.is_empty() {
+                continue;
+            }
+            let (nudged, blocked) = self
+                .resume_pass(&p, eff, &status, &wake, &tasks, now)
+                .await?;
+            report.nudged += nudged;
+            report.blocked += blocked;
+        }
+        Ok(report)
+    }
+
+    /// Deletes limit readings older than [`limits::LIMIT_KEEP`], at most once a day.
+    async fn sweep(&self, now: OffsetDateTime) -> StoreResult<()> {
+        let due = self
+            .swept
+            .lock()
+            .expect("sweep lock")
+            .is_none_or(|at| now - at >= Duration::days(1));
+        if due {
+            self.store
+                .sweep_account_limits(now - limits::LIMIT_KEEP)
+                .await?;
+            *self.swept.lock().expect("sweep lock") = Some(now);
+        }
+        Ok(())
+    }
+
+    /// The resume pass of `project` (spec "Resume"): every `claimed` task, and every
+    /// `planning` one whose plan is still being written, whose owner session is live, idle
+    /// and passes its target check, and that no task gate holds (a pending wake failure, the
+    /// review cap or CI pending on its PR, the daily cap), is nudged by the spec's table; at
+    /// K nudges without progress a claimed task is blocked on the human (a planning task just
+    /// stops being nudged). Returns `(nudged, blocked)`.
+    async fn resume_pass(
+        &self,
+        project: &crate::domain::Project,
+        eff: &Effective,
+        status: &ProjectStatus,
+        wake: &WakeService,
+        tasks: &TaskService,
+        now: OffsetDateTime,
+    ) -> StoreResult<(u32, u32)> {
+        let a = eff.autonomy();
+        let today = self.today_starts();
+        let mut candidates = Vec::new();
+        for status_kind in [TaskStatus::Claimed, TaskStatus::Planning] {
+            candidates.extend(
+                self.store
+                    .list_tasks(&TaskFilter {
+                        project: Some(project.id),
+                        status: Some(status_kind),
+                        ..TaskFilter::default()
+                    })
+                    .await?,
+            );
+        }
+        let (mut nudged, mut blocked) = (0, 0);
+        for task in candidates {
+            if task.status == TaskStatus::Planning
+                && !matches!(
+                    task.plan_state,
+                    crate::domain::PlanState::Drafting | crate::domain::PlanState::ChangesRequested
+                )
+            {
+                continue;
+            }
+            let (Some(owner), Some(agent)) = (task.owner_session_id, task.owner_agent_id) else {
+                continue;
+            };
+            // Owner offline: not among the project's live sessions.
+            let Some(gate) = status.sessions.iter().find(|g| g.session == owner) else {
+                continue;
+            };
+            let Some(session) = self.store.get_session(owner).await? else {
+                continue;
+            };
+            if session.turn_state != TurnState::Idle {
+                continue;
+            }
+            let pr = self.store.task_pr(task.id).await?;
+            if rules::task_hold(pr.as_ref(), eff.review_max_rounds()).is_some()
+                || wake.gave_up(owner, task.id).await?
+            {
+                continue;
+            }
+            let autonomous = |since| AttemptQuery {
+                kind: WakeKind::Wake,
+                outcome: WakeOutcome::Sent,
+                session: None,
+                task: Some(task.id),
+                from_agent: None,
+                triggers: Some(vec![
+                    WakeTrigger::AutonomyResume,
+                    WakeTrigger::AutonomyPickup,
+                    WakeTrigger::AutonomyChain,
+                ]),
+                since,
+                per_prompt: false,
+            };
+            if self.store.count_wake_attempts(&autonomous(today)).await?
+                >= rules::DAILY_NUDGE_FACTOR * a.max_nudges
+            {
+                continue;
+            }
+            let marks = self.store.autonomy_marks(task.id, agent).await?;
+            let since = marks
+                .progress_at
+                .max(marks.rearm_at)
+                .unwrap_or(task.created_at);
+            let resumes = AttemptQuery {
+                triggers: Some(vec![WakeTrigger::AutonomyResume]),
+                ..autonomous(since)
+            };
+            let sent = self.store.count_wake_attempts(&resumes).await?;
+            let last = self
+                .store
+                .wake_attempts(&resumes, 1)
+                .await?
+                .into_iter()
+                .next()
+                .map(|w| w.at);
+            let decision = rules::resume_decision(&rules::ResumeInput {
+                now,
+                idle_since: session.turn_state_at.unwrap_or(now),
+                idle_minutes: a.idle_minutes,
+                max_nudges: a.max_nudges,
+                sent,
+                last,
+            });
+            match decision {
+                rules::ResumeAction::Wait => {}
+                rules::ResumeAction::Nudge(n) => {
+                    if gate.target != GateVerdict::Ok {
+                        continue;
+                    }
+                    let (key, from) = wake.labels(&task).await?;
+                    let text = text::autonomy_wake_text(
+                        WakeTrigger::AutonomyResume,
+                        &task,
+                        &key,
+                        &from,
+                        &text::AutonomyDetail::Resume {
+                            idle_minutes: a.idle_minutes,
+                            nudge: n,
+                            of: a.max_nudges,
+                        },
+                    );
+                    let idle_before = now - Duration::minutes(i64::from(a.idle_minutes));
+                    let NudgeOutcome::Sent(session) = wake
+                        .nudge_owner(&task, WakeTrigger::AutonomyResume, idle_before, text)
+                        .await?
+                    else {
+                        continue;
+                    };
+                    self.store
+                        .append_task_event(&crate::domain::TaskEvent {
+                            id: uuid::Uuid::now_v7(),
+                            task_id: task.id,
+                            at: now,
+                            actor: crate::domain::Actor::Human,
+                            kind: crate::domain::TaskEventKind::AutonomyNudged,
+                            note: Some(format!(
+                                "Autonomy nudge {n} of {}: Axle started this turn because the \
+                                 agent was idle {} minutes holding this task",
+                                a.max_nudges, a.idle_minutes
+                            )),
+                            payload: Some(serde_json::json!({
+                                "session_id": session,
+                                "nudge": n,
+                                "of": a.max_nudges,
+                            })),
+                        })
+                        .await?;
+                    nudged += 1;
+                }
+                rules::ResumeAction::Stop => {
+                    if task.status != TaskStatus::Claimed {
+                        // A planning task is not blocked: it just stops being nudged.
+                        continue;
+                    }
+                    match tasks
+                        .block_for_autonomy(task.id, owner, task.version, sent, since)
+                        .await
+                    {
+                        Ok(Some(_)) => blocked += 1,
+                        Ok(None) => {}
+                        Err(crate::service::tasks::TaskError::Store(e)) => return Err(e),
+                        Err(e) => eprintln!("axl: autonomy could not block {}: {e}", task.id),
+                    }
+                }
+            }
+        }
+        Ok((nudged, blocked))
     }
 
     /// `project`'s autonomy status now.

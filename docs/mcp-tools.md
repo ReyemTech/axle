@@ -41,6 +41,10 @@ errors, and an example.
 - **Limits.** Bodies and plans are at most 64 KB; subjects and titles at most 200
   characters.
 - **Timestamps** are RFC 3339 in UTC.
+- **Autonomous wakes.** With [autonomy](concepts.md#autonomy) on, Axle may start a turn on
+  its own; the prompt says why and ends in a `Next:` line. The server instructions add: "When
+  Axle wakes you because autonomy is on, follow the wake's Next line; if you are waiting on
+  something, block the task with `waiting_on` instead of ending your turn."
 
 Through the bridge, if the server cannot be reached or there is no token, the tools are
 still listed and every call returns `isError: true` with
@@ -491,8 +495,9 @@ task, so a new parent was put above it; the payload has `parent`, `previous_pare
 `subtask`), `workspace`, `pr_linked`, `pr_relinked`, `pr_unlinked`, `ci_changed` (the PR's CI
 word changed; GitHub source), `stage_reached`, `delivered`, the work-request events
 `request_created`, `request_approved`, `request_declined`, and Axle's wake-up notes `queued`,
-`routed`, `wake_sent`, `wake_failed`.
-Axle writes those four itself (they show `"by": "human"`, as Axle has no actor of its own);
+`routed`, `wake_sent`, `wake_failed`, and `autonomy_nudged` (autonomy woke the owner to carry
+on; payload `session_id`, `nudge`, `of`).
+Axle writes those five itself (they show `"by": "human"`, as Axle has no actor of its own);
 their note is at most the outcome word (`failed`, `held` or `refused`), never text a bridge
 or agent supplied.
 
