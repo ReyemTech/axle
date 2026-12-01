@@ -11,7 +11,7 @@ pub mod limits;
 pub mod rules;
 pub mod text;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use time::{Duration, OffsetDateTime};
@@ -19,8 +19,8 @@ use time::{Duration, OffsetDateTime};
 use crate::clock::Clock;
 use crate::config::ServerConfig;
 use crate::domain::{
-    Agent, Billing, ProjectId, Session, SessionId, Task, TaskStatus, WakeKind, WakeOutcome,
-    WakeTrigger,
+    Agent, Billing, ProjectId, Session, SessionId, Task, TaskStatus, TurnState, WakeKind,
+    WakeOutcome, WakeTrigger,
 };
 use crate::service::settings::{self, AllEffective};
 use crate::settings::{AutonomySettings, Effective};
@@ -107,7 +107,20 @@ pub struct SessionGate {
     pub billing: Billing,
     /// The account it resolves to, when its billing needs one.
     pub account: Option<AccountKey>,
+    /// Its spend gate: the subscription limits of its account, or the API budget.
     pub verdict: GateVerdict,
+    /// Whether an autonomous wake may go to it at all (every autonomous wake checks this):
+    /// its machine under `work.max_parallel_builds` busy sessions, no subagent of it still
+    /// open (a worker is never cut off), then its spend gate.
+    pub target: GateVerdict,
+}
+
+/// What the target check reads about machines: busy sessions per host, the project's
+/// limit, and the sessions with a subagent still open.
+struct HostLoad {
+    busy: HashMap<String, u32>,
+    limit: u32,
+    subagents: HashSet<SessionId>,
 }
 
 /// A session's account: its own, the only one seen for its host and harness, none, or
@@ -179,7 +192,18 @@ impl AutonomyService {
         } else {
             Vec::new()
         };
-        let (accounts, sessions) = self.gates(project, &autonomy, &api_holds).await?;
+        let host = HostLoad {
+            busy: self.busy_by_host(self.clock.now()).await?,
+            limit: eff.max_parallel_builds(),
+            subagents: self
+                .store
+                .open_delegations(self.clock.now())
+                .await?
+                .into_iter()
+                .map(|d| d.session_id)
+                .collect(),
+        };
+        let (accounts, sessions) = self.gates(project, &autonomy, &api_holds, &host).await?;
         Ok(ProjectStatus {
             project,
             mode,
@@ -200,6 +224,7 @@ impl AutonomyService {
         project: ProjectId,
         eff: &AutonomySettings,
         api_holds: &[Hold],
+        host: &HostLoad,
     ) -> StoreResult<(Vec<AccountStatus>, Vec<SessionGate>)> {
         let now = self.clock.now();
         let offset = self.clock.local_offset(now);
@@ -313,15 +338,42 @@ impl AutonomyService {
                     (Some(k), verdict)
                 }
             };
+            let busy = host.busy.get(&agent.host).copied().unwrap_or(0);
+            let target = if busy >= host.limit {
+                GateVerdict::Hold(Hold::HostBusy {
+                    host: agent.host.clone(),
+                    busy,
+                    limit: host.limit,
+                })
+            } else if host.subagents.contains(&session.id) {
+                GateVerdict::Hold(Hold::SubagentWorking)
+            } else {
+                verdict.clone()
+            };
             gates.push(SessionGate {
                 session: session.id,
                 who,
                 billing,
                 account,
                 verdict,
+                target,
             });
         }
         Ok((accounts.into_values().collect(), gates))
+    }
+
+    /// Live sessions mid-turn, counted by their agent's machine: what
+    /// `work.max_parallel_builds` limits.
+    pub async fn busy_by_host(&self, now: OffsetDateTime) -> StoreResult<HashMap<String, u32>> {
+        let mut out = HashMap::new();
+        for (agent, session) in self.store.list_sessions(None).await? {
+            if session.last_heartbeat_at >= now - self.presence_stale
+                && session.turn_state == TurnState::Busy
+            {
+                *out.entry(agent.host).or_insert(0) += 1;
+            }
+        }
+        Ok(out)
     }
 
     /// The UTC instant today began, at the server's local midnight.

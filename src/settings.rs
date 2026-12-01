@@ -916,6 +916,14 @@ impl Effective {
             .filter(|n| *n > 0)
     }
 
+    /// `work.max_parallel_builds`: autonomy's busy-session limit per machine.
+    pub fn max_parallel_builds(&self) -> u32 {
+        self.value("work.max_parallel_builds")
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(3)
+    }
+
     /// `review.max_rounds`.
     pub fn review_max_rounds(&self) -> i64 {
         self.value("review.max_rounds").as_i64().unwrap_or(5)
