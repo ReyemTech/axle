@@ -24,6 +24,22 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Lints run beside the tests: clippy only type-checks, so it cannot reuse the test build
+  # anyway, and in its own job it is off the critical path.
+  lint:
+    if: ${{ !startsWith(github.head_ref, 'release-plz-') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --features pg-tests -- -D warnings
+
   rust:
     # Release PRs only bump the version and changelog of code main already tested,
     # and the tag build compiles everything again.
@@ -46,17 +62,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
           # PRs restore main's cache but never save their own, so it stays small and fresh.
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
       - run: sudo apt-get update && sudo apt-get install -y shellcheck
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets --features pg-tests -- -D warnings
-      # pg-tests only adds the Postgres tests, so this one run covers SQLite too.
-      - run: cargo test --features pg-tests
+      # pg-tests only adds the Postgres tests, so this one run covers SQLite too. nextest
+      # runs the test binaries in parallel (cargo test runs them one after another). The
+      # crate has no doctests, which nextest would skip.
+      - run: cargo nextest run --features pg-tests --no-fail-fast
 
   helm:
     if: ${{ !startsWith(github.head_ref, 'release-plz-') }}
