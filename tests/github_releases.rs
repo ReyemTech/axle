@@ -1,0 +1,935 @@
+//! The GitHub poller's release, tag and deployment work against the scripted stub, with a
+//! fake clock: merged tasks move to Released when a release (or a matching tag) contains
+//! their merge commit, and to Deployed when a successful deployment does.
+
+#[allow(unused_macros)]
+mod common;
+
+use std::sync::{Arc, Mutex};
+
+use axle::clock::{Clock, TestClock};
+use axle::config::ServerConfig;
+use axle::delivery::github::client::GithubClient;
+use axle::delivery::github::credentials::{SecretToken, StaticToken};
+use axle::delivery::github::poller::{LogSink, Poller};
+use axle::domain::{
+    DeliverySignal, DeliveryStage, DeliveryVersion, DeploySource, Project, ReleaseSource,
+    SessionId, SignalKind, SignalOutcome, SignalSource, Task, TaskEventKind, TaskStatus,
+};
+use axle::http::AppState;
+use axle::service::identity::{IdentityInput, IdentityService, Resolved};
+use axle::service::tasks::{Caller, Completion, NewTask};
+use axle::store::Store;
+use common::github_stub::{GithubStub, StubResponse, fixtures};
+use serde_json::{Value, json};
+use time::macros::datetime;
+
+const T0: time::OffsetDateTime = datetime!(2026-11-28 10:00 UTC);
+/// When the PRs in these tests merged.
+const MERGED_AT: &str = "2026-11-28T09:55:00Z";
+
+/// A merged PR as GitHub returns it.
+fn merged_pull(repo: &str, n: i64, merge_sha: &str) -> Value {
+    json!({
+        "number": n,
+        "state": "closed",
+        "title": format!("Change {n}"),
+        "html_url": format!("https://github.com/{repo}/pull/{n}"),
+        "merged_at": MERGED_AT,
+        "merge_commit_sha": merge_sha,
+        "head": { "ref": format!("feat/{n}"), "sha": format!("{n:04x}") },
+        "base": { "ref": "main", "repo": { "default_branch": "main" } },
+    })
+}
+
+struct Fx {
+    stub: Arc<GithubStub>,
+    store: Arc<dyn Store>,
+    _db: common::TempDb,
+    clock: Arc<TestClock>,
+    state: AppState,
+    poller: Poller,
+    logs: Arc<Mutex<Vec<String>>>,
+    owner: Resolved,
+    project: Project,
+    repo: String,
+    /// The merged PRs the list returns: (number, merge SHA).
+    merged: Mutex<Vec<(i64, String)>>,
+}
+
+const STAGES: [DeliveryStage; 4] = [
+    DeliveryStage::InPr,
+    DeliveryStage::Merged,
+    DeliveryStage::Released,
+    DeliveryStage::Deployed,
+];
+
+async fn fx_key(key: &str, env: &[(&str, &str)], stub: Option<Arc<GithubStub>>) -> Fx {
+    let stub = match stub {
+        Some(s) => s,
+        None => Arc::new(GithubStub::start().await),
+    };
+    let (store, db) = common::sqlite_store().await;
+    let clock = Arc::new(TestClock::new(T0));
+    let url = stub.url.clone();
+    let env: Vec<(String, String)> = env
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let config = ServerConfig::from_lookup(|k| match k {
+        "DATABASE_URL" => Some("sqlite::memory:".into()),
+        "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
+        "AXL_GITHUB_TOKEN" => Some("t0k".into()),
+        "AXL_GITHUB_API_URL" => Some(url.clone()),
+        other => env.iter().find(|(n, _)| n == other).map(|(_, v)| v.clone()),
+    })
+    .unwrap();
+    let state = AppState::new(store.clone(), clock.clone(), config);
+    let client = GithubClient::new(
+        stub.url.clone(),
+        Arc::new(StaticToken(Some(SecretToken::new("t0k".into())))),
+        store.clone(),
+        clock.clone(),
+    );
+    let logs: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sink_logs = logs.clone();
+    let sink: LogSink = Arc::new(move |l| sink_logs.lock().unwrap().push(l));
+    let poller = Poller::new(&state, client, sink);
+    let owner = agent(&state, &*store, &*clock, key).await;
+    let project = owner.project.clone().unwrap();
+    state
+        .delivery
+        .set_stages(&project, STAGES.to_vec())
+        .await
+        .unwrap();
+    let repo = axle::delivery::links::repo_of_key(key).unwrap().to_string();
+    let f = Fx {
+        stub,
+        store,
+        _db: db,
+        clock,
+        state,
+        poller,
+        logs,
+        owner,
+        project,
+        repo,
+        merged: Mutex::new(Vec::new()),
+    };
+    f.sources(ReleaseSource::GithubReleases, None, DeploySource::None)
+        .await;
+    f
+}
+
+async fn fx() -> Fx {
+    fx_key("github.com/acme/web", &[], None).await
+}
+
+async fn agent(state: &AppState, store: &dyn Store, clock: &dyn Clock, key: &str) -> Resolved {
+    let (tok, _) = state.auth.create("test").await.unwrap();
+    IdentityService::resolve(
+        store,
+        clock,
+        IdentityInput {
+            project_key: Some(key.into()),
+            host: "mac".into(),
+            harness: "claude-code".into(),
+            session: SessionId::new(),
+            token: tok,
+            folder: None,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+fn path(repo: &str, rest: &str) -> String {
+    format!("/repos/{repo}{rest}")
+}
+
+fn list_path(repo: &str) -> String {
+    path(
+        repo,
+        "/pulls?state=all&sort=updated&direction=desc&per_page=50",
+    )
+}
+
+impl Fx {
+    fn p(&self, rest: &str) -> String {
+        path(&self.repo, rest)
+    }
+
+    /// Sets the project's sources (and tag prefix) straight in the store.
+    async fn sources(&self, release: ReleaseSource, prefix: Option<&str>, deploy: DeploySource) {
+        set_sources(&*self.store, &self.project, release, prefix, deploy).await;
+    }
+
+    /// A task completed into `delivering` with PR `n`, then merged as `merge_sha` (one
+    /// poller cycle reads the merge; its requests are cleared).
+    async fn merged(&self, n: i64, merge_sha: &str) -> Task {
+        let t = merged_task(&self.state, &self.owner, &self.project, &self.repo, n).await;
+        self.merged.lock().unwrap().push((n, merge_sha.to_string()));
+        self.script_list();
+        self.poller.cycle().await;
+        let now = self.task(&t).await;
+        assert_eq!(now.delivery_stage, Some(DeliveryStage::Merged), "{n}");
+        self.stub.clear();
+        self.clock.advance(time::Duration::minutes(2));
+        now
+    }
+
+    fn script_list(&self) {
+        let pulls: Vec<Value> = self
+            .merged
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(n, sha)| merged_pull(&self.repo, *n, sha))
+            .collect();
+        for (n, sha) in self.merged.lock().unwrap().iter() {
+            self.stub.get(
+                &self.p(&format!("/pulls/{n}")),
+                vec![StubResponse::ok(merged_pull(&self.repo, *n, sha))],
+            );
+        }
+        self.stub
+            .get(&list_path(&self.repo), vec![StubResponse::ok(json!(pulls))]);
+    }
+
+    /// One more cycle, two minutes on; returns the paths it requested.
+    async fn cycle(&self) -> Vec<String> {
+        self.stub.clear();
+        self.clock.advance(time::Duration::minutes(2));
+        self.poller.cycle().await;
+        self.stub.paths()
+    }
+
+    fn release_list(&self, releases: Vec<Value>) {
+        self.stub.get(
+            &self.p("/releases?per_page=20"),
+            vec![StubResponse::ok(json!(releases))],
+        );
+    }
+
+    fn commit(&self, git_ref: &str, sha: &str, date: &str) {
+        self.stub.get(
+            &self.p(&format!("/commits/{git_ref}")),
+            vec![StubResponse::ok(fixtures::commit(sha, date))],
+        );
+    }
+
+    fn compare(&self, base: &str, head: &str, status: &str, shas: &[&str], total: u32) {
+        self.stub.get(
+            &self.p(&format!("/compare/{base}...{head}")),
+            vec![StubResponse::ok(fixtures::compare(status, shas, total))],
+        );
+    }
+
+    async fn task(&self, t: &Task) -> Task {
+        self.store.get_task(t.id).await.unwrap().unwrap()
+    }
+
+    async fn stage(&self, t: &Task) -> Option<DeliveryStage> {
+        self.task(t).await.delivery_stage
+    }
+
+    /// The project's released and deployed signals, newest first (merges are logged too).
+    async fn signals(&self) -> Vec<DeliverySignal> {
+        stage_signals(&*self.store, self.project.id).await
+    }
+
+    async fn version(&self, v: &str) -> Option<DeliveryVersion> {
+        self.store.get_version(self.project.id, v).await.unwrap()
+    }
+}
+
+async fn stage_signals(store: &dyn Store, project: axle::domain::ProjectId) -> Vec<DeliverySignal> {
+    store
+        .recent_signals(project, 50)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|s| matches!(s.kind, SignalKind::Released | SignalKind::Deployed))
+        .collect()
+}
+
+async fn set_sources(
+    store: &dyn Store,
+    project: &Project,
+    release: ReleaseSource,
+    prefix: Option<&str>,
+    deploy: DeploySource,
+) {
+    let mut d = store
+        .get_project_delivery(project.id)
+        .await
+        .unwrap()
+        .unwrap();
+    d.release_source = release;
+    d.tag_pattern = prefix.map(str::to_string);
+    d.deploy_source = deploy;
+    store.set_project_delivery(&d, None, None).await.unwrap();
+}
+
+async fn merged_task(
+    state: &AppState,
+    owner: &Resolved,
+    project: &Project,
+    repo: &str,
+    n: i64,
+) -> Task {
+    let t = state
+        .tasks
+        .create(
+            Caller::Agent(owner),
+            NewTask {
+                project_id: project.id,
+                title: format!("task {n}"),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    state.tasks.claim(owner, t.id).await.unwrap();
+    let done = state
+        .tasks
+        .complete(
+            owner,
+            t.id,
+            Completion {
+                summary: "shipped".into(),
+                links: vec![format!("https://github.com/{repo}/pull/{n}")],
+                ..Completion::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(done.status, TaskStatus::Delivering);
+    done
+}
+
+fn count(paths: &[String], needle: &str) -> usize {
+    paths.iter().filter(|p| p.contains(needle)).count()
+}
+
+// ---- Releases and tags -------------------------------------------------------------------
+
+#[tokio::test]
+async fn release_moves_contained_tasks() {
+    let f = fx().await;
+    let a = f.merged(12, "a1a1").await;
+    let b = f.merged(13, "b2b2").await;
+    f.script_list();
+    f.release_list(vec![fixtures::release(7, "v2.0.0", false, false)]);
+    f.commit("v2.0.0", "f0f0", "2026-11-28T10:59:00Z");
+    f.compare("a1a1", "f0f0", "ahead", &[], 4);
+    f.compare("b2b2", "f0f0", "behind", &[], 0);
+    let paths = f.cycle().await;
+    assert_eq!(
+        f.stage(&a).await,
+        Some(DeliveryStage::Released),
+        "{paths:?}"
+    );
+    assert_eq!(f.stage(&b).await, Some(DeliveryStage::Merged));
+    let v = f.version("v2.0.0").await.unwrap();
+    assert_eq!(v.task_ids, vec![a.id]);
+    assert_eq!(v.commit_sha.as_deref(), Some("f0f0"));
+    assert_eq!(
+        v.url.as_deref(),
+        Some("https://github.com/acme/web/releases/tag/v2.0.0")
+    );
+    let s = f.signals().await;
+    assert_eq!(s.len(), 1, "{s:?}");
+    assert_eq!(s[0].source, SignalSource::Github);
+    assert_eq!(s[0].outcome, SignalOutcome::Applied);
+    assert_eq!(s[0].delivery_id.as_deref(), Some("github:release:7"));
+    assert_eq!(s[0].matched, 1);
+    // The next cycle reads the release list again and finds nothing new.
+    let paths = f.cycle().await;
+    assert_eq!(count(&paths, "/compare/"), 0, "{paths:?}");
+    assert_eq!(f.signals().await.len(), 1);
+}
+
+#[tokio::test]
+async fn prerelease_and_draft_ignored() {
+    let f = fx().await;
+    let a = f.merged(12, "a1a1").await;
+    f.script_list();
+    f.release_list(vec![
+        fixtures::release(7, "v2.0.0-rc1", false, true),
+        fixtures::release(8, "v2.0.0", true, false),
+    ]);
+    f.commit("v2.0.0", "f0f0", "2026-11-28T10:59:00Z");
+    f.commit("v2.0.0-rc1", "f0f0", "2026-11-28T10:59:00Z");
+    f.compare("a1a1", "f0f0", "ahead", &[], 4);
+    let paths = f.cycle().await;
+    assert_eq!(count(&paths, "/releases?per_page=20"), 1, "{paths:?}");
+    assert_eq!(count(&paths, "/commits/"), 0, "{paths:?}");
+    assert_eq!(count(&paths, "/compare/"), 0, "{paths:?}");
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Merged));
+    assert!(f.signals().await.is_empty());
+}
+
+#[tokio::test]
+async fn draft_then_published() {
+    let f = fx().await;
+    let a = f.merged(12, "a1a1").await;
+    let b = f.merged(13, "b2b2").await;
+    f.script_list();
+    f.release_list(vec![fixtures::release(7, "v2.0.0", true, false)]);
+    f.commit("v2.0.0", "f0f0", "2026-11-28T10:59:00Z");
+    f.compare("a1a1", "f0f0", "ahead", &[], 4);
+    f.compare("b2b2", "f0f0", "behind", &[], 0);
+    f.cycle().await;
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Merged));
+    assert!(f.signals().await.is_empty());
+    f.release_list(vec![fixtures::release(7, "v2.0.0", false, false)]);
+    f.cycle().await;
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Released));
+    assert_eq!(f.stage(&b).await, Some(DeliveryStage::Merged));
+    // Seen once: the next cycles compare nothing and log nothing more.
+    for _ in 0..2 {
+        let paths = f.cycle().await;
+        assert_eq!(count(&paths, "/compare/"), 0, "{paths:?}");
+    }
+    let s = f.signals().await;
+    assert_eq!(s.len(), 1, "{s:?}");
+}
+
+#[tokio::test]
+async fn monorepo_prefix_scopes_releases() {
+    let stub = Arc::new(GithubStub::start().await);
+    let web = fx_key("github.com/acme/mono/web", &[], Some(stub.clone())).await;
+    // The second project shares the first one's server and store.
+    let api_owner = agent(
+        &web.state,
+        &*web.store,
+        &*web.clock,
+        "github.com/acme/mono/api",
+    )
+    .await;
+    let api = api_owner.project.clone().unwrap();
+    web.state
+        .delivery
+        .set_stages(&api, STAGES.to_vec())
+        .await
+        .unwrap();
+    web.sources(
+        ReleaseSource::GithubReleases,
+        Some("web-v*"),
+        DeploySource::None,
+    )
+    .await;
+    set_sources(
+        &*web.store,
+        &api,
+        ReleaseSource::GithubReleases,
+        Some("api-v*"),
+        DeploySource::None,
+    )
+    .await;
+    let early = T0 - time::Duration::hours(2);
+    for (project, version, sha) in [
+        (&web.project, "web-v1.0.0", "1111"),
+        (&api, "api-v1.0.0", "2222"),
+    ] {
+        web.store
+            .record_version(&DeliveryVersion {
+                project_id: project.id,
+                version: version.into(),
+                commit_sha: Some(sha.into()),
+                url: None,
+                released_at: early,
+                task_ids: Vec::new(),
+            })
+            .await
+            .unwrap();
+    }
+    let w = web.merged(12, "a1a1").await;
+    let a = merged_task(&web.state, &api_owner, &api, "acme/mono", 13).await;
+    web.merged.lock().unwrap().push((13, "b2b2".into()));
+    web.script_list();
+    web.cycle().await;
+    assert_eq!(web.stage(&a).await, Some(DeliveryStage::Merged));
+    web.release_list(vec![
+        fixtures::release(9, "web-v2.0.0", false, false),
+        fixtures::release(3, "v0.1.0", false, false),
+    ]);
+    web.commit("web-v2.0.0", "f0f0", "2026-11-28T10:59:00Z");
+    // The repo's commits since the previous web release list both merges.
+    web.compare("1111", "f0f0", "ahead", &["a1a1", "b2b2", "f0f0"], 3);
+    let paths = web.cycle().await;
+    assert_eq!(
+        web.stage(&w).await,
+        Some(DeliveryStage::Released),
+        "{paths:?}"
+    );
+    assert_eq!(web.stage(&a).await, Some(DeliveryStage::Merged));
+    assert_eq!(count(&paths, "/compare/1111...f0f0"), 1, "{paths:?}");
+    assert_eq!(count(&paths, "/compare/"), 1, "{paths:?}");
+    assert_eq!(
+        count(&paths, "/releases?per_page=20"),
+        1,
+        "one list read for both"
+    );
+    assert_eq!(count(&paths, "v0.1.0"), 0, "{paths:?}");
+    assert!(
+        web.store
+            .get_version(api.id, "web-v2.0.0")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(stage_signals(&*web.store, api.id).await.is_empty());
+}
+
+#[tokio::test]
+async fn tags_source() {
+    let f = fx().await;
+    f.sources(ReleaseSource::GithubTags, Some("v*"), DeploySource::None)
+        .await;
+    let a = f.merged(12, "a1a1").await;
+    f.script_list();
+    f.stub.get(
+        &f.p("/tags?per_page=50"),
+        vec![StubResponse::ok(json!([
+            fixtures::tag("v1.2.0", "f0f0"),
+            fixtures::tag("nightly", "eeee"),
+            fixtures::tag("v1.1.0", "dddd"),
+        ]))],
+    );
+    f.commit("f0f0", "f0f0", "2026-11-28T10:30:00Z");
+    // An old tag, committed before the merge: never compared.
+    f.commit("dddd", "dddd", "2026-11-20T10:30:00Z");
+    f.compare("a1a1", "f0f0", "ahead", &[], 2);
+    let paths = f.cycle().await;
+    assert_eq!(
+        f.stage(&a).await,
+        Some(DeliveryStage::Released),
+        "{paths:?}"
+    );
+    assert_eq!(count(&paths, "/releases"), 0);
+    assert_eq!(count(&paths, "eeee"), 0, "the prefix rules nightly out");
+    assert_eq!(count(&paths, "/compare/"), 1, "{paths:?}");
+    let v = f.version("v1.2.0").await.unwrap();
+    assert_eq!(v.task_ids, vec![a.id]);
+    assert!(f.version("v1.1.0").await.is_none());
+    let s = f.signals().await;
+    assert_eq!(s.len(), 1);
+    assert_eq!(s[0].delivery_id.as_deref(), Some("github:tag:v1.2.0"));
+}
+
+#[tokio::test]
+async fn old_releases_not_replayed() {
+    let f = fx().await;
+    let a = f.merged(12, "a1a1").await;
+    f.script_list();
+    f.release_list(vec![
+        fixtures::release_at(5, "v1.9.0", "2026-11-28T09:00:00Z"),
+        fixtures::release_at(4, "v1.8.0", "2026-11-01T09:00:00Z"),
+    ]);
+    f.commit("v1.9.0", "f0f0", "2026-11-28T09:00:00Z");
+    f.compare("a1a1", "f0f0", "ahead", &[], 4);
+    let paths = f.cycle().await;
+    assert_eq!(count(&paths, "/commits/"), 0, "{paths:?}");
+    assert_eq!(count(&paths, "/compare/"), 0, "{paths:?}");
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Merged));
+    assert!(f.signals().await.is_empty());
+    assert!(f.version("v1.9.0").await.is_none());
+}
+
+#[tokio::test]
+async fn no_release_requests_when_nothing_waits() {
+    let f = fx().await;
+    // In PR, not merged: nothing waits for Released.
+    let t = merged_task(&f.state, &f.owner, &f.project, &f.repo, 12).await;
+    let open = json!({
+        "number": 12, "state": "open", "title": "x",
+        "html_url": "https://github.com/acme/web/pull/12", "merged_at": null,
+        "merge_commit_sha": null, "head": { "ref": "feat/x", "sha": "aa1" },
+        "base": { "ref": "main", "repo": { "default_branch": "main" } },
+    });
+    f.stub
+        .get(&list_path(&f.repo), vec![StubResponse::ok(json!([open]))]);
+    f.release_list(vec![fixtures::release(7, "v2.0.0", false, false)]);
+    for _ in 0..2 {
+        let paths = f.cycle().await;
+        assert_eq!(count(&paths, "/releases"), 0, "{paths:?}");
+        assert_eq!(count(&paths, "/deployments"), 0, "{paths:?}");
+    }
+    assert_eq!(f.stage(&t).await, Some(DeliveryStage::InPr));
+    // Released off (the project ends at Merged): a merged task waits for nothing.
+    let g = fx().await;
+    g.state
+        .delivery
+        .set_stages(&g.project, vec![DeliveryStage::InPr, DeliveryStage::Merged])
+        .await
+        .unwrap();
+    let t = merged_task(&g.state, &g.owner, &g.project, &g.repo, 12).await;
+    g.merged.lock().unwrap().push((12, "a1a1".into()));
+    g.script_list();
+    g.release_list(vec![fixtures::release(7, "v2.0.0", false, false)]);
+    let paths = g.cycle().await;
+    assert_eq!(g.task(&t).await.status, TaskStatus::Done);
+    let paths2 = g.cycle().await;
+    assert_eq!(count(&paths, "/releases") + count(&paths2, "/releases"), 0);
+}
+
+/// The retry ruling: a release whose compares the cap cut short moves the tasks it could
+/// check, and the next cycle checks the rest against the same release and moves them too.
+#[tokio::test]
+async fn deferred_tasks_retry_against_the_same_release() {
+    let f = fx_key(
+        "github.com/acme/web",
+        &[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", "4")],
+        None,
+    )
+    .await;
+    let a = f.merged(12, "a1a1").await;
+    let b = f.merged(13, "b2b2").await;
+    f.script_list();
+    f.release_list(vec![fixtures::release(7, "v2.0.0", false, false)]);
+    f.commit("v2.0.0", "f0f0", "2026-11-28T10:59:00Z");
+    f.compare("a1a1", "f0f0", "ahead", &[], 4);
+    f.compare("b2b2", "f0f0", "ahead", &[], 3);
+    // The list, the release list, the tag's commit and one compare: the cap.
+    let paths = f.cycle().await;
+    assert_eq!(paths.len(), 4, "{paths:?}");
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Released));
+    assert_eq!(f.stage(&b).await, Some(DeliveryStage::Merged));
+    let s = f.signals().await;
+    assert_eq!(s.len(), 1);
+    assert_eq!(s[0].delivery_id, None, "not seen yet: retried next cycle");
+    let paths = f.cycle().await;
+    assert_eq!(
+        f.stage(&b).await,
+        Some(DeliveryStage::Released),
+        "{paths:?}"
+    );
+    assert_eq!(count(&paths, "/compare/a1a1"), 0, "{paths:?}");
+    assert_eq!(
+        count(&paths, "/commits/"),
+        0,
+        "the tag's commit is remembered"
+    );
+    let v = f.version("v2.0.0").await.unwrap();
+    assert_eq!(v.task_ids, vec![a.id, b.id]);
+    let s = f.signals().await;
+    assert_eq!(s.len(), 2);
+    assert_eq!(s[0].delivery_id.as_deref(), Some("github:release:7"));
+    assert_eq!(s[0].outcome, SignalOutcome::Applied);
+    // Seen now: nothing more.
+    let paths = f.cycle().await;
+    assert_eq!(count(&paths, "/compare/"), 0, "{paths:?}");
+    assert_eq!(f.signals().await.len(), 2);
+    let _ = (&f.logs, TaskEventKind::Delivered);
+}
+
+// ---- Deployments -------------------------------------------------------------------------
+
+impl Fx {
+    fn deployments(&self, list: Vec<Value>) {
+        self.stub.get(
+            &self.p("/deployments?per_page=30"),
+            vec![StubResponse::ok(json!(list))],
+        );
+    }
+
+    fn statuses(&self, id: i64, states: &[&str]) {
+        self.stub.get(
+            &self.p(&format!("/deployments/{id}/statuses?per_page=1")),
+            states
+                .iter()
+                .map(|s| StubResponse::ok(fixtures::deployment_status(s)))
+                .collect(),
+        );
+    }
+
+    async fn deploy_fx(&self) {
+        self.sources(ReleaseSource::None, None, DeploySource::GithubDeployments)
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn deployment_to_required_env_moves() {
+    let f = fx().await;
+    f.deploy_fx().await;
+    let a = f.merged(12, "a1a1").await;
+    let b = f.merged(13, "b2b2").await;
+    f.script_list();
+    f.deployments(vec![fixtures::deployment(5, "f0f0", "main", "production")]);
+    f.statuses(5, &["success"]);
+    f.compare("a1a1", "f0f0", "ahead", &[], 2);
+    f.compare("b2b2", "f0f0", "diverged", &[], 2);
+    let paths = f.cycle().await;
+    let now = f.task(&a).await;
+    assert_eq!(
+        now.delivery_stage,
+        Some(DeliveryStage::Deployed),
+        "{paths:?}"
+    );
+    assert_eq!(now.status, TaskStatus::Done, "Deployed is the last stage");
+    assert!(now.done_at.is_some());
+    assert_eq!(f.stage(&b).await, Some(DeliveryStage::Merged));
+    let s = f.signals().await;
+    assert_eq!(s.len(), 1, "{s:?}");
+    assert_eq!(s[0].delivery_id.as_deref(), Some("github:deployment:5"));
+    assert_eq!(s[0].environment.as_deref(), Some("production"));
+    assert_eq!(s[0].url.as_deref(), Some("https://web.example.com"));
+    assert_eq!(s[0].source, SignalSource::Github);
+}
+
+#[tokio::test]
+async fn environment_case_insensitive() {
+    let f = fx().await;
+    f.deploy_fx().await;
+    let a = f.merged(12, "a1a1").await;
+    f.script_list();
+    f.deployments(vec![fixtures::deployment(5, "f0f0", "main", "Production")]);
+    f.statuses(5, &["success"]);
+    f.compare("a1a1", "f0f0", "ahead", &[], 2);
+    f.cycle().await;
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Deployed));
+}
+
+#[tokio::test]
+async fn other_environment_noted() {
+    let f = fx().await;
+    f.deploy_fx().await;
+    let a = f.merged(12, "a1a1").await;
+    f.store
+        .record_version(&DeliveryVersion {
+            project_id: f.project.id,
+            version: "v1.4.2".into(),
+            commit_sha: Some("f0f0".into()),
+            url: None,
+            released_at: T0,
+            task_ids: vec![a.id],
+        })
+        .await
+        .unwrap();
+    f.script_list();
+    f.deployments(vec![fixtures::deployment(5, "f0f0", "v1.4.2", "staging")]);
+    f.statuses(5, &["success"]);
+    let paths = f.cycle().await;
+    assert_eq!(count(&paths, "/compare/"), 0, "{paths:?}");
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Merged));
+    let events = f.store.task_events(a.id).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == TaskEventKind::EnvironmentDeployed),
+        "{events:?}"
+    );
+    let s = f.signals().await;
+    assert_eq!(s.len(), 1);
+    assert_eq!(s[0].environment.as_deref(), Some("staging"));
+}
+
+#[tokio::test]
+async fn deployment_counts_on_success_once() {
+    let f = fx().await;
+    f.deploy_fx().await;
+    let a = f.merged(12, "a1a1").await;
+    let b = f.merged(13, "b2b2").await;
+    f.script_list();
+    f.deployments(vec![fixtures::deployment(5, "f0f0", "main", "production")]);
+    f.statuses(5, &["in_progress", "success", "failure"]);
+    f.compare("a1a1", "f0f0", "ahead", &[], 2);
+    f.compare("b2b2", "f0f0", "behind", &[], 0);
+    let paths = f.cycle().await;
+    assert_eq!(count(&paths, "/statuses"), 1, "{paths:?}");
+    assert_eq!(count(&paths, "/compare/"), 0, "{paths:?}");
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Merged));
+    assert!(f.signals().await.is_empty());
+    let paths = f.cycle().await;
+    assert_eq!(
+        f.stage(&a).await,
+        Some(DeliveryStage::Deployed),
+        "{paths:?}"
+    );
+    assert_eq!(f.stage(&b).await, Some(DeliveryStage::Merged));
+    assert_eq!(f.signals().await.len(), 1);
+    // Seen: a later failure status is never read and moves nothing back.
+    let paths = f.cycle().await;
+    assert_eq!(count(&paths, "/statuses"), 0, "{paths:?}");
+    assert_eq!(count(&paths, "/compare/"), 0, "{paths:?}");
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Deployed));
+    assert_eq!(f.signals().await.len(), 1);
+}
+
+#[tokio::test]
+async fn deploy_by_version_ref() {
+    let f = fx().await;
+    f.deploy_fx().await;
+    let a = f.merged(12, "a1a1").await;
+    f.store
+        .record_version(&DeliveryVersion {
+            project_id: f.project.id,
+            version: "v1.4.2".into(),
+            commit_sha: Some("f0f0".into()),
+            url: None,
+            released_at: T0,
+            task_ids: vec![a.id],
+        })
+        .await
+        .unwrap();
+    f.script_list();
+    f.deployments(vec![fixtures::deployment(
+        5,
+        "f0f0",
+        "v1.4.2",
+        "production",
+    )]);
+    f.statuses(5, &["success"]);
+    let paths = f.cycle().await;
+    assert_eq!(count(&paths, "/compare/"), 0, "{paths:?}");
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Deployed));
+}
+
+#[tokio::test]
+async fn deploy_implies_release() {
+    let f = fx().await;
+    f.deploy_fx().await;
+    let a = f.merged(12, "a1a1").await;
+    f.script_list();
+    f.deployments(vec![fixtures::deployment(5, "a1a1", "main", "production")]);
+    f.statuses(5, &["success"]);
+    f.compare("a1a1", "a1a1", "identical", &[], 0);
+    f.cycle().await;
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Deployed));
+    let stages = f.store.task_stages(a.id).await.unwrap();
+    let released = stages
+        .iter()
+        .find(|s| s.stage == DeliveryStage::Released)
+        .expect("Released recorded");
+    assert!(released.implied);
+}
+
+// ---- The cycle cap -----------------------------------------------------------------------
+
+#[tokio::test]
+async fn cycle_cap_covers_release_and_deploy_work() {
+    let f = fx_key(
+        "github.com/acme/web",
+        &[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", "3")],
+        None,
+    )
+    .await;
+    let a = f.merged(12, "a1a1").await;
+    f.script_list();
+    f.release_list(vec![fixtures::release(7, "v2.0.0", false, false)]);
+    f.commit("v2.0.0", "f0f0", "2026-11-28T10:59:00Z");
+    f.compare("a1a1", "f0f0", "ahead", &[], 4);
+    // The PR list, the release list and the tag's commit fill the cap.
+    f.stub.clear();
+    f.clock.advance(time::Duration::minutes(2));
+    let report = f.poller.cycle().await;
+    assert_eq!(report.requests, 3, "{:?}", f.stub.paths());
+    assert_eq!(f.stub.paths().len(), 3);
+    assert!(report.deferred > 0);
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Merged));
+    // The compare goes out next cycle, still under the cap.
+    f.stub.clear();
+    f.clock.advance(time::Duration::minutes(2));
+    let report = f.poller.cycle().await;
+    assert!(report.requests <= 3, "{:?}", f.stub.paths());
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Released));
+}
+
+#[tokio::test]
+async fn release_work_round_robins_with_prs() {
+    let f = fx_key(
+        "github.com/acme/web",
+        &[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", "2")],
+        None,
+    )
+    .await;
+    let a = f.merged(12, "a1a1").await;
+    // An open PR in review keeps PR, CI and review work coming every cycle.
+    let open = merged_task(&f.state, &f.owner, &f.project, &f.repo, 14).await;
+    let open_pull = json!({
+        "number": 14, "state": "open", "title": "x",
+        "html_url": "https://github.com/acme/web/pull/14", "merged_at": null,
+        "merge_commit_sha": null, "head": { "ref": "feat/y", "sha": "cc11" },
+        "base": { "ref": "main", "repo": { "default_branch": "main" } },
+    });
+    let mut pulls = vec![merged_pull(&f.repo, 12, "a1a1"), open_pull.clone()];
+    pulls.reverse();
+    f.stub
+        .get(&list_path(&f.repo), vec![StubResponse::ok(json!(pulls))]);
+    f.stub
+        .get(&f.p("/pulls/14"), vec![StubResponse::ok(open_pull)]);
+    for rest in [
+        "/commits/cc11/check-runs?per_page=100",
+        "/pulls/14/reviews?per_page=100",
+        "/pulls/14/comments?sort=created&direction=desc&per_page=100",
+        "/issues/14/comments?per_page=100",
+        "/pulls/14/files?per_page=100",
+    ] {
+        f.stub.get(&f.p(rest), vec![StubResponse::ok(json!([]))]);
+    }
+    f.stub.get(
+        &f.p("/commits/cc11/check-runs?per_page=100"),
+        vec![StubResponse::ok(json!({ "check_runs": [] }))],
+    );
+    f.stub.get(
+        &f.p("/commits/cc11/status?per_page=100"),
+        vec![StubResponse::ok(
+            json!({ "state": "pending", "statuses": [] }),
+        )],
+    );
+    f.release_list(vec![fixtures::release(7, "v2.0.0", false, false)]);
+    f.commit("v2.0.0", "f0f0", "2026-11-28T10:59:00Z");
+    f.compare("a1a1", "f0f0", "ahead", &[], 4);
+    let mut all = Vec::new();
+    for _ in 0..12 {
+        f.stub.clear();
+        f.clock.advance(time::Duration::minutes(2));
+        let report = f.poller.cycle().await;
+        assert!(report.requests <= 2);
+        all.extend(f.stub.paths());
+        if f.stage(&a).await == Some(DeliveryStage::Released) {
+            break;
+        }
+    }
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Released), "{all:?}");
+    assert!(
+        count(&all, "/check-runs") > 0,
+        "PR work was not starved: {all:?}"
+    );
+    assert_eq!(f.stage(&open).await, Some(DeliveryStage::InPr));
+}
+
+#[tokio::test]
+async fn conditional_release_listing() {
+    let f = fx().await;
+    let a = f.merged(12, "a1a1").await;
+    let b = f.merged(13, "b2b2").await;
+    f.script_list();
+    f.stub.get(
+        &f.p("/releases?per_page=20"),
+        vec![
+            StubResponse::ok(json!([fixtures::release(7, "v2.0.0", false, false)]))
+                .etag("\"r1\"")
+                .conditional(),
+        ],
+    );
+    f.commit("v2.0.0", "f0f0", "2026-11-28T10:59:00Z");
+    f.compare("a1a1", "f0f0", "ahead", &[], 4);
+    f.compare("b2b2", "f0f0", "behind", &[], 0);
+    f.cycle().await;
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Released));
+    let paths = f.cycle().await;
+    let read = f
+        .stub
+        .requests()
+        .into_iter()
+        .find(|r| r.path_and_query.ends_with("/releases?per_page=20"))
+        .expect("the list is read again while a task waits");
+    assert_eq!(read.if_none_match.as_deref(), Some("\"r1\""));
+    assert_eq!(count(&paths, "/compare/"), 0, "{paths:?}");
+    assert_eq!(count(&paths, "/commits/v2.0.0"), 0, "{paths:?}");
+    assert_eq!(f.stage(&b).await, Some(DeliveryStage::Merged));
+}
