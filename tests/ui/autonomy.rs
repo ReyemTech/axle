@@ -1,0 +1,524 @@
+//! Autonomy in the UI: the Projects panel, the kill switch, the board, card and top-bar
+//! chips, the No progress card and the history lines.
+
+use super::*;
+
+use axle::domain::{Billing, TurnState, WakeChannel};
+use axle::settings::SettingScope;
+use axle::store::{
+    AccountKey, LimitReport, LimitSource, LimitWindow, NewUsage, Priced, Pricer, UsageBatch,
+    UsageCounts,
+};
+use axle::clock::Clock;
+use serde_json::json;
+
+const WEB: &str = "github.com/acme/web";
+
+fn words(page: &Page) -> String {
+    page.text().split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+async fn set_mode(app: &App, a: &Resolved, mode: &str) {
+    axle::service::settings::set(
+        &*app.state.store,
+        app.clock.now(),
+        SettingScope::Project(a.agent.project_id.unwrap()),
+        "work.autonomy",
+        &json!(mode),
+    )
+    .await
+    .unwrap();
+}
+
+/// A Claude reading for `a`'s account: (window minutes, used percent); the five-hour window
+/// resets in three hours, the weekly one on Tue 2026-12-01 09:00 UTC.
+async fn reading(app: &App, a: &Resolved, windows: &[(i64, f64)]) {
+    let now = app.clock.now();
+    app.state
+        .store
+        .record_account_limits(&LimitReport {
+            key: AccountKey {
+                host: a.agent.host.clone(),
+                harness: a.agent.harness.clone(),
+                account_ref: "acct".into(),
+            },
+            source: LimitSource::ClaudeStatusline,
+            plan: None,
+            session: a.session.id,
+            observed_at: now,
+            received_at: now,
+            windows: windows
+                .iter()
+                .map(|(minutes, used)| LimitWindow {
+                    minutes: *minutes,
+                    used_percent: *used,
+                    resets_at: Some(if *minutes == 300 {
+                        now + time::Duration::hours(3)
+                    } else {
+                        datetime!(2026-12-01 9:00 UTC)
+                    }),
+                })
+                .collect(),
+        })
+        .await
+        .unwrap();
+}
+
+struct Flat(i64);
+
+impl Pricer for Flat {
+    fn price(&self, _model: &str, _speed: Option<&str>, _counts: &UsageCounts) -> Option<Priced> {
+        Some(Priced {
+            cost_micros: self.0,
+            price_ref: "test".into(),
+        })
+    }
+}
+
+/// One usage record of `a`, billed `billing`, priced at `cost` micro-dollars.
+async fn usage(app: &App, a: &Resolved, billing: Billing, cost: i64) {
+    let (token, _) = app.state.auth.create("usage").await.unwrap();
+    let records = [NewUsage {
+        key: format!("u-{}", a.session.id),
+        model: "m".into(),
+        counts: UsageCounts {
+            input: 1,
+            ..UsageCounts::default()
+        },
+        speed: None,
+        billing,
+        occurred_at: app.clock.now(),
+    }];
+    app.state
+        .store
+        .insert_usage(
+            &UsageBatch {
+                session: a.session.id,
+                agent: &a.agent,
+                token,
+                parser: "test/1",
+                harness_session_id: None,
+                records: &records,
+                now: app.clock.now(),
+            },
+            &Flat(cost),
+        )
+        .await
+        .unwrap();
+}
+
+/// An agent on `mbp` holding a claimed task, idle for 16 minutes, with a reading under the
+/// limit, in a project with autonomy `resume`.
+async fn holding(app: &App, title: &str) -> (Resolved, Task) {
+    let a = app.agent(WEB, "mbp", "claude-code").await;
+    reading(app, &a, &[(300, 10.0), (10080, 10.0)]).await;
+    let task = app.task(&a, title, None).await;
+    app.claim(&a, task.id).await;
+    app.state
+        .store
+        .report_turn(
+            a.session.id,
+            Some(TurnState::Idle),
+            Some(WakeChannel::ClaudeSocket),
+            app.clock.now() - time::Duration::minutes(16),
+        )
+        .await
+        .unwrap();
+    set_mode(app, &a, "resume").await;
+    (a, task)
+}
+
+/// Keeps `a` live with a fresh reading, then runs one autonomy pass.
+async fn pass(app: &App, a: &Resolved) -> axle::service::autonomy::TickReport {
+    app.state
+        .store
+        .touch_heartbeat(a.session.id, app.clock.now())
+        .await
+        .unwrap();
+    app.state
+        .store
+        .extend_session_leases(a.session.id, app.clock.now(), time::Duration::hours(4))
+        .await
+        .unwrap();
+    reading(app, a, &[(300, 10.0), (10080, 10.0)]).await;
+    app.state.autonomy.tick().await.unwrap()
+}
+
+/// Lets the agent take its turn (busy then idle), then advances `minutes`.
+async fn turn(app: &App, a: &Resolved, minutes: i64) {
+    for state in [TurnState::Busy, TurnState::Idle] {
+        app.state
+            .store
+            .report_turn(
+                a.session.id,
+                Some(state),
+                Some(WakeChannel::ClaudeSocket),
+                app.clock.now(),
+            )
+            .await
+            .unwrap();
+    }
+    app.clock.advance(time::Duration::minutes(minutes));
+}
+
+// ---------------------------------------------------------------- Projects panel
+
+#[tokio::test]
+async fn projects_panel_off() {
+    let app = app().await;
+    let cookie = app.login().await;
+    app.agent(WEB, "mbp", "claude-code").await;
+    let page = app.get("/ui/projects", Some(&cookie)).await;
+    let text = words(&page);
+    assert!(text.contains("Autonomy · off"), "{text}");
+    assert!(
+        select_texts(&page, ".autonomy-panel form button").is_empty(),
+        "no kill switch while off"
+    );
+}
+
+#[tokio::test]
+async fn projects_panel_shows_account_windows() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB, "mbp", "claude-code").await;
+    reading(&app, &a, &[(300, 62.0), (10080, 81.0)]).await;
+    set_mode(&app, &a, "pickup").await;
+    let page = app.get("/ui/projects", Some(&cookie)).await;
+    let lines = select_texts(&page, ".autonomy-accounts li");
+    assert_eq!(
+        lines,
+        vec!["Claude (mbp) 5h: 62% · week: 81% (resets Tue 09:00) — holding"]
+    );
+}
+
+#[tokio::test]
+async fn projects_panel_held_shows_reason_in_words() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB, "mbp", "claude-code").await;
+    reading(&app, &a, &[(300, 62.0), (10080, 81.0)]).await;
+    set_mode(&app, &a, "pickup").await;
+    let page = app.get("/ui/projects", Some(&cookie)).await;
+    let summary = select_texts(&page, ".autonomy-panel summary");
+    assert_eq!(summary, vec!["Autonomy · held: Claude week 81%"]);
+    let chip = select_texts(&page, ".autonomy-panel summary [data-chip=autonomy-held]");
+    assert_eq!(chip, vec!["held: Claude week 81%"]);
+    // Running reads as running (a later reading: readings only move forward).
+    app.clock.advance(time::Duration::minutes(1));
+    reading(&app, &a, &[(300, 12.0), (10080, 30.0)]).await;
+    let page = app.get("/ui/projects", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, ".autonomy-panel summary"),
+        vec!["Autonomy · pick up · running"]
+    );
+}
+
+#[tokio::test]
+async fn projects_panel_no_reading_shows_install_hint() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB, "mbp", "claude-code").await;
+    usage(&app, &a, Billing::Subscription, 0).await;
+    set_mode(&app, &a, "resume").await;
+    let page = app.get("/ui/projects", Some(&cookie)).await;
+    let text = words(&page);
+    assert!(text.contains("axl install --statusline"), "{text}");
+    assert!(text.contains("Autonomy · held: no limit reading"), "{text}");
+}
+
+#[tokio::test]
+async fn projects_panel_api_budget_only_with_api_sessions() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB, "mbp", "claude-code").await;
+    set_mode(&app, &a, "resume").await;
+    let page = app.get("/ui/projects", Some(&cookie)).await;
+    assert!(!words(&page).contains("API budget"));
+    usage(&app, &a, Billing::Api, 4_100_000).await;
+    let page = app.get("/ui/projects", Some(&cookie)).await;
+    let text = words(&page);
+    assert!(
+        text.contains("API budget: $4.10 of $20.00 used today, $15.90 left"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn projects_panel_lists_nudging_and_recent_wakes() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let (a, task) = holding(&app, "Port the <b>fix</b>").await;
+    assert_eq!(pass(&app, &a).await.nudged, 1);
+    let page = app.get("/ui/projects", Some(&cookie)).await;
+    let nudging = select_texts(&page, ".autonomy-nudging li");
+    assert_eq!(nudging.len(), 1, "{nudging:?}");
+    assert!(nudging[0].contains("Port the <b>fix</b>"), "{nudging:?}");
+    assert!(nudging[0].contains("nudge 1 of 3"), "{nudging:?}");
+    let recent = select_texts(&page, ".autonomy-recent li");
+    assert_eq!(recent.len(), 1, "{recent:?}");
+    assert!(recent[0].contains("resume"), "{recent:?}");
+    // Titles are escaped, never markup.
+    assert!(!page.body.contains("<b>fix</b>"));
+    assert!(page.body.contains(&format!("/ui/tasks/{}", task.id)));
+}
+
+// ---------------------------------------------------------------- kill switch
+
+#[tokio::test]
+async fn turn_off_requires_csrf() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB, "mbp", "claude-code").await;
+    set_mode(&app, &a, "pickup").await;
+    let project = a.agent.project_id.unwrap();
+    let page = app
+        .post_form(
+            &format!("/ui/projects/{project}/autonomy/off"),
+            Some(&cookie),
+            "",
+        )
+        .await;
+    assert_eq!(page.status, StatusCode::FORBIDDEN);
+    let eff = axle::service::settings::effective(&*app.state.store, Some(project))
+        .await
+        .unwrap();
+    assert_eq!(eff.autonomy().mode, "pickup");
+}
+
+#[tokio::test]
+async fn turn_off_sets_project_setting_and_clears_reservations() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let (a, _task) = holding(&app, "Keep going").await;
+    let other = app.agent(INFRA, "mbp", "codex").await;
+    set_mode(&app, &other, "pickup").await;
+    assert_eq!(pass(&app, &a).await.nudged, 1);
+    let reserved = app.state.store.get_session(a.session.id).await.unwrap();
+    assert!(reserved.unwrap().wake_until.is_some(), "the nudge reserved the session");
+
+    let project = a.agent.project_id.unwrap();
+    let csrf = csrf_for(&app, &cookie).await;
+    let page = app
+        .post_form(
+            &format!("/ui/projects/{project}/autonomy/off"),
+            Some(&cookie),
+            &form(&csrf, &[]),
+        )
+        .await;
+    assert_eq!(page.status, StatusCode::SEE_OTHER, "{}", page.body);
+    assert_eq!(
+        page.location.as_deref(),
+        Some(format!("/ui/projects#project-{project}").as_str())
+    );
+    let mode = |p| {
+        let app = &app;
+        async move {
+            axle::service::settings::effective(&*app.state.store, Some(p))
+                .await
+                .unwrap()
+                .autonomy()
+                .mode
+                .to_string()
+        }
+    };
+    assert_eq!(mode(project).await, "off");
+    assert_eq!(
+        mode(other.agent.project_id.unwrap()).await,
+        "pickup",
+        "other projects keep theirs"
+    );
+    let s = app
+        .state
+        .store
+        .get_session(a.session.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(s.wake_until, None, "the autonomous reservation is cleared");
+}
+
+// ---------------------------------------------------------------- board, card, pulse
+
+#[tokio::test]
+async fn board_chip_for_filtered_project() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB, "mbp", "claude-code").await;
+    reading(&app, &a, &[(300, 62.0), (10080, 71.0)]).await;
+    set_mode(&app, &a, "pickup").await;
+    let project = a.agent.project_id.unwrap();
+    let page = app
+        .get(&format!("/ui/board?project={project}"), Some(&cookie))
+        .await;
+    assert_eq!(
+        select_texts(&page, ".board-bar .autonomy-chip"),
+        vec!["Autonomy: pick up · Claude 5h 62% · week 71%"]
+    );
+}
+
+#[tokio::test]
+async fn board_chip_held_names_the_window() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB, "mbp", "claude-code").await;
+    reading(&app, &a, &[(300, 62.0), (10080, 81.0)]).await;
+    set_mode(&app, &a, "pickup").await;
+    let project = a.agent.project_id.unwrap();
+    let page = app
+        .get(&format!("/ui/board?project={project}"), Some(&cookie))
+        .await;
+    assert_eq!(
+        select_texts(&page, ".board-bar .autonomy-chip"),
+        vec!["Autonomy held · Claude week 81%"]
+    );
+    // Twenty minutes later the reading is stale.
+    app.clock.advance(time::Duration::minutes(20));
+    app.state
+        .store
+        .touch_heartbeat(a.session.id, app.clock.now())
+        .await
+        .unwrap();
+    let page = app
+        .get(&format!("/ui/board?project={project}"), Some(&cookie))
+        .await;
+    assert_eq!(
+        select_texts(&page, ".board-bar .autonomy-chip"),
+        vec!["Autonomy held · no limit reading"]
+    );
+}
+
+#[tokio::test]
+async fn board_chip_all_projects() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB, "mbp", "claude-code").await;
+    let b = app.agent(INFRA, "mbp", "claude-code").await;
+    app.agent("github.com/acme/quiet", "mbp", "claude-code")
+        .await;
+    reading(&app, &a, &[(300, 62.0), (10080, 81.0)]).await;
+    set_mode(&app, &a, "pickup").await;
+    set_mode(&app, &b, "resume").await;
+    let page = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, ".board-bar .autonomy-chip"),
+        vec!["Autonomy on in 2 projects · 2 held"]
+    );
+}
+
+#[tokio::test]
+async fn card_shows_nudge_chip_with_words() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let (a, task) = holding(&app, "Keep going").await;
+    assert_eq!(pass(&app, &a).await.nudged, 1);
+    let page = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, &format!("#task-{} [data-chip=nudge]", task.id)),
+        vec!["nudge 1 of 3"]
+    );
+}
+
+#[tokio::test]
+async fn pulse_shows_autonomy_held_only_when_held() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB, "mbp", "claude-code").await;
+    reading(&app, &a, &[(300, 12.0), (10080, 30.0)]).await;
+    set_mode(&app, &a, "pickup").await;
+    let held = |page: &Page| {
+        select_texts(page, "#pulse .pulse-item")
+            .iter()
+            .any(|t| t.contains("autonomy held"))
+    };
+    let page = app.get("/ui/board", Some(&cookie)).await;
+    assert!(!held(&page));
+    app.clock.advance(time::Duration::minutes(1));
+    reading(&app, &a, &[(300, 12.0), (10080, 90.0)]).await;
+    let page = app.get("/ui/board", Some(&cookie)).await;
+    assert!(held(&page), "{:?}", select_texts(&page, "#pulse .pulse-item"));
+}
+
+#[tokio::test]
+async fn key_explains_autonomy_chips() {
+    let app = app().await;
+    let cookie = app.login().await;
+    app.agent(WEB, "mbp", "claude-code").await;
+    let page = app.get("/ui/board", Some(&cookie)).await;
+    let key = words(&page);
+    assert!(key.contains("nudge 2 of 3"), "{key}");
+    assert!(key.contains("Autonomy held"), "{key}");
+}
+
+// ---------------------------------------------------------------- No progress, history
+
+/// Nudges the held task three times with no progress, so the fourth pass blocks it.
+async fn stopped(app: &App) -> (Resolved, Task) {
+    let (a, task) = holding(app, "Keep going").await;
+    for _ in 0..3 {
+        assert_eq!(pass(app, &a).await.nudged, 1);
+        turn(app, &a, 8 * 60).await;
+    }
+    assert_eq!(pass(app, &a).await.blocked, 1);
+    (a, task)
+}
+
+#[tokio::test]
+async fn no_progress_card_replaces_blocked_card() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let (_a, task) = stopped(&app).await;
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    let kinds: Vec<String> = board
+        .html()
+        .select(&Selector::parse("#needs-you .need-card").unwrap())
+        .map(|c| c.value().attr("data-need").unwrap().to_string())
+        .collect();
+    assert_eq!(kinds, vec!["no-progress"], "{kinds:?}");
+    let text = select_texts(&board, "#needs-you .need-card").join(" ");
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(text.contains("No progress"), "{text}");
+    assert!(
+        text.contains("Axle nudged this task 3 times since"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "with no status change, declared paths or push to its PR. Autonomy stopped for this task."
+        ),
+        "{text}"
+    );
+    // Its actions: reply in the thread, release, turn autonomy off.
+    let actions: Vec<String> = board
+        .html()
+        .select(&Selector::parse("#needs-you .need-card form").unwrap())
+        .map(|f| f.value().attr("action").unwrap().to_string())
+        .collect();
+    let project = task.project_id;
+    assert!(actions.contains(&format!("/ui/tasks/{}/post", task.id)), "{actions:?}");
+    assert!(
+        actions.contains(&format!("/ui/tasks/{}/force-release", task.id)),
+        "{actions:?}"
+    );
+    assert!(
+        actions.contains(&format!("/ui/projects/{project}/autonomy/off")),
+        "{actions:?}"
+    );
+}
+
+#[tokio::test]
+async fn history_lines_for_autonomy() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let (_a, task) = stopped(&app).await;
+    let page = app.get(&format!("/ui/tasks/{}", task.id), Some(&cookie)).await;
+    let text = words(&page);
+    assert!(
+        text.contains("Autonomy nudge 1 of 3: Axle started this turn because the agent was idle 15 minutes holding this task"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Axle blocked this task: no progress after 3 nudges"),
+        "{text}"
+    );
+}

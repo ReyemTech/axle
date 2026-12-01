@@ -77,6 +77,135 @@ pub struct ProjectRow {
     pub health: Option<String>,
     /// Sources, required environment, webhook and signal log.
     pub signals: super::signals::SignalPanel,
+    /// The autonomy panel.
+    pub autonomy: AutonomyView,
+}
+
+/// The Projects page's autonomy panel for one project.
+pub struct AutonomyView {
+    /// "Autonomy · pick up · running" (or "Autonomy · off"); when held, the summary is
+    /// "Autonomy · " followed by the `held` chip.
+    pub summary: String,
+    /// "held: Claude week 81%" when the project is held.
+    pub held: Option<String>,
+    pub mode_label: &'static str,
+    /// Autonomy is on (the kill switch shows).
+    pub on: bool,
+    /// One line per account: "Claude (mbp) 5h: 62% · week: 81% (resets Tue 09:00) — holding",
+    /// with whether it holds.
+    pub accounts: Vec<(String, bool)>,
+    /// A subscription session has no limit reading: suggest the statusline wrapper.
+    pub install_hint: bool,
+    /// "API budget: $4.10 of $20.00 used today, $15.90 left", with API-key sessions only.
+    pub api_budget_line: Option<String>,
+    pub holds: Vec<String>,
+    pub nudging: Vec<NudgeRow>,
+    pub not_offered: Vec<NotOfferedRow>,
+    pub recent: Vec<RecentWake>,
+}
+
+pub struct NudgeRow {
+    pub id: String,
+    pub short_id: String,
+    pub title: String,
+    pub nudge: u32,
+    pub of: u32,
+    pub next: Option<Stamp>,
+}
+
+pub struct NotOfferedRow {
+    pub id: String,
+    pub short_id: String,
+    pub title: String,
+    pub why: String,
+}
+
+pub struct RecentWake {
+    pub id: String,
+    pub title: String,
+    /// `resume`, `pick up` or `chain`.
+    pub kind: &'static str,
+    /// Why, in words.
+    pub why: &'static str,
+    pub at: Stamp,
+}
+
+/// How many autonomous wakes the panel lists.
+const RECENT_WAKES: u32 = 5;
+
+impl AutonomyView {
+    pub async fn of(state: &AppState, project: crate::domain::ProjectId) -> UiResult<Self> {
+        use crate::domain::{WakeTrigger, short_id};
+        use crate::service::autonomy::summary::{self, State};
+        let now = state.clock.now();
+        let s = state.autonomy.status(project).await?;
+        let mode_label = summary::mode_label(s.mode);
+        let held = s.held_short().map(|r| format!("held: {r}"));
+        let summary = match s.state() {
+            State::Off => "Autonomy · off".to_string(),
+            State::Running => format!("Autonomy · {mode_label} · running"),
+            State::Held => "Autonomy · ".to_string(),
+        };
+        let recent = state
+            .autonomy
+            .recent_wakes(project, RECENT_WAKES)
+            .await?
+            .into_iter()
+            .map(|(a, t)| {
+                let (kind, why) = match a.trigger {
+                    WakeTrigger::AutonomyPickup => ("pick up", "the oldest open task"),
+                    WakeTrigger::AutonomyChain => ("chain", "next after a finished task"),
+                    _ => ("resume", "the agent was idle holding it"),
+                };
+                RecentWake {
+                    id: t.id.to_string(),
+                    title: t.title,
+                    kind,
+                    why,
+                    at: Stamp::new(now, a.at),
+                }
+            })
+            .collect();
+        Ok(Self {
+            summary,
+            held,
+            mode_label,
+            on: s.mode != crate::service::autonomy::Mode::Off,
+            accounts: s
+                .accounts
+                .iter()
+                .map(|a| (a.line.clone(), a.verdict.holds()))
+                .collect(),
+            install_hint: s.needs_readings(),
+            api_budget_line: s
+                .has_api_sessions()
+                .then(|| summary::budget_line(&s.api_budget)),
+            holds: s.hold_sentences(),
+            nudging: s
+                .nudging
+                .iter()
+                .map(|n| NudgeRow {
+                    id: n.task.id.to_string(),
+                    short_id: short_id(n.task.id),
+                    title: n.task.title.clone(),
+                    nudge: n.nudge,
+                    of: n.of,
+                    next: n.next_at.map(|t| Stamp::new(now, t)),
+                })
+                .collect(),
+            not_offered: s
+                .not_offered
+                .iter()
+                .map(|(t, why)| NotOfferedRow {
+                    id: t.id.to_string(),
+                    short_id: short_id(t.id),
+                    title: t.title.clone(),
+                    why: why.clone(),
+                })
+                .collect(),
+            recent,
+        })
+    }
 }
 
 pub struct StageBox {
@@ -153,6 +282,7 @@ pub async fn render_projects(
             created: Stamp::new(now, p.created_at),
             health: health.line(p.id, now),
             signals,
+            autonomy: AutonomyView::of(&state, p.id).await?,
             stages: DeliveryStage::ALL
                 .iter()
                 .map(|s| StageBox {

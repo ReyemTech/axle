@@ -1322,3 +1322,13 @@ a.chip:hover { text-decoration: underline; }
 .pr-paths > summary { cursor: pointer; }
 .pr-paths > summary h3 { display: inline; }
 .chip[data-chip="overlap-source"] { border-color: var(--rule); background: transparent; color: var(--muted); }
+
+/* Autonomy: the Projects panel, the board-bar chip and the card's nudge chip. */
+.autonomy-panel summary .chip { margin-left: 0; }
+.autonomy-panel ul { margin: 0 0 var(--s-2, 8px); padding-left: 1.2em; }
+.autonomy-panel li { margin: 2px 0; }
+.autonomy-accounts li[data-holding="true"] { color: var(--warn); }
+.chip:is([data-chip="autonomy-held"], [data-chip="autonomy-held-pulse"]) { border-color: var(--warn); background: transparent; color: var(--warn); }
+.chip[data-chip="autonomy"] { border-color: var(--rule-strong); background: transparent; color: var(--muted); }
+:is(.chip, .key-tag)[data-chip="nudge"] { border-color: var(--warn); background: transparent; color: var(--warn); }
+.board-bar .autonomy-chip { white-space: nowrap; }

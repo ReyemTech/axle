@@ -26,6 +26,7 @@ use time::macros::datetime;
 use tower::ServiceExt;
 
 mod auth;
+mod autonomy;
 mod blocked;
 mod board;
 mod declutter;

@@ -945,6 +945,37 @@ pub async fn rename_project(
     }
 }
 
+#[derive(Deserialize)]
+pub struct AutonomyOffForm {
+    #[serde(default)]
+    back: String,
+}
+
+/// `POST /ui/projects/{id}/autonomy/off`: the kill switch. Sets the project's
+/// `work.autonomy` to `off` and clears the wake reservations autonomous wakes left; back to
+/// the project's row, or to Needs you when the No progress card sent it.
+pub async fn autonomy_off(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Form(form): Form<AutonomyOffForm>,
+) -> UiResult<Response> {
+    let id: ProjectId = id
+        .parse()
+        .map_err(|_| UiError::NotFound("No such project."))?;
+    if state.store.get_project(id).await?.is_none() {
+        return Err(UiError::NotFound("No such project."));
+    }
+    state
+        .autonomy
+        .turn_off(id)
+        .await
+        .map_err(|e| UiError::Internal(e.to_string()))?;
+    Ok(match form.back.as_str() {
+        "/ui/" | "/ui/board" => back_to_needs(&form.back),
+        _ => see_other(&format!("/ui/projects#project-{id}")),
+    })
+}
+
 /// `POST /ui/projects/{id}/delivery` (`csrf`, repeated `stage`): replaces the project's
 /// delivery stages with exactly the ticked ones. An unknown stage refuses the whole save;
 /// none ticked turns stages off.

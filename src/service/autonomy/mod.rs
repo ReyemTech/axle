@@ -854,22 +854,24 @@ impl AutonomyService {
         };
         let mut cleared = 0;
         for (_, s) in self.store.list_sessions(None).await? {
-            let (Some(task), Some(until)) = (s.wake_task_id, s.wake_until) else {
+            if s.wake_until.is_none_or(|until| until <= now) {
+                continue;
+            }
+            // A nudge reserves the session without a task; its sent row names the task.
+            let Some(last) = self.store.last_wake_sent(s.id).await? else {
                 continue;
             };
-            if until <= now {
+            let Some(task) = s.wake_task_id.or(last.task_id) else {
+                continue;
+            };
+            if !is_autonomy(last.trigger) || last.task_id != Some(task) {
                 continue;
             }
             match self.store.get_task(task).await? {
                 Some(t) if t.project_id == project => {}
                 _ => continue,
             }
-            let autonomous = self
-                .store
-                .last_wake_sent(s.id)
-                .await?
-                .is_some_and(|l| l.task_id == Some(task) && is_autonomy(l.trigger));
-            if autonomous && wake.expire_reservation(s.id, task).await? {
+            if wake.expire_reservation(s.id, s.wake_task_id, task).await? {
                 cleared += 1;
             }
         }

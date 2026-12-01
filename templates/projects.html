@@ -103,6 +103,39 @@
       <p class="wake-auto-start">Auto-start work requests from other agents: <strong>{% if p.auto_start %}On{% else %}Off{% endif %}</strong>. <a href="/ui/settings?scope={{ p.id }}#setting-work.auto_start_peer_requests">Change it in Settings</a></p>
       <p class="hint">Peers can start work here without asking you. Changes still land on branches and PRs you merge. Quiet hours and the other wake-up settings are on the same page.</p>
     </details>
+    <details class="autonomy-panel" id="autonomy-{{ p.id }}">
+      <summary>{{ p.autonomy.summary }}{% if let Some(h) = p.autonomy.held %}<span class="chip" data-chip="autonomy-held">{{ h }}</span>{% endif %}</summary>
+      <p class="autonomy-mode">Mode: <strong>{{ p.autonomy.mode_label }}</strong>. <a href="/ui/settings?scope={{ p.id }}#setting-work.autonomy">Change it in Settings</a></p>
+      <p class="hint">Autonomy keeps agents working without you: resume nudges an idle agent holding a task, pick up also routes open tasks, chain hands the next task on as one finishes. Wake-up gates, quiet hours and the limits below still apply.</p>
+      {% if !p.autonomy.accounts.is_empty() %}
+      <h3 class="panel-subtitle">Limits</h3>
+      <ul class="autonomy-accounts">{% for (line, holding) in p.autonomy.accounts %}<li data-holding="{{ holding }}">{{ line }}</li>{% endfor %}</ul>
+      {% endif %}
+      {% if p.autonomy.install_hint %}<p class="hint autonomy-install">A subscription session here has no limit reading, so autonomy holds it. Run <code>axl install --statusline</code> on its machine to report the 5-hour and weekly limits.</p>{% endif %}
+      {% if let Some(b) = p.autonomy.api_budget_line %}<p class="autonomy-budget">{{ b }}</p>{% endif %}
+      {% if !p.autonomy.holds.is_empty() %}
+      <h3 class="panel-subtitle">Holding</h3>
+      <ul class="autonomy-holds">{% for h in p.autonomy.holds %}<li>{{ h }}</li>{% endfor %}</ul>
+      {% endif %}
+      {% if !p.autonomy.nudging.is_empty() %}
+      <h3 class="panel-subtitle">Nudging</h3>
+      <ul class="autonomy-nudging">{% for n in p.autonomy.nudging %}<li><a href="/ui/tasks/{{ n.id }}">{{ n.title }}</a> <span class="short-id">{{ n.short_id }}</span> · nudge {{ n.nudge }} of {{ n.of }}{% if let Some(t) = n.next %} · next <time datetime="{{ t.iso }}" title="{{ t.text }}">{{ t.text }}</time>{% endif %}</li>{% endfor %}</ul>
+      {% endif %}
+      {% if !p.autonomy.not_offered.is_empty() %}
+      <h3 class="panel-subtitle">Not offered</h3>
+      <ul class="autonomy-not-offered">{% for n in p.autonomy.not_offered %}<li><a href="/ui/tasks/{{ n.id }}">{{ n.title }}</a> <span class="short-id">{{ n.short_id }}</span> · {{ n.why }}</li>{% endfor %}</ul>
+      {% endif %}
+      {% if !p.autonomy.recent.is_empty() %}
+      <h3 class="panel-subtitle">Recent autonomous wakes</h3>
+      <ul class="autonomy-recent">{% for r in p.autonomy.recent %}<li><time datetime="{{ r.at.iso }}" title="{{ r.at.text }}">{{ r.at.ago }}</time> · {{ r.kind }}: <a href="/ui/tasks/{{ r.id }}">{{ r.title }}</a> ({{ r.why }})</li>{% endfor %}</ul>
+      {% endif %}
+      {% if p.autonomy.on %}
+      <form class="inline-form" method="post" action="/ui/projects/{{ p.id }}/autonomy/off" data-confirm="Turn autonomy off for {{ p.name }}? Turns already started finish; no new ones start.">
+        <input type="hidden" name="csrf" value="{{ token }}">
+        <button type="submit" class="secondary">Turn autonomy off</button>
+      </form>
+      {% endif %}
+    </details>
     {% endif %}
     {% if let Some(remote) = p.adopt_key %}
     <div class="adopt" role="status">
