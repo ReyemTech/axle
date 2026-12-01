@@ -84,14 +84,16 @@ or restart that kills them. `axl hook` sees every step and sends it in its activ
   **SubagentStop** marks it done, and so does any report of the subagent's
   `SubagentHandback` (its last call, which may come with no SubagentStop or PostToolUse
   after it): a delegation whose last tool is `SubagentHandback` is done, finished when that
-  tool was recorded, never `quiet`, `lost` or stalled. A tool
+  tool was recorded, never `quiet`, `lost` or stalled. The stored status is the only truth:
+  a SubagentStart that reopens it, or a launch report that moves its subagent to another
+  dispatch, clears the last tool, so the reopened row is open again. A tool
   report that lands after a delegation is done records the activity and leaves it done;
   only SubagentStart (a resume) opens one again (a new dispatch is a new delegation).
 - **The task's outcome**: when a task becomes `done` or `cancelled`, its `active`
   delegations become `done` in the same write.
-- **SessionStart after a compaction or resume**: open delegations become `lost` (those
-  whose last tool is `SubagentHandback` become `done` instead); the next event from their
-  subagent makes them active again.
+- **SessionStart after a compaction or resume**: open delegations become `lost` (one that
+  recorded its `SubagentHandback` is already `done`); the next event from their subagent
+  makes them active again.
 
 Stored status is `active`, `done` or `lost`; an `active` one with no activity for 5 minutes
 reads as `quiet`. An `active` one with no activity for its project's `work.stall_minutes`

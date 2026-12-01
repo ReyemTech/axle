@@ -1104,7 +1104,7 @@ store_matrix!(a_handback_as_the_last_tool_is_done, |store: Arc<
 });
 
 store_matrix_raw!(
-    rows_left_open_after_a_handback_read_done_and_the_migration_settles_them,
+    the_migration_settles_rows_left_open_after_a_handback,
     |store: Arc<dyn Store>, raw: common::RawDb| async move {
         let env = Env::new(store);
         let a = env.session("mac").await;
@@ -1130,6 +1130,17 @@ store_matrix_raw!(
             ))
             .await;
         }
+        let sql = match &raw {
+            common::RawDb::Sqlite(_) => {
+                include_str!("../migrations/sqlite/202612011834_handback_done.sql")
+            }
+            #[cfg(feature = "pg-tests")]
+            common::RawDb::Postgres(_) => {
+                include_str!("../migrations/postgres/202612011834_handback_done.sql")
+            }
+        };
+        raw.execute(sql).await;
+
         env.clock.advance(Duration::hours(1));
         let rows = env.of_session(&a).await;
         let find = |id| rows.iter().find(|d| d.id == id).unwrap().clone();
@@ -1148,7 +1159,6 @@ store_matrix_raw!(
             .map(|d| d.id)
             .collect();
         assert_eq!(open, vec![running.id], "only the running one can stall");
-        // Releasing one leaves it done.
         assert!(
             env.store
                 .release_delegation(active.id, env.clock.now())
@@ -1156,35 +1166,14 @@ store_matrix_raw!(
                 .unwrap()
                 .is_none()
         );
-
-        // The one-time migration stores them done.
-        let sql = match &raw {
-            common::RawDb::Sqlite(_) => {
-                include_str!("../migrations/sqlite/202612011834_handback_done.sql")
-            }
-            #[cfg(feature = "pg-tests")]
-            common::RawDb::Postgres(_) => {
-                include_str!("../migrations/postgres/202612011834_handback_done.sql")
-            }
-        };
-        raw.execute(sql).await;
         assert_eq!(
             raw.count(&format!(
-                "SELECT COUNT(*) FROM delegations WHERE status = 'done' \
-                 AND finished_by = 'subagent' AND finished_at IS NOT NULL \
+                "SELECT COUNT(*) FROM delegations WHERE finished_by = 'subagent' \
                  AND id IN ('{}', '{}')",
                 active.id, lost.id
             ))
             .await,
             2
-        );
-        assert_eq!(
-            raw.count(&format!(
-                "SELECT COUNT(*) FROM delegations WHERE status = 'active' AND id = '{}'",
-                running.id
-            ))
-            .await,
-            1
         );
     }
 );
@@ -1228,5 +1217,63 @@ store_matrix!(
             .await
             .unwrap();
         assert_eq!(again.status, DelegationStatus::Done);
+    }
+);
+
+store_matrix!(
+    a_handback_moved_off_a_wrong_guess_leaves_that_row_open,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac").await;
+        let guessed = env.dispatch(&a, Some("c1"), "one", None, None).await;
+        let actual = env.dispatch(&a, Some("c2"), "two", None, None).await;
+        // SubagentStart attaches ag-1 to the oldest dispatch (a wrong guess), and the
+        // subagent hands back before the launch report arrives.
+        assert_eq!(env.start(&a, "ag-1").await.unwrap().id, guessed.id);
+        let done = env
+            .activity(&a, "ag-1", None, Some(HANDBACK), false)
+            .await
+            .unwrap();
+        assert_eq!((done.id, done.status), (guessed.id, DelegationStatus::Done));
+        // The second call's launch names ag-1: the finished run moves there.
+        env.dispatch(
+            &a,
+            Some("c2"),
+            "two",
+            None,
+            Some(DelegationLaunch {
+                harness_agent_id: Some("ag-1"),
+                output_path: None,
+                completed: false,
+            }),
+        )
+        .await;
+        let rows = env.of_session(&a).await;
+        let find = |id| rows.iter().find(|d| d.id == id).unwrap().clone();
+        assert_eq!(find(actual.id).status, DelegationStatus::Done);
+        let open = find(guessed.id);
+        assert_eq!(open.status, DelegationStatus::Active);
+        assert_eq!(open.last_tool, None, "the handback was the other run's");
+        // Its own subagent never reports: it goes quiet and can stall.
+        env.clock.advance(Duration::minutes(10));
+        let open: Vec<_> = env
+            .store
+            .open_delegations(env.clock.now())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|d| (d.id, d.status))
+            .collect();
+        assert_eq!(open, vec![(guessed.id, DelegationStatus::Quiet)]);
+        // And a compaction loses it rather than finishing it.
+        env.store
+            .mark_delegations_lost(a.session.id, env.clock.now())
+            .await
+            .unwrap();
+        let rows = env.of_session(&a).await;
+        assert_eq!(
+            rows.iter().find(|d| d.id == guessed.id).unwrap().status,
+            DelegationStatus::Lost
+        );
     }
 );

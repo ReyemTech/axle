@@ -8,8 +8,8 @@ use uuid::Uuid;
 use crate::domain::{DelegationId, SessionId, TaskId};
 use crate::store::{
     DEFAULT_SUBAGENT_TYPE, Delegation, DelegationActivity, DelegationDispatch, DelegationLaunch,
-    DelegationQuery, HANDBACK_TOOL, SessionTool, StallDismissal, StallKind, StoreError,
-    StoreResult, TaskHint, delegation_finished_at, delegation_status, handed_back,
+    DelegationQuery, SessionTool, StallDismissal, StallKind, StoreError, StoreResult, TaskHint,
+    delegation_status, handed_back,
 };
 
 use super::PostgresStore;
@@ -26,13 +26,6 @@ macro_rules! cols {
 fn delegation_from(r: &PgRow, now: OffsetDateTime) -> StoreResult<Delegation> {
     let status: String = r.try_get("status")?;
     let last_activity_at: OffsetDateTime = r.try_get("last_activity_at")?;
-    let last_tool: Option<String> = r.try_get("last_tool")?;
-    let status = delegation_status(
-        parse_text(&status)?,
-        last_tool.as_deref(),
-        last_activity_at,
-        now,
-    );
     Ok(Delegation {
         id: r.try_get::<Uuid, _>("id")?.into(),
         session_id: r.try_get::<Uuid, _>("session_id")?.into(),
@@ -47,11 +40,11 @@ fn delegation_from(r: &PgRow, now: OffsetDateTime) -> StoreResult<Delegation> {
         subagent_type: r.try_get("subagent_type")?,
         isolation: r.try_get("isolation")?,
         output_path: r.try_get("output_path")?,
-        status,
+        status: delegation_status(parse_text(&status)?, last_activity_at, now),
         created_at: r.try_get("created_at")?,
         last_activity_at,
-        last_tool,
-        finished_at: delegation_finished_at(status, r.try_get("finished_at")?, last_activity_at),
+        last_tool: r.try_get("last_tool")?,
+        finished_at: r.try_get("finished_at")?,
     })
 }
 
@@ -176,7 +169,8 @@ async fn apply_launch(
                     SET harness_agent_id = NULL,
                         finished_at = CASE WHEN $1 THEN NULL ELSE finished_at END,
                         finished_by = CASE WHEN $1 THEN NULL ELSE finished_by END,
-                        status = CASE WHEN $1 THEN 'active' ELSE status END
+                        status = CASE WHEN $1 THEN 'active' ELSE status END,
+                        last_tool = CASE WHEN $1 THEN NULL ELSE last_tool END
                   WHERE id = $2",
             )
             .bind(moves)
@@ -451,17 +445,6 @@ impl PostgresStore {
         _now: OffsetDateTime,
     ) -> StoreResult<u64> {
         let mut tx = self.db.write().await?;
-        // A subagent that handed its report back finished; it did not die with the context.
-        sqlx::query(
-            "UPDATE delegations
-                SET status = 'done', finished_at = COALESCE(finished_at, last_activity_at),
-                    finished_by = 'subagent'
-              WHERE session_id = $1 AND status IN ('active', 'lost') AND last_tool = $2",
-        )
-        .bind(session.as_uuid())
-        .bind(HANDBACK_TOOL)
-        .execute(&mut *tx)
-        .await?;
         let done = sqlx::query(
             "UPDATE delegations SET status = 'lost' WHERE session_id = $1 AND status = 'active'",
         )
@@ -570,9 +553,7 @@ impl PostgresStore {
         let rows = sqlx::query(concat!(
             "SELECT ",
             cols!(),
-            " FROM delegations WHERE status = 'active'
-              AND COALESCE(last_tool, '') <> 'SubagentHandback'
-              ORDER BY created_at, id"
+            " FROM delegations WHERE status = 'active' ORDER BY created_at, id"
         ))
         .fetch_all(&mut *self.db.read().await?)
         .await?;
@@ -587,9 +568,7 @@ impl PostgresStore {
         // One row, no project, agent or task id stored: neither lock (like the lost marking).
         let mut tx = self.db.write().await?;
         let row = sqlx::query(concat!(
-            "UPDATE delegations SET status = 'lost'
-              WHERE id = $1 AND status = 'active'
-                AND COALESCE(last_tool, '') <> 'SubagentHandback' RETURNING ",
+            "UPDATE delegations SET status = 'lost' WHERE id = $1 AND status = 'active' RETURNING ",
             cols!()
         ))
         .bind(id.as_uuid())
