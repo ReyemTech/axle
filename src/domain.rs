@@ -327,6 +327,10 @@ pub enum WakeTrigger {
     AutonomyPickup,
     /// Autonomy: the session finished its task, so the next open task was routed to it.
     AutonomyChain,
+    /// Axle asks an idle session to write its session handoff (session handoff design).
+    HandoffCompose,
+    /// Axle starts a fresh session from the handoff it was given at SessionStart.
+    HandoffContinue,
 }
 
 text_enum!(WakeTrigger {
@@ -346,6 +350,8 @@ text_enum!(WakeTrigger {
     AutonomyResume => "autonomy_resume",
     AutonomyPickup => "autonomy_pickup",
     AutonomyChain => "autonomy_chain",
+    HandoffCompose => "handoff_compose",
+    HandoffContinue => "handoff_continue",
 });
 
 /// How an attempt turned out. Stored as unchecked text so later plans can add outcomes.
@@ -1208,6 +1214,10 @@ pub enum TaskEventKind {
     /// Autonomy woke the owner to continue the task (Axle's note says why; payload
     /// `session_id`, `nudge`, `of`).
     AutonomyNudged,
+    /// The holder's session handed off to a fresh one (payload: `from_session`,
+    /// `to_session`, `handoff`, `trigger`); the task moved to the new session, or stayed
+    /// when the session survived the clear.
+    HandedOff,
 }
 
 text_enum!(TaskEventKind {
@@ -1260,6 +1270,7 @@ text_enum!(TaskEventKind {
 
     EnvironmentDeployed => "environment_deployed",
     AutonomyNudged => "autonomy_nudged",
+    HandedOff => "handed_off",
 });
 
 /// Where a task's work lives: the host, the absolute path (repo checkout or worktree root)
@@ -1660,5 +1671,168 @@ mod tests {
     #[test]
     fn ids_are_uuid_v7() {
         assert_eq!(SessionId::new().as_uuid().get_version_num(), 7);
+    }
+}
+
+// ---------------------------------------------------------------- session handoff
+// docs/superpowers/specs/2026-12-01-session-handoff-design.md
+
+id_type!(
+    /// One session handoff (`session_handoffs`).
+    HandoffId
+);
+
+/// Where a session handoff stands. `requested → composing → saved → resetting |
+/// awaiting_clear → consumed`, or `cancelled` / `expired`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffState {
+    /// Axle wants a handoff; the agent has not been asked yet.
+    Requested,
+    /// The agent was asked to write it.
+    Composing,
+    /// The agent saved the body; waiting for a safe point to reset.
+    Saved,
+    /// A pane driver was asked to clear the session in place.
+    Resetting,
+    /// The human was asked to type `/clear`.
+    AwaitingClear,
+    /// A fresh session received it at SessionStart.
+    Consumed,
+    Cancelled,
+    /// The agent never saved it.
+    Expired,
+}
+
+text_enum!(HandoffState {
+    Requested => "requested",
+    Composing => "composing",
+    Saved => "saved",
+    Resetting => "resetting",
+    AwaitingClear => "awaiting_clear",
+    Consumed => "consumed",
+    Cancelled => "cancelled",
+    Expired => "expired",
+});
+
+impl HandoffState {
+    /// The states a session can hold at most one handoff in (the `session_handoffs_live`
+    /// index).
+    pub const LIVE: [HandoffState; 5] = [
+        Self::Requested,
+        Self::Composing,
+        Self::Saved,
+        Self::Resetting,
+        Self::AwaitingClear,
+    ];
+
+    pub fn is_live(self) -> bool {
+        Self::LIVE.contains(&self)
+    }
+}
+
+/// What asked for a handoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffTrigger {
+    /// The session's context reached `handoff.context_percent`.
+    Context,
+    /// The session finished a task and holds no other.
+    TaskDone,
+    /// The owner pressed Hand off.
+    Human,
+}
+
+text_enum!(HandoffTrigger {
+    Context => "context",
+    TaskDone => "task_done",
+    Human => "human",
+});
+
+/// Who asked for a handoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffBy {
+    Axle,
+    Human,
+}
+
+text_enum!(HandoffBy {
+    Axle => "axle",
+    Human => "human",
+});
+
+/// A terminal multiplexer that can clear a session in place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneDriver {
+    Herdr,
+    Tmux,
+}
+
+text_enum!(PaneDriver {
+    Herdr => "herdr",
+    Tmux => "tmux",
+});
+
+/// How a saved handoff's session is reset: by a pane driver, or by the human typing
+/// `/clear`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResetMode {
+    Driver,
+    Human,
+}
+
+text_enum!(ResetMode {
+    Driver => "driver",
+    Human => "human",
+});
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+
+    #[test]
+    fn handoff_enums_round_trip() {
+        for s in [
+            HandoffState::Requested,
+            HandoffState::Composing,
+            HandoffState::Saved,
+            HandoffState::Resetting,
+            HandoffState::AwaitingClear,
+            HandoffState::Consumed,
+            HandoffState::Cancelled,
+            HandoffState::Expired,
+        ] {
+            assert_eq!(s.as_str().parse::<HandoffState>(), Ok(s));
+            assert_eq!(s.is_live(), HandoffState::LIVE.contains(&s));
+        }
+        for t in [
+            HandoffTrigger::Context,
+            HandoffTrigger::TaskDone,
+            HandoffTrigger::Human,
+        ] {
+            assert_eq!(t.as_str().parse::<HandoffTrigger>(), Ok(t));
+        }
+        for b in [HandoffBy::Axle, HandoffBy::Human] {
+            assert_eq!(b.as_str().parse::<HandoffBy>(), Ok(b));
+        }
+        for d in [PaneDriver::Herdr, PaneDriver::Tmux] {
+            assert_eq!(d.as_str().parse::<PaneDriver>(), Ok(d));
+        }
+        for m in [ResetMode::Driver, ResetMode::Human] {
+            assert_eq!(m.as_str().parse::<ResetMode>(), Ok(m));
+        }
+        assert_eq!(HandoffState::AwaitingClear.as_str(), "awaiting_clear");
+        assert_eq!(HandoffTrigger::TaskDone.as_str(), "task_done");
+        assert!("screen".parse::<PaneDriver>().is_err());
+        assert_eq!(TaskEventKind::HandedOff.as_str(), "handed_off");
+        assert_eq!(WakeTrigger::HandoffCompose.as_str(), "handoff_compose");
+        assert_eq!(WakeTrigger::HandoffContinue.as_str(), "handoff_continue");
+        assert_eq!(
+            "handoff_continue".parse::<WakeTrigger>(),
+            Ok(WakeTrigger::HandoffContinue)
+        );
     }
 }
