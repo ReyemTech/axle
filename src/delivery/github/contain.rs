@@ -48,9 +48,6 @@ pub struct Containment {
     /// decided is in the lists above; the tasks it left open need compares of their own, so
     /// a retry against the same target passes no `previous` and spends nothing on it again.
     pub range_read: bool,
-    /// The range compare said the target descends from the previous release (`ahead` or
-    /// `identical`, its list cut off or not): everything the previous one shipped, it ships.
-    pub range_descends: bool,
 }
 
 /// One compare's answer.
@@ -107,7 +104,6 @@ pub async fn contained<C: Comparer>(
             CompareRead::Got(list) => {
                 out.requests += 1;
                 out.range_read = true;
-                out.range_descends = contains(&list.status);
                 if contains(&list.status) && !cut_off(&list) {
                     let listed: HashSet<String> = list
                         .commits

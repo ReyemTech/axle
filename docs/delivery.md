@@ -567,9 +567,12 @@ project (the merge commit comes from it).
 
 A release moves each waiting task whose merge commit it **contains**, records the version
 with those tasks (a later deploy of that version moves them), and logs a `released` signal
-with source `github`. When the release descends from the project's previous one, it also
-carries over the previous version's tasks still waiting for Deployed, so a deploy report that
-names only the newer version moves them too. A task the release does not contain stays at Merged for the next one.
+with source `github`. A task the release does not contain stays at Merged for the next one.
+Tasks already at Released that still wait for Deployed are checked against each new release
+too, and the version records those it contains (they do not move), whatever released them
+first (an older release, a generic report) and whatever was released in between (a hotfix
+from an older line). So a deploy report that names only the newest version moves every task
+that version contains.
 
 ### What "contains" means
 
@@ -607,12 +610,14 @@ These reads come out of the same per-cycle cap as PR reads and take turns with t
 repository and cycle, while something waits: one list read per source (a `304` when nothing
 changed, which GitHub does not count), plus, for a new release, one read of its tag's commit
 and one compare against the previous release (one per waiting task when that cannot decide),
+plus one per task at Released still waiting for Deployed that the list does not settle,
 and for a new deployment one status read per cycle until it settles and one compare per
 waiting task. Compares are never conditional. A release or deployment whose compares the cap
 cuts short moves the tasks it could check, and the rest are checked against it next cycle,
 each with its own compare (the compare against the previous release is not repeated). A list
 is read in full again whenever the set of projects reading it, or their sources or prefixes,
-changes. A
+changes. A release whose compares are cut short stays in hand until it is finished, even
+if newer releases push it off the 20-entry list (until a server restart). A
 `404` on any of these reads skips only that read; it never marks the repository as
 inaccessible.
 

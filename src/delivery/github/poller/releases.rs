@@ -10,8 +10,15 @@
 //! cycle's cap cuts its compares short, the tasks it did check are applied without the
 //! delivery id, so the release stays new and the rest are checked against it next cycle; the
 //! attempt that leaves nothing unchecked carries the id. A release already applied is checked
-//! again only for tasks whose merge Axle recorded after it (a PR read the cap deferred, a
-//! merged PR linked late), and what it contains of them is applied without an id. A list's
+//! again only for tasks Axle recorded at their stage after it (a PR read the cap deferred, a
+//! merged PR linked late, a task another release just moved), and what it contains of them is
+//! applied without an id.
+//!
+//! Tasks at Released that still wait for Deployed are checked against every new release too,
+//! each with its own compare, and recorded in its version when it contains them (they do not
+//! move): a deploy report that names only a newer version (`axl report deployed`, a webhook)
+//! then moves them, whatever released them first (an older GitHub release, a generic report)
+//! and whatever was released in between (a hotfix line). A list's
 //! ETag is committed only once every eligible entry was handled, for the projects and waiting
 //! tasks it was handled for; until then, or when a task starts waiting, it is read in full.
 
@@ -57,15 +64,13 @@ pub(in crate::delivery::github) struct StageState {
     /// Per project and delivery id: the range compare against the previous release was
     /// answered, so a retry goes straight to the compares per task.
     pub(super) range_read: HashSet<String>,
-    /// Per project and delivery id: the tasks a release carries over from the previous one
-    /// it descends from (see `release_one`), until the release is done with.
-    pub(super) carry: HashMap<String, Vec<TaskId>>,
     /// Per project, for the release list being applied: its tasks at Released that still
-    /// wait for Deployed.
-    pub(super) released: HashMap<ProjectId, HashSet<TaskId>>,
-    /// Per project, for the release list being applied: when the oldest of those tasks
-    /// merged (a release before it cannot carry them).
-    pub(super) released_since: HashMap<ProjectId, OffsetDateTime>,
+    /// wait for Deployed (a release records those it contains; see the module comment).
+    /// Tasks a release in the same list moves join it at once.
+    pub(super) released: HashMap<ProjectId, Vec<Waiting>>,
+    /// Per project: releases started but not finished (their compares deferred), kept in
+    /// hand so one that drops off the 20-entry list while it waits is still finished.
+    pub(super) unfinished: HashMap<ProjectId, HashMap<i64, Release>>,
     /// Commit reads (`"<repo> <release id>"` for a release's tag, `"<repo> <sha>"` for a
     /// tag's date) GitHub answered without a usable commit: passed over from then on, so
     /// one cannot take the only read a low cap leaves every cycle.
@@ -162,8 +167,8 @@ pub(super) fn waiting_projects<'a>(
 }
 
 /// Whether `d`'s releases are worth reading with no task waiting for Released: tasks at
-/// Released still wait for Deployed, and a new release that descends from theirs must
-/// record them in its version (`release_one`), so a deploy naming it moves them.
+/// Released still wait for Deployed, and a new release that contains them must record them
+/// in its version (`release_one`), so a deploy naming it moves them.
 fn carries(in_flight: &[InFlight], d: &ProjectDelivery, kind: &WorkKind) -> bool {
     matches!(kind, WorkKind::Releases | WorkKind::Tags)
         && !released_waiting(in_flight, d).is_empty()
@@ -215,9 +220,9 @@ pub(super) fn stage_work(
                     let carried = if carries(in_flight, d, &kind) {
                         released_waiting(in_flight, d)
                     } else {
-                        HashSet::new()
+                        Vec::new()
                     };
-                    ws.into_iter().map(|x| x.task).chain(carried)
+                    ws.into_iter().chain(carried).map(|x| x.task)
                 })
                 .collect();
             let since = in_flight
@@ -403,18 +408,6 @@ impl Poller {
             .iter()
             .map(|(d, _)| (d.project_id, released_waiting(in_flight, d)))
             .collect();
-        st.stages.released_since = projects
-            .iter()
-            .filter_map(|(d, _)| {
-                let released = st.stages.released.get(&d.project_id)?;
-                in_flight
-                    .iter()
-                    .filter(|f| released.contains(&f.task.id))
-                    .map(|f| f.pr.merged_at.unwrap_or(f.waiting_since))
-                    .min()
-                    .map(|at| (d.project_id, at))
-            })
-            .collect();
         let tags = matches!(kind, WorkKind::Tags);
         let path = if tags { TAGS_PATH } else { RELEASES_PATH };
         let sig = projects_sig(&projects);
@@ -463,17 +456,26 @@ impl Poller {
         waiting: &mut Vec<Waiting>,
         list: &[Release],
     ) -> bool {
-        // Releases after the oldest waiting merge, or after the oldest merge of a task a new
-        // release may carry (see `carries`).
+        // Releases after the oldest merge of a task waiting for Released, or of one at
+        // Released that a new release may record (see `carries`).
         let Some(oldest) = waiting
             .iter()
+            .chain(st.stages.released.get(&d.project_id).into_iter().flatten())
             .map(|x| x.merged_at)
-            .chain(st.stages.released_since.get(&d.project_id).copied())
             .min()
         else {
             return true;
         };
-        let mut eligible: Vec<(&Release, OffsetDateTime)> = list
+        // The list, plus releases started earlier that have since dropped off it.
+        let mut all: Vec<Release> = list.to_vec();
+        if let Some(kept) = st.stages.unfinished.get(&d.project_id) {
+            for r in kept.values() {
+                if !all.iter().any(|x| x.id == r.id) {
+                    all.push(r.clone());
+                }
+            }
+        }
+        let mut eligible: Vec<(&Release, OffsetDateTime)> = all
             .iter()
             .filter(|r| !r.draft && !r.prerelease)
             .filter(|r| tag_matches(d.tag_pattern.as_deref(), &r.tag_name))
@@ -485,17 +487,28 @@ impl Poller {
             st,
             d,
             "github:release:",
-            list.iter().map(|r| r.id.to_string()),
+            all.iter().map(|r| r.id.to_string()),
         );
         for (r, at) in eligible {
             let delivery_id = format!("github:release:{}", r.id);
             let late = match self.store.signal_seen(d.project_id, &delivery_id).await {
-                Ok(false) => None,
+                Ok(false) => {
+                    // Kept until it is finished (see `StageState::unfinished`).
+                    st.stages
+                        .unfinished
+                        .entry(d.project_id)
+                        .or_default()
+                        .insert(r.id, r.clone());
+                    None
+                }
                 Ok(true) => match self
                     .late_tasks(st, d, &delivery_id, &r.tag_name, waiting, Some(at))
                     .await
                 {
-                    Ok(late) if late.is_empty() => continue,
+                    Ok(late) if late.is_empty() => {
+                        forget_unfinished(st, d, r.id);
+                        continue;
+                    }
                     Ok(late) => Some(late),
                     Err(()) => return false,
                 },
@@ -506,6 +519,7 @@ impl Poller {
             };
             let sha_key = format!("{} {}", w.repo, r.id);
             if st.stages.missing.contains(&sha_key) {
+                forget_unfinished(st, d, r.id);
                 continue;
             }
             let sha = match st.stages.release_shas.get(&sha_key).cloned() {
@@ -521,6 +535,7 @@ impl Poller {
                     }
                     Lookup::Missing => {
                         st.stages.missing.insert(sha_key);
+                        forget_unfinished(st, d, r.id);
                         continue;
                     }
                     Lookup::Later => return false,
@@ -540,15 +555,17 @@ impl Poller {
             if !finished {
                 return false;
             }
+            forget_unfinished(st, d, r.id);
         }
         true
     }
 
-    /// The waiting tasks a release already applied (`delivery_id` in the log) was never
-    /// checked for: their merge was recorded after the release was (a PR read the cap
-    /// deferred, a merged PR linked late), they merged before it was published (`at`), and
-    /// they are neither in its version nor found not contained since. `Err` when the store
-    /// cannot say.
+    /// The tasks a release already applied (`delivery_id` in the log) was never checked
+    /// for: waiting for Released, or at Released and waiting for Deployed, recorded at that
+    /// stage after the release was (a PR read the cap deferred, a merged PR linked late, a
+    /// task an older release just reconciled), merged before it was published (`at`), and
+    /// neither in its version nor found not contained since. `Err` when the store cannot
+    /// say.
     async fn late_tasks(
         &self,
         st: &PollState,
@@ -570,8 +587,10 @@ impl Poller {
             .stages
             .checked
             .get(&format!("{} {delivery_id}", d.project_id));
+        let released = st.stages.released.get(&d.project_id);
         Ok(waiting
             .iter()
+            .chain(released.into_iter().flatten())
             .filter(|x| x.recorded_at >= v.released_at)
             .filter(|x| at.is_none_or(|t| x.merged_at <= t))
             .filter(|x| !v.task_ids.contains(&x.task))
@@ -627,8 +646,7 @@ impl Poller {
             if !self.applied(self.delivery.apply_release(signal).await) {
                 return false;
             }
-            waiting.retain(|x| !found.contained.contains(&x.task));
-            note_released(st, d, &found.contained);
+            note_released(st, d, waiting, &found.contained);
         }
         found.deferred.is_empty()
     }
@@ -660,12 +678,12 @@ impl Poller {
         waiting: &mut Vec<Waiting>,
         list: &[Tag],
     ) -> bool {
-        // Releases after the oldest waiting merge, or after the oldest merge of a task a new
-        // release may carry (see `carries`).
+        // Releases after the oldest merge of a task waiting for Released, or of one at
+        // Released that a new release may record (see `carries`).
         let Some(oldest) = waiting
             .iter()
+            .chain(st.stages.released.get(&d.project_id).into_iter().flatten())
             .map(|x| x.merged_at)
-            .chain(st.stages.released_since.get(&d.project_id).copied())
             .min()
         else {
             return true;
@@ -739,7 +757,14 @@ impl Poller {
         for (t, late) in late_tags {
             let late: Vec<Waiting> = late
                 .into_iter()
-                .filter(|x| waiting.iter().any(|y| y.task == x.task))
+                .filter(|x| {
+                    waiting.iter().any(|y| y.task == x.task)
+                        || st
+                            .stages
+                            .released
+                            .get(&d.project_id)
+                            .is_some_and(|r| r.iter().any(|y| y.task == x.task))
+                })
                 .collect();
             if !late.is_empty()
                 && !self
@@ -799,9 +824,19 @@ impl Poller {
             .get(&checked_key)
             .cloned()
             .unwrap_or_default();
+        // Tasks waiting for Released, and those at Released still waiting for Deployed that
+        // this version does not record yet (a retry recorded some already).
+        let recorded = match self.store.get_version(d.project_id, &c.version).await {
+            Ok(v) => v.map(|v| v.task_ids).unwrap_or_default(),
+            Err(e) => {
+                (self.log)(format!("cannot read released versions: {e}"));
+                return false;
+            }
+        };
         let todo: Vec<Waiting> = waiting
             .iter()
-            .filter(|x| !checked.contains(&x.task))
+            .chain(st.stages.released.get(&d.project_id).into_iter().flatten())
+            .filter(|x| !checked.contains(&x.task) && !recorded.contains(&x.task))
             .cloned()
             .collect();
         // Once the range compare was answered for this release, a retry only compares the
@@ -817,7 +852,7 @@ impl Poller {
                     .find_map(|v| {
                         v.commit_sha
                             .filter(|s| hex(s))
-                            .map(|s| (s.to_ascii_lowercase(), v.released_at, v.task_ids))
+                            .map(|s| (s.to_ascii_lowercase(), v.released_at))
                     }),
                 Err(e) => {
                     (self.log)(format!("cannot read released versions: {e}"));
@@ -834,7 +869,7 @@ impl Poller {
                 projects: &w.projects,
             },
             &todo,
-            previous.as_ref().map(|(s, at, _)| (s.as_str(), *at)),
+            previous.as_ref().map(|(s, at)| (s.as_str(), *at)),
             &c.sha,
             c.at,
         )
@@ -847,68 +882,18 @@ impl Poller {
         if found.range_read {
             st.stages.range_read.insert(checked_key.clone());
         }
-        // A release that descends from the previous one ships what that one shipped: its
-        // tasks still waiting for Deployed join this version too, so a deploy that names
-        // this version (`axl report deployed`, a webhook) moves them. They are at Released
-        // already, so nothing moves now.
-        let mut ancestry_pending = false;
-        if let Some((prev_sha, _, shipped)) = &previous {
-            let released = st.stages.released.get(&d.project_id);
-            let carried: Vec<TaskId> = shipped
-                .iter()
-                .filter(|t| released.is_some_and(|r| r.contains(t)))
-                .copied()
-                .collect();
-            // With no task left to compare (all moved by an earlier release, merged after
-            // this one, or already checked), `contained` sent no range compare: ancestry
-            // still decides the carry, so it is read on its own.
-            let descends = if found.range_read || carried.is_empty() {
-                found.range_descends
-            } else {
-                let read = Gate {
-                    poller: self,
-                    st,
-                    run,
-                    repo: &w.repo,
-                    projects: &w.projects,
-                }
-                .compare(prev_sha, &c.sha)
-                .await;
-                match read {
-                    CompareRead::Got(cmp) => {
-                        st.stages.range_read.insert(checked_key.clone());
-                        crate::delivery::github::contain::contains(&cmp.status)
-                    }
-                    CompareRead::Missing => {
-                        st.stages.range_read.insert(checked_key.clone());
-                        false
-                    }
-                    // Not known yet: the release is retried, ancestry first.
-                    CompareRead::NoRoom | CompareRead::Failed => {
-                        ancestry_pending = true;
-                        false
-                    }
-                }
-            };
-            if descends && !carried.is_empty() {
-                st.stages.carry.insert(checked_key.clone(), carried);
-            }
-        }
-        let complete = found.deferred.is_empty() && !ancestry_pending;
+        let complete = found.deferred.is_empty();
         if found.contained.is_empty() && !complete {
             return false;
         }
+        // The version records every task it contains; those waiting for Released move, those
+        // at Released already stay where they are.
         let signal = ReleaseSignal {
             project: d.project_id,
             version: c.version,
             sha: Some(c.sha),
             url: c.url,
-            tasks: found
-                .contained
-                .iter()
-                .chain(st.stages.carry.get(&checked_key).into_iter().flatten())
-                .map(|t| TaskRef::Id(*t))
-                .collect(),
+            tasks: found.contained.iter().map(|t| TaskRef::Id(*t)).collect(),
             merge_shas: Vec::new(),
             source: SignalSource::Github,
             delivery_id: complete.then_some(c.delivery_id),
@@ -916,21 +901,37 @@ impl Poller {
         if !self.applied(self.delivery.apply_release(signal).await) {
             return false;
         }
-        waiting.retain(|x| !found.contained.contains(&x.task));
-        note_released(st, d, &found.contained);
+        note_released(st, d, waiting, &found.contained);
         // What was found not contained stays known (see `forget_checked`): a task whose
         // merge is recorded later is checked against this release without them.
         if complete {
             st.stages.range_read.remove(&checked_key);
-            st.stages.carry.remove(&checked_key);
         }
         complete
     }
 }
 
-/// Adds the tasks a release just moved to Released to what a later release in the same
-/// list may carry over (`StageState::released` is filled once, before the list is applied).
-fn note_released(st: &mut PollState, d: &ProjectDelivery, moved: &[TaskId]) {
+/// Drops release `id` from the releases `d` keeps in hand (it is finished, settled or
+/// cannot be read).
+fn forget_unfinished(st: &mut PollState, d: &ProjectDelivery, id: i64) {
+    if let Some(kept) = st.stages.unfinished.get_mut(&d.project_id) {
+        kept.remove(&id);
+    }
+}
+
+/// Moves the tasks of `waiting` a release just moved to Released over to the project's
+/// tasks at Released, so a later release in the same list is checked for them and records
+/// them when it contains them.
+fn note_released(
+    st: &mut PollState,
+    d: &ProjectDelivery,
+    waiting: &mut Vec<Waiting>,
+    contained: &[TaskId],
+) {
+    let (moved, left): (Vec<Waiting>, Vec<Waiting>) = std::mem::take(waiting)
+        .into_iter()
+        .partition(|x| contained.contains(&x.task));
+    *waiting = left;
     if d.last_stage()
         .is_some_and(|last| last >= DeliveryStage::Deployed)
     {
@@ -938,23 +939,22 @@ fn note_released(st: &mut PollState, d: &ProjectDelivery, moved: &[TaskId]) {
             .released
             .entry(d.project_id)
             .or_default()
-            .extend(moved.iter().copied());
+            .extend(moved);
     }
 }
 
 /// The tasks of `d`'s project at Released that still wait for Deployed (open, with stages
-/// that reach Deployed; `in_flight` holds only open tasks before their last stage).
-fn released_waiting(in_flight: &[InFlight], d: &ProjectDelivery) -> HashSet<TaskId> {
-    if d.last_stage()
-        .is_none_or(|last| last < DeliveryStage::Deployed)
-    {
-        return HashSet::new();
-    }
-    in_flight
+/// that reach Deployed; `in_flight` holds only open tasks before their last stage), with
+/// their merge commits.
+fn released_waiting(in_flight: &[InFlight], d: &ProjectDelivery) -> Vec<Waiting> {
+    let released: HashSet<TaskId> = in_flight
         .iter()
-        .filter(|f| f.task.project_id == d.project_id)
         .filter(|f| f.task.delivery_stage == Some(DeliveryStage::Released))
         .map(|f| f.task.id)
+        .collect();
+    waiting_for(in_flight, d, DeliveryStage::Deployed)
+        .into_iter()
+        .filter(|x| released.contains(&x.task))
         .collect()
 }
 

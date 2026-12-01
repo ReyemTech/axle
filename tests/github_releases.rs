@@ -1242,6 +1242,7 @@ async fn a_later_version_carries_tasks_released_earlier() {
     ]);
     f.commit("v2.0.0", "e0e0", "2026-11-28T11:59:00Z");
     f.compare("f0f0", "e0e0", "ahead", &["b2b2", "e0e0"], 2);
+    f.compare("a1a1", "e0e0", "ahead", &[], 3);
     let paths = f.cycle().await;
     assert_eq!(
         f.stage(&b).await,
@@ -1269,10 +1270,10 @@ async fn a_later_version_carries_tasks_released_earlier() {
     assert_eq!(f.stage(&b).await, Some(DeliveryStage::Deployed));
 }
 
-/// A release cut from an older line (it does not descend from the previous one) carries
-/// nothing over.
+/// A release cut from an older line does not contain a task released from main, so its
+/// version does not record it.
 #[tokio::test]
-async fn a_release_that_does_not_descend_carries_nothing() {
+async fn a_release_that_does_not_contain_a_released_task_does_not_record_it() {
     let f = fx().await;
     f.sources(ReleaseSource::GithubReleases, None, DeploySource::Generic)
         .await;
@@ -1291,6 +1292,8 @@ async fn a_release_that_does_not_descend_carries_nothing() {
     f.commit("v0.9.1", "e0e0", "2026-11-28T11:59:00Z");
     f.compare("f0f0", "e0e0", "diverged", &["e0e0"], 1);
     f.compare("b2b2", "e0e0", "ahead", &[], 1);
+    // A is checked on its own and v0.9.1 does not contain it.
+    f.compare("a1a1", "e0e0", "behind", &[], 0);
     f.cycle().await;
     assert_eq!(f.stage(&b).await, Some(DeliveryStage::Released));
     let v = f.version("v0.9.1").await.unwrap();
@@ -1349,6 +1352,7 @@ async fn releases_in_one_cycle_carry_what_the_earlier_one_released() {
     f.compare("a1a1", "f0f0", "ahead", &[], 4);
     f.compare("b2b2", "f0f0", "behind", &[], 0);
     f.compare("f0f0", "e0e0", "ahead", &["b2b2", "e0e0"], 2);
+    f.compare("a1a1", "e0e0", "ahead", &[], 3);
     let paths = f.cycle().await;
     assert_eq!(
         f.stage(&a).await,
@@ -1401,6 +1405,8 @@ async fn a_release_with_nothing_left_waiting_still_carries_the_previous_one() {
     f.compare("a1a1", "f0f0", "ahead", &[], 4);
     f.compare("b2b2", "f0f0", "ahead", &[], 3);
     f.compare("f0f0", "e0e0", "ahead", &["e0e0"], 1);
+    f.compare("a1a1", "e0e0", "ahead", &[], 3);
+    f.compare("b2b2", "e0e0", "ahead", &[], 2);
     let paths = f.cycle().await;
     assert_eq!(
         f.stage(&a).await,
@@ -1454,6 +1460,7 @@ async fn a_tag_with_nothing_left_waiting_still_carries_the_previous_one() {
     f.commit("e0e0", "e0e0", "2026-11-28T11:30:00Z");
     f.compare("a1a1", "f0f0", "ahead", &[], 2);
     f.compare("f0f0", "e0e0", "ahead", &["e0e0"], 1);
+    f.compare("a1a1", "e0e0", "ahead", &[], 3);
     let paths = f.cycle().await;
     assert_eq!(
         f.stage(&a).await,
@@ -1485,6 +1492,7 @@ async fn a_later_release_with_nothing_waiting_still_carries_released_tasks() {
     ]);
     f.commit("v2.0.0", "e0e0", "2026-11-28T11:59:00Z");
     f.compare("f0f0", "e0e0", "ahead", &["e0e0"], 1);
+    f.compare("a1a1", "e0e0", "ahead", &[], 3);
     let paths = f.cycle().await;
     let v2 = f.version("v2.0.0").await;
     assert!(
@@ -1533,6 +1541,7 @@ async fn a_release_deferred_after_the_last_task_moved_still_carries_it() {
     f.commit("v2.0.0", "e0e0", "2026-11-28T11:59:00Z");
     f.compare("a1a1", "f0f0", "ahead", &[], 4);
     f.compare("f0f0", "e0e0", "ahead", &["e0e0"], 1);
+    f.compare("a1a1", "e0e0", "ahead", &[], 3);
     let mut all = Vec::new();
     for _ in 0..8 {
         all.extend(f.cycle().await);
@@ -1579,4 +1588,241 @@ async fn a_release_with_a_missing_tag_does_not_block_newer_ones() {
     }
     assert_eq!(f.stage(&a).await, Some(DeliveryStage::Released), "{all:?}");
     assert_eq!(count(&all, "/commits/v1.0.0-gone"), 1, "{all:?}");
+}
+
+// ---- Released tasks against every new release (no carry-over chain) -----------------------
+
+async fn deploy_named(f: &Fx, version: &str) {
+    f.state
+        .delivery
+        .apply_deploy(axle::delivery::signal::DeploySignal {
+            project: f.project.id,
+            environment: "production".into(),
+            version: version.into(),
+            sha: None,
+            url: None,
+            tasks: vec![],
+            source: SignalSource::Cli,
+            delivery_id: None,
+        })
+        .await
+        .unwrap();
+}
+
+/// Path A: a hotfix release from an older line lands between v1 and v2. v2 does not descend
+/// from the hotfix, but it contains v1's task, so its version records it.
+#[tokio::test]
+async fn a_hotfix_release_in_between_does_not_hide_released_tasks() {
+    let f = fx().await;
+    f.sources(ReleaseSource::GithubReleases, None, DeploySource::Generic)
+        .await;
+    let a = f.merged(12, "a1a1").await;
+    f.script_list();
+    f.release_list(vec![fixtures::release(7, "v1.0.0", false, false)]);
+    f.commit("v1.0.0", "f0f0", "2026-11-28T10:59:00Z");
+    f.compare("a1a1", "f0f0", "ahead", &[], 4);
+    f.cycle().await;
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Released));
+    // A hotfix cut from an older tag: it does not contain A.
+    f.release_list(vec![
+        fixtures::release_at(9, "v0.9.1", "2026-11-28T11:30:00Z"),
+        fixtures::release(7, "v1.0.0", false, false),
+    ]);
+    f.commit("v0.9.1", "d0d0", "2026-11-28T11:29:00Z");
+    f.compare("f0f0", "d0d0", "diverged", &["d0d0"], 1);
+    f.compare("a1a1", "d0d0", "behind", &[], 0);
+    f.cycle().await;
+    assert!(f.version("v0.9.1").await.unwrap().task_ids.is_empty());
+    // v2 from main: the hotfix is its "previous" release, but v2 does not descend from it.
+    f.release_list(vec![
+        fixtures::release_at(10, "v2.0.0", "2026-11-28T12:00:00Z"),
+        fixtures::release_at(9, "v0.9.1", "2026-11-28T11:30:00Z"),
+        fixtures::release(7, "v1.0.0", false, false),
+    ]);
+    f.commit("v2.0.0", "e0e0", "2026-11-28T11:59:00Z");
+    f.compare("d0d0", "e0e0", "diverged", &["e0e0"], 1);
+    f.compare("a1a1", "e0e0", "ahead", &[], 5);
+    let paths = f.cycle().await;
+    let v2 = f.version("v2.0.0").await.unwrap();
+    assert!(v2.task_ids.contains(&a.id), "{v2:?} {paths:?}");
+    deploy_named(&f, "v2.0.0").await;
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Deployed));
+}
+
+/// Path B (Codex round 6): v1 and v2 (which descends from v1) are both settled when Axle
+/// records task B's merge. B is reconciled into v1, and v2 must record it too, so a deploy
+/// naming only v2 moves it.
+#[tokio::test]
+async fn a_late_merge_reconciled_into_an_older_release_reaches_newer_ones() {
+    let f = fx().await;
+    f.sources(ReleaseSource::GithubReleases, None, DeploySource::Generic)
+        .await;
+    let a = f.merged(12, "a1a1").await;
+    f.script_list();
+    f.release_list(vec![
+        fixtures::release_at(8, "v2.0.0", "2026-11-28T12:00:00Z"),
+        fixtures::release(7, "v1.0.0", false, false),
+    ]);
+    f.commit("v1.0.0", "f0f0", "2026-11-28T10:59:00Z");
+    f.commit("v2.0.0", "e0e0", "2026-11-28T11:59:00Z");
+    f.compare("a1a1", "f0f0", "ahead", &[], 4);
+    f.compare("f0f0", "e0e0", "ahead", &["e0e0"], 1);
+    f.compare("a1a1", "e0e0", "ahead", &[], 5);
+    f.cycle().await;
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Released));
+    assert!(f.version("v2.0.0").await.unwrap().task_ids.contains(&a.id));
+    // B merged before both releases, but Axle records its merge only now.
+    let b = merged_task(&f.state, &f.owner, &f.project, &f.repo, 13).await;
+    f.merged.lock().unwrap().push((13, "b2b2".into()));
+    f.script_list();
+    f.compare("b2b2", "f0f0", "ahead", &[], 3);
+    f.compare("b2b2", "e0e0", "ahead", &[], 4);
+    let mut all = Vec::new();
+    for _ in 0..4 {
+        all.extend(f.cycle().await);
+    }
+    assert_eq!(f.stage(&b).await, Some(DeliveryStage::Released), "{all:?}");
+    let v2 = f.version("v2.0.0").await.unwrap();
+    assert!(v2.task_ids.contains(&b.id), "{v2:?} {all:?}");
+    deploy_named(&f, "v2.0.0").await;
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Deployed));
+    assert_eq!(f.stage(&b).await, Some(DeliveryStage::Deployed));
+    // Settled: nothing is compared again.
+    let paths = f.cycle().await;
+    assert_eq!(count(&paths, "/compare/"), 0, "{paths:?}");
+}
+
+/// Path C: a task released by a generic report (a version without a commit) is recorded by
+/// the next GitHub release that contains it.
+#[tokio::test]
+async fn a_task_released_by_a_generic_report_joins_the_next_github_release() {
+    let f = fx().await;
+    f.sources(ReleaseSource::GithubReleases, None, DeploySource::Generic)
+        .await;
+    let a = f.merged(12, "a1a1").await;
+    f.state
+        .delivery
+        .apply_release(axle::delivery::signal::ReleaseSignal {
+            project: f.project.id,
+            version: "build-77".into(),
+            sha: None,
+            url: None,
+            tasks: vec![axle::delivery::signal::TaskRef::Id(a.id)],
+            merge_shas: vec![],
+            source: SignalSource::Cli,
+            delivery_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Released));
+    f.script_list();
+    f.release_list(vec![fixtures::release_at(
+        8,
+        "v2.0.0",
+        "2026-11-28T12:00:00Z",
+    )]);
+    f.commit("v2.0.0", "e0e0", "2026-11-28T11:59:00Z");
+    f.compare("a1a1", "e0e0", "ahead", &[], 3);
+    let paths = f.cycle().await;
+    let v2 = f.version("v2.0.0").await;
+    assert!(
+        v2.as_ref().is_some_and(|v| v.task_ids.contains(&a.id)),
+        "{v2:?} {paths:?}"
+    );
+    deploy_named(&f, "v2.0.0").await;
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Deployed));
+}
+
+/// Checking released tasks against new releases stays under the cap and is retried, never
+/// settled unfinished: with a cap of 2, v2 records A only once its own compare went out.
+#[tokio::test]
+async fn released_task_checks_are_retried_under_a_low_cap() {
+    let f = fx_key(
+        "github.com/acme/web",
+        &[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", "2")],
+        None,
+    )
+    .await;
+    f.sources(ReleaseSource::GithubReleases, None, DeploySource::Generic)
+        .await;
+    let a = f.merged(12, "a1a1").await;
+    f.script_list();
+    f.release_list(vec![fixtures::release(7, "v1.0.0", false, false)]);
+    f.commit("v1.0.0", "f0f0", "2026-11-28T10:59:00Z");
+    f.compare("a1a1", "f0f0", "ahead", &[], 4);
+    for _ in 0..8 {
+        f.cycle().await;
+        if f.stage(&a).await == Some(DeliveryStage::Released) {
+            break;
+        }
+    }
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Released));
+    f.release_list(vec![
+        fixtures::release_at(8, "v2.0.0", "2026-11-28T12:00:00Z"),
+        fixtures::release(7, "v1.0.0", false, false),
+    ]);
+    f.commit("v2.0.0", "e0e0", "2026-11-28T11:59:00Z");
+    let listed: Vec<String> = (0..250).map(|i| format!("{i:040x}")).collect();
+    let refs: Vec<&str> = listed.iter().map(String::as_str).collect();
+    f.compare("f0f0", "e0e0", "ahead", &refs, 400);
+    f.compare("a1a1", "e0e0", "ahead", &[], 9);
+    let mut all = Vec::new();
+    for _ in 0..12 {
+        let report_paths = f.cycle().await;
+        all.extend(report_paths);
+        if f.signals()
+            .await
+            .iter()
+            .any(|s| s.delivery_id.as_deref() == Some("github:release:8"))
+        {
+            break;
+        }
+    }
+    let v2 = f.version("v2.0.0").await.unwrap();
+    assert!(
+        v2.task_ids.contains(&a.id),
+        "settled only with A recorded: {v2:?} {all:?}"
+    );
+    assert_eq!(count(&all, "/compare/a1a1...e0e0"), 1, "{all:?}");
+}
+
+/// Path D: a release whose compares the cap deferred is finished even after it drops off the
+/// 20-entry release list.
+#[tokio::test]
+async fn a_deferred_release_is_finished_after_it_drops_off_the_list() {
+    let f = fx_key(
+        "github.com/acme/web",
+        &[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", "2")],
+        None,
+    )
+    .await;
+    let a = f.merged(12, "a1a1").await;
+    f.script_list();
+    f.release_list(vec![fixtures::release(7, "v1.0.0", false, false)]);
+    f.commit("v1.0.0", "f0f0", "2026-11-28T10:59:00Z");
+    f.compare("a1a1", "f0f0", "ahead", &[], 4);
+    // Cycles until the release list and v1's tag commit were read (no room for the compare).
+    let mut all = Vec::new();
+    for _ in 0..6 {
+        all.extend(f.cycle().await);
+        if count(&all, "/commits/v1.0.0") == 1 {
+            break;
+        }
+    }
+    assert_eq!(count(&all, "/commits/v1.0.0"), 1, "{all:?}");
+    assert_eq!(count(&all, "/compare/"), 0, "{all:?}");
+    // Twenty newer drafts push v1 off the list.
+    let drafts: Vec<serde_json::Value> = (100..120)
+        .map(|i| fixtures::release(i, &format!("v9.{i}.0"), true, false))
+        .collect();
+    f.release_list(drafts);
+    for _ in 0..6 {
+        all.extend(f.cycle().await);
+        if f.stage(&a).await == Some(DeliveryStage::Released) {
+            break;
+        }
+    }
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Released), "{all:?}");
+    let s = f.signals().await;
+    assert_eq!(s[0].delivery_id.as_deref(), Some("github:release:7"));
 }
