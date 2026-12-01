@@ -1123,3 +1123,34 @@ store_matrix!(subagent_hold_survives_a_busy_host, |store: Arc<
     assert_eq!(stop.blocked, 0, "the running subagent still holds the stop");
     assert_eq!(env.get(task.id).await.status, TaskStatus::Claimed);
 });
+
+store_matrix!(one_pass_respects_the_machine_limit, |store: Arc<
+    dyn Store,
+>| async move {
+    // Two idle owners on one machine with `work.max_parallel_builds = 1`: one pass starts
+    // one turn, not two.
+    let env = Env::new(store);
+    let (a, task_a) = env.holding("resume").await;
+    let b = env.session(PA).await;
+    env.subscription(&b).await;
+    let task_b = env.held(&b, false).await;
+    env.store
+        .report_turn(
+            b.session.id,
+            Some(TurnState::Idle),
+            Some(WakeChannel::ClaudeSocket),
+            env.now() - Duration::minutes(16),
+        )
+        .await
+        .unwrap();
+    env.set(
+        SettingScope::Project(a.agent.project_id.unwrap()),
+        "work.max_parallel_builds",
+        json!(1),
+    )
+    .await;
+    env.alive(&b).await;
+    let report = env.at(0, &a).await;
+    assert_eq!(report.nudged, 1);
+    assert_eq!(env.nudges(task_a.id).await + env.nudges(task_b.id).await, 1);
+});

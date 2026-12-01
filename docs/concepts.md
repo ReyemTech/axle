@@ -450,7 +450,7 @@ reopen, a plan decision and **your own post in the thread** start the count agai
 
 **Never on a working agent.** A nudge goes only to an idle session: not mid-turn, not with a
 subagent still open, and not while its machine already runs `work.max_parallel_builds` busy
-sessions. It never steers a running turn.
+(or just woken) sessions, counting the turns the same pass starts. It never steers a running turn.
 
 **What holds it.** Everything that holds a wake-up holds autonomy, and more: wake-ups
 paused, quiet hours (always: an autonomous wake is never yours, even with "your own mail"

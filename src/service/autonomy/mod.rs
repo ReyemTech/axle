@@ -114,6 +114,8 @@ pub struct AccountStatus {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionGate {
     pub session: SessionId,
+    /// Its agent's machine.
+    pub host: String,
     /// `<project>/<host>/<harness>`.
     pub who: String,
     pub billing: Billing,
@@ -299,6 +301,10 @@ impl AutonomyService {
             );
         }
         let (mut nudged, mut blocked) = (0, 0);
+        // The machines' load as the pass goes: each nudge starts a turn, so a later owner on
+        // the same machine sees it (the target verdicts are a snapshot from before the pass).
+        let mut load = self.busy_by_host(now).await?;
+        let limit = eff.max_parallel_builds();
         for task in candidates {
             // A task shared with this project is its home project's: only that project's
             // autonomy setting, limits and thresholds apply to it.
@@ -379,7 +385,9 @@ impl AutonomyService {
             match decision {
                 rules::ResumeAction::Wait => {}
                 rules::ResumeAction::Nudge(n) => {
-                    if gate.target != GateVerdict::Ok {
+                    if gate.target != GateVerdict::Ok
+                        || load.get(&gate.host).copied().unwrap_or(0) >= limit
+                    {
                         continue;
                     }
                     let (key, from) = wake.labels(&task).await?;
@@ -420,6 +428,7 @@ impl AutonomyService {
                             })),
                         })
                         .await?;
+                    *load.entry(gate.host.clone()).or_insert(0) += 1;
                     nudged += 1;
                 }
                 rules::ResumeAction::Stop => {
@@ -683,6 +692,7 @@ impl AutonomyService {
             };
             gates.push(SessionGate {
                 session: session.id,
+                host: agent.host.clone(),
                 who,
                 billing,
                 account,
@@ -693,13 +703,14 @@ impl AutonomyService {
         Ok((accounts.into_values().collect(), gates))
     }
 
-    /// Live sessions mid-turn, counted by their agent's machine: what
-    /// `work.max_parallel_builds` limits.
+    /// Live sessions mid-turn or reserved for a wake (about to start one), counted by their
+    /// agent's machine: what `work.max_parallel_builds` limits.
     pub async fn busy_by_host(&self, now: OffsetDateTime) -> StoreResult<HashMap<String, u32>> {
         let mut out = HashMap::new();
         for (agent, session) in self.store.list_sessions(None).await? {
+            let reserved = session.wake_until.is_some_and(|u| u > now);
             if session.last_heartbeat_at >= now - self.presence_stale
-                && session.turn_state == TurnState::Busy
+                && (session.turn_state == TurnState::Busy || reserved)
             {
                 *out.entry(agent.host).or_insert(0) += 1;
             }
