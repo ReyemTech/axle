@@ -134,7 +134,7 @@ pub async fn status_with(
     }
     lines.push(line("server", url.clone(), None));
     lines.push(host_line(&dir));
-    let service = service_line(env);
+    let service = service_line(env, is_local(&url));
     let stopped = service.as_ref().is_some_and(|l| l.fix.is_some());
     let token = read_token(env_token, &dir);
     let scope = crate::client::target_or_default(&dir, None).0.scope;
@@ -415,10 +415,20 @@ fn alive(pid: u32) -> bool {
     found || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-fn service_line(env: &InstallEnv<'_>) -> Option<StatusLine> {
+/// The local `axl service` (a server on 127.0.0.1), when one is installed. With a remote
+/// configured server (`local` false) it is not used, so a stopped one is no problem to fix.
+fn service_line(env: &InstallEnv<'_>, local: bool) -> Option<StatusLine> {
     // No service manager means no local service to report on.
     let service = (env.service)().ok()?;
     match service.status() {
+        Ok(ServiceState::Running) if !local => Some(line(
+            "service",
+            "running, but not used (the server is remote)",
+            None,
+        )),
+        Ok(ServiceState::Stopped) if !local => {
+            Some(line("service", "not used (the server is remote)", None))
+        }
         Ok(ServiceState::Running) => Some(line("service", "running", None)),
         Ok(ServiceState::Stopped) => Some(line(
             "service",
