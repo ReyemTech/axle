@@ -734,11 +734,15 @@ async fn event_view(
         .and_then(|p| p.get("child_title"))
         .and_then(|t| t.as_str())
         .map(str::to_string);
+    let note = match autonomy_note(labels, e).await? {
+        Some(n) => Some(n),
+        None => e.note.clone(),
+    };
     Ok(EventView {
         kind: e.kind.as_str().replace('_', " "),
         actor: labels.actor_label(e.actor).await?,
         at: Stamp::new(now, e.at),
-        note: e.note.clone(),
+        note,
         child,
         link: (e.kind == crate::domain::TaskEventKind::HandedOff)
             .then(|| e.payload.as_ref()?.get("handoff")?.as_str())
@@ -746,6 +750,42 @@ async fn event_view(
             .filter(|id| id.parse::<crate::domain::HandoffId>().is_ok())
             .map(|id| (format!("/ui/handoffs/{id}"), "View handoff")),
     })
+}
+
+/// Why autonomy did what an event records, in words: a `routed` event autonomy made ("Routed
+/// to `p/host/h` by autonomy (oldest open task)") and the block after K nudges ("Axle
+/// blocked this task: no progress after 3 nudges"). `autonomy_nudged` events carry their own
+/// note. `None` for every other event.
+async fn autonomy_note(labels: &mut Labels<'_>, e: &TaskEvent) -> StoreResult<Option<String>> {
+    let Some(p) = e.payload.as_ref() else {
+        return Ok(None);
+    };
+    match e.kind {
+        TaskEventKind::Routed => {
+            let why = match p.get("autonomy").and_then(|a| a.as_str()) {
+                Some("pickup") => "oldest open task",
+                Some("chain") => "next after a finished task",
+                _ => return Ok(None),
+            };
+            let to = match p
+                .get("agent_id")
+                .and_then(|a| a.as_str())
+                .and_then(|a| a.parse::<crate::domain::AgentId>().ok())
+            {
+                Some(a) => format!(" to {}", labels.agent_label(a).await?),
+                None => String::new(),
+            };
+            Ok(Some(format!("Routed{to} by autonomy ({why})")))
+        }
+        TaskEventKind::Blocked if p.get("by").and_then(|b| b.as_str()) == Some("autonomy") => {
+            let n = p.get("nudges").and_then(|n| n.as_u64()).unwrap_or(0);
+            Ok(Some(format!(
+                "Axle blocked this task: no progress after {n} nudge{}",
+                if n == 1 { "" } else { "s" }
+            )))
+        }
+        _ => Ok(None),
+    }
 }
 
 pub async fn task_page(

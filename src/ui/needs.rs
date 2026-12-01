@@ -54,6 +54,9 @@ pub enum Need {
     MergedElsewhere,
     /// An open PR reached its project's `review.max_rounds`.
     ReviewCap,
+    /// Autonomy nudged the holder K times without progress and blocked the task on the
+    /// human (replaces its "Blocked on you" card).
+    NoProgress,
     /// A delegation or claimed task with no activity for `work.stall_minutes`.
     Stalled,
     /// A session handoff is saved and the human types `/clear` (no pane driver).
@@ -74,6 +77,7 @@ impl Need {
             Need::PrClosedUnmerged => "pr-closed",
             Need::MergedElsewhere => "merged-elsewhere",
             Need::ReviewCap => "review-cap",
+            Need::NoProgress => "no-progress",
             Need::Stalled => "stalled",
             Need::HandoffReady => "handoff-ready",
             Need::HandoffLoaded => "handoff-loaded",
@@ -91,6 +95,7 @@ impl Need {
             Need::PrClosedUnmerged => "PR closed unmerged",
             Need::MergedElsewhere => "Merged elsewhere",
             Need::ReviewCap => "Review cap reached",
+            Need::NoProgress => "No progress",
             Need::Stalled => "Stalled",
             Need::HandoffReady => "Handoff ready",
             Need::HandoffLoaded => "Handoff loaded",
@@ -139,6 +144,8 @@ pub struct NeedCard {
     pub stall: Option<StallCard>,
     /// For handoff-ready cards: the handoff Cancel acts on.
     pub handoff_id: Option<String>,
+    /// For No progress cards: the project whose autonomy the card can turn off.
+    pub autonomy_project: Option<String>,
 }
 
 /// The target of a "Stalled" card's actions.
@@ -252,6 +259,7 @@ pub(super) async fn needs_you(
             request_head: Some(head),
             request_version: Some(t.version),
             pr_url: None,
+            autonomy_project: None,
             stall: None,
             handoff_id: None,
         });
@@ -306,6 +314,7 @@ pub(super) async fn needs_you(
             request_head: None,
             request_version: None,
             pr_url: None,
+            autonomy_project: None,
             stall: None,
             handoff_id: None,
         });
@@ -348,6 +357,7 @@ pub(super) async fn needs_you(
             request_head: None,
             request_version: None,
             pr_url: None,
+            autonomy_project: None,
             stall: None,
             handoff_id: None,
         });
@@ -407,6 +417,7 @@ pub(super) async fn needs_you(
             request_head: None,
             request_version: None,
             pr_url: None,
+            autonomy_project: None,
             stall: None,
             handoff_id: None,
         });
@@ -485,6 +496,7 @@ async fn delivery_needs(
             request_head: None,
             request_version: None,
             pr_url: None,
+            autonomy_project: None,
             stall: None,
             handoff_id: None,
         });
@@ -548,6 +560,7 @@ async fn review_cap_needs(
             request_head: None,
             request_version: None,
             pr_url: Some(pr.url.clone()),
+            autonomy_project: None,
             stall: None,
             handoff_id: None,
         });
@@ -633,6 +646,7 @@ async fn stalled_needs(
             request_head: None,
             request_version: None,
             pr_url: None,
+            autonomy_project: None,
             stall: Some(StallCard {
                 kind: st.kind.as_str(),
                 id: st.id.to_string(),
@@ -706,6 +720,7 @@ async fn handoff_needs(
             pr_url: None,
             stall: None,
             handoff_id: Some(h.id.to_string()),
+            autonomy_project: None,
         });
     }
     let loaded = state
@@ -752,6 +767,7 @@ async fn handoff_needs(
             request_head: None,
             request_version: None,
             pr_url: None,
+            autonomy_project: None,
             stall: None,
             handoff_id: Some(h.id.to_string()),
         });
@@ -792,12 +808,18 @@ async fn blocked_on_you(
             None => None,
         };
         let block = t.block.as_ref().expect("filtered on its block");
-        let preview = match &block.unblock {
-            Some(u) => format!("Needs: {}", clip(u)),
-            None => clip(&block.reason),
+        let stopped = autonomy_stop(state, &t).await?;
+        let preview = match (&stopped, &block.unblock) {
+            (Some(text), _) => text.clone(),
+            (None, Some(u)) => format!("Needs: {}", clip(u)),
+            (None, None) => clip(&block.reason),
         };
         cards.push(NeedCard {
-            need: Need::BlockedOnYou,
+            need: if stopped.is_some() {
+                Need::NoProgress
+            } else {
+                Need::BlockedOnYou
+            },
             aspect: "blocked",
             title: t.title.clone(),
             href: format!("/ui/tasks/{}#blocked", t.id),
@@ -818,11 +840,46 @@ async fn blocked_on_you(
             request_head: None,
             request_version: None,
             pr_url: None,
+            autonomy_project: stopped.as_ref().map(|_| t.project_id.to_string()),
             stall: None,
             handoff_id: None,
         });
     }
     Ok(cards)
+}
+
+/// When autonomy blocked `task` (its newest `blocked` event says `by: autonomy`): "Axle
+/// nudged this task 3 times since 10:12 with no status change, declared paths or push to its
+/// PR. Autonomy stopped for this task." Axle's own words, not the agent's.
+async fn autonomy_stop(state: &AppState, task: &Task) -> StoreResult<Option<String>> {
+    let Some(e) = state
+        .store
+        .task_events_page(task.id, Some(crate::domain::TaskEventKind::Blocked), None, 1)
+        .await?
+        .into_iter()
+        .next()
+    else {
+        return Ok(None);
+    };
+    let Some(p) = e.payload.filter(|p| p.get("by").and_then(|b| b.as_str()) == Some("autonomy"))
+    else {
+        return Ok(None);
+    };
+    let nudges = p.get("nudges").and_then(|n| n.as_u64()).unwrap_or(0);
+    let since = p
+        .get("since")
+        .and_then(|s| s.as_str())
+        .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
+        .map(|t| {
+            let t = t.to_offset(state.clock.local_offset(t));
+            format!(" since {:02}:{:02}", t.hour(), t.minute())
+        })
+        .unwrap_or_default();
+    Ok(Some(format!(
+        "Axle nudged this task {nudges} time{}{since} with no status change, declared paths or \
+         push to its PR. Autonomy stopped for this task.",
+        if nudges == 1 { "" } else { "s" }
+    )))
 }
 
 #[derive(Template)]

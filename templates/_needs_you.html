@@ -103,6 +103,29 @@
         </form>
         <a class="need-open" href="{{ n.href }}">Open the task</a>
       {% endif %}
+      {% else if n.need.key() == "no-progress" %}{% if let Some(rt) = n.reply_task %}
+        <form class="stack need-reply" method="post" action="/ui/tasks/{{ rt }}/post">
+          <input type="hidden" name="csrf" value="{{ token }}">
+          <input type="hidden" name="back" value="{{ back }}">
+          <input type="hidden" name="importance" value="high">
+          <label for="unblock-{{ rt }}">Reply in the task thread</label>
+          <textarea id="unblock-{{ rt }}" name="body" rows="2" required></textarea>
+          <button type="submit">Send to the agent</button>
+          <span class="hint" data-send-hint>Ctrl+Enter to send</span>
+        </form>
+        <form method="post" action="/ui/tasks/{{ rt }}/force-release" data-confirm="Release this task so another agent can claim it?">
+          <input type="hidden" name="csrf" value="{{ token }}">
+          <button type="submit" class="secondary">Release task</button>
+        </form>
+        {% if let Some(pid) = n.autonomy_project %}
+        <form method="post" action="/ui/projects/{{ pid }}/autonomy/off" data-confirm="Turn autonomy off for this project? Turns already started finish; no new ones start.">
+          <input type="hidden" name="csrf" value="{{ token }}">
+          <input type="hidden" name="back" value="{{ back }}">
+          <button type="submit" class="secondary">Turn autonomy off</button>
+        </form>
+        {% endif %}
+        <a class="need-open" href="{{ n.href }}">Open the task</a>
+      {% endif %}
       {% else if n.need.key() == "review" %}
         <a class="button-like" href="{{ n.href }}">Review the work</a>
       {% else if n.need.key() == "review-cap" %}

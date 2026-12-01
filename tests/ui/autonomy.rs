@@ -466,8 +466,12 @@ async fn stopped(app: &App) -> (Resolved, Task) {
 #[tokio::test]
 async fn no_progress_card_replaces_blocked_card() {
     let app = app().await;
-    let cookie = app.login().await;
     let (_a, task) = stopped(&app).await;
+    // (The pass took hours: sign in afterwards.)
+    let cookie = app.login().await;
+    let t = app.state.store.get_task(task.id).await.unwrap().unwrap();
+    assert_eq!(t.status, TaskStatus::Blocked, "{:?}", t.block);
+    assert!(t.block.as_ref().is_some_and(|b| b.waiting_on == Some(WaitingOn::Human)), "{:?}", t.block);
     let board = app.get("/ui/board", Some(&cookie)).await;
     let kinds: Vec<String> = board
         .html()
@@ -509,8 +513,9 @@ async fn no_progress_card_replaces_blocked_card() {
 #[tokio::test]
 async fn history_lines_for_autonomy() {
     let app = app().await;
-    let cookie = app.login().await;
     let (_a, task) = stopped(&app).await;
+    // (The pass took hours: sign in afterwards.)
+    let cookie = app.login().await;
     let page = app.get(&format!("/ui/tasks/{}", task.id), Some(&cookie)).await;
     let text = words(&page);
     assert!(
