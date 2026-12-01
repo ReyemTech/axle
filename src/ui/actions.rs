@@ -959,6 +959,12 @@ pub async fn set_project_delivery(
     let fields: Vec<(String, String)> =
         serde_urlencoded::from_bytes(&raw).map_err(|_| UiError::Invalid("Bad form.".into()))?;
     let mut stages = Vec::new();
+    let field = |name: &str| {
+        fields
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    };
     for (k, v) in &fields {
         if k == "stage" {
             match v.parse::<DeliveryStage>() {
@@ -974,6 +980,54 @@ pub async fn set_project_delivery(
         .get_project(id)
         .await?
         .ok_or(UiError::NotFound("No such project."))?;
+    // The sources and the required environment, when the form sends them; an older form
+    // with stages only keeps them. Everything is checked before anything is written.
+    let current = state
+        .delivery
+        .settings(&project)
+        .await
+        .map_err(|e| UiError::Internal(e.to_string()))?;
+    let sources = if field("release_source").is_some()
+        || field("deploy_source").is_some()
+        || field("required_environment").is_some()
+    {
+        let release = match field("release_source") {
+            None => current.release_source,
+            Some(v) => match super::signals::parse_release(v, current.release_source) {
+                Some(r) => r,
+                None => {
+                    return Ok((StatusCode::BAD_REQUEST, "Unknown release source.").into_response());
+                }
+            },
+        };
+        let deploy = match field("deploy_source") {
+            None => current.deploy_source,
+            Some(v) => match super::signals::parse_deploy(v, current.deploy_source) {
+                Some(d) => d,
+                None => {
+                    return Ok((StatusCode::BAD_REQUEST, "Unknown deploy source.").into_response());
+                }
+            },
+        };
+        let environment = field("required_environment")
+            .map(str::trim)
+            .unwrap_or(&current.required_environment)
+            .to_string();
+        if let Err(e) = crate::delivery::signal::check_environment(&environment) {
+            return Ok((StatusCode::BAD_REQUEST, format!("Required {e}.")).into_response());
+        }
+        Some((release, deploy, environment))
+    } else {
+        None
+    };
+    if let Some((release, deploy, environment)) = &sources
+        && let Err(e) = state
+            .delivery
+            .set_sources(&project, *release, *deploy, environment)
+            .await
+    {
+        return Err(UiError::Internal(e.to_string()));
+    }
     match state.delivery.set_stages(&project, stages).await {
         Ok(_) => Ok(see_other("/ui/projects")),
         Err(DeliveryError::Store(StoreError::NotFound(_))) => {

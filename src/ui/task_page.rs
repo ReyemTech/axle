@@ -373,6 +373,10 @@ pub struct StageRow {
     pub note: Option<String>,
     /// The PR link, on the In PR row.
     pub pr: Option<PrLink>,
+    /// `stage.as_str()`, for the row's `data-stage`.
+    pub key: &'static str,
+    /// `v1.4.2` or `production v1.4.2` and the release or deploy link (generic signals).
+    pub signal: Option<super::signals::LinkChip>,
 }
 
 pub struct PrLink {
@@ -463,6 +467,8 @@ async fn delivery_panel(
                     .map(|t| format!("implied by {}", t.stage.label()))
             });
             StageRow {
+                key: stage.as_str(),
+                signal: row.and_then(super::signals::stage_detail),
                 label: stage.label(),
                 state,
                 at: row.map(|r| Stamp::new(now, r.reached_at)),

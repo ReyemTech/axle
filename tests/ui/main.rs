@@ -31,6 +31,7 @@ mod board;
 mod declutter;
 mod delegations;
 mod delivery_panel;
+mod delivery_signals;
 mod github_source;
 mod history;
 mod links;

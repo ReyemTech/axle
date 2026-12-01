@@ -75,6 +75,8 @@ pub struct ProjectRow {
     pub adopt_exists: bool,
     /// "GitHub: ok, checked 40s ago" or the failure, for a project using the GitHub source.
     pub health: Option<String>,
+    /// Sources, required environment, webhook and signal log.
+    pub signals: super::signals::SignalPanel,
 }
 
 pub struct StageBox {
@@ -103,6 +105,18 @@ pub async fn projects(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
 ) -> UiResult<Response> {
+    render_projects(&state, &session, None).await
+}
+
+/// The Projects page; `fresh` is a webhook secret just created or rotated, shown on this
+/// page only.
+pub async fn render_projects(
+    state: &AppState,
+    session: &SessionCtx,
+    fresh: Option<&super::signals::FreshSecret>,
+) -> UiResult<Response> {
+    let state = state.clone();
+    let session = session.clone();
     let now = state.clock.now();
     let all = state.store.list_projects().await?;
     let lines = line_colours(&all);
@@ -120,12 +134,13 @@ pub async fn projects(
         });
     let mut projects: Vec<ProjectRow> = Vec::with_capacity(all.len());
     for p in all {
-        let enabled = state
+        let settings = state
             .delivery
             .settings(&p)
             .await
-            .map_err(|e| UiError::Internal(e.to_string()))?
-            .stages;
+            .map_err(|e| UiError::Internal(e.to_string()))?;
+        let signals = super::signals::SignalPanel::of(&state, &p, &settings, fresh, now).await?;
+        let enabled = settings.stages;
         projects.push(ProjectRow {
             id: p.id.to_string(),
             line: lines.get(&p.id).copied().unwrap_or(0),
@@ -137,6 +152,7 @@ pub async fn projects(
             key: p.key.clone(),
             created: Stamp::new(now, p.created_at),
             health: health.line(p.id, now),
+            signals,
             stages: DeliveryStage::ALL
                 .iter()
                 .map(|s| StageBox {
