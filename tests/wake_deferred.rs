@@ -794,8 +794,16 @@ store_matrix!(
             vec![Some(t2.id), Some(t1.id)],
             "oldest first"
         );
-        assert!(s.drop_pending_wake(a.session.id, Some(t1.id)).await.unwrap());
-        assert!(!s.drop_pending_wake(a.session.id, Some(t1.id)).await.unwrap());
+        assert!(
+            s.drop_pending_wake(a.session.id, Some(t1.id))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !s.drop_pending_wake(a.session.id, Some(t1.id))
+                .await
+                .unwrap()
+        );
         assert!(
             s.pending_wakes(Some(a.session.id))
                 .await
@@ -806,33 +814,40 @@ store_matrix!(
     }
 );
 
-store_matrix!(
-    taskless_inbox_wakes_coalesce_per_session,
-    |store: Arc<dyn Store>| async move {
-        let env = Env::new(store);
-        let session = env.session_of(PA, "a").await;
-        let first = PendingWake {
-            session: session.session.id,
-            task: None,
-            trigger: WakeTrigger::HumanReply,
-            from: None,
-            at: T0,
-        };
-        let s = &*env.store;
-        assert!(s.defer_wake(&first).await.unwrap());
+store_matrix!(taskless_inbox_wakes_coalesce_per_session, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let session = env.session_of(PA, "a").await;
+    let first = PendingWake {
+        session: session.session.id,
+        task: None,
+        trigger: WakeTrigger::HumanReply,
+        from: None,
+        at: T0,
+    };
+    let s = &*env.store;
+    assert!(s.defer_wake(&first).await.unwrap());
 
-        let latest = PendingWake {
-            trigger: WakeTrigger::HumanReply,
-            at: T0 + Duration::seconds(5),
-            ..first.clone()
-        };
-        assert!(!s.defer_wake(&latest).await.unwrap());
-        assert_eq!(s.pending_wakes(Some(session.session.id)).await.unwrap(), [latest]);
-        assert!(s.drop_pending_wake(session.session.id, None).await.unwrap());
-        assert!(!s.drop_pending_wake(session.session.id, None).await.unwrap());
-        assert!(s.pending_wakes(Some(session.session.id)).await.unwrap().is_empty());
-    }
-);
+    let latest = PendingWake {
+        trigger: WakeTrigger::HumanReply,
+        at: T0 + Duration::seconds(5),
+        ..first.clone()
+    };
+    assert!(!s.defer_wake(&latest).await.unwrap());
+    assert_eq!(
+        s.pending_wakes(Some(session.session.id)).await.unwrap(),
+        [latest]
+    );
+    assert!(s.drop_pending_wake(session.session.id, None).await.unwrap());
+    assert!(!s.drop_pending_wake(session.session.id, None).await.unwrap());
+    assert!(
+        s.pending_wakes(Some(session.session.id))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+});
 
 /// The `WakeRequested` events for `session` so far, as `(task, steer_ok)`.
 fn steer_events(env: &mut Env, session: SessionId) -> Vec<(Option<TaskId>, bool)> {

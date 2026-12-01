@@ -311,11 +311,13 @@ impl PostgresStore {
         task: Option<TaskId>,
     ) -> StoreResult<bool> {
         let mut tx = self.db.write().await?;
-        let done = sqlx::query("DELETE FROM pending_wakes WHERE session_id = $1 AND task_id IS NOT DISTINCT FROM $2")
-            .bind(session.as_uuid())
-            .bind(task.map(|t| t.as_uuid()))
-            .execute(&mut *tx)
-            .await?;
+        let done = sqlx::query(
+            "DELETE FROM pending_wakes WHERE session_id = $1 AND task_id IS NOT DISTINCT FROM $2",
+        )
+        .bind(session.as_uuid())
+        .bind(task.map(|t| t.as_uuid()))
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(done.rows_affected() == 1)
     }

@@ -741,22 +741,27 @@ async fn wake_agent_defers_an_inbox_wake_until_a_busy_session_is_idle() {
         .pending_wakes(Some(recipient.session.id))
         .await
         .unwrap();
-    assert_eq!(pending.len(), 1, "the inbox reply must be durable while busy");
+    assert_eq!(
+        pending.len(),
+        1,
+        "the inbox reply must be durable while busy"
+    );
     assert_eq!(pending[0].trigger, WakeTrigger::HumanReply);
 
     env.advance(Duration::seconds(6));
     env.idle(&recipient).await;
     assert_eq!(
-        env.wake
-            .fire_pending(recipient.session.id)
-            .await
-            .unwrap(),
+        env.wake.fire_pending(recipient.session.id).await.unwrap(),
         Some(recipient.session.id)
     );
     let wakes = env.wakes();
     assert_eq!(wakes.len(), 1);
     assert_eq!((wakes[0].0, wakes[0].1), (recipient.session.id, None));
-    assert!(wakes[0].2.contains("human replied to you"), "{}", wakes[0].2);
+    assert!(
+        wakes[0].2.contains("human replied to you"),
+        "{}",
+        wakes[0].2
+    );
     assert!(
         env.store
             .pending_wakes(Some(recipient.session.id))

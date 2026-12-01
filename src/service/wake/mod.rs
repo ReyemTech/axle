@@ -622,11 +622,10 @@ impl WakeService {
         let mut over_budget: Vec<(TaskId, AgentId, String)> = Vec::new();
         for row in rows {
             if let Some(task_id) = row.task {
-                let held = self
-                    .store
-                    .get_task(task_id)
-                    .await?
-                    .filter(|t| t.owner_session_id == Some(session) && HELD.contains(&t.status));
+                let held =
+                    self.store.get_task(task_id).await?.filter(|t| {
+                        t.owner_session_id == Some(session) && HELD.contains(&t.status)
+                    });
                 let Some(task) = held else {
                     self.store.drop_pending_wake(session, Some(task_id)).await?;
                     continue;
@@ -659,7 +658,11 @@ impl WakeService {
                 due.push((row, Some(task)));
             } else {
                 let home = match self.store.get_session(session).await? {
-                    Some(s) => self.store.get_agent(s.agent_id).await?.and_then(|a| a.project_id),
+                    Some(s) => self
+                        .store
+                        .get_agent(s.agent_id)
+                        .await?
+                        .and_then(|a| a.project_id),
                     None => None,
                 };
                 if self.quiet_hours_hold(home, row.trigger).await? {
@@ -908,11 +911,7 @@ impl WakeService {
                 .then_with(|| a.id.as_uuid().cmp(&b.id.as_uuid()))
         });
         for (_, session) in sessions {
-            if self
-                .steer_agent(session.id, trigger, now)
-                .await?
-                .is_some()
-            {
+            if self.steer_agent(session.id, trigger, now).await?.is_some() {
                 return Ok(Some(session.id));
             }
         }
@@ -1595,8 +1594,7 @@ impl WakeService {
                 .find(|(_, task)| task.is_none())
                 .map(|(row, _)| row.trigger)
                 .unwrap_or(WakeTrigger::HumanReply);
-            self.request_wake(session, None, trigger, false)
-                .await;
+            self.request_wake(session, None, trigger, false).await;
             return;
         }
         let Some(&(trigger, ..)) = entries.first() else {

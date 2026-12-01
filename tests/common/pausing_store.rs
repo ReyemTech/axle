@@ -557,7 +557,11 @@ impl Store for PausingStore {
         self.inner.pending_wakes(session).await
     }
 
-    async fn drop_pending_wake(&self, session: SessionId, task: Option<TaskId>) -> StoreResult<bool> {
+    async fn drop_pending_wake(
+        &self,
+        session: SessionId,
+        task: Option<TaskId>,
+    ) -> StoreResult<bool> {
         self.before("drop_pending_wake").await;
         self.inner.drop_pending_wake(session, task).await
     }
