@@ -77,6 +77,17 @@ libc = "0.2"
 tokio = { version = "1.54.1", features = ["io-util", "process"] }
 tower = { version = "0.5.3", features = ["util"] }
 
+# Dev and test builds keep file and line tables for backtraces but no full debug info:
+# the test binaries are most of a target directory, and full DWARF is most of their size.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.dev.build-override]
+debug = false
+
 # The profile `dist` builds release binaries with.
 [profile.dist]
 inherits = "release"
