@@ -604,3 +604,31 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(unmatched_release_records_version, |store: Arc<
+    dyn Store,
+>| async move {
+    let f = Fx::new(store, "github.com/acme/web", ALL).await;
+    // A release that ships no in-flight task is still a known version: a later deploy of it
+    // is resolved (to no tasks), and a poller can tell it has seen it.
+    let res = f.delivery.apply_release(f.release("v0.9.0")).await.unwrap();
+    assert_eq!(res.outcome, SignalOutcome::Unmatched);
+    let v = f
+        .store
+        .get_version(f.project.id, "v0.9.0")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(v.task_ids.is_empty());
+    assert_eq!(v.url.as_deref(), Some("https://ci.example.com/runs/7"));
+    // A refused release records nothing.
+    f.sources(ReleaseSource::None, DeploySource::Generic).await;
+    f.delivery.apply_release(f.release("v0.9.1")).await.unwrap();
+    assert!(
+        f.store
+            .get_version(f.project.id, "v0.9.1")
+            .await
+            .unwrap()
+            .is_none()
+    );
+});

@@ -63,7 +63,7 @@ impl DeliveryService {
     /// Applies a released signal: refused when the project's release source is `none` (or
     /// it has no stages); otherwise matches `s.tasks`, the tasks merged as each of
     /// `s.merge_shas` and, when given, as `s.sha` (a prefix), records the version with the
-    /// matched tasks, and moves each task before Released to Released (stages passed over
+    /// matched tasks (none matched: recorded all the same), and moves each task before Released to Released (stages passed over
     /// implied). A delivery id the project already logged is `duplicate` and moves nothing.
     pub async fn apply_release(&self, s: ReleaseSignal) -> Result<SignalResult, DeliveryError> {
         let project = self.live_project(s.project).await?;
@@ -98,18 +98,18 @@ impl DeliveryService {
                 .await?;
             extend_unique(&mut matched, found);
         }
-        if !matched.is_empty() {
-            self.store
-                .record_version(&DeliveryVersion {
-                    project_id: project.id,
-                    version: s.version.clone(),
-                    commit_sha: s.sha.clone(),
-                    url: s.url.clone(),
-                    released_at: self.clock.now(),
-                    task_ids: matched.clone(),
-                })
-                .await?;
-        }
+        // Recorded even when it ships no task: a deploy of it then resolves (to nothing), and
+        // a source polling for new versions can tell it has seen this one.
+        self.store
+            .record_version(&DeliveryVersion {
+                project_id: project.id,
+                version: s.version.clone(),
+                commit_sha: s.sha.clone(),
+                url: s.url.clone(),
+                released_at: self.clock.now(),
+                task_ids: matched.clone(),
+            })
+            .await?;
         let detail = serde_json::json!({ "version": s.version, "url": s.url });
         let mut moved = 0;
         for &task in &matched {
