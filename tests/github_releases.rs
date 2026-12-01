@@ -1329,3 +1329,54 @@ async fn a_deployment_pending_forever_does_not_block_newer_ones() {
     assert_eq!(f.stage(&a).await, Some(DeliveryStage::Deployed), "{all:?}");
     assert!(count(&all, "/deployments/6/statuses") >= 1, "{all:?}");
 }
+
+/// Codex P2 (round 4): v1 and v2 first processed in the same cycle, v2 descending from v1.
+/// The task v1 just released must be carried into v2, so a deploy naming only v2 moves it.
+#[tokio::test]
+async fn releases_in_one_cycle_carry_what_the_earlier_one_released() {
+    let f = fx().await;
+    f.sources(ReleaseSource::GithubReleases, None, DeploySource::Generic)
+        .await;
+    let a = f.merged(12, "a1a1").await;
+    let b = f.merged(13, "b2b2").await;
+    f.script_list();
+    f.release_list(vec![
+        fixtures::release_at(8, "v2.0.0", "2026-11-28T12:00:00Z"),
+        fixtures::release(7, "v1.0.0", false, false),
+    ]);
+    f.commit("v1.0.0", "f0f0", "2026-11-28T10:59:00Z");
+    f.commit("v2.0.0", "e0e0", "2026-11-28T11:59:00Z");
+    f.compare("a1a1", "f0f0", "ahead", &[], 4);
+    f.compare("b2b2", "f0f0", "behind", &[], 0);
+    f.compare("f0f0", "e0e0", "ahead", &["b2b2", "e0e0"], 2);
+    let paths = f.cycle().await;
+    assert_eq!(
+        f.stage(&a).await,
+        Some(DeliveryStage::Released),
+        "{paths:?}"
+    );
+    assert_eq!(
+        f.stage(&b).await,
+        Some(DeliveryStage::Released),
+        "{paths:?}"
+    );
+    let v2 = f.version("v2.0.0").await.unwrap();
+    assert!(v2.task_ids.contains(&a.id), "{v2:?}");
+    assert!(v2.task_ids.contains(&b.id), "{v2:?}");
+    f.state
+        .delivery
+        .apply_deploy(axle::delivery::signal::DeploySignal {
+            project: f.project.id,
+            environment: "production".into(),
+            version: "v2.0.0".into(),
+            sha: None,
+            url: None,
+            tasks: vec![],
+            source: SignalSource::Cli,
+            delivery_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Deployed));
+    assert_eq!(f.stage(&b).await, Some(DeliveryStage::Deployed));
+}

@@ -581,6 +581,7 @@ impl Poller {
                 return false;
             }
             waiting.retain(|x| !found.contained.contains(&x.task));
+            note_released(st, d, &found.contained);
         }
         found.deferred.is_empty()
     }
@@ -821,6 +822,7 @@ impl Poller {
             return false;
         }
         waiting.retain(|x| !found.contained.contains(&x.task));
+        note_released(st, d, &found.contained);
         // What was found not contained stays known (see `forget_checked`): a task whose
         // merge is recorded later is checked against this release without them.
         if complete {
@@ -828,6 +830,20 @@ impl Poller {
             st.stages.carry.remove(&checked_key);
         }
         complete
+    }
+}
+
+/// Adds the tasks a release just moved to Released to what a later release in the same
+/// list may carry over (`StageState::released` is filled once, before the list is applied).
+fn note_released(st: &mut PollState, d: &ProjectDelivery, moved: &[TaskId]) {
+    if d.last_stage()
+        .is_some_and(|last| last >= DeliveryStage::Deployed)
+    {
+        st.stages
+            .released
+            .entry(d.project_id)
+            .or_default()
+            .extend(moved.iter().copied());
     }
 }
 
