@@ -18,7 +18,7 @@ use crate::domain::{
     TaskStatus,
 };
 use crate::service::tasks::TaskError;
-use crate::store::StageMove;
+use crate::store::{SignalInsert, StageMove};
 
 use super::{DeliveryError, DeliveryService};
 
@@ -33,6 +33,8 @@ struct LogEntry<'a> {
     environment: Option<&'a str>,
     url: Option<&'a str>,
     delivery_id: Option<&'a str>,
+    /// The row was inserted up front to claim `delivery_id`; `finish` settles its outcome.
+    reserved: bool,
 }
 
 impl DeliveryService {
@@ -68,7 +70,7 @@ impl DeliveryService {
     pub async fn apply_release(&self, s: ReleaseSignal) -> Result<SignalResult, DeliveryError> {
         let project = self.live_project(s.project).await?;
         let d = self.settings(&project).await?;
-        let log = LogEntry {
+        let mut log = LogEntry {
             id: Uuid::now_v7(),
             project: &project,
             kind: SignalKind::Released,
@@ -78,6 +80,7 @@ impl DeliveryService {
             environment: None,
             url: s.url.as_deref(),
             delivery_id: s.delivery_id.as_deref(),
+            reserved: false,
         };
         if d.release_source == ReleaseSource::None || d.stages.is_empty() {
             let message = if d.stages.is_empty() {
@@ -87,7 +90,7 @@ impl DeliveryService {
             };
             return self.finish(&log, SignalOutcome::Refused, 0, message).await;
         }
-        if let Some(done) = self.duplicate(&log, &s.version).await? {
+        if let Some(done) = self.claim(&mut log, &s.version).await? {
             return Ok(done);
         }
         let mut matched = self.resolve_refs(&project, &s.tasks).await?;
@@ -133,7 +136,7 @@ impl DeliveryService {
     pub async fn apply_deploy(&self, s: DeploySignal) -> Result<SignalResult, DeliveryError> {
         let project = self.live_project(s.project).await?;
         let d = self.settings(&project).await?;
-        let log = LogEntry {
+        let mut log = LogEntry {
             id: Uuid::now_v7(),
             project: &project,
             kind: SignalKind::Deployed,
@@ -143,6 +146,7 @@ impl DeliveryService {
             environment: Some(&s.environment),
             url: s.url.as_deref(),
             delivery_id: s.delivery_id.as_deref(),
+            reserved: false,
         };
         if d.deploy_source == DeploySource::None || d.stages.is_empty() {
             let message = if d.stages.is_empty() {
@@ -153,7 +157,7 @@ impl DeliveryService {
             return self.finish(&log, SignalOutcome::Refused, 0, message).await;
         }
         let label = format!("{} {}", s.environment, s.version);
-        if let Some(done) = self.duplicate(&log, &label).await? {
+        if let Some(done) = self.claim(&mut log, &label).await? {
             return Ok(done);
         }
         let mut matched = Vec::new();
@@ -243,20 +247,29 @@ impl DeliveryService {
         Ok(out)
     }
 
-    /// `duplicate` when the signal's delivery id was logged before: the replay is logged
-    /// (without its id, which the first row holds) and nothing moves.
-    async fn duplicate(
+    /// Claims the signal's delivery id before anything moves: its log row is inserted now
+    /// (`unmatched`, nothing matched; `finish` settles it), and the project's unique
+    /// `(project_id, delivery_id)` index lets exactly one of two concurrent reports insert
+    /// it. The other gets `duplicate`: the replay is logged (without its id, which the first
+    /// row holds) and nothing moves. A signal without a delivery id claims nothing.
+    async fn claim(
         &self,
-        log: &LogEntry<'_>,
+        log: &mut LogEntry<'_>,
         label: &str,
     ) -> Result<Option<SignalResult>, DeliveryError> {
         let Some(id) = log.delivery_id else {
             return Ok(None);
         };
-        if !self.store.signal_seen(log.project.id, id).await? {
+        let claimed = self
+            .store
+            .insert_signal(&self.signal_row(log, SignalOutcome::Unmatched, 0))
+            .await?;
+        if claimed == SignalInsert::Inserted {
+            log.reserved = true;
             return Ok(None);
         }
         let replay = LogEntry {
+            id: Uuid::now_v7(),
             delivery_id: None,
             ..*log
         };
@@ -268,7 +281,31 @@ impl DeliveryService {
         ))
     }
 
-    /// Logs the signal with its outcome and returns the result.
+    /// The log row of `log` with `outcome`.
+    fn signal_row(
+        &self,
+        log: &LogEntry<'_>,
+        outcome: SignalOutcome,
+        matched: u32,
+    ) -> DeliverySignal {
+        DeliverySignal {
+            id: log.id,
+            project_id: log.project.id,
+            kind: log.kind,
+            source: log.source,
+            version: Some(log.version.to_string()),
+            sha: log.sha.map(str::to_string),
+            environment: log.environment.map(str::to_string),
+            url: log.url.map(str::to_string),
+            delivery_id: log.delivery_id.map(str::to_string),
+            outcome,
+            matched,
+            received_at: self.clock.now(),
+        }
+    }
+
+    /// Logs the signal with its outcome (or settles the row `claim` inserted) and returns
+    /// the result.
     async fn finish(
         &self,
         log: &LogEntry<'_>,
@@ -276,22 +313,13 @@ impl DeliveryService {
         matched: u32,
         message: &str,
     ) -> Result<SignalResult, DeliveryError> {
-        self.store
-            .insert_signal(&DeliverySignal {
-                id: log.id,
-                project_id: log.project.id,
-                kind: log.kind,
-                source: log.source,
-                version: Some(log.version.to_string()),
-                sha: log.sha.map(str::to_string),
-                environment: log.environment.map(str::to_string),
-                url: log.url.map(str::to_string),
-                delivery_id: log.delivery_id.map(str::to_string),
-                outcome,
-                matched,
-                received_at: self.clock.now(),
-            })
-            .await?;
+        if log.reserved {
+            self.store.settle_signal(log.id, outcome, matched).await?;
+        } else {
+            self.store
+                .insert_signal(&self.signal_row(log, outcome, matched))
+                .await?;
+        }
         Ok(SignalResult {
             outcome,
             matched,

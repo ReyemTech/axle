@@ -1196,6 +1196,16 @@ impl Store for PausingStore {
         self.inner.recent_signals(project, limit).await
     }
 
+    async fn settle_signal(
+        &self,
+        id: uuid::Uuid,
+        outcome: SignalOutcome,
+        matched: u32,
+    ) -> StoreResult<()> {
+        self.before("settle_signal").await;
+        self.inner.settle_signal(id, outcome, matched).await
+    }
+
     async fn signal_seen(&self, project: ProjectId, delivery_id: &str) -> StoreResult<bool> {
         self.before("signal_seen").await;
         self.inner.signal_seen(project, delivery_id).await

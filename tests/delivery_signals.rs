@@ -632,3 +632,61 @@ store_matrix!(unmatched_release_records_version, |store: Arc<
             .is_none()
     );
 });
+
+store_matrix!(concurrent_same_delivery_id_applies_once, |store: Arc<
+    dyn Store,
+>| async move {
+    use common::pausing_store::PausingStore;
+    let paused = PausingStore::new(store);
+    let store: Arc<dyn Store> = paused.clone();
+    let f = Fx::new(store.clone(), "github.com/acme/web", ALL).await;
+    let a = f.merged(1, SHA).await;
+    let svc = Arc::new(DeliveryService::new(store.clone(), f.clock.clone()));
+    let mut d = f.deploy("staging", SHA);
+    d.delivery_id = Some("ci-run-9".into());
+    // The first report is held at its first write to the signal log; the second runs whole
+    // in that window, then the first goes on.
+    let mut hold = paused.pause_at("insert_signal");
+    let first = {
+        let (svc, d) = (svc.clone(), d.clone());
+        tokio::spawn(async move { svc.apply_deploy(d).await.unwrap() })
+    };
+    hold.reached().await;
+    let second = svc.apply_deploy(d).await.unwrap();
+    hold.resume();
+    let first = first.await.unwrap();
+    let mut outcomes = vec![first.outcome, second.outcome];
+    outcomes.sort_by_key(|o| o.as_str());
+    assert_eq!(outcomes, [SignalOutcome::Applied, SignalOutcome::Duplicate]);
+    let duplicate = if first.outcome == SignalOutcome::Duplicate {
+        &first
+    } else {
+        &second
+    };
+    assert_eq!(duplicate.matched, 0);
+    // Exactly one report's side effects happened.
+    let notes = f
+        .store
+        .task_events(a.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == TaskEventKind::EnvironmentDeployed)
+        .count();
+    assert_eq!(notes, 1);
+    // The log holds the applied row (with its id) and the replay.
+    let log = f.store.recent_signals(f.project.id, 5).await.unwrap();
+    let applied: Vec<_> = log
+        .iter()
+        .filter(|s| s.delivery_id.as_deref() == Some("ci-run-9"))
+        .collect();
+    assert_eq!(applied.len(), 1);
+    assert_eq!(applied[0].outcome, SignalOutcome::Applied);
+    assert_eq!(applied[0].matched, 1);
+    assert_eq!(
+        log.iter()
+            .filter(|s| s.outcome == SignalOutcome::Duplicate)
+            .count(),
+        1
+    );
+});

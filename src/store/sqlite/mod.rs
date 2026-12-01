@@ -367,6 +367,15 @@ impl Store for SqliteStore {
         SqliteStore::recent_signals(self, project, limit).await
     }
 
+    async fn settle_signal(
+        &self,
+        id: uuid::Uuid,
+        outcome: crate::domain::SignalOutcome,
+        matched: u32,
+    ) -> StoreResult<()> {
+        SqliteStore::settle_signal(self, id, outcome, matched).await
+    }
+
     async fn signal_seen(&self, project: ProjectId, delivery_id: &str) -> StoreResult<bool> {
         SqliteStore::signal_seen(self, project, delivery_id).await
     }

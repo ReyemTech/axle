@@ -333,3 +333,22 @@ impl SqliteStore {
         .transpose()
     }
 }
+
+impl SqliteStore {
+    pub(super) async fn settle_signal(
+        &self,
+        id: uuid::Uuid,
+        outcome: crate::domain::SignalOutcome,
+        matched: u32,
+    ) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
+        sqlx::query("UPDATE delivery_signals SET outcome = ?2, matched = ?3 WHERE id = ?1")
+            .bind(id.to_string())
+            .bind(outcome.as_str())
+            .bind(i64::from(matched))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}

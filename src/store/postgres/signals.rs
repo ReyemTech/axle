@@ -327,3 +327,22 @@ impl PostgresStore {
         .transpose()
     }
 }
+
+impl PostgresStore {
+    pub(super) async fn settle_signal(
+        &self,
+        id: Uuid,
+        outcome: crate::domain::SignalOutcome,
+        matched: u32,
+    ) -> StoreResult<()> {
+        let mut tx = begin(&self.db).await?;
+        sqlx::query("UPDATE delivery_signals SET outcome = $2, matched = $3 WHERE id = $1")
+            .bind(id)
+            .bind(outcome.as_str())
+            .bind(i32::try_from(matched).unwrap_or(i32::MAX))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}

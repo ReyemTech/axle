@@ -9,7 +9,7 @@ use axum::response::{IntoResponse, Response};
 
 use super::{ApiError, AppState};
 use crate::delivery::signal::{ReportBody, ReportKind, SignalResult};
-use crate::domain::{ProjectId, SignalSource};
+use crate::domain::{ProjectId, SignalOutcome, SignalSource};
 use crate::service::delivery::DeliveryError;
 
 /// The header naming a delivery, so a retried CI job is applied once.
@@ -26,6 +26,10 @@ fn delivery_id(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
     }
 }
 
+fn conflict() -> ApiError {
+    ApiError::new(StatusCode::CONFLICT, "this delivery was already applied")
+}
+
 fn bad(message: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, message)
 }
@@ -35,13 +39,16 @@ pub(super) fn parse_body(bytes: &[u8]) -> Result<ReportBody, ApiError> {
     serde_json::from_slice(bytes).map_err(|e| bad(format!("invalid report: {e}")))
 }
 
-/// Validates `body` for `project` and applies it; a `202` with the result.
+/// Validates `body` for `project` and applies it; a `202` with the result. With
+/// `duplicate_is_conflict` (the webhook), a delivery id another report claimed first is a
+/// `409` instead.
 pub(super) async fn apply(
     state: &AppState,
     body: ReportBody,
     project: ProjectId,
     source: SignalSource,
     delivery_id: Option<String>,
+    duplicate_is_conflict: bool,
 ) -> Result<Response, ApiError> {
     let result = match body.kind {
         ReportKind::Released => {
@@ -61,6 +68,9 @@ pub(super) async fn apply(
         DeliveryError::BadField(m) => bad(m),
         e => ApiError::internal(e),
     })?;
+    if duplicate_is_conflict && result.outcome == SignalOutcome::Duplicate {
+        return Err(conflict());
+    }
     Ok((StatusCode::ACCEPTED, Json(result)).into_response())
 }
 
@@ -84,7 +94,15 @@ pub async fn report(
         .await
         .map_err(ApiError::internal)?
         .ok_or_else(|| bad(format!("unknown project {}", cap(key.trim(), 200))))?;
-    apply(&state, body, project.id, SignalSource::Cli, delivery_id).await
+    apply(
+        &state,
+        body,
+        project.id,
+        SignalSource::Cli,
+        delivery_id,
+        false,
+    )
+    .await
 }
 
 fn cap(s: &str, max: usize) -> String {
@@ -166,14 +184,20 @@ async fn webhook_inner(
             .signal_seen(project, id)
             .await
             .map_err(|e| ApiError::internal(e).into_response())?;
+        // The common replay is answered here without logging it; a concurrent one is caught
+        // by the service's claim of the id and answered the same way.
         if seen {
-            return Err(
-                ApiError::new(StatusCode::CONFLICT, "this delivery was already applied")
-                    .into_response(),
-            );
+            return Err(conflict().into_response());
         }
     }
-    apply(state, body, project, SignalSource::Webhook, delivery_id)
-        .await
-        .map_err(IntoResponse::into_response)
+    apply(
+        state,
+        body,
+        project,
+        SignalSource::Webhook,
+        delivery_id,
+        true,
+    )
+    .await
+    .map_err(IntoResponse::into_response)
 }

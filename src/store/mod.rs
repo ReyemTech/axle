@@ -335,6 +335,14 @@ pub trait Store: Send + Sync {
         project: ProjectId,
         limit: u32,
     ) -> StoreResult<Vec<DeliverySignal>>;
+    /// Sets the outcome and matched count of logged signal `id`: a report that claimed its
+    /// delivery id by logging it first settles the row once applied. Nothing else changes.
+    async fn settle_signal(
+        &self,
+        id: uuid::Uuid,
+        outcome: crate::domain::SignalOutcome,
+        matched: u32,
+    ) -> StoreResult<()>;
     /// Whether the project already logged a signal with `delivery_id`.
     async fn signal_seen(&self, project: ProjectId, delivery_id: &str) -> StoreResult<bool>;
     /// Inserts the project's webhook, or replaces its id, sealed secret, fingerprint and
