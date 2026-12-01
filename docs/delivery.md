@@ -13,6 +13,7 @@ behaves exactly as before.
 - [Moving a task along](#moving-a-task-along)
 - [Parents](#parents)
 - [Turning stages off](#turning-stages-off)
+- [Released and Deployed: generic signals](#released-and-deployed-generic-signals)
 - [GitHub](#github)
 - [History](#history)
 
@@ -28,7 +29,7 @@ only you can, from the web UI.
 
 ## Turn stages on
 
-On the [Projects page](web-ui.md#projects), open **Delivery stages** on the project's row,
+On the [Projects page](web-ui.md#projects), open **Delivery** on the project's row,
 tick the stages you want and press **Save stages**. Turning a stage on applies to tasks
 completed from then on; done tasks are not reopened.
 
@@ -143,6 +144,146 @@ PR links and the delivery log move with the tasks. The local project's deliverin
 then recomputed against the git project's stages, exactly as when you change them: a task at
 or past its last stage goes to `done`.
 
+## Released and Deployed: generic signals
+
+Anything that knows a version was released or deployed can say so: a CI job, a Pulumi run, an
+ArgoCD hook, or you at a terminal. It works for every project key, on GitHub or not.
+
+### Sources
+
+In the project's **Delivery** panel on the Projects page:
+
+- **Release source**: **Generic only** (signals from `axl report` and the webhook) or
+  **None** (released signals are refused and logged as `refused`).
+- **Deploy source**: likewise, for deployed signals.
+- **Required environment** (default `production`): only a deploy to this environment moves a
+  task to **Deployed**. The match ignores letter case and is exact otherwise, so `prod` is not
+  `production`: such a deploy is noted on the task (`deployed staging` on its card,
+  `environment_deployed` in its history) and moves nothing.
+
+A project on `github.com` keeps its GitHub source selected (the GitHub releases and
+deployments source comes in a later release); generic signals are accepted with it too, and
+the first signal wins. A signal is refused while the project has no stages turned on.
+
+### How a signal finds its tasks
+
+Without GitHub, Axle computes no containment: a signal names what it ships exactly.
+
+| Signal | Matches |
+|---|---|
+| `released <version>` | each `--task` (a task id or `axl-` short id of the project), and with `--sha` every in-flight task whose PR's merge commit starts with that SHA |
+| `deployed <env> <version>` | the tasks a release of that version recorded; else, when the version is 7 to 40 hex digits, every in-flight task whose merge commit starts with it |
+
+A short SHA that prefixes several merge commits moves all of their tasks (you named it). A
+version never released, or a SHA no task merged as, is logged as `unmatched` and moves
+nothing. Moving to Released marks Merged as implied when the task had not reached it; a
+deploy marks Released implied likewise. A task at the project's last enabled stage becomes
+`done`.
+
+Field rules: version at most 128 characters of `A-Z a-z 0-9 . _ + / -`; environment at most
+64 of `A-Z a-z 0-9 . _ -`; SHA 7 to 40 hex digits; URLs `https` only, at most 2 KB. A field
+that breaks its rule refuses the whole signal with a message naming the field.
+
+### `axl report`
+
+```sh
+axl report released v1.4.2 --task axl-4deae8e3 --url https://ci.example.com/runs/812
+axl report released v1.4.3 --sha 3f2a9c1
+axl report deployed production v1.4.2 --url https://ci.example.com/deploys/77
+axl report deployed staging 3f2a9c1 --soft
+```
+
+It prints what happened, for example `released v1.4.2: 3 tasks moved to Released`,
+`deployed production v1.4.2: 2 tasks moved to Deployed` or
+`released v1.4.2: 0 tasks moved (unmatched)`. With `AXL_DELIVERY_URL` and
+`AXL_DELIVERY_SECRET` set it sends the project's [signed webhook](#signed-webhook) (each
+report its own `X-Axl-Delivery` id); otherwise it uses the machine's agent token and the
+project from `--project`, `AXL_PROJECT`, `.axl` or the git `origin`. `--soft` makes it
+fail-open for scripts: any error is one stderr line and exit 0. See [the CLI](cli.md#axl-report).
+
+### Signed webhook
+
+The webhook needs `AXL_SECRET_KEY` on the server ([configuration](configuration.md)). In the
+project's **Delivery** panel press **Create signing secret**: the URL and the secret
+(`axd_…`) are shown once; afterwards only the secret's fingerprint, with **Rotate** (new
+secret, same URL) and **Delete**. Store them as `AXL_DELIVERY_URL` and `AXL_DELIVERY_SECRET`
+in your CI's secrets.
+
+`POST <url>` with a JSON body
+`{ "kind": "released" | "deployed", "version", "sha"?, "environment"?, "url"?, "tasks"? }`,
+`X-Axl-Timestamp` (Unix seconds), `X-Axl-Signature: sha256=<hex HMAC-SHA256 of
+"<timestamp>.<body>">` and optionally `X-Axl-Delivery` (an id: the same id twice is a replay,
+answered `409`). Status codes are in the [HTTP API](http-api.md#post-hooksdeliveryhook_id).
+
+Signing in shell, when `axl` is not installed:
+
+```sh
+ts=$(date +%s)
+body='{"kind":"released","version":"v1.4.2","tasks":["axl-4deae8e3"]}'
+sig=$(printf '%s.%s' "$ts" "$body" | openssl dgst -sha256 -hmac "$AXL_DELIVERY_SECRET" -r | cut -d' ' -f1)
+curl -fsS -X POST "$AXL_DELIVERY_URL" \
+  -H 'Content-Type: application/json' \
+  -H "X-Axl-Timestamp: $ts" \
+  -H "X-Axl-Signature: sha256=$sig" \
+  -H "X-Axl-Delivery: ${CI_JOB_ID:-$ts}" \
+  --data-binary "$body"
+```
+
+The signature covers the exact bytes sent; send the body with `--data-binary` so nothing
+rewrites it.
+
+### Examples
+
+**Pulumi.** After `pulumi up` succeeds in CI:
+
+```sh
+pulumi up --yes --stack production
+axl report deployed production "$(git rev-parse HEAD)" --url "$CI_JOB_URL" --soft
+```
+
+A deploy named by the commit SHA moves the tasks merged as it (squash merges: the merge
+commit is the commit on `main`).
+
+**ArgoCD.** A PostSync hook job in the application's manifests:
+
+```yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: axle-report-
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: HookSucceeded
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: report
+          image: ghcr.io/reyemtech/axle:latest
+          args: ["report", "deployed", "production", "v1.4.2", "--soft"]
+          env:
+            - name: AXL_DELIVERY_URL
+              valueFrom: { secretKeyRef: { name: axle-delivery, key: url } }
+            - name: AXL_DELIVERY_SECRET
+              valueFrom: { secretKeyRef: { name: axle-delivery, key: secret } }
+```
+
+Template the version from your image tag.
+
+**Vercel.** Vercel's deploy webhooks are signed with Vercel's own secret, so relay them: a
+small function receives the `deployment.succeeded` event, checks Vercel's signature, and
+sends Axle's webhook with the [shell recipe](#signed-webhook) (or `axl report`), passing the
+deployment's git SHA as the version and `production` or `preview` as the environment.
+
+### Signal log
+
+The project's **Delivery** panel lists the last 10 signals: kind, version, environment,
+source (`cli`, `webhook`, `human`, `github`), outcome (`applied`, `unmatched`, `duplicate`,
+`refused`), how many tasks it moved and when. A mistyped environment or version shows there.
+Agents cannot move stages through MCP; `axl report` with an agent token can, which is the
+same trust as any agent on the server.
+
 ## GitHub
 
 With `AXL_GITHUB_TOKEN` set ([configuration](configuration.md)), `axl serve` polls GitHub
@@ -150,8 +291,9 @@ for the tasks in flight: tasks with a linked GitHub PR, in a project with stages
 furthest stage is before the project's last one, in any status but `done` and `cancelled`
 (so CI shows while the task is still in review). It moves a task to **Merged** when its PR
 merges, tracks CI, reviews and mergeability, and posts review feedback into the task's
-thread. Releases and deployments come in a later release. `task_complete`, the board and the
-hooks never wait on GitHub.
+thread. Releases and deployments from GitHub come in a later release; until then, report
+them with [generic signals](#released-and-deployed-generic-signals). `task_complete`, the
+board and the hooks never wait on GitHub.
 
 ### The token
 
@@ -396,4 +538,9 @@ History is append-only. `ci_changed` is recorded when the CI word of the PR's he
 `none`. The live `TaskChanged` event also uses `ci_changed` when GitHub reports another PR
 change (title, state, mergeability, reviews), so the board and task page refresh.
 
-Releases and deployments, from GitHub or from your own scripts, come in later releases.
+A [generic signal](#released-and-deployed-generic-signals) to another environment than the
+required one adds `environment_deployed` (payload `environment`, `version`, `url`) to each
+task it names; it never moves a stage. A Released or Deployed stage reached by a signal keeps
+the signal's `version`, `environment` and `url` on its timeline row.
+
+Releases and deployments read from GitHub come in a later release.

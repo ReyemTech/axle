@@ -200,6 +200,13 @@ task completed with a linked pull request then becomes `delivering` instead of `
 reaches `done` at the last enabled stage. A parent follows the **minimum** stage of its
 delivering children and is done only when all of them are.
 
+The chain: **In PR** when a PR is linked, **Merged** when it merges into the default branch
+(read from GitHub), **Released** and **Deployed** when a
+[signal](delivery.md#released-and-deployed-generic-signals) names the task, its merge commit
+or a released version (`axl report` or the project's signed webhook, for any project key).
+Only a deploy to the project's required environment moves a task to Deployed; others are
+noted on it.
+
 **Eligibility** narrows who may claim a task: an optional harness (for example only
 `codex`), an optional host, and always the project. A caller is eligible when its home
 project is the task's project or one of the task's participating projects.

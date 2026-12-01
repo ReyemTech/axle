@@ -17,6 +17,7 @@ set up a machine. This page covers the setup commands and the server and token c
 | [`axl project`](#axl-project) | Pin this folder to a project, or show which one it uses |
 | [`axl server`](#axl-server) | List, add and switch between the servers this machine talks to |
 | [`axl scope`](#axl-scope) | List and choose the scopes a server grants this machine's token |
+| [`axl report`](#axl-report) | Tell Axle a version was released or deployed |
 | [`axl move`](#moving-to-another-server) | Move all Axle data to another server |
 | [`axl serve`](#server-and-tokens) | Run the server in the foreground |
 | [`axl token`](#server-and-tokens) | Create, list and revoke tokens by hand |
@@ -454,6 +455,32 @@ remembered for later installs).
 | `start`, `stop`, `restart` | Control it. |
 | `status` | Show whether it is running. |
 | `logs` | Print the end of `~/.axl/logs/axl.log`. |
+
+## `axl report`
+
+```sh
+axl report released <version> [--sha <commit>] [--url <page>] [--task <id>]... [--project <key>] [--soft]
+axl report deployed <environment> <version-or-sha> [--url <page>] [--project <key>] [--soft]
+```
+
+Tells Axle that a version was released or deployed, so the tasks it ships move to
+**Released** or **Deployed** ([generic signals](delivery.md#released-and-deployed-generic-signals)).
+`--task` takes a task id or an `axl-` short id and repeats; `--sha` names a merge commit (7
+to 40 hex digits). A deploy names a released version, or a merge commit SHA.
+
+| Environment | Path |
+|---|---|
+| `AXL_DELIVERY_URL` and `AXL_DELIVERY_SECRET` set | The project's signed webhook (the URL names the project; `--project` is not sent). Each report sends a fresh `X-Axl-Delivery` id. |
+| neither set | `POST /v1/delivery/report` with this machine's agent token (`AXL_TOKEN` or `~/.axl/token`) and the project from `--project`, `AXL_PROJECT`, `.axl` or the git `origin`. |
+| only one set | An error naming the missing variable. |
+
+It prints the server's line, for example `released v1.4.2: 3 tasks moved to Released`,
+`deployed production v1.4.2: 2 tasks moved to Deployed`, `deployed staging v1.4.2: 2 tasks
+noted` or `released v1.4.2: 0 tasks moved (unmatched)`, and exits 0. A refused field, an
+unknown project or an unreachable server is a message on stderr and exit 1; each request
+gives up after 10 seconds. With `--soft` any error is one stderr line,
+`axl: report failed (ignored with --soft): <reason>`, and exit 0, so a deploy script never
+fails because Axle is down.
 
 ## Moving to another server
 

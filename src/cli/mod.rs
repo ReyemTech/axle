@@ -7,6 +7,7 @@ pub mod host;
 pub mod install;
 pub mod login;
 pub mod move_cmd;
+pub mod report;
 pub mod server;
 pub mod service;
 pub mod status;

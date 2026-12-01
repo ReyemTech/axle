@@ -19,6 +19,8 @@ use tokio::sync::oneshot;
 pub struct PausingStore {
     inner: Arc<dyn Store>,
     armed: Mutex<Option<Armed>>,
+    /// A method whose next call fails (see `fail_once`); only methods that check it.
+    failing: Mutex<Option<&'static str>>,
 }
 
 struct Armed {
@@ -52,7 +54,23 @@ impl PausingStore {
         Arc::new(Self {
             inner,
             armed: Mutex::new(None),
+            failing: Mutex::new(None),
         })
+    }
+
+    /// Makes the next call to `method` fail with a store error, before it reaches the inner
+    /// store. Only `record_version` checks it.
+    pub fn fail_once(&self, method: &'static str) {
+        *self.failing.lock().unwrap() = Some(method);
+    }
+
+    fn maybe_fail(&self, method: &'static str) -> StoreResult<()> {
+        let mut failing = self.failing.lock().unwrap();
+        if *failing == Some(method) {
+            *failing = None;
+            return Err(StoreError::Corrupt(format!("injected failure in {method}")));
+        }
+        Ok(())
     }
 
     /// Holds the next call to `method` until the returned handle resumes it.
@@ -1144,5 +1162,128 @@ impl Store for PausingStore {
     async fn insert_signal(&self, s: &DeliverySignal) -> StoreResult<SignalInsert> {
         self.before("insert_signal").await;
         self.inner.insert_signal(s).await
+    }
+
+    async fn record_version(&self, v: &DeliveryVersion) -> StoreResult<bool> {
+        self.before("record_version").await;
+        self.maybe_fail("record_version")?;
+        self.inner.record_version(v).await
+    }
+
+    async fn get_version(
+        &self,
+        project: ProjectId,
+        version: &str,
+    ) -> StoreResult<Option<DeliveryVersion>> {
+        self.before("get_version").await;
+        self.inner.get_version(project, version).await
+    }
+
+    async fn latest_versions(
+        &self,
+        project: ProjectId,
+        limit: u32,
+    ) -> StoreResult<Vec<DeliveryVersion>> {
+        self.before("latest_versions").await;
+        self.inner.latest_versions(project, limit).await
+    }
+
+    async fn tasks_by_merge_sha(
+        &self,
+        project: ProjectId,
+        sha_prefix: &str,
+    ) -> StoreResult<Vec<TaskId>> {
+        self.before("tasks_by_merge_sha").await;
+        self.inner.tasks_by_merge_sha(project, sha_prefix).await
+    }
+
+    async fn task_by_short_id(
+        &self,
+        project: ProjectId,
+        short: &str,
+    ) -> StoreResult<Option<TaskId>> {
+        self.before("task_by_short_id").await;
+        self.inner.task_by_short_id(project, short).await
+    }
+
+    async fn recent_signals(
+        &self,
+        project: ProjectId,
+        limit: u32,
+    ) -> StoreResult<Vec<DeliverySignal>> {
+        self.before("recent_signals").await;
+        self.inner.recent_signals(project, limit).await
+    }
+
+    async fn claim_signal(
+        &self,
+        s: &DeliverySignal,
+        token: uuid::Uuid,
+        lease_until: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<SignalClaim> {
+        self.before("claim_signal").await;
+        self.inner.claim_signal(s, token, lease_until, now).await
+    }
+
+    async fn tasks_moved_by(&self, signal: uuid::Uuid) -> StoreResult<Vec<TaskId>> {
+        self.before("tasks_moved_by").await;
+        self.inner.tasks_moved_by(signal).await
+    }
+
+    async fn append_signal_note(
+        &self,
+        event: &TaskEvent,
+        signal: uuid::Uuid,
+        token: uuid::Uuid,
+    ) -> StoreResult<bool> {
+        self.before("append_signal_note").await;
+        self.inner.append_signal_note(event, signal, token).await
+    }
+
+    async fn abandon_signal(
+        &self,
+        id: uuid::Uuid,
+        token: uuid::Uuid,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        self.before("abandon_signal").await;
+        self.inner.abandon_signal(id, token, now).await
+    }
+
+    async fn settle_signal(
+        &self,
+        id: uuid::Uuid,
+        token: uuid::Uuid,
+        outcome: SignalOutcome,
+        matched: u32,
+    ) -> StoreResult<bool> {
+        self.before("settle_signal").await;
+        self.inner.settle_signal(id, token, outcome, matched).await
+    }
+
+    async fn signal_seen(&self, project: ProjectId, delivery_id: &str) -> StoreResult<bool> {
+        self.before("signal_seen").await;
+        self.inner.signal_seen(project, delivery_id).await
+    }
+
+    async fn put_hook(&self, h: &DeliveryHook) -> StoreResult<()> {
+        self.before("put_hook").await;
+        self.inner.put_hook(h).await
+    }
+
+    async fn delete_hook(&self, project: ProjectId) -> StoreResult<bool> {
+        self.before("delete_hook").await;
+        self.inner.delete_hook(project).await
+    }
+
+    async fn hook_by_id(&self, hook_id: &str) -> StoreResult<Option<DeliveryHook>> {
+        self.before("hook_by_id").await;
+        self.inner.hook_by_id(hook_id).await
+    }
+
+    async fn hook_for_project(&self, project: ProjectId) -> StoreResult<Option<DeliveryHook>> {
+        self.before("hook_for_project").await;
+        self.inner.hook_for_project(project).await
     }
 }

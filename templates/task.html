@@ -173,11 +173,12 @@
     {% else %}
     <ol class="stage-rows">
     {% for r in delivery.rows %}
-      <li class="stage-row" data-state="{{ r.state }}">
+      <li class="stage-row" data-state="{{ r.state }}" data-stage="{{ r.key }}">
         <span class="stage-label">{{ r.label }}</span>
         <span class="stage-state">{{ r.state }}</span>
         {% if let Some(at) = r.at %}<time class="muted" datetime="{{ at.iso }}" title="{{ at.text }}">{{ at.ago }}</time>{% endif %}
         {% if let Some(n) = r.note %}<span class="stage-note muted">{{ n }}</span>{% endif %}
+        {% if let Some(sg) = r.signal %}{% if let Some(h) = sg.href %}<a class="signal-link" href="{{ h }}" rel="noopener noreferrer" target="_blank">{{ sg.text }}</a>{% else %}<span class="signal-text">{{ sg.text }}</span>{% endif %}{% endif %}
         {% if let Some(pr) = r.pr %}<a class="pr-chip" href="{{ pr.url }}" rel="noopener noreferrer" target="_blank">{{ pr.text }}</a>{% if let Some(c) = delivery.checks_url %} <a href="{{ c }}" rel="noopener noreferrer" target="_blank">checks</a>{% endif %}{% endif %}
         {% if r.label == "Merged" %}{% if let Some(m) = delivery.merge_url %}<a href="{{ m }}" rel="noopener noreferrer" target="_blank">merge commit</a>{% endif %}{% endif %}
       </li>

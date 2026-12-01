@@ -27,6 +27,7 @@ variables.
 | `AXL_GITHUB_POLL_SECS` | `90` | Seconds between GitHub poll cycles. At least `30`. |
 | `AXL_GITHUB_MAX_REQUESTS_PER_CYCLE` | `100` | The most GitHub requests one cycle makes, `2` to `100` (one CI read is two requests, so a lower value would never read CI; startup refuses it). The poller also stays under a tenth of GitHub's last reported remaining budget; this only lowers the ceiling. |
 | `AXL_GITHUB_API_URL` | `https://api.github.com` | The GitHub API base. Must be `https://`, except for a loopback host (a test stub). The token is sent only here. |
+| `AXL_SECRET_KEY` | unset | 32 random bytes in standard base64 (`openssl rand -base64 32`). Seals each project's [delivery webhook](delivery.md#signed-webhook) secret at rest (XChaCha20-Poly1305). Unset or blank: webhooks are off (their URLs answer `404`) and the Delivery panel says so; `axl report` with an agent token still works. Anything else stops startup naming the variable. Keep it across restarts and upgrades: secrets sealed under another key no longer open, and their webhooks answer `404` until you create a new secret. In Helm: `secretKeySecret`. |
 
 Invalid values stop the server at start with a message naming the variable, for example
 `AXL_RATE_LIMIT_BURST must be a positive whole number, got "0"`.
@@ -136,6 +137,8 @@ Changing prices does not change the cost of records already stored.
 | `AXL_OPENCODE_BIN` | first `opencode` on `PATH` | The `opencode` binary the bridge runs to wake OpenCode chats. See [OpenCode: waking an idle session](harnesses/opencode.md#waking-an-idle-session). |
 | `AXL_OPENCODE_SERVER` | unset | Passed as `opencode api --server <url>` when waking OpenCode chats. |
 | `AXL_HOST` | `host` in `~/.axl/config.toml`, else the system host name | This machine's name, the host part of every agent label. Read by the bridge and every `axl` command. See [machine names](cli.md#machine-names). |
+| `AXL_DELIVERY_URL` | unset | The full URL of a project's [delivery webhook](delivery.md#signed-webhook) (`https://…/hooks/delivery/<id>`). With `AXL_DELIVERY_SECRET`, `axl report` sends a signed webhook instead of using the agent token; set one without the other and `axl report` fails naming the missing one. |
+| `AXL_DELIVERY_SECRET` | unset | That webhook's signing secret (`axd_…`), shown once in the project's Delivery panel. Keep it in your CI's secret store. |
 
 `axl login` and `axl install` write `~/.axl/config.toml` (`server_url`, `port`, `host`) and
 `~/.axl/token`; see the [CLI reference](cli.md#files-on-the-client). `AXL_SERVER_URL`,

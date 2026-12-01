@@ -1,0 +1,370 @@
+//! Generic delivery signals in the UI: a project's release and deploy sources, its required
+//! environment, the webhook secret block and the signal log on the Projects page, and the
+//! release / deploy chips of a card. Every value a signal carried is rendered as text, and a
+//! link is made only of an `https` URL.
+
+use axum::Extension;
+use axum::extract::{Path, RawForm, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use time::OffsetDateTime;
+
+use super::SessionCtx;
+use super::views::{UiError, UiResult, ago};
+use crate::domain::{
+    DeliverySignal, DeliveryStage, DeploySource, Project, ProjectDelivery, ProjectId,
+    ReleaseSource, TaskEventKind, TaskId, TaskStageRow,
+};
+use crate::http::AppState;
+use crate::service::delivery::DeliveryError;
+use crate::service::delivery::hooks::HookStatus;
+use crate::store::{Store, StoreResult};
+
+/// How many signals the project's panel lists.
+pub const SIGNALS_SHOWN: u32 = 10;
+
+/// One `<option>` of a source select.
+pub struct SourceOption {
+    pub value: &'static str,
+    pub label: &'static str,
+    pub on: bool,
+}
+
+/// The release source options: Generic only and None, plus the stored GitHub source of a
+/// project that uses one (so saving the form keeps it).
+pub fn release_options(current: ReleaseSource) -> Vec<SourceOption> {
+    let mut out = Vec::new();
+    match current {
+        ReleaseSource::GithubReleases => out.push(("github_releases", "GitHub releases")),
+        ReleaseSource::GithubTags => out.push(("github_tags", "GitHub tags")),
+        ReleaseSource::Generic | ReleaseSource::None => {}
+    }
+    out.push(("generic", "Generic only"));
+    out.push(("none", "None"));
+    out.into_iter()
+        .map(|(value, label)| SourceOption {
+            value,
+            label,
+            on: value == current.as_str(),
+        })
+        .collect()
+}
+
+/// The deploy source options, as `release_options`.
+pub fn deploy_options(current: DeploySource) -> Vec<SourceOption> {
+    let mut out = Vec::new();
+    if current == DeploySource::GithubDeployments {
+        out.push(("github_deployments", "GitHub deployments"));
+    }
+    out.push(("generic", "Generic only"));
+    out.push(("none", "None"));
+    out.into_iter()
+        .map(|(value, label)| SourceOption {
+            value,
+            label,
+            on: value == current.as_str(),
+        })
+        .collect()
+}
+
+/// A release source the form may set for a project whose stored source is `current`.
+pub fn parse_release(v: &str, current: ReleaseSource) -> Option<ReleaseSource> {
+    release_options(current)
+        .iter()
+        .any(|o| o.value == v)
+        .then(|| v.parse().ok())
+        .flatten()
+}
+
+/// A deploy source the form may set, as `parse_release`.
+pub fn parse_deploy(v: &str, current: DeploySource) -> Option<DeploySource> {
+    deploy_options(current)
+        .iter()
+        .any(|o| o.value == v)
+        .then(|| v.parse().ok())
+        .flatten()
+}
+
+/// A secret just created or rotated, shown on the page that answers the POST and never
+/// again.
+pub struct FreshSecret {
+    pub project: ProjectId,
+    pub url: String,
+    pub secret: String,
+}
+
+/// The webhook block of a project's Delivery panel.
+pub struct WebhookView {
+    /// `false` without `AXL_SECRET_KEY`: the block is one sentence.
+    pub enabled: bool,
+    pub status: Option<HookStatusView>,
+    /// The secret, on the page that created or rotated it.
+    pub fresh: Option<(String, String)>,
+}
+
+pub struct HookStatusView {
+    /// `None` without a public address: the panel says to set `AXL_PUBLIC_URL`.
+    pub url: Option<String>,
+    pub fingerprint: String,
+    pub since: String,
+}
+
+/// One row of the project's signal log.
+pub struct SignalRow {
+    pub kind: &'static str,
+    pub version: String,
+    pub environment: Option<String>,
+    pub source: &'static str,
+    pub outcome: &'static str,
+    pub matched: u32,
+    pub age: String,
+}
+
+/// What the Projects page adds to a project's Delivery panel.
+pub struct SignalPanel {
+    pub release: Vec<SourceOption>,
+    pub deploy: Vec<SourceOption>,
+    pub environment: String,
+    pub webhook: WebhookView,
+    pub signals: Vec<SignalRow>,
+}
+
+impl SignalPanel {
+    pub async fn of(
+        state: &AppState,
+        project: &Project,
+        d: &ProjectDelivery,
+        fresh: Option<&FreshSecret>,
+        now: OffsetDateTime,
+    ) -> UiResult<Self> {
+        let status = state
+            .delivery
+            .hook_status(project)
+            .await
+            .map_err(|e| UiError::Internal(e.to_string()))?
+            .map(|h: HookStatus| HookStatusView {
+                url: h.url,
+                fingerprint: h.fingerprint,
+                since: ago(now, h.rotated_at.unwrap_or(h.created_at)),
+            });
+        let signals = state
+            .store
+            .recent_signals(project.id, SIGNALS_SHOWN)
+            .await?
+            .into_iter()
+            .map(|s| signal_row(&s, now))
+            .collect();
+        Ok(Self {
+            release: release_options(d.release_source),
+            deploy: deploy_options(d.deploy_source),
+            environment: d.required_environment.clone(),
+            webhook: WebhookView {
+                enabled: state.delivery.webhooks_enabled(),
+                status,
+                fresh: fresh
+                    .filter(|f| f.project == project.id)
+                    .map(|f| (f.url.clone(), f.secret.clone())),
+            },
+            signals,
+        })
+    }
+}
+
+fn signal_row(s: &DeliverySignal, now: OffsetDateTime) -> SignalRow {
+    SignalRow {
+        kind: s.kind.as_str(),
+        version: s.version.clone().unwrap_or_default(),
+        environment: s.environment.clone(),
+        source: s.source.as_str(),
+        outcome: s.outcome.as_str(),
+        matched: s.matched,
+        age: ago(now, s.received_at),
+    }
+}
+
+/// A chip that links when its URL is `https`.
+pub struct LinkChip {
+    pub text: String,
+    pub href: Option<String>,
+}
+
+/// `url` when it is an `https` address (stored values are checked again before linking).
+fn https(url: Option<&serde_json::Value>) -> Option<String> {
+    url.and_then(|u| u.as_str())
+        .filter(|u| u.starts_with("https://") && crate::delivery::signal::check_url(u).is_ok())
+        .map(str::to_string)
+}
+
+/// The release and deploy chips of a card, from the task's stages and history.
+#[derive(Default)]
+pub struct ShipChips {
+    /// `v1.4.2`, linking to the release.
+    pub release: Option<LinkChip>,
+    /// `deployed production 20m ago`, linking to the deploy.
+    pub deployed: Option<LinkChip>,
+    /// `deployed staging`: a deploy to another environment while production is awaited.
+    pub other: Option<String>,
+}
+
+impl ShipChips {
+    /// Reads them for a task at `stage` (nothing before Merged: no query at all).
+    pub async fn of(
+        store: &dyn Store,
+        task: TaskId,
+        stage: Option<DeliveryStage>,
+        now: OffsetDateTime,
+    ) -> StoreResult<Self> {
+        if stage < Some(DeliveryStage::Merged) {
+            return Ok(Self::default());
+        }
+        let rows = if stage >= Some(DeliveryStage::Released) {
+            store.task_stages(task).await?
+        } else {
+            Vec::new()
+        };
+        let mut chips = Self::from_rows(&rows, now);
+        if chips.deployed.is_none() {
+            let notes = store
+                .task_events_page(task, Some(TaskEventKind::EnvironmentDeployed), None, 1)
+                .await?;
+            chips.other = notes
+                .first()
+                .and_then(|e| e.payload.as_ref())
+                .and_then(|p| p.get("environment"))
+                .and_then(|e| e.as_str())
+                .map(|e| format!("deployed {e}"));
+        }
+        Ok(chips)
+    }
+
+    fn from_rows(rows: &[TaskStageRow], now: OffsetDateTime) -> Self {
+        let detail = |stage| {
+            rows.iter()
+                .find(|r| r.stage == stage && !r.implied)
+                .and_then(|r| r.detail.as_ref().map(|d| (r, d)))
+        };
+        let release = detail(DeliveryStage::Released).and_then(|(_, d)| {
+            let v = d.get("version")?.as_str()?;
+            Some(LinkChip {
+                text: v.to_string(),
+                href: https(d.get("url")),
+            })
+        });
+        let deployed = detail(DeliveryStage::Deployed).map(|(r, d)| {
+            let env = d
+                .get("environment")
+                .and_then(|e| e.as_str())
+                .unwrap_or("production");
+            LinkChip {
+                text: format!("deployed {env} {}", ago(now, r.reached_at)),
+                href: https(d.get("url")),
+            }
+        });
+        Self {
+            release,
+            deployed,
+            other: None,
+        }
+    }
+}
+
+/// What a Released or Deployed timeline row adds: `v1.4.2` or `production v1.4.2`, and the
+/// release or deploy link.
+pub fn stage_detail(row: &TaskStageRow) -> Option<LinkChip> {
+    if row.implied {
+        return None;
+    }
+    let d = row.detail.as_ref()?;
+    let version = d.get("version").and_then(|v| v.as_str())?;
+    let text = match (row.stage, d.get("environment").and_then(|e| e.as_str())) {
+        (DeliveryStage::Deployed, Some(env)) => format!("{env} {version}"),
+        _ => version.to_string(),
+    };
+    Some(LinkChip {
+        text,
+        href: https(d.get("url")),
+    })
+}
+
+fn bad(message: String) -> Response {
+    (StatusCode::BAD_REQUEST, message).into_response()
+}
+
+async fn project_of(state: &AppState, id: &str) -> UiResult<Project> {
+    let id: ProjectId = id
+        .parse()
+        .map_err(|_| UiError::NotFound("No such project."))?;
+    state
+        .store
+        .get_project(id)
+        .await?
+        .ok_or(UiError::NotFound("No such project."))
+}
+
+/// The Projects page with a just-made secret on it; never cached.
+async fn with_secret(
+    state: AppState,
+    session: SessionCtx,
+    project: &Project,
+    made: Result<(String, String), DeliveryError>,
+) -> UiResult<Response> {
+    let (url, secret) = match made {
+        Ok(m) => m,
+        Err(e @ (DeliveryError::NoSecretKey | DeliveryError::NoHook)) => {
+            return Ok(bad(e.to_string()));
+        }
+        Err(DeliveryError::NoPublicUrl(e)) => return Ok(bad(e.to_string())),
+        Err(e) => return Err(UiError::Internal(e.to_string())),
+    };
+    let fresh = FreshSecret {
+        project: project.id,
+        url,
+        secret,
+    };
+    let mut res = super::admin::render_projects(&state, &session, Some(&fresh)).await?;
+    res.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    Ok(res)
+}
+
+/// `POST /ui/projects/{id}/hook` (`csrf`): creates the project's signing secret and shows
+/// it once, with the webhook URL.
+pub async fn create_hook(
+    State(state): State<AppState>,
+    Extension(session): Extension<SessionCtx>,
+    Path(id): Path<String>,
+    RawForm(_): RawForm,
+) -> UiResult<Response> {
+    let project = project_of(&state, &id).await?;
+    let made = state.delivery.create_hook(&project).await;
+    with_secret(state, session, &project, made).await
+}
+
+/// `POST /ui/projects/{id}/hook/rotate` (`csrf`): a new secret, same URL, shown once.
+pub async fn rotate_hook(
+    State(state): State<AppState>,
+    Extension(session): Extension<SessionCtx>,
+    Path(id): Path<String>,
+    RawForm(_): RawForm,
+) -> UiResult<Response> {
+    let project = project_of(&state, &id).await?;
+    let made = state.delivery.rotate_hook(&project).await;
+    with_secret(state, session, &project, made).await
+}
+
+/// `POST /ui/projects/{id}/hook/delete` (`csrf`): removes the webhook; its URL stops
+/// answering.
+pub async fn delete_hook(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    RawForm(_): RawForm,
+) -> UiResult<Response> {
+    let project = project_of(&state, &id).await?;
+    match state.delivery.delete_hook(&project).await {
+        Ok(_) => Ok(axum::response::Redirect::to("/ui/projects").into_response()),
+        Err(e @ DeliveryError::NoSecretKey) => Ok(bad(e.to_string())),
+        Err(e) => Err(UiError::Internal(e.to_string())),
+    }
+}

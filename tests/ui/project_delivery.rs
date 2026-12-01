@@ -31,7 +31,7 @@ async fn delivery_settings_save() {
     let (app, cookie, csrf, web, path) = setup().await;
     let page = app.get("/ui/projects", Some(&cookie)).await;
     assert_eq!(
-        select_texts(&page, ".delivery-stages label"),
+        select_texts(&page, ".delivery-stages .checks label"),
         ["In PR", "Merged", "Released", "Deployed"]
     );
     assert!(page.text().contains(

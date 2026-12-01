@@ -56,6 +56,7 @@ pub fn routes() -> Router<AppState> {
         .route("/settings", get(settings_get))
         .route("/token/revoke", post(revoke_self))
         .route("/reservations/check", post(reservations_check))
+        .route("/delivery/report", post(super::delivery::report))
 }
 
 // ---------------------------------------------------------------- whoami

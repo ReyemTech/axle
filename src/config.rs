@@ -23,6 +23,10 @@ pub enum ConfigError {
          digits and . : / - [ ], got {0:?}"
     )]
     BadPublicUrl(String),
+    #[error(
+        "AXL_SECRET_KEY must be 32 bytes in standard base64 (for example: openssl rand -base64 32)"
+    )]
+    BadSecretKey,
     #[error("AXL_ADMIN_SECRET must be at least {0} characters")]
     ShortSecret(usize),
     #[error("AXL_UI_AUTH must be auto, none, secret or trusted-header, got {0:?}")]
@@ -258,6 +262,9 @@ pub struct ServerConfig {
     pub prices_file: Option<std::path::PathBuf>,
     /// The GitHub delivery source (`AXL_GITHUB_*`).
     pub github: crate::delivery::github::GithubConfig,
+    /// The key that seals delivery webhook secrets (`AXL_SECRET_KEY`); webhooks are off
+    /// without it.
+    pub secret_key: Option<crate::delivery::seal::SecretKey>,
 }
 
 /// The server cannot tell clients its own address: it is bound beyond loopback and
@@ -424,6 +431,12 @@ impl ServerConfig {
                 .filter(|v| !v.is_empty())
                 .map(std::path::PathBuf::from),
             github: crate::delivery::github::GithubConfig::from_lookup(&get)?,
+            secret_key: match get("AXL_SECRET_KEY") {
+                Some(raw) if !raw.trim().is_empty() => {
+                    Some(crate::delivery::seal::SecretKey::from_base64(&raw)?)
+                }
+                _ => None,
+            },
         })
     }
 
@@ -655,6 +668,46 @@ mod tests {
             vars.iter()
                 .find(|(name, _)| *name == k)
                 .map(|(_, v)| v.to_string())
+        }
+    }
+
+    #[test]
+    fn secret_key_config() {
+        let base = [("DATABASE_URL", "sqlite://./axl.db")];
+        assert!(
+            ServerConfig::from_lookup(lookup(&base))
+                .unwrap()
+                .secret_key
+                .is_none()
+        );
+        // A blank value counts as unset.
+        let blank = [base[0], ("AXL_SECRET_KEY", " ")];
+        assert!(
+            ServerConfig::from_lookup(lookup(&blank))
+                .unwrap()
+                .secret_key
+                .is_none()
+        );
+        let good = [
+            base[0],
+            (
+                "AXL_SECRET_KEY",
+                "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+            ),
+        ];
+        assert!(
+            ServerConfig::from_lookup(lookup(&good))
+                .unwrap()
+                .secret_key
+                .is_some()
+        );
+        for bad in [
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHg==",
+            "not base64!",
+        ] {
+            let vars = [base[0], ("AXL_SECRET_KEY", bad)];
+            let e = ServerConfig::from_lookup(lookup(&vars)).unwrap_err();
+            assert!(e.to_string().contains("AXL_SECRET_KEY"), "{e}");
         }
     }
 

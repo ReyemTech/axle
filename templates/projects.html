@@ -24,7 +24,7 @@
       <button type="submit" class="secondary">Rename</button>
     </form>
     <details class="delivery-stages">
-      <summary>Delivery stages</summary>
+      <summary>Delivery</summary>
       <form class="stack" method="post" action="/ui/projects/{{ p.id }}/delivery">
         <input type="hidden" name="csrf" value="{{ token }}">
         <fieldset class="checks">
@@ -34,8 +34,64 @@
           {% endfor %}
           <p class="hint muted">Tasks with a PR move through these after the agent completes them. Done means the last one ticked.</p>
         </fieldset>
+        <div class="delivery-sources">
+          <label for="release-{{ p.id }}">Release source</label>
+          <select id="release-{{ p.id }}" name="release_source">
+            {% for o in p.signals.release %}<option value="{{ o.value }}"{% if o.on %} selected{% endif %}>{{ o.label }}</option>{% endfor %}
+          </select>
+          <label for="deploy-{{ p.id }}">Deploy source</label>
+          <select id="deploy-{{ p.id }}" name="deploy_source">
+            {% for o in p.signals.deploy %}<option value="{{ o.value }}"{% if o.on %} selected{% endif %}>{{ o.label }}</option>{% endfor %}
+          </select>
+          <label for="env-{{ p.id }}">Required environment</label>
+          <input id="env-{{ p.id }}" name="required_environment" value="{{ p.signals.environment }}" maxlength="64" required pattern="[A-Za-z0-9._\-]+">
+          <p class="hint muted">Generic signals come from <code>axl report</code> or the signed webhook. Only a deploy to the required environment (any letter case) moves a task to Deployed; other environments are noted on the task.</p>
+        </div>
         <button type="submit" class="secondary">Save stages</button>
       </form>
+      <div class="delivery-webhook">
+        <h3 class="panel-subtitle">Webhook</h3>
+        {% if !p.signals.webhook.enabled %}
+        <p class="muted">Webhooks need AXL_SECRET_KEY on the server.</p>
+        {% else %}
+        {% if let Some((url, secret)) = p.signals.webhook.fresh %}
+        <div class="webhook-fresh" role="status">
+          <p class="webhook-url">URL <code>{{ url }}</code></p>
+          <p class="webhook-secret">Secret <code>{{ secret }}</code></p>
+          <p><strong>Copy it now; it is not shown again.</strong> Set them as <code>AXL_DELIVERY_URL</code> and <code>AXL_DELIVERY_SECRET</code> where <code>axl report</code> runs.</p>
+        </div>
+        {% endif %}
+        {% if let Some(h) = p.signals.webhook.status %}
+        {% if p.signals.webhook.fresh.is_none() %}{% if let Some(u) = h.url %}<p class="webhook-url">URL <code>{{ u }}</code></p>{% else %}<p class="webhook-url muted">Set AXL_PUBLIC_URL to show the webhook URL.</p>{% endif %}{% endif %}
+        <p class="muted">Secret fingerprint <code>{{ h.fingerprint }}</code>, set {{ h.since }}.</p>
+        <form class="inline-form" method="post" action="/ui/projects/{{ p.id }}/hook/rotate">
+          <input type="hidden" name="csrf" value="{{ token }}">
+          <button type="submit" class="secondary">Rotate</button>
+        </form>
+        <form class="inline-form" method="post" action="/ui/projects/{{ p.id }}/hook/delete">
+          <input type="hidden" name="csrf" value="{{ token }}">
+          <button type="submit" class="secondary">Delete</button>
+        </form>
+        {% else %}
+        <form class="inline-form" method="post" action="/ui/projects/{{ p.id }}/hook">
+          <input type="hidden" name="csrf" value="{{ token }}">
+          <button type="submit" class="secondary">Create signing secret</button>
+        </form>
+        {% endif %}
+        {% endif %}
+      </div>
+      <div class="signal-log-block">
+        <h3 class="panel-subtitle">Recent signals</h3>
+        {% if p.signals.signals.is_empty() %}
+        <p class="empty">No released or deployed signals yet.</p>
+        {% else %}
+        <ul class="signal-log">
+          {% for s in p.signals.signals %}
+          <li data-outcome="{{ s.outcome }}"><span class="signal-kind">{{ s.kind }}</span> <code>{{ s.version }}</code>{% if let Some(e) = s.environment %} to <code>{{ e }}</code>{% endif %} · {{ s.source }} · <span class="chip" data-chip="signal-{{ s.outcome }}">{{ s.outcome }}</span> · {{ s.matched }} tasks · {{ s.age }}</li>
+          {% endfor %}
+        </ul>
+        {% endif %}
+      </div>
       {% if let Some(h) = p.health %}<p class="source-health muted" data-source="github">{{ h }}{% if let Some((e, warn)) = token_expiry %}; {% if warn %}<span class="chip" data-chip="stalled">{{ e }}</span>{% else %}{{ e }}{% endif %}{% endif %}</p>{% endif %}
     </details>
     <details class="wake-panel">

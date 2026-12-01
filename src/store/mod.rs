@@ -24,6 +24,7 @@ mod messages;
 mod projects;
 mod reservations;
 mod scopes;
+mod signals;
 mod tasks;
 mod usage;
 mod wake;
@@ -40,6 +41,7 @@ pub use messages::*;
 pub use projects::*;
 pub use reservations::*;
 pub use scopes::{DEFAULT_SCOPE_NAME, Isolation, ScopeKeyKind};
+pub use signals::*;
 pub use tasks::*;
 pub use usage::*;
 pub use wake::*;
@@ -53,11 +55,11 @@ use time::{Duration, OffsetDateTime};
 
 use crate::config::Backend;
 use crate::domain::{
-    Actor, Adoption, Agent, AgentId, DelegationId, DeliverySignal, Enrollment, EnrollmentId,
-    GithubHealth, HealthState, Importance, InboxItem, Message, MessageId, Project, ProjectDelivery,
-    ProjectId, ProjectWakeSettings, ScopeId, ScopeInfo, ServerSettings, Session, SessionId, Task,
-    TaskEvent, TaskEventKind, TaskId, TaskLink, TaskPr, TaskStageRow, TokenId, TokenInfo,
-    TurnState, UsageId, WakeAttempt, WakeChannel, Workspace,
+    Actor, Adoption, Agent, AgentId, DelegationId, DeliverySignal, DeliveryVersion, Enrollment,
+    EnrollmentId, GithubHealth, HealthState, Importance, InboxItem, Message, MessageId, Project,
+    ProjectDelivery, ProjectId, ProjectWakeSettings, ScopeId, ScopeInfo, ServerSettings, Session,
+    SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskLink, TaskPr, TaskStageRow, TokenId,
+    TokenInfo, TurnState, UsageId, WakeAttempt, WakeChannel, Workspace,
 };
 use crate::settings::{SettingEvent, SettingScope, StoredSetting};
 
@@ -294,6 +296,104 @@ pub trait Store: Send + Sync {
     /// Appends `s` to the delivery log. `Duplicate` (nothing written) when the project already
     /// logged a signal with the same `delivery_id`; signals without one never collide.
     async fn insert_signal(&self, s: &DeliverySignal) -> StoreResult<SignalInsert>;
+
+    // ---- delivery: generic signals ----
+
+    /// Records a released version. A new `(project, version)` is inserted (`true`); an
+    /// existing one keeps its row and gains the task ids of `v` it lacks (`false`). A project
+    /// folded by a merge records on the project it moved into.
+    async fn record_version(&self, v: &DeliveryVersion) -> StoreResult<bool>;
+    /// The project's recorded `version`.
+    async fn get_version(
+        &self,
+        project: ProjectId,
+        version: &str,
+    ) -> StoreResult<Option<DeliveryVersion>>;
+    /// The project's `limit` newest versions, newest `released_at` first.
+    async fn latest_versions(
+        &self,
+        project: ProjectId,
+        limit: u32,
+    ) -> StoreResult<Vec<DeliveryVersion>>;
+    /// The project's tasks that are not `done` / `cancelled` whose PR's `merge_commit_sha`
+    /// starts with `sha_prefix` (lowercase hex, 7 to 40), by task id.
+    async fn tasks_by_merge_sha(
+        &self,
+        project: ProjectId,
+        sha_prefix: &str,
+    ) -> StoreResult<Vec<TaskId>>;
+    /// The project's task whose id ends in the 8 hex digits of `short` (`axl-xxxxxxxx`,
+    /// lowercase); `None` when none or several do.
+    async fn task_by_short_id(
+        &self,
+        project: ProjectId,
+        short: &str,
+    ) -> StoreResult<Option<TaskId>>;
+    /// The project's `limit` newest delivery signals, newest `received_at` first.
+    async fn recent_signals(
+        &self,
+        project: ProjectId,
+        limit: u32,
+    ) -> StoreResult<Vec<DeliverySignal>>;
+    /// Claims `s.delivery_id` (which must be set) for the report logging `s`, under
+    /// `token`, in one write: inserts `s` with `claim_expires_at = lease_until` and
+    /// `claim_token = token` unless the project already logged that id (`Claimed(s.id)`). An
+    /// existing row is `Settled` when its claim is cleared, taken over (`Claimed(its id)`,
+    /// with this lease and token) when its claim expired at or before `now`, else `Busy`. Of
+    /// two concurrent claims exactly one wins.
+    async fn claim_signal(
+        &self,
+        s: &DeliverySignal,
+        token: uuid::Uuid,
+        lease_until: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<SignalClaim>;
+    /// The tasks with a stage row recorded by signal `signal`, by task id (what a signal
+    /// that is applied again already moved).
+    async fn tasks_moved_by(&self, signal: uuid::Uuid) -> StoreResult<Vec<TaskId>>;
+    /// Appends `event` (an `environment_deployed` note of signal `signal`) in one write that
+    /// first checks the report still holds the claim (`claim_token = token`, not settled)
+    /// and that the task has no note of that signal yet (payload `signal`). `false` (nothing
+    /// written) when the claim was taken over or settled; `true` otherwise, also when the
+    /// note was already there.
+    async fn append_signal_note(
+        &self,
+        event: &TaskEvent,
+        signal: uuid::Uuid,
+        token: uuid::Uuid,
+    ) -> StoreResult<bool>;
+    /// Gives back the claim `token` holds on logged signal `id` (its report failed): the
+    /// claim expires at `now`, so the next report with that id takes it over. Nothing when
+    /// the claim is no longer `token`'s.
+    async fn abandon_signal(
+        &self,
+        id: uuid::Uuid,
+        token: uuid::Uuid,
+        now: OffsetDateTime,
+    ) -> StoreResult<()>;
+    /// Settles logged signal `id` if `token` still holds its claim: sets its outcome and
+    /// matched count and clears the claim. `false` (nothing written) when it was taken over
+    /// or already settled.
+    async fn settle_signal(
+        &self,
+        id: uuid::Uuid,
+        token: uuid::Uuid,
+        outcome: crate::domain::SignalOutcome,
+        matched: u32,
+    ) -> StoreResult<bool>;
+    /// Whether the project logged and settled a signal with `delivery_id` (a claim still
+    /// being applied does not count).
+    async fn signal_seen(&self, project: ProjectId, delivery_id: &str) -> StoreResult<bool>;
+    /// Inserts the project's webhook, or replaces its id, sealed secret, fingerprint and
+    /// `rotated_at`, keeping `created_at`. A project folded by a merge stores on the project
+    /// it moved into.
+    async fn put_hook(&self, h: &DeliveryHook) -> StoreResult<()>;
+    /// Removes the project's webhook; whether there was one.
+    async fn delete_hook(&self, project: ProjectId) -> StoreResult<bool>;
+    /// The webhook with id `hook_id`.
+    async fn hook_by_id(&self, hook_id: &str) -> StoreResult<Option<DeliveryHook>>;
+    /// The project's webhook.
+    async fn hook_for_project(&self, project: ProjectId) -> StoreResult<Option<DeliveryHook>>;
     /// The local project of `folder` (a bridge folder hash) on `host`, creating it on first
     /// contact as `key`, or as `<key>-<first 6 of folder>` when another project already has
     /// `key`. A folder whose local project was adopted resolves to the adopted project.

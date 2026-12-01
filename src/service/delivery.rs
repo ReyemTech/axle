@@ -6,7 +6,9 @@
 pub mod auto_complete;
 pub mod conflict;
 pub mod github;
+pub mod hooks;
 pub mod merge;
+pub mod signals;
 
 use std::sync::Arc;
 
@@ -70,6 +72,19 @@ pub enum DeliveryError {
     NoNextStage,
     #[error("this task is not delivering")]
     NotDelivering,
+    /// A signal or setting field broke its rule; the message names the field.
+    #[error("{0}")]
+    BadField(String),
+    #[error("webhooks need AXL_SECRET_KEY")]
+    NoSecretKey,
+    /// Another report took over this report's claim on its delivery id; `apply_*` answers it
+    /// as a duplicate.
+    #[error("the delivery was taken over by another report")]
+    ClaimLost,
+    #[error("this project has no webhook; create one first")]
+    NoHook,
+    #[error("{0}")]
+    NoPublicUrl(#[from] crate::config::MissingPublicUrl),
     #[error(transparent)]
     Task(#[from] TaskError),
     #[error(transparent)]
@@ -105,6 +120,10 @@ pub struct DeliveryService {
     lease_ttl: Duration,
     /// A session this long without a heartbeat no longer gets its unblocked task back.
     presence_stale: Duration,
+    /// Seals webhook secrets (`AXL_SECRET_KEY`); webhooks are off without it.
+    secret_key: Option<crate::delivery::seal::SecretKey>,
+    /// The address webhook URLs start with (`ServerConfig::advertised_url`).
+    base_url: Option<String>,
 }
 
 impl DeliveryService {
@@ -117,6 +136,8 @@ impl DeliveryService {
             wake: None,
             lease_ttl: Duration::minutes(15),
             presence_stale: Duration::seconds(90),
+            secret_key: None,
+            base_url: None,
         }
     }
 
@@ -126,6 +147,8 @@ impl DeliveryService {
         Self {
             lease_ttl: cfg.lease_ttl,
             presence_stale: cfg.presence_stale,
+            secret_key: cfg.secret_key.clone(),
+            base_url: cfg.advertised_url(None).ok(),
             ..Self::new(store, clock)
         }
     }

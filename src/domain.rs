@@ -1079,6 +1079,19 @@ pub struct DeliverySignal {
     pub received_at: OffsetDateTime,
 }
 
+/// A released version of a project, as a generic or GitHub release recorded it. A deploy
+/// that names the version moves its tasks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryVersion {
+    pub project_id: ProjectId,
+    pub version: String,
+    pub commit_sha: Option<String>,
+    pub url: Option<String>,
+    pub released_at: OffsetDateTime,
+    /// The tasks the release shipped, in the order first recorded.
+    pub task_ids: Vec<TaskId>,
+}
+
 /// The short id agents put in branch names: `axl-` plus the last 8 hex digits of the task
 /// UUID (the leading digits of a UUIDv7 are a timestamp shared within a minute).
 pub fn short_id(id: TaskId) -> String {
@@ -1180,6 +1193,9 @@ pub enum TaskEventKind {
     /// with its base, at `head_sha` (payload also `number`, `base`). Recorded by the GitHub
     /// poller; a start wakes the owner once per head and conflict episode.
     PrConflict,
+    /// A deploy to an environment other than the project's required one named this task
+    /// (payload `environment`, `version`, `url`). It never moves a stage.
+    EnvironmentDeployed,
 }
 
 text_enum!(TaskEventKind {
@@ -1229,6 +1245,8 @@ text_enum!(TaskEventKind {
     PrPaths => "pr_paths",
     Reopened => "reopened",
     PrConflict => "pr_conflict",
+
+    EnvironmentDeployed => "environment_deployed",
 });
 
 /// Where a task's work lives: the host, the absolute path (repo checkout or worktree root)

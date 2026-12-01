@@ -179,6 +179,15 @@ expect "$(env_of --set github.tokenSecret.name=gh --set github.mergeTokenSecret.
 rejects "an empty merge token key" --set github.mergeTokenSecret.name=gh --set github.mergeTokenSecret.key=
 rejects "an unknown merge token key" --set github.mergeTokenSecret.value=x
 
+# Delivery webhook key: only from a named Secret, off by default
+expect "$(has_env AXL_SECRET_KEY)" 0 "no secret key by default"
+expect "$(env_of --set secretKeySecret.name=axle-keys | yq '.[] | select(.name == "AXL_SECRET_KEY") | .valueFrom.secretKeyRef | .name + "/" + .key')" \
+  axle-keys/secret-key "secret key secret ref"
+expect "$(env_of --set secretKeySecret.name=axle-keys --set secretKeySecret.key=delivery | yq '.[] | select(.name == "AXL_SECRET_KEY") | .valueFrom.secretKeyRef.key')" \
+  delivery "secret key secret key"
+rejects "an empty secret key key" --set secretKeySecret.name=k --set secretKeySecret.key=
+rejects "an inline secret key" --set secretKeySecret.value=x
+
 # ingress is off by default and renders when enabled
 expect "$(count Ingress -f "$CHART/ci/sqlite-values.yaml")" 0 "ingress off by default"
 expect "$(count Ingress -f "$CHART/ci/sqlite-values.yaml" --set ingress.enabled=true --set 'ingress.hosts[0].host=axle.example.com')" 1 "ingress on"

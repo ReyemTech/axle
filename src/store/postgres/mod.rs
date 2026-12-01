@@ -12,9 +12,9 @@ use uuid::Uuid;
 use super::scopes::single_scope_id;
 use super::{
     AddProjectsRequest, AttemptQuery, CiWrite, CiWritten, ClaimAttempt, ClaimRequest, Claimable,
-    Claimant, CompleteRequest, Completed, EditRequest, InFlight, InboxFilter, InsertParentRequest,
-    LinkOutcome, LinkPrRequest, LinkedTransition, MessageReceipt, MoveRequest, Moved,
-    NewEnrollment, NewToken, ParentInserted, PollOutcome, PrSnapshot, Priced, Pricer,
+    Claimant, CompleteRequest, Completed, DeliveryHook, EditRequest, InFlight, InboxFilter,
+    InsertParentRequest, LinkOutcome, LinkPrRequest, LinkedTransition, MessageReceipt, MoveRequest,
+    Moved, NewEnrollment, NewToken, ParentInserted, PollOutcome, PrSnapshot, Priced, Pricer,
     ProjectsAdded, Recipient, RelateRequest, Related, RepriceRow, RequestAdmission, RequestInsert,
     Reservation, ReviewWrite, SignalInsert, StageMove, StageMoved, StagesApplied, Store,
     StoreResult, StoredUsage, TaskFilter, TaskInsert, TransitionRequest, Transitioned, UnblockRule,
@@ -22,11 +22,11 @@ use super::{
 };
 use super::{LiveReservation, PathsDeclaration, PathsDeclared};
 use crate::domain::{
-    Actor, Adoption, Agent, AgentId, DeliverySignal, Enrollment, EnrollmentId, GithubHealth,
-    HealthState, Importance, InboxItem, Message, MessageId, Project, ProjectDelivery, ProjectId,
-    ProjectWakeSettings, ServerSettings, Session, SessionId, Task, TaskEvent, TaskEventKind,
-    TaskId, TaskLink, TaskPr, TaskStageRow, TokenId, TokenInfo, TurnState, UsageId, WakeAttempt,
-    WakeChannel, Workspace,
+    Actor, Adoption, Agent, AgentId, DeliverySignal, DeliveryVersion, Enrollment, EnrollmentId,
+    GithubHealth, HealthState, Importance, InboxItem, Message, MessageId, Project, ProjectDelivery,
+    ProjectId, ProjectWakeSettings, ServerSettings, Session, SessionId, Task, TaskEvent,
+    TaskEventKind, TaskId, TaskLink, TaskPr, TaskStageRow, TokenId, TokenInfo, TurnState, UsageId,
+    WakeAttempt, WakeChannel, Workspace,
 };
 use crate::settings::{SettingEvent, SettingScope, StoredSetting};
 use scoped_pool::ScopedPool;
@@ -49,6 +49,7 @@ mod reservations;
 mod scoped_pool;
 mod scopes;
 mod settings;
+mod signals;
 mod tasks;
 mod usage;
 mod wake;
@@ -300,6 +301,112 @@ impl Store for PostgresStore {
 
     async fn insert_signal(&self, s: &DeliverySignal) -> StoreResult<SignalInsert> {
         PostgresStore::insert_signal(self, s).await
+    }
+
+    async fn record_version(&self, v: &DeliveryVersion) -> StoreResult<bool> {
+        PostgresStore::record_version(self, v).await
+    }
+
+    async fn get_version(
+        &self,
+        project: ProjectId,
+        version: &str,
+    ) -> StoreResult<Option<DeliveryVersion>> {
+        PostgresStore::get_version(self, project, version).await
+    }
+
+    async fn latest_versions(
+        &self,
+        project: ProjectId,
+        limit: u32,
+    ) -> StoreResult<Vec<DeliveryVersion>> {
+        PostgresStore::latest_versions(self, project, limit).await
+    }
+
+    async fn tasks_by_merge_sha(
+        &self,
+        project: ProjectId,
+        sha_prefix: &str,
+    ) -> StoreResult<Vec<TaskId>> {
+        PostgresStore::tasks_by_merge_sha(self, project, sha_prefix).await
+    }
+
+    async fn task_by_short_id(
+        &self,
+        project: ProjectId,
+        short: &str,
+    ) -> StoreResult<Option<TaskId>> {
+        PostgresStore::task_by_short_id(self, project, short).await
+    }
+
+    async fn recent_signals(
+        &self,
+        project: ProjectId,
+        limit: u32,
+    ) -> StoreResult<Vec<DeliverySignal>> {
+        PostgresStore::recent_signals(self, project, limit).await
+    }
+
+    async fn claim_signal(
+        &self,
+        s: &DeliverySignal,
+        token: uuid::Uuid,
+        lease_until: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<super::SignalClaim> {
+        PostgresStore::claim_signal(self, s, token, lease_until, now).await
+    }
+
+    async fn tasks_moved_by(&self, signal: uuid::Uuid) -> StoreResult<Vec<TaskId>> {
+        PostgresStore::tasks_moved_by(self, signal).await
+    }
+
+    async fn append_signal_note(
+        &self,
+        event: &TaskEvent,
+        signal: uuid::Uuid,
+        token: uuid::Uuid,
+    ) -> StoreResult<bool> {
+        PostgresStore::append_signal_note(self, event, signal, token).await
+    }
+
+    async fn abandon_signal(
+        &self,
+        id: uuid::Uuid,
+        token: uuid::Uuid,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        PostgresStore::abandon_signal(self, id, token, now).await
+    }
+
+    async fn settle_signal(
+        &self,
+        id: uuid::Uuid,
+        token: uuid::Uuid,
+        outcome: crate::domain::SignalOutcome,
+        matched: u32,
+    ) -> StoreResult<bool> {
+        PostgresStore::settle_signal(self, id, token, outcome, matched).await
+    }
+
+    async fn signal_seen(&self, project: ProjectId, delivery_id: &str) -> StoreResult<bool> {
+        PostgresStore::signal_seen(self, project, delivery_id).await
+    }
+
+    async fn put_hook(&self, h: &DeliveryHook) -> StoreResult<()> {
+        PostgresStore::put_hook(self, h).await
+    }
+
+    async fn delete_hook(&self, project: ProjectId) -> StoreResult<bool> {
+        PostgresStore::delete_hook(self, project).await
+    }
+
+    async fn hook_by_id(&self, hook_id: &str) -> StoreResult<Option<DeliveryHook>> {
+        PostgresStore::hook_by_id(self, hook_id).await
+    }
+
+    async fn hook_for_project(&self, project: ProjectId) -> StoreResult<Option<DeliveryHook>> {
+        PostgresStore::hook_for_project(self, project).await
     }
 
     async fn get_etag(&self, key: &str) -> StoreResult<Option<String>> {

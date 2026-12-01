@@ -310,6 +310,8 @@ pub struct CardView {
     /// `requested` (a work request awaiting the human) or `queued` (approved, waiting for a
     /// free session); shown as a word beside its glyph.
     pub badge: Option<&'static str>,
+    /// `v1.4.2`, `deployed production 20m ago` and `deployed staging` (generic signals).
+    pub ship_chips: super::signals::ShipChips,
     /// The task's furthest delivery stage and its project, for the PR chip.
     pub delivery_stage: Option<DeliveryStage>,
     pub project_id: ProjectId,
@@ -636,6 +638,7 @@ async fn card(labels: &mut Labels<'_>, ctx: CardCtx, task: &Task) -> StoreResult
         waiting_for: None,
         ship: None,
         badge: badge(labels.store, ctx.now, task).await?,
+        ship_chips: super::signals::ShipChips::default(),
         delivery_stage: task.delivery_stage,
         project_id: task.project_id,
         // Set by the caller from one `OverlapCounts` snapshot per render.
@@ -752,6 +755,8 @@ pub async fn card_fragment(
         .of(task.id);
     card.compact = compact(&state, &headers).await;
     card.ship = ship_tag_one(&state, &task).await?;
+    card.ship_chips =
+        super::signals::ShipChips::of(&*state.store, task.id, task.delivery_stage, ctx.now).await?;
     if card.compact {
         card.urgent = state.store.urgent_attention_tasks().await?.contains(&id);
         card.show_project = q.filtered.is_none();
@@ -1320,6 +1325,13 @@ async fn decorate_one(state: &AppState, card: &mut CardView, task: &Task) -> Sto
             health.problem(task.project_id),
         );
     }
+    card.ship_chips = super::signals::ShipChips::of(
+        &*state.store,
+        task.id,
+        task.delivery_stage,
+        state.clock.now(),
+    )
+    .await?;
     if task.status == TaskStatus::Delivering {
         let enabled = state
             .store
@@ -1618,6 +1630,8 @@ impl StageBoard {
             let Ok(id) = c.id.parse::<TaskId>() else {
                 continue;
             };
+            c.ship_chips =
+                super::signals::ShipChips::of(&*self.store, id, c.delivery_stage, self.now).await?;
             if let Some(pr) = prs.get(&id) {
                 c.pr = super::delivery::pr_chip(
                     pr,
