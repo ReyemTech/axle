@@ -3,5 +3,6 @@
 
 pub mod github;
 pub mod links;
+pub mod seal;
 pub mod signal;
 pub mod stages;

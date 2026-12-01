@@ -6,7 +6,9 @@ use sqlx::postgres::PgRow;
 use uuid::Uuid;
 
 use crate::domain::{DeliverySignal, DeliveryVersion, ProjectId, TaskId};
-use crate::store::{StoreResult, merge_task_ids, task_ids_from_json, task_ids_to_json};
+use crate::store::{
+    DeliveryHook, StoreResult, merge_task_ids, task_ids_from_json, task_ids_to_json,
+};
 
 use super::PostgresStore;
 use super::common::{begin, live_project, parse_text};
@@ -236,5 +238,92 @@ impl PostgresStore {
         .bind(delivery_id)
         .fetch_one(&mut *self.db.read().await?)
         .await?)
+    }
+}
+
+fn hook_from(row: &PgRow) -> StoreResult<DeliveryHook> {
+    let project: Uuid = row.try_get("project_id")?;
+    Ok(DeliveryHook {
+        project_id: project.into(),
+        hook_id: row.try_get("hook_id")?,
+        secret_sealed: row.try_get("secret_sealed")?,
+        secret_fingerprint: row.try_get("secret_fingerprint")?,
+        created_at: row.try_get("created_at")?,
+        rotated_at: row.try_get("rotated_at")?,
+    })
+}
+
+macro_rules! hook_cols {
+    () => {
+        "project_id, hook_id, secret_sealed, secret_fingerprint, created_at, rotated_at"
+    };
+}
+
+impl PostgresStore {
+    pub(super) async fn put_hook(&self, h: &DeliveryHook) -> StoreResult<()> {
+        let mut tx = begin(&self.db).await?;
+        let project = live_project(&mut tx, h.project_id).await?;
+        sqlx::query(
+            "INSERT INTO delivery_hooks
+                 (project_id, hook_id, secret_sealed, secret_fingerprint, created_at, rotated_at)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (project_id) DO UPDATE
+                SET hook_id = excluded.hook_id, secret_sealed = excluded.secret_sealed,
+                    secret_fingerprint = excluded.secret_fingerprint,
+                    rotated_at = excluded.rotated_at",
+        )
+        .bind(project.as_uuid())
+        .bind(&h.hook_id)
+        .bind(&h.secret_sealed)
+        .bind(&h.secret_fingerprint)
+        .bind(h.created_at)
+        .bind(h.rotated_at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(super) async fn delete_hook(&self, project: ProjectId) -> StoreResult<bool> {
+        let mut tx = begin(&self.db).await?;
+        let project = live_project(&mut tx, project).await?;
+        let done = sqlx::query("DELETE FROM delivery_hooks WHERE project_id = $1")
+            .bind(project.as_uuid())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    pub(super) async fn hook_by_id(&self, hook_id: &str) -> StoreResult<Option<DeliveryHook>> {
+        sqlx::query(concat!(
+            "SELECT ",
+            hook_cols!(),
+            " FROM delivery_hooks WHERE hook_id = $1"
+        ))
+        .bind(hook_id)
+        .fetch_optional(&mut *self.db.read().await?)
+        .await?
+        .as_ref()
+        .map(hook_from)
+        .transpose()
+    }
+
+    pub(super) async fn hook_for_project(
+        &self,
+        project: ProjectId,
+    ) -> StoreResult<Option<DeliveryHook>> {
+        sqlx::query(concat!(
+            "SELECT ",
+            hook_cols!(),
+            " FROM delivery_hooks WHERE project_id = ",
+            live!()
+        ))
+        .bind(project.as_uuid())
+        .fetch_optional(&mut *self.db.read().await?)
+        .await?
+        .as_ref()
+        .map(hook_from)
+        .transpose()
     }
 }

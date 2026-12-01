@@ -14,7 +14,7 @@ use axle::domain::{
 use axle::service::delivery::DeliveryService;
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{Caller, NewTask, TaskService};
-use axle::store::{PrSnapshot, Store};
+use axle::store::{DeliveryHook, PrSnapshot, Store};
 use time::macros::datetime;
 use uuid::Uuid;
 
@@ -321,4 +321,49 @@ store_matrix!(recent_signals_order, |store: Arc<dyn Store>| async move {
     assert!(!s.store.signal_seen(s.project.id, "ci-2").await.unwrap());
     assert!(!s.store.signal_seen(other.id, "ci-1").await.unwrap());
     let _ = TaskStatus::Done;
+});
+
+store_matrix!(hook_store_round_trip, |store: Arc<dyn Store>| async move {
+    let s = Sx::new(store, "github.com/acme/web").await;
+    assert!(
+        s.store
+            .hook_for_project(s.project.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let hook = DeliveryHook {
+        project_id: s.project.id,
+        hook_id: "0123456789abcdef0123456789abcdef".into(),
+        secret_sealed: vec![1, 2, 3, 0, 255],
+        secret_fingerprint: "ba7816bf".into(),
+        created_at: T0,
+        rotated_at: None,
+    };
+    s.store.put_hook(&hook).await.unwrap();
+    assert_eq!(
+        s.store.hook_for_project(s.project.id).await.unwrap(),
+        Some(hook.clone())
+    );
+    assert_eq!(
+        s.store.hook_by_id(&hook.hook_id).await.unwrap(),
+        Some(hook.clone())
+    );
+    assert!(s.store.hook_by_id("ffff").await.unwrap().is_none());
+    // A replacement keeps `created_at`.
+    let rotated = DeliveryHook {
+        secret_sealed: vec![9; 40],
+        secret_fingerprint: "00000000".into(),
+        created_at: T2,
+        rotated_at: Some(T2),
+        ..hook.clone()
+    };
+    s.store.put_hook(&rotated).await.unwrap();
+    let read = s.store.hook_by_id(&hook.hook_id).await.unwrap().unwrap();
+    assert_eq!(read.created_at, T0);
+    assert_eq!(read.rotated_at, Some(T2));
+    assert_eq!(read.secret_sealed, vec![9; 40]);
+    assert!(s.store.delete_hook(s.project.id).await.unwrap());
+    assert!(!s.store.delete_hook(s.project.id).await.unwrap());
+    assert!(s.store.hook_by_id(&hook.hook_id).await.unwrap().is_none());
 });

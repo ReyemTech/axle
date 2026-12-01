@@ -41,7 +41,7 @@ pub use messages::*;
 pub use projects::*;
 pub use reservations::*;
 pub use scopes::{DEFAULT_SCOPE_NAME, Isolation, ScopeKeyKind};
-pub(crate) use signals::*;
+pub use signals::*;
 pub use tasks::*;
 pub use usage::*;
 pub use wake::*;
@@ -337,6 +337,16 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<Vec<DeliverySignal>>;
     /// Whether the project already logged a signal with `delivery_id`.
     async fn signal_seen(&self, project: ProjectId, delivery_id: &str) -> StoreResult<bool>;
+    /// Inserts the project's webhook, or replaces its id, sealed secret, fingerprint and
+    /// `rotated_at`, keeping `created_at`. A project folded by a merge stores on the project
+    /// it moved into.
+    async fn put_hook(&self, h: &DeliveryHook) -> StoreResult<()>;
+    /// Removes the project's webhook; whether there was one.
+    async fn delete_hook(&self, project: ProjectId) -> StoreResult<bool>;
+    /// The webhook with id `hook_id`.
+    async fn hook_by_id(&self, hook_id: &str) -> StoreResult<Option<DeliveryHook>>;
+    /// The project's webhook.
+    async fn hook_for_project(&self, project: ProjectId) -> StoreResult<Option<DeliveryHook>>;
     /// The local project of `folder` (a bridge folder hash) on `host`, creating it on first
     /// contact as `key`, or as `<key>-<first 6 of folder>` when another project already has
     /// `key`. A folder whose local project was adopted resolves to the adopted project.

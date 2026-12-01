@@ -15,9 +15,9 @@ use time::{Duration as TimeDuration, OffsetDateTime};
 use super::scopes::single_scope_id;
 use super::{
     AddProjectsRequest, AttemptQuery, CiWrite, CiWritten, ClaimAttempt, ClaimRequest, Claimable,
-    Claimant, CompleteRequest, Completed, EditRequest, InFlight, InboxFilter, InsertParentRequest,
-    LinkOutcome, LinkPrRequest, LinkedTransition, MessageReceipt, MoveRequest, Moved,
-    NewEnrollment, NewToken, ParentInserted, PollOutcome, PrSnapshot, Priced, Pricer,
+    Claimant, CompleteRequest, Completed, DeliveryHook, EditRequest, InFlight, InboxFilter,
+    InsertParentRequest, LinkOutcome, LinkPrRequest, LinkedTransition, MessageReceipt, MoveRequest,
+    Moved, NewEnrollment, NewToken, ParentInserted, PollOutcome, PrSnapshot, Priced, Pricer,
     ProjectsAdded, Recipient, RelateRequest, Related, RepriceRow, RequestAdmission, RequestInsert,
     Reservation, ReviewWrite, SignalInsert, StageMove, StageMoved, StagesApplied, Store,
     StoreResult, StoredUsage, TaskFilter, TaskInsert, TransitionRequest, Transitioned, UnblockRule,
@@ -369,6 +369,22 @@ impl Store for SqliteStore {
 
     async fn signal_seen(&self, project: ProjectId, delivery_id: &str) -> StoreResult<bool> {
         SqliteStore::signal_seen(self, project, delivery_id).await
+    }
+
+    async fn put_hook(&self, h: &DeliveryHook) -> StoreResult<()> {
+        SqliteStore::put_hook(self, h).await
+    }
+
+    async fn delete_hook(&self, project: ProjectId) -> StoreResult<bool> {
+        SqliteStore::delete_hook(self, project).await
+    }
+
+    async fn hook_by_id(&self, hook_id: &str) -> StoreResult<Option<DeliveryHook>> {
+        SqliteStore::hook_by_id(self, hook_id).await
+    }
+
+    async fn hook_for_project(&self, project: ProjectId) -> StoreResult<Option<DeliveryHook>> {
+        SqliteStore::hook_for_project(self, project).await
     }
 
     async fn get_etag(&self, key: &str) -> StoreResult<Option<String>> {

@@ -1200,4 +1200,24 @@ impl Store for PausingStore {
         self.before("signal_seen").await;
         self.inner.signal_seen(project, delivery_id).await
     }
+
+    async fn put_hook(&self, h: &DeliveryHook) -> StoreResult<()> {
+        self.before("put_hook").await;
+        self.inner.put_hook(h).await
+    }
+
+    async fn delete_hook(&self, project: ProjectId) -> StoreResult<bool> {
+        self.before("delete_hook").await;
+        self.inner.delete_hook(project).await
+    }
+
+    async fn hook_by_id(&self, hook_id: &str) -> StoreResult<Option<DeliveryHook>> {
+        self.before("hook_by_id").await;
+        self.inner.hook_by_id(hook_id).await
+    }
+
+    async fn hook_for_project(&self, project: ProjectId) -> StoreResult<Option<DeliveryHook>> {
+        self.before("hook_for_project").await;
+        self.inner.hook_for_project(project).await
+    }
 }

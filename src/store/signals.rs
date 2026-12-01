@@ -1,9 +1,26 @@
 //! Generic delivery signals: the types both backends share for released versions and the
 //! signal log (see `Store::record_version` and neighbours).
 
-use crate::domain::TaskId;
+use time::OffsetDateTime;
+
+use crate::domain::{ProjectId, TaskId};
 
 use super::{StoreError, StoreResult};
+
+/// A project's delivery webhook: its id (in the URL) and its secret, sealed under
+/// `AXL_SECRET_KEY` (see `crate::delivery::seal`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryHook {
+    pub project_id: ProjectId,
+    /// 16 random bytes, lowercase hex.
+    pub hook_id: String,
+    /// The secret, sealed: a 24-byte nonce, then ciphertext and tag.
+    pub secret_sealed: Vec<u8>,
+    /// The first 8 hex of the secret's SHA-256, shown in its place.
+    pub secret_fingerprint: String,
+    pub created_at: OffsetDateTime,
+    pub rotated_at: Option<OffsetDateTime>,
+}
 
 /// `delivery_versions.task_ids`: a JSON array of task ids.
 pub(crate) fn task_ids_to_json(ids: &[TaskId]) -> String {

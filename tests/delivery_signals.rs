@@ -514,3 +514,93 @@ store_matrix!(
         );
     }
 );
+
+fn service_with_key(store: &Arc<dyn Store>, key: Option<&str>) -> DeliveryService {
+    let key = key.map(str::to_string);
+    let cfg = axle::config::ServerConfig::from_lookup(|k| match k {
+        "DATABASE_URL" => Some("sqlite::memory:".into()),
+        "AXL_PUBLIC_URL" => Some("https://axle.example.com".into()),
+        "AXL_SECRET_KEY" => key.clone(),
+        _ => None,
+    })
+    .unwrap();
+    DeliveryService::from_config(store.clone(), Arc::new(TestClock::new(T0)), &cfg)
+}
+
+const KEY_B64: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
+store_matrix!(rotate_keeps_hook_id, |store: Arc<dyn Store>| async move {
+    let f = Fx::new(store.clone(), "github.com/acme/web", ALL).await;
+    let svc = service_with_key(&store, Some(KEY_B64));
+    let (url, secret) = svc.create_hook(&f.project).await.unwrap();
+    let hook_id = url
+        .strip_prefix("https://axle.example.com/hooks/delivery/")
+        .unwrap()
+        .to_string();
+    assert_eq!(hook_id.len(), 32);
+    assert!(secret.starts_with("axd_"));
+    let opened = svc.open_hook(&hook_id).await.unwrap().unwrap();
+    assert_eq!(opened.0, f.project.id);
+    assert_eq!(opened.1, secret.as_bytes());
+    let (url2, secret2) = svc.rotate_hook(&f.project).await.unwrap();
+    assert_eq!(url2, url);
+    assert_ne!(secret2, secret);
+    assert_eq!(
+        svc.open_hook(&hook_id).await.unwrap().unwrap().1,
+        secret2.as_bytes()
+    );
+    let status = svc.hook_status(&f.project).await.unwrap().unwrap();
+    assert_eq!(status.url, url);
+    assert_eq!(
+        status.fingerprint,
+        axle::delivery::seal::fingerprint(&secret2)
+    );
+    assert!(svc.delete_hook(&f.project).await.unwrap());
+    assert!(svc.open_hook(&hook_id).await.unwrap().is_none());
+    assert!(svc.rotate_hook(&f.project).await.is_err());
+});
+
+store_matrix!(
+    hooks_refused_without_key,
+    |store: Arc<dyn Store>| async move {
+        let f = Fx::new(store.clone(), "github.com/acme/web", ALL).await;
+        let keyed = service_with_key(&store, Some(KEY_B64));
+        let (url, _) = keyed.create_hook(&f.project).await.unwrap();
+        let hook_id = url.rsplit('/').next().unwrap().to_string();
+        let svc = service_with_key(&store, None);
+        for err in [
+            svc.create_hook(&f.project).await.unwrap_err(),
+            svc.rotate_hook(&f.project).await.unwrap_err(),
+        ] {
+            assert_eq!(err.to_string(), "webhooks need AXL_SECRET_KEY");
+        }
+        assert_eq!(
+            svc.delete_hook(&f.project).await.unwrap_err().to_string(),
+            "webhooks need AXL_SECRET_KEY"
+        );
+        // Without the key no hook opens, and a key that is not the sealing one opens nothing.
+        assert!(svc.open_hook(&hook_id).await.unwrap().is_none());
+        let other = service_with_key(&store, Some("AQECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="));
+        assert!(other.open_hook(&hook_id).await.unwrap().is_none());
+    }
+);
+
+store_matrix!(
+    secret_not_stored_plain,
+    |store: Arc<dyn Store>| async move {
+        let f = Fx::new(store.clone(), "github.com/acme/web", ALL).await;
+        let svc = service_with_key(&store, Some(KEY_B64));
+        let (_, secret) = svc.create_hook(&f.project).await.unwrap();
+        let hook = store.hook_for_project(f.project.id).await.unwrap().unwrap();
+        let raw = &hook.secret_sealed;
+        let needle = secret.as_bytes();
+        assert!(!raw.windows(needle.len()).any(|w| w == needle));
+        // Nor the random part alone.
+        let tail = &needle[4..];
+        assert!(!raw.windows(tail.len()).any(|w| w == tail));
+        assert_eq!(
+            hook.secret_fingerprint,
+            axle::delivery::seal::fingerprint(&secret)
+        );
+    }
+);
