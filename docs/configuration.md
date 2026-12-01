@@ -56,6 +56,10 @@ time, nudges before stopping, the subscription limit percentage, and the daily A
 listed on the [Settings page](web-ui.md#settings)) are shown with "takes effect in a later
 release". The daily API budgets count from midnight in the server's local time, like quiet
 hours.
+`work.autonomy_limit_percent` (50 to 100, default 80) is the share of a subscription
+account's 5-hour or weekly window at which autonomy will stop waking its sessions until that
+window resets; a reading older than 15 minutes, or past its reset, counts as no reading (see
+[harness limits](concepts.md#harness-limits-and-autonomys-gate)).
 
 **New tasks wake agents.** `work.wake_on_new_task` (per project, on by default) makes a new
 open task that nobody is routed to wake every live session that may claim it, except its
