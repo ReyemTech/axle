@@ -566,7 +566,9 @@ project (the merge commit comes from it).
 
 A release moves each waiting task whose merge commit it **contains**, records the version
 with those tasks (a later deploy of that version moves them), and logs a `released` signal
-with source `github`. A task the release does not contain stays at Merged for the next one.
+with source `github`. When the release descends from the project's previous one, it also
+carries over the previous version's tasks still waiting for Deployed, so a deploy report that
+names only the newer version moves them too. A task the release does not contain stays at Merged for the next one.
 
 ### What "contains" means
 

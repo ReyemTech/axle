@@ -57,6 +57,12 @@ pub(in crate::delivery::github) struct StageState {
     /// Per project and delivery id: the range compare against the previous release was
     /// answered, so a retry goes straight to the compares per task.
     pub(super) range_read: HashSet<String>,
+    /// Per project and delivery id: the tasks a release carries over from the previous one
+    /// it descends from (see `release_one`), until the release is done with.
+    pub(super) carry: HashMap<String, Vec<TaskId>>,
+    /// Per project, for the release list being applied: its tasks at Released that still
+    /// wait for Deployed.
+    pub(super) released: HashMap<ProjectId, HashSet<TaskId>>,
     /// Per deployment (`"<repo> <id>"`): its settled latest status and URL (`success`, or a
     /// failure that never counts).
     pub(super) deploy_states: HashMap<String, (String, Option<String>)>,
@@ -367,6 +373,10 @@ impl Poller {
         if projects.is_empty() {
             return;
         }
+        st.stages.released = projects
+            .iter()
+            .map(|(d, _)| (d.project_id, released_waiting(in_flight, d)))
+            .collect();
         let tags = matches!(kind, WorkKind::Tags);
         let path = if tags { TAGS_PATH } else { RELEASES_PATH };
         let sig = projects_sig(&projects);
@@ -739,7 +749,7 @@ impl Poller {
                     .find_map(|v| {
                         v.commit_sha
                             .filter(|s| hex(s))
-                            .map(|s| (s.to_ascii_lowercase(), v.released_at))
+                            .map(|s| (s.to_ascii_lowercase(), v.released_at, v.task_ids))
                     }),
                 Err(e) => {
                     (self.log)(format!("cannot read released versions: {e}"));
@@ -756,7 +766,7 @@ impl Poller {
                 projects: &w.projects,
             },
             &todo,
-            previous.as_ref().map(|(s, at)| (s.as_str(), *at)),
+            previous.as_ref().map(|(s, at, _)| (s.as_str(), *at)),
             &c.sha,
             c.at,
         )
@@ -769,6 +779,21 @@ impl Poller {
         if found.range_read {
             st.stages.range_read.insert(checked_key.clone());
         }
+        // A release that descends from the previous one ships what that one shipped: its
+        // tasks still waiting for Deployed join this version too, so a deploy that names
+        // this version (`axl report deployed`, a webhook) moves them. They are at Released
+        // already, so nothing moves now.
+        if found.range_descends
+            && let Some((_, _, shipped)) = &previous
+        {
+            let released = st.stages.released.get(&d.project_id);
+            let carried: Vec<TaskId> = shipped
+                .iter()
+                .filter(|t| released.is_some_and(|r| r.contains(t)))
+                .copied()
+                .collect();
+            st.stages.carry.insert(checked_key.clone(), carried);
+        }
         let complete = found.deferred.is_empty();
         if found.contained.is_empty() && !complete {
             return false;
@@ -778,7 +803,12 @@ impl Poller {
             version: c.version,
             sha: Some(c.sha),
             url: c.url,
-            tasks: found.contained.iter().map(|t| TaskRef::Id(*t)).collect(),
+            tasks: found
+                .contained
+                .iter()
+                .chain(st.stages.carry.get(&checked_key).into_iter().flatten())
+                .map(|t| TaskRef::Id(*t))
+                .collect(),
             merge_shas: Vec::new(),
             source: SignalSource::Github,
             delivery_id: complete.then_some(c.delivery_id),
@@ -791,9 +821,26 @@ impl Poller {
         // merge is recorded later is checked against this release without them.
         if complete {
             st.stages.range_read.remove(&checked_key);
+            st.stages.carry.remove(&checked_key);
         }
         complete
     }
+}
+
+/// The tasks of `d`'s project at Released that still wait for Deployed (open, with stages
+/// that reach Deployed; `in_flight` holds only open tasks before their last stage).
+fn released_waiting(in_flight: &[InFlight], d: &ProjectDelivery) -> HashSet<TaskId> {
+    if d.last_stage()
+        .is_none_or(|last| last < DeliveryStage::Deployed)
+    {
+        return HashSet::new();
+    }
+    in_flight
+        .iter()
+        .filter(|f| f.task.project_id == d.project_id)
+        .filter(|f| f.task.delivery_stage == Some(DeliveryStage::Released))
+        .map(|f| f.task.id)
+        .collect()
 }
 
 #[cfg(test)]

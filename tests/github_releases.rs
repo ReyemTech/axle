@@ -1160,3 +1160,140 @@ async fn a_late_merge_does_not_recheck_tasks_already_checked() {
     assert_eq!(count(&all, "/compare/b2b2"), 0, "{all:?}");
     assert_eq!(count(&all, "/compare/c3c3...f0f0"), 1, "{all:?}");
 }
+
+/// #92 finding: correcting the tag prefix re-reads a list already applied under the old
+/// one (the stored ETag would answer `304` and the release would never count).
+#[tokio::test]
+async fn a_corrected_tag_prefix_reads_the_list_in_full() {
+    let f = fx().await;
+    f.sources(
+        ReleaseSource::GithubReleases,
+        Some("api-v*"),
+        DeploySource::None,
+    )
+    .await;
+    let a = f.merged(12, "a1a1").await;
+    f.script_list();
+    f.stub.get(
+        &f.p("/releases?per_page=20"),
+        vec![
+            StubResponse::ok(json!([fixtures::release(7, "web-v2.0.0", false, false)]))
+                .etag("\"r1\"")
+                .conditional(),
+        ],
+    );
+    f.commit("web-v2.0.0", "f0f0", "2026-11-28T10:59:00Z");
+    f.compare("a1a1", "f0f0", "ahead", &[], 4);
+    f.cycle().await;
+    assert_eq!(
+        f.stage(&a).await,
+        Some(DeliveryStage::Merged),
+        "the prefix rules it out"
+    );
+    // Applied for that prefix: read conditionally while nothing changes.
+    f.cycle().await;
+    let read = f
+        .stub
+        .requests()
+        .into_iter()
+        .find(|r| r.path_and_query.ends_with("/releases?per_page=20"))
+        .unwrap();
+    assert_eq!(read.if_none_match.as_deref(), Some("\"r1\""));
+    f.sources(
+        ReleaseSource::GithubReleases,
+        Some("web-v*"),
+        DeploySource::None,
+    )
+    .await;
+    f.cycle().await;
+    let read = f
+        .stub
+        .requests()
+        .into_iter()
+        .find(|r| r.path_and_query.ends_with("/releases?per_page=20"))
+        .unwrap();
+    assert_eq!(
+        read.if_none_match, None,
+        "read in full under the new prefix"
+    );
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Released));
+}
+
+/// #92 finding: a task released in v1 and waiting for Deployed belongs to v2 too when v2
+/// descends from v1, so a generic deploy report naming v2 moves it.
+#[tokio::test]
+async fn a_later_version_carries_tasks_released_earlier() {
+    let f = fx().await;
+    f.sources(ReleaseSource::GithubReleases, None, DeploySource::Generic)
+        .await;
+    let a = f.merged(12, "a1a1").await;
+    let b = f.merged(13, "b2b2").await;
+    f.script_list();
+    f.release_list(vec![fixtures::release(7, "v1.0.0", false, false)]);
+    f.commit("v1.0.0", "f0f0", "2026-11-28T10:59:00Z");
+    f.compare("a1a1", "f0f0", "ahead", &[], 4);
+    f.compare("b2b2", "f0f0", "behind", &[], 0);
+    f.cycle().await;
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Released));
+    assert_eq!(f.stage(&b).await, Some(DeliveryStage::Merged));
+    f.release_list(vec![
+        fixtures::release_at(8, "v2.0.0", "2026-11-28T12:00:00Z"),
+        fixtures::release(7, "v1.0.0", false, false),
+    ]);
+    f.commit("v2.0.0", "e0e0", "2026-11-28T11:59:00Z");
+    f.compare("f0f0", "e0e0", "ahead", &["b2b2", "e0e0"], 2);
+    let paths = f.cycle().await;
+    assert_eq!(
+        f.stage(&b).await,
+        Some(DeliveryStage::Released),
+        "{paths:?}"
+    );
+    let v2 = f.version("v2.0.0").await.unwrap();
+    assert!(v2.task_ids.contains(&a.id), "{v2:?}");
+    assert!(v2.task_ids.contains(&b.id), "{v2:?}");
+    f.state
+        .delivery
+        .apply_deploy(axle::delivery::signal::DeploySignal {
+            project: f.project.id,
+            environment: "production".into(),
+            version: "v2.0.0".into(),
+            sha: None,
+            url: None,
+            tasks: vec![],
+            source: SignalSource::Cli,
+            delivery_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Deployed));
+    assert_eq!(f.stage(&b).await, Some(DeliveryStage::Deployed));
+}
+
+/// A release cut from an older line (it does not descend from the previous one) carries
+/// nothing over.
+#[tokio::test]
+async fn a_release_that_does_not_descend_carries_nothing() {
+    let f = fx().await;
+    f.sources(ReleaseSource::GithubReleases, None, DeploySource::Generic)
+        .await;
+    let a = f.merged(12, "a1a1").await;
+    let b = f.merged(13, "b2b2").await;
+    f.script_list();
+    f.release_list(vec![fixtures::release(7, "v1.0.0", false, false)]);
+    f.commit("v1.0.0", "f0f0", "2026-11-28T10:59:00Z");
+    f.compare("a1a1", "f0f0", "ahead", &[], 4);
+    f.compare("b2b2", "f0f0", "behind", &[], 0);
+    f.cycle().await;
+    f.release_list(vec![
+        fixtures::release_at(8, "v0.9.1", "2026-11-28T12:00:00Z"),
+        fixtures::release(7, "v1.0.0", false, false),
+    ]);
+    f.commit("v0.9.1", "e0e0", "2026-11-28T11:59:00Z");
+    f.compare("f0f0", "e0e0", "diverged", &["e0e0"], 1);
+    f.compare("b2b2", "e0e0", "ahead", &[], 1);
+    f.cycle().await;
+    assert_eq!(f.stage(&b).await, Some(DeliveryStage::Released));
+    let v = f.version("v0.9.1").await.unwrap();
+    assert_eq!(v.task_ids, vec![b.id]);
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Released));
+}
