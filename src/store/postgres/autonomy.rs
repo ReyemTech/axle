@@ -4,10 +4,10 @@ use sqlx::Row;
 use time::OffsetDateTime;
 
 use crate::domain::{AgentId, ProjectId, Task, TaskId};
-use crate::store::{AutonomyMarks, StoreResult};
+use crate::store::{AutonomyBlock, AutonomyMarks, StoreResult, TransitionRequest, Transitioned};
 
 use super::PostgresStore;
-use super::common::task_from;
+use super::common::{begin, task_from, task_locked, transition_in};
 
 impl PostgresStore {
     pub(super) async fn autonomy_marks(
@@ -15,35 +15,38 @@ impl PostgresStore {
         task: TaskId,
         owner: AgentId,
     ) -> StoreResult<AutonomyMarks> {
-        let row = sqlx::query(
-            "SELECT
-               (SELECT MAX(e.created_at) FROM task_events e
-                  LEFT JOIN agents ea ON ea.id = e.actor_agent_id
-                 WHERE e.task_id = $1
-                   AND ((COALESCE(ea.merged_into, e.actor_agent_id)
-                           = COALESCE((SELECT merged_into FROM agents WHERE id = $2), $2)
-                         AND e.kind NOT IN ('renewed', 'workspace'))
-                        OR e.kind IN ('pr_linked', 'pr_relinked', 'pr_paths', 'stage_reached')))
-                 AS progress_at,
-               (SELECT MAX(at) FROM (
-                  SELECT e.created_at AS at FROM task_events e
-                   WHERE e.task_id = $1
-                     AND e.kind IN ('claimed', 'lease_expired_takeover', 'unblocked',
-                                    'reopened', 'plan_approved', 'plan_changes_requested')
-                  UNION ALL
-                  SELECT m.created_at FROM messages m
-                   WHERE m.task_id = $1 AND m.from_agent_id IS NULL AND m.kind = 'message')
-                  AS marks)
-                 AS rearm_at",
-        )
-        .bind(task.as_uuid())
-        .bind(owner.as_uuid())
-        .fetch_one(&mut *self.db.read().await?)
-        .await?;
-        Ok(AutonomyMarks {
-            progress_at: row.try_get("progress_at")?,
-            rearm_at: row.try_get("rearm_at")?,
-        })
+        marks_in(&mut *self.db.read().await?, task, owner).await
+    }
+
+    pub(super) async fn block_for_autonomy(
+        &self,
+        guard: &AutonomyBlock,
+        req: &TransitionRequest,
+    ) -> StoreResult<Option<Transitioned>> {
+        // The task row is locked first: declaring paths locks it too, and a post to the task's
+        // thread takes it `FOR SHARE`, so neither can commit between the marks read here and
+        // the transition.
+        let mut tx = begin(&self.db).await?;
+        let Some(task) = task_locked(&mut tx, guard.task).await? else {
+            return Ok(None);
+        };
+        if task.status != crate::domain::TaskStatus::Claimed
+            || task.owner_session_id != Some(guard.owner)
+            || task.version != guard.version
+        {
+            return Ok(None);
+        }
+        let marks = marks_in(&mut tx, guard.task, guard.owner_agent).await?;
+        if marks
+            .progress_at
+            .max(marks.rearm_at)
+            .is_some_and(|at| at > guard.since)
+        {
+            return Ok(None);
+        }
+        let done = transition_in(&mut tx, req, None).await?;
+        tx.commit().await?;
+        Ok(done)
     }
 
     pub(super) async fn autonomy_open_tasks(
@@ -78,4 +81,41 @@ impl PostgresStore {
         .map(task_from)
         .collect()
     }
+}
+
+/// The marks of `task` for its owner's agent `owner`, on `conn`.
+async fn marks_in(
+    conn: &mut sqlx::PgConnection,
+    task: TaskId,
+    owner: AgentId,
+) -> StoreResult<AutonomyMarks> {
+    let row = sqlx::query(
+        "SELECT
+               (SELECT MAX(e.created_at) FROM task_events e
+                  LEFT JOIN agents ea ON ea.id = e.actor_agent_id
+                 WHERE e.task_id = $1
+                   AND ((COALESCE(ea.merged_into, e.actor_agent_id)
+                           = COALESCE((SELECT merged_into FROM agents WHERE id = $2), $2)
+                         AND e.kind NOT IN ('renewed', 'workspace'))
+                        OR e.kind IN ('pr_linked', 'pr_relinked', 'pr_paths', 'stage_reached')))
+                 AS progress_at,
+               (SELECT MAX(at) FROM (
+                  SELECT e.created_at AS at FROM task_events e
+                   WHERE e.task_id = $1
+                     AND e.kind IN ('claimed', 'lease_expired_takeover', 'unblocked',
+                                    'reopened', 'plan_approved', 'plan_changes_requested')
+                  UNION ALL
+                  SELECT m.created_at FROM messages m
+                   WHERE m.task_id = $1 AND m.from_agent_id IS NULL AND m.kind = 'message')
+                  AS marks)
+                 AS rearm_at",
+    )
+    .bind(task.as_uuid())
+    .bind(owner.as_uuid())
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(AutonomyMarks {
+        progress_at: row.try_get("progress_at")?,
+        rearm_at: row.try_get("rearm_at")?,
+    })
 }

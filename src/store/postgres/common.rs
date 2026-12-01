@@ -902,6 +902,17 @@ pub(super) async fn insert_message(
     let m = &live;
     let (from_agent, from_session) = m.from.ids();
     let (to_kind, to_id) = m.to.columns();
+    // A human post in a task's thread re-arms autonomy's count: it takes the task row in
+    // share mode, so it cannot commit between `block_for_autonomy`'s read of the marks and
+    // its transition (which holds the row for update).
+    if from_agent.is_none()
+        && let Some(task) = m.task_id
+    {
+        sqlx::query("SELECT 1 FROM tasks WHERE id = $1 FOR SHARE")
+            .bind(task.as_uuid())
+            .fetch_optional(&mut *conn)
+            .await?;
+    }
     sqlx::query(
         "INSERT INTO messages
              (id, project_id, from_agent_id, from_session_id, token_id, to_kind, to_id, task_id,

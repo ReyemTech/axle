@@ -1155,6 +1155,14 @@ pub trait Store: Send + Sync {
         now: OffsetDateTime,
         limit: u32,
     ) -> StoreResult<Vec<Task>>;
+    /// Applies `req` (autonomy's `claimed → blocked`) only while `guard` holds, read in the
+    /// same transaction as the write: progress or a re-arm committed after the caller's read
+    /// makes it miss (`None`), even when it did not move the task's version.
+    async fn block_for_autonomy(
+        &self,
+        guard: &AutonomyBlock,
+        req: &TransitionRequest,
+    ) -> StoreResult<Option<Transitioned>>;
     /// The billing of each session's newest usage record (by `occurred_at`, then id); a
     /// session with no record is left out.
     async fn session_billing(

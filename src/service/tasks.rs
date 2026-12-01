@@ -2625,7 +2625,7 @@ impl TaskService {
     /// Autonomy's stop: blocks `id` on the human after `nudges` resume nudges without progress
     /// since `since` (the count's re-arm point). Only from `claimed`, only while `owner` still
     /// holds it at `version`, and only when no progress or re-arm was recorded since `since`
-    /// (read just before the guarded write, since declaring paths does not move the version);
+    /// (checked in the write's transaction, since declaring paths does not move the version);
     /// otherwise `None`, and the next pass looks again. The block detail is Axle's own text
     /// (`waiting_on: human`), the event is Axle's with the payload
     /// `{"by": "autonomy", "nudges", "since"}`, and the change is published like any block.
@@ -2649,14 +2649,6 @@ impl TaskService {
         let Some(agent) = task.owner_agent_id else {
             return Ok(None);
         };
-        let marks = self.store.autonomy_marks(id, agent).await?;
-        if marks
-            .progress_at
-            .max(marks.rearm_at)
-            .is_some_and(|at| at > since)
-        {
-            return Ok(None);
-        }
         let reason = format!(
             "No progress after {nudges} autonomous nudge{}",
             if nudges == 1 { "" } else { "s" }
@@ -2705,7 +2697,16 @@ impl TaskService {
             version: Some(version),
             sanctioned: None,
         };
-        let Some(done) = self.store.transition_task(&req).await? else {
+        // The progress and re-arm marks are checked in the write's own transaction: a path
+        // declaration or a human post that lands after the pass's read makes it miss.
+        let guard = crate::store::AutonomyBlock {
+            task: id,
+            owner,
+            owner_agent: agent,
+            version,
+            since,
+        };
+        let Some(done) = self.store.block_for_autonomy(&guard, &req).await? else {
             return Ok(None);
         };
         self.after_transition(&done, &req.event, None).await;
