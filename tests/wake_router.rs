@@ -1519,3 +1519,191 @@ async fn each_wake_request_has_its_own_id() {
     assert!(a.starts_with("wake-"), "{a}");
     assert_ne!(a, b, "a new request is a new id");
 }
+
+// ---------------------------------------------------------------- route_with (autonomy)
+
+use axle::service::wake::RouteOpts;
+
+impl Env {
+    /// An unsanctioned open task in `PROJECT` (what autonomy picks up).
+    async fn unsanctioned(&self, title: &str) -> Task {
+        let project = self.project(PROJECT).await;
+        let task = self.task_with(project, title, Eligibility::default()).await;
+        self.store
+            .transition_task(&TransitionRequest {
+                sanctioned: Some(false),
+                ..release_like(task.id, self.now())
+            })
+            .await
+            .unwrap();
+        self.get(task.id).await
+    }
+
+    async fn route_with(&self, task: &Task, opts: &RouteOpts) -> RouteOutcome {
+        self.wake
+            .route_with(task, WakeTrigger::AutonomyPickup, None, opts)
+            .await
+            .unwrap()
+    }
+}
+
+/// A no-op transition of an open task (keeps it open), to flip `sanctioned`.
+fn release_like(task: TaskId, now: OffsetDateTime) -> TransitionRequest {
+    TransitionRequest {
+        task,
+        from: vec![TaskStatus::Open],
+        to: None,
+        owner: None,
+        lease: LeaseUpdate::Keep,
+        clear_owner: false,
+        now,
+        token: None,
+        event: TaskEvent {
+            id: uuid::Uuid::now_v7(),
+            task_id: task,
+            at: now,
+            actor: Actor::Human,
+            kind: TaskEventKind::Edited,
+            note: None,
+            payload: None,
+        },
+        plan_from: None,
+        plan_to: None,
+        message: None,
+        latest_plan: None,
+        archive_plans: false,
+        block: None,
+        unblock: None,
+        version: None,
+        sanctioned: None,
+    }
+}
+
+fn pickup_opts(now: OffsetDateTime) -> RouteOpts {
+    RouteOpts {
+        idle_before: Some(now - Duration::minutes(15)),
+        allow_unsanctioned: true,
+        quiet: true,
+        allow: None,
+        text: Some("PICKUP TEXT".into()),
+        autonomy: Some("pickup"),
+    }
+}
+
+#[tokio::test]
+async fn route_with_unsanctioned_needs_the_flag() {
+    let env = Env::new().await;
+    let s = env.session("a").await;
+    env.idle_for(&s, Duration::minutes(20)).await;
+    let task = env.unsanctioned("loose work").await;
+    assert!(!task.sanctioned);
+    let without = RouteOpts {
+        allow_unsanctioned: false,
+        ..pickup_opts(env.now())
+    };
+    assert_eq!(env.route_with(&task, &without).await, RouteOutcome::Queued);
+    assert_eq!(
+        routed_to(env.route_with(&task, &pickup_opts(env.now())).await),
+        s.session.id
+    );
+}
+
+#[tokio::test]
+async fn route_with_idle_threshold_skips_recently_idle() {
+    let env = Env::new().await;
+    let recent = env.session("a").await;
+    let settled = env.session("b").await;
+    env.idle_for(&recent, Duration::minutes(2)).await;
+    let task = env.unsanctioned("loose work").await;
+    assert_eq!(
+        env.route_with(&task, &pickup_opts(env.now())).await,
+        RouteOutcome::Queued
+    );
+    env.idle_for(&settled, Duration::minutes(20)).await;
+    assert_eq!(
+        routed_to(env.route_with(&task, &pickup_opts(env.now())).await),
+        settled.session.id
+    );
+}
+
+#[tokio::test]
+async fn route_with_allow_list() {
+    let env = Env::new().await;
+    let a = env.session("a").await;
+    let b = env.session("b").await;
+    env.idle_for(&a, Duration::minutes(30)).await;
+    env.idle_for(&b, Duration::minutes(20)).await;
+    let task = env.unsanctioned("loose work").await;
+    let only_b = RouteOpts {
+        allow: Some(vec![b.session.id]),
+        ..pickup_opts(env.now())
+    };
+    assert_eq!(
+        routed_to(env.route_with(&task, &only_b).await),
+        b.session.id
+    );
+    // An empty allow-list routes to nobody.
+    let task2 = env.unsanctioned("more").await;
+    let nobody = RouteOpts {
+        allow: Some(vec![]),
+        ..pickup_opts(env.now())
+    };
+    assert_eq!(env.route_with(&task2, &nobody).await, RouteOutcome::Queued);
+}
+
+#[tokio::test]
+async fn route_with_quiet_leaves_no_trace() {
+    let env = Env::new().await;
+    let task = env.unsanctioned("loose work").await;
+    // Nobody free: no `queued` event, no wake-log row.
+    assert_eq!(
+        env.route_with(&task, &pickup_opts(env.now())).await,
+        RouteOutcome::Queued
+    );
+    assert_eq!(env.count_kind(task.id, TaskEventKind::Queued).await, 0);
+    assert_eq!(env.attempts(WakeOutcome::Skipped, None).await, 0);
+    // Paused: neither.
+    env.store
+        .put_server_settings(
+            &axle::domain::ServerSettings {
+                wake_paused: true,
+                headless_paused: false,
+            },
+            env.now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        env.route_with(&task, &pickup_opts(env.now())).await,
+        RouteOutcome::Paused
+    );
+    assert_eq!(env.count_kind(task.id, TaskEventKind::Queued).await, 0);
+    assert_eq!(env.attempts(WakeOutcome::Skipped, None).await, 0);
+}
+
+#[tokio::test]
+async fn route_with_text_and_autonomy_tag() {
+    let mut env = Env::new().await;
+    let s = env.session("a").await;
+    env.idle_for(&s, Duration::minutes(20)).await;
+    let task = env.unsanctioned("loose work").await;
+    env.wakes();
+    assert_eq!(
+        routed_to(env.route_with(&task, &pickup_opts(env.now())).await),
+        s.session.id
+    );
+    let wakes = env.wakes();
+    assert_eq!(
+        wakes,
+        vec![(s.session.id, Some(task.id), "PICKUP TEXT".to_string())]
+    );
+    let routed = env
+        .store
+        .task_events(task.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == TaskEventKind::Routed)
+        .unwrap();
+    assert_eq!(routed.payload.unwrap()["autonomy"], "pickup");
+}
