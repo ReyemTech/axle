@@ -302,6 +302,11 @@ An amber band (Warn Soft fill, Caution Amber 1px border, 6px radius) at the top 
 
 A **work request** card leads with "Work request · project ← agent · age", shows the title and first line of the body as framed peer text, and carries Approve request (primary), Decline and Reply as inline disclosures with labelled submit buttons. On the board, requests sit in a **Requested** lane (dashed amber ring beside the word) at the top of the open column; an approved task waiting for a session shows a "queued" badge (dashed ink ring beside the word).
 
+A **No progress** card (key `no-progress`) is Axle's own text, not framed peer text: why autonomy stopped (the nudge count and since when), a reply box, Release task and Turn autonomy off. It replaces the task's Blocked on you card.
+
+### Autonomy chips
+Autonomy never speaks by colour alone. The board bar carries one chip, outlined and quiet when running ("Autonomy: pick up · Claude 5h 62% · week 81%") and Caution Amber outlined when held ("Autonomy held · Claude week 81%", "· no limit reading"); across projects it counts ("Autonomy on in 2 projects · 1 held"). A held project adds **autonomy held** to the top bar (the blocked glyph plus the words). A card being resumed carries an amber outlined "nudge 2 of 3" chip. On Projects, the Autonomy panel's summary carries the "held: …" chip; account lines at the limit read "— holding" and turn amber.
+
 ### Plan panel
 On the task page, above the lease: the latest plan as peer text in a card-filled box. While it awaits the human the panel takes the Needs-you treatment (warn soft fill, 2px amber border, warn title with the plan-awaiting glyph) and carries Approve plan plus a Request changes form with a required note.
 
