@@ -160,6 +160,8 @@ pub struct RuntimeReport<'a> {
     pub driver_usable: Option<bool>,
     pub pane_id: Option<Option<&'a str>>,
     pub context: Option<ContextReading>,
+    /// The context was read below the handoff threshold at this time; the latest is kept.
+    pub context_low_at: Option<OffsetDateTime>,
     pub now: OffsetDateTime,
 }
 
@@ -174,6 +176,7 @@ impl<'a> RuntimeReport<'a> {
             driver_usable: None,
             pane_id: None,
             context: None,
+            context_low_at: None,
             now,
         }
     }
@@ -189,6 +192,8 @@ pub struct SessionRuntime {
     pub driver_usable: bool,
     pub pane_id: Option<String>,
     pub context: Option<ContextReading>,
+    /// When the context was last read below the handoff threshold.
+    pub context_low_at: Option<OffsetDateTime>,
     pub updated_at: OffsetDateTime,
 }
 

@@ -17,8 +17,8 @@ use crate::clock::Clock;
 use crate::config::ServerConfig;
 use crate::domain::{
     HandoffBy, HandoffId, HandoffState, HandoffTrigger, PaneDriver, ProjectId, ResetMode, Session,
-    SessionId, TaskId, TaskStatus, TurnState, WakeChannel, WakeKind, WakeOutcome, WakeTrigger,
-    short_id,
+    SessionId, TaskEventKind, TaskId, TaskStatus, TurnState, WakeChannel, WakeKind, WakeOutcome,
+    WakeTrigger, short_id,
 };
 use crate::events::{Event, EventBus};
 use crate::http::Shutdown;
@@ -577,13 +577,20 @@ impl HandoffService {
         Ok(self.store.live_handoff(session).await?.is_some())
     }
 
-    /// One bus event (the subscriber): a task its session finished (`done` or
-    /// `delivering`, whoever moved it) may ask for a handoff (trigger `task_done`).
+    /// One bus event (the subscriber): a task its session just finished (moved to `done`
+    /// or `delivering` by a `Done` event, whoever moved it) may ask for a handoff (trigger
+    /// `task_done`). Other events about a finished task (the human's ack, a later delivery
+    /// stage) are not a finish.
     pub async fn on_event(&self, event: &Event) -> StoreResult<()> {
-        let Event::TaskChanged { id, status, .. } = *event else {
+        let Event::TaskChanged {
+            id, status, kind, ..
+        } = *event
+        else {
             return Ok(());
         };
-        if !matches!(status, TaskStatus::Done | TaskStatus::Delivering) {
+        if kind != TaskEventKind::Done
+            || !matches!(status, TaskStatus::Done | TaskStatus::Delivering)
+        {
             return Ok(());
         }
         let Some(task) = self.store.get_task(id).await? else {
@@ -645,17 +652,15 @@ impl HandoffService {
     /// The context trigger (spec "Context filling"): with `handoff.enabled` and
     /// `handoff.on_context`, a fresh reading at or over `handoff.context_percent` asks for a
     /// handoff, once per episode. An episode ends when the context shrinks (a compaction or
-    /// a clear): the session's last context handoff is not live, and this reading is lower
-    /// than the one it was asked at, so the context went down since and is filling again.
+    /// a clear) after the session's last context handoff, which is no longer live: a reading
+    /// below the threshold since it was asked (kept as `context_low_at`), or this reading
+    /// lower than the one it was asked at.
     async fn context_trigger(
         &self,
         session: SessionId,
         reading: &ContextReading,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
-        if self.store.live_handoff(session).await?.is_some() {
-            return Ok(());
-        }
         let Some(s) = self.store.get_session(session).await? else {
             return Ok(());
         };
@@ -670,6 +675,19 @@ impl HandoffService {
         let settings = settings::effective(&*self.store, Some(project))
             .await?
             .handoff();
+        if reading.percent < f64::from(settings.context_percent) {
+            // Remembered even while a handoff is live: it ends the episode for the next one.
+            self.store
+                .record_runtime(&RuntimeReport {
+                    context_low_at: Some(reading.at),
+                    ..RuntimeReport::empty(session, now)
+                })
+                .await?;
+            return Ok(());
+        }
+        if self.store.live_handoff(session).await?.is_some() {
+            return Ok(());
+        }
         let last = self
             .store
             .list_handoffs(&HandoffQuery {
@@ -680,8 +698,17 @@ impl HandoffService {
             .await?
             .into_iter()
             .find(|h| h.trigger == HandoffTrigger::Context);
+        let low_at = self
+            .store
+            .session_runtime(&[session])
+            .await?
+            .into_iter()
+            .next()
+            .and_then(|r| r.context_low_at);
         let episode_done = last.is_some_and(|h| {
-            h.state.is_live() || h.context_percent.is_none_or(|p| reading.percent >= p)
+            h.state.is_live()
+                || (low_at.is_none_or(|low| low < h.created_at)
+                    && h.context_percent.is_none_or(|p| reading.percent >= p))
         });
         let due = rules::context_due(&rules::ContextInput {
             enabled: settings.enabled,

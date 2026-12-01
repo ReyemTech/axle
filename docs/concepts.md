@@ -434,9 +434,10 @@ types "continue". The flow, one record per handoff, visible in the UI:
      `token_count`) and asks for a handoff at `handoff.context_percent` (70% by default),
      below the harness's own auto-compaction. Once per episode: a session that cancelled or
      lost its context handoff to a compaction is asked again only after its context shrank
-     and filled up again.
+     (below the threshold, or below where it was asked) and filled up again.
    - **A task finished:** with `handoff.enabled` and `handoff.on_task_done`, when a task a
-     session holds becomes done or delivering (whoever moved it) and the session holds no
+     session holds is completed into done or delivering (whoever completed it; acknowledging
+     it or a later delivery stage does not count) and the session holds no
      other, but only where a pane driver can clear it in place (never "type /clear" after
      every task).
 2. **Composing.** At the session's next turn end (its Stop hook) or, when it is idle and has a

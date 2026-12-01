@@ -640,6 +640,25 @@ store_matrix!(runtime_context_moves_forward_only, |store: Arc<
     assert_eq!(rt.context, Some(reading(60.0, at(90))));
 });
 
+store_matrix!(runtime_context_low_keeps_the_latest, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session("mac").await;
+    let at = |s: i64| T0 + Duration::seconds(s);
+    for (low, expect) in [(Some(60), 60), (Some(30), 60), (None, 60), (Some(90), 90)] {
+        env.store
+            .record_runtime(&RuntimeReport {
+                context_low_at: low.map(at),
+                ..RuntimeReport::empty(a.session.id, at(100))
+            })
+            .await
+            .unwrap();
+        let rt = &env.store.session_runtime(&[a.session.id]).await.unwrap()[0];
+        assert_eq!(rt.context_low_at, Some(at(expect)), "{low:?}");
+    }
+});
+
 store_matrix!(runtime_reads_many, |store: Arc<dyn Store>| async move {
     let env = Env::new(store);
     let a = env.session("mac").await;

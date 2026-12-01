@@ -1911,6 +1911,26 @@ store_matrix!(
     }
 );
 
+store_matrix!(
+    context_refills_past_the_last_percent_after_compaction,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        env.setting("handoff.enabled", serde_json::json!(true))
+            .await;
+        let a = env.session().await;
+        env.busy(&a).await;
+        assert!(env.stop_at(&a, 72.0).await.is_some());
+        env.state
+            .handoff
+            .on_pre_compact(a.session.id)
+            .await
+            .unwrap();
+        // The compaction shrank it below the threshold; it refills past where it was asked.
+        assert!(env.stop_at(&a, 20.0).await.is_none());
+        assert!(env.stop_at(&a, 75.0).await.is_some());
+    }
+);
+
 /// A claimed task of `by`, completed by `by`.
 async fn finished(env: &Env, by: &Resolved) -> Task {
     let t = env.claimed(by).await;
@@ -2023,6 +2043,39 @@ store_matrix!(
         env.pane(&a, PaneDriver::Herdr, true).await;
         deliver_events(&mut env).await;
         finished(&env, &a).await;
+        deliver_events(&mut env).await;
+        assert!(
+            env.store()
+                .live_handoff(a.session.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+);
+
+store_matrix!(
+    task_done_not_asked_again_on_ack,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        env.setting("handoff.enabled", serde_json::json!(true))
+            .await;
+        env.setting("handoff.on_task_done", serde_json::json!(true))
+            .await;
+        let a = env.session().await;
+        env.pane(&a, PaneDriver::Herdr, true).await;
+        deliver_events(&mut env).await;
+        let t = finished(&env, &a).await;
+        deliver_events(&mut env).await;
+        let h = env
+            .store()
+            .live_handoff(a.session.id)
+            .await
+            .unwrap()
+            .unwrap();
+        env.state.handoff.cancel(h.id, "test").await.unwrap();
+        // The human acknowledges the finished task: nothing just finished.
+        env.state.tasks.ack_done(&[t.id]).await.unwrap();
         deliver_events(&mut env).await;
         assert!(
             env.store()
