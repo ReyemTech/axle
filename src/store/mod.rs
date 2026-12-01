@@ -518,7 +518,8 @@ pub trait Store: Send + Sync {
     ///
     /// Then it inserts `req.parent` under `req.previous_parent`, claimed by the task's owner
     /// and session with a lease until `req.parent_lease_until` and with the task's
-    /// `sanctioned` and request chain; moves the task's extra participating projects to the
+    /// `sanctioned` and request chain, marked `auto_parent` (the parent rule finishes it on
+    /// its own when its last child closes, see `parent_step`); moves the task's extra participating projects to the
     /// new parent; sets the task's `parent_id` to the new parent (bumping `version` /
     /// `updated_at`, nothing else); inserts `req.child` under the new parent (sanctioned as
     /// `insert_task` would, for `req.cover`); and appends the four events and three messages.

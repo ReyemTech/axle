@@ -335,7 +335,7 @@ impl DeliveryService {
                 Some("merged on GitHub"),
                 Actor::Human,
                 None,
-                moved.children_complete,
+                &moved.children_complete,
                 &moved.ancestors,
             )
             .await;

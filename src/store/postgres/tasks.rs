@@ -375,6 +375,11 @@ impl PostgresStore {
         let parent = live_task(&mut tx, &parent).await?;
         let child = live_task(&mut tx, &child).await?;
         insert_task_row(&mut tx, &parent, req.token).await?;
+        // Axle made this parent: it finishes on its own when its last child closes.
+        sqlx::query("UPDATE tasks SET auto_parent = true WHERE id = $1")
+            .bind(parent.id.as_uuid())
+            .execute(&mut *tx)
+            .await?;
         // The running task's participating projects move up to the new parent (a subtask
         // belongs to one project); the new subtask is in one of them or the parent's own.
         sqlx::query(

@@ -388,10 +388,11 @@ pub fn projects_added_payload(added: &[ProjectId]) -> serde_json::Value {
 #[derive(Debug, Clone)]
 pub struct Transitioned {
     pub task: Task,
-    /// The task on which this transition recorded `children_complete` (it closed that
-    /// task's last open child, and a `claimed` one moved to `review`): the parent, or an
-    /// ancestor the parent rule finished its way up to.
-    pub children_complete: Option<TaskId>,
+    /// The tasks on which this transition recorded `children_complete` (it closed that
+    /// task's last open child), lowest first: the parent, then any ancestor the parent rule
+    /// finished its way up to. A `claimed` parent moved to `review` and ends the list; one
+    /// Axle created (`auto_parent`) finished on its own and the rule went on up the tree.
+    pub children_complete: Vec<TaskId>,
     /// Tasks this transition unblocked (it made the task `done`; see `UnblockRule`).
     pub unblocked: Vec<Unblocked>,
     /// The ancestors the parent rule moved in this transition, as it left them (each once,

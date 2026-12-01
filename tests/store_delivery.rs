@@ -3080,3 +3080,84 @@ store_matrix_raw!(
         assert!(matches!(err, DeliveryError::NoNextStage), "{err}");
     }
 );
+
+impl Fx {
+    /// A subtask of the running task `x` (which has a linked PR, so work of its own): Axle
+    /// puts a new parent above `x`. The subtask, claimed by the owner, and the parent's id.
+    async fn split(&self, x: &Task) -> (Task, TaskId) {
+        let child = self
+            .svc
+            .create(
+                Caller::Agent(&self.owner),
+                NewTask {
+                    project_id: self.project.id,
+                    parent_id: Some(x.id),
+                    title: "write the docs".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        let p = child.parent_id.expect("a subtask");
+        assert_ne!(p, x.id, "a parent was inserted above the running task");
+        self.svc.claim(&self.owner, child.id).await.unwrap();
+        (self.get(child.id).await, p)
+    }
+}
+
+store_matrix!(auto_parent_waits_for_delivering_child, |store: Arc<
+    dyn Store,
+>| async move {
+    use DeliveryStage::*;
+    let fx = Fx::new(store).await;
+    fx.stages(&[InPr, Merged]).await;
+    let x = fx.claimed("build the api", None).await;
+    fx.link(x.id, 41).await;
+    let (c, p) = fx.split(&x).await;
+
+    assert_eq!(
+        fx.complete(x.id, T1).await.1,
+        CompletionTarget::Delivering(InPr)
+    );
+    assert_eq!(fx.complete(c.id, T1).await.1, CompletionTarget::Done);
+    // A delivering child is still open: the parent waits, claimed.
+    assert_eq!(fx.get(p).await.status, TaskStatus::Claimed);
+    assert!(!fx.kinds(p).await.contains(&TaskEventKind::ChildrenComplete));
+
+    fx.deliver(x.id, T2).await;
+    let parent = fx.get(p).await;
+    assert_eq!(parent.status, TaskStatus::Done);
+    assert_eq!(parent.done_at, Some(T2));
+    assert!(fx.kinds(p).await.contains(&TaskEventKind::ChildrenComplete));
+});
+
+store_matrix!(auto_parent_with_own_pr_goes_delivering, |store: Arc<
+    dyn Store,
+>| async move {
+    use DeliveryStage::*;
+    let fx = Fx::new(store).await;
+    fx.stages(&[InPr, Merged]).await;
+    let x = fx.claimed("build the api", None).await;
+    fx.link(x.id, 42).await;
+    let (c, p) = fx.split(&x).await;
+    // Someone links a PR to the parent itself.
+    fx.link(p, 43).await;
+
+    fx.complete(x.id, T1).await;
+    fx.deliver(x.id, T1).await;
+    assert_eq!(fx.get(p).await.status, TaskStatus::Claimed);
+    fx.complete(c.id, T2).await;
+
+    // Its own PR is short of the last stage: it delivers, like `task_complete` would.
+    let parent = fx.get(p).await;
+    assert_eq!(parent.status, TaskStatus::Delivering);
+    assert_eq!(parent.delivery_stage, Some(InPr));
+    assert_eq!(parent.done_at, None);
+    assert_eq!(parent.lease_expires_at, None);
+    let finish = last_of(&fx.store.task_events(p).await.unwrap(), TaskEventKind::Done);
+    assert_eq!(finish.payload.unwrap()["delivering"], "in_pr");
+
+    // Its PR merging finishes it.
+    fx.deliver(p, T3).await;
+    assert_eq!(fx.get(p).await.status, TaskStatus::Done);
+});

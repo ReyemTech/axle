@@ -769,7 +769,8 @@ impl TaskService {
     /// done. Instead, in one transaction, a new parent P with X's title, body and projects
     /// takes X's place (under X's old parent, if any), held by X's owner and session; X moves
     /// under P keeping everything else, and the subtask goes under P. Later subtasks of X go
-    /// under P too. X just claimed, with no own work yet, takes the subtask as asked; a
+    /// under P too. P finishes on its own when its last subtask closes (see `insert_above`).
+    /// X just claimed, with no own work yet, takes the subtask as asked; a
     /// `planning` X refuses it (the plan gate). The store re-decides the placement under its
     /// lock.
     pub async fn create_placed(&self, by: Caller<'_>, new: NewTask) -> Result<Created, TaskError> {
@@ -1324,8 +1325,10 @@ impl TaskService {
 
     /// Puts a new parent above the running task `running` and creates `new` under it, beside
     /// `running` (see `create_placed`). The new parent is held by `running`'s owner and
-    /// session, so the usual rule moves it to `review` once all its subtasks are done. `None`
-    /// when the store's guard missed.
+    /// session, and marked as one Axle created (`auto_parent`): once all its subtasks are done
+    /// or cancelled it finishes on its own (`done`, `delivering` with a PR of its own short of
+    /// the last stage, or `cancelled` when every subtask was), with a note listing each
+    /// subtask's outcome, instead of moving to `review`. `None` when the store's guard missed.
     async fn insert_above(
         &self,
         by: Caller<'_>,
@@ -3157,7 +3160,7 @@ impl TaskService {
                 event.note.as_deref(),
                 event.actor,
                 token,
-                done.children_complete,
+                &done.children_complete,
                 &done.ancestors,
             )
             .await;

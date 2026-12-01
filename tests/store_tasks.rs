@@ -7,12 +7,13 @@ use axle::clock::{Clock, TestClock};
 use axle::domain::PrLinkedBy;
 use axle::domain::{
     Actor, Address, Eligibility, Importance, Message, MessageId, MessageKind, ProjectId, SessionId,
-    Task, TaskEvent, TaskEventKind, TaskId, TaskStatus, WakeAttempt, WakeKind, WakeOutcome,
-    WakeTrigger,
+    Task, TaskEvent, TaskEventKind, TaskId, TaskStatus, WaitingOn, WakeAttempt, WakeKind,
+    WakeOutcome, WakeTrigger,
 };
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{
-    Caller, ClaimOutcome, Completion, NewRequest, NewTask, Progress, TaskError, TaskService,
+    BlockInput, Caller, ClaimOutcome, Completion, NewRequest, NewTask, Progress, TaskError,
+    TaskService,
 };
 use axle::store::{
     InboxFilter, LinkOutcome, LinkPrRequest, NewTaskPr, Recipient, Store, TaskFilter, TaskInsert,
@@ -2109,7 +2110,7 @@ store_matrix!(
 );
 
 store_matrix!(
-    new_parent_reviews_once_both_subtasks_are_done,
+    new_parent_finishes_once_both_subtasks_are_done,
     |store: Arc<dyn Store>| async move {
         let env = Env::new(store);
         let a = env.session("mac", "claude-code").await;
@@ -2123,14 +2124,13 @@ store_matrix!(
         assert_eq!(task_of(&env, p_id).await.status, TaskStatus::Claimed);
 
         env.svc.complete(&a, x.id, done("api")).await.unwrap();
+        // Axle created the parent, so it skips `review` and finishes on its own.
         let p = env.svc.get(p_id).await.unwrap();
-        assert_eq!(p.task.status, TaskStatus::Review);
+        assert_eq!(p.task.status, TaskStatus::Done);
         assert_eq!(p.task.owner_session_id, Some(a.session.id));
         assert_eq!(p.progress.done, 2);
-        assert_eq!(
-            p.events.last().map(|e| e.kind),
-            Some(TaskEventKind::ChildrenComplete)
-        );
+        let tail: Vec<_> = p.events.iter().rev().take(2).map(|e| e.kind).collect();
+        assert_eq!(tail, [TaskEventKind::Done, TaskEventKind::ChildrenComplete]);
     }
 );
 
@@ -2365,3 +2365,202 @@ store_matrix!(
         assert_eq!(children_of(&env, y.id).await, 1);
     }
 );
+
+// ------------------------------------------------- a parent Axle created finishes on its own
+
+/// `by` runs a task and asks for a subtask, which puts a parent Axle creates above it: the
+/// running task, the new subtask (claimed by `by`) and the new parent's id.
+async fn auto_split(env: &Env, by: &Resolved) -> (Task, Task, TaskId) {
+    let x = running(env, by).await;
+    split_running(env, by, &x).await
+}
+
+/// `split_running` for a task `by` already runs with work of its own.
+async fn split_running(env: &Env, by: &Resolved, x: &Task) -> (Task, Task, TaskId) {
+    let child = subtask(env, by, x).await;
+    let p = child.parent_id.expect("a subtask");
+    assert_ne!(p, x.id, "a parent was inserted above the running task");
+    let child = claimed(env.svc.claim(by, child.id).await.unwrap());
+    (task_of(env, x.id).await, child, p)
+}
+
+/// The parent's thread note listing its children's outcomes.
+async fn outcome_note(env: &Env, parent: TaskId) -> Message {
+    env.store
+        .task_thread(parent)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.subject.as_deref() == Some("subtasks finished"))
+        .expect("an outcome note")
+}
+
+store_matrix!(
+    auto_parent_finishes_done_when_children_finish,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac", "claude-code").await;
+        let (x, c, p) = auto_split(&env, &a).await;
+
+        env.svc.complete(&a, x.id, done("api")).await.unwrap();
+        assert_eq!(task_of(&env, p).await.status, TaskStatus::Claimed);
+        env.clock.advance(Duration::seconds(5));
+        env.svc.complete(&a, c.id, done("docs")).await.unwrap();
+
+        // The last child closing finishes the parent: done, no review step, lease ended.
+        let parent = task_of(&env, p).await;
+        assert_eq!(parent.status, TaskStatus::Done);
+        assert_eq!(parent.done_at, Some(env.clock.now()));
+        assert_eq!(parent.lease_expires_at, None);
+        let events = env.store.task_events(p).await.unwrap();
+        let ks: Vec<_> = events.iter().map(|e| e.kind).collect();
+        assert!(ks.contains(&TaskEventKind::ChildrenComplete), "{ks:?}");
+        let finish = events.last().unwrap();
+        assert_eq!(finish.kind, TaskEventKind::Done, "{ks:?}");
+        assert_eq!(finish.note.as_deref(), Some("all subtasks finished"));
+
+        // Its thread lists each child's outcome.
+        let note = outcome_note(&env, p).await;
+        assert_eq!(note.kind, MessageKind::System);
+        for child in [&x, &c] {
+            let line = format!("- {} \"{}\": done", child.id, child.title);
+            assert!(note.body.contains(&line), "{}", note.body);
+        }
+    }
+);
+
+store_matrix!(human_parent_still_goes_to_review, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session("mac", "claude-code").await;
+    for creator in [Caller::Human, Caller::Agent(&a)] {
+        let parent = env
+            .svc
+            .create(
+                creator,
+                NewTask {
+                    project_id: project_of(&a),
+                    title: "build the api".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        claimed(env.svc.claim(&a, parent.id).await.unwrap());
+        let c = child_of(&env, &parent).await;
+        claimed(env.svc.claim(&a, c.id).await.unwrap());
+        env.svc.complete(&a, c.id, done("shipped")).await.unwrap();
+
+        let p = task_of(&env, parent.id).await;
+        assert_eq!(p.status, TaskStatus::Review);
+        assert_eq!(p.done_at, None);
+        let thread = env.store.task_thread(parent.id).await.unwrap();
+        assert!(
+            thread
+                .iter()
+                .all(|m| m.subject.as_deref() != Some("subtasks finished"))
+        );
+    }
+});
+
+store_matrix!(nested_auto_parents_close_up_the_tree, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session("mac", "claude-code").await;
+    // P1 above X, next to C1; then C1 runs and gets P2 above it, next to C2.
+    let (x, c1, p1) = auto_split(&env, &a).await;
+    post(&env, &a, &c1).await;
+    let (c1, c2, p2) = split_running(&env, &a, &task_of(&env, c1.id).await).await;
+    assert_eq!(task_of(&env, p2).await.parent_id, Some(p1));
+
+    env.svc.complete(&a, x.id, done("api")).await.unwrap();
+    env.svc.complete(&a, c1.id, done("docs")).await.unwrap();
+    for p in [p1, p2] {
+        assert_eq!(task_of(&env, p).await.status, TaskStatus::Claimed);
+    }
+    env.clock.advance(Duration::seconds(5));
+    env.svc
+        .complete(&a, c2.id, done("more docs"))
+        .await
+        .unwrap();
+
+    // C2 finishes P2, and P2 finishing finishes P1.
+    for p in [p2, p1] {
+        let parent = task_of(&env, p).await;
+        assert_eq!(parent.status, TaskStatus::Done, "{p}");
+        assert_eq!(parent.done_at, Some(env.clock.now()));
+    }
+    let note = outcome_note(&env, p1).await;
+    assert!(note.body.contains(&format!("- {p2} ")), "{}", note.body);
+    assert!(note.body.contains(&format!("- {} ", x.id)), "{}", note.body);
+    let note = outcome_note(&env, p2).await;
+    assert!(
+        note.body.contains(&format!("- {} ", c2.id)),
+        "{}",
+        note.body
+    );
+});
+
+store_matrix!(auto_parent_all_cancelled_is_cancelled, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session("mac", "claude-code").await;
+    let (x, c, p) = auto_split(&env, &a).await;
+    env.svc.cancel(Caller::Human, x.id).await.unwrap();
+    assert_eq!(task_of(&env, p).await.status, TaskStatus::Claimed);
+    env.svc.cancel(Caller::Human, c.id).await.unwrap();
+
+    let parent = task_of(&env, p).await;
+    assert_eq!(parent.status, TaskStatus::Cancelled);
+    assert_eq!(parent.done_at, None);
+    let events = env.store.task_events(p).await.unwrap();
+    let finish = events.last().unwrap();
+    assert_eq!(finish.kind, TaskEventKind::Cancelled);
+    assert_eq!(finish.note.as_deref(), Some("every subtask was cancelled"));
+    let note = outcome_note(&env, p).await;
+    for child in [&x, &c] {
+        let line = format!("- {} \"{}\": cancelled", child.id, child.title);
+        assert!(note.body.contains(&line), "{}", note.body);
+    }
+
+    // One child done is enough for done.
+    let (x, c, p) = auto_split(&env, &a).await;
+    env.svc.cancel(Caller::Human, x.id).await.unwrap();
+    env.svc.complete(&a, c.id, done("docs")).await.unwrap();
+    assert_eq!(task_of(&env, p).await.status, TaskStatus::Done);
+});
+
+store_matrix!(auto_parent_closing_unblocks_waiters, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session("mac", "claude-code").await;
+    let (x, c, p) = auto_split(&env, &a).await;
+    let w = just_claimed(&env, &a).await;
+    env.svc
+        .block_with(
+            &a,
+            w.id,
+            BlockInput {
+                reason: Some("needs the api".into()),
+                waiting_on: Some(WaitingOn::Task(p)),
+                unblock: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(task_of(&env, w.id).await.status, TaskStatus::Blocked);
+
+    env.svc.complete(&a, x.id, done("api")).await.unwrap();
+    assert_eq!(task_of(&env, w.id).await.status, TaskStatus::Blocked);
+    env.svc.complete(&a, c.id, done("docs")).await.unwrap();
+
+    assert_eq!(task_of(&env, p).await.status, TaskStatus::Done);
+    let w = task_of(&env, w.id).await;
+    assert_eq!(w.status, TaskStatus::Claimed);
+    assert_eq!(w.block, None);
+    assert!(kinds(&env, &w).await.contains(&TaskEventKind::Unblocked));
+});
