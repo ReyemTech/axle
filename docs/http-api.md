@@ -638,7 +638,7 @@ Checked in this order:
 | `429` | Over 60 requests a minute for this hook (`Retry-After` set) |
 | `401`, empty | A missing or garbled header, a timestamp more than 300 s from the server's clock, or a wrong signature (no detail either way) |
 | `400` | A bad report (the message names the field) |
-| `409` | An `X-Axl-Delivery` id the project already logged (delivery ids are kept for good) |
+| `409` | An `X-Axl-Delivery` id the project already applied, or one another report is applying right now (delivery ids are kept for good; a claim whose report failed or died is taken over by the next report, after 60 s for a dead one) |
 | `202` | Applied: `{ "outcome", "matched", "message" }` as above; the signal's source is `webhook` |
 
 ## `POST /v1/usage`

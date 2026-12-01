@@ -332,6 +332,7 @@ pub const TABLES: &[TableSpec] = &[
         "id" => Uuid, "project_id" => Uuid, "kind" => Text, "source" => Text,
         "version" => Text, "sha" => Text, "environment" => Text, "url" => Text,
         "delivery_id" => Text, "outcome" => Text, "matched" => Int, "received_at" => Ts,
+        "claim_expires_at" => Ts,
     ]),
     export!("delivery_versions", key: ["project_id", "version"], order: "project_id, version",
         deferred: [], identity: None, columns: [

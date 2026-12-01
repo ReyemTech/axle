@@ -335,15 +335,32 @@ pub trait Store: Send + Sync {
         project: ProjectId,
         limit: u32,
     ) -> StoreResult<Vec<DeliverySignal>>;
-    /// Sets the outcome and matched count of logged signal `id`: a report that claimed its
-    /// delivery id by logging it first settles the row once applied. Nothing else changes.
+    /// Claims `s.delivery_id` (which must be set) for the report logging `s`, in one write:
+    /// inserts `s` with `claim_expires_at = lease_until` unless the project already logged
+    /// that id (`Claimed(s.id)`). An existing row is `Settled` when its claim is cleared,
+    /// taken over (`Claimed(its id)`, `claim_expires_at = lease_until`) when its claim
+    /// expired at or before `now`, else `Busy`. Of two concurrent claims exactly one wins.
+    async fn claim_signal(
+        &self,
+        s: &DeliverySignal,
+        lease_until: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<SignalClaim>;
+    /// The tasks with a stage row recorded by signal `signal`, by task id (what a signal
+    /// that is applied again already moved).
+    async fn tasks_moved_by(&self, signal: uuid::Uuid) -> StoreResult<Vec<TaskId>>;
+    /// Gives back the unsettled claim on logged signal `id` (its report failed): its claim
+    /// expires at `now`, so the next report with that id takes it over.
+    async fn abandon_signal(&self, id: uuid::Uuid, now: OffsetDateTime) -> StoreResult<()>;
+    /// Settles logged signal `id`: sets its outcome and matched count and clears its claim.
     async fn settle_signal(
         &self,
         id: uuid::Uuid,
         outcome: crate::domain::SignalOutcome,
         matched: u32,
     ) -> StoreResult<()>;
-    /// Whether the project already logged a signal with `delivery_id`.
+    /// Whether the project logged and settled a signal with `delivery_id` (a claim still
+    /// being applied does not count).
     async fn signal_seen(&self, project: ProjectId, delivery_id: &str) -> StoreResult<bool>;
     /// Inserts the project's webhook, or replaces its id, sealed secret, fingerprint and
     /// `rotated_at`, keeping `created_at`. A project folded by a merge stores on the project

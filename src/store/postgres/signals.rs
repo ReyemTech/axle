@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use crate::domain::{DeliverySignal, DeliveryVersion, ProjectId, TaskId};
 use crate::store::{
-    DeliveryHook, StoreResult, merge_task_ids, task_ids_from_json, task_ids_to_json,
+    DeliveryHook, SignalClaim, StoreResult, merge_task_ids, task_ids_from_json, task_ids_to_json,
 };
 
 use super::PostgresStore;
@@ -232,7 +232,7 @@ impl PostgresStore {
         Ok(sqlx::query_scalar(concat!(
             "SELECT EXISTS (SELECT 1 FROM delivery_signals WHERE project_id = ",
             live!(),
-            " AND delivery_id = $2)"
+            " AND delivery_id = $2 AND claim_expires_at IS NULL)"
         ))
         .bind(project.as_uuid())
         .bind(delivery_id)
@@ -336,13 +336,113 @@ impl PostgresStore {
         matched: u32,
     ) -> StoreResult<()> {
         let mut tx = begin(&self.db).await?;
-        sqlx::query("UPDATE delivery_signals SET outcome = $2, matched = $3 WHERE id = $1")
-            .bind(id)
-            .bind(outcome.as_str())
-            .bind(i32::try_from(matched).unwrap_or(i32::MAX))
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "UPDATE delivery_signals SET outcome = $2, matched = $3, claim_expires_at = NULL
+              WHERE id = $1",
+        )
+        .bind(id)
+        .bind(outcome.as_str())
+        .bind(i32::try_from(matched).unwrap_or(i32::MAX))
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(())
+    }
+}
+
+impl PostgresStore {
+    pub(super) async fn claim_signal(
+        &self,
+        s: &DeliverySignal,
+        lease_until: time::OffsetDateTime,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<SignalClaim> {
+        let mut tx = begin(&self.db).await?;
+        let project = live_project(&mut tx, s.project_id).await?;
+        // A concurrent insert of the same id waits on the unique index until the first
+        // commits, then inserts nothing.
+        let inserted = sqlx::query(
+            "INSERT INTO delivery_signals
+                 (id, project_id, kind, source, version, sha, environment, url, delivery_id,
+                  outcome, matched, received_at, claim_expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+             ON CONFLICT (project_id, delivery_id) WHERE delivery_id IS NOT NULL DO NOTHING",
+        )
+        .bind(s.id)
+        .bind(project.as_uuid())
+        .bind(s.kind.as_str())
+        .bind(s.source.as_str())
+        .bind(&s.version)
+        .bind(&s.sha)
+        .bind(&s.environment)
+        .bind(&s.url)
+        .bind(&s.delivery_id)
+        .bind(s.outcome.as_str())
+        .bind(i32::try_from(s.matched).unwrap_or(i32::MAX))
+        .bind(s.received_at)
+        .bind(lease_until)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        let claim = if inserted {
+            SignalClaim::Claimed(s.id)
+        } else {
+            // The row lock orders two reports taking over the same expired claim.
+            let row = sqlx::query(
+                "SELECT id, claim_expires_at FROM delivery_signals
+                  WHERE project_id = $1 AND delivery_id = $2 FOR UPDATE",
+            )
+            .bind(project.as_uuid())
+            .bind(&s.delivery_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            let id: Uuid = row.try_get("id")?;
+            let expires: Option<time::OffsetDateTime> = row.try_get("claim_expires_at")?;
+            match expires {
+                None => SignalClaim::Settled,
+                Some(at) if at <= now => {
+                    sqlx::query("UPDATE delivery_signals SET claim_expires_at = $2 WHERE id = $1")
+                        .bind(id)
+                        .bind(lease_until)
+                        .execute(&mut *tx)
+                        .await?;
+                    SignalClaim::Claimed(id)
+                }
+                Some(_) => SignalClaim::Busy,
+            }
+        };
+        tx.commit().await?;
+        Ok(claim)
+    }
+
+    pub(super) async fn abandon_signal(
+        &self,
+        id: Uuid,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<()> {
+        let mut tx = begin(&self.db).await?;
+        sqlx::query(
+            "UPDATE delivery_signals SET claim_expires_at = $2
+              WHERE id = $1 AND claim_expires_at IS NOT NULL",
+        )
+        .bind(id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+impl PostgresStore {
+    pub(super) async fn tasks_moved_by(&self, signal: Uuid) -> StoreResult<Vec<TaskId>> {
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT DISTINCT task_id FROM task_stages WHERE signal_id = $1 ORDER BY task_id",
+        )
+        .bind(signal)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        Ok(ids.into_iter().map(TaskId::from).collect())
     }
 }

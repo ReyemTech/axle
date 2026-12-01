@@ -19,6 +19,8 @@ use tokio::sync::oneshot;
 pub struct PausingStore {
     inner: Arc<dyn Store>,
     armed: Mutex<Option<Armed>>,
+    /// A method whose next call fails (see `fail_once`); only methods that check it.
+    failing: Mutex<Option<&'static str>>,
 }
 
 struct Armed {
@@ -52,7 +54,23 @@ impl PausingStore {
         Arc::new(Self {
             inner,
             armed: Mutex::new(None),
+            failing: Mutex::new(None),
         })
+    }
+
+    /// Makes the next call to `method` fail with a store error, before it reaches the inner
+    /// store. Only `record_version` checks it.
+    pub fn fail_once(&self, method: &'static str) {
+        *self.failing.lock().unwrap() = Some(method);
+    }
+
+    fn maybe_fail(&self, method: &'static str) -> StoreResult<()> {
+        let mut failing = self.failing.lock().unwrap();
+        if *failing == Some(method) {
+            *failing = None;
+            return Err(StoreError::Corrupt(format!("injected failure in {method}")));
+        }
+        Ok(())
     }
 
     /// Holds the next call to `method` until the returned handle resumes it.
@@ -1148,6 +1166,7 @@ impl Store for PausingStore {
 
     async fn record_version(&self, v: &DeliveryVersion) -> StoreResult<bool> {
         self.before("record_version").await;
+        self.maybe_fail("record_version")?;
         self.inner.record_version(v).await
     }
 
@@ -1194,6 +1213,26 @@ impl Store for PausingStore {
     ) -> StoreResult<Vec<DeliverySignal>> {
         self.before("recent_signals").await;
         self.inner.recent_signals(project, limit).await
+    }
+
+    async fn claim_signal(
+        &self,
+        s: &DeliverySignal,
+        lease_until: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<SignalClaim> {
+        self.before("claim_signal").await;
+        self.inner.claim_signal(s, lease_until, now).await
+    }
+
+    async fn tasks_moved_by(&self, signal: uuid::Uuid) -> StoreResult<Vec<TaskId>> {
+        self.before("tasks_moved_by").await;
+        self.inner.tasks_moved_by(signal).await
+    }
+
+    async fn abandon_signal(&self, id: uuid::Uuid, now: OffsetDateTime) -> StoreResult<()> {
+        self.before("abandon_signal").await;
+        self.inner.abandon_signal(id, now).await
     }
 
     async fn settle_signal(

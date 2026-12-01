@@ -644,9 +644,9 @@ store_matrix!(concurrent_same_delivery_id_applies_once, |store: Arc<
     let svc = Arc::new(DeliveryService::new(store.clone(), f.clock.clone()));
     let mut d = f.deploy("staging", SHA);
     d.delivery_id = Some("ci-run-9".into());
-    // The first report is held at its first write to the signal log; the second runs whole
-    // in that window, then the first goes on.
-    let mut hold = paused.pause_at("insert_signal");
+    // The first report is held at its claim of the delivery id (its first write to the
+    // signal log); the second runs whole in that window, then the first goes on.
+    let mut hold = paused.pause_at("claim_signal");
     let first = {
         let (svc, d) = (svc.clone(), d.clone());
         tokio::spawn(async move { svc.apply_deploy(d).await.unwrap() })
@@ -690,3 +690,114 @@ store_matrix!(concurrent_same_delivery_id_applies_once, |store: Arc<
         1
     );
 });
+
+store_matrix!(
+    failed_claim_is_recoverable,
+    |store: Arc<dyn Store>| async move {
+        use common::pausing_store::PausingStore;
+        let paused = PausingStore::new(store);
+        let store: Arc<dyn Store> = paused.clone();
+        let f = Fx::new(store.clone(), "github.com/acme/web", ALL).await;
+        let a = f.merged(1, SHA).await;
+        let mut r = f.release("v1.4.2");
+        r.tasks = vec![TaskRef::Id(a.id)];
+        r.delivery_id = Some("ci-run-3".into());
+        // A store error after the claim: nothing moved, and the claim is given back.
+        paused.fail_once("record_version");
+        assert!(f.delivery.apply_release(r.clone()).await.is_err());
+        assert_eq!(f.get(&a).await.delivery_stage, Some(DeliveryStage::Merged));
+        // The retry with the same id applies, at once.
+        let res = f.delivery.apply_release(r.clone()).await.unwrap();
+        assert_eq!(res.outcome, SignalOutcome::Applied);
+        assert_eq!(res.matched, 1);
+        assert_eq!(
+            f.get(&a).await.delivery_stage,
+            Some(DeliveryStage::Released)
+        );
+        // Settled: a third report is a duplicate.
+        let res = f.delivery.apply_release(r).await.unwrap();
+        assert_eq!(res.outcome, SignalOutcome::Duplicate);
+        let log = f.store.recent_signals(f.project.id, 10).await.unwrap();
+        let mine: Vec<_> = log
+            .iter()
+            .filter(|s| s.delivery_id.as_deref() == Some("ci-run-3"))
+            .collect();
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].outcome, SignalOutcome::Applied);
+        assert_eq!(mine[0].matched, 1);
+    }
+);
+
+store_matrix!(
+    abandoned_claim_is_taken_over,
+    |store: Arc<dyn Store>| async move {
+        use common::pausing_store::PausingStore;
+        let paused = PausingStore::new(store);
+        let store: Arc<dyn Store> = paused.clone();
+        let f = Fx::new(store.clone(), "github.com/acme/web", ALL).await;
+        let a = f.merged(1, SHA).await;
+        let svc = Arc::new(DeliveryService::new(store.clone(), f.clock.clone()));
+        let mut d = f.deploy("staging", SHA);
+        d.delivery_id = Some("ci-run-4".into());
+        // The first report dies (a restart) after its effects, before it settles its claim.
+        let mut hold = paused.pause_at("settle_signal");
+        let first = {
+            let (svc, d) = (svc.clone(), d.clone());
+            tokio::spawn(async move { svc.apply_deploy(d).await })
+        };
+        hold.reached().await;
+        first.abort();
+        let _ = first.await;
+        // While its claim is live, a retry is a duplicate and adds nothing.
+        let res = svc.apply_deploy(d.clone()).await.unwrap();
+        assert_eq!(res.outcome, SignalOutcome::Duplicate);
+        // Once the claim's lease has run out, a retry takes it over and settles it, without
+        // applying anything twice.
+        f.clock.advance(time::Duration::minutes(2));
+        let res = svc.apply_deploy(d.clone()).await.unwrap();
+        assert_eq!(res.outcome, SignalOutcome::Applied);
+        assert_eq!(res.matched, 1);
+        assert_eq!(
+            res.message,
+            format!("deployed staging {SHA}: 1 tasks noted")
+        );
+        let notes = f
+            .store
+            .task_events(a.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == TaskEventKind::EnvironmentDeployed)
+            .count();
+        assert_eq!(notes, 1);
+        assert_eq!(
+            svc.apply_deploy(d).await.unwrap().outcome,
+            SignalOutcome::Duplicate
+        );
+        // A move is not repeated either: a production deploy dies after moving the task.
+        let mut p = f.deploy("production", SHA);
+        p.delivery_id = Some("ci-run-5".into());
+        let mut hold = paused.pause_at("settle_signal");
+        let first = {
+            let (svc, p) = (svc.clone(), p.clone());
+            tokio::spawn(async move { svc.apply_deploy(p).await })
+        };
+        hold.reached().await;
+        first.abort();
+        let _ = first.await;
+        assert_eq!(f.get(&a).await.status, TaskStatus::Done);
+        f.clock.advance(time::Duration::minutes(2));
+        let res = svc.apply_deploy(p).await.unwrap();
+        assert_eq!(res.outcome, SignalOutcome::Applied);
+        assert_eq!(res.matched, 1);
+        let deployed = f
+            .store
+            .task_stages(a.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.stage == DeliveryStage::Deployed)
+            .count();
+        assert_eq!(deployed, 1);
+    }
+);

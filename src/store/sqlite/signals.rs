@@ -6,7 +6,7 @@ use sqlx::sqlite::SqliteRow;
 
 use crate::domain::{DeliverySignal, DeliveryVersion, ProjectId, TaskId};
 use crate::store::{
-    DeliveryHook, StoreResult, merge_task_ids, task_ids_from_json, task_ids_to_json,
+    DeliveryHook, SignalClaim, StoreResult, merge_task_ids, task_ids_from_json, task_ids_to_json,
 };
 
 use super::SqliteStore;
@@ -231,7 +231,7 @@ impl SqliteStore {
             "SELECT EXISTS (SELECT 1 FROM delivery_signals
                              WHERE project_id = ",
             live!(),
-            " AND delivery_id = ?2)"
+            " AND delivery_id = ?2 AND claim_expires_at IS NULL)"
         ))
         .bind(project.to_string())
         .bind(delivery_id)
@@ -342,13 +342,121 @@ impl SqliteStore {
         matched: u32,
     ) -> StoreResult<()> {
         let mut tx = self.db.write().await?;
-        sqlx::query("UPDATE delivery_signals SET outcome = ?2, matched = ?3 WHERE id = ?1")
-            .bind(id.to_string())
-            .bind(outcome.as_str())
-            .bind(i64::from(matched))
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "UPDATE delivery_signals SET outcome = ?2, matched = ?3, claim_expires_at = NULL
+              WHERE id = ?1",
+        )
+        .bind(id.to_string())
+        .bind(outcome.as_str())
+        .bind(i64::from(matched))
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(())
+    }
+}
+
+impl SqliteStore {
+    pub(super) async fn claim_signal(
+        &self,
+        s: &DeliverySignal,
+        lease_until: time::OffsetDateTime,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<SignalClaim> {
+        let mut tx = self.db.write().await?;
+        let project = live_project(&mut tx, s.project_id).await?;
+        let inserted = sqlx::query(
+            "INSERT INTO delivery_signals
+                 (id, project_id, kind, source, version, sha, environment, url, delivery_id,
+                  outcome, matched, received_at, claim_expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT (project_id, delivery_id) WHERE delivery_id IS NOT NULL DO NOTHING",
+        )
+        .bind(s.id.to_string())
+        .bind(project.to_string())
+        .bind(s.kind.as_str())
+        .bind(s.source.as_str())
+        .bind(&s.version)
+        .bind(&s.sha)
+        .bind(&s.environment)
+        .bind(&s.url)
+        .bind(&s.delivery_id)
+        .bind(s.outcome.as_str())
+        .bind(i64::from(s.matched))
+        .bind(ts::enc(s.received_at))
+        .bind(ts::enc(lease_until))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        let claim = if inserted {
+            SignalClaim::Claimed(s.id)
+        } else {
+            let row = sqlx::query(
+                "SELECT id, claim_expires_at FROM delivery_signals
+                  WHERE project_id = ?1 AND delivery_id = ?2",
+            )
+            .bind(project.to_string())
+            .bind(&s.delivery_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            let id: uuid::Uuid = uuid_of(row.try_get("id")?)?;
+            let expires: Option<&str> = row.try_get("claim_expires_at")?;
+            match expires.map(ts::dec).transpose()? {
+                None => SignalClaim::Settled,
+                Some(at) if at <= now => {
+                    // The write lock is held, so the guarded take-over has one winner.
+                    let taken = sqlx::query(
+                        "UPDATE delivery_signals SET claim_expires_at = ?2
+                          WHERE id = ?1 AND claim_expires_at IS NOT NULL
+                            AND claim_expires_at <= ?3",
+                    )
+                    .bind(id.to_string())
+                    .bind(ts::enc(lease_until))
+                    .bind(ts::enc(now))
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+                    if taken == 1 {
+                        SignalClaim::Claimed(id)
+                    } else {
+                        SignalClaim::Busy
+                    }
+                }
+                Some(_) => SignalClaim::Busy,
+            }
+        };
+        tx.commit().await?;
+        Ok(claim)
+    }
+
+    pub(super) async fn abandon_signal(
+        &self,
+        id: uuid::Uuid,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
+        sqlx::query(
+            "UPDATE delivery_signals SET claim_expires_at = ?2
+              WHERE id = ?1 AND claim_expires_at IS NOT NULL",
+        )
+        .bind(id.to_string())
+        .bind(ts::enc(now))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+impl SqliteStore {
+    pub(super) async fn tasks_moved_by(&self, signal: uuid::Uuid) -> StoreResult<Vec<TaskId>> {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT task_id FROM task_stages WHERE signal_id = ?1 ORDER BY task_id",
+        )
+        .bind(signal.to_string())
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        ids.iter().map(|s| uuid_of(s)).collect()
     }
 }

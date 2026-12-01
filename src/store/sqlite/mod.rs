@@ -367,6 +367,23 @@ impl Store for SqliteStore {
         SqliteStore::recent_signals(self, project, limit).await
     }
 
+    async fn claim_signal(
+        &self,
+        s: &DeliverySignal,
+        lease_until: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<super::SignalClaim> {
+        SqliteStore::claim_signal(self, s, lease_until, now).await
+    }
+
+    async fn tasks_moved_by(&self, signal: uuid::Uuid) -> StoreResult<Vec<TaskId>> {
+        SqliteStore::tasks_moved_by(self, signal).await
+    }
+
+    async fn abandon_signal(&self, id: uuid::Uuid, now: OffsetDateTime) -> StoreResult<()> {
+        SqliteStore::abandon_signal(self, id, now).await
+    }
+
     async fn settle_signal(
         &self,
         id: uuid::Uuid,

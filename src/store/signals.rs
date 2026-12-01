@@ -22,6 +22,18 @@ pub struct DeliveryHook {
     pub rotated_at: Option<OffsetDateTime>,
 }
 
+/// What `Store::claim_signal` did with a delivery id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignalClaim {
+    /// This report holds the id: the row with this id (the new one, or the expired claim it
+    /// took over) is its to settle.
+    Claimed(uuid::Uuid),
+    /// A report with this id was applied and settled.
+    Settled,
+    /// Another report holds a live claim on the id.
+    Busy,
+}
+
 /// `delivery_versions.task_ids`: a JSON array of task ids.
 pub(crate) fn task_ids_to_json(ids: &[TaskId]) -> String {
     serde_json::Value::from(ids.iter().map(|i| i.to_string()).collect::<Vec<_>>()).to_string()

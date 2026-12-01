@@ -244,7 +244,10 @@ Released and Deployed without an agent token.
   garbled header, a wrong signature, a timestamp more than 300 s off) is the same empty
   `401`.
 - **Replay.** The timestamp window bounds a replay to 300 s; an `X-Axl-Delivery` id the
-  project already logged is refused with `409`, and ids are kept for good.
+  project already applied is refused with `409`, and ids are kept for good. A report claims
+  its id before it moves anything, so of two concurrent reports with one id exactly one
+  applies. A claim whose report failed is given back at once, and one whose report died is
+  taken over after 60 s, so a retry is never lost; re-applying moves nothing twice.
 - **Limits.** Bodies over 16 KB are refused (`413`); each hook takes 60 requests a minute
   (`429`).
 - **Signal fields** are validated (version, environment, SHA, `https` URLs of at most 2 KB),
