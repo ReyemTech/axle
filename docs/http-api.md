@@ -23,6 +23,7 @@ treat `/v1` as internal: it may change between releases.
 | `GET /v1/project` | bearer token | The session's project and any git remote waiting, for hooks |
 | `POST /v1/reservations/check` | bearer token | Which other live tasks reserve the staged files, for the git guard (read-only) |
 | `POST /v1/usage` | bearer token | Report token usage for a session the token owns |
+| `POST /v1/limits` | bearer token | Report a harness's rate-limit windows for a session the token owns |
 | `POST /v1/delivery/report` | bearer token | A released or deployed signal (`axl report`) |
 | `POST /hooks/delivery/{hook_id}` | HMAC signature | A project's signed delivery webhook |
 | `GET /install.sh` | none | The shell installer, with this server's address baked in |
@@ -759,6 +760,45 @@ Errors:
 
 Reporting usage is not a heartbeat: it does not mark the session live, renew a lease or
 publish an event.
+
+## `POST /v1/limits`
+
+Reports the newest rate-limit reading of the session's harness account: how much of its
+5-hour and weekly windows is used. Autonomy's subscription gate reads them (see
+[the autonomy design](superpowers/specs/2026-12-01-autonomy-design.md)). The bridge sends
+them (the Codex app-server poll, the Codex rollout, the opt-in Claude statusline reader);
+you rarely call it by hand. Axle keeps only the latest value per account and window, and a
+reading no newer than the stored one writes nothing.
+
+```sh
+curl -s -X POST -H "Authorization: Bearer $AXL_TOKEN" -H "Content-Type: application/json" \
+  http://127.0.0.1:7420/v1/limits -d '{
+    "session_id": "0199a000-0000-7000-8000-000000000001",
+    "harness": "codex",
+    "account_ref": "3f9a3f9a3f9a3f9a",
+    "source": "codex_app_server",
+    "plan": "prolite",
+    "observed_at": "2026-12-01T14:02:11Z",
+    "windows": [{"minutes": 10080, "used_percent": 34.0, "resets_at": "2026-12-04T09:00:00Z"}]
+  }'
+```
+
+```json
+{ "written": 1 }
+```
+
+| Field | Notes |
+|---|---|
+| `session_id` | Required. The registered session; the token must own it. |
+| `harness` | Required. Must be the session's own harness: a session reports only its own host's and harness's account. |
+| `account_ref` | Required. The first 16 lowercase hex characters of the SHA-256 of the harness's account id, hashed on the machine, or `default`. Axle never sees the id itself. |
+| `source` | Required. `codex_app_server` or `codex_rollout` (Codex sessions), `claude_statusline` or `claude_sdk` (Claude sessions). |
+| `plan` | Optional, at most 64 characters: the plan label the harness reports, shown only. |
+| `observed_at` | Required. RFC 3339, when the harness read the numbers: not more than a day old nor more than 5 minutes ahead of the server. A time ahead of the server is stored as the time the server received it. |
+| `windows` | Required, 1 to 4, each length once: `minutes` (1 to 527040; 300 is the 5-hour window and 10080 the weekly one, others are stored, not gated), `used_percent` (0 to 100), `resets_at` (optional RFC 3339). |
+
+A failed check answers `400` with `{"error": "<why>"}` and stores nothing; a token that does
+not own the session gets `403`.
 
 ## `GET /v1/events`
 

@@ -51,6 +51,7 @@ pub fn routes() -> Router<AppState> {
         .route("/resume", post(resume))
         .route("/project", get(session_project))
         .route("/usage", post(usage))
+        .route("/limits", post(limits))
         .route("/whoami", get(whoami))
         .route("/scopes", get(super::scope::list))
         .route("/settings", get(settings_get))
@@ -415,6 +416,33 @@ async fn usage(
     let r = session_for(&state, token, report.session_id).await?;
     match state.usage.ingest(&r, &report).await {
         Ok(outcome) => Ok(Json(outcome)),
+        Err(UsageError::Envelope(m)) => Err(ApiError::new(StatusCode::BAD_REQUEST, m)),
+        Err(UsageError::Store(e)) => Err(ApiError::internal(e)),
+    }
+}
+
+/// What `POST /v1/limits` wrote.
+#[derive(Debug, Serialize)]
+pub struct LimitsWritten {
+    /// Window rows written (0 when the stored reading is as new or newer).
+    pub written: u32,
+}
+
+/// Stores a harness rate-limit reading of the calling session (its own host and harness
+/// only), for autonomy's subscription gate. Not a heartbeat.
+async fn limits(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    body: axum::body::Body,
+) -> Result<Json<LimitsWritten>, ApiError> {
+    let bytes = axum::body::to_bytes(body, crate::usage::limits::MAX_BODY_BYTES)
+        .await
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "body over 8 KB"))?;
+    let wire: crate::usage::limits::WireLimits = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("bad request: {e}")))?;
+    let r = session_for(&state, token, wire.session_id).await?;
+    match state.usage.ingest_limits(&r, &wire).await {
+        Ok(written) => Ok(Json(LimitsWritten { written })),
         Err(UsageError::Envelope(m)) => Err(ApiError::new(StatusCode::BAD_REQUEST, m)),
         Err(UsageError::Store(e)) => Err(ApiError::internal(e)),
     }
