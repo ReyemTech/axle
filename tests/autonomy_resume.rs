@@ -1076,3 +1076,50 @@ store_matrix!(
         assert_eq!(env.get(task.id).await.status, TaskStatus::Claimed);
     }
 );
+
+store_matrix!(subagent_hold_survives_a_busy_host, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let (s, task) = env.holding("resume").await;
+    env.at(0, &s).await;
+    env.turn(&s).await;
+    env.at(16, &s).await;
+    env.turn(&s).await;
+    env.at(46, &s).await;
+    env.turn(&s).await;
+    env.store
+        .record_delegation(&axle::store::DelegationDispatch {
+            session: s.session.id,
+            agent: s.agent.id,
+            project: s.agent.project_id,
+            call_id: Some("call-10"),
+            description: "run the suite",
+            brief: "…",
+            model: None,
+            subagent_type: Some("general-purpose"),
+            isolation: None,
+            task_hints: &[],
+            launch: None,
+            now: env.now(),
+        })
+        .await
+        .unwrap();
+    // Its machine is also at the busy limit (3 other sessions mid-turn).
+    env.clock.advance(T0 + Duration::minutes(106) - env.now());
+    for _ in 0..3 {
+        let b = env.session("github.com/acme/b").await;
+        env.store
+            .report_turn(
+                b.session.id,
+                Some(TurnState::Busy),
+                Some(WakeChannel::ClaudeSocket),
+                env.now(),
+            )
+            .await
+            .unwrap();
+    }
+    let stop = env.at(106, &s).await;
+    assert_eq!(stop.blocked, 0, "the running subagent still holds the stop");
+    assert_eq!(env.get(task.id).await.status, TaskStatus::Claimed);
+});

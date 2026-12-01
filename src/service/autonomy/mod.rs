@@ -122,8 +122,9 @@ pub struct SessionGate {
     /// Its spend gate: the subscription limits of its account, or the API budget.
     pub verdict: GateVerdict,
     /// Whether an autonomous wake may go to it at all (every autonomous wake checks this):
-    /// its machine under `work.max_parallel_builds` busy sessions, no subagent of it still
-    /// open (a worker is never cut off), then its spend gate.
+    /// no subagent of it still open (a worker is never cut off; checked first, so the stop
+    /// can read it), its machine under `work.max_parallel_builds` busy sessions, then its
+    /// spend gate.
     pub target: GateVerdict,
 }
 
@@ -668,14 +669,15 @@ impl AutonomyService {
                 }
             };
             let busy = host.busy.get(&agent.host).copied().unwrap_or(0);
-            let target = if busy >= host.limit {
+            // A working subagent comes first: the stop reads it, and no other hold may hide it.
+            let target = if host.subagents.contains(&session.id) {
+                GateVerdict::Hold(Hold::SubagentWorking)
+            } else if busy >= host.limit {
                 GateVerdict::Hold(Hold::HostBusy {
                     host: agent.host.clone(),
                     busy,
                     limit: host.limit,
                 })
-            } else if host.subagents.contains(&session.id) {
-                GateVerdict::Hold(Hold::SubagentWorking)
             } else {
                 verdict.clone()
             };
