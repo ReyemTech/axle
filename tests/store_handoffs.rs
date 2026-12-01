@@ -865,7 +865,7 @@ store_matrix!(rekey_moves_exactly, |store: Arc<dyn Store>| async move {
     env.store
         .defer_wake(&PendingWake {
             session: old.session.id,
-            task: claimed.id,
+            task: Some(claimed.id),
             trigger: WakeTrigger::PeerPost,
             from: None,
             at: env.now(),
@@ -1288,7 +1288,7 @@ store_matrix!(rekey_pending_wake_clash_keeps_new, |store: Arc<
     let t = env.claimed(&old).await;
     let wake = |s: &Resolved, trigger: WakeTrigger, at: OffsetDateTime| PendingWake {
         session: s.session.id,
-        task: t.id,
+        task: Some(t.id),
         trigger,
         from: None,
         at,
@@ -1342,7 +1342,7 @@ store_matrix!(
             env.store
                 .defer_wake(&PendingWake {
                     session: a.session.id,
-                    task: t.id,
+                    task: Some(t.id),
                     trigger,
                     from: None,
                     at: env.now(),
@@ -1354,3 +1354,120 @@ store_matrix!(
         }
     }
 );
+
+store_matrix!(rekey_moves_taskless_pending_wakes, |store: Arc<
+    dyn Store,
+>| async move {
+    // A taskless inbox wake deferred for the old session moves; when the fresh session has
+    // its own taskless wake already, that one is kept and the old one dropped.
+    let env = Env::new(store);
+    let old = env.session("mac").await;
+    let fresh = env.session("mac").await;
+    let inbox = |s: &Resolved, trigger: WakeTrigger| PendingWake {
+        session: s.session.id,
+        task: None,
+        trigger,
+        from: None,
+        at: env.now(),
+    };
+    env.store
+        .defer_wake(&inbox(&old, WakeTrigger::HumanReply))
+        .await
+        .unwrap();
+    let h = env.awaiting(&old).await;
+    let out = env
+        .store
+        .rekey_session(
+            old.session.id,
+            fresh.session.id,
+            h.id,
+            HandoffTrigger::Human,
+            env.now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out.wakes, 1);
+    let moved = env
+        .store
+        .pending_wakes(Some(fresh.session.id))
+        .await
+        .unwrap();
+    assert_eq!(moved.len(), 1);
+    assert_eq!(moved[0].task, None);
+    assert_eq!(moved[0].trigger, WakeTrigger::HumanReply);
+
+    let third = env.session("mac").await;
+    env.store
+        .defer_wake(&inbox(&third, WakeTrigger::HumanPost))
+        .await
+        .unwrap();
+    let h2 = env.awaiting(&fresh).await;
+    let out = env
+        .store
+        .rekey_session(
+            fresh.session.id,
+            third.session.id,
+            h2.id,
+            HandoffTrigger::Human,
+            env.now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out.wakes, 0);
+    assert!(
+        env.store
+            .pending_wakes(Some(fresh.session.id))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let kept = env
+        .store
+        .pending_wakes(Some(third.session.id))
+        .await
+        .unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].trigger, WakeTrigger::HumanPost);
+
+    // A task's wake still moves when the fresh session holds a taskless one.
+    let t = env.claimed(&third).await;
+    let fourth = env.session("mac").await;
+    env.store
+        .defer_wake(&inbox(&fourth, WakeTrigger::HumanPost))
+        .await
+        .unwrap();
+    env.store
+        .defer_wake(&PendingWake {
+            task: Some(t.id),
+            ..inbox(&third, WakeTrigger::PeerPost)
+        })
+        .await
+        .unwrap();
+    let h3 = env.awaiting(&third).await;
+    let out = env
+        .store
+        .rekey_session(
+            third.session.id,
+            fourth.session.id,
+            h3.id,
+            HandoffTrigger::Human,
+            env.now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    // The task row moves; the taskless one clashes with fourth's and is dropped.
+    assert_eq!(out.wakes, 1);
+    let mut tasks: Vec<_> = env
+        .store
+        .pending_wakes(Some(fourth.session.id))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|w| w.task)
+        .collect();
+    tasks.sort();
+    assert_eq!(tasks, vec![None, Some(t.id)]);
+});

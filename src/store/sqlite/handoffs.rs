@@ -458,7 +458,9 @@ impl SqliteStore {
             out.wakes = sqlx::query(
                 "UPDATE pending_wakes SET session_id = ?2
                   WHERE session_id = ?1
-                    AND task_id NOT IN (SELECT task_id FROM pending_wakes WHERE session_id = ?2)",
+                    AND NOT EXISTS (SELECT 1 FROM pending_wakes o
+                                     WHERE o.session_id = ?2
+                                       AND o.task_id IS pending_wakes.task_id)",
             )
             .bind(&f)
             .bind(&t)

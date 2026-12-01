@@ -440,9 +440,11 @@ impl PostgresStore {
             .await?
             .rows_affected();
             out.wakes = sqlx::query(
-                "UPDATE pending_wakes SET session_id = $2
-                  WHERE session_id = $1
-                    AND task_id NOT IN (SELECT task_id FROM pending_wakes WHERE session_id = $2)",
+                "UPDATE pending_wakes p SET session_id = $2
+                  WHERE p.session_id = $1
+                    AND NOT EXISTS (SELECT 1 FROM pending_wakes o
+                                     WHERE o.session_id = $2
+                                       AND o.task_id IS NOT DISTINCT FROM p.task_id)",
             )
             .bind(f)
             .bind(t)

@@ -214,7 +214,8 @@ pub struct RekeyOutcome {
     pub tasks: Vec<TaskId>,
     /// Open delegations moved.
     pub delegations: u64,
-    /// Pending wakes moved (a clash keeps the new session's row and drops the old one).
+    /// Pending wakes moved, task wakes and the taskless inbox wake alike (a clash on the same
+    /// task, or two taskless ones, keeps the new session's row and drops the old one).
     pub wakes: u64,
     /// Unacked session-addressed mail moved.
     pub mail: u64,
