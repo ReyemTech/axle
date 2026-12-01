@@ -602,8 +602,7 @@ fn goose_inserts_extension_before_a_trailing_document_marker() {
         ("A: 1\n... \n", "... \n", true),
         ("---\nA: 1\n", "---", false),
         ("--- \nA: 1\n", "--- \n", false),
-    ]
-    {
+    ] {
         let home = Temp::new();
         home.write(".config/goose/config.yaml", original);
         let mut manifest = Manifest::default();
