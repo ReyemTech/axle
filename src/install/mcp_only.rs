@@ -198,6 +198,16 @@ fn with_newline(mut s: String) -> String {
     s
 }
 
+fn is_yaml_document_marker(line: &str, marker: &str) -> bool {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let Some(suffix) = line.strip_prefix(marker) else {
+        return false;
+    };
+    suffix.is_empty()
+        || (suffix.chars().next().is_some_and(char::is_whitespace)
+            && suffix.trim_start().starts_with('#'))
+}
+
 /// `body` between the markers, all at `indent`.
 fn marked(body: &str, indent: usize) -> String {
     let pad = " ".repeat(indent);
@@ -230,12 +240,12 @@ pub fn upsert_extension(
     let document_starts: Vec<usize> = lines
         .iter()
         .enumerate()
-        .filter_map(|(index, line)| (line.trim() == "---").then_some(index))
+        .filter_map(|(index, line)| is_yaml_document_marker(line, "---").then_some(index))
         .collect();
     let document_ends: Vec<usize> = lines
         .iter()
         .enumerate()
-        .filter_map(|(index, line)| (line.trim() == "...").then_some(index))
+        .filter_map(|(index, line)| is_yaml_document_marker(line, "...").then_some(index))
         .collect();
     if document_starts
         .iter()
@@ -245,7 +255,7 @@ pub fn upsert_extension(
             lines
                 .iter()
                 .skip(end + 1)
-                .any(|line| significant(line) && line.trim() != "---")
+                .any(|line| significant(line) && !is_yaml_document_marker(line, "---"))
         })
     {
         return Err(manual(
@@ -268,7 +278,9 @@ pub fn upsert_extension(
             "it indents with a tab, which YAML does not allow; axl will not edit it",
         ));
     }
-    if let Some(first) = lines.iter().find(|l| significant(l))
+    if let Some(first) = lines
+        .iter()
+        .find(|line| significant(line) && !is_yaml_document_marker(line, "---"))
         && (first.starts_with('{') || first.starts_with('['))
     {
         return Err(manual(
