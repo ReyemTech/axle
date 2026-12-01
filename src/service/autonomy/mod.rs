@@ -359,12 +359,32 @@ impl AutonomyService {
         let a = eff.autonomy();
         let mode = Mode::parse(a.mode);
         let (mut offer, _) = self.pickup_candidates(project.id, eff, now).await?;
+        // Each route starts a turn: the machines' load is tracked through the pass, and a
+        // session on a machine at `work.max_parallel_builds` drops out of the allow-list.
+        let mut load = self.busy_by_host(now).await?;
+        let limit = eff.max_parallel_builds();
+        let host_of: HashMap<SessionId, String> = status
+            .sessions
+            .iter()
+            .map(|g| (g.session, g.host.clone()))
+            .collect();
         let mut allow: Vec<SessionId> = status
             .sessions
             .iter()
             .filter(|g| g.target == GateVerdict::Ok)
+            .filter(|g| load.get(&g.host).copied().unwrap_or(0) < limit)
             .map(|g| g.session)
             .collect();
+        let mut started = |session: SessionId, allow: &mut Vec<SessionId>| {
+            if let Some(host) = host_of.get(&session) {
+                let n = load.entry(host.clone()).or_insert(0);
+                *n += 1;
+                if *n >= limit {
+                    allow.retain(|s| host_of.get(s) != Some(host));
+                }
+            }
+            allow.retain(|s| *s != session);
+        };
         let mut routed = 0;
         if mode.chains() {
             for (session, finished) in self.chain_targets(project.id, &allow, now).await? {
@@ -392,7 +412,7 @@ impl AutonomyService {
                 {
                     routed += 1;
                     offer.remove(0);
-                    allow.retain(|s| *s != session);
+                    started(session, &mut allow);
                 }
             }
         }
@@ -421,7 +441,7 @@ impl AutonomyService {
             {
                 RouteOutcome::Routed { session, .. } => {
                     routed += 1;
-                    allow.retain(|s| *s != session);
+                    started(session, &mut allow);
                 }
                 // Nobody free (or wake-ups held): the older tasks wait, so the newer do too.
                 _ => break,

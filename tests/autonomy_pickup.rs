@@ -568,3 +568,36 @@ store_matrix!(chain_window_expires, |store: Arc<dyn Store>| async move {
     env.beat(&s).await;
     assert_eq!(env.tick().await.routed, 1);
 });
+
+store_matrix!(pickup_respects_the_machine_limit, |store: Arc<
+    dyn Store,
+>| async move {
+    // Two idle agents on one machine, two sitting tasks, `work.max_parallel_builds = 1`:
+    // one pass starts one turn.
+    let env = Env::new(store);
+    let author = env.session("author").await;
+    env.open(&author, "one").await;
+    env.open(&author, "two").await;
+    env.to(T0);
+    let a = IdentityService::resolve(
+        &*env.store,
+        &*env.clock,
+        IdentityInput {
+            project_key: Some(PA.into()),
+            host: "mbp".into(),
+            harness: "claude-code".into(),
+            session: SessionId::new(),
+            token: common::token(&*env.store).await,
+            folder: None,
+        },
+    )
+    .await
+    .unwrap();
+    env.usage(&a).await;
+    let b = env.session("mbp").await;
+    env.idle(&a, 20).await;
+    env.idle(&b, 20).await;
+    env.set(&a, "work.autonomy", json!("pickup")).await;
+    env.set(&a, "work.max_parallel_builds", json!(1)).await;
+    assert_eq!(env.tick().await.routed, 1);
+});
