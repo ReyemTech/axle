@@ -46,6 +46,22 @@ macro_rules! local_route {
     };
 }
 
+/// A rename's reservation of a name, as an SQL `FROM … WHERE` fragment: an agent `f` folded
+/// into an agent `a` under another name (so `f.host` still leads to `a`), with each session `s`
+/// on `a`, whenever and whoever (a revoked token's too: the name still resolves). The one
+/// definition of whose reservation it is: a machine's own (only while every `s` is of its token
+/// family, which `rename_host` revives when renaming back) or another machine's (some `s` is
+/// of a token outside that family, which `release_host` releases). `host_uses` reports it per
+/// `(f.host, s.token_id)`, and `HostService::clash` drops the asking machine's tokens.
+macro_rules! reservation {
+    () => {
+        "agents f
+           JOIN agents a ON a.id = f.merged_into
+           JOIN sessions s ON s.agent_id = a.id
+          WHERE f.host <> a.host"
+    };
+}
+
 /// As SQLite's `RENAME_SOURCES`, with the machine's tokens as `$1` (a uuid array).
 const RENAME_SOURCES: &str = "
     SELECT a.id, a.project_id, a.host, a.harness,
@@ -62,7 +78,22 @@ const RENAME_SOURCES: &str = "
      FOR UPDATE OF a";
 
 /// As SQLite's `machine_family`.
-async fn machine_family(c: &mut PgConnection, token: TokenId) -> StoreResult<Vec<Uuid>> {
+pub(super) async fn machine_family(c: &mut PgConnection, token: TokenId) -> StoreResult<Vec<Uuid>> {
+    let machines = machines(c).await?;
+    let root = machines.get(&token).copied().unwrap_or(token);
+    let mut family: Vec<Uuid> = machines
+        .into_iter()
+        .filter(|(_, m)| *m == root)
+        .map(|(t, _)| t.as_uuid())
+        .collect();
+    family.sort();
+    Ok(family)
+}
+
+/// As SQLite's `machines`.
+async fn machines(
+    c: &mut PgConnection,
+) -> StoreResult<std::collections::HashMap<TokenId, TokenId>> {
     let rows = sqlx::query("SELECT id, replaced_by FROM tokens")
         .fetch_all(&mut *c)
         .await?;
@@ -75,11 +106,9 @@ async fn machine_family(c: &mut PgConnection, token: TokenId) -> StoreResult<Vec
         }
         all.push(id);
     }
-    let root = machine_of(token, &replaced);
     Ok(all
         .into_iter()
-        .filter(|t| machine_of(*t, &replaced) == root)
-        .map(|t| t.as_uuid())
+        .map(|t| (t, machine_of(t, &replaced)))
         .collect())
 }
 
@@ -419,7 +448,7 @@ async fn ack_own_mail(
 
 impl PostgresStore {
     pub(super) async fn host_uses(&self, since: OffsetDateTime) -> StoreResult<Vec<HostUse>> {
-        sqlx::query(
+        sqlx::query(concat!(
             "SELECT a.host AS host, s.token_id AS token_id,
                     MAX(s.last_heartbeat_at) AS last_seen, FALSE AS renamed,
                     NULL::text AS renamed_to
@@ -433,13 +462,12 @@ impl PostgresStore {
              SELECT f.host AS host, s.token_id AS token_id,
                     MAX(s.last_heartbeat_at) AS last_seen, TRUE AS renamed,
                     a.host AS renamed_to
-               FROM agents f
-               JOIN agents a ON a.id = f.merged_into
-               JOIN sessions s ON s.agent_id = a.id
-              WHERE f.host <> a.host
+               FROM ",
+            reservation!(),
+            "
               GROUP BY f.host, s.token_id, a.host
-             ORDER BY host, last_seen DESC, token_id",
-        )
+             ORDER BY host, last_seen DESC, token_id"
+        ))
         .bind(since)
         .fetch_all(&mut *self.db.read().await?)
         .await?
@@ -533,18 +561,16 @@ impl PostgresStore {
         scope_lock(&mut tx, MERGE_LOCK).await?;
         let family = machine_family(&mut tx, token).await?;
         let fam = &family;
-        // The rows that hold the name for another machine: folded into an agent with another
-        // host that has no session of this machine (its own renamed-away names stay, so
-        // renaming back still revives them).
-        let rows = sqlx::query(
+        // As SQLite's: the rows that hold the name for another machine (see `reservation!`).
+        let rows = sqlx::query(concat!(
             "SELECT f.id AS id, a.host AS to_host
                FROM agents f JOIN agents a ON a.id = f.merged_into
-              WHERE f.host = $2 AND a.host <> $2
-                AND NOT EXISTS (SELECT 1 FROM sessions s
-                                 WHERE s.agent_id = a.id AND s.token_id = ANY($1))
+              WHERE f.id IN (SELECT f.id FROM ",
+            reservation!(),
+            "                 AND f.host = $2 AND NOT (s.token_id = ANY($1)))
               ORDER BY f.created_at, f.id
-              FOR UPDATE OF f",
-        )
+              FOR UPDATE OF f"
+        ))
         .bind(fam)
         .bind(host)
         .fetch_all(&mut *tx)
@@ -621,21 +647,47 @@ impl PostgresStore {
             .iter()
             .map(|(p, f)| (p, f))
             .chain(aliases.iter().map(|(_, p, f)| (p, f)));
+        // As SQLite's: a machine is its whole token family.
+        let machine_of = machines(&mut tx).await?;
+        let mut leads: std::collections::HashMap<TokenId, Vec<String>> = Default::default();
+        let aliased: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT token_id, to_host FROM host_aliases WHERE host = $1 ORDER BY to_host",
+        )
+        .bind(host)
+        .fetch_all(&mut *tx)
+        .await?;
+        for (t, to) in aliased {
+            let t = TokenId::from(t);
+            let to_hosts = leads
+                .entry(machine_of.get(&t).copied().unwrap_or(t))
+                .or_default();
+            if !to_hosts.contains(&to) {
+                to_hosts.push(to);
+            }
+        }
         for (project, folder) in routes {
-            let machines: Vec<(String, String)> = sqlx::query_as(
-                "SELECT DISTINCT t.label, h.to_host
+            let users: Vec<(Uuid, String)> = sqlx::query_as(
+                "SELECT DISTINCT t.id, t.label
                    FROM sessions s JOIN agents g ON g.id = s.agent_id
                    JOIN tokens t ON t.id = s.token_id
-                   JOIN host_aliases h ON h.token_id = t.id AND h.host = $3
                   WHERE g.project_id = $2 AND t.revoked_at IS NULL
                     AND NOT (t.id = ANY($1))
-                  ORDER BY t.label, h.to_host",
+                  ORDER BY t.label, t.id",
             )
             .bind(fam)
             .bind(project)
-            .bind(host)
             .fetch_all(&mut *tx)
             .await?;
+            let mut machines: Vec<(String, String)> = Vec::new();
+            for (t, label) in users {
+                let t = TokenId::from(t);
+                let m = machine_of.get(&t).copied().unwrap_or(t);
+                for to in leads.get(&m).into_iter().flatten() {
+                    if !machines.contains(&(label.clone(), to.clone())) {
+                        machines.push((label.clone(), to.clone()));
+                    }
+                }
+            }
             for (machine, to) in machines {
                 let reached: Option<Uuid> =
                     sqlx::query_scalar(concat!("SELECT ", local_route!("$1", "$2")))

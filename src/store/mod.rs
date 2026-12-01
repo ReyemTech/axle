@@ -309,7 +309,8 @@ pub trait Store: Send + Sync {
     async fn find_local_project(&self, host: &str, folder: &str) -> StoreResult<Option<Project>>;
     /// Whether `folder` on `host` leads to a project of machine `token`: the project
     /// `local_project` would find there (the live local project, else the newest folder alias,
-    /// a rename's or an adoption's) has an agent with a session of `token`. Another machine's
+    /// a rename's or an adoption's) has an agent with a session of `token`'s machine (any
+    /// token of its family: a re-login's older tokens count). Another machine's
     /// project at the same path is not this machine's route.
     async fn local_route_is_mine(
         &self,
@@ -451,9 +452,11 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<HostRename>;
     /// Releases the reservation a rename left on `host` for machine `token` (`axl host
     /// rename <host> --reclaim`): every agent named `host` that is folded into an agent with
-    /// another host, where that agent has no session of `token`'s machine, moves to a retired
+    /// another host, where that agent has a session of a token outside `token`'s machine
+    /// (its token family; the agent may have this machine's sessions too), moves to a retired
     /// name (`<host>~retired-<its id>`; id, fold and history unchanged), so `host` no longer
-    /// resolves to it. Local-project routing under `host` that no session of `token`'s machine
+    /// resolves to it. This is exactly the reservation `host_uses` reports for those other
+    /// tokens; one only this machine's sessions hold is its own and stays. Local-project routing under `host` that no session of `token`'s machine
     /// uses retires the same way: folder aliases under `host` (each first copied under the names
     /// it led to, so an adopted project stays reachable), and live local projects of
     /// `host` (each first gets a folder alias under the names it led to, so the renamed

@@ -287,7 +287,11 @@ projects stop being found under the name (they stay found under the name it was 
 so a folder with the same path on this machine gets this machine's own project; an adopted
 project stays reachable from the renamed machine too), the release
 is recorded on the server, and the rename goes ahead. The renamed machine's still-running
-bridges keep reaching its renamed agents and local projects. `--reclaim` never takes a name
+bridges keep reaching its renamed agents and local projects. When this machine also works on
+the agent the name leads to (the two machines share it), only this machine's sessions move
+to the reclaimed name; the other machine keeps that agent. A name only this machine was
+renamed away from is not another machine's: renaming back to it needs no `--reclaim` and
+brings its old agents back. `--reclaim` never takes a name
 another machine is using: that is refused as without it. It is also refused, and nothing
 changes, when the renamed machine would lose its way to a local project: its harnesses still
 send the old name, and under its new name another project holds the same folder (for
