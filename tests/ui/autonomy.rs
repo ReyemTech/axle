@@ -3,13 +3,13 @@
 
 use super::*;
 
+use axle::clock::Clock;
 use axle::domain::{Billing, TurnState, WakeChannel};
 use axle::settings::SettingScope;
 use axle::store::{
     AccountKey, LimitReport, LimitSource, LimitWindow, NewUsage, Priced, Pricer, UsageBatch,
     UsageCounts,
 };
-use axle::clock::Clock;
 use serde_json::json;
 
 const WEB: &str = "github.com/acme/web";
@@ -295,7 +295,10 @@ async fn turn_off_sets_project_setting_and_clears_reservations() {
     set_mode(&app, &other, "pickup").await;
     assert_eq!(pass(&app, &a).await.nudged, 1);
     let reserved = app.state.store.get_session(a.session.id).await.unwrap();
-    assert!(reserved.unwrap().wake_until.is_some(), "the nudge reserved the session");
+    assert!(
+        reserved.unwrap().wake_until.is_some(),
+        "the nudge reserved the session"
+    );
 
     let project = a.agent.project_id.unwrap();
     let csrf = csrf_for(&app, &cookie).await;
@@ -436,7 +439,11 @@ async fn pulse_shows_autonomy_held_only_when_held() {
     app.clock.advance(time::Duration::minutes(1));
     reading(&app, &a, &[(300, 12.0), (10080, 90.0)]).await;
     let page = app.get("/ui/board", Some(&cookie)).await;
-    assert!(held(&page), "{:?}", select_texts(&page, "#pulse .pulse-item"));
+    assert!(
+        held(&page),
+        "{:?}",
+        select_texts(&page, "#pulse .pulse-item")
+    );
 }
 
 #[tokio::test]
@@ -471,7 +478,13 @@ async fn no_progress_card_replaces_blocked_card() {
     let cookie = app.login().await;
     let t = app.state.store.get_task(task.id).await.unwrap().unwrap();
     assert_eq!(t.status, TaskStatus::Blocked, "{:?}", t.block);
-    assert!(t.block.as_ref().is_some_and(|b| b.waiting_on == Some(WaitingOn::Human)), "{:?}", t.block);
+    assert!(
+        t.block
+            .as_ref()
+            .is_some_and(|b| b.waiting_on == Some(WaitingOn::Human)),
+        "{:?}",
+        t.block
+    );
     let board = app.get("/ui/board", Some(&cookie)).await;
     let kinds: Vec<String> = board
         .html()
@@ -499,7 +512,10 @@ async fn no_progress_card_replaces_blocked_card() {
         .map(|f| f.value().attr("action").unwrap().to_string())
         .collect();
     let project = task.project_id;
-    assert!(actions.contains(&format!("/ui/tasks/{}/post", task.id)), "{actions:?}");
+    assert!(
+        actions.contains(&format!("/ui/tasks/{}/post", task.id)),
+        "{actions:?}"
+    );
     assert!(
         actions.contains(&format!("/ui/tasks/{}/force-release", task.id)),
         "{actions:?}"
@@ -516,7 +532,9 @@ async fn history_lines_for_autonomy() {
     let (_a, task) = stopped(&app).await;
     // (The pass took hours: sign in afterwards.)
     let cookie = app.login().await;
-    let page = app.get(&format!("/ui/tasks/{}", task.id), Some(&cookie)).await;
+    let page = app
+        .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
+        .await;
     let text = words(&page);
     assert!(
         text.contains("Autonomy nudge 1 of 3: Axle started this turn because the agent was idle 15 minutes holding this task"),

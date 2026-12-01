@@ -2489,8 +2489,12 @@ async fn autonomy_status_project_filter() {
     let projects = body["projects"].as_array().unwrap();
     assert_eq!(projects.len(), 1);
     assert_eq!(projects[0]["project"]["key"], "github.com/acme/b");
-    let (status, _) =
-        get_json(&app, "/v1/autonomy?project=github.com/acme/nope", Some(&token)).await;
+    let (status, _) = get_json(
+        &app,
+        "/v1/autonomy?project=github.com/acme/nope",
+        Some(&token),
+    )
+    .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 

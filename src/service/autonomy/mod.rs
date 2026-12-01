@@ -834,7 +834,11 @@ impl AutonomyService {
         };
         let mut out = Vec::new();
         // Other projects' wakes share the log: read a wider page and keep this project's.
-        for a in self.store.wake_attempts(&q, limit.saturating_mul(20)).await? {
+        for a in self
+            .store
+            .wake_attempts(&q, limit.saturating_mul(20))
+            .await?
+        {
             let Some(id) = a.task_id else { continue };
             let Some(task) = self.store.get_task(id).await? else {
                 continue;

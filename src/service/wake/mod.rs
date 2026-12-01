@@ -1397,7 +1397,11 @@ impl WakeService {
         task: TaskId,
     ) -> StoreResult<bool> {
         let _routing = self.routing.lock().await;
-        if !self.store.clear_session_reservation(session, reserved).await? {
+        if !self
+            .store
+            .clear_session_reservation(session, reserved)
+            .await?
+        {
             return Ok(false);
         }
         let now = self.clock.now();

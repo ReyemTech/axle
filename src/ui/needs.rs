@@ -854,14 +854,21 @@ async fn blocked_on_you(
 async fn autonomy_stop(state: &AppState, task: &Task) -> StoreResult<Option<String>> {
     let Some(e) = state
         .store
-        .task_events_page(task.id, Some(crate::domain::TaskEventKind::Blocked), None, 1)
+        .task_events_page(
+            task.id,
+            Some(crate::domain::TaskEventKind::Blocked),
+            None,
+            1,
+        )
         .await?
         .into_iter()
         .next()
     else {
         return Ok(None);
     };
-    let Some(p) = e.payload.filter(|p| p.get("by").and_then(|b| b.as_str()) == Some("autonomy"))
+    let Some(p) = e
+        .payload
+        .filter(|p| p.get("by").and_then(|b| b.as_str()) == Some("autonomy"))
     else {
         return Ok(None);
     };

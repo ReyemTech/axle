@@ -47,8 +47,7 @@ impl ProjectStatus {
         if self.mode == Mode::Off {
             return State::Off;
         }
-        let all_held =
-            !self.sessions.is_empty() && self.sessions.iter().all(|s| s.verdict.holds());
+        let all_held = !self.sessions.is_empty() && self.sessions.iter().all(|s| s.verdict.holds());
         if !self.holds.is_empty() || all_held {
             State::Held
         } else {

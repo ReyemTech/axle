@@ -278,7 +278,11 @@ async fn autonomy_get(
                 .map_err(ApiError::internal)?
                 .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown project"))?,
         ],
-        _ => state.store.list_projects().await.map_err(ApiError::internal)?,
+        _ => state
+            .store
+            .list_projects()
+            .await
+            .map_err(ApiError::internal)?,
     };
     let now = state.clock.now();
     let mut out = Vec::with_capacity(projects.len());
