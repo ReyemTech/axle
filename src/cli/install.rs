@@ -222,6 +222,12 @@ pub async fn install(
 
     let axl = axl_path(&env.current_exe, env.path_env.as_deref());
     let rows = configure_harnesses(env, &dir, &axl, &args, &mut manifest)?;
+    if rows.iter().any(|row| {
+        row.harness == Harness::Opencode && row.outcome != Outcome::NotFound
+    }) && let Some(value) = super::status::opencode_wake_value(&env.home, env.path_env.as_deref()).await
+    {
+        let _ = writeln!(env.out, "{}", redact(&format!("OpenCode wake: {value}")));
+    }
     print_summary(env.out, &rows, args.dry_run, server_warning.as_deref());
     Ok(InstallReport {
         rows,

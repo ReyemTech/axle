@@ -243,6 +243,17 @@ is not available: it runs `codex app-server --listen ws://127.0.0.1:<free port>`
 Code, whose own app-server owns the thread. Exits with the TUI's exit code. See
 [Codex: waking an idle session](harnesses/codex.md#waking-an-idle-session).
 
+## `axl opencode`
+
+```text
+axl opencode [opencode args…]
+```
+
+Starts OpenCode in a new Axle-managed session so Axle can wake that chat. It requires
+OpenCode 2.0.0 or newer; `--session`, `--continue`, and `-c` are refused because the
+launcher owns session selection. Other arguments are forwarded. See
+[OpenCode: start a wakeable chat](harnesses/opencode.md#start-a-wakeable-chat).
+
 ## `axl upgrade`
 
 ```sh
