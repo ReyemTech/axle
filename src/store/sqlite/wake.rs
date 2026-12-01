@@ -302,6 +302,59 @@ impl SqliteStore {
         to_u32(n)
     }
 
+    pub(super) async fn wake_attempts(
+        &self,
+        q: &AttemptQuery,
+        limit: u32,
+    ) -> StoreResult<Vec<WakeAttempt>> {
+        let triggers = q.triggers.as_ref().map(|list| {
+            format!(
+                ",{},",
+                list.iter()
+                    .map(|t| t.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        });
+        let session = q.session.map(|s| s.to_string());
+        let task = q.task.map(|t| t.to_string());
+        let from_agent = q.from_agent.map(|a| a.to_string());
+        // The same rows `count_wake_attempts` counts, newest first.
+        let rows = sqlx::query(
+            "SELECT id, kind, trigger, task_id, session_id, from_agent_id, runner_id, run_id,
+                    outcome, detail, pr_url, created_at
+               FROM wake_attempts
+              WHERE kind = ? AND outcome = ? AND created_at >= ?
+                AND (? IS NULL OR session_id = ?)
+                AND (? IS NULL OR task_id = ?)
+                AND (? IS NULL
+                     OR COALESCE((SELECT merged_into FROM agents WHERE id = from_agent_id),
+                                 from_agent_id)
+                        = COALESCE((SELECT merged_into FROM agents WHERE id = ?), ?))
+                AND (? IS NULL OR instr(?, ',' || trigger || ',') > 0)
+                AND (NOT ? OR detail IS NULL OR detail <> 'coalesced')
+              ORDER BY created_at DESC, id DESC
+              LIMIT ?",
+        )
+        .bind(q.kind.as_str())
+        .bind(q.outcome.as_str())
+        .bind(ts::enc(q.since))
+        .bind(&session)
+        .bind(&session)
+        .bind(&task)
+        .bind(&task)
+        .bind(&from_agent)
+        .bind(&from_agent)
+        .bind(&from_agent)
+        .bind(&triggers)
+        .bind(&triggers)
+        .bind(q.per_prompt)
+        .bind(i64::from(limit))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter().map(attempt_from).collect()
+    }
+
     pub(super) async fn find_request(
         &self,
         from: AgentId,

@@ -39,6 +39,7 @@ mod common;
 mod agents;
 mod archive;
 mod auth;
+mod autonomy;
 mod delegations;
 mod delivery;
 mod done_ack;
@@ -1094,6 +1095,36 @@ impl Store for SqliteStore {
 
     async fn set_usage_costs(&self, costs: &[(UsageId, Option<Priced>)]) -> StoreResult<()> {
         SqliteStore::set_usage_costs(self, costs).await
+    }
+
+    // ---- autonomy ----
+
+    async fn wake_attempts(&self, q: &AttemptQuery, limit: u32) -> StoreResult<Vec<WakeAttempt>> {
+        SqliteStore::wake_attempts(self, q, limit).await
+    }
+
+    async fn autonomy_marks(
+        &self,
+        task: TaskId,
+        owner: AgentId,
+    ) -> StoreResult<crate::store::AutonomyMarks> {
+        SqliteStore::autonomy_marks(self, task, owner).await
+    }
+
+    async fn autonomy_open_tasks(
+        &self,
+        project: ProjectId,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> StoreResult<Vec<Task>> {
+        SqliteStore::autonomy_open_tasks(self, project, now, limit).await
+    }
+
+    async fn session_billing(
+        &self,
+        sessions: &[SessionId],
+    ) -> StoreResult<Vec<(SessionId, crate::domain::Billing)>> {
+        SqliteStore::session_billing(self, sessions).await
     }
 
     async fn archive_schema(&self) -> StoreResult<super::archive::ArchiveSchema> {

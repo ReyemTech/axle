@@ -836,6 +836,40 @@ impl Store for PausingStore {
         self.inner.set_usage_costs(costs).await
     }
 
+    // ---- autonomy ----
+
+    async fn wake_attempts(&self, q: &AttemptQuery, limit: u32) -> StoreResult<Vec<WakeAttempt>> {
+        self.before("wake_attempts").await;
+        self.inner.wake_attempts(q, limit).await
+    }
+
+    async fn autonomy_marks(
+        &self,
+        task: TaskId,
+        owner: AgentId,
+    ) -> StoreResult<axle::store::AutonomyMarks> {
+        self.before("autonomy_marks").await;
+        self.inner.autonomy_marks(task, owner).await
+    }
+
+    async fn autonomy_open_tasks(
+        &self,
+        project: ProjectId,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> StoreResult<Vec<Task>> {
+        self.before("autonomy_open_tasks").await;
+        self.inner.autonomy_open_tasks(project, now, limit).await
+    }
+
+    async fn session_billing(
+        &self,
+        sessions: &[SessionId],
+    ) -> StoreResult<Vec<(SessionId, axle::domain::Billing)>> {
+        self.before("session_billing").await;
+        self.inner.session_billing(sessions).await
+    }
+
     async fn archive_schema(&self) -> StoreResult<archive::ArchiveSchema> {
         self.before("archive_schema").await;
         self.inner.archive_schema().await

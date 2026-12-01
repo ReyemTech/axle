@@ -358,3 +358,26 @@ impl SqliteStore {
         Ok(())
     }
 }
+
+impl SqliteStore {
+    pub(super) async fn session_billing(
+        &self,
+        sessions: &[SessionId],
+    ) -> StoreResult<Vec<(SessionId, crate::domain::Billing)>> {
+        let mut c = self.db.read().await?;
+        let mut out = Vec::with_capacity(sessions.len());
+        for s in sessions {
+            let billing: Option<String> = sqlx::query_scalar(
+                "SELECT billing FROM usage_records WHERE session_id = ?
+                  ORDER BY occurred_at DESC, id DESC LIMIT 1",
+            )
+            .bind(s.to_string())
+            .fetch_optional(&mut *c)
+            .await?;
+            if let Some(b) = billing {
+                out.push((*s, parse_text(&b)?));
+            }
+        }
+        Ok(out)
+    }
+}

@@ -374,3 +374,31 @@ impl PostgresStore {
         Ok(())
     }
 }
+
+impl PostgresStore {
+    pub(super) async fn session_billing(
+        &self,
+        sessions: &[SessionId],
+    ) -> StoreResult<Vec<(SessionId, crate::domain::Billing)>> {
+        let ids: Vec<Uuid> = sessions.iter().map(|s| s.as_uuid()).collect();
+        let rows = sqlx::query(
+            "SELECT DISTINCT ON (session_id) session_id, billing FROM usage_records
+              WHERE session_id = ANY($1)
+              ORDER BY session_id, occurred_at DESC, id DESC",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        let mut found = std::collections::HashMap::new();
+        for r in &rows {
+            let id: Uuid = r.try_get("session_id")?;
+            let billing: String = r.try_get("billing")?;
+            found.insert(id, parse_text(&billing)?);
+        }
+        // In the order asked, like the SQLite backend.
+        Ok(sessions
+            .iter()
+            .filter_map(|s| found.get(&s.as_uuid()).map(|b| (*s, *b)))
+            .collect())
+    }
+}

@@ -374,7 +374,10 @@ pub static KEYS: [KeySpec; 22] = [
         label: "Autonomy API budget, all projects",
         help: "US dollars of API-billed usage all projects together may spend a day before \
                autonomy stops waking any API-key session; 0 sets no such budget.",
-        kind: Kind::Int { min: 0, max: 100000 },
+        kind: Kind::Int {
+            min: 0,
+            max: 100000,
+        },
         per_project: false,
         enforced: false,
         default: || json!(0),
@@ -1197,7 +1200,14 @@ mod tests {
         ] {
             assert!(spec(key).unwrap().per_project, "{key}");
         }
-        assert!(check(SettingScope::User, "work.autonomy_daily_budget_all", &json!(50)).is_ok());
+        assert!(
+            check(
+                SettingScope::User,
+                "work.autonomy_daily_budget_all",
+                &json!(50)
+            )
+            .is_ok()
+        );
     }
 
     #[test]

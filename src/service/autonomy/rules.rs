@@ -103,8 +103,7 @@ pub enum ResumeAction {
 /// step (its turn after a nudge moves `idle_since`), and after nudge `n` the next step waits
 /// `gap(n)` from that nudge.
 pub fn resume_decision(i: &ResumeInput) -> ResumeAction {
-    let idle_long_enough =
-        i.now - i.idle_since >= Duration::minutes(i64::from(i.idle_minutes));
+    let idle_long_enough = i.now - i.idle_since >= Duration::minutes(i64::from(i.idle_minutes));
     if !idle_long_enough {
         return ResumeAction::Wait;
     }
