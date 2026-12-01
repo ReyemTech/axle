@@ -6,6 +6,7 @@
 //! gates and its API budget from the store, the same evaluation the autonomy pass will act
 //! on. Nothing here wakes a session yet.
 
+pub mod limits;
 pub mod rules;
 
 use std::sync::Arc;

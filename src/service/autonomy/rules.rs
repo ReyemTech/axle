@@ -161,6 +161,28 @@ pub enum Hold {
     DailyCap { sent: u32 },
     /// The owner session is not live.
     OwnerOffline,
+    /// A subscription account is at `work.autonomy_limit_percent` of a 5-hour or weekly
+    /// window: `line` is its account line, `until` the latest reset among the holding
+    /// windows.
+    Limit {
+        label: String,
+        line: String,
+        until: Option<OffsetDateTime>,
+    },
+    /// No usable limit reading for the account (none, stale, or past its reset); `age` is
+    /// how old its newest reading is.
+    NoReading {
+        label: String,
+        age: Option<Duration>,
+    },
+    /// The session's billing is unknown and its account has no usable reading.
+    UnknownBilling { agent: String },
+    /// Several accounts of one harness were seen on the host and the session reported none.
+    AmbiguousAccount {
+        harness: String,
+        host: String,
+        count: usize,
+    },
 }
 
 impl Hold {
@@ -212,6 +234,31 @@ impl Hold {
                 if *sent == 1 { "" } else { "s" }
             ),
             Hold::OwnerOffline => "The session holding it is offline".into(),
+            Hold::Limit { line, .. } => line.clone(),
+            Hold::NoReading {
+                label,
+                age: Some(age),
+            } => {
+                let minutes = age.whole_minutes().max(0);
+                format!(
+                    "{label}: no limit reading for {minutes} minute{} — holding",
+                    if minutes == 1 { "" } else { "s" }
+                )
+            }
+            Hold::NoReading { label, age: None } => {
+                format!("{label}: no limit reading yet — holding")
+            }
+            Hold::UnknownBilling { agent } => format!(
+                "`{agent}`: billing unknown and no limit reading, so autonomy cannot bound it"
+            ),
+            Hold::AmbiguousAccount {
+                harness,
+                host,
+                count,
+            } => format!(
+                "{count} {harness} accounts seen on `{host}`; Axle cannot tell which this \
+                 session uses"
+            ),
         }
     }
 }
@@ -409,6 +456,43 @@ mod tests {
             (Hold::SubagentWorking, "A subagent is working on it"),
             (Hold::DailyCap { sent: 12 }, "Nudged 12 times today"),
             (Hold::OwnerOffline, "The session holding it is offline"),
+            (
+                Hold::Limit {
+                    label: "Claude (mbp)".into(),
+                    line: "Claude (mbp) week: 81% (resets Tue 09:00) — holding".into(),
+                    until: None,
+                },
+                "Claude (mbp) week: 81% (resets Tue 09:00) — holding",
+            ),
+            (
+                Hold::NoReading {
+                    label: "Claude (mbp)".into(),
+                    age: Some(Duration::minutes(40)),
+                },
+                "Claude (mbp): no limit reading for 40 minutes — holding",
+            ),
+            (
+                Hold::NoReading {
+                    label: "Claude (mbp)".into(),
+                    age: None,
+                },
+                "Claude (mbp): no limit reading yet — holding",
+            ),
+            (
+                Hold::UnknownBilling {
+                    agent: "p/mbp/opencode".into(),
+                },
+                "`p/mbp/opencode`: billing unknown and no limit reading, so autonomy cannot \
+                 bound it",
+            ),
+            (
+                Hold::AmbiguousAccount {
+                    harness: "Claude".into(),
+                    host: "mbp".into(),
+                    count: 2,
+                },
+                "2 Claude accounts seen on `mbp`; Axle cannot tell which this session uses",
+            ),
         ];
         for (hold, text) in cases {
             assert_eq!(hold.text(), text, "{hold:?}");
