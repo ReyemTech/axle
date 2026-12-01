@@ -933,3 +933,19 @@ async fn conditional_release_listing() {
     assert_eq!(count(&paths, "/commits/v2.0.0"), 0, "{paths:?}");
     assert_eq!(f.stage(&b).await, Some(DeliveryStage::Merged));
 }
+
+#[tokio::test]
+async fn tag_names_with_dot_segments_are_never_requested() {
+    let f = fx().await;
+    let a = f.merged(12, "a1a1").await;
+    f.script_list();
+    f.release_list(vec![
+        fixtures::release(7, "v1/../../../other/repo", false, false),
+        fixtures::release(8, "./v2", false, false),
+        fixtures::release(9, "v3//x", false, false),
+    ]);
+    let paths = f.cycle().await;
+    assert_eq!(count(&paths, "/commits/"), 0, "{paths:?}");
+    assert_eq!(count(&paths, "/compare/"), 0, "{paths:?}");
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Merged));
+}

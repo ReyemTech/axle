@@ -53,6 +53,13 @@ pub(in crate::delivery::github) struct StageState {
     pub(super) deploy_states: HashMap<String, (String, Option<String>)>,
 }
 
+/// Whether `name` is safe in a request path (`/commits/{name}`): no empty, `.` or `..`
+/// segment, which would resolve to another endpoint.
+fn plain_ref(name: &str) -> bool {
+    name.split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
 /// Whether `tag` matches the project's tag prefix: anything without one; `prefix*` by its
 /// prefix; a pattern without `*` only itself.
 pub fn tag_matches(pattern: Option<&str>, tag: &str) -> bool {
@@ -370,7 +377,7 @@ impl Poller {
             .iter()
             .filter(|r| !r.draft && !r.prerelease)
             .filter(|r| tag_matches(d.tag_pattern.as_deref(), &r.tag_name))
-            .filter(|r| check_version(&r.tag_name).is_ok())
+            .filter(|r| check_version(&r.tag_name).is_ok() && plain_ref(&r.tag_name))
             .filter_map(|r| r.published().filter(|at| *at >= oldest).map(|at| (r, at)))
             .collect();
         eligible.sort_by_key(|(r, at)| (*at, r.id));
