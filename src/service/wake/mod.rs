@@ -53,6 +53,9 @@ const CAP_TASK_GAP: &str = "task gap: 1 wake per task per 5 minutes";
 /// The wake-log detail of a `sent` row for a further task of a deferred wake that names
 /// several: the session caps skip it (see `AttemptQuery::per_prompt`).
 pub const COALESCED: &str = "coalesced";
+/// The wake-log detail of a wake skipped because the owner's own session (or, for GitHub
+/// review replies, the PR author's account) caused the event it would report.
+pub const CAUSED_BY_OWNER: &str = "caused by the owner";
 /// The window the peer-wake budgets count over.
 const PEER_WINDOW: Duration = Duration::HOUR;
 /// Statuses in which a session holds a task (its lineage source for requests and posts).
@@ -297,6 +300,26 @@ impl WakeService {
         let _routing = self.routing.lock().await;
         self.wake_owner_locked(task, session, trigger, from, self.clock.now())
             .await
+    }
+
+    /// Logs a wake of `task`'s owner about `trigger` as `skipped` ([`CAUSED_BY_OWNER`])
+    /// instead of sending it: the owner's own session caused the event (it closed the child
+    /// itself, or only replied in its PR's review threads), so waking it would only echo its
+    /// own action back. The note or history the event left stays; only the wake is dropped.
+    pub async fn skip_caused_by_owner(&self, task: &Task, trigger: WakeTrigger) -> StoreResult<()> {
+        if task.owner_session_id.is_none() && task.owner_agent_id.is_none() {
+            return Ok(());
+        }
+        self.log(Attempt {
+            trigger,
+            task: Some(task.id),
+            session: task.owner_session_id,
+            from: None,
+            outcome: WakeOutcome::Skipped,
+            detail: Some(CAUSED_BY_OWNER.into()),
+            at: self.clock.now(),
+        })
+        .await
     }
 
     /// A peer's post in `task`'s thread (spec "Loop and abuse guards"): wakes the owner

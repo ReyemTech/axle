@@ -1984,6 +1984,48 @@ async fn status_reports_missing_token_with_fix() {
 }
 
 #[tokio::test]
+async fn status_does_not_ask_to_start_the_service_for_a_remote_server() {
+    // `axl service` runs a local server: with a remote one configured, a stopped service is
+    // not the problem and gets no fix.
+    let home = TempHome::new();
+    save_config(
+        &AxlDir::new(home.path()),
+        &ClientConfig {
+            server_url: Some("https://axle.invalid".into()),
+            port: None,
+            ..ClientConfig::default()
+        },
+    )
+    .unwrap();
+    write_token(&AxlDir::new(home.path()), "axl_0123456789abcdef").unwrap();
+    let stopped = FakeService {
+        stopped: true,
+        ..FakeService::default()
+    };
+    let (report, text) = run_status(&home, &stopped, home.exe("bin/axl")).await;
+    let service = value_of(&report, "service");
+    assert_eq!(service.value, "not used (the server is remote)", "{text}");
+    assert_eq!(service.fix, None, "{text}");
+    assert!(!text.contains("axl service start"), "{text}");
+
+    // A loopback server keeps the fix.
+    let local = format!("http://127.0.0.1:{}", free_port());
+    save_config(
+        &AxlDir::new(home.path()),
+        &ClientConfig {
+            server_url: Some(local),
+            port: None,
+            ..ClientConfig::default()
+        },
+    )
+    .unwrap();
+    let (report, text) = run_status(&home, &stopped, home.exe("bin/axl")).await;
+    let service = value_of(&report, "service");
+    assert_eq!(service.value, "installed but not running", "{text}");
+    assert_eq!(service.fix.as_deref(), Some("axl service start"), "{text}");
+}
+
+#[tokio::test]
 async fn status_reports_stale_binary_path() {
     let srv = server().await;
     let home = full_home(&srv).await;

@@ -239,12 +239,22 @@ impl Notifier {
                 return;
             }
         }
+        let Some(wake) = &self.wake else {
+            return;
+        };
+        // The parent's own session closed (or blocked) the child: the note stays in the
+        // thread, but waking that session would only echo its own action back.
+        let by_owner = matches!(from, Actor::Agent(_, s) if parent.owner_session_id == Some(s));
         // Axle's own note, not a peer's post: outside the peer-wake budget.
-        if let Some(wake) = &self.wake
-            && let Err(e) = wake
-                .wake_owner(parent, WakeTrigger::ChildClosed, None)
+        let woken = if by_owner {
+            wake.skip_caused_by_owner(parent, WakeTrigger::ChildClosed)
                 .await
-        {
+        } else {
+            wake.wake_owner(parent, WakeTrigger::ChildClosed, None)
+                .await
+                .map(|_| ())
+        };
+        if let Err(e) = woken {
             eprintln!("axl: failed to wake the owner of task {}: {e}", parent.id);
         }
     }

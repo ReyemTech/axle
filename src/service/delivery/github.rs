@@ -9,7 +9,7 @@ use super::{DeliveryError, DeliveryService, signal_kind};
 use crate::delivery::github::api::{
     CheckRuns, CombinedStatus, IssueComment, PullRequest, Review, ReviewComment,
 };
-use crate::delivery::github::findings::{findings, review_rounds};
+use crate::delivery::github::findings::{findings, only_author_replies, review_rounds};
 use crate::delivery::links::{RepoRef, find_short_ids};
 use crate::delivery::stages::implied_between;
 use crate::domain::{
@@ -543,6 +543,8 @@ impl DeliveryService {
     /// the last read): the review state, the review rounds (`@codex review` comments), the
     /// findings (review comments with a severity badge, and which of them are settled), and
     /// posts the new change requests and review comments into the task's thread, once each.
+    /// New comments that are all `author`'s (the PR's opener) replies in existing threads are
+    /// the owner's own answers: no note and no wake (a `skipped` wake attempt instead).
     pub async fn apply_reviews(
         &self,
         task: &Task,
@@ -550,6 +552,7 @@ impl DeliveryService {
         reviews: Option<&[Review]>,
         comments: Option<&[ReviewComment]>,
         conversation: Option<&[IssueComment]>,
+        author: Option<&str>,
     ) -> Result<bool, DeliveryError> {
         let Some(number) = pr.number else {
             return Ok(false);
@@ -615,6 +618,10 @@ impl DeliveryService {
         {
             return Ok(false);
         }
+        let own_replies = new_reviews.is_empty() && only_author_replies(&new_comments, author);
+        if own_replies {
+            new_comments.clear();
+        }
         let note = (!new_reviews.is_empty() || !new_comments.is_empty()).then(|| {
             let mut items: Vec<String> = new_reviews
                 .iter()
@@ -678,6 +685,13 @@ impl DeliveryService {
                 self.notifier().message_created(note).await;
                 self.wake_for_github(task, WakeTrigger::ReviewActivity)
                     .await;
+            } else if own_replies
+                && let Some(wake) = &self.wake
+                && let Err(e) = wake
+                    .skip_caused_by_owner(task, WakeTrigger::ReviewActivity)
+                    .await
+            {
+                eprintln!("axl: failed to log a skipped wake on task {}: {e}", task.id);
             }
             self.notifier()
                 .changed(task, TaskEventKind::CiChanged)

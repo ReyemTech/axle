@@ -249,6 +249,10 @@ the owner, as your own post in the thread does: its session if it is idle (or, w
 session holds the task, one idle session of the owner's agent), within the usual wake caps.
 Failing CI wakes the owner the same way, once per head commit (the same moment the note is posted).
 The wake prompt only points at the task; the reviewers' words stay in the framed note.
+New comments that are all replies in existing review threads by the account that opened the
+PR (an agent answering findings with `gh` posts as you) post no note and wake nobody: they are
+the owner's own answers, logged as a `skipped` wake ("caused by the owner"). Any other
+author's comment, a bot's included, wakes as before.
 
 **Conflicts.** CI runs little or nothing on a PR that conflicts with its base, so failing CI
 never wakes anyone for it. When the single-PR read first sees a `claimed` or `delivering`

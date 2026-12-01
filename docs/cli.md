@@ -193,6 +193,11 @@ Prints one line each for the server, this machine's name (and where it comes fro
 token, the local service (when there is one) and every harness, with a `fix:` line under anything that needs attention. It is the first
 thing to run when an agent cannot reach Axle.
 
+The `service` line is about the local `axl service` (a server on `127.0.0.1`). When the
+configured server is remote, the service is not used: status says `not used (the server is
+remote)` and gives no fix, even when a service is installed but stopped. With a loopback
+server, a stopped service gets `fix: axl service start`.
+
 The `version` line compares this `axl` with the server's. A server newer than this `axl` gets
 the fix `axl upgrade`; this `axl` below the server's minimum client version says so, also with
 `axl upgrade`.

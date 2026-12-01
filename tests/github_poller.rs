@@ -63,8 +63,13 @@ fn pull(n: i64, head_ref: &str, sha: &str, merged_into: Option<&str>) -> Value {
         "base": { "ref": merged_into.unwrap_or("main"), "repo": { "default_branch": "main" } },
         "mergeable": true,
         "mergeable_state": "clean",
+        "user": { "login": OWNER_LOGIN },
     })
 }
+
+/// The GitHub account that opens the fixtures' PRs (the human's, which the agent's `gh`
+/// replies also post as).
+const OWNER_LOGIN: &str = "mario";
 
 fn checks(runs: &[(&str, &str, Option<&str>)]) -> Value {
     json!({ "check_runs": runs.iter().map(|(n, s, c)| json!({"name": n, "status": s, "conclusion": c})).collect::<Vec<_>>() })
@@ -920,6 +925,106 @@ async fn review_activity_wakes_the_owner() {
         2,
         "a review comment wakes the owner"
     );
+}
+
+async fn review_skips(f: &Fx) -> u32 {
+    f.store
+        .count_wake_attempts(&axle::store::AttemptQuery {
+            kind: axle::domain::WakeKind::Wake,
+            outcome: axle::domain::WakeOutcome::Skipped,
+            session: Some(f.owner.session.id),
+            task: None,
+            from_agent: None,
+            triggers: Some(vec![axle::domain::WakeTrigger::ReviewActivity]),
+            since: T0 - time::Duration::days(1),
+            per_prompt: false,
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn own_review_replies_do_not_wake_the_owner() {
+    let f = fx(&[DeliveryStage::InPr, DeliveryStage::Merged]).await;
+    let t = f.linked(12).await;
+    f.quiet(12, "aa1");
+    let step = |comments: Value| {
+        f.stub
+            .get(&comments_path(12), vec![StubResponse::ok(comments)]);
+    };
+    let cycle = || async {
+        f.clock.advance(time::Duration::minutes(10));
+        idle_owner(&f).await;
+        f.poller.cycle().await;
+    };
+    idle_owner(&f).await;
+    f.poller.cycle().await;
+
+    // Codex's finding (a new thread, by a bot) wakes the owner.
+    let finding = json!({ "id": 5, "user": {"login": "chatgpt-codex-connector[bot]"},
+                          "body": "![P2 Badge](https://img.shields.io/badge/P2-yellow) Handle the error",
+                          "path": "src/a.rs", "line": 3 });
+    step(json!([finding.clone()]));
+    cycle().await;
+    assert_eq!(review_wakes(&f).await, 1, "a bot's comment wakes the owner");
+
+    // The agent answers in the thread with `gh`, as the PR author: no wake, no note.
+    let notes_before = f.notes(&t).await.len();
+    let reply = json!({ "id": 6, "user": {"login": OWNER_LOGIN}, "body": "Fixed in abc123.",
+                        "path": "src/a.rs", "line": 3, "in_reply_to_id": 5 });
+    step(json!([finding.clone(), reply.clone()]));
+    cycle().await;
+    assert_eq!(
+        review_wakes(&f).await,
+        1,
+        "the owner's own reply wakes nobody"
+    );
+    assert_eq!(review_skips(&f).await, 1, "logged as a skipped wake");
+    assert_eq!(
+        f.notes(&t).await.len(),
+        notes_before,
+        "no note for own replies"
+    );
+    let pr = f.store.task_pr(t.id).await.unwrap().unwrap();
+    assert_eq!(
+        pr.review_comment_cursor, 6,
+        "the cursor still moves past it"
+    );
+
+    // Codex answering in the same thread still wakes.
+    let bot_reply = json!({ "id": 7, "user": {"login": "chatgpt-codex-connector[bot]"},
+                            "body": "Thanks!", "path": "src/a.rs", "line": 3, "in_reply_to_id": 6 });
+    step(json!([finding.clone(), reply.clone(), bot_reply.clone()]));
+    cycle().await;
+    assert_eq!(review_wakes(&f).await, 2, "a bot's reply wakes the owner");
+
+    // Another reviewer's reply wakes.
+    let other = json!({ "id": 8, "user": {"login": "alice"}, "body": "Not quite.",
+                        "path": "src/a.rs", "line": 3, "in_reply_to_id": 5 });
+    step(json!([
+        finding.clone(),
+        reply.clone(),
+        bot_reply.clone(),
+        other.clone()
+    ]));
+    cycle().await;
+    assert_eq!(
+        review_wakes(&f).await,
+        3,
+        "another reviewer wakes the owner"
+    );
+
+    // The PR author opening a new thread is not a reply: it wakes.
+    let own_thread = json!({ "id": 9, "user": {"login": OWNER_LOGIN}, "body": "Note for later",
+                             "path": "src/b.rs", "line": 1 });
+    step(json!([finding, reply, bot_reply, other, own_thread]));
+    cycle().await;
+    assert_eq!(
+        review_wakes(&f).await,
+        4,
+        "a new thread by the author wakes"
+    );
+    assert_eq!(review_skips(&f).await, 1);
 }
 
 fn failing_checks() -> StubResponse {
