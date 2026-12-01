@@ -1232,8 +1232,9 @@ pub trait Store: Send + Sync {
     /// Every stored window, of one host when `host` is set, ordered by host, harness,
     /// account and window length.
     async fn account_limits(&self, host: Option<&str>) -> StoreResult<Vec<AccountLimit>>;
-    /// The account each of `sessions` last reported a reading for; a session that is not
-    /// the reporter of any stored row is left out.
+    /// The account each of `sessions` last reported a reading for (kept per session, so
+    /// another session reporting the same account does not unbind it); a session that never
+    /// reported one is left out.
     async fn session_accounts(
         &self,
         sessions: &[SessionId],

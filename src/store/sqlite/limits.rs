@@ -67,6 +67,23 @@ impl SqliteStore {
             .await?
             .rows_affected();
         }
+        // The session's own binding, whether or not a window moved.
+        sqlx::query(
+            "INSERT INTO session_limit_accounts (session_id, host, harness, account_ref,
+                 observed_at)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT (session_id) DO UPDATE SET
+                 host = excluded.host, harness = excluded.harness,
+                 account_ref = excluded.account_ref, observed_at = excluded.observed_at
+             WHERE excluded.observed_at >= session_limit_accounts.observed_at",
+        )
+        .bind(r.session.to_string())
+        .bind(&r.key.host)
+        .bind(&r.key.harness)
+        .bind(&r.key.account_ref)
+        .bind(ts::enc(r.observed_at))
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(u32::try_from(written).unwrap_or(u32::MAX))
     }
@@ -98,9 +115,8 @@ impl SqliteStore {
         let mut out = Vec::with_capacity(sessions.len());
         for s in sessions {
             let row = sqlx::query(
-                "SELECT host, harness, account_ref FROM account_limits
-                  WHERE session_id = ?
-                  ORDER BY observed_at DESC, received_at DESC, account_ref DESC LIMIT 1",
+                "SELECT host, harness, account_ref FROM session_limit_accounts
+                  WHERE session_id = ?",
             )
             .bind(s.to_string())
             .fetch_optional(&mut *c)
@@ -126,6 +142,10 @@ impl SqliteStore {
             .execute(&mut *tx)
             .await?
             .rows_affected();
+        sqlx::query("DELETE FROM session_limit_accounts WHERE observed_at < ?")
+            .bind(ts::enc(before))
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(n)
     }

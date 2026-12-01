@@ -211,3 +211,61 @@ store_matrix!(limits_sweep, |store: Arc<dyn Store>| async move {
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].key.account_ref, "new");
 });
+
+store_matrix!(session_binding_survives_another_reporter, |store: Arc<
+    dyn Store,
+>| async move {
+    // Two sessions on one machine use the same account; the second refreshes its windows.
+    let a = session(&store, "mbp", "claude-code").await;
+    let b = session(&store, "mbp", "claude-code").await;
+    let acct = "aaaaaaaaaaaaaaaa";
+    store
+        .record_account_limits(&report(&a, acct, T0, vec![window(300, 1.0)]))
+        .await
+        .unwrap();
+    store
+        .record_account_limits(&report(
+            &b,
+            acct,
+            T0 + Duration::minutes(1),
+            vec![window(300, 2.0)],
+        ))
+        .await
+        .unwrap();
+    let got = store
+        .session_accounts(&[a.session.id, b.session.id])
+        .await
+        .unwrap();
+    assert_eq!(
+        got,
+        vec![
+            (a.session.id, key("mbp", "claude-code", acct)),
+            (b.session.id, key("mbp", "claude-code", acct)),
+        ]
+    );
+    // A report that writes no window (no newer than the stored one) still binds its session.
+    let c = session(&store, "mbp", "claude-code").await;
+    assert_eq!(
+        store
+            .record_account_limits(&report(&c, acct, T0, vec![window(300, 1.0)]))
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store.session_accounts(&[c.session.id]).await.unwrap(),
+        vec![(c.session.id, key("mbp", "claude-code", acct))]
+    );
+    // The sweep drops old bindings with old readings.
+    store
+        .sweep_account_limits(T0 + Duration::days(9))
+        .await
+        .unwrap();
+    assert!(
+        store
+            .session_accounts(&[a.session.id, b.session.id, c.session.id])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+});

@@ -17,3 +17,11 @@ CREATE TABLE account_limits (
     PRIMARY KEY (host, harness, account_ref, window_minutes)
 );
 CREATE INDEX account_limits_session ON account_limits (session_id, observed_at);
+
+CREATE TABLE session_limit_accounts (
+    session_id  uuid PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    host        text NOT NULL,
+    harness     text NOT NULL,
+    account_ref text NOT NULL,
+    observed_at timestamptz NOT NULL
+);

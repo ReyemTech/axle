@@ -746,3 +746,27 @@ store_matrix!(
         assert_eq!(env.verdict(&a).await, GateVerdict::Ok);
     }
 );
+
+store_matrix!(shared_account_keeps_each_session_bound, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.agent(PA).await;
+    let b = env.agent(PA).await;
+    let other = env.agent(PB).await;
+    subscription(&env, &a).await;
+    subscription(&env, &b).await;
+    // Another account is seen on the same machine, so "the only account here" cannot help.
+    env.reading(&other, "cccccccccccccccc", &[(300, 1.0), (10080, 1.0)])
+        .await;
+    env.reading(&a, "aaaaaaaaaaaaaaaa", &[(300, 1.0), (10080, 1.0)])
+        .await;
+    // B refreshes the same account a minute later.
+    env.clock.advance(Duration::minutes(1));
+    env.beat(&a).await;
+    env.beat(&b).await;
+    env.reading(&b, "aaaaaaaaaaaaaaaa", &[(300, 2.0), (10080, 2.0)])
+        .await;
+    assert_eq!(env.verdict(&a).await, GateVerdict::Ok);
+    assert_eq!(env.verdict(&b).await, GateVerdict::Ok);
+});

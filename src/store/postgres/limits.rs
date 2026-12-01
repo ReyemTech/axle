@@ -63,6 +63,23 @@ impl PostgresStore {
             .await?
             .rows_affected();
         }
+        // The session's own binding, whether or not a window moved.
+        sqlx::query(
+            "INSERT INTO session_limit_accounts (session_id, host, harness, account_ref,
+                 observed_at)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (session_id) DO UPDATE SET
+                 host = excluded.host, harness = excluded.harness,
+                 account_ref = excluded.account_ref, observed_at = excluded.observed_at
+             WHERE excluded.observed_at >= session_limit_accounts.observed_at",
+        )
+        .bind(r.session.as_uuid())
+        .bind(&r.key.host)
+        .bind(&r.key.harness)
+        .bind(&r.key.account_ref)
+        .bind(r.observed_at)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(u32::try_from(written).unwrap_or(u32::MAX))
     }
@@ -92,10 +109,9 @@ impl PostgresStore {
     ) -> StoreResult<Vec<(SessionId, AccountKey)>> {
         let ids: Vec<Uuid> = sessions.iter().map(|s| s.as_uuid()).collect();
         let rows = sqlx::query(
-            "SELECT DISTINCT ON (session_id) session_id, host, harness, account_ref
-               FROM account_limits
-              WHERE session_id = ANY($1)
-              ORDER BY session_id, observed_at DESC, received_at DESC, account_ref DESC",
+            "SELECT session_id, host, harness, account_ref
+               FROM session_limit_accounts
+              WHERE session_id = ANY($1)",
         )
         .bind(&ids)
         .fetch_all(&mut *self.db.read().await?)
@@ -126,6 +142,10 @@ impl PostgresStore {
             .execute(&mut *tx)
             .await?
             .rows_affected();
+        sqlx::query("DELETE FROM session_limit_accounts WHERE observed_at < $1")
+            .bind(before)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(n)
     }

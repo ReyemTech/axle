@@ -22,3 +22,13 @@ CREATE TABLE account_limits (
     PRIMARY KEY (host, harness, account_ref, window_minutes)
 );
 CREATE INDEX account_limits_session ON account_limits (session_id, observed_at);
+
+-- The account each session last reported a reading for, kept apart from the readings so
+-- another session refreshing the same account's windows does not unbind this one.
+CREATE TABLE session_limit_accounts (
+    session_id  TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    host        TEXT NOT NULL,
+    harness     TEXT NOT NULL,
+    account_ref TEXT NOT NULL,
+    observed_at TEXT NOT NULL
+);
