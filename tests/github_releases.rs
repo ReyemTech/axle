@@ -1380,3 +1380,86 @@ async fn releases_in_one_cycle_carry_what_the_earlier_one_released() {
     assert_eq!(f.stage(&a).await, Some(DeliveryStage::Deployed));
     assert_eq!(f.stage(&b).await, Some(DeliveryStage::Deployed));
 }
+
+/// Codex P2 (round 5): v1 contains every waiting task, so nothing waits when v2 (which
+/// descends from v1) is processed in the same cycle. v2 must still check its ancestry and
+/// carry v1's tasks, so a deploy naming only v2 moves them.
+#[tokio::test]
+async fn a_release_with_nothing_left_waiting_still_carries_the_previous_one() {
+    let f = fx().await;
+    f.sources(ReleaseSource::GithubReleases, None, DeploySource::Generic)
+        .await;
+    let a = f.merged(12, "a1a1").await;
+    let b = f.merged(13, "b2b2").await;
+    f.script_list();
+    f.release_list(vec![
+        fixtures::release_at(8, "v2.0.0", "2026-11-28T12:00:00Z"),
+        fixtures::release(7, "v1.0.0", false, false),
+    ]);
+    f.commit("v1.0.0", "f0f0", "2026-11-28T10:59:00Z");
+    f.commit("v2.0.0", "e0e0", "2026-11-28T11:59:00Z");
+    f.compare("a1a1", "f0f0", "ahead", &[], 4);
+    f.compare("b2b2", "f0f0", "ahead", &[], 3);
+    f.compare("f0f0", "e0e0", "ahead", &["e0e0"], 1);
+    let paths = f.cycle().await;
+    assert_eq!(
+        f.stage(&a).await,
+        Some(DeliveryStage::Released),
+        "{paths:?}"
+    );
+    assert_eq!(
+        f.stage(&b).await,
+        Some(DeliveryStage::Released),
+        "{paths:?}"
+    );
+    let v2 = f.version("v2.0.0").await.unwrap();
+    assert!(
+        v2.task_ids.contains(&a.id) && v2.task_ids.contains(&b.id),
+        "{v2:?}"
+    );
+    f.state
+        .delivery
+        .apply_deploy(axle::delivery::signal::DeploySignal {
+            project: f.project.id,
+            environment: "production".into(),
+            version: "v2.0.0".into(),
+            sha: None,
+            url: None,
+            tasks: vec![],
+            source: SignalSource::Cli,
+            delivery_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(f.stage(&a).await, Some(DeliveryStage::Deployed));
+    assert_eq!(f.stage(&b).await, Some(DeliveryStage::Deployed));
+}
+
+/// The same with tags: the newer tag carries the older one's tasks.
+#[tokio::test]
+async fn a_tag_with_nothing_left_waiting_still_carries_the_previous_one() {
+    let f = fx().await;
+    f.sources(ReleaseSource::GithubTags, Some("v*"), DeploySource::Generic)
+        .await;
+    let a = f.merged(12, "a1a1").await;
+    f.script_list();
+    f.stub.get(
+        &f.p("/tags?per_page=50"),
+        vec![StubResponse::ok(json!([
+            fixtures::tag("v2.0.0", "e0e0"),
+            fixtures::tag("v1.0.0", "f0f0"),
+        ]))],
+    );
+    f.commit("f0f0", "f0f0", "2026-11-28T10:30:00Z");
+    f.commit("e0e0", "e0e0", "2026-11-28T11:30:00Z");
+    f.compare("a1a1", "f0f0", "ahead", &[], 2);
+    f.compare("f0f0", "e0e0", "ahead", &["e0e0"], 1);
+    let paths = f.cycle().await;
+    assert_eq!(
+        f.stage(&a).await,
+        Some(DeliveryStage::Released),
+        "{paths:?}"
+    );
+    let v2 = f.version("v2.0.0").await.unwrap();
+    assert!(v2.task_ids.contains(&a.id), "{v2:?} {paths:?}");
+}

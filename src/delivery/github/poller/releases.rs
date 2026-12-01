@@ -788,18 +788,50 @@ impl Poller {
         // tasks still waiting for Deployed join this version too, so a deploy that names
         // this version (`axl report deployed`, a webhook) moves them. They are at Released
         // already, so nothing moves now.
-        if found.range_descends
-            && let Some((_, _, shipped)) = &previous
-        {
+        let mut ancestry_pending = false;
+        if let Some((prev_sha, _, shipped)) = &previous {
             let released = st.stages.released.get(&d.project_id);
             let carried: Vec<TaskId> = shipped
                 .iter()
                 .filter(|t| released.is_some_and(|r| r.contains(t)))
                 .copied()
                 .collect();
-            st.stages.carry.insert(checked_key.clone(), carried);
+            // With no task left to compare (all moved by an earlier release, merged after
+            // this one, or already checked), `contained` sent no range compare: ancestry
+            // still decides the carry, so it is read on its own.
+            let descends = if found.range_read || carried.is_empty() {
+                found.range_descends
+            } else {
+                let read = Gate {
+                    poller: self,
+                    st,
+                    run,
+                    repo: &w.repo,
+                    projects: &w.projects,
+                }
+                .compare(prev_sha, &c.sha)
+                .await;
+                match read {
+                    CompareRead::Got(cmp) => {
+                        st.stages.range_read.insert(checked_key.clone());
+                        crate::delivery::github::contain::contains(&cmp.status)
+                    }
+                    CompareRead::Missing => {
+                        st.stages.range_read.insert(checked_key.clone());
+                        false
+                    }
+                    // Not known yet: the release is retried, ancestry first.
+                    CompareRead::NoRoom | CompareRead::Failed => {
+                        ancestry_pending = true;
+                        false
+                    }
+                }
+            };
+            if descends && !carried.is_empty() {
+                st.stages.carry.insert(checked_key.clone(), carried);
+            }
         }
-        let complete = found.deferred.is_empty();
+        let complete = found.deferred.is_empty() && !ancestry_pending;
         if found.contained.is_empty() && !complete {
             return false;
         }
