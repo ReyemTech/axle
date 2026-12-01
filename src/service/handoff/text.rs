@@ -79,6 +79,11 @@ pub fn needs_you_ready(agent: &str, host: &str, pane: Option<(PaneDriver, &str)>
     }
 }
 
+/// The Needs you card when a loaded handoff got no continue prompt.
+pub fn needs_you_loaded(agent: &str, host: &str) -> String {
+    format!("Handoff loaded — say anything to continue in {agent} on {host}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -58,6 +58,8 @@ pub enum Need {
     Stalled,
     /// A session handoff is saved and the human types `/clear` (no pane driver).
     HandoffReady,
+    /// A handoff was loaded into a fresh session no continue prompt reached.
+    HandoffLoaded,
 }
 
 impl Need {
@@ -74,6 +76,7 @@ impl Need {
             Need::ReviewCap => "review-cap",
             Need::Stalled => "stalled",
             Need::HandoffReady => "handoff-ready",
+            Need::HandoffLoaded => "handoff-loaded",
         }
     }
 
@@ -90,6 +93,7 @@ impl Need {
             Need::ReviewCap => "Review cap reached",
             Need::Stalled => "Stalled",
             Need::HandoffReady => "Handoff ready",
+            Need::HandoffLoaded => "Handoff loaded",
         }
     }
 }
@@ -648,7 +652,7 @@ async fn handoff_needs(
     now: OffsetDateTime,
 ) -> StoreResult<Vec<NeedCard>> {
     use crate::domain::HandoffState;
-    use crate::service::handoff::text::needs_you_ready;
+    use crate::service::handoff::text::{needs_you_loaded, needs_you_ready};
     let mut ready = state
         .store
         .list_handoffs(&crate::store::HandoffQuery {
@@ -694,6 +698,54 @@ async fn handoff_needs(
             plan_id: None,
             message_id: None,
             importance: "high",
+            options: Vec::new(),
+            reply: None,
+            reply_task: None,
+            request_head: None,
+            request_version: None,
+            pr_url: None,
+            stall: None,
+            handoff_id: Some(h.id.to_string()),
+        });
+    }
+    let loaded = state
+        .store
+        .list_handoffs(&crate::store::HandoffQuery {
+            states: vec![HandoffState::Consumed],
+            limit: 100,
+            ..Default::default()
+        })
+        .await?;
+    for h in loaded.into_iter().rev() {
+        if !state.handoff.loaded_waiting(&h).await? {
+            continue;
+        }
+        let agent = labels.agent_label(h.agent_id).await?;
+        let (harness, host) = state
+            .store
+            .get_agent(h.agent_id)
+            .await?
+            .map(|a| (a.harness, a.host))
+            .unwrap_or_default();
+        let since_at = h.consumed_at.unwrap_or(h.updated_at);
+        cards.push(NeedCard {
+            need: Need::HandoffLoaded,
+            aspect: "plan-submitted",
+            title: needs_you_loaded(&harness, &host),
+            href: format!("/ui/handoffs/{}", h.id),
+            project: Some(labels.project(h.project_id)),
+            agent: Some(agent),
+            task_title: None,
+            preview: Some(
+                "The new session has the handoff but no prompt reached it to continue.".to_string(),
+            ),
+            plan_html: None,
+            waited: waited(now, since_at),
+            since: since_at.format(&Rfc3339).unwrap_or_default(),
+            task_id: None,
+            plan_id: None,
+            message_id: None,
+            importance: "normal",
             options: Vec::new(),
             reply: None,
             reply_task: None,

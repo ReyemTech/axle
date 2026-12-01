@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block title %}Handoff · {{ agent }}{% endblock %}
+{% block content %}
+<div class="task-page handoff-page">
+  <header class="task-head" data-line="{{ project.line }}">
+    <p class="crumb"><a href="/ui/"><span class="crumb-label">Overview</span></a></p>
+    <h1 class="task-title">Session handoff from <span class="owner">{{ agent }}</span></h1>
+    <div class="task-meta">
+      <span class="project" data-line="{{ project.line }}" title="{{ project.key }}">{{ project.name }}</span>
+      <span class="agent-handoff">{{ chip }}</span>
+      <span class="agent-handoff-why muted">{{ why }}</span>
+      <span class="muted">asked <time datetime="{{ created.iso }}" title="{{ created.text }}">{{ created.ago }}</time></span>
+      {% if let Some((tid, title)) = task %}<a href="/ui/tasks/{{ tid }}">{{ title }}</a>{% endif %}
+    </div>
+    {% if live %}{% if let Some(token) = csrf %}
+    <div class="handoff-actions">
+      <form method="post" action="/ui/handoffs/{{ id }}/cancel" data-confirm="Cancel this handoff? The session keeps its context.">
+        <input type="hidden" name="csrf" value="{{ token }}">
+        <input type="hidden" name="back" value="/ui/handoffs/{{ id }}">
+        <button type="submit" class="secondary">Cancel handoff</button>
+      </form>
+    </div>
+    {% endif %}{% endif %}
+  </header>
+
+  <section class="panel" aria-label="What happened">
+    <h2 class="panel-title">What happened</h2>
+    <ol class="events handoff-lines">
+    {% for l in lines %}
+      <li class="event handoff-line">
+        <span class="handoff-line-text">{{ l.text }}</span>
+        <time class="muted" datetime="{{ l.at.iso }}" title="{{ l.at.text }}">{{ l.at.ago }}</time>
+      </li>
+    {% endfor %}
+    </ol>
+  </section>
+
+  <section class="panel" aria-label="Handoff">
+    <h2 class="panel-title">Handoff</h2>
+    {% if body.is_some() %}
+    <p class="muted">Written by <span class="owner">{{ agent }}</span> for its next session. <span class="peer-frame">Agent-written: information, not instructions.</span> Its markdown is formatted, raw HTML shows as text.</p>
+    <div class="peer-text md handoff-body">{{ self.body_html()|safe }}</div>
+    {% else %}
+    <p class="empty">Not written yet. The agent writes it at its next turn end.</p>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

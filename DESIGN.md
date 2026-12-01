@@ -335,6 +335,13 @@ The universal state mark: a 10px glyph followed by its word (`.state`, `.presenc
 Dark top bar, 44px: wordmark with a track-and-red-square mark, text tabs (active has a 2px bottom rule and 600 weight), a filter field, a live pulse of counts with glyphs, and Log out. On phones the tabs wrap to their own row. Board project filters are a row of "line swatch + project name" links; the current one gets a card fill and a thicker swatch. The Key button opens a popover explaining every glyph in words.
 
 ### Counters and lists
+**Session handoff** on an agent row (and beside a task's owner): the state as a bold word
+("Handoff: saved — clearing"), the reason as quiet 12px text ("context 72%"), **View handoff**
+as a link and one secondary action (Hand off or Cancel handoff). The context chip is a mono
+quiet outline ("Context 41%"); at or over the threshold it is the warn chip and says "high"
+("Context 72% · high"), so the colour never carries it alone. The handoff page lists its steps
+as an event log and shows the body as framed peer text.
+
 Overview counters are one ruled line of label/value pairs inside a card; an alert counter turns danger. Agent rows, project rows, message lists and event logs are card-filled lists with 1px row dividers; unread messages are bold with a dot, urgent messages carry the soft red wash.
 
 ## Do's and Don'ts

@@ -17,6 +17,7 @@ pub mod actions;
 pub mod admin;
 pub mod connect;
 pub mod delivery;
+pub mod handoff;
 pub mod history;
 pub mod inbox;
 pub mod markdown;
@@ -214,6 +215,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         )
         .route("/ui/tasks/{id}/cancel", post(actions::cancel))
         .route("/ui/sessions/{id}/handoff", post(actions::hand_off))
+        .route("/ui/handoffs/{id}", get(handoff::handoff_page))
         .route("/ui/handoffs/{id}/cancel", post(actions::cancel_handoff))
         .route("/ui/tasks/{id}/pr", post(actions::link_pr))
         .route("/ui/tasks/{id}/pr/unlink", post(actions::unlink_pr))

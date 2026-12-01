@@ -138,6 +138,8 @@ pub struct EventView {
     pub note: Option<String>,
     /// For child events, the child's title.
     pub child: Option<String>,
+    /// A link the event points at, and its words (a `handed_off` event: View handoff).
+    pub link: Option<(String, &'static str)>,
 }
 
 /// What a `done` event recorded as proof of the work.
@@ -568,6 +570,8 @@ struct TaskPage {
     pulse: Option<Pulse>,
     nav: &'static str,
     task: TaskView,
+    /// Hand off / Cancel handoff beside the owner, and its session's handoff state.
+    owner_handoff: Option<super::handoff::OwnerHandoff>,
     /// What the live region re-fetches: this page, with its pagination cursors.
     refresh: String,
     thread: Vec<MessageView>,
@@ -736,6 +740,11 @@ async fn event_view(
         at: Stamp::new(now, e.at),
         note: e.note.clone(),
         child,
+        link: (e.kind == crate::domain::TaskEventKind::HandedOff)
+            .then(|| e.payload.as_ref()?.get("handoff")?.as_str())
+            .flatten()
+            .filter(|id| id.parse::<crate::domain::HandoffId>().is_ok())
+            .map(|id| (format!("/ui/handoffs/{id}"), "View handoff")),
     })
 }
 
@@ -795,6 +804,10 @@ pub(super) async fn render_task_page(
     let (aspect, label) = state_mark(&task);
     let open = !matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled);
     let blocked = blocked_view(store, now, &task, owner.as_deref()).await?;
+    let owner_handoff = match task.status {
+        TaskStatus::Done | TaskStatus::Cancelled => None,
+        _ => super::handoff::owner_handoff(state, &mut labels, &task, now).await?,
+    };
     let view = TaskView {
         id: task.id.to_string(),
         title: task.title.clone(),
@@ -1038,6 +1051,7 @@ pub(super) async fn render_task_page(
         csrf: Some(session.csrf),
         pulse: Some(pulse_counts(state).await?),
         nav: "board",
+        owner_handoff,
         task: view,
         thread,
         events,
