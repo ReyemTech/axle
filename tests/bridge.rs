@@ -936,7 +936,17 @@ async fn fake_v1(seen: Seen) -> String {
     }
     let reg = seen.clone();
     let beat = seen.clone();
+    let lim = seen.clone();
     let app = axum::Router::new()
+        .route(
+            "/v1/limits",
+            post(
+                move |headers: HeaderMap, body: axum::Json<Value>| async move {
+                    record(&lim, "limits", &headers, body.0);
+                    StatusCode::OK
+                },
+            ),
+        )
         .route(
             "/v1/register",
             post(
@@ -1086,6 +1096,68 @@ async fn bridge_heartbeat_carries_the_hooks_turn_state() {
     let (ok, _) = bridge.close().await;
     assert!(ok);
     assert!(!turn.exists(), "the turn file goes with the session file");
+}
+
+#[tokio::test]
+async fn bridge_posts_limits_file_once() {
+    let seen: Seen = Arc::default();
+    let server = fake_v1(seen.clone()).await;
+    let home = TempDir::new();
+    let work = TempDir::new();
+    // What `axl statusline` leaves for this harness (the test process is the bridge's
+    // parent, so its pid names the file).
+    let file = axle::statusline::limits_path(&home.0, std::process::id());
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &file,
+        r#"{"account_ref":"default","source":"claude_statusline","plan":null,"observed_at":"2026-12-01T12:00:00Z","windows":[{"minutes":300,"used_percent":62.5,"resets_at":null}]}"#,
+    )
+    .unwrap();
+    let bridge = spawn_bridge(
+        &work.0,
+        &[
+            ("HOME", home.0.to_str().unwrap()),
+            ("AXL_SERVER_URL", server.as_str()),
+            ("AXL_TOKEN", "tok-123"),
+            ("AXL_HEARTBEAT_MS", "50"),
+        ],
+    )
+    .await;
+    let of = |what: &str| -> Vec<Value> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|(w, _, _)| *w == what)
+            .map(|(_, _, b)| b.clone())
+            .collect()
+    };
+    for _ in 0..200 {
+        if !of("limits").is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let posted = of("limits");
+    assert_eq!(posted.len(), 1, "{posted:?}");
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(session_file(&home.0)).unwrap()).unwrap();
+    assert_eq!(posted[0]["session_id"], saved["session_id"]);
+    assert_eq!(posted[0]["harness"], "test-harness");
+    assert_eq!(posted[0]["source"], "claude_statusline");
+    assert_eq!(posted[0]["windows"][0]["used_percent"], 62.5);
+    // More heartbeats, the file unchanged: not sent again.
+    let beats = of("heartbeat").len();
+    for _ in 0..200 {
+        if of("heartbeat").len() >= beats + 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(of("heartbeat").len() >= beats + 4);
+    assert_eq!(of("limits").len(), 1);
+    let (ok, stderr) = bridge.close().await;
+    assert!(ok, "{stderr}");
+    assert!(!file.exists(), "the limits file goes with the session file");
 }
 
 // ---------------------------------------------------------------- wake listener

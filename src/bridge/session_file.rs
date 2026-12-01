@@ -484,6 +484,8 @@ impl SessionFile {
             nudged_path(&self.path, self.session_id),
             lease_cache_path(&self.path, self.session_id),
             self.path.with_extension("turn"),
+            // `axl statusline`'s rate-limit reading for this harness.
+            self.path.with_extension("limits"),
             self.path.with_extension("wake.json"),
             self.path.with_extension("rewake.json"),
             self.path.with_extension("rewake.waiter"),

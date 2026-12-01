@@ -16,6 +16,7 @@ pub mod install;
 pub mod mcp;
 pub mod service;
 pub mod settings;
+pub mod statusline;
 pub mod store;
 pub mod ui;
 pub mod usage;

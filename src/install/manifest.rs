@@ -42,6 +42,17 @@ pub struct GitGuardEntry {
     pub created: bool,
 }
 
+/// The Claude Code statusline `axl install --statusline` wraps. It belongs to no harness
+/// entry, so uninstalling the harness's hooks never drops the record of the user's own line.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StatuslineEntry {
+    /// `~/.claude/settings.json`, absolute.
+    pub file: PathBuf,
+    /// The `statusLine` value before install (`None`: there was none). `axl statusline` runs
+    /// its command; uninstall puts it back.
+    pub original: Option<serde_json::Value>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Manifest {
     pub version: u32,
@@ -49,6 +60,9 @@ pub struct Manifest {
     /// Git guards, one per hook file. Absent in manifests written before step 3.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub git_guards: Vec<GitGuardEntry>,
+    /// The statusline reader. Absent in manifests written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statusline: Option<StatuslineEntry>,
 }
 
 impl Default for Manifest {
@@ -57,6 +71,7 @@ impl Default for Manifest {
             version: 1,
             entries: Vec::new(),
             git_guards: Vec::new(),
+            statusline: None,
         }
     }
 }
@@ -135,7 +150,7 @@ impl Manifest {
 
     /// Saves the manifest, or deletes the file once nothing is left to record.
     pub fn persist(&self, dir: &AxlDir) -> io::Result<()> {
-        if !self.entries.is_empty() || !self.git_guards.is_empty() {
+        if !self.entries.is_empty() || !self.git_guards.is_empty() || self.statusline.is_some() {
             return self.save(dir);
         }
         match std::fs::remove_file(dir.manifest_path()) {

@@ -44,6 +44,7 @@ adds the bridge, hooks and a short instructions block to each harness it finds.
 | `--yes` | Ask nothing. With no configured server and no `--server`, use local mode, and take the suggested machine name. |
 | `--codex-remote-control` | Turn on remote control for Codex's app-server daemon (`codex app-server daemon enable-remote-control`) without asking, so Axle can [wake idle Codex sessions](harnesses/codex.md#waking-an-idle-session). Without it, an interactive terminal is asked; `--yes` alone never turns it on. `axl uninstall` turns it off again. |
 | `--git-guard` | Only install the [git pre-commit guard](#git-pre-commit-guard) in the current repository; no server or harness step runs. Works with `--dry-run`. |
+| `--statusline` | Only set up the [Claude Code statusline reader](#claude-code-statusline-reader) (opt-in); no server or harness step runs. Works with `--dry-run`. |
 
 With no server configured and no `--server`, an interactive terminal is asked "Run Axle on
 this machine, or connect to a server?". A non-interactive run starts the local service
@@ -122,6 +123,29 @@ takes the block out again, and deletes the hook if the guard created it.
 
 The hook runs `axl guard pre-commit`, which you can also run by hand. It always exits 0.
 
+### Claude Code statusline reader
+
+```sh
+axl install --statusline [--dry-run]
+```
+
+Opt-in. [Autonomy](superpowers/specs/2026-12-01-autonomy-design.md) wakes a Claude
+subscription session only while its account is under the project's limit of its 5-hour and
+weekly windows, and Claude Code passes those numbers only to its statusline. This sets
+`statusLine.command` in `~/.claude/settings.json` to `axl statusline` and keeps every other
+`statusLine` field (`padding`, `refreshInterval`, …). Your own statusline keeps working:
+`axl statusline` runs your previous command with the same input and prints its output and
+exit status unchanged. On the side it writes the `rate_limits` it was given to
+`~/.axl/sessions/<pid>.limits`, and the bridge sends them with its next heartbeat. It makes no
+network call, reads no credential (the account is a hash of `oauthAccount.accountUuid` in
+`~/.claude.json`), and any problem on Axle's side is silent: your line is still printed.
+
+The settings file is backed up first as `settings.json.axl-backup-<UTC timestamp>`, and your
+previous `statusLine` is recorded in `~/.axl/install-manifest.json`. Running it again changes
+nothing. `axl uninstall --statusline`, or a full `axl uninstall`, puts your `statusLine` back
+(or removes it when you had none); a statusline you changed by hand since is left alone.
+Without it, a Claude subscription session has no limit reading and autonomy never wakes it.
+
 ## `axl login`
 
 ```sh
@@ -170,11 +194,13 @@ it stops working everywhere.
 ```sh
 axl uninstall [--harness NAME]... [--service [--purge]] [--revoke]
 axl uninstall --git-guard
+axl uninstall --statusline
 ```
 
 Removes what `axl install` added to each harness, using the manifest it kept. Edits you made
 to those files are left alone. Without `--harness` it also removes every
-[git guard](#git-pre-commit-guard) it recorded.
+[git guard](#git-pre-commit-guard) it recorded and puts back the statusline the
+[statusline reader](#claude-code-statusline-reader) wrapped.
 
 | Flag | Meaning |
 |---|---|
@@ -183,6 +209,7 @@ to those files are left alone. Without `--harness` it also removes every
 | `--purge` | With `--service`: also delete the local database. |
 | `--revoke` | Revoke this machine's token on the server and forget it. |
 | `--git-guard` | Only remove the git pre-commit guards, in every repository they were installed in. |
+| `--statusline` | Only put back the Claude Code statusline `axl install --statusline` wrapped. |
 
 ## `axl status`
 

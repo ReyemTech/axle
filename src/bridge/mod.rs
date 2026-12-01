@@ -307,7 +307,16 @@ struct Inner {
     /// Set when the server refused this axl as too old (426): every tool call answers with
     /// it. Cleared by the next successful register.
     too_old: StdMutex<Option<String>>,
+    /// Where `axl statusline` leaves this harness's rate-limit reading
+    /// (`<harness-pid>.limits`).
+    limits_file: Option<PathBuf>,
+    /// The limits file as last sent, and when: an unchanged file is not sent again, and a
+    /// changed one at most once per `LIMITS_FILE_EVERY`.
+    limits_sent: StdMutex<(Option<Vec<u8>>, Option<Instant>)>,
 }
+
+/// The shortest time between two sends of the statusline's limits file.
+const LIMITS_FILE_EVERY: Duration = Duration::from_secs(60);
 
 /// One chat session's presence (`Inner::native_seen`).
 #[derive(Debug, Clone, Copy)]
@@ -372,6 +381,10 @@ impl Bridge {
             .home
             .as_deref()
             .map(|h| session_file::turn_path(h, harness_pid));
+        let limits_file = config
+            .home
+            .as_deref()
+            .map(|h| crate::statusline::limits_path(h, harness_pid));
         let natives = match (config.session_source, config.home.as_deref()) {
             (SessionSource::RequestMeta(_), Some(home)) => {
                 NativeMap::load(Some(natives::path(home, harness_pid)))
@@ -390,6 +403,8 @@ impl Bridge {
                 chats: Default::default(),
                 adapter: StdMutex::new(None),
                 too_old: StdMutex::new(None),
+                limits_file,
+                limits_sent: StdMutex::new((None, None)),
             }),
         }
     }
@@ -960,12 +975,41 @@ impl Bridge {
     /// is not a bridge problem, and the reading is dropped (a newer one follows).
     async fn report_limits(&self, http: &reqwest::Client) {
         let adapter = self.inner.adapter.lock().expect("adapter lock").clone();
-        let Some(adapter) = adapter else { return };
-        if let Some(reading) = adapter.limits().await
+        if let Some(adapter) = adapter
+            && let Some(reading) = adapter.limits().await
             && let Ok(body) = serde_json::to_value(&reading)
         {
             let _ = self.post(http, "limits", body).await;
         }
+        if let Some(body) = self.statusline_limits() {
+            let _ = self.post(http, "limits", body).await;
+        }
+    }
+
+    /// The statusline's limits file as a `POST /v1/limits` body, when it changed since it
+    /// was last sent and the last send is at least `LIMITS_FILE_EVERY` ago.
+    fn statusline_limits(&self) -> Option<serde_json::Value> {
+        let path = self.inner.limits_file.as_deref()?;
+        let bytes = std::fs::read(path).ok()?;
+        let mut sent = self.inner.limits_sent.lock().expect("limits lock");
+        if sent.0.as_deref() == Some(bytes.as_slice())
+            || sent.1.is_some_and(|at| at.elapsed() < LIMITS_FILE_EVERY)
+        {
+            return None;
+        }
+        *sent = (Some(bytes.clone()), Some(Instant::now()));
+        let file: crate::statusline::LimitsFile = serde_json::from_slice(&bytes).ok()?;
+        let c = &self.inner.config;
+        serde_json::to_value(crate::usage::limits::WireLimits {
+            session_id: c.session_id,
+            harness: c.harness.clone(),
+            account_ref: file.account_ref,
+            source: file.source,
+            plan: file.plan,
+            observed_at: file.observed_at,
+            windows: file.windows,
+        })
+        .ok()
     }
 
     async fn post(

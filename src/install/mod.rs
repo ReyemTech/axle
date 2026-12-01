@@ -13,6 +13,7 @@ pub mod mcp_only;
 pub mod opencode;
 pub mod paths;
 pub mod qwen;
+pub mod statusline;
 
 use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
@@ -25,7 +26,7 @@ pub use fsutil::{
     BLOCK_END, BLOCK_START, BlockError, FileEdit, LinkEdit, Plan, apply, remove_block, render_diff,
     upsert_block,
 };
-pub use manifest::{EntryKind, GitGuardEntry, Manifest, ManifestEntry};
+pub use manifest::{EntryKind, GitGuardEntry, Manifest, ManifestEntry, StatuslineEntry};
 pub use paths::axl_path;
 
 /// The one source of the agent-facing instruction text (Claude Code's SKILL.md and the

@@ -1,0 +1,21 @@
+{
+  "hook_event_name": "Status",
+  "session_id": "00000000-0000-4000-8000-000000000001",
+  "transcript_path": "/tmp/example/transcript.jsonl",
+  "cwd": "/tmp/example",
+  "model": { "id": "claude-opus-5-5", "display_name": "Opus" },
+  "workspace": { "current_dir": "/tmp/example", "project_dir": "/tmp/example" },
+  "version": "2.1.329",
+  "output_style": { "name": "default" },
+  "cost": {
+    "total_cost_usd": 0.01234,
+    "total_duration_ms": 45000,
+    "total_api_duration_ms": 2300,
+    "total_lines_added": 156,
+    "total_lines_removed": 23
+  },
+  "rate_limits": {
+    "five_hour": { "used_percentage": 62.5, "resets_at": 1764601200 },
+    "seven_day": { "used_percentage": 81, "resets_at": 1764838800 }
+  }
+}
