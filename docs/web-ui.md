@@ -670,6 +670,7 @@ that project's row on **Projects**, where they are set.
 | `review.blocking_severity` | P2, P1, P3 | Review findings at this severity or worse (P1 is worse than P2) must be fixed before merge; agents file the rest as follow-up subtasks. The task page splits a PR's open findings into blocking and not blocking by it. |
 | `delivery.auto_complete` | on, off | The GitHub poller completes a `claimed` task by itself once its PR's head has passing CI, a review and no unresolved review threads, or once the PR is merged (a `blocked` task too), and sends a `delivering` task back to its owner when a later review leaves new findings before merge. See [Auto-complete](delivery.md#auto-complete). |
 | `delivery.allow_ui_merge` | off, on | Show **Merge PR** on the task page (needs `AXL_GITHUB_MERGE_TOKEN`). It can be pressed only for a ready PR: CI passing, mergeable and clean (or `blocked` with passing CI and no review blockers), not a draft, no open finding at or above `review.blocking_severity`. For a blocked PR, the page says GitHub may still queue or reject the request under branch rules. On a branch with a merge queue it adds the PR to the queue. |
+| `delivery.retarget_stacked` | on, off; default on | After a parent PR merges, let the GitHub poller retarget its open stacked children to the parent's base (needs `AXL_GITHUB_MERGE_TOKEN`). Off, or without a write token: the child task gets a `gh pr edit` command. |
 | `work.auto_start_peer_requests` | off, on | Peers' work requests start without your approval and are routed at once. The **Wake-ups** panel on Projects shows it and links here. |
 | `work.quiet_hours` | none; ranges like `22:00-07:00` (at most 8), plus "still wake agents for your own mail" | No wake-ups inside the ranges, in the server's local time (see [configuration](configuration.md#settings-in-the-database)). Work that would have been routed waits in the queue and is placed when the hours end. With "your own mail" on, your posts, messages, replies, plan decisions, **Start now** and approved requests still wake agents. |
 | `work.wake_on_new_task` | on, off | A new open task that nobody is routed to wakes every live session that may claim it (busy ones when their turn ends), except the creator's; the first claim wins. Off: agents find it by pull. See [new tasks](concepts.md#new-tasks). |
@@ -692,6 +693,7 @@ that project's row on **Projects**, where they are set.
 | `handoff.driver` | herdr, tmux, none | What clears a session in place after its handoff is saved: herdr; tmux as well (opt-in, unverified); or nothing, and Axle asks you to type `/clear`. Any doubt (the pane holds another session, is blocked, the driver fails) also falls back to you. |
 
 The `ui.*`, `review.*`, `delivery.auto_complete`, `delivery.allow_ui_merge`,
+`delivery.retarget_stacked`,
 `work.auto_start_peer_requests`,
 `work.quiet_hours`, `work.require_plan_default`, `work.wake_on_new_task`, `work.stall_minutes`, the `work.autonomy*`
 keys, `done.auto_ack_days`, `needs_you.min_importance`, `needs_you.conflict_after_hours` and

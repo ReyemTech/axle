@@ -2291,6 +2291,9 @@ fn reason(trigger: WakeTrigger) -> &'static str {
             "your task's PR conflicts with its base branch; rebase onto it (never merge the \
              base in)"
         }
+        WakeTrigger::Restack => {
+            "a parent PR was force-pushed; restack your open child PRs onto its new head"
+        }
         WakeTrigger::AutonomyResume => {
             "autonomy is on and you were idle holding an unfinished task"
         }
@@ -2333,7 +2336,10 @@ pub fn steer_ok(trigger: WakeTrigger, owns_task: bool) -> bool {
         | WakeTrigger::HumanReply
         | WakeTrigger::HumanDecision
         | WakeTrigger::DirectMessage => true,
-        WakeTrigger::ReviewActivity | WakeTrigger::CiFailing | WakeTrigger::PrConflict => owns_task,
+        WakeTrigger::ReviewActivity
+        | WakeTrigger::CiFailing
+        | WakeTrigger::PrConflict
+        | WakeTrigger::Restack => owns_task,
         WakeTrigger::StartNow
         | WakeTrigger::ChildOfSanctioned
         | WakeTrigger::RequestApproved

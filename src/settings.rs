@@ -279,6 +279,15 @@ pub static KEYS: [KeySpec; 29] = [
         default: || json!(true),
     },
     KeySpec {
+        key: "delivery.retarget_stacked",
+        label: "Retarget stacked PRs after merge",
+        help: "When a parent PR merges, change an open stacked child to target the parent's base branch if GitHub has not retargeted it already. Requires the write-capable GitHub merge token.",
+        kind: Kind::Bool,
+        per_project: true,
+        enforced: true,
+        default: || json!(true),
+    },
+    KeySpec {
         key: "work.auto_start_peer_requests",
         label: "Auto-start peer requests",
         help: "Work requests from other agents start without waiting for your approval.",
@@ -889,6 +898,13 @@ impl Effective {
     /// `delivery.auto_complete`.
     pub fn auto_complete(&self) -> bool {
         self.value("delivery.auto_complete")
+            .as_bool()
+            .unwrap_or(true)
+    }
+
+    /// `delivery.retarget_stacked`.
+    pub fn retarget_stacked(&self) -> bool {
+        self.value("delivery.retarget_stacked")
             .as_bool()
             .unwrap_or(true)
     }

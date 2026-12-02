@@ -72,6 +72,37 @@ impl DeliveryService {
             .map(place)
             .unwrap_or_default();
         let base = defuse(&s.base_ref.replace('`', ""));
+        let current_pr = self
+            .store
+            .task_prs(&[task.id])
+            .await?
+            .into_iter()
+            .find(|pr| pr.number == Some(number));
+        let stack_parent = if let Some(current) = current_pr {
+            let in_task = self
+                .store
+                .task_prs(&[task.id])
+                .await?
+                .into_iter()
+                .find(|pr| {
+                    pr.state == PrState::Open
+                        && pr.number != Some(number)
+                        && pr.head_ref.as_deref() == Some(s.base_ref.as_str())
+                });
+            if let Some(parent) = in_task {
+                Some(parent)
+            } else if let Some((parent_task, parent_number)) = current.stacked_on {
+                self.store
+                    .task_prs(&[parent_task])
+                    .await?
+                    .into_iter()
+                    .find(|pr| pr.number == Some(parent_number) && pr.state == PrState::Open)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let now = self.clock.now();
         self.store
             .append_task_event(&TaskEvent {
@@ -99,17 +130,68 @@ impl DeliveryService {
                 .await;
             return Ok(false);
         }
+        let restack_event = if let Some(parent) = stack_parent.as_ref() {
+            self.store
+                .task_events(task.id)
+                .await?
+                .into_iter()
+                .rev()
+                .find(|event| {
+                    event.kind == TaskEventKind::Restack
+                        && event.payload.as_ref().is_some_and(|payload| {
+                            payload["parent_ref"] == parent.head_ref.as_deref().unwrap_or_default()
+                        })
+                })
+        } else {
+            None
+        };
+        if restack_event.as_ref().is_some_and(|event| {
+            event.payload.as_ref().is_some_and(|payload| {
+                payload["new_parent_tip"] == stack_parent
+                    .as_ref()
+                    .and_then(|parent| parent.head_sha.as_deref())
+                    .unwrap_or_default()
+            })
+        }) {
+            self.notifier()
+                .changed(task, TaskEventKind::PrConflict)
+                .await;
+            return Ok(true);
+        }
         let short = &s.head_sha[..s.head_sha.len().min(7)];
-        let note = self.system_note(
-            task,
-            format!("PR #{number}{at} conflicts with {base}"),
-            format!(
-                "Your PR #{number}{at} conflicts with `{base}` at `{short}`; rebase onto it (never \
-                 merge `{base}` in), then push. CI does not run its checks on a conflicting \
-                 PR, and Axle does not auto-complete it."
-            ),
-            true,
-        );
+        let (subject, body) = if let Some(parent) = stack_parent {
+            let parent_number = parent.number.unwrap_or_default();
+            let parent_ref = defuse(&parent.head_ref.unwrap_or_else(|| s.base_ref.clone()));
+            let parent_tip = restack_event
+                .as_ref()
+                .and_then(|event| event.payload.as_ref())
+                .and_then(|payload| payload["old_parent_tip"].as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| parent.head_sha.unwrap_or_else(|| "<old-parent-tip>".into()));
+            (
+                format!("PR #{number} conflicts with parent PR #{parent_number}"),
+                format!(
+                    "Your PR #{number} ({} of {}) conflicts with its parent `{parent_ref}` \
+                     (#{parent_number}). It is stacked: restack, do not rebase onto main. \
+                     Run `gh stack rebase`, or `git rebase --onto origin/{parent_ref} \
+                     {parent_tip}`, then `git push --force-with-lease`. Your parent PR is still \
+                     open; never rebase this branch onto `main` until it merges. CI does not run \
+                     checks on a conflicting PR, and Axle does not auto-complete it.",
+                    current_pr_position(self, task.id, number).await?,
+                    current_pr_count(self, task.id).await?,
+                ),
+            )
+        } else {
+            (
+                format!("PR #{number} conflicts with {base}"),
+                format!(
+                    "Your PR #{number} conflicts with `{base}` at `{short}`; rebase onto it (never \
+                     merge `{base}` in), then push. CI does not run its checks on a conflicting \
+                     PR, and Axle does not auto-complete it."
+                ),
+            )
+        };
+        let note = self.system_note(task, subject, body, true);
         let note = self.store.insert_message(&note, None).await?;
         self.notifier().message_created(&note).await;
         self.notifier()
@@ -118,6 +200,32 @@ impl DeliveryService {
         self.wake_for_github(task, WakeTrigger::PrConflict).await;
         Ok(true)
     }
+}
+
+async fn current_pr_position(
+    service: &DeliveryService,
+    task: crate::domain::TaskId,
+    number: i64,
+) -> Result<u32, DeliveryError> {
+    Ok(service
+        .store
+        .task_prs(&[task])
+        .await?
+        .into_iter()
+        .find(|pr| pr.number == Some(number))
+        .map_or(1, |pr| pr.position))
+}
+
+async fn current_pr_count(
+    service: &DeliveryService,
+    task: crate::domain::TaskId,
+) -> Result<u32, DeliveryError> {
+    Ok(service
+        .store
+        .task_prs(&[task])
+        .await?
+        .first()
+        .map_or(1, |pr| pr.of))
 }
 
 #[cfg(test)]

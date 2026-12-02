@@ -183,6 +183,96 @@ fn login(user: &Option<crate::delivery::github::api::User>) -> String {
 }
 
 impl DeliveryService {
+    /// Tell the child owner that GitHub retargeted its stacked PR, or give the exact manual
+    /// command when Axle could not write the change.
+    pub(crate) async fn notify_retarget(
+        &self,
+        task: &Task,
+        number: i64,
+        base: &str,
+        command: bool,
+        merge_guidance: &str,
+    ) -> Result<(), DeliveryError> {
+        let base = defuse(&base.replace('`', ""));
+        let body = if command {
+            format!(
+                "Parent PR merged. Retarget this child with `gh pr edit {number} --base {base}`. \
+                 {merge_guidance}"
+            )
+        } else {
+            format!(
+                "Parent PR merged; PR #{number} now targets `{base}`. {merge_guidance}"
+            )
+        };
+        let note = self.system_note(
+            task,
+            format!("Stacked PR #{number} retargeted after its parent merged"),
+            body,
+            false,
+        );
+        let note = self.store.insert_message(&note, None).await?;
+        self.notifier().message_created(&note).await;
+        self.notifier().changed(task, TaskEventKind::CiChanged).await;
+        Ok(())
+    }
+
+    /// Records and sends the single restack note claimed by the poller for a parent
+    /// force-push. The top task owns the whole restack operation.
+    pub(crate) async fn notify_restack(
+        &self,
+        task: &Task,
+        parent_number: i64,
+        parent_ref: &str,
+        old_parent_tip: &str,
+        new_parent_tip: &str,
+        chain: &[i64],
+    ) -> Result<(), DeliveryError> {
+        let parent_ref = defuse(&parent_ref.replace('`', ""));
+        let old_tip = cap_chars(old_parent_tip, 64);
+        let new_tip = cap_chars(new_parent_tip, 64);
+        let chain_label = chain
+            .iter()
+            .map(|number| format!("#{number}"))
+            .collect::<Vec<_>>()
+            .join(" → ");
+        let now = self.clock.now();
+        self.store
+            .append_task_event(&crate::domain::TaskEvent {
+                id: Uuid::now_v7(),
+                task_id: task.id,
+                at: now,
+                actor: Actor::Human,
+                kind: TaskEventKind::Restack,
+                note: Some(format!("parent PR #{parent_number} was force-pushed")),
+                payload: Some(serde_json::json!({
+                    "parent_number": parent_number,
+                    "parent_ref": parent_ref,
+                    "old_parent_tip": old_tip,
+                    "new_parent_tip": new_tip,
+                    "chain": chain,
+                })),
+            })
+            .await?;
+        let note = self.system_note(
+            task,
+            format!("Restack after parent PR #{parent_number} was force-pushed"),
+            format!(
+                "The stack {chain_label} has a rewritten parent. PR #{parent_number} \
+                 (`{parent_ref}`) moved \
+                 from `{old_tip}` to `{new_tip}`. \
+                 Restack the open child PRs onto the new parent tip with `gh stack rebase`, or \
+                 `git rebase --onto origin/{parent_ref} {old_tip}`, then push with \
+                 `git push --force-with-lease`. Keep the stack based on its parent branch."
+            ),
+            true,
+        );
+        let note = self.store.insert_message(&note, None).await?;
+        self.notifier().message_created(&note).await;
+        self.notifier().changed(task, TaskEventKind::Restack).await;
+        self.wake_for_github(task, WakeTrigger::Restack).await;
+        Ok(())
+    }
+
     pub(super) fn system_note(
         &self,
         task: &Task,

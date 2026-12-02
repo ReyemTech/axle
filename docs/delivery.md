@@ -15,6 +15,7 @@ behaves exactly as before.
 - [Turning stages off](#turning-stages-off)
 - [Released and Deployed: generic signals](#released-and-deployed-generic-signals)
 - [GitHub](#github)
+- [Stacked pull requests](#stacked-pull-requests)
 - [Released and Deployed from GitHub](#released-and-deployed-from-github)
 - [History](#history)
 
@@ -618,6 +619,24 @@ reads the current state. Cards of affected projects show `stalled · GitHub toke
 ("GitHub: ok, checked 40s ago") and the token's expiry, if GitHub reports one (highlighted
 within 7 days). **Recheck now** on the task page asks the poller to read the task's
 repository at once.
+
+## Stacked pull requests
+
+Axle recognizes a stack when an open PR targets the head branch of another open PR linked to
+a live task in the same repository. It records cross-task parents on the child PR and clears
+that relation when the base changes. PRs within one task are ordered by their base branches.
+
+When a stacked PR conflicts, its task thread gives restack commands (`gh stack rebase` or
+`git rebase --onto`) and tells the agent to keep the branch based on its open parent. If a
+parent is force-pushed, Axle compares the old and new heads; a rewrite sends one restack note
+and wake to the top task in the stack for that new head.
+
+After a parent merges, GitHub may already have changed an open child's base. If it has not,
+Axle retargets the child to the parent's base using `AXL_GITHUB_MERGE_TOKEN` when
+[`delivery.retarget_stacked`](web-ui.md#settings) is on. Otherwise the child thread gives the
+exact `gh pr edit <number> --base <branch>` command. A merge commit preserves the parent's
+commits, so no rebase is needed; after a squash or rebase merge, restack onto the parent's base
+with `gh stack rebase` or `git rebase --onto`.
 
 ## Released and Deployed from GitHub
 

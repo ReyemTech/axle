@@ -807,3 +807,6 @@ async fn an_unreported_stack_pr_is_linked_before_the_bottom_merge_applies() {
     assert_ne!(now.delivery_stage, Some(DeliveryStage::Merged));
     assert_eq!(now.status, TaskStatus::Delivering);
 }
+
+#[path = "common/github_pr_stack_follow_task.rs"]
+mod task_follow_tests;

@@ -197,6 +197,16 @@ pub struct AsyncMergeDetails {
     #[serde(default)]
     pub position: Option<i64>,
 }
+/// `GET /repos/{o}/{r}/compare/{base}...{head}` fields used to tell a descendant push from
+/// a rewritten parent branch.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CompareResult {
+    pub status: String,
+    #[serde(default)]
+    pub ahead_by: u64,
+    #[serde(default)]
+    pub behind_by: u64,
+}
 
 /// The GraphQL read of one PR's review state (`GithubClient::pr_review_state`): what
 /// `delivery.auto_complete_on_clean_pr` decides from. GraphQL is needed because the REST API
