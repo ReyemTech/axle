@@ -307,7 +307,7 @@ async fn a_moved_head_merges_nothing() {
     assert!(matches!(f.merge(&t).await, Err(MergeError::Stale)));
     assert!(f.puts().is_empty(), "nothing is sent");
 
-    // The head moves between the read and the merge: GitHub's 409 is passed on.
+    // A 409 that omits the documented async-request UUID is not proof the head moved.
     f.github(
         "aa1",
         "clean",
@@ -315,10 +315,14 @@ async fn a_moved_head_merges_nothing() {
     );
     let err = f.merge(&t).await.unwrap_err();
     assert!(
-        matches!(err, MergeError::Refused(MergeRefused::HeadMoved)),
+        matches!(
+            err,
+            MergeError::Refused(MergeRefused::Gh(
+                axle::delivery::github::client::GhError::Decode
+            ))
+        ),
         "{err}"
     );
-    assert!(err.to_string().contains("wait for the poller"), "{err}");
     assert!(
         !f.store
             .task_events(t.id)

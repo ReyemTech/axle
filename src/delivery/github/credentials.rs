@@ -39,7 +39,8 @@ impl fmt::Debug for SecretToken {
 pub enum TokenPurpose {
     /// Pull requests, reviews, review comments, check runs and commit statuses.
     Read,
-    /// Merging a pull request (`PUT /pulls/{n}/merge`): contents and pull requests write.
+    /// Merging a pull request (async API, or sync API on GHES): Contents repository
+    /// permission write.
     Merge,
 }
 

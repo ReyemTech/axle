@@ -428,11 +428,7 @@ impl GithubClient {
             }
             let uuid = response.uuid.or(response.details.uuid);
             let Some(uuid) = uuid else {
-                return Err(if status.as_u16() == 409 {
-                    MergeRefused::HeadMoved
-                } else {
-                    MergeRefused::Gh(GhError::Decode)
-                });
+                return Err(MergeRefused::Gh(GhError::Decode));
             };
             if !valid_uuid(&uuid) {
                 return Err(MergeRefused::Gh(GhError::Decode));

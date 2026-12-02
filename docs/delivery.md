@@ -512,8 +512,8 @@ installed rules; the server counts and shows what they act on.
 With the [`delivery.allow_ui_merge`](web-ui.md#settings) setting on for a project and both
 `AXL_GITHUB_TOKEN` and `AXL_GITHUB_MERGE_TOKEN` set ([configuration](configuration.md)), the
 task page of an open task with an open GitHub PR shows **Merge PR**. The merge token is a
-fine-grained token for the same repositories with **Contents** and **Pull requests** set to
-**Read and write**; Axle uses it for the merge request and nothing else.
+fine-grained token for the same repositories with the **Contents** repository permission set
+to **write**; Axle uses it for the merge request and nothing else.
 
 The button can be pressed only when the PR is ready, from what the poller last read: CI
 `passing`, GitHub's mergeable state `clean` (so not a draft, no conflicts, branch rules met,
@@ -541,7 +541,7 @@ completed merge. A refusal merges nothing and says what to do:
 |---|---|
 | head moved (before sending, or `409` without an async request UUID) | Wait for the poller to read the new commit, then try again. |
 | `400` (not mergeable), `405`, or `422` | Open the PR on GitHub to see what it needs. |
-| `403` | Give the merge token write access to contents and pull requests. |
+| `403` | Give the merge token the **Contents** repository permission set to **write**. |
 | conflicts, draft, closed, or an unknown mergeable state | GitHub says the PR is not ready; nothing was merged. |
 | async merge result is `failed` | Open the PR on GitHub to see what needs attention. |
 
@@ -551,7 +551,7 @@ GitHub's own error text is not shown.
 
 The task page reads the linked PR's current `mergeQueueEntry.state` from GitHub and displays
 known states such as **Queued**, **Awaiting checks**, **Ready to merge**, **Locked**, or
-**Dequeued**. The async merge result's **enqueued** state is reported separately from
+**Cannot merge**. The async merge result's **enqueued** state is reported separately from
 **merged**. GitHub's PR page remains the source for details when an entry leaves the queue or
 its checks fail. On GitHub Enterprise Server, whose REST API base is `/api/v3`, Axle uses the
 synchronous merge endpoint because the async endpoint is not available in the documented

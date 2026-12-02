@@ -447,8 +447,6 @@ fn queue_state_label(state: String) -> Option<String> {
         "MERGEABLE" => "Ready to merge",
         "UNMERGEABLE" => "Cannot merge",
         "LOCKED" => "Locked",
-        "DEQUEUED" => "Dequeued",
-        "MERGED" => "Merged by queue",
         _ => return None,
     };
     Some(label.to_string())

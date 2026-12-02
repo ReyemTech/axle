@@ -290,6 +290,26 @@ async fn async_merge_polls_accepted_and_existing_requests() {
 }
 
 #[tokio::test]
+async fn async_merge_409_without_uuid_is_a_decode_error() {
+    let (store, _db) = common::sqlite_store().await;
+    let stub = GithubStub::start().await;
+    let start = "/repos/acme/web/pulls/12/merge-async";
+    let c = client(&stub.url, store, Some("write-token"));
+    stub.on(
+        "PUT",
+        start,
+        vec![StubResponse::json(409, serde_json::json!({
+            "message": "conflict without an async request UUID"
+        }))],
+    );
+    assert!(matches!(
+        c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge).await,
+        Err(axle::delivery::github::client::MergeRefused::Gh(GhError::Decode))
+    ));
+    assert_eq!(stub.paths(), [start]);
+}
+
+#[tokio::test]
 async fn async_merge_decodes_failed_result_and_does_not_fallback_on_http_errors() {
     let (store, _db) = common::sqlite_store().await;
     let stub = GithubStub::start().await;
