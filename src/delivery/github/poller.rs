@@ -765,13 +765,12 @@ impl Poller {
                                 .await
                         }
                     };
-                    let pair_ready = matches!(
-                        &runs,
-                        Some(Fetched::Fresh { .. } | Fetched::NotModified)
-                    ) && matches!(
-                        &status,
-                        Some(Fetched::Fresh { .. } | Fetched::NotModified)
-                    );
+                    let pair_ready =
+                        matches!(&runs, Some(Fetched::Fresh { .. } | Fetched::NotModified))
+                            && matches!(
+                                &status,
+                                Some(Fetched::Fresh { .. } | Fetched::NotModified)
+                            );
                     if pair_ready {
                         checks.insert(task, (runs, status));
                     } else {

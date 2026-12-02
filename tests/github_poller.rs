@@ -1321,8 +1321,7 @@ async fn changed_ci_half_refetches_unchanged_half_when_budget_remains() {
     f.quiet(12, "aa1");
     f.stub.get(
         &checks_path("aa1"),
-        vec![StubResponse::ok(checks(&[("lint", "completed", Some("success"))]))
-            .etag("\"c1\"")],
+        vec![StubResponse::ok(checks(&[("lint", "completed", Some("success"))])).etag("\"c1\"")],
     );
     f.stub.get(
         &status_path("aa1"),
@@ -1351,10 +1350,7 @@ async fn changed_ci_half_refetches_unchanged_half_when_budget_remains() {
 
     f.stub.get(
         &checks_path("aa1"),
-        vec![
-            StubResponse::ok(checks(&[("lint", "completed", Some("failure"))]))
-                .etag("\"c2\""),
-        ],
+        vec![StubResponse::ok(checks(&[("lint", "completed", Some("failure"))])).etag("\"c2\"")],
     );
     f.stub.get(
         &status_path("aa1"),
