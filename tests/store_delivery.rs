@@ -518,9 +518,10 @@ async fn delivering_task(
     );
     if let Some(n) = pr {
         raw.execute(&format!(
-            "INSERT INTO task_prs (task_id, project_id, repo, number, url, linked_by)
+            "INSERT INTO task_prs (task_id, project_id, repo, number, url, linked_by, linked_at)
              VALUES ('{}', '{project}', 'reyemtech/axle', {n},
-                     'https://github.com/reyemtech/axle/pull/{n}', 'agent')",
+                     'https://github.com/reyemtech/axle/pull/{n}', 'agent',
+                     '2026-11-20T00:00:00.000000Z')",
             task.id
         ))
         .await;

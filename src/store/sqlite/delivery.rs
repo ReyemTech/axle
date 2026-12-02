@@ -72,10 +72,15 @@ async fn pr_owner(
 
 /// Inserts the task's PR row unless the PR (or a row for the task) already exists; whether
 /// it was inserted.
-async fn insert_pr(conn: &mut SqliteConnection, task: &Task, pr: &NewTaskPr) -> StoreResult<bool> {
+async fn insert_pr(
+    conn: &mut SqliteConnection,
+    task: &Task,
+    pr: &NewTaskPr,
+    now: OffsetDateTime,
+) -> StoreResult<bool> {
     let done = sqlx::query(
-        "INSERT INTO task_prs (task_id, project_id, repo, number, url, linked_by)
-         VALUES (?, ?, ?, ?, ?, ?)
+        "INSERT INTO task_prs (task_id, project_id, repo, number, url, linked_by, linked_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT DO NOTHING",
     )
     .bind(task.id.to_string())
@@ -84,6 +89,7 @@ async fn insert_pr(conn: &mut SqliteConnection, task: &Task, pr: &NewTaskPr) -> 
     .bind(pr.number)
     .bind(&pr.url)
     .bind(pr.linked_by.as_str())
+    .bind(ts::enc(now))
     .execute(&mut *conn)
     .await?;
     Ok(done.rows_affected() == 1)
@@ -132,7 +138,7 @@ async fn link_locked(conn: &mut SqliteConnection, req: &LinkPrRequest) -> StoreR
             .execute(&mut *conn)
             .await?;
     }
-    if !insert_pr(conn, &task, &req.pr).await? {
+    if !insert_pr(conn, &task, &req.pr, req.now).await? {
         return Err(StoreError::Corrupt(format!("PR {} conflicts", req.pr.url)));
     }
     let updated = sqlx::query(concat!(
@@ -585,7 +591,7 @@ impl SqliteStore {
             && !stages.is_empty()
             && let Some(link) = &req.link
         {
-            has_pr = insert_pr(&mut tx, &task, link).await?;
+            has_pr = insert_pr(&mut tx, &task, link, req.transition.now).await?;
             linked = has_pr.then_some(link);
         }
         // The task's own stage is its `task_stages` (see `ParentState`); a link made here

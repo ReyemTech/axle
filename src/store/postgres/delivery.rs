@@ -75,10 +75,15 @@ async fn pr_owner(
 /// Inserts the task's PR row unless the PR (or a row for the task) already exists; whether
 /// it was inserted. A conflicting row still being written by another transaction is waited
 /// for, so a race for one PR has one winner.
-async fn insert_pr(conn: &mut PgConnection, task: &Task, pr: &NewTaskPr) -> StoreResult<bool> {
+async fn insert_pr(
+    conn: &mut PgConnection,
+    task: &Task,
+    pr: &NewTaskPr,
+    now: OffsetDateTime,
+) -> StoreResult<bool> {
     let done = sqlx::query(
-        "INSERT INTO task_prs (task_id, project_id, repo, number, url, linked_by)
-         VALUES ($1, $2, $3, $4, $5, $6)
+        "INSERT INTO task_prs (task_id, project_id, repo, number, url, linked_by, linked_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
          ON CONFLICT DO NOTHING",
     )
     .bind(task.id.as_uuid())
@@ -87,6 +92,7 @@ async fn insert_pr(conn: &mut PgConnection, task: &Task, pr: &NewTaskPr) -> Stor
     .bind(pr.number)
     .bind(&pr.url)
     .bind(pr.linked_by.as_str())
+    .bind(now)
     .execute(&mut *conn)
     .await?;
     Ok(done.rows_affected() == 1)
@@ -136,7 +142,7 @@ async fn link_locked(conn: &mut PgConnection, req: &LinkPrRequest) -> StoreResul
             .execute(&mut *conn)
             .await?;
     }
-    if !insert_pr(conn, &task, &req.pr).await? {
+    if !insert_pr(conn, &task, &req.pr, req.now).await? {
         // Another task linked it since the check above (and has committed).
         return match pr_owner(conn, &req.pr, task.id).await? {
             Some(owner) => Ok(LinkOutcome::TakenBy(owner)),
@@ -673,7 +679,7 @@ impl PostgresStore {
             && !stages.is_empty()
             && let Some(link) = &req.link
         {
-            has_pr = insert_pr(&mut tx, &task, link).await?;
+            has_pr = insert_pr(&mut tx, &task, link, req.transition.now).await?;
             linked = has_pr.then_some(link);
         }
         // The task's own stage is its `task_stages` (see `ParentState`); a link made here

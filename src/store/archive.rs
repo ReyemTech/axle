@@ -318,7 +318,8 @@ pub const TABLES: &[TableSpec] = &[
         "release_source" => Text, "tag_pattern" => Text, "deploy_source" => Text,
         "required_environment" => Text, "updated_at" => Ts,
     ]),
-    export!("task_prs", key: ["task_id"], order: "task_id", deferred: [], identity: None,
+    export!("task_prs", key: ["task_id", "url"], order: "task_id, url", deferred: [],
+        identity: None,
         columns: [
         "task_id" => Uuid, "project_id" => Uuid, "repo" => Text, "number" => Int,
         "url" => Text, "linked_by" => Text, "head_ref" => Text, "base_ref" => Text,
@@ -326,6 +327,15 @@ pub const TABLES: &[TableSpec] = &[
         "merge_commit_sha" => Text, "ci_state" => Text, "ci_failing" => Json,
         "checked_at" => Ts, "mergeable" => Text, "review_state" => Text,
         "review_comment_cursor" => Int, "review_cursor" => Int, "review_rounds" => Int,
+        "linked_at" => Ts, "stacked_on_task" => Uuid, "stacked_on_number" => Int,
+        "restack_sha" => Text,
+    ]),
+    export!("untracked_prs", key: ["repo", "number"], order: "repo, number", deferred: [],
+        identity: None, columns: [
+        "project_id" => Uuid, "repo" => Text, "number" => Int, "url" => Text,
+        "title" => Text, "author" => Text, "is_bot" => Bool, "head_ref" => Text,
+        "base_ref" => Text, "head_sha" => Text, "trouble" => Json, "first_seen_at" => Ts,
+        "last_seen_at" => Ts, "dismissed_at" => Ts, "adopted_task" => Uuid,
     ]),
     export!("review_findings", key: ["task_id", "comment_id"], order: "task_id, comment_id",
         deferred: [], identity: None, columns: [
