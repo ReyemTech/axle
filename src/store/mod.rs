@@ -257,6 +257,12 @@ pub trait Store: Send + Sync {
     async fn task_prs(&self, tasks: &[TaskId]) -> StoreResult<Vec<TaskPr>>;
     /// The stages a task reached, in stage order.
     async fn task_stages(&self, task: TaskId) -> StoreResult<Vec<TaskStageRow>>;
+    /// The observed (not implied) Released rows of the direct subtasks of the listed tasks,
+    /// each with its parent's id, newest first: the board's subtask version chips.
+    async fn subtask_releases(
+        &self,
+        parents: &[TaskId],
+    ) -> StoreResult<Vec<(TaskId, TaskStageRow)>>;
     /// `task_complete`'s write: the guarded transition of `req.transition` (its `from`,
     /// `owner`, plan, lease and message fields; its `to` is replaced by the target) and, in
     /// the same transaction: links `req.link` (`complete_links`) when the project has enabled

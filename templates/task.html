@@ -248,7 +248,7 @@
       <li class="child" data-status="{{ c.status }}">
         <span class="station" data-status="{{ c.status }}" title="{{ c.status }}" aria-hidden="true"></span>
         <a class="child-title" href="/ui/tasks/{{ c.id }}"><span class="project" data-line="{{ c.project.line }}" title="{{ c.project.key }}">{{ c.project.name }}</span> {{ c.title }}</a>
-        <span class="child-owner"><span class="child-state">{{ c.status }}</span>{% if let Some(o) = c.owner %} · {{ o }}{% endif %}</span>
+        <span class="child-owner"><span class="child-state">{{ c.status }}</span>{% if let Some(o) = c.owner %} · {{ o }}{% endif %}{% if let Some(r) = c.release %} {% if let Some(h) = r.href %}<a class="chip" data-chip="release" href="{{ h }}" rel="noopener noreferrer" target="_blank" title="This subtask was released in {{ r.text }}: open the release">released {{ r.text }}</a>{% else %}<span class="chip" data-chip="release" title="This subtask was released in {{ r.text }}">released {{ r.text }}</span>{% endif %}{% endif %}</span>
       </li>
     {% endfor %}
     </ul>

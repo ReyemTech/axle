@@ -783,6 +783,9 @@ pub async fn card_fragment(
     card.ship = ship_tag_one(&state, &task).await?;
     card.ship_chips =
         super::signals::ShipChips::of(&*state.store, task.id, task.delivery_stage, ctx.now).await?;
+    super::signals::SubtaskVersions::of(&*state.store, &[task.id])
+        .await?
+        .apply(task.id, &mut card.ship_chips);
     if card.compact {
         card.urgent = state.store.urgent_attention_tasks().await?.contains(&id);
         card.show_project = q.filtered.is_none();
@@ -1489,6 +1492,9 @@ async fn decorate_one(state: &AppState, card: &mut CardView, task: &Task) -> Sto
         state.clock.now(),
     )
     .await?;
+    super::signals::SubtaskVersions::of(&*state.store, &[task.id])
+        .await?
+        .apply(task.id, &mut card.ship_chips);
     if task.status == TaskStatus::Delivering {
         let enabled = state
             .store
@@ -1786,12 +1792,14 @@ impl StageBoard {
             .into_iter()
             .map(|p| (p.task_id, p))
             .collect();
+        let subtasks = super::signals::SubtaskVersions::of(&*self.store, &ids).await?;
         for c in cards {
             let Ok(id) = c.id.parse::<TaskId>() else {
                 continue;
             };
             c.ship_chips =
                 super::signals::ShipChips::of(&*self.store, id, c.delivery_stage, self.now).await?;
+            subtasks.apply(id, &mut c.ship_chips);
             if let Some(pr) = prs.get(&id) {
                 c.pr = super::delivery::pr_chip(
                     pr,

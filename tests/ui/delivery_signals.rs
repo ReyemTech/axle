@@ -683,3 +683,108 @@ async fn release_chip_on_parent_closed_by_release() {
     let chip = format!("#task-{} [data-chip=release]", task.id);
     assert_eq!(select_texts(&board, &chip), ["v1.4.2"], "{}", board.body);
 }
+
+impl Fx {
+    /// A subtask of `parent` with PR `!n`, completed into `delivering`.
+    async fn delivering_subtask(&self, parent: &Task, title: &str, n: u32) -> Task {
+        let task = self.app.task(&self.web, title, Some(parent.id)).await;
+        self.app.claim(&self.web, task.id).await;
+        self.app
+            .state
+            .delivery
+            .link_pr(
+                Caller::Agent(&self.web),
+                task.id,
+                &format!("https://{WEB}/-/merge_requests/{n}"),
+            )
+            .await
+            .unwrap();
+        self.app
+            .state
+            .tasks
+            .complete(
+                &self.web,
+                task.id,
+                Completion {
+                    summary: "done".into(),
+                    ..Completion::default()
+                },
+            )
+            .await
+            .unwrap();
+        task
+    }
+}
+
+/// axl-b6f193f4: the board shows top-level cards only, so a parent's card names the versions
+/// its subtasks were released in: newest first, one per version, two and "and N more".
+#[tokio::test]
+async fn parent_card_shows_subtask_versions() {
+    let f = fx(app().await).await;
+    let parent = f.app.task(&f.web, "Epic", None).await;
+    f.app.claim(&f.web, parent.id).await;
+    for (i, version) in ["v0.1.7", "v0.1.8", "v0.1.9", "v0.1.9"]
+        .into_iter()
+        .enumerate()
+    {
+        let n = 10 + i as u32;
+        let child = f.delivering_subtask(&parent, &format!("Part {n}"), n).await;
+        f.app.clock.advance(time::Duration::minutes(5));
+        f.release(version, &child).await;
+    }
+    let want = ["v0.1.9 (subtask)", "v0.1.8 (subtask)", "and 1 more"];
+    let chip = format!("#task-{} [data-chip=subtask-release]", parent.id);
+    let board = f.app.get("/ui/board", Some(&f.cookie)).await;
+    assert_eq!(select_texts(&board, &chip), want, "{}", board.body);
+    assert_eq!(
+        href_of(&board, &format!("{chip}[href]")),
+        "https://ci.example.com/release/v0.1.9"
+    );
+    // The card fragment a live update re-fetches says the same.
+    let card = f
+        .app
+        .get(&format!("/ui/tasks/{}/card", parent.id), Some(&f.cookie))
+        .await;
+    assert_eq!(select_texts(&card, &chip), want, "{}", card.body);
+    // The task page names each subtask's version in its subtask list.
+    let page = f
+        .app
+        .get(&format!("/ui/tasks/{}", parent.id), Some(&f.cookie))
+        .await;
+    let mut released = select_texts(&page, ".child-list [data-chip=release]");
+    released.sort();
+    assert_eq!(
+        released,
+        [
+            "released v0.1.7",
+            "released v0.1.8",
+            "released v0.1.9",
+            "released v0.1.9"
+        ],
+        "{}",
+        page.body
+    );
+}
+
+/// A subtask released in the parent's own version adds no chip: the release chip says it.
+#[tokio::test]
+async fn subtask_version_same_as_parent_shows_once() {
+    let f = fx(app().await).await;
+    let parent = f.delivering("Epic", 1).await;
+    let child = f.delivering_subtask(&parent, "Part", 2).await;
+    f.release("v2.0.0", &child).await;
+    f.release("v2.0.0", &parent).await;
+    let board = f.app.get("/ui/board", Some(&f.cookie)).await;
+    let card = format!("#task-{} ", parent.id);
+    assert_eq!(
+        select_texts(&board, &format!("{card}[data-chip=release]")),
+        ["v2.0.0"],
+        "{}",
+        board.body
+    );
+    assert!(
+        select_texts(&board, &format!("{card}[data-chip=subtask-release]")).is_empty(),
+        "{}",
+        board.body
+    );
+}

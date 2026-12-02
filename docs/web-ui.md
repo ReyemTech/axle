@@ -67,7 +67,10 @@ on, the card adds, as labelled chips: `CI passing`, `CI failing`, `CI pending` o
 [generic signal](delivery.md#released-and-deployed-generic-signals) moved shows its version
 (`v1.4.2`, linking to the release) and `deployed production 20m ago` (linking to the
 deploy); `deployed staging` is a quiet extra on a card still waiting for the required
-environment. A held task
+environment. The board shows top-level tasks only, so a parent's card also names the
+versions its subtasks were released in, such as `v0.1.9 (subtask)` linking to the release:
+newest first, one chip per version (a version the parent's own release chip already shows
+is left out), at most two and then `and N more`. A held task
 whose reserved paths (declared, or changed in its open PR) overlap other live work in its project shows an **overlaps N** chip
 (N other tasks; hover for what it means; see
 [file reservations](mcp-tools.md#file-reservations)).
@@ -176,6 +179,7 @@ Click **Key** for the legend.
 | needs your merge, PR open · agent working, merged · waiting for release, released · waiting for deploy, deployed, shipping | The Shipping column's tags: what a card waits on (see above). |
 | lease | Bar length is the time left on the claim; amber when under a fifth remains. |
 | subtasks | One stop per subtask, in order; hover a stop for its title. |
+| v0.1.9 (subtask), and N more | A parent's subtasks were released in these versions (newest first); the parent's own version is its plain version chip. |
 | live / stale | The holder's session sent a heartbeat in the last 90 seconds, or has not. |
 | line | Each project has its own colour. |
 
@@ -375,7 +379,8 @@ The task page shows, top to bottom:
   refusal is shown above the panel and merges nothing. **Recheck now** asks the poller to
   read the repository at once; and when
   several PRs mention the task's short id, each is listed with a **Link** button.
-- **Subtasks**: children with their status and progress.
+- **Subtasks**: children with their status and progress; a subtask a release reached
+  shows `released v0.1.9`, linking to the release.
 - **Paths** (only when the task has some): the files the task touches
   ([file reservations](mcp-tools.md#file-reservations): they warn, never block). **Declared**
   lists what the agent declared with `paths`; **From PR #N** lists the files its open PR

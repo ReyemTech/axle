@@ -304,6 +304,13 @@ impl Store for SqliteStore {
         SqliteStore::task_stages(self, task).await
     }
 
+    async fn subtask_releases(
+        &self,
+        parents: &[TaskId],
+    ) -> StoreResult<Vec<(TaskId, TaskStageRow)>> {
+        SqliteStore::subtask_releases(self, parents).await
+    }
+
     async fn complete_task(&self, req: &CompleteRequest) -> StoreResult<Option<Completed>> {
         SqliteStore::complete_task(self, req).await
     }
