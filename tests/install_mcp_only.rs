@@ -651,6 +651,22 @@ fn goose_hands_back_a_flow_root_after_document_start() {
 }
 
 #[test]
+fn goose_hands_back_an_indented_root_after_document_start() {
+    for original in [
+        "---\n  GOOSE_PROVIDER: openai\n",
+        "---\n# config\n  GOOSE_PROVIDER: openai\n",
+    ] {
+        let home = Temp::new();
+        home.write(".config/goose/config.yaml", original);
+
+        let error = install(goose_kind(), home.path(), &mut Manifest::default()).unwrap_err();
+
+        assert!(matches!(error, EditError::NeedsManual { .. }));
+        assert_eq!(home.read(".config/goose/config.yaml"), original);
+    }
+}
+
+#[test]
 fn goose_hands_back_multiple_yaml_documents() {
     let original = "---\nA: 1\n---\nB: 2\n";
     let home = Temp::new();

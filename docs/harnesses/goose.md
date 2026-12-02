@@ -16,8 +16,8 @@ instructions block to `~/.config/goose/.goosehints`. The YAML is edited as text,
 between `# >>> axle >>>` and `# <<< axle <<<` lines under `extensions:`, so your comments and
 other keys stay exactly as they were. If `extensions` is written inline (`extensions: {}`)
 or already has an `axle` entry axl did not write, it prints the snippet to add by hand
-instead. Configs with multiple YAML documents or inline content after a `---` document-start
-marker are also left unchanged for manual setup. A
+instead. Configs with multiple YAML documents, inline content after a `---` document-start
+marker, or an indented root mapping after that marker are also left unchanged for manual setup. A
 `<file>.axl-backup-<UTC timestamp>` copy is saved first, and `axl uninstall --harness goose`
 removes the block.
 
