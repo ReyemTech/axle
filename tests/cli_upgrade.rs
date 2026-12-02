@@ -4,12 +4,12 @@
 mod common;
 
 use std::cell::RefCell;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::future::IntoFuture;
 use std::io;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axle::cli::install::Prompt;
 use axle::cli::upgrade::{
@@ -297,7 +297,10 @@ impl ServiceControl for FakeService {
     fn restart(&self) -> Result<(), DaemonError> {
         self.restarts.fetch_add(1, Ordering::SeqCst);
         if self.restart_fails {
-            Err(DaemonError::Command { command: "restart".into(), detail: "failed".into() })
+            Err(DaemonError::Command {
+                command: "restart".into(),
+                detail: "failed".into(),
+            })
         } else {
             Ok(())
         }
@@ -335,7 +338,11 @@ fn run(
     let restarts = Arc::new(AtomicUsize::new(0));
     let for_service = restarts.clone();
     let factory = move || -> Result<Box<dyn ServiceControl>, NoServiceManager> {
-        Ok(Box::new(FakeService { state: service, restarts: for_service.clone(), restart_fails }))
+        Ok(Box::new(FakeService {
+            state: service,
+            restarts: for_service.clone(),
+            restart_fails,
+        }))
     };
     let mut out = Vec::new();
     let mut env = UpgradeEnv {
@@ -447,7 +454,15 @@ fn an_unsupported_service_manager_is_left_alone_after_upgrade() {
 
 #[test]
 fn stopped_service_is_left_alone_after_upgrade() {
-    let r = run(InstallMethod::Cargo, false, 0, true, ServiceState::Stopped, true, false);
+    let r = run(
+        InstallMethod::Cargo,
+        false,
+        0,
+        true,
+        ServiceState::Stopped,
+        true,
+        false,
+    );
     assert_eq!(r.outcome, UpgradeOutcome::Upgraded);
     assert_eq!(r.restarts, 0);
     assert!(!r.out.contains("axl service restart"), "{}", r.out);
@@ -455,7 +470,15 @@ fn stopped_service_is_left_alone_after_upgrade() {
 
 #[test]
 fn restart_failure_keeps_package_success_and_gives_recovery_command() {
-    let r = run(InstallMethod::Cargo, false, 0, true, ServiceState::Running, true, true);
+    let r = run(
+        InstallMethod::Cargo,
+        false,
+        0,
+        true,
+        ServiceState::Running,
+        true,
+        true,
+    );
     assert_eq!(r.outcome, UpgradeOutcome::Upgraded);
     assert_eq!(r.restarts, 1);
     assert!(r.out.contains("Upgraded."), "{}", r.out);

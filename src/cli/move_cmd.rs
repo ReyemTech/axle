@@ -100,10 +100,7 @@ pub trait MoveHooks: Send + Sync {
         None
     }
     /// The version advertised by `/readyz`, regardless of its HTTP status.
-    async fn readyz_server_version(
-        &self,
-        url: &str,
-    ) -> Result<Option<String>, ClientError> {
+    async fn readyz_server_version(&self, url: &str) -> Result<Option<String>, ClientError> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(2))
             .redirect(reqwest::redirect::Policy::none())
@@ -380,12 +377,7 @@ async fn restart_stale_local_source(
     let mut latest = version;
     while Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(200)).await;
-        latest = env
-            .hooks
-            .readyz_server_version(url)
-            .await
-            .ok()
-            .flatten();
+        latest = env.hooks.readyz_server_version(url).await.ok().flatten();
         if current_or_newer(latest.as_deref()) {
             let admin = Admin::new(url);
             if admin.readyz().await.is_ok() {

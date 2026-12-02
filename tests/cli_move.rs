@@ -137,7 +137,14 @@ impl MoveHooks for StaleHooks {
     async fn readyz_server_version(&self, _url: &str) -> Result<Option<String>, ClientError> {
         let check = self.versions.fetch_add(1, Ordering::SeqCst);
         self.events.lock().unwrap().push("version");
-        Ok(Some(if check == 0 { "0.0.1" } else { axle::version::VERSION }.into()))
+        Ok(Some(
+            if check == 0 {
+                "0.0.1"
+            } else {
+                axle::version::VERSION
+            }
+            .into(),
+        ))
     }
     fn local_service_state(&self) -> Result<axle::daemon::ServiceState, ClientError> {
         Ok(axle::daemon::ServiceState::Running)
@@ -575,7 +582,11 @@ async fn stale_local_source_restarts_before_owner_approval_and_waits_for_current
     let events = hooks.events.lock().unwrap().clone();
     assert_eq!(events, ["version", "restart", "version", "approve"]);
     assert_eq!(report.imported["projects"], 1);
-    assert!(String::from_utf8(out).unwrap().contains("local source server is stale"));
+    assert!(
+        String::from_utf8(out)
+            .unwrap()
+            .contains("local source server is stale")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -663,9 +674,8 @@ async fn a_url_source_is_never_treated_as_a_local_stale_service() {
 async fn readyz_version_is_read_even_from_an_unauthorized_response() {
     async fn fake(version: Option<&'static str>) -> String {
         let app = axum::Router::new().fallback(move || async move {
-            let mut response = axum::response::IntoResponse::into_response(
-                axum::http::StatusCode::UNAUTHORIZED,
-            );
+            let mut response =
+                axum::response::IntoResponse::into_response(axum::http::StatusCode::UNAUTHORIZED);
             if let Some(version) = version {
                 response
                     .headers_mut()
@@ -682,7 +692,11 @@ async fn readyz_version_is_read_even_from_an_unauthorized_response() {
     let hooks = secrets();
     let unauthorized = fake(Some(axle::version::VERSION)).await;
     assert_eq!(
-        hooks.readyz_server_version(&unauthorized).await.unwrap().as_deref(),
+        hooks
+            .readyz_server_version(&unauthorized)
+            .await
+            .unwrap()
+            .as_deref(),
         Some(axle::version::VERSION)
     );
     let missing = fake(None).await;
