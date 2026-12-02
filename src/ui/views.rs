@@ -674,14 +674,14 @@ impl OverlapCounts {
         Ok(Self(counts, HashMap::new()))
     }
 
-    /// `load`, with the nudge counts of `project` (or every project).
+    /// `load`, with every resuming task's nudge count (by its home project's settings).
     pub(super) async fn with_nudges(
         state: &AppState,
         project: Option<ProjectId>,
         now: OffsetDateTime,
     ) -> StoreResult<Self> {
         let mut me = Self::load(&*state.store, project, now).await?;
-        me.1 = state.autonomy.nudge_counts(project).await?;
+        me.1 = state.autonomy.nudge_counts().await?;
         Ok(me)
     }
 

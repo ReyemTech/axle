@@ -784,30 +784,18 @@ impl AutonomyService {
         Ok(out)
     }
 
-    /// The nudge reached by each task autonomy is resuming, in `project` or every project:
-    /// task → (nudge, of). Projects whose mode does not resume have none.
-    pub async fn nudge_counts(
-        &self,
-        project: Option<ProjectId>,
-    ) -> StoreResult<HashMap<crate::domain::TaskId, (u32, u32)>> {
+    /// The nudge reached by each task autonomy is resuming: task → (nudge, of), each under
+    /// its home project's mode and threshold. Every resuming project is read, so a card shown
+    /// on another project's board (a shared task) still carries its home project's numbers.
+    pub async fn nudge_counts(&self) -> StoreResult<HashMap<crate::domain::TaskId, (u32, u32)>> {
         let all = settings::all_effective(&*self.store).await?;
-        let projects = match project {
-            Some(p) => vec![p],
-            None => self
-                .store
-                .list_projects()
-                .await?
-                .into_iter()
-                .map(|p| p.id)
-                .collect(),
-        };
         let mut out = HashMap::new();
-        for p in projects {
-            let a = all.get(Some(p)).autonomy();
+        for p in self.store.list_projects().await? {
+            let a = all.get(Some(p.id)).autonomy();
             if !Mode::parse(a.mode).resumes() {
                 continue;
             }
-            for n in self.nudging(p, a.idle_minutes, a.max_nudges).await? {
+            for n in self.nudging(p.id, a.idle_minutes, a.max_nudges).await? {
                 out.insert(n.task.id, (n.nudge, n.of));
             }
         }
@@ -1259,6 +1247,11 @@ impl AutonomyService {
                 })
                 .await?;
             for task in tasks {
+                // Only the project's own tasks: a task shared into it is nudged (and counted)
+                // under its home project's settings, as `resume_pass` does.
+                if task.project_id != project {
+                    continue;
+                }
                 let Some(owner) = task.owner_agent_id else {
                     continue;
                 };

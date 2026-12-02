@@ -908,3 +908,64 @@ async fn keep_alive(app: &App, a: &Resolved) {
         .await
         .unwrap();
 }
+
+/// A task homed in A and shared into B carries A's nudge count and threshold everywhere,
+/// once, and no chip once A turns autonomy off, whatever B's settings.
+#[tokio::test]
+async fn shared_task_nudge_chip_follows_its_home_project() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let b = app.agent(INFRA, "mini", "claude-code").await;
+    let pb = b.agent.project_id.unwrap();
+    let a = app.agent(WEB, "mbp", "claude-code").await;
+    reading(&app, &a, &[(300, 10.0), (10080, 10.0)]).await;
+    let task = app
+        .state
+        .tasks
+        .create(
+            Caller::Agent(&a),
+            NewTask {
+                project_id: a.agent.project_id.unwrap(),
+                title: "Shared work".into(),
+                body: "body".into(),
+                extra_projects: vec![pb],
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    app.claim(&a, task.id).await;
+    app.state
+        .store
+        .report_turn(
+            a.session.id,
+            Some(TurnState::Idle),
+            Some(WakeChannel::ClaudeSocket),
+            app.clock.now() - time::Duration::minutes(16),
+        )
+        .await
+        .unwrap();
+    set_mode(&app, &a, "resume").await;
+    set_mode(&app, &b, "resume").await;
+    axle::service::settings::set(
+        &*app.state.store,
+        app.clock.now(),
+        SettingScope::Project(pb),
+        "work.autonomy_max_nudges",
+        &json!(10),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pass(&app, &a).await.nudged, 1);
+    let chip = format!("#task-{} [data-chip=nudge]", task.id);
+    for path in ["/ui/board".to_string(), format!("/ui/board?project={pb}")] {
+        let page = app.get(&path, Some(&cookie)).await;
+        assert_eq!(select_texts(&page, &chip), vec!["nudge 1 of 3"], "{path}");
+    }
+    // A turns autonomy off: no chip, even on B's board where autonomy is on.
+    set_mode(&app, &a, "off").await;
+    for path in ["/ui/board".to_string(), format!("/ui/board?project={pb}")] {
+        let page = app.get(&path, Some(&cookie)).await;
+        assert!(select_texts(&page, &chip).is_empty(), "{path}");
+    }
+}
