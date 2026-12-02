@@ -6,9 +6,9 @@ use std::sync::Arc;
 use axle::clock::{Clock, TestClock};
 use axle::domain::PrLinkedBy;
 use axle::domain::{
-    Actor, Address, Eligibility, Importance, Message, MessageId, MessageKind, ProjectId, SessionId,
-    Task, TaskEvent, TaskEventKind, TaskId, TaskStatus, WaitingOn, WakeAttempt, WakeKind,
-    WakeOutcome, WakeTrigger,
+    Actor, Address, Eligibility, Importance, Message, MessageId, MessageKind, Priority, ProjectId,
+    SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskStatus, WaitingOn, WakeAttempt,
+    WakeKind, WakeOutcome, WakeTrigger,
 };
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{
@@ -2619,3 +2619,77 @@ store_matrix!(
         assert!(kinds(&env, &w).await.contains(&TaskEventKind::Unblocked));
     }
 );
+
+/// `store.insert_task` of a new open top-level task with `priority`, cloned from `template`.
+async fn raw_task_with(env: &Env, template: &Task, title: &str, priority: Priority) -> Task {
+    let now = env.clock.now();
+    let mut task = template.clone();
+    task.id = TaskId::new();
+    task.parent_id = None;
+    task.title = title.into();
+    task.status = TaskStatus::Open;
+    task.owner_agent_id = None;
+    task.owner_session_id = None;
+    task.lease_expires_at = None;
+    task.lease_epoch = 0;
+    task.created_at = now;
+    task.updated_at = now;
+    task.version = 0;
+    task.done_at = None;
+    task.priority = priority;
+    let event = TaskEvent {
+        id: uuid::Uuid::now_v7(),
+        task_id: task.id,
+        at: now,
+        actor: task.created_by,
+        kind: TaskEventKind::Created,
+        note: None,
+        payload: None,
+    };
+    let first = Message {
+        id: MessageId::new(),
+        project_id: Some(task.project_id),
+        from: task.created_by,
+        to: Address::Task(task.id),
+        subject: Some(task.title.clone()),
+        body: String::new(),
+        importance: Importance::Normal,
+        task_id: Some(task.id),
+        reply_to: None,
+        created_at: now,
+        kind: MessageKind::Message,
+        options: Vec::new(),
+    };
+    env.store
+        .insert_task(&task, &[], None, None, &event, &first)
+        .await
+        .unwrap();
+    task
+}
+
+store_matrix!(priority_round_trips, |store: Arc<dyn Store>| async move {
+    let env = Env::new(store);
+    let a = env.session("h1", "claude-code").await;
+    let template = env.task(&a, Eligibility::default()).await;
+    assert_eq!(template.priority, Priority::Normal);
+    for priority in Priority::ALL {
+        let task = raw_task_with(&env, &template, priority.as_str(), priority).await;
+        assert_eq!(task_of(&env, task.id).await.priority, priority);
+    }
+    let listed = env
+        .store
+        .list_tasks(&TaskFilter {
+            project: Some(template.project_id),
+            ..TaskFilter::default()
+        })
+        .await
+        .unwrap();
+    for task in listed {
+        let expected = if task.id == template.id {
+            Priority::Normal
+        } else {
+            task.title.parse().unwrap()
+        };
+        assert_eq!(task.priority, expected, "{}", task.title);
+    }
+});
