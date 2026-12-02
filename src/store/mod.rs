@@ -666,6 +666,12 @@ pub trait Store: Send + Sync {
     /// ancestors, since a task never waits on its own ancestor. Sets `parent_id`, bumps
     /// `version` / `updated_at` and appends `req.event`.
     async fn move_task(&self, req: &MoveRequest) -> StoreResult<Moved>;
+    /// In one write transaction: reads the task's priority; equal to `req.priority` is
+    /// `Unchanged` (no event, no version bump). Otherwise one guarded `UPDATE` sets it (open
+    /// tasks only; an agent editor must be the creator or the holding session, and may neither
+    /// write `urgent` nor change an `urgent` task) and appends `req.event` with
+    /// `priority_payload` and `priority_note`. A missing task or a guard miss is `Refused`.
+    async fn set_task_priority(&self, req: &PriorityRequest) -> StoreResult<PriorityOutcome>;
     /// Every link of `task`, whichever way it points, oldest first.
     async fn task_links(&self, task: TaskId) -> StoreResult<Vec<TaskLink>>;
     async fn get_task(&self, id: TaskId) -> StoreResult<Option<Task>>;

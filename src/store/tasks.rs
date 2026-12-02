@@ -4,7 +4,8 @@ use time::{Duration, OffsetDateTime};
 
 use crate::domain::{
     Actor, Address, AgentId, BlockDetail, Importance, Message, MessageId, MessageKind, PlanState,
-    ProjectId, SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskStatus, TokenId, WaitingOn,
+    Priority, ProjectId, SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskStatus, TokenId,
+    WaitingOn,
 };
 
 use super::completes_into_delivering;
@@ -361,6 +362,40 @@ pub struct MoveRequest {
     pub token: Option<TokenId>,
     /// Appended on success (`at` is also the new `updated_at`).
     pub event: TaskEvent,
+}
+
+/// A request to change a task's priority (see `Store::set_task_priority`).
+#[derive(Debug, Clone)]
+pub struct PriorityRequest {
+    pub task: TaskId,
+    pub priority: Priority,
+    /// `None`: the human; else the agent (allowed as creator) and its session (as holder).
+    pub editor: Option<(AgentId, SessionId)>,
+    pub token: Option<TokenId>,
+    /// Appended on a change (`at` is also the new `updated_at`); payload and note filled in.
+    pub event: TaskEvent,
+}
+
+/// What `set_task_priority` did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PriorityOutcome {
+    /// The priority changed; one `priority_changed` event was appended.
+    Changed(Task),
+    /// The task already had that priority: nothing written.
+    Unchanged(Task),
+    /// No such task, it is closed, or the editor may not make this change (not the creator
+    /// or holder, or an agent touching `urgent`).
+    Refused,
+}
+
+/// The `priority_changed` event payload: the new value and the one it replaced.
+pub fn priority_payload(new: Priority, old: Priority) -> serde_json::Value {
+    serde_json::json!({ "priority": new.as_str(), "previous_priority": old.as_str() })
+}
+
+/// The `priority_changed` event note.
+pub fn priority_note(new: Priority, old: Priority) -> String {
+    format!("priority changed from {} to {}", old.as_str(), new.as_str())
 }
 
 /// What `add_task_projects` did.

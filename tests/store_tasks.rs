@@ -16,7 +16,8 @@ use axle::service::tasks::{
     TaskService,
 };
 use axle::store::{
-    InboxFilter, LinkOutcome, LinkPrRequest, NewTaskPr, Recipient, Store, TaskFilter, TaskInsert,
+    InboxFilter, LinkOutcome, LinkPrRequest, NewTaskPr, PriorityOutcome, PriorityRequest,
+    Recipient, Store, TaskFilter, TaskInsert, priority_payload,
 };
 use common::pausing_store::PausingStore;
 use time::macros::datetime;
@@ -2692,4 +2693,184 @@ store_matrix!(priority_round_trips, |store: Arc<dyn Store>| async move {
         };
         assert_eq!(task.priority, expected, "{}", task.title);
     }
+});
+
+/// `store.set_task_priority` of `task` to `priority` by `editor` (`None`: the human).
+async fn set_priority(
+    env: &Env,
+    task: TaskId,
+    priority: Priority,
+    editor: Option<&Resolved>,
+) -> PriorityOutcome {
+    let actor = editor.map_or(Actor::Human, |r| Actor::Agent(r.agent.id, r.session.id));
+    env.store
+        .set_task_priority(&PriorityRequest {
+            task,
+            priority,
+            editor: editor.map(|r| (r.agent.id, r.session.id)),
+            token: None,
+            event: TaskEvent {
+                id: uuid::Uuid::now_v7(),
+                task_id: task,
+                at: env.clock.now(),
+                actor,
+                kind: TaskEventKind::PriorityChanged,
+                note: None,
+                payload: None,
+            },
+        })
+        .await
+        .unwrap()
+}
+
+fn changed(outcome: PriorityOutcome) -> Task {
+    match outcome {
+        PriorityOutcome::Changed(t) => t,
+        other => panic!("expected Changed, got {other:?}"),
+    }
+}
+
+async fn priority_events(env: &Env, task: TaskId) -> Vec<TaskEvent> {
+    env.svc
+        .get(task)
+        .await
+        .unwrap()
+        .events
+        .into_iter()
+        .filter(|e| e.kind == TaskEventKind::PriorityChanged)
+        .collect()
+}
+
+store_matrix!(
+    human_sets_any_priority,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("h1", "claude-code").await;
+        let task = env.task(&a, Eligibility::default()).await;
+        assert!(matches!(
+            set_priority(&env, task.id, Priority::Normal, None).await,
+            PriorityOutcome::Unchanged(_)
+        ));
+        for p in [Priority::Low, Priority::High, Priority::Urgent] {
+            assert_eq!(
+                changed(set_priority(&env, task.id, p, None).await).priority,
+                p
+            );
+        }
+        let payloads: Vec<_> = priority_events(&env, task.id)
+            .await
+            .into_iter()
+            .map(|e| e.payload.unwrap())
+            .collect();
+        assert_eq!(
+            payloads,
+            vec![
+                priority_payload(Priority::Low, Priority::Normal),
+                priority_payload(Priority::High, Priority::Low),
+                priority_payload(Priority::Urgent, Priority::High),
+            ]
+        );
+    }
+);
+
+store_matrix!(
+    creator_and_holder_set_priority,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("h1", "claude-code").await;
+        let b = env.session("h2", "codex").await;
+        let task = env.task(&a, Eligibility::default()).await;
+        assert_eq!(
+            changed(set_priority(&env, task.id, Priority::High, Some(&a)).await).priority,
+            Priority::High
+        );
+        claimed(env.svc.claim(&b, task.id).await.unwrap());
+        let t = changed(set_priority(&env, task.id, Priority::Low, Some(&b)).await);
+        assert_eq!(t.priority, Priority::Low);
+        assert_eq!(t.version, task_of(&env, task.id).await.version);
+    }
+);
+
+store_matrix!(stranger_refused, |store: Arc<dyn Store>| async move {
+    let env = Env::new(store);
+    let a = env.session("h1", "claude-code").await;
+    let c = env.session("h3", "opencode").await;
+    let task = env.task(&a, Eligibility::default()).await;
+    assert_eq!(
+        set_priority(&env, task.id, Priority::High, Some(&c)).await,
+        PriorityOutcome::Refused
+    );
+    assert_eq!(task_of(&env, task.id).await.priority, Priority::Normal);
+    assert!(priority_events(&env, task.id).await.is_empty());
+});
+
+store_matrix!(closed_task_refused, |store: Arc<dyn Store>| async move {
+    let env = Env::new(store);
+    let a = env.session("h1", "claude-code").await;
+    let finished = env.task(&a, Eligibility::default()).await;
+    claimed(env.svc.claim(&a, finished.id).await.unwrap());
+    env.svc
+        .complete(&a, finished.id, done("shipped"))
+        .await
+        .unwrap();
+    let cancelled = env.task(&a, Eligibility::default()).await;
+    env.svc.cancel(Caller::Human, cancelled.id).await.unwrap();
+    for id in [finished.id, cancelled.id] {
+        assert_eq!(
+            set_priority(&env, id, Priority::High, None).await,
+            PriorityOutcome::Refused
+        );
+        assert_eq!(task_of(&env, id).await.priority, Priority::Normal);
+    }
+});
+
+store_matrix!(same_value_no_event, |store: Arc<dyn Store>| async move {
+    let env = Env::new(store);
+    let a = env.session("h1", "claude-code").await;
+    let task = env.task(&a, Eligibility::default()).await;
+    changed(set_priority(&env, task.id, Priority::High, None).await);
+    let before = task_of(&env, task.id).await;
+    let again = set_priority(&env, task.id, Priority::High, Some(&a)).await;
+    assert_eq!(again, PriorityOutcome::Unchanged(before.clone()));
+    assert_eq!(task_of(&env, task.id).await.version, before.version);
+    assert_eq!(priority_events(&env, task.id).await.len(), 1);
+});
+
+store_matrix!(
+    agent_cannot_touch_urgent,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("h1", "claude-code").await;
+        let task = env.task(&a, Eligibility::default()).await;
+        assert_eq!(
+            set_priority(&env, task.id, Priority::Urgent, Some(&a)).await,
+            PriorityOutcome::Refused
+        );
+        changed(set_priority(&env, task.id, Priority::Urgent, None).await);
+        assert_eq!(
+            set_priority(&env, task.id, Priority::High, Some(&a)).await,
+            PriorityOutcome::Refused
+        );
+        assert_eq!(task_of(&env, task.id).await.priority, Priority::Urgent);
+        changed(set_priority(&env, task.id, Priority::High, None).await);
+        assert_eq!(priority_events(&env, task.id).await.len(), 2);
+    }
+);
+
+store_matrix!(priority_event_payload, |store: Arc<dyn Store>| async move {
+    let env = Env::new(store);
+    let a = env.session("h1", "claude-code").await;
+    let task = env.task(&a, Eligibility::default()).await;
+    changed(set_priority(&env, task.id, Priority::High, Some(&a)).await);
+    let events = priority_events(&env, task.id).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].payload,
+        Some(serde_json::json!({"priority": "high", "previous_priority": "normal"}))
+    );
+    assert_eq!(
+        events[0].note.as_deref(),
+        Some("priority changed from normal to high")
+    );
+    assert_eq!(events[0].actor, Actor::Agent(a.agent.id, a.session.id));
 });

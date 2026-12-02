@@ -11,10 +11,10 @@ use crate::domain::{
 };
 use crate::store::{
     AddProjectsRequest, ClaimAttempt, ClaimRequest, Claimable, Claimant, EditRequest,
-    InsertParentRequest, MoveRequest, Moved, ParentInserted, ProjectsAdded, StoreError,
-    StoreResult, TaskFilter, TaskInsert, TaskOrder, TransitionRequest, Transitioned, claim_event,
-    edit_payload, eligible, like_pattern, parent_above_rows, projects_added_note,
-    projects_added_payload,
+    InsertParentRequest, MoveRequest, Moved, ParentInserted, PriorityOutcome, PriorityRequest,
+    ProjectsAdded, StoreError, StoreResult, TaskFilter, TaskInsert, TaskOrder, TransitionRequest,
+    Transitioned, claim_event, edit_payload, eligible, like_pattern, parent_above_rows,
+    priority_note, priority_payload, projects_added_note, projects_added_payload,
 };
 
 use super::PostgresStore;
@@ -900,6 +900,70 @@ impl PostgresStore {
         }
         tx.commit().await?;
         Ok(updated)
+    }
+
+    pub(super) async fn set_task_priority(
+        &self,
+        req: &PriorityRequest,
+    ) -> StoreResult<PriorityOutcome> {
+        let mut tx = begin(&self.db).await?;
+        let previous: Option<String> =
+            sqlx::query_scalar("SELECT priority FROM tasks WHERE id = $1 FOR UPDATE")
+                .bind(req.task.as_uuid())
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(previous) = previous else {
+            return Ok(PriorityOutcome::Refused);
+        };
+        let old: crate::domain::Priority = parse_text(&previous)?;
+        if old == req.priority {
+            let row = sqlx::query(concat!(
+                "SELECT ",
+                task_cols!(),
+                " FROM tasks WHERE id = $1"
+            ))
+            .bind(req.task.as_uuid())
+            .fetch_one(&mut *tx)
+            .await?;
+            return Ok(PriorityOutcome::Unchanged(task_from(&row)?));
+        }
+        let (agent, session) = req.editor.unzip();
+        // An agent editor must be the creator or the holding session, and may neither write
+        // `urgent` nor change an `urgent` task; `$4 IS NULL` is the human.
+        let updated = sqlx::query(concat!(
+            "UPDATE tasks
+                SET priority = $1::text, version = version + 1, updated_at = $2
+              WHERE id = $3
+                AND status NOT IN ('done', 'cancelled')
+                AND priority = $6::text
+                AND ($4::uuid IS NULL
+                     OR ((created_by_agent_id = $4
+                          OR (owner_session_id = $5
+                              AND status IN ('planning', 'claimed', 'blocked', 'review')))
+                         AND priority <> 'urgent' AND $1::text <> 'urgent'))
+              RETURNING ",
+            task_cols!()
+        ))
+        .bind(req.priority.as_str())
+        .bind(req.event.at)
+        .bind(req.task.as_uuid())
+        .bind(agent.map(|a| a.as_uuid()))
+        .bind(session.map(|s| s.as_uuid()))
+        .bind(old.as_str())
+        .fetch_optional(&mut *tx)
+        .await?
+        .as_ref()
+        .map(task_from)
+        .transpose()?;
+        let Some(task) = updated else {
+            return Ok(PriorityOutcome::Refused);
+        };
+        let mut event = req.event.clone();
+        event.payload = Some(priority_payload(req.priority, old));
+        event.note = Some(priority_note(req.priority, old));
+        insert_event(&mut tx, &event, req.token).await?;
+        tx.commit().await?;
+        Ok(PriorityOutcome::Changed(task))
     }
 
     pub(super) async fn session_held_task(
