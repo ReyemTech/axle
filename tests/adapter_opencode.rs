@@ -386,8 +386,7 @@ async fn autonomy_wake_cancels_opencode_prompt_queued_during_submission() {
     );
     assert!(
         calls.iter().any(|(method, path, _)| {
-            method == "DELETE"
-                && path == &format!("/api/session/{CHAT}/inbox/{inbox_id}")
+            method == "DELETE" && path == &format!("/api/session/{CHAT}/inbox/{inbox_id}")
         }),
         "revoking autonomy cancels the prompt queued by OpenCode: {calls:?}"
     );
