@@ -22,7 +22,6 @@ use crate::mcp::defuse;
 use crate::store::{
     CiWrite, LinkOutcome, LinkPrRequest, LiveReservation, NewTaskPr, Overlap, PrPathsWrite,
     PrSnapshot, ReservationSource, ReviewWrite, StageMove, cap_chars, overlaps_with, pr_file_globs,
-    source_paths,
 };
 
 /// At most this many failing check names are kept.
@@ -236,7 +235,8 @@ impl DeliveryService {
         };
         if previous.state == PrState::Open && s.state != PrState::Open {
             // Merged or closed: its files are no longer reserved.
-            self.clear_pr_files(&task, &s.repo, s.number, &open_prs).await?;
+            self.clear_pr_files(&task, &s.repo, s.number, &open_prs)
+                .await?;
         }
         let into_default =
             s.state == PrState::Merged && s.default_branch.as_deref() == Some(s.base_ref.as_str());
@@ -544,14 +544,8 @@ impl DeliveryService {
         let has = |list: &[Overlap], x: &Overlap| {
             list.iter().any(|o| o.task.id == x.task.id && o.pr == x.pr)
         };
-        let started = after
-            .iter()
-            .filter(|o| !has(before, o))
-            .map(|o| (o, true));
-        let stopped = before
-            .iter()
-            .filter(|o| !has(after, o))
-            .map(|o| (o, false));
+        let started = after.iter().filter(|o| !has(before, o)).map(|o| (o, true));
+        let stopped = before.iter().filter(|o| !has(after, o)).map(|o| (o, false));
         let now = self.clock.now();
         for (o, overlapping) in started.chain(stopped).collect::<Vec<_>>() {
             let theirs =
@@ -1067,4 +1061,3 @@ mod tests {
         );
     }
 }
-

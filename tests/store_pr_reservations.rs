@@ -564,3 +564,99 @@ store_matrix!(each_pr_of_a_stack_reserves_its_own_files, |store: Arc<
         .unwrap();
     assert!(px.live().await.is_empty());
 });
+
+store_matrix!(
+    an_overlap_with_two_prs_of_a_stack_notes_each_pr,
+    |store: Arc<dyn Store>| async move {
+        let px = Px::new(store).await;
+        // Another task's stack: PR 12 changes `a.rs`, PR 13 changes `b.rs`.
+        let other = px.linked(12, "c12").await;
+        px.delivery
+            .link_pr(
+                Caller::Human,
+                other.id,
+                "https://github.com/acme/web/pull/13",
+            )
+            .await
+            .unwrap();
+        px.read_branch(13, "c13", PrState::Open, "feat/y", "feat/x")
+            .await;
+        px.record(&other, 12, Some("c12"), &["a.rs"], vec![])
+            .await
+            .unwrap();
+        px.record(&other, 13, Some("c13"), &["b.rs"], vec![])
+            .await
+            .unwrap();
+
+        // This task's PR 20 changes both files: one `pr_overlap` event per other PR, each
+        // naming that PR by its own number (no message to the human).
+        let mine = px.linked(20, "c20").await;
+        let pr = px.store.task_pr(mine.id).await.unwrap().unwrap();
+        let files = ["a.rs".to_string(), "b.rs".to_string()];
+        assert!(
+            px.delivery
+                .apply_pr_files(&mine, &pr, "c20", &files, false)
+                .await
+                .unwrap()
+        );
+        let mut pairs: Vec<(i64, i64, String, serde_json::Value)> = px
+            .store
+            .task_events(mine.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == TaskEventKind::PrOverlap)
+            .map(|e| {
+                let p = e.payload.unwrap();
+                (
+                    p["number"].as_i64().unwrap(),
+                    p["other_number"].as_i64().unwrap(),
+                    p["other_task"].as_str().unwrap().to_string(),
+                    p["files"].clone(),
+                )
+            })
+            .collect();
+        pairs.sort_by_key(|p| p.1);
+        let other_id = other.id.to_string();
+        assert_eq!(
+            pairs,
+            vec![
+                (20, 12, other_id.clone(), json!(["a.rs"])),
+                (20, 13, other_id.clone(), json!(["b.rs"])),
+            ]
+        );
+        assert!(
+            !px.store
+                .task_thread(mine.id)
+                .await
+                .unwrap()
+                .iter()
+                .any(|m| m
+                    .subject
+                    .as_deref()
+                    .is_some_and(|s| s.contains("same files"))),
+            "no message"
+        );
+
+        // PR 20 stops changing `b.rs`: only the pair with PR 13 stops.
+        assert!(
+            px.delivery
+                .apply_pr_files(&mine, &pr, "c20", &["a.rs".to_string()], false)
+                .await
+                .unwrap()
+        );
+        let stops: Vec<i64> = px
+            .store
+            .task_events(mine.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == TaskEventKind::PrOverlap)
+            .filter_map(|e| {
+                let p = e.payload?;
+                (p["overlapping"] == json!(false)).then(|| p["other_number"].as_i64().unwrap())
+            })
+            .collect();
+        assert_eq!(stops, [13]);
+    }
+);
