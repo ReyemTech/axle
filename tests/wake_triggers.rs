@@ -613,6 +613,7 @@ async fn child_inherits_depth_and_chain() {
                 eligibility: Eligibility::default(),
                 importance: Importance::Normal,
                 parent_id: None,
+                priority: Default::default(),
             },
         )
         .await
@@ -696,6 +697,7 @@ async fn peer_post_over_depth_or_in_chain_delivers_without_wake() {
                         eligibility: Eligibility::default(),
                         importance: Importance::Normal,
                         parent_id: None,
+                        priority: Default::default(),
                     },
                 )
                 .await
@@ -1235,6 +1237,7 @@ async fn quiet_hours_hold_an_auto_started_request() {
                 eligibility: Eligibility::default(),
                 importance: Importance::Normal,
                 parent_id: None,
+                priority: Default::default(),
             },
         )
         .await

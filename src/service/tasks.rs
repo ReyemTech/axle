@@ -13,7 +13,7 @@ use crate::config::ServerConfig;
 use crate::delivery::links::{PrUrl, parse_pr_url};
 use crate::domain::{
     Actor, Address, AgentId, Eligibility, Importance, LinkKind, Message, MessageId, MessageKind,
-    PlanState, PrLinkedBy, PrState, ProjectId, RequestState, SessionId, Task, TaskEvent,
+    PlanState, PrLinkedBy, PrState, Priority, ProjectId, RequestState, SessionId, Task, TaskEvent,
     TaskEventKind, TaskId, TaskLink, TaskStatus, TokenId, WaitingOn, WakeTrigger, Workspace,
 };
 use crate::events::{Event, EventBus};
@@ -28,10 +28,10 @@ use crate::store::{
     AddProjectsRequest, BlockWrite, ClaimRequest, Claimant, CompleteRequest, EditRequest,
     InsertParentRequest, LeaseUpdate, LinkOutcome, LinkPrRequest, LinkedTransition, MoveRequest,
     Moved, NewTaskPr, Overlap, ParentInserted, PathError, PathsDeclaration, PathsDeclared,
-    RelateRequest, Related, RequestAdmission, RequestInsert, ReservationSource, Store, StoreError,
-    TaskFilter, TaskInsert, TransitionRequest, Transitioned, UnblockRule, WorkspaceWrite,
-    claim_event, normalize_paths, overlaps_except, overlaps_with, paths_of, pr_file_globs,
-    source_paths, stackable_branch,
+    PriorityOutcome, PriorityRequest, RelateRequest, Related, RequestAdmission, RequestInsert,
+    ReservationSource, Store, StoreError, TaskFilter, TaskInsert, TransitionRequest, Transitioned,
+    UnblockRule, WorkspaceWrite, claim_event, normalize_paths, overlaps_except, overlaps_with,
+    paths_of, pr_file_globs, source_paths, stackable_branch,
 };
 
 /// A task's live reservations (see `TaskService::reservations`).
@@ -204,6 +204,9 @@ pub struct NewTask {
     /// The human's **Start now**: the task is sanctioned and routed at once. Only the UI's
     /// New task form sets it; an agent's create ignores it.
     pub start_now: bool,
+    /// How soon it should be worked on; `None` is `normal`. A subtask does not inherit its
+    /// parent's. Only the human may ask for `urgent`.
+    pub priority: Option<Priority>,
 }
 
 /// A work request: a task another agent asks for in `project_id` (see `TaskService::request`).
@@ -216,6 +219,9 @@ pub struct NewRequest {
     /// The importance of the request's first thread message.
     pub importance: Importance,
     pub parent_id: Option<TaskId>,
+    /// The requested task's priority (an agent may not ask for `urgent`). An identical
+    /// request inside the dedupe window returns the existing one unchanged.
+    pub priority: Priority,
 }
 
 /// A work request and where it stands.
@@ -533,6 +539,9 @@ pub enum TaskError {
     #[error("this request changed — review it again")]
     RequestChanged,
     /// A loop or abuse guard refused a work request.
+    /// An agent tried to set `urgent` or to change an `urgent` task's priority.
+    #[error("only the human can set or change an urgent priority; use high, or ask the human")]
+    UrgentHumanOnly,
     #[error(transparent)]
     Guard(#[from] GuardError),
     /// The task body is over the message cap, or a promoted message does not exist.
@@ -827,6 +836,9 @@ impl TaskService {
         caller: &Resolved,
         new: NewRequest,
     ) -> Result<RequestOutcome, TaskError> {
+        if new.priority == Priority::Urgent {
+            return Err(TaskError::UrgentHumanOnly);
+        }
         check_body(&new.body)?;
         check_subject("title", &new.title)?;
         check_eligibility(&new.eligibility)?;
@@ -895,6 +907,7 @@ impl TaskService {
                     title: new.title,
                     body: new.body,
                     eligibility: new.eligibility,
+                    priority: Some(new.priority),
                     ..NewTask::default()
                 },
                 None,
@@ -997,6 +1010,9 @@ impl TaskService {
         reply_to: Option<MessageId>,
         request: Option<RequestRow>,
     ) -> Result<Inserted, TaskError> {
+        if matches!(by, Caller::Agent(_)) && new.priority == Some(Priority::Urgent) {
+            return Err(TaskError::UrgentHumanOnly);
+        }
         new.project_id = self.live_project(new.project_id).await?;
         for p in &mut new.extra_projects {
             *p = self.live_project(*p).await?;
@@ -1305,7 +1321,7 @@ impl TaskService {
             origin_task_id: None,
             request_chain: Vec::new(),
             request_dedupe_key: None,
-            priority: crate::domain::Priority::Normal,
+            priority: new.priority.unwrap_or_default(),
         }
     }
 
@@ -1350,6 +1366,9 @@ impl TaskService {
                 project_id: running.project_id,
                 title: running.title.clone(),
                 body: running.body.clone(),
+                // The same work as the running task, so the same priority (the only place a
+                // priority is copied).
+                priority: Some(running.priority),
                 ..NewTask::default()
             },
             running.parent_id,
@@ -1530,7 +1549,8 @@ impl TaskService {
         })
     }
 
-    /// Claims the oldest open task in `project` the caller is eligible for.
+    /// Claims the open task in `project` the caller is eligible for with the highest priority,
+    /// oldest first among equals.
     pub async fn claim_next(
         &self,
         caller: &Resolved,
@@ -1547,8 +1567,8 @@ impl TaskService {
         Ok(task)
     }
 
-    /// The tasks `claim_next` would choose from in `project`, oldest first (at most
-    /// `limit`), and how many there are. Read only: claims and wakes nothing.
+    /// The tasks `claim_next` would choose from in `project`, highest priority first,
+    /// then oldest (at most `limit`), and how many there are. Read only: claims and wakes nothing.
     pub async fn claimable(
         &self,
         caller: &Resolved,
@@ -2215,6 +2235,94 @@ impl TaskService {
         let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
         if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
             return Err(TaskError::Closed(task.status));
+        }
+        let creator = matches!(task.created_by, Actor::Agent(a, _) if a == caller.agent.id);
+        let holder = task.owner_session_id == Some(caller.session.id)
+            && matches!(
+                task.status,
+                TaskStatus::Planning
+                    | TaskStatus::Claimed
+                    | TaskStatus::Blocked
+                    | TaskStatus::Review
+            );
+        if creator || holder {
+            return Ok(());
+        }
+        Err(
+            if self.store.session_held_task(id, caller.session.id).await? {
+                TaskError::LeaseLost
+            } else {
+                TaskError::NotOwner
+            },
+        )
+    }
+
+    /// Sets task `id`'s priority. The human may set any value on any open task; an agent only
+    /// as its creator or as the session holding it, and never to or from `urgent`. The check
+    /// is part of the write. The same value changes nothing and records nothing; a change
+    /// records one `priority_changed` event with the value it replaced.
+    pub async fn set_priority(
+        &self,
+        by: Caller<'_>,
+        id: TaskId,
+        priority: Priority,
+    ) -> Result<Task, TaskError> {
+        for _ in 0..MAX_GUARD_RETRIES {
+            let req = PriorityRequest {
+                task: id,
+                priority,
+                editor: match by {
+                    Caller::Agent(r) => Some((r.agent.id, r.session.id)),
+                    Caller::Human => None,
+                },
+                token: by.token(),
+                event: self.event(id, by.actor(), TaskEventKind::PriorityChanged, None, None),
+            };
+            match self.store.set_task_priority(&req).await? {
+                PriorityOutcome::Changed(task) => {
+                    self.changed(&task, TaskEventKind::PriorityChanged).await;
+                    return Ok(task);
+                }
+                PriorityOutcome::Unchanged(task) => return Ok(task),
+                // Explain the miss from a fresh read; if the rule now allows it, the priority
+                // changed underneath (the guard also pins the old value): try again.
+                PriorityOutcome::Refused => self.priority_rule(by, id, priority).await?,
+            }
+        }
+        Err(TaskError::LeaseLost)
+    }
+
+    /// Whether `set_priority` would be refused for `caller`, without writing: a request that
+    /// sets the priority after other writes checks this first.
+    pub async fn check_priority(
+        &self,
+        caller: &Resolved,
+        id: TaskId,
+        priority: Priority,
+    ) -> Result<(), TaskError> {
+        self.priority_rule(Caller::Agent(caller), id, priority)
+            .await
+    }
+
+    /// The store's priority guard, read from the task as it is now.
+    async fn priority_rule(
+        &self,
+        by: Caller<'_>,
+        id: TaskId,
+        priority: Priority,
+    ) -> Result<(), TaskError> {
+        let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
+        if task.priority == priority {
+            return Ok(());
+        }
+        if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
+            return Err(TaskError::Closed(task.status));
+        }
+        let Caller::Agent(caller) = by else {
+            return Ok(());
+        };
+        if task.priority == Priority::Urgent || priority == Priority::Urgent {
+            return Err(TaskError::UrgentHumanOnly);
         }
         let creator = matches!(task.created_by, Actor::Agent(a, _) if a == caller.agent.id);
         let holder = task.owner_session_id == Some(caller.session.id)

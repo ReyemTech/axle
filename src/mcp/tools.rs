@@ -1098,6 +1098,7 @@ impl AxleMcp {
             requires_plan: p.requires_plan,
             // `task_create` never wakes anyone by itself.
             start_now: false,
+            priority: None,
         };
         let created = match p.from_message {
             Some(m) => {
@@ -1150,6 +1151,7 @@ impl AxleMcp {
                     },
                     importance: p.importance.map_or(Importance::Normal, Into::into),
                     parent_id,
+                    priority: Default::default(),
                 },
             )
             .await?;

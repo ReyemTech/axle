@@ -149,6 +149,7 @@ impl Env {
                     eligibility: Eligibility::default(),
                     importance: Importance::Normal,
                     parent_id: None,
+                    priority: Default::default(),
                 },
             )
             .await

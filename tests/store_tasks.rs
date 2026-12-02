@@ -1000,6 +1000,7 @@ store_matrix!(
                     eligibility: Eligibility::default(),
                     importance: Importance::Normal,
                     parent_id: Some(parent.id),
+                    priority: Default::default(),
                 },
             )
             .await
@@ -2586,6 +2587,7 @@ store_matrix!(
                     eligibility: Eligibility::default(),
                     importance: Importance::Normal,
                     parent_id: Some(p),
+                    priority: Default::default(),
                 },
             )
             .await

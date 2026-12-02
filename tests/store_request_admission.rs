@@ -204,6 +204,7 @@ fn plain_request(project: ProjectId, title: &str) -> NewRequest {
         eligibility: Eligibility::default(),
         importance: Importance::Normal,
         parent_id: None,
+        priority: Default::default(),
     }
 }
 

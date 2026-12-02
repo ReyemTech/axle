@@ -84,6 +84,7 @@ fn task_error(e: TaskError) -> UiError {
         | TaskError::ChildProjectMismatch
         | TaskError::InvalidField { .. }
         | TaskError::Paths(_)
+        | TaskError::UrgentHumanOnly
         | TaskError::Guard(_)) => UiError::Invalid(capitalise(&e.to_string())),
     }
 }
