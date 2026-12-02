@@ -135,8 +135,35 @@ Pull only is a working setup, so this row never fails `axl status`.
 The `/api` routes are experimental in OpenCode, and the busy state can lag by about a
 second.
 
+## Start a wakeable chat
+
+Use `axl opencode` in the repository instead of starting `opencode` directly. A project
+directory may be passed to target another workspace:
+
+```sh
+axl opencode [opencode args…] [project-directory]
+```
+
+The launcher requires OpenCode 2.0.0 or newer. It creates an OpenCode session for the
+requested project directory, or the current directory when omitted, seeds an Axle identity
+notice without starting a model turn, and opens the full TUI in that same directory. Ordinary
+OpenCode options are forwarded. `--session` and
+`--continue` (including `-c`) are refused because the launcher owns the session id;
+`--standalone` is refused because it would start a private server after preparing the session
+on the shared server. If the version is unsupported or cannot be read, it exits without
+calling the API; run plain
+`opencode` for pull-only use.
+
+`axl install --harness opencode` now prints an `OpenCode wake` line using the same version
+gate as `axl status`. An unsupported or missing CLI leaves installation successful; chats
+stay pull only until OpenCode 2.0.0 or newer is available.
+
+`AXL_OPENCODE_BIN` selects the CLI binary and `AXL_OPENCODE_SERVER` selects the API server,
+matching bridge configuration. The launcher passes the selected server to both API requests
+and the TUI. A user `--server` option is also used for both; it must match
+`AXL_OPENCODE_SERVER` when that variable is set.
+
 ## On the roadmap
 
-An `axl opencode` launcher that creates the chat's session up front, plus
 `axl adapters install | status | doctor`.
 See [roadmap: wake adapters](../../ROADMAP.md#4-wake-adapters).

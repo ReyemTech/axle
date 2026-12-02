@@ -27,6 +27,8 @@ use axle::store::sqlite::SqliteStore;
 use time::OffsetDateTime;
 use time::macros::datetime;
 
+mod common;
+
 struct TempHome(PathBuf);
 
 impl TempHome {
@@ -264,6 +266,32 @@ async fn run_exe(
     exe: PathBuf,
     login_hooks: LoginHooks,
 ) -> (Result<InstallReport, axle::client::ClientError>, String) {
+    run_exe_with_path(
+        home,
+        a,
+        prompt,
+        interactive,
+        service,
+        now,
+        exe,
+        login_hooks,
+        OsString::new(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_exe_with_path(
+    home: &TempHome,
+    a: InstallArgs,
+    prompt: &dyn Prompt,
+    interactive: bool,
+    service: &FakeService,
+    now: OffsetDateTime,
+    exe: PathBuf,
+    login_hooks: LoginHooks,
+    path_env: OsString,
+) -> (Result<InstallReport, axle::client::ClientError>, String) {
     let mut out = Vec::new();
     let svc = service.clone();
     let factory =
@@ -271,7 +299,7 @@ async fn run_exe(
     let result = {
         let mut env = InstallEnv {
             home: home.path().to_path_buf(),
-            path_env: Some(OsString::new()),
+            path_env: Some(path_env),
             current_exe: exe,
             interactive,
             prompt,
@@ -1035,6 +1063,42 @@ async fn no_harness_found_exits_1() {
     }
     assert!(out.contains("not found"), "{out}");
     assert_eq!(report.exit_code(), ExitCode::FAILURE);
+}
+
+#[tokio::test]
+async fn install_warns_but_succeeds_when_opencode_is_below_wake_minimum() {
+    let srv = server().await;
+    let home = full_home(&srv).await;
+    let bin = common::fake_bin::fake_bin(
+        &home.path().join("bin"),
+        "opencode",
+        "#!/bin/sh\necho OpenCode 1.16.0\n",
+    );
+    let path = std::env::join_paths([bin.parent().unwrap()]).unwrap();
+    let service = FakeService::default();
+    let mut a = args();
+    a.harness = vec![Harness::Opencode];
+    let (report, out) = run_exe_with_path(
+        &home,
+        a,
+        &NoPrompt,
+        false,
+        &service,
+        T1,
+        home.exe("bin/axl"),
+        hooks(),
+        path,
+    )
+    .await;
+    let report = report.unwrap();
+    assert_eq!(row(&report, Harness::Opencode).outcome, Outcome::Configured);
+    assert_eq!(report.exit_code(), ExitCode::SUCCESS);
+    assert!(
+        out.contains(
+            "OpenCode wake: none: version 1.16.0 is below the minimum 2.0.0; chats stay pull only"
+        ),
+        "{out}"
+    );
 }
 
 #[tokio::test]

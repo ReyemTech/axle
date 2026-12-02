@@ -3,6 +3,7 @@
 //! and the token is used only as a bearer credential, never printed.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -521,22 +522,35 @@ fn herdr_claude_hook(home: &Path) -> bool {
 /// `opencode-api` with the version, or `none` with the reason (the bridge applies the same
 /// gate). Information only: pull only is a working setup, so it never fails status.
 pub async fn opencode_wake_line(env: &InstallEnv<'_>) -> Option<StatusLine> {
-    use crate::bridge::adapters::opencode;
+    opencode_wake_value(&env.home, env.path_env.as_deref())
+        .await
+        .map(|value| line("OpenCode wake", value, None))
+}
+
+/// Shared install/status compatibility report for OpenCode. Pull-only is a working setup,
+/// so version and discovery problems are informational rather than install failures.
+pub(crate) async fn opencode_wake_value(home: &Path, path_env: Option<&OsStr>) -> Option<String> {
     use crate::bridge::opencode_api;
-    if !Harness::Opencode.detect(&env.home, env.path_env.as_deref()) {
+    if !Harness::Opencode.detect(home, path_env) {
         return None;
     }
     let bin = std::env::var_os(opencode_api::BIN_ENV)
         .filter(|b| !b.is_empty())
         .map(PathBuf::from)
-        .or_else(|| opencode_api::find_on_path(env.path_env.as_deref()));
-    let value = match bin {
+        .or_else(|| opencode_api::find_on_path(path_env));
+    Some(opencode_wake_value_for_bin(bin.as_deref()).await)
+}
+
+/// Compatibility line for the selected OpenCode executable, also used by install tests.
+pub(crate) async fn opencode_wake_value_for_bin(bin: Option<&Path>) -> String {
+    use crate::bridge::adapters::opencode;
+    use crate::bridge::opencode_api;
+    match bin {
         None => "none: no opencode binary on PATH; chats stay pull only".to_string(),
-        Some(bin) => opencode::gate_status(&opencode::gate_for(
-            opencode_api::version_output(&bin).await,
-        )),
-    };
-    Some(line("OpenCode wake", value, None))
+        Some(bin) => {
+            opencode::gate_status(&opencode::gate_for(opencode_api::version_output(bin).await))
+        }
+    }
 }
 
 fn harness_lines(lines: &mut Vec<StatusLine>, env: &InstallEnv<'_>, dir: &AxlDir) {
@@ -706,4 +720,48 @@ fn missing_axl_paths(plan: &Plan, manifest: &Manifest, h: Harness) -> Vec<PathBu
         }
     }
     missing
+}
+
+#[cfg(test)]
+mod opencode_status_tests {
+    use super::*;
+
+    fn fake_opencode(body: &str) -> (PathBuf, PathBuf) {
+        let root =
+            std::env::temp_dir().join(format!("axl-opencode-version-{}", uuid::Uuid::now_v7()));
+        let bin =
+            crate::test_fake_bin::fake_bin(&root, "opencode", &format!("#!/bin/sh\n{body}\n"));
+        (root, bin)
+    }
+
+    #[tokio::test]
+    async fn opencode_status_shares_supported_unsupported_unreadable_and_missing_states() {
+        let (root, bin) = fake_opencode("echo OpenCode 2.1.0");
+        assert_eq!(
+            opencode_wake_value_for_bin(Some(&bin)).await,
+            "opencode-api (OpenCode 2.1.0, minimum 2.0.0)"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+
+        let (root, bin) = fake_opencode("echo OpenCode 1.16.0");
+        assert!(
+            opencode_wake_value_for_bin(Some(&bin))
+                .await
+                .contains("below the minimum 2.0.0; chats stay pull only")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+
+        let (root, bin) = fake_opencode("echo unavailable >&2; exit 1");
+        assert!(
+            opencode_wake_value_for_bin(Some(&bin))
+                .await
+                .contains("chats stay pull only")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(
+            opencode_wake_value_for_bin(None).await,
+            "none: no opencode binary on PATH; chats stay pull only"
+        );
+    }
 }

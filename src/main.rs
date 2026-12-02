@@ -65,6 +65,12 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Start OpenCode in an Axle-managed session so Axle can wake the chat (requires OpenCode 2.0.0+)
+    Opencode {
+        /// Arguments for the OpenCode TUI
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// The git pre-commit guard `axl install --git-guard` installs: warns when staged files
     /// are reserved by other live work in the project. Always exits 0 (never blocks a commit)
     Guard {
@@ -485,6 +491,9 @@ async fn main() -> ExitCode {
         }
         Command::Codex { args } => {
             return axle::cli::codex::run(args, std::env::var_os("PATH")).await;
+        }
+        Command::Opencode { args } => {
+            return axle::cli::opencode::run(args, std::env::var_os("PATH")).await;
         }
         Command::Hook { .. } | Command::Guard { .. } | Command::Statusline => {
             unreachable!("handled before argument parsing")
