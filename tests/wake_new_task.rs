@@ -528,6 +528,7 @@ store_matrix!(
                     eligibility: Eligibility::default(),
                     importance: Importance::Normal,
                     parent_id: None,
+                    priority: Default::default(),
                 },
             )
             .await
@@ -894,3 +895,42 @@ store_matrix!(deferred_new_task_rechecks_the_limit, |store: Arc<
     assert_eq!(env.woken(&s, WakeTrigger::NewTask).await, 0);
     assert!(env.pending(&s).await.is_empty(), "dropped, not kept");
 });
+
+store_matrix!(
+    new_task_wake_names_urgent,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let idle = env.session_of(PA, "i").await;
+        env.idle(&idle).await;
+        let task = env
+            .create(
+                Caller::Human,
+                PA,
+                NewTask {
+                    title: "fix prod".into(),
+                    priority: Some(axle::domain::Priority::Urgent),
+                    ..NewTask::default()
+                },
+            )
+            .await;
+        assert_eq!(env.woken(&idle, WakeTrigger::NewTask).await, 1);
+        let text = env
+            .wakes(idle.session.id)
+            .into_iter()
+            .find(|(t, _)| *t == Some(task.id))
+            .expect("a prompt naming the task")
+            .1;
+        assert!(
+            text.contains(&format!("\nTask {} in {PA} (urgent priority):\n", task.id)),
+            "{text}"
+        );
+        let plain = env.human_task(PA, "tidy the docs").await;
+        let text = env
+            .wakes(idle.session.id)
+            .into_iter()
+            .find(|(t, _)| *t == Some(plain.id))
+            .map(|w| w.1)
+            .unwrap_or_default();
+        assert!(!text.contains("priority"), "{text}");
+    }
+);

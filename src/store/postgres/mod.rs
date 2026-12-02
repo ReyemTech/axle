@@ -15,10 +15,11 @@ use super::{
     Claimant, CompleteRequest, Completed, DeliveryHook, EditRequest, InFlight, InboxFilter,
     InsertParentRequest, LinkOutcome, LinkPrRequest, LinkedTransition, MessageReceipt, MoveRequest,
     Moved, NewEnrollment, NewToken, ParentInserted, PollOutcome, PrSnapshot, Priced, Pricer,
-    ProjectsAdded, Recipient, RelateRequest, Related, RepriceRow, RequestAdmission, RequestInsert,
-    Reservation, ReviewWrite, SignalInsert, StageMove, StageMoved, StagesApplied, Store,
-    StoreResult, StoredUsage, TaskFilter, TaskInsert, TransitionRequest, Transitioned, UnblockRule,
-    UsageBatch, UsageFilter, UsageGroup, UsageRow, UsageWritten, WorkspaceWrite,
+    PriorityOutcome, PriorityRequest, ProjectsAdded, Recipient, RelateRequest, Related, RepriceRow,
+    RequestAdmission, RequestInsert, Reservation, ReviewWrite, SignalInsert, StageMove, StageMoved,
+    StagesApplied, Store, StoreResult, StoredUsage, TaskFilter, TaskInsert, TransitionRequest,
+    Transitioned, UnblockRule, UsageBatch, UsageFilter, UsageGroup, UsageRow, UsageWritten,
+    WorkspaceWrite,
 };
 use super::{LiveReservation, PathsDeclaration, PathsDeclared};
 use crate::domain::{
@@ -587,6 +588,9 @@ impl Store for PostgresStore {
 
     async fn move_task(&self, req: &MoveRequest) -> StoreResult<Moved> {
         PostgresStore::move_task(self, req).await
+    }
+    async fn set_task_priority(&self, req: &PriorityRequest) -> StoreResult<PriorityOutcome> {
+        PostgresStore::set_task_priority(self, req).await
     }
 
     async fn task_links(&self, task: TaskId) -> StoreResult<Vec<TaskLink>> {

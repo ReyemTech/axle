@@ -167,6 +167,7 @@ pub const TABLES: &[TableSpec] = &[
         "waiting_text" => Text, "unblock_text" => Text, "sanctioned" => Bool,
         "request_depth" => Int, "origin_task_id" => Uuid, "request_chain" => Json,
         "request_dedupe_key" => Text, "delivery_stage" => Text, "auto_parent" => Bool,
+        "priority" => Text,
     ]),
     export!("task_projects", key: ["task_id", "project_id"], order: "task_id, project_id",
         deferred: [], identity: None, columns: [
@@ -600,6 +601,13 @@ pub fn adjust_on_import(table: &str, row: &mut ArchiveRow) {
         )
     {
         row.insert("status".into(), serde_json::Value::String("lost".into()));
+    }
+    // An archive from before tasks had a priority: take the column default.
+    if table == "tasks" && is_null(row, "priority") {
+        row.insert(
+            "priority".into(),
+            serde_json::Value::String("normal".into()),
+        );
     }
 }
 

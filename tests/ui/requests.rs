@@ -29,6 +29,7 @@ async fn ask(app: &App, by: &Resolved, title: &str, body: &str) -> Task {
                 eligibility: Default::default(),
                 importance: Importance::Normal,
                 parent_id: None,
+                priority: Default::default(),
             },
         )
         .await

@@ -78,6 +78,7 @@ fn task_in(project: ProjectId, title: &str, at: OffsetDateTime) -> Task {
         origin_task_id: None,
         request_chain: Vec::new(),
         request_dedupe_key: None,
+        priority: axle::domain::Priority::Normal,
         delivery_stage: None,
         block: None,
     }

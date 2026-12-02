@@ -632,6 +632,7 @@ async fn leases_lists_held_tasks_with_titles_and_renews_nothing() {
             "id": task.id,
             "title": "rotate the keys",
             "status": "claimed",
+            "priority": "normal",
             "created_by": "human",
             "edited_by": null,
             "project": "github.com/acme/platform-infra",
@@ -674,6 +675,56 @@ async fn leases_lists_held_tasks_with_titles_and_renews_nothing() {
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
     let (status, _) = get(format!("/v1/leases?session={}", SessionId::new())).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn leases_carry_priority() {
+    let app = app().await;
+    let token = app.token().await;
+    let (session, _) = app.register(&token, "github.com/acme/platform-infra").await;
+    let project = app.project_id("github.com/acme/platform-infra").await;
+    let task = app
+        .state
+        .tasks
+        .create(
+            axle::service::tasks::Caller::Human,
+            axle::service::tasks::NewTask {
+                project_id: project,
+                title: "rotate the keys".into(),
+                priority: Some(axle::domain::Priority::High),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let resolved = axle::service::identity::IdentityService::load(&*app.state.store, session)
+        .await
+        .unwrap()
+        .expect("registered session");
+    app.state.tasks.claim(&resolved, task.id).await.unwrap();
+    let res = app
+        .call(
+            Request::get(format!("/v1/leases?session={session}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        body,
+        json!([{
+            "id": task.id,
+            "title": "rotate the keys",
+            "status": "claimed",
+            "priority": "high",
+            "created_by": "human",
+            "edited_by": null,
+            "project": "github.com/acme/platform-infra",
+        }])
+    );
 }
 
 #[tokio::test]

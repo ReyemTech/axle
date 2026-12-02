@@ -686,6 +686,7 @@ impl<'a> Labels<'a> {
             "id": t.id,
             "title": self.task_title(t).await?,
             "status": t.status,
+            "priority": t.priority,
             "project": self.project(t.project_id).await?,
             "parent": t.parent_id,
             "owner": owner,

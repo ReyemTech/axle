@@ -232,7 +232,10 @@ impl PostgresStore {
                       OR (status IN ('claimed', 'planning') AND lease_expires_at <= $1))
                  AND NOT EXISTS (SELECT 1 FROM sessions s
                                   WHERE s.wake_task_id = tasks.id AND s.wake_until > $1)
-               ORDER BY COALESCE((SELECT MAX(e.created_at) FROM task_events e
+               ORDER BY ",
+            priority_rank!(),
+            " DESC,
+                        COALESCE((SELECT MAX(e.created_at) FROM task_events e
                                    WHERE e.task_id = tasks.id AND e.kind = 'queued'),
                                  tasks.lease_expires_at, tasks.created_at),
                         tasks.id"

@@ -11,10 +11,10 @@ use crate::domain::{
 };
 use crate::store::{
     AddProjectsRequest, ClaimAttempt, ClaimRequest, Claimable, Claimant, EditRequest,
-    InsertParentRequest, MoveRequest, Moved, ParentInserted, ProjectsAdded, StoreError,
-    StoreResult, TaskFilter, TaskInsert, TaskOrder, TransitionRequest, Transitioned, claim_event,
-    edit_payload, eligible, like_pattern, parent_above_rows, projects_added_note,
-    projects_added_payload,
+    InsertParentRequest, MoveRequest, Moved, ParentInserted, PriorityOutcome, PriorityRequest,
+    ProjectsAdded, StoreError, StoreResult, TaskFilter, TaskInsert, TaskOrder, TransitionRequest,
+    Transitioned, claim_event, edit_payload, eligible, like_pattern, parent_above_rows,
+    priority_note, priority_payload, projects_added_note, projects_added_payload,
 };
 
 use super::PostgresStore;
@@ -52,10 +52,11 @@ fn event_from(row: &PgRow) -> StoreResult<TaskEvent> {
 /// The `WHERE` shared by `list_tasks` and `count_tasks` (everything but the `after` cursor).
 /// `$5` is top_level, `$6` the done mode (`any`/`unseen`/`auto`), `$7` its cutoffs as JSON
 /// (`{"*": since, "<project id>": since}`, see `TaskFilter::done_parts`), `$8` the title LIKE
-/// pattern (backslash escapes).
+/// pattern (backslash escapes), `$9` the exact priority, `$10` the minimum priority's rank.
 macro_rules! task_where {
     () => {
-        "($1::uuid IS NULL OR project_id = $1
+        concat!(
+            "($1::uuid IS NULL OR project_id = $1
                     OR EXISTS (SELECT 1 FROM task_projects tp
                                WHERE tp.task_id = tasks.id AND tp.project_id = $1))
                AND ($2::text IS NULL OR status = $2)
@@ -68,7 +69,12 @@ macro_rules! task_where {
                                   $7::jsonb ->> project_id::text, $7::jsonb ->> '*')::timestamptz)
                              OR ($6::text = 'auto' AND done_at < COALESCE(
                                   $7::jsonb ->> project_id::text, $7::jsonb ->> '*')::timestamptz))))
-               AND ($8::text IS NULL OR title ILIKE $8 ESCAPE '\\')"
+               AND ($8::text IS NULL OR title ILIKE $8 ESCAPE '\\')
+               AND ($9::text IS NULL OR priority = $9)
+               AND ($10::bigint IS NULL OR ",
+            priority_rank!(),
+            " >= $10)"
+        )
     };
 }
 
@@ -648,24 +654,24 @@ impl PostgresStore {
         let sql = match (filter.order, done_only) {
             (TaskOrder::Created, false) => list_sql!(
                 "",
-                " AND ($9::uuid IS NULL
-                    OR (created_at, id) > (SELECT created_at, id FROM tasks WHERE id = $9))
+                " AND ($11::uuid IS NULL
+                    OR (created_at, id) > (SELECT created_at, id FROM tasks WHERE id = $11))
                  ORDER BY created_at, id
-                 LIMIT $10"
+                 LIMIT $12"
             ),
             (TaskOrder::Created, true) => list_sql!(
                 "status = 'done' AND ",
-                " AND ($9::uuid IS NULL
-                    OR (created_at, id) > (SELECT created_at, id FROM tasks WHERE id = $9))
+                " AND ($11::uuid IS NULL
+                    OR (created_at, id) > (SELECT created_at, id FROM tasks WHERE id = $11))
                  ORDER BY created_at, id
-                 LIMIT $10"
+                 LIMIT $12"
             ),
             (TaskOrder::DoneNewest, _) => list_sql!(
                 "status = 'done' AND ",
-                " AND ($9::uuid IS NULL
-                    OR (done_at, id) < (SELECT done_at, id FROM tasks WHERE id = $9))
+                " AND ($11::uuid IS NULL
+                    OR (done_at, id) < (SELECT done_at, id FROM tasks WHERE id = $11))
                  ORDER BY done_at DESC, id DESC
-                 LIMIT $10"
+                 LIMIT $12"
             ),
         };
         sqlx::query(sql)
@@ -677,6 +683,8 @@ impl PostgresStore {
             .bind(mode)
             .bind(cutoffs)
             .bind(filter.title.as_deref().map(like_pattern))
+            .bind(filter.priority.map(|p| p.as_str()))
+            .bind(filter.min_priority.map(|p| p.rank()))
             .bind(filter.after.map(|t| t.as_uuid()))
             .bind(filter.limit.map(i64::from))
             .fetch_all(&mut *self.db.read().await?)
@@ -705,6 +713,8 @@ impl PostgresStore {
             .bind(mode)
             .bind(cutoffs)
             .bind(filter.title.as_deref().map(like_pattern))
+            .bind(filter.priority.map(|p| p.as_str()))
+            .bind(filter.min_priority.map(|p| p.rank()))
             .fetch_one(&mut *self.db.read().await?)
             .await?;
         Ok(n as u64)
@@ -792,7 +802,9 @@ impl PostgresStore {
         let picked: Option<Uuid> = sqlx::query_scalar(concat!(
             "SELECT id FROM tasks WHERE ",
             claimable!(),
-            " ORDER BY created_at, id
+            " ORDER BY ",
+            priority_rank!(),
+            " DESC, created_at, id
               LIMIT 1
               FOR UPDATE SKIP LOCKED"
         ))
@@ -830,7 +842,9 @@ impl PostgresStore {
             task_cols!(),
             ", COUNT(*) OVER () AS claimable_total FROM tasks WHERE ",
             claimable!(),
-            " ORDER BY created_at, id LIMIT $6"
+            " ORDER BY ",
+            priority_rank!(),
+            " DESC, created_at, id LIMIT $6"
         ))
         .bind(project.as_uuid())
         .bind(&claimant.harness)
@@ -900,6 +914,70 @@ impl PostgresStore {
         }
         tx.commit().await?;
         Ok(updated)
+    }
+
+    pub(super) async fn set_task_priority(
+        &self,
+        req: &PriorityRequest,
+    ) -> StoreResult<PriorityOutcome> {
+        let mut tx = begin(&self.db).await?;
+        let previous: Option<String> =
+            sqlx::query_scalar("SELECT priority FROM tasks WHERE id = $1 FOR UPDATE")
+                .bind(req.task.as_uuid())
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(previous) = previous else {
+            return Ok(PriorityOutcome::Refused);
+        };
+        let old: crate::domain::Priority = parse_text(&previous)?;
+        if old == req.priority {
+            let row = sqlx::query(concat!(
+                "SELECT ",
+                task_cols!(),
+                " FROM tasks WHERE id = $1"
+            ))
+            .bind(req.task.as_uuid())
+            .fetch_one(&mut *tx)
+            .await?;
+            return Ok(PriorityOutcome::Unchanged(task_from(&row)?));
+        }
+        let (agent, session) = req.editor.unzip();
+        // An agent editor must be the creator or the holding session, and may neither write
+        // `urgent` nor change an `urgent` task; `$4 IS NULL` is the human.
+        let updated = sqlx::query(concat!(
+            "UPDATE tasks
+                SET priority = $1::text, version = version + 1, updated_at = $2
+              WHERE id = $3
+                AND status NOT IN ('done', 'cancelled')
+                AND priority = $6::text
+                AND ($4::uuid IS NULL
+                     OR ((created_by_agent_id = $4
+                          OR (owner_session_id = $5
+                              AND status IN ('planning', 'claimed', 'blocked', 'review')))
+                         AND priority <> 'urgent' AND $1::text <> 'urgent'))
+              RETURNING ",
+            task_cols!()
+        ))
+        .bind(req.priority.as_str())
+        .bind(req.event.at)
+        .bind(req.task.as_uuid())
+        .bind(agent.map(|a| a.as_uuid()))
+        .bind(session.map(|s| s.as_uuid()))
+        .bind(old.as_str())
+        .fetch_optional(&mut *tx)
+        .await?
+        .as_ref()
+        .map(task_from)
+        .transpose()?;
+        let Some(task) = updated else {
+            return Ok(PriorityOutcome::Refused);
+        };
+        let mut event = req.event.clone();
+        event.payload = Some(priority_payload(req.priority, old));
+        event.note = Some(priority_note(req.priority, old));
+        insert_event(&mut tx, &event, req.token).await?;
+        tx.commit().await?;
+        Ok(PriorityOutcome::Changed(task))
     }
 
     pub(super) async fn session_held_task(

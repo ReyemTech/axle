@@ -666,6 +666,12 @@ pub trait Store: Send + Sync {
     /// ancestors, since a task never waits on its own ancestor. Sets `parent_id`, bumps
     /// `version` / `updated_at` and appends `req.event`.
     async fn move_task(&self, req: &MoveRequest) -> StoreResult<Moved>;
+    /// In one write transaction: reads the task's priority; equal to `req.priority` is
+    /// `Unchanged` (no event, no version bump). Otherwise one guarded `UPDATE` sets it (open
+    /// tasks only; an agent editor must be the creator or the holding session, and may neither
+    /// write `urgent` nor change an `urgent` task) and appends `req.event` with
+    /// `priority_payload` and `priority_note`. A missing task or a guard miss is `Refused`.
+    async fn set_task_priority(&self, req: &PriorityRequest) -> StoreResult<PriorityOutcome>;
     /// Every link of `task`, whichever way it points, oldest first.
     async fn task_links(&self, task: TaskId) -> StoreResult<Vec<TaskLink>>;
     async fn get_task(&self, id: TaskId) -> StoreResult<Option<Task>>;
@@ -814,8 +820,8 @@ pub trait Store: Send + Sync {
         now: OffsetDateTime,
     ) -> StoreResult<Vec<(Agent, Session)>>;
     /// Sanctioned tasks waiting for a session: `open`, or `claimed` / `planning` with a lease
-    /// expired at `now`, and no unexpired reservation pointing at them. FIFO by the latest
-    /// `queued` event (else the lease expiry, else creation), then id.
+    /// expired at `now`, and no unexpired reservation pointing at them. Highest priority first,
+    /// then FIFO by the latest `queued` event (else the lease expiry, else creation), then id.
     async fn list_queued(&self, now: OffsetDateTime) -> StoreResult<Vec<Task>>;
     /// Records a wake deferred because its session was busy: inserts the `(session, task)`
     /// row, or replaces its trigger, sender and time. `true` when the row is new.
@@ -868,7 +874,7 @@ pub trait Store: Send + Sync {
     /// The spec §8 guarded claim. In one transaction: locks and reads the task, runs the
     /// guarded `UPDATE … RETURNING`, and on success appends the event from `claim_event`.
     async fn claim_task(&self, task: TaskId, req: &ClaimRequest) -> StoreResult<ClaimAttempt>;
-    /// Claims the oldest task in `project` that is `open` or `claimed` with an expired
+    /// Claims the highest-priority, then oldest, task in `project` that is `open` or `claimed` with an expired
     /// lease and that the claimant is eligible for (Postgres: `FOR UPDATE SKIP LOCKED`),
     /// through the same guarded claim and event as `claim_task`. `None` if there is none.
     async fn claim_next_task(
@@ -877,7 +883,8 @@ pub trait Store: Send + Sync {
         req: &ClaimRequest,
     ) -> StoreResult<Option<Task>>;
     /// The tasks `claim_next_task` picks from (same `WHERE`, same order), read only: the
-    /// oldest `limit` and the total. Claims and locks nothing.
+    /// first `limit` (highest priority first, then oldest) and the total. Claims and locks
+    /// nothing.
     async fn claimable_tasks(
         &self,
         project: ProjectId,
@@ -1154,8 +1161,8 @@ pub trait Store: Send + Sync {
     /// The progress and re-arm marks of `task` for its owner's agent `owner` (a folded agent
     /// reads as its survivor, on either side).
     async fn autonomy_marks(&self, task: TaskId, owner: AgentId) -> StoreResult<AutonomyMarks>;
-    /// The tasks of `project` (a folded id reads as its survivor) autonomy may route, oldest
-    /// first (`created_at`, then id), at most `limit`: `open`, or `claimed` / `planning` with
+    /// The tasks of `project` (a folded id reads as its survivor) autonomy may route, highest
+    /// priority first, then oldest (`created_at`, then id), at most `limit`: `open`, or `claimed` / `planning` with
     /// a lapsed lease; not sanctioned (those are the wake queue's); `request_depth = 0`; no
     /// child that is not `done` or `cancelled`; no session reserved for it until after `now`.
     async fn autonomy_open_tasks(

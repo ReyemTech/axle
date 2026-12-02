@@ -280,10 +280,11 @@ async fn seed(raw: &RawDb) {
             "INSERT INTO tasks (id, project_id, title, body, status, owner_session_id, \
              owner_agent_id, lease_expires_at, lease_ttl_secs, lease_epoch, eligible_harness, \
              created_by_agent_id, created_by_session_id, token_id, created_at, updated_at, \
-             version, requires_plan, plan_state, sanctioned, request_depth, request_chain) \
+             version, requires_plan, plan_state, sanctioned, request_depth, request_chain, \
+             priority) \
              VALUES ('{K1}', '{P1}', 'Parent', 'Do the *thing*', 'claimed', '{S1}', '{A1}', {}, \
              900, 3, 'claude-code', '{A1}', '{S1}', '{TK0}', {}, {}, 4, TRUE, 'approved', \
-             TRUE, 0, '[]')",
+             TRUE, 0, '[]', 'urgent')",
             ts(40),
             ts(5),
             ts(6)
@@ -1236,6 +1237,11 @@ pair_matrix!(non_empty_targets_refused, refuses_non_empty);
 pair_matrix!(conflicts_roll_back, conflict_rolls_back);
 pair_matrix!(truncation_rolls_back, truncated_rolls_back);
 pair_matrix!(empty_round_trips, empty_round_trip);
+pair_matrix!(archive_carries_priority, carries_priority);
+pair_matrix!(
+    archive_without_priority_imports_normal,
+    without_priority_imports_normal
+);
 
 // The outbox counter moves past the source's highest seq even when no row moves: SQLite
 // through `sqlite_sequence`, Postgres through `setval` on the serial sequence. A target
@@ -1272,3 +1278,62 @@ store_matrix_raw!(
         assert_eq!(raw.count("SELECT MAX(seq) FROM outbox").await, 43);
     }
 );
+
+// ---------------------------------------------------------------- task priority
+
+/// A task's priority is exported and imported as it was.
+async fn carries_priority(
+    src: Arc<dyn Store>,
+    src_raw: RawDb,
+    dst: Arc<dyn Store>,
+    dst_raw: RawDb,
+) {
+    seed_store(&*src, &src_raw).await;
+    let sink = export(&*src).await;
+    let tasks: Vec<&ArchiveRow> = sink
+        .rows
+        .iter()
+        .filter(|(t, _)| t == "tasks")
+        .map(|(_, r)| r)
+        .collect();
+    assert!(
+        tasks
+            .iter()
+            .any(|r| r.get("priority") == Some(&"urgent".into()))
+    );
+    let seq = sink.snapshot.as_ref().unwrap().outbox_seq;
+    import(&*dst, &sink, &plan(seq)).await.expect("import");
+    for raw in [&src_raw, &dst_raw] {
+        assert_eq!(
+            raw.count("SELECT COUNT(*) FROM tasks WHERE priority = 'urgent'")
+                .await,
+            1
+        );
+    }
+}
+
+/// An archive written before tasks had a priority (no `priority` key) imports as `normal`.
+async fn without_priority_imports_normal(
+    src: Arc<dyn Store>,
+    src_raw: RawDb,
+    dst: Arc<dyn Store>,
+    dst_raw: RawDb,
+) {
+    seed_store(&*src, &src_raw).await;
+    let mut sink = export(&*src).await;
+    for (table, row) in &mut sink.rows {
+        if table == "tasks" {
+            row.remove("priority");
+        }
+    }
+    let seq = sink.snapshot.as_ref().unwrap().outbox_seq;
+    import(&*dst, &sink, &plan(seq)).await.expect("import");
+    let tasks = dst_raw.count("SELECT COUNT(*) FROM tasks").await;
+    assert!(tasks > 0);
+    assert_eq!(
+        dst_raw
+            .count("SELECT COUNT(*) FROM tasks WHERE priority = 'normal'")
+            .await,
+        tasks
+    );
+}

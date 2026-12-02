@@ -332,8 +332,9 @@ pub static KEYS: [KeySpec; 28] = [
         label: "Autonomy",
         help: "Whether Axle keeps this project's agents working on their own: resume wakes an \
                idle agent holding an unfinished task and, after the nudges below with no \
-               progress, hands the task to you; pick up also routes the oldest open task that \
-               has sat unclaimed to an idle agent holding nothing; chain also hands an agent \
+               progress, hands the task to you; pick up also routes the next open task \
+               (highest priority first) that has sat unclaimed to an idle agent holding \
+               nothing; chain also hands an agent \
                the next task as soon as it finishes one. Limits, quiet hours, plans and review \
                caps still hold.",
         kind: Kind::Choice(AUTONOMY_MODES),

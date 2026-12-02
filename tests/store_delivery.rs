@@ -78,6 +78,7 @@ store_matrix!(delivering_round_trips, |store: Arc<dyn Store>| async move {
         origin_task_id: None,
         request_chain: Vec::new(),
         request_dedupe_key: None,
+        priority: axle::domain::Priority::Normal,
         delivery_stage: Some(DeliveryStage::Merged),
     };
     let event = TaskEvent {
@@ -482,6 +483,7 @@ async fn delivering_task(
         origin_task_id: None,
         request_chain: Vec::new(),
         request_dedupe_key: None,
+        priority: axle::domain::Priority::Normal,
         delivery_stage: Some(stage),
     };
     let event = TaskEvent {

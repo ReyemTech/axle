@@ -76,6 +76,7 @@ fn request(by: &Resolved, key: &str, at: OffsetDateTime) -> (Task, TaskEvent, Me
         origin_task_id: None,
         request_chain: vec![project],
         request_dedupe_key: Some(key.into()),
+        priority: axle::domain::Priority::Normal,
         delivery_stage: None,
         block: None,
     };
@@ -203,6 +204,7 @@ fn plain_request(project: ProjectId, title: &str) -> NewRequest {
         eligibility: Eligibility::default(),
         importance: Importance::Normal,
         parent_id: None,
+        priority: Default::default(),
     }
 }
 

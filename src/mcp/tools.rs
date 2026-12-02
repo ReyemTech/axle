@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use super::{AxleMcp, Labels, ToolError, project_view, render, timestamp};
 use crate::domain::{
-    Address, Agent, DeliveryStage, Eligibility, Importance, LinkKind, MessageId, Project,
+    Address, Agent, DeliveryStage, Eligibility, Importance, LinkKind, MessageId, Priority, Project,
     ProjectId, Session, SessionId, Task, TaskId, TaskStatus, WaitingOn, short_id,
 };
 use crate::service::delivery::link_refused;
@@ -99,6 +99,31 @@ impl From<ImportanceParam> for Importance {
             ImportanceParam::Normal => Importance::Normal,
             ImportanceParam::High => Importance::High,
             ImportanceParam::Urgent => Importance::Urgent,
+        }
+    }
+}
+
+/// The `priority` parameter's description on `task_create`, `task_request` and `task_update`.
+const PRIORITY_DESCRIPTION: &str = "How soon this should be worked on (default normal). Use \
+     this, not a [P0]-[P3] title prefix. Only the human sets or clears urgent.";
+
+/// How soon a task should be worked on.
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum PriorityParam {
+    Low,
+    Normal,
+    High,
+    Urgent,
+}
+
+impl From<PriorityParam> for Priority {
+    fn from(p: PriorityParam) -> Self {
+        match p {
+            PriorityParam::Low => Priority::Low,
+            PriorityParam::Normal => Priority::Normal,
+            PriorityParam::High => Priority::High,
+            PriorityParam::Urgent => Priority::Urgent,
         }
     }
 }
@@ -187,6 +212,8 @@ pub struct TaskCreateParams {
     /// `planning`). Left out, the project's `work.require_plan_default` setting decides
     /// (off unless the human turned it on).
     pub requires_plan: Option<bool>,
+    #[schemars(description = PRIORITY_DESCRIPTION)]
+    pub priority: Option<PriorityParam>,
 }
 
 /// A work request: a task you ask another project's agents to take.
@@ -202,6 +229,8 @@ pub struct TaskRequestParams {
     pub importance: Option<ImportanceParam>,
     /// Parent task id, to make the request a child task.
     pub parent: Option<String>,
+    #[schemars(description = PRIORITY_DESCRIPTION)]
+    pub priority: Option<PriorityParam>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
@@ -249,6 +278,10 @@ pub struct TaskListParams {
     pub after: Option<String>,
     /// Also return done tasks the human acked or that auto-acked (default false).
     pub include_acked: Option<bool>,
+    /// Only tasks of exactly this priority.
+    pub priority: Option<PriorityParam>,
+    /// Only tasks at or above this priority.
+    pub min_priority: Option<PriorityParam>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -261,7 +294,8 @@ pub struct TaskIdParams {
 pub struct TaskClaimParams {
     /// Claim this task.
     pub id: Option<String>,
-    /// Instead, claim the oldest open task in your home project that you are eligible for.
+    /// Instead, claim the open task with the highest priority, oldest first among equals, in
+    /// your home project that you are eligible for.
     pub next: Option<bool>,
     /// Repo-relative globs the work will touch, such as `src/store/**` or `tests/ui.rs` (at
     /// most 50; a plain directory covers what is under it). Declares advisory reservations:
@@ -340,6 +374,8 @@ pub struct TaskUpdateParams {
     /// Replaces the task's declared set; `[]` clears it. The response lists `overlaps` with
     /// other live tasks in the project. Advisory: it never blocks anyone.
     pub paths: Option<Vec<String>>,
+    #[schemars(description = PRIORITY_DESCRIPTION)]
+    pub priority: Option<PriorityParam>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -486,9 +522,10 @@ impl AxleMcp {
     #[tool(description = described!(
         "Your unacknowledged messages, oldest first; they come back until you ack them. \
          Agent mail is acked once for all your sessions. Messages you sent yourself are not \
-         shown, not even to your own other sessions. Also lists `available_tasks`: the oldest \
-         open tasks in your home project you could claim (`task_claim`; nothing is claimed \
-         for you), with `available_total`. Left out when `task` is set."
+         shown, not even to your own other sessions. Also lists `available_tasks`: the open \
+         tasks in your home project you could claim, highest priority first, then oldest \
+         (`task_claim`; nothing is claimed for you), with `available_total`. Left out when \
+         `task` is set."
     ))]
     async fn fetch_inbox(
         &self,
@@ -554,7 +591,8 @@ impl AxleMcp {
     }
 
     #[tool(description = described!(
-        "List tasks, oldest first, filtered by project, status, owner and parent; paged \
+        "List tasks, oldest first, filtered by project, status, owner, parent and priority \
+         (`priority`: exactly; `min_priority`: at or above); paged \
          (`limit`, `after` = the previous page's `next`). Done tasks the human has acked, or \
          that finished more than the auto-ack window ago, are left out unless `include_acked` \
          is true."
@@ -621,8 +659,8 @@ impl AxleMcp {
     }
 
     #[tool(description = described!(
-        "Claim a task by id, or `next: true` for the oldest open task in your home project \
-         you are eligible for. The lease lasts 15 minutes by default and is renewed while you \
+        "Claim a task by id, or `next: true` for the open task with the highest priority, \
+         oldest first among equals, in your home project that you are eligible for. The lease lasts 15 minutes by default and is renewed while you \
          keep making tool calls. Pass `paths` (globs) to declare the files the work touches: \
          the response lists `overlaps` with other live tasks."
     ))]
@@ -662,7 +700,9 @@ impl AxleMcp {
          `waiting_on` or `unblock`. A task waiting on another task is unblocked when that task \
          is done. Report the pull request you opened for it with `pr` (its URL; creator \
          or owner). Declare the files it touches with `paths` (globs, replacing the declared \
-         set; holder only): overlaps with other live work are reported, never blocked."
+         set; holder only): overlaps with other live work are reported, never blocked. Set \
+         its `priority` (low, normal or high; creator or holder); only the human sets or \
+         clears urgent."
     ))]
     async fn task_update(
         &self,
@@ -983,6 +1023,7 @@ impl AxleMcp {
                     "created_at": timestamp(t.created_at),
                     "requires_plan": t.requires_plan,
                     "parent": t.parent_id,
+                    "priority": t.priority,
                 }));
             }
             reply["available_tasks"] = json!(tasks);
@@ -1098,6 +1139,7 @@ impl AxleMcp {
             requires_plan: p.requires_plan,
             // `task_create` never wakes anyone by itself.
             start_now: false,
+            priority: p.priority.map(Into::into),
         };
         let created = match p.from_message {
             Some(m) => {
@@ -1150,6 +1192,7 @@ impl AxleMcp {
                     },
                     importance: p.importance.map_or(Importance::Normal, Into::into),
                     parent_id,
+                    priority: p.priority.map(Priority::from).unwrap_or_default(),
                 },
             )
             .await?;
@@ -1190,6 +1233,8 @@ impl AxleMcp {
             // One extra row says whether there is another page.
             limit: Some(limit + 1),
             done: DoneFilter::Any,
+            priority: p.priority.map(Into::into),
+            min_priority: p.min_priority.map(Into::into),
             ..TaskFilter::default()
         };
         if !p.include_acked.unwrap_or(false) {
@@ -1405,15 +1450,22 @@ impl AxleMcp {
             && p.pr.is_none()
             && workspace.is_none()
             && paths.is_none()
+            && p.priority.is_none()
         {
             return Err(ToolError::invalid(
                 "nothing to update: pass `status`, `title`, `body`, `add_projects`, `related`, \
-                 `unrelate`, `parent`, `pr`, `workspace` and/or `paths`",
+                 `unrelate`, `parent`, `pr`, `workspace`, `paths` and/or `priority`",
             ));
         }
         // Only the holder declares paths: refused before any other write.
         if paths.is_some() {
             self.state.tasks.check_declare(me, id).await?;
+        }
+        // Who may set the priority (and the urgent rule) is checked before any write; the
+        // priority itself is set after the others.
+        let priority = p.priority.map(Priority::from);
+        if let Some(priority) = priority {
+            self.state.tasks.check_priority(me, id, priority).await?;
         }
         if parent == Some(id) {
             return Err(ToolError::from(crate::service::tasks::TaskError::OwnParent));
@@ -1591,6 +1643,16 @@ impl AxleMcp {
                 self.state
                     .tasks
                     .move_under(Caller::Agent(me), id, parent)
+                    .await?,
+            );
+        }
+        // Before `relate`: a duplicate link cancels the task, and a closed task's priority
+        // can no longer change.
+        if let Some(priority) = priority {
+            task = Some(
+                self.state
+                    .tasks
+                    .set_priority(Caller::Agent(me), id, priority)
                     .await?,
             );
         }

@@ -407,6 +407,10 @@ impl Store for PausingStore {
         self.before("move_task").await;
         self.inner.move_task(req).await
     }
+    async fn set_task_priority(&self, req: &PriorityRequest) -> StoreResult<PriorityOutcome> {
+        self.before("set_task_priority").await;
+        self.inner.set_task_priority(req).await
+    }
 
     async fn task_links(&self, task: TaskId) -> StoreResult<Vec<TaskLink>> {
         self.before("task_links").await;

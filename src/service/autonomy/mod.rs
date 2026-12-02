@@ -31,7 +31,7 @@ use time::{Duration, OffsetDateTime};
 use crate::clock::Clock;
 use crate::config::ServerConfig;
 use crate::domain::{
-    Agent, Billing, ProjectId, Session, SessionId, Task, TaskStatus, TurnState, WakeKind,
+    Agent, Billing, Priority, ProjectId, Session, SessionId, Task, TaskStatus, TurnState, WakeKind,
     WakeOutcome, WakeTrigger,
 };
 use crate::service::settings::{self, AllEffective};
@@ -269,8 +269,9 @@ impl AutonomyService {
         Ok(report)
     }
 
-    /// The open tasks pick up may offer in `project`, oldest first, and those it stopped
-    /// offering with why. Spec "Pick up", with the ruling on new-task wakes (#98): a task is
+    /// The open tasks pick up may offer in `project`, highest priority first, then oldest,
+    /// and those it stopped offering with why. An urgent task sits only
+    /// [`rules::URGENT_SIT`] instead of the idle minutes. Spec "Pick up", with the ruling on new-task wakes (#98): a task is
     /// offered only once it has been **sitting**, open (or a lapsed claim) for at least the
     /// idle minutes, with no wake of any kind sent for it within them, so a task still inside
     /// its new-task fan-out (or just routed) is never woken for again. A task picked up K
@@ -295,7 +296,13 @@ impl AutonomyService {
             if offer.len() >= OFFER_MAX {
                 break;
             }
-            if now - self.open_since(&task).await? < idle {
+            // An urgent task sits only `URGENT_SIT`, not the idle minutes.
+            let sit = if task.priority == Priority::Urgent {
+                rules::URGENT_SIT
+            } else {
+                idle
+            };
+            if now - self.open_since(&task).await? < sit {
                 continue;
             }
             let sent = |since, triggers| AttemptQuery {
@@ -310,7 +317,7 @@ impl AutonomyService {
             };
             if self
                 .store
-                .count_wake_attempts(&sent(now - idle, None))
+                .count_wake_attempts(&sent(now - sit, None))
                 .await?
                 > 0
             {
@@ -366,8 +373,9 @@ impl AutonomyService {
     /// The pick up pass of `project` (spec "Pick up" and "Chain"): first, in chain mode, each
     /// session that finished a task of the project within [`rules::CHAIN_WINDOW`] and holds
     /// nothing is handed the oldest offered task without waiting out the idle minutes; then
-    /// the remaining offered tasks, oldest first, go to idle sessions holding nothing, each
-    /// idle at least the idle minutes. Only sessions whose target check passes are routed to.
+    /// the remaining offered tasks, highest priority first, then oldest, go to idle sessions
+    /// holding nothing, each idle at least the idle minutes ([`crate::service::wake::IDLE_SETTLE`] for an urgent
+    /// task). Only sessions whose target check passes are routed to.
     /// Stops at the first task nobody can take. Returns how many were routed.
     async fn pickup_pass(
         &self,
@@ -447,8 +455,15 @@ impl AutonomyService {
                 break;
             }
             let (key, from) = wake.labels(&task).await?;
+            // An urgent task goes to a session that has settled, not one idle the idle
+            // minutes.
+            let idle_before = if task.priority == Priority::Urgent {
+                now - crate::service::wake::IDLE_SETTLE
+            } else {
+                now - Duration::minutes(i64::from(a.idle_minutes))
+            };
             let opts = RouteOpts {
-                idle_before: Some(now - Duration::minutes(i64::from(a.idle_minutes))),
+                idle_before: Some(idle_before),
                 allow_unsanctioned: true,
                 quiet: true,
                 allow: Some(allow.clone()),
