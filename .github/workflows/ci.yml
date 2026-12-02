@@ -92,6 +92,12 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.code == 'true' }}
     runs-on: ubuntu-latest
+    env:
+      # Every shard downloads the archive, so its size is the shards' start-up time. Strip
+      # debug info (ours and the precompiled std's) from the ~100 test binaries; symbols
+      # stay, and panics still report file and line.
+      CARGO_PROFILE_DEV_DEBUG: "false"
+      CARGO_PROFILE_DEV_STRIP: debuginfo
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -104,6 +110,7 @@ jobs:
         with:
           tool: nextest
       - run: cargo nextest archive --features pg-tests --archive-file nextest.tar.zst
+      - run: ls -l nextest.tar.zst
       - uses: actions/upload-artifact@v4
         with:
           name: nextest-archive
