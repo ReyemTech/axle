@@ -590,11 +590,13 @@ async fn conflict_needs(
         let run: Vec<_> = events
             .iter()
             .rev()
-            .filter(|e| e.kind == TaskEventKind::PrConflict)
-            .map_while(|e| {
+            // Only this PR's events: in a stack, another open PR's conflict episode is its own.
+            .filter_map(|e| {
                 let p = e.payload.as_ref()?;
-                (p["conflicting"] == true && p["number"].as_i64() == pr.number).then_some((e.at, p))
+                (e.kind == TaskEventKind::PrConflict && p["number"].as_i64() == pr.number)
+                    .then_some((e.at, p))
             })
+            .take_while(|(_, p)| p["conflicting"] == true)
             .collect();
         let (Some((_, latest)), Some(&(at, _))) = (run.first(), run.last()) else {
             continue;

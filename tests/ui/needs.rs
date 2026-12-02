@@ -47,6 +47,11 @@ async fn conflict(app: &App, task: &Task, conflicting: bool) {
 
 /// `conflict`, at head `sha`.
 async fn conflict_at(app: &App, task: &Task, conflicting: bool, sha: &str) {
+    conflict_of(app, task, 12, conflicting, sha).await;
+}
+
+/// `conflict_at`, for PR `n`.
+async fn conflict_of(app: &App, task: &Task, n: i64, conflicting: bool, sha: &str) {
     app.state
         .store
         .append_task_event(&TaskEvent {
@@ -59,7 +64,7 @@ async fn conflict_at(app: &App, task: &Task, conflicting: bool, sha: &str) {
             payload: Some(serde_json::json!({
                 "conflicting": conflicting,
                 "head_sha": sha,
-                "number": 12,
+                "number": n,
                 "base": "main",
             })),
         })
@@ -538,4 +543,37 @@ async fn a_replacement_pr_starts_a_new_overlap() {
     assert_eq!(cards.len(), 1, "{cards:?}");
     assert_eq!(cards[0].0, "PR #14 and PR #13 change the same files");
     assert!(cards[0].1.contains("for 6h"), "{}", cards[0].1);
+}
+
+// Regression (review): with two open PRs in a stack, the other PR's conflict events do not
+// break the current PR's run.
+#[tokio::test]
+async fn a_stacked_prs_conflicts_do_not_reset_the_current_one() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let t = claimed_with_pr(&app, &a, "Ship it").await;
+    // PR #13 stacks on #12 and becomes the task's current PR.
+    app.state
+        .delivery
+        .link_pr(
+            Caller::Agent(&a),
+            t.id,
+            "https://github.com/acme/web-app/pull/13",
+        )
+        .await
+        .unwrap();
+    // Both conflict, polled alternately with new heads each hour.
+    for h in 0..6 {
+        conflict_of(&app, &t, 13, true, &format!("d{h}")).await;
+        conflict_of(&app, &t, 12, true, &format!("c{h}")).await;
+        app.clock.advance(time::Duration::hours(1));
+    }
+    assert_eq!(
+        conflict_previews(&app, &cookie).await,
+        ["PR #13 has conflicted with main for 6h"]
+    );
+    // #12 clearing does not clear #13's card.
+    conflict_of(&app, &t, 12, false, "c9").await;
+    assert_eq!(conflict_previews(&app, &cookie).await.len(), 1);
 }
