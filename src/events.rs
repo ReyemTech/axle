@@ -61,6 +61,9 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
+    /// A previously requested wake must not be delivered (for example, autonomy was
+    /// disabled while its wake was queued in a bridge delivery lane).
+    WakeCancelled { session: SessionId, id: String },
     /// How a wake attempt turned out. A UI hint only; no agent sees it.
     WakeResult {
         session: SessionId,
@@ -116,6 +119,7 @@ impl Event {
             Event::HumanArchived { .. } => "HumanArchived",
             Event::EnrollmentChanged { .. } => "EnrollmentChanged",
             Event::WakeRequested { .. } => "WakeRequested",
+            Event::WakeCancelled { .. } => "WakeCancelled",
             Event::WakeResult { .. } => "WakeResult",
             Event::RequestCreated { .. } => "RequestCreated",
             Event::RequestDecided { .. } => "RequestDecided",
@@ -138,6 +142,7 @@ impl Event {
             Event::HumanArchived { .. }
             | Event::EnrollmentChanged { .. }
             | Event::WakeRequested { .. }
+            | Event::WakeCancelled { .. }
             | Event::WakeResult { .. }
             | Event::ResetRequested { .. }
             | Event::DeliveryHealthChanged { .. } => None,

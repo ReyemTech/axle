@@ -19,7 +19,7 @@ use serde_json::json;
 use super::project::Env;
 use super::sse::SseParser;
 use super::{Bridge, Config, HTTP_TIMEOUT, Rejected};
-use crate::domain::{SessionId, TaskId, TurnState, WakeChannel};
+use crate::domain::{SessionId, TaskId, TurnState, WakeChannel, WakeTrigger};
 
 /// The longest one poke may take before it counts as failed.
 const POKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -212,6 +212,7 @@ pub fn select_adapter(config: &Config, env: &Env, harness_pid: u32) -> Box<dyn W
 struct WakeData {
     session: crate::domain::SessionId,
     task: Option<TaskId>,
+    trigger: WakeTrigger,
     text: String,
     /// Absent from older servers: never steer.
     #[serde(default)]
@@ -323,6 +324,7 @@ async fn wake_round(
             for (event, data) in parser.push(&chunk) {
                 match event.as_str() {
                     "WakeRequested" if usable => lanes.send(data),
+                    "WakeCancelled" => lanes.cancel(data),
                     "ResetRequested" => {
                         if let Some(r) = &resets {
                             r.send(data);
@@ -349,7 +351,63 @@ async fn wake_round(
 /// request sent again (after a reconnect, say) while the first is still queued or held is
 /// delivered once: the first one's report settles it. A new request is a new wake, even
 /// with the same text.
-type Pending = Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
+#[derive(Clone)]
+struct Pending {
+    ids: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    cancelled: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    changes: tokio::sync::watch::Sender<u64>,
+}
+
+impl Default for Pending {
+    fn default() -> Self {
+        let (changes, _) = tokio::sync::watch::channel(0);
+        Self {
+            ids: Default::default(),
+            cancelled: Default::default(),
+            changes,
+        }
+    }
+}
+
+impl Pending {
+    fn insert(&self, id: String) -> bool {
+        self.ids.lock().expect("pending lock").insert(id)
+    }
+
+    fn cancel(&self, id: &str) {
+        if self.ids.lock().expect("pending lock").contains(id) {
+            self.cancelled
+                .lock()
+                .expect("cancelled lock")
+                .insert(id.to_string());
+            self.changes.send_modify(|version| *version = version.wrapping_add(1));
+        }
+    }
+
+    fn is_cancelled(&self, id: &str) -> bool {
+        self.cancelled
+            .lock()
+            .expect("cancelled lock")
+            .contains(id)
+    }
+
+    async fn wait_cancelled(&self, id: &str) {
+        let mut changes = self.changes.subscribe();
+        loop {
+            if self.is_cancelled(id) {
+                return;
+            }
+            if changes.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    fn remove(&self, id: &str) {
+        self.ids.lock().expect("pending lock").remove(id);
+        self.cancelled.lock().expect("cancelled lock").remove(id);
+    }
+}
 
 /// A session's wakes are handled off the stream's task, in two lanes, each one at a time
 /// and in order: a controller adapter may hold a wake that may not steer until the turn
@@ -361,6 +419,7 @@ struct Lanes {
     idle: tokio::sync::mpsc::UnboundedSender<String>,
     pending: Pending,
     http: reqwest::Client,
+    session: SessionId,
 }
 
 impl Lanes {
@@ -376,6 +435,7 @@ impl Lanes {
             idle: lane(bridge, adapter, session, http, &pending),
             pending,
             http: http.clone(),
+            session,
         }
     }
 
@@ -388,7 +448,7 @@ impl Lanes {
     fn send(&self, data: String) {
         let wake = serde_json::from_str::<WakeData>(&data).ok();
         if let Some(id) = wake.as_ref().and_then(|w| w.id.clone())
-            && !self.pending.lock().expect("pending lock").insert(id)
+            && !self.pending.insert(id)
         {
             return;
         }
@@ -398,6 +458,16 @@ impl Lanes {
             &self.idle
         };
         let _ = lane.send(data);
+    }
+
+    /// Cancels a queued or in-flight wake, if the id belongs to this session's lanes.
+    fn cancel(&self, data: String) {
+        let Ok(cancel) = serde_json::from_str::<WakeCancelData>(&data) else {
+            return;
+        };
+        if cancel.session == self.session {
+            self.pending.cancel(&cancel.id);
+        }
     }
 }
 
@@ -419,7 +489,14 @@ fn lane(
     );
     tokio::spawn(async move {
         while let Some(data) = work.recv().await {
-            let one = AssertUnwindSafe(handle(&bridge, adapter.as_ref(), session, &http, &data))
+            let one = AssertUnwindSafe(handle(
+                &bridge,
+                adapter.as_ref(),
+                session,
+                &http,
+                &data,
+                &pending,
+            ))
                 .catch_unwind()
                 .await;
             if one.is_err() {
@@ -427,7 +504,7 @@ fn lane(
             }
             // Reported (or given up on): the same wake sent again is a new one.
             if let Ok(WakeData { id: Some(id), .. }) = serde_json::from_str::<WakeData>(&data) {
-                pending.lock().expect("pending lock").remove(&id);
+                pending.remove(&id);
             }
         }
     });
@@ -441,6 +518,7 @@ async fn handle(
     session: SessionId,
     http: &reqwest::Client,
     data: &str,
+    pending: &Pending,
 ) {
     let Ok(wake) = serde_json::from_str::<WakeData>(data) else {
         bridge.problem("a wake event could not be read; ignoring it");
@@ -450,16 +528,59 @@ async fn handle(
     if wake.session != session {
         return;
     }
+    if let Some(id) = wake.id.as_deref()
+        && pending.is_cancelled(id)
+    {
+        return;
+    }
+    let autonomy = matches!(
+        wake.trigger,
+        WakeTrigger::AutonomyResume | WakeTrigger::AutonomyPickup | WakeTrigger::AutonomyChain
+    );
+    if autonomy && wake.id.is_none() {
+        bridge.problem("an autonomy wake had no id; ignoring it");
+        return;
+    }
     let delivery = Delivery::new(wake.text, wake.task, wake.steer_ok);
     let limit = adapter.deliver_timeout();
-    let outcome = tokio::time::timeout(limit, adapter.deliver(&delivery))
-        .await
-        .unwrap_or_else(|_| {
+    let perform = async {
+        if autonomy {
+            let id = wake.id.as_deref().expect("checked autonomy wake id");
+            match bridge.validate_wake(http, wake.session, id).await {
+                Ok(true) => {}
+                Ok(false) => return None,
+                Err(Rejected::NotFound) => {
+                    bridge.problem("wake validation: the server has no such route");
+                    return None;
+                }
+                Err(Rejected::Other(reason)) => {
+                    bridge.problem(&reason);
+                    return None;
+                }
+            }
+        }
+        Some(
+            tokio::time::timeout(limit, adapter.deliver(&delivery))
+                .await
+                .unwrap_or_else(|_| {
             PokeOutcome::Failed(format!(
                 "the wake did not finish within {} s",
                 limit.as_secs()
             ))
-        });
+                }),
+        )
+    };
+    let outcome = tokio::select! {
+        outcome = perform => outcome,
+        () = async {
+            if let Some(id) = wake.id.as_deref() {
+                pending.wait_cancelled(id).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => return,
+    };
+    let Some(outcome) = outcome else { return };
     let (name, detail) = match outcome {
         PokeOutcome::Sent => ("sent", None),
         PokeOutcome::Held(d) => ("held", Some(d)),
@@ -478,6 +599,13 @@ async fn handle(
         Err(Rejected::NotFound) => bridge.problem("wake result: the server has no such route"),
         Err(Rejected::Other(reason)) => bridge.problem(&reason),
     }
+}
+
+/// A cancellation for one session's wake delivery lane.
+#[derive(Debug, Deserialize)]
+struct WakeCancelData {
+    session: SessionId,
+    id: String,
 }
 
 /// What a `ResetRequested` event carries (session handoff).
