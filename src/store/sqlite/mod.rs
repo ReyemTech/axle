@@ -1117,6 +1117,15 @@ impl Store for SqliteStore {
         SqliteStore::wake_attempts(self, q, limit).await
     }
 
+    async fn project_wake_attempts(
+        &self,
+        project: ProjectId,
+        triggers: &[crate::domain::WakeTrigger],
+        limit: u32,
+    ) -> StoreResult<Vec<WakeAttempt>> {
+        SqliteStore::project_wake_attempts(self, project, triggers, limit).await
+    }
+
     async fn autonomy_marks(
         &self,
         task: TaskId,

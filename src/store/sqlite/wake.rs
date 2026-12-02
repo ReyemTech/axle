@@ -355,6 +355,40 @@ impl SqliteStore {
         rows.iter().map(attempt_from).collect()
     }
 
+    pub(super) async fn project_wake_attempts(
+        &self,
+        project: ProjectId,
+        triggers: &[crate::domain::WakeTrigger],
+        limit: u32,
+    ) -> StoreResult<Vec<WakeAttempt>> {
+        let list = format!(
+            ",{},",
+            triggers
+                .iter()
+                .map(|t| t.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let rows = sqlx::query(
+            "SELECT w.id, w.kind, w.trigger, w.task_id, w.session_id, w.from_agent_id,
+                    w.runner_id, w.run_id, w.outcome, w.detail, w.pr_url, w.created_at
+               FROM wake_attempts w
+               JOIN tasks t ON t.id = w.task_id
+              WHERE w.kind = ? AND w.outcome = ? AND t.project_id = ?
+                AND instr(?, ',' || w.trigger || ',') > 0
+              ORDER BY w.created_at DESC, w.id DESC
+              LIMIT ?",
+        )
+        .bind(crate::domain::WakeKind::Wake.as_str())
+        .bind(crate::domain::WakeOutcome::Sent.as_str())
+        .bind(project.to_string())
+        .bind(&list)
+        .bind(i64::from(limit))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter().map(attempt_from).collect()
+    }
+
     pub(super) async fn find_request(
         &self,
         from: AgentId,

@@ -1142,6 +1142,15 @@ pub trait Store: Send + Sync {
     /// The rows `count_wake_attempts(q)` counts, newest first (`created_at`, then id), at most
     /// `limit`.
     async fn wake_attempts(&self, q: &AttemptQuery, limit: u32) -> StoreResult<Vec<WakeAttempt>>;
+    /// The `sent` wakes (kind `wake`) with one of `triggers` for tasks of `project`, newest
+    /// first (`created_at`, then id), at most `limit`: the project filter applies before
+    /// the limit, so other projects' traffic never hides these.
+    async fn project_wake_attempts(
+        &self,
+        project: ProjectId,
+        triggers: &[crate::domain::WakeTrigger],
+        limit: u32,
+    ) -> StoreResult<Vec<WakeAttempt>>;
     /// The progress and re-arm marks of `task` for its owner's agent `owner` (a folded agent
     /// reads as its survivor, on either side).
     async fn autonomy_marks(&self, task: TaskId, owner: AgentId) -> StoreResult<AutonomyMarks>;

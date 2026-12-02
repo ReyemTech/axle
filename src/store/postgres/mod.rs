@@ -1097,6 +1097,15 @@ impl Store for PostgresStore {
         PostgresStore::wake_attempts(self, q, limit).await
     }
 
+    async fn project_wake_attempts(
+        &self,
+        project: ProjectId,
+        triggers: &[crate::domain::WakeTrigger],
+        limit: u32,
+    ) -> StoreResult<Vec<WakeAttempt>> {
+        PostgresStore::project_wake_attempts(self, project, triggers, limit).await
+    }
+
     async fn autonomy_marks(
         &self,
         task: TaskId,
