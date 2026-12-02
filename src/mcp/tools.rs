@@ -1646,6 +1646,16 @@ impl AxleMcp {
                     .await?,
             );
         }
+        // Before `relate`: a duplicate link cancels the task, and a closed task's priority
+        // can no longer change.
+        if let Some(priority) = priority {
+            task = Some(
+                self.state
+                    .tasks
+                    .set_priority(Caller::Agent(me), id, priority)
+                    .await?,
+            );
+        }
         if !related.is_empty() || !unrelate.is_empty() {
             task = Some(
                 self.state
@@ -1656,14 +1666,6 @@ impl AxleMcp {
         }
         if let Some(ws) = &workspace {
             task = Some(self.state.tasks.set_workspace(me, id, ws).await?);
-        }
-        if let Some(priority) = priority {
-            task = Some(
-                self.state
-                    .tasks
-                    .set_priority(Caller::Agent(me), id, priority)
-                    .await?,
-            );
         }
         let mut labels = self.labels();
         match paths {

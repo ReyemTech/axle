@@ -3966,3 +3966,26 @@ store_matrix!(
         client.cancel().await.unwrap();
     }
 );
+
+// A duplicate link cancels the task; a priority in the same call is applied first, so the
+// call succeeds instead of failing after the cancellation committed.
+store_matrix!(task_update_priority_with_duplicate, |store: Arc<
+    dyn Store,
+>| async move {
+    let server = start(store).await;
+    let agent = server.agent("mac", "claude-code").await;
+    let a = ok(&agent, "task_create", json!({"title": "A", "body": "b"})).await;
+    let b = ok(&agent, "task_create", json!({"title": "B", "body": "b"})).await;
+    let (a, b) = (a["id"].as_str().unwrap(), b["id"].as_str().unwrap());
+    let (is_error, text) = call(
+        &agent,
+        "task_update",
+        json!({"id": b, "priority": "high", "related": [{"id": a, "kind": "duplicate"}]}),
+    )
+    .await;
+    assert!(!is_error, "{text}");
+    let id: TaskId = b.parse().unwrap();
+    let stored = server.store.get_task(id).await.unwrap().unwrap();
+    assert_eq!(stored.priority, axle::domain::Priority::High);
+    assert_eq!(stored.status, axle::domain::TaskStatus::Cancelled);
+});
