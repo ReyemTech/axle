@@ -246,13 +246,14 @@ Code, whose own app-server owns the thread. Exits with the TUI's exit code. See
 ## `axl opencode`
 
 ```text
-axl opencode [opencode args…]
+axl opencode [opencode args…] [project-directory]
 ```
 
 Starts OpenCode in a new Axle-managed session so Axle can wake that chat. It requires
 OpenCode 2.0.0 or newer; `--session`, `--continue`, `-c`, and `--standalone` are refused
 because the launcher owns session selection and prepares the session on the shared server.
-Other arguments are forwarded. See
+The optional project directory is resolved before session creation, and the launcher starts
+the TUI in that same directory. Other options are forwarded. See
 [OpenCode: start a wakeable chat](harnesses/opencode.md#start-a-wakeable-chat).
 
 ## `axl upgrade`

@@ -88,6 +88,81 @@ pub fn resolve_server(
     Ok((configured.or(user_server), user_selected_server))
 }
 
+/// Resolve OpenCode's optional positional project directory and remove it from the TUI
+/// arguments. The launcher changes its working directory instead, so session creation and
+/// the TUI always open the same project.
+pub fn resolve_directory(
+    args: &[String],
+    current_dir: &Path,
+) -> Result<(PathBuf, Vec<String>), String> {
+    let mut positionals = Vec::new();
+    let mut end_of_options = false;
+    let mut separator = None;
+    let mut skip_value = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if skip_value {
+            skip_value = false;
+            i += 1;
+            continue;
+        }
+        if !end_of_options && arg == "--" {
+            end_of_options = true;
+            separator = Some(i);
+            i += 1;
+            continue;
+        }
+        if !end_of_options && arg.starts_with("--") {
+            let (flag, has_value) = arg
+                .split_once('=')
+                .map_or((arg.as_str(), false), |(flag, _)| (flag, true));
+            if !has_value
+                && matches!(flag, "--server" | "--prompt" | "--log-level" | "--completions")
+            {
+                skip_value = true;
+            }
+        } else if end_of_options || !arg.starts_with('-') {
+            positionals.push(i);
+        }
+        i += 1;
+    }
+
+    if positionals.len() > 1 {
+        return Err("axl opencode accepts one project directory".into());
+    }
+    let Some(directory_index) = positionals.first().copied() else {
+        return Ok((current_dir.to_path_buf(), args.to_vec()));
+    };
+    let requested = Path::new(&args[directory_index]);
+    let requested = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        current_dir.join(requested)
+    };
+    let directory = requested.canonicalize().map_err(|error| {
+        format!(
+            "cannot resolve project directory {}: {error}",
+            requested.display()
+        )
+    })?;
+    if !directory.is_dir() {
+        return Err(format!(
+            "project directory {} is not a directory",
+            directory.display()
+        ));
+    }
+
+    let forwarded = args
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != directory_index && Some(*index) != separator)
+        .map(|(_, arg)| arg.clone())
+        .collect();
+    Ok((directory, forwarded))
+}
+
 /// The OpenCode TUI arguments, with Axle's session selector and selected server first.
 pub fn tui_args(
     id: &str,
@@ -161,6 +236,14 @@ pub async fn run(args: Vec<String>, path_env: Option<OsString>) -> ExitCode {
         );
         return ExitCode::FAILURE;
     };
+    let current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let (directory, tui_options) = match resolve_directory(&args, &current_dir) {
+        Ok(directory) => directory,
+        Err(why) => {
+            eprintln!("axl opencode: {}", redact(&why));
+            return ExitCode::FAILURE;
+        }
+    };
     let id = match new_session_id() {
         Ok(id) => id,
         Err(e) => {
@@ -168,9 +251,8 @@ pub async fn run(args: Vec<String>, path_env: Option<OsString>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let directory = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     let configured_server = std::env::var(OPENCODE_SERVER_ENV).ok();
-    let (server, user_selected_server) = match resolve_server(&args, configured_server) {
+    let (server, user_selected_server) = match resolve_server(&tui_options, configured_server) {
         Ok(server) => server,
         Err(why) => {
             eprintln!("axl opencode: {}", redact(&why));
@@ -192,7 +274,7 @@ pub async fn run(args: Vec<String>, path_env: Option<OsString>) -> ExitCode {
             &id,
             server.as_deref(),
             user_selected_server,
-            &args,
+            &tui_options,
         ))
         .current_dir(directory)
         .status()

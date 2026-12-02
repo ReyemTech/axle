@@ -4,7 +4,9 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use axle::bridge::opencode_api::{ApiError, OpencodeRequest};
-use axle::cli::opencode::{new_session_id, prepare_session, refusal, resolve_server, tui_args};
+use axle::cli::opencode::{
+    new_session_id, prepare_session, refusal, resolve_directory, resolve_server, tui_args,
+};
 
 mod common;
 
@@ -98,6 +100,48 @@ fn selected_server_is_shared_with_the_tui_and_api() {
         ]
     );
     assert!(resolve_server(&args, Some("http://127.0.0.1:4097".into())).is_err());
+}
+
+#[test]
+fn requested_project_directory_is_used_and_removed_from_tui_args() {
+    let root = TempDir::new();
+    let current = root.0.join("current");
+    let requested = root.0.join("requested");
+    std::fs::create_dir_all(&current).unwrap();
+    std::fs::create_dir_all(&requested).unwrap();
+
+    let args = vec![
+        "--prompt".into(),
+        "do not interpret /tmp as a project".into(),
+        "../requested".into(),
+    ];
+    let (directory, forwarded) = resolve_directory(&args, &current).unwrap();
+
+    assert_eq!(directory, requested.canonicalize().unwrap());
+    assert_eq!(forwarded, ["--prompt", "do not interpret /tmp as a project"]);
+}
+
+#[test]
+fn project_directory_after_separator_is_resolved() {
+    let root = TempDir::new();
+    let current = root.0.join("current");
+    let requested = root.0.join("requested");
+    std::fs::create_dir_all(&current).unwrap();
+    std::fs::create_dir_all(&requested).unwrap();
+
+    let (directory, forwarded) =
+        resolve_directory(&["--".into(), requested.to_string_lossy().into_owned()], &current)
+            .unwrap();
+
+    assert_eq!(directory, requested.canonicalize().unwrap());
+    assert!(forwarded.is_empty());
+}
+
+#[test]
+fn project_directory_must_exist_and_be_unambiguous() {
+    let root = TempDir::new();
+    assert!(resolve_directory(&["missing".into()], &root.0).is_err());
+    assert!(resolve_directory(&["one".into(), "two".into()], &root.0).is_err());
 }
 
 #[test]

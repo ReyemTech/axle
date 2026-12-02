@@ -137,15 +137,17 @@ second.
 
 ## Start a wakeable chat
 
-Use `axl opencode` in the repository instead of starting `opencode` directly:
+Use `axl opencode` in the repository instead of starting `opencode` directly. A project
+directory may be passed to target another workspace:
 
 ```sh
-axl opencode [opencode args…]
+axl opencode [opencode args…] [project-directory]
 ```
 
 The launcher requires OpenCode 2.0.0 or newer. It creates an OpenCode session for the
-current directory, seeds an Axle identity notice without starting a model turn, and opens
-the full TUI in that session. Ordinary OpenCode options are forwarded. `--session` and
+requested project directory, or the current directory when omitted, seeds an Axle identity
+notice without starting a model turn, and opens the full TUI in that same directory. Ordinary
+OpenCode options are forwarded. `--session` and
 `--continue` (including `-c`) are refused because the launcher owns the session id;
 `--standalone` is refused because it would start a private server after preparing the session
 on the shared server. If the version is unsupported or cannot be read, it exits without
