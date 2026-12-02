@@ -185,6 +185,11 @@ struct PollState {
     /// once they move (and once after a restart), so a PR waiting for its merge costs
     /// nothing.
     verdicts_seen: HashMap<PrId, String>,
+    /// Per linked PR of a claimed task: its last complete review-state read, with the head
+    /// and review cursors (`verdict_key`) it was read at. A stack with more open PRs than one
+    /// cycle's cap reads only some of them each cycle; the others count with their earlier
+    /// read while nothing moved since, so the stack can be found clean over several cycles.
+    verdict_reads: HashMap<PrId, (String, Verdict)>,
     /// Per PR (`pr_key`): the login that opened it, from the last fresh PR read. Review
     /// replies by it in existing threads do not wake the owner (the agent's own `gh` replies
     /// post as that account). Unknown after a restart until the PR is read again: until
@@ -552,6 +557,8 @@ impl Poller {
         st.serviced.retain(|k, _| wanted.contains(k));
         st.finding_cursor.retain(|p, _| open.contains_key(p));
         st.verdicts_seen
+            .retain(|p, _| in_flight.iter().any(|f| pr_id(f) == Some(*p)));
+        st.verdict_reads
             .retain(|p, _| in_flight.iter().any(|f| pr_id(f) == Some(*p)));
         let (batch, deferred) = plan(items, run.left());
         run.report.deferred += deferred;
@@ -1043,8 +1050,26 @@ impl Poller {
             if let Some((v, complete)) = self.read_verdict(st, run, repos, &repo, n).await {
                 if complete {
                     complete_reads.push((n, verdict_key(pr)));
+                    st.verdict_reads
+                        .insert((task, n), (verdict_key(pr), v.clone()));
                 }
                 *read = Some(v);
+            }
+        }
+        // A claimed task's PRs not read this cycle (the cap) count with their last complete
+        // read, while their head and review cursors have not moved since.
+        if t.status == TaskStatus::Claimed {
+            for (pr, read) in &mut reads {
+                let Some(n) = pr.number else {
+                    continue;
+                };
+                if read.is_none()
+                    && verdict_wanted(&t, pr)
+                    && let Some((key, v)) = st.verdict_reads.get(&(task, n))
+                    && *key == verdict_key(pr)
+                {
+                    *read = Some(v.clone());
+                }
             }
         }
         if reads.iter().all(|(_, v)| v.is_none()) {

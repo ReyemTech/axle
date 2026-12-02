@@ -700,3 +700,29 @@ async fn closing_the_last_open_pr_records_the_earlier_merge() {
     assert_eq!(merged.len(), 1, "{signals:?}");
     assert_eq!(merged[0].sha.as_deref(), Some(prs[0].merge_sha.as_str()));
 }
+
+/// More open PRs than one cycle can read: each cycle reads the review state of only some of
+/// them, and the others count with their last read while nothing moved, so a clean stack
+/// still completes over several cycles, within the cap.
+#[tokio::test]
+async fn stack_verdict_completes_across_capped_cycles() {
+    let f = fx_with(&[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", "3")]).await;
+    let prs = chain(&[97, 98, 99]);
+    let t = f.stacked(&prs).await;
+    f.github(&prs, &|p| vec![clean(&p.sha)]);
+    for _ in 0..30 {
+        f.stub.clear();
+        let report = f.poller.cycle().await;
+        assert!(
+            report.requests <= 3,
+            "{} requests over a cap of 3",
+            report.requests
+        );
+        f.clock.advance(time::Duration::minutes(2));
+        if f.task(&t).await.status == TaskStatus::Delivering {
+            break;
+        }
+    }
+    assert_eq!(f.task(&t).await.status, TaskStatus::Delivering);
+    assert_eq!(f.count(&t, CLEAN).await, 1);
+}
