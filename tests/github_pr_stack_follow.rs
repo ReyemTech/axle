@@ -726,3 +726,49 @@ async fn stack_verdict_completes_across_capped_cycles() {
     assert_eq!(f.task(&t).await.status, TaskStatus::Delivering);
     assert_eq!(f.count(&t, CLEAN).await, 1);
 }
+
+/// Each open PR of a stack reserves its own changed files; the bottom PR merging ends only
+/// its own reservations, and the top PR keeps every one of its files.
+#[tokio::test]
+async fn merging_the_bottom_pr_keeps_the_top_prs_reservations() {
+    let f = fx().await;
+    f.auto_complete(false).await;
+    let mut prs = chain(&[97, 99]);
+    let t = f.stacked(&prs).await;
+    f.github(&prs, &|p| vec![clean(&p.sha)]);
+    for (n, file) in [(97, "src/a.rs"), (99, "src/b.rs")] {
+        f.stub.get(
+            &format!("/repos/acme/web/pulls/{n}/files?per_page=100"),
+            vec![StubResponse::ok(json!([
+                { "filename": file, "status": "modified" },
+                { "filename": "src/shared.rs", "status": "modified" },
+            ]))],
+        );
+    }
+    let live = || async {
+        f.store
+            .live_reservations(Some(f.project.id), f.clock.now())
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.task.id == t.id)
+            .map(|r| (r.pr, r.paths))
+            .collect::<Vec<_>>()
+    };
+    f.cycles(3).await;
+    let both = live().await;
+    assert_eq!(both.len(), 2, "{both:?}");
+    assert!(both.contains(&(Some(97), vec!["src/a.rs".into(), "src/shared.rs".into()])));
+    assert!(both.contains(&(Some(99), vec!["src/b.rs".into(), "src/shared.rs".into()])));
+
+    prs[0].merged = Some(true);
+    f.github(&prs, &|p| vec![clean(&p.sha)]);
+    f.cycles(3).await;
+    assert_eq!(
+        live().await,
+        vec![(
+            Some(99),
+            vec!["src/b.rs".to_string(), "src/shared.rs".to_string()]
+        )]
+    );
+}
