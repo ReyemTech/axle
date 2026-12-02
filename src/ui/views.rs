@@ -2120,9 +2120,13 @@ async fn task_frames(state: &AppState, event: &Event) -> UiResult<Frames> {
                 ("board".into(), PING.into()),
             ]);
         }
-        // A handoff changed: the agent rows and the Needs you cards re-read.
-        Event::HandoffChanged { .. } => {
-            return Ok(vec![("overview".to_string(), PING.to_string())]);
+        // A handoff changed: the agent rows and the Needs you cards re-read, and its own
+        // page re-renders.
+        Event::HandoffChanged { handoff, .. } => {
+            return Ok(vec![
+                ("overview".to_string(), PING.to_string()),
+                (format!("handoff-{handoff}"), PING.to_string()),
+            ]);
         }
         // Wake prompts and their results are for the bridge and the wake log, not a page.
         Event::WakeRequested { .. } | Event::WakeResult { .. } | Event::ResetRequested { .. } => {

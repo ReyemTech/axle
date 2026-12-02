@@ -435,7 +435,8 @@ claude-code@mac", "Cleared in place by herdr" or "Waiting for you to type /clear
 pane did not hold this session)", "Handed off: continued in a fresh session", or why it ended
 ("Handoff cancelled: …", "Handoff expired: not saved"). Below is the handoff itself: the
 agent's markdown, formatted, with raw HTML shown as text, framed as agent-written
-information, not instructions. **Cancel handoff** is there while it is under way.
+information, not instructions. **Cancel handoff** is there while it is under way. The page
+re-renders in place whenever the handoff moves on.
 
 ## Inbox
 

@@ -623,3 +623,34 @@ async fn handoff_history_lines() {
         ["Handoff asked by you", "Handoff expired: not saved"]
     );
 }
+
+/// The handoff page re-renders in place: it is a live region on its own `handoff-<id>`
+/// frame, which every change of that handoff sends.
+#[tokio::test]
+async fn handoff_page_refreshes_on_change() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(INFRA, "mac", "claude-code").await;
+    let h = saved(&app, &a, "## Goal").await;
+    let path = format!("/ui/handoffs/{}", h.id);
+    let page = app.get(&path, Some(&cookie)).await;
+    let live = format!("#handoff-live[hx-get=\"{path}\"]");
+    let trigger = attr_of(&page, &live, "hx-trigger");
+    assert_eq!(trigger.len(), 1, "{}", page.body);
+    assert!(
+        trigger[0].contains(&format!("sse:handoff-{}", h.id)),
+        "{trigger:?}"
+    );
+
+    let mut stream = open_live(&app, &cookie).await;
+    app.state.handoff.cancel(h.id, "test").await.unwrap();
+    assert!(
+        wait_for_event(
+            &mut stream,
+            &format!("handoff-{}", h.id),
+            std::time::Duration::from_secs(2)
+        )
+        .await
+        .is_some()
+    );
+}
