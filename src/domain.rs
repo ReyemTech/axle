@@ -622,6 +622,8 @@ pub struct Task {
     pub request_chain: Vec<ProjectId>,
     /// Collapses repeated identical requests inside the dedupe window.
     pub request_dedupe_key: Option<String>,
+    /// How soon this should be worked on; waiting work is picked by priority, then age.
+    pub priority: Priority,
 }
 
 /// What a blocked task waits on.
@@ -1143,6 +1145,7 @@ pub enum TaskEventKind {
     ChildrenComplete,
     /// The title and/or body was changed (the previous values are in the payload).
     Edited,
+    PriorityChanged,
     /// The owner submitted a plan for approval (the plan is a `plan` message in the thread).
     PlanSubmitted,
     PlanApproved,
@@ -1246,6 +1249,7 @@ text_enum!(TaskEventKind {
     ChildCancelled => "child_cancelled",
     ChildrenComplete => "children_complete",
     Edited => "edited",
+    PriorityChanged => "priority_changed",
     PlanSubmitted => "plan_submitted",
     PlanApproved => "plan_approved",
     PlanChangesRequested => "plan_changes_requested",
@@ -1410,6 +1414,55 @@ impl Importance {
     }
 }
 
+/// How soon a task should be worked on. Separate from message [`Importance`]: importance
+/// says how loudly to deliver a message, priority says what to work on first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Priority {
+    Low,
+    #[default]
+    Normal,
+    High,
+    Urgent,
+}
+
+text_enum!(Priority {
+    Low => "low",
+    Normal => "normal",
+    High => "high",
+    Urgent => "urgent",
+});
+
+impl Priority {
+    /// Every value, lowest first.
+    pub const ALL: [Priority; 4] = [
+        Priority::Low,
+        Priority::Normal,
+        Priority::High,
+        Priority::Urgent,
+    ];
+
+    /// 0 low, 1 normal, 2 high, 3 urgent (the order SQL sorts and filters compare).
+    pub fn rank(&self) -> i64 {
+        match self {
+            Priority::Low => 0,
+            Priority::Normal => 1,
+            Priority::High => 2,
+            Priority::Urgent => 3,
+        }
+    }
+
+    /// "urgent priority", "high priority", "low priority"; `None` for normal.
+    pub fn label(&self) -> Option<&'static str> {
+        match self {
+            Priority::Low => Some("low priority"),
+            Priority::Normal => None,
+            Priority::High => Some("high priority"),
+            Priority::Urgent => Some("urgent priority"),
+        }
+    }
+}
+
 /// Where a message goes (spec §9). The project is part of the address, not an access
 /// barrier: any agent may address any project or agent.
 ///
@@ -1538,6 +1591,7 @@ mod tests {
             origin_task_id: None,
             request_chain: Vec::new(),
             request_dedupe_key: None,
+            priority: Priority::Normal,
         };
         let done = |at| task(TaskStatus::Done, Some(at), None);
         assert_eq!(ack_state(&done(now - n), now - n), Some(AckState::Unseen));
@@ -1845,6 +1899,55 @@ mod handoff_tests {
         assert_eq!(
             "handoff_continue".parse::<WakeTrigger>(),
             Ok(WakeTrigger::HandoffContinue)
+        );
+    }
+
+    #[test]
+    fn priority_round_trips() {
+        for (p, text) in [
+            (Priority::Low, "low"),
+            (Priority::Normal, "normal"),
+            (Priority::High, "high"),
+            (Priority::Urgent, "urgent"),
+        ] {
+            assert_eq!(p.as_str(), text);
+            assert_eq!(text.parse::<Priority>().unwrap(), p);
+        }
+        assert!("P1".parse::<Priority>().is_err());
+        assert_eq!(Priority::default(), Priority::Normal);
+        assert_eq!(
+            Priority::ALL,
+            [
+                Priority::Low,
+                Priority::Normal,
+                Priority::High,
+                Priority::Urgent
+            ]
+        );
+    }
+
+    #[test]
+    fn priority_rank_orders() {
+        assert_eq!(Priority::Low.rank(), 0);
+        assert_eq!(Priority::Normal.rank(), 1);
+        assert_eq!(Priority::High.rank(), 2);
+        assert_eq!(Priority::Urgent.rank(), 3);
+    }
+
+    #[test]
+    fn priority_labels() {
+        assert_eq!(Priority::Normal.label(), None);
+        assert_eq!(Priority::Urgent.label(), Some("urgent priority"));
+        assert_eq!(Priority::High.label(), Some("high priority"));
+        assert_eq!(Priority::Low.label(), Some("low priority"));
+    }
+
+    #[test]
+    fn priority_changed_kind_round_trips() {
+        assert_eq!(TaskEventKind::PriorityChanged.as_str(), "priority_changed");
+        assert_eq!(
+            "priority_changed".parse::<TaskEventKind>(),
+            Ok(TaskEventKind::PriorityChanged)
         );
     }
 }

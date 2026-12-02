@@ -1305,6 +1305,7 @@ impl TaskService {
             origin_task_id: None,
             request_chain: Vec::new(),
             request_dedupe_key: None,
+            priority: crate::domain::Priority::Normal,
         }
     }
 

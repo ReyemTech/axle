@@ -206,6 +206,7 @@ pub(super) fn task_from(row: &SqliteRow) -> StoreResult<Task> {
                 .collect::<StoreResult<_>>()?
         },
         request_dedupe_key: row.try_get("request_dedupe_key")?,
+        priority: crate::domain::Priority::Normal,
     })
 }
 

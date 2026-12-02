@@ -109,6 +109,7 @@ pub(super) fn task_from(row: &PgRow) -> StoreResult<Task> {
             chain.into_iter().map(Into::into).collect()
         },
         request_dedupe_key: row.try_get("request_dedupe_key")?,
+        priority: crate::domain::Priority::Normal,
     })
 }
 
