@@ -1686,19 +1686,22 @@ async fn controlled_wake_server() -> (String, tokio::sync::mpsc::UnboundedSender
         .route(
             "/v1/events",
             get(move || {
-                let rx = incoming.lock().unwrap().take().unwrap();
-                let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-                    rx.recv().await.map(|frame| {
-                        (
-                            Ok::<Bytes, std::convert::Infallible>(Bytes::from(frame)),
-                            rx,
-                        )
-                    })
-                });
-                Response::builder()
-                    .header("content-type", "text/event-stream")
-                    .body(Body::from_stream(stream))
-                    .unwrap()
+                let incoming = incoming.clone();
+                async move {
+                    let rx = incoming.lock().unwrap().take().unwrap();
+                    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                        rx.recv().await.map(|frame| {
+                            (
+                                Ok::<Bytes, std::convert::Infallible>(Bytes::from(frame)),
+                                rx,
+                            )
+                        })
+                    });
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from_stream(stream))
+                        .unwrap()
+                }
             }),
         )
         .route(
