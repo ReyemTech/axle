@@ -40,6 +40,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Test the path map
         run: bash scripts/ci/affected-tests.test.sh
+      - name: Shellcheck the harness checks
+        run: shellcheck tests/harness/*.sh
       - name: Pick what to run
         id: affected
         env:

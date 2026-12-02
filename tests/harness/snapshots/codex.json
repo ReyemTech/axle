@@ -1,0 +1,203 @@
+{
+  "enums": {
+    "HookEventName": {
+      "postToolUse": true,
+      "sessionEnd": true,
+      "sessionStart": true,
+      "stop": true
+    },
+    "TurnStatus": {
+      "inProgress": true
+    }
+  },
+  "methods": {
+    "ClientNotification": {
+      "initialized": true
+    },
+    "ClientRequest": {
+      "account/rateLimits/read": true,
+      "initialize": true,
+      "thread/resume": true,
+      "turn/start": true,
+      "turn/steer": true
+    },
+    "ServerNotification": {
+      "account/rateLimits/updated": true,
+      "turn/completed": true,
+      "turn/started": true
+    }
+  },
+  "paths": {
+    "AccountRateLimitsUpdatedNotification.rateLimits": {
+      "present": true,
+      "required": true,
+      "type": "RateLimitSnapshot"
+    },
+    "GetAccountRateLimitsResponse.accountId": {
+      "present": true,
+      "required": false,
+      "type": "null|string"
+    },
+    "GetAccountRateLimitsResponse.rateLimits": {
+      "present": true,
+      "required": true,
+      "type": "RateLimitSnapshot"
+    },
+    "InitializeParams.capabilities.experimentalApi": {
+      "present": true,
+      "required": false,
+      "type": "boolean"
+    },
+    "InitializeParams.clientInfo.name": {
+      "present": true,
+      "required": true,
+      "type": "string"
+    },
+    "InitializeParams.clientInfo.title": {
+      "present": true,
+      "required": false,
+      "type": "null|string"
+    },
+    "InitializeParams.clientInfo.version": {
+      "present": true,
+      "required": true,
+      "type": "string"
+    },
+    "RateLimitSnapshot.planType": {
+      "present": true,
+      "required": false,
+      "type": "PlanType|null"
+    },
+    "RateLimitSnapshot.primary": {
+      "present": true,
+      "required": false,
+      "type": "RateLimitWindow|null"
+    },
+    "RateLimitSnapshot.secondary": {
+      "present": true,
+      "required": false,
+      "type": "RateLimitWindow|null"
+    },
+    "RateLimitWindow.resetsAt": {
+      "present": true,
+      "required": false,
+      "type": "integer|null"
+    },
+    "RateLimitWindow.usedPercent": {
+      "present": true,
+      "required": true,
+      "type": "integer"
+    },
+    "RateLimitWindow.windowDurationMins": {
+      "present": true,
+      "required": false,
+      "type": "integer|null"
+    },
+    "ThreadResumeParams.excludeTurns": {
+      "present": true,
+      "required": false,
+      "type": "boolean"
+    },
+    "ThreadResumeParams.initialTurnsPage.itemsView": {
+      "present": true,
+      "required": false,
+      "type": "TurnItemsView|null"
+    },
+    "ThreadResumeParams.initialTurnsPage.limit": {
+      "present": true,
+      "required": false,
+      "type": "integer|null"
+    },
+    "ThreadResumeParams.initialTurnsPage.sortDirection": {
+      "present": true,
+      "required": false,
+      "type": "SortDirection|null"
+    },
+    "ThreadResumeParams.threadId": {
+      "present": true,
+      "required": true,
+      "type": "string"
+    },
+    "ThreadResumeResponse.initialTurnsPage.data": {
+      "present": true,
+      "required": true,
+      "type": "array"
+    },
+    "ThreadResumeResponse.thread.turns": {
+      "present": true,
+      "required": true,
+      "type": "array"
+    },
+    "Turn.id": {
+      "present": true,
+      "required": true,
+      "type": "string"
+    },
+    "Turn.status": {
+      "present": true,
+      "required": true,
+      "type": "TurnStatus"
+    },
+    "TurnCompletedNotification.threadId": {
+      "present": true,
+      "required": true,
+      "type": "string"
+    },
+    "TurnCompletedNotification.turn.id": {
+      "present": true,
+      "required": true,
+      "type": "string"
+    },
+    "TurnStartParams.clientUserMessageId": {
+      "present": true,
+      "required": false,
+      "type": "null|string"
+    },
+    "TurnStartParams.input": {
+      "present": true,
+      "required": true,
+      "type": "array"
+    },
+    "TurnStartParams.threadId": {
+      "present": true,
+      "required": true,
+      "type": "string"
+    },
+    "TurnStartedNotification.threadId": {
+      "present": true,
+      "required": true,
+      "type": "string"
+    },
+    "TurnStartedNotification.turn.id": {
+      "present": true,
+      "required": true,
+      "type": "string"
+    },
+    "TurnSteerParams.clientUserMessageId": {
+      "present": true,
+      "required": false,
+      "type": "null|string"
+    },
+    "TurnSteerParams.expectedTurnId": {
+      "present": true,
+      "required": true,
+      "type": "string"
+    },
+    "TurnSteerParams.input": {
+      "present": true,
+      "required": true,
+      "type": "array"
+    },
+    "TurnSteerParams.threadId": {
+      "present": true,
+      "required": true,
+      "type": "string"
+    },
+    "UserInput.{type=text}.text": {
+      "present": true,
+      "required": true,
+      "type": "string"
+    }
+  },
+  "source_version": "0.173.0"
+}

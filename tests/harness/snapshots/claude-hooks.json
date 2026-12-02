@@ -1,0 +1,238 @@
+{
+  "consts": {
+    "HOOK_EVENTS": {
+      "Notification": true,
+      "PostToolUse": true,
+      "PreCompact": true,
+      "PreToolUse": true,
+      "SessionEnd": true,
+      "SessionStart": true,
+      "Stop": true,
+      "SubagentStart": true,
+      "SubagentStop": true,
+      "UserPromptSubmit": true
+    }
+  },
+  "source_version": "2.1.334 (agent-sdk 0.3.334)",
+  "types": {
+    "AgentInput": {
+      "description": {
+        "optional": false,
+        "present": true,
+        "type": "string"
+      },
+      "isolation": {
+        "optional": true,
+        "present": true
+      },
+      "model": {
+        "optional": true,
+        "present": true
+      },
+      "prompt": {
+        "optional": false,
+        "present": true,
+        "type": "string"
+      },
+      "subagent_type": {
+        "optional": true,
+        "present": true,
+        "type": "string"
+      }
+    },
+    "AgentOutput": {
+      "agentId": {
+        "optional": true,
+        "present": true,
+        "type": "string"
+      },
+      "outputFile": {
+        "optional": true,
+        "present": true,
+        "type": "string"
+      },
+      "status": {
+        "optional": false,
+        "present": true,
+        "type": "'async_launched' / 'completed' / 'remote_launched'"
+      },
+      "worktreePath": {
+        "optional": true,
+        "present": true,
+        "type": "string"
+      }
+    },
+    "BaseHookInput": {
+      "agent_id": {
+        "optional": true,
+        "present": true,
+        "type": "string"
+      },
+      "agent_type": {
+        "optional": true,
+        "present": true,
+        "type": "string"
+      },
+      "cwd": {
+        "optional": false,
+        "present": true,
+        "type": "string"
+      },
+      "session_id": {
+        "optional": false,
+        "present": true,
+        "type": "string"
+      },
+      "transcript_path": {
+        "optional": false,
+        "present": true,
+        "type": "string"
+      }
+    },
+    "NotificationHookInput": {
+      "hook_event_name": {
+        "optional": false,
+        "present": true,
+        "type": "'Notification'"
+      },
+      "notification_type": {
+        "optional": false,
+        "present": true,
+        "type": "string"
+      }
+    },
+    "PostToolUseHookInput": {
+      "hook_event_name": {
+        "optional": false,
+        "present": true,
+        "type": "'PostToolUse'"
+      },
+      "tool_input": {
+        "optional": false,
+        "present": true,
+        "type": "unknown"
+      },
+      "tool_name": {
+        "optional": false,
+        "present": true,
+        "type": "string"
+      },
+      "tool_response": {
+        "optional": false,
+        "present": true,
+        "type": "unknown"
+      },
+      "tool_use_id": {
+        "optional": false,
+        "present": true,
+        "type": "string"
+      }
+    },
+    "PreCompactHookInput": {
+      "hook_event_name": {
+        "optional": false,
+        "present": true,
+        "type": "'PreCompact'"
+      }
+    },
+    "PreToolUseHookInput": {
+      "hook_event_name": {
+        "optional": false,
+        "present": true,
+        "type": "'PreToolUse'"
+      },
+      "tool_input": {
+        "optional": false,
+        "present": true,
+        "type": "unknown"
+      },
+      "tool_name": {
+        "optional": false,
+        "present": true,
+        "type": "string"
+      },
+      "tool_use_id": {
+        "optional": false,
+        "present": true,
+        "type": "string"
+      }
+    },
+    "SessionEndHookInput": {
+      "hook_event_name": {
+        "optional": false,
+        "present": true,
+        "type": "'SessionEnd'"
+      }
+    },
+    "SessionStartHookInput": {
+      "hook_event_name": {
+        "optional": false,
+        "present": true,
+        "type": "'SessionStart'"
+      },
+      "source": {
+        "optional": false,
+        "present": true,
+        "type": "'clear' | 'compact' | 'fork' | 'resume' | 'startup'"
+      }
+    },
+    "StopHookInput": {
+      "hook_event_name": {
+        "optional": false,
+        "present": true,
+        "type": "'Stop'"
+      },
+      "stop_hook_active": {
+        "optional": false,
+        "present": true,
+        "type": "boolean"
+      }
+    },
+    "SubagentStartHookInput": {
+      "agent_id": {
+        "optional": false,
+        "present": true,
+        "type": "string"
+      },
+      "agent_type": {
+        "optional": false,
+        "present": true,
+        "type": "string"
+      },
+      "hook_event_name": {
+        "optional": false,
+        "present": true,
+        "type": "'SubagentStart'"
+      }
+    },
+    "SubagentStopHookInput": {
+      "agent_id": {
+        "optional": false,
+        "present": true,
+        "type": "string"
+      },
+      "agent_type": {
+        "optional": false,
+        "present": true,
+        "type": "string"
+      },
+      "hook_event_name": {
+        "optional": false,
+        "present": true,
+        "type": "'SubagentStop'"
+      },
+      "stop_hook_active": {
+        "optional": false,
+        "present": true,
+        "type": "boolean"
+      }
+    },
+    "UserPromptSubmitHookInput": {
+      "hook_event_name": {
+        "optional": false,
+        "present": true,
+        "type": "'UserPromptSubmit'"
+      }
+    }
+  }
+}
