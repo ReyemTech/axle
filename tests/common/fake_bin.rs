@@ -26,8 +26,7 @@ static SCRIPTS: LazyLock<Mutex<Scripts>> = LazyLock::new(|| {
     let target_tmpdir = std::env::var_os("CARGO_TARGET_TMPDIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    let dir = target_tmpdir
-        .join(format!("axl-fake-bin-{}", std::process::id()));
+    let dir = target_tmpdir.join(format!("axl-fake-bin-{}", std::process::id()));
     // A leftover from an earlier process with the same pid.
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();

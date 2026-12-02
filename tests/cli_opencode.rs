@@ -18,11 +18,7 @@ impl TempDir {
     }
 
     fn fake_opencode(&self, script: &str) -> PathBuf {
-        common::fake_bin::fake_bin(
-            &self.0,
-            "opencode",
-            &format!("#!/bin/sh\n{script}\n"),
-        )
+        common::fake_bin::fake_bin(&self.0, "opencode", &format!("#!/bin/sh\n{script}\n"))
     }
 }
 
