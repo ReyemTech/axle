@@ -213,8 +213,10 @@ CODEX_BIN=$(command -v codex) bash tests/harness/codex.sh      # your installed 
 CLAUDE_BIN=$(command -v claude) bash tests/harness/claude-code.sh
 ```
 
-Pull requests shellcheck `tests/harness/*.sh` (in `ci.yml`'s `changes` job) but do not run
-the checks: they depend on whatever was released that day.
+Every pull request shellchecks `tests/harness/*.sh` (in `ci.yml`'s `changes` job). Only a
+pull request that changes `tests/harness/` or the workflow runs the checks (never the
+report), and there a finding fails the run: a snapshot update must match today's releases.
+Other pull requests do not, since the result depends on what was released that day.
 
 ## Where things are
 

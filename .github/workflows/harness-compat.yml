@@ -5,7 +5,14 @@ name: harness-compat
 # compatibility"). A change opens one GitHub issue per harness; the run itself fails only
 # when a check could not run (an install failed), so the Actions tab is not red every night
 # for a change that already has an issue.
+#
+# A pull request that changes the checks themselves runs them too (never the report), and
+# there a finding fails the leg: a snapshot update must match today's releases.
 on:
+  pull_request:
+    paths:
+      - tests/harness/**
+      - .github/workflows/harness-compat.yml
   schedule:
     - cron: "17 6 * * *"
   workflow_dispatch:
@@ -20,7 +27,7 @@ permissions:
 
 concurrency:
   group: harness-compat-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -63,10 +70,11 @@ jobs:
           path: ${{ runner.temp }}/axl
       - name: Check ${{ matrix.harness }}
         env:
+          EVENT: ${{ github.event_name }}
           AXL_BIN: ${{ runner.temp }}/axl/axl
           HARNESS_OUT: ${{ github.workspace }}/out/harness
-        # 0 pass, 1 an interface changed (reported as an issue, not as a red run), 2 the
-        # checks could not run (the leg fails).
+        # 0 pass, 1 an interface changed (reported as an issue, not as a red run, except on
+        # a pull request), 2 the checks could not run (the leg fails).
         run: |
           chmod +x "$AXL_BIN"
           rc=0
@@ -80,6 +88,7 @@ jobs:
             cat "out/harness/${{ matrix.harness }}/checks.txt" 2>/dev/null
             echo '```'
           } >>"$GITHUB_STEP_SUMMARY"
+          if [[ $EVENT == pull_request ]]; then exit "$rc"; fi
           exit $((rc == 1 ? 0 : rc))
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
@@ -91,7 +100,7 @@ jobs:
 
   report:
     needs: check
-    if: ${{ !cancelled() && (github.event_name == 'schedule' || inputs.report) }}
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.report)) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
