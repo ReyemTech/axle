@@ -981,18 +981,20 @@ pub trait Store: Send + Sync {
     /// records nothing. `None` when the session does not hold the task.
     async fn declare_paths(&self, d: &PathsDeclaration<'_>) -> StoreResult<Option<PathsDeclared>>;
     /// The live reservations at `now`, in `project` (the task's home project) or every project:
-    /// one entry per task and source, ordered by task id. A declared reservation is live while
-    /// the task is `planning`, `claimed`, `blocked` or `review`, its lease has not expired, and
-    /// it is held by the agent that declared the paths; a `pr` one while the task's linked PR
-    /// is open and the task is neither done nor cancelled (its `pr` is the PR's number).
+    /// one entry per task, source and (for `pr`) PR, ordered by task id. A declared reservation
+    /// is live while the task is `planning`, `claimed`, `blocked` or `review`, its lease has not
+    /// expired, and it is held by the agent that declared the paths; a `pr` one while its own
+    /// PR is linked to the task and open and the task is neither done nor cancelled (its `pr`
+    /// is that PR's number).
     async fn live_reservations(
         &self,
         project: Option<ProjectId>,
         now: OffsetDateTime,
     ) -> StoreResult<Vec<LiveReservation>>;
-    /// Replaces `w.task`'s `pr` reservations with `w.paths`, in one transaction, if its linked
-    /// PR is `w.number`, open and at `w.head_sha`; `w.head_sha` `None` clears them whatever the
-    /// PR's state. When the head (compared with the task's last `pr_paths` event) or the set
+    /// Replaces the `pr` reservations of `w.task`'s PR `w.repo`#`w.number` with `w.paths`, in
+    /// one transaction, if that PR is linked to the task, open and at `w.head_sha`; `w.head_sha`
+    /// `None` clears them whatever the PR's state. The task's other PRs keep theirs. When the
+    /// head (compared with that PR's last `pr_paths` event) or the set
     /// changed, the rows are replaced, a `pr_paths` event is appended (payload:
     /// `pr_paths_payload`, note: `pr_paths_note`) and `w.notes` are inserted; otherwise nothing
     /// is written. `None` when the guard refuses.

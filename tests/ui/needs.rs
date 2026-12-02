@@ -249,7 +249,16 @@ async fn pr_files(app: &App, task: &Task, n: i64, sha: &str, files: &[&str]) {
         )
         .await
         .unwrap();
-    let pr = app.state.store.task_pr(task.id).await.unwrap().unwrap();
+    // That PR of the task's stack, not only its current one.
+    let pr = app
+        .state
+        .store
+        .task_prs(&[task.id])
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.number == Some(n))
+        .unwrap();
     let files: Vec<String> = files.iter().map(|f| f.to_string()).collect();
     assert!(
         app.state
@@ -638,4 +647,44 @@ async fn each_stacked_pr_tracks_its_own_conflict_episode() {
         conflict_previews(&app, &cookie).await,
         ["PR #13 has conflicted with main for 6h"]
     );
+}
+
+/// Another task's stack: its PR 12 changes `a.rs` and its PR 13 `b.rs`; this task's PR 20
+/// changes both. Each pair of PRs is its own card, named by its own numbers.
+#[tokio::test]
+async fn each_pr_of_a_stack_is_its_own_overlap_pair() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let b = app.agent(WEB_APP, "linux", "codex").await;
+    let stack = claimed_with(&app, &a, "Stack", 12).await;
+    app.state
+        .delivery
+        .link_pr(
+            Caller::Agent(&a),
+            stack.id,
+            "https://github.com/acme/web-app/pull/13",
+        )
+        .await
+        .unwrap();
+    pr_files(&app, &stack, 12, "aa1", &["src/a.rs"]).await;
+    pr_files(&app, &stack, 13, "bb1", &["src/b.rs"]).await;
+    let other = claimed_with(&app, &b, "Other", 20).await;
+    pr_files(&app, &other, 20, "cc1", &["src/a.rs", "src/b.rs"]).await;
+    app.clock.advance(time::Duration::hours(7));
+    let mut cards: Vec<String> = overlap_cards(&app, &cookie)
+        .await
+        .into_iter()
+        .map(|(title, preview)| format!("{title} | {preview}"))
+        .collect();
+    cards.sort();
+    assert_eq!(cards.len(), 2, "{cards:?}");
+    let pair = |n: i64| {
+        cards
+            .iter()
+            .find(|c| c.contains(&format!("PR #{n} ")) && c.contains("PR #20"))
+            .unwrap_or_else(|| panic!("no pair of #{n} and #20: {cards:?}"))
+    };
+    assert!(pair(12).contains("src/a.rs") && !pair(12).contains("src/b.rs"));
+    assert!(pair(13).contains("src/b.rs") && !pair(13).contains("src/a.rs"));
 }

@@ -22,7 +22,6 @@ use crate::mcp::defuse;
 use crate::store::{
     CiWrite, LinkOutcome, LinkPrRequest, LiveReservation, NewTaskPr, Overlap, PrPathsWrite,
     PrSnapshot, ReservationSource, ReviewWrite, StageMove, cap_chars, overlaps_with, pr_file_globs,
-    source_paths,
 };
 
 /// At most this many failing check names are kept.
@@ -236,7 +235,8 @@ impl DeliveryService {
         };
         if previous.state == PrState::Open && s.state != PrState::Open {
             // Merged or closed: its files are no longer reserved.
-            self.clear_pr_files(&task, s.number, &open_prs).await?;
+            self.clear_pr_files(&task, &s.repo, s.number, &open_prs)
+                .await?;
         }
         let into_default =
             s.state == PrState::Merged && s.default_branch.as_deref() == Some(s.base_ref.as_str());
@@ -249,7 +249,16 @@ impl DeliveryService {
             .max()
             .max(task.delivery_stage);
         let open = !matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled);
-        if into_default && open {
+        // A stack is merged with its last open PR: a bottom PR merged first (from the task
+        // page) records its own state but neither moves nor completes the task.
+        let stack_open = into_default
+            && self
+                .store
+                .task_prs(&[task.id])
+                .await?
+                .iter()
+                .any(|p| p.state == PrState::Open);
+        if into_default && open && !stack_open {
             let mut current = None;
             if from.is_none_or(|f| f < DeliveryStage::Merged) {
                 current = self.github_merge(&task, from, &s, pr).await?;
@@ -434,13 +443,15 @@ impl DeliveryService {
             .filter(|r| r.source == ReservationSource::Pr)
             .cloned()
             .collect();
-        let (old_paths, _) = source_paths(task.id, ReservationSource::Pr, &live);
-        let before = overlaps_with(task.id, task.project_id, &old_paths, &prs);
-        let after = overlaps_with(task.id, task.project_id, &paths, &prs);
+        // Per PR on both sides: this PR's own files, and each other task's PR by its number.
+        let old_paths = own_pr_paths(task.id, number, &prs);
+        let before = pr_overlaps(task, &old_paths, &prs);
+        let after = pr_overlaps(task, &paths, &prs);
         let Some(recorded) = self
             .store
             .record_pr_paths(&PrPathsWrite {
                 task: task.id,
+                repo: pr.repo.clone(),
                 number,
                 head_sha: Some(head_sha.to_string()),
                 paths,
@@ -481,21 +492,23 @@ impl DeliveryService {
             .collect())
     }
 
-    /// Ends the `pr` reservations of `task` (its PR `number` was merged or closed), and the
-    /// overlaps they had: `prs` are the live `pr` reservations read before the PR's new state
-    /// was stored, which ended its own.
+    /// Ends the `pr` reservations of `task`'s PR `repo`#`number` (merged or closed), and the
+    /// overlaps they had; its other PRs keep theirs. `prs` are the live `pr` reservations
+    /// read before the PR's new state was stored, which ended its own.
     async fn clear_pr_files(
         &self,
         task: &Task,
+        repo: &str,
         number: i64,
         prs: &[LiveReservation],
     ) -> Result<(), DeliveryError> {
-        let (old_paths, _) = source_paths(task.id, ReservationSource::Pr, prs);
-        let before = overlaps_with(task.id, task.project_id, &old_paths, prs);
+        let old_paths = own_pr_paths(task.id, number, prs);
+        let before = pr_overlaps(task, &old_paths, prs);
         let cleared = self
             .store
             .record_pr_paths(&PrPathsWrite {
                 task: task.id,
+                repo: repo.to_string(),
                 number,
                 head_sha: None,
                 paths: Vec::new(),
@@ -527,15 +540,12 @@ impl DeliveryService {
         before: &[Overlap],
         after: &[Overlap],
     ) -> Result<(), DeliveryError> {
-        let has = |list: &[Overlap], id: TaskId| list.iter().any(|o| o.task.id == id);
-        let started = after
-            .iter()
-            .filter(|o| !has(before, o.task.id))
-            .map(|o| (o, true));
-        let stopped = before
-            .iter()
-            .filter(|o| !has(after, o.task.id))
-            .map(|o| (o, false));
+        // One pair per other task's PR: a task with a stack of PRs overlaps once per PR.
+        let has = |list: &[Overlap], x: &Overlap| {
+            list.iter().any(|o| o.task.id == x.task.id && o.pr == x.pr)
+        };
+        let started = after.iter().filter(|o| !has(before, o)).map(|o| (o, true));
+        let stopped = before.iter().filter(|o| !has(after, o)).map(|o| (o, false));
         let now = self.clock.now();
         for (o, overlapping) in started.chain(stopped).collect::<Vec<_>>() {
             let theirs =
@@ -914,6 +924,22 @@ impl DeliveryService {
         }
         Ok(changed)
     }
+}
+
+/// The paths `task`'s PR `number` reserves in `prs` (live `pr` reservations, one per PR).
+fn own_pr_paths(task: TaskId, number: i64, prs: &[LiveReservation]) -> Vec<String> {
+    prs.iter()
+        .filter(|r| r.task.id == task && r.pr == Some(number))
+        .flat_map(|r| r.paths.iter().cloned())
+        .collect()
+}
+
+/// The other tasks' open PRs whose files overlap `paths`: one entry per PR, named by its own
+/// number (`overlaps_with` alone gives one per task).
+fn pr_overlaps(task: &Task, paths: &[String], prs: &[LiveReservation]) -> Vec<Overlap> {
+    prs.iter()
+        .flat_map(|r| overlaps_with(task.id, task.project_id, paths, std::slice::from_ref(r)))
+        .collect()
 }
 
 #[cfg(test)]

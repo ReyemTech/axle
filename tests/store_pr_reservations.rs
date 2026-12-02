@@ -103,6 +103,11 @@ impl Px {
     }
 
     async fn read_at(&self, n: i64, sha: &str, state: PrState) {
+        self.read_branch(n, sha, state, "feat/x", "main").await;
+    }
+
+    /// PR `n` read at `sha` in `state`, from branch `head` onto `base`.
+    async fn read_branch(&self, n: i64, sha: &str, state: PrState, head: &str, base: &str) {
         self.store
             .update_pr_snapshot(
                 &PrSnapshot {
@@ -110,9 +115,9 @@ impl Px {
                     number: n,
                     state,
                     title: format!("Change {n}"),
-                    head_ref: "feat/x".into(),
+                    head_ref: head.into(),
                     head_sha: sha.into(),
-                    base_ref: "main".into(),
+                    base_ref: base.into(),
                     default_branch: Some("main".into()),
                     merged_at: None,
                     merge_commit_sha: None,
@@ -135,6 +140,7 @@ impl Px {
         self.store
             .record_pr_paths(&PrPathsWrite {
                 task: task.id,
+                repo: "acme/web".into(),
                 number: n,
                 head_sha: sha.map(str::to_string),
                 paths: paths.iter().map(|s| s.to_string()).collect(),
@@ -216,7 +222,7 @@ store_matrix!(pr_paths_are_recorded_once_per_head, |store: Arc<
     assert_eq!(
         events[0].payload,
         Some(
-            json!({"number": 12, "head_sha": "aa1", "count": 2, "truncated": false,
+            json!({"repo": "acme/web", "number": 12, "head_sha": "aa1", "count": 2, "truncated": false,
                         "skipped": 0})
         )
     );
@@ -392,49 +398,265 @@ store_matrix!(
     }
 );
 
+store_matrix!(an_unlink_ends_only_that_prs_reservations, |store: Arc<
+    dyn Store,
+>| async move {
+    let px = Px::new(store).await;
+    let t = px.linked(12, "aa1").await;
+    px.record(&t, 12, Some("aa1"), &["a.rs"], vec![])
+        .await
+        .unwrap();
+    assert_eq!(px.live().await.len(), 1);
+
+    // PR 13 joins the stack: PR 12, still open, keeps its files, named as its own.
+    px.delivery
+        .link_pr(Caller::Human, t.id, "https://github.com/acme/web/pull/13")
+        .await
+        .unwrap();
+    px.read_at(13, "bb1", PrState::Open).await;
+    assert_eq!(
+        px.live().await,
+        vec![(
+            "task 12".to_string(),
+            ReservationSource::Pr,
+            strings(&["a.rs"]),
+            Some(12)
+        )]
+    );
+    // PR 13's own files are recorded as new, beside PR 12's.
+    let out = px
+        .record(&t, 13, Some("bb1"), &["b.rs"], vec![])
+        .await
+        .unwrap();
+    assert!(out.changed);
+    let live = px.live().await;
+    assert_eq!(live.len(), 2, "{live:?}");
+    assert_eq!(
+        (live[0].2.clone(), live[0].3),
+        (strings(&["a.rs"]), Some(12))
+    );
+    assert_eq!(
+        (live[1].2.clone(), live[1].3),
+        (strings(&["b.rs"]), Some(13))
+    );
+
+    // PR 12 unlinked: only its files go.
+    px.delivery
+        .unlink_pr(
+            t.id,
+            Some("https://github.com/acme/web/pull/12"),
+            axle::domain::Actor::Human,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        px.live().await,
+        vec![(
+            "task 12".to_string(),
+            ReservationSource::Pr,
+            strings(&["b.rs"]),
+            Some(13)
+        )]
+    );
+
+    // Unlinked, then PR 14 linked: nothing of PR 13 survives either.
+    px.delivery
+        .unlink_pr(t.id, None, axle::domain::Actor::Human, None)
+        .await
+        .unwrap();
+    px.delivery
+        .link_pr(Caller::Human, t.id, "https://github.com/acme/web/pull/14")
+        .await
+        .unwrap();
+    px.read_at(14, "cc1", PrState::Open).await;
+    assert!(px.live().await.is_empty(), "{:?}", px.live().await);
+});
+
+store_matrix!(each_pr_of_a_stack_reserves_its_own_files, |store: Arc<
+    dyn Store,
+>| async move {
+    let px = Px::new(store).await;
+    // The top PR #3 (on `feat/a`) is linked before its parent #1 (on `main`): the stack is
+    // #1 then #3 whatever the link order.
+    let t = px.linked(3, "c3").await;
+    px.read_branch(3, "c3", PrState::Open, "feat/b", "feat/a")
+        .await;
+    px.delivery
+        .link_pr(Caller::Human, t.id, "https://github.com/acme/web/pull/1")
+        .await
+        .unwrap();
+    px.read_branch(1, "c1", PrState::Open, "feat/a", "main")
+        .await;
+    let current = px.store.task_pr(t.id).await.unwrap().unwrap();
+    assert_eq!(
+        current.number,
+        Some(3),
+        "the current PR is the top of the stack"
+    );
+
+    // #3's files are named as #3's, not as the first-linked or bottom PR's.
+    px.record(&t, 3, Some("c3"), &["src/b.rs", "src/shared.rs"], vec![])
+        .await
+        .expect("the current PR's write is taken");
+    assert_eq!(
+        px.live().await,
+        vec![(
+            "task 3".to_string(),
+            ReservationSource::Pr,
+            vec!["src/b.rs".to_string(), "src/shared.rs".to_string()],
+            Some(3),
+        )]
+    );
+
+    // The parent #1 reserves its own files too, the same glob included.
+    px.record(&t, 1, Some("c1"), &["src/a.rs", "src/shared.rs"], vec![])
+        .await
+        .expect("an open PR of the stack reserves its files");
+    assert_eq!(px.pr_events(&t).await.len(), 2, "one event per PR");
+    // A write at a head the store has not read is refused.
+    assert!(
+        px.record(&t, 1, Some("old"), &["x"], vec![])
+            .await
+            .is_none()
+    );
+    let live = px.live().await;
+    assert_eq!(live.len(), 2, "{live:?}");
+    assert_eq!(
+        (live[0].2.clone(), live[0].3),
+        (
+            vec!["src/a.rs".to_string(), "src/shared.rs".to_string()],
+            Some(1)
+        )
+    );
+    assert_eq!(live[1].3, Some(3));
+
+    // #1 merges: only its own reservations end; #3 keeps every one of its files.
+    px.read_branch(1, "c1", PrState::Merged, "feat/a", "main")
+        .await;
+    let cleared = px.record(&t, 1, None, &[], vec![]).await.unwrap();
+    assert!(cleared.changed);
+    assert_eq!(
+        px.live().await,
+        vec![(
+            "task 3".to_string(),
+            ReservationSource::Pr,
+            vec!["src/b.rs".to_string(), "src/shared.rs".to_string()],
+            Some(3),
+        )]
+    );
+    // Recording #3 again at the same head changes nothing: its own last event counts.
+    let again = px
+        .record(&t, 3, Some("c3"), &["src/b.rs", "src/shared.rs"], vec![])
+        .await
+        .unwrap();
+    assert!(!again.changed);
+
+    // Unlinking #3 ends its reservations.
+    px.delivery
+        .unlink_pr(
+            t.id,
+            Some("https://github.com/acme/web/pull/3"),
+            Actor::Human,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(px.live().await.is_empty());
+});
+
 store_matrix!(
-    an_unlink_or_relink_ends_the_old_prs_reservations,
+    an_overlap_with_two_prs_of_a_stack_notes_each_pr,
     |store: Arc<dyn Store>| async move {
         let px = Px::new(store).await;
-        let t = px.linked(12, "aa1").await;
-        px.record(&t, 12, Some("aa1"), &["a.rs"], vec![])
-            .await
-            .unwrap();
-        assert_eq!(px.live().await.len(), 1);
-
-        // Relinked to PR 13: PR 12's files are gone, not shown as PR 13's.
+        // Another task's stack: PR 12 changes `a.rs`, PR 13 changes `b.rs`.
+        let other = px.linked(12, "c12").await;
         px.delivery
-            .link_pr(Caller::Human, t.id, "https://github.com/acme/web/pull/13")
+            .link_pr(
+                Caller::Human,
+                other.id,
+                "https://github.com/acme/web/pull/13",
+            )
             .await
             .unwrap();
-        px.read_at(13, "bb1", PrState::Open).await;
-        assert!(px.live().await.is_empty(), "{:?}", px.live().await);
-        // PR 13's own files are recorded as new.
-        let out = px
-            .record(&t, 13, Some("bb1"), &["b.rs"], vec![])
+        px.read_branch(13, "c13", PrState::Open, "feat/y", "feat/x")
+            .await;
+        px.record(&other, 12, Some("c12"), &["a.rs"], vec![])
             .await
             .unwrap();
-        assert!(out.changed);
+        px.record(&other, 13, Some("c13"), &["b.rs"], vec![])
+            .await
+            .unwrap();
+
+        // This task's PR 20 changes both files: one `pr_overlap` event per other PR, each
+        // naming that PR by its own number (no message to the human).
+        let mine = px.linked(20, "c20").await;
+        let pr = px.store.task_pr(mine.id).await.unwrap().unwrap();
+        let files = ["a.rs".to_string(), "b.rs".to_string()];
+        assert!(
+            px.delivery
+                .apply_pr_files(&mine, &pr, "c20", &files, false)
+                .await
+                .unwrap()
+        );
+        let mut pairs: Vec<(i64, i64, String, serde_json::Value)> = px
+            .store
+            .task_events(mine.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == TaskEventKind::PrOverlap)
+            .map(|e| {
+                let p = e.payload.unwrap();
+                (
+                    p["number"].as_i64().unwrap(),
+                    p["other_number"].as_i64().unwrap(),
+                    p["other_task"].as_str().unwrap().to_string(),
+                    p["files"].clone(),
+                )
+            })
+            .collect();
+        pairs.sort_by_key(|p| p.1);
+        let other_id = other.id.to_string();
         assert_eq!(
-            px.live().await,
-            vec![(
-                "task 12".to_string(),
-                ReservationSource::Pr,
-                strings(&["b.rs"]),
-                Some(13)
-            )]
+            pairs,
+            vec![
+                (20, 12, other_id.clone(), json!(["a.rs"])),
+                (20, 13, other_id.clone(), json!(["b.rs"])),
+            ]
+        );
+        assert!(
+            !px.store
+                .task_thread(mine.id)
+                .await
+                .unwrap()
+                .iter()
+                .any(|m| m
+                    .subject
+                    .as_deref()
+                    .is_some_and(|s| s.contains("same files"))),
+            "no message"
         );
 
-        // Unlinked, then PR 14 linked: nothing of PR 13 survives either.
-        px.delivery
-            .unlink_pr(t.id, None, axle::domain::Actor::Human, None)
+        // PR 20 stops changing `b.rs`: only the pair with PR 13 stops.
+        assert!(
+            px.delivery
+                .apply_pr_files(&mine, &pr, "c20", &["a.rs".to_string()], false)
+                .await
+                .unwrap()
+        );
+        let stops: Vec<i64> = px
+            .store
+            .task_events(mine.id)
             .await
-            .unwrap();
-        px.delivery
-            .link_pr(Caller::Human, t.id, "https://github.com/acme/web/pull/14")
-            .await
-            .unwrap();
-        px.read_at(14, "cc1", PrState::Open).await;
-        assert!(px.live().await.is_empty(), "{:?}", px.live().await);
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == TaskEventKind::PrOverlap)
+            .filter_map(|e| {
+                let p = e.payload?;
+                (p["overlapping"] == json!(false)).then(|| p["other_number"].as_i64().unwrap())
+            })
+            .collect();
+        assert_eq!(stops, [13]);
     }
 );

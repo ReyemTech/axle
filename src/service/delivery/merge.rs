@@ -298,6 +298,9 @@ impl DeliveryService {
             Fetched::NotModified => return Err(MergeError::Read(GhError::Unexpected(304))),
         };
         if live.state != "open" || live.merged_at.is_some() {
+            // Record what GitHub says, so the next attempt selects the stack's next open PR:
+            // the poller may follow only the stack's current PR, not this one.
+            self.apply_pr(&repo, &live, true).await?;
             return Err(MergeError::GithubNotReady("it is no longer open".into()));
         }
         if live.head.sha != head {
@@ -385,6 +388,7 @@ impl DeliveryService {
             }),
         };
         self.record_ui_merge(&task, &pr, &head, &merged).await?;
+        self.refresh_merged(merger, &repo, number).await;
         Ok(MergeOutcome::Merged(merged))
     }
 
@@ -488,6 +492,19 @@ impl DeliveryService {
             .changed(task, TaskEventKind::QueuedFromUi)
             .await;
         Ok(())
+    }
+
+    /// Reads the PR just merged and records its snapshot (state, merge commit, Merged stage)
+    /// now: the poller may follow only the stack's current PR, and the bottom PR merged here
+    /// is not always that one. A failed read leaves it to the poller.
+    async fn refresh_merged(&self, merger: &GithubClient, repo: &RepoRef, number: i64) {
+        let read = merger.get_fresh(repo, &format!("/pulls/{number}")).await;
+        if let Ok(Fetched::Fresh { body, .. }) = read {
+            let body: PullRequest = body;
+            // The merge happened: a failed write is not the human's error, and the poller
+            // records it when it reads the PR.
+            let _ = self.apply_pr(repo, &body, true).await;
+        }
     }
 
     /// The history event and the thread note of a merge from the UI.

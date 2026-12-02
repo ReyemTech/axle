@@ -15,8 +15,8 @@ use crate::domain::{
 use crate::store::{
     CompleteRequest, Completed, DeliveringRow, Finished, LinkOutcome, LinkPrRequest,
     LinkedTransition, NewTaskPr, SignalInsert, StageMove, StageMoved, StagesApplied, StoreError,
-    StoreResult, TransitionRequest, Transitioned, UnblockRule, completion_event, current_pr,
-    finished_by, link_applies, link_refusal, linked_at_position, marked_done_event, move_delivers,
+    StoreResult, TransitionRequest, Transitioned, UnblockRule, completion_event, finished_by,
+    link_applies, link_refusal, linked_at_position, marked_done_event, move_delivers,
     pr_linked_event, pr_unlinked_event, push_moved, stacks, stage_delivered_event,
     stage_reached_event, stages_delivered_event,
 };
@@ -119,19 +119,26 @@ async fn insert_stage(
     Ok(())
 }
 
-/// Drops the task's `pr` file reservations: they are the files of the task's current PR
-/// (`current_pr`), so they go when another PR becomes the current one.
-async fn drop_pr_reservations(conn: &mut PgConnection, task: TaskId) -> StoreResult<()> {
-    sqlx::query("DELETE FROM file_reservations WHERE task_id = $1 AND source = 'pr'")
-        .bind(task.as_uuid())
-        .execute(&mut *conn)
-        .await?;
+/// Drops the `pr` file reservations of `pr`, a PR unlinked from `task`; its other PRs
+/// keep theirs.
+async fn drop_pr_reservations(
+    conn: &mut PgConnection,
+    task: TaskId,
+    pr: &TaskPr,
+) -> StoreResult<()> {
+    let Some(number) = pr.number else {
+        return Ok(());
+    };
+    sqlx::query(
+        "DELETE FROM file_reservations
+          WHERE task_id = $1 AND source = 'pr' AND pr_repo = $2 AND pr_number = $3",
+    )
+    .bind(task.as_uuid())
+    .bind(&pr.repo)
+    .bind(number)
+    .execute(&mut *conn)
+    .await?;
     Ok(())
-}
-
-/// The URL of the stack's current PR (`current_pr`).
-fn current_url(stack: &[TaskPr]) -> Option<String> {
-    current_pr(stack).map(|p| p.url.clone())
 }
 
 /// `link_pr` inside its transaction, holding `TASK_LOCK`, after locking the task; the caller
@@ -156,9 +163,6 @@ async fn link_locked(conn: &mut PgConnection, req: &LinkPrRequest) -> StoreResul
         };
     }
     let after = prs_of(conn, task.id).await?;
-    if current_url(&stack).is_some() && current_url(&stack) != current_url(&after) {
-        drop_pr_reservations(conn, task.id).await?;
-    }
     let updated = sqlx::query(concat!(
         "UPDATE tasks SET delivery_stage = COALESCE(delivery_stage, 'in_pr'),
                 version = version + 1, updated_at = $1
@@ -567,9 +571,7 @@ impl PostgresStore {
             .bind(url)
             .execute(&mut *tx)
             .await?;
-        if current_url(&stack).as_deref() == Some(url) {
-            drop_pr_reservations(&mut tx, task).await?;
-        }
+        drop_pr_reservations(&mut tx, task, &previous).await?;
         let event = pr_unlinked_event(task, &previous, actor, now);
         record_event(&mut tx, &updated, &event, token).await?;
         tx.commit().await?;

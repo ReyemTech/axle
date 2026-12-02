@@ -800,3 +800,144 @@ async fn blocked_is_ready_only_when_the_branch_has_a_queue() {
     }
     assert!(f.puts().is_empty());
 }
+
+/// GitHub's PR #12 merged, as a read after the merge returns it.
+fn live_merged() -> Value {
+    let mut v = live("aa1", "unknown");
+    v["state"] = json!("closed");
+    v["merged_at"] = json!("2026-11-28T10:05:00Z");
+    v["merge_commit_sha"] = json!("abc123");
+    v
+}
+
+#[tokio::test]
+async fn a_merge_from_the_ui_records_the_merged_pr_without_the_poller() {
+    // The poller may follow only a stack's current (top) PR, so the bottom PR merged here
+    // must not stay `open` in the store, or every later attempt selects it again.
+    let f = fx().await;
+    let t = f.linked("clean", CiState::Passing).await;
+    f.allow(true).await;
+    f.github("aa1", "clean", merged());
+    f.stub.get(
+        PULL,
+        vec![
+            StubResponse::ok(live("aa1", "clean")),
+            StubResponse::ok(live_merged()),
+        ],
+    );
+    f.merge(&t).await.unwrap();
+    let pr = f.store.task_pr(t.id).await.unwrap().unwrap();
+    assert_eq!(pr.state, PrState::Merged, "the merge is recorded at once");
+    assert_eq!(pr.merge_commit_sha.as_deref(), Some("abc123"));
+
+    // A PR merged elsewhere and not yet read: the refusal records GitHub's state too.
+    let f = fx().await;
+    let t = f.linked("clean", CiState::Passing).await;
+    f.allow(true).await;
+    f.github("aa1", "clean", merged());
+    f.stub.get(PULL, vec![StubResponse::ok(live_merged())]);
+    let err = f.merge(&t).await.unwrap_err();
+    assert!(matches!(err, MergeError::GithubNotReady(_)), "{err}");
+    assert!(f.puts().is_empty(), "nothing is sent");
+    let pr = f.store.task_pr(t.id).await.unwrap().unwrap();
+    assert_eq!(pr.state, PrState::Merged);
+    let again = f.merge(&t).await.unwrap_err();
+    assert!(
+        matches!(again, MergeError::NoPr | MergeError::Finished),
+        "the merged PR is not selected again: {again}"
+    );
+}
+
+#[tokio::test]
+async fn merging_a_stacks_bottom_pr_leaves_the_task_open_for_the_next() {
+    let f = fx().await;
+    let t = f.linked("clean", CiState::Passing).await;
+    f.allow(true).await;
+    // PR #13 is stacked on #12 (its base is #12's head branch), clean and green too.
+    f.state
+        .delivery
+        .link_pr(
+            Caller::Agent(&f.owner),
+            t.id,
+            "https://github.com/acme/web/pull/13",
+        )
+        .await
+        .unwrap();
+    let now = f.state.clock.now();
+    f.store
+        .update_pr_snapshot(
+            &PrSnapshot {
+                repo: "acme/web".into(),
+                number: 13,
+                state: PrState::Open,
+                title: "Change 13".into(),
+                head_ref: "feat/y".into(),
+                head_sha: "bb1".into(),
+                base_ref: "feat/x".into(),
+                default_branch: Some("main".into()),
+                merged_at: None,
+                merge_commit_sha: None,
+                mergeable: Some("clean".into()),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    f.store
+        .set_ci(&CiWrite {
+            task: t.id,
+            repo: "acme/web".into(),
+            number: 13,
+            head_sha: "bb1".into(),
+            state: CiState::Passing,
+            failing: vec![],
+            note: None,
+            now,
+        })
+        .await
+        .unwrap();
+
+    // The bottom PR merges from the task page: recorded, but the task does not move.
+    f.github("aa1", "clean", merged());
+    f.stub.get(
+        PULL,
+        vec![
+            StubResponse::ok(live("aa1", "clean")),
+            StubResponse::ok(live_merged()),
+        ],
+    );
+    assert_eq!(f.merge(&t).await.unwrap().number, 12);
+    let task = f.store.get_task(t.id).await.unwrap().unwrap();
+    assert!(
+        !matches!(task.status, axle::domain::TaskStatus::Done),
+        "{:?}",
+        task.status
+    );
+    assert_ne!(task.delivery_stage, Some(DeliveryStage::Merged));
+
+    // The next merge takes #13, and its merge moves the task.
+    let top = |state: &str, merged_at: Value| {
+        let mut v = live("bb1", "clean");
+        v["number"] = json!(13);
+        v["html_url"] = json!("https://github.com/acme/web/pull/13");
+        v["head"] = json!({ "ref": "feat/y", "sha": "bb1" });
+        v["state"] = json!(state);
+        v["merged_at"] = merged_at.clone();
+        if !merged_at.is_null() {
+            v["merge_commit_sha"] = json!("def456");
+        }
+        v
+    };
+    f.stub.get(
+        "/repos/acme/web/pulls/13",
+        vec![
+            StubResponse::ok(top("open", Value::Null)),
+            StubResponse::ok(top("closed", json!("2026-11-28T10:10:00Z"))),
+        ],
+    );
+    f.stub
+        .on("PUT", "/repos/acme/web/pulls/13/merge", vec![merged()]);
+    assert_eq!(f.merge(&t).await.unwrap().number, 13);
+    let task = f.store.get_task(t.id).await.unwrap().unwrap();
+    assert_eq!(task.delivery_stage, Some(DeliveryStage::Merged));
+}
