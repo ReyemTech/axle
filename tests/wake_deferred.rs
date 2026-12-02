@@ -1100,3 +1100,54 @@ store_matrix!(
         assert_eq!(env.count(WakeOutcome::Skipped, s, Some(task.id)).await, 1);
     }
 );
+
+store_matrix!(
+    deferred_lists_priority_first,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let owner = env.session_of(PA, "a").await;
+        let first = env.task(PA, "fix the build", false).await;
+        let second = env.task(PA, "tidy the docs", false).await;
+        let third = env.task(PA, "fix prod", false).await;
+        env.tasks
+            .set_priority(Caller::Human, third.id, axle::domain::Priority::Urgent)
+            .await
+            .unwrap();
+        for t in [&first, &second, &third] {
+            env.claim(&owner, t.id).await;
+        }
+        env.busy(&owner).await;
+        for t in [&first, &second, &third] {
+            env.human_post(t.id, "look at this").await;
+            env.clock.advance(Duration::seconds(1));
+        }
+        assert_eq!(env.pending(&owner).await.len(), 3);
+        env.wake
+            .on_turn(owner.session.id, TurnState::Idle)
+            .await
+            .unwrap();
+        env.clock.advance(Duration::seconds(6));
+        env.beat(&owner).await;
+        env.wake.tick().await.unwrap();
+        let wakes = env.wakes(owner.session.id);
+        assert_eq!(wakes.len(), 1, "{wakes:?}");
+        let text = &wakes[0].1;
+        let at = |id: TaskId| text.find(&format!("Task {id} in ")).unwrap();
+        assert!(at(third.id) < at(first.id), "{text}");
+        assert!(at(first.id) < at(second.id), "{text}");
+        assert!(
+            text.contains(&format!(
+                "\nTask {} in {PA} (the human posted in your task; urgent priority):\n",
+                third.id
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "\nTask {} in {PA} (the human posted in your task):\n",
+                first.id
+            )),
+            "{text}"
+        );
+    }
+);
