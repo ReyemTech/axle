@@ -833,9 +833,12 @@ async fn fallback_never_replaces_reported_link() {
         ]))],
     );
     f.poller.cycle().await;
-    let pr = f.store.task_pr(t.id).await.unwrap().unwrap();
-    assert_eq!(pr.number, Some(12));
-    assert_eq!(pr.linked_by, PrLinkedBy::Agent);
+    // The reported PR stays linked as it was; the branch match is added beside it.
+    let prs = f.store.task_prs(&[t.id]).await.unwrap();
+    let reported = prs.iter().find(|p| p.number == Some(12)).unwrap();
+    assert_eq!(reported.linked_by, PrLinkedBy::Agent);
+    let added = prs.iter().find(|p| p.number == Some(41)).unwrap();
+    assert_eq!(added.linked_by, PrLinkedBy::BranchMatch);
 }
 
 /// Makes the owner's session wakeable: heartbeating and idle for the last 10 s.
@@ -1386,9 +1389,11 @@ async fn changed_ci_half_refetches_unchanged_half_when_budget_remains() {
 
 #[tokio::test]
 async fn review_pages_never_push_planned_work_over_the_cap() {
+    // A cap of 5: the PR (1), its CI (2) and the reviews' first page (1) are planned; the
+    // further review page takes the room the review comments had.
     let f = fx_with(
         "t0k",
-        &[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", "6")],
+        &[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", "5")],
         &[DeliveryStage::InPr, DeliveryStage::Merged],
     )
     .await;
@@ -1410,13 +1415,13 @@ async fn review_pages_never_push_planned_work_over_the_cap() {
     let first = f.poller.cycle().await;
     let sent = f.stub.requests().len() as u32;
     assert_eq!(first.requests, sent, "every request is counted");
-    assert!(sent <= 6, "{sent} requests over a cap of 6");
+    assert!(sent <= 5, "{sent} requests over a cap of 5");
     assert!(first.deferred >= 1, "{first:?}");
     assert!(!f.stub.paths().contains(&comments_path(12)));
     f.clock.advance(time::Duration::minutes(2));
     f.stub.clear();
     let second = f.poller.cycle().await;
-    assert!(second.requests <= 6, "{second:?}");
+    assert!(second.requests <= 5, "{second:?}");
     assert!(
         f.stub.paths().contains(&comments_path(12)),
         "the deferred review comments go first next cycle: {:?}",

@@ -64,22 +64,36 @@ pub struct WorkItem {
     pub repo: RepoRef,
     /// The task the request is for (`None`: the repo's PR list).
     pub task: Option<TaskId>,
+    /// The task's PR the request is for (`None`: not about one PR).
+    pub pr: Option<i64>,
     pub kind: WorkKind,
     /// How long this has waited: the task's newest stage time, or the last time the repo's
     /// list was read.
     pub waiting_since: OffsetDateTime,
     /// When the poller last did this work (`None`: not since the server started).
     pub serviced: Option<OffsetDateTime>,
+    /// How urgent the PR's work is (see `PRIORITY_MOVED`); lower goes first.
+    pub priority: u8,
 }
 
+/// Priority of work for an open PR whose head moved since its CI was read.
+pub const PRIORITY_MOVED: u8 = 0;
+/// Priority of work for a PR that was reviewed but is not clean (changes requested, open
+/// findings, CI failing, conflicting).
+pub const PRIORITY_UNCLEAN: u8 = 1;
+/// Priority of everything else.
+pub const PRIORITY_REST: u8 = 2;
+
 impl WorkItem {
-    /// The order work is done in: never done first, by how long it has waited; then by how
-    /// long ago it was last done. So work a cycle had no room for goes ahead of work the
-    /// cycle did, whichever phase it belongs to.
-    pub fn rank(&self) -> (bool, OffsetDateTime) {
+    /// The order work is done in: never done first, by priority, then by how long it has
+    /// waited; then by how long ago it was last done (priority breaking ties, so work done
+    /// in the same cycle goes again in priority order, and no priority starves another).
+    /// So work a cycle had no room for goes ahead of work the cycle did, whichever phase it
+    /// belongs to.
+    pub fn rank(&self) -> (bool, u8, OffsetDateTime, u8) {
         match self.serviced {
-            None => (false, self.waiting_since),
-            Some(at) => (true, at),
+            None => (false, self.priority, self.waiting_since, 0),
+            Some(at) => (true, 0, at, self.priority),
         }
     }
 }
@@ -260,9 +274,11 @@ mod tests {
         let item = |repo: &RepoRef, at, n| WorkItem {
             repo: repo.clone(),
             task: None,
+            pr: Some(n),
             kind: WorkKind::Pull(n),
             waiting_since: at,
             serviced: None,
+            priority: PRIORITY_REST,
         };
         let (taken, deferred) = plan(vec![item(&a, t3, 3), item(&b, t2, 2), item(&a, t1, 1)], 2);
         assert_eq!(deferred, 1);
@@ -285,9 +301,11 @@ mod tests {
         let item = |kind, at, serviced| WorkItem {
             repo: a.clone(),
             task: None,
+            pr: None,
             kind,
             waiting_since: at,
             serviced,
+            priority: PRIORITY_REST,
         };
         // Done last cycle (t9) goes after work that has waited since later (never done).
         let (taken, deferred) = plan(
@@ -315,6 +333,48 @@ mod tests {
         assert_eq!(
             taken.iter().map(|i| i.kind.clone()).collect::<Vec<_>>(),
             [WorkKind::Reviews(1)]
+        );
+    }
+
+    #[test]
+    fn plan_takes_moved_heads_then_unclean_prs_first() {
+        let a = RepoRef::parse("acme/a").unwrap();
+        let t1 = datetime!(2026-11-28 10:01 UTC);
+        let t9 = datetime!(2026-11-28 10:09 UTC);
+        let item = |n, priority, serviced| WorkItem {
+            repo: a.clone(),
+            task: None,
+            pr: Some(n),
+            kind: WorkKind::Reviews(n),
+            waiting_since: t1,
+            serviced,
+            priority,
+        };
+        // Never done: by priority, whatever has waited longest.
+        let (taken, _) = plan(
+            vec![
+                item(1, PRIORITY_REST, None),
+                item(2, PRIORITY_UNCLEAN, None),
+                item(3, PRIORITY_MOVED, None),
+            ],
+            2,
+        );
+        assert_eq!(
+            taken.iter().map(|i| i.pr).collect::<Vec<_>>(),
+            [Some(3), Some(2)]
+        );
+        // Done in the same cycle: priority breaks the tie; older work still goes first.
+        let (taken, _) = plan(
+            vec![
+                item(1, PRIORITY_REST, Some(t9)),
+                item(2, PRIORITY_MOVED, Some(t9)),
+                item(3, PRIORITY_REST, Some(t1)),
+            ],
+            2,
+        );
+        assert_eq!(
+            taken.iter().map(|i| i.pr).collect::<Vec<_>>(),
+            [Some(3), Some(2)]
         );
     }
 }

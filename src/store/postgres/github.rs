@@ -132,7 +132,6 @@ impl PostgresStore {
             task_cols!(),
             " FROM tasks
              WHERE status NOT IN ('done', 'cancelled')
-               AND NOT EXISTS (SELECT 1 FROM task_prs p WHERE p.task_id = tasks.id)
                AND EXISTS (SELECT 1 FROM project_delivery d
                             WHERE d.project_id = tasks.project_id AND d.stages <> '[]'::jsonb
                               AND d.github_enabled AND d.repo = $1)
@@ -256,7 +255,7 @@ impl PostgresStore {
                     noted = true;
                 }
             }
-            insert_event(&mut tx, &ci_changed_event(w), None).await?;
+            insert_event(&mut tx, &ci_changed_event(w, pr.number), None).await?;
         }
         tx.commit().await?;
         Ok(Some(CiWritten {

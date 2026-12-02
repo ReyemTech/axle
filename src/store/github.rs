@@ -108,7 +108,8 @@ pub struct NewFinding {
 pub const FINDING_TEXT_MAX: usize = 200;
 
 /// The `ci_changed` event of a CI write.
-pub(crate) fn ci_changed_event(w: &CiWrite) -> TaskEvent {
+/// The `ci_changed` event of `w` on PR `number`.
+pub(crate) fn ci_changed_event(w: &CiWrite, number: Option<i64>) -> TaskEvent {
     TaskEvent {
         id: uuid::Uuid::now_v7(),
         task_id: w.task,
@@ -120,6 +121,7 @@ pub(crate) fn ci_changed_event(w: &CiWrite) -> TaskEvent {
             "state": w.state.as_str(),
             "head_sha": w.head_sha,
             "failing": w.failing,
+            "number": number,
         })),
     }
 }

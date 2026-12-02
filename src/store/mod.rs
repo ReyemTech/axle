@@ -465,8 +465,8 @@ pub trait Store: Send + Sync {
     /// without one).
     async fn delivery_in_flight(&self) -> StoreResult<Vec<InFlight>>;
     /// Fallback-match candidates in `repo` (`owner/name`): tasks that are not `done` /
-    /// `cancelled` and have no PR, in projects mapped to `repo` with enabled stages and
-    /// `github_enabled`. Oldest first.
+    /// `cancelled`, with or without PRs (a branch match adds to a task's stack), in projects
+    /// mapped to `repo` with enabled stages and `github_enabled`. Oldest first.
     async fn fallback_candidates(&self, repo: &str) -> StoreResult<Vec<Task>>;
     /// Writes what GitHub says of a PR onto the row linking it (`(repo, number)`): head and
     /// base, title (capped at 200 characters), state, merge time and commit, `mergeable`

@@ -243,7 +243,8 @@ store_matrix!(
             .iter()
             .map(|t| t.id)
             .collect();
-        assert_eq!(ids, [web_task.id]);
+        // A task with PRs stays a candidate: a branch match adds to its stack.
+        assert_eq!(ids, [web_task.id, with_pr.id]);
         assert!(
             store
                 .fallback_candidates("acme/other")
