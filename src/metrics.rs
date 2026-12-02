@@ -286,19 +286,6 @@ impl Metrics {
             Ok(counts) => self.set_counts(&counts),
             Err(e) => self.scrape_error("metrics_counts", &e),
         }
-        match store.open_delegations(now).await {
-            Ok(open) => {
-                for status in OPEN_DELEGATIONS {
-                    let n = open.iter().filter(|d| d.status == status).count();
-                    self.delegations_open
-                        .get_or_create(&DelegationLabels {
-                            status: status.as_str(),
-                        })
-                        .set(n as i64);
-                }
-            }
-            Err(e) => self.scrape_error("open_delegations", &e),
-        }
         match store.account_limits(None).await {
             Ok(limits) => {
                 // A window that is no longer stored (swept) leaves the output.
@@ -346,6 +333,18 @@ impl Metrics {
             self.handoffs
                 .get_or_create(&HandoffLabels {
                     state: state.as_str(),
+                })
+                .set(gauge_value(n));
+        }
+        for status in OPEN_DELEGATIONS {
+            let n = c
+                .delegations
+                .iter()
+                .find(|(s, _)| *s == status)
+                .map_or(0, |(_, n)| *n);
+            self.delegations_open
+                .get_or_create(&DelegationLabels {
+                    status: status.as_str(),
                 })
                 .set(gauge_value(n));
         }

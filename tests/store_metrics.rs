@@ -13,7 +13,10 @@ use axle::domain::{
 };
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{Caller, ClaimOutcome, NewTask, TaskService};
-use axle::store::{Handoff, HandoffChange, MetricsCounts, NewHandoff, PendingWake, Store};
+use axle::store::{
+    Delegation, DelegationDispatch, DelegationStatus, Handoff, HandoffChange, MetricsCounts,
+    NewHandoff, PendingWake, Store,
+};
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
 
@@ -101,6 +104,26 @@ impl Env {
             .expect("the session holds no live handoff")
     }
 
+    async fn delegate(&self, by: &Resolved) -> Delegation {
+        self.store
+            .record_delegation(&DelegationDispatch {
+                session: by.session.id,
+                agent: by.agent.id,
+                project: by.project.as_ref().map(|p| p.id),
+                call_id: None,
+                description: "count me",
+                brief: "count me",
+                model: None,
+                subagent_type: None,
+                isolation: None,
+                task_hints: &[],
+                launch: None,
+                now: self.now(),
+            })
+            .await
+            .unwrap()
+    }
+
     async fn cancel(&self, h: &Handoff) {
         self.store
             .transition_handoff(
@@ -140,6 +163,8 @@ store_matrix!(
         let first = env.handoff(&old).await;
         env.cancel(&first).await;
         env.handoff(&waiting).await;
+        // Active since T0, so quiet by T0 + 25 h.
+        env.delegate(&old).await;
 
         env.clock.advance(Duration::hours(25));
         let live = env.session().await;
@@ -169,6 +194,15 @@ store_matrix!(
             .await
             .unwrap();
 
+        // One active now, and one the human released (lost).
+        env.delegate(&live).await;
+        let released = env.delegate(&live).await;
+        env.store
+            .release_delegation(released.id, env.now())
+            .await
+            .unwrap()
+            .expect("released");
+
         let now = env.now();
         let counts = env
             .store
@@ -194,6 +228,16 @@ store_matrix!(
             counts.handoffs,
             vec![(HandoffState::Cancelled, 1), (HandoffState::Requested, 1)],
             "the live handoff counts at any age, a terminal one only within 24 h"
+        );
+
+        assert_eq!(
+            counts.delegations,
+            vec![
+                (DelegationStatus::Active, 1),
+                (DelegationStatus::Lost, 1),
+                (DelegationStatus::Quiet, 1),
+            ],
+            "stored active ones split by QUIET_AFTER, lost ones count too"
         );
 
         // Every session is live when the presence window reaches back to T0.

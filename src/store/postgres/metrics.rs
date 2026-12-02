@@ -3,7 +3,7 @@
 use sqlx::Row;
 use time::OffsetDateTime;
 
-use crate::store::{HANDOFF_TERMINAL_WINDOW, MetricsCounts, StoreResult};
+use crate::store::{HANDOFF_TERMINAL_WINDOW, MetricsCounts, QUIET_AFTER, StoreResult};
 
 use super::PostgresStore;
 use super::common::parse_text;
@@ -54,12 +54,27 @@ impl PostgresStore {
         .iter()
         .map(|row| Ok((parse_text(row.try_get("state")?)?, count(row)?)))
         .collect::<StoreResult<Vec<_>>>()?;
+        // `delegation_status`: a stored `active` one reads `quiet` after `QUIET_AFTER`.
+        let delegations = sqlx::query(
+            "SELECT CASE WHEN status = 'active' AND last_activity_at <= $1 THEN 'quiet'
+                         ELSE status END AS status,
+                    COUNT(*) AS n
+               FROM delegations WHERE status IN ('active', 'lost')
+              GROUP BY 1 ORDER BY 1",
+        )
+        .bind(now - QUIET_AFTER)
+        .fetch_all(&mut *c)
+        .await?
+        .iter()
+        .map(|row| Ok((parse_text(row.try_get("status")?)?, count(row)?)))
+        .collect::<StoreResult<Vec<_>>>()?;
         Ok(MetricsCounts {
             tasks,
             queued_tasks: queued_tasks as u64,
             pending_wakes: pending_wakes as u64,
             live_sessions: live_sessions as u64,
             handoffs,
+            delegations,
         })
     }
 }

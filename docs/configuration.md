@@ -176,7 +176,7 @@ fails, the scrape still answers `200` with the last values it had, and
 | `axl_pending_wakes` | gauge | | Wakes held back until their session can take them. |
 | `axl_sessions_live` | gauge | | Sessions with a heartbeat within the presence window (90 s). |
 | `axl_handoffs` | gauge | `state` (`requested`, `composing`, `saved`, `resetting`, `awaiting_clear`, `consumed`, `cancelled`, `expired`) | Session handoffs: every live one, plus finished ones (`consumed`, `cancelled`, `expired`) changed in the last 24 hours. |
-| `axl_delegations_open` | gauge | `status` (`active`, `quiet`, `lost`) | Open subagent delegations. |
+| `axl_delegations_open` | gauge | `status` (`active`, `quiet`, `lost`) | Open subagent delegations: `quiet` is active with no activity for 5 minutes, `lost` was left open when its session compacted or resumed, or you released it. |
 | `axl_account_limit_used_percent` | gauge | `host`, `harness`, `account`, `window_minutes` | The latest reported use of each harness login's rate-limit window, `0`–`100`. `account` is the stored hash of the harness's account id (or `default`), never the id itself. A window leaves the output when its reading is swept. |
 | `axl_human_unread` | gauge | | Unread messages in your inbox. |
 | `axl_scrape_errors_total` | counter | | Database reads for the gauges above that failed during a scrape. |
