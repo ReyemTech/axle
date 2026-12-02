@@ -204,6 +204,13 @@ impl Env {
                 text,
                 steer_ok,
                 ..
+            }
+            | Event::AutonomyWakeRequested {
+                session: s,
+                task,
+                text,
+                steer_ok,
+                ..
             } = e
                 && s == session
             {

@@ -320,6 +320,12 @@ impl Env {
                 task,
                 text,
                 ..
+            }
+            | Event::AutonomyWakeRequested {
+                session,
+                task,
+                text,
+                ..
             } = e
             {
                 out.push((session, task, text));

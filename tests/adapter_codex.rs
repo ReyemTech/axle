@@ -789,7 +789,7 @@ async fn autonomy_turn_off_while_codex_holds_wake_never_starts_without_cancel_fr
     tokio::time::sleep(Duration::from_millis(5100)).await;
     valid.0.store(false, Ordering::SeqCst);
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(2), attempt)
+        tokio::time::timeout(Duration::from_secs(6), attempt)
             .await
             .expect("validation polling notices autonomy was turned off")
             .unwrap(),

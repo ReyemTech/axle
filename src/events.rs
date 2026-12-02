@@ -255,14 +255,6 @@ mod tests {
                 steer_ok: false,
                 id: None,
             },
-            Event::AutonomyWakeRequested {
-                session: SessionId::new(),
-                task: Some(TaskId::new()),
-                trigger: WakeTrigger::AutonomyPickup,
-                text: "autonomy".into(),
-                steer_ok: false,
-                id: Some("wake-2".into()),
-            },
             Event::WakeResult {
                 session: SessionId::new(),
                 task: None,
@@ -283,6 +275,18 @@ mod tests {
             let v = serde_json::to_value(&e).unwrap();
             assert_eq!(serde_json::from_value::<Event>(v).unwrap(), e);
         }
+        // Event payloads intentionally serialize as fields only; the variant name is
+        // carried separately by the outbox kind and the SSE event name.
+        let autonomy = Event::AutonomyWakeRequested {
+            session: SessionId::new(),
+            task: Some(TaskId::new()),
+            trigger: WakeTrigger::AutonomyPickup,
+            text: "autonomy".into(),
+            steer_ok: false,
+            id: Some("wake-2".into()),
+        };
+        assert_eq!(autonomy.name(), "AutonomyWakeRequested");
+        assert_eq!(serde_json::to_value(autonomy).unwrap()["text"], "autonomy");
         let v = serde_json::to_value(Event::RequestCreated {
             request: TaskId::new(),
             project_id: ProjectId::new(),
