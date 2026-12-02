@@ -1877,7 +1877,7 @@ async fn cancellation_after_delivery_reaches_harness_adapter() {
     .await;
     assert_eq!(
         adapter.delivered_ids.lock().unwrap().as_slice(),
-        &[wake_id.clone()]
+        std::slice::from_ref(&wake_id)
     );
     frames
         .send(format!(
