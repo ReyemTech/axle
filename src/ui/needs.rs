@@ -564,20 +564,18 @@ async fn conflict_needs(
         );
     }
     let ids: Vec<TaskId> = tasks.iter().map(|t| t.id).collect();
-    let prs: std::collections::HashMap<TaskId, crate::domain::TaskPr> = state
-        .store
-        .task_prs(&ids)
-        .await?
-        .into_iter()
-        // A known word other than `dirty` was recorded as cleared when it was read: no
-        // history to look at.
-        .filter(|p| {
-            p.state == PrState::Open
-                && p.number.is_some()
-                && conflict_word(p.mergeable.as_deref()) != Some(false)
-        })
-        .map(|p| (p.task_id, p))
-        .collect();
+    // The task's current PR (`current_pr`), the one conflicts are tracked for.
+    let prs: std::collections::HashMap<TaskId, crate::domain::TaskPr> =
+        crate::store::current_by_task(&state.store.task_prs(&ids).await?)
+            .into_iter()
+            // A known word other than `dirty` was recorded as cleared when it was read: no
+            // history to look at.
+            .filter(|(_, p)| {
+                p.state == PrState::Open
+                    && p.number.is_some()
+                    && conflict_word(p.mergeable.as_deref()) != Some(false)
+            })
+            .collect();
     let mut long = Vec::new();
     for t in tasks {
         let Some(pr) = prs.get(&t.id) else {
@@ -689,39 +687,66 @@ async fn overlap_needs(
             }
         }
     }
-    // Starts (`true`) and stops (`false`) of the pair, from one task's history. Its PR's
-    // reservations ending (a `pr_paths` event with no head: merged or closed) is a stop too,
-    // whatever was recorded about the overlap.
-    let starts = |events: Vec<TaskEvent>, other: TaskId| {
+    // Starts (`true`) and stops (`false`) of the pair, from one task's history: `pr_overlap`
+    // events between exactly these two PRs (`mine` on this task, `theirs` on the other), so a
+    // replacement PR never inherits an older pair's start. Anything that may have ended this
+    // task's `pr` reservations is a stop too: a `pr_paths` event with no head (the PR merged
+    // or closed) and a PR linked or unlinked (the current PR may have changed).
+    let flips = |events: Vec<TaskEvent>, other: TaskId, mine: Option<i64>, theirs: Option<i64>| {
         events.into_iter().filter_map(move |e| {
-            let p = e.payload.as_ref()?;
+            let stop = Some((e.at, false));
             match e.kind {
-                TaskEventKind::PrOverlap
-                    if p["other_task"].as_str() == Some(other.to_string().as_str()) =>
-                {
-                    Some((e.at, p["overlapping"] == true))
+                TaskEventKind::PrOverlap => {
+                    let p = e.payload.as_ref()?;
+                    (p["other_task"].as_str() == Some(other.to_string().as_str())
+                        && p["number"].as_i64() == mine
+                        && p["other_number"].as_i64() == theirs)
+                        .then_some((e.at, p["overlapping"] == true))
                 }
-                TaskEventKind::PrPaths if p["head_sha"].is_null() => Some((e.at, false)),
+                TaskEventKind::PrPaths
+                    if e.payload.as_ref().is_some_and(|p| p["head_sha"].is_null()) =>
+                {
+                    stop
+                }
+                TaskEventKind::PrLinked | TaskEventKind::PrRelinked | TaskEventKind::PrUnlinked => {
+                    stop
+                }
                 _ => None,
             }
         })
     };
     let mut long = Vec::new();
     for (a, number, o, hours) in pairs {
-        let mut flips: Vec<(OffsetDateTime, bool)> =
-            starts(state.store.task_events(a.id).await?, o.task.id)
-                .chain(starts(state.store.task_events(o.task.id).await?, a.id))
-                .collect();
-        flips.sort_by_key(|(at, _)| *at);
-        let after_stop = flips
-            .iter()
-            .rposition(|(_, overlapping)| !overlapping)
-            .map_or(0, |i| i + 1);
-        let Some(&(since, _)) = flips[after_stop..]
-            .iter()
-            .find(|(_, overlapping)| *overlapping)
-        else {
+        let mut all_flips: Vec<(OffsetDateTime, bool)> = flips(
+            state.store.task_events(a.id).await?,
+            o.task.id,
+            number,
+            o.pr,
+        )
+        .chain(flips(
+            state.store.task_events(o.task.id).await?,
+            a.id,
+            o.pr,
+            number,
+        ))
+        .collect();
+        all_flips.sort_by_key(|(at, _)| *at);
+        // No start recorded for this pair (an overlap from before Axle tracked them): no card.
+        if !all_flips.iter().any(|(_, start)| *start) {
             continue;
+        }
+        // The episode starts at the first start after the latest stop. A stop with no start
+        // after it while the PRs still overlap was one that did not end the reservations
+        // (a link or unlink of another PR in a stack): count from it.
+        let since = match all_flips.iter().rposition(|(_, start)| !start) {
+            None => all_flips[0].0,
+            Some(i) => {
+                all_flips[i + 1..]
+                    .iter()
+                    .find(|(_, start)| *start)
+                    .unwrap_or(&all_flips[i])
+                    .0
+            }
         };
         if now - since >= time::Duration::hours(hours) {
             long.push((a, number, o, since));

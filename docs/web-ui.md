@@ -298,7 +298,8 @@ grouped by kind; within a kind, higher priority first, then oldest. It appears o
   how long, and the first three shared files ("and 2 more"); **Open the first PR**, **Open
   the first task** and **Open the other task**. Decide which merges first, or ask the other
   task's agent to rebase once it has. It goes away when either PR merges or closes or they
-  stop sharing files; a PR closed and reopened starts a new count. No message is sent for an
+  stop sharing files; a PR closed and reopened, or replaced by another PR, starts a new
+  count. No message is sent for an
   overlap.
 - **Review cap reached**: an open task whose open PR has as many review rounds (`@codex review`
   comments, counted by the [GitHub source](delivery.md#review-rounds-and-findings)) as its

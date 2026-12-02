@@ -486,3 +486,56 @@ async fn a_closed_then_reopened_pr_starts_a_new_overlap() {
     assert!(cards[0].1.contains("for 6h"), "{}", cards[0].1);
     let _ = one;
 }
+
+// Regression (review): a replacement PR does not inherit the old pair's start. #12 overlaps
+// #13 for 6h, then #14 replaces #12 with the same files: no card until #14 and #13 have
+// overlapped for 6h.
+#[tokio::test]
+async fn a_replacement_pr_starts_a_new_overlap() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let (a, one, _) = overlapping(&app).await;
+    app.clock.advance(time::Duration::hours(6));
+    assert_eq!(overlap_cards(&app, &cookie).await.len(), 1);
+
+    app.state
+        .delivery
+        .unlink_pr(
+            one.id,
+            Some("https://github.com/acme/web-app/pull/12"),
+            Actor::Agent(a.agent.id, a.session.id),
+            None,
+        )
+        .await
+        .unwrap();
+    app.state
+        .delivery
+        .link_pr(
+            Caller::Agent(&a),
+            one.id,
+            "https://github.com/acme/web-app/pull/14",
+        )
+        .await
+        .unwrap();
+    pr_files(
+        &app,
+        &one,
+        14,
+        "dd1",
+        &["src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs", "src/e.rs"],
+    )
+    .await;
+    // (Sign in again: the UI session would lapse during the waits below.)
+    let cookie = app.login().await;
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(board.status, StatusCode::OK);
+    assert!(overlap_cards(&app, &cookie).await.is_empty(), "a new pair");
+    app.clock
+        .advance(time::Duration::hours(5) + time::Duration::minutes(59));
+    assert!(overlap_cards(&app, &cookie).await.is_empty());
+    app.clock.advance(time::Duration::minutes(1));
+    let cards = overlap_cards(&app, &cookie).await;
+    assert_eq!(cards.len(), 1, "{cards:?}");
+    assert_eq!(cards[0].0, "PR #14 and PR #13 change the same files");
+    assert!(cards[0].1.contains("for 6h"), "{}", cards[0].1);
+}
