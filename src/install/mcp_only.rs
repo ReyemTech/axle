@@ -245,7 +245,10 @@ pub fn upsert_extension(
         snippet: snippet.to_string(),
     };
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    if lines.iter().any(|line| has_inline_yaml_document_start(line)) {
+    if lines
+        .iter()
+        .any(|line| has_inline_yaml_document_start(line))
+    {
         return Err(manual(
             "it has a YAML document-start marker with inline content; axl will not edit it",
         ));
