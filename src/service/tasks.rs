@@ -3023,6 +3023,32 @@ impl TaskService {
         })
     }
 
+    /// The live tasks in `project` that `session` holds (planning or claimed, lease not yet
+    /// expired), oldest first: the git guard's main-branch warning names them. Read-only.
+    pub async fn held_by_session(
+        &self,
+        project: ProjectId,
+        session: SessionId,
+    ) -> Result<Vec<Task>, TaskError> {
+        let now = self.clock.now();
+        let mut held = Vec::new();
+        for status in [TaskStatus::Planning, TaskStatus::Claimed] {
+            let tasks = self
+                .store
+                .list_tasks(&TaskFilter {
+                    project: Some(project),
+                    status: Some(status),
+                    ..Default::default()
+                })
+                .await?;
+            held.extend(tasks.into_iter().filter(|t| {
+                t.owner_session_id == Some(session) && t.lease_expires_at.is_some_and(|e| e > now)
+            }));
+        }
+        held.sort_by_key(|t| (t.created_at, t.id));
+        Ok(held)
+    }
+
     /// Fills each overlap's `branch` and `open_pr`, for stacking advice: the branch is its open
     /// PR's head branch when Axle has read it, else its recorded workspace branch; only a
     /// `stackable_branch` is kept (never a default branch or an odd name).

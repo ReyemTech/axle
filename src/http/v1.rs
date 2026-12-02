@@ -144,6 +144,9 @@ pub struct ReservationsCheckResponse {
     pub checked: usize,
     pub skipped: usize,
     pub overlaps: Vec<CheckOverlap>,
+    /// Short ids of the live tasks in this project the request's session holds (none without
+    /// a session of this token): the guard warns when they are committed on `main`.
+    pub held: Vec<String>,
 }
 
 /// The git guard's read-only check: the other live tasks in the repository's project whose
@@ -168,6 +171,7 @@ async fn reservations_check(
             checked: 0,
             skipped: 0,
             overlaps: Vec::new(),
+            held: Vec::new(),
         }));
     };
     let session = match req.session_id {
@@ -216,11 +220,23 @@ async fn reservations_check(
             open_pr: o.open_pr,
         });
     }
+    let held = match session {
+        Some(s) => state
+            .tasks
+            .held_by_session(project.id, s)
+            .await
+            .map_err(ApiError::internal)?
+            .into_iter()
+            .map(|t| crate::domain::short_id(t.id))
+            .collect(),
+        None => Vec::new(),
+    };
     Ok(Json(ReservationsCheckResponse {
         project: Some(project.key),
         checked: check.checked,
         skipped: check.skipped,
         overlaps,
+        held,
     }))
 }
 

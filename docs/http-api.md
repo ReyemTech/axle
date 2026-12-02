@@ -500,7 +500,7 @@ the project.
 | `paths` | Required. Repo-relative file names; each is read as a literal path, like a PR's files. At most 1000 are looked at. |
 | `project_key` | The repository's project, resolved like the bridge does. Without one, or for a project the server does not have yet, the answer is empty. |
 | `folder` | The bridge's folder hash of the repository's top level, so a local project (or a folder still on its local project) is found. |
-| `session_id` | The committing agent's session: tasks it holds are left out. A session another token registered is ignored. |
+| `session_id` | The committing agent's session: tasks it holds are left out of `overlaps` and listed in `held`. A session another token registered is ignored. |
 
 ```sh
 curl -s -H "Authorization: Bearer $AXL_TOKEN" -H 'Content-Type: application/json' \
@@ -529,7 +529,8 @@ curl -s -H "Authorization: Bearer $AXL_TOKEN" -H 'Content-Type: application/json
       "branch": "feat/axl-e8e35421-store",
       "open_pr": null
     }
-  ]
+  ],
+  "held": ["axl-0c9f2b11"]
 }
 ```
 
@@ -541,7 +542,9 @@ where its globs come from (`sources`: `declared` and/or `pr`, with `pr` the PR n
 `branch` is the branch to stack on (its open PR's head branch, else its recorded workspace
 branch; `null` when unknown, a default branch, or not a plain git branch name) and `open_pr`
 its open PR's number whichever files it changes; the guard builds its stacking advice from
-them.
+them. `held` lists the short ids of the live tasks (planning or claimed, lease not expired)
+the request's session holds in this project, oldest first; it is empty without a session of
+this token. The guard warns with them when the commit goes to `main` or `master`.
 `title` and `paths` are peer-written and not framed; clients frame the title with
 `created_by`, `edited_by` and `project`, as for [`/v1/leases`](#get-v1leases). A project key or
 host outside the identity charset is 400.

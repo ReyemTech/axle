@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use axle::client::AxlDir;
-use axle::install::codex::{plan_install, plan_uninstall};
+use axle::install::codex::{multi_agent_status, plan_install, plan_uninstall};
 use axle::install::{EditError, Manifest, Plan, apply, render_diff};
 use time::macros::datetime;
 
@@ -120,7 +120,7 @@ fn empty_creates_config_and_agents_md() {
     let cfg = config(home.path());
     assert!(
         cfg.starts_with(&format!(
-            "[mcp_servers.axle]\ncommand = \"{AXL}\"\nargs = [\"bridge\", \"--harness\", \"codex\"]\n\n{START}\n"
+            "[mcp_servers.axle]\ncommand = \"{AXL}\"\nargs = [\"bridge\", \"--harness\", \"codex\"]\n\n[features]\nmulti_agent_v2 = true\n\n{START}\n"
         )),
         "{cfg}"
     );
@@ -157,7 +157,12 @@ fn unrelated_tables_and_comments_survive() {
     assert!(after.contains(&added_table), "{after}");
     let start = after.find(START).unwrap();
     let without = after[..start].trim_end().to_string() + "\n";
-    assert_eq!(without.replacen(&added_table, "", 1), before);
+    assert_eq!(
+        without
+            .replacen(&added_table, "", 1)
+            .replacen("multi_agent_v2 = true\n", "", 1),
+        before
+    );
     let agents = std::fs::read_to_string(home.path().join(".codex/AGENTS.md")).unwrap();
     assert!(agents.starts_with(&agents_before));
     let backups: Vec<_> = std::fs::read_dir(home.path().join(".codex"))
@@ -484,4 +489,105 @@ fn orphan_marker_needs_a_manual_step() {
             text
         );
     }
+}
+
+// ---------------------------------------------------------------- multi-agent v2
+
+const MA_KEY: &str = "features.multi_agent_v2";
+
+fn ma_entries(m: &Manifest) -> usize {
+    m.entries.iter().filter(|e| e.key == MA_KEY).count()
+}
+
+#[test]
+fn multi_agent_v2_turned_on_and_off_again() {
+    // No `[features]` table: install adds one with the key, uninstall takes both out.
+    let home = home_for("empty");
+    let mut m = Manifest::default();
+    install(home.path(), &mut m).unwrap();
+    let v = parsed(&config(home.path()));
+    assert_eq!(v["features"]["multi_agent_v2"].as_bool(), Some(true));
+    assert_eq!(ma_entries(&m), 1);
+    assert_eq!(multi_agent_status(home.path(), &m), "on (set by axl)");
+    let plan = plan_uninstall(home.path(), &m).unwrap();
+    apply(&plan, datetime!(2026-11-27 12:10:00 UTC)).unwrap();
+    assert_eq!(tree(home.path()), tree(&fixture("empty")));
+
+    // An existing `[features]` table keeps its other keys and comments both ways.
+    let home = home_for("comments");
+    let mut m = Manifest::default();
+    install(home.path(), &mut m).unwrap();
+    let after = config(home.path());
+    assert!(
+        after
+            .contains("[features]\nweb_search = true  # trailing comment\nmulti_agent_v2 = true\n"),
+        "{after}"
+    );
+    let plan = plan_uninstall(home.path(), &m).unwrap();
+    apply(&plan, datetime!(2026-11-27 12:10:00 UTC)).unwrap();
+    let after = config(home.path());
+    assert!(!after.contains("multi_agent_v2"), "{after}");
+    assert!(after.contains("[features]\nweb_search = true  # trailing comment"));
+}
+
+/// An install from before this setting ends with the managed hooks block and has no
+/// `[features]`: the table install adds must land outside that block, or the block's rewrite
+/// drops it again.
+#[test]
+fn multi_agent_v2_survives_an_upgrade_over_the_hooks_block() {
+    let home = home_for("empty");
+    let mut m = Manifest::default();
+    install(home.path(), &mut m).unwrap();
+    // Recreate the older install: no `[features]` table, no record of it.
+    let file = home.path().join(".codex/config.toml");
+    let old = config(home.path()).replace("[features]\nmulti_agent_v2 = true\n", "");
+    assert!(!old.contains("multi_agent_v2"), "{old}");
+    std::fs::write(&file, &old).unwrap();
+    m.entries.retain(|e| e.key != "features.multi_agent_v2");
+
+    install(home.path(), &mut m).unwrap();
+    let after = config(home.path());
+    let v = parsed(&after);
+    assert_eq!(
+        v["features"]["multi_agent_v2"].as_bool(),
+        Some(true),
+        "{after}"
+    );
+    assert_eq!(ma_entries(&m), 1);
+    // A third run changes nothing.
+    install(home.path(), &mut m).unwrap();
+    assert_eq!(config(home.path()), after);
+}
+
+#[test]
+fn multi_agent_v2_set_by_the_user_is_left_alone() {
+    for (value, status) in [("true", "on (yours)"), ("false", "off (yours)")] {
+        let home = Temp::new();
+        std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+        let line = format!("[features]\nmulti_agent_v2 = {value}   # my choice\n");
+        std::fs::write(home.path().join(".codex/config.toml"), &line).unwrap();
+        let mut m = Manifest::default();
+        install(home.path(), &mut m).unwrap();
+        assert!(config(home.path()).contains(&line), "{value}");
+        assert_eq!(ma_entries(&m), 0, "nothing recorded for {value}");
+        assert_eq!(multi_agent_status(home.path(), &m), status);
+        // A second run still records nothing.
+        let (_, entries, _) = plan_install(home.path(), Path::new(AXL), &m).unwrap();
+        assert!(entries.iter().all(|e| e.key != MA_KEY));
+        let plan = plan_uninstall(home.path(), &m).unwrap();
+        apply(&plan, datetime!(2026-11-27 12:10:00 UTC)).unwrap();
+        assert!(
+            config(home.path()).contains(&line),
+            "{value} kept on uninstall"
+        );
+    }
+}
+
+#[test]
+fn multi_agent_v2_status_without_config() {
+    let home = Temp::new();
+    assert_eq!(
+        multi_agent_status(home.path(), &Manifest::default()),
+        "not set"
+    );
 }

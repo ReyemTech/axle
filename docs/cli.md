@@ -112,6 +112,14 @@ terminal) is checked against every live task. The project is the repository's, r
 the bridge does (`AXL_PROJECT`, `.axl`, git `origin`, else the local project), whichever
 folder the harness started in.
 
+A commit to `main` or `master` under a session that holds a task in the project (planning
+or claimed, lease live) also gets one line per held task, since claimed work belongs in its
+own worktree and branch. Another branch, a detached HEAD, or holding nothing adds nothing:
+
+```text
+axl guard: you hold axl-8a045c4c; work in its worktree, not on main (warning only; commit continues)
+```
+
 The hook lives where `git rev-parse --git-path hooks` says, so `core.hooksPath` and linked
 worktrees (which share one hooks directory) are respected. A new hook is a small `#!/bin/sh`
 script. An existing shell hook is chained: the guard's `# >>> axle >>>` block goes right after
@@ -413,7 +421,9 @@ Claude Agent SDK host such as Conductor or T3 Code, Claude Code 2.1.105 or later
 When the rewake is off there, the line says why, for example
 `wake: none (asyncRewake off in T3 Code: Claude Code 2.1.104 is older than 2.1.105)`. Qwen
 Code, Goose and DeepSeek sessions show `none` (`axl status` lists them as "pull only").
-When a `codex` is on the `PATH`, a `Codex wake` line says whether this machine can wake
+When Codex is found or installed, a `Codex multi_agent_v2` line shows Codex's multi-agent v2
+flag: `on (set by axl)`, `on (yours)`, `off (yours)` or `not set` (see
+[Codex: set up](harnesses/codex.md#set-up)). When a `codex` is on the `PATH`, a `Codex wake` line says whether this machine can wake
 Codex sessions, and why not when it cannot; when OpenCode is installed, an `OpenCode wake`
 line does the same for OpenCode chats:
 
