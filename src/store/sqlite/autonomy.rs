@@ -37,6 +37,20 @@ impl SqliteStore {
         if held != Some(guard.version) {
             return Ok(None);
         }
+        // The owner must still be between turns: not busy, and not reserved for a wake that
+        // is about to start one (a turn begun after the pass read the session).
+        let free: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM sessions
+              WHERE id = ? AND turn_state <> 'busy'
+                AND (wake_until IS NULL OR wake_until <= ?)",
+        )
+        .bind(guard.owner.to_string())
+        .bind(ts::enc(req.now))
+        .fetch_optional(&mut *tx)
+        .await?;
+        if free.is_none() {
+            return Ok(None);
+        }
         let marks = marks_in(&mut tx, guard.task, guard.owner_agent).await?;
         if marks
             .progress_at

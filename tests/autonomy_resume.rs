@@ -1253,3 +1253,73 @@ store_matrix!(autonomy_block_of_a_subtask_races_cleanly, |store: Arc<
         );
     }
 });
+
+store_matrix!(autonomy_block_loses_to_a_new_turn, |store: Arc<
+    dyn Store,
+>| async move {
+    // The pass read the owner idle; then the owner started a turn (or was reserved for
+    // one) before the block was written: the block must not land under it.
+    let env = Env::new(store);
+    let s = env.session(PA).await;
+    let task = env.held(&s, false).await;
+    let since = env.now();
+    env.clock.advance(Duration::minutes(5));
+    env.store
+        .report_turn(
+            s.session.id,
+            Some(TurnState::Busy),
+            Some(WakeChannel::ClaudeSocket),
+            env.now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        env.tasks
+            .block_for_autonomy(task.id, s.session.id, task.version, 3, since)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(env.get(task.id).await.status, TaskStatus::Claimed);
+    // Idle again, but reserved for a wake that has not started yet: still no block.
+    env.store
+        .report_turn(
+            s.session.id,
+            Some(TurnState::Idle),
+            Some(WakeChannel::ClaudeSocket),
+            env.now(),
+        )
+        .await
+        .unwrap();
+    let now = env.now();
+    assert!(
+        env.store
+            .reserve_session(&axle::store::Reservation {
+                session: s.session.id,
+                task: None,
+                now,
+                until: now + Duration::minutes(2),
+                live_since: now - Duration::minutes(5),
+                idle_before: now,
+                new_job: false,
+            })
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        env.tasks
+            .block_for_autonomy(task.id, s.session.id, task.version, 3, since)
+            .await
+            .unwrap(),
+        None
+    );
+    // Once the reservation lapses, the block goes through.
+    env.clock.advance(Duration::minutes(3));
+    assert!(
+        env.tasks
+            .block_for_autonomy(task.id, s.session.id, task.version, 3, since)
+            .await
+            .unwrap()
+            .is_some()
+    );
+});

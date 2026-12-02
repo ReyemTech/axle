@@ -1157,7 +1157,8 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<Vec<Task>>;
     /// Applies `req` (autonomy's `claimed → blocked`) only while `guard` holds, read in the
     /// same transaction as the write: progress or a re-arm committed after the caller's read
-    /// makes it miss (`None`), even when it did not move the task's version.
+    /// makes it miss (`None`), even when it did not move the task's version, and so does an
+    /// owner session that went busy or was reserved for a wake (unexpired at `req.now`).
     async fn block_for_autonomy(
         &self,
         guard: &AutonomyBlock,

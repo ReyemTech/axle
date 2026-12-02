@@ -41,6 +41,22 @@ impl PostgresStore {
         {
             return Ok(None);
         }
+        // The owner must still be between turns: not busy, and not reserved for a wake that
+        // is about to start one. `FOR SHARE` holds a turn report (an UPDATE of the row) until
+        // this transaction ends, so it cannot slip in between this read and the transition.
+        let free: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM sessions
+              WHERE id = $1 AND turn_state <> 'busy'
+                AND (wake_until IS NULL OR wake_until <= $2)
+              FOR SHARE",
+        )
+        .bind(guard.owner.as_uuid())
+        .bind(req.now)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if free.is_none() {
+            return Ok(None);
+        }
         let marks = marks_in(&mut tx, guard.task, guard.owner_agent).await?;
         if marks
             .progress_at
