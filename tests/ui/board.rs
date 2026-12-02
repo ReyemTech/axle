@@ -916,3 +916,124 @@ mod shipping {
         assert_eq!(all.html().select(&expanded).count(), 1);
     }
 }
+
+mod priority {
+    use super::*;
+    use axle::domain::Priority;
+
+    const WEB: &str = "acme/web";
+
+    async fn with_priority(app: &App, by: &Resolved, title: &str, p: Priority) -> Task {
+        let task = app.task(by, title, None).await;
+        app.state
+            .tasks
+            .set_priority(Caller::Human, task.id, p)
+            .await
+            .unwrap()
+    }
+
+    async fn compact_cookie(app: &App, cookie: &str) -> String {
+        let set = app.get("/ui/board/density?set=compact", Some(cookie)).await;
+        format!("{cookie}; {}", cookie_pair(&set.set_cookie.unwrap()))
+    }
+
+    #[tokio::test]
+    async fn priority_chip_words() {
+        let app = app().await;
+        let cookie = app.login().await;
+        let web = app.agent(WEB, "mac", "claude-code").await;
+        with_priority(&app, &web, "u", Priority::Urgent).await;
+        with_priority(&app, &web, "h", Priority::High).await;
+        with_priority(&app, &web, "l", Priority::Low).await;
+        let compact = compact_cookie(&app, &cookie).await;
+        for c in [&cookie, &compact] {
+            let page = app.get("/ui/board", Some(c)).await;
+            let mut words = select_texts(&page, ".card [data-chip^=priority-]");
+            words.sort();
+            assert_eq!(
+                words,
+                ["high priority", "low priority", "urgent priority"],
+                "{c}"
+            );
+            for (chip, word) in [
+                ("priority-urgent", "urgent priority"),
+                ("priority-high", "high priority"),
+                ("priority-low", "low priority"),
+            ] {
+                assert_eq!(
+                    select_texts(&page, &format!(".card [data-chip={chip}]")),
+                    [word]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn normal_has_no_chip() {
+        let app = app().await;
+        let cookie = app.login().await;
+        let web = app.agent(WEB, "mac", "claude-code").await;
+        app.task(&web, "plain", None).await;
+        let compact = compact_cookie(&app, &cookie).await;
+        for c in [&cookie, &compact] {
+            let page = app.get("/ui/board", Some(c)).await;
+            assert_eq!(select_texts(&page, ".card-title"), ["plain"]);
+            assert!(select_texts(&page, ".card [data-chip^=priority-]").is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn urgent_mail_and_priority_distinct() {
+        let app = app().await;
+        let cookie = app.login().await;
+        let web = app.agent(WEB, "mac", "claude-code").await;
+        // Urgent mail counts for a task the human created.
+        let task = app
+            .state
+            .tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: web.agent.project_id.unwrap(),
+                    title: "both".into(),
+                    body: "body".into(),
+                    priority: Some(Priority::Urgent),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        app.state
+            .messages
+            .send(
+                &Actor::Agent(web.agent.id, web.session.id),
+                NewMessage {
+                    to: Address::Task(task.id),
+                    subject: Some("Now".into()),
+                    body: "Need you".into(),
+                    importance: Importance::Urgent,
+                    reply_to: None,
+                },
+            )
+            .await
+            .unwrap();
+        let compact = compact_cookie(&app, &cookie).await;
+        let page = app.get("/ui/board", Some(&compact)).await;
+        assert_eq!(select_texts(&page, ".card [data-chip=urgent]"), ["urgent"]);
+        assert_eq!(
+            select_texts(&page, ".card [data-chip=priority-urgent]"),
+            ["urgent priority"]
+        );
+    }
+
+    #[tokio::test]
+    async fn key_lists_priority() {
+        let app = app().await;
+        let cookie = app.login().await;
+        let page = app.get("/ui/board", Some(&cookie)).await;
+        assert_eq!(
+            select_texts(&page, ".key-list [data-chip^=priority-]"),
+            ["urgent priority", "high priority", "low priority"]
+        );
+    }
+}

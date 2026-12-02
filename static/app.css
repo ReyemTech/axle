@@ -1333,3 +1333,7 @@ a.chip:hover { text-decoration: underline; }
 .chip[data-chip="autonomy"] { border-color: var(--rule-strong); background: transparent; color: var(--muted); }
 :is(.chip, .key-tag)[data-chip="nudge"] { border-color: var(--warn); background: transparent; color: var(--warn); }
 .board-bar .autonomy-chip { white-space: nowrap; }
+/* Task priority chips (urgent, high, low; normal has none). The word carries the meaning. */
+:is(.chip, .key-tag)[data-chip="priority-urgent"] { border-color: var(--danger); background: var(--danger-soft); color: var(--danger); }
+:is(.chip, .key-tag)[data-chip="priority-high"] { border-color: var(--warn); background: var(--warn-soft); color: var(--warn); }
+:is(.chip, .key-tag)[data-chip="priority-low"] { border-color: var(--rule-strong); background: transparent; color: var(--muted); }

@@ -320,6 +320,10 @@ pub struct CardView {
     pub overlaps: usize,
     /// Autonomy's resume nudges of the idle holder: `(nudge, of)`, the "nudge 2 of 3" chip.
     pub nudge: Option<(u32, u32)>,
+    /// The task's priority value (`low`, `normal`, `high`, `urgent`).
+    pub priority: &'static str,
+    /// The priority chip's words (`urgent priority`); `None` for normal, which shows nothing.
+    pub priority_label: Option<&'static str>,
 }
 
 /// What a delivering card in the Shipping column waits on, by the furthest stage its task has
@@ -633,6 +637,8 @@ async fn card(labels: &mut Labels<'_>, ctx: CardCtx, task: &Task) -> StoreResult
             .is_some_and(|b| b.waiting_on == Some(crate::domain::WaitingOn::Human)),
         compact: false,
         urgent: false,
+        priority: task.priority.as_str(),
+        priority_label: task.priority.label(),
         show_project: true,
         short_id: short_id(task.id),
         pr: None,
