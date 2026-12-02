@@ -3,6 +3,9 @@ members = ["cargo:."]
 
 # Config for 'dist'
 [dist]
+# CI retry settings for cargo-dist's nested download require a hand-edited release.yml.
+# allow-dirty keeps cargo-dist from overwriting or checking that workflow.
+allow-dirty = ["ci"]
 cargo-dist-version = "0.34.0"
 # The same installer `cargo-dist-version` picks, with curl retries in front of it: dist
 # writes `curl ... -LsSf <this>/cargo-dist-installer.sh | sh` into every "Install dist" step

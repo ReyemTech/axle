@@ -60,6 +60,13 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+      # The installer script invokes a second curl to fetch cargo-dist itself.
+      # curl reads ~/.curlrc on every invocation, including the nested download.
+      # See https://curl.se/docs/manpage.html for the config-file behavior.
+      - name: Configure curl retries for cargo-dist installer downloads
+        run: |
+          echo "retry = 5" > "$HOME/.curlrc"
+          echo "retry-all-errors" >> "$HOME/.curlrc"
       - name: Install dist
         # we specify bash to get pipefail; it guards against the `curl` command
         # failing. otherwise `sh` won't catch that `curl` returned non-0
