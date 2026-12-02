@@ -671,7 +671,10 @@ mod opencode_status_tests {
     use super::*;
 
     mod shared_fake_bin {
-        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/fake_bin.rs"));
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/common/fake_bin.rs"
+        ));
     }
 
     fn fake_opencode(body: &str) -> (PathBuf, PathBuf) {
