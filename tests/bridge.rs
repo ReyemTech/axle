@@ -1877,7 +1877,8 @@ async fn reset_server(seen: Seen, expect: String, still_wanted: bool, after: Dur
 }
 
 /// A bridge in herdr pane `w1:p9` (a fake herdr), against `reset_server`; returns what the
-/// server saw and the fake's argv log once a reset report arrived (or after 10 s).
+/// server saw and the fake's argv log once a reset report and a heartbeat arrived (each
+/// within `wait_for`'s 10 s).
 async fn reset_round(
     expect: String,
     still_wanted: bool,
@@ -1906,12 +1907,14 @@ async fn reset_round(
         ],
     )
     .await;
-    for _ in 0..200 {
-        if seen.lock().unwrap().iter().any(|(w, _, _)| *w == "reset") {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    // The report and a heartbeat (which names the pane) are both in before the bridge
+    // closes: the reset can come back before the first heartbeat went out.
+    let has = |what: &'static str| {
+        let seen = seen.clone();
+        move || seen.lock().unwrap().iter().any(|(w, _, _)| *w == what)
+    };
+    wait_for("a reset report", has("reset")).await;
+    wait_for("a heartbeat", has("heartbeat")).await;
     let (ok, stderr) = bridge.close().await;
     assert!(ok, "{stderr}");
     let argv = std::fs::read_to_string(bin_dir.join("argv.log")).unwrap_or_default();
