@@ -761,7 +761,8 @@ impl Poller {
                         Some(cached) => Some(cached.into_fetched()),
                         None => {
                             let path = status_path(sha);
-                            self.paged(st, run, &item.repo, projects, &path, &|_| false).await
+                            self.paged(st, run, &item.repo, projects, &path, &|_| false)
+                                .await
                         }
                     };
                     if matches!(&runs, Some(Fetched::NotModified)) {

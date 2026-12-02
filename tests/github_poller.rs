@@ -1510,7 +1510,8 @@ async fn ci_pagination_resumes_across_request_limited_cycles() {
             Some("failure"),
         )]))],
     );
-    f.stub.get(&status_path("aa1"), vec![StubResponse::ok(no_status())]);
+    f.stub
+        .get(&status_path("aa1"), vec![StubResponse::ok(no_status())]);
 
     for _ in 0..16 {
         let report = f.poller.cycle().await;
@@ -1530,7 +1531,11 @@ async fn ci_pagination_resumes_across_request_limited_cycles() {
         (format!("{}&page=2", checks_path("aa1")), 1),
         (format!("{}&page=3", checks_path("aa1")), 1),
     ] {
-        assert_eq!(paths.iter().filter(|p| **p == path).count(), expected, "{path}: {paths:?}");
+        assert_eq!(
+            paths.iter().filter(|p| **p == path).count(),
+            expected,
+            "{path}: {paths:?}"
+        );
     }
 }
 
@@ -1562,7 +1567,8 @@ async fn completed_check_runs_wait_for_status_across_cycles() {
             Some("success"),
         )]))],
     );
-    f.stub.get(&status_path("aa1"), vec![StubResponse::ok(no_status())]);
+    f.stub
+        .get(&status_path("aa1"), vec![StubResponse::ok(no_status())]);
 
     for _ in 0..16 {
         let report = f.poller.cycle().await;
@@ -1581,7 +1587,11 @@ async fn completed_check_runs_wait_for_status_across_cycles() {
         (format!("{}&page=2", checks_path("aa1")), 1),
         (status_path("aa1"), 1),
     ] {
-        assert_eq!(paths.iter().filter(|p| **p == path).count(), expected, "{path}: {paths:?}");
+        assert_eq!(
+            paths.iter().filter(|p| **p == path).count(),
+            expected,
+            "{path}: {paths:?}"
+        );
     }
 }
 
@@ -1642,7 +1652,11 @@ async fn review_pagination_resumes_across_request_limited_cycles() {
         (format!("{}&page=2", reviews_path(12)), 1),
         (format!("{}&page=3", reviews_path(12)), 1),
     ] {
-        assert_eq!(paths.iter().filter(|p| **p == path).count(), expected, "{path}: {paths:?}");
+        assert_eq!(
+            paths.iter().filter(|p| **p == path).count(),
+            expected,
+            "{path}: {paths:?}"
+        );
     }
 }
 
