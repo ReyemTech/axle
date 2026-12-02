@@ -655,7 +655,7 @@ impl HandoffService {
         }
         let sent = self
             .wake
-            .wake_session(s.id, WakeTrigger::HandoffCompose, compose_for(&h))
+            .wake_handoff(s.id, WakeTrigger::HandoffCompose, compose_for(&h))
             .await?;
         if sent.is_none() {
             return Ok(h);
@@ -699,7 +699,7 @@ impl HandoffService {
             return Ok(());
         }
         self.wake
-            .wake_session(to, WakeTrigger::HandoffContinue, text::CONTINUE.to_string())
+            .wake_handoff(to, WakeTrigger::HandoffContinue, text::CONTINUE.to_string())
             .await?;
         Ok(())
     }
