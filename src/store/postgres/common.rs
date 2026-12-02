@@ -738,15 +738,20 @@ pub(super) async fn follow_children(
         return Ok(None);
     };
     let query = match change {
+        // A done parent keeps the furthest stage it showed or its own PR reached, so a
+        // release that closes it is not hidden behind the derived `merged`.
         ParentMove::Done => sqlx::query(concat!(
             "UPDATE tasks
-                SET status = 'done', done_at = $1, version = version + 1, updated_at = $1
+                SET status = 'done', done_at = $1,
+                    delivery_stage = COALESCE($3, delivery_stage),
+                    version = version + 1, updated_at = $1
               WHERE id = $2 AND status = 'delivering'
               RETURNING ",
             task_cols!()
         ))
         .bind(source.at)
-        .bind(parent.as_uuid()),
+        .bind(parent.as_uuid())
+        .bind(state.stage.max(state.own).map(|s| s.as_str())),
         ParentMove::Stage(stage) => sqlx::query(PARENT_STAGE_SQL.as_str())
             .bind(source.at)
             .bind(parent.as_uuid())

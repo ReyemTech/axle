@@ -1860,6 +1860,33 @@ store_matrix!(advance_forward_only, |store: Arc<dyn Store>| async move {
     assert!(fx.advance(TaskId::new(), Merged, T3).await.is_none());
 });
 
+// axl-b6f193f4: a release that closes a delivering parent (its subtasks done) keeps the
+// parent's own stage: the Done row shows Released, not the derived Merged.
+store_matrix!(parent_closed_by_release_keeps_its_stage, |store: Arc<
+    dyn Store,
+>| async move {
+    use DeliveryStage::*;
+    let fx = Fx::new(store).await;
+    fx.stages(&[InPr, Merged, Released]).await;
+    let parent = fx.claimed("parent", None).await;
+    let child = fx.claimed("review", Some(parent.id)).await;
+    fx.link(parent.id, 95).await;
+    assert_eq!(fx.complete(child.id, T1).await.1, CompletionTarget::Done);
+    assert_eq!(
+        fx.complete(parent.id, T1).await.1,
+        CompletionTarget::Delivering(InPr)
+    );
+    let merged = fx.advance(parent.id, Merged, T2).await.expect("merged");
+    assert_eq!(merged.task.status, TaskStatus::Delivering);
+    assert_eq!(merged.task.delivery_stage, Some(Merged));
+
+    let released = fx.advance(parent.id, Released, T3).await.expect("released");
+    assert!(released.delivered);
+    assert_eq!(released.task.status, TaskStatus::Done);
+    assert_eq!(released.task.delivery_stage, Some(Released));
+    assert_eq!(released.task, fx.get(parent.id).await);
+});
+
 store_matrix!(
     advance_race_has_one_winner,
     |store: Arc<dyn Store>| async move {

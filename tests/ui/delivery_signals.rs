@@ -634,3 +634,52 @@ async fn webhook_without_public_url_keeps_page() {
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert!(r.body.contains("AXL_PUBLIC_URL"), "{}", r.body);
 }
+
+/// axl-b6f193f4: a delivering task with a done subtask (a review task) that a release
+/// finishes keeps its version: the parent rule closes it at its project's last stage, and
+/// the Done card still shows the release chip.
+#[tokio::test]
+async fn release_chip_on_parent_closed_by_release() {
+    let f = fx(app().await).await;
+    f.app
+        .state
+        .delivery
+        .set_stages(
+            &f.project,
+            vec![
+                DeliveryStage::InPr,
+                DeliveryStage::Merged,
+                DeliveryStage::Released,
+            ],
+        )
+        .await
+        .unwrap();
+    let task = f.delivering("Ship it", 1).await;
+    // A subtask added while it delivers, then finished (no PR of its own).
+    let child = f.app.task(&f.web, "Review it", Some(task.id)).await;
+    f.app.claim(&f.web, child.id).await;
+    f.app
+        .state
+        .tasks
+        .complete(
+            &f.web,
+            child.id,
+            Completion {
+                summary: "reviewed".into(),
+                ..Completion::default()
+            },
+        )
+        .await
+        .unwrap();
+    f.release("v1.4.2", &task).await;
+    let after = f.app.state.store.get_task(task.id).await.unwrap().unwrap();
+    assert_eq!(after.status, axle::domain::TaskStatus::Done);
+    assert_eq!(
+        after.delivery_stage,
+        Some(DeliveryStage::Released),
+        "the release closed it, so its stage is Released"
+    );
+    let board = f.app.get("/ui/board", Some(&f.cookie)).await;
+    let chip = format!("#task-{} [data-chip=release]", task.id);
+    assert_eq!(select_texts(&board, &chip), ["v1.4.2"], "{}", board.body);
+}
