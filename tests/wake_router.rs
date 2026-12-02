@@ -1616,7 +1616,7 @@ async fn route_with_unsanctioned_needs_the_flag() {
 
 #[tokio::test]
 async fn autonomy_wake_validation_tracks_reservation_and_off_emits_cancel() {
-    let env = Env::new().await;
+    let mut env = Env::new().await;
     let s = env.session("a").await;
     env.idle_for(&s, Duration::minutes(20)).await;
     let task = env.unsanctioned("loose work").await;
