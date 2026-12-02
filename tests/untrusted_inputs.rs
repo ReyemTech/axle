@@ -1,5 +1,6 @@
 //! Bounded property coverage for production boundaries that receive peer-authored input.
 
+use std::collections::HashMap;
 use std::future::IntoFuture;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,7 +16,7 @@ use axle::store::sqlite::SqliteStore;
 use axle::store::Store;
 use axle::usage::parsers::{self, ParserState, parse_all};
 use axum::body::Body;
-use axum::http::{Request, header};
+use axum::http::{HeaderName, HeaderValue, Request, header};
 use proptest::prelude::*;
 use proptest::test_runner::TestRunner;
 use rmcp::model::{CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation};
@@ -29,11 +30,14 @@ use tower::ServiceExt as TowerServiceExt;
 
 const MAX_INPUT: usize = 8 * 1024;
 const QUICK_CASES: u32 = 32;
+static MCP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn config() -> ServerConfig {
     ServerConfig::from_lookup(|key| match key {
         "DATABASE_URL" => Some("sqlite::memory:".into()),
         "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
+        "AXL_RATE_LIMIT_PER_SEC" => Some("10000".into()),
+        "AXL_RATE_LIMIT_BURST" => Some("10000".into()),
         _ => None,
     })
     .unwrap()
@@ -252,8 +256,25 @@ async fn mcp_app() -> McpApp {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
     let server = tokio::spawn(axum::serve(listener, router(state)).into_future());
+    let session = uuid::Uuid::now_v7().to_string();
+    let headers = [
+        ("x-axl-project", "github.com/example/property-test"),
+        ("x-axl-host", "property-host"),
+        ("x-axl-harness", "claude-code"),
+        ("x-axl-session", session.as_str()),
+    ]
+    .into_iter()
+    .map(|(name, value)| {
+        (
+            HeaderName::from_bytes(name.as_bytes()).unwrap(),
+            HeaderValue::from_str(value).unwrap(),
+        )
+    })
+    .collect::<HashMap<_, _>>();
     let transport = StreamableHttpClientTransport::from_config(
-        StreamableHttpClientTransportConfig::with_uri(url.as_str()).auth_header(token),
+        StreamableHttpClientTransportConfig::with_uri(url.as_str())
+            .auth_header(token)
+            .custom_headers(headers),
     );
     let client = ClientConfig::new(
         ClientCapabilities::default(),
@@ -266,23 +287,79 @@ async fn mcp_app() -> McpApp {
 }
 
 #[test]
-fn typed_mcp_arguments_dispatch_or_return_protocol_errors_for_bounded_values() {
+fn typed_mcp_arguments_dispatch_numeric_limits_and_return_tool_content() {
+    let _lock = MCP_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let runtime = runtime();
     let app = runtime.block_on(mcp_app());
-    let strategy = (bounded_bytes(), bounded_string(), 0usize..=16);
+    let strategy = (1u32..=100, bounded_bytes(), bounded_string(), 0usize..=16);
     let mut runner = TestRunner::new(property_config());
     runner
-        .run(&strategy, |(bytes, text, depth)| {
+        .run(&strategy, |(limit, bytes, text, depth)| {
             let mut deep = serde_json::Value::Null;
             for _ in 0..depth {
                 deep = json!([deep]);
             }
             let args = json!({
-                "limit": String::from_utf8_lossy(&bytes),
+                "limit": limit,
                 "after": text,
                 "extra": deep,
-                "other_extra": bytes,
+                "other_extra": bytes.len(),
             });
+            let arguments = args.as_object().cloned().unwrap_or_default();
+            let result = runtime.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    app.client.call_tool(
+                        CallToolRequestParams::new("project_list".to_string())
+                            .with_arguments(arguments),
+                    ),
+                )
+                .await
+            });
+            prop_assert!(
+                result.is_ok(),
+                "MCP dispatch did not return within the test bound"
+            );
+            let result = result.unwrap();
+            prop_assert!(
+                result.is_ok(),
+                "valid arguments should return an MCP result: {}",
+                result.as_ref().err().map(ToString::to_string).unwrap_or_default()
+            );
+            let result = result.unwrap();
+            prop_assert!(!result.is_error.unwrap_or(false));
+            let output = result
+                .content
+                .iter()
+                .filter_map(|item| item.as_text().map(|text| text.text.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            prop_assert!(!output.is_empty(), "successful tool result must contain text");
+            let output: serde_json::Value = serde_json::from_str(&output)
+                .expect("project_list success content is JSON");
+            prop_assert!(output.get("projects").is_some());
+            prop_assert!(output.get("next").is_some());
+            Ok(())
+        })
+        .unwrap();
+    app.server.abort();
+}
+
+#[test]
+fn typed_mcp_arguments_reject_wrong_limit_types() {
+    let _lock = MCP_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let runtime = runtime();
+    let app = runtime.block_on(mcp_app());
+    let wrong_limit = prop_oneof![
+        bounded_string().prop_map(serde_json::Value::String),
+        Just(json!(true)),
+        Just(json!([1, 2, 3])),
+        Just(json!({"nested": "value"})),
+    ];
+    let mut runner = TestRunner::new(property_config());
+    runner
+        .run(&wrong_limit, |limit| {
+            let args = json!({"limit": limit});
             let arguments = args.as_object().cloned().unwrap_or_default();
             let result = runtime.block_on(async {
                 tokio::time::timeout(
@@ -298,8 +375,12 @@ fn typed_mcp_arguments_dispatch_or_return_protocol_errors_for_bounded_values() {
                 result.is_ok(),
                 "MCP dispatch did not return within the test bound"
             );
-            if let Ok(result) = result.unwrap() {
-                prop_assert!(result.is_error.is_some() || !result.content.is_empty());
+            match result.unwrap() {
+                Err(error) => prop_assert!(!error.to_string().is_empty()),
+                Ok(result) => {
+                    prop_assert_eq!(result.is_error, Some(true));
+                    prop_assert!(!result.content.is_empty());
+                }
             }
             Ok(())
         })
