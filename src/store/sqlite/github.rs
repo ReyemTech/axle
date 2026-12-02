@@ -72,7 +72,9 @@ impl SqliteStore {
         let rows = sqlx::query(
             "SELECT t.id AS id, p.url AS url,
                     (SELECT MAX(s.reached_at) FROM task_stages s WHERE s.task_id = t.id)
-                        AS waiting_since
+                        AS waiting_since,
+                    (SELECT json_extract(s.detail, '$.sha') FROM task_stages s
+                      WHERE s.task_id = t.id AND s.stage = 'merged') AS merged_sha
                FROM tasks t
                JOIN task_prs p ON p.task_id = t.id
                JOIN project_delivery d ON d.project_id = t.project_id
@@ -87,6 +89,7 @@ impl SqliteStore {
             let id: TaskId = uuid_of(row.try_get("id")?)?;
             let url: &str = row.try_get("url")?;
             let waiting: Option<&str> = row.try_get("waiting_since")?;
+            let merged_sha: Option<String> = row.try_get("merged_sha")?;
             let pr = prs_of(&mut conn, id)
                 .await?
                 .into_iter()
@@ -109,6 +112,7 @@ impl SqliteStore {
                 pr,
                 delivery,
                 waiting_since,
+                merged_sha,
             });
         }
         out.sort_by_key(|f| (f.waiting_since, f.task.id, f.pr.position));

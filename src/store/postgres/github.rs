@@ -73,7 +73,9 @@ impl PostgresStore {
         let rows = sqlx::query(
             "SELECT t.id AS id, p.url AS url,
                     (SELECT MAX(s.reached_at) FROM task_stages s WHERE s.task_id = t.id)
-                        AS waiting_since
+                        AS waiting_since,
+                    (SELECT s.detail->>'sha' FROM task_stages s
+                      WHERE s.task_id = t.id AND s.stage = 'merged') AS merged_sha
                FROM tasks t
                JOIN task_prs p ON p.task_id = t.id
                JOIN project_delivery d ON d.project_id = t.project_id
@@ -88,6 +90,7 @@ impl PostgresStore {
             let id: TaskId = row.try_get::<Uuid, _>("id")?.into();
             let url: &str = row.try_get("url")?;
             let waiting: Option<OffsetDateTime> = row.try_get("waiting_since")?;
+            let merged_sha: Option<String> = row.try_get("merged_sha")?;
             let task = sqlx::query(concat!(
                 "SELECT ",
                 task_cols!(),
@@ -120,6 +123,7 @@ impl PostgresStore {
                 task,
                 pr,
                 delivery,
+                merged_sha,
             });
         }
         out.sort_by_key(|f| (f.waiting_since, f.task.id, f.pr.position));

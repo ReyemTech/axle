@@ -14,6 +14,9 @@ pub struct InFlight {
     pub pr: TaskPr,
     pub delivery: ProjectDelivery,
     pub waiting_since: OffsetDateTime,
+    /// The merge commit the task's Merged stage recorded (its detail's `sha`), if any: the
+    /// last merge into the default branch, which Released and Deployed follow.
+    pub merged_sha: Option<String>,
 }
 
 /// The longest PR title stored.
