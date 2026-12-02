@@ -109,9 +109,20 @@ impl Env {
             .unwrap();
     }
 
-    /// A task `s` holds.
+    /// A task `s` holds. New-task wakes are off: creating it would otherwise announce it to
+    /// the project's sessions (`work.wake_on_new_task`) and log rows these tests do not
+    /// expect; the nudge is what they test.
     async fn held(&self, s: &Resolved) -> Task {
         let project_id = s.agent.project_id.unwrap();
+        axle::service::settings::set(
+            &*self.store,
+            self.now(),
+            SettingScope::Project(project_id),
+            "work.wake_on_new_task",
+            &json!(false),
+        )
+        .await
+        .unwrap();
         let task = self
             .tasks
             .create(
