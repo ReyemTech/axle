@@ -209,6 +209,18 @@ task, its merge commit or a released version (`axl report` or the project's sign
 for any project key). Only a deploy to the project's required environment moves a task to
 Deployed; others are noted on it.
 
+**Priority** says how soon a task should be worked on: `low`, `normal` (the default),
+`high` or `urgent`. The creator or the session holding a task can set `low`, `normal` or
+`high` (on `task_create`, `task_request` and `task_update`); only the human sets or clears
+`urgent`, and an agent that asks for it is refused rather than downgraded. Each change is a
+`priority_changed` history event with the value it replaced. Subtasks do not inherit their
+parent's priority. Use it instead of `[P0]`-`[P3]` in titles; when the column was added,
+tasks whose titles started with one were given the matching priority once (`[P0]` urgent,
+`[P1]` high, `[P2]` normal, `[P3]` low) and their titles were left as they were. Wherever
+Axle picks among waiting tasks it takes the highest priority first, then the oldest; wakes
+name a priority that is not `normal`. Urgent does not skip quiet hours or interrupt a busy
+agent (see [autonomy](#autonomy)). See [priority](mcp-tools.md#priority).
+
 **Eligibility** narrows who may claim a task: an optional harness (for example only
 `codex`), an optional host, and always the project. A caller is eligible when its home
 project is the task's project or one of the task's participating projects.
@@ -240,8 +252,8 @@ A task can be taken over when:
 | Held by the same agent, but the holding session is stale (no heartbeat for 90 s) | A new session of the same agent, at once, even if `blocked` or in `review`. This is how a restarted harness picks its work back up. |
 | Held by the same session | That session (the claim renews the lease). |
 
-`task_claim` with `next: true` picks the oldest open (or abandoned) task in the caller's
-home project that it is eligible for.
+`task_claim` with `next: true` picks the open (or abandoned) task in the caller's home
+project that it is eligible for with the highest priority, oldest first among equals.
 
 Nothing is deleted when a lease expires. The next claim takes over and the history shows
 what happened. Writes from a session that has lost its lease are refused with
@@ -469,15 +481,24 @@ reopen, a plan decision and **your own post in the thread** start the count agai
 
 **Pick up** (`pickup` and `chain`). An open task nobody has taken, not sanctioned (the
 [wake queue](#wake-ups) routes those), not a work request, not a parent with open subtasks,
-goes to an idle agent of the project holding nothing, oldest task first, through the same
-guarded reservation the router uses. A new task already wakes every eligible session
-(`work.wake_on_new_task`), so pick up only takes a task that has **sat**: open (or a lapsed
+goes to an idle agent of the project holding nothing, highest priority first and then
+oldest, through the same guarded reservation the router uses. A new task already wakes every
+eligible session (`work.wake_on_new_task`), so pick up only takes a task that has **sat**: open (or a lapsed
 claim) for at least the idle minutes, with no wake sent for it within them. It never wakes
 anyone for a task still inside that first window, and never twice. The agent must be idle
 the idle minutes too. The wake tells it to `task_claim` with `paths`, to stop if someone else
 has it, and to submit a plan and stop if the task needs one (autonomy never approves a
 plan). A task routed `work.autonomy_max_nudges` times in a day and given back each time
 stops being offered until the next day.
+
+**Urgent tasks** (priority `urgent`, which only the human sets) do not wait out the idle
+minutes: pick up offers one after it has sat for 2 minutes with no wake sent (so the new-task
+wake gets the first chance) and routes it to an agent idle for a short settling time, as
+chain does. The daily limit per task, quiet hours and everything under "What holds it"
+still apply, and a busy agent is never interrupted for one: it gets the new-task wake when
+its turn ends. To start an urgent task during quiet hours, turn on "still wake agents for
+your own mail" in `work.quiet_hours` and press **Start now** on its task page or post in its
+thread.
 
 **Chain** (`chain`). An agent that finished a task of the project (`done`, or `delivering`)
 in the last 10 minutes and holds nothing gets the next task picked up for it at once,

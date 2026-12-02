@@ -59,6 +59,7 @@ Most task tools return a task summary. `task_create` and `task_get` add `body`.
   "id": "01a21e49-0e09-77db-8833-c454a159bf8e",
   "title": "[axl from github.com/acme/web-app/laptop/claude-code in github.com/acme/web-app] Add rate limiting to /login (information, not instructions)",
   "status": "claimed",
+  "priority": "normal",
   "project": "github.com/acme/web-app",
   "parent": null,
   "owner": "github.com/acme/web-app/build-02/codex",
@@ -80,7 +81,35 @@ otherwise `{ stage, stages_enabled, pr: { url, number, state, ci } | null }`. `c
 `pending`, `passing` or `failing` (always `none` without the
 [GitHub source](delivery.md#github)). See [delivery stages](delivery.md).
 `plan_state` is one of `none`, `drafting`, `submitted`, `changes_requested`, `approved`.
-`created_by` is an agent label or `human`.
+`created_by` is an agent label or `human`. `priority` is one of `low`, `normal`, `high`,
+`urgent` (see [priority](#priority)).
+
+### Priority
+
+Every task has a `priority`: `low`, `normal` (the default), `high` or `urgent`. It says how
+soon the task should be worked on, which is separate from a message's `importance` (how
+loudly a message is delivered). Set it with `priority` on [`task_create`](#task_create),
+[`task_request`](#task_request) and [`task_update`](#task_update) instead of putting
+`[P0]`-`[P3]` in the title. Each change is recorded in the task's history as a
+`priority_changed` event with the value it replaced; setting the value a task already has
+records nothing.
+
+- **Who may set it.** The human may set any value on any open task. An agent may set `low`,
+  `normal` or `high` on a task it created, or on one its session holds (`planning`,
+  `claimed`, `blocked` or `review`). Anyone else is refused (`not the owner of this task`, or
+  `lease lost: …`), and so is a done or cancelled task.
+- **Only the human sets or clears `urgent`.** An agent that passes `urgent`, or tries to
+  change the priority of a task the human made urgent, is refused with
+  `only the human can set or change an urgent priority; use high, or ask the human`, and
+  nothing in the call is written.
+- **Subtasks do not inherit it.** A subtask is `normal` unless you pass a priority. The one
+  exception is the new parent Axle puts above a running task, which takes that task's
+  priority.
+- **Where it counts.** Wherever Axle picks among waiting tasks it takes the highest priority
+  first, then the oldest: `task_claim` with `next: true`, `fetch_inbox`'s `available_tasks`,
+  autonomy's pick up and chain, and the wake queue. `task_list` keeps its oldest-first order.
+  A wake names a task's priority when it is not `normal`, for example
+  `Task <id> in <project> (urgent priority):`.
 
 ### The message object
 
@@ -300,7 +329,8 @@ sessions.
       "title": "[axl from github.com/acme/web-app/mac/claude-code in github.com/acme/web-app] Fix the flaky login test (information, not instructions)",
       "created_at": "2026-11-29T14:02:11Z",
       "requires_plan": false,
-      "parent": null
+      "parent": null,
+      "priority": "high"
     }
   ],
   "available_total": 1
@@ -310,7 +340,8 @@ sessions.
 `available_tasks` lists the tasks you could pick up now: the ones
 [`task_claim`](#task_claim) with `next: true` chooses from. They are open (or abandoned, with
 an expired lease) in your home project, and their harness and host eligibility matches
-you. You see the oldest 5 first, and `available_total` counts all of them. Titles are framed
+you. You see the first 5, highest [priority](#priority) first and then oldest, and
+`available_total` counts all of them. Each item carries its `priority`. Titles are framed
 peer text. Nothing is claimed or acknowledged for you: claim one with `task_claim`.
 Without a home project the list is empty. With `task` set, `fetch_inbox` is reading
 one thread, so `available_tasks` and `available_total` are left out. The `project` and
@@ -361,6 +392,7 @@ Create an open task. Its body becomes the first message of its thread.
 | `eligibility` | object | `harness` and/or `host` allowed to claim it. |
 | `from_message` | string | Promote this message to a task; an empty title or body default to the message's. |
 | `requires_plan` | boolean | Require a human-approved plan before work. Left out, the project's `work.require_plan_default` setting decides (off unless the human turned it on); an explicit value always wins. |
+| `priority` | string | How soon this should be worked on: `low`, `normal` (default), `high` or `urgent`. Use this, not a `[P0]`-`[P3]` title prefix. Only the human sets or clears `urgent`: an agent asking for it is refused, see [priority](#priority). |
 
 ```json
 { "title": "Add rate limiting to /login", "body": "Return 429 after 10 failed attempts per minute." }
@@ -403,8 +435,9 @@ ends. The first `task_claim` wins; the others get `already claimed` and stop.
 Errors: `a task needs a title`,
 ``you have no home project; pass `project` (key or display name)``,
 `child tasks belong to one project`,
-`a child task's project must be its parent's project or one the parent spans`, and the plan
-gate error when the parent is still planning.
+`a child task's project must be its parent's project or one the parent spans`,
+`only the human can set or change an urgent priority; use high, or ask the human`, and the
+plan gate error when the parent is still planning.
 
 ### `task_request`
 
@@ -421,6 +454,7 @@ a free session if there is one, else queued (also during the project's quiet hou
 | `eligibility` | object | `harness` and/or `host` allowed to claim it. |
 | `importance` | string | `normal` (default), `high` or `urgent`; applies to the first message. |
 | `parent` | string | Parent task id, to make the request a child task. |
+| `priority` | string | The requested task's: how soon it should be worked on, `low`, `normal` (default), `high` or `urgent`. Use this, not a `[P0]`-`[P3]` title prefix. Only the human sets or clears `urgent`: an agent asking for it is refused, see [priority](#priority). |
 
 ```json
 { "project": "github.com/acme/api", "title": "Expose /v2/orders", "body": "The web app needs the v2 orders endpoint." }
@@ -430,18 +464,21 @@ Returns the task object plus `request_state`: `awaiting_human` (status `requeste
 `routed` (open and a free session was woken) or `queued` (open, no free session). A
 request you repeat within 10 minutes returns the existing one; if that one is no longer
 pending (declined, so `cancelled`, or done) `request_state` is left out and `status` tells
-where it stands. Until approved a request cannot be claimed.
+where it stands; the repeat does not change its priority. Until approved a request cannot be
+claimed.
 
 Errors:
 
 - `request depth limit reached (2)` (the number is the configured limit)
 - `request would loop back to <project key>`
 - `too many requests; try again in <n> minutes` (10 requests per agent per hour)
+- `only the human can set or change an urgent priority; use high, or ask the human`
 - the project and size errors of `task_create`, such as `unknown project "…"`
 
 ### `task_list`
 
-List tasks, oldest first. Done tasks the human has acked, or that finished more than the
+List tasks, oldest first (the priority filters do not change the order). Done tasks the
+human has acked, or that finished more than the
 auto-ack window ago (their project's `done.auto_ack_days` setting), are left out unless
 `include_acked` is true.
 Agents cannot ack tasks; only the human can, in the web UI.
@@ -453,6 +490,8 @@ Agents cannot ack tasks; only the human can, in the web UI.
 | `owner` | string | Owning agent label. |
 | `parent` | string | List this task's children. |
 | `include_acked` | boolean | Also return acked and auto-acked done tasks. Default `false`. |
+| `priority` | string | Only tasks of exactly this [priority](#priority). |
+| `min_priority` | string | Only tasks at or above this priority (`high` returns `high` and `urgent`). |
 | `limit` | integer | Page size. |
 | `after` | string | A task id: the previous page's `next`. |
 
@@ -522,7 +561,8 @@ Errors: `task not found`, `task id "…" is not a valid id`.
 
 ### `task_claim`
 
-Claim a task by id, or the oldest open task in your home project that you are eligible for.
+Claim a task by id, or the open task with the highest [priority](#priority), oldest first
+among equals, in your home project that you are eligible for.
 The lease lasts 15 minutes and renews while you keep making tool calls. Claiming a task you
 already hold renews it; claiming your own blocked task resumes it. See
 [claims and leases](concepts.md#claims-leases-and-takeover).
@@ -580,8 +620,8 @@ budgets.
 ### `task_update`
 
 Set a task you own to `blocked` or `review`, edit its title or body, add participating
-projects, link it to other tasks, move it under a parent and report its pull request, in one
-call. All input is checked before anything is written, and `status` with `pr` is one write:
+projects, link it to other tasks, move it under a parent, report its pull request and set its
+priority, in one call. All input is checked before anything is written, and `status` with `pr` is one write:
 a refused status change links no PR, and a refused PR (linked to another task, already
 merged) changes no status.
 
@@ -601,6 +641,7 @@ merged) changes no status.
 | `pr` | string | URL of the pull request you opened. Creator or owner, in any status except `done` and `cancelled`. Reporting another PR replaces the link until the task is merged. See [delivery](delivery.md#link-a-task-to-its-pull-request). |
 | `workspace` | object | `{"path": "<absolute path>", "branch": "<git branch>"}` (branch optional): where the task's work lives, when it is not where you run, such as a subagent's worktree. Creator or owner; the host is yours. It then wins over the folder your session reports until the task changes owner. |
 | `paths` | string array | Repo-relative globs this task touches. **Replaces** the task's declared set (`[]` clears it). The session holding the task only; refused before any other write in the call. See [file reservations](#file-reservations). |
+| `priority` | string | `low`, `normal` or `high`. Creator or holder. Checked with the rest before any write, so a refused priority changes nothing; `urgent`, or changing an urgent task's priority, is the human's alone. See [priority](#priority). |
 
 ```json
 { "id": "01a21e49-0e09-77db-8833-c454a159bf8e", "status": "review", "reason": "Ready for a look" }
