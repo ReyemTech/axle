@@ -80,7 +80,7 @@ pub fn prefix(s: &str, room: usize) -> &str {
 /// message and, when some are left out, `…and N more; use fetch_inbox to read them.`
 /// `picked` is in display order (`ordered`: urgent, high, newest). The human's own messages
 /// are listed first and are never left out for anyone else's; the others fill what is left,
-/// at most `max` lines in all. `None` when not even the count fits. Only the returned
+/// at most `max` of them (the human's take bytes, never these slots). `None` when not even the count fits. Only the returned
 /// messages were shown.
 pub(super) fn fit_mail<'a>(
     picked: &[&'a Item],
@@ -103,15 +103,16 @@ pub(super) fn fit_mail<'a>(
     }
     let lines: Vec<String> = picked.iter().map(|i| entry(i)).collect();
     let mut shown = vec![false; total];
-    let mut count = 0;
+    // Only the others count toward `max`.
+    let mut others = 0;
     for human in [true, false] {
         for (n, i) in picked.iter().enumerate() {
-            if i.from_human != human || (!human && count >= max) {
+            if i.from_human != human || (!human && others >= max) {
                 continue;
             }
             if take(&mut left, LINE_SEP + json_len(&lines[n])) {
                 shown[n] = true;
-                count += 1;
+                others += usize::from(!human);
             }
         }
     }
@@ -225,6 +226,13 @@ mod tests {
             )),
             "{text}"
         );
+        // The human's messages never take the others' slots: up to `max` others still fit.
+        let mut many: Vec<Item> = (0..8).map(|n| item(n, false, "urgent")).collect();
+        many.extend((10..16).map(|n| item(n, true, "normal")));
+        let picked: Vec<&Item> = super::super::ordered(many.iter().collect());
+        let (_, shown) = fit_mail(&picked, 5, BUDGET).unwrap();
+        assert_eq!(shown.iter().filter(|i| i.from_human).count(), 6);
+        assert_eq!(shown.iter().filter(|i| !i.from_human).count(), 5);
         // A room too small for the count line lists nothing.
         assert!(fit_mail(&picked, 5, 20).is_none());
         assert!(fit_mail(&[], 5, 2_000).is_none());

@@ -3563,6 +3563,7 @@ store_matrix!(
             "{ctx}"
         );
         assert!(ctx.contains("more; use fetch_inbox to read them."), "{ctx}");
-        assert!(ctx.matches("[axl from").count() <= 5, "{ctx}");
+        // The human's message takes no peer slot: five peers are still listed beside it.
+        assert_eq!(ctx.matches("· linux · codex in").count(), 5, "{ctx}");
     }
 );
