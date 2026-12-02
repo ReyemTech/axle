@@ -423,3 +423,66 @@ async fn a_push_that_still_conflicts_keeps_the_conflict_age() {
     conflict_at(&app, &t, true, "0a0a0a0").await;
     assert!(conflict_previews(&app, &cookie).await.is_empty());
 }
+
+/// What the GitHub source applies when it reads PR `n` of acme/web-app at `sha` as `state`
+/// (`open` or `closed`, unmerged).
+async fn read_pr(app: &App, n: i64, sha: &str, state: &str) {
+    let pr: axle::delivery::github::api::PullRequest = serde_json::from_value(serde_json::json!({
+        "number": n,
+        "state": state,
+        "title": "t",
+        "html_url": format!("https://github.com/acme/web-app/pull/{n}"),
+        "merged_at": null,
+        "merge_commit_sha": null,
+        "head": { "ref": "feat/x", "sha": sha },
+        "base": { "ref": "main", "repo": { "default_branch": "main" } },
+    }))
+    .unwrap();
+    let repo = axle::delivery::links::RepoRef::parse("acme/web-app").unwrap();
+    app.state.delivery.apply_pr(&repo, &pr, true).await.unwrap();
+}
+
+// Regression (review): closing a PR ends its overlaps, so reopening it starts a new episode
+// whose age counts from the reopening.
+#[tokio::test]
+async fn a_closed_then_reopened_pr_starts_a_new_overlap() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let (_, one, two) = overlapping(&app).await;
+    app.clock.advance(time::Duration::hours(7));
+    assert_eq!(overlap_cards(&app, &cookie).await.len(), 1);
+
+    read_pr(&app, 13, "bb1", "closed").await;
+    assert!(overlap_cards(&app, &cookie).await.is_empty());
+    let stops: Vec<bool> = app
+        .state
+        .store
+        .task_events(two.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == TaskEventKind::PrOverlap)
+        .map(|e| e.payload.unwrap()["overlapping"] == true)
+        .collect();
+    assert_eq!(stops, [true, false], "the close records the stop");
+
+    app.clock.advance(time::Duration::hours(1));
+    read_pr(&app, 13, "bb1", "open").await;
+    pr_files(&app, &two, 13, "bb1", &["src/a.rs"]).await;
+    // (Sign in again: the UI session would lapse during the waits below.)
+    let cookie = app.login().await;
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(board.status, StatusCode::OK);
+    assert!(
+        overlap_cards(&app, &cookie).await.is_empty(),
+        "a new episode"
+    );
+    app.clock
+        .advance(time::Duration::hours(5) + time::Duration::minutes(59));
+    assert!(overlap_cards(&app, &cookie).await.is_empty());
+    app.clock.advance(time::Duration::minutes(1));
+    let cards = overlap_cards(&app, &cookie).await;
+    assert_eq!(cards.len(), 1, "{cards:?}");
+    assert!(cards[0].1.contains("for 6h"), "{}", cards[0].1);
+    let _ = one;
+}

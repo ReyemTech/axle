@@ -689,16 +689,22 @@ async fn overlap_needs(
             }
         }
     }
+    // Starts (`true`) and stops (`false`) of the pair, from one task's history. Its PR's
+    // reservations ending (a `pr_paths` event with no head: merged or closed) is a stop too,
+    // whatever was recorded about the overlap.
     let starts = |events: Vec<TaskEvent>, other: TaskId| {
-        events
-            .into_iter()
-            .filter(move |e| {
-                e.kind == TaskEventKind::PrOverlap
-                    && e.payload.as_ref().is_some_and(|p| {
-                        p["other_task"].as_str() == Some(other.to_string().as_str())
-                    })
-            })
-            .map(|e| (e.at, e.payload.is_some_and(|p| p["overlapping"] == true)))
+        events.into_iter().filter_map(move |e| {
+            let p = e.payload.as_ref()?;
+            match e.kind {
+                TaskEventKind::PrOverlap
+                    if p["other_task"].as_str() == Some(other.to_string().as_str()) =>
+                {
+                    Some((e.at, p["overlapping"] == true))
+                }
+                TaskEventKind::PrPaths if p["head_sha"].is_null() => Some((e.at, false)),
+                _ => None,
+            }
+        })
     };
     let mut long = Vec::new();
     for (a, number, o, hours) in pairs {

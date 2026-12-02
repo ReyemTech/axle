@@ -221,6 +221,13 @@ impl DeliveryService {
         single: bool,
     ) -> Result<Option<Task>, DeliveryError> {
         let s = snapshot(repo, pr, single);
+        // A PR read as merged or closed: what its files overlapped, read while its
+        // reservations are still live (the snapshot below ends them).
+        let open_prs = if s.state == PrState::Open {
+            Vec::new()
+        } else {
+            self.live_pr_reservations(None).await?
+        };
         let Some(previous) = self.store.update_pr_snapshot(&s, self.clock.now()).await? else {
             return Ok(None);
         };
@@ -229,7 +236,7 @@ impl DeliveryService {
         };
         if previous.state == PrState::Open && s.state != PrState::Open {
             // Merged or closed: its files are no longer reserved.
-            self.clear_pr_files(&task, s.number).await?;
+            self.clear_pr_files(&task, s.number, &open_prs).await?;
         }
         let into_default =
             s.state == PrState::Merged && s.default_branch.as_deref() == Some(s.base_ref.as_str());
@@ -460,17 +467,31 @@ impl DeliveryService {
         Ok(true)
     }
 
-    /// Ends the `pr` reservations of `task` (its PR `number` was merged or closed).
-    async fn clear_pr_files(&self, task: &Task, number: i64) -> Result<(), DeliveryError> {
-        let prs: Vec<LiveReservation> = self
+    /// The live `pr` reservations, in `project` or every project.
+    async fn live_pr_reservations(
+        &self,
+        project: Option<crate::domain::ProjectId>,
+    ) -> Result<Vec<LiveReservation>, DeliveryError> {
+        Ok(self
             .store
-            .live_reservations(Some(task.project_id), self.clock.now())
+            .live_reservations(project, self.clock.now())
             .await?
             .into_iter()
             .filter(|r| r.source == ReservationSource::Pr)
-            .collect();
-        let (old_paths, _) = source_paths(task.id, ReservationSource::Pr, &prs);
-        let before = overlaps_with(task.id, task.project_id, &old_paths, &prs);
+            .collect())
+    }
+
+    /// Ends the `pr` reservations of `task` (its PR `number` was merged or closed), and the
+    /// overlaps they had: `prs` are the live `pr` reservations read before the PR's new state
+    /// was stored, which ended its own.
+    async fn clear_pr_files(
+        &self,
+        task: &Task,
+        number: i64,
+        prs: &[LiveReservation],
+    ) -> Result<(), DeliveryError> {
+        let (old_paths, _) = source_paths(task.id, ReservationSource::Pr, prs);
+        let before = overlaps_with(task.id, task.project_id, &old_paths, prs);
         let cleared = self
             .store
             .record_pr_paths(&PrPathsWrite {
