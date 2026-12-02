@@ -405,6 +405,8 @@ async fn warns_on_another_sessions_reservation_and_is_silent_otherwise() {
     let t = Temp::new();
     let repo = repo(&t);
     install(&t, &repo).unwrap();
+    // Off main, so holding a task adds no main-branch warning here.
+    ok(&git(&repo, &t.home(), &["switch", "-qc", "work"], &[]));
     // This test process is the committing agent's harness.
     let session_file = axle::bridge::session_file::path(&t.home(), std::process::id());
     std::fs::create_dir_all(session_file.parent().unwrap()).unwrap();
@@ -550,4 +552,59 @@ async fn warns_with_stacking_advice_when_the_other_task_has_a_branch() {
         "{check}"
     );
     assert_eq!(check["overlaps"][0]["open_pr"], Value::Null, "{check}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warns_when_committing_to_main_while_holding_a_task() {
+    let (state, token, server, mine, _other, _db) = live().await;
+    let t = Temp::new();
+    let repo = repo(&t);
+    install(&t, &repo).unwrap();
+    let session_file = axle::bridge::session_file::path(&t.home(), std::process::id());
+    std::fs::create_dir_all(session_file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &session_file,
+        json!({
+            "session_id": mine,
+            "project_key": PROJECT,
+            "server_url": server,
+            "harness": "claude-code",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let envs = [("AXL_TOKEN", token.as_str()), ("AXL_HOST", "mac")];
+
+    // On main, holding nothing: silent.
+    let c = commit_async(&t, &["docs/a.md"], &envs).await;
+    ok(&c);
+    assert_eq!(String::from_utf8_lossy(&c.stderr), "", "nothing held");
+
+    // On main, holding a task: one line naming it; the commit still goes through.
+    let task = hold(&state, mine, "guard work", &["src/guard/**"]).await;
+    let c = commit_async(&t, &["docs/b.md"], &envs).await;
+    ok(&c);
+    let err = String::from_utf8_lossy(&c.stderr).to_string();
+    let lines: Vec<&str> = err.lines().collect();
+    assert_eq!(lines.len(), 1, "{err}");
+    assert!(
+        lines[0].starts_with(&format!(
+            "axl guard: you hold {}; work in its worktree, not on main",
+            axle::domain::short_id(task)
+        )),
+        "{err}"
+    );
+    assert!(lines[0].contains("commit continues"), "{err}");
+
+    // On another branch: silent.
+    ok(&git(&repo, &t.home(), &["switch", "-qc", "work"], &[]));
+    let c = commit_async(&t, &["docs/c.md"], &envs).await;
+    ok(&c);
+    assert_eq!(String::from_utf8_lossy(&c.stderr), "", "not on main");
+
+    // Detached HEAD: silent.
+    ok(&git(&repo, &t.home(), &["checkout", "-q", "--detach"], &[]));
+    let c = commit_async(&t, &["docs/d.md"], &envs).await;
+    ok(&c);
+    assert_eq!(String::from_utf8_lossy(&c.stderr), "", "detached");
 }
