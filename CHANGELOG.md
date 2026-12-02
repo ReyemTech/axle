@@ -7,6 +7,73 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.1.10](https://github.com/ReyemTech/axle/compare/v0.1.9...v0.1.10) - 2026-12-02
+
+### Added
+
+- *(delivery)* follow every PR of a task's stack
+- *(ui)* show lasting PR overlaps in Needs you instead of messaging the human
+- *(ui)* keep agent notes out of Needs you and show long PR conflicts
+- *(delivery)* Merge PR enqueues when the branch has a merge queue
+- *(metrics)* scrape-time gauges for tasks, queue, sessions, handoffs, delegations and limits
+- *(mcp)* task_update adds each PR to the stack and can unlink one
+- *(store)* stack parent, restack claim and untracked PR methods
+- *(store)* link appends to a task's PR stack, read in stack order
+- *(store)* stack order and position fields on TaskPr
+- *(store)* write linked_at and archive every PR row and untracked PRs
+- *(store)* migrate task_prs to hold several PRs per task
+- *(metrics)* Prometheus /metrics on a separate AXL_METRICS_BIND listener
+- *(ui)* show subtask release versions on the parent's card
+- *(ui)* priority in Needs you and the New task form
+- *(ui)* show and set a task's priority on its page
+- *(ui)* filter the board by priority
+- *(ui)* sort board columns by priority after attention
+- *(ui)* priority chip on board cards
+- *(guard)* warn when committing to main while holding a task
+- *(install)* enable Codex multi-agent v2 on install
+
+### Fixed
+
+- *(delivery)* count a carried review-state read only while recent and unchanged
+- *(delivery)* link a task's unreported stack PRs before applying a merge
+- *(delivery)* wait for a release of the merge the Merged stage recorded
+- *(delivery)* carry each PR's review-state read across capped cycles so a stack can complete
+- *(delivery)* record Merged when a stack's last open PR closes after a merge
+- *(ui)* pair overlapping PRs in Needs you per PR, as pr_overlap events do
+- *(delivery)* record a pr_overlap pair for each overlapping PR of another task's stack
+- *(store)* backfill PR reservations to the PR their last pr_paths event recorded
+- *(delivery)* a stack's bottom PR merging first neither moves nor completes the task
+- *(store)* reserve each PR's files under that PR, not the task's first-linked one
+- *(delivery)* record a PR merged from the task page without waiting for the poller
+- *(cli)* restart managed services for move and upgrade
+- *(delivery)* track each stacked PR's conflict episode on its own
+- *(ui)* read a PR conflict's run from that PR's events only
+- *(ui)* key PR overlap episodes by both PR numbers
+- *(delivery)* end a PR's overlaps when it merges or closes
+- *(metrics)* count lost delegations in axl_delegations_open
+- *(hook)* human messages take no peer listing slot
+- preserve conditional CI pair reads
+- resume paginated GitHub reads across cycles
+- *(hook)* keep hook output under an 8,000-character budget
+- *(delivery)* count only the selected PR's findings in merge readiness
+- *(store)* write CI state to the PR named by repo and number
+- *(delivery)* read a task's current PR, or its stack, at each caller
+- *(delivery)* keep a parent's release stage when the release closes it
+- *(install)* keep Codex [features] outside the managed hooks block
+
+### Other
+
+- *(cli)* rustfmt and clippy fixes
+- *(delivery)* read each task's findings once per cycle with the entry API
+- *(store)* record_pr_paths and live_reservations work per PR
+- Merge pull request #131 from ReyemTech/feat/axl-027f3753-needs-you-quiet
+- Merge pull request #132 from ReyemTech/feat/axl-4796752d-enqueue
+- Merge pull request #133 from ReyemTech/feat/axl-aeb1d043-metrics-gauges
+- exercise untrusted input boundaries (axl-5b6ca56b)
+- match CI rustfmt output
+- apply rustfmt to poller follow-up
+- Merge pull request #114 from ReyemTech/feat/axl-7d9d4564-codex-multi-agent
+
 ## [0.1.9](https://github.com/ReyemTech/axle/compare/v0.1.8...v0.1.9) - 2026-12-02
 
 ### Added
