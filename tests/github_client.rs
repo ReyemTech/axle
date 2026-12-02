@@ -304,3 +304,93 @@ async fn decode_release_tag_compare_deployment() {
     assert_eq!(statuses[0].state, "success");
     assert_eq!(statuses[0].url(), Some("https://web.example.com"));
 }
+
+#[tokio::test]
+async fn merge_queue_lookup_and_enqueue() {
+    use axle::delivery::github::client::MergeRefused;
+    let (store, _db) = common::sqlite_store().await;
+    let stub = GithubStub::start().await;
+    let c = client(&stub.url, store, Some("t0k"));
+    // The 405 that names the merge queue is its own refusal.
+    stub.on(
+        "PUT",
+        "/repos/acme/web/pulls/1/merge",
+        vec![StubResponse::json(
+            405,
+            serde_json::json!({ "message": "Changes must be made through the merge queue" }),
+        )],
+    );
+    assert_eq!(
+        c.merge(
+            &repo(),
+            1,
+            "aa1",
+            axle::delivery::github::client::MergeMethod::Merge
+        )
+        .await
+        .unwrap_err(),
+        MergeRefused::QueueRequired
+    );
+
+    // The lookup is read once and kept.
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![
+            StubResponse::ok(serde_json::json!({
+                "data": { "repository": { "mergeQueue": { "id": "MQ_1" } } }
+            })),
+            StubResponse::ok(serde_json::json!({
+                "data": { "repository": { "mergeQueue": null } }
+            })),
+        ],
+    );
+    assert!(c.has_merge_queue(&repo(), "main").await.unwrap());
+    assert!(c.has_merge_queue(&repo(), "main").await.unwrap(), "kept");
+    assert!(!c.has_merge_queue(&repo(), "dev").await.unwrap());
+    let posts = stub
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "POST")
+        .count();
+    assert_eq!(posts, 2);
+
+    // Enqueue refusals in our own words.
+    for (errors, want) in [
+        (
+            serde_json::json!([{ "type": "FORBIDDEN", "message": "no" }]),
+            MergeRefused::Forbidden,
+        ),
+        (
+            serde_json::json!([{ "type": "NOT_FOUND", "message": "no" }]),
+            MergeRefused::NoAccess,
+        ),
+        (
+            serde_json::json!([{ "message": "Expected head OID did not match" }]),
+            MergeRefused::HeadMoved,
+        ),
+        (
+            serde_json::json!([{ "type": "UNPROCESSABLE", "message": "nope" }]),
+            MergeRefused::QueueRefused,
+        ),
+    ] {
+        stub.on(
+            "POST",
+            "/graphql",
+            vec![StubResponse::ok(serde_json::json!({ "errors": errors }))],
+        );
+        assert_eq!(c.enqueue(&repo(), "PR_1", "aa1").await.unwrap_err(), want);
+    }
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(serde_json::json!({
+            "data": { "enqueuePullRequest": { "mergeQueueEntry": {
+                "id": "MQE_1", "position": 3, "state": "AWAITING_CHECKS"
+            } } }
+        }))],
+    );
+    let e = c.enqueue(&repo(), "PR_1", "aa1").await.unwrap();
+    assert_eq!(e.position, Some(3));
+    assert_eq!(e.state.as_deref(), Some("AWAITING_CHECKS"));
+}

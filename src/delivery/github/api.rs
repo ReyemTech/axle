@@ -32,6 +32,9 @@ pub struct PullRequest {
     /// account, so replies by it are the owner's own (see `only_author_replies`).
     #[serde(default)]
     pub user: Option<User>,
+    /// The PR's GraphQL node id, which `enqueuePullRequest` takes.
+    #[serde(default)]
+    pub node_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -320,6 +323,87 @@ pub struct GqlThread {
 #[serde(rename_all = "camelCase")]
 pub struct GqlThreadComment {
     pub created_at: Option<String>,
+}
+
+/// Whether `branch` of a repository has a merge queue (`GithubClient::has_merge_queue`):
+/// `mergeQueue` is `null` when it has none.
+pub const MERGE_QUEUE_QUERY: &str = "query($owner: String!, $name: String!, $branch: String!) {
+  repository(owner: $owner, name: $name) { mergeQueue(branch: $branch) { id } }
+}";
+
+/// Adds a PR to its base branch's merge queue, only while its head is still `$head`
+/// (`GithubClient::enqueue`).
+pub const ENQUEUE_MUTATION: &str = "mutation($id: ID!, $head: GitObjectID!) {
+  enqueuePullRequest(input: { pullRequestId: $id, expectedHeadOid: $head }) {
+    mergeQueueEntry { id position state }
+  }
+}";
+
+/// GraphQL's answer to `MERGE_QUEUE_QUERY`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct GqlQueueResponse {
+    pub data: Option<GqlQueueData>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GqlQueueData {
+    pub repository: Option<GqlQueueRepository>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GqlQueueRepository {
+    #[serde(default)]
+    pub merge_queue: Option<GqlId>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GqlId {
+    pub id: String,
+}
+
+/// GraphQL's answer to `ENQUEUE_MUTATION`: the entry, or `errors` (GitHub answers `200`
+/// with an `errors` array when it refuses a mutation).
+#[derive(Debug, Clone, Deserialize)]
+pub struct GqlEnqueueResponse {
+    pub data: Option<GqlEnqueueData>,
+    #[serde(default)]
+    pub errors: Vec<GqlError>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GqlEnqueueData {
+    pub enqueue_pull_request: Option<GqlEnqueuePayload>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GqlEnqueuePayload {
+    pub merge_queue_entry: Option<MergeQueueEntry>,
+}
+
+/// A PR's entry in a merge queue.
+#[derive(Debug, Clone, Deserialize)]
+pub struct MergeQueueEntry {
+    #[serde(default)]
+    pub id: Option<String>,
+    /// 1 for the front of the queue.
+    #[serde(default)]
+    pub position: Option<i64>,
+    /// `QUEUED`, `AWAITING_CHECKS`, `MERGEABLE`, `UNMERGEABLE` or `LOCKED`.
+    #[serde(default)]
+    pub state: Option<String>,
+}
+
+/// One entry of a GraphQL `errors` array. Read only to choose our own words; never shown.
+#[derive(Debug, Clone, Deserialize)]
+pub struct GqlError {
+    /// `FORBIDDEN`, `NOT_FOUND`, `UNPROCESSABLE`, … when GitHub says.
+    #[serde(rename = "type", default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub message: String,
 }
 
 /// `GET /repos/{o}/{r}/releases`.

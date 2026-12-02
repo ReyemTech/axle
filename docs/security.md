@@ -211,7 +211,8 @@ never ask for it, and without it nothing merges. Everything below holds for both
 merge is a CSRF-checked POST from the signed-in owner only, behind the per-project
 `delivery.allow_ui_merge` setting (off by default); the server re-reads the PR from GitHub
 and merges only the head commit whose CI it read (`sha`), and GitHub's error text is never
-shown.
+shown. On a branch that requires a merge queue the merge token adds the PR to the queue
+instead (GraphQL `enqueuePullRequest`), guarded by the same head (`expectedHeadOid`).
 
 - It is read once into a secret type with no `Display` and a redacted `Debug`. It is never
   logged, returned over MCP or HTTP, rendered in the UI or put in an error: GitHub failures

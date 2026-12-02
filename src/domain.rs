@@ -1219,6 +1219,10 @@ pub enum TaskEventKind {
     /// The human merged the linked PR from the task page (payload: `number`, `head_sha`,
     /// `method` and the merge commit `sha`); the poller then records the Merged stage.
     MergedFromUi,
+    /// The human pressed **Merge PR** and, the base branch requiring a merge queue, Axle
+    /// added the PR to it (payload: `number`, `head_sha`, `position`, `state`); GitHub
+    /// merges it once the queue's checks pass, and the poller records the Merged stage.
+    QueuedFromUi,
     /// The holder declared the paths the task touches (payload: `paths`, `added`,
     /// `removed`; the note lists the set). Advisory file reservations.
     PathsDeclared,
@@ -1290,6 +1294,7 @@ text_enum!(TaskEventKind {
     RequestDeclined => "request_declined",
     Workspace => "workspace",
     MergedFromUi => "merged_from_ui",
+    QueuedFromUi => "queued_from_ui",
     PathsDeclared => "paths_declared",
     PrPaths => "pr_paths",
     Reopened => "reopened",

@@ -433,6 +433,15 @@ async fn merge_button_shows_only_with_the_setting_and_a_merge_token() {
     assert_eq!(merge_button(&page), Some((false, vec![])), "{}", page.body);
     assert!(flat(&page).contains("Ready: merges on GitHub"));
 
+    // After Merge PR added the PR to a merge queue, the page says so.
+    let page = app.get(&format!("{path}?queued=1"), Some(&cookie)).await;
+    assert!(
+        flat(&page).contains("Added to the merge queue."),
+        "{}",
+        page.body
+    );
+    assert!(!flat(&page).contains("Merged on GitHub."));
+
     // A read token alone can merge nothing, so there is no button.
     let read_only = with_token().await;
     let cookie = read_only.login().await;
