@@ -673,11 +673,8 @@ mod opencode_status_tests {
     fn fake_opencode(body: &str) -> (PathBuf, PathBuf) {
         let root =
             std::env::temp_dir().join(format!("axl-opencode-version-{}", uuid::Uuid::now_v7()));
-        let bin = crate::test_fake_bin::fake_bin(
-            &root,
-            "opencode",
-            &format!("#!/bin/sh\n{body}\n"),
-        );
+        let bin =
+            crate::test_fake_bin::fake_bin(&root, "opencode", &format!("#!/bin/sh\n{body}\n"));
         (root, bin)
     }
 
