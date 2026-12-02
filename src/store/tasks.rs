@@ -458,6 +458,10 @@ pub struct TaskFilter {
     /// ASCII letters on both backends (`LIKE` on SQLite); Postgres (`ILIKE`) folds other
     /// letters too.
     pub title: Option<String>,
+    /// Only tasks with exactly this priority.
+    pub priority: Option<Priority>,
+    /// Only tasks at or above this priority (by `Priority::rank`).
+    pub min_priority: Option<Priority>,
     /// Row order; also what `after` is a cursor into.
     pub order: TaskOrder,
 }

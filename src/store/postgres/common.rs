@@ -250,7 +250,6 @@ macro_rules! task_cols {
 
 /// A task's `priority` as a number for `ORDER BY … DESC` and `>=` filters: 3 urgent, 2 high,
 /// 1 normal, 0 low (`Priority::rank`).
-#[allow(unused_macros)] // used by the priority filters and ordering
 macro_rules! priority_rank {
     () => {
         "CASE priority WHEN 'urgent' THEN 3 WHEN 'high' THEN 2 WHEN 'normal' THEN 1 ELSE 0 END"

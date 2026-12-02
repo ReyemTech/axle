@@ -17,7 +17,7 @@ use axle::service::tasks::{
 };
 use axle::store::{
     InboxFilter, LinkOutcome, LinkPrRequest, NewTaskPr, PriorityOutcome, PriorityRequest,
-    Recipient, Store, TaskFilter, TaskInsert, priority_payload,
+    Recipient, Store, TaskFilter, TaskInsert, TaskOrder, priority_payload,
 };
 use common::pausing_store::PausingStore;
 use time::macros::datetime;
@@ -2874,3 +2874,130 @@ store_matrix!(priority_event_payload, |store: Arc<dyn Store>| async move {
     );
     assert_eq!(events[0].actor, Actor::Agent(a.agent.id, a.session.id));
 });
+
+/// Eight tasks of one project: each priority once open and once claimed, as `(id, priority)`.
+async fn priority_spread(env: &Env, by: &Resolved) -> Vec<(TaskId, Priority)> {
+    let mut out = Vec::new();
+    for claim in [false, true] {
+        for p in Priority::ALL {
+            let task = env.task(by, Eligibility::default()).await;
+            if p != Priority::Normal {
+                changed(set_priority(env, task.id, p, None).await);
+            }
+            if claim {
+                claimed(env.svc.claim(by, task.id).await.unwrap());
+            }
+            out.push((task.id, p));
+            env.clock.advance(Duration::seconds(1));
+        }
+    }
+    out
+}
+
+store_matrix!(priority_filters_list_and_count_agree, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session("h1", "claude-code").await;
+    let tasks = priority_spread(&env, &a).await;
+    let project = project_of(&a);
+    for p in Priority::ALL {
+        for (status, exact) in [(None, true), (None, false), (Some(TaskStatus::Open), true)] {
+            let filter = TaskFilter {
+                project: Some(project),
+                status,
+                priority: exact.then_some(p),
+                min_priority: (!exact).then_some(p),
+                ..TaskFilter::default()
+            };
+            let expected: Vec<TaskId> = tasks
+                .iter()
+                .enumerate()
+                .filter(|(i, (_, tp))| {
+                    (if exact {
+                        *tp == p
+                    } else {
+                        tp.rank() >= p.rank()
+                    }) && (status.is_none() || *i < 4)
+                })
+                .map(|(_, (id, _))| *id)
+                .collect();
+            let listed: Vec<TaskId> = env
+                .store
+                .list_tasks(&filter)
+                .await
+                .unwrap()
+                .iter()
+                .map(|t| t.id)
+                .collect();
+            assert_eq!(listed, expected, "{p:?} exact={exact} {status:?}");
+            assert_eq!(
+                env.store.count_tasks(&filter).await.unwrap(),
+                expected.len() as u64
+            );
+        }
+    }
+});
+
+store_matrix!(
+    priority_filter_with_cursor,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("h1", "claude-code").await;
+        let tasks = priority_spread(&env, &a).await;
+        let expected: Vec<TaskId> = tasks
+            .iter()
+            .filter(|(_, p)| p.rank() >= Priority::High.rank())
+            .map(|(id, _)| *id)
+            .collect();
+        let mut seen = Vec::new();
+        let mut after = None;
+        loop {
+            let page = env
+                .store
+                .list_tasks(&TaskFilter {
+                    project: Some(project_of(&a)),
+                    min_priority: Some(Priority::High),
+                    after,
+                    limit: Some(1),
+                    ..TaskFilter::default()
+                })
+                .await
+                .unwrap();
+            let Some(t) = page.first() else { break };
+            seen.push(t.id);
+            after = Some(t.id);
+        }
+        assert_eq!(seen, expected);
+    }
+);
+
+store_matrix!(
+    done_newest_with_priority_filter,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("h1", "claude-code").await;
+        let tasks = priority_spread(&env, &a).await;
+        for (id, _) in &tasks[4..] {
+            env.svc.complete(&a, *id, done("shipped")).await.unwrap();
+            env.clock.advance(Duration::seconds(1));
+        }
+        let filter = TaskFilter {
+            project: Some(project_of(&a)),
+            status: Some(TaskStatus::Done),
+            min_priority: Some(Priority::High),
+            order: TaskOrder::DoneNewest,
+            ..TaskFilter::default()
+        };
+        let listed: Vec<TaskId> = env
+            .store
+            .list_tasks(&filter)
+            .await
+            .unwrap()
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(listed, vec![tasks[7].0, tasks[6].0]);
+        assert_eq!(env.store.count_tasks(&filter).await.unwrap(), 2);
+    }
+);

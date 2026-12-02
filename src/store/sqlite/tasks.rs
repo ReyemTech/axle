@@ -54,10 +54,11 @@ fn event_from(row: &SqliteRow) -> StoreResult<TaskEvent> {
 /// The `WHERE` shared by `list_tasks` and `count_tasks` (everything but the `after` cursor).
 /// `?5` is top_level, `?6` the done mode (`any`/`unseen`/`auto`), `?7` its cutoffs as JSON
 /// (`{"*": since, "<project id>": since}`, see `TaskFilter::done_parts`), `?8` the title LIKE
-/// pattern (backslash escapes).
+/// pattern (backslash escapes), `?9` the exact priority, `?10` the minimum priority's rank.
 macro_rules! task_where {
     () => {
-        "(?1 IS NULL OR project_id = ?1
+        concat!(
+            "(?1 IS NULL OR project_id = ?1
                     OR EXISTS (SELECT 1 FROM task_projects tp
                                WHERE tp.task_id = tasks.id AND tp.project_id = ?1))
                AND (?2 IS NULL OR status = ?2)
@@ -72,7 +73,12 @@ macro_rules! task_where {
                              OR (?6 = 'auto' AND done_at < COALESCE(
                                   json_extract(?7, '$.\"' || project_id || '\"'),
                                   json_extract(?7, '$.\"*\"'))))))
-               AND (?8 IS NULL OR title LIKE ?8 ESCAPE '\\')"
+               AND (?8 IS NULL OR title LIKE ?8 ESCAPE '\\')
+               AND (?9 IS NULL OR priority = ?9)
+               AND (?10 IS NULL OR ",
+            priority_rank!(),
+            " >= ?10)"
+        )
     };
 }
 
@@ -123,10 +129,10 @@ pub fn list_tasks_sql(filter: &TaskFilter) -> &'static str {
     }
     macro_rules! created {
         () => {
-            " AND (?9 IS NULL
-                    OR (created_at, id) > (SELECT created_at, id FROM tasks WHERE id = ?9))
+            " AND (?11 IS NULL
+                    OR (created_at, id) > (SELECT created_at, id FROM tasks WHERE id = ?11))
                  ORDER BY created_at, id
-                 LIMIT ?10"
+                 LIMIT ?12"
         };
     }
     match (filter.order, filter.status == Some(TaskStatus::Done)) {
@@ -134,10 +140,10 @@ pub fn list_tasks_sql(filter: &TaskFilter) -> &'static str {
         (TaskOrder::Created, true) => list_sql!("status = 'done' AND ", created!()),
         (TaskOrder::DoneNewest, _) => list_sql!(
             "status = 'done' AND ",
-            " AND (?9 IS NULL
-                    OR (done_at, id) < (SELECT done_at, id FROM tasks WHERE id = ?9))
+            " AND (?11 IS NULL
+                    OR (done_at, id) < (SELECT done_at, id FROM tasks WHERE id = ?11))
                  ORDER BY done_at DESC, id DESC
-                 LIMIT ?10"
+                 LIMIT ?12"
         ),
     }
 }
@@ -651,6 +657,8 @@ impl SqliteStore {
             .bind(mode)
             .bind(cutoffs)
             .bind(filter.title.as_deref().map(like_pattern))
+            .bind(filter.priority.map(|p| p.as_str()))
+            .bind(filter.min_priority.map(|p| p.rank()))
             .bind(filter.after.map(|t| t.to_string()))
             .bind(filter.limit.map_or(-1, i64::from))
             .fetch_all(&mut *self.db.read().await?)
@@ -672,6 +680,8 @@ impl SqliteStore {
             .bind(mode)
             .bind(cutoffs)
             .bind(filter.title.as_deref().map(like_pattern))
+            .bind(filter.priority.map(|p| p.as_str()))
+            .bind(filter.min_priority.map(|p| p.rank()))
             .fetch_one(&mut *self.db.read().await?)
             .await?;
         Ok(n as u64)
