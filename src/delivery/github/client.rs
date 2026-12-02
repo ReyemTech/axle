@@ -29,6 +29,8 @@ const DEFAULT_PAUSE: time::Duration = time::Duration::minutes(1);
 /// Task pages refresh more often than this; cache successful queue-state reads briefly so
 /// rendering and htmx refreshes do not spend one GraphQL request each.
 const MERGE_QUEUE_CACHE_TTL: time::Duration = time::Duration::seconds(30);
+/// Bound retained entries even when a server observes many short-lived pull requests.
+const MERGE_QUEUE_CACHE_MAX_ENTRIES: usize = 1024;
 
 /// What a conditional GET found.
 #[derive(Debug)]
@@ -165,6 +167,26 @@ pub struct GithubClient {
     merge_queue_cache: Mutex<HashMap<(String, i64), (OffsetDateTime, Option<String>)>>,
     /// Counts requests and keeps the rate reading (`axl_github_*`), when set.
     metrics: Option<Arc<crate::metrics::Metrics>>,
+}
+
+fn cache_merge_queue_state(
+    cache: &mut HashMap<(String, i64), (OffsetDateTime, Option<String>)>,
+    key: (String, i64),
+    checked_at: OffsetDateTime,
+    state: Option<String>,
+    max_entries: usize,
+) {
+    cache.retain(|_, (cached_at, _)| checked_at - *cached_at < MERGE_QUEUE_CACHE_TTL);
+    if !cache.contains_key(&key) && cache.len() >= max_entries {
+        if let Some(oldest_key) = cache
+            .iter()
+            .min_by_key(|(_, (cached_at, _))| *cached_at)
+            .map(|(cached_key, _)| (*cached_key).clone())
+        {
+            cache.remove(&oldest_key);
+        }
+    }
+    cache.insert(key, (checked_at, state));
 }
 
 /// Whether `s` is a plain repo path segment (GitHub owners and names use only these).
@@ -403,7 +425,13 @@ impl GithubClient {
             .and_then(|p| p.merge_queue_entry)
             .map(|e| e.state);
         if let Ok(mut cache) = self.merge_queue_cache.lock() {
-            cache.insert(key, (now, state.clone()));
+            cache_merge_queue_state(
+                &mut cache,
+                key,
+                now,
+                state.clone(),
+                MERGE_QUEUE_CACHE_MAX_ENTRIES,
+            );
         }
         Ok(state)
     }
@@ -855,5 +883,42 @@ mod tests {
             "GitHub rate limited until 10:40"
         );
         assert_eq!(GhError::Unauthorized.to_string(), "GitHub token rejected");
+    }
+
+    #[test]
+    fn merge_queue_cache_prunes_expired_and_evicts_oldest_at_capacity() {
+        let now = datetime!(2026-11-28 10:40 UTC);
+        let mut cache = HashMap::new();
+        cache.insert(
+            ("acme/web".into(), 1),
+            (now - MERGE_QUEUE_CACHE_TTL - time::Duration::seconds(1), None),
+        );
+        cache_merge_queue_state(
+            &mut cache,
+            ("acme/web".into(), 2),
+            now,
+            None,
+            2,
+        );
+        assert!(!cache.contains_key(&("acme/web".into(), 1)));
+
+        cache_merge_queue_state(
+            &mut cache,
+            ("acme/web".into(), 3),
+            now + time::Duration::seconds(1),
+            None,
+            2,
+        );
+        cache_merge_queue_state(
+            &mut cache,
+            ("acme/web".into(), 4),
+            now + time::Duration::seconds(2),
+            None,
+            2,
+        );
+        assert_eq!(cache.len(), 2);
+        assert!(!cache.contains_key(&("acme/web".into(), 2)));
+        assert!(cache.contains_key(&("acme/web".into(), 3)));
+        assert!(cache.contains_key(&("acme/web".into(), 4)));
     }
 }
