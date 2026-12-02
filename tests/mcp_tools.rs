@@ -2576,6 +2576,7 @@ store_matrix!(fetch_inbox_lists_available_tasks, |store: Arc<
             "created_at",
             "id",
             "parent",
+            "priority",
             "requires_plan",
             "short_id",
             "title"
@@ -3661,3 +3662,307 @@ fn instructions_line_present() {
     assert!(axle::mcp::INSTRUCTIONS.contains(rule));
     assert!(axle::install::INSTRUCTIONS.contains(rule));
 }
+
+// ---------------------------------------------------------------- task priority
+
+const URGENT_REFUSED: &str =
+    "only the human can set or change an urgent priority; use high, or ask the human";
+const PRIORITY_PARAM: &str = "How soon this should be worked on (default normal). Use this, not \
+                              a [P0]-[P3] title prefix. Only the human sets or clears urgent.";
+
+/// `name` called with `args` is refused, whether rmcp rejects the arguments before the tool
+/// runs or the tool returns an error.
+async fn refused(client: &Client, name: &str, args: Value) -> bool {
+    let args = args.as_object().cloned().unwrap_or_default();
+    match client
+        .call_tool(CallToolRequestParams::new(name.to_string()).with_arguments(args))
+        .await
+    {
+        Err(_) => true,
+        Ok(result) => result.is_error.unwrap_or(false),
+    }
+}
+
+/// The human sets task `id`'s priority.
+async fn human_priority(server: &Server, id: &str, priority: axle::domain::Priority) {
+    server
+        .tasks
+        .set_priority(
+            axle::service::tasks::Caller::Human,
+            id.parse().unwrap(),
+            priority,
+        )
+        .await
+        .unwrap();
+}
+
+store_matrix!(task_create_priority, |store: Arc<dyn Store>| async move {
+    let server = start(store).await;
+    let agent = server.agent("mac", "claude-code").await;
+    let t = ok(
+        &agent,
+        "task_create",
+        json!({"title": "Fix it", "body": "b", "priority": "high"}),
+    )
+    .await;
+    assert_eq!(t["priority"], "high");
+    let id: TaskId = t["id"].as_str().unwrap().parse().unwrap();
+    let stored = server.store.get_task(id).await.unwrap().unwrap();
+    assert_eq!(stored.priority, axle::domain::Priority::High);
+    let plain = ok(
+        &agent,
+        "task_create",
+        json!({"title": "Plain", "body": "b"}),
+    )
+    .await;
+    assert_eq!(plain["priority"], "normal");
+
+    let (is_error, text) = call(
+        &agent,
+        "task_create",
+        json!({"title": "Now", "body": "b", "priority": "urgent"}),
+    )
+    .await;
+    assert!(is_error);
+    assert_eq!(text, URGENT_REFUSED);
+    let listed = ok(&agent, "task_list", json!({})).await;
+    assert_eq!(listed["tasks"].as_array().unwrap().len(), 2, "{listed}");
+    assert!(
+        refused(
+            &agent,
+            "task_create",
+            json!({"title": "P1", "body": "b", "priority": "p1"}),
+        )
+        .await
+    );
+    agent.cancel().await.unwrap();
+});
+
+store_matrix!(task_request_priority, |store: Arc<dyn Store>| async move {
+    let server = start(store).await;
+    server.project(OTHER).await;
+    let agent = server.agent("mac", "claude-code").await;
+    let t = ok(
+        &agent,
+        "task_request",
+        json!({"project": OTHER, "title": "Add a flag", "body": "please", "priority": "high"}),
+    )
+    .await;
+    assert_eq!(t["priority"], "high");
+    let id: TaskId = t["id"].as_str().unwrap().parse().unwrap();
+    let stored = server.store.get_task(id).await.unwrap().unwrap();
+    assert_eq!(stored.priority, axle::domain::Priority::High);
+    let (is_error, text) = call(
+        &agent,
+        "task_request",
+        json!({"project": OTHER, "title": "Other", "body": "now", "priority": "urgent"}),
+    )
+    .await;
+    assert!(is_error);
+    assert_eq!(text, URGENT_REFUSED);
+    agent.cancel().await.unwrap();
+});
+
+store_matrix!(task_update_priority, |store: Arc<dyn Store>| async move {
+    let server = start(store).await;
+    let creator = server.agent("mac", "claude-code").await;
+    let holder = server.agent("linux", "codex").await;
+    let stranger = server.agent("pi", "opencode").await;
+    let t = ok(
+        &creator,
+        "task_create",
+        json!({"title": "Work", "body": "b"}),
+    )
+    .await;
+    let id = t["id"].as_str().unwrap();
+    ok(&holder, "task_claim", json!({"id": id})).await;
+
+    let low = ok(&holder, "task_update", json!({"id": id, "priority": "low"})).await;
+    assert_eq!(low["priority"], "low");
+    let (is_error, text) = call(
+        &stranger,
+        "task_update",
+        json!({"id": id, "priority": "high"}),
+    )
+    .await;
+    assert!(is_error, "{text}");
+    // The creator may still change it.
+    ok(
+        &creator,
+        "task_update",
+        json!({"id": id, "priority": "high"}),
+    )
+    .await;
+    // The same value again records nothing.
+    ok(
+        &creator,
+        "task_update",
+        json!({"id": id, "priority": "high"}),
+    )
+    .await;
+
+    let detail = ok(&holder, "task_get", json!({"id": id})).await;
+    assert_eq!(detail["task"]["priority"], "high");
+    let kinds: Vec<&str> = detail["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        ["created", "claimed", "priority_changed", "priority_changed"]
+    );
+
+    let (is_error, text) = call(&holder, "task_update", json!({"id": id})).await;
+    assert!(is_error && text.contains("`priority`"), "{text}");
+    for c in [creator, holder, stranger] {
+        c.cancel().await.unwrap();
+    }
+});
+
+store_matrix!(
+    task_update_urgent_refused_before_other_writes,
+    |store: Arc<dyn Store>| async move {
+        let server = start(store).await;
+        let agent = server.agent("mac", "claude-code").await;
+        let t = ok(&agent, "task_create", json!({"title": "Old", "body": "b"})).await;
+        let id = t["id"].as_str().unwrap();
+        let (is_error, text) = call(
+            &agent,
+            "task_update",
+            json!({"id": id, "title": "New", "priority": "urgent"}),
+        )
+        .await;
+        assert!(is_error);
+        assert_eq!(text, URGENT_REFUSED);
+        // An urgent task set by the human is not the agent's to change either.
+        human_priority(&server, id, axle::domain::Priority::Urgent).await;
+        let (is_error, text) = call(
+            &agent,
+            "task_update",
+            json!({"id": id, "title": "New", "priority": "high"}),
+        )
+        .await;
+        assert!(is_error);
+        assert_eq!(text, URGENT_REFUSED);
+        let task = server
+            .store
+            .get_task(id.parse().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(task.title, "Old");
+        assert_eq!(task.priority, axle::domain::Priority::Urgent);
+        agent.cancel().await.unwrap();
+    }
+);
+
+store_matrix!(
+    task_list_priority_filters,
+    |store: Arc<dyn Store>| async move {
+        let server = start(store).await;
+        let agent = server.agent("mac", "claude-code").await;
+        for (title, priority) in [("L", "low"), ("N", "normal"), ("H", "high")] {
+            ok(
+                &agent,
+                "task_create",
+                json!({"title": title, "body": "b", "priority": priority}),
+            )
+            .await;
+        }
+        let exact = ok(&agent, "task_list", json!({"priority": "high"})).await;
+        let exact = exact["tasks"].as_array().unwrap();
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0]["priority"], "high");
+        let at_least = ok(&agent, "task_list", json!({"min_priority": "normal"})).await;
+        let got: Vec<&str> = at_least["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["priority"].as_str().unwrap())
+            .collect();
+        // Order unchanged: oldest first.
+        assert_eq!(got, ["normal", "high"]);
+        let all = ok(&agent, "task_list", json!({})).await;
+        assert_eq!(all["tasks"].as_array().unwrap().len(), 3);
+        agent.cancel().await.unwrap();
+    }
+);
+
+store_matrix!(task_json_has_priority, |store: Arc<dyn Store>| async move {
+    let server = start(store).await;
+    let agent = server.agent("mac", "claude-code").await;
+    let other = server.agent("linux", "codex").await;
+    let created = ok(
+        &agent,
+        "task_create",
+        json!({"title": "Low one", "body": "b", "priority": "low"}),
+    )
+    .await;
+    assert_eq!(created["priority"], "low");
+    let id = created["id"].as_str().unwrap();
+    let got = ok(&agent, "task_get", json!({"id": id})).await;
+    assert_eq!(got["task"]["priority"], "low");
+    let listed = ok(&agent, "task_list", json!({})).await;
+    assert_eq!(listed["tasks"][0]["priority"], "low");
+    let inbox = ok(&other, "fetch_inbox", json!({})).await;
+    assert_eq!(inbox["available_tasks"][0]["priority"], "low", "{inbox}");
+    for c in [agent, other] {
+        c.cancel().await.unwrap();
+    }
+});
+
+store_matrix!(
+    claim_next_takes_urgent_first,
+    |store: Arc<dyn Store>| async move {
+        let server = start(store).await;
+        let agent = server.agent("mac", "claude-code").await;
+        let worker = server.agent("linux", "codex").await;
+        ok(
+            &agent,
+            "task_create",
+            json!({"title": "Older", "body": "b"}),
+        )
+        .await;
+        server.clock.advance(time::Duration::minutes(1));
+        let newer = ok(
+            &agent,
+            "task_create",
+            json!({"title": "Newer", "body": "b"}),
+        )
+        .await;
+        let newer_id = newer["id"].as_str().unwrap();
+        human_priority(&server, newer_id, axle::domain::Priority::Urgent).await;
+        let inbox = ok(&worker, "fetch_inbox", json!({})).await;
+        assert_eq!(inbox["available_tasks"][0]["id"], newer_id, "{inbox}");
+        let claimed = ok(&worker, "task_claim", json!({"next": true})).await;
+        assert_eq!(claimed["id"], newer_id, "{claimed}");
+        assert_eq!(claimed["priority"], "urgent");
+        for c in [agent, worker] {
+            c.cancel().await.unwrap();
+        }
+    }
+);
+
+store_matrix!(
+    priority_param_descriptions,
+    |store: Arc<dyn Store>| async move {
+        let server = start(store).await;
+        let client = server.agent("mac", "claude-code").await;
+        let tools = client.list_all_tools().await.unwrap();
+        for name in ["task_create", "task_request", "task_update"] {
+            let tool = tools.iter().find(|t| t.name == name).unwrap();
+            let schema = Value::Object((*tool.input_schema).clone());
+            let prop = &schema["properties"]["priority"];
+            assert_eq!(prop["description"], PRIORITY_PARAM, "{name}: {prop}");
+        }
+        let claim = tools.iter().find(|t| t.name == "task_claim").unwrap();
+        let text = claim.description.as_deref().unwrap_or_default();
+        assert!(
+            text.contains("the open task with the highest priority, oldest first among equals"),
+            "{text}"
+        );
+        client.cancel().await.unwrap();
+    }
+);
