@@ -846,6 +846,91 @@ async fn a_merge_from_the_ui_records_the_merged_pr_without_the_poller() {
         matches!(again, MergeError::NoPr | MergeError::Finished),
         "the merged PR is not selected again: {again}"
     );
+
+/// A stack of PRs: **Merge PR** merges the bottom open PR (the first in stack order that is
+/// not merged), and a finding on a PR above it does not hold it.
+#[tokio::test]
+async fn merge_picks_the_bottom_open_pr_of_the_stack() {
+    let f = fx().await;
+    let t = f.linked("clean", CiState::Passing).await;
+    f.allow(true).await;
+    let now = f.state.clock.now();
+    // #11 merged below #12; #13 stacked on #12 (its base is #12's head branch).
+    for (n, state, head, base) in [
+        (11, PrState::Merged, "feat/w", "main"),
+        (13, PrState::Open, "feat/y", "feat/x"),
+    ] {
+        f.state
+            .delivery
+            .link_pr(
+                Caller::Agent(&f.owner),
+                t.id,
+                &format!("https://github.com/acme/web/pull/{n}"),
+            )
+            .await
+            .unwrap();
+        f.store
+            .update_pr_snapshot(
+                &PrSnapshot {
+                    repo: "acme/web".into(),
+                    number: n,
+                    state,
+                    title: format!("Change {n}"),
+                    head_ref: head.into(),
+                    head_sha: format!("cc{n}"),
+                    base_ref: base.into(),
+                    default_branch: Some("main".into()),
+                    merged_at: (state == PrState::Merged).then_some(T0),
+                    merge_commit_sha: (state == PrState::Merged).then(|| "m11".to_string()),
+                    mergeable: Some("clean".into()),
+                },
+                now,
+            )
+            .await
+            .unwrap();
+    }
+    // A blocking finding on #13 says nothing of #12.
+    assert!(
+        f.store
+            .record_review(&ReviewWrite {
+                task: t.id,
+                number: 13,
+                review_state: axle::domain::ReviewState::Commented,
+                comment_cursor: 0,
+                review_cursor: 0,
+                rounds: None,
+                repo: "acme/web".into(),
+                findings: vec![NewFinding {
+                    comment_id: 9,
+                    severity: Severity::P1,
+                    author: "codex".into(),
+                    title: "Guard it".into(),
+                    path: None,
+                    line: Some(3),
+                    url: None,
+                }],
+                settled: vec![],
+                note: None,
+                now: T0,
+            })
+            .await
+            .unwrap()
+    );
+    let order: Vec<Option<i64>> = f
+        .store
+        .task_prs(&[t.id])
+        .await
+        .unwrap()
+        .iter()
+        .map(|p| p.number)
+        .collect();
+    assert_eq!(order, [Some(11), Some(12), Some(13)]);
+    f.github("aa1", "clean", merged());
+    let m = f.merge(&t).await.unwrap();
+    assert_eq!(m.number, 12, "the bottom open PR merges first");
+    let puts = f.puts();
+    assert_eq!(puts.len(), 1);
+    assert_eq!(puts[0].path_and_query, MERGE);
 }
 
 #[tokio::test]
