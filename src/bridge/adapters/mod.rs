@@ -19,6 +19,7 @@ use super::project::Env;
 use super::wake::{NoneAdapter, WakeAdapter, wake_loop};
 use super::{Bridge, Config, opencode_api};
 use crate::domain::{SessionId, TurnState, WakeChannel};
+use tokio::sync::watch;
 
 pub use claude::{ClaudeAdapter, ClaudeRewake, ClaudeSocketAdapter};
 pub use codex::CodexAdapter;
@@ -28,7 +29,7 @@ pub use opencode::OpencodeSession;
 pub const OPENCODE_SERVER_ENV: &str = "AXL_OPENCODE_SERVER";
 /// How often newly mapped OpenCode chats are picked up.
 const CHAT_SCAN: Duration = Duration::from_secs(5);
-/// How often each OpenCode chat's turn state is polled.
+/// How often the shared OpenCode active-session snapshot is polled.
 const CHAT_POLL: Duration = Duration::from_secs(1);
 /// Polls after which an unchanged turn state is reported again.
 const REPORT_EVERY: u32 = 30;
@@ -90,13 +91,19 @@ pub async fn opencode_wakes(bridge: Bridge, env: Env) {
     let gate = Arc::new(gate);
     let server = env.get(OPENCODE_SERVER_ENV).map(String::from);
     let request = opencode_api::opencode_api_runner(bin, server);
+    let (active_tx, active_rx) = watch::channel(None);
+    tokio::spawn(poll_active_sessions(
+        bridge.clone(),
+        request.clone(),
+        active_tx,
+    ));
     let chats = bridge.chats();
     let mut running: HashMap<_, tokio::task::JoinHandle<()>> = HashMap::new();
     let mut tick = tokio::time::interval(CHAT_SCAN);
     loop {
         tick.tick().await;
-        // Only chats seen within the native idle window keep a worker (poll, turn reports
-        // and wake stream); an idle chat's worker stops, its mapping stays.
+        // Only chats seen within the native idle window keep turn-report and wake workers;
+        // an idle chat's workers stop, its mapping stays.
         let mapped = bridge.active_chat_sessions();
         running.retain(|session, task| {
             let keep = mapped.contains(session);
@@ -115,11 +122,11 @@ pub async fn opencode_wakes(bridge: Bridge, env: Env) {
                     gate.clone(),
                 ));
                 let adapter: Arc<dyn WakeAdapter> = chat.clone();
-                let (bridge, http) = (bridge.clone(), http.clone());
+                let (bridge, http, active) = (bridge.clone(), http.clone(), active_rx.clone());
                 tokio::spawn(async move {
                     tokio::join!(
                         wake_loop(bridge.clone(), adapter, session),
-                        watch_chat(bridge, chat, session, http),
+                        watch_chat(bridge, chat, session, http, active),
                     );
                 })
             });
@@ -127,31 +134,85 @@ pub async fn opencode_wakes(bridge: Bridge, env: Env) {
     }
 }
 
-/// Polls one chat every `CHAT_POLL`. Each poll sets the chat session's advertised channel
-/// (`none` after three failed polls, so heartbeats stop advertising a gone API), and a
-/// turn change is reported to the server as that session's own (`POST /v1/turn`, stamped
-/// when the change was seen), re-sent every `REPORT_EVERY` polls in case one was lost.
+/// Polls the active-session set once per `CHAT_POLL`, then publishes it to every chat
+/// watcher. The bridge skips the request while no native chats are active.
+async fn poll_active_sessions(
+    bridge: Bridge,
+    request: opencode_api::OpencodeRequest,
+    active: watch::Sender<Option<opencode::ActivePoll>>,
+) {
+    let mut tick = tokio::time::interval(CHAT_POLL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut active_ids = std::collections::HashSet::new();
+    let mut failures = 0u32;
+    loop {
+        tick.tick().await;
+        if bridge.active_chat_sessions().is_empty() {
+            active_ids.clear();
+            failures = 0;
+            active.send_replace(None);
+            continue;
+        }
+        let result = (request)(reqwest::Method::GET, "/api/session/active", None)
+            .await
+            .and_then(|reply| opencode::parse_active_sessions(&reply));
+        let successful = result.is_ok();
+        match result {
+            Ok(ids) => {
+                active_ids = ids;
+                failures = 0;
+            }
+            Err(_) => failures = failures.saturating_add(1),
+        }
+        active.send_replace(Some(opencode::ActivePoll {
+            active: active_ids.clone(),
+            failures,
+            successful,
+        }));
+    }
+}
+
+/// Reports one chat's state from the shared active-session snapshot. Each turn change is
+/// posted as that Axle session's own (`POST /v1/turn`, stamped when seen), and re-sent every
+/// `REPORT_EVERY` successful snapshots in case one was lost.
 async fn watch_chat(
     bridge: Bridge,
     chat: Arc<OpencodeSession>,
     session: SessionId,
     http: reqwest::Client,
+    active: watch::Receiver<Option<opencode::ActivePoll>>,
 ) {
+    let Some(native) = chat.native_session_id() else {
+        bridge.set_wake_channel(session, WakeChannel::None);
+        return;
+    };
     let mut last: Option<(TurnState, String)> = None;
     let mut polls_since_report = 0u32;
     let mut tick = tokio::time::interval(CHAT_POLL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
-        let state = chat.poll().await;
-        let channel = if chat.healthy() {
+        let snapshot = active.borrow().clone();
+        if snapshot.as_ref().is_some_and(|poll| poll.successful) {
+            chat.reset_failed_polls();
+        }
+        let channel = if chat.healthy()
+            && snapshot
+                .as_ref()
+                .is_some_and(|poll| poll.failures < opencode::MAX_FAILED_POLLS)
+        {
             WakeChannel::OpencodeApi
         } else {
             WakeChannel::None
         };
         bridge.set_wake_channel(session, channel);
-        let Some(state) = state else {
+        let Some(snapshot) = snapshot.filter(|poll| poll.successful) else {
             continue;
+        };
+        let state = if snapshot.active.contains(&native) {
+            TurnState::Busy
+        } else {
+            TurnState::Idle
         };
         let changed = last.as_ref().map(|(s, _)| *s) != Some(state);
         if changed {

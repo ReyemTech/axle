@@ -3,7 +3,8 @@
 //!
 //! One OpenCode bridge serves many chats, each its own Axle session (`bridge::natives`).
 //! Each mapped chat gets its own `OpencodeSession`, which wakes that chat by its own
-//! OpenCode session id and no other:
+//! OpenCode session id and no other. The bridge shares one poll of the active-session set
+//! across all chat watchers:
 //!
 //! - busy or idle: `GET /api/session/active` lists the chats with a running turn;
 //! - idle: `POST /api/session/<id>/prompt {text, delivery:"queue"}` starts a turn;
@@ -11,15 +12,15 @@
 //!   the same call with `delivery:"steer"`; any other wake is sent with `delivery:"queue"`,
 //!   which OpenCode keeps until the running turn ends, so it is never dropped.
 //!
-//! The bridge polls each chat (`OpencodeSession::poll`) and reports its turn state to the
-//! server as that chat's own (`POST /v1/turn`), so the server routes idle chats and defers
-//! wakes for busy ones (`pending_wakes`); the same polls turn the channel off when the API
-//! is gone.
+//! The bridge reports each chat's state to the server as that chat's own (`POST /v1/turn`),
+//! so the server routes idle chats and defers wakes for busy ones (`pending_wakes`). A wake
+//! may make an on-demand probe to select queue versus steer; recurring state reads share one
+//! active-session poll across the bridge.
 //!
 //! It fails closed: below OpenCode 2.0.0, with an unreadable version, or after three
-//! failed probes in a row the channel reports `none` and the chat stays pull only.
+//! shared poll failures in a row the channel reports `none` and the chat stays pull only.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -78,19 +79,35 @@ pub enum Probe {
     Idle,
 }
 
+/// One shared read of OpenCode's active-session endpoint. `successful` distinguishes an
+/// empty active set from a failed request; the previous set is retained on failure so a
+/// transient error does not fabricate idle transitions.
+#[derive(Debug, Clone)]
+pub struct ActivePoll {
+    pub active: HashSet<String>,
+    pub failures: u32,
+    pub successful: bool,
+}
+
 /// Reads `/api/session/active`'s reply (`{"data": {"<session id>": …}}`) for `id`.
 pub fn parse_active(reply: &str, id: &str) -> Result<Probe, ApiError> {
+    let active = parse_active_sessions(reply)?;
+    Ok(if active.contains(id) {
+        Probe::Busy
+    } else {
+        Probe::Idle
+    })
+}
+
+/// Reads all active native session IDs from `/api/session/active`.
+pub fn parse_active_sessions(reply: &str) -> Result<HashSet<String>, ApiError> {
     let value: Value =
         serde_json::from_str(reply).map_err(|e| ApiError::BadReply(e.to_string()))?;
     let data = value
         .get("data")
         .and_then(Value::as_object)
         .ok_or_else(|| ApiError::BadReply("no `data` object".into()))?;
-    Ok(if data.contains_key(id) {
-        Probe::Busy
-    } else {
-        Probe::Idle
-    })
+    Ok(data.keys().cloned().collect())
 }
 
 /// The wake channel of one OpenCode chat (one Axle session).
@@ -128,6 +145,11 @@ impl OpencodeSession {
             .cloned()
     }
 
+    /// The validated OpenCode session id mapped to this Axle session.
+    pub fn native_session_id(&self) -> Option<String> {
+        self.native()
+    }
+
     /// Whether the chat has a running turn; counts failures toward closing the channel.
     pub async fn probe(&self, native: &str) -> Result<Probe, ApiError> {
         let reply = (self.request)(Method::GET, "/api/session/active", None).await;
@@ -139,6 +161,12 @@ impl OpencodeSession {
             }
         }
         probe
+    }
+
+    /// A successful bridge-wide poll confirms the same API is answering and recovers the
+    /// channel from failures accumulated by on-demand probes.
+    pub fn reset_failed_polls(&self) {
+        self.failed_polls.store(0, Ordering::Relaxed);
     }
 
     /// Delivers `text`: starts a turn when the chat is idle, steers a busy one when

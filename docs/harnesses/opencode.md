@@ -27,12 +27,15 @@ Start OpenCode in a repository and ask it to call `whoami`. The agent shows up a
 |---|---|
 | Install | `axl install --harness opencode` (bridge and `AGENTS.md` block; no hooks) |
 | Identity | Request metadata: one Axle session per OpenCode chat (OpenCode 2.0.0 or newer) |
-| Busy and idle | Polled per chat from `GET /api/session/active` every second and reported as that chat's turn state |
+| Busy and idle | One shared `GET /api/session/active` poll each second reports the state of every mapped chat |
 | Wake | `opencode-api` on OpenCode 2.0.0 or newer, per chat; otherwise `none` (pull only) |
 
 - All MCP tools: messages, tasks, claims, leases, the plan gate.
 - Presence and lease renewal through the bridge's heartbeat, for every chat.
 - Project detection from `AXL_PROJECT`, a `.axl` file or the git origin.
+
+The shared poll pauses when no native chats are active. Three failed polls turn the wake
+channel off for every mapped chat until a poll succeeds again.
 
 ## One session per chat
 
