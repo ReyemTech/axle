@@ -148,6 +148,10 @@ struct PollState {
     /// Reads (`fresh_key`) the next request sends without `If-None-Match`: the unchanged
     /// half of a CI pair whose other half changed in a cycle without room to read it again.
     fresh_next: HashSet<String>,
+    /// Partial list reads whose remaining pages did not fit in the cycle's request cap.
+    partial_pages: HashMap<String, PartialPages>,
+    /// A completed half of a CI pair, retained until the other half can be read.
+    ci_reads: HashMap<String, CachedCiReads>,
     /// Per linked PR (`pr_key`): the head commit whose CI this server applied to it. A `304`
     /// on a commit's CI is trusted only for that commit: ETags are kept per commit endpoint,
     /// so another PR on the same commit, a PR pushed back to an earlier commit, or a restart
@@ -181,6 +185,50 @@ struct PollState {
     pr_authors: HashMap<String, String>,
     /// Release, tag and deployment state (see `releases` and `deploys`).
     stages: releases::StageState,
+}
+
+struct PartialPages {
+    body: PartialPageBody,
+    next_page: u32,
+    etag: Option<String>,
+    key: String,
+}
+
+enum PartialPageBody {
+    Checks(CheckRuns),
+    Status(CombinedStatus),
+    Reviews(Vec<Review>),
+    ReviewComments(Vec<ReviewComment>),
+    Conversation(Vec<IssueComment>),
+}
+
+struct CachedRead<T> {
+    body: T,
+    etag: Option<String>,
+    key: String,
+}
+
+impl<T> CachedRead<T> {
+    fn into_fetched(self) -> Fetched<T> {
+        Fetched::Fresh {
+            body: self.body,
+            etag: self.etag,
+            key: self.key,
+            next_page: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct CachedCiReads {
+    checks: Option<CachedRead<CheckRuns>>,
+    status: Option<CachedRead<CombinedStatus>>,
+}
+
+impl CachedCiReads {
+    fn is_empty(&self) -> bool {
+        self.checks.is_none() && self.status.is_none()
+    }
 }
 
 /// A PR's changed-files list read part way (see `PollState::files_partial`).
@@ -403,6 +451,23 @@ impl Poller {
         // cycle had no room for goes first in the next (see `WorkItem::rank`).
         let in_flight = self.in_flight().await;
         st.forget_unfilled(&in_flight);
+        let mut active_pages = HashSet::new();
+        let mut active_ci = HashSet::new();
+        for f in &in_flight {
+            let (Some(repo), Some(n)) = (RepoRef::parse(&f.pr.repo), f.pr.number) else {
+                continue;
+            };
+            for path in [reviews_path(n), comments_path(n), conversation_path(n)] {
+                active_pages.insert(fresh_key(&repo, &path));
+            }
+            if let Some(sha) = f.pr.head_sha.as_deref().filter(|sha| hex(sha)) {
+                active_pages.insert(fresh_key(&repo, &checks_path(sha)));
+                active_pages.insert(fresh_key(&repo, &status_path(sha)));
+                active_ci.insert(fresh_key(&repo, &checks_path(sha)));
+            }
+        }
+        st.partial_pages.retain(|k, _| active_pages.contains(k));
+        st.ci_reads.retain(|k, _| active_ci.contains(k));
         // Task items first: on a tie, a deferred PR goes before the repo's list again.
         let mut items = Vec::new();
         for f in &in_flight {
@@ -672,16 +737,51 @@ impl Poller {
                         st.fresh_next
                             .insert(fresh_key(&item.repo, &status_path(sha)));
                     }
-                    let runs = self
-                        .paged(st, run, &item.repo, projects, &checks_path(sha), &|_| false)
-                        .await;
+                    let ci_key = fresh_key(&item.repo, &checks_path(sha));
+                    let mut pending = st.ci_reads.remove(&ci_key).unwrap_or_default();
+                    let checks_path = checks_path(sha);
+                    let runs = match pending.checks.take() {
+                        Some(cached) => Some(cached.into_fetched()),
+                        None => {
+                            self.paged(st, run, &item.repo, projects, &checks_path, &|_| false)
+                                .await
+                        }
+                    };
                     if run.stopped || run.skip.contains(&key) {
+                        if matches!(&runs, Some(Fetched::NotModified)) {
+                            st.fresh_next.insert(fresh_key(&item.repo, &checks_path));
+                        }
+                        pending.checks = cache_fresh(runs);
+                        if !pending.is_empty() {
+                            st.ci_reads.insert(ci_key, pending);
+                        }
                         continue;
                     }
-                    let status = self
-                        .paged(st, run, &item.repo, projects, &status_path(sha), &|_| false)
-                        .await;
-                    checks.insert(task, (runs, status));
+                    let status = match pending.status.take() {
+                        Some(cached) => Some(cached.into_fetched()),
+                        None => {
+                            let path = status_path(sha);
+                            self.paged(st, run, &item.repo, projects, &path, &|_| false).await
+                        }
+                    };
+                    if matches!(&runs, Some(Fetched::NotModified)) {
+                        st.fresh_next.insert(fresh_key(&item.repo, &checks_path));
+                    }
+                    if matches!(&status, Some(Fetched::NotModified)) {
+                        st.fresh_next
+                            .insert(fresh_key(&item.repo, &status_path(sha)));
+                    }
+                    let pair_ready = matches!(&runs, Some(Fetched::Fresh { .. }))
+                        && matches!(&status, Some(Fetched::Fresh { .. }));
+                    if pair_ready {
+                        checks.insert(task, (runs, status));
+                    } else {
+                        pending.checks = cache_fresh(runs);
+                        pending.status = cache_fresh(status);
+                        if !pending.is_empty() {
+                            st.ci_reads.insert(ci_key, pending);
+                        }
+                    }
                 }
                 WorkKind::Reviews(n) => {
                     st.fresh_unless_applied(&item.repo, *n, READ_REVIEWS, &reviews_path(*n));
@@ -1069,9 +1169,9 @@ impl Poller {
 
     /// Every page of `path` (GitHub's `Link: rel="next"`), merged, stopping early once
     /// `enough` holds for a page read. Each page passes the budget gate; when the cap runs
-    /// out part way, nothing is returned (and nothing applied), so the work is read again
-    /// next cycle from page 1. A full first page keeps no ETag: its `304` would say nothing
-    /// of later pages, where new entries can land.
+    /// out part way, the accumulated pages and next page stay in `PollState` for the next
+    /// cycle. A full first page keeps no ETag: its `304` would say nothing of later pages,
+    /// where new entries can land.
     async fn paged<T: Pages>(
         &self,
         st: &mut PollState,
@@ -1081,15 +1181,26 @@ impl Poller {
         path: &str,
         enough: &(dyn Fn(&T) -> bool + Sync),
     ) -> Option<Fetched<T>> {
-        let got = self.request::<T>(st, run, repo, projects, path).await?;
-        let Fetched::Fresh {
-            mut body,
-            mut etag,
-            key,
-            mut next_page,
-        } = got
-        else {
-            return Some(got);
+        let cache_key = fresh_key(repo, path);
+        let resumed = st
+            .partial_pages
+            .remove(&cache_key)
+            .and_then(|p| T::from_partial(p.body).map(|body| (body, p.etag, p.key, p.next_page)));
+        let (mut body, mut etag, key, mut next_page) = match resumed {
+            Some((body, etag, key, page)) => (body, etag, key, Some(page)),
+            None => {
+                let got = self.request::<T>(st, run, repo, projects, path).await?;
+                let Fetched::Fresh {
+                    body,
+                    etag,
+                    key,
+                    next_page,
+                } = got
+                else {
+                    return Some(got);
+                };
+                (body, etag, key, next_page)
+            }
         };
         if next_page.is_some() || body.entries() >= PAGE {
             etag = None;
@@ -1098,20 +1209,28 @@ impl Poller {
             next_page = None;
         }
         while let Some(page) = next_page {
+            if run.left() == 0 {
+                run.report.deferred += 1;
+                remember_partial_pages(st, &cache_key, &body, page, &etag, &key);
+                return None;
+            }
+            let got = self
+                .request::<T>(st, run, repo, projects, &format!("{path}&page={page}"))
+                .await;
             let Some(Fetched::Fresh {
                 body: more,
                 next_page: after,
                 ..
-            }) = self
-                .request::<T>(st, run, repo, projects, &format!("{path}&page={page}"))
-                .await
+            }) = got
             else {
+                remember_partial_pages(st, &cache_key, &body, page, &etag, &key);
                 return None;
             };
             let stop = enough(&more);
             body.append(more);
             next_page = after.filter(|p| *p > page && !stop);
         }
+        st.partial_pages.remove(&cache_key);
         Some(Fetched::Fresh {
             body,
             etag,
@@ -1409,21 +1528,77 @@ fn split<T>(got: Option<Fetched<T>>) -> (Option<T>, Option<(String, String)>) {
     }
 }
 
+fn cache_fresh<T>(got: Option<Fetched<T>>) -> Option<CachedRead<T>> {
+    match got {
+        Some(Fetched::Fresh {
+            body, etag, key, ..
+        }) => Some(CachedRead { body, etag, key }),
+        _ => None,
+    }
+}
+
 /// Entries per page on every list read but the PR list (GitHub's most).
 const PAGE: usize = 100;
 
 /// A paged GitHub response: its entries, and how a further page joins it.
-trait Pages: serde::de::DeserializeOwned + Send {
+trait Pages: serde::de::DeserializeOwned + Send + Sized {
     fn entries(&self) -> usize;
     fn append(&mut self, more: Self);
+    fn partial(&self) -> PartialPageBody;
+    fn from_partial(partial: PartialPageBody) -> Option<Self>;
 }
 
-impl<T: serde::de::DeserializeOwned + Send> Pages for Vec<T> {
+impl Pages for Vec<Review> {
     fn entries(&self) -> usize {
         self.len()
     }
     fn append(&mut self, more: Self) {
         self.extend(more);
+    }
+    fn partial(&self) -> PartialPageBody {
+        PartialPageBody::Reviews(self.clone())
+    }
+    fn from_partial(partial: PartialPageBody) -> Option<Self> {
+        match partial {
+            PartialPageBody::Reviews(reviews) => Some(reviews),
+            _ => None,
+        }
+    }
+}
+
+impl Pages for Vec<ReviewComment> {
+    fn entries(&self) -> usize {
+        self.len()
+    }
+    fn append(&mut self, more: Self) {
+        self.extend(more);
+    }
+    fn partial(&self) -> PartialPageBody {
+        PartialPageBody::ReviewComments(self.clone())
+    }
+    fn from_partial(partial: PartialPageBody) -> Option<Self> {
+        match partial {
+            PartialPageBody::ReviewComments(comments) => Some(comments),
+            _ => None,
+        }
+    }
+}
+
+impl Pages for Vec<IssueComment> {
+    fn entries(&self) -> usize {
+        self.len()
+    }
+    fn append(&mut self, more: Self) {
+        self.extend(more);
+    }
+    fn partial(&self) -> PartialPageBody {
+        PartialPageBody::Conversation(self.clone())
+    }
+    fn from_partial(partial: PartialPageBody) -> Option<Self> {
+        match partial {
+            PartialPageBody::Conversation(comments) => Some(comments),
+            _ => None,
+        }
     }
 }
 
@@ -1433,6 +1608,15 @@ impl Pages for CheckRuns {
     }
     fn append(&mut self, more: Self) {
         self.check_runs.extend(more.check_runs);
+    }
+    fn partial(&self) -> PartialPageBody {
+        PartialPageBody::Checks(self.clone())
+    }
+    fn from_partial(partial: PartialPageBody) -> Option<Self> {
+        match partial {
+            PartialPageBody::Checks(checks) => Some(checks),
+            _ => None,
+        }
     }
 }
 
@@ -1444,6 +1628,34 @@ impl Pages for CombinedStatus {
     fn append(&mut self, more: Self) {
         self.statuses.extend(more.statuses);
     }
+    fn partial(&self) -> PartialPageBody {
+        PartialPageBody::Status(self.clone())
+    }
+    fn from_partial(partial: PartialPageBody) -> Option<Self> {
+        match partial {
+            PartialPageBody::Status(status) => Some(status),
+            _ => None,
+        }
+    }
+}
+
+fn remember_partial_pages<T: Pages>(
+    st: &mut PollState,
+    cache_key: &str,
+    body: &T,
+    next_page: u32,
+    etag: &Option<String>,
+    key: &str,
+) {
+    st.partial_pages.insert(
+        cache_key.to_string(),
+        PartialPages {
+            body: body.partial(),
+            next_page,
+            etag: etag.clone(),
+            key: key.to_string(),
+        },
+    );
 }
 
 /// The reads `PollState::reads_applied` tracks.

@@ -1174,6 +1174,37 @@ async fn reviews_follow_pagination() {
 }
 
 #[tokio::test]
+async fn pending_review_can_be_submitted_without_losing_its_notification() {
+    let f = fx(&[DeliveryStage::InPr, DeliveryStage::Merged]).await;
+    let t = f.delivering(12).await;
+    f.quiet(12, "aa1");
+    f.stub.get(
+        &reviews_path(12),
+        vec![
+            StubResponse::ok(json!([
+                { "id": 101, "user": {"login": "mario"}, "state": "PENDING", "body": "draft" }
+            ])),
+            StubResponse::ok(json!([
+                { "id": 101, "user": {"login": "mario"}, "state": "CHANGES_REQUESTED",
+                  "body": "Please change this." }
+            ])),
+        ],
+    );
+
+    f.poller.cycle().await;
+    f.clock.advance(time::Duration::minutes(2));
+    f.poller.cycle().await;
+
+    assert!(
+        f.notes(&t)
+            .await
+            .iter()
+            .any(|m| m.subject.as_deref() == Some("Changes requested on PR #12")),
+        "a pending review later submitted as a change request must notify the owner"
+    );
+}
+
+#[tokio::test]
 async fn ci_refetch_counts_against_the_cap() {
     let f = fx_with(
         "t0k",
@@ -1443,6 +1474,176 @@ async fn check_runs_follow_pagination() {
     let pr = f.store.task_pr(t.id).await.unwrap().unwrap();
     assert_eq!(pr.ci_state, CiState::Failing, "a failure on page 2 counts");
     assert_eq!(pr.ci_failing, vec!["matrix-42".to_string()]);
+}
+
+#[tokio::test]
+async fn ci_pagination_resumes_across_request_limited_cycles() {
+    let f = fx_with(
+        "t0k",
+        &[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", "2")],
+        &[DeliveryStage::InPr, DeliveryStage::Merged],
+    )
+    .await;
+    f.auto_complete(false).await;
+    let t = f.delivering(12).await;
+    f.quiet(12, "aa1");
+    let green: Vec<(&str, &str, Option<&str>)> = (0..100)
+        .map(|_| ("matrix", "completed", Some("success")))
+        .collect();
+    let page2 = "<https://api.github.com/repositories/1/commits/aa1/check-runs?per_page=100&page=2>; \
+                rel=\"next\"";
+    let page3 = "<https://api.github.com/repositories/1/commits/aa1/check-runs?per_page=100&page=3>; \
+                rel=\"next\"";
+    f.stub.get(
+        &checks_path("aa1"),
+        vec![StubResponse::ok(checks(&green)).header("link", page2)],
+    );
+    f.stub.get(
+        &format!("{}&page=2", checks_path("aa1")),
+        vec![StubResponse::ok(checks(&green)).header("link", page3)],
+    );
+    f.stub.get(
+        &format!("{}&page=3", checks_path("aa1")),
+        vec![StubResponse::ok(checks(&[(
+            "matrix-42",
+            "completed",
+            Some("failure"),
+        )]))],
+    );
+    f.stub.get(&status_path("aa1"), vec![StubResponse::ok(no_status())]);
+
+    for _ in 0..16 {
+        let report = f.poller.cycle().await;
+        assert!(report.requests <= 2, "{report:?}");
+        if f.store.task_pr(t.id).await.unwrap().unwrap().ci_state == CiState::Failing {
+            break;
+        }
+        f.clock.advance(time::Duration::minutes(2));
+    }
+
+    let pr = f.store.task_pr(t.id).await.unwrap().unwrap();
+    assert_eq!(pr.ci_state, CiState::Failing);
+    assert_eq!(pr.ci_failing, vec!["matrix-42".to_string()]);
+    let paths = f.stub.paths();
+    for (path, expected) in [
+        (checks_path("aa1"), 1),
+        (format!("{}&page=2", checks_path("aa1")), 1),
+        (format!("{}&page=3", checks_path("aa1")), 1),
+    ] {
+        assert_eq!(paths.iter().filter(|p| **p == path).count(), expected, "{path}: {paths:?}");
+    }
+}
+
+#[tokio::test]
+async fn completed_check_runs_wait_for_status_across_cycles() {
+    let f = fx_with(
+        "t0k",
+        &[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", "2")],
+        &[DeliveryStage::InPr, DeliveryStage::Merged],
+    )
+    .await;
+    f.auto_complete(false).await;
+    let t = f.delivering(12).await;
+    f.quiet(12, "aa1");
+    let green: Vec<(&str, &str, Option<&str>)> = (0..100)
+        .map(|_| ("matrix", "completed", Some("success")))
+        .collect();
+    let next = "<https://api.github.com/repositories/1/commits/aa1/check-runs?per_page=100&page=2>; \
+                rel=\"next\"";
+    f.stub.get(
+        &checks_path("aa1"),
+        vec![StubResponse::ok(checks(&green)).header("link", next)],
+    );
+    f.stub.get(
+        &format!("{}&page=2", checks_path("aa1")),
+        vec![StubResponse::ok(checks(&[(
+            "matrix-101",
+            "completed",
+            Some("success"),
+        )]))],
+    );
+    f.stub.get(&status_path("aa1"), vec![StubResponse::ok(no_status())]);
+
+    for _ in 0..16 {
+        let report = f.poller.cycle().await;
+        assert!(report.requests <= 2, "{report:?}");
+        if f.store.task_pr(t.id).await.unwrap().unwrap().ci_state == CiState::Passing {
+            break;
+        }
+        f.clock.advance(time::Duration::minutes(2));
+    }
+
+    let pr = f.store.task_pr(t.id).await.unwrap().unwrap();
+    assert_eq!(pr.ci_state, CiState::Passing);
+    let paths = f.stub.paths();
+    for (path, expected) in [
+        (checks_path("aa1"), 1),
+        (format!("{}&page=2", checks_path("aa1")), 1),
+        (status_path("aa1"), 1),
+    ] {
+        assert_eq!(paths.iter().filter(|p| **p == path).count(), expected, "{path}: {paths:?}");
+    }
+}
+
+#[tokio::test]
+async fn review_pagination_resumes_across_request_limited_cycles() {
+    let f = fx_with(
+        "t0k",
+        &[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", "2")],
+        &[DeliveryStage::InPr, DeliveryStage::Merged],
+    )
+    .await;
+    let t = f.delivering(12).await;
+    f.quiet(12, "aa1");
+    let page = |start: i64, end: i64| {
+        (start..=end)
+            .map(|id| {
+                json!({ "id": id, "user": {"login": "carol"}, "state": "APPROVED", "body": "" })
+            })
+            .collect::<Vec<_>>()
+    };
+    let page2 = "<https://api.github.com/repositories/1/pulls/12/reviews?per_page=100&page=2>; \
+                rel=\"next\"";
+    let page3 = "<https://api.github.com/repositories/1/pulls/12/reviews?per_page=100&page=3>; \
+                rel=\"next\"";
+    f.stub.get(
+        &reviews_path(12),
+        vec![StubResponse::ok(json!(page(1, 100))).header("link", page2)],
+    );
+    f.stub.get(
+        &format!("{}&page=2", reviews_path(12)),
+        vec![StubResponse::ok(json!(page(101, 200))).header("link", page3)],
+    );
+    f.stub.get(
+        &format!("{}&page=3", reviews_path(12)),
+        vec![StubResponse::ok(json!([
+            { "id": 201, "user": {"login": "carol"}, "state": "CHANGES_REQUESTED",
+              "body": "Please change this." }
+        ]))],
+    );
+
+    for _ in 0..16 {
+        let report = f.poller.cycle().await;
+        assert!(report.requests <= 2, "{report:?}");
+        if f.store.task_pr(t.id).await.unwrap().unwrap().review_state
+            == ReviewState::ChangesRequested
+        {
+            break;
+        }
+        f.clock.advance(time::Duration::minutes(2));
+    }
+
+    let pr = f.store.task_pr(t.id).await.unwrap().unwrap();
+    assert_eq!(pr.review_state, ReviewState::ChangesRequested);
+    assert_eq!(pr.review_cursor, 201);
+    let paths = f.stub.paths();
+    for (path, expected) in [
+        (reviews_path(12), 1),
+        (format!("{}&page=2", reviews_path(12)), 1),
+        (format!("{}&page=3", reviews_path(12)), 1),
+    ] {
+        assert_eq!(paths.iter().filter(|p| **p == path).count(), expected, "{path}: {paths:?}");
+    }
 }
 
 /// Review comments `ids`, newest first, as GitHub lists them with `direction=desc`.

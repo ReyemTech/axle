@@ -600,6 +600,9 @@ impl DeliveryService {
         let review_cursor = reviews
             .unwrap_or_default()
             .iter()
+            // GitHub creates the token user's pending review before submission. It must not
+            // advance this cursor: submitting it later keeps the same review ID.
+            .filter(|r| r.state != "PENDING")
             .map(|r| r.id)
             .max()
             .unwrap_or(0)
