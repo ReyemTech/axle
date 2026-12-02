@@ -672,12 +672,20 @@ pub struct TaskQuery {
     /// Set after **Merge PR** succeeded.
     #[serde(default)]
     pub merged: Option<String>,
+    /// Set after **Merge PR** added the PR to its base branch's merge queue.
+    #[serde(default)]
+    pub queued: Option<String>,
 }
 
 /// The Delivery panel's notice after an action redirected back.
 fn notice_of(q: &TaskQuery) -> Option<&'static str> {
     if q.merged.is_some() {
         Some("Merged on GitHub. The poller records the Merged stage on its next turn.")
+    } else if q.queued.is_some() {
+        Some(
+            "Added to the merge queue. GitHub merges the PR once the queue's checks pass; the \
+             poller records the Merged stage then.",
+        )
     } else if q.rechecked.is_some() {
         Some("Recheck requested: GitHub is read on the poller's next turn.")
     } else {

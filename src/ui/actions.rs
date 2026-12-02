@@ -729,7 +729,8 @@ pub async fn recheck(
     Ok((StatusCode::CONFLICT, page).into_response())
 }
 
-/// **Merge PR**: re-checks readiness and merges on GitHub (see
+/// **Merge PR**: re-checks readiness and merges on GitHub, or adds the PR to its base
+/// branch's merge queue (see
 /// `DeliveryService::merge_from_ui`). A refusal renders the task page with the reason, `409`.
 pub async fn merge_pr(
     State(state): State<AppState>,
@@ -742,7 +743,7 @@ pub async fn merge_pr(
         .merge_from_ui(id, state.merger.as_deref())
         .await
     {
-        Ok(_) => {
+        Ok(outcome) => {
             if let (Some(poller), Some(repo)) = (
                 &state.poller,
                 state
@@ -753,7 +754,11 @@ pub async fn merge_pr(
             ) {
                 poller.nudge(repo);
             }
-            return Ok(see_other(&format!("/ui/tasks/{id}?merged=1")));
+            let done = match outcome {
+                crate::service::delivery::merge::MergeOutcome::Merged(_) => "merged",
+                crate::service::delivery::merge::MergeOutcome::Queued(_) => "queued",
+            };
+            return Ok(see_other(&format!("/ui/tasks/{id}?{done}=1")));
         }
         Err(crate::service::delivery::merge::MergeError::Delivery(
             e @ crate::service::delivery::DeliveryError::Store(_),

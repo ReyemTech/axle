@@ -12,9 +12,11 @@ use serde::de::DeserializeOwned;
 use time::OffsetDateTime;
 
 use super::api::{
-    GqlPull, GqlResponse, GqlThreads, GqlThreadsResponse, MergeResult, REVIEW_STATE_QUERY,
-    REVIEW_THREADS_QUERY,
+    ENQUEUE_MUTATION, GqlEnqueueResponse, GqlError, GqlPull, GqlQueueResponse, GqlResponse,
+    GqlThreads, GqlThreadsResponse, MERGE_QUEUE_QUERY, MergeQueueEntry, MergeResult,
+    REVIEW_STATE_QUERY, REVIEW_THREADS_QUERY,
 };
+use super::budget::QueueCache;
 use super::credentials::{GithubCredentials, TokenPurpose};
 use crate::clock::Clock;
 use crate::delivery::links::RepoRef;
@@ -121,6 +123,12 @@ pub enum MergeRefused {
     NotMergeable,
     #[error("GitHub refused the merge (405): the repository does not allow that merge method")]
     MethodNotAllowed,
+    /// The base branch takes changes only through its merge queue; the PR is enqueued
+    /// instead (`GithubClient::enqueue`).
+    #[error("GitHub refused the merge (405): the base branch requires its merge queue")]
+    QueueRequired,
+    #[error("GitHub did not add the pull request to the merge queue")]
+    QueueRefused,
     #[error("GitHub refused the merge (409): the pull request's head moved since Axle read it")]
     HeadMoved,
     #[error("GitHub refused the merge (422): it did not accept the request")]
@@ -146,6 +154,8 @@ pub struct GithubClient {
     store: Arc<dyn Store>,
     clock: Arc<dyn Clock>,
     rate: Mutex<RateInfo>,
+    /// Which base branches have a merge queue, as last read (`has_merge_queue`).
+    queues: Mutex<QueueCache>,
 }
 
 /// Whether `s` is a plain repo path segment (GitHub owners and names use only these).
@@ -176,6 +186,7 @@ impl GithubClient {
             store,
             clock,
             rate: Mutex::new(RateInfo::default()),
+            queues: Mutex::new(QueueCache::default()),
         }
     }
 
@@ -297,6 +308,7 @@ impl GithubClient {
         let body: GqlResponse = self
             .graphql(
                 repo,
+                TokenPurpose::Read,
                 REVIEW_STATE_QUERY,
                 serde_json::json!({ "owner": repo.owner, "name": repo.name, "number": number }),
             )
@@ -318,6 +330,7 @@ impl GithubClient {
         let body: GqlThreadsResponse = self
             .graphql(
                 repo,
+                TokenPurpose::Read,
                 REVIEW_THREADS_QUERY,
                 serde_json::json!({
                     "owner": repo.owner, "name": repo.name, "number": number, "after": after,
@@ -331,12 +344,76 @@ impl GithubClient {
             .map(|p| p.review_threads))
     }
 
-    /// One GraphQL `POST` with the read token for `repo`. GraphQL has its own rate budget,
+    /// Whether `branch` of `repo` has a merge queue (`MERGE_QUEUE_QUERY`, one GraphQL `POST`
+    /// with the read token). The answer is kept for a poll interval per repo and branch
+    /// (`budget::QueueCache`), so a task page that renders often asks GitHub at most once a
+    /// cycle; a failed read is not kept.
+    pub async fn has_merge_queue(&self, repo: &RepoRef, branch: &str) -> Result<bool, GhError> {
+        let key = format!("{repo}:{branch}");
+        let now = self.clock.now();
+        if let Some(known) = self.queues.lock().expect("queue lock").get(&key, now) {
+            return Ok(known);
+        }
+        let body: GqlQueueResponse = self
+            .graphql(
+                repo,
+                TokenPurpose::Read,
+                MERGE_QUEUE_QUERY,
+                serde_json::json!({ "owner": repo.owner, "name": repo.name, "branch": branch }),
+            )
+            .await?;
+        let Some(repository) = body.data.and_then(|d| d.repository) else {
+            return Err(GhError::NotFound);
+        };
+        let queued = repository.merge_queue.is_some();
+        self.queues
+            .lock()
+            .expect("queue lock")
+            .put(key, queued, now);
+        Ok(queued)
+    }
+
+    /// Adds PR `node_id` (the REST payload's `node_id`) to its base branch's merge queue
+    /// with the merge token (`ENQUEUE_MUTATION`), only while its head is still `sha`
+    /// (`expectedHeadOid`). Nothing is retried; GitHub's error text is read only to choose
+    /// our words, never shown.
+    pub async fn enqueue(
+        &self,
+        repo: &RepoRef,
+        node_id: &str,
+        sha: &str,
+    ) -> Result<MergeQueueEntry, MergeRefused> {
+        if !self.can_merge(repo).await {
+            return Err(MergeRefused::NoMergeToken);
+        }
+        let body: GqlEnqueueResponse = self
+            .graphql(
+                repo,
+                TokenPurpose::Merge,
+                ENQUEUE_MUTATION,
+                serde_json::json!({ "id": node_id, "head": sha }),
+            )
+            .await
+            .map_err(|e| match e {
+                GhError::NotFound => MergeRefused::NoAccess,
+                other => MergeRefused::Gh(other),
+            })?;
+        if !body.errors.is_empty() {
+            return Err(enqueue_refusal(&body.errors));
+        }
+        body.data
+            .and_then(|d| d.enqueue_pull_request)
+            .and_then(|p| p.merge_queue_entry)
+            .ok_or(MergeRefused::QueueRefused)
+    }
+
+    /// One GraphQL `POST` with `purpose`'s token for `repo`. GraphQL has its own rate budget,
     /// so its rate headers are not read into `rate`; a failed status is classified as for a
     /// GET.
     async fn graphql<T: DeserializeOwned>(
         &self,
         repo: &RepoRef,
+        purpose: TokenPurpose,
         query: &str,
         variables: serde_json::Value,
     ) -> Result<T, GhError> {
@@ -345,7 +422,7 @@ impl GithubClient {
         }
         let token = self
             .creds
-            .token_for(repo, TokenPurpose::Read)
+            .token_for(repo, purpose)
             .await
             .map_err(|_| GhError::Credentials)?
             .ok_or(GhError::NoToken)?;
@@ -432,7 +509,9 @@ impl GithubClient {
                             .map(str::to_lowercase)
                     })
                     .unwrap_or_default();
-                if message.contains("not allowed") {
+                if message.contains("merge queue") {
+                    MergeRefused::QueueRequired
+                } else if message.contains("not allowed") {
                     MergeRefused::MethodNotAllowed
                 } else {
                     MergeRefused::NotMergeable
@@ -471,6 +550,27 @@ impl GithubClient {
         if let Some(t) = text("github-authentication-token-expiration").and_then(expiry_time) {
             rate.token_expires = Some(t);
         }
+    }
+}
+
+/// Our word for GitHub's refusal of `enqueuePullRequest`: by the error's `type` where GitHub
+/// gives one, else a moved head when the message speaks of the expected head.
+fn enqueue_refusal(errors: &[GqlError]) -> MergeRefused {
+    let kinds = |k: &str| errors.iter().any(|e| e.kind.as_deref() == Some(k));
+    if kinds("FORBIDDEN") {
+        return MergeRefused::Forbidden;
+    }
+    if kinds("NOT_FOUND") {
+        return MergeRefused::NoAccess;
+    }
+    let head_moved = errors.iter().any(|e| {
+        let m = e.message.to_lowercase();
+        m.contains("expected head") || m.contains("head oid") || m.contains("expectedheadoid")
+    });
+    if head_moved {
+        MergeRefused::HeadMoved
+    } else {
+        MergeRefused::QueueRefused
     }
 }
 

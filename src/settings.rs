@@ -259,7 +259,8 @@ pub static KEYS: [KeySpec; 28] = [
         key: "delivery.allow_ui_merge",
         label: "Merge from the UI",
         help: "Offer a Merge PR button on the task page; it merges only a ready pull request \
-               (CI passing, mergeable and clean, no blocking findings, not a draft).",
+               (CI passing, mergeable and clean, no blocking findings, not a draft), or adds \
+               it to the base branch's merge queue when the branch requires one.",
         kind: Kind::Bool,
         per_project: true,
         enforced: true,

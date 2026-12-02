@@ -5,6 +5,12 @@
 //! (so not a draft, no conflicts, branch rules met), and no open review finding at or above
 //! `review.blocking_severity`. The merge goes out with `sha` set to the head whose CI Axle
 //! read, so a push in between is refused by GitHub (409) instead of merging untested code.
+//!
+//! A base branch that requires a merge queue refuses that merge (`405`). Axle then adds the
+//! PR to the queue instead (GraphQL `enqueuePullRequest`, guarded by `expectedHeadOid`), and
+//! GitHub merges it once the queue's checks pass. Such a PR may read `blocked` rather than
+//! `clean` while ready (the queue is the rule that blocks a direct merge), so `blocked` counts
+//! as ready when the base branch has a merge queue and CI and review are otherwise clean.
 
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -14,14 +20,21 @@ use crate::delivery::github::api::{PullRequest, Repository};
 use crate::delivery::github::client::{Fetched, GhError, GithubClient, MergeMethod, MergeRefused};
 use crate::delivery::links::RepoRef;
 use crate::domain::{
-    Actor, CiState, FindingState, PrState, ReviewFinding, Severity, Task, TaskEvent, TaskEventKind,
-    TaskId, TaskPr, TaskStatus,
+    Actor, CiState, FindingState, PrState, ReviewFinding, ReviewState, Severity, Task, TaskEvent,
+    TaskEventKind, TaskId, TaskPr, TaskStatus,
 };
 use crate::service::settings;
 
 /// Why a PR is not ready to merge from the UI, one sentence each (empty: ready). `findings`
-/// may span every PR the task holds; only those left on `pr` count.
-pub fn not_ready(pr: &TaskPr, findings: &[ReviewFinding], cutoff: Severity) -> Vec<String> {
+/// may span every PR the task holds; only those left on `pr` count. `queue`: the PR's base
+/// branch has a merge queue, so `blocked` is ready when CI passes and no review asks for
+/// changes (the queue itself is what blocks a direct merge).
+pub fn not_ready(
+    pr: &TaskPr,
+    findings: &[ReviewFinding],
+    cutoff: Severity,
+    queue: bool,
+) -> Vec<String> {
     let mut why = Vec::new();
     if pr.number.is_none() {
         why.push("The PR is not on GitHub, so Axle cannot merge it.".to_string());
@@ -52,6 +65,10 @@ pub fn not_ready(pr: &TaskPr, findings: &[ReviewFinding], cutoff: Severity) -> V
         Some("clean") => {}
         Some("draft") => why.push("The PR is a draft.".to_string()),
         Some("dirty") => why.push("The PR has merge conflicts.".to_string()),
+        Some("blocked")
+            if queue
+                && pr.ci_state == CiState::Passing
+                && pr.review_state != ReviewState::ChangesRequested => {}
         Some("blocked") => why.push("Branch rules block the merge.".to_string()),
         Some("behind") => why.push("The PR is behind its base branch.".to_string()),
         Some("unstable") => why.push("Some checks are not passing.".to_string()),
@@ -77,6 +94,8 @@ pub fn not_ready(pr: &TaskPr, findings: &[ReviewFinding], cutoff: Severity) -> V
 pub struct MergeOffer {
     /// Why it cannot be pressed now (empty: it can).
     pub not_ready: Vec<String>,
+    /// The base branch has a merge queue: pressing adds the PR to it.
+    pub queue: bool,
 }
 
 /// Why a merge from the UI did not happen.
@@ -120,9 +139,11 @@ pub enum MergeError {
 fn refusal_hint(r: &MergeRefused) -> &'static str {
     match r {
         MergeRefused::HeadMoved => "wait for the poller to read the new head, then try again.",
-        MergeRefused::NotMergeable | MergeRefused::Invalid | MergeRefused::MethodNotAllowed => {
-            "open the PR on GitHub to see what it needs."
-        }
+        MergeRefused::NotMergeable
+        | MergeRefused::Invalid
+        | MergeRefused::MethodNotAllowed
+        | MergeRefused::QueueRequired => "open the PR on GitHub to see what it needs.",
+        MergeRefused::QueueRefused => "open the PR on GitHub to see what its merge queue needs.",
         MergeRefused::Forbidden => {
             "give AXL_GITHUB_MERGE_TOKEN write access to contents and pull requests here."
         }
@@ -147,6 +168,24 @@ pub struct Merged {
     pub sha: Option<String>,
 }
 
+/// What enqueueing did: the PR waits in its base branch's merge queue.
+#[derive(Debug, Clone)]
+pub struct Queued {
+    pub number: i64,
+    /// Its place in the queue (1: the front), when GitHub said.
+    pub position: Option<i64>,
+    /// The entry's state (`QUEUED`, `AWAITING_CHECKS`, …), when GitHub said.
+    pub state: Option<String>,
+}
+
+/// What **Merge PR** did.
+#[derive(Debug, Clone)]
+pub enum MergeOutcome {
+    Merged(Merged),
+    /// Added to the merge queue; GitHub merges it later.
+    Queued(Queued),
+}
+
 impl DeliveryService {
     /// The task's first open GitHub PR in stack order (the bottom of the stack merges
     /// first), when the task is open.
@@ -160,6 +199,19 @@ impl DeliveryService {
             .await?
             .into_iter()
             .find(|p| p.number.is_some() && p.state == PrState::Open))
+    }
+
+    /// Whether `pr`'s base branch has a merge queue, asked only when GitHub last read the PR
+    /// as `blocked` (a ready PR otherwise reads `clean`). A failed lookup counts as no queue,
+    /// which leaves a `blocked` PR not ready.
+    async fn blocked_by_queue(&self, merger: &GithubClient, repo: &RepoRef, pr: &TaskPr) -> bool {
+        if pr.mergeable.as_deref() != Some("blocked") {
+            return false;
+        }
+        let Some(base) = pr.base_ref.as_deref() else {
+            return false;
+        };
+        merger.has_merge_queue(repo, base).await.unwrap_or(false)
     }
 
     /// Whether the task page shows **Merge PR** for `task`: the project allows it, a merge
@@ -187,8 +239,10 @@ impl DeliveryService {
             return Ok(None);
         }
         let findings = self.store.review_findings(task.id).await?;
+        let queue = self.blocked_by_queue(merger, &repo, &pr).await;
         Ok(Some(MergeOffer {
-            not_ready: not_ready(&pr, &findings, effective.blocking_severity()),
+            not_ready: not_ready(&pr, &findings, effective.blocking_severity(), queue),
+            queue,
         }))
     }
 
@@ -198,11 +252,16 @@ impl DeliveryService {
     /// method the repository allows (merge commit, squash, rebase) and `sha` guards the head.
     /// On success the history records `merged_from_ui`, the thread gets a note, and the
     /// poller is left to record the Merged stage as it does for any merge.
+    ///
+    /// When the base branch requires a merge queue (GitHub reads the PR `blocked` and the
+    /// branch has a queue, or refuses the merge with `405` naming the queue, or with any
+    /// `405` when the branch has one), the PR is added to the queue instead, guarded by the
+    /// same head: the history records `queued_from_ui` and GitHub merges it later.
     pub async fn merge_from_ui(
         &self,
         id: TaskId,
         merger: Option<&GithubClient>,
-    ) -> Result<Merged, MergeError> {
+    ) -> Result<MergeOutcome, MergeError> {
         let task = self.store.get_task(id).await?.ok_or(DeliveryError::from(
             crate::service::tasks::TaskError::NotFound,
         ))?;
@@ -222,7 +281,8 @@ impl DeliveryService {
             return Err(MergeError::NoCredential);
         }
         let findings = self.store.review_findings(task.id).await?;
-        let why = not_ready(&pr, &findings, effective.blocking_severity());
+        let queue = self.blocked_by_queue(merger, &repo, &pr).await;
+        let why = not_ready(&pr, &findings, effective.blocking_severity(), queue);
         if !why.is_empty() {
             return Err(MergeError::NotReady(why));
         }
@@ -248,6 +308,17 @@ impl DeliveryService {
         }
         match live.mergeable_state.as_deref() {
             Some("clean") => {}
+            Some("blocked")
+                if merger
+                    .has_merge_queue(&repo, &live.base.ref_)
+                    .await
+                    .unwrap_or(false) =>
+            {
+                // A direct merge would be refused (405): straight to the queue.
+                return self
+                    .enqueue_from_ui(merger, &repo, &task, &pr, &head, &live)
+                    .await;
+            }
             other => {
                 return Err(MergeError::GithubNotReady(format!(
                     "mergeable state {}",
@@ -280,6 +351,23 @@ impl DeliveryService {
                     break;
                 }
                 Err(MergeRefused::MethodNotAllowed) => tried.push(method.as_str()),
+                Err(MergeRefused::QueueRequired) => {
+                    return self
+                        .enqueue_from_ui(merger, &repo, &task, &pr, &head, &live)
+                        .await;
+                }
+                // GitHub's wording for a queue-required refusal is not documented: any 405
+                // on a branch with a merge queue goes to the queue too.
+                Err(MergeRefused::NotMergeable)
+                    if merger
+                        .has_merge_queue(&repo, &live.base.ref_)
+                        .await
+                        .unwrap_or(false) =>
+                {
+                    return self
+                        .enqueue_from_ui(merger, &repo, &task, &pr, &head, &live)
+                        .await;
+                }
                 Err(other) => return Err(MergeError::Refused(other)),
             }
         }
@@ -297,7 +385,109 @@ impl DeliveryService {
             }),
         };
         self.record_ui_merge(&task, &pr, &head, &merged).await?;
-        Ok(merged)
+        Ok(MergeOutcome::Merged(merged))
+    }
+
+    /// Adds the PR to its base branch's merge queue while its head is still `head`. When
+    /// GitHub refuses without saying why, the PR is read again: a moved head is said as such.
+    async fn enqueue_from_ui(
+        &self,
+        merger: &GithubClient,
+        repo: &RepoRef,
+        task: &Task,
+        pr: &TaskPr,
+        head: &str,
+        live: &PullRequest,
+    ) -> Result<MergeOutcome, MergeError> {
+        let node_id = live
+            .node_id
+            .as_deref()
+            .filter(|n| !n.is_empty())
+            .ok_or(MergeError::Refused(MergeRefused::QueueRefused))?;
+        let entry = match merger.enqueue(repo, node_id, head).await {
+            Ok(entry) => entry,
+            Err(MergeRefused::QueueRefused) => {
+                let moved = match merger
+                    .get_fresh::<PullRequest>(repo, &format!("/pulls/{}", live.number))
+                    .await
+                {
+                    Ok(Fetched::Fresh { body, .. }) => body.head.sha != head,
+                    _ => false,
+                };
+                return Err(MergeError::Refused(if moved {
+                    MergeRefused::HeadMoved
+                } else {
+                    MergeRefused::QueueRefused
+                }));
+            }
+            Err(other) => return Err(MergeError::Refused(other)),
+        };
+        let queued = Queued {
+            number: live.number,
+            position: entry.position.filter(|p| *p > 0),
+            state: entry.state.filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 32
+                    && s.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+            }),
+        };
+        self.record_ui_enqueue(task, pr, head, &queued).await?;
+        Ok(MergeOutcome::Queued(queued))
+    }
+
+    /// The history event and the thread note of an enqueue from the UI.
+    async fn record_ui_enqueue(
+        &self,
+        task: &Task,
+        pr: &TaskPr,
+        head: &str,
+        q: &Queued,
+    ) -> Result<(), MergeError> {
+        let now: OffsetDateTime = self.clock.now();
+        let place = q
+            .position
+            .map(|p| format!(" at position {p}"))
+            .unwrap_or_default();
+        self.store
+            .append_task_event(&TaskEvent {
+                id: Uuid::now_v7(),
+                task_id: task.id,
+                at: now,
+                actor: Actor::Human,
+                kind: TaskEventKind::QueuedFromUi,
+                note: Some(format!(
+                    "Added PR #{} to the merge queue from the task page{place}",
+                    q.number
+                )),
+                payload: Some(serde_json::json!({
+                    "number": q.number,
+                    "head_sha": head,
+                    "position": q.position,
+                    "state": q.state,
+                })),
+            })
+            .await?;
+        let note = self.system_note(
+            task,
+            format!(
+                "PR #{} added to the merge queue from the task page",
+                q.number
+            ),
+            format!(
+                "The human pressed Merge PR for PR #{} ({}); its base branch requires a merge \
+                 queue, so Axle added it to the queue{place}. GitHub merges it once the \
+                 queue's checks pass, and Axle records the Merged stage when the poller reads \
+                 the merge.",
+                q.number, pr.url,
+            ),
+            false,
+        );
+        self.store.insert_message(&note, None).await?;
+        self.notifier().message_created(&note).await;
+        self.notifier()
+            .changed(task, TaskEventKind::QueuedFromUi)
+            .await;
+        Ok(())
     }
 
     /// The history event and the thread note of a merge from the UI.
@@ -360,7 +550,7 @@ impl DeliveryService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{PrLinkedBy, ReviewState};
+    use crate::domain::PrLinkedBy;
     use time::macros::datetime;
 
     fn pr() -> TaskPr {
@@ -414,17 +604,17 @@ mod tests {
 
     #[test]
     fn ready_needs_ci_clean_and_no_blocking_findings() {
-        assert!(not_ready(&pr(), &[], Severity::P2).is_empty());
+        assert!(not_ready(&pr(), &[], Severity::P2, false).is_empty());
         let open_p3 = finding(Severity::P3, FindingState::Open);
         let answered_p1 = finding(Severity::P1, FindingState::Answered);
-        assert!(not_ready(&pr(), &[open_p3.clone(), answered_p1], Severity::P2).is_empty());
+        assert!(not_ready(&pr(), &[open_p3.clone(), answered_p1], Severity::P2, false).is_empty());
         let open_p1 = finding(Severity::P1, FindingState::Open);
         assert_eq!(
-            not_ready(&pr(), &[open_p1.clone(), open_p1], Severity::P2),
+            not_ready(&pr(), &[open_p1.clone(), open_p1], Severity::P2, false),
             ["2 open review findings at P2 or above."]
         );
         assert_eq!(
-            not_ready(&pr(), &[open_p3], Severity::P3),
+            not_ready(&pr(), &[open_p3], Severity::P3, false),
             ["1 open review finding at P3 or above."]
         );
         let draft = TaskPr {
@@ -433,7 +623,7 @@ mod tests {
             ..pr()
         };
         assert_eq!(
-            not_ready(&draft, &[], Severity::P2),
+            not_ready(&draft, &[], Severity::P2, false),
             ["CI is still running.", "The PR is a draft."]
         );
         let unread = TaskPr {
@@ -441,7 +631,7 @@ mod tests {
             ..pr()
         };
         assert_eq!(
-            not_ready(&unread, &[], Severity::P2),
+            not_ready(&unread, &[], Severity::P2, false),
             ["GitHub has not read the PR yet."]
         );
         let none = TaskPr {
@@ -449,7 +639,41 @@ mod tests {
             mergeable: None,
             ..pr()
         };
-        assert_eq!(not_ready(&none, &[], Severity::P2).len(), 2);
+        assert_eq!(not_ready(&none, &[], Severity::P2, false).len(), 2);
+    }
+
+    #[test]
+    fn blocked_is_ready_only_behind_a_merge_queue() {
+        let blocked = TaskPr {
+            mergeable: Some("blocked".into()),
+            ..pr()
+        };
+        assert_eq!(
+            not_ready(&blocked, &[], Severity::P2, false),
+            ["Branch rules block the merge."]
+        );
+        assert!(not_ready(&blocked, &[], Severity::P2, true).is_empty());
+        let failing = TaskPr {
+            ci_state: CiState::Failing,
+            ..blocked.clone()
+        };
+        assert_eq!(
+            not_ready(&failing, &[], Severity::P2, true),
+            ["CI is failing.", "Branch rules block the merge."]
+        );
+        let changes = TaskPr {
+            review_state: ReviewState::ChangesRequested,
+            ..blocked.clone()
+        };
+        assert_eq!(
+            not_ready(&changes, &[], Severity::P2, true),
+            ["Branch rules block the merge."]
+        );
+        let open_p1 = finding(Severity::P1, FindingState::Open);
+        assert_eq!(
+            not_ready(&blocked, &[open_p1], Severity::P2, true),
+            ["1 open review finding at P2 or above."]
+        );
     }
 
     #[test]
@@ -462,7 +686,7 @@ mod tests {
             repo: "acme/api".into(),
             ..finding(Severity::P1, FindingState::Open)
         };
-        assert!(not_ready(&pr(), &[other_number, other_repo], Severity::P2).is_empty());
+        assert!(not_ready(&pr(), &[other_number, other_repo], Severity::P2, false).is_empty());
     }
 
     #[test]

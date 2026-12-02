@@ -502,7 +502,9 @@ fine-grained token for the same repositories with **Contents** and **Pull reques
 The button can be pressed only when the PR is ready, from what the poller last read: CI
 `passing`, GitHub's mergeable state `clean` (so not a draft, no conflicts, branch rules met,
 not behind), and no open [finding](#review-rounds-and-findings) at or above
-`review.blocking_severity`. Otherwise it is disabled and the reasons are listed under it
+`review.blocking_severity`. A PR whose base branch has a
+[merge queue](#base-branches-with-a-merge-queue) may read `blocked` instead of `clean`; that
+counts as ready when CI passes and no review asks for changes. Otherwise it is disabled and the reasons are listed under it
 ("CI is still running.", "1 open review finding at P2 or above.").
 
 Pressing it checks everything again on the server: the setting, the token, the stored
@@ -521,8 +523,30 @@ moves the task to Merged as for any merge. A refusal merges nothing and says wha
 | `405` (not mergeable) or `422` | Open the PR on GitHub to see what it needs. |
 | `403` | Give the merge token write access to contents and pull requests. |
 | not `clean`, a draft, closed | GitHub says the PR is not ready; nothing was merged. |
+| the merge queue refuses the PR | Open the PR on GitHub to see what its merge queue needs. |
 
 GitHub's own error text is not shown.
+
+#### Base branches with a merge queue
+
+GitHub's merge endpoint does not merge into a branch whose rules require a merge queue; it
+answers `405`. **Merge PR** then adds the PR to the queue instead, with the merge token and
+GraphQL `enqueuePullRequest`, guarded by the same head commit (`expectedHeadOid`), and GitHub
+merges it once the queue's own checks pass. Axle goes to the queue when:
+
+- GitHub reads the PR `blocked` and its base branch has a merge queue (no direct merge is
+  tried), or
+- the merge is refused with a `405` that names the merge queue, or with any `405` on a
+  branch that has one.
+
+Whether a branch has a queue is read with GraphQL (`repository.mergeQueue(branch:)`, the
+read token), only for a `blocked` PR or after a `405`, and kept for a poll interval per
+repository and branch. The page then says "Added to the merge queue", the history records
+`queued_from_ui` (number, head, place in the queue) and the thread gets a note. The poller
+records the Merged stage when the queue merges the PR, as for any merge. A head that moved
+before the PR entered the queue is refused like a `409` merge; any other refusal from the
+queue merges nothing and says to open the PR on GitHub. Axle does not yet show a PR that
+leaves the queue without merging (its queue checks failed); GitHub's PR page does.
 
 ### Fallback match by short id
 
