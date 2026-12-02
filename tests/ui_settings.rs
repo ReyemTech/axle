@@ -255,8 +255,8 @@ async fn the_page_lists_every_key_with_its_source() {
         page.texts(&format!("{} .setting-value", row("work.stall_minutes"))),
         vec!["30 minutes"]
     );
-    // `work.max_parallel_builds` and the six autonomy keys; every handoff key acts now.
-    assert_eq!(page.texts(".setting-later").len(), 7);
+    // `work.max_parallel_builds` is still later; the autonomy and handoff keys act now.
+    assert_eq!(page.texts(".setting-later").len(), 1);
 
     let tab = app.get(&format!("/ui/settings?scope={project}")).await;
     assert_eq!(tab.status, StatusCode::OK);
@@ -619,11 +619,7 @@ async fn settings_page_labels_autonomy() {
         "work.autonomy_daily_budget",
         "work.autonomy_daily_budget_all",
     ] {
-        assert_eq!(
-            text(key, ".setting-later"),
-            vec!["Stored now; takes effect in a later release."],
-            "{key}"
-        );
+        assert!(text(key, ".setting-later").is_empty(), "{key}");
     }
     // Set values read back in words too.
     let user = SettingScope::User;

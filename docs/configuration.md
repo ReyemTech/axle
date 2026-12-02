@@ -51,11 +51,10 @@ start and excludes its end, and one whose end is earlier than its start runs pas
 (`22:00`-`07:00`). A wake that was deferred because its session was busy (see
 [wake-ups](concepts.md#wake-ups)) is held by quiet hours too and stays pending until they end.
 
-**Autonomy settings are stored but not acted on yet.** The `work.autonomy*` keys (mode, idle
-time, nudges before stopping, the subscription limit percentage, and the daily API budgets,
-listed on the [Settings page](web-ui.md#settings)) are shown with "takes effect in a later
-release". The daily API budgets count from midnight in the server's local time, like quiet
-hours.
+**Autonomy** (`work.autonomy` and the `work.autonomy_*` keys, listed on the
+[Settings page](web-ui.md#settings)) is off by default; see [autonomy](concepts.md#autonomy).
+This release acts on `resume`; `pickup` and `chain` act as resume until a later release. The
+daily API budgets count from midnight in the server's local time, like quiet hours.
 `work.autonomy_limit_percent` (50 to 100, default 80) is the share of a subscription
 account's 5-hour or weekly window at which autonomy will stop waking its sessions until that
 window resets; a reading older than 15 minutes, or past its reset, counts as no reading (see

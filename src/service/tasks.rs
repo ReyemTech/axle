@@ -2622,6 +2622,97 @@ impl TaskService {
         Ok(task)
     }
 
+    /// Autonomy's stop: blocks `id` on the human after `nudges` resume nudges without progress
+    /// since `since` (the count's re-arm point). Only from `claimed`, only while `owner` still
+    /// holds it at `version`, and only when no progress or re-arm was recorded since `since`
+    /// (checked in the write's transaction, since declaring paths does not move the version);
+    /// otherwise `None`, and the next pass looks again. The block detail is Axle's own text
+    /// (`waiting_on: human`), the event is Axle's with the payload
+    /// `{"by": "autonomy", "nudges", "since"}`, and the change is published like any block.
+    pub async fn block_for_autonomy(
+        &self,
+        id: TaskId,
+        owner: SessionId,
+        version: i64,
+        nudges: u32,
+        since: time::OffsetDateTime,
+    ) -> Result<Option<Task>, TaskError> {
+        let Some(task) = self.store.get_task(id).await? else {
+            return Ok(None);
+        };
+        if task.status != TaskStatus::Claimed
+            || task.owner_session_id != Some(owner)
+            || task.version != version
+        {
+            return Ok(None);
+        }
+        let Some(agent) = task.owner_agent_id else {
+            return Ok(None);
+        };
+        let reason = format!(
+            "No progress after {nudges} autonomous nudge{}",
+            if nudges == 1 { "" } else { "s" }
+        );
+        let unblock = "Reply in the thread to send the agent on, or release the task. Axle \
+                       will not nudge it again until something changes."
+            .to_string();
+        let since_text = since
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_default();
+        let payload = serde_json::json!({
+            "by": "autonomy",
+            "nudges": nudges,
+            "since": since_text,
+            "waiting_on": WaitingOn::Human.to_json(),
+            "unblock": unblock,
+        });
+        let req = TransitionRequest {
+            task: id,
+            from: vec![TaskStatus::Claimed],
+            to: Some(TaskStatus::Blocked),
+            owner: Some(owner),
+            lease: LeaseUpdate::Clear,
+            clear_owner: false,
+            now: self.clock.now(),
+            token: None,
+            event: self.event(
+                id,
+                Actor::Human,
+                TaskEventKind::Blocked,
+                Some(reason.clone()),
+                Some(payload),
+            ),
+            plan_from: None,
+            plan_to: None,
+            message: None,
+            latest_plan: None,
+            archive_plans: false,
+            block: Some(BlockWrite {
+                reason: Some(reason),
+                waiting_on: Some(WaitingOn::Human),
+                unblock: Some(unblock),
+                record_previous: false,
+            }),
+            unblock: Some(self.unblock_rule()),
+            version: Some(version),
+            sanctioned: None,
+        };
+        // The progress and re-arm marks are checked in the write's own transaction: a path
+        // declaration or a human post that lands after the pass's read makes it miss.
+        let guard = crate::store::AutonomyBlock {
+            task: id,
+            owner,
+            owner_agent: agent,
+            version,
+            since,
+        };
+        let Some(done) = self.store.block_for_autonomy(&guard, &req).await? else {
+            return Ok(None);
+        };
+        self.after_transition(&done, &req.event, None).await;
+        Ok(Some(done.task))
+    }
+
     /// Heartbeat renewal: extends the session's live `claimed` leases to `now + ttl` (per
     /// task TTL, else the server's), but
     /// only while the session made a tool call within `idle_renew_cap`. Returns how many

@@ -875,6 +875,15 @@ impl Store for PausingStore {
         self.inner.autonomy_open_tasks(project, now, limit).await
     }
 
+    async fn block_for_autonomy(
+        &self,
+        guard: &AutonomyBlock,
+        req: &TransitionRequest,
+    ) -> StoreResult<Option<Transitioned>> {
+        self.before("block_for_autonomy").await;
+        self.inner.block_for_autonomy(guard, req).await
+    }
+
     async fn session_billing(
         &self,
         sessions: &[SessionId],

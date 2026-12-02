@@ -81,7 +81,7 @@ impl WakeService {
                 || session.last_heartbeat_at < live_since
                 || session.wake_channel == WakeChannel::None
                 || !eligible(task, &extra, &claimant(&agent, &session))
-                || !self.takes_new_work(&agent, &session)
+                || !self.takes_new_work(task, &agent, &session, now).await?
             {
                 continue;
             }
@@ -121,12 +121,65 @@ impl WakeService {
         Ok(woken)
     }
 
-    /// Whether `session` (of `agent`) takes wakes for new work at all.
-    ///
-    /// Hook point for the autonomy subscription gate: a session the gate holds will be
-    /// left out of new-task wakes here. Until it exists every session takes them.
-    fn takes_new_work(&self, _agent: &Agent, _session: &Session) -> bool {
-        true
+    /// Whether `session` may be offered new work: not when the autonomy subscription gate
+    /// holds its harness account at the task's project's `work.autonomy_limit_percent` (a
+    /// usable 5-hour or weekly reading at or above it), so new-task fan-out never spends a
+    /// subscription near its limit. An API-key session, or one with no usable reading, is
+    /// not held here: a new-task wake is not autonomous, and missing data must not cut a
+    /// session off from work it was already offered before autonomy existed.
+    pub(super) async fn takes_new_work(
+        &self,
+        task: &Task,
+        agent: &Agent,
+        session: &Session,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        use crate::domain::Billing;
+        use crate::service::autonomy::{Hold, limits};
+        let billing = self
+            .store
+            .session_billing(&[session.id])
+            .await?
+            .into_iter()
+            .next()
+            .map_or(Billing::Unknown, |(_, b)| b);
+        if billing == Billing::Api {
+            return Ok(true);
+        }
+        let rows = self.store.account_limits(Some(&agent.host)).await?;
+        let key = match self
+            .store
+            .session_accounts(&[session.id])
+            .await?
+            .into_iter()
+            .next()
+        {
+            Some((_, k)) => k,
+            None => {
+                // The only account of its harness seen on the machine, else none to judge.
+                let mut keys: Vec<_> = rows
+                    .iter()
+                    .filter(|l| l.key.harness == agent.harness)
+                    .map(|l| l.key.clone())
+                    .collect();
+                keys.sort();
+                keys.dedup();
+                match keys.as_slice() {
+                    [only] => only.clone(),
+                    _ => return Ok(true),
+                }
+            }
+        };
+        let mine: Vec<_> = rows.into_iter().filter(|l| l.key == key).collect();
+        let limit = crate::service::settings::effective(&*self.store, Some(task.project_id))
+            .await?
+            .autonomy()
+            .limit_percent;
+        let verdict = limits::subscription_gate(&mine, limit, now, self.clock.local_offset(now));
+        Ok(!matches!(
+            verdict,
+            limits::GateVerdict::Hold(Hold::Limit { .. })
+        ))
     }
 
     /// Records a pending new-task wake of `session` (no history event: one per session

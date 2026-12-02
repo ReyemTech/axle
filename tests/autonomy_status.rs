@@ -799,3 +799,154 @@ store_matrix!(
         assert_eq!(s.accounts.len(), 1, "{:?}", s.accounts);
     }
 );
+
+// ---------------------------------------------------------------- the target check
+
+use axle::domain::{TurnState, WakeChannel};
+use axle::store::DelegationDispatch;
+
+impl Env {
+    async fn agent_on(&self, project: &str, host: &str) -> Resolved {
+        IdentityService::resolve(
+            &*self.store,
+            &*self.clock,
+            IdentityInput {
+                project_key: Some(project.into()),
+                host: host.into(),
+                harness: "claude-code".into(),
+                session: SessionId::new(),
+                token: common::token(&*self.store).await,
+                folder: None,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn turn(&self, a: &Resolved, state: TurnState) {
+        self.store
+            .report_turn(
+                a.session.id,
+                Some(state),
+                Some(WakeChannel::ClaudeSocket),
+                self.clock.now(),
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn target(&self, a: &Resolved) -> GateVerdict {
+        let s = self.autonomy.status(project_of(a)).await.unwrap();
+        s.sessions
+            .into_iter()
+            .find(|g| g.session == a.session.id)
+            .unwrap()
+            .target
+    }
+}
+
+store_matrix!(busy_by_host_counts_live_busy_only, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let busy = env.agent_on(PA, "mbp").await;
+    let also = env.agent_on(PB, "mbp").await;
+    let idle = env.agent_on(PA, "mbp").await;
+    let gone = env.agent_on(PA, "mbp").await;
+    let elsewhere = env.agent_on(PA, "studio").await;
+    for a in [&busy, &also, &gone, &elsewhere] {
+        env.turn(a, TurnState::Busy).await;
+    }
+    env.turn(&idle, TurnState::Idle).await;
+    // `gone` stopped heartbeating.
+    env.clock.advance(Duration::minutes(5));
+    for a in [&busy, &also, &idle, &elsewhere] {
+        env.beat(a).await;
+    }
+    let counts = env.autonomy.busy_by_host(env.clock.now()).await.unwrap();
+    assert_eq!(counts.get("mbp"), Some(&2));
+    assert_eq!(counts.get("studio"), Some(&1));
+});
+
+store_matrix!(targetable_checks_host_then_spend_gate, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let me = env.agent_on(PA, "mbp").await;
+    subscription(&env, &me).await;
+    env.reading(&me, "default", &[(300, 10.0), (10080, 10.0)])
+        .await;
+    env.turn(&me, TurnState::Idle).await;
+    assert_eq!(env.target(&me).await, GateVerdict::Ok);
+    // Three sessions busy on the same machine, in any project: at the limit (3).
+    let mut others = Vec::new();
+    for p in [PA, PB, PB] {
+        let o = env.agent_on(p, "mbp").await;
+        env.turn(&o, TurnState::Busy).await;
+        others.push(o);
+    }
+    assert_eq!(
+        env.target(&me).await,
+        GateVerdict::Hold(Hold::HostBusy {
+            host: "mbp".into(),
+            busy: 3,
+            limit: 3,
+        })
+    );
+    // The spend gate alone still reads ok.
+    assert_eq!(env.verdict(&me).await, GateVerdict::Ok);
+    // A higher limit lets it through, until the spend gate holds.
+    env.set(
+        SettingScope::Project(project_of(&me)),
+        "work.max_parallel_builds",
+        json!(4),
+    )
+    .await;
+    assert_eq!(env.target(&me).await, GateVerdict::Ok);
+    env.reading(&me, "default", &[(300, 95.0), (10080, 10.0)])
+        .await;
+    env.clock.advance(Duration::seconds(1));
+    env.beat(&me).await;
+    for o in &others {
+        env.beat(o).await;
+    }
+    env.reading(&me, "default", &[(300, 95.0), (10080, 10.0)])
+        .await;
+    assert!(matches!(
+        env.target(&me).await,
+        GateVerdict::Hold(Hold::Limit { .. })
+    ));
+});
+
+store_matrix!(
+    open_subagent_holds_the_session,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let me = env.agent_on(PA, "mbp").await;
+        subscription(&env, &me).await;
+        env.reading(&me, "default", &[(300, 10.0), (10080, 10.0)])
+            .await;
+        env.turn(&me, TurnState::Idle).await;
+        env.store
+            .record_delegation(&DelegationDispatch {
+                session: me.session.id,
+                agent: me.agent.id,
+                project: Some(project_of(&me)),
+                call_id: Some("call-1"),
+                description: "run the tests",
+                brief: "…",
+                model: None,
+                subagent_type: Some("general-purpose"),
+                isolation: None,
+                task_hints: &[],
+                launch: None,
+                now: env.clock.now(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            env.target(&me).await,
+            GateVerdict::Hold(Hold::SubagentWorking)
+        );
+    }
+);

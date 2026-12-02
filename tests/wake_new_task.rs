@@ -820,3 +820,77 @@ store_matrix!(
         assert!(env.pending(&target).await.is_empty());
     }
 );
+
+/// A Claude limit reading for `s`'s account: the five-hour window at `five`%, the weekly
+/// at `week`%, both resetting later.
+async fn limit_reading(env: &Env, s: &Resolved, five: f64, week: f64) {
+    use axle::store::{AccountKey, LimitReport, LimitSource, LimitWindow};
+    let now = env.now();
+    env.store
+        .record_account_limits(&LimitReport {
+            key: AccountKey {
+                host: s.agent.host.clone(),
+                harness: s.agent.harness.clone(),
+                account_ref: "acct".into(),
+            },
+            source: LimitSource::ClaudeStatusline,
+            plan: None,
+            session: s.session.id,
+            observed_at: now,
+            received_at: now,
+            windows: vec![
+                LimitWindow {
+                    minutes: 300,
+                    used_percent: five,
+                    resets_at: Some(now + Duration::hours(3)),
+                },
+                LimitWindow {
+                    minutes: 10080,
+                    used_percent: week,
+                    resets_at: Some(now + Duration::days(3)),
+                },
+            ],
+        })
+        .await
+        .unwrap();
+}
+
+store_matrix!(new_task_skips_sessions_held_by_their_limit, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let held = env.session_of(PA, "h").await;
+    let fine = env.session_of(PA, "f").await;
+    let unread = env.session_of(PA, "u").await;
+    for s in [&held, &fine, &unread] {
+        env.idle(s).await;
+    }
+    // At the 80% limit on the weekly window: left out, not deferred.
+    limit_reading(&env, &held, 20.0, 80.0).await;
+    limit_reading(&env, &fine, 20.0, 50.0).await;
+    // `unread` has no reading: a new-task wake is not autonomous, so it still goes.
+
+    env.human_task(PA, "fix the flaky test").await;
+    assert_eq!(env.woken(&held, WakeTrigger::NewTask).await, 0);
+    assert!(env.pending(&held).await.is_empty(), "not deferred either");
+    assert_eq!(env.woken(&fine, WakeTrigger::NewTask).await, 1);
+    assert_eq!(env.woken(&unread, WakeTrigger::NewTask).await, 1);
+});
+
+store_matrix!(deferred_new_task_rechecks_the_limit, |store: Arc<
+    dyn Store,
+>| async move {
+    // Busy and under the limit when the task is announced: the wake waits. The account
+    // reaches the limit before the turn ends: the waiting wake is dropped, not sent.
+    let env = Env::new(store);
+    let s = env.session_of(PA, "h").await;
+    limit_reading(&env, &s, 20.0, 50.0).await;
+    env.busy(&s).await;
+    env.human_task(PA, "fix the flaky test").await;
+    assert_eq!(env.pending(&s).await.len(), 1, "deferred while busy");
+    env.advance(Duration::minutes(1));
+    limit_reading(&env, &s, 20.0, 85.0).await;
+    env.go_idle_and_tick(&s).await;
+    assert_eq!(env.woken(&s, WakeTrigger::NewTask).await, 0);
+    assert!(env.pending(&s).await.is_empty(), "dropped, not kept");
+});

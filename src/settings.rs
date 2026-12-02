@@ -331,13 +331,14 @@ pub static KEYS: [KeySpec; 28] = [
         key: "work.autonomy",
         label: "Autonomy",
         help: "Whether Axle keeps this project's agents working on their own: resume wakes an \
-               idle agent holding an unfinished task, pick up also routes the oldest open task \
-               to an idle agent holding nothing, and chain also hands an agent the next task \
-               as soon as it finishes one. Limits, quiet hours, plans and review caps still \
-               hold.",
+               idle agent holding an unfinished task and, after the nudges below with no \
+               progress, hands the task to you. Pick up (route the oldest open task to an idle \
+               agent) and chain (the next task as soon as one finishes) come in a later \
+               release and act as resume until then. Limits, quiet hours, plans and review \
+               caps still hold.",
         kind: Kind::Choice(AUTONOMY_MODES),
         per_project: true,
-        enforced: false,
+        enforced: true,
         default: || json!("off"),
     },
     KeySpec {
@@ -347,7 +348,7 @@ pub static KEYS: [KeySpec; 28] = [
                also the unit the gap between nudges doubles from.",
         kind: Kind::Int { min: 5, max: 240 },
         per_project: true,
-        enforced: false,
+        enforced: true,
         default: || json!(15),
     },
     KeySpec {
@@ -357,7 +358,7 @@ pub static KEYS: [KeySpec; 28] = [
                request) before Axle stops and the task goes to Needs you.",
         kind: Kind::Int { min: 1, max: 10 },
         per_project: true,
-        enforced: false,
+        enforced: true,
         default: || json!(3),
     },
     KeySpec {
@@ -367,7 +368,7 @@ pub static KEYS: [KeySpec; 28] = [
                stops waking its sessions until that window resets, leaving the rest to you.",
         kind: Kind::Int { min: 50, max: 100 },
         per_project: true,
-        enforced: false,
+        enforced: true,
         default: || json!(80),
     },
     KeySpec {
@@ -378,7 +379,7 @@ pub static KEYS: [KeySpec; 28] = [
                sessions use the limit above instead.",
         kind: Kind::Int { min: 1, max: 10000 },
         per_project: true,
-        enforced: false,
+        enforced: true,
         default: || json!(20),
     },
     KeySpec {
@@ -391,7 +392,7 @@ pub static KEYS: [KeySpec; 28] = [
             max: 100000,
         },
         per_project: false,
-        enforced: false,
+        enforced: true,
         default: || json!(0),
     },
     KeySpec {
@@ -916,6 +917,14 @@ impl Effective {
             .filter(|n| *n > 0)
     }
 
+    /// `work.max_parallel_builds`: autonomy's busy-session limit per machine.
+    pub fn max_parallel_builds(&self) -> u32 {
+        self.value("work.max_parallel_builds")
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(3)
+    }
+
     /// `review.max_rounds`.
     pub fn review_max_rounds(&self) -> i64 {
         self.value("review.max_rounds").as_i64().unwrap_or(5)
@@ -1276,7 +1285,7 @@ mod tests {
                 why: "must be one of off, resume, pickup, chain".into(),
             })
         );
-        // None of them is acted on in this release.
+        // All of them are acted on.
         for key in [
             "work.autonomy",
             "work.autonomy_idle_minutes",
@@ -1285,7 +1294,7 @@ mod tests {
             "work.autonomy_daily_budget",
             "work.autonomy_daily_budget_all",
         ] {
-            assert!(!spec(key).unwrap().enforced, "{key}");
+            assert!(spec(key).unwrap().enforced, "{key}");
         }
     }
 

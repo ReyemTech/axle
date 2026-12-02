@@ -38,9 +38,9 @@ pub const IDLE_SETTLE: Duration = Duration::seconds(5);
 /// How often the ticker expires reservations and places queued work.
 pub const TICK: std::time::Duration = std::time::Duration::from_secs(15);
 /// Characters of peer-written title a wake prompt shows (an ellipsis included when cut).
-const TITLE_CHARS: usize = 80;
+pub(crate) const TITLE_CHARS: usize = 80;
 /// Characters of a label (project key, `<author> in <project>`) a wake prompt shows.
-const LABEL_CHARS: usize = 200;
+pub(crate) const LABEL_CHARS: usize = 200;
 /// History events fetched per page when looking for the task's latest routing event.
 const EVENT_PAGE: u32 = 20;
 /// The wake-log detail and history note of a wake deferred because its session was busy.
@@ -485,6 +485,84 @@ impl WakeService {
         Ok(None)
     }
 
+    /// Autonomy's resume wake of `task`'s owner session, with `text` as the prompt (spec
+    /// "Resume"). It goes only to a session that is live, wakeable, not reserved and idle since
+    /// at or before `idle_before`, outside quiet hours (an autonomous trigger is never the
+    /// human's) and wake-up pauses, and within the session caps and the task gap. Unlike
+    /// [`Self::wake_owner`] it is never deferred and never steers a running turn: when it
+    /// cannot go now it returns `Held(why)` and writes nothing (no pending wake, no wake-log
+    /// row), and the autonomy pass tries again on a later pass. When it goes: a task-less
+    /// reservation, a `sent` row (trigger, task, session) and a `WakeRequested` that may not
+    /// steer. The caller records the `autonomy_nudged` history event.
+    pub async fn nudge_owner(
+        &self,
+        task: &Task,
+        trigger: WakeTrigger,
+        idle_before: OffsetDateTime,
+        text: String,
+    ) -> StoreResult<NudgeOutcome> {
+        let Some(session) = task.owner_session_id else {
+            return Ok(NudgeOutcome::Held("no owner session"));
+        };
+        let _routing = self.routing.lock().await;
+        let now = self.clock.now();
+        if self.store.server_settings().await?.wake_paused {
+            return Ok(NudgeOutcome::Held("wake-ups paused"));
+        }
+        if self
+            .quiet_hours_hold(Some(task.project_id), trigger)
+            .await?
+        {
+            return Ok(NudgeOutcome::Held("quiet hours"));
+        }
+        if self.busy(session, now).await? {
+            return Ok(NudgeOutcome::Held("busy"));
+        }
+        if let Some(why) = self.unwakeable(session, now).await? {
+            return Ok(NudgeOutcome::Held(why));
+        }
+        let idle_since = self
+            .store
+            .get_session(session)
+            .await?
+            .and_then(|s| s.turn_state_at);
+        if idle_since.is_none_or(|at| at > idle_before) {
+            return Ok(NudgeOutcome::Held("not idle long enough"));
+        }
+        if let Some(why) = self.cap_hold(session, Some(task.id), trigger, now).await? {
+            return Ok(NudgeOutcome::Held(why));
+        }
+        let reservation = Reservation {
+            idle_before,
+            ..self.reservation(session, None, now, false)
+        };
+        if !self.store.reserve_session(&reservation).await? {
+            return Ok(NudgeOutcome::Held("reservation refused"));
+        }
+        self.log(Attempt {
+            trigger,
+            task: Some(task.id),
+            session: Some(session),
+            from: None,
+            outcome: WakeOutcome::Sent,
+            detail: None,
+            at: now,
+        })
+        .await?;
+        if self.events.is_some() {
+            self.emit(Event::WakeRequested {
+                session,
+                task: Some(task.id),
+                trigger,
+                text,
+                steer_ok: false,
+                id: Some(new_wake_id()),
+            })
+            .await;
+        }
+        Ok(NudgeOutcome::Sent(session))
+    }
+
     /// `wake_owner` once the routing lock is held.
     async fn wake_owner_locked(
         &self,
@@ -697,6 +775,17 @@ impl WakeService {
                     self.store.drop_pending_wake(session, Some(task_id)).await?;
                     continue;
                 };
+                // The subscription gate again: the account may have reached its limit since
+                // the announcement was deferred. Held, the wake is dropped, as fan-out would
+                // have left the session out.
+                if row.trigger == WakeTrigger::NewTask
+                    && let Some(s) = self.store.get_session(session).await?
+                    && let Some(agent) = self.store.get_agent(s.agent_id).await?
+                    && !self.takes_new_work(&task, &agent, &s, now).await?
+                {
+                    self.store.drop_pending_wake(session, Some(task_id)).await?;
+                    continue;
+                }
                 if self
                     .quiet_hours_hold(Some(task.project_id), row.trigger)
                     .await?
@@ -1650,7 +1739,7 @@ impl WakeService {
     }
 
     /// Whether a wake of `session` for `task` ever failed, was held or was refused.
-    async fn gave_up(&self, session: SessionId, task: TaskId) -> StoreResult<bool> {
+    pub(crate) async fn gave_up(&self, session: SessionId, task: TaskId) -> StoreResult<bool> {
         for outcome in [WakeOutcome::Failed, WakeOutcome::Held, WakeOutcome::Refused] {
             let n = self
                 .store
@@ -1865,7 +1954,7 @@ impl WakeService {
 
     /// The task's project key, and its author as `<label> in <project>` for the title's frame
     /// (an agent's own home project; the task's project for the human).
-    async fn labels(&self, task: &Task) -> StoreResult<(String, String)> {
+    pub(crate) async fn labels(&self, task: &Task) -> StoreResult<(String, String)> {
         let key = self.project_key(Some(task.project_id)).await?;
         let from = match task.created_by {
             Actor::Human => format!("human in {key}"),
@@ -1901,6 +1990,15 @@ impl WakeService {
             bus.emit(event).await;
         }
     }
+}
+
+/// What [`WakeService::nudge_owner`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NudgeOutcome {
+    /// The owner session was reserved and asked to wake.
+    Sent(SessionId),
+    /// Not now, and nothing was written: why.
+    Held(&'static str),
 }
 
 /// One wake-log row to write.
@@ -2121,7 +2219,7 @@ fn session_busy(s: &Session, now: OffsetDateTime, live_since: OffsetDateTime) ->
 /// (bidi overrides, zero-width marks) become spaces, whitespace runs collapse, `[` / `]`
 /// become `(` / `)`, frame markers are defused, and the result is cut to `max` characters
 /// (the last an ellipsis).
-fn flatten(s: &str, max: usize) -> String {
+pub(crate) fn flatten(s: &str, max: usize) -> String {
     let flat: String = s
         .chars()
         .map(|c| match c {

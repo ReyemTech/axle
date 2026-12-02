@@ -1114,6 +1114,14 @@ impl Store for PostgresStore {
         PostgresStore::autonomy_open_tasks(self, project, now, limit).await
     }
 
+    async fn block_for_autonomy(
+        &self,
+        guard: &crate::store::AutonomyBlock,
+        req: &TransitionRequest,
+    ) -> StoreResult<Option<crate::store::Transitioned>> {
+        PostgresStore::block_for_autonomy(self, guard, req).await
+    }
+
     async fn session_billing(
         &self,
         sessions: &[SessionId],

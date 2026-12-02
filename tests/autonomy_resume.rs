@@ -1,0 +1,1325 @@
+//! Autonomy's resume: the Axle block after K nudges without progress
+//! (`TaskService::block_for_autonomy`) and the resume pass (`AutonomyService::tick`).
+
+#[macro_use]
+mod common;
+
+use std::sync::Arc;
+
+use axle::clock::{Clock, TestClock};
+use axle::config::ServerConfig;
+use axle::domain::{
+    Actor, SessionId, Task, TaskEventKind, TaskId, TaskStatus, TurnState, WaitingOn, WakeChannel,
+};
+use axle::domain::{
+    Address, Billing, Importance, ServerSettings, WakeKind, WakeOutcome, WakeTrigger,
+};
+use axle::events::{Event, EventBus};
+use axle::service::autonomy::{AutonomyService, TickReport};
+use axle::service::identity::{IdentityInput, IdentityService, Resolved};
+use axle::service::messages::{MessageService, NewMessage};
+use axle::service::tasks::{Caller, ClaimOutcome, NewTask, TaskService};
+use axle::service::wake::WakeService;
+use axle::settings::SettingScope;
+use axle::store::{
+    AccountKey, AttemptQuery, LimitReport, LimitSource, LimitWindow, NewUsage, Priced, Pricer,
+    Store, UsageBatch, UsageCounts,
+};
+use serde_json::{Value, json};
+use time::format_description::well_known::Rfc3339;
+use time::macros::datetime;
+use time::{Duration, OffsetDateTime};
+use tokio::sync::broadcast;
+
+const T0: OffsetDateTime = datetime!(2026-12-01 9:00 UTC);
+const PA: &str = "github.com/acme/a";
+
+fn config() -> ServerConfig {
+    ServerConfig::from_lookup(|k| match k {
+        "DATABASE_URL" => Some("sqlite::memory:".into()),
+        "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
+        _ => None,
+    })
+    .unwrap()
+}
+
+#[allow(dead_code)]
+struct Env {
+    store: Arc<dyn Store>,
+    clock: Arc<TestClock>,
+    wake: Arc<WakeService>,
+    tasks: Arc<TaskService>,
+    messages: Arc<MessageService>,
+    autonomy: Arc<AutonomyService>,
+    events: broadcast::Receiver<Event>,
+}
+
+impl Env {
+    fn new(store: Arc<dyn Store>) -> Self {
+        let clock = Arc::new(TestClock::new(T0));
+        let bus = EventBus::new(store.clone(), clock.clone());
+        let events = bus.subscribe();
+        let cfg = config();
+        let wake =
+            Arc::new(WakeService::new(store.clone(), clock.clone(), &cfg).with_events(bus.clone()));
+        let tasks = Arc::new(
+            TaskService::from_config(store.clone(), clock.clone(), &cfg)
+                .with_events(bus.clone())
+                .with_wake(wake.clone()),
+        );
+        let messages = Arc::new(
+            MessageService::new(store.clone(), clock.clone())
+                .with_events(bus)
+                .with_wake(wake.clone()),
+        );
+        let autonomy = Arc::new(
+            AutonomyService::new(store.clone(), clock.clone(), &cfg)
+                .with_wake(wake.clone())
+                .with_tasks(tasks.clone()),
+        );
+        Self {
+            store,
+            clock,
+            wake,
+            tasks,
+            messages,
+            autonomy,
+            events,
+        }
+    }
+
+    fn now(&self) -> OffsetDateTime {
+        self.clock.now()
+    }
+
+    async fn session(&self, project: &str) -> Resolved {
+        IdentityService::resolve(
+            &*self.store,
+            &*self.clock,
+            IdentityInput {
+                project_key: Some(project.into()),
+                host: "mbp".into(),
+                harness: "claude-code".into(),
+                session: SessionId::new(),
+                token: common::token(&*self.store).await,
+                folder: None,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Makes `s` wakeable and heartbeating now, idle since `minutes` ago.
+    #[allow(dead_code)]
+    async fn idle_for(&self, s: &Resolved, minutes: i64) {
+        self.store
+            .report_turn(
+                s.session.id,
+                Some(TurnState::Idle),
+                Some(WakeChannel::ClaudeSocket),
+                self.now() - Duration::minutes(minutes),
+            )
+            .await
+            .unwrap();
+        self.store
+            .touch_heartbeat(s.session.id, self.now())
+            .await
+            .unwrap();
+    }
+
+    async fn create(&self, s: &Resolved, title: &str, requires_plan: bool) -> Task {
+        self.tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: s.agent.project_id.unwrap(),
+                    title: title.into(),
+                    requires_plan: Some(requires_plan),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap()
+    }
+
+    /// A task `s` holds (`planning` when it needs a plan).
+    async fn held(&self, s: &Resolved, requires_plan: bool) -> Task {
+        let task = self.create(s, "half done", requires_plan).await;
+        assert!(matches!(
+            self.tasks.claim(s, task.id).await.unwrap(),
+            ClaimOutcome::Claimed(_)
+        ));
+        self.get(task.id).await
+    }
+
+    async fn get(&self, id: TaskId) -> Task {
+        self.store.get_task(id).await.unwrap().unwrap()
+    }
+}
+
+// ---------------------------------------------------------------- the Axle block
+
+const REASON: &str = "No progress after 3 autonomous nudges";
+const UNBLOCK: &str = "Reply in the thread to send the agent on, or release the task. Axle \
+                       will not nudge it again until something changes.";
+
+store_matrix!(autonomy_block_sets_detail_and_payload, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let s = env.session(PA).await;
+    let task = env.held(&s, false).await;
+    let since = env.now();
+    env.clock.advance(Duration::hours(2));
+    let blocked = env
+        .tasks
+        .block_for_autonomy(task.id, s.session.id, task.version, 3, since)
+        .await
+        .unwrap()
+        .expect("blocked");
+    assert_eq!(blocked.status, TaskStatus::Blocked);
+    let block = blocked.block.clone().unwrap();
+    assert_eq!(block.reason, REASON);
+    assert_eq!(block.waiting_on, Some(WaitingOn::Human));
+    assert_eq!(block.unblock.as_deref(), Some(UNBLOCK));
+    let events = env.store.task_events(task.id).await.unwrap();
+    let ev = events
+        .iter()
+        .rev()
+        .find(|e| e.kind == TaskEventKind::Blocked)
+        .unwrap();
+    assert_eq!(ev.actor, Actor::Human, "Axle's own event");
+    let payload = ev.payload.clone().unwrap();
+    assert_eq!(payload["by"], "autonomy");
+    assert_eq!(payload["nudges"], 3);
+    assert_eq!(payload["since"], since.format(&Rfc3339).unwrap());
+    assert_eq!(ev.note.as_deref(), Some(REASON));
+});
+
+store_matrix!(
+    autonomy_block_loses_to_progress,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let s = env.session(PA).await;
+        let task = env.held(&s, false).await;
+        let since = env.now();
+        // (Within the lease, so the agent's own actions below still go through.)
+        env.clock.advance(Duration::minutes(5));
+        // The pass read the task; then the agent declares paths before the block is written.
+        env.tasks
+            .declare_paths(&s, task.id, &["src/**".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(
+            env.tasks
+                .block_for_autonomy(task.id, s.session.id, task.version, 3, since)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(env.get(task.id).await.status, TaskStatus::Claimed);
+        // A changed version (here, the agent edited the task) misses too.
+        env.tasks
+            .edit(&s, task.id, Some("renamed".into()), None)
+            .await
+            .unwrap();
+        // (The edit is the owner's own progress too; a re-arm after it isolates the version.)
+        let now_since = env.now() + Duration::seconds(1);
+        assert_eq!(
+            env.tasks
+                .block_for_autonomy(task.id, s.session.id, task.version, 3, now_since)
+                .await
+                .unwrap(),
+            None
+        );
+        // Another session's lease: the owner guard misses.
+        let fresh = env.get(task.id).await;
+        let other = env.session(PA).await;
+        assert_eq!(
+            env.tasks
+                .block_for_autonomy(task.id, other.session.id, fresh.version, 3, env.now())
+                .await
+                .unwrap(),
+            None
+        );
+    }
+);
+
+store_matrix!(
+    autonomy_block_only_from_claimed,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let s = env.session(PA).await;
+        let task = env.held(&s, true).await;
+        assert_eq!(task.status, TaskStatus::Planning);
+        let since = env.now();
+        env.clock.advance(Duration::hours(2));
+        assert_eq!(
+            env.tasks
+                .block_for_autonomy(task.id, s.session.id, task.version, 3, since)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(env.get(task.id).await.status, TaskStatus::Planning);
+    }
+);
+
+// ---------------------------------------------------------------- the resume pass
+
+struct NoPrice;
+
+impl Pricer for NoPrice {
+    fn price(&self, _: &str, _: Option<&str>, _: &UsageCounts) -> Option<Priced> {
+        None
+    }
+}
+
+impl Env {
+    async fn set(&self, scope: SettingScope, key: &str, value: Value) {
+        axle::service::settings::set(&*self.store, self.now(), scope, key, &value)
+            .await
+            .unwrap();
+    }
+
+    /// Autonomy `mode` for `s`'s project.
+    async fn mode(&self, s: &Resolved, mode: &str) {
+        self.set(
+            SettingScope::Project(s.agent.project_id.unwrap()),
+            "work.autonomy",
+            json!(mode),
+        )
+        .await;
+    }
+
+    /// `s` runs on a subscription (its newest usage record says so).
+    async fn subscription(&self, s: &Resolved) {
+        self.usage(s, Billing::Subscription).await;
+    }
+
+    async fn usage(&self, s: &Resolved, billing: Billing) {
+        let records = [NewUsage {
+            key: format!("u-{}-{}", s.session.id, self.now().unix_timestamp()),
+            model: "m".into(),
+            counts: UsageCounts {
+                input: 1,
+                ..UsageCounts::default()
+            },
+            speed: None,
+            billing,
+            occurred_at: self.now(),
+        }];
+        self.store
+            .insert_usage(
+                &UsageBatch {
+                    session: s.session.id,
+                    agent: &s.agent,
+                    token: s.session.token_id,
+                    parser: "test/1",
+                    harness_session_id: None,
+                    records: &records,
+                    now: self.now(),
+                },
+                &NoPrice,
+            )
+            .await
+            .unwrap();
+    }
+
+    /// A fresh limit reading of `s`'s account: both windows at `used`%.
+    async fn reading(&self, s: &Resolved, used: f64) {
+        let now = self.now();
+        self.store
+            .record_account_limits(&LimitReport {
+                key: AccountKey {
+                    host: s.agent.host.clone(),
+                    harness: s.agent.harness.clone(),
+                    account_ref: "default".into(),
+                },
+                source: LimitSource::ClaudeStatusline,
+                plan: None,
+                session: s.session.id,
+                observed_at: now,
+                received_at: now,
+                windows: [300, 10080]
+                    .into_iter()
+                    .map(|minutes| LimitWindow {
+                        minutes,
+                        used_percent: used,
+                        resets_at: Some(now + Duration::hours(4)),
+                    })
+                    .collect(),
+            })
+            .await
+            .unwrap();
+    }
+
+    /// What a live, idle harness does every pass: heartbeats (renewing its leases, as the
+    /// bridge's heartbeat does) and its statusline reader keeps the reading fresh.
+    async fn alive(&self, s: &Resolved) {
+        self.store
+            .touch_heartbeat(s.session.id, self.now())
+            .await
+            .unwrap();
+        // (Long enough that the test's jumps never let a lease lapse between passes.)
+        self.store
+            .extend_session_leases(s.session.id, self.now(), Duration::hours(4))
+            .await
+            .unwrap();
+        self.reading(s, 10.0).await;
+    }
+
+    /// The agent's turn after a wake: busy now, idle a minute later.
+    async fn turn(&self, s: &Resolved) {
+        self.store
+            .report_turn(
+                s.session.id,
+                Some(TurnState::Busy),
+                Some(WakeChannel::ClaudeSocket),
+                self.now(),
+            )
+            .await
+            .unwrap();
+        self.clock.advance(Duration::minutes(1));
+        self.store
+            .report_turn(
+                s.session.id,
+                Some(TurnState::Idle),
+                Some(WakeChannel::ClaudeSocket),
+                self.now(),
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Advances the clock to `minutes` after T0.
+    async fn to_minute(&self, minutes: i64) {
+        let target = T0 + Duration::minutes(minutes);
+        if target > self.now() {
+            self.clock.advance(target - self.now());
+        }
+    }
+
+    /// Advances to `minutes` after T0, keeps `s` alive, and runs one pass.
+    async fn at(&self, minutes: i64, s: &Resolved) -> TickReport {
+        let target = T0 + Duration::minutes(minutes);
+        if target > self.now() {
+            self.clock.advance(target - self.now());
+        }
+        self.alive(s).await;
+        self.autonomy.tick().await.unwrap()
+    }
+
+    /// A subscription session holding a task, idle since 16 minutes before T0, autonomy on.
+    async fn holding(&self, mode: &str) -> (Resolved, Task) {
+        let s = self.session(PA).await;
+        self.subscription(&s).await;
+        let task = self.held(&s, false).await;
+        self.store
+            .report_turn(
+                s.session.id,
+                Some(TurnState::Idle),
+                Some(WakeChannel::ClaudeSocket),
+                self.now() - Duration::minutes(16),
+            )
+            .await
+            .unwrap();
+        self.mode(&s, mode).await;
+        (s, task)
+    }
+
+    /// The resume wakes sent for `task`.
+    async fn nudges(&self, task: TaskId) -> u32 {
+        self.store
+            .count_wake_attempts(&AttemptQuery {
+                kind: WakeKind::Wake,
+                outcome: WakeOutcome::Sent,
+                session: None,
+                task: Some(task),
+                from_agent: None,
+                triggers: Some(vec![WakeTrigger::AutonomyResume]),
+                since: T0 - Duration::days(1),
+                per_prompt: false,
+            })
+            .await
+            .unwrap()
+    }
+
+    /// Every wake-log row for `task`, of any outcome.
+    async fn rows(&self, task: TaskId) -> u32 {
+        let mut n = 0;
+        for outcome in [
+            WakeOutcome::Sent,
+            WakeOutcome::Skipped,
+            WakeOutcome::Deferred,
+        ] {
+            n += self
+                .store
+                .count_wake_attempts(&AttemptQuery {
+                    kind: WakeKind::Wake,
+                    outcome,
+                    session: None,
+                    task: Some(task),
+                    from_agent: None,
+                    triggers: None,
+                    since: T0 - Duration::days(1),
+                    per_prompt: false,
+                })
+                .await
+                .unwrap();
+        }
+        n
+    }
+
+    /// `(nudge, of)` of the newest `autonomy_nudged` history event of `task`.
+    async fn last_nudge(&self, task: TaskId) -> (u64, u64) {
+        let events = self.store.task_events(task).await.unwrap();
+        let e = events
+            .iter()
+            .rev()
+            .find(|e| e.kind == TaskEventKind::AutonomyNudged)
+            .expect("a nudge");
+        let p = e.payload.clone().unwrap();
+        (p["nudge"].as_u64().unwrap(), p["of"].as_u64().unwrap())
+    }
+
+    /// The prompts published for `session`.
+    fn prompts(&mut self, session: SessionId) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(e) = self.events.try_recv() {
+            if let Event::WakeRequested {
+                session: s, text, ..
+            } = e
+                && s == session
+            {
+                out.push(text);
+            }
+        }
+        out
+    }
+
+    async fn human_post(&self, task: TaskId) {
+        self.messages
+            .send(
+                &Actor::Human,
+                NewMessage {
+                    to: Address::Task(task),
+                    subject: None,
+                    body: "go on".into(),
+                    importance: Importance::Normal,
+                    reply_to: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn agent_post(&self, s: &Resolved, task: TaskId) {
+        self.messages
+            .send(
+                &Actor::Agent(s.agent.id, s.session.id),
+                NewMessage {
+                    to: Address::Task(task),
+                    subject: None,
+                    body: "still working on it".into(),
+                    importance: Importance::Normal,
+                    reply_to: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+}
+
+store_matrix!(
+    resume_after_idle_minutes,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let (s, task) = env.holding("resume").await;
+        env.prompts(s.session.id);
+        let report = env.at(0, &s).await;
+        assert_eq!(report.nudged, 1);
+        assert_eq!(env.nudges(task.id).await, 1);
+        let prompts = env.prompts(s.session.id);
+        assert_eq!(prompts.len(), 1);
+        assert!(
+            prompts[0].starts_with(&format!(
+                "[axl wake] Axle started this turn because autonomy is on for {PA} and you have \
+             been idle for 15 minutes holding an unfinished task (nudge 1 of 3)."
+            )),
+            "{}",
+            prompts[0]
+        );
+    }
+);
+
+store_matrix!(
+    no_nudge_before_idle_minutes,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let (s, task) = env.holding("resume").await;
+        // Idle only 10 minutes.
+        env.store
+            .report_turn(
+                s.session.id,
+                Some(TurnState::Busy),
+                Some(WakeChannel::ClaudeSocket),
+                env.now() - Duration::minutes(11),
+            )
+            .await
+            .unwrap();
+        env.store
+            .report_turn(
+                s.session.id,
+                Some(TurnState::Idle),
+                Some(WakeChannel::ClaudeSocket),
+                env.now() - Duration::minutes(10),
+            )
+            .await
+            .unwrap();
+        assert_eq!(env.at(0, &s).await.nudged, 0);
+        assert_eq!(env.rows(task.id).await, 0, "holding writes nothing");
+        assert_eq!(env.at(5, &s).await.nudged, 1);
+    }
+);
+
+store_matrix!(nudge_timeline_backs_off_then_blocks, |store: Arc<
+    dyn Store,
+>| async move {
+    let mut env = Env::new(store);
+    let (s, task) = env.holding("resume").await;
+    env.prompts(s.session.id);
+    // Nudge 1 at once (idle 16 minutes).
+    assert_eq!(env.at(0, &s).await.nudged, 1);
+    env.turn(&s).await; // idle again from minute 1
+    // Nudge 2 waits gap(1) = 15 minutes from nudge 1 and 15 idle minutes: minute 16.
+    assert_eq!(env.at(15, &s).await.nudged, 0);
+    assert_eq!(env.at(16, &s).await.nudged, 1);
+    env.turn(&s).await; // idle from 17
+    // Nudge 3: gap(2) = 30 minutes from minute 16.
+    assert_eq!(env.at(45, &s).await.nudged, 0);
+    assert_eq!(env.at(46, &s).await.nudged, 1);
+    env.turn(&s).await; // idle from 47
+    // The stop: gap(3) = 60 minutes from minute 46.
+    let before = env.at(105, &s).await;
+    assert_eq!((before.nudged, before.blocked), (0, 0));
+    let stop = env.at(106, &s).await;
+    assert_eq!((stop.nudged, stop.blocked), (0, 1));
+    assert_eq!(env.nudges(task.id).await, 3);
+    assert_eq!(env.prompts(s.session.id).len(), 3);
+    let t = env.get(task.id).await;
+    assert_eq!(t.status, TaskStatus::Blocked);
+    assert_eq!(t.block.unwrap().reason, REASON);
+    // Blocked: never nudged again.
+    assert_eq!(env.at(300, &s).await.nudged, 0);
+});
+
+store_matrix!(
+    progress_resets_the_count,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let (s, task) = env.holding("resume").await;
+        env.at(0, &s).await;
+        env.turn(&s).await;
+        env.at(16, &s).await;
+        assert_eq!(env.nudges(task.id).await, 2);
+        // A minute into its turn, the agent declares its paths: progress.
+        env.clock.advance(Duration::minutes(1));
+        env.tasks
+            .declare_paths(&s, task.id, &["src/**".to_string()])
+            .await
+            .unwrap();
+        env.turn(&s).await; // idle from 18
+        // The count starts over: the next nudge is 1 of 3, after 15 idle minutes (not gap(2)).
+        let mut env = env;
+        env.prompts(s.session.id);
+        assert_eq!(env.at(33, &s).await.nudged, 1);
+        assert_eq!(env.last_nudge(task.id).await, (1, 3));
+    }
+);
+
+store_matrix!(
+    posts_do_not_reset_the_count,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let (s, task) = env.holding("resume").await;
+        env.at(0, &s).await;
+        env.agent_post(&s, task.id).await;
+        env.turn(&s).await;
+        env.prompts(s.session.id);
+        assert_eq!(env.at(16, &s).await.nudged, 1);
+        assert_eq!(env.last_nudge(task.id).await, (2, 3));
+    }
+);
+
+store_matrix!(human_post_rearms, |store: Arc<dyn Store>| async move {
+    let mut env = Env::new(store);
+    let (s, task) = env.holding("resume").await;
+    env.at(0, &s).await;
+    env.turn(&s).await;
+    env.at(16, &s).await;
+    env.turn(&s).await;
+    env.clock.advance(Duration::minutes(2));
+    env.human_post(task.id).await;
+    // The human's post wakes the agent on its own (human_post); after its turn the count
+    // starts again at 1.
+    env.turn(&s).await;
+    env.prompts(s.session.id);
+    assert_eq!(env.at(40, &s).await.nudged, 1);
+    assert_eq!(env.last_nudge(task.id).await, (1, 3));
+});
+
+store_matrix!(
+    planning_stops_without_block,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let s = env.session(PA).await;
+        env.subscription(&s).await;
+        let task = env.held(&s, true).await;
+        env.store
+            .report_turn(
+                s.session.id,
+                Some(TurnState::Idle),
+                Some(WakeChannel::ClaudeSocket),
+                env.now() - Duration::minutes(16),
+            )
+            .await
+            .unwrap();
+        env.mode(&s, "resume").await;
+        env.at(0, &s).await;
+        env.turn(&s).await;
+        env.at(16, &s).await;
+        env.turn(&s).await;
+        env.at(46, &s).await;
+        env.turn(&s).await;
+        let stop = env.at(106, &s).await;
+        assert_eq!((stop.nudged, stop.blocked), (0, 0));
+        assert_eq!(env.nudges(task.id).await, 3);
+        assert_eq!(env.get(task.id).await.status, TaskStatus::Planning);
+        // It stays stopped.
+        assert_eq!(env.at(400, &s).await.nudged, 0);
+    }
+);
+
+store_matrix!(exits_stop_resume, |store: Arc<dyn Store>| async move {
+    let env = Env::new(store);
+    let (s, task) = env.holding("resume").await;
+    env.tasks
+        .block(&s, task.id, "waiting on CI access")
+        .await
+        .unwrap();
+    assert_eq!(env.at(0, &s).await.nudged, 0);
+    assert_eq!(env.nudges(task.id).await, 0);
+});
+
+store_matrix!(every_gate_holds, |store: Arc<dyn Store>| async move {
+    let env = Env::new(store);
+    let (s, task) = env.holding("resume").await;
+    let held = |r: TickReport| r.nudged == 0;
+    // Off.
+    env.mode(&s, "off").await;
+    assert!(held(env.at(0, &s).await));
+    env.mode(&s, "resume").await;
+    // Paused.
+    env.store
+        .put_server_settings(
+            &ServerSettings {
+                wake_paused: true,
+                headless_paused: false,
+            },
+            env.now(),
+        )
+        .await
+        .unwrap();
+    assert!(held(env.at(1, &s).await));
+    env.store
+        .put_server_settings(&ServerSettings::default(), env.now())
+        .await
+        .unwrap();
+    // Quiet hours, even with the human's mail let through.
+    env.set(
+        SettingScope::User,
+        "work.quiet_hours",
+        json!({"ranges": [{"start": "08:00", "end": "10:00"}], "human_mail_only": true}),
+    )
+    .await;
+    assert!(held(env.at(2, &s).await));
+    env.set(
+        SettingScope::User,
+        "work.quiet_hours",
+        json!({"ranges": [], "human_mail_only": false}),
+    )
+    .await;
+    // At the subscription limit (80.0 holds).
+    env.clock.advance(Duration::minutes(1));
+    env.store
+        .touch_heartbeat(s.session.id, env.now())
+        .await
+        .unwrap();
+    env.reading(&s, 80.0).await;
+    assert!(held(env.autonomy.tick().await.unwrap()));
+    // A reading that is stale holds too.
+    env.clock.advance(Duration::minutes(16));
+    env.store
+        .touch_heartbeat(s.session.id, env.now())
+        .await
+        .unwrap();
+    env.store
+        .extend_session_leases(s.session.id, env.now(), Duration::minutes(15))
+        .await
+        .unwrap();
+    assert!(held(env.autonomy.tick().await.unwrap()));
+    assert_eq!(env.rows(task.id).await, 0, "holding writes no wake-log row");
+    // 79.9 passes.
+    env.reading(&s, 79.9).await;
+    assert_eq!(env.autonomy.tick().await.unwrap().nudged, 1);
+});
+
+store_matrix!(unknown_billing_and_host_busy_hold, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    // No usage record: billing unknown. With a usable reading it is gated like a
+    // subscription; without one it is never a target.
+    let s = env.session(PA).await;
+    let task = env.held(&s, false).await;
+    env.store
+        .report_turn(
+            s.session.id,
+            Some(TurnState::Idle),
+            Some(WakeChannel::ClaudeSocket),
+            env.now() - Duration::minutes(16),
+        )
+        .await
+        .unwrap();
+    env.mode(&s, "resume").await;
+    env.store
+        .touch_heartbeat(s.session.id, env.now())
+        .await
+        .unwrap();
+    assert_eq!(env.autonomy.tick().await.unwrap().nudged, 0);
+    // Three sessions busy on its machine.
+    let mut busy = Vec::new();
+    for _ in 0..3 {
+        let b = env.session("github.com/acme/b").await;
+        env.store
+            .report_turn(
+                b.session.id,
+                Some(TurnState::Busy),
+                Some(WakeChannel::ClaudeSocket),
+                env.now(),
+            )
+            .await
+            .unwrap();
+        busy.push(b);
+    }
+    env.subscription(&s).await;
+    env.reading(&s, 10.0).await;
+    assert_eq!(env.autonomy.tick().await.unwrap().nudged, 0);
+    assert_eq!(env.nudges(task.id).await, 0);
+});
+
+store_matrix!(daily_nudge_cap_holds, |store: Arc<dyn Store>| async move {
+    let env = Env::new(store);
+    let (s, task) = env.holding("resume").await;
+    env.set(
+        SettingScope::Project(s.agent.project_id.unwrap()),
+        "work.autonomy_max_nudges",
+        json!(1),
+    )
+    .await;
+    env.set(
+        SettingScope::Project(s.agent.project_id.unwrap()),
+        "work.autonomy_idle_minutes",
+        json!(5),
+    )
+    .await;
+    // K = 1: a nudge, then a human post re-arms, again and again. 4 × K = 4 a day.
+    let mut minute = 0;
+    for _ in 0..6 {
+        env.at(minute, &s).await;
+        env.turn(&s).await;
+        env.clock.advance(Duration::minutes(1));
+        env.human_post(task.id).await;
+        env.turn(&s).await;
+        minute += 10;
+    }
+    assert_eq!(env.nudges(task.id).await, 4);
+});
+
+store_matrix!(
+    kill_switch_stops_next_pass,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let (s, task) = env.holding("resume").await;
+        env.at(0, &s).await;
+        env.turn(&s).await;
+        env.mode(&s, "off").await;
+        assert_eq!(env.at(16, &s).await.nudged, 0);
+        assert_eq!(env.nudges(task.id).await, 1);
+    }
+);
+
+store_matrix!(
+    restart_rederives_state,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let (s, task) = env.holding("resume").await;
+        env.at(0, &s).await;
+        env.turn(&s).await;
+        env.at(16, &s).await;
+        env.turn(&s).await;
+        // A new service over the same store (a server restart) carries on at nudge 3.
+        env.autonomy = Arc::new(
+            AutonomyService::new(env.store.clone(), env.clock.clone(), &config())
+                .with_wake(env.wake.clone())
+                .with_tasks(env.tasks.clone()),
+        );
+        env.prompts(s.session.id);
+        assert_eq!(env.at(46, &s).await.nudged, 1);
+        assert_eq!(env.last_nudge(task.id).await, (3, 3));
+        assert_eq!(env.nudges(task.id).await, 3);
+    }
+);
+
+store_matrix!(
+    history_records_the_nudge,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let (s, task) = env.holding("resume").await;
+        env.at(0, &s).await;
+        let events = env.store.task_events(task.id).await.unwrap();
+        let nudged: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == TaskEventKind::AutonomyNudged)
+            .collect();
+        assert_eq!(nudged.len(), 1);
+        assert_eq!(nudged[0].actor, Actor::Human, "Axle's own note");
+        assert_eq!(
+            nudged[0].note.as_deref(),
+            Some(
+                "Autonomy nudge 1 of 3: Axle started this turn because the agent was idle 15 minutes holding this task"
+            )
+        );
+        let payload = nudged[0].payload.clone().unwrap();
+        assert_eq!(payload["nudge"], 1);
+        assert_eq!(payload["of"], 3);
+        assert_eq!(payload["session_id"], json!(s.session.id));
+        // The note is not progress: the count goes on.
+        let marks = env.store.autonomy_marks(task.id, s.agent.id).await.unwrap();
+        assert!(marks.progress_at.is_none_or(|p| p <= nudged[0].at));
+    }
+);
+
+// ---------------------------------------------------------------- review round 1 (#103)
+
+store_matrix!(shared_task_follows_its_home_project, |store: Arc<
+    dyn Store,
+>| async move {
+    // A task of project A (autonomy off) spans project B (autonomy on) and is held by a B
+    // session: B's pass must not nudge it.
+    let env = Env::new(store);
+    let a = env.session(PA).await;
+    let b = env.session("github.com/acme/b").await;
+    env.subscription(&b).await;
+    let task = env.create(&a, "A's work", false).await;
+    env.tasks
+        .add_projects(Caller::Human, task.id, &[b.agent.project_id.unwrap()])
+        .await
+        .unwrap();
+    assert!(matches!(
+        env.tasks.claim(&b, task.id).await.unwrap(),
+        ClaimOutcome::Claimed(_)
+    ));
+    env.store
+        .report_turn(
+            b.session.id,
+            Some(TurnState::Idle),
+            Some(WakeChannel::ClaudeSocket),
+            env.now() - Duration::minutes(16),
+        )
+        .await
+        .unwrap();
+    env.mode(&b, "resume").await;
+    assert_eq!(env.at(0, &b).await.nudged, 0);
+    assert_eq!(env.nudges(task.id).await, 0);
+    // A's own opt-in does it.
+    env.mode(&a, "resume").await;
+    assert_eq!(env.at(1, &b).await.nudged, 1);
+});
+
+store_matrix!(
+    autonomy_block_guard_reads_marks_in_the_transaction,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let s = env.session(PA).await;
+        let task = env.held(&s, false).await;
+        let since = env.now();
+        env.clock.advance(Duration::minutes(5));
+        // A human post lands after the pass read the task: the block misses.
+        env.human_post(task.id).await;
+        assert_eq!(
+            env.tasks
+                .block_for_autonomy(task.id, s.session.id, task.version, 3, since)
+                .await
+                .unwrap(),
+            None
+        );
+        // The store write itself carries the guard: called with a stale `since` it refuses
+        // whatever the service read.
+        let t = env.get(task.id).await;
+        let req_since = since;
+        assert!(
+            env.store
+                .block_for_autonomy(
+                    &axle::store::AutonomyBlock {
+                        task: t.id,
+                        owner: s.session.id,
+                        owner_agent: s.agent.id,
+                        version: t.version,
+                        since: req_since,
+                    },
+                    &probe_request(&t, s.session.id, env.now()),
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // With `since` after the post, it applies.
+        assert!(
+            env.store
+                .block_for_autonomy(
+                    &axle::store::AutonomyBlock {
+                        task: t.id,
+                        owner: s.session.id,
+                        owner_agent: s.agent.id,
+                        version: t.version,
+                        since: env.now(),
+                    },
+                    &probe_request(&t, s.session.id, env.now()),
+                )
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(env.get(task.id).await.status, TaskStatus::Blocked);
+    }
+);
+
+/// A plain `claimed → blocked` request for the store-level guard test.
+fn probe_request(
+    t: &Task,
+    owner: SessionId,
+    now: OffsetDateTime,
+) -> axle::store::TransitionRequest {
+    axle::store::TransitionRequest {
+        task: t.id,
+        from: vec![TaskStatus::Claimed],
+        to: Some(TaskStatus::Blocked),
+        owner: Some(owner),
+        lease: axle::store::LeaseUpdate::Clear,
+        clear_owner: false,
+        now,
+        token: None,
+        event: axle::domain::TaskEvent {
+            id: uuid::Uuid::now_v7(),
+            task_id: t.id,
+            at: now,
+            actor: Actor::Human,
+            kind: TaskEventKind::Blocked,
+            note: Some("probe".into()),
+            payload: None,
+        },
+        plan_from: None,
+        plan_to: None,
+        message: None,
+        latest_plan: None,
+        archive_plans: false,
+        block: Some(axle::store::BlockWrite {
+            reason: Some("probe".into()),
+            waiting_on: Some(WaitingOn::Human),
+            unblock: None,
+            record_previous: false,
+        }),
+        unblock: None,
+        version: Some(t.version),
+        sanctioned: None,
+    }
+}
+
+store_matrix!(
+    open_subagent_holds_the_stop,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let (s, task) = env.holding("resume").await;
+        env.at(0, &s).await;
+        env.turn(&s).await;
+        env.at(16, &s).await;
+        env.turn(&s).await;
+        env.at(46, &s).await;
+        env.turn(&s).await;
+        // After the last nudge the agent started a background subagent, still working.
+        env.store
+            .record_delegation(&axle::store::DelegationDispatch {
+                session: s.session.id,
+                agent: s.agent.id,
+                project: s.agent.project_id,
+                call_id: Some("call-9"),
+                description: "run the suite",
+                brief: "…",
+                model: None,
+                subagent_type: Some("general-purpose"),
+                isolation: None,
+                task_hints: &[],
+                launch: None,
+                now: env.now(),
+            })
+            .await
+            .unwrap();
+        let stop = env.at(106, &s).await;
+        assert_eq!(
+            stop.blocked, 0,
+            "a working subagent is not an unanswered nudge"
+        );
+        assert_eq!(env.get(task.id).await.status, TaskStatus::Claimed);
+    }
+);
+
+store_matrix!(subagent_hold_survives_a_busy_host, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let (s, task) = env.holding("resume").await;
+    env.at(0, &s).await;
+    env.turn(&s).await;
+    env.at(16, &s).await;
+    env.turn(&s).await;
+    env.at(46, &s).await;
+    env.turn(&s).await;
+    env.store
+        .record_delegation(&axle::store::DelegationDispatch {
+            session: s.session.id,
+            agent: s.agent.id,
+            project: s.agent.project_id,
+            call_id: Some("call-10"),
+            description: "run the suite",
+            brief: "…",
+            model: None,
+            subagent_type: Some("general-purpose"),
+            isolation: None,
+            task_hints: &[],
+            launch: None,
+            now: env.now(),
+        })
+        .await
+        .unwrap();
+    // Its machine is also at the busy limit (3 other sessions mid-turn).
+    env.clock.advance(T0 + Duration::minutes(106) - env.now());
+    for _ in 0..3 {
+        let b = env.session("github.com/acme/b").await;
+        env.store
+            .report_turn(
+                b.session.id,
+                Some(TurnState::Busy),
+                Some(WakeChannel::ClaudeSocket),
+                env.now(),
+            )
+            .await
+            .unwrap();
+    }
+    let stop = env.at(106, &s).await;
+    assert_eq!(stop.blocked, 0, "the running subagent still holds the stop");
+    assert_eq!(env.get(task.id).await.status, TaskStatus::Claimed);
+});
+
+store_matrix!(one_pass_respects_the_machine_limit, |store: Arc<
+    dyn Store,
+>| async move {
+    // Two idle owners on one machine with `work.max_parallel_builds = 1`: one pass starts
+    // one turn, not two. (New-task wakes are off: the second task's announcement would
+    // reserve the first owner and fill the machine before the pass.)
+    let env = Env::new(store);
+    env.set(SettingScope::User, "work.wake_on_new_task", json!(false))
+        .await;
+    let (a, task_a) = env.holding("resume").await;
+    let b = env.session(PA).await;
+    env.subscription(&b).await;
+    let task_b = env.held(&b, false).await;
+    env.store
+        .report_turn(
+            b.session.id,
+            Some(TurnState::Idle),
+            Some(WakeChannel::ClaudeSocket),
+            env.now() - Duration::minutes(16),
+        )
+        .await
+        .unwrap();
+    env.set(
+        SettingScope::Project(a.agent.project_id.unwrap()),
+        "work.max_parallel_builds",
+        json!(1),
+    )
+    .await;
+    env.alive(&b).await;
+    let report = env.at(0, &a).await;
+    assert_eq!(report.nudged, 1);
+    assert_eq!(env.nudges(task_a.id).await + env.nudges(task_b.id).await, 1);
+});
+
+store_matrix!(
+    reserved_owner_is_not_stopped,
+    |store: Arc<dyn Store>| async move {
+        // Just before the stop is due, another wake (a peer's post) reserved the owner: it has
+        // not started that turn yet, and the task must not be blocked under it.
+        let env = Env::new(store);
+        let (s, task) = env.holding("resume").await;
+        env.at(0, &s).await;
+        env.turn(&s).await;
+        env.at(16, &s).await;
+        env.turn(&s).await;
+        env.at(46, &s).await;
+        env.turn(&s).await;
+        env.to_minute(106).await;
+        env.alive(&s).await;
+        assert!(
+            env.store
+                .reserve_session(&axle::store::Reservation {
+                    session: s.session.id,
+                    task: None,
+                    now: env.now(),
+                    until: env.now() + Duration::minutes(2),
+                    live_since: env.now() - Duration::seconds(90),
+                    idle_before: env.now() - Duration::seconds(5),
+                    new_job: false,
+                })
+                .await
+                .unwrap()
+        );
+        let stop = env.autonomy.tick().await.unwrap();
+        assert_eq!(stop.blocked, 0);
+        assert_eq!(env.get(task.id).await.status, TaskStatus::Claimed);
+    }
+);
+
+store_matrix!(autonomy_block_of_a_subtask_races_cleanly, |store: Arc<
+    dyn Store,
+>| async move {
+    // The block of a subtask and an ordinary transition of the same subtask take their
+    // locks in the same order: run together, both finish without a deadlock abort.
+    let env = Env::new(store);
+    let s = env.session(PA).await;
+    for round in 0..10 {
+        let parent = env.create(&s, &format!("parent {round}"), false).await;
+        let sub = env
+            .tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: s.agent.project_id.unwrap(),
+                    parent_id: Some(parent.id),
+                    title: format!("sub {round}"),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            env.tasks.claim(&s, sub.id).await.unwrap(),
+            ClaimOutcome::Claimed(_)
+        ));
+        let sub = env.get(sub.id).await;
+        let since = env.now();
+        env.clock.advance(Duration::seconds(1));
+        let (tasks_a, tasks_b) = (env.tasks.clone(), env.tasks.clone());
+        let s2 = s.clone();
+        let (blocked, edited) = tokio::join!(
+            tokio::spawn(async move {
+                tasks_a
+                    .block_for_autonomy(sub.id, s2.session.id, sub.version, 3, since)
+                    .await
+            }),
+            tokio::spawn(async move { tasks_b.force_release(sub.id).await }),
+        );
+        // Whichever wins, neither fails with a store error (a deadlock abort is one).
+        let blocked = blocked.unwrap();
+        assert!(
+            !matches!(blocked, Err(axle::service::tasks::TaskError::Store(_))),
+            "{blocked:?}"
+        );
+        let edited = edited.unwrap();
+        assert!(
+            !matches!(edited, Err(axle::service::tasks::TaskError::Store(_))),
+            "{edited:?}"
+        );
+    }
+});
+
+store_matrix!(autonomy_block_loses_to_a_new_turn, |store: Arc<
+    dyn Store,
+>| async move {
+    // The pass read the owner idle; then the owner started a turn (or was reserved for
+    // one) before the block was written: the block must not land under it.
+    let env = Env::new(store);
+    let s = env.session(PA).await;
+    let task = env.held(&s, false).await;
+    let since = env.now();
+    env.clock.advance(Duration::minutes(5));
+    env.store
+        .report_turn(
+            s.session.id,
+            Some(TurnState::Busy),
+            Some(WakeChannel::ClaudeSocket),
+            env.now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        env.tasks
+            .block_for_autonomy(task.id, s.session.id, task.version, 3, since)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(env.get(task.id).await.status, TaskStatus::Claimed);
+    // Idle again, but reserved for a wake that has not started yet: still no block.
+    env.store
+        .report_turn(
+            s.session.id,
+            Some(TurnState::Idle),
+            Some(WakeChannel::ClaudeSocket),
+            env.now(),
+        )
+        .await
+        .unwrap();
+    let now = env.now();
+    assert!(
+        env.store
+            .reserve_session(&axle::store::Reservation {
+                session: s.session.id,
+                task: None,
+                now,
+                until: now + Duration::minutes(2),
+                live_since: now - Duration::minutes(5),
+                idle_before: now,
+                new_job: false,
+            })
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        env.tasks
+            .block_for_autonomy(task.id, s.session.id, task.version, 3, since)
+            .await
+            .unwrap(),
+        None
+    );
+    // Once the reservation lapses, the block goes through.
+    env.clock.advance(Duration::minutes(3));
+    assert!(
+        env.tasks
+            .block_for_autonomy(task.id, s.session.id, task.version, 3, since)
+            .await
+            .unwrap()
+            .is_some()
+    );
+});

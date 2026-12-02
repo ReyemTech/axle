@@ -263,6 +263,17 @@ impl Hold {
     }
 }
 
+/// What holds resume for a task because of its pull request: the review cap
+/// (`review.max_rounds` rounds requested on an open PR), or CI still pending on it.
+pub fn task_hold(pr: Option<&crate::domain::TaskPr>, max_rounds: i64) -> Option<Hold> {
+    use crate::domain::{CiState, PrState};
+    let pr = pr.filter(|p| p.state == PrState::Open)?;
+    if pr.review_rounds >= max_rounds {
+        return Some(Hold::ReviewCap);
+    }
+    (pr.ci_state == CiState::Pending).then_some(Hold::CiPending)
+}
+
 /// The end of the quiet range `local` falls in, as a time of day; `None` outside quiet
 /// hours. When ranges chain (one ends where the next starts), the end of the last.
 pub fn quiet_until(hours: &QuietHours, local: Time) -> Option<Time> {
@@ -497,6 +508,52 @@ mod tests {
         for (hold, text) in cases {
             assert_eq!(hold.text(), text, "{hold:?}");
         }
+    }
+
+    #[test]
+    fn task_hold_reads_the_open_pr() {
+        use crate::domain::{CiState, PrState, ReviewState, TaskPr};
+        let pr = |state, ci, rounds| TaskPr {
+            task_id: crate::domain::TaskId::new(),
+            project_id: crate::domain::ProjectId::new(),
+            repo: "acme/web".into(),
+            number: Some(7),
+            url: "https://github.com/acme/web/pull/7".into(),
+            linked_by: crate::domain::PrLinkedBy::Agent,
+            head_ref: None,
+            base_ref: None,
+            head_sha: None,
+            title: None,
+            state,
+            merged_at: None,
+            merge_commit_sha: None,
+            ci_state: ci,
+            ci_failing: vec![],
+            checked_at: None,
+            mergeable: None,
+            review_state: ReviewState::None,
+            review_comment_cursor: 0,
+            review_cursor: 0,
+            review_rounds: rounds,
+        };
+        assert_eq!(task_hold(None, 5), None);
+        assert_eq!(
+            task_hold(Some(&pr(PrState::Open, CiState::Passing, 4)), 5),
+            None
+        );
+        assert_eq!(
+            task_hold(Some(&pr(PrState::Open, CiState::Passing, 5)), 5),
+            Some(Hold::ReviewCap)
+        );
+        assert_eq!(
+            task_hold(Some(&pr(PrState::Open, CiState::Pending, 0)), 5),
+            Some(Hold::CiPending)
+        );
+        // A closed or merged PR holds nothing.
+        assert_eq!(
+            task_hold(Some(&pr(PrState::Merged, CiState::Pending, 9)), 5),
+            None
+        );
     }
 
     #[test]

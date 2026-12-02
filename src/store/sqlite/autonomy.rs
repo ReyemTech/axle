@@ -4,10 +4,10 @@ use sqlx::Row;
 use time::OffsetDateTime;
 
 use crate::domain::{AgentId, ProjectId, Task, TaskId};
-use crate::store::{AutonomyMarks, StoreResult};
+use crate::store::{AutonomyBlock, AutonomyMarks, StoreResult, TransitionRequest, Transitioned};
 
 use super::SqliteStore;
-use super::common::{task_from, ts};
+use super::common::{task_from, transition_in, ts};
 
 impl SqliteStore {
     pub(super) async fn autonomy_marks(
@@ -15,39 +15,53 @@ impl SqliteStore {
         task: TaskId,
         owner: AgentId,
     ) -> StoreResult<AutonomyMarks> {
-        let row = sqlx::query(
-            "SELECT
-               (SELECT MAX(e.created_at) FROM task_events e
-                  LEFT JOIN agents ea ON ea.id = e.actor_agent_id
-                 WHERE e.task_id = ?1
-                   AND ((COALESCE(ea.merged_into, e.actor_agent_id)
-                           = COALESCE((SELECT merged_into FROM agents WHERE id = ?2), ?2)
-                         AND e.kind NOT IN ('renewed', 'workspace'))
-                        OR e.kind IN ('pr_linked', 'pr_relinked', 'pr_paths', 'stage_reached')))
-                 AS progress_at,
-               (SELECT MAX(at) FROM (
-                  SELECT e.created_at AS at FROM task_events e
-                   WHERE e.task_id = ?1
-                     AND e.kind IN ('claimed', 'lease_expired_takeover', 'unblocked',
-                                    'reopened', 'plan_approved', 'plan_changes_requested')
-                  UNION ALL
-                  SELECT m.created_at FROM messages m
-                   WHERE m.task_id = ?1 AND m.from_agent_id IS NULL AND m.kind = 'message'))
-                 AS rearm_at",
+        marks_in(&mut *self.db.read().await?, task, owner).await
+    }
+
+    pub(super) async fn block_for_autonomy(
+        &self,
+        guard: &AutonomyBlock,
+        req: &TransitionRequest,
+    ) -> StoreResult<Option<Transitioned>> {
+        // One write transaction: SQLite runs no other write until it ends, so the marks read
+        // here are the ones the transition commits over.
+        let mut tx = self.db.write().await?;
+        let held: Option<i64> = sqlx::query_scalar(
+            "SELECT version FROM tasks
+              WHERE id = ? AND status = 'claimed' AND owner_session_id = ?",
         )
-        .bind(task.to_string())
-        .bind(owner.to_string())
-        .fetch_one(&mut *self.db.read().await?)
+        .bind(guard.task.to_string())
+        .bind(guard.owner.to_string())
+        .fetch_optional(&mut *tx)
         .await?;
-        let at = |name: &str| -> StoreResult<Option<OffsetDateTime>> {
-            row.try_get::<Option<String>, _>(name)?
-                .map(|s| ts::dec(&s))
-                .transpose()
-        };
-        Ok(AutonomyMarks {
-            progress_at: at("progress_at")?,
-            rearm_at: at("rearm_at")?,
-        })
+        if held != Some(guard.version) {
+            return Ok(None);
+        }
+        // The owner must still be between turns: not busy, and not reserved for a wake that
+        // is about to start one (a turn begun after the pass read the session).
+        let free: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM sessions
+              WHERE id = ? AND turn_state <> 'busy'
+                AND (wake_until IS NULL OR wake_until <= ?)",
+        )
+        .bind(guard.owner.to_string())
+        .bind(ts::enc(req.now))
+        .fetch_optional(&mut *tx)
+        .await?;
+        if free.is_none() {
+            return Ok(None);
+        }
+        let marks = marks_in(&mut tx, guard.task, guard.owner_agent).await?;
+        if marks
+            .progress_at
+            .max(marks.rearm_at)
+            .is_some_and(|at| at > guard.since)
+        {
+            return Ok(None);
+        }
+        let done = transition_in(&mut tx, req, None).await?;
+        tx.commit().await?;
+        Ok(done)
     }
 
     pub(super) async fn autonomy_open_tasks(
@@ -82,4 +96,45 @@ impl SqliteStore {
         .map(task_from)
         .collect()
     }
+}
+
+/// The marks of `task` for its owner's agent `owner`, on `conn`.
+async fn marks_in(
+    conn: &mut sqlx::SqliteConnection,
+    task: TaskId,
+    owner: AgentId,
+) -> StoreResult<AutonomyMarks> {
+    let row = sqlx::query(
+        "SELECT
+               (SELECT MAX(e.created_at) FROM task_events e
+                  LEFT JOIN agents ea ON ea.id = e.actor_agent_id
+                 WHERE e.task_id = ?1
+                   AND ((COALESCE(ea.merged_into, e.actor_agent_id)
+                           = COALESCE((SELECT merged_into FROM agents WHERE id = ?2), ?2)
+                         AND e.kind NOT IN ('renewed', 'workspace'))
+                        OR e.kind IN ('pr_linked', 'pr_relinked', 'pr_paths', 'stage_reached')))
+                 AS progress_at,
+               (SELECT MAX(at) FROM (
+                  SELECT e.created_at AS at FROM task_events e
+                   WHERE e.task_id = ?1
+                     AND e.kind IN ('claimed', 'lease_expired_takeover', 'unblocked',
+                                    'reopened', 'plan_approved', 'plan_changes_requested')
+                  UNION ALL
+                  SELECT m.created_at FROM messages m
+                   WHERE m.task_id = ?1 AND m.from_agent_id IS NULL AND m.kind = 'message'))
+                 AS rearm_at",
+    )
+    .bind(task.to_string())
+    .bind(owner.to_string())
+    .fetch_one(&mut *conn)
+    .await?;
+    let at = |name: &str| -> StoreResult<Option<OffsetDateTime>> {
+        row.try_get::<Option<String>, _>(name)?
+            .map(|s| ts::dec(&s))
+            .transpose()
+    };
+    Ok(AutonomyMarks {
+        progress_at: at("progress_at")?,
+        rearm_at: at("rearm_at")?,
+    })
 }
