@@ -32,7 +32,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Harness, Item};
+use super::{Harness, Item, budget};
 use crate::bridge::session_file::{self, RewakeFile, SessionInfo};
 
 /// The environment variable Claude Code sets to how it was started.
@@ -173,19 +173,29 @@ pub(super) fn rewake_text(wake: Option<&str>, unread: &[&Item]) -> Option<String
         parts.push(w.trim_end().to_string());
     }
     if !unread.is_empty() {
-        parts.push(listed(unread));
+        let room = budget::BUDGET.saturating_sub(used(&parts));
+        parts.extend(listed(unread, room).map(|(text, _)| text));
     }
     Some(parts.join("\n"))
 }
 
-/// The AskUserQuestion drain's answer: a deny with what is waiting as the reason, or `None`
-/// to let the question through untouched. Denies at most once per window
-/// (`denied_recently`), and never allows with `updatedInput`.
-pub(super) fn pre_question_drain(
+/// What `parts`, joined by line breaks and followed by one more, take once escaped.
+fn used(parts: &[String]) -> usize {
+    parts
+        .iter()
+        .map(|p| budget::json_len(p) + budget::LINE_SEP)
+        .sum()
+}
+
+/// The AskUserQuestion drain's answer: a deny with what is waiting as the reason (and the
+/// messages it lists), or `None` to let the question through untouched. Denies at most once
+/// per window (`denied_recently`), and never allows with `updatedInput`. The reason keeps the
+/// output budget: the wake whole, then as much mail as fits.
+pub(super) fn pre_question_drain<'a>(
     denied_recently: bool,
-    unread: &[&Item],
+    unread: &[&'a Item],
     wake: Option<&str>,
-) -> Option<Value> {
+) -> Option<(Value, Vec<&'a Item>)> {
     if denied_recently || (unread.is_empty() && wake.is_none()) {
         return None;
     }
@@ -193,21 +203,31 @@ pub(super) fn pre_question_drain(
     if let Some(w) = wake {
         parts.push(w.trim_end().to_string());
     }
+    let mut shown = Vec::new();
     if !unread.is_empty() {
-        parts.push(listed(unread));
+        let fields = [
+            ("permissionDecision", "deny"),
+            ("permissionDecisionReason", ""),
+        ];
+        let room = budget::room("PreToolUse", &fields).saturating_sub(used(&parts));
+        if let Some((text, listed)) = listed(unread, room) {
+            parts.push(text);
+            shown = listed;
+        }
     }
-    Some(json!({"hookSpecificOutput": {
+    let out = json!({"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
         "permissionDecision": "deny",
         "permissionDecisionReason": parts.join("\n"),
-    }}))
+    }});
+    Some((out, shown))
 }
 
-/// The framed lines for `unread`: most important first, at most `MAX_LISTED`.
-fn listed(unread: &[&Item]) -> String {
+/// The framed lines for `unread` within `room`: most important first, the human's always
+/// before the rest, at most `MAX_LISTED` of the rest; and the messages listed.
+fn listed<'a>(unread: &[&'a Item], room: usize) -> Option<(String, Vec<&'a Item>)> {
     let picked = super::ordered(unread.to_vec());
-    let shown: Vec<&Item> = picked.iter().copied().take(super::MAX_LISTED).collect();
-    super::context_text(&shown, picked.len())
+    budget::fit_mail(&picked, super::MAX_LISTED, room)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -556,7 +576,7 @@ pub(super) async fn pre_question(home: Option<&Path>, env_token: Option<&str>) -
     // withdrawn it (and reported `held`) since it was written.
     let wake = claim_wake(&handoff, info.session_id);
     // `None` only when there is neither mail nor a won wake, so nothing is lost.
-    let out = pre_question_drain(false, &unread, wake.as_deref())?;
+    let (out, shown) = pre_question_drain(false, &unread, wake.as_deref())?;
     // Claim the window: if it cannot be recorded, let the question through rather than
     // risk denying it again and again, and give back a wake this drain will not show.
     if super::mark(&asked, &info, true).is_err() {
@@ -565,10 +585,7 @@ pub(super) async fn pre_question(home: Option<&Path>, env_token: Option<&str>) -
         }
         return None;
     }
-    let picked = super::ordered(unread);
-    for i in picked.iter().take(super::MAX_LISTED) {
-        seen.push(i.id.clone());
-    }
+    seen.extend(shown.iter().map(|i| i.id.clone()));
     let _ = super::write_seen(&seen_path, &seen);
     Some(out.to_string())
 }
@@ -619,7 +636,7 @@ mod tests {
         // The drain's take loses: no wake text.
         assert_eq!(claim_wake(&handoff, session), None);
         let a = item("m1", "normal");
-        let out = pre_question_drain(false, &[&a], None).unwrap();
+        let out = pre_question_drain(false, &[&a], None).unwrap().0;
         assert!(
             !out.to_string().contains("[axl wake]"),
             "the withdrawn wake is not shown: {out}"
@@ -760,7 +777,7 @@ mod tests {
     #[test]
     fn pre_question_denies_once_per_window() {
         let a = item("m1", "normal");
-        let out = pre_question_drain(false, &[&a], None).expect("denied");
+        let out = pre_question_drain(false, &[&a], None).expect("denied").0;
         let hso = &out["hookSpecificOutput"];
         assert_eq!(hso["hookEventName"], "PreToolUse");
         assert_eq!(hso["permissionDecision"], "deny");
@@ -768,12 +785,12 @@ mod tests {
         assert!(reason.starts_with(DENY_LEAD), "{reason}");
         assert!(reason.contains("Heads up"), "{reason}");
         // Within the window the next question goes through.
-        assert_eq!(pre_question_drain(true, &[&a], None), None);
+        assert!(pre_question_drain(true, &[&a], None).is_none());
     }
 
     #[test]
     fn pre_question_silent_when_nothing_unread() {
-        assert_eq!(pre_question_drain(false, &[], None), None);
+        assert!(pre_question_drain(false, &[], None).is_none());
         // A pending wake alone is reason enough.
         assert!(pre_question_drain(false, &[], Some("[axl wake] x")).is_some());
     }
@@ -781,7 +798,9 @@ mod tests {
     #[test]
     fn pre_question_never_allows_with_updated_input() {
         let a = item("m1", "urgent");
-        let out = pre_question_drain(false, &[&a], Some("[axl wake] x")).unwrap();
+        let out = pre_question_drain(false, &[&a], Some("[axl wake] x"))
+            .unwrap()
+            .0;
         let hso = out["hookSpecificOutput"].as_object().unwrap();
         assert!(!hso.contains_key("updatedInput"), "{out}");
         assert_ne!(hso["permissionDecision"], "allow");

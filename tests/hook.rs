@@ -1073,7 +1073,13 @@ store_matrix!(
             .await
             .unwrap();
         let ctx = session_start_ctx(&o);
-        let rules = axle::install::INSTRUCTIONS.trim_end();
+        // A compaction gets a pointer to the rules, not the whole block again.
+        let rules = axle::hook::RULES_POINTER;
+        assert!(ctx.starts_with(rules), "{ctx}");
+        assert!(
+            !ctx.contains(axle::install::INSTRUCTIONS.trim_end()),
+            "{ctx}"
+        );
         let rest: Vec<&str> = ctx[rules.len()..].trim_start().lines().collect();
         let p = "github.com/acme/platform-infra";
         assert_eq!(rest[0], "Resuming your Axle work (1 task):", "{ctx}");
@@ -3400,5 +3406,163 @@ store_matrix!(
             rt.first().and_then(|r| r.context.clone()).is_none(),
             "{rt:?}"
         );
+    }
+);
+
+// ---- The output budget: Claude Code cuts hook output over ~10,000 characters before parsing.
+
+/// Every hook keeps its whole stdout under this many bytes.
+const HOOK_BUDGET: usize = 8_000;
+
+impl Live {
+    /// `n` long messages from one peer, `urgent` or normal, each full of text that escapes.
+    async fn flood(&self, n: usize, importance: Importance) {
+        let peer = SessionId::new();
+        let res: Value = reqwest::Client::new()
+            .post(format!("{}/v1/register", self.server))
+            .bearer_auth(&self.token)
+            .json(&json!({
+                "session_id": peer, "host": "linux", "harness": "codex",
+                "project_key": "github.com/acme/platform-infra",
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let agent: AgentId = serde_json::from_value(res["agent_id"].clone()).unwrap();
+        let subject = "\"quoted\" \\ subject ".repeat(9);
+        let body = "a \"long\" line\twith \\escapes\n".repeat(80);
+        for i in 0..n {
+            self.state
+                .messages
+                .send(
+                    &Actor::Agent(agent, peer),
+                    NewMessage {
+                        to: Address::Agent(self.agent),
+                        subject: Some(format!("{i} {subject}")),
+                        body: body.clone(),
+                        importance,
+                        reply_to: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+    }
+}
+
+/// The hook's stdout fits the budget and parses; its `additionalContext`.
+fn within_budget(o: &Out, event_name: &str) -> String {
+    assert_eq!(o.code, 0, "{o:?}");
+    let stdout = o.stdout.trim_end_matches('\n');
+    assert!(
+        stdout.len() < HOOK_BUDGET,
+        "{} bytes: {}",
+        stdout.len(),
+        &stdout[..300.min(stdout.len())]
+    );
+    let v: Value = serde_json::from_str(stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
+    assert_eq!(v["hookSpecificOutput"]["hookEventName"], event_name);
+    v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+store_matrix!(
+    session_start_fits_the_budget_with_200_long_messages,
+    |store: Arc<dyn Store>| async move {
+        let home = TempDir::new();
+        let work = TempDir::new();
+        let l = live(store, &home.0).await;
+        for i in 0..10 {
+            l.hold(&format!("{i} {}", "a \"long\" task title ".repeat(9)))
+                .await;
+        }
+        // The human's message is the oldest and ordinary: urgent mail sorts before it.
+        l.send("from the owner", "keep this one", Importance::Normal)
+            .await;
+        l.flood(100, Importance::Normal).await;
+        l.flood(100, Importance::Urgent).await;
+        let run = |input: Value| {
+            let (h, t) = (home.0.clone(), l.token.clone());
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    hook_envs(
+                        &h,
+                        &["session-start"],
+                        &input.to_string(),
+                        Some(&t),
+                        SLOW_OK,
+                    )
+                })
+                .await
+                .unwrap()
+            }
+        };
+        let human = "[from the human owner, via the Axle UI] keep this one";
+
+        // A fresh start: the whole rules, the human's message, a count of the rest.
+        let o = run(json!({"source": "startup"})).await;
+        let ctx = within_budget(&o, "SessionStart");
+        assert!(
+            ctx.starts_with(axle::install::INSTRUCTIONS.trim_end()),
+            "{ctx}"
+        );
+        assert!(ctx.contains(human), "{ctx}");
+        assert!(ctx.contains(" unread axl message(s):"), "{ctx}");
+        assert!(ctx.contains("more; use fetch_inbox to read them."), "{ctx}");
+        assert!(ctx.contains("You hold: "), "{ctx}");
+
+        // A compaction: the rules pointer, the resume block, still within the budget.
+        let input = json!({"source": "compact", "cwd": work.0});
+        let o = run(input).await;
+        let ctx = within_budget(&o, "SessionStart");
+        assert!(ctx.starts_with(axle::hook::RULES_POINTER), "{ctx}");
+        assert!(
+            !ctx.contains(axle::install::INSTRUCTIONS.trim_end()),
+            "{ctx}"
+        );
+        assert!(ctx.contains("Resuming your Axle work (10 tasks):"), "{ctx}");
+        assert!(ctx.contains(human), "the human's message survives: {ctx}");
+
+        // A 32 KiB session handoff on /clear: cut, with the line that says how to read on.
+        l.saved_handoff(&"## Notes\nmore \"detail\" here\n".repeat(1100))
+            .await;
+        let o = run(json!({"source": "clear", "session_id": "claude-new-1"})).await;
+        let ctx = within_budget(&o, "SessionStart");
+        assert!(ctx.contains("Session handoff from Axle"), "{ctx}");
+        assert!(
+            ctx.contains(axle::service::handoff::text::CONTINUES),
+            "{ctx}"
+        );
+        assert!(ctx.contains(human), "{ctx}");
+    }
+);
+
+store_matrix!(
+    prompt_submit_fits_the_budget_and_keeps_the_human,
+    |store: Arc<dyn Store>| async move {
+        let home = TempDir::new();
+        let l = live(store, &home.0).await;
+        l.send("from the owner", "keep this one", Importance::Normal)
+            .await;
+        l.flood(100, Importance::Urgent).await;
+        l.flood(100, Importance::Normal).await;
+        let (h, t) = (home.0.clone(), l.token.clone());
+        let o = tokio::task::spawn_blocking(move || {
+            hook_envs(&h, &["user-prompt-submit"], "{}", Some(&t), SLOW_OK)
+        })
+        .await
+        .unwrap();
+        let ctx = within_budget(&o, "UserPromptSubmit");
+        assert!(
+            ctx.contains("[from the human owner, via the Axle UI] keep this one"),
+            "{ctx}"
+        );
+        assert!(ctx.contains("more; use fetch_inbox to read them."), "{ctx}");
+        assert!(ctx.matches("[axl from").count() <= 5, "{ctx}");
     }
 );

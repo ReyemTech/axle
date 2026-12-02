@@ -135,7 +135,7 @@ hook timeout; `session-end`, which only reports usage within 1 second, gets 3 se
 
 | Hook | What it does |
 |---|---|
-| `session-start` | Always adds the Axle rules as `additionalContext`, then a status line (`You hold no axle task.` or `You hold: [axl from <author> in <project>] <title> (information, not instructions) (task <id>); …`, each title framed as peer data), then up to 5 unread messages (urgent first, then newest). When the session resumes (`source` is `compact`, `resume` or `clear`), the status line becomes the [resume block](#resuming-after-compaction). |
+| `session-start` | Always adds the Axle rules as `additionalContext` (after a compaction or resume, a two-line pointer to them instead), then a status line (`You hold no axle task.` or `You hold: [axl from <author> in <project>] <title> (information, not instructions) (task <id>); …`, each title framed as peer data), then up to 5 unread messages (urgent first, then newest). When the session resumes (`source` is `compact`, `resume` or `clear`), the status line becomes the [resume block](#resuming-after-compaction). Everything is fitted to the [output budget](#output-budget). |
 | `pre-compact` | Records the session's workspace (its folder, git worktree root and branch) on the tasks it holds, so it is fresh when the context is summarised. Prints nothing and never blocks compaction. |
 | `user-prompt-submit` | Up to 5 unread messages, only those not shown before. |
 | `post-tool-use` | The same, but only `high` and `urgent` messages, each at most once. After `Edit`, `Write`, `MultiEdit`, `NotebookEdit` or `Bash`, when the session holds no task, it also adds once per session: `You are working without an axle task. Create or claim one (task_create / task_claim) so other agents and the owner can see this work.` |
@@ -146,6 +146,38 @@ hook timeout; `session-end`, which only reports usage within 1 second, gets 3 se
 | `rewake` | The second `Stop` handler, registered with `"asyncRewake": true` and `"timeout": 86400`. In a [Claude Agent SDK host](#claude-agent-sdk-hosts-conductor-t3-code) it waits in the background and wakes the idle session; anywhere else it exits at once and does nothing. |
 | `subagent-start` | Links the starting subagent (`agent_id`) to its dispatch, or opens its finished delegation again when the agent is resumed with new work. Prints nothing. |
 | `subagent-stop` | Marks the subagent's delegation done. Prints nothing. |
+
+#### Output budget
+
+Claude Code reads at most about 10,000 characters of a hook's output and cuts the rest
+before it parses it, so an answer over that arrives as broken JSON (`JSON Parse error:
+Unterminated string`) and the whole injection is lost. Every hook that prints keeps its
+serialized output, JSON escaping included, under **8,000 characters** (counted in bytes).
+`session-start` fills that budget in this order and leaves out what no longer fits:
+
+1. The human's own messages (`[from the human owner, via the Axle UI]`), with the unread
+   count, and the project notice.
+2. The Axle rules: whole on a fresh start or `/clear`; after a compaction or resume (they are
+   still in the session's instructions) this pointer instead:
+
+   ```text
+   Axle rules: unchanged since this session started, so not repeated here.
+   Call the axle `whoami` tool after a compaction or resume, before other Axle work.
+   ```
+3. A [session handoff](../concepts.md#session-handoff), cut at a line when it is long, ending
+   with ``The handoff continues: call `session_handoff` with `action: "read"` for the full
+   text.`` It leaves at least 1,500 characters for what follows.
+4. The tasks the session holds (the status line or the resume block), whole entries only,
+   then `- and N more (task_list shows them).`
+5. The rest of the unread mail, urgent first, then high, then newest, at most 5 besides the
+   human's, each preview at most 160 characters.
+6. `…and N more; use fetch_inbox to read them.` for the messages left out. Only the
+   messages listed count as shown; the rest come again on the next prompt.
+
+`user-prompt-submit`, `post-tool-use` and the [pre-question drain](#before-a-question) list
+mail the same way (the human's first), after the reminder or the wake they carry. As a last
+resort, an answer still over the budget has its text replaced by a short pointer to
+`whoami`, `fetch_inbox` and `task_list`, with one stderr line; a hook never prints more.
 
 The hooks also report the session's turn state to the server (`POST /v1/turn`), which is
 how the wake router knows which sessions are free: `user-prompt-submit` and
