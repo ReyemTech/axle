@@ -359,6 +359,16 @@ tmux, the pane (`HERDR_PANE_ID`, `TMUX_PANE`); a fresh `startup` in a pane asks
 `stop` hook asks `POST /v1/handoff/check` and, when a handoff is due and no urgent mail came
 first, blocks once with the request to write it.
 
+**Clearing in place.** Inside herdr (`HERDR_PANE_ID`) or, opt-in, tmux (`TMUX_PANE`), the
+`session-start` hook writes `~/.axl/sessions/<pid>.pane.json` (0600: the pane, and for herdr
+its binary and socket paths, which never leave the machine), and the bridge heartbeats the
+driver and pane. When a saved handoff's session reaches a safe point, the bridge runs the
+reset: herdr's `pane get` must show this Claude session (compared hashed) and not `blocked`;
+`agent wait --until idle --timeout 30000`; the same check again; then `agent prompt <pane>
+/clear`, without `--wait`, in its own process group. herdr learns a new Claude session id
+only through its own Claude hook (`herdr-agent-state.sh`); without it the check fails and you
+are asked to type `/clear`. tmux cannot name the session, so it is opt-in and unverified.
+
 **The `/session-handoff` skill.** Axle's handoff and a hand-made one (the skill writes
 `.claude/handoff-pending.md` and its own hook injects it) are independent; if you use both for
 the same `/clear`, the new session gets two blocks. Axle never reads or writes the skill's file.

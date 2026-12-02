@@ -289,19 +289,6 @@ struct ResumeHandoff {
     trigger: Option<String>,
 }
 
-/// The pane the harness runs in, from the environment: herdr's, else tmux's.
-fn locator(env: &(dyn Fn(&str) -> Option<String> + Sync)) -> Option<Value> {
-    let pane = |name: &str| {
-        env(name)
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty())
-    };
-    if let Some(p) = pane("HERDR_PANE_ID") {
-        return Some(json!({"driver": "herdr", "pane_id": p}));
-    }
-    pane("TMUX_PANE").map(|p| json!({"driver": "tmux", "pane_id": p}))
-}
-
 /// The handoff block SessionStart prints after the rules (spec "Inject, re-key, continue").
 fn handoff_block(h: &ResumeHandoff) -> String {
     let label = |s: Option<&str>, missing: &str| match s.map(|s| clean(s, LABEL_CHARS)) {
@@ -917,7 +904,7 @@ async fn session_start(
 ) -> Output {
     let rules = crate::install::INSTRUCTIONS.trim_end().to_string();
     let input = StartInput::read(stdin);
-    let locator = locator(env);
+    let locator = crate::bridge::drivers::Locator::from_env(&|k| env(k));
     let (extra, stderr) = match session_start_extra(harness, &input, locator, home, env_token).await
     {
         Ok(found) => found,
@@ -944,7 +931,7 @@ async fn session_start(
 async fn session_start_extra(
     harness: Harness,
     input: &StartInput,
-    locator: Option<Value>,
+    locator: Option<crate::bridge::drivers::Locator>,
     home: Option<&Path>,
     env_token: Option<&str>,
 ) -> Result<(Option<String>, Option<String>), String> {
@@ -957,6 +944,17 @@ async fn session_start_extra(
     // A cleared context never saw the mail the old one was shown: surface it again.
     if input.source.as_deref() == Some("clear") {
         let _ = std::fs::remove_file(session_file::seen_path(&session_file::path(home, pid)));
+    }
+    // The pane, for this harness's bridge to drive (session handoff); private to the
+    // machine. Outside a pane a stale file goes, so the bridge never drives a pane it left.
+    let pane_file = crate::bridge::drivers::pane_path(home, pid);
+    match &locator {
+        Some(l) => {
+            let _ = session_file::write_private_json(&pane_file, l);
+        }
+        None => {
+            let _ = std::fs::remove_file(&pane_file);
+        }
     }
     let token = token(home, env_token, &info)?;
     let client = client(&info)?;
@@ -971,7 +969,10 @@ async fn session_start_extra(
             .as_deref()
             .map(crate::bridge::natives::hash_native),
         harness_pid: pid,
-        locator,
+        // Only the driver and pane leave the machine, never the socket or binary path.
+        locator: locator
+            .as_ref()
+            .map(|l| json!({"driver": l.driver, "pane_id": l.pane_id})),
         // Codex threads under one app-server share this pid's session file, which names
         // whichever bridge wrote it last: only a thread bound to exactly that bridge may
         // receive its handoff.

@@ -17,7 +17,7 @@ use axle::domain::{
 use axle::events::Event;
 use axle::http::AppState;
 use axle::service::handoff::rules::{self, Mode};
-use axle::service::handoff::{Locator, RequestError, SaveError, StartReport, text};
+use axle::service::handoff::{Locator, RequestError, ResetReport, SaveError, StartReport, text};
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{Caller, ClaimOutcome, NewTask};
 use axle::store::{AttemptQuery, DelegationDispatch, Handoff, HandoffChange, RuntimeReport, Store};
@@ -177,6 +177,59 @@ impl Env {
             }
         }
         out
+    }
+
+    /// The resets published since the last call: `(session, handoff, driver, expect)`.
+    fn resets(
+        &mut self,
+    ) -> Vec<(
+        SessionId,
+        axle::domain::HandoffId,
+        PaneDriver,
+        Option<String>,
+    )> {
+        let mut out = Vec::new();
+        while let Ok(e) = self.events.try_recv() {
+            if let Event::ResetRequested {
+                session,
+                handoff,
+                driver,
+                expect,
+                ..
+            } = e
+            {
+                out.push((session, handoff, driver, expect));
+            }
+        }
+        out
+    }
+
+    /// Records that `s` runs in a `driver` pane, usable or not, holding Claude session
+    /// `0123456789abcdef` (hashed).
+    async fn pane(&self, s: &Resolved, driver: PaneDriver, usable: bool) {
+        self.store()
+            .record_runtime(&RuntimeReport {
+                harness_session: Some("0123456789abcdef"),
+                driver: Some(Some(driver)),
+                driver_usable: Some(usable),
+                pane_id: Some(Some("w1:p1")),
+                ..RuntimeReport::empty(s.session.id, self.now())
+            })
+            .await
+            .unwrap();
+    }
+
+    /// Sets `handoff.driver` in the owner's defaults.
+    async fn driver_setting(&self, value: &str) {
+        axle::service::settings::set(
+            self.store(),
+            self.now(),
+            axle::settings::SettingScope::User,
+            "handoff.driver",
+            &serde_json::json!(value),
+        )
+        .await
+        .unwrap();
     }
 
     /// The handoff states published since the last call.
@@ -462,33 +515,32 @@ store_matrix!(
     }
 );
 
-store_matrix!(
-    save_answer_human_until_drivers,
-    |store: Arc<dyn Store>| async move {
-        // Pane drivers come with the drivers step: until then every reset is the human's,
-        // even with a usable herdr pane on record.
-        let env = Env::new(store);
-        let a = env.session().await;
-        env.store()
-            .record_runtime(&RuntimeReport {
-                driver: Some(Some(PaneDriver::Herdr)),
-                driver_usable: Some(true),
-                pane_id: Some(Some("w1:p1")),
-                ..RuntimeReport::empty(a.session.id, env.now())
-            })
-            .await
-            .unwrap();
-        env.human(&a).await.unwrap();
-        let (_, mode) = env
-            .state
-            .handoff
-            .save(a.session.id, "## Goal")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(mode, Mode::Human);
-    }
-);
+store_matrix!(save_answer_by_mode, |store: Arc<dyn Store>| async move {
+    // A usable herdr pane on record (and allowed by `handoff.driver`): the driver resets;
+    // without one the human does.
+    let env = Env::new(store);
+    let a = env.session().await;
+    env.pane(&a, PaneDriver::Herdr, true).await;
+    env.human(&a).await.unwrap();
+    let (_, mode) = env
+        .state
+        .handoff
+        .save(a.session.id, "## Goal")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(mode, Mode::Driver(PaneDriver::Herdr));
+    let b = env.session().await;
+    env.human(&b).await.unwrap();
+    let (_, mode) = env
+        .state
+        .handoff
+        .save(b.session.id, "## Goal")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(mode, Mode::Human);
+});
 
 store_matrix!(read_after_consume, |store: Arc<dyn Store>| async move {
     let env = Env::new(store);
@@ -1492,6 +1544,216 @@ store_matrix!(
                 .await
                 .unwrap()
                 .is_some()
+        );
+    }
+);
+
+// ---------------------------------------------------------------- PR 3: pane drivers
+
+store_matrix!(
+    driver_mode_emits_reset,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let a = env.session().await;
+        env.pane(&a, PaneDriver::Herdr, true).await;
+        let h = env.saved(&a).await;
+        env.idle(&a).await;
+        env.resets();
+        env.state.handoff.tick().await.unwrap();
+        let h = env.get(&h).await;
+        assert_eq!(h.state, HandoffState::Resetting);
+        assert_eq!(h.reset_mode, Some(ResetMode::Driver));
+        assert_eq!(h.driver, Some(PaneDriver::Herdr));
+        assert_eq!(
+            env.resets(),
+            vec![(
+                a.session.id,
+                h.id,
+                PaneDriver::Herdr,
+                Some("0123456789abcdef".to_string())
+            )]
+        );
+        // Sent: it stays resetting; the SessionStart of the clear consumes it.
+        assert!(
+            env.state
+                .handoff
+                .reset_result(a.session.id, h.id, ResetReport::Sent, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(env.get(&h).await.state, HandoffState::Resetting);
+        let got = env
+            .state
+            .handoff
+            .on_session_start(
+                &a,
+                &StartReport {
+                    source: Some("clear"),
+                    ..StartReport::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.state, HandoffState::Consumed);
+    }
+);
+
+store_matrix!(
+    driver_none_setting_forces_c,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        env.driver_setting("none").await;
+        let a = env.session().await;
+        env.pane(&a, PaneDriver::Herdr, true).await;
+        let h = env.saved(&a).await;
+        env.idle(&a).await;
+        env.resets();
+        env.state.handoff.tick().await.unwrap();
+        assert_eq!(env.get(&h).await.state, HandoffState::AwaitingClear);
+        assert!(env.resets().is_empty());
+    }
+);
+
+store_matrix!(
+    unusable_driver_forces_c,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        // herdr not usable; tmux usable but not allowed by the default `herdr`.
+        let a = env.session().await;
+        env.pane(&a, PaneDriver::Herdr, false).await;
+        let b = env.session().await;
+        env.pane(&b, PaneDriver::Tmux, true).await;
+        let ha = env.saved(&a).await;
+        let hb = env.saved(&b).await;
+        env.idle(&a).await;
+        env.idle(&b).await;
+        env.resets();
+        env.state.handoff.tick().await.unwrap();
+        assert_eq!(env.get(&ha).await.state, HandoffState::AwaitingClear);
+        assert_eq!(env.get(&hb).await.state, HandoffState::AwaitingClear);
+        assert!(env.resets().is_empty());
+        // With `handoff.driver = tmux`, a usable tmux pane resets.
+        env.driver_setting("tmux").await;
+        let c = env.session().await;
+        env.pane(&c, PaneDriver::Tmux, true).await;
+        let hc = env.saved(&c).await;
+        env.idle(&c).await;
+        env.state.handoff.tick().await.unwrap();
+        let hc = env.get(&hc).await;
+        assert_eq!(hc.state, HandoffState::Resetting);
+        assert_eq!(hc.driver, Some(PaneDriver::Tmux));
+    }
+);
+
+store_matrix!(
+    refused_falls_back_to_c,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session().await;
+        env.pane(&a, PaneDriver::Herdr, true).await;
+        let h = env.saved(&a).await;
+        env.idle(&a).await;
+        env.state.handoff.tick().await.unwrap();
+        assert!(
+            env.state
+                .handoff
+                .reset_result(
+                    a.session.id,
+                    h.id,
+                    ResetReport::Refused,
+                    Some("the herdr pane w1:p1 does not hold this session")
+                )
+                .await
+                .unwrap()
+        );
+        let h = env.get(&h).await;
+        assert_eq!(h.state, HandoffState::AwaitingClear);
+        assert_eq!(h.reset_mode, Some(ResetMode::Human));
+        assert_eq!(
+            h.detail.as_deref(),
+            Some("the herdr pane w1:p1 does not hold this session")
+        );
+    }
+);
+
+store_matrix!(reset_report_other_session_refused, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session().await;
+    let other = env.session().await;
+    env.pane(&a, PaneDriver::Herdr, true).await;
+    let h = env.saved(&a).await;
+    env.idle(&a).await;
+    env.state.handoff.tick().await.unwrap();
+    assert!(
+        !env.state
+            .handoff
+            .reset_result(other.session.id, h.id, ResetReport::Failed, Some("x"))
+            .await
+            .unwrap()
+    );
+    assert_eq!(env.get(&h).await.state, HandoffState::Resetting);
+});
+
+store_matrix!(
+    no_session_start_falls_back_after_two_minutes,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session().await;
+        env.pane(&a, PaneDriver::Herdr, true).await;
+        let h = env.saved(&a).await;
+        env.idle(&a).await;
+        env.state.handoff.tick().await.unwrap();
+        env.state
+            .handoff
+            .reset_result(a.session.id, h.id, ResetReport::Sent, None)
+            .await
+            .unwrap();
+        env.advance(rules::RESET_CONFIRM - Duration::seconds(1));
+        env.beat(&a).await;
+        env.state.handoff.tick().await.unwrap();
+        assert_eq!(env.get(&h).await.state, HandoffState::Resetting);
+        env.advance(Duration::seconds(2));
+        env.beat(&a).await;
+        env.state.handoff.tick().await.unwrap();
+        let h = env.get(&h).await;
+        assert_eq!(h.state, HandoffState::AwaitingClear);
+        assert_eq!(h.reset_mode, Some(ResetMode::Human));
+    }
+);
+
+store_matrix!(
+    ready_check_follows_cancellation,
+    |store: Arc<dyn Store>| async move {
+        // Just before it types, the bridge asks whether the reset is still wanted.
+        let env = Env::new(store);
+        let a = env.session().await;
+        env.pane(&a, PaneDriver::Herdr, true).await;
+        let h = env.saved(&a).await;
+        env.idle(&a).await;
+        env.state.handoff.tick().await.unwrap();
+        assert!(
+            env.state
+                .handoff
+                .reset_result(a.session.id, h.id, ResetReport::Ready, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(env.get(&h).await.state, HandoffState::Resetting);
+        env.state
+            .handoff
+            .cancel(h.id, "Cancelled by the owner")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !env.state
+                .handoff
+                .reset_result(a.session.id, h.id, ResetReport::Ready, None)
+                .await
+                .unwrap()
         );
     }
 );

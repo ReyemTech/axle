@@ -568,12 +568,12 @@ that project's row on **Projects**, where they are set.
 | `handoff.context_percent` | 40 to 90, default 70 | How full a session's context is, in percent, before Axle asks for a handoff; below the harness's own auto-compaction. |
 | `handoff.on_context` | on, off | Ask for a handoff when the context reaches `handoff.context_percent`. |
 | `handoff.on_task_done` | off, on | Ask for a handoff when a session finishes a task and holds no other; only where herdr or tmux can clear the session in place. |
-| `handoff.driver` | herdr, tmux, none | What clears a session in place after its handoff is saved: herdr; tmux as well (unverified); or nothing, and Axle asks you to type `/clear`. |
+| `handoff.driver` | herdr, tmux, none | What clears a session in place after its handoff is saved: herdr; tmux as well (opt-in, unverified); or nothing, and Axle asks you to type `/clear`. Any doubt (the pane holds another session, is blocked, the driver fails) also falls back to you. |
 
 The `ui.*`, `review.*`, `delivery.auto_complete`, `delivery.allow_ui_merge`,
 `work.auto_start_peer_requests`,
-`work.quiet_hours`, `work.require_plan_default`, `work.wake_on_new_task`, `work.stall_minutes`, `done.auto_ack_days` and
-`needs_you.min_importance` keys work now
+`work.quiet_hours`, `work.require_plan_default`, `work.wake_on_new_task`, `work.stall_minutes`, `done.auto_ack_days`,
+`needs_you.min_importance` and `handoff.driver` keys work now
 (the review keys partly through the agents' rules: the server counts rounds and sorts findings,
 agents stop at the cap and fix or file findings). The others are stored and shown, marked
 "takes effect in a later release", and change nothing yet.

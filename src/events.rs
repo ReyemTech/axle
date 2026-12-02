@@ -12,8 +12,9 @@ use tokio::sync::broadcast;
 
 use crate::clock::Clock;
 use crate::domain::{
-    Address, EnrollmentId, EnrollmentStatus, HandoffId, HandoffState, MessageId, ProjectId,
-    RequestState, SessionId, TaskEventKind, TaskId, TaskStatus, WakeOutcome, WakeTrigger,
+    Address, EnrollmentId, EnrollmentStatus, HandoffId, HandoffState, MessageId, PaneDriver,
+    ProjectId, RequestState, SessionId, TaskEventKind, TaskId, TaskStatus, WakeOutcome,
+    WakeTrigger,
 };
 use crate::store::{Store, StoreResult};
 
@@ -92,6 +93,18 @@ pub enum Event {
         project_id: ProjectId,
         state: HandoffState,
     },
+    /// Clear one session in place through its pane driver (session handoff, "Reset").
+    /// Reaches only that session's `/v1/events` stream. It carries no text: the bridge types
+    /// only the fixed `/clear`, after it verified that the pane holds the session whose
+    /// harness id hashes to `expect`.
+    ResetRequested {
+        session: SessionId,
+        handoff: HandoffId,
+        driver: PaneDriver,
+        expect: Option<String>,
+        /// Unique to this request (`reset-<uuid>`), so a bridge acts on it once.
+        id: String,
+    },
 }
 
 impl Event {
@@ -109,6 +122,7 @@ impl Event {
             Event::ProjectMerged { .. } => "ProjectMerged",
             Event::DeliveryHealthChanged { .. } => "DeliveryHealthChanged",
             Event::HandoffChanged { .. } => "HandoffChanged",
+            Event::ResetRequested { .. } => "ResetRequested",
         }
     }
 
@@ -125,6 +139,7 @@ impl Event {
             | Event::EnrollmentChanged { .. }
             | Event::WakeRequested { .. }
             | Event::WakeResult { .. }
+            | Event::ResetRequested { .. }
             | Event::DeliveryHealthChanged { .. } => None,
         }
     }

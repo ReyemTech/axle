@@ -3271,3 +3271,45 @@ async fn codex_stop_asks_only_for_its_bound_thread() {
     assert!(o.stdout.contains("Axle: write a handoff"), "{o:?}");
     assert_eq!(bodies.lock().unwrap().len(), 1);
 }
+
+store_matrix!(pane_file_written_0600, |store: Arc<dyn Store>| async move {
+    use std::os::unix::fs::PermissionsExt;
+    let home = TempDir::new();
+    let l = live(store, &home.0).await;
+    let pane = axle::bridge::drivers::pane_path(&home.0, std::process::id());
+    let input = json!({"source": "startup", "session_id": "claude-1"}).to_string();
+    let (h, t) = (home.0.clone(), l.token.clone());
+    let o = tokio::task::spawn_blocking(move || {
+        let envs = [
+            ("AXL_HOOK_BUDGET_MS", "20000"),
+            ("HERDR_PANE_ID", "w1:p3"),
+            ("HERDR_BIN_PATH", "/opt/herdr/bin/herdr"),
+            ("HERDR_SOCKET_PATH", "/run/herdr.sock"),
+        ];
+        hook_envs(&h, &["session-start"], &input, Some(&t), &envs)
+    })
+    .await
+    .unwrap();
+    session_start_ctx(&o);
+    let mode = std::fs::metadata(&pane).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let written: axle::bridge::drivers::Locator =
+        serde_json::from_str(&std::fs::read_to_string(&pane).unwrap()).unwrap();
+    assert_eq!(written.driver, axle::domain::PaneDriver::Herdr);
+    assert_eq!(written.pane_id, "w1:p3");
+    assert_eq!(
+        written.bin.as_deref(),
+        Some(std::path::Path::new("/opt/herdr/bin/herdr"))
+    );
+    assert_eq!(written.socket.as_deref(), Some("/run/herdr.sock"));
+    // Outside a pane the stale file goes, so the bridge never drives a pane it left.
+    let (h, t) = (home.0.clone(), l.token.clone());
+    let input = json!({"source": "startup"}).to_string();
+    let o = tokio::task::spawn_blocking(move || {
+        hook_envs(&h, &["session-start"], &input, Some(&t), SLOW_OK)
+    })
+    .await
+    .unwrap();
+    session_start_ctx(&o);
+    assert!(!pane.exists());
+});

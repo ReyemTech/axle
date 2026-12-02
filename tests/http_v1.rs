@@ -2274,3 +2274,114 @@ async fn limits_post_requires_token() {
         .await;
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn reset_requested_reaches_only_its_session() {
+    let app = app().await;
+    let token = app.token().await;
+    let (s1, _) = app.register(&token, "github.com/acme/one").await;
+    let (s2, _) = app.register(&token, "github.com/acme/two").await;
+    let mut st1 = app.events(&token, s1).await;
+    let mut st2 = app.events(&token, s2).await;
+    app.state
+        .bus
+        .publish(Event::ResetRequested {
+            session: s1,
+            handoff: axle::domain::HandoffId::new(),
+            driver: axle::domain::PaneDriver::Herdr,
+            expect: Some("0123456789abcdef".into()),
+            id: "reset-1".into(),
+        })
+        .await
+        .unwrap();
+    let (name, data) = next_event(&mut st1, Duration::from_secs(1))
+        .await
+        .expect("s1 receives its reset");
+    assert_eq!(name, "ResetRequested");
+    assert_eq!(data["driver"], "herdr");
+    assert_eq!(data["expect"], "0123456789abcdef");
+    assert!(
+        next_event(&mut st2, Duration::from_millis(200))
+            .await
+            .is_none(),
+        "s2 sees nothing"
+    );
+}
+
+#[tokio::test]
+async fn heartbeat_records_the_pane_driver() {
+    let app = app().await;
+    let token = app.token().await;
+    let (session, _) = app.register(&token, "github.com/acme/web").await;
+    let (status, _) = app
+        .post(
+            &token,
+            "/v1/heartbeat",
+            json!({
+                "session_id": session,
+                "driver": {"driver": "herdr", "pane_id": "w1:p3"},
+                "driver_usable": true,
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let rt = &app.state.store.session_runtime(&[session]).await.unwrap()[0];
+    assert_eq!(rt.driver, Some(axle::domain::PaneDriver::Herdr));
+    assert_eq!(rt.pane_id.as_deref(), Some("w1:p3"));
+    assert!(rt.driver_usable);
+    // A heartbeat that names no driver leaves it as it was.
+    app.post(&token, "/v1/heartbeat", json!({"session_id": session}))
+        .await;
+    let rt = &app.state.store.session_runtime(&[session]).await.unwrap()[0];
+    assert!(rt.driver_usable);
+}
+
+#[tokio::test]
+async fn handoff_reset_report() {
+    let app = app().await;
+    let token = app.token().await;
+    let (session, _) = app.register(&token, "github.com/acme/web").await;
+    let id = hand_off(&app, session).await;
+    app.state
+        .handoff
+        .save(session, "## Goal")
+        .await
+        .unwrap()
+        .unwrap();
+    app.state
+        .store
+        .transition_handoff(
+            id,
+            &[axle::domain::HandoffState::Saved],
+            &axle::store::HandoffChange::to(
+                axle::domain::HandoffState::Resetting,
+                axle::clock::Clock::now(&*app.clock),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let body = |outcome: &str| {
+        json!({"session_id": session, "handoff_id": id, "outcome": outcome,
+               "detail": "the herdr pane w1:p1 does not hold this session"})
+    };
+    // Another token's session cannot report.
+    let other = app.token().await;
+    let (status, _) = app.post(&other, "/v1/handoff/reset", body("refused")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = app.post(&token, "/v1/handoff/reset", body("maybe")).await;
+    assert!(status.is_client_error(), "{status}");
+    let (status, _) = app.post(&token, "/v1/handoff/reset", body("sent")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = app.post(&token, "/v1/handoff/reset", body("refused")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let h = app.state.store.get_handoff(id).await.unwrap().unwrap();
+    assert_eq!(h.state, axle::domain::HandoffState::AwaitingClear);
+    assert_eq!(
+        h.detail.as_deref(),
+        Some("the herdr pane w1:p1 does not hold this session")
+    );
+    // Not resetting any more: a late report is a conflict.
+    let (status, _) = app.post(&token, "/v1/handoff/reset", body("failed")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}

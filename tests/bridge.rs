@@ -1776,3 +1776,270 @@ async fn bind_probe_answers_locally() {
     let (ok, _) = bridge.close().await;
     assert!(ok);
 }
+
+// ---------------------------------------------------------------- session handoff: drivers
+
+const FAKE_HERDR: &str = r#"#!/bin/sh
+d=$(dirname "$0")
+echo "$*" >> "$d/argv.log"
+case "$1 $2" in
+  "pane get") cat "$d/pane.json"; exit 0 ;;
+  "agent wait") exit 0 ;;
+  "agent prompt") echo '{"result":{"type":"agent_prompted"}}'; exit 0 ;;
+esac
+exit 2
+"#;
+
+/// The Claude session id in `tests/fixtures/herdr_pane_get.txt`.
+const PANE_SESSION: &str = "11111111-2222-4333-8444-555555555555";
+
+/// A fake `/v1`: register and heartbeat (recorded) answer 200, the event stream sends one
+/// `ResetRequested` (after `after`) for whichever session opens it (asking for `expect`), and
+/// `/v1/handoff/reset` reports are recorded.
+async fn reset_server(seen: Seen, expect: String, still_wanted: bool, after: Duration) -> String {
+    use axum::extract::Query;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::sse::{Event as Sse, KeepAlive};
+    use axum::routing::{get, post};
+
+    let record = |seen: &Seen, what: &'static str, body: Value| {
+        seen.lock().unwrap().push((what, String::new(), body));
+    };
+    let (reg, beat, rep) = (seen.clone(), seen.clone(), seen.clone());
+    let app = axum::Router::new()
+        .route(
+            "/v1/register",
+            post(move |body: axum::Json<Value>| async move {
+                record(&reg, "register", body.0);
+                StatusCode::OK
+            }),
+        )
+        .route(
+            "/v1/heartbeat",
+            post(move |body: axum::Json<Value>| async move {
+                record(&beat, "heartbeat", body.0);
+                (
+                    StatusCode::OK,
+                    axum::Json(serde_json::json!({"unread": 0, "leases": []})),
+                )
+            }),
+        )
+        .route(
+            "/v1/handoff/reset",
+            post(move |body: axum::Json<Value>| async move {
+                // The bridge's last check before typing: still wanted, or cancelled.
+                if body.0["outcome"] == "ready" {
+                    record(&rep, "ready", body.0);
+                    return if still_wanted {
+                        StatusCode::NO_CONTENT
+                    } else {
+                        StatusCode::CONFLICT
+                    };
+                }
+                record(&rep, "reset", body.0);
+                StatusCode::NO_CONTENT
+            }),
+        )
+        .route(
+            "/v1/events",
+            get(
+                move |_h: HeaderMap, Query(q): Query<std::collections::HashMap<String, String>>| {
+                    let expect = expect.clone();
+                    async move {
+                        let data = serde_json::json!({
+                            "session": q["session"],
+                            "handoff": "01a23300-0000-7000-8000-000000000001",
+                            "driver": "herdr",
+                            "expect": expect,
+                            "id": "reset-1",
+                        });
+                        let first = futures_util::stream::once(async move {
+                            tokio::time::sleep(after).await;
+                            Ok::<_, std::convert::Infallible>(
+                                Sse::default()
+                                    .event("ResetRequested")
+                                    .data(data.to_string()),
+                            )
+                        });
+                        axum::response::Sse::new(futures_util::StreamExt::chain(
+                            first,
+                            futures_util::stream::pending(),
+                        ))
+                        .keep_alive(KeepAlive::default())
+                    }
+                },
+            ),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    url
+}
+
+/// A bridge in herdr pane `w1:p9` (a fake herdr), against `reset_server`; returns what the
+/// server saw and the fake's argv log once a reset report and a heartbeat arrived (each
+/// within `wait_for`'s 10 s).
+async fn reset_round(
+    expect: String,
+    still_wanted: bool,
+) -> (Vec<(&'static str, String, Value)>, String) {
+    let seen: Seen = Arc::default();
+    let server = reset_server(seen.clone(), expect, still_wanted, Duration::ZERO).await;
+    let home = TempDir::new();
+    let work = TempDir::new();
+    let bin_dir = home.0.join("herdr-bin");
+    let herdr = common::fake_bin::fake_bin(&bin_dir, "herdr", FAKE_HERDR);
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/herdr_pane_get.txt"),
+        bin_dir.join("pane.json"),
+    )
+    .unwrap();
+    let bridge = spawn_bridge(
+        &work.0,
+        &[
+            ("HOME", home.0.to_str().unwrap()),
+            ("AXL_SERVER_URL", server.as_str()),
+            ("AXL_TOKEN", "tok-123"),
+            ("AXL_PROJECT", "github.com/reyemtech/handoff"),
+            ("AXL_HEARTBEAT_MS", "50"),
+            ("HERDR_PANE_ID", "w1:p9"),
+            ("HERDR_BIN_PATH", herdr.to_str().unwrap()),
+        ],
+    )
+    .await;
+    // The report and a heartbeat (which names the pane) are both in before the bridge
+    // closes: the reset can come back before the first heartbeat went out.
+    let has = |what: &'static str| {
+        let seen = seen.clone();
+        move || seen.lock().unwrap().iter().any(|(w, _, _)| *w == what)
+    };
+    wait_for("a reset report", has("reset")).await;
+    wait_for("a heartbeat", has("heartbeat")).await;
+    let (ok, stderr) = bridge.close().await;
+    assert!(ok, "{stderr}");
+    let argv = std::fs::read_to_string(bin_dir.join("argv.log")).unwrap_or_default();
+    let log = seen.lock().unwrap().clone();
+    (log, argv)
+}
+
+#[tokio::test]
+async fn bridge_clears_a_verified_herdr_pane() {
+    let (log, argv) = reset_round(axle::bridge::natives::hash_native(PANE_SESSION), true).await;
+    // The stream opens for the driver although the test harness has no wake channel.
+    let report = log
+        .iter()
+        .find(|(w, _, _)| *w == "reset")
+        .map(|(_, _, b)| b.clone())
+        .expect("a reset report");
+    assert_eq!(report["outcome"], "sent", "{report}");
+    assert_eq!(report["handoff_id"], "01a23300-0000-7000-8000-000000000001");
+    assert!(
+        argv.lines().any(|l| l == "agent prompt w1:p9 /clear"),
+        "{argv}"
+    );
+    // The heartbeat names the pane and says the driver can run.
+    let beat = log
+        .iter()
+        .find(|(w, _, _)| *w == "heartbeat")
+        .map(|(_, _, b)| b.clone())
+        .expect("a heartbeat");
+    assert_eq!(beat["driver"]["driver"], "herdr", "{beat}");
+    assert_eq!(beat["driver"]["pane_id"], "w1:p9");
+    assert_eq!(beat["driver_usable"], true);
+}
+
+#[tokio::test]
+async fn bridge_types_nothing_into_another_session() {
+    let (log, argv) = reset_round(axle::bridge::natives::hash_native("someone-else"), true).await;
+    let report = log
+        .iter()
+        .find(|(w, _, _)| *w == "reset")
+        .map(|(_, _, b)| b.clone())
+        .expect("a reset report");
+    assert_eq!(report["outcome"], "refused", "{report}");
+    assert!(
+        report["detail"]
+            .as_str()
+            .unwrap()
+            .contains("does not hold this session"),
+        "{report}"
+    );
+    assert!(!argv.contains("agent prompt"), "{argv}");
+}
+
+#[tokio::test]
+async fn bridge_types_nothing_after_a_cancel() {
+    // The owner cancelled while the pane was being checked: the server answers the last
+    // check with 409, so nothing is typed.
+    let (log, argv) = reset_round(axle::bridge::natives::hash_native(PANE_SESSION), false).await;
+    assert!(log.iter().any(|(w, _, _)| *w == "ready"), "{log:?}");
+    let report = log
+        .iter()
+        .find(|(w, _, _)| *w == "reset")
+        .map(|(_, _, b)| b.clone())
+        .expect("a reset report");
+    assert_eq!(report["outcome"], "refused", "{report}");
+    assert!(!argv.contains("agent prompt"), "{argv}");
+}
+
+/// The pane's locator appears after the stream opened (SessionStart wrote `pane.json`
+/// later): a reset that arrives on that same stream still runs through the driver.
+#[tokio::test]
+async fn bridge_resets_when_the_pane_locator_arrives_later() {
+    let seen: Seen = Arc::default();
+    let expect = axle::bridge::natives::hash_native(PANE_SESSION);
+    let server = reset_server(seen.clone(), expect, true, Duration::from_millis(1500)).await;
+    let home = TempDir::new();
+    let bin_dir = home.0.join("herdr-bin");
+    let herdr = common::fake_bin::fake_bin(&bin_dir, "herdr", FAKE_HERDR);
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/herdr_pane_get.txt"),
+        bin_dir.join("pane.json"),
+    )
+    .unwrap();
+    let env = Env::from_pairs([
+        ("AXL_SERVER_URL", server.as_str()),
+        ("AXL_TOKEN", "tok-123"),
+        ("AXL_HEARTBEAT_MS", "50"),
+        ("AXL_PROJECT", "github.com/reyemtech/handoff"),
+        ("HOME", home.0.to_str().unwrap()),
+    ]);
+    let cfg = axle::bridge::Config::resolve("test-harness", Path::new("/"), &env);
+    let session = cfg.session_id;
+    let adapter = Arc::new(Recording {
+        steers: Mutex::new(Vec::new()),
+        pokes: Mutex::default(),
+        outcome: PokeOutcome::Sent,
+    });
+    let looped = tokio::spawn(wake_loop(axle::bridge::Bridge::new(cfg), adapter, session));
+    // The stream is open (with a usable wake channel) before the locator exists.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let locator = axle::bridge::drivers::Locator {
+        driver: axle::domain::PaneDriver::Herdr,
+        pane_id: "w1:p9".into(),
+        bin: Some(herdr),
+        socket: None,
+    };
+    let path = axle::bridge::drivers::pane_path(&home.0, std::os::unix::process::parent_id());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, serde_json::to_vec(&locator).unwrap()).unwrap();
+
+    wait_for("a reset report", || {
+        seen.lock().unwrap().iter().any(|(w, _, _)| *w == "reset")
+    })
+    .await;
+    let report = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(w, _, _)| *w == "reset")
+        .map(|(_, _, b)| b.clone())
+        .unwrap();
+    assert_eq!(report["outcome"], "sent", "{report}");
+    let argv = std::fs::read_to_string(bin_dir.join("argv.log")).unwrap_or_default();
+    assert!(
+        argv.lines().any(|l| l == "agent prompt w1:p9 /clear"),
+        "{argv}"
+    );
+    looped.abort();
+}
