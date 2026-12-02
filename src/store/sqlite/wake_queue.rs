@@ -3,7 +3,7 @@
 use sqlx::Row;
 use time::OffsetDateTime;
 
-use crate::domain::{Agent, Session, SessionId, Task, TaskId, TurnState, WakeChannel};
+use crate::domain::{Agent, Session, SessionId, Task, TaskId, TurnState, WakeChannel, WakeTrigger};
 use crate::store::{PendingWake, Reservation, StoreError, StoreResult};
 
 use super::SqliteStore;
@@ -305,5 +305,20 @@ impl SqliteStore {
             .await?;
         tx.commit().await?;
         Ok(done.rows_affected() == 1)
+    }
+
+    pub(super) async fn drop_task_pending_wakes(
+        &self,
+        task: TaskId,
+        trigger: WakeTrigger,
+    ) -> StoreResult<u64> {
+        let mut tx = self.db.write().await?;
+        let done = sqlx::query("DELETE FROM pending_wakes WHERE task_id = ? AND trigger = ?")
+            .bind(task.to_string())
+            .bind(trigger.as_str())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(done.rows_affected())
     }
 }

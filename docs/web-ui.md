@@ -538,7 +538,8 @@ that project's row on **Projects**, where they are set.
 | `delivery.auto_complete` | on, off | The GitHub poller completes a `claimed` task by itself once its PR's head has passing CI, a review and no unresolved review threads, or once the PR is merged (a `blocked` task too), and sends a `delivering` task back to its owner when a later review leaves new findings before merge. See [Auto-complete](delivery.md#auto-complete). |
 | `delivery.allow_ui_merge` | off, on | Show **Merge PR** on the task page (needs `AXL_GITHUB_MERGE_TOKEN`). It can be pressed only for a ready PR: CI passing, mergeable and clean, not a draft, no open finding at or above `review.blocking_severity`. |
 | `work.auto_start_peer_requests` | off, on | Peers' work requests start without your approval and are routed at once. The **Wake-ups** panel on Projects shows it and links here. |
-| `work.quiet_hours` | none; ranges like `22:00-07:00` (at most 8), plus "still wake agents for your own mail" | No wake-ups inside the ranges, in the server's local time (see [configuration](configuration.md#settings-in-the-database)). Work that would have been routed waits in the queue and is placed when the hours end. With "your own mail" on, your posts, replies, plan decisions, **Start now** and approved requests still wake agents. |
+| `work.quiet_hours` | none; ranges like `22:00-07:00` (at most 8), plus "still wake agents for your own mail" | No wake-ups inside the ranges, in the server's local time (see [configuration](configuration.md#settings-in-the-database)). Work that would have been routed waits in the queue and is placed when the hours end. With "your own mail" on, your posts, messages, replies, plan decisions, **Start now** and approved requests still wake agents. |
+| `work.wake_on_new_task` | on, off | A new open task that nobody is routed to wakes every live session that may claim it (busy ones when their turn ends), except the creator's; the first claim wins. Off: agents find it by pull. See [new tasks](concepts.md#new-tasks). |
 | `work.require_plan_default` | off, on | Tasks an agent creates without saying whether they need a plan get the plan gate (subtasks and work requests too). An explicit `requires_plan` always wins, and the New task form always sends its **Plan first** box. |
 | `work.stall_minutes` | 5 to 240, default 30 | Minutes without activity before a subagent or a claimed task shows in Needs you as **Stalled**. |
 | `work.autonomy` | off, resume, pickup, chain | Whether Axle keeps the project's agents working on their own: **resume** wakes an idle agent holding an unfinished task, **pickup** also routes the oldest open task to an idle agent holding nothing, **chain** also hands an agent the next task as soon as it finishes one. Takes effect in a later release. |
@@ -558,7 +559,7 @@ that project's row on **Projects**, where they are set.
 
 The `ui.*`, `review.*`, `delivery.auto_complete`, `delivery.allow_ui_merge`,
 `work.auto_start_peer_requests`,
-`work.quiet_hours`, `work.require_plan_default`, `work.stall_minutes`, `done.auto_ack_days` and
+`work.quiet_hours`, `work.require_plan_default`, `work.wake_on_new_task`, `work.stall_minutes`, `done.auto_ack_days` and
 `needs_you.min_importance` keys work now
 (the review keys partly through the agents' rules: the server counts rounds and sorts findings,
 agents stop at the cap and fix or file findings). The others are stored and shown, marked

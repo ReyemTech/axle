@@ -287,8 +287,8 @@ tried again for that task.
 **Quiet hours** (the `work.quiet_hours` setting, per project, in the server's local time) hold
 every wake for that project: routed work is queued and placed when the hours end, and the
 held wake is logged `skipped` ("quiet hours"). With "still wake agents for your own mail",
-the human's own posts, replies, plan decisions, **Start now** and approved requests still
-wake.
+the human's own posts, messages, replies, plan decisions, **Start now** and approved requests
+still wake.
 
 Each session gets at most 1 wake a minute and 30 an hour, and at most 1 about the same task
 every 5 minutes. That task gap does not hold a wake the human caused (a post, a reply, a plan
@@ -326,6 +326,9 @@ of these (below).
 |---|---|
 | The human posts in a task thread | The owner session: now if idle, else once it is (see busy sessions above). |
 | The human replies to an agent's message (to that agent) | One live idle session of that agent. |
+| The human sends a new message to an agent or one of its sessions | For an agent, one live idle session of it (`direct_message`), with none idle the next one whose turn ends. For a session, that session (only it can read the message): now if idle, else when its turn ends. |
+| An agent's `send_message` to another agent or one of its sessions | As for the human's message (`peer_message`), within the peer-wake guards below, which are checked again when a deferred wake is sent. |
+| An open task is created that nobody is routed to (not **Start now**, not a covered child, not a work request) | Every live session of the agents that may claim it: its project's (and any project it spans), passing its host and harness filters, except the session that created it (`new_task`). See [New tasks](#new-tasks). |
 | The human approves a plan or requests changes | The owner session. Approving also sanctions the task. |
 | The human creates a task with **Start now** | Routed to a free session. Unticked, it sits `open` for a pull. |
 | The agent holding a sanctioned task creates a child of it | Routed to a free session (never the creator's agent), with no Needs-you card. |
@@ -334,7 +337,7 @@ of these (below).
 | A change request or new review comments on the task's PR ([GitHub source](delivery.md#github)) | The owner session (or one idle session of the owner's agent), outside the peer-wake budget. Not when every new comment is the PR author's reply in an existing review thread. |
 | CI turns failing on the task's PR, once per head commit ([GitHub source](delivery.md#github)) | The owner session (or one idle session of the owner's agent), outside the peer-wake budget. |
 | A sanctioned task is released or force-released | Routed again, or queued. A lease that runs out is placed by the ticker. |
-| An agent's `send_message`, or a top-level `task_create` | Nobody. Read at the next turn, or claimed by pull. |
+| Project-wide mail (`send_message` to a project) | Nobody. Read at the next turn. |
 
 **Wakes the owner caused are skipped.** An agent is not woken by its own action echoed back:
 
@@ -356,14 +359,31 @@ task is a plain `open` task, claimed by pull. A child always sits where its pare
 requests (the parent's request depth and chain); it is not a new request. Children of an
 unsanctioned parent are plain `open` tasks, claimed by pull.
 
-**Peer-wake guards.** A peer's post is always delivered, but wakes the owner only when:
+### New tasks
+
+With `work.wake_on_new_task` on (the default, per project), a new open task that is not
+routed wakes every session that could claim it: live, with a wake channel, of an agent whose
+project is the task's (or one it spans), passing its host and harness filters, and not the
+session that created it. Idle sessions are woken at once; a busy one (or one over its caps)
+gets a pending wake, sent when its turn ends. The prompt says: "New task X in <project>:
+`task_claim` it if you can take it. If the claim fails, someone else has it, so stop."
+
+Whoever claims first wins: the claim is guarded, so the others are told the task is already
+claimed. The claim drops every pending new-task wake for that task, and one that would fire
+after the task was claimed, cancelled or released to someone else is dropped instead of sent.
+There is no cap on how many sessions one task wakes; the session caps, quiet hours and paused
+wake-ups still apply. A work request still waiting for approval, and a subtask of a task in
+planning, wake nobody.
+
+**Peer-wake guards.** A peer's post or direct message is always delivered. A post wakes the
+owner, and a direct message the recipient, only when:
 
 - its depth (the deepest task the poster's session holds, plus 1) is within the request
   depth limit (2, `AXL_WAKE_MAX_DEPTH`);
-- the poster's project is not already in the owned task's request chain;
-- the owner session has had fewer than 6 peer-triggered wakes in the last hour, and the
-  poster fewer than 3 wakes of the owner's agent in the last hour, so two agents cannot
-  ping-pong.
+- for a post, the poster's project is not already in the owned task's request chain;
+- the woken session has had fewer than 6 peer-triggered wakes (posts and direct messages
+  together) in the last hour, and the poster fewer than 3 wakes of that agent in the last
+  hour, so two agents cannot ping-pong.
 
 A refused peer wake is logged `skipped` with its reason; one over budget is never deferred.
 A peer wake held back only because the owner session is busy is deferred like any other

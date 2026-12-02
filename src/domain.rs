@@ -331,6 +331,12 @@ pub enum WakeTrigger {
     HandoffCompose,
     /// Axle starts a fresh session from the handoff it was given at SessionStart.
     HandoffContinue,
+    /// An open, claimable task was created in a project the session's agent works in.
+    NewTask,
+    /// The human's new (not a reply) direct message to the agent or one of its sessions.
+    DirectMessage,
+    /// Another agent's direct message (`send_message`) to the agent or one of its sessions.
+    PeerMessage,
 }
 
 text_enum!(WakeTrigger {
@@ -352,6 +358,9 @@ text_enum!(WakeTrigger {
     AutonomyChain => "autonomy_chain",
     HandoffCompose => "handoff_compose",
     HandoffContinue => "handoff_continue",
+    NewTask => "new_task",
+    DirectMessage => "direct_message",
+    PeerMessage => "peer_message",
 });
 
 /// How an attempt turned out. Stored as unchecked text so later plans can add outcomes.
@@ -1639,6 +1648,9 @@ mod tests {
             WakeTrigger::ReviewActivity,
             WakeTrigger::CiFailing,
             WakeTrigger::PrConflict,
+            WakeTrigger::NewTask,
+            WakeTrigger::DirectMessage,
+            WakeTrigger::PeerMessage,
         ] {
             assert_eq!(t.as_str().parse::<WakeTrigger>().unwrap(), t);
         }

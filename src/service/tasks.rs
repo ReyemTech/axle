@@ -1219,6 +1219,8 @@ impl TaskService {
             self.changed(&task, kind).await;
             if let Some(trigger) = trigger {
                 self.route(&task, trigger, by.actor().ids().0).await;
+            } else if request.is_none() {
+                self.announce(&task, by).await;
             }
             return Ok(Inserted::New(Created { task, placement }));
         }
@@ -1484,6 +1486,8 @@ impl TaskService {
             && let Some(trigger) = how.trigger
         {
             self.route(&child, trigger, actor.ids().0).await;
+        } else {
+            self.announce(&child, by).await;
         }
         Ok(Some(Created {
             task: child,
@@ -3053,6 +3057,21 @@ impl TaskService {
                 eprintln!("axl: failed to route request {}: {e}", task.id);
                 RequestState::Queued
             }
+        }
+    }
+
+    /// A new pull-only task (not routed, not a work request) wakes the sessions that may
+    /// claim it, except the creator's own (`WakeService::announce_new_task`). Runs after the
+    /// commit: a failure is logged, never returned.
+    async fn announce(&self, task: &Task, by: Caller<'_>) {
+        let creator = match by {
+            Caller::Agent(r) => Some(r.session.id),
+            Caller::Human => None,
+        };
+        if let Some(wake) = &self.wake
+            && let Err(e) = wake.announce_new_task(task, creator).await
+        {
+            eprintln!("axl: failed to announce new task {}: {e}", task.id);
         }
     }
 

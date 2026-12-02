@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use crate::clock::Clock;
 use crate::domain::{
-    Actor, Address, Importance, InboxItem, Message, MessageId, ProjectId, TaskId, TokenId,
+    Actor, Address, AgentId, Importance, InboxItem, Message, MessageId, ProjectId, TaskId, TokenId,
     WakeTrigger,
 };
 use crate::events::{Event, EventBus};
@@ -488,11 +488,17 @@ impl MessageService {
 
     /// - The human posts in a task thread: the owner session (`HumanPost`).
     /// - The human replies, outside a thread, to an agent's message, addressed to that agent
-    ///   or the session that wrote it: one live idle session of the agent (`HumanReply`).
+    ///   or the session that wrote it (`HumanReply`); any other message from the human to an
+    ///   agent or a session (`DirectMessage`). Mail to an agent wakes one idle session of it;
+    ///   mail to a session wakes that session, which alone can read it.
     /// - An agent posts in a task another agent owns: the owner, within the peer guards
     ///   (`WakeService::peer_post`).
+    /// - An agent's `send_message` to another agent or a session of one: one idle session of
+    ///   that agent (or the addressed session), within the peer guards
+    ///   (`WakeService::peer_message`).
     ///
-    /// Any other message (an agent's `send_message`, project mail) wakes nobody.
+    /// In each case a busy recipient gets the wake when its turn ends. Project-wide mail
+    /// wakes nobody.
     async fn wake_with(&self, wake: &WakeService, message: &Message) -> Result<(), StoreError> {
         match (message.from, message.to) {
             (Actor::Human, Address::Task(t)) => {
@@ -501,16 +507,24 @@ impl MessageService {
                 }
             }
             (Actor::Human, to) => {
-                let Some(id) = message.reply_to else {
-                    return Ok(());
-                };
-                let Some(original) = self.store.get_message(id).await? else {
-                    return Ok(());
-                };
-                if let Actor::Agent(agent, session) = original.from
+                let reply = if let Some(id) = message.reply_to
+                    && let Some(original) = self.store.get_message(id).await?
+                    && let Actor::Agent(agent, session) = original.from
                     && (to == Address::Agent(agent) || to == Address::Session(session))
                 {
-                    wake.wake_agent(agent, WakeTrigger::HumanReply).await?;
+                    WakeTrigger::HumanReply
+                } else {
+                    WakeTrigger::DirectMessage
+                };
+                // Mail to one session only that session can read: wake it, not a sibling.
+                match to {
+                    Address::Session(s) => {
+                        wake.wake_session(s, reply).await?;
+                    }
+                    Address::Agent(a) => {
+                        wake.wake_agent(a, reply).await?;
+                    }
+                    Address::Project(_) | Address::Task(_) | Address::Human => {}
                 }
             }
             (Actor::Agent(agent, session), Address::Task(t)) => {
@@ -518,9 +532,28 @@ impl MessageService {
                     wake.peer_post(&task, agent, session).await?;
                 }
             }
-            (Actor::Agent(..), _) => {}
+            (Actor::Agent(agent, session), to) => {
+                let addressed = match to {
+                    Address::Session(s) => Some(s),
+                    _ => None,
+                };
+                if let Some(recipient) = self.recipient_agent(to).await? {
+                    wake.peer_message(recipient, addressed, agent, session)
+                        .await?;
+                }
+            }
         }
         Ok(())
+    }
+
+    /// The agent a direct message to `to` reaches: the agent itself, or a session's agent.
+    /// `None` for project mail, a thread or the human.
+    async fn recipient_agent(&self, to: Address) -> Result<Option<AgentId>, StoreError> {
+        Ok(match to {
+            Address::Agent(a) => Some(a),
+            Address::Session(s) => self.store.get_session(s).await?.map(|s| s.agent_id),
+            Address::Project(_) | Address::Task(_) | Address::Human => None,
+        })
     }
 
     /// The caller's unacked messages, oldest first; marks the returned ones delivered.

@@ -208,7 +208,7 @@ async fn the_page_lists_every_key_with_its_source() {
         page.texts("nav.tabs a[aria-current=page]"),
         vec!["Settings"]
     );
-    assert_eq!(page.texts("li.setting").len(), 27);
+    assert_eq!(page.texts("li.setting").len(), 28);
     let tabs = page.texts("nav.settings-tabs a");
     assert_eq!(tabs, vec!["Your defaults", "acme/platform-infra"]);
     assert_eq!(
@@ -240,6 +240,7 @@ async fn the_page_lists_every_key_with_its_source() {
         "work.auto_start_peer_requests",
         "work.quiet_hours",
         "work.require_plan_default",
+        "work.wake_on_new_task",
         "work.stall_minutes",
         "done.auto_ack_days",
         "needs_you.min_importance",

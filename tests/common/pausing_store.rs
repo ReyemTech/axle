@@ -584,6 +584,15 @@ impl Store for PausingStore {
         self.inner.drop_pending_wake(session, task).await
     }
 
+    async fn drop_task_pending_wakes(
+        &self,
+        task: TaskId,
+        trigger: WakeTrigger,
+    ) -> StoreResult<u64> {
+        self.before("drop_task_pending_wakes").await;
+        self.inner.drop_task_pending_wakes(task, trigger).await
+    }
+
     async fn task_projects(&self, id: TaskId) -> StoreResult<Vec<ProjectId>> {
         self.before("task_projects").await;
         self.inner.task_projects(id).await

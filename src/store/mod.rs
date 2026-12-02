@@ -826,6 +826,14 @@ pub trait Store: Send + Sync {
         session: SessionId,
         task: Option<TaskId>,
     ) -> StoreResult<bool>;
+    // ---- new-task wakes (axl-162822b2) ----
+    /// Deletes every session's deferred wake about `task` whose newest trigger is
+    /// `trigger` (a claimed task's `new_task` wakes); returns how many went.
+    async fn drop_task_pending_wakes(
+        &self,
+        task: TaskId,
+        trigger: crate::domain::WakeTrigger,
+    ) -> StoreResult<u64>;
 
     /// The extra participating projects listed for `id` (not its home project).
     async fn task_projects(&self, id: TaskId) -> StoreResult<Vec<ProjectId>>;
