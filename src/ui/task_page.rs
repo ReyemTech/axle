@@ -1,6 +1,8 @@
 //! The task page (spec §12): the thread, lease state, paged history, children and evidence,
 //! with the human's actions on the task. Everything peer-written is rendered as escaped text.
 
+use std::collections::HashMap;
+
 use askama::Template;
 use axum::Extension;
 use axum::extract::{Path, Query, State};
@@ -172,6 +174,8 @@ pub struct ChildLink {
     pub project: ProjectLabel,
     pub title: String,
     pub owner: Option<String>,
+    /// The version the subtask was released in (its observed Released stage), if any.
+    pub release: Option<super::signals::LinkChip>,
 }
 
 /// The latest plan of a task, for the plan panel.
@@ -954,6 +958,15 @@ pub(super) async fn render_task_page(
             ..TaskFilter::default()
         })
         .await?;
+    // One query for every subtask's release; newest first, so the first row per task wins.
+    let mut releases: HashMap<TaskId, super::signals::LinkChip> = HashMap::new();
+    if !kids.is_empty() {
+        for (_, row) in store.subtask_releases(&[id]).await? {
+            if let Some(chip) = super::signals::stage_detail(&row) {
+                releases.entry(row.task_id).or_insert(chip);
+            }
+        }
+    }
     let mut children = Vec::with_capacity(kids.len());
     for c in kids {
         let owner = match c.owner_agent_id {
@@ -964,6 +977,7 @@ pub(super) async fn render_task_page(
             id: c.id.to_string(),
             status: c.status.as_str(),
             project: labels.project(c.project_id),
+            release: releases.remove(&c.id),
             title: c.title,
             owner,
         });

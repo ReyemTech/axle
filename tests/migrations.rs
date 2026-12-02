@@ -607,3 +607,188 @@ async fn priority_backfill_from_title_prefix_postgres() {
     schema.drop().await;
     common::resume(outcome);
 }
+
+/// The `done_stage_backfill` migration's version: its tests build a database just before it.
+const DONE_STAGE_BACKFILL: i64 = 202612021500;
+
+/// Tasks the done-stage backfill reads: status, `delivery_stage`, own `task_stages` rows,
+/// and the stage it must have after. Only a `done` task below its own furthest row moves.
+type StageCase = (
+    &'static str,
+    Option<&'static str>,
+    &'static [&'static str],
+    Option<&'static str>,
+);
+const STAGE_CASES: [StageCase; 6] = [
+    // A parent the release closed: shown at its derived Merged.
+    (
+        "done",
+        Some("merged"),
+        &["in_pr", "merged", "released"],
+        Some("released"),
+    ),
+    ("done", Some("merged"), &["in_pr", "merged"], Some("merged")),
+    ("done", None, &["in_pr", "released"], Some("released")),
+    ("done", None, &[], None),
+    // Forward only: never lowered.
+    ("done", Some("deployed"), &["released"], Some("deployed")),
+    // A delivering parent keeps its derived minimum.
+    (
+        "delivering",
+        Some("merged"),
+        &["merged", "released"],
+        Some("merged"),
+    ),
+];
+
+/// The done-stage backfill raises a done task to its own furthest stage, and nothing else.
+#[tokio::test]
+async fn done_stage_backfill_raises_done_tasks() {
+    let dir = migrations_below("sqlite", DONE_STAGE_BACKFILL);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .expect("sqlite");
+    Migrator::new(dir.0.as_path())
+        .await
+        .expect("source")
+        .run(&pool)
+        .await
+        .expect("earlier migrations");
+    let project = uuid::Uuid::now_v7().to_string();
+    sqlx::query(
+        "INSERT INTO projects (id, key, display_name, created_at)
+         VALUES (?, 'p', 'p', '2026-11-01T00:00:00.000000Z')",
+    )
+    .bind(&project)
+    .execute(&pool)
+    .await
+    .expect("project");
+    let mut ids = Vec::new();
+    for (status, stage, rows, _) in STAGE_CASES {
+        let id = uuid::Uuid::now_v7().to_string();
+        sqlx::query(
+            "INSERT INTO tasks (id, project_id, title, status, delivery_stage, created_at,
+                                updated_at)
+             VALUES (?, ?, 't', ?, ?, '2026-11-20T00:00:00.000000Z',
+                     '2026-11-20T00:00:00.000000Z')",
+        )
+        .bind(&id)
+        .bind(&project)
+        .bind(status)
+        .bind(stage)
+        .execute(&pool)
+        .await
+        .expect("task");
+        for row in rows {
+            sqlx::query(
+                "INSERT INTO task_stages (task_id, stage, reached_at)
+                 VALUES (?, ?, '2026-11-20T00:00:00.000000Z')",
+            )
+            .bind(&id)
+            .bind(row)
+            .execute(&pool)
+            .await
+            .expect("stage");
+        }
+        ids.push(id);
+    }
+
+    add_migration(&dir, "sqlite", DONE_STAGE_BACKFILL);
+    Migrator::new(dir.0.as_path())
+        .await
+        .expect("source")
+        .run(&pool)
+        .await
+        .expect("done_stage_backfill migration");
+    for (id, (status, stage, rows, want)) in ids.iter().zip(STAGE_CASES) {
+        let got: Option<String> =
+            sqlx::query_scalar("SELECT delivery_stage FROM tasks WHERE id = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("row");
+        assert_eq!(got.as_deref(), want, "{status} {stage:?} {rows:?}");
+    }
+}
+
+/// `done_stage_backfill_raises_done_tasks` on Postgres.
+#[cfg(feature = "pg-tests")]
+#[tokio::test]
+async fn done_stage_backfill_raises_done_tasks_postgres() {
+    let schema = common::pg_bare_schema().await;
+    let pool = schema.pool().await;
+    let dir = migrations_below("postgres", DONE_STAGE_BACKFILL);
+    let path = dir.0.clone();
+    let outcome = common::catch_body({
+        let pool = pool.clone();
+        async move {
+            Migrator::new(path.as_path())
+                .await
+                .expect("source")
+                .run(&pool)
+                .await
+                .expect("earlier migrations");
+            let project = uuid::Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO projects (id, key, display_name, created_at)
+                 VALUES ($1, 'p', 'p', '2026-11-01T00:00:00Z')",
+            )
+            .bind(project)
+            .execute(&pool)
+            .await
+            .expect("project");
+            let mut ids = Vec::new();
+            for (status, stage, rows, _) in STAGE_CASES {
+                let id = uuid::Uuid::now_v7();
+                sqlx::query(
+                    "INSERT INTO tasks (id, project_id, title, status, delivery_stage,
+                                        created_at, updated_at)
+                     VALUES ($1, $2, 't', $3, $4, '2026-11-20T00:00:00Z',
+                             '2026-11-20T00:00:00Z')",
+                )
+                .bind(id)
+                .bind(project)
+                .bind(status)
+                .bind(stage)
+                .execute(&pool)
+                .await
+                .expect("task");
+                for row in rows {
+                    sqlx::query(
+                        "INSERT INTO task_stages (task_id, stage, reached_at)
+                         VALUES ($1, $2, '2026-11-20T00:00:00Z')",
+                    )
+                    .bind(id)
+                    .bind(row)
+                    .execute(&pool)
+                    .await
+                    .expect("stage");
+                }
+                ids.push(id);
+            }
+            let full = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations/postgres");
+            Migrator::new(full.as_path())
+                .await
+                .expect("source")
+                .run(&pool)
+                .await
+                .expect("done_stage_backfill migration");
+            for (id, (status, stage, rows, want)) in ids.iter().zip(STAGE_CASES) {
+                let got: Option<String> =
+                    sqlx::query_scalar("SELECT delivery_stage FROM tasks WHERE id = $1")
+                        .bind(id)
+                        .fetch_one(&pool)
+                        .await
+                        .expect("row");
+                assert_eq!(got.as_deref(), want, "{status} {stage:?} {rows:?}");
+            }
+        }
+    })
+    .await;
+    pool.close().await;
+    drop(dir);
+    schema.drop().await;
+    common::resume(outcome);
+}

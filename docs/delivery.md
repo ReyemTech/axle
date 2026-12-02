@@ -121,6 +121,13 @@ is, **Unlink PR** is refused only once the PR merged, and the task page offers *
 stage** only while the PR has an enabled stage left. A parent without a PR acts from the
 stage it shows.
 
+When the parent rule finishes a parent, the parent keeps the furthest stage it reached: the
+minimum it showed, or its own PR's stage if that went further. So a release of the parent's
+own PR that closes it (its subtasks already done) leaves it `done` at **Released**, with its
+version chip, not at the derived **Merged**. Upgrading runs a one-time fix for parents that
+closed this way before: each `done` task is raised to the furthest stage its own PR
+recorded.
+
 This carries up the tree. When a child's delivery finishes its parent, the grandparent's
 thread hears that the parent is done, and if that closed the grandparent's last open child,
 its coordinator gets the high-importance "child tasks complete" note and a `claimed`

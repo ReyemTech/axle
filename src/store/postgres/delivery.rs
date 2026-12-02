@@ -597,6 +597,34 @@ impl PostgresStore {
         Ok(rows)
     }
 
+    pub(super) async fn subtask_releases(
+        &self,
+        parents: &[TaskId],
+    ) -> StoreResult<Vec<(TaskId, TaskStageRow)>> {
+        if parents.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<Uuid> = parents.iter().map(|t| t.as_uuid()).collect();
+        sqlx::query(
+            "SELECT t.parent_id, s.task_id, s.stage, s.reached_at, s.implied, s.signal_id,
+                    s.detail::text AS detail
+               FROM task_stages s JOIN tasks t ON t.id = s.task_id
+              WHERE t.parent_id = ANY($1) AND s.stage = 'released' AND NOT s.implied
+              ORDER BY s.reached_at DESC, s.task_id",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(|r| {
+            Ok((
+                r.try_get::<Uuid, _>("parent_id")?.into(),
+                stage_row_from(r)?,
+            ))
+        })
+        .collect()
+    }
+
     pub(super) async fn complete_task(
         &self,
         req: &CompleteRequest,

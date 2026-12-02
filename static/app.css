@@ -1269,7 +1269,7 @@ label.check:has(input:disabled) { color: var(--muted); cursor: default; }
 .chip[data-chip="ci-ok"] { border-color: var(--ok); background: transparent; color: var(--ok); }
 .chip:is([data-chip="ci-quiet"], [data-chip="merged"]) { border-color: var(--rule); background: transparent; color: var(--muted); }
 /* Generic delivery signals: release and deploy chips (text carries the meaning). */
-.chip:is([data-chip="release"], [data-chip="deployed-other"]) { border-color: var(--rule); background: transparent; color: var(--muted); }
+.chip:is([data-chip="release"], [data-chip="subtask-release"], [data-chip="deployed-other"]) { border-color: var(--rule); background: transparent; color: var(--muted); }
 .chip[data-chip="deployed"] { border-color: var(--ok); background: transparent; color: var(--ok); }
 .chip:is([data-chip="signal-unmatched"], [data-chip="signal-refused"]) { border-color: var(--warn); background: transparent; color: var(--warn); }
 .chip:is([data-chip="signal-applied"], [data-chip="signal-duplicate"]) { border-color: var(--rule); background: transparent; color: var(--muted); }

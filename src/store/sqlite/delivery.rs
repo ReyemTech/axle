@@ -541,6 +541,32 @@ impl SqliteStore {
         Ok(rows)
     }
 
+    pub(super) async fn subtask_releases(
+        &self,
+        parents: &[TaskId],
+    ) -> StoreResult<Vec<(TaskId, TaskStageRow)>> {
+        if parents.is_empty() {
+            return Ok(Vec::new());
+        }
+        let listed =
+            serde_json::to_string(&parents.iter().map(|i| i.to_string()).collect::<Vec<_>>())
+                .expect("strings serialize");
+        sqlx::query(
+            "SELECT t.parent_id, s.task_id, s.stage, s.reached_at, s.implied, s.signal_id,
+                    s.detail
+               FROM task_stages s JOIN tasks t ON t.id = s.task_id
+              WHERE t.parent_id IN (SELECT value FROM json_each(?))
+                AND s.stage = 'released' AND NOT s.implied
+              ORDER BY s.reached_at DESC, s.task_id",
+        )
+        .bind(listed)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(|r| Ok((uuid_of(r.try_get("parent_id")?)?, stage_row_from(r)?)))
+        .collect()
+    }
+
     pub(super) async fn complete_task(
         &self,
         req: &CompleteRequest,

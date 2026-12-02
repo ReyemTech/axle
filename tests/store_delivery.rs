@@ -1860,6 +1860,100 @@ store_matrix!(advance_forward_only, |store: Arc<dyn Store>| async move {
     assert!(fx.advance(TaskId::new(), Merged, T3).await.is_none());
 });
 
+// axl-b6f193f4: a release that closes a delivering parent (its subtasks done) keeps the
+// parent's own stage: the Done row shows Released, not the derived Merged.
+store_matrix!(parent_closed_by_release_keeps_its_stage, |store: Arc<
+    dyn Store,
+>| async move {
+    use DeliveryStage::*;
+    let fx = Fx::new(store).await;
+    fx.stages(&[InPr, Merged, Released]).await;
+    let parent = fx.claimed("parent", None).await;
+    let child = fx.claimed("review", Some(parent.id)).await;
+    fx.link(parent.id, 95).await;
+    assert_eq!(fx.complete(child.id, T1).await.1, CompletionTarget::Done);
+    assert_eq!(
+        fx.complete(parent.id, T1).await.1,
+        CompletionTarget::Delivering(InPr)
+    );
+    let merged = fx.advance(parent.id, Merged, T2).await.expect("merged");
+    assert_eq!(merged.task.status, TaskStatus::Delivering);
+    assert_eq!(merged.task.delivery_stage, Some(Merged));
+
+    let released = fx.advance(parent.id, Released, T3).await.expect("released");
+    assert!(released.delivered);
+    assert_eq!(released.task.status, TaskStatus::Done);
+    assert_eq!(released.task.delivery_stage, Some(Released));
+    assert_eq!(released.task, fx.get(parent.id).await);
+});
+
+// The observed Released rows of a parent's direct subtasks, newest first; implied rows,
+// other stages, grandchildren and other parents' subtasks are left out.
+store_matrix!(subtask_releases_lists_direct_children, |store: Arc<
+    dyn Store,
+>| async move {
+    use DeliveryStage::*;
+    let fx = Fx::new(store).await;
+    fx.stages(&[InPr, Merged, Released, Deployed]).await;
+    let parent = fx.claimed("parent", None).await;
+    let other = fx.claimed("other", None).await;
+    let a = fx.delivering("a", Some(parent.id), 31).await;
+    let b = fx.delivering("b", Some(parent.id), 32).await;
+    let c = fx.delivering("c", Some(parent.id), 33).await;
+    let grand = fx.delivering("grand", Some(a.id), 34).await;
+    let elsewhere = fx.delivering("elsewhere", Some(other.id), 35).await;
+    let released = |task, at| {
+        let mut m = stage_move(task, Released, &[Merged], at);
+        m.detail = Some(serde_json::json!({ "version": "v1" }));
+        m
+    };
+    fx.store
+        .advance_stage(&released(a.id, T2))
+        .await
+        .unwrap()
+        .unwrap();
+    fx.store
+        .advance_stage(&released(b.id, T3))
+        .await
+        .unwrap()
+        .unwrap();
+    fx.store
+        .advance_stage(&released(grand.id, T3))
+        .await
+        .unwrap()
+        .unwrap();
+    fx.store
+        .advance_stage(&released(elsewhere.id, T3))
+        .await
+        .unwrap()
+        .unwrap();
+    // `c` passes Released on its way to Deployed: implied, not listed.
+    fx.store
+        .advance_stage(&stage_move(c.id, Deployed, &[Merged, Released], T3))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let rows = fx.store.subtask_releases(&[parent.id]).await.unwrap();
+    let got: Vec<(TaskId, TaskId, time::OffsetDateTime)> = rows
+        .iter()
+        .map(|(p, r)| (*p, r.task_id, r.reached_at))
+        .collect();
+    assert_eq!(got, [(parent.id, b.id, T3), (parent.id, a.id, T2)]);
+    assert!(rows.iter().all(|(_, r)| r.stage == Released && !r.implied));
+    assert_eq!(
+        rows[0].1.detail,
+        Some(serde_json::json!({ "version": "v1" }))
+    );
+    let both = fx
+        .store
+        .subtask_releases(&[parent.id, other.id])
+        .await
+        .unwrap();
+    assert_eq!(both.len(), 3);
+    assert!(fx.store.subtask_releases(&[]).await.unwrap().is_empty());
+});
+
 store_matrix!(
     advance_race_has_one_winner,
     |store: Arc<dyn Store>| async move {

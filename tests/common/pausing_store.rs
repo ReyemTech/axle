@@ -1232,6 +1232,14 @@ impl Store for PausingStore {
         self.inner.task_stages(task).await
     }
 
+    async fn subtask_releases(
+        &self,
+        parents: &[TaskId],
+    ) -> StoreResult<Vec<(TaskId, TaskStageRow)>> {
+        self.before("subtask_releases").await;
+        self.inner.subtask_releases(parents).await
+    }
+
     async fn complete_task(&self, req: &CompleteRequest) -> StoreResult<Option<Completed>> {
         self.before("complete_task").await;
         self.inner.complete_task(req).await

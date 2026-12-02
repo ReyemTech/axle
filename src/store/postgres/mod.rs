@@ -284,6 +284,13 @@ impl Store for PostgresStore {
         PostgresStore::task_stages(self, task).await
     }
 
+    async fn subtask_releases(
+        &self,
+        parents: &[TaskId],
+    ) -> StoreResult<Vec<(TaskId, TaskStageRow)>> {
+        PostgresStore::subtask_releases(self, parents).await
+    }
+
     async fn complete_task(&self, req: &CompleteRequest) -> StoreResult<Option<Completed>> {
         PostgresStore::complete_task(self, req).await
     }

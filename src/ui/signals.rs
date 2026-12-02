@@ -3,6 +3,8 @@
 //! release / deploy chips of a card. Every value a signal carried is rendered as text, and a
 //! link is made only of an `https` URL.
 
+use std::collections::HashMap;
+
 use axum::Extension;
 use axum::extract::{Path, RawForm, State};
 use axum::http::{StatusCode, header};
@@ -189,6 +191,7 @@ fn signal_row(s: &DeliverySignal, now: OffsetDateTime) -> SignalRow {
 }
 
 /// A chip that links when its URL is `https`.
+#[derive(Clone)]
 pub struct LinkChip {
     pub text: String,
     pub href: Option<String>,
@@ -210,6 +213,11 @@ pub struct ShipChips {
     pub deployed: Option<LinkChip>,
     /// `deployed staging`: a deploy to another environment while production is awaited.
     pub other: Option<String>,
+    /// The versions its subtasks were released in (`v0.1.9`, shown as `v0.1.9 (subtask)`),
+    /// newest first, at most `SUBTASK_VERSIONS_SHOWN`; see `SubtaskVersions`.
+    pub subtasks: Vec<LinkChip>,
+    /// How many more subtask versions there are than `subtasks` shows ("and 2 more").
+    pub subtasks_more: usize,
 }
 
 impl ShipChips {
@@ -270,7 +278,58 @@ impl ShipChips {
             release,
             deployed,
             other: None,
+            subtasks: Vec::new(),
+            subtasks_more: 0,
         }
+    }
+}
+
+/// How many subtask versions a card shows before "and N more".
+pub const SUBTASK_VERSIONS_SHOWN: usize = 2;
+
+/// The versions the direct subtasks of some cards were released in, read with one query:
+/// per parent, one chip per distinct version, newest first. A subtask's release is otherwise
+/// invisible on the board, which shows top-level cards only.
+#[derive(Default)]
+pub struct SubtaskVersions(HashMap<TaskId, Vec<LinkChip>>);
+
+impl SubtaskVersions {
+    pub async fn of(store: &dyn Store, parents: &[TaskId]) -> StoreResult<Self> {
+        let mut out: HashMap<TaskId, Vec<LinkChip>> = HashMap::new();
+        // Newest first from the store, so the first row of a version is its newest release.
+        for (parent, row) in store.subtask_releases(parents).await? {
+            let Some(d) = row.detail.as_ref() else {
+                continue;
+            };
+            let Some(version) = d.get("version").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let chips = out.entry(parent).or_default();
+            if chips.iter().all(|c| c.text != version) {
+                chips.push(LinkChip {
+                    text: version.to_string(),
+                    href: https(d.get("url")),
+                });
+            }
+        }
+        Ok(Self(out))
+    }
+
+    /// Puts `parent`'s subtask versions on its chips, leaving out the parent's own version
+    /// (already its release chip) and capping at `SUBTASK_VERSIONS_SHOWN`.
+    pub fn apply(&self, parent: TaskId, chips: &mut ShipChips) {
+        let own = chips.release.as_ref().map(|r| r.text.as_str());
+        let mut versions: Vec<LinkChip> = self
+            .0
+            .get(&parent)
+            .into_iter()
+            .flatten()
+            .filter(|c| Some(c.text.as_str()) != own)
+            .cloned()
+            .collect();
+        chips.subtasks_more = versions.len().saturating_sub(SUBTASK_VERSIONS_SHOWN);
+        versions.truncate(SUBTASK_VERSIONS_SHOWN);
+        chips.subtasks = versions;
     }
 }
 
