@@ -899,3 +899,147 @@ async fn pr_stacks_keeps_rows_and_allows_a_second_pr() {
     .await;
     assert!(dup.is_err(), "a PR still belongs to one task");
 }
+
+/// The `pr_reservations` migration's version.
+const PR_RESERVATIONS: i64 = 202612021821;
+
+/// `pr_reservations` gives each existing `pr` reservation the PR its last `pr_paths` event
+/// recorded it for (the stack's current PR then), not the last-linked PR: here the top PR #3
+/// was linked before its parent #1. Declared rows keep no PR.
+#[tokio::test]
+async fn pr_reservations_backfill_names_the_recorded_pr() {
+    let dir = migrations_below("sqlite", PR_RESERVATIONS);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .expect("sqlite");
+    Migrator::new(dir.0.as_path())
+        .await
+        .expect("source")
+        .run(&pool)
+        .await
+        .expect("earlier migrations");
+    let project = uuid::Uuid::now_v7().to_string();
+    let task = uuid::Uuid::now_v7().to_string();
+    for sql in [
+        "INSERT INTO projects (id, key, display_name, created_at)
+         VALUES (?2, 'p', 'p', '2026-11-01T00:00:00.000000Z')",
+        "INSERT INTO tasks (id, project_id, title, status, created_at, updated_at)
+         VALUES (?1, ?2, 't', 'claimed', '2026-11-20T00:00:00.000000Z',
+                 '2026-11-20T00:00:00.000000Z')",
+        "INSERT INTO task_prs (task_id, project_id, repo, number, url, linked_by, head_ref,
+                               base_ref, linked_at)
+         VALUES (?1, ?2, 'o/r', 3, 'https://github.com/o/r/pull/3', 'agent', 'feat/b',
+                 'feat/a', '2026-11-20T01:00:00.000000Z'),
+                (?1, ?2, 'o/r', 1, 'https://github.com/o/r/pull/1', 'agent', 'feat/a',
+                 'main', '2026-11-20T02:00:00.000000Z')",
+        "INSERT INTO task_events (id, task_id, kind, payload, created_at)
+         VALUES ('e1', ?1, 'pr_paths', '{\"number\": 3, \"head_sha\": \"c3\"}',
+                 '2026-11-20T03:00:00.000000Z')",
+        "INSERT INTO file_reservations (task_id, source, glob, agent_id, declared_at)
+         VALUES (?1, 'pr', 'src/b.rs', NULL, '2026-11-20T03:00:00.000000Z'),
+                (?1, 'declared', 'src/**', NULL, '2026-11-20T03:00:00.000000Z')",
+    ] {
+        sqlx::query(sql)
+            .bind(&task)
+            .bind(&project)
+            .execute(&pool)
+            .await
+            .expect(sql);
+    }
+
+    add_migration(&dir, "sqlite", PR_RESERVATIONS);
+    Migrator::new(dir.0.as_path())
+        .await
+        .expect("source")
+        .run(&pool)
+        .await
+        .expect("pr_reservations migration");
+    let rows: Vec<(String, String, String, i64)> = sqlx::query_as(
+        "SELECT source, glob, pr_repo, pr_number FROM file_reservations ORDER BY source",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("rows");
+    assert_eq!(
+        rows,
+        vec![
+            ("declared".into(), "src/**".into(), String::new(), 0),
+            ("pr".into(), "src/b.rs".into(), "o/r".into(), 3),
+        ]
+    );
+}
+
+/// `pr_reservations_backfill_names_the_recorded_pr` on Postgres.
+#[cfg(feature = "pg-tests")]
+#[tokio::test]
+async fn pr_reservations_backfill_names_the_recorded_pr_postgres() {
+    let schema = common::pg_bare_schema().await;
+    let pool = schema.pool().await;
+    let dir = migrations_below("postgres", PR_RESERVATIONS);
+    let path = dir.0.clone();
+    let outcome = common::catch_body({
+        let pool = pool.clone();
+        async move {
+            Migrator::new(path.as_path())
+                .await
+                .expect("source")
+                .run(&pool)
+                .await
+                .expect("earlier migrations");
+            let project = uuid::Uuid::now_v7();
+            let task = uuid::Uuid::now_v7();
+            for sql in [
+                "INSERT INTO projects (id, key, display_name, created_at)
+                 VALUES ($2, 'p', 'p', '2026-11-01T00:00:00Z')",
+                "INSERT INTO tasks (id, project_id, title, status, created_at, updated_at)
+                 VALUES ($1, $2, 't', 'claimed', '2026-11-20T00:00:00Z', '2026-11-20T00:00:00Z')",
+                "INSERT INTO task_prs (task_id, project_id, repo, number, url, linked_by,
+                                       head_ref, base_ref, linked_at)
+                 VALUES ($1, $2, 'o/r', 3, 'https://github.com/o/r/pull/3', 'agent', 'feat/b',
+                         'feat/a', '2026-11-20T01:00:00Z'),
+                        ($1, $2, 'o/r', 1, 'https://github.com/o/r/pull/1', 'agent', 'feat/a',
+                         'main', '2026-11-20T02:00:00Z')",
+                "INSERT INTO task_events (id, task_id, kind, payload, created_at)
+                 VALUES (gen_random_uuid(), $1, 'pr_paths',
+                         '{\"number\": 3, \"head_sha\": \"c3\"}', '2026-11-20T03:00:00Z')",
+                "INSERT INTO file_reservations (task_id, source, glob, agent_id, declared_at)
+                 VALUES ($1, 'pr', 'src/b.rs', NULL, '2026-11-20T03:00:00Z'),
+                        ($1, 'declared', 'src/**', NULL, '2026-11-20T03:00:00Z')",
+            ] {
+                sqlx::query(sql)
+                    .bind(task)
+                    .bind(project)
+                    .execute(&pool)
+                    .await
+                    .expect(sql);
+            }
+            let full = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations/postgres");
+            Migrator::new(full.as_path())
+                .await
+                .expect("source")
+                .run(&pool)
+                .await
+                .expect("pr_reservations migration");
+            let rows: Vec<(String, String, String, i64)> = sqlx::query_as(
+                "SELECT source, glob, pr_repo, pr_number FROM file_reservations ORDER BY source",
+            )
+            .fetch_all(&pool)
+            .await
+            .expect("rows");
+            assert_eq!(
+                rows,
+                vec![
+                    ("declared".into(), "src/**".into(), String::new(), 0),
+                    ("pr".into(), "src/b.rs".into(), "o/r".into(), 3),
+                ]
+            );
+        }
+    })
+    .await;
+    pool.close().await;
+    drop(dir);
+    schema.drop().await;
+    common::resume(outcome);
+}

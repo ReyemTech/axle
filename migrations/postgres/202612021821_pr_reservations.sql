@@ -4,8 +4,9 @@
 -- A task's `pr` reservations were the files of its one PR. With a stack, each open PR
 -- reserves its own files: `pr_repo` and `pr_number` name the PR (`''` and 0 for `declared`
 -- rows), and are part of the key, so two PRs of a task may reserve the same glob and merging
--- one ends only its own. Existing `pr` rows belong to the task's PR (its last open one, else
--- its last linked); rows of a task with no numbered PR were not live and are dropped.
+-- one ends only its own. Existing `pr` rows belong to the PR the task's last `pr_paths` event
+-- recorded them for (the stack's current PR when they were written, not the last linked);
+-- rows with no such event or PR were not live and are dropped.
 ALTER TABLE file_reservations ADD COLUMN pr_repo text NOT NULL DEFAULT '';
 ALTER TABLE file_reservations ADD COLUMN pr_number bigint NOT NULL DEFAULT 0;
 
@@ -15,9 +16,12 @@ UPDATE file_reservations r
  WHERE r.source = 'pr'
    AND p.task_id = r.task_id
    AND p.url = (SELECT q.url FROM task_prs q
-                 WHERE q.task_id = r.task_id AND q.number IS NOT NULL
-                 ORDER BY CASE q.state WHEN 'open' THEN 0 ELSE 1 END,
-                          q.linked_at DESC, q.url DESC
+                 WHERE q.task_id = r.task_id
+                   AND q.number = (SELECT (e.payload->>'number')::bigint FROM task_events e
+                                    WHERE e.task_id = r.task_id AND e.kind = 'pr_paths'
+                                    ORDER BY e.created_at DESC, e.id DESC
+                                    LIMIT 1)
+                 ORDER BY q.url
                  LIMIT 1);
 DELETE FROM file_reservations WHERE source = 'pr' AND pr_number = 0;
 
