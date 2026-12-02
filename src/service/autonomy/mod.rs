@@ -812,51 +812,33 @@ impl AutonomyService {
         Ok(out)
     }
 
-    /// The newest autonomous wakes sent for `project`'s tasks, newest first, at most `limit`.
+    /// The newest autonomous wakes sent for `project`'s tasks, newest first, at most `limit`
+    /// (filtered by project in the store, before the limit).
     pub async fn recent_wakes(
         &self,
         project: ProjectId,
         limit: u32,
     ) -> StoreResult<Vec<(crate::domain::WakeAttempt, Task)>> {
-        let q = AttemptQuery {
-            kind: WakeKind::Wake,
-            outcome: WakeOutcome::Sent,
-            session: None,
-            task: None,
-            from_agent: None,
-            triggers: Some(vec![
-                WakeTrigger::AutonomyResume,
-                WakeTrigger::AutonomyPickup,
-                WakeTrigger::AutonomyChain,
-            ]),
-            since: OffsetDateTime::UNIX_EPOCH,
-            per_prompt: false,
-        };
-        // Other projects' wakes share the log: read growing pages, newest first, until
-        // `limit` of this project's are found or the log is exhausted.
-        let total = self.store.count_wake_attempts(&q).await?;
-        let mut projects: HashMap<crate::domain::TaskId, Option<Task>> = HashMap::new();
-        let mut page = limit.max(1).saturating_mul(20);
-        loop {
-            let rows = self.store.wake_attempts(&q, page).await?;
-            let mut out = Vec::new();
-            for a in &rows {
-                let Some(id) = a.task_id else { continue };
-                if let std::collections::hash_map::Entry::Vacant(e) = projects.entry(id) {
-                    e.insert(self.store.get_task(id).await?);
-                }
-                if let Some(task) = projects[&id].as_ref().filter(|t| t.project_id == project) {
-                    out.push((a.clone(), task.clone()));
-                    if out.len() >= limit as usize {
-                        return Ok(out);
-                    }
-                }
+        let rows = self
+            .store
+            .project_wake_attempts(
+                project,
+                &[
+                    WakeTrigger::AutonomyResume,
+                    WakeTrigger::AutonomyPickup,
+                    WakeTrigger::AutonomyChain,
+                ],
+                limit,
+            )
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for a in rows {
+            let Some(id) = a.task_id else { continue };
+            if let Some(task) = self.store.get_task(id).await? {
+                out.push((a, task));
             }
-            if (rows.len() as u32) < page || page >= total {
-                return Ok(out);
-            }
-            page = page.saturating_mul(4).min(total);
         }
+        Ok(out)
     }
 
     /// The kill switch: sets `work.autonomy` to `off` for `project`, then clears every
@@ -898,7 +880,11 @@ impl AutonomyService {
                 Some(t) if t.project_id == project => {}
                 _ => continue,
             }
-            if wake.expire_reservation(s.id, s.wake_task_id, task).await? {
+            let Some(until) = s.wake_until else { continue };
+            if wake
+                .expire_reservation(s.id, last.id, until, s.wake_task_id, task)
+                .await?
+            {
                 cleared += 1;
             }
         }

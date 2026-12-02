@@ -1387,20 +1387,35 @@ impl WakeService {
         .await
     }
 
-    /// Clears `session`'s wake reservation (task-less, or for `reserved`) left by a wake for
-    /// `task` (the owner turned autonomy off) and logs it `expired`; `false` when the session
-    /// holds no such reservation.
+    /// Clears `session`'s wake reservation (task-less, or for `reserved`) left by the wake
+    /// `attempt` for `task`, reserved until `until` (the owner turned autonomy off), and logs
+    /// it `expired`. Re-read under the routing lock: when the session's reservation or its
+    /// newest sent wake is no longer that one (a newer wake replaced it), nothing is cleared
+    /// and `false` is returned.
     pub async fn expire_reservation(
         &self,
         session: SessionId,
+        attempt: uuid::Uuid,
+        until: OffsetDateTime,
         reserved: Option<TaskId>,
         task: TaskId,
     ) -> StoreResult<bool> {
         let _routing = self.routing.lock().await;
-        if !self
+        let same = self
             .store
-            .clear_session_reservation(session, reserved)
+            .get_session(session)
             .await?
+            .is_some_and(|s| s.wake_until == Some(until) && s.wake_task_id == reserved)
+            && self
+                .store
+                .last_wake_sent(session)
+                .await?
+                .is_some_and(|l| l.id == attempt);
+        if !same
+            || !self
+                .store
+                .clear_session_reservation(session, reserved)
+                .await?
         {
             return Ok(false);
         }

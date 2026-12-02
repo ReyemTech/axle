@@ -651,3 +651,86 @@ fn href_attr(page: &Page, css: &str, attr: &str) -> String {
         .unwrap()
         .to_string()
 }
+
+/// The kill switch never clears a reservation a newer, non-autonomous wake made after it
+/// read the session.
+#[tokio::test]
+async fn expire_leaves_a_newer_reservation_alone() {
+    use axle::domain::{WakeAttempt, WakeKind, WakeOutcome, WakeTrigger};
+    use axle::store::Reservation;
+    let app = app().await;
+    let (a, task) = holding(&app, "Keep going").await;
+    assert_eq!(pass(&app, &a).await.nudged, 1);
+    let s = app
+        .state
+        .store
+        .get_session(a.session.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let stale = app
+        .state
+        .store
+        .last_wake_sent(a.session.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let until = s.wake_until.unwrap();
+    // The autonomous wake's reservation goes (the claim), and a human post wakes anew.
+    app.state
+        .store
+        .clear_session_reservation(a.session.id, None)
+        .await
+        .unwrap();
+    app.clock.advance(time::Duration::seconds(5));
+    let now = app.clock.now();
+    assert!(
+        app.state
+            .store
+            .reserve_session(&Reservation {
+                session: a.session.id,
+                task: None,
+                now,
+                until: now + time::Duration::minutes(2),
+                live_since: now - time::Duration::minutes(5),
+                idle_before: now,
+                new_job: false,
+                allow_unsanctioned: false,
+            })
+            .await
+            .unwrap()
+    );
+    app.state
+        .store
+        .insert_wake_attempt(&WakeAttempt {
+            id: uuid::Uuid::now_v7(),
+            kind: WakeKind::Wake,
+            trigger: WakeTrigger::HumanPost,
+            task_id: Some(task.id),
+            session_id: Some(a.session.id),
+            from_agent_id: None,
+            runner_id: None,
+            run_id: None,
+            outcome: WakeOutcome::Sent,
+            detail: None,
+            pr_url: None,
+            at: now,
+        })
+        .await
+        .unwrap();
+    let cleared = app
+        .state
+        .wake
+        .expire_reservation(a.session.id, stale.id, until, None, task.id)
+        .await
+        .unwrap();
+    assert!(!cleared, "the newer reservation is not the autonomous one");
+    let s = app
+        .state
+        .store
+        .get_session(a.session.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(s.wake_until.is_some(), "the human post's reservation stays");
+}
