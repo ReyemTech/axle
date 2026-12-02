@@ -284,9 +284,7 @@ pub fn upsert_extension(
         .enumerate()
         .find(|(index, line)| significant(line) && !document_starts.contains(index));
     if root.is_some_and(|(_, line)| line.starts_with([' ', '\t'])) {
-        return Err(manual(
-            "its root mapping is indented; axl will not edit it",
-        ));
+        return Err(manual("its root mapping is indented; axl will not edit it"));
     }
     let trailing_end = document_ends.first().copied();
     if let Some((start, end)) = range(&lines).map_err(|l| orphan(file, l, snippet))? {
