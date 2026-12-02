@@ -79,7 +79,7 @@ jobs:
           --health-retries 20
     env:
       CARGO_TERM_COLOR: always
-      DATABASE_URL: ${{ matrix.backend == 'sqlite' && format('sqlite://{0}/axle-upgrade.sqlite?mode=rwc', runner.temp) || 'postgres://axle:axle@127.0.0.1:5432/axle_upgrade' }}
+      DATABASE_URL: ${{ matrix.backend == 'sqlite' && 'sqlite:///tmp/axle-upgrade.sqlite?mode=rwc' || 'postgres://axle:axle@127.0.0.1:5432/axle_upgrade' }}
       AXL_ADMIN_SECRET: upgrade-test-admin-secret
       BACKEND: ${{ matrix.backend }}
       PREVIOUS_RELEASE: ${{ needs.previous-release.outputs.tag }}
