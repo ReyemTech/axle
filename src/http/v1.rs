@@ -42,6 +42,7 @@ pub fn routes() -> Router<AppState> {
         .route("/turn", post(turn))
         .route("/activity", post(activity))
         .route("/wake/result", post(wake_result))
+        .route("/wake/validate", post(wake_validate))
         .route("/receiver", post(receiver))
         .route("/session", get(session_state))
         .route("/events", get(events))
@@ -730,6 +731,27 @@ pub struct WakeResultRequest {
     pub outcome: WakeOutcome,
     #[serde(default)]
     pub detail: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WakeValidateRequest {
+    pub session_id: SessionId,
+    pub wake_id: String,
+}
+
+/// Whether the caller's autonomy wake id still names a live session reservation.
+async fn wake_validate(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    Json(req): Json<WakeValidateRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let r = session_for(&state, token, req.session_id).await?;
+    let valid = state
+        .wake
+        .validate_autonomy_wake(r.session.id, &req.wake_id)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(serde_json::json!({ "valid": valid })))
 }
 
 /// Longest outcome detail kept, in characters.
@@ -1454,9 +1476,10 @@ impl Watcher {
             Event::MessageCreated { id, to, .. } => self.wants_message(id, to).await,
             Event::TaskChanged { id, project_id, .. } => self.wants_task(id, project_id).await,
             // A wake prompt, and a pane reset, go to the one session they name.
-            Event::WakeRequested { session, .. } | Event::ResetRequested { session, .. } => {
-                Ok(session == self.session)
-            }
+            Event::WakeRequested { session, .. }
+            | Event::AutonomyWakeRequested { session, .. }
+            | Event::WakeCancelled { session, .. }
+            | Event::ResetRequested { session, .. } => Ok(session == self.session),
             // The human's inbox, wake results and work-request hints are not an agent's
             // business, nor is the GitHub source's health (it drives the UI banner only).
             Event::HumanArchived { .. }

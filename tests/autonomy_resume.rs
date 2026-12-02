@@ -487,7 +487,7 @@ impl Env {
     fn prompts(&mut self, session: SessionId) -> Vec<String> {
         let mut out = Vec::new();
         while let Ok(e) = self.events.try_recv() {
-            if let Event::WakeRequested {
+            if let Event::AutonomyWakeRequested {
                 session: s, text, ..
             } = e
                 && s == session
@@ -550,6 +550,55 @@ store_matrix!(
             "{}",
             prompts[0]
         );
+    }
+);
+
+store_matrix!(
+    turning_autonomy_off_cancels_the_reserved_wake_id,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let (s, _task) = env.holding("resume").await;
+        assert_eq!(env.at(0, &s).await.nudged, 1);
+        let wake_id = loop {
+            match env.events.recv().await.unwrap() {
+                Event::AutonomyWakeRequested {
+                    session,
+                    trigger: WakeTrigger::AutonomyResume,
+                    id: Some(id),
+                    ..
+                } if session == s.session.id => break id,
+                _ => {}
+            }
+        };
+        assert!(
+            env.wake
+                .validate_autonomy_wake(s.session.id, &wake_id)
+                .await
+                .unwrap()
+        );
+
+        assert_eq!(
+            env.autonomy
+                .turn_off(s.agent.project_id.expect("project"))
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(
+            !env.wake
+                .validate_autonomy_wake(s.session.id, &wake_id)
+                .await
+                .unwrap()
+        );
+        loop {
+            match env.events.recv().await.unwrap() {
+                Event::WakeCancelled { session, id } if session == s.session.id => {
+                    assert_eq!(id, wake_id);
+                    break;
+                }
+                _ => {}
+            }
+        }
     }
 );
 

@@ -61,6 +61,21 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
+    /// An autonomy prompt uses a distinct SSE name so older bridges cannot mistake it for
+    /// an ordinary wake and bypass live reservation validation.
+    AutonomyWakeRequested {
+        session: SessionId,
+        task: Option<TaskId>,
+        trigger: WakeTrigger,
+        text: String,
+        #[serde(default)]
+        steer_ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+    /// A previously requested wake must not be delivered (for example, autonomy was
+    /// disabled while its wake was queued in a bridge delivery lane).
+    WakeCancelled { session: SessionId, id: String },
     /// How a wake attempt turned out. A UI hint only; no agent sees it.
     WakeResult {
         session: SessionId,
@@ -116,6 +131,8 @@ impl Event {
             Event::HumanArchived { .. } => "HumanArchived",
             Event::EnrollmentChanged { .. } => "EnrollmentChanged",
             Event::WakeRequested { .. } => "WakeRequested",
+            Event::AutonomyWakeRequested { .. } => "AutonomyWakeRequested",
+            Event::WakeCancelled { .. } => "WakeCancelled",
             Event::WakeResult { .. } => "WakeResult",
             Event::RequestCreated { .. } => "RequestCreated",
             Event::RequestDecided { .. } => "RequestDecided",
@@ -138,6 +155,8 @@ impl Event {
             Event::HumanArchived { .. }
             | Event::EnrollmentChanged { .. }
             | Event::WakeRequested { .. }
+            | Event::AutonomyWakeRequested { .. }
+            | Event::WakeCancelled { .. }
             | Event::WakeResult { .. }
             | Event::ResetRequested { .. }
             | Event::DeliveryHealthChanged { .. } => None,
@@ -256,6 +275,18 @@ mod tests {
             let v = serde_json::to_value(&e).unwrap();
             assert_eq!(serde_json::from_value::<Event>(v).unwrap(), e);
         }
+        // Event payloads intentionally serialize as fields only; the variant name is
+        // carried separately by the outbox kind and the SSE event name.
+        let autonomy = Event::AutonomyWakeRequested {
+            session: SessionId::new(),
+            task: Some(TaskId::new()),
+            trigger: WakeTrigger::AutonomyPickup,
+            text: "autonomy".into(),
+            steer_ok: false,
+            id: Some("wake-2".into()),
+        };
+        assert_eq!(autonomy.name(), "AutonomyWakeRequested");
+        assert_eq!(serde_json::to_value(autonomy).unwrap()["text"], "autonomy");
         let v = serde_json::to_value(Event::RequestCreated {
             request: TaskId::new(),
             project_id: ProjectId::new(),
@@ -278,6 +309,16 @@ mod tests {
         };
         assert_eq!(wake.name(), "WakeRequested");
         assert_eq!(wake.project_id(), None);
+        let autonomy = Event::AutonomyWakeRequested {
+            session: SessionId::new(),
+            task: None,
+            trigger: WakeTrigger::AutonomyResume,
+            text: "autonomy".into(),
+            steer_ok: false,
+            id: Some("wake-3".into()),
+        };
+        assert_eq!(autonomy.name(), "AutonomyWakeRequested");
+        assert_eq!(autonomy.project_id(), None);
         let result = Event::WakeResult {
             session: SessionId::new(),
             task: None,

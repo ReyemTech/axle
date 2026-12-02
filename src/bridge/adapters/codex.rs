@@ -32,7 +32,7 @@ use crate::bridge::codex_rpc::{CodexRpc, RpcError};
 use crate::bridge::embedding::EmbeddingHost;
 use crate::bridge::project::Env;
 use crate::bridge::session_file::{self, CodexVia};
-use crate::bridge::wake::{Delivery, Gate, PokeOutcome, Version, WakeAdapter};
+use crate::bridge::wake::{Delivery, Gate, PokeOutcome, Version, WakeAdapter, WakeValidity};
 use crate::domain::{SessionId, TurnState, WakeChannel};
 
 /// `turn/steer` with `expectedTurnId` and `clientUserMessageId` (Concord's verified
@@ -42,6 +42,7 @@ pub const MINIMUM: Version = Version(0, 147, 0);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The longest a wake that may not steer waits for the running turn to end.
 pub const HOLD_MAX: Duration = Duration::from_secs(15 * 60);
+const AUTONOMY_VALIDITY_POLL: Duration = Duration::from_secs(5);
 /// How long a refused steer waits for the turn's `turn/completed` before it gives up.
 const STALE_SETTLE: Duration = Duration::from_secs(2);
 /// The wait after the first failed attempt to attach (connect, `initialize`,
@@ -669,6 +670,45 @@ impl WakeAdapter for CodexAdapter {
         outcome
     }
 
+    async fn deliver_guarded(
+        &self,
+        d: &Delivery,
+        validity: &dyn WakeValidity,
+    ) -> Option<PokeOutcome> {
+        if !validity.autonomy() {
+            return Some(self.deliver(d).await);
+        }
+        let Some(conn) = self.current().await else {
+            return Some(PokeOutcome::Failed("no Codex app-server connection".into()));
+        };
+        let started = tokio::time::Instant::now();
+        loop {
+            if !validity.is_valid().await {
+                return None;
+            }
+            let turn = conn.turn.borrow().clone();
+            if turn.is_none() {
+                return self.start_guarded(&conn, d, validity).await;
+            }
+            if started.elapsed() >= HOLD_MAX {
+                return Some(PokeOutcome::Held(format!(
+                    "the Codex turn did not end within {} min",
+                    HOLD_MAX.as_secs() / 60
+                )));
+            }
+            let mut turn = conn.turn.clone();
+            tokio::select! {
+                biased;
+                () = validity.cancelled() => return None,
+                () = conn.rpc.closed() => return Some(PokeOutcome::Failed(
+                    "the Codex app-server connection closed while the turn ran".into()
+                )),
+                _ = tokio::time::sleep(AUTONOMY_VALIDITY_POLL) => {}
+                _ = turn.changed() => {}
+            }
+        }
+    }
+
     fn deliver_timeout(&self) -> Duration {
         HOLD_MAX + Duration::from_secs(60)
     }
@@ -756,6 +796,29 @@ impl WakeAdapter for CodexAdapter {
 }
 
 impl CodexAdapter {
+    async fn start_guarded(
+        &self,
+        conn: &Conn,
+        d: &Delivery,
+        validity: &dyn WakeValidity,
+    ) -> Option<PokeOutcome> {
+        if !self.still_bound(&conn.thread) {
+            return Some(self.unbound());
+        }
+        if !validity.is_valid().await {
+            return None;
+        }
+        let params = json!({
+            "threadId": conn.thread,
+            "input": [{ "type": "text", "text": d.text }],
+            "clientUserMessageId": d.id,
+        });
+        match conn.rpc.request("turn/start", params).await {
+            Ok(_) => Some(PokeOutcome::Sent),
+            Err(e) => Some(self.failed(&e, "turn/start")),
+        }
+    }
+
     async fn deliver_on(&self, conn: &Conn, d: &Delivery) -> PokeOutcome {
         let busy = conn.turn.borrow().clone();
         let Some(turn) = busy else {

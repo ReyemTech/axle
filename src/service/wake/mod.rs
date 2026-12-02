@@ -2,8 +2,8 @@
 //! (spec "When a session is free" and "Routing"), its queue and reservation expiry.
 //!
 //! Every wake is one guarded reservation of a session (`Store::reserve_session`) plus a row in
-//! the wake log and a `WakeRequested` event the session's bridge acts on. The claim stays the
-//! truth: a reservation only stops Axle waking two sessions for one task.
+//! the wake log and a wake event the session's bridge acts on. The claim stays the truth: a
+//! reservation only stops Axle waking two sessions for one task.
 
 pub mod guards;
 mod new_task;
@@ -25,11 +25,43 @@ use crate::http::Shutdown;
 use crate::store::{
     AttemptQuery, Claimant, PendingWake, Reservation, Store, StoreResult, TaskFilter, eligible,
 };
-
 use guards::{
     GuardError, PEER_WAKES_PER_PAIR_HOUR, PEER_WAKES_PER_SESSION_HOUR, SESSION_WAKES_PER_HOUR,
     SESSION_WAKES_PER_MINUTE, TASK_WAKE_GAP,
 };
+
+fn wake_event(
+    session: SessionId,
+    task: Option<TaskId>,
+    trigger: WakeTrigger,
+    text: String,
+    steer_ok: bool,
+    id: Option<String>,
+) -> Event {
+    let autonomy = matches!(
+        trigger,
+        WakeTrigger::AutonomyResume | WakeTrigger::AutonomyPickup | WakeTrigger::AutonomyChain
+    );
+    if autonomy {
+        Event::AutonomyWakeRequested {
+            session,
+            task,
+            trigger,
+            text,
+            steer_ok,
+            id,
+        }
+    } else {
+        Event::WakeRequested {
+            session,
+            task,
+            trigger,
+            text,
+            steer_ok,
+            id,
+        }
+    }
+}
 
 /// How long a woken session has to claim before its reservation lapses.
 pub const RESERVATION: Duration = Duration::minutes(2);
@@ -117,6 +149,10 @@ pub async fn live_projects(store: &dyn Store, ids: &[ProjectId]) -> StoreResult<
 /// A fresh id for one `WakeRequested` (its `id`), unique per request.
 fn new_wake_id() -> String {
     format!("wake-{}", uuid::Uuid::now_v7())
+}
+
+fn wake_id_for_attempt(id: uuid::Uuid) -> String {
+    format!("wake-{id}")
 }
 
 /// What `WakeService::route` did with a task.
@@ -306,14 +342,14 @@ impl WakeService {
                 .await?;
             match &opts.text {
                 Some(text) if self.events.is_some() => {
-                    self.emit(Event::WakeRequested {
-                        session: session.id,
-                        task: Some(task.id),
+                    self.emit(wake_event(
+                        session.id,
+                        Some(task.id),
                         trigger,
-                        text: text.clone(),
-                        steer_ok: false,
-                        id: Some(new_wake_id()),
-                    })
+                        text.clone(),
+                        false,
+                        self.wake_id(session.id, trigger).await,
+                    ))
                     .await;
                 }
                 Some(_) => {}
@@ -597,14 +633,14 @@ impl WakeService {
         })
         .await?;
         if self.events.is_some() {
-            self.emit(Event::WakeRequested {
+            self.emit(wake_event(
                 session,
-                task: Some(task.id),
+                Some(task.id),
                 trigger,
                 text,
-                steer_ok: false,
-                id: Some(new_wake_id()),
-            })
+                false,
+                self.wake_id(session, trigger).await,
+            ))
             .await;
         }
         Ok(NudgeOutcome::Sent(session))
@@ -1366,14 +1402,14 @@ impl WakeService {
             at: now,
         })
         .await?;
-        self.emit(Event::WakeRequested {
+        self.emit(wake_event(
             session,
-            task: None,
+            None,
             trigger,
             text,
-            steer_ok: false,
-            id: Some(new_wake_id()),
-        })
+            false,
+            self.wake_id(session, trigger).await,
+        ))
         .await;
         Ok(Some(session))
     }
@@ -1435,7 +1471,58 @@ impl WakeService {
             now,
         )
         .await?;
+        self.emit(Event::WakeCancelled {
+            session,
+            id: wake_id_for_attempt(attempt),
+        })
+        .await;
         Ok(true)
+    }
+
+    /// Returns whether `wake_id` still names this session's live autonomy reservation and
+    /// its task's effective autonomy mode remains on.
+    pub async fn validate_autonomy_wake(
+        &self,
+        session: SessionId,
+        wake_id: &str,
+    ) -> StoreResult<bool> {
+        let _routing = self.routing.lock().await;
+        let Some(wake_id) = wake_id
+            .strip_prefix("wake-")
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        else {
+            return Ok(false);
+        };
+        let now = self.clock.now();
+        let Some(s) = self.store.get_session(session).await? else {
+            return Ok(false);
+        };
+        if s.wake_until.is_none_or(|until| until <= now) {
+            return Ok(false);
+        }
+        let Some(attempt) = self.store.last_wake_sent(session).await? else {
+            return Ok(false);
+        };
+        if attempt.id != wake_id || !crate::service::autonomy::is_autonomy(attempt.trigger) {
+            return Ok(false);
+        }
+        let Some(task_id) = attempt.task_id else {
+            return Ok(false);
+        };
+        let reservation_matches = if attempt.trigger == WakeTrigger::AutonomyResume {
+            s.wake_task_id.is_none()
+        } else {
+            s.wake_task_id == Some(task_id)
+        };
+        if !reservation_matches {
+            return Ok(false);
+        }
+        let Some(task) = self.store.get_task(task_id).await? else {
+            return Ok(false);
+        };
+        let effective =
+            crate::service::settings::effective(&*self.store, Some(task.project_id)).await?;
+        Ok(crate::service::autonomy::Mode::parse(effective.autonomy().mode).resumes())
     }
 
     /// After `by` claimed `task`: clears every reservation for it, recording `claimed` for
@@ -1646,6 +1733,29 @@ impl WakeService {
     }
 
     // ------------------------------------------------------------ helpers
+
+    /// Uses the sent attempt's stable UUID for autonomy wakes so cancellation and validation
+    /// can prove that an event still refers to the current reservation.
+    async fn wake_id(&self, session: SessionId, trigger: WakeTrigger) -> Option<String> {
+        if !crate::service::autonomy::is_autonomy(trigger) {
+            return Some(new_wake_id());
+        }
+        match self.store.last_wake_sent(session).await {
+            Ok(Some(attempt)) if attempt.trigger == trigger => {
+                Some(wake_id_for_attempt(attempt.id))
+            }
+            Ok(_) => {
+                eprintln!(
+                    "axl: cannot resolve {trigger} wake id for session {session}: no matching sent attempt"
+                );
+                None
+            }
+            Err(e) => {
+                eprintln!("axl: cannot resolve {trigger} wake id for session {session}: {e}");
+                None
+            }
+        }
+    }
 
     fn reservation(
         &self,
@@ -1983,14 +2093,14 @@ impl WakeService {
             },
             None => wake_text(trigger, None),
         };
-        self.emit(Event::WakeRequested {
+        self.emit(wake_event(
             session,
-            task: task.map(|t| t.id),
+            task.map(|t| t.id),
             trigger,
             text,
-            steer_ok: steer_ok(trigger, owns_task),
-            id: Some(new_wake_id()),
-        })
+            steer_ok(trigger, owns_task),
+            self.wake_id(session, trigger).await,
+        ))
         .await;
     }
 
@@ -2039,15 +2149,15 @@ impl WakeService {
         if inbox_due {
             text.push_str("\nThere is also a taskless inbox wake; call fetch_inbox.");
         }
-        self.emit(Event::WakeRequested {
+        self.emit(wake_event(
             session,
-            task: None,
+            None,
             trigger,
             text,
             // Sent once the session is idle: nothing to steer.
-            steer_ok: false,
-            id: Some(new_wake_id()),
-        })
+            false,
+            Some(new_wake_id()),
+        ))
         .await;
     }
 

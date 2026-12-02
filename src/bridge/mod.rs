@@ -1073,6 +1073,44 @@ impl Bridge {
             "{what} rejected ({status}): {detail}"
         )))
     }
+
+    /// Checks that an autonomy wake still owns a live reservation before delivering it.
+    /// A missing route, failed request, or malformed response is returned to the caller so
+    /// autonomy wakes fail closed.
+    async fn validate_wake(
+        &self,
+        http: &reqwest::Client,
+        session: SessionId,
+        wake_id: &str,
+    ) -> Result<bool, Rejected> {
+        let token = self.inner.config.token().map_err(Rejected::Other)?;
+        let url = format!("{}/v1/wake/validate", self.inner.config.server_url);
+        let response = http
+            .post(&url)
+            .bearer_auth(token)
+            .json(&json!({ "session_id": session, "wake_id": wake_id }))
+            .send()
+            .await
+            .map_err(|e| Rejected::Other(format!("cannot reach the server at {url}: {e}")))?;
+        let status = response.status();
+        if status == StatusCode::NOT_FOUND {
+            return Err(Rejected::NotFound);
+        }
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            let detail: String = body.chars().take(200).collect();
+            return Err(Rejected::Other(format!(
+                "wake validation rejected ({status}): {detail}"
+            )));
+        }
+        response
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|e| Rejected::Other(format!("wake validation response was invalid: {e}")))?
+            .get("valid")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(|| Rejected::Other("wake validation response omitted `valid`".into()))
+    }
 }
 
 enum Rejected {

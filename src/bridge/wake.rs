@@ -1,5 +1,5 @@
 //! The bridge's wake listener (wake-up spec, bridge side). It subscribes to the server's
-//! `/v1/events` stream for this session; on a `WakeRequested` it hands the wake to the
+//! `/v1/events` stream for this session; on a wake event it hands the wake to the
 //! harness's `WakeAdapter` and reports how that went to `POST /v1/wake/result`.
 //!
 //! It fails open like the rest of the bridge: a server outage, a bad stream or a panicking
@@ -19,7 +19,7 @@ use serde_json::json;
 use super::project::Env;
 use super::sse::SseParser;
 use super::{Bridge, Config, HTTP_TIMEOUT, Rejected};
-use crate::domain::{SessionId, TaskId, TurnState, WakeChannel};
+use crate::domain::{SessionId, TaskId, TurnState, WakeChannel, WakeTrigger};
 
 /// The longest one poke may take before it counts as failed.
 const POKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -29,6 +29,7 @@ const STREAM_IDLE: Duration = Duration::from_secs(90);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longest outcome detail sent back, in characters.
 const DETAIL_MAX: usize = 300;
+const CANCELLED_WAKE_CAPACITY: usize = 1024;
 
 /// How a poke turned out.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +42,18 @@ pub enum PokeOutcome {
     Refused(String),
     /// Nothing reached the harness.
     Failed(String),
+}
+
+/// Validity of one wake while an adapter waits before submitting it to a harness.
+#[async_trait]
+pub trait WakeValidity: Send + Sync {
+    /// Whether the wake may still be delivered, including a live server reservation for
+    /// autonomy wakes.
+    async fn is_valid(&self) -> bool;
+    /// Resolves when the bridge receives a cancellation for this wake id.
+    async fn cancelled(&self);
+    /// Whether the wake is an autonomy wake (some adapters must avoid external queues).
+    fn autonomy(&self) -> bool;
 }
 
 /// One wake to deliver.
@@ -59,11 +72,26 @@ pub struct Delivery {
 impl Delivery {
     /// A delivery of `text` with a fresh id.
     pub fn new(text: impl Into<String>, task: Option<TaskId>, steer_ok: bool) -> Self {
+        Self::with_id(
+            format!("axl-{}", uuid::Uuid::now_v7()),
+            text,
+            task,
+            steer_ok,
+        )
+    }
+
+    /// A delivery whose id is correlated with the server wake that requested it.
+    pub fn with_id(
+        id: impl Into<String>,
+        text: impl Into<String>,
+        task: Option<TaskId>,
+        steer_ok: bool,
+    ) -> Self {
         Self {
             text: text.into(),
             task,
             steer_ok,
-            id: format!("axl-{}", uuid::Uuid::now_v7()),
+            id: id.into(),
         }
     }
 }
@@ -158,9 +186,35 @@ pub trait WakeAdapter: Send + Sync {
     async fn deliver(&self, delivery: &Delivery) -> PokeOutcome {
         self.poke(&delivery.text).await
     }
+    /// Delivers only while this wake remains valid. Adapters with a queue or a delayed
+    /// start override this to check validity at their final submission boundary.
+    async fn deliver_guarded(
+        &self,
+        delivery: &Delivery,
+        validity: &dyn WakeValidity,
+    ) -> Option<PokeOutcome> {
+        if !validity.is_valid().await {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            () = validity.cancelled() => None,
+            outcome = self.deliver(delivery) => Some(outcome),
+        }
+    }
+    /// Cancels an autonomy delivery that may already be queued in the harness. Most
+    /// adapters only hold wakes in the bridge and need no external cancellation.
+    async fn cancel_delivery(&self, _id: &str) -> Result<(), String> {
+        Ok(())
+    }
     /// The longest one `deliver` may take before it counts as failed.
     fn deliver_timeout(&self) -> Duration {
         POKE_TIMEOUT
+    }
+    /// The timeout for a guarded delivery. An adapter can extend the wait only for the
+    /// wake type that may be held locally, while retaining the ordinary delivery timeout.
+    fn guarded_timeout(&self, _validity: &dyn WakeValidity) -> Duration {
+        self.deliver_timeout()
     }
     /// Resolves when the channel `check` found is gone (the harness side closed), so the
     /// listener checks again at once. The default never resolves.
@@ -212,6 +266,8 @@ pub fn select_adapter(config: &Config, env: &Env, harness_pid: u32) -> Box<dyn W
 struct WakeData {
     session: crate::domain::SessionId,
     task: Option<TaskId>,
+    #[serde(default = "default_wake_trigger")]
+    trigger: WakeTrigger,
     text: String,
     /// Absent from older servers: never steer.
     #[serde(default)]
@@ -220,6 +276,10 @@ struct WakeData {
     /// never taken for a re-send.
     #[serde(default)]
     id: Option<String>,
+}
+
+fn default_wake_trigger() -> WakeTrigger {
+    WakeTrigger::HumanPost
 }
 
 /// Listens for wakes until the process ends; a failing (even panicking) round never ends
@@ -322,7 +382,8 @@ async fn wake_round(
             };
             for (event, data) in parser.push(&chunk) {
                 match event.as_str() {
-                    "WakeRequested" if usable => lanes.send(data),
+                    "WakeRequested" | "AutonomyWakeRequested" if usable => lanes.send(data),
+                    "WakeCancelled" => lanes.cancel(data),
                     "ResetRequested" => {
                         if let Some(r) = &resets {
                             r.send(data);
@@ -349,7 +410,135 @@ async fn wake_round(
 /// request sent again (after a reconnect, say) while the first is still queued or held is
 /// delivered once: the first one's report settles it. A new request is a new wake, even
 /// with the same text.
-type Pending = Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
+#[derive(Clone)]
+struct Pending {
+    state: Arc<std::sync::Mutex<PendingState>>,
+    changes: tokio::sync::watch::Sender<u64>,
+}
+
+#[derive(Default)]
+struct PendingState {
+    ids: std::collections::HashSet<String>,
+    active: std::collections::HashSet<String>,
+    cancelled: CancelledIds,
+    settled_cleanup: CancelledIds,
+}
+
+#[derive(Default)]
+struct CancelledIds {
+    ids: std::collections::HashSet<String>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl CancelledIds {
+    fn insert(&mut self, id: String) {
+        if self.ids.insert(id.clone()) {
+            self.order.push_back(id);
+        }
+        while self.order.len() > CANCELLED_WAKE_CAPACITY {
+            if let Some(oldest) = self.order.pop_front() {
+                self.ids.remove(&oldest);
+            }
+        }
+    }
+
+    fn remove(&mut self, id: &str) -> bool {
+        if self.ids.remove(id) {
+            self.order.retain(|entry| entry != id);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Default for Pending {
+    fn default() -> Self {
+        let (changes, _) = tokio::sync::watch::channel(0);
+        Self {
+            state: Default::default(),
+            changes,
+        }
+    }
+}
+
+impl Pending {
+    fn insert(&self, id: String) -> bool {
+        let mut state = self.state.lock().expect("pending lock");
+        if state.ids.contains(&id) {
+            // A duplicate request must not consume a cancel intended for the in-flight
+            // original. That cancellation remains sticky until the original exits.
+            return false;
+        }
+        if state.cancelled.remove(&id) {
+            return false;
+        }
+        state.ids.insert(id)
+    }
+
+    /// Returns true only when a finished delivery may have left an external prompt queued.
+    fn cancel(&self, id: &str) -> bool {
+        let mut state = self.state.lock().expect("pending lock");
+        state.cancelled.insert(id.to_string());
+        self.changes
+            .send_modify(|version| *version = version.wrapping_add(1));
+        let cancel_now = !state.active.contains(id) && state.settled_cleanup.ids.contains(id);
+        if cancel_now {
+            state.cancelled.remove(id);
+            state.settled_cleanup.remove(id);
+        }
+        cancel_now
+    }
+
+    fn begin(&self, id: &str) {
+        self.state
+            .lock()
+            .expect("pending lock")
+            .active
+            .insert(id.to_string());
+    }
+
+    /// Marks a delivery as settled. Returns true if cancellation raced its completion,
+    /// so the adapter needs a final cleanup after submission has finished.
+    /// Settles the wake and returns whether a cancellation requires adapter cleanup.
+    fn finish(&self, id: &str, cleanup_possible: bool) -> bool {
+        let mut state = self.state.lock().expect("pending lock");
+        state.active.remove(id);
+        state.ids.remove(id);
+        if cleanup_possible {
+            state.settled_cleanup.insert(id.to_string());
+        } else {
+            state.settled_cleanup.remove(id);
+        }
+        let cancelled = state.cancelled.ids.contains(id);
+        state.cancelled.remove(id);
+        if cancelled && cleanup_possible {
+            state.settled_cleanup.remove(id);
+        }
+        cancelled && cleanup_possible
+    }
+
+    fn is_cancelled(&self, id: &str) -> bool {
+        self.state
+            .lock()
+            .expect("pending lock")
+            .cancelled
+            .ids
+            .contains(id)
+    }
+
+    async fn wait_cancelled(&self, id: &str) {
+        let mut changes = self.changes.subscribe();
+        loop {
+            if self.is_cancelled(id) {
+                return;
+            }
+            if changes.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
 
 /// A session's wakes are handled off the stream's task, in two lanes, each one at a time
 /// and in order: a controller adapter may hold a wake that may not steer until the turn
@@ -361,6 +550,9 @@ struct Lanes {
     idle: tokio::sync::mpsc::UnboundedSender<String>,
     pending: Pending,
     http: reqwest::Client,
+    session: SessionId,
+    bridge: Bridge,
+    adapter: Arc<dyn WakeAdapter>,
 }
 
 impl Lanes {
@@ -376,6 +568,9 @@ impl Lanes {
             idle: lane(bridge, adapter, session, http, &pending),
             pending,
             http: http.clone(),
+            session,
+            bridge: bridge.clone(),
+            adapter: adapter.clone(),
         }
     }
 
@@ -388,7 +583,7 @@ impl Lanes {
     fn send(&self, data: String) {
         let wake = serde_json::from_str::<WakeData>(&data).ok();
         if let Some(id) = wake.as_ref().and_then(|w| w.id.clone())
-            && !self.pending.lock().expect("pending lock").insert(id)
+            && !self.pending.insert(id)
         {
             return;
         }
@@ -398,6 +593,24 @@ impl Lanes {
             &self.idle
         };
         let _ = lane.send(data);
+    }
+
+    /// Cancels a queued or in-flight wake, if the id belongs to this session's lanes.
+    fn cancel(&self, data: String) {
+        let Ok(cancel) = serde_json::from_str::<WakeCancelData>(&data) else {
+            return;
+        };
+        if cancel.session == self.session {
+            let cancel_now = self.pending.cancel(&cancel.id);
+            if cancel_now {
+                let (bridge, adapter, id) = (self.bridge.clone(), self.adapter.clone(), cancel.id);
+                tokio::spawn(async move {
+                    if let Err(reason) = adapter.cancel_delivery(&id).await {
+                        bridge.problem(&format!("wake cancellation: {reason}"));
+                    }
+                });
+            }
+        }
     }
 }
 
@@ -419,15 +632,35 @@ fn lane(
     );
     tokio::spawn(async move {
         while let Some(data) = work.recv().await {
-            let one = AssertUnwindSafe(handle(&bridge, adapter.as_ref(), session, &http, &data))
-                .catch_unwind()
-                .await;
-            if one.is_err() {
-                bridge.problem("a wake failed unexpectedly; continuing");
+            let id = serde_json::from_str::<WakeData>(&data)
+                .ok()
+                .and_then(|wake| wake.id);
+            if let Some(id) = id.as_deref() {
+                pending.begin(id);
             }
+            let one = AssertUnwindSafe(handle(
+                &bridge,
+                adapter.as_ref(),
+                session,
+                &http,
+                &data,
+                &pending,
+            ))
+            .catch_unwind()
+            .await;
+            let cleanup_possible = match one {
+                Ok(cleanup_possible) => cleanup_possible,
+                Err(_) => {
+                    bridge.problem("a wake failed unexpectedly; continuing");
+                    false
+                }
+            };
             // Reported (or given up on): the same wake sent again is a new one.
-            if let Ok(WakeData { id: Some(id), .. }) = serde_json::from_str::<WakeData>(&data) {
-                pending.lock().expect("pending lock").remove(&id);
+            if let Some(id) = id
+                && pending.finish(&id, cleanup_possible)
+                && let Err(reason) = adapter.cancel_delivery(&id).await
+            {
+                bridge.problem(&format!("wake cancellation: {reason}"));
             }
         }
     });
@@ -441,25 +674,58 @@ async fn handle(
     session: SessionId,
     http: &reqwest::Client,
     data: &str,
-) {
+    pending: &Pending,
+) -> bool {
     let Ok(wake) = serde_json::from_str::<WakeData>(data) else {
         bridge.problem("a wake event could not be read; ignoring it");
-        return;
+        return false;
     };
     // The server only sends a session its own wakes; this guards a confused one.
     if wake.session != session {
-        return;
+        return false;
     }
-    let delivery = Delivery::new(wake.text, wake.task, wake.steer_ok);
-    let limit = adapter.deliver_timeout();
-    let outcome = tokio::time::timeout(limit, adapter.deliver(&delivery))
-        .await
-        .unwrap_or_else(|_| {
-            PokeOutcome::Failed(format!(
+    if let Some(id) = wake.id.as_deref()
+        && pending.is_cancelled(id)
+    {
+        return false;
+    }
+    let autonomy = matches!(
+        wake.trigger,
+        WakeTrigger::AutonomyResume | WakeTrigger::AutonomyPickup | WakeTrigger::AutonomyChain
+    );
+    if autonomy && wake.id.is_none() {
+        bridge.problem("an autonomy wake had no id; ignoring it");
+        return false;
+    }
+    let delivery = match wake.id.clone() {
+        Some(id) => Delivery::with_id(id, wake.text, wake.task, wake.steer_ok),
+        None => Delivery::new(wake.text, wake.task, wake.steer_ok),
+    };
+    let validity = DeliveryValidity {
+        bridge,
+        http,
+        session: wake.session,
+        id: wake.id.as_deref(),
+        autonomy,
+        pending,
+    };
+    let limit = adapter.guarded_timeout(&validity);
+    let perform = async {
+        let result =
+            tokio::time::timeout(limit, adapter.deliver_guarded(&delivery, &validity)).await;
+        match result {
+            Ok(outcome) => outcome,
+            Err(_) => Some(PokeOutcome::Failed(format!(
                 "the wake did not finish within {} s",
                 limit.as_secs()
-            ))
-        });
+            ))),
+        }
+    };
+    let outcome = perform.await;
+    let Some(outcome) = outcome else {
+        return false;
+    };
+    let cleanup_possible = matches!(outcome, PokeOutcome::Sent | PokeOutcome::Failed(_));
     let (name, detail) = match outcome {
         PokeOutcome::Sent => ("sent", None),
         PokeOutcome::Held(d) => ("held", Some(d)),
@@ -478,6 +744,64 @@ async fn handle(
         Err(Rejected::NotFound) => bridge.problem("wake result: the server has no such route"),
         Err(Rejected::Other(reason)) => bridge.problem(&reason),
     }
+    cleanup_possible
+}
+
+struct DeliveryValidity<'a> {
+    bridge: &'a Bridge,
+    http: &'a reqwest::Client,
+    session: SessionId,
+    id: Option<&'a str>,
+    autonomy: bool,
+    pending: &'a Pending,
+}
+
+#[async_trait]
+impl WakeValidity for DeliveryValidity<'_> {
+    async fn is_valid(&self) -> bool {
+        if let Some(id) = self.id
+            && self.pending.is_cancelled(id)
+        {
+            return false;
+        }
+        if !self.autonomy {
+            return true;
+        }
+        let Some(id) = self.id else {
+            return false;
+        };
+        match self.bridge.validate_wake(self.http, self.session, id).await {
+            Ok(valid) => valid,
+            Err(Rejected::NotFound) => {
+                self.bridge
+                    .problem("wake validation: the server has no such route");
+                false
+            }
+            Err(Rejected::Other(reason)) => {
+                self.bridge.problem(&reason);
+                false
+            }
+        }
+    }
+
+    async fn cancelled(&self) {
+        if let Some(id) = self.id {
+            self.pending.wait_cancelled(id).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    fn autonomy(&self) -> bool {
+        self.autonomy
+    }
+}
+
+/// A cancellation for one session's wake delivery lane.
+#[derive(Debug, Deserialize)]
+struct WakeCancelData {
+    session: SessionId,
+    id: String,
 }
 
 /// What a `ResetRequested` event carries (session handoff).
@@ -585,6 +909,42 @@ async fn reset(bridge: &Bridge, http: &reqwest::Client, r: &ResetData) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_survives_duplicate_request_until_original_exits() {
+        let pending = Pending::default();
+        assert!(pending.insert("wake-1".into()));
+        pending.cancel("wake-1");
+        assert!(!pending.insert("wake-1".into()));
+        assert!(pending.is_cancelled("wake-1"));
+        pending.begin("wake-1");
+        assert!(!pending.finish("wake-1", false));
+        assert!(!pending.is_cancelled("wake-1"));
+    }
+
+    #[test]
+    fn queued_cancellation_does_not_request_external_cleanup() {
+        let pending = Pending::default();
+        assert!(pending.insert("wake-1".into()));
+        assert!(!pending.cancel("wake-1"));
+        pending.begin("wake-1");
+        assert!(!pending.finish("wake-1", false));
+    }
+
+    #[test]
+    fn late_cancellation_requests_cleanup_only_for_possible_submissions() {
+        let pending = Pending::default();
+        assert!(pending.insert("wake-1".into()));
+        pending.begin("wake-1");
+        assert!(!pending.finish("wake-1", false));
+        assert!(!pending.cancel("wake-1"));
+
+        assert!(pending.insert("wake-2".into()));
+        pending.begin("wake-2");
+        assert!(!pending.finish("wake-2", true));
+        assert!(pending.cancel("wake-2"));
+        assert!(!pending.cancel("wake-2"));
+    }
 
     #[test]
     fn version_finds_the_first_triple() {

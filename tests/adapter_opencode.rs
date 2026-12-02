@@ -5,16 +5,92 @@
 mod common;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axle::bridge::adapters::opencode::{
     Chats, MAX_FAILED_POLLS, OpencodeSession, gate_for, gate_status,
 };
 use axle::bridge::opencode_api::{ApiError, OpencodeRequest, opencode_api_runner};
-use axle::bridge::wake::{Delivery, Gate, PokeOutcome, Version, WakeAdapter};
+use axle::bridge::wake::{Delivery, Gate, PokeOutcome, Version, WakeAdapter, WakeValidity};
 use axle::domain::{SessionId, TurnState, WakeChannel};
 use reqwest::Method;
 use serde_json::{Value, json};
+
+struct TestValidity(Arc<AtomicUsize>);
+
+#[async_trait::async_trait]
+impl WakeValidity for TestValidity {
+    async fn is_valid(&self) -> bool {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    async fn cancelled(&self) {
+        std::future::pending().await
+    }
+
+    fn autonomy(&self) -> bool {
+        true
+    }
+}
+
+struct CancellableValidity {
+    valid: AtomicBool,
+    cancelled: tokio::sync::Notify,
+}
+
+impl CancellableValidity {
+    fn new() -> Self {
+        Self {
+            valid: AtomicBool::new(true),
+            cancelled: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn revoke(&self) {
+        self.valid.store(false, Ordering::SeqCst);
+        self.cancelled.notify_waiters();
+    }
+}
+
+#[async_trait::async_trait]
+impl WakeValidity for CancellableValidity {
+    async fn is_valid(&self) -> bool {
+        self.valid.load(Ordering::SeqCst)
+    }
+
+    async fn cancelled(&self) {
+        loop {
+            let cancelled = self.cancelled.notified();
+            if !self.valid.load(Ordering::SeqCst) {
+                return;
+            }
+            cancelled.await;
+        }
+    }
+
+    fn autonomy(&self) -> bool {
+        true
+    }
+}
+
+struct ImmediateCancellationValidity;
+
+#[async_trait::async_trait]
+impl WakeValidity for ImmediateCancellationValidity {
+    async fn is_valid(&self) -> bool {
+        true
+    }
+
+    async fn cancelled(&self) {
+        // Model a cancel event already queued when the submission select starts.
+    }
+
+    fn autonomy(&self) -> bool {
+        true
+    }
+}
 
 const CHAT: &str = "ses_axl0123456789abcdef";
 
@@ -28,6 +104,9 @@ struct Stub {
     calls: Arc<Mutex<Vec<Call>>>,
     /// Every call fails, as when the OpenCode service is gone.
     down: Arc<Mutex<bool>>,
+    hold_prompt: Arc<AtomicBool>,
+    prompt_started: Arc<tokio::sync::Notify>,
+    release_prompt: Arc<tokio::sync::Notify>,
 }
 
 impl Stub {
@@ -60,8 +139,13 @@ impl Stub {
                         Ok(json!({ "data": data }).to_string())
                     }
                     (Method::POST, p) if p.ends_with("/prompt") => {
+                        if stub.hold_prompt.load(Ordering::SeqCst) {
+                            stub.prompt_started.notify_one();
+                            stub.release_prompt.notified().await;
+                        }
                         Ok(json!({ "data": { "id": "msg_1" } }).to_string())
                     }
+                    (Method::DELETE, p) if p.contains("/inbox/") => Ok(String::new()),
                     _ => Err(ApiError::Exit {
                         code: Some(1),
                         stderr: "404".into(),
@@ -242,6 +326,148 @@ async fn opencode_unmapped_chat_refused() {
         PokeOutcome::Refused(_)
     ));
     assert!(stub.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn autonomy_wake_stays_local_while_opencode_chat_is_busy() {
+    let stub = Stub::default();
+    let (adapter, _, _) = mapped(&stub, supported());
+    stub.busy.lock().unwrap().push(CHAT.into());
+
+    let validity = Arc::new(TestValidity(Arc::new(AtomicUsize::new(0))));
+    let validation_count = validity.0.clone();
+    let attempt = tokio::spawn(async move {
+        adapter
+            .deliver_guarded(&Delivery::new("autonomous", None, false), validity.as_ref())
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        stub.prompts().is_empty(),
+        "busy chat receives no queued prompt"
+    );
+
+    stub.busy.lock().unwrap().clear();
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(7), attempt)
+            .await
+            .expect("wake posts after the chat becomes idle")
+            .unwrap(),
+        Some(PokeOutcome::Sent)
+    );
+    let prompts = stub.prompts();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].1["delivery"], "queue");
+    assert!(validation_count.load(Ordering::SeqCst) >= 2);
+}
+
+#[tokio::test]
+async fn autonomy_wake_cancels_opencode_prompt_queued_during_submission() {
+    let stub = Stub::default();
+    stub.hold_prompt.store(true, Ordering::SeqCst);
+    let (adapter, _, _) = mapped(&stub, supported());
+    let validity = Arc::new(CancellableValidity::new());
+    let delivery = Delivery::new("autonomous", None, false);
+    let inbox_id = format!("msg_axl_{}", delivery.id.replace('-', "_"));
+    let attempt = tokio::spawn({
+        let validity = validity.clone();
+        async move { adapter.deliver_guarded(&delivery, validity.as_ref()).await }
+    });
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        stub.prompt_started.notified(),
+    )
+    .await
+    .expect("the idle probe reaches the prompt submission");
+    // The session can become busy between GET /active and POST /prompt.
+    stub.busy.lock().unwrap().push(CHAT.into());
+    validity.revoke();
+    stub.release_prompt.notify_one();
+
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), attempt)
+            .await
+            .expect("the canceled submission settles")
+            .unwrap(),
+        None
+    );
+    let calls = stub.calls.lock().unwrap();
+    assert!(
+        calls.iter().any(|(method, path, body)| {
+            method == "POST"
+                && path == &format!("/api/session/{CHAT}/prompt")
+                && body.as_ref().is_some_and(|body| body["id"] == inbox_id)
+        }),
+        "the prompt uses the stable cancellable inbox id: {calls:?}"
+    );
+    assert!(
+        calls.iter().any(|(method, path, _)| {
+            method == "DELETE" && path == &format!("/api/session/{CHAT}/inbox/{inbox_id}")
+        }),
+        "revoking autonomy cancels the prompt queued by OpenCode: {calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn autonomy_wake_cancelled_before_submission_never_posts_prompt() {
+    let stub = Stub::default();
+    let (adapter, _, _) = mapped(&stub, supported());
+    let validity = ImmediateCancellationValidity;
+    let delivery = Delivery::new("autonomous", None, false);
+
+    assert_eq!(adapter.deliver_guarded(&delivery, &validity).await, None);
+    assert!(
+        stub.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(method, _, _)| method != "POST"),
+        "a cancellation already ready before submission must not enqueue a prompt"
+    );
+}
+
+#[tokio::test]
+async fn late_opencode_cancellation_deletes_the_submitted_prompt_id() {
+    let stub = Stub::default();
+    let (adapter, _, _) = mapped(&stub, supported());
+    let validity = TestValidity(Arc::new(AtomicUsize::new(0)));
+    let wake_id = "wake-123";
+    let delivery = Delivery::with_id(wake_id, "autonomous", None, false);
+
+    assert_eq!(
+        adapter.deliver_guarded(&delivery, &validity).await,
+        Some(PokeOutcome::Sent)
+    );
+    adapter.cancel_delivery(wake_id).await.unwrap();
+
+    let expected = "/api/session/ses_axl0123456789abcdef/inbox/msg_axl_wake_123";
+    let calls = stub.calls.lock().unwrap();
+    assert!(calls.iter().any(|(method, path, body)| {
+        method == "POST"
+            && path.ends_with("/prompt")
+            && body
+                .as_ref()
+                .is_some_and(|body| body["id"] == "msg_axl_wake_123")
+    }));
+    assert!(
+        calls
+            .iter()
+            .any(|(method, path, _)| method == "DELETE" && path == expected)
+    );
+}
+
+#[tokio::test]
+async fn opencode_cancel_delivery_deletes_the_correlated_inbox_item() {
+    let stub = Stub::default();
+    let (adapter, _, _) = mapped(&stub, supported());
+    let wake_id = "axl-wake-123";
+
+    adapter.cancel_delivery(wake_id).await.unwrap();
+
+    assert!(stub.calls.lock().unwrap().iter().any(|(method, path, _)| {
+        method == "DELETE" && path == &format!("/api/session/{CHAT}/inbox/msg_axl_axl_wake_123")
+    }));
 }
 
 #[tokio::test]

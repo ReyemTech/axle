@@ -115,6 +115,10 @@ nothing and stores no OpenCode credential.
   or CI feedback on a task the session owns) is sent with `"delivery": "steer"` into the
   running turn. Everything else,
   including peer mail, is sent with `"delivery": "queue"`: OpenCode keeps it until the turn ends.
+- **Autonomy off.** An autonomy wake waits in the bridge while the chat is busy. Its OpenCode
+  inbox item uses a stable ID, so if the chat becomes busy during submission or autonomy is
+  turned off while the item is still queued, the bridge can cancel that item before OpenCode
+  delivers it.
 - **Fails closed.** The bridge reads `opencode --version` once. Below 2.0.0, with a
   version it cannot read, or with no `opencode` binary, every chat reports `wake: none`
   and stays pull only. Three failed probes in a row turn a chat's channel off until a
