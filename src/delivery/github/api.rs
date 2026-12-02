@@ -232,6 +232,8 @@ pub const MERGE_QUEUE_ENTRY_QUERY: &str = "query($owner: String!, $name: String!
 #[serde(rename_all = "camelCase")]
 pub struct GqlMergeQueueEntryResponse {
     pub data: Option<GqlMergeQueueEntryData>,
+    #[serde(default)]
+    pub errors: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

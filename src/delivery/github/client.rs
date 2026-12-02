@@ -80,6 +80,8 @@ pub enum GhError {
     Unreachable,
     #[error("GitHub sent a response Axle could not read")]
     Decode,
+    #[error("GitHub GraphQL query failed")]
+    Graphql,
     #[error("storage error: {0}")]
     Store(String),
 }
@@ -391,6 +393,9 @@ impl GithubClient {
                 serde_json::json!({ "owner": repo.owner, "name": repo.name, "number": number }),
             )
             .await?;
+        if !body.errors.is_empty() {
+            return Err(GhError::Graphql);
+        }
         let state = body
             .data
             .and_then(|d| d.repository)

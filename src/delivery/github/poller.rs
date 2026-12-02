@@ -1600,7 +1600,9 @@ impl Poller {
                 }
                 Flow::SkipRepo
             }
-            GhError::Unexpected(_) | GhError::Decode | GhError::Store(_) => Flow::Next,
+            GhError::Unexpected(_) | GhError::Decode | GhError::Graphql | GhError::Store(_) => {
+                Flow::Next
+            }
         }
     }
 
