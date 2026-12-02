@@ -766,9 +766,37 @@ async fn serve(bind: Option<SocketAddr>, trusted_header: Option<String>) -> CliR
         .spawn_subscriber(&state.bus, state.shutdown.clone());
     state.autonomy.clone().spawn_ticker(state.shutdown.clone());
     start_github_poller(&state);
+    let metrics = match state.config.metrics_bind {
+        Some(addr) => Some(tokio::net::TcpListener::bind(addr).await?),
+        None => None,
+    };
     let listener = tokio::net::TcpListener::bind(addr).await?;
     eprintln!("axl: listening on http://{}", listener.local_addr()?);
+    let metrics = match metrics {
+        Some(metrics) => {
+            eprintln!(
+                "axl: metrics: http://{}/metrics (no sign-in; keep it off the public ingress)",
+                metrics.local_addr()?
+            );
+            Some(tokio::spawn(axle::http::serve_metrics(
+                metrics,
+                state.clone(),
+            )))
+        }
+        None => {
+            eprintln!("axl: metrics: off (no AXL_METRICS_BIND)");
+            None
+        }
+    };
     axle::http::serve(listener, state, stop_signal()).await?;
+    if let Some(metrics) = metrics {
+        // `serve` fired the shutdown, so the metrics listener is stopping too.
+        match tokio::time::timeout(axle::http::SHUTDOWN_DRAIN, metrics).await {
+            Ok(Ok(Err(e))) => eprintln!("axl: metrics listener: {e}"),
+            Ok(Err(e)) => eprintln!("axl: metrics listener: {e}"),
+            _ => {}
+        }
+    }
     eprintln!("axl: stopped");
     Ok(())
 }

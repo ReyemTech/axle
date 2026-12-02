@@ -261,6 +261,21 @@ Released and Deployed without an agent token.
 Keep Axle private. Bind it to loopback, a VPN or tailnet address, or a private network, and
 terminate TLS in front of it whenever it leaves the host. Axle itself speaks plain HTTP.
 
+## Metrics
+
+`AXL_METRICS_BIND` opens a second listener for Prometheus ([Configuration:
+Metrics](configuration.md#metrics)). It is off unless you set it.
+
+- **No authentication.** Anyone who can reach the port can read the metrics. They hold
+  counts, the server version and label values from fixed sets (wake triggers and outcomes,
+  stream names); no message or task text, no tokens, no project keys.
+- **Only `GET /metrics`.** The listener serves nothing else of the server: no UI, no `/v1`,
+  no `/mcp`, no probes. `/metrics` is not served on the main port.
+- **Keep it off the ingress.** Point your ingress or reverse proxy at the main port only.
+  Bind the metrics port to loopback, a private network, or a cluster-internal Service port
+  that only your Prometheus scrapes; in Kubernetes a NetworkPolicy can limit it to the
+  monitoring namespace.
+
 ## Out of scope
 
 - **Multiple humans or roles.** There is one owner. Every signed-in UI user is "the human".

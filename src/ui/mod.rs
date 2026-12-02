@@ -703,38 +703,41 @@ async fn live(
     let shutdown = state.shutdown.clone();
     let mut recheck = tokio::time::interval(LIVE_SESSION_RECHECK);
     recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let init = (rx, recheck, state, session.id);
-    let stream = futures_util::stream::unfold(init, move |(mut rx, mut recheck, state, id)| {
-        let shutdown = shutdown.clone();
-        async move {
-            loop {
-                let received = tokio::select! {
-                    received = rx.recv() => received,
-                    _ = recheck.tick() => {
-                        // Ends the stream once the session is gone.
-                        state.ui.get(&id, state.clock.now())?;
-                        continue;
-                    }
-                    () = shutdown.wait() => return None,
-                };
-                // Logged out or expired since the stream opened: send nothing more.
-                state.ui.get(&id, state.clock.now())?;
-                let frames = match received {
-                    Ok(event) => views::live_frames(&state, &event).await,
-                    Err(RecvError::Lagged(_)) => views::refresh_frames(),
-                    Err(RecvError::Closed) => return None,
-                };
-                return Some((frames, (rx, recheck, state, id)));
+    // Counted while the stream lives: dropped when it ends or the page goes away.
+    let counted = state.metrics.sse_subscriber(crate::metrics::SseStream::Ui);
+    let init = (rx, recheck, state, session.id, counted);
+    let stream =
+        futures_util::stream::unfold(init, move |(mut rx, mut recheck, state, id, counted)| {
+            let shutdown = shutdown.clone();
+            async move {
+                loop {
+                    let received = tokio::select! {
+                        received = rx.recv() => received,
+                        _ = recheck.tick() => {
+                            // Ends the stream once the session is gone.
+                            state.ui.get(&id, state.clock.now())?;
+                            continue;
+                        }
+                        () = shutdown.wait() => return None,
+                    };
+                    // Logged out or expired since the stream opened: send nothing more.
+                    state.ui.get(&id, state.clock.now())?;
+                    let frames = match received {
+                        Ok(event) => views::live_frames(&state, &event).await,
+                        Err(RecvError::Lagged(_)) => views::refresh_frames(),
+                        Err(RecvError::Closed) => return None,
+                    };
+                    return Some((frames, (rx, recheck, state, id, counted)));
+                }
             }
-        }
-    })
-    .flat_map(|frames| {
-        futures_util::stream::iter(
-            frames
-                .into_iter()
-                .map(|(name, data)| Ok(SseEvent::default().event(name).data(data))),
-        )
-    });
+        })
+        .flat_map(|frames| {
+            futures_util::stream::iter(
+                frames
+                    .into_iter()
+                    .map(|(name, data)| Ok(SseEvent::default().event(name).data(data))),
+            )
+        });
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
