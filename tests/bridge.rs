@@ -1777,10 +1777,7 @@ async fn cancelled_autonomy_wake_waiting_for_busy_codex_turn_never_starts() {
     tokio::time::timeout(Duration::from_secs(2), adapter.dropped.notified())
         .await
         .expect("cancellation drops the delivery waiting for the turn to end");
-    wait_for("the adapter cancellation", || {
-        adapter.cancelled.lock().unwrap().contains(&wake_id)
-    })
-    .await;
+    assert!(adapter.cancelled.lock().unwrap().is_empty());
 
     adapter.gate.add_permits(1);
     tokio::time::sleep(Duration::from_millis(100)).await;

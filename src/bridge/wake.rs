@@ -412,10 +412,16 @@ async fn wake_round(
 /// with the same text.
 #[derive(Clone)]
 struct Pending {
-    ids: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-    active: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-    cancelled: Arc<std::sync::Mutex<CancelledIds>>,
+    state: Arc<std::sync::Mutex<PendingState>>,
     changes: tokio::sync::watch::Sender<u64>,
+}
+
+#[derive(Default)]
+struct PendingState {
+    ids: std::collections::HashSet<String>,
+    active: std::collections::HashSet<String>,
+    cancelled: CancelledIds,
+    settled_cleanup: CancelledIds,
 }
 
 #[derive(Default)]
@@ -450,9 +456,7 @@ impl Default for Pending {
     fn default() -> Self {
         let (changes, _) = tokio::sync::watch::channel(0);
         Self {
-            ids: Default::default(),
-            active: Default::default(),
-            cancelled: Default::default(),
+            state: Default::default(),
             changes,
         }
     }
@@ -460,52 +464,61 @@ impl Default for Pending {
 
 impl Pending {
     fn insert(&self, id: String) -> bool {
-        let mut ids = self.ids.lock().expect("pending lock");
-        if ids.contains(&id) {
+        let mut state = self.state.lock().expect("pending lock");
+        if state.ids.contains(&id) {
             // A duplicate request must not consume a cancel intended for the in-flight
             // original. That cancellation remains sticky until the original exits.
             return false;
         }
-        if self.cancelled.lock().expect("cancelled lock").remove(&id) {
+        if state.cancelled.remove(&id) {
             return false;
         }
-        ids.insert(id)
+        state.ids.insert(id)
     }
 
-    /// Returns whether adapter cancellation can run now, or must wait for the active
-    /// delivery to settle so a DELETE cannot overtake its submission.
+    /// Returns true only when a finished delivery may have left an external prompt queued.
     fn cancel(&self, id: &str) -> bool {
-        self.cancelled
-            .lock()
-            .expect("cancelled lock")
-            .insert(id.to_string());
+        let mut state = self.state.lock().expect("pending lock");
+        state.cancelled.insert(id.to_string());
         self.changes
             .send_modify(|version| *version = version.wrapping_add(1));
-        !self.active.lock().expect("active lock").contains(id)
+        let cancel_now = !state.active.contains(id) && state.settled_cleanup.ids.contains(id);
+        if cancel_now {
+            state.cancelled.remove(id);
+        }
+        cancel_now
     }
 
     fn begin(&self, id: &str) {
-        self.active
+        self.state
             .lock()
-            .expect("active lock")
+            .expect("pending lock")
+            .active
             .insert(id.to_string());
     }
 
     /// Marks a delivery as settled. Returns true if cancellation raced its completion,
     /// so the adapter needs a final cleanup after submission has finished.
-    fn finish(&self, id: &str) -> bool {
-        self.active.lock().expect("active lock").remove(id);
-        self.cancelled
-            .lock()
-            .expect("cancelled lock")
-            .ids
-            .contains(id)
+    /// Settles the wake and returns whether a cancellation requires adapter cleanup.
+    fn finish(&self, id: &str, cleanup_possible: bool) -> bool {
+        let mut state = self.state.lock().expect("pending lock");
+        state.active.remove(id);
+        state.ids.remove(id);
+        if cleanup_possible {
+            state.settled_cleanup.insert(id.to_string());
+        } else {
+            state.settled_cleanup.remove(id);
+        }
+        let cancelled = state.cancelled.ids.contains(id);
+        state.cancelled.remove(id);
+        cancelled && cleanup_possible
     }
 
     fn is_cancelled(&self, id: &str) -> bool {
-        self.cancelled
+        self.state
             .lock()
-            .expect("cancelled lock")
+            .expect("pending lock")
+            .cancelled
             .ids
             .contains(id)
     }
@@ -522,11 +535,6 @@ impl Pending {
         }
     }
 
-    fn remove(&self, id: &str) {
-        self.ids.lock().expect("pending lock").remove(id);
-        self.active.lock().expect("active lock").remove(id);
-        self.cancelled.lock().expect("cancelled lock").remove(id);
-    }
 }
 
 /// A session's wakes are handled off the stream's task, in two lanes, each one at a time
@@ -637,17 +645,20 @@ fn lane(
             ))
             .catch_unwind()
             .await;
-            if one.is_err() {
-                bridge.problem("a wake failed unexpectedly; continuing");
-            }
+            let cleanup_possible = match one {
+                Ok(cleanup_possible) => cleanup_possible,
+                Err(_) => {
+                    bridge.problem("a wake failed unexpectedly; continuing");
+                    false
+                }
+            };
             // Reported (or given up on): the same wake sent again is a new one.
             if let Some(id) = id {
-                if pending.finish(&id)
+                if pending.finish(&id, cleanup_possible)
                     && let Err(reason) = adapter.cancel_delivery(&id).await
                 {
                     bridge.problem(&format!("wake cancellation: {reason}"));
                 }
-                pending.remove(&id);
             }
         }
     });
@@ -662,19 +673,19 @@ async fn handle(
     http: &reqwest::Client,
     data: &str,
     pending: &Pending,
-) {
+) -> bool {
     let Ok(wake) = serde_json::from_str::<WakeData>(data) else {
         bridge.problem("a wake event could not be read; ignoring it");
-        return;
+        return false;
     };
     // The server only sends a session its own wakes; this guards a confused one.
     if wake.session != session {
-        return;
+        return false;
     }
     if let Some(id) = wake.id.as_deref()
         && pending.is_cancelled(id)
     {
-        return;
+        return false;
     }
     let autonomy = matches!(
         wake.trigger,
@@ -682,7 +693,7 @@ async fn handle(
     );
     if autonomy && wake.id.is_none() {
         bridge.problem("an autonomy wake had no id; ignoring it");
-        return;
+        return false;
     }
     let delivery = match wake.id.clone() {
         Some(id) => Delivery::with_id(id, wake.text, wake.task, wake.steer_ok),
@@ -710,8 +721,9 @@ async fn handle(
     };
     let outcome = perform.await;
     let Some(outcome) = outcome else {
-        return;
+        return false;
     };
+    let cleanup_possible = matches!(outcome, PokeOutcome::Sent | PokeOutcome::Failed(_));
     let (name, detail) = match outcome {
         PokeOutcome::Sent => ("sent", None),
         PokeOutcome::Held(d) => ("held", Some(d)),
@@ -730,6 +742,7 @@ async fn handle(
         Err(Rejected::NotFound) => bridge.problem("wake result: the server has no such route"),
         Err(Rejected::Other(reason)) => bridge.problem(&reason),
     }
+    cleanup_possible
 }
 
 struct DeliveryValidity<'a> {
@@ -902,8 +915,32 @@ mod tests {
         pending.cancel("wake-1");
         assert!(!pending.insert("wake-1".into()));
         assert!(pending.is_cancelled("wake-1"));
-        pending.remove("wake-1");
+        pending.begin("wake-1");
+        assert!(!pending.finish("wake-1", false));
         assert!(!pending.is_cancelled("wake-1"));
+    }
+
+    #[test]
+    fn queued_cancellation_does_not_request_external_cleanup() {
+        let pending = Pending::default();
+        assert!(pending.insert("wake-1".into()));
+        assert!(!pending.cancel("wake-1"));
+        pending.begin("wake-1");
+        assert!(!pending.finish("wake-1", false));
+    }
+
+    #[test]
+    fn late_cancellation_requests_cleanup_only_for_possible_submissions() {
+        let pending = Pending::default();
+        assert!(pending.insert("wake-1".into()));
+        pending.begin("wake-1");
+        assert!(!pending.finish("wake-1", false));
+        assert!(!pending.cancel("wake-1"));
+
+        assert!(pending.insert("wake-2".into()));
+        pending.begin("wake-2");
+        assert!(!pending.finish("wake-2", true));
+        assert!(pending.cancel("wake-2"));
     }
 
     #[test]
