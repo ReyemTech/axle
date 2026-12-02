@@ -27,13 +27,148 @@ contributions, which is required because ReyemTech alone offers Axle as a hosted
 
 ```sh
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --features pg-tests -- -D warnings
 cargo test
 # Postgres-backed tests: needs a reachable Postgres
 AXL_TEST_PG_URL=postgres://postgres:x@localhost:5432/postgres cargo test --features pg-tests
 bash tests/helm.sh     # Helm chart: lint, render and assert every mode (needs helm)
 bash tests/smoke.sh    # Docker image end to end (needs docker)
+bash scripts/ci/affected-tests.test.sh   # CI path map
 ```
+
+## Merging
+
+`main` only takes changes through the **merge queue** (once the ruleset under "Maintainers"
+below is on). A pull request that is ready (CI green,
+CLA signed) is added to the queue, from GitHub or from Axle's **Merge PR** button; the queue
+tests the PR merged onto the current `main` plus any PRs queued ahead of it, and merges only
+if that combination passes. Two PRs that are each green on their own can no longer break
+`main` together.
+
+### The `ci-ok` check
+
+`ci-ok` is the one check the branch rules require. It runs after every other job in
+`ci.yml` and passes when none of them failed or was cancelled; a job that was skipped because
+it had nothing to do counts as a pass. New jobs go into its `needs`, never into the branch
+rules, so renaming or sharding a job never leaves a required check waiting.
+
+### What runs where
+
+| Event | Lint, build, tests | Helm | Docker smoke |
+|---|---|---|---|
+| Pull request | Test binaries its paths affect, plus all unit tests | If the chart changed | If code or the image changed |
+| Pull request, docs only | Nothing (`ci-ok` passes) | No | No |
+| Pull request labelled `ci:full` | Everything | Yes | Yes |
+| Merge queue | Everything | Yes | Yes |
+| Push to `main` | Everything | Yes | Yes |
+
+`scripts/ci/affected-tests.sh` holds the path map, in one place:
+
+| Changed path | Test binaries |
+|---|---|
+| `src/store/**`, `migrations/**` | `store_*`, `migrations`, `pg_round_trips` |
+| `src/service/wake/**` | `wake_*`, `autonomy_*`, `hook*` |
+| `src/ui/**`, `templates/**`, `static/**` | `ui*` |
+| `src/bridge/**`, `src/hook/**` | `bridge`, `hook*`, `adapter*`, `driver_*` |
+| `src/install/**` | `install_*` |
+| `tests/<name>.rs`, `tests/ui/**` | that test's own binary |
+| `docs/**`, `*.md` outside `src/`, `LICENSE` | none |
+| anything else (`Cargo.*`, `build.rs`, `.github/**`, `.config/**`, `tests/common/**`, the rest of `src/`) | everything |
+
+A subset always adds the unit tests (`kind(lib) | kind(bin)`). The map can miss a dependency
+(a `src/store` change that breaks a UI test); the merge queue's full run catches that before
+it reaches `main`, at the cost of the PR bouncing out of the queue. Widen the map when that
+happens. `bash scripts/ci/affected-tests.test.sh` tests the map and runs in CI.
+
+Tests compile once into a nextest archive (`build-tests`) and run in four shards
+(`test (1/4)` … `test (4/4)`), each with its own Postgres, using the `ci` profile in
+`.config/nextest.toml`: no retries, so a flaky test fails visibly instead of bouncing queue
+entries at random.
+
+**Full run on a pull request:** add the `ci:full` label, then re-run the workflow (or push).
+The label is read when the run starts.
+
+### Stacked pull requests
+
+Only PRs that target `main` can enter the queue. When the bottom PR of a stack merges, its
+branch is deleted and GitHub retargets the next PR to `main`; that PR keeps its earlier
+checks, and the queue re-tests the real merge result before anything lands. `gh stack
+rebase` works as before.
+
+### Release PRs
+
+release-plz's PRs (`release-plz-*` branches) skip every job on the pull request, so `ci-ok`
+passes at once. In the queue they get the full run, since a group can hold other PRs too.
+
+### Maintainers: the `main` ruleset
+
+The queue and the required check are a repository ruleset, applied once by a repository
+admin. Repository admins may bypass it for pull requests only (an emergency merge of a PR
+past the queue); nobody can push to `main` directly or delete or force-push it. Do not add
+the CLA check to the required checks: the CLA workflow does not run in the merge queue, so
+every queued PR would wait for it forever.
+
+```sh
+gh api -X POST repos/ReyemTech/axle/rulesets --input ruleset.json
+```
+
+`ruleset.json` (`15368` is the GitHub Actions app, so only a check from Actions counts; actor
+`5` is the repository admin role):
+
+```json
+{
+  "name": "main",
+  "target": "branch",
+  "enforcement": "active",
+  "conditions": {
+    "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] }
+  },
+  "bypass_actors": [
+    { "actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "pull_request" }
+  ],
+  "rules": [
+    { "type": "deletion" },
+    { "type": "non_fast_forward" },
+    {
+      "type": "pull_request",
+      "parameters": {
+        "required_approving_review_count": 0,
+        "dismiss_stale_reviews_on_push": false,
+        "require_code_owner_review": false,
+        "require_last_push_approval": false,
+        "required_review_thread_resolution": false,
+        "allowed_merge_methods": ["merge"]
+      }
+    },
+    {
+      "type": "required_status_checks",
+      "parameters": {
+        "strict_required_status_checks_policy": false,
+        "do_not_enforce_on_create": false,
+        "required_status_checks": [{ "context": "ci-ok", "integration_id": 15368 }]
+      }
+    },
+    {
+      "type": "merge_queue",
+      "parameters": {
+        "merge_method": "MERGE",
+        "grouping_strategy": "ALLGREEN",
+        "max_entries_to_build": 5,
+        "min_entries_to_merge": 1,
+        "max_entries_to_merge": 5,
+        "min_entries_to_merge_wait_minutes": 1,
+        "check_response_timeout_minutes": 30
+      }
+    }
+  ]
+}
+```
+
+`strict_required_status_checks_policy` stays `false`: the queue already tests each PR against
+the latest `main`, so requiring branches to be up to date would only force a rebase and a
+full re-run of every open PR after each merge. Before turning the ruleset on, Axle's
+**Merge PR** button must know how to add a PR to the queue (it otherwise gets a refusal from
+GitHub), and known flaky tests must be fixed.
 
 ## Where things are
 
