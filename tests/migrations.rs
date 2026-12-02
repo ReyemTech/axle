@@ -792,3 +792,110 @@ async fn done_stage_backfill_raises_done_tasks_postgres() {
     schema.drop().await;
     common::resume(outcome);
 }
+
+/// The `pr_stacks` migration's version.
+const PR_STACKS: i64 = 202612020551;
+
+/// `pr_stacks` rebuilds `task_prs` on SQLite: a one-PR row keeps every column and cursor,
+/// gains `linked_at` (from `checked_at`, else the task's `updated_at`), and the task can then
+/// hold a second PR.
+#[tokio::test]
+async fn pr_stacks_keeps_rows_and_allows_a_second_pr() {
+    let dir = migrations_below("sqlite", PR_STACKS);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .expect("sqlite");
+    Migrator::new(dir.0.as_path())
+        .await
+        .expect("source")
+        .run(&pool)
+        .await
+        .expect("earlier migrations");
+
+    let project = uuid::Uuid::now_v7().to_string();
+    sqlx::query(
+        "INSERT INTO projects (id, key, display_name, created_at)
+         VALUES (?, 'p', 'p', '2026-11-01T00:00:00.000000Z')",
+    )
+    .bind(&project)
+    .execute(&pool)
+    .await
+    .expect("project");
+    let (checked, unchecked) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+    for (task, n, checked_at) in [
+        (checked, 1, Some("2026-11-21T00:00:00.000000Z")),
+        (unchecked, 2, None),
+    ] {
+        sqlx::query(
+            "INSERT INTO tasks (id, project_id, title, status, created_at, updated_at)
+             VALUES (?, ?, 't', 'claimed', '2026-11-20T00:00:00.000000Z',
+                     '2026-11-20T00:00:00.000000Z')",
+        )
+        .bind(task.to_string())
+        .bind(&project)
+        .execute(&pool)
+        .await
+        .expect("task");
+        sqlx::query(
+            "INSERT INTO task_prs (task_id, project_id, repo, number, url, linked_by, checked_at,
+                                   review_cursor, review_comment_cursor, review_rounds)
+             VALUES (?, ?, 'o/r', ?, ?, 'agent', ?, 7, 8, 2)",
+        )
+        .bind(task.to_string())
+        .bind(&project)
+        .bind(n)
+        .bind(format!("https://github.com/o/r/pull/{n}"))
+        .bind(checked_at)
+        .execute(&pool)
+        .await
+        .expect("pr");
+    }
+
+    add_migration(&dir, "sqlite", PR_STACKS);
+    Migrator::new(dir.0.as_path())
+        .await
+        .expect("source")
+        .run(&pool)
+        .await
+        .expect("pr_stacks migration");
+
+    for (task, linked_at) in [
+        (checked, "2026-11-21T00:00:00.000000Z"),
+        (unchecked, "2026-11-20T00:00:00.000000Z"),
+    ] {
+        let (at, cursor, comments, rounds): (String, i64, i64, i64) = sqlx::query_as(
+            "SELECT linked_at, review_cursor, review_comment_cursor, review_rounds
+             FROM task_prs WHERE task_id = ?",
+        )
+        .bind(task.to_string())
+        .fetch_one(&pool)
+        .await
+        .expect("row");
+        assert_eq!(
+            (at.as_str(), cursor, comments, rounds),
+            (linked_at, 7, 8, 2)
+        );
+    }
+    sqlx::query(
+        "INSERT INTO task_prs (task_id, project_id, repo, number, url, linked_by, linked_at)
+         VALUES (?, ?, 'o/r', 3, 'https://github.com/o/r/pull/3', 'adopted',
+                 '2026-11-22T00:00:00.000000Z')",
+    )
+    .bind(checked.to_string())
+    .bind(&project)
+    .execute(&pool)
+    .await
+    .expect("a second PR on the same task");
+    let dup = sqlx::query(
+        "INSERT INTO task_prs (task_id, project_id, repo, number, url, linked_by, linked_at)
+         VALUES (?, ?, 'o/r', 3, 'https://github.com/o/r/pull/3', 'agent',
+                 '2026-11-22T00:00:00.000000Z')",
+    )
+    .bind(unchecked.to_string())
+    .bind(&project)
+    .execute(&pool)
+    .await;
+    assert!(dup.is_err(), "a PR still belongs to one task");
+}
