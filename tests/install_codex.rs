@@ -530,6 +530,35 @@ fn multi_agent_v2_turned_on_and_off_again() {
     assert!(after.contains("[features]\nweb_search = true  # trailing comment"));
 }
 
+/// An install from before this setting ends with the managed hooks block and has no
+/// `[features]`: the table install adds must land outside that block, or the block's rewrite
+/// drops it again.
+#[test]
+fn multi_agent_v2_survives_an_upgrade_over_the_hooks_block() {
+    let home = home_for("empty");
+    let mut m = Manifest::default();
+    install(home.path(), &mut m).unwrap();
+    // Recreate the older install: no `[features]` table, no record of it.
+    let file = home.path().join(".codex/config.toml");
+    let old = config(home.path()).replace("[features]\nmulti_agent_v2 = true\n", "");
+    assert!(!old.contains("multi_agent_v2"), "{old}");
+    std::fs::write(&file, &old).unwrap();
+    m.entries.retain(|e| e.key != "features.multi_agent_v2");
+
+    install(home.path(), &mut m).unwrap();
+    let after = config(home.path());
+    let v = parsed(&after);
+    assert_eq!(
+        v["features"]["multi_agent_v2"].as_bool(),
+        Some(true),
+        "{after}"
+    );
+    assert_eq!(ma_entries(&m), 1);
+    // A third run changes nothing.
+    install(home.path(), &mut m).unwrap();
+    assert_eq!(config(home.path()), after);
+}
+
 #[test]
 fn multi_agent_v2_set_by_the_user_is_left_alone() {
     for (value, status) in [("true", "on (yours)"), ("false", "off (yours)")] {

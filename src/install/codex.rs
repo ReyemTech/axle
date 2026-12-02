@@ -204,8 +204,10 @@ fn plan_config(cx: &mut Ctx) -> Result<(), EditError> {
     let file = cx.paths.config.clone();
     let before = read(&file)?;
     let text = before.clone().unwrap_or_default();
-    remove_block(&text).map_err(|e| cx.manual(&file, e.describe(&file)))?;
-    let mut doc: DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| {
+    // Edit the file without the managed block: a table added here (`[features]`) would
+    // otherwise be appended inside the block and dropped when the block is rewritten.
+    let outside = remove_block(&text).map_err(|e| cx.manual(&file, e.describe(&file)))?;
+    let mut doc: DocumentMut = outside.parse().map_err(|e: toml_edit::TomlError| {
         cx.manual(
             &file,
             format!("it is not valid TOML ({e}); axl will not rewrite it"),
