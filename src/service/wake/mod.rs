@@ -775,6 +775,17 @@ impl WakeService {
                     self.store.drop_pending_wake(session, Some(task_id)).await?;
                     continue;
                 };
+                // The subscription gate again: the account may have reached its limit since
+                // the announcement was deferred. Held, the wake is dropped, as fan-out would
+                // have left the session out.
+                if row.trigger == WakeTrigger::NewTask
+                    && let Some(s) = self.store.get_session(session).await?
+                    && let Some(agent) = self.store.get_agent(s.agent_id).await?
+                    && !self.takes_new_work(&task, &agent, &s, now).await?
+                {
+                    self.store.drop_pending_wake(session, Some(task_id)).await?;
+                    continue;
+                }
                 if self
                     .quiet_hours_hold(Some(task.project_id), row.trigger)
                     .await?

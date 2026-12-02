@@ -876,3 +876,21 @@ store_matrix!(new_task_skips_sessions_held_by_their_limit, |store: Arc<
     assert_eq!(env.woken(&fine, WakeTrigger::NewTask).await, 1);
     assert_eq!(env.woken(&unread, WakeTrigger::NewTask).await, 1);
 });
+
+store_matrix!(deferred_new_task_rechecks_the_limit, |store: Arc<
+    dyn Store,
+>| async move {
+    // Busy and under the limit when the task is announced: the wake waits. The account
+    // reaches the limit before the turn ends: the waiting wake is dropped, not sent.
+    let env = Env::new(store);
+    let s = env.session_of(PA, "h").await;
+    limit_reading(&env, &s, 20.0, 50.0).await;
+    env.busy(&s).await;
+    env.human_task(PA, "fix the flaky test").await;
+    assert_eq!(env.pending(&s).await.len(), 1, "deferred while busy");
+    env.advance(Duration::minutes(1));
+    limit_reading(&env, &s, 20.0, 85.0).await;
+    env.go_idle_and_tick(&s).await;
+    assert_eq!(env.woken(&s, WakeTrigger::NewTask).await, 0);
+    assert!(env.pending(&s).await.is_empty(), "dropped, not kept");
+});

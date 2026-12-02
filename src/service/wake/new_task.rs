@@ -127,7 +127,7 @@ impl WakeService {
     /// subscription near its limit. An API-key session, or one with no usable reading, is
     /// not held here: a new-task wake is not autonomous, and missing data must not cut a
     /// session off from work it was already offered before autonomy existed.
-    async fn takes_new_work(
+    pub(super) async fn takes_new_work(
         &self,
         task: &Task,
         agent: &Agent,
