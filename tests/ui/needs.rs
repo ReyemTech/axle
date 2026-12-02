@@ -432,7 +432,13 @@ async fn a_push_that_still_conflicts_keeps_the_conflict_age() {
 /// What the GitHub source applies when it reads PR `n` of acme/web-app at `sha` as `state`
 /// (`open` or `closed`, unmerged).
 async fn read_pr(app: &App, n: i64, sha: &str, state: &str) {
+    read_pr_word(app, n, sha, state, None).await;
+}
+
+/// `read_pr`, from the single-PR endpoint with `mergeable_state` `word`.
+async fn read_pr_word(app: &App, n: i64, sha: &str, state: &str, word: Option<&str>) {
     let pr: axle::delivery::github::api::PullRequest = serde_json::from_value(serde_json::json!({
+        "mergeable_state": word,
         "number": n,
         "state": state,
         "title": "t",
@@ -576,4 +582,60 @@ async fn a_stacked_prs_conflicts_do_not_reset_the_current_one() {
     // #12 clearing does not clear #13's card.
     conflict_of(&app, &t, 12, false, "c9").await;
     assert_eq!(conflict_previews(&app, &cookie).await.len(), 1);
+}
+
+// Regression (review): each PR of a stack has its own conflict episode in `track_conflict`.
+// #13 conflicts, #12 clears, #13 clears: #13's clear is recorded, so its next conflict is a
+// new episode rather than joining the first.
+#[tokio::test]
+async fn each_stacked_pr_tracks_its_own_conflict_episode() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let t = claimed_with_pr(&app, &a, "Ship it").await;
+    app.state
+        .delivery
+        .link_pr(
+            Caller::Agent(&a),
+            t.id,
+            "https://github.com/acme/web-app/pull/13",
+        )
+        .await
+        .unwrap();
+    read_pr_word(&app, 12, "c1", "open", Some("dirty")).await;
+    read_pr_word(&app, 13, "d1", "open", Some("dirty")).await;
+    read_pr_word(&app, 12, "c1", "open", Some("clean")).await;
+    app.clock.advance(time::Duration::hours(1));
+    read_pr_word(&app, 13, "d1", "open", Some("clean")).await;
+    let of = |n: i64| {
+        let state = app.state.clone();
+        async move {
+            state
+                .store
+                .task_events(t.id)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.kind == TaskEventKind::PrConflict)
+                .map(|e| e.payload.unwrap())
+                .filter(|p| p["number"] == n)
+                .map(|p| p["conflicting"] == true)
+                .collect::<Vec<bool>>()
+        }
+    };
+    assert_eq!(of(13).await, [true, false], "#13's clear is recorded");
+    assert_eq!(of(12).await, [true, false]);
+
+    app.clock.advance(time::Duration::hours(4));
+    read_pr_word(&app, 13, "d2", "open", Some("dirty")).await;
+    assert_eq!(of(13).await, [true, false, true]);
+    app.clock.advance(time::Duration::hours(2));
+    // Two hours into the new episode: no card (one spanning both would read 7h).
+    assert!(conflict_previews(&app, &cookie).await.is_empty());
+    app.clock.advance(time::Duration::hours(4));
+    let cookie = app.login().await;
+    assert_eq!(
+        conflict_previews(&app, &cookie).await,
+        ["PR #13 has conflicted with main for 6h"]
+    );
 }
