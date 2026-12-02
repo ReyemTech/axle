@@ -670,7 +670,7 @@ fn missing_axl_paths(plan: &Plan, manifest: &Manifest, h: Harness) -> Vec<PathBu
 mod opencode_status_tests {
     use super::*;
 
-    #[path = "../../../tests/common/fake_bin.rs"]
+    #[path = "../../../../tests/common/fake_bin.rs"]
     mod shared_fake_bin;
 
     fn fake_opencode(body: &str) -> (PathBuf, PathBuf) {
