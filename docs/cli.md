@@ -290,9 +290,11 @@ download fails. A command that fails or cannot be started (no `brew`, no `cargo`
 non-zero and says that `axl` was not upgraded.
 
 It also shows the configured server's version and the oldest client it accepts, when the
-server answers. After a successful upgrade it reminds you that running harness sessions keep
-the old `axl` until they restart and, when this machine runs the [background
-service](#axl-service), that the service needs `axl service restart`.
+server answers. After a successful upgrade, `axl upgrade` restarts this machine's managed
+background service when it is running. A stopped or uninstalled service is left alone. If the
+restart fails, the package upgrade remains successful and the output gives `axl service
+restart` as the recovery command. Running harness sessions keep the old `axl` until they
+restart.
 
 ### Version notices
 
@@ -567,6 +569,13 @@ What it does, in order:
    exception, as a fresh local service already holds this machine's own token), unless
    you merge into it (see [Merging into a server that has data](#merging-into-a-server-that-has-data)).
    With `--to local` and no local service running, it installs and starts one.
+   If an explicit `--from local` source advertises no version or an older version, an
+   interactive move offers to restart the managed local service before asking either owner
+   for approval. It restarts only a service manager unit that reports `Running`, then waits
+   for `/readyz` to report the current or a newer version. Declining, an unavailable service
+   manager, or a timeout stops the move before creating a grant; run `axl service restart`
+   and retry. `--yes`, `--dry-run`, URL sources, and manually launched servers never trigger
+   this restart.
 2. **Copies everything.** The source's export streams straight into the target's import,
    which runs in one transaction: either every record arrives with its id, timestamps and
    history, or nothing does. A record that clashes with one already on the target stops the
