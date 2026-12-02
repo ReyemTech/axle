@@ -541,6 +541,9 @@ the word "held" and what holds it). Expanded, it shows:
   (logged `expired`). A turn already running is not interrupted; no new one starts. It
   leaves other projects alone; Settings turns it back on.
 
+The panel, like the board bar's autonomy chip, refreshes in place on live updates and every 30
+seconds, keeping it open or closed as you left it.
+
 A folder without a git remote has a [local project](concepts.md#local-projects), shown as
 "axl-saas · local to mac", with no repository link. Once that folder has a remote and an
 agent has started there, the project's row carries an amber **Git remote found** box:

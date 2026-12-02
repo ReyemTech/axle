@@ -309,6 +309,46 @@ pub async fn render_projects(
     })
 }
 
+/// What the autonomy panel's fragment needs of its project row.
+pub struct PanelRow {
+    pub id: String,
+    pub name: String,
+    pub autonomy: AutonomyView,
+}
+
+#[derive(Template)]
+#[template(path = "_autonomy_panel.html")]
+struct AutonomyPanelFragment {
+    p: PanelRow,
+    token: String,
+}
+
+/// `GET /ui/projects/{id}/autonomy`: the autonomy panel's contents, which the open Projects
+/// page re-fetches on every overview event and every 30 seconds (the `details` element and
+/// whether it is open stay as they are).
+pub async fn autonomy_panel(
+    State(state): State<AppState>,
+    Extension(session): Extension<SessionCtx>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> UiResult<Response> {
+    let id: crate::domain::ProjectId = id
+        .parse()
+        .map_err(|_| UiError::NotFound("No such project."))?;
+    let project = state
+        .store
+        .get_project(id)
+        .await?
+        .ok_or(UiError::NotFound("No such project."))?;
+    html(&AutonomyPanelFragment {
+        p: PanelRow {
+            id: id.to_string(),
+            name: project.display_name,
+            autonomy: AutonomyView::of(&state, id).await?,
+        },
+        token: session.csrf,
+    })
+}
+
 pub struct TokenRow {
     pub id: String,
     pub label: String,

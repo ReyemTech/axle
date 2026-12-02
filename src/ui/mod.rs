@@ -192,6 +192,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/pulse", get(views::pulse))
         .route("/ui/board", get(views::board))
         .route("/ui/board/columns", get(views::board_columns))
+        .route("/ui/board/autonomy", get(views::board_autonomy))
         .route("/ui/board/density", get(views::set_density))
         .route("/ui/tasks/{id}/card", get(views::card_fragment))
         .route("/ui/history", get(history::history))
@@ -258,6 +259,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
             "/ui/projects/{id}/autonomy/off",
             post(actions::autonomy_off),
         )
+        .route("/ui/projects/{id}/autonomy", get(admin::autonomy_panel))
         .route(
             "/ui/projects/{id}/delivery",
             post(actions::set_project_delivery),

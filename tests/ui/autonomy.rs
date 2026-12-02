@@ -593,3 +593,61 @@ async fn recent_wakes_survive_other_projects_traffic() {
     assert_eq!(recent.len(), 1, "{recent:?}");
     assert!(recent[0].contains("Mine"), "{recent:?}");
 }
+
+/// The Projects panel and the board chip refresh in place: each names its fragment URL, and
+/// the fragment reflects the state now.
+#[tokio::test]
+async fn panel_and_board_chip_refresh_in_place() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB, "mbp", "claude-code").await;
+    reading(&app, &a, &[(300, 12.0), (10080, 30.0)]).await;
+    set_mode(&app, &a, "pickup").await;
+    let project = a.agent.project_id.unwrap();
+
+    let page = app.get("/ui/projects", Some(&cookie)).await;
+    let panel = format!("#autonomy-{project}");
+    let sel = Selector::parse(&panel).unwrap();
+    let html = page.html();
+    let el = html.select(&sel).next().unwrap();
+    let url = format!("/ui/projects/{project}/autonomy");
+    assert_eq!(el.value().attr("hx-get"), Some(url.as_str()));
+    assert_eq!(el.value().attr("hx-swap"), Some("innerHTML"));
+
+    let board = app
+        .get(&format!("/ui/board?project={project}"), Some(&cookie))
+        .await;
+    let chip_url = format!("/ui/board/autonomy?project={project}");
+    assert_eq!(
+        href_attr(&board, ".board-bar #autonomy-chip", "hx-get"),
+        chip_url
+    );
+
+    // Later the week window is at 90%: both fragments say held.
+    app.clock.advance(time::Duration::minutes(1));
+    reading(&app, &a, &[(300, 12.0), (10080, 90.0)]).await;
+    let frag = app.get(&url, Some(&cookie)).await;
+    assert_eq!(frag.status, StatusCode::OK, "{}", frag.body);
+    assert_eq!(
+        select_texts(&frag, "summary"),
+        vec!["Autonomy · held: Claude week 90%"]
+    );
+    assert!(words(&frag).contains("Turn autonomy off"));
+    let chip = app.get(&chip_url, Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&chip, ".autonomy-chip"),
+        vec!["Autonomy held · Claude week 90%"]
+    );
+}
+
+fn href_attr(page: &Page, css: &str, attr: &str) -> String {
+    let sel = Selector::parse(css).unwrap();
+    page.html()
+        .select(&sel)
+        .next()
+        .unwrap_or_else(|| panic!("no element matches {css}"))
+        .value()
+        .attr(attr)
+        .unwrap()
+        .to_string()
+}

@@ -7,7 +7,7 @@
     <a href="/ui/board"{% if filter.is_none() %} aria-current="page"{% endif %}><span class="line-swatch" data-line="all" aria-hidden="true"></span>All projects</a>
     {% for p in projects %}<a href="/ui/board?project={{ p.id }}" title="{{ p.key }}"{% if p.selected %} aria-current="page"{% endif %}><span class="line-swatch" data-line="{{ p.line }}" aria-hidden="true"></span>{{ p.name }}</a>{% endfor %}
   </nav>
-  {% if let Some((text, held)) = autonomy_chip %}<a class="chip autonomy-chip" data-chip="{% if held %}autonomy-held{% else %}autonomy{% endif %}" href="/ui/projects" title="Autonomy keeps agents working without you. Open Projects for its limits, holds and the off switch.">{{ text }}</a>{% endif %}
+  <span id="autonomy-chip" hx-get="/ui/board/autonomy{% if let Some(f) = filter %}?project={{ f }}{% endif %}" hx-trigger="sse:overview delay:300ms, every 30s" hx-swap="innerHTML">{% include "_autonomy_chip.html" %}</span>
   <nav class="segmented density" aria-label="Card view">
     <a href="{{ detailed_href }}" data-density-link{% if !compact %} aria-current="true"{% endif %}>Detailed</a>
     <a href="{{ compact_href }}" data-density-link{% if compact %} aria-current="true"{% endif %}>Compact</a>

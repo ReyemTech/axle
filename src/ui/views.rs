@@ -1061,6 +1061,24 @@ async fn autonomy_chip(
 }
 
 #[derive(Template)]
+#[template(path = "_autonomy_chip.html")]
+struct AutonomyChipFragment {
+    autonomy_chip: Option<(String, bool)>,
+}
+
+/// `GET /ui/board/autonomy[?project=<id>]`: the board bar's autonomy chip, re-fetched in
+/// place on every overview event and every 30 seconds.
+pub async fn board_autonomy(
+    State(state): State<AppState>,
+    Query(q): Query<BoardQuery>,
+) -> UiResult<Response> {
+    let filter = board_filter(&*state.store, &q).await?;
+    html(&AutonomyChipFragment {
+        autonomy_chip: autonomy_chip(&state, filter.map(|p| p.id)).await?,
+    })
+}
+
+#[derive(Template)]
 #[template(path = "_columns.html")]
 struct ColumnsFragment {
     csrf: Option<String>,
