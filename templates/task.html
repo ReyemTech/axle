@@ -15,6 +15,22 @@
       {% if !task.also.is_empty() %}<span class="also"><span class="muted">also</span> {% for p in task.also %}<span class="project" data-line="{{ p.line }}" title="{{ p.key }}">{{ p.name }}</span>{% endfor %}</span>{% endif %}
       {% if task.requires_plan %}<span class="plan-flag">plan first: {{ task.plan_words }}</span>{% endif %}
       {% if let Some(o) = task.owner %}<span class="owner">{{ o }}</span>{% endif %}
+      {% if let Some(oh) = owner_handoff %}<span class="owner-handoff">
+        {% if let Some(h) = oh.panel %}<span class="agent-handoff">{{ h.chip }}</span> <span class="agent-handoff-why muted">{{ h.why }}</span>{% if h.viewable %} <a class="agent-handoff-view" href="/ui/handoffs/{{ h.id }}">View handoff</a>{% endif %}{% endif %}
+        {% if let Some(token) = csrf %}{% if let Some(hid) = oh.live_handoff() %}
+        <form class="agent-action" method="post" action="/ui/handoffs/{{ hid }}/cancel" data-confirm="Cancel this handoff? The session keeps its context.">
+          <input type="hidden" name="csrf" value="{{ token }}">
+          <input type="hidden" name="back" value="/ui/tasks/{{ task.id }}">
+          <button type="submit" class="secondary">Cancel handoff</button>
+        </form>
+        {% else if oh.live %}
+        <form class="agent-action" method="post" action="/ui/sessions/{{ oh.session_id }}/handoff" data-confirm="Ask {{ oh.label }} to write a handoff and continue in a fresh session?">
+          <input type="hidden" name="csrf" value="{{ token }}">
+          <input type="hidden" name="back" value="/ui/tasks/{{ task.id }}">
+          <button type="submit" class="secondary" title="Axle asks the agent to write a session handoff, then it continues in a fresh session">Hand off</button>
+        </form>
+        {% endif %}{% endif %}
+      </span>{% endif %}
       <span class="muted">created by {{ task.created_by }} <time datetime="{{ task.created_at.iso }}" title="{{ task.created_at.text }}">{{ task.created_at.ago }}</time></span>
     </div>
   </header>
@@ -345,6 +361,7 @@
         <time class="muted" datetime="{{ e.at.iso }}" title="{{ e.at.text }}">{{ e.at.ago }}</time>
         {% if let Some(c) = e.child %}<span class="event-child">{{ c }}</span>{% endif %}
         {% if let Some(n) = e.note %}<span class="event-note peer-text">{{ n }}</span>{% endif %}
+        {% if let Some((href, words)) = e.link %}<a class="event-link" href="{{ href }}">{{ words }}</a>{% endif %}
       </li>
     {% endfor %}
     </ol>

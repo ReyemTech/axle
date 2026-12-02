@@ -22,8 +22,15 @@
     <span class="agent-task">{% if let Some(t) = a.current_task %}<span class="visually-hidden">Working on </span>{{ t }}{% else %}<span class="muted">No task</span>{% endif %}{% if !a.activity.is_empty() %}<span class="agent-activity">{{ a.activity }}</span>{% endif %}</span>
     {% if let Some(w) = a.woken %}<span class="agent-woken">{{ w }}</span>{% endif %}
     <span class="agent-seen"><time datetime="{{ a.last_seen_at }}" title="{{ a.last_seen_at }}">{{ a.last_seen }}</time></span>
-    {% if let Some(token) = csrf %}{% if a.live || a.handoff.is_some() %}<div class="agent-handoff-row">{% if let Some((hid, word)) = a.handoff %}
-    <span class="agent-handoff">Handoff: {{ word }}</span>
+    {% if a.live || a.handoff.is_some() || a.context.is_some() %}<div class="agent-handoff-row">
+    {% if let Some(c) = a.context %}<span class="chip" data-chip="{% if c.high %}context-high{% else %}context{% endif %}" title="{{ c.title }}">{{ c.text }}</span>{% endif %}
+    {% if let Some(h) = a.handoff %}
+    <span class="agent-handoff" data-live="{{ h.live }}">{{ h.chip }}</span>
+    <span class="agent-handoff-why muted">{{ h.why }}</span>
+    {% if !h.live %}<span class="agent-handoff-line muted">{{ h.line }}</span>{% endif %}
+    {% if h.viewable %}<a class="agent-handoff-view" href="/ui/handoffs/{{ h.id }}">View handoff</a>{% endif %}
+    {% endif %}
+    {% if let Some(token) = csrf %}{% if let Some(hid) = a.live_handoff() %}
     <form class="agent-action" method="post" action="/ui/handoffs/{{ hid }}/cancel" data-confirm="Cancel this handoff? The session keeps its context.">
       <input type="hidden" name="csrf" value="{{ token }}">
       <input type="hidden" name="back" value="/ui/">
@@ -34,7 +41,7 @@
       <input type="hidden" name="csrf" value="{{ token }}">
       <button type="submit" class="secondary" title="Axle asks the agent to write a session handoff, then it continues in a fresh session">Hand off</button>
     </form>
-    {% endif %}</div>{% endif %}{% endif %}
+    {% endif %}{% endif %}</div>{% endif %}
   </li>
 {% endfor %}
 </ul>

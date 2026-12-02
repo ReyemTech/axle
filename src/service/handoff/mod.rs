@@ -971,6 +971,36 @@ impl HandoffService {
         Ok(())
     }
 
+    /// Whether `h` was loaded into a session that no continue prompt reached and that has
+    /// not started work (Needs you: "Handoff loaded — say anything to continue"): no continue
+    /// was sent or skipped, the session made no tool call and went busy since, and either
+    /// it has no wake channel or the continue window passed. For `LOADED_SHOWN`.
+    pub async fn loaded_waiting(&self, h: &Handoff) -> StoreResult<bool> {
+        let (Some(to), Some(at)) = (h.to_session_id, h.consumed_at) else {
+            return Ok(false);
+        };
+        let now = self.clock.now();
+        if h.state != HandoffState::Consumed || now - at > rules::LOADED_SHOWN {
+            return Ok(false);
+        }
+        let Some(s) = self.store.get_session(to).await? else {
+            return Ok(false);
+        };
+        let started = s.last_tool_call_at > at
+            || (s.turn_state == TurnState::Busy && s.turn_state_at.is_some_and(|t| t >= at));
+        if started {
+            return Ok(false);
+        }
+        // A task-done handoff with nothing held gets no continue: the fresh session is done.
+        if h.trigger == HandoffTrigger::TaskDone && !self.holds_any(&s).await? {
+            return Ok(false);
+        }
+        if s.wake_channel != WakeChannel::None && now - at <= rules::CONTINUE_WINDOW {
+            return Ok(false);
+        }
+        Ok(!self.continue_settled(to, at).await?)
+    }
+
     /// Whether the continue prompt for `session` since `at` was sent, or skipped because
     /// the session started work first.
     async fn continue_settled(&self, session: SessionId, at: OffsetDateTime) -> StoreResult<bool> {

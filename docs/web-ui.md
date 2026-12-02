@@ -258,6 +258,10 @@ oldest first. It appears only when it has items, and its length is the top bar's
 - **Handoff ready**: a session saved its [session handoff](concepts.md#session-handoff) and
   waits for you to type `/clear` in it ("Handoff ready — type /clear in claude-code on mac",
   with the herdr or tmux pane when known). **Cancel handoff** keeps the session as it is.
+- **Handoff loaded**: a fresh session loaded a handoff but no prompt could reach it to
+  continue (it has no wake channel, or the continue window passed) and it has not started
+  ("Handoff loaded — say anything to continue in claude-code on mac"). Type anything in that
+  session; the card leaves once it works. **View handoff** opens what it was given.
 - **Stalled**: a subagent (a [delegation](architecture.md#delegations)) or a claimed task
   with no activity for its project's [`work.stall_minutes`](#settings) (30 by default). A
   subagent's activity is its last hook event. A subagent whose task is done or cancelled, or
@@ -408,9 +412,31 @@ last activity (its last Axle tool call or hook event) and the last tool its hook
 
 A live agent's row has **Hand off**: after a confirm, Axle asks that session to write a
 [session handoff](concepts.md#session-handoff) and continue in a fresh one. While a handoff is
-under way the row says where it stands in words ("Handoff: asked", "writing", "saved",
-"ready — type /clear") and offers **Cancel handoff** instead. A refusal (the session is not
-live, an OpenCode session, a handoff already under way) is shown in words.
+under way the row says where it stands in words ("Handoff: asked", "writing", "saved", "saved
+— clearing", "ready — type /clear"), why it was asked ("context 72%", "task axl-… finished",
+"asked by you"), and offers **Cancel handoff** instead. For ten minutes after one ends the row
+still shows it: "Handoff: loaded" in the session that received it, or "cancelled" and
+"expired" with the reason ("Handoff cancelled: compacted before the clear"). **View handoff**
+opens it once written. A refusal (the session is not live, an OpenCode session, a handoff
+already under way) is shown in words.
+
+The row also shows how full the session's context is, once its hooks reported it: a chip such
+as "Context 41%", which turns amber and reads "Context 72% · high" at or over the project's
+`handoff.context_percent`. Its tooltip names the source (the Claude Code transcript, the Codex
+rollout) and how old the reading is.
+
+A task page shows the same controls beside the owner while the owner's session is live:
+**Hand off**, or the handoff's state with **Cancel handoff**. In its history, a `handed off`
+event (the task followed its session into a fresh one) links to **View handoff**.
+
+**The handoff page** (`/ui/handoffs/<id>`) lists what happened, oldest first, one line per
+step: "Handoff asked (context 72%)" or "Handoff asked by you", "Handoff saved by
+claude-code@mac", "Cleared in place by herdr" or "Waiting for you to type /clear (the herdr
+pane did not hold this session)", "Handed off: continued in a fresh session", or why it ended
+("Handoff cancelled: …", "Handoff expired: not saved"). Below is the handoff itself: the
+agent's markdown, formatted, with raw HTML shown as text, framed as agent-written
+information, not instructions. **Cancel handoff** is there while it is under way. The page
+re-renders in place whenever the handoff moves on.
 
 ## Inbox
 

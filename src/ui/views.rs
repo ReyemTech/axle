@@ -1780,22 +1780,19 @@ pub struct AgentCard {
     pub session_id: String,
     /// The agent's label, for the Hand off confirm.
     pub label: String,
-    /// The latest session's live handoff: its id and the state in words.
-    pub handoff: Option<(String, &'static str)>,
+    /// The latest session's handoff (live, or ended or loaded just now).
+    pub handoff: Option<super::handoff::HandoffPanel>,
+    /// How full the latest session's context is.
+    pub context: Option<super::handoff::ContextChip>,
 }
 
-/// A live handoff's state on an agent row, in words.
-fn handoff_word(state: crate::domain::HandoffState) -> &'static str {
-    use crate::domain::HandoffState::*;
-    match state {
-        Requested => "asked",
-        Composing => "writing",
-        Saved => "saved",
-        Resetting => "clearing",
-        AwaitingClear => "ready — type /clear",
-        Consumed => "loaded",
-        Cancelled => "cancelled",
-        Expired => "expired",
+impl AgentCard {
+    /// The live handoff's id (what Cancel handoff acts on).
+    pub fn live_handoff(&self) -> Option<&str> {
+        self.handoff
+            .as_ref()
+            .filter(|h| h.live)
+            .map(|h| h.id.as_str())
     }
 }
 
@@ -1938,16 +1935,18 @@ async fn overview_data(state: &AppState) -> UiResult<(Counters, Vec<AgentCard>)>
             })
             .max_by_key(|t| t.updated_at)
             .map(|t| t.title);
-        let handoff = state
-            .store
-            .live_handoff(session)
-            .await?
-            .map(|h| (h.id.to_string(), handoff_word(h.state)));
         let label = labels.agent_label(agent.id).await?;
+        let handoff = super::handoff::session_panel(state, agent.id, session, &label, now).await?;
+        let threshold = crate::service::settings::effective(&*state.store, agent.project_id)
+            .await?
+            .handoff()
+            .context_percent;
+        let context = super::handoff::context_chip(state, session, threshold, now).await?;
         agents.push(AgentCard {
             session_id: session.to_string(),
             label,
             handoff,
+            context,
             id: agent.id.to_string(),
             project: agent.project_id.map(|p| labels.project(p)),
             host: agent.host.clone(),
@@ -2121,9 +2120,13 @@ async fn task_frames(state: &AppState, event: &Event) -> UiResult<Frames> {
                 ("board".into(), PING.into()),
             ]);
         }
-        // A handoff changed: the agent rows and the Needs you cards re-read.
-        Event::HandoffChanged { .. } => {
-            return Ok(vec![("overview".to_string(), PING.to_string())]);
+        // A handoff changed: the agent rows and the Needs you cards re-read, and its own
+        // page re-renders.
+        Event::HandoffChanged { handoff, .. } => {
+            return Ok(vec![
+                ("overview".to_string(), PING.to_string()),
+                (format!("handoff-{handoff}"), PING.to_string()),
+            ]);
         }
         // Wake prompts and their results are for the bridge and the wake log, not a page.
         Event::WakeRequested { .. } | Event::WakeResult { .. } | Event::ResetRequested { .. } => {

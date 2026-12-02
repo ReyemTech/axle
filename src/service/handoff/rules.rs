@@ -123,6 +123,9 @@ pub struct ContextInput {
 }
 
 /// Whether the context trigger asks for a handoff now.
+/// How long a loaded handoff whose session has not started stays on Needs you.
+pub const LOADED_SHOWN: Duration = Duration::days(1);
+
 pub fn context_due(i: &ContextInput) -> bool {
     let Some((percent, at)) = i.reading else {
         return false;

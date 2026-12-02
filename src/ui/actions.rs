@@ -1312,7 +1312,11 @@ pub struct HandoffForm {
 
 /// **Hand off** on a live agent row: asks that session for a session handoff (trigger
 /// `human`). A refusal (not live, OpenCode, one already live) comes back in words.
-pub async fn hand_off(State(state): State<AppState>, Path(id): Path<String>) -> UiResult<Response> {
+pub async fn hand_off(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Form(form): Form<HandoffForm>,
+) -> UiResult<Response> {
     let session: crate::domain::SessionId = id.parse().map_err(|_| UiError::NotFound("session"))?;
     let requested = state
         .handoff
@@ -1324,7 +1328,7 @@ pub async fn hand_off(State(state): State<AppState>, Path(id): Path<String>) -> 
         )
         .await?;
     match requested {
-        Ok(_) => Ok(see_other("/ui/")),
+        Ok(_) => Ok(see_other(handoff_page_back(&form.back).unwrap_or("/ui/"))),
         Err(e) => Err(UiError::Conflict(e.message())),
     }
 }
@@ -1344,5 +1348,17 @@ pub async fn cancel_handoff(
     {
         return Err(UiError::Conflict("That handoff has already ended.".into()));
     }
-    Ok(back_to_needs(&form.back))
+    Ok(match handoff_page_back(&form.back) {
+        Some(page) => see_other(page),
+        None => back_to_needs(&form.back),
+    })
+}
+
+/// A task or handoff page the form came from (`/ui/tasks/<id>`, `/ui/handoffs/<id>`), to go
+/// back to; anything else is not a page these actions return to.
+fn handoff_page_back(back: &str) -> Option<&str> {
+    let id = back
+        .strip_prefix("/ui/tasks/")
+        .or_else(|| back.strip_prefix("/ui/handoffs/"))?;
+    (!id.is_empty() && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-')).then_some(back)
 }

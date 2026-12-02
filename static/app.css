@@ -511,6 +511,18 @@ body.bare { display: grid; min-height: 100vh; align-content: center; }
 .agent-handoff { font-size: 12.5px; color: var(--text); font-weight: 600; }
 .agent-action { margin: 0; }
 .agent-action button { font-size: 12px; padding: 2px 10px; }
+/* Why it was asked, the last line once it ended, and View handoff: quiet text beside it. */
+.agent-handoff-why, .agent-handoff-line { font-size: 12px; }
+.agent-handoff-view, .event-link { font-size: 12px; }
+/* The context chip: a quiet outline; at or over the threshold the warn chip, with "high". */
+.chip[data-chip="context"] { border-color: var(--rule-strong); background: transparent; color: var(--muted); }
+.chip:is([data-chip="context"], [data-chip="context-high"]) { font-family: var(--mono); }
+/* The task page: the same controls beside the owner. */
+.owner-handoff { display: inline-flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; }
+.owner-handoff .agent-action { display: inline; }
+/* The handoff page: its lines, oldest first, and its one action. */
+.handoff-line { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
+.handoff-actions { margin-top: 8px; }
 
 /* ---------------------------------------------------------------- board */
 .board-bar { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; margin-bottom: 12px; }
