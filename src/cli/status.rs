@@ -670,17 +670,14 @@ fn missing_axl_paths(plan: &Plan, manifest: &Manifest, h: Harness) -> Vec<PathBu
 mod opencode_status_tests {
     use super::*;
 
-    mod shared_fake_bin {
-        include!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/common/fake_bin.rs"
-        ));
-    }
-
     fn fake_opencode(body: &str) -> (PathBuf, PathBuf) {
         let root =
             std::env::temp_dir().join(format!("axl-opencode-version-{}", uuid::Uuid::now_v7()));
-        let bin = shared_fake_bin::fake_bin(&root, "opencode", &format!("#!/bin/sh\n{body}\n"));
+        let bin = crate::test_fake_bin::fake_bin(
+            &root,
+            "opencode",
+            &format!("#!/bin/sh\n{body}\n"),
+        );
         (root, bin)
     }
 

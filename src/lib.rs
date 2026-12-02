@@ -1,5 +1,9 @@
 //! Axle: MCP coordination server for coding agents.
 
+#[cfg(test)]
+#[path = "../tests/common/fake_bin.rs"]
+pub(crate) mod test_fake_bin;
+
 pub mod archive;
 pub mod bridge;
 pub mod cli;
