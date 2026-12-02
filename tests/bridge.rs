@@ -1878,7 +1878,10 @@ async fn cancellation_after_delivery_reaches_harness_adapter() {
             .contains(&"already handed to the harness".to_string())
     })
     .await;
-    assert_eq!(adapter.delivered_ids.lock().unwrap().as_slice(), &[wake_id.clone()]);
+    assert_eq!(
+        adapter.delivered_ids.lock().unwrap().as_slice(),
+        &[wake_id.clone()]
+    );
     frames
         .send(format!(
             "event: WakeCancelled\ndata: {}\n\n",

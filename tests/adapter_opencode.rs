@@ -437,9 +437,7 @@ async fn late_opencode_cancellation_deletes_the_submitted_prompt_id() {
     let delivery = Delivery::with_id(wake_id, "autonomous", None, false);
 
     assert_eq!(
-        adapter
-            .deliver_guarded(&delivery, &validity)
-            .await,
+        adapter.deliver_guarded(&delivery, &validity).await,
         Some(PokeOutcome::Sent)
     );
     adapter.cancel_delivery(wake_id).await.unwrap();
@@ -447,9 +445,17 @@ async fn late_opencode_cancellation_deletes_the_submitted_prompt_id() {
     let expected = "/api/session/ses_axl0123456789abcdef/inbox/msg_axl_wake_123";
     let calls = stub.calls.lock().unwrap();
     assert!(calls.iter().any(|(method, path, body)| {
-        method == "POST" && path.ends_with("/prompt") && body.as_ref().is_some_and(|body| body["id"] == "msg_axl_wake_123")
+        method == "POST"
+            && path.ends_with("/prompt")
+            && body
+                .as_ref()
+                .is_some_and(|body| body["id"] == "msg_axl_wake_123")
     }));
-    assert!(calls.iter().any(|(method, path, _)| method == "DELETE" && path == expected));
+    assert!(
+        calls
+            .iter()
+            .any(|(method, path, _)| method == "DELETE" && path == expected)
+    );
 }
 
 #[tokio::test]
