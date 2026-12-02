@@ -73,6 +73,7 @@ rules, so renaming or sharding a job never leaves a required check waiting.
 | `src/install/**` | `install_*` |
 | `tests/<name>.rs`, `tests/ui/**` | that test's own binary |
 | `docs/**`, `*.md` outside `src/`, `LICENSE` | none |
+| `tests/harness/**` | none (the `changes` job shellchecks them on every PR) |
 | anything else (`Cargo.*`, `build.rs`, `.github/**`, `.config/**`, `tests/common/**`, the rest of `src/`) | everything |
 
 A subset always adds the unit tests (`kind(lib) | kind(bin)`). The map can miss a dependency
@@ -169,6 +170,51 @@ the latest `main`, so requiring branches to be up to date would only force a reb
 full re-run of every open PR after each merge. Before turning the ruleset on, Axle's
 **Merge PR** button must know how to add a PR to the queue (it otherwise gets a refusal from
 GitHub), and known flaky tests must be fixed.
+
+## Harness compatibility
+
+Axle depends on interfaces it does not control: Codex's app-server JSON-RPC and its
+`config.toml` hooks, Claude Code's hook payloads and plugin layout. The `harness-compat`
+workflow (`.github/workflows/harness-compat.yml`) runs every night at 06:17 UTC, and by hand
+from the Actions tab: it builds `axl`, installs the **latest** release of each harness, and
+runs `tests/harness/<harness>.sh`. No check needs a login or an API key.
+
+| Harness | Snapshot (`tests/harness/snapshots/`) | Live checks (throwaway `HOME`) |
+|---|---|---|
+| Codex | `codex.json`: from `codex app-server generate-json-schema --experimental`, the methods, notifications and fields Axle sends and reads | `axl install --harness codex`; `codex mcp list` lists `axle`; a stdio `codex app-server` loads Axle's four hooks (`hooks/list`) and recognises `thread/resume`, `turn/start`, `turn/steer` and `account/rateLimits/read` with Axle's parameters |
+| Claude Code | `claude-hooks.json`: from the Agent SDK's `sdk.d.ts` / `sdk-tools.d.ts`, the hook events Axle registers and the payload fields it reads | `axl install --harness claude-code`; `claude plugin validate` on the Axle plugin; `claude mcp list` shows the plugin's `axle` server connected to a local `axl serve` |
+
+Not covered, for lack of a published schema: Claude Code's statusline input and
+`~/.claude.json`, and the Codex hook payload (`tests/fixtures/` pins what Axle has seen).
+
+**When it finds a change**, the run stays green and the `report` job opens one issue per
+harness, labelled `harness-compat` and `harness:<name>`, with the version, the failed checks,
+the snapshot diff and the Axle files that read that interface. The same finding the next
+night adds nothing; a different one adds one comment; the first run that passes again closes
+the issue. The run goes red only when a check could not run (an npm install failed three
+times, the build broke).
+
+**To resolve an issue**, make Axle work with the new version if it does not, then refresh
+the snapshot and commit it in the same PR:
+
+```sh
+bash tests/harness/update-snapshots.sh codex        # or claude-code; no argument: both
+git diff tests/harness/snapshots/
+```
+
+**Running a check locally** needs bash, `jq`, `node` and `npm`; the scripts install the
+latest harness into a temporary npm prefix and never touch your `~/.codex`, `~/.claude` or
+`~/.axl`. Results land in `out/harness/<harness>/` (exit 0 pass, 1 a finding, 2 could not
+run). The scripts never build Axle: set `AXL_BIN` to include the `axl install` checks.
+
+```sh
+AXL_BIN=target/debug/axl bash tests/harness/codex.sh
+CODEX_BIN=$(command -v codex) bash tests/harness/codex.sh      # your installed Codex instead
+CLAUDE_BIN=$(command -v claude) bash tests/harness/claude-code.sh
+```
+
+Pull requests shellcheck `tests/harness/*.sh` (in `ci.yml`'s `changes` job) but do not run
+the checks: they depend on whatever was released that day.
 
 ## Where things are
 

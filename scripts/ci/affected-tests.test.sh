@@ -67,6 +67,7 @@ check "helm chart" "false;;true;false" deploy/helm/axle/values.yaml
 check "helm test" "false;;true;false" tests/helm.sh
 check "dockerfile" "false;;false;true" Dockerfile
 check "smoke test" "false;;false;true" tests/smoke.sh .dockerignore
+check "harness checks" "$NONE" tests/harness/codex.sh tests/harness/snapshots/codex.json
 check "helm plus docs" "false;;true;false" deploy/helm/axle/templates/svc.yaml docs/helm.md
 
 # Everything else runs everything.

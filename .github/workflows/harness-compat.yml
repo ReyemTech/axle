@@ -1,0 +1,114 @@
+name: harness-compat
+
+# Nightly: installs the latest release of each harness Axle integrates with and checks the
+# interfaces Axle uses against tests/harness/snapshots/ (see CONTRIBUTING.md, "Harness
+# compatibility"). A change opens one GitHub issue per harness; the run itself fails only
+# when a check could not run (an install failed), so the Actions tab is not red every night
+# for a change that already has an issue.
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      report:
+        description: Open, comment on and close harness-compat issues
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: harness-compat-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # Its own cache: a plain `cargo build` of the binary, not ci.yml's test build.
+          shared-key: harness-compat
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build --locked --bin axl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: axl
+          path: target/debug/axl
+          retention-days: 1
+
+  check:
+    needs: build
+    name: check (${{ matrix.harness }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        harness: [codex, claude-code]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: axl
+          path: ${{ runner.temp }}/axl
+      - name: Check ${{ matrix.harness }}
+        env:
+          AXL_BIN: ${{ runner.temp }}/axl/axl
+          HARNESS_OUT: ${{ github.workspace }}/out/harness
+        # 0 pass, 1 an interface changed (reported as an issue, not as a red run), 2 the
+        # checks could not run (the leg fails).
+        run: |
+          chmod +x "$AXL_BIN"
+          rc=0
+          bash "tests/harness/${{ matrix.harness }}.sh" || rc=$?
+          if ((rc == 1)); then
+            echo "::warning title=${{ matrix.harness }}::An interface Axle uses changed; see the report job"
+          fi
+          {
+            echo "### ${{ matrix.harness }} $(cat "out/harness/${{ matrix.harness }}/version.txt" 2>/dev/null)"
+            echo '```'
+            cat "out/harness/${{ matrix.harness }}/checks.txt" 2>/dev/null
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+          exit $((rc == 1 ? 0 : rc))
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: harness-${{ matrix.harness }}
+          path: out/harness/${{ matrix.harness }}
+          retention-days: 14
+          if-no-files-found: ignore
+
+  report:
+    needs: check
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || inputs.report) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: harness-*
+          path: ${{ runner.temp }}/results
+      # Artifacts are named harness-<name>; the report reads one directory per harness.
+      - name: Report
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p out/harness
+          for d in "$RUNNER_TEMP"/results/harness-*; do
+            [[ -d $d ]] && cp -r "$d" "out/harness/$(basename "$d" | sed 's/^harness-//')"
+          done
+          bash tests/harness/report.sh out/harness

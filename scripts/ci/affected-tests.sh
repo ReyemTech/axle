@@ -68,6 +68,8 @@ if [[ $all == false ]]; then
         ;;
       tests/helm.sh | deploy/helm/*) helm=true ;;
       tests/smoke.sh | Dockerfile | .dockerignore) docker=true ;;
+      # Nightly harness checks (harness-compat.yml): no Rust; the `changes` job shellchecks them.
+      tests/harness/*) ;;
 
       src/store/* | migrations/*)
         rust 'binary(store_*)' 'binary(migrations)' 'binary(pg_round_trips)'
