@@ -139,6 +139,7 @@
       <span class="review-line">{{ r.line }}</span>
     </div>
     {% endif %}
+    {% if let Some(q) = delivery.queue_state %}<p class="merge-queue-state" role="status">Merge queue: <span>{{ q }}</span></p>{% endif %}
     {% if let Some(m) = delivery.merge %}
     <div class="merge-pr" data-merge="{% if m.not_ready.is_empty() %}ready{% else %}not-ready{% endif %}">
       {% if let Some(token) = csrf %}
@@ -147,7 +148,7 @@
         <button type="submit"{% if !m.not_ready.is_empty() %} disabled aria-describedby="merge-why"{% endif %}>Merge PR</button>
       </form>
       {% endif %}
-      {% if m.not_ready.is_empty() %}<span class="muted">{% if m.queue %}Ready: the base branch requires a merge queue, so this adds the PR to it; GitHub merges it once the queue's checks pass.{% else %}Ready: merges on GitHub with the first merge method the repository allows.{% endif %}</span>{% else %}
+      {% if m.not_ready.is_empty() %}<span class="muted">Ready: GitHub will merge this PR directly or add it to the merge queue according to the branch rules.</span>{% else %}
       <ul id="merge-why" class="merge-why">{% for w in m.not_ready %}<li>{{ w }}</li>{% endfor %}</ul>
       {% endif %}
     </div>

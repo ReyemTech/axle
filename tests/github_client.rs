@@ -7,7 +7,7 @@ mod common;
 use std::sync::Arc;
 
 use axle::clock::TestClock;
-use axle::delivery::github::client::{Fetched, GhError, GithubClient};
+use axle::delivery::github::client::{AsyncMergeResult, Fetched, GhError, GithubClient, MergeMethod};
 use axle::delivery::github::credentials::{SecretToken, StaticToken};
 use axle::delivery::links::RepoRef;
 use axle::store::Store;
@@ -216,6 +216,153 @@ async fn no_token_no_request() {
 }
 
 #[tokio::test]
+async fn async_merge_sends_guarded_default_request_and_decodes_200() {
+    let (store, _db) = common::sqlite_store().await;
+    let stub = GithubStub::start().await;
+    stub.on(
+        "PUT",
+        "/repos/acme/web/pulls/12/merge-async",
+        vec![StubResponse::ok(serde_json::json!({
+            "status": "merged", "details": { "sha": "merge-123" }
+        }))],
+    );
+    let c = client(&stub.url, store, Some("write-token"));
+    assert_eq!(
+        c.merge_async(&repo(), 12, "head-123", MergeMethod::Squash)
+            .await
+            .unwrap(),
+        AsyncMergeResult::Merged {
+            sha: Some("merge-123".into())
+        }
+    );
+    let requests = stub.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "PUT");
+    assert_eq!(
+        requests[0].path_and_query,
+        "/repos/acme/web/pulls/12/merge-async"
+    );
+    assert_eq!(requests[0].authorization.as_deref(), Some("Bearer write-token"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&requests[0].body).unwrap(),
+        serde_json::json!({
+            "sha": "head-123", "merge_method": "squash", "merge_action": "default"
+        })
+    );
+}
+
+#[tokio::test]
+async fn async_merge_polls_accepted_and_existing_requests() {
+    let (store, _db) = common::sqlite_store().await;
+    let stub = GithubStub::start().await;
+    let start = "/repos/acme/web/pulls/12/merge-async";
+    let uuid = "00000000-0000-4000-8000-000000000123";
+    let result = format!("{start}/{uuid}");
+    stub.on(
+        "PUT",
+        start,
+        vec![
+            StubResponse::json(202, serde_json::json!({"uuid":uuid})),
+            StubResponse::json(409, serde_json::json!({"uuid":uuid})),
+        ],
+    );
+    stub.get(
+        &result,
+        vec![
+            StubResponse::ok(serde_json::json!({"status": "pending", "details": {}})),
+            StubResponse::ok(serde_json::json!({ "status": "enqueued", "details": {} })),
+        ],
+    );
+    let c = client(&stub.url, store, Some("write-token"));
+    assert_eq!(
+        c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge)
+            .await
+            .unwrap(),
+        AsyncMergeResult::Pending { uuid: uuid.into() }
+    );
+    assert_eq!(
+        c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge)
+            .await
+            .unwrap(),
+        AsyncMergeResult::Enqueued { state: None, position: None }
+    );
+    assert_eq!(stub.paths(), [start, result.as_str(), start, result.as_str()]);
+}
+
+#[tokio::test]
+async fn async_merge_decodes_failed_result_and_does_not_fallback_on_http_errors() {
+    let (store, _db) = common::sqlite_store().await;
+    let stub = GithubStub::start().await;
+    let start = "/repos/acme/web/pulls/12/merge-async";
+    let uuid = "00000000-0000-4000-8000-000000000456";
+    let result = format!("{start}/{uuid}");
+    stub.on(
+        "PUT",
+        start,
+        vec![
+            StubResponse::json(202, serde_json::json!({"uuid":uuid})),
+            StubResponse::status(403),
+            StubResponse::status(404),
+            StubResponse::status(405),
+            StubResponse::status(401),
+        ],
+    );
+    stub.get(
+        &result,
+        vec![StubResponse::ok(serde_json::json!({
+            "status": "failed", "details": { "message": "merge checks failed" }
+        }))],
+    );
+    let c = client(&stub.url, store, Some("write-token"));
+    assert_eq!(
+        c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge)
+            .await
+            .unwrap(),
+        AsyncMergeResult::Failed { message: "merge checks failed".into() }
+    );
+    assert!(matches!(
+        c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge).await,
+        Err(axle::delivery::github::client::MergeRefused::Forbidden)
+    ));
+    assert!(matches!(
+        c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge).await,
+        Err(axle::delivery::github::client::MergeRefused::NoAccess)
+    ));
+    assert!(matches!(
+        c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge).await,
+        Err(axle::delivery::github::client::MergeRefused::NotMergeable)
+    ));
+    assert!(matches!(
+        c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge).await,
+        Err(axle::delivery::github::client::MergeRefused::Gh(GhError::Unauthorized))
+    ));
+    assert_eq!(stub.paths(), [start, result.as_str(), start, start, start, start]);
+}
+
+#[tokio::test]
+async fn gh_enterprise_server_uses_sync_endpoint_only_for_its_configured_api_base() {
+    let (store, _db) = common::sqlite_store().await;
+    let stub = GithubStub::start().await;
+    stub.on(
+        "PUT",
+        "/api/v3/repos/acme/web/pulls/12/merge",
+        vec![StubResponse::ok(serde_json::json!({
+            "merged": true, "sha": "merge-123"
+        }))],
+    );
+    let c = client(&format!("{}/api/v3", stub.url), store, Some("write-token"));
+    assert_eq!(
+        c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge)
+            .await
+            .unwrap(),
+        AsyncMergeResult::Merged { sha: Some("merge-123".into()) }
+    );
+    let requests = stub.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path_and_query, "/api/v3/repos/acme/web/pulls/12/merge");
+}
+
+#[tokio::test]
 async fn decode_release_tag_compare_deployment() {
     use axle::delivery::github::api::{
         Commit, Compare, Deployment, DeploymentStatus, Release, Tag, parse_time,
@@ -306,91 +453,21 @@ async fn decode_release_tag_compare_deployment() {
 }
 
 #[tokio::test]
-async fn merge_queue_lookup_and_enqueue() {
-    use axle::delivery::github::client::MergeRefused;
+async fn merge_queue_entry_state_is_read_from_the_pr() {
     let (store, _db) = common::sqlite_store().await;
     let stub = GithubStub::start().await;
     let c = client(&stub.url, store, Some("t0k"));
-    // The 405 that names the merge queue is its own refusal.
-    stub.on(
-        "PUT",
-        "/repos/acme/web/pulls/1/merge",
-        vec![StubResponse::json(
-            405,
-            serde_json::json!({ "message": "Changes must be made through the merge queue" }),
-        )],
-    );
-    assert_eq!(
-        c.merge(
-            &repo(),
-            1,
-            "aa1",
-            axle::delivery::github::client::MergeMethod::Merge
-        )
-        .await
-        .unwrap_err(),
-        MergeRefused::QueueRequired
-    );
-
-    // The lookup is read once and kept.
-    stub.on(
-        "POST",
-        "/graphql",
-        vec![
-            StubResponse::ok(serde_json::json!({
-                "data": { "repository": { "mergeQueue": { "id": "MQ_1" } } }
-            })),
-            StubResponse::ok(serde_json::json!({
-                "data": { "repository": { "mergeQueue": null } }
-            })),
-        ],
-    );
-    assert!(c.has_merge_queue(&repo(), "main").await.unwrap());
-    assert!(c.has_merge_queue(&repo(), "main").await.unwrap(), "kept");
-    assert!(!c.has_merge_queue(&repo(), "dev").await.unwrap());
-    let posts = stub
-        .requests()
-        .into_iter()
-        .filter(|r| r.method == "POST")
-        .count();
-    assert_eq!(posts, 2);
-
-    // Enqueue refusals in our own words.
-    for (errors, want) in [
-        (
-            serde_json::json!([{ "type": "FORBIDDEN", "message": "no" }]),
-            MergeRefused::Forbidden,
-        ),
-        (
-            serde_json::json!([{ "type": "NOT_FOUND", "message": "no" }]),
-            MergeRefused::NoAccess,
-        ),
-        (
-            serde_json::json!([{ "message": "Expected head OID did not match" }]),
-            MergeRefused::HeadMoved,
-        ),
-        (
-            serde_json::json!([{ "type": "UNPROCESSABLE", "message": "nope" }]),
-            MergeRefused::QueueRefused,
-        ),
-    ] {
-        stub.on(
-            "POST",
-            "/graphql",
-            vec![StubResponse::ok(serde_json::json!({ "errors": errors }))],
-        );
-        assert_eq!(c.enqueue(&repo(), "PR_1", "aa1").await.unwrap_err(), want);
-    }
     stub.on(
         "POST",
         "/graphql",
         vec![StubResponse::ok(serde_json::json!({
-            "data": { "enqueuePullRequest": { "mergeQueueEntry": {
-                "id": "MQE_1", "position": 3, "state": "AWAITING_CHECKS"
+            "data": { "repository": { "pullRequest": {
+                "mergeQueueEntry": { "state": "AWAITING_CHECKS" }
             } } }
         }))],
     );
-    let e = c.enqueue(&repo(), "PR_1", "aa1").await.unwrap();
-    assert_eq!(e.position, Some(3));
-    assert_eq!(e.state.as_deref(), Some("AWAITING_CHECKS"));
+    assert_eq!(
+        c.pr_merge_queue_state(&repo(), 12).await.unwrap().as_deref(),
+        Some("AWAITING_CHECKS")
+    );
 }

@@ -416,6 +416,8 @@ pub struct DeliveryPanel {
     /// **Merge PR** (`delivery.allow_ui_merge`): `None` hides it; otherwise why it is
     /// disabled, if it is.
     pub merge: Option<crate::service::delivery::merge::MergeOffer>,
+    /// Current GitHub merge-queue entry state, when this PR is in a queue.
+    pub queue_state: Option<String>,
     /// Several PRs mention the short id: "2 PRs mention axl-… — link one".
     pub candidates: Vec<crate::service::delivery::github::CandidatePr>,
     /// The GitHub source can be asked to read this task's PR now.
@@ -436,6 +438,20 @@ fn pr_link(pr: &crate::domain::TaskPr) -> PrLink {
             .number
             .map_or_else(|| pr.url.clone(), |n| format!("PR #{n}")),
     }
+}
+
+fn queue_state_label(state: String) -> Option<String> {
+    let label = match state.as_str() {
+        "QUEUED" => "Queued",
+        "AWAITING_CHECKS" => "Awaiting checks",
+        "MERGEABLE" => "Ready to merge",
+        "UNMERGEABLE" => "Cannot merge",
+        "LOCKED" => "Locked",
+        "DEQUEUED" => "Dequeued",
+        "MERGED" => "Merged by queue",
+        _ => return None,
+    };
+    Some(label.to_string())
 }
 
 async fn delivery_panel(
@@ -515,6 +531,23 @@ async fn delivery_panel(
         ),
         None => None,
     };
+    let queue_state = if let (Some(merger), Some(pr), Some(number)) = (
+        state.merger.as_deref(),
+        github,
+        github.and_then(|p| p.number),
+    ) {
+        match crate::delivery::links::RepoRef::parse(&pr.repo) {
+            Some(repo) => merger
+                .pr_merge_queue_state(&repo, number)
+                .await
+                .ok()
+                .flatten()
+                .and_then(queue_state_label),
+            None => None,
+        }
+    } else {
+        None
+    };
     Ok(DeliveryPanel {
         review: github
             .filter(|_| open)
@@ -528,6 +561,7 @@ async fn delivery_panel(
             .merge_offer(task, state.merger.as_deref())
             .await
             .map_err(|e| UiError::Internal(e.to_string()))?,
+        queue_state,
         checks_url: github
             .filter(|p| p.checked_at.is_some())
             .map(|p| format!("{}/checks", p.url)),
@@ -675,6 +709,12 @@ pub struct TaskQuery {
     /// Set after **Merge PR** added the PR to its base branch's merge queue.
     #[serde(default)]
     pub queued: Option<String>,
+    /// Set when GitHub accepted a background merge request that is still pending.
+    #[serde(default)]
+    pub pending: Option<String>,
+    /// Set when GitHub finished the background merge without merging or enqueuing.
+    #[serde(default)]
+    pub merge_failed: Option<String>,
 }
 
 /// The Delivery panel's notice after an action redirected back.
@@ -686,6 +726,10 @@ fn notice_of(q: &TaskQuery) -> Option<&'static str> {
             "Added to the merge queue. GitHub merges the PR once the queue's checks pass; the \
              poller records the Merged stage then.",
         )
+    } else if q.pending.is_some() {
+        Some("GitHub accepted the merge request; it is still processing. Press Merge PR again to check its status.")
+    } else if q.merge_failed.is_some() {
+        Some("GitHub could not merge this PR. Open the pull request on GitHub to see why.")
     } else if q.rechecked.is_some() {
         Some("Recheck requested: GitHub is read on the poller's next turn.")
     } else {

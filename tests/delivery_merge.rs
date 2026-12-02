@@ -27,8 +27,7 @@ const T0: time::OffsetDateTime = datetime!(2026-11-28 10:00 UTC);
 const KEY: &str = "github.com/acme/web";
 const PULL: &str = "/repos/acme/web/pulls/12";
 const REPO: &str = "/repos/acme/web";
-const MERGE: &str = "/repos/acme/web/pulls/12/merge";
-const GRAPHQL: &str = "/graphql";
+const MERGE: &str = "/repos/acme/web/pulls/12/merge-async";
 
 struct Fx {
     stub: GithubStub,
@@ -181,6 +180,8 @@ impl Fx {
         self.submit(t).await.map(|o| match o {
             MergeOutcome::Merged(m) => m,
             MergeOutcome::Queued(q) => panic!("queued, not merged: {q:?}"),
+            MergeOutcome::Pending { .. } => panic!("pending, not merged"),
+            MergeOutcome::Failed { .. } => panic!("failed, not merged"),
         })
     }
 
@@ -190,28 +191,6 @@ impl Fx {
             .delivery
             .merge_from_ui(t.id, self.state.merger.as_deref())
             .await
-    }
-
-    /// Whether `main` has a merge queue, as GitHub answers the read token.
-    fn queue(&self, has: bool) {
-        let queue = if has {
-            json!({ "id": "MQ_main" })
-        } else {
-            Value::Null
-        };
-        self.stub.on_as(
-            "POST",
-            GRAPHQL,
-            "Bearer r0k",
-            vec![StubResponse::ok(
-                json!({ "data": { "repository": { "mergeQueue": queue } } }),
-            )],
-        );
-    }
-
-    /// GitHub's answers to `enqueuePullRequest` (sent with the merge token).
-    fn enqueue(&self, answers: Vec<StubResponse>) {
-        self.stub.on_as("POST", GRAPHQL, "Bearer w0k", answers);
     }
 
     fn posts(&self) -> Vec<common::github_stub::RecordedRequest> {
@@ -240,13 +219,12 @@ fn live(head: &str, mergeable_state: &str) -> Value {
         "base": { "ref": "main", "repo": { "default_branch": "main" } },
         "mergeable": mergeable_state == "clean", "mergeable_state": mergeable_state,
         "draft": mergeable_state == "draft",
-        "node_id": "PR_kwDOacme12",
     })
 }
 
 fn merged() -> StubResponse {
     StubResponse::ok(
-        json!({ "merged": true, "sha": "abc123", "message": "Pull Request successfully merged" }),
+        json!({ "status": "merged", "details": { "sha": "abc123" } }),
     )
 }
 
@@ -263,7 +241,10 @@ async fn a_ready_pr_merges_with_its_head_guarded() {
     let puts = f.puts();
     assert_eq!(puts.len(), 1);
     let body: Value = serde_json::from_str(&puts[0].body).unwrap();
-    assert_eq!(body, json!({ "sha": "aa1", "merge_method": "merge" }));
+    assert_eq!(
+        body,
+        json!({ "sha": "aa1", "merge_method": "merge", "merge_action": "default" })
+    );
     assert_eq!(
         puts[0].authorization.as_deref(),
         Some("Bearer w0k"),
@@ -363,14 +344,20 @@ async fn an_unmergeable_pr_merges_nothing() {
     }
     assert!(f.stub.requests().is_empty());
 
-    // Ready by Axle's last poll, but GitHub now says branch rules block it.
+    // Ready by Axle's last poll; GitHub's branch rules route it into the queue.
     let f = fx().await;
     let t = f.linked("clean", CiState::Passing).await;
     f.allow(true).await;
-    f.github("aa1", "blocked", merged());
-    let err = f.merge(&t).await.unwrap_err();
-    assert!(matches!(err, MergeError::GithubNotReady(_)), "{err}");
-    assert!(f.puts().is_empty());
+    f.github(
+        "aa1",
+        "blocked",
+        StubResponse::ok(json!({ "status": "enqueued", "details": { "state": "QUEUED" } })),
+    );
+    assert!(matches!(
+        f.submit(&t).await.unwrap(),
+        MergeOutcome::Queued(q) if q.state.as_deref() == Some("QUEUED")
+    ));
+    assert_eq!(methods_sent(&f), ["merge"]);
 
     // GitHub refuses the merge itself (405).
     f.github(
@@ -383,7 +370,6 @@ async fn an_unmergeable_pr_merges_nothing() {
         matches!(err, MergeError::Refused(MergeRefused::NotMergeable)),
         "{err}"
     );
-    assert!(err.to_string().contains("(405)"), "{err}");
     assert!(
         !err.to_string().contains("Pull Request is not mergeable"),
         "GitHub's own words are not passed on"
@@ -470,13 +456,6 @@ fn methods_sent(f: &Fx) -> Vec<String> {
         .collect()
 }
 
-fn not_allowed(what: &str) -> StubResponse {
-    StubResponse::json(
-        405,
-        json!({ "message": format!("{what} are not allowed on this repository.") }),
-    )
-}
-
 #[tokio::test]
 async fn merge_settings_are_read_with_the_merge_token() {
     let f = fx().await;
@@ -507,26 +486,25 @@ async fn merge_settings_are_read_with_the_merge_token() {
 }
 
 #[tokio::test]
-async fn unknown_merge_settings_try_the_methods_in_order() {
+async fn unknown_merge_settings_use_the_default_method_once() {
     let f = fx().await;
     let t = f.linked("clean", CiState::Passing).await;
     f.allow(true).await;
     f.github("aa1", "clean", merged());
     f.stub
         .get(REPO, vec![StubResponse::ok(json!({ "name": "web" }))]);
-    f.stub
-        .on("PUT", MERGE, vec![not_allowed("Merge commits"), merged()]);
+    f.stub.on("PUT", MERGE, vec![merged()]);
     let m = f.merge(&t).await.unwrap();
-    assert_eq!(m.method, MergeMethod::Squash);
-    assert_eq!(methods_sent(&f), ["merge", "squash"]);
+    assert_eq!(m.method, MergeMethod::Merge);
+    assert_eq!(methods_sent(&f), ["merge"]);
     let events = f.store.task_events(t.id).await.unwrap();
     let e = events
         .iter()
         .find(|e| e.kind == TaskEventKind::MergedFromUi)
         .unwrap();
-    assert_eq!(e.payload.as_ref().unwrap()["method"], "squash");
+    assert_eq!(e.payload.as_ref().unwrap()["method"], "merge");
 
-    // A 405 that is not about the method stops at once.
+    // A 405 is an ordinary refusal; it never triggers a synchronous fallback.
     let f = fx().await;
     let t = f.linked("clean", CiState::Passing).await;
     f.allow(true).await;
@@ -544,261 +522,58 @@ async fn unknown_merge_settings_try_the_methods_in_order() {
 }
 
 #[tokio::test]
-async fn every_method_refused_says_so() {
+async fn failed_async_merge_is_not_recorded_as_merged() {
     let f = fx().await;
     let t = f.linked("clean", CiState::Passing).await;
     f.allow(true).await;
     f.github("aa1", "clean", merged());
     f.stub.get(REPO, vec![StubResponse::ok(json!({}))]);
-    f.stub.on(
-        "PUT",
-        MERGE,
-        vec![
-            not_allowed("Merge commits"),
-            not_allowed("Squash merges"),
-            not_allowed("Rebase merges"),
-            merged(),
-        ],
-    );
-    let err = f.merge(&t).await.unwrap_err();
-    assert!(matches!(err, MergeError::AllMethodsRefused(_)), "{err}");
-    assert!(
-        err.to_string().contains("(merge, squash, rebase)")
-            && err.to_string().contains("nothing was merged"),
-        "{err}"
-    );
-    assert_eq!(
-        methods_sent(&f),
-        ["merge", "squash", "rebase"],
-        "at most the three"
-    );
+    f.stub.on("PUT", MERGE, vec![StubResponse::ok(json!({
+        "status": "failed", "details": { "message": "checks failed" }
+    }))]);
+    assert!(matches!(
+        f.submit(&t).await.unwrap(),
+        MergeOutcome::Failed { number: 12 }
+    ));
     assert!(
         !f.store
             .task_events(t.id)
             .await
             .unwrap()
             .iter()
-            .any(|e| e.kind == TaskEventKind::MergedFromUi)
-    );
-}
-
-/// GitHub's undocumented wording for a merge into a queue-protected branch; Axle matches
-/// only "merge queue" in it.
-fn queue_required() -> StubResponse {
-    StubResponse::json(
-        405,
-        json!({ "message": "Repository rule violations found\n\nChanges must be made through the merge queue" }),
-    )
-}
-
-fn entry(position: i64) -> StubResponse {
-    StubResponse::ok(
-        json!({ "data": { "enqueuePullRequest": { "mergeQueueEntry": {
-        "id": "MQE_1", "position": position, "state": "QUEUED"
-    } } } }),
-    )
-}
-
-#[tokio::test]
-async fn a_queue_required_refusal_enqueues_the_same_head() {
-    let f = fx().await;
-    let t = f.linked("clean", CiState::Passing).await;
-    f.allow(true).await;
-    f.github("aa1", "clean", queue_required());
-    f.enqueue(vec![entry(2)]);
-    let q = match f.submit(&t).await.unwrap() {
-        MergeOutcome::Queued(q) => q,
-        other => panic!("{other:?}"),
-    };
-    assert_eq!((q.number, q.position), (12, Some(2)));
-    assert_eq!(q.state.as_deref(), Some("QUEUED"));
-    assert_eq!(methods_sent(&f), ["merge"], "one REST try, then the queue");
-
-    let posts = f.posts();
-    assert_eq!(posts.len(), 1, "the 405 named the queue: no lookup needed");
-    assert_eq!(posts[0].authorization.as_deref(), Some("Bearer w0k"));
-    let body: Value = serde_json::from_str(&posts[0].body).unwrap();
-    assert!(
-        body["query"]
-            .as_str()
-            .unwrap()
-            .contains("enqueuePullRequest")
-    );
-    assert_eq!(
-        body["variables"],
-        json!({ "id": "PR_kwDOacme12", "head": "aa1" })
-    );
-
-    let events = f.store.task_events(t.id).await.unwrap();
-    assert!(!events.iter().any(|e| e.kind == TaskEventKind::MergedFromUi));
-    let e = events
-        .iter()
-        .find(|e| e.kind == TaskEventKind::QueuedFromUi)
-        .expect("history records the enqueue");
-    assert_eq!(e.payload.as_ref().unwrap()["head_sha"], "aa1");
-    assert_eq!(e.payload.as_ref().unwrap()["position"], 2);
-    let notes: Vec<_> = f
-        .store
-        .task_thread(t.id)
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|m| m.kind == MessageKind::System)
-        .collect();
-    assert_eq!(
-        notes.last().and_then(|m| m.subject.as_deref()),
-        Some("PR #12 added to the merge queue from the task page")
+            .any(|e| matches!(e.kind, TaskEventKind::MergedFromUi | TaskEventKind::QueuedFromUi))
     );
 }
 
 #[tokio::test]
-async fn any_405_on_a_branch_with_a_queue_enqueues() {
+async fn pending_async_merge_is_not_recorded_as_merged_or_queued() {
     let f = fx().await;
     let t = f.linked("clean", CiState::Passing).await;
     f.allow(true).await;
-    // Worded differently from what Axle matches: the branch's queue decides.
+    let uuid = "00000000-0000-4000-8000-000000000789";
     f.github(
         "aa1",
         "clean",
-        StubResponse::json(405, json!({ "message": "Pull Request is not mergeable" })),
+        StubResponse::json(202, json!({ "uuid": uuid })),
     );
-    f.queue(true);
-    f.enqueue(vec![entry(1)]);
+    f.stub.get(
+        &format!("{MERGE}/{uuid}"),
+        vec![StubResponse::ok(json!({
+            "status": "pending", "details": { "uuid": uuid }
+        }))],
+    );
     assert!(matches!(
         f.submit(&t).await.unwrap(),
-        MergeOutcome::Queued(_)
+        MergeOutcome::Pending { number: 12, uuid: pending_uuid } if pending_uuid == uuid
     ));
-}
-
-#[tokio::test]
-async fn an_enqueue_with_a_moved_head_merges_nothing() {
-    let f = fx().await;
-    let t = f.linked("clean", CiState::Passing).await;
-    f.allow(true).await;
-    f.github("aa1", "clean", queue_required());
-    // GitHub refuses without saying why; read again, the head has moved.
-    f.stub.get(
-        PULL,
-        vec![
-            StubResponse::ok(live("aa1", "clean")),
-            StubResponse::ok(live("bb2", "clean")),
-        ],
-    );
-    f.enqueue(vec![StubResponse::ok(json!({
-        "data": { "enqueuePullRequest": null },
-        "errors": [{ "type": "UNPROCESSABLE", "message": "Something went wrong" }]
-    }))]);
-    let err = f.submit(&t).await.unwrap_err();
     assert!(
-        matches!(err, MergeError::Refused(MergeRefused::HeadMoved)),
-        "{err}"
-    );
-    assert!(!err.to_string().contains("Something went wrong"), "{err}");
-    assert!(
-        !f.store
+        f.store
             .task_events(t.id)
             .await
             .unwrap()
             .iter()
-            .any(|e| e.kind == TaskEventKind::QueuedFromUi)
+            .all(|e| !matches!(e.kind, TaskEventKind::MergedFromUi | TaskEventKind::QueuedFromUi))
     );
-
-    // GitHub says the expected head did not match: a moved head without a second read.
-    let f = fx().await;
-    let t = f.linked("clean", CiState::Passing).await;
-    f.allow(true).await;
-    f.github("aa1", "clean", queue_required());
-    f.enqueue(vec![StubResponse::ok(json!({
-        "data": { "enqueuePullRequest": null },
-        "errors": [{ "message": "Expected head oid aa1 does not match the pull request head" }]
-    }))]);
-    assert!(matches!(
-        f.submit(&t).await,
-        Err(MergeError::Refused(MergeRefused::HeadMoved))
-    ));
-
-    // Refused with the head unchanged: the queue's own refusal.
-    let f = fx().await;
-    let t = f.linked("clean", CiState::Passing).await;
-    f.allow(true).await;
-    f.github("aa1", "clean", queue_required());
-    f.enqueue(vec![StubResponse::ok(json!({
-        "errors": [{ "type": "UNPROCESSABLE", "message": "Pull request is not ready" }]
-    }))]);
-    let err = f.submit(&t).await.unwrap_err();
-    assert!(
-        matches!(err, MergeError::Refused(MergeRefused::QueueRefused)),
-        "{err}"
-    );
-    assert!(err.to_string().contains("merge queue"), "{err}");
-}
-
-#[tokio::test]
-async fn blocked_is_ready_only_when_the_branch_has_a_queue() {
-    // With a queue: offered as ready, and pressing goes straight to the queue.
-    let f = fx().await;
-    let t = f.linked("blocked", CiState::Passing).await;
-    f.allow(true).await;
-    f.queue(true);
-    let offer = f
-        .state
-        .delivery
-        .merge_offer(&t, f.state.merger.as_deref())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(offer.not_ready.is_empty(), "{:?}", offer.not_ready);
-    assert!(offer.queue);
-    f.github("aa1", "blocked", merged());
-    f.enqueue(vec![entry(1)]);
-    assert!(matches!(
-        f.submit(&t).await.unwrap(),
-        MergeOutcome::Queued(_)
-    ));
-    assert!(f.puts().is_empty(), "no direct merge is tried");
-    let lookups = f
-        .posts()
-        .into_iter()
-        .filter(|r| r.authorization.as_deref() == Some("Bearer r0k"))
-        .count();
-    assert_eq!(lookups, 1, "the queue lookup is kept for the cycle");
-
-    // With CI failing, blocked stays blocked even behind a queue.
-    let f = fx().await;
-    let t = f.linked("blocked", CiState::Failing).await;
-    f.allow(true).await;
-    f.queue(true);
-    let offer = f
-        .state
-        .delivery
-        .merge_offer(&t, f.state.merger.as_deref())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        offer.not_ready,
-        ["CI is failing.", "Branch rules block the merge."]
-    );
-
-    // Without a queue: not ready, and nothing is sent.
-    let f = fx().await;
-    let t = f.linked("blocked", CiState::Passing).await;
-    f.allow(true).await;
-    f.queue(false);
-    let offer = f
-        .state
-        .delivery
-        .merge_offer(&t, f.state.merger.as_deref())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(offer.not_ready, ["Branch rules block the merge."]);
-    assert!(!offer.queue);
-    match f.submit(&t).await {
-        Err(MergeError::NotReady(why)) => assert_eq!(why, ["Branch rules block the merge."]),
-        other => panic!("{other:?}"),
-    }
-    assert!(f.puts().is_empty());
 }
 
 /// GitHub's PR #12 merged, as a read after the merge returns it.

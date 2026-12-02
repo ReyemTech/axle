@@ -151,39 +151,6 @@ impl WorkKind {
     }
 }
 
-/// How long a merge-queue lookup is kept: one default poll interval, so the answer is
-/// read at most once a cycle per repo and branch.
-pub const MERGE_QUEUE_TTL: Duration = Duration::seconds(super::DEFAULT_POLL_SECS as i64);
-
-/// Which base branches have a merge queue, as last read, for **Merge PR**.
-///
-/// Cost: one lookup is one GraphQL `POST` costing 1 point of GraphQL's own hourly budget
-/// (separate from REST's, and not counted in the poller's per-cycle cap, like the merge
-/// itself). It is made only for a PR whose mergeable state is `blocked` (the task page and
-/// the merge) or that GitHub refused with `405`, and at most once per repo and branch per
-/// `MERGE_QUEUE_TTL`. Enqueueing is one more `POST` (a mutation, also 1 point), only when
-/// the human presses **Merge PR**.
-#[derive(Debug, Default)]
-pub struct QueueCache {
-    entries: BTreeMap<String, (bool, OffsetDateTime)>,
-}
-
-impl QueueCache {
-    /// The kept answer for `key` (`owner/name:branch`), if it was read within the TTL.
-    pub fn get(&self, key: &str, now: OffsetDateTime) -> Option<bool> {
-        self.entries
-            .get(key)
-            .filter(|(_, at)| now - *at < MERGE_QUEUE_TTL && now >= *at)
-            .map(|(queued, _)| *queued)
-    }
-
-    pub fn put(&mut self, key: String, queued: bool, now: OffsetDateTime) {
-        self.entries
-            .retain(|_, (_, at)| now - *at < MERGE_QUEUE_TTL);
-        self.entries.insert(key, (queued, now));
-    }
-}
-
 /// The items one cycle does, costing at most `cap` requests, and how many roll over. Within
 /// a repo, the item that waited longest goes first (see `WorkItem::rank`); across repos, one
 /// at a time in turn, the repo with the longest-waiting item first. An item that does not
@@ -245,23 +212,6 @@ mod tests {
         b.on_success();
         assert!(b.ready(t));
         assert_eq!((b.on_transient(t) - t).whole_minutes(), 1);
-    }
-
-    #[test]
-    fn queue_lookups_kept_for_a_cycle() {
-        let t = datetime!(2026-11-28 10:00 UTC);
-        let mut c = QueueCache::default();
-        assert_eq!(c.get("acme/web:main", t), None);
-        c.put("acme/web:main".into(), true, t);
-        assert_eq!(
-            c.get("acme/web:main", t + Duration::seconds(89)),
-            Some(true)
-        );
-        assert_eq!(c.get("acme/web:main", t + MERGE_QUEUE_TTL), None);
-        assert_eq!(c.get("acme/web:dev", t), None);
-        c.put("acme/web:dev".into(), false, t + MERGE_QUEUE_TTL);
-        assert_eq!(c.get("acme/web:dev", t + MERGE_QUEUE_TTL), Some(false));
-        assert_eq!(c.entries.len(), 1, "expired answers are dropped");
     }
 
     #[test]

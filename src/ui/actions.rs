@@ -757,6 +757,8 @@ pub async fn merge_pr(
             let done = match outcome {
                 crate::service::delivery::merge::MergeOutcome::Merged(_) => "merged",
                 crate::service::delivery::merge::MergeOutcome::Queued(_) => "queued",
+                crate::service::delivery::merge::MergeOutcome::Pending { .. } => "pending",
+                crate::service::delivery::merge::MergeOutcome::Failed { .. } => "merge_failed",
             };
             return Ok(see_other(&format!("/ui/tasks/{id}?{done}=1")));
         }
