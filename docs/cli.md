@@ -112,6 +112,14 @@ terminal) is checked against every live task. The project is the repository's, r
 the bridge does (`AXL_PROJECT`, `.axl`, git `origin`, else the local project), whichever
 folder the harness started in.
 
+A commit to `main` or `master` under a session that holds a task in the project (planning
+or claimed, lease live) also gets one line per held task, since claimed work belongs in its
+own worktree and branch. Another branch, a detached HEAD, or holding nothing adds nothing:
+
+```text
+axl guard: you hold axl-8a045c4c; work in its worktree, not on main (warning only; commit continues)
+```
+
 The hook lives where `git rev-parse --git-path hooks` says, so `core.hooksPath` and linked
 worktrees (which share one hooks directory) are respected. A new hook is a small `#!/bin/sh`
 script. An existing shell hook is chained: the guard's `# >>> axle >>>` block goes right after

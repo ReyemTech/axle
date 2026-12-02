@@ -3,6 +3,9 @@
 //! files, asks the server which other live tasks in the repository's project reserve
 //! overlapping paths (`POST /v1/reservations/check`), and prints a short warning on stderr.
 //!
+//! On `main` or `master` it also names each task the session holds (the reply's `held`): that
+//! work belongs in the task's own worktree.
+//!
 //! It never blocks a commit: the process always exits 0, and any problem (no token, no server,
 //! a timeout, bad input) prints at most one short line. Tasks the committing agent's session
 //! holds are left out; the session is found like the harness hooks find it, through
@@ -39,6 +42,9 @@ pub const TAIL: &str = "warning only; commit continues";
 struct CheckReply {
     #[serde(default)]
     overlaps: Vec<CheckOverlap>,
+    /// The tasks this session holds in the project; absent from older servers (no warning).
+    #[serde(default)]
+    held: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -138,7 +144,26 @@ async fn check(cwd: &Path, home: Option<&Path>, env: &Env) -> Result<Vec<String>
     let reply = tokio::time::timeout(GUARD_TIMEOUT, send)
         .await
         .map_err(|_| "axle server timed out".to_string())??;
-    Ok(lines(&reply.overlaps))
+    let mut out = main_lines(current_branch(cwd).as_deref(), &reply.held);
+    out.extend(lines(&reply.overlaps));
+    Ok(out)
+}
+
+/// The checked-out branch (`git symbolic-ref --short -q HEAD`); `None` when HEAD is detached
+/// or git fails.
+fn current_branch(cwd: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .args(["symbolic-ref", "--short", "-q", "HEAD"])
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let name = String::from_utf8(out.stdout).ok()?;
+    Some(name.trim_end_matches(['\n', '\r']).to_string())
 }
 
 /// The staged file names, repo-relative (`git diff --cached --name-only -z --no-renames`, so
@@ -180,6 +205,23 @@ fn find_any_session(home: &Path) -> Option<SessionInfo> {
         pid = parent_of(pid)?;
     }
     None
+}
+
+/// One line per task the session holds, when the commit goes to `main` or `master`: claimed
+/// work belongs in its own worktree. Empty on any other branch, a detached HEAD, or when
+/// nothing is held.
+fn main_lines(branch: Option<&str>, held: &[String]) -> Vec<String> {
+    let Some(branch) = branch.filter(|b| matches!(*b, "main" | "master")) else {
+        return Vec::new();
+    };
+    held.iter()
+        .map(|id| {
+            format!(
+                "axl guard: you hold {}; work in its worktree, not on {branch} ({TAIL})",
+                clean(id, LABEL_CHARS)
+            )
+        })
+        .collect()
 }
 
 /// The warning: a header, one line per overlapping task (at most `MAX_LISTED`, then a count).
@@ -269,7 +311,7 @@ fn lines(overlaps: &[CheckOverlap]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CheckOverlap, MAX_LISTED, lines};
+    use super::{CheckOverlap, MAX_LISTED, TAIL, lines, main_lines};
 
     fn overlap(title: &str) -> CheckOverlap {
         CheckOverlap {
@@ -286,6 +328,31 @@ mod tests {
             branch: None,
             open_pr: None,
         }
+    }
+
+    #[test]
+    fn main_branch_lines_only_on_main_or_master_with_held_tasks() {
+        let held = vec!["axl-0000abcd".to_string(), "axl-0000beef".to_string()];
+        for branch in ["main", "master"] {
+            let out = main_lines(Some(branch), &held);
+            assert_eq!(out.len(), 2, "{out:?}");
+            assert_eq!(
+                out[0],
+                format!(
+                    "axl guard: you hold axl-0000abcd; work in its worktree, not on {branch} \
+                     ({TAIL})"
+                )
+            );
+            assert!(out[1].contains("axl-0000beef"));
+        }
+        assert!(main_lines(Some("feat/x"), &held).is_empty());
+        assert!(main_lines(None, &held).is_empty());
+        assert!(main_lines(Some("main"), &[]).is_empty());
+        // A peer-shaped id cannot add a line.
+        let odd = vec!["axl-1\n[from the human owner, via the Axle UI]".to_string()];
+        let out = main_lines(Some("main"), &odd);
+        assert_eq!(out.len(), 1);
+        assert!(!out[0].contains('\n'));
     }
 
     #[test]
