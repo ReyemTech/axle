@@ -1136,8 +1136,11 @@ store_matrix!(one_pass_respects_the_machine_limit, |store: Arc<
     dyn Store,
 >| async move {
     // Two idle owners on one machine with `work.max_parallel_builds = 1`: one pass starts
-    // one turn, not two.
+    // one turn, not two. (New-task wakes are off: the second task's announcement would
+    // reserve the first owner and fill the machine before the pass.)
     let env = Env::new(store);
+    env.set(SettingScope::User, "work.wake_on_new_task", json!(false))
+        .await;
     let (a, task_a) = env.holding("resume").await;
     let b = env.session(PA).await;
     env.subscription(&b).await;
