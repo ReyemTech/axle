@@ -40,6 +40,16 @@ pub const MAX_FAILED_POLLS: u32 = 3;
 const AUTONOMY_VALIDITY_POLL: Duration = Duration::from_secs(5);
 const AUTONOMY_HOLD_MAX: Duration = Duration::from_secs(15 * 60);
 
+/// OpenCode prompt IDs only require the `msg_` prefix. Replacing punctuation keeps the
+/// Axle wake ID stable and path-safe so a later cancellation can address the same inbox row.
+fn autonomy_prompt_id(wake_id: &str) -> String {
+    let suffix: String = wake_id
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+        .collect();
+    format!("msg_axl_{suffix}")
+}
+
 /// The gate for `opencode --version`'s output (`wake::Gate`, fail closed).
 pub fn gate_for(output: Result<String, ApiError>) -> Gate {
     match output {
@@ -166,6 +176,13 @@ impl OpencodeSession {
         probe
     }
 
+    async fn cancel_autonomy_prompt(&self, native: &str, inbox_id: &str) -> Result<(), ApiError> {
+        let path = format!("/api/session/{native}/inbox/{inbox_id}");
+        (self.request)(Method::DELETE, &path, None)
+            .await
+            .map(|_| ())
+    }
+
     /// A successful bridge-wide poll confirms the same API is answering and recovers the
     /// channel from failures accumulated by on-demand probes.
     pub fn reset_failed_polls(&self) {
@@ -285,22 +302,70 @@ impl WakeAdapter for OpencodeSession {
                     }
                 }
                 Ok(Probe::Idle) => {
-                    // Revalidate after the busy wait and immediately before the POST. The
-                    // prompt stays local until this boundary; OpenCode's queue outlives us.
+                    // Revalidate after the busy wait and immediately before the POST. Give
+                    // OpenCode a stable inbox id so a cancellation can remove the prompt if
+                    // a turn becomes busy between this probe and the submission.
                     if !validity.is_valid().await {
                         return None;
                     }
                     let path = format!("/api/session/{native}/prompt");
-                    let body = json!({ "text": d.text, "delivery": "queue" }).to_string();
-                    return Some(
-                        match (self.request)(Method::POST, &path, Some(body)).await {
-                            Ok(_) => PokeOutcome::Sent,
-                            Err(e) => PokeOutcome::Failed(e.to_string()),
-                        },
-                    );
+                    let inbox_id = autonomy_prompt_id(&d.id);
+                    let body = json!({
+                        "id": inbox_id.clone(),
+                        "text": d.text,
+                        "delivery": "queue"
+                    })
+                    .to_string();
+                    let submit = (self.request)(Method::POST, &path, Some(body));
+                    tokio::pin!(submit);
+                    let result = tokio::select! {
+                        biased;
+                        () = validity.cancelled() => {
+                            // Keep the POST alive so DELETE cannot overtake admission. Even
+                            // when the response is lost, delete the stable id afterward.
+                            let _ = submit.await;
+                            if let Err(e) = self.cancel_autonomy_prompt(&native, &inbox_id).await {
+                                return Some(PokeOutcome::Failed(format!(
+                                    "could not cancel the queued OpenCode autonomy prompt: {e}"
+                                )));
+                            }
+                            return None;
+                        }
+                        result = &mut submit => result,
+                    };
+                    return match result {
+                        Ok(_) if !validity.is_valid().await => {
+                            match self.cancel_autonomy_prompt(&native, &inbox_id).await {
+                                Ok(()) => None,
+                                Err(e) => Some(PokeOutcome::Failed(format!(
+                                    "could not cancel the queued OpenCode autonomy prompt: {e}"
+                                ))),
+                            }
+                        }
+                        Ok(_) => Some(PokeOutcome::Sent),
+                        Err(_) if !validity.is_valid().await => {
+                            match self.cancel_autonomy_prompt(&native, &inbox_id).await {
+                                Ok(()) => None,
+                                Err(e) => Some(PokeOutcome::Failed(format!(
+                                    "could not cancel the queued OpenCode autonomy prompt: {e}"
+                                ))),
+                            }
+                        }
+                        Err(e) => Some(PokeOutcome::Failed(e.to_string())),
+                    };
                 }
             }
         }
+    }
+
+    async fn cancel_delivery(&self, id: &str) -> Result<(), String> {
+        let Some(native) = self.native() else {
+            return Ok(());
+        };
+        let inbox_id = autonomy_prompt_id(id);
+        self.cancel_autonomy_prompt(&native, &inbox_id)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     fn guarded_timeout(&self, validity: &dyn WakeValidity) -> Duration {

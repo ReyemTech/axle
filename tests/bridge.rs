@@ -1536,6 +1536,7 @@ store_matrix!(
 struct Gated {
     gate: tokio::sync::Semaphore,
     done: Mutex<Vec<String>>,
+    cancelled: Mutex<Vec<String>>,
     started: tokio::sync::Notify,
     dropped: tokio::sync::Notify,
 }
@@ -1570,6 +1571,10 @@ impl WakeAdapter for Gated {
             let _open = self.gate.acquire().await.unwrap();
         }
         self.poke(&d.text).await
+    }
+    async fn cancel_delivery(&self, id: &str) -> Result<(), String> {
+        self.cancelled.lock().unwrap().push(id.to_string());
+        Ok(())
     }
     fn deliver_timeout(&self) -> Duration {
         Duration::from_secs(60)
@@ -1664,6 +1669,7 @@ async fn gated_listener(
     let adapter = Arc::new(Gated {
         gate: tokio::sync::Semaphore::new(0),
         done: Mutex::default(),
+        cancelled: Mutex::default(),
         started: tokio::sync::Notify::new(),
         dropped: tokio::sync::Notify::new(),
     });
@@ -1723,6 +1729,7 @@ async fn cancelled_autonomy_wake_waiting_for_busy_codex_turn_never_starts() {
     let adapter = Arc::new(Gated {
         gate: tokio::sync::Semaphore::new(0),
         done: Mutex::default(),
+        cancelled: Mutex::default(),
         started: tokio::sync::Notify::new(),
         dropped: tokio::sync::Notify::new(),
     });
@@ -1766,6 +1773,10 @@ async fn cancelled_autonomy_wake_waiting_for_busy_codex_turn_never_starts() {
     tokio::time::timeout(Duration::from_secs(2), adapter.dropped.notified())
         .await
         .expect("cancellation drops the delivery waiting for the turn to end");
+    wait_for("the adapter cancellation", || {
+        adapter.cancelled.lock().unwrap().contains(&wake_id)
+    })
+    .await;
 
     adapter.gate.add_permits(1);
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1781,6 +1792,7 @@ async fn cancellation_before_wake_arrives_is_remembered() {
     let adapter = Arc::new(Gated {
         gate: tokio::sync::Semaphore::new(0),
         done: Mutex::default(),
+        cancelled: Mutex::default(),
         started: tokio::sync::Notify::new(),
         dropped: tokio::sync::Notify::new(),
     });
@@ -1817,6 +1829,59 @@ async fn cancellation_before_wake_arrives_is_remembered() {
         "a wake whose cancellation arrived first never enters delivery"
     );
     assert!(adapter.done.lock().unwrap().is_empty());
+    looped.abort();
+}
+
+#[tokio::test]
+async fn cancellation_after_delivery_reaches_harness_adapter() {
+    let (server, frames) = controlled_wake_server().await;
+    let cfg = wake_config(&server, "tok-1");
+    let session = cfg.session_id;
+    let adapter = Arc::new(Gated {
+        gate: tokio::sync::Semaphore::new(0),
+        done: Mutex::default(),
+        cancelled: Mutex::default(),
+        started: tokio::sync::Notify::new(),
+        dropped: tokio::sync::Notify::new(),
+    });
+    let looped = tokio::spawn(wake_loop(
+        axle::bridge::Bridge::new(cfg),
+        adapter.clone(),
+        session,
+    ));
+    let wake_id = format!("wake-{}", uuid::Uuid::now_v7());
+    frames
+        .send(format!(
+            "event: AutonomyWakeRequested\ndata: {}\n\n",
+            serde_json::json!({
+                "session": session,
+                "task": null,
+                "trigger": "autonomy_pickup",
+                "text": "already handed to the harness",
+                "steer_ok": true,
+                "id": wake_id,
+            })
+        ))
+        .unwrap();
+
+    wait_for("the wake delivery", || {
+        adapter
+            .done
+            .lock()
+            .unwrap()
+            .contains(&"already handed to the harness".to_string())
+    })
+    .await;
+    frames
+        .send(format!(
+            "event: WakeCancelled\ndata: {}\n\n",
+            serde_json::json!({"session": session, "id": wake_id})
+        ))
+        .unwrap();
+    wait_for("the late harness cancellation", || {
+        adapter.cancelled.lock().unwrap().contains(&wake_id)
+    })
+    .await;
     looped.abort();
 }
 

@@ -184,6 +184,11 @@ pub trait WakeAdapter: Send + Sync {
             None
         }
     }
+    /// Cancels an autonomy delivery that may already be queued in the harness. Most
+    /// adapters only hold wakes in the bridge and need no external cancellation.
+    async fn cancel_delivery(&self, _id: &str) -> Result<(), String> {
+        Ok(())
+    }
     /// The longest one `deliver` may take before it counts as failed.
     fn deliver_timeout(&self) -> Duration {
         POKE_TIMEOUT
@@ -493,6 +498,8 @@ struct Lanes {
     pending: Pending,
     http: reqwest::Client,
     session: SessionId,
+    bridge: Bridge,
+    adapter: Arc<dyn WakeAdapter>,
 }
 
 impl Lanes {
@@ -509,6 +516,8 @@ impl Lanes {
             pending,
             http: http.clone(),
             session,
+            bridge: bridge.clone(),
+            adapter: adapter.clone(),
         }
     }
 
@@ -540,6 +549,12 @@ impl Lanes {
         };
         if cancel.session == self.session {
             self.pending.cancel(&cancel.id);
+            let (bridge, adapter, id) = (self.bridge.clone(), self.adapter.clone(), cancel.id);
+            tokio::spawn(async move {
+                if let Err(reason) = adapter.cancel_delivery(&id).await {
+                    bridge.problem(&format!("wake cancellation: {reason}"));
+                }
+            });
         }
     }
 }
