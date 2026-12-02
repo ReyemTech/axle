@@ -155,6 +155,9 @@ pub async fn status_with(
         session_lines(&mut lines, &env.home, &url, token).await;
     }
     harness_lines(&mut lines, env, &dir);
+    if let Some(l) = codex_multi_agent_line(env, &dir) {
+        lines.push(l);
+    }
     if let Some(l) = codex_wake_line(env) {
         lines.push(l);
     }
@@ -444,6 +447,22 @@ fn service_line(env: &InstallEnv<'_>, local: bool) -> Option<StatusLine> {
         Ok(ServiceState::NotInstalled) => None,
         Err(e) => Some(line("service", format!("could not check ({e})"), None)),
     }
+}
+
+/// Codex's `features.multi_agent_v2`, which lets a session hand claimed work to a subagent:
+/// `on (set by axl)`, `on (yours)`, `off (yours)` or `not set`. Shown when Codex is found or
+/// was installed. Information only.
+fn codex_multi_agent_line(env: &InstallEnv<'_>, dir: &AxlDir) -> Option<StatusLine> {
+    let manifest = Manifest::load(dir).unwrap_or_default();
+    let recorded = manifest.entries.iter().any(|e| e.harness == Harness::Codex);
+    if !recorded && !Harness::Codex.detect(&env.home, env.path_env.as_deref()) {
+        return None;
+    }
+    Some(line(
+        "Codex multi_agent_v2",
+        codex::multi_agent_status(&env.home, &manifest),
+        None,
+    ))
 }
 
 /// How Axle can wake an idle Codex session on this machine, when a `codex` is on the

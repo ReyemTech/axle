@@ -15,6 +15,9 @@ adds:
 - the `[mcp_servers.axle]` bridge;
 - a hooks block for `SessionStart`, `PostToolUse` and `Stop`, each running
   `axl hook <event> --harness codex`, between `# >>> axle >>>` and `# <<< axle <<<` markers;
+- `multi_agent_v2 = true` under `[features]`, so a session can hand claimed work to a
+  subagent in the task's own worktree. If you already set `features.multi_agent_v2` yourself,
+  to `true` or `false`, install leaves it as it is and records nothing;
 - the short instructions block in `AGENTS.md`.
 
 Everything outside those pieces, including your comments and key order, is left as it was,
@@ -22,7 +25,10 @@ and a `config.toml.axl-backup-<UTC timestamp>` copy is saved first.
 
 **Codex asks you to trust new hooks the next time it starts.** Review and approve them with
 `/hooks`; until you do, the bridge works but mail is not surfaced. `axl uninstall --harness
-codex` removes the block. See the [CLI reference](../cli.md#axl-install).
+codex` removes the block, and `multi_agent_v2` too when install set it (a `[features]` table
+install created goes with it; one you had keeps its other keys). `axl status` shows the
+setting on a `Codex multi_agent_v2` line: `on (set by axl)`, `on (yours)`, `off (yours)` or
+`not set`. See the [CLI reference](../cli.md#axl-install).
 
 Start Codex in a repository and ask it to call `whoami`. The agent shows up as
 `<project>/<host>/codex`.
@@ -294,6 +300,14 @@ timeout = 10
 type = "command"
 command = "axl hook session-end --harness codex"
 timeout = 3
+```
+
+`axl install` also turns on Codex's multi-agent v2, so a session can hand claimed work to a
+subagent. By hand:
+
+```toml
+[features]
+multi_agent_v2 = true
 ```
 
 Without the hooks the agent sees messages only when it calls `fetch_inbox` or `whoami`, so

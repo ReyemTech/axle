@@ -1860,6 +1860,22 @@ fn value_of<'a>(report: &'a StatusReport, label: &str) -> &'a axle::cli::StatusL
 }
 
 #[tokio::test]
+async fn status_shows_codex_multi_agent_setting() {
+    let srv = server().await;
+    let home = full_home(&srv).await;
+    let service = FakeService::default();
+    let (report, _) = run_status(&home, &service, home.exe("bin/axl")).await;
+    assert_eq!(value_of(&report, "Codex multi_agent_v2").value, "not set");
+    let (installed, _) = run(&home, args(), &NoPrompt, false, &service, T1).await;
+    installed.unwrap();
+    let (report, text) = run_status(&home, &service, home.exe("bin/axl")).await;
+    assert!(report.ok, "{text}");
+    let l = value_of(&report, "Codex multi_agent_v2");
+    assert_eq!(l.value, "on (set by axl)");
+    assert_eq!(l.fix, None);
+}
+
+#[tokio::test]
 async fn status_shows_usage_lines() {
     use axle::client::{UsageConfig, load_config, save_config};
     use axle::domain::Billing;

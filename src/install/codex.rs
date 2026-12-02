@@ -12,6 +12,9 @@
 //! and any `axl hook <event>` handler at any path for the events Axle manages, are
 //! replaced by the managed form and recorded. An `axl hook` handler for an event Axle does
 //! not register in Codex (user-prompt-submit) is left alone.
+//!
+//! Install also turns on `[features] multi_agent_v2`, so a Codex session can hand claimed
+//! work to a subagent, unless the user already set that key either way.
 
 use std::path::{Path, PathBuf};
 
@@ -35,6 +38,8 @@ const EVENTS: [(&str, &str, i64); 4] = [
 
 const BRIDGE_ARGS: [&str; 3] = ["bridge", "--harness", "codex"];
 const MCP_KEY: &str = "mcp_servers.axle";
+/// Codex's multi-agent v2 feature flag, which lets an agent hand claimed work to a subagent.
+pub const MULTI_AGENT_KEY: &str = "features.multi_agent_v2";
 /// Codex kills a hook after this many seconds; `axl hook` gives up after 5 s on its own, so
 /// it always finishes first. SessionEnd uses a shorter 3 s: the session is already closing.
 const HOOK_TIMEOUT_SECS: i64 = 10;
@@ -207,6 +212,7 @@ fn plan_config(cx: &mut Ctx) -> Result<(), EditError> {
         )
     })?;
     edit_mcp(cx, &file, &mut doc)?;
+    edit_multi_agent(cx, &file, &mut doc);
     adopt_hooks(cx, &file, &mut doc)?;
 
     let body = hooks_body(&cx.axl);
@@ -303,6 +309,69 @@ fn edit_mcp(cx: &mut Ctx, file: &Path, doc: &mut DocumentMut) -> Result<(), Edit
         _ => cx.push(file, EntryKind::Added, MCP_KEY, None),
     }
     Ok(())
+}
+
+/// Sets `[features] multi_agent_v2 = true`, unless the user set it (true or false) on their
+/// own: then nothing is changed or recorded. A re-run keeps the first record, which says
+/// whether install also created the `[features]` table.
+fn edit_multi_agent(cx: &mut Ctx, file: &Path, doc: &mut DocumentMut) {
+    let ours = cx.known(file, MULTI_AGENT_KEY);
+    let current = match doc.get("features") {
+        None => None,
+        Some(Item::Table(t)) => t.get("multi_agent_v2").map(|i| i.as_bool()),
+        Some(Item::Value(toml_edit::Value::InlineTable(t))) => {
+            t.get("multi_agent_v2").map(toml_edit::Value::as_bool)
+        }
+        Some(_) => {
+            cx.plan.notes.push(format!(
+                "`features` in {} is not a table, so axl did not turn on Codex's multi_agent_v2; \
+                 add `multi_agent_v2 = true` under `[features]` yourself",
+                file.display()
+            ));
+            return;
+        }
+    };
+    match current {
+        // The user's own setting, either way.
+        Some(_) if !ours => return,
+        // Ours, still on: keep the record.
+        Some(Some(true)) => {}
+        // Ours once, but changed since: the user's now.
+        Some(_) => return,
+        None => {
+            let created = match doc.get_mut("features") {
+                Some(Item::Table(t)) => {
+                    t.insert("multi_agent_v2", toml_edit::value(true));
+                    false
+                }
+                Some(Item::Value(toml_edit::Value::InlineTable(t))) => {
+                    t.insert("multi_agent_v2", toml_edit::Value::from(true));
+                    false
+                }
+                Some(_) => unreachable!("shape checked above"),
+                None => {
+                    let mut t = Table::new();
+                    t.insert("multi_agent_v2", toml_edit::value(true));
+                    doc.insert("features", Item::Table(t));
+                    true
+                }
+            };
+            cx.push(
+                file,
+                EntryKind::Added,
+                MULTI_AGENT_KEY,
+                Some(serde_json::json!({ "created_table": created })),
+            );
+            return;
+        }
+    }
+    let original = cx
+        .manifest
+        .entries
+        .iter()
+        .find(|e| e.harness == Harness::Codex && e.file == file && e.key == MULTI_AGENT_KEY)
+        .and_then(|e| e.original.clone());
+    cx.push(file, EntryKind::Added, MULTI_AGENT_KEY, original);
 }
 
 /// Removes every `axl hook <event>` handler (any path) for the managed events, along with
@@ -433,8 +502,8 @@ fn plan_agents(cx: &mut Ctx) -> Result<(), EditError> {
     Ok(())
 }
 
-/// Plans the removal of what install added: the `axle` MCP table, the hooks block and the
-/// instructions block. Adopted hand-made entries are not restored (the backups keep them).
+/// Plans the removal of what install added: the `axle` MCP table, `features.multi_agent_v2`,
+/// the hooks block and the instructions block. Adopted hand-made entries are not restored (the backups keep them).
 /// A file install created is deleted once nothing else is left in it.
 pub fn plan_uninstall(home: &Path, manifest: &Manifest) -> Result<Plan, EditError> {
     let paths = Paths::new(home);
@@ -451,7 +520,7 @@ pub fn plan_uninstall(home: &Path, manifest: &Manifest) -> Result<Plan, EditErro
     let mut plan = Plan::default();
 
     let config = &paths.config;
-    if (has(config, MCP_KEY) || has(config, "block"))
+    if (has(config, MCP_KEY) || has(config, "block") || has(config, MULTI_AGENT_KEY))
         && let Some(before) = read(config)?
     {
         let manual = |reason: String| EditError::NeedsManual {
@@ -463,13 +532,27 @@ pub fn plan_uninstall(home: &Path, manifest: &Manifest) -> Result<Plan, EditErro
         if has(config, "block") {
             text = remove_block(&text).map_err(|e| manual(e.describe(config)))?;
         }
-        if has(config, MCP_KEY) {
+        if has(config, MCP_KEY) || has(config, MULTI_AGENT_KEY) {
             let mut doc: DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| {
                 manual(format!(
                     "it is not valid TOML ({e}); axl will not rewrite it"
                 ))
             })?;
-            remove_mcp(&mut doc);
+            if has(config, MCP_KEY) {
+                remove_mcp(&mut doc);
+            }
+            if let Some(e) = mine
+                .iter()
+                .find(|e| e.file == *config && e.key == MULTI_AGENT_KEY)
+            {
+                let created = e
+                    .original
+                    .as_ref()
+                    .and_then(|o| o.get("created_table"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                remove_multi_agent(&mut doc, created);
+            }
             text = doc.to_string();
         }
         let gone = created(config) && text.trim().is_empty();
@@ -515,6 +598,56 @@ fn remove_mcp(doc: &mut DocumentMut) {
     };
     if empty {
         doc.remove("mcp_servers");
+    }
+}
+
+/// Takes `features.multi_agent_v2` out again while it is still the `true` install wrote (a
+/// value the user changed since is theirs), and `[features]` too when install created it
+/// and nothing else is left in it.
+fn remove_multi_agent(doc: &mut DocumentMut, created_table: bool) {
+    let empty = match doc.get_mut("features") {
+        Some(Item::Table(t)) => {
+            if t.get("multi_agent_v2").and_then(Item::as_bool) == Some(true) {
+                t.remove("multi_agent_v2");
+            }
+            t.is_empty()
+        }
+        Some(Item::Value(toml_edit::Value::InlineTable(t))) => {
+            if t.get("multi_agent_v2").and_then(toml_edit::Value::as_bool) == Some(true) {
+                t.remove("multi_agent_v2");
+            }
+            t.is_empty()
+        }
+        _ => false,
+    };
+    if empty && created_table {
+        doc.remove("features");
+    }
+}
+
+/// `axl status`'s view of `features.multi_agent_v2` in `~/.codex/config.toml`:
+/// `on (set by axl)`, `on (yours)`, `off (yours)` or `not set`.
+pub fn multi_agent_status(home: &Path, manifest: &Manifest) -> String {
+    let file = Paths::new(home).config;
+    let text = match std::fs::read_to_string(&file) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return "not set".into(),
+        Err(e) => return format!("unknown ({} unreadable: {e})", file.display()),
+    };
+    let doc: toml::Table = match toml::from_str(&text) {
+        Ok(d) => d,
+        Err(_) => return format!("unknown ({} is not valid TOML)", file.display()),
+    };
+    let ours = manifest
+        .entries
+        .iter()
+        .any(|e| e.harness == Harness::Codex && e.file == file && e.key == MULTI_AGENT_KEY);
+    match doc.get("features").and_then(|f| f.get("multi_agent_v2")) {
+        None => "not set".into(),
+        Some(toml::Value::Boolean(true)) if ours => "on (set by axl)".into(),
+        Some(toml::Value::Boolean(true)) => "on (yours)".into(),
+        Some(toml::Value::Boolean(false)) => "off (yours)".into(),
+        Some(v) => format!("{v} (yours; not a boolean)"),
     }
 }
 
