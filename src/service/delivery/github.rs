@@ -249,7 +249,16 @@ impl DeliveryService {
             .max()
             .max(task.delivery_stage);
         let open = !matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled);
-        if into_default && open {
+        // A stack is merged with its last open PR: a bottom PR merged first (from the task
+        // page) records its own state but neither moves nor completes the task.
+        let stack_open = into_default
+            && self
+                .store
+                .task_prs(&[task.id])
+                .await?
+                .iter()
+                .any(|p| p.state == PrState::Open);
+        if into_default && open && !stack_open {
             let mut current = None;
             if from.is_none_or(|f| f < DeliveryStage::Merged) {
                 current = self.github_merge(&task, from, &s, pr).await?;
