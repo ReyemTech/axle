@@ -377,6 +377,11 @@ There is no cap on how many sessions one task wakes; the session caps, quiet hou
 wake-ups still apply. A work request still waiting for approval, and a subtask of a task in
 planning, wake nobody.
 
+A session whose harness account is at the project's `work.autonomy_limit_percent` (80% by
+default) of its 5-hour or weekly window, by a usable [limit reading](#harness-limits-and-autonomys-gate),
+is not offered the task either, so new work never spends a subscription near its limit. API-key
+sessions, and sessions with no usable reading, are offered it as before.
+
 **Peer-wake guards.** A peer's post or direct message is always delivered. A post wakes the
 owner, and a direct message the recipient, only when:
 

@@ -11,9 +11,8 @@
 //! the store on each pass (wake log, history, usage, readings, settings), so a restart loses
 //! nothing; holding writes nothing.
 //!
-//! TODO(#98, axl-162822b2): `WakeService::takes_new_work` in `src/service/wake/new_task.rs`
-//! is the hook point for this target check on new-task wakes; wire it to
-//! `SessionGate::target` once #98 merges.
+//! New-task wakes (`WakeService::announce_new_task`) apply the same subscription gate through
+//! `takes_new_work`: a session held at its limit is not offered new work.
 
 pub mod limits;
 pub mod rules;
