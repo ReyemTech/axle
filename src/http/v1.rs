@@ -19,8 +19,8 @@ use tokio::sync::broadcast::error::RecvError;
 
 use super::{ApiError, AppState, AuthToken};
 use crate::domain::{
-    Actor, Address, AgentId, Importance, MessageId, ProjectId, SessionId, TaskId, TaskStatus,
-    TurnState, WakeChannel, WakeOutcome,
+    Actor, Address, AgentId, Importance, MessageId, Priority, ProjectId, SessionId, TaskId,
+    TaskStatus, TurnState, WakeChannel, WakeOutcome,
 };
 use crate::events::Event;
 use crate::service::identity::{IdentityError, IdentityInput, IdentityService, Resolved};
@@ -896,6 +896,8 @@ pub struct LeaseItem {
     /// the MCP tools frame task titles.
     pub title: String,
     pub status: TaskStatus,
+    /// `low`, `normal`, `high` or `urgent`.
+    pub priority: Priority,
     /// `human` or the author's agent label.
     pub created_by: String,
     /// Who last replaced the title, when that is not its author.
@@ -923,6 +925,7 @@ async fn leases(
             id: t.id,
             title: t.title,
             status: t.status,
+            priority: t.priority,
             created_by,
             edited_by,
             project,
