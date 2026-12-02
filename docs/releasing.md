@@ -39,7 +39,8 @@ git tag v0.1.0 && git push origin v0.1.0
 ### Manual release (fallback)
 
 Bump `version` in `Cargo.toml`, run `cargo build` so `Cargo.lock` follows, add the
-`CHANGELOG.md` section, commit to `main`, then `git tag vX.Y.Z && git push origin vX.Y.Z`.
+`CHANGELOG.md` section, merge it to `main` through a pull request (with the `main` ruleset
+on, `main` takes no direct pushes), then tag that merge commit: `git tag vX.Y.Z && git push origin vX.Y.Z`.
 The tag must equal the Cargo version.
 
 Three workflows run on the tag:
@@ -57,9 +58,17 @@ Ubuntu 22.04 (glibc 2.35), so they run on older distros and in the distroless De
 
 ## CI
 
-`ci.yml` skips docs-only changes (`*.md`, `docs/**`, `LICENSE`, issue and PR templates) and
-release PRs (branches starting with `release-plz-`). Rust builds share a cache saved from
-`main`; the smoke test builds its image with a GitHub Actions layer cache.
+`ci.yml` runs on every pull request, every merge queue group and every push to `main`. Its
+`changes` job (`scripts/ci/affected-tests.sh`) picks the work: docs-only changes run nothing,
+a pull request runs the test binaries its paths affect, and the merge queue and `main` run
+everything. Tests compile once (`build-tests`, a nextest archive) and run in four shards with
+Postgres. `ci-ok` is the one required check; see [CONTRIBUTING.md](../CONTRIBUTING.md#merging).
+
+Release PRs (branches starting with `release-plz-`) skip every job on the pull request, so
+`ci-ok` passes at once; they get the full run when they enter the merge queue, like any
+other PR. The queue merges into `main` as a normal push, so `release-plz.yml` tags exactly as
+before. Rust builds share a cache saved from `main`; the smoke test builds its image with a
+GitHub Actions layer cache.
 
 ## One-time owner setup
 

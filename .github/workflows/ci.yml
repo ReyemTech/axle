@@ -1,17 +1,15 @@
 name: ci
 
-# Docs-only changes skip CI. Any change outside these paths runs everything.
+# Every pull request, every merge queue group and every push to main runs this workflow; the
+# `changes` job decides which jobs have work to do. `ci-ok` is the one check branch rules
+# require: it passes when no job failed or was cancelled, so a skipped job (a docs-only PR, a
+# release PR) never leaves a required check waiting. See CONTRIBUTING.md, "Merging".
 on:
+  pull_request:
+  merge_group:
+    types: [checks_requested]
   push:
     branches: [main]
-    paths-ignore: &docs
-      - "**/*.md"
-      - "docs/**"
-      - "LICENSE"
-      - ".github/ISSUE_TEMPLATE/**"
-      - ".github/pull_request_template.md"
-  pull_request:
-    paths-ignore: *docs
 
 permissions:
   contents: read
@@ -24,10 +22,57 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  changes:
+    # Release PRs only bump the version and changelog of code main already tested, and the
+    # tag build compiles everything again. In the merge queue `head_ref` is empty, so a
+    # release PR still gets the full run there (its group may hold other PRs).
+    if: ${{ !startsWith(github.head_ref, 'release-plz-') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code: ${{ steps.affected.outputs.code }}
+      filter: ${{ steps.affected.outputs.filter }}
+      helm: ${{ steps.affected.outputs.helm }}
+      docker: ${{ steps.affected.outputs.docker }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test the path map
+        run: bash scripts/ci/affected-tests.test.sh
+      - name: Pick what to run
+        id: affected
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [[ $EVENT != pull_request ]]; then
+            echo "$EVENT: full run"
+            scripts/ci/affected-tests.sh --all | tee -a "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Labels are read live, not from the event, so adding `ci:full` and re-running
+          # the workflow is enough.
+          labels=$(gh api "repos/$REPO/issues/$PR/labels" --jq '.[].name')
+          if grep -qx 'ci:full' <<<"$labels"; then
+            echo "ci:full label: full run"
+            scripts/ci/affected-tests.sh --all | tee -a "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Changed files of the PR against its base, with the old name of renamed files.
+          gh api --paginate "repos/$REPO/pulls/$PR/files" \
+            --jq '.[] | .filename, (.previous_filename // empty)' > changed.txt
+          echo "Changed paths:"
+          sed 's/^/  /' changed.txt
+          scripts/ci/affected-tests.sh < changed.txt | tee -a "$GITHUB_OUTPUT"
+
   # Lints run beside the tests: clippy only type-checks, so it cannot reuse the test build
   # anyway, and in its own job it is off the critical path.
   lint:
-    if: ${{ !startsWith(github.head_ref, 'release-plz-') }}
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -40,11 +85,49 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --features pg-tests -- -D warnings
 
-  rust:
-    # Release PRs only bump the version and changelog of code main already tested,
-    # and the tag build compiles everything again.
-    if: ${{ !startsWith(github.head_ref, 'release-plz-') }}
+  # One compile of every test binary (with pg-tests, so store_matrix! tests cover both
+  # backends), archived for the shards. A PR that runs a subset still builds everything:
+  # the compile is the cost, and the merge queue needs every binary anyway.
+  build-tests:
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' }}
     runs-on: ubuntu-latest
+    env:
+      # Every shard downloads the archive, so its size is the shards' start-up time. Strip
+      # debug info (ours and the precompiled std's) from the ~100 test binaries; symbols
+      # stay, and panics still report file and line.
+      CARGO_PROFILE_DEV_DEBUG: "false"
+      CARGO_PROFILE_DEV_STRIP: debuginfo
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # PRs and queue groups restore main's cache but never save their own, so it stays
+          # small and fresh.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - run: cargo nextest archive --features pg-tests --archive-file nextest.tar.zst
+      - run: ls -l nextest.tar.zst
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nextest-archive
+          path: nextest.tar.zst
+          retention-days: 1
+          # The archive is already zstd-compressed.
+          compression-level: 0
+
+  test:
+    needs: [changes, build-tests]
+    if: ${{ needs.changes.outputs.code == 'true' }}
+    name: test (${{ matrix.shard }}/4)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     services:
       postgres:
         image: postgres:17
@@ -60,23 +143,44 @@ jobs:
     env:
       AXL_TEST_PG_URL: postgres://postgres:x@localhost:5432/postgres
     steps:
+      # Tests read fixtures and the chart from the source tree.
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          # PRs restore main's cache but never save their own, so it stays small and fresh.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest
-      - run: sudo apt-get update && sudo apt-get install -y shellcheck
-      # pg-tests only adds the Postgres tests, so this one run covers SQLite too. nextest
-      # runs the test binaries in parallel (cargo test runs them one after another). The
-      # crate has no doctests, which nextest would skip.
-      - run: cargo nextest run --features pg-tests --no-fail-fast
+      # tests/install_script.rs runs shellcheck on the served install script.
+      - name: shellcheck
+        run: command -v shellcheck || (sudo apt-get update && sudo apt-get install -y shellcheck)
+      - uses: actions/download-artifact@v4
+        with:
+          name: nextest-archive
+      # Extracting into the checkout puts the binaries at the same absolute paths as on the
+      # build runner (target/debug/…), which tests that use env!("CARGO_BIN_EXE_axl") need.
+      # `slice:` partitions after the filter, so every shard gets a share of a subset too.
+      - name: Run shard ${{ matrix.shard }}/4
+        env:
+          FILTER: ${{ needs.changes.outputs.filter }}
+        run: |
+          echo "Filter: $FILTER"
+          cargo nextest run \
+            --archive-file nextest.tar.zst \
+            --extract-to "$GITHUB_WORKSPACE" --extract-overwrite \
+            --workspace-remap "$GITHUB_WORKSPACE" \
+            --partition "slice:${{ matrix.shard }}/4" \
+            --profile ci \
+            --no-tests pass \
+            -E "$FILTER"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: junit-${{ matrix.shard }}
+          path: target/nextest/ci/junit.xml
+          retention-days: 7
+          if-no-files-found: ignore
 
   helm:
-    if: ${{ !startsWith(github.head_ref, 'release-plz-') }}
+    needs: changes
+    if: ${{ needs.changes.outputs.helm == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -92,7 +196,8 @@ jobs:
         run: bash tests/helm.sh
 
   smoke:
-    if: ${{ !startsWith(github.head_ref, 'release-plz-') }}
+    needs: changes
+    if: ${{ needs.changes.outputs.docker == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -108,3 +213,21 @@ jobs:
       - run: bash tests/smoke.sh
         env:
           AXL_SMOKE_IMAGE: axle-smoke:ci
+
+  # The single required check. Passes when every job above succeeded or was skipped; fails
+  # when any failed or was cancelled. Add new jobs to `needs`, never to the branch rules.
+  ci-ok:
+    if: ${{ always() }}
+    needs: [changes, lint, build-tests, test, helm, smoke]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check every job
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          bad=$(echo "$RESULTS" | jq -r '[to_entries[] | select(.value.result == "failure" or .value.result == "cancelled") | .key] | join(", ")')
+          if [[ -n $bad ]]; then
+            echo "::error::Failed or cancelled: $bad"
+            exit 1
+          fi
