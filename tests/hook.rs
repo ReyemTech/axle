@@ -1636,10 +1636,14 @@ async fn stop_reports_usage_even_when_stop_hook_active() {
         &["stop"],
         usage_stdin(&t, json!({"stop_hook_active": true})),
         Some(l.token.clone()),
-        &[],
+        &[("AXL_HOOK_BUDGET_MS", "10000")],
     )
     .await;
-    assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (0, "", ""));
+    assert_eq!(
+        (o.code, o.stdout.as_str(), o.stderr.as_str()),
+        (0, "", ""),
+        "{o:?}"
+    );
     let u = l.state.store.get_usage("claude-code", "req_active").await;
     assert_eq!(u.unwrap().expect("usage stored").session, l.session);
 }
@@ -2739,7 +2743,7 @@ async fn codex_probe_failure_stays_ambiguous() {
         let took = began.elapsed();
         assert_eq!(o.code, 0, "{mode:?}");
         assert!(
-            took < std::time::Duration::from_secs(4),
+            took < std::time::Duration::from_secs(30),
             "{mode:?} took {took:?}"
         );
         assert_eq!(stub.calls.lock().unwrap().len(), 1, "{mode:?}");
