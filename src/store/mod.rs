@@ -24,6 +24,7 @@ mod hosts;
 mod limits;
 mod links;
 mod messages;
+mod metrics;
 mod projects;
 mod reservations;
 mod scopes;
@@ -45,6 +46,7 @@ pub use hosts::*;
 pub use limits::*;
 pub use links::*;
 pub use messages::*;
+pub use metrics::*;
 pub use projects::*;
 pub use reservations::*;
 pub use scopes::{DEFAULT_SCOPE_NAME, Isolation, ScopeKeyKind};
@@ -1310,6 +1312,18 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<Vec<(SessionId, AccountKey)>>;
     /// Deletes rows observed before `before`; returns how many.
     async fn sweep_account_limits(&self, before: OffsetDateTime) -> StoreResult<u64>;
+
+    // ---- metrics (scrape-time gauges; see `store::metrics`) ----
+
+    /// Grouped counts for `/metrics`: tasks by status, queued tasks, pending wakes, sessions
+    /// with a heartbeat at or after `live_since`, handoffs by state (live, plus terminal
+    /// ones changed within `HANDOFF_TERMINAL_WINDOW` before `now`) and open delegations by
+    /// their status at `now` (`active`, `quiet`, `lost`).
+    async fn metrics_counts(
+        &self,
+        now: OffsetDateTime,
+        live_since: OffsetDateTime,
+    ) -> StoreResult<MetricsCounts>;
 
     // ---- archive (`axl move`, see `store::archive`) ----
 

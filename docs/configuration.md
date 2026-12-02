@@ -156,13 +156,30 @@ Service port, a private network or a loopback bind with a local agent. Never rou
 the public ingress. See [Security: metrics](security.md#metrics).
 
 Every name starts `axl_`; counters end `_total`. Label values come from fixed sets, so the
-number of series stays small.
+number of series stays small. The one exception is `axl_account_limit_used_percent`, whose
+`host`, `harness` and `account` grow with the machines and harness logins you enrol.
+
+The gauges that count stored state (tasks, the wake queue, sessions, handoffs,
+delegations, rate limits, the owner's unread messages) are read from the database when
+Prometheus scrapes, at most once every 15 seconds: a scrape within 15 s of the last read
+answers from that read, so a fast scraper cannot load the database. If one of those reads
+fails, the scrape still answers `200` with the last values it had, and
+`axl_scrape_errors_total` goes up by one.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
 | `axl_build_info` | gauge (info), always `1` | `version` | The running `axl` version. |
 | `axl_wakes_total` | counter | `trigger`, `outcome` | Wake attempts logged: what caused each (`human_post`, `peer_post`, `queue`, `ci_failing`, `autonomy_resume`, `handoff_continue`, …) and how it turned out (`sent`, `delivered`, `claimed`, `expired`, `failed`, `held`, `refused`, `skipped`, `deferred`). A pair appears after its first attempt. |
 | `axl_sse_subscribers` | gauge | `stream` (`ui`, `v1`) | Open event streams: web UI pages (`/ui/live`) and agent bridges (`/v1/events`). |
+| `axl_tasks` | gauge | `status` (`requested`, `open`, `planning`, `claimed`, `blocked`, `review`, `delivering`, `done`, `cancelled`) | Tasks by status, every project. |
+| `axl_wake_queue_depth` | gauge | | Tasks waiting for a wake to hand them to a session: sanctioned, open (or with an expired lease) and not already being offered. |
+| `axl_pending_wakes` | gauge | | Wakes held back until their session can take them. |
+| `axl_sessions_live` | gauge | | Sessions with a heartbeat within the presence window (90 s). |
+| `axl_handoffs` | gauge | `state` (`requested`, `composing`, `saved`, `resetting`, `awaiting_clear`, `consumed`, `cancelled`, `expired`) | Session handoffs: every live one, plus finished ones (`consumed`, `cancelled`, `expired`) changed in the last 24 hours. |
+| `axl_delegations_open` | gauge | `status` (`active`, `quiet`, `lost`) | Open subagent delegations: `quiet` is active with no activity for 5 minutes, `lost` was left open when its session compacted or resumed, or you released it. |
+| `axl_account_limit_used_percent` | gauge | `host`, `harness`, `account`, `window_minutes` | The latest reported use of each harness login's rate-limit window, `0`–`100`. `account` is the stored hash of the harness's account id (or `default`), never the id itself. A window leaves the output when its reading is swept. |
+| `axl_human_unread` | gauge | | Unread messages in your inbox. |
+| `axl_scrape_errors_total` | counter | | Database reads for the gauges above that failed during a scrape. |
 
 Counters start at zero when the server starts. Example queries:
 
@@ -171,6 +188,10 @@ Counters start at zero when the server starts. Example queries:
 sum by (trigger) (increase(axl_wakes_total{outcome="failed"}[1h]))
 # No bridge connected
 axl_sse_subscribers{stream="v1"} == 0
+# Tasks waiting for a session for 30 minutes
+min_over_time(axl_wake_queue_depth[30m]) > 0
+# A harness login above 90% of a window
+axl_account_limit_used_percent > 90
 ```
 
 ## Bridge and hooks (`axl bridge`, `axl hook`)

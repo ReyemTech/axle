@@ -51,6 +51,7 @@ mod hosts;
 mod limits;
 mod links;
 mod messages;
+mod metrics;
 mod projects;
 mod reservations;
 mod scoped_pool;
@@ -1235,6 +1236,16 @@ impl Store for SqliteStore {
 
     async fn sweep_account_limits(&self, before: OffsetDateTime) -> StoreResult<u64> {
         SqliteStore::sweep_account_limits(self, before).await
+    }
+
+    // ---- metrics ----
+
+    async fn metrics_counts(
+        &self,
+        now: OffsetDateTime,
+        live_since: OffsetDateTime,
+    ) -> StoreResult<crate::store::MetricsCounts> {
+        SqliteStore::metrics_counts(self, now, live_since).await
     }
 
     async fn archive_schema(&self) -> StoreResult<super::archive::ArchiveSchema> {

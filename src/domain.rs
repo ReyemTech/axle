@@ -247,6 +247,21 @@ text_enum!(TaskStatus {
     Cancelled => "cancelled",
 });
 
+impl TaskStatus {
+    /// Every status, in workflow order.
+    pub const ALL: [TaskStatus; 9] = [
+        Self::Requested,
+        Self::Open,
+        Self::Planning,
+        Self::Claimed,
+        Self::Blocked,
+        Self::Review,
+        Self::Delivering,
+        Self::Done,
+        Self::Cancelled,
+    ];
+}
+
 /// What a session's harness says it is doing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1796,6 +1811,18 @@ text_enum!(HandoffState {
 });
 
 impl HandoffState {
+    /// Every state, live ones first.
+    pub const ALL: [HandoffState; 8] = [
+        Self::Requested,
+        Self::Composing,
+        Self::Saved,
+        Self::Resetting,
+        Self::AwaitingClear,
+        Self::Consumed,
+        Self::Cancelled,
+        Self::Expired,
+    ];
+
     /// The states a session can hold at most one handoff in (the `session_handoffs_live`
     /// index).
     pub const LIVE: [HandoffState; 5] = [

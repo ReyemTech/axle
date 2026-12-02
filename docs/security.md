@@ -268,7 +268,8 @@ Metrics](configuration.md#metrics)). It is off unless you set it.
 
 - **No authentication.** Anyone who can reach the port can read the metrics. They hold
   counts, the server version and label values from fixed sets (wake triggers and outcomes,
-  stream names); no message or task text, no tokens, no project keys.
+  stream names, task and handoff states), plus the host names, harness names and hashed
+  account refs of rate-limit readings; no message or task text, no tokens, no project keys.
 - **Only `GET /metrics`.** The listener serves nothing else of the server: no UI, no `/v1`,
   no `/mcp`, no probes. `/metrics` is not served on the main port.
 - **Keep it off the ingress.** Point your ingress or reverse proxy at the main port only.

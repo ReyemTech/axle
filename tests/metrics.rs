@@ -8,10 +8,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axle::clock::TestClock;
+use axle::clock::{Clock, TestClock};
 use axle::config::ServerConfig;
 use axle::domain::SessionId;
 use axle::http::{AppState, router};
+use axle::store::{AccountKey, LimitReport, LimitSource, LimitWindow, Store};
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
@@ -21,6 +22,7 @@ use tower::ServiceExt;
 
 struct App {
     state: AppState,
+    clock: Arc<TestClock>,
     _db: common::TempDb,
 }
 
@@ -28,6 +30,15 @@ struct App {
 /// The UI runs without sign-in on its loopback bind, so `/ui/live` opens without a login.
 async fn app(extra: &[(&'static str, &'static str)]) -> App {
     let (store, db) = common::sqlite_store().await;
+    app_over(store, db, extra)
+}
+
+/// `app`, over `store` (which `db` holds the file of).
+fn app_over(
+    store: Arc<dyn Store>,
+    db: common::TempDb,
+    extra: &[(&'static str, &'static str)],
+) -> App {
     let clock = Arc::new(TestClock::new(datetime!(2026-12-02 9:00 UTC)));
     let extra = extra.to_vec();
     let config = ServerConfig::from_lookup(move |k| match k {
@@ -40,7 +51,8 @@ async fn app(extra: &[(&'static str, &'static str)]) -> App {
     })
     .unwrap();
     App {
-        state: AppState::new(store, clock, config),
+        state: AppState::new(store, clock.clone(), config),
+        clock,
         _db: db,
     }
 }
@@ -330,4 +342,83 @@ async fn sse_subscribers_follow_open_streams() {
     .await
     .expect("stream ends on shutdown");
     assert_eq!(sample(&app.body().await, v1), Some(0.0));
+}
+
+#[tokio::test]
+async fn store_gauges_are_read_at_scrape_time_and_cached_for_15s() {
+    let app = app(&[]).await;
+    let limit = "axl_account_limit_used_percent{host=\"mac\",harness=\"claude-code\",\
+                 account=\"0123456789abcdef\",window_minutes=\"300\"}";
+    let body = app.body().await;
+    assert_eq!(sample(&body, limit), None);
+    // Every closed-set label is listed from the start, at 0.
+    assert_eq!(sample(&body, "axl_tasks{status=\"open\"}"), Some(0.0));
+    assert_eq!(
+        sample(&body, "axl_handoffs{state=\"requested\"}"),
+        Some(0.0)
+    );
+    assert_eq!(
+        sample(&body, "axl_delegations_open{status=\"quiet\"}"),
+        Some(0.0)
+    );
+    assert_eq!(sample(&body, "axl_sessions_live"), Some(0.0));
+    assert_eq!(sample(&body, "axl_wake_queue_depth"), Some(0.0));
+    assert_eq!(sample(&body, "axl_pending_wakes"), Some(0.0));
+    assert_eq!(sample(&body, "axl_human_unread"), Some(0.0));
+    assert_eq!(sample(&body, "axl_scrape_errors_total"), Some(0.0));
+
+    let (_, session) = app.session().await;
+    let now = app.clock.now();
+    app.state
+        .store
+        .record_account_limits(&LimitReport {
+            key: AccountKey {
+                host: "mac".into(),
+                harness: "claude-code".into(),
+                account_ref: "0123456789abcdef".into(),
+            },
+            source: LimitSource::ClaudeStatusline,
+            plan: None,
+            session,
+            observed_at: now,
+            received_at: now,
+            windows: vec![LimitWindow {
+                minutes: 300,
+                used_percent: 42.5,
+                resets_at: None,
+            }],
+        })
+        .await
+        .unwrap();
+
+    // Within 15 s of the last read the scrape answers from the cache.
+    app.clock.advance(time::Duration::seconds(14));
+    let body = app.body().await;
+    assert_eq!(sample(&body, limit), None);
+    assert_eq!(sample(&body, "axl_sessions_live"), Some(0.0));
+
+    app.clock.advance(time::Duration::seconds(1));
+    let body = app.body().await;
+    assert_eq!(sample(&body, limit), Some(42.5));
+    assert_eq!(sample(&body, "axl_sessions_live"), Some(1.0));
+    assert_eq!(sample(&body, "axl_scrape_errors_total"), Some(0.0));
+}
+
+#[tokio::test]
+async fn a_failing_store_read_counts_a_scrape_error_and_still_answers() {
+    let (inner, db) = common::sqlite_store().await;
+    let store = common::pausing_store::PausingStore::new(inner);
+    let app = app_over(store.clone(), db, &[]);
+    store.fail_once("metrics_counts");
+    let (status, _, body) = app.scrape().await;
+    assert_eq!(status, StatusCode::OK);
+    parse_openmetrics(&body);
+    assert_eq!(sample(&body, "axl_scrape_errors_total"), Some(1.0));
+    // The reads that did not fail still report.
+    assert_eq!(sample(&body, "axl_human_unread"), Some(0.0));
+
+    // The next read (after the cache) succeeds and counts no error.
+    app.clock.advance(time::Duration::seconds(15));
+    let body = app.body().await;
+    assert_eq!(sample(&body, "axl_scrape_errors_total"), Some(1.0));
 }

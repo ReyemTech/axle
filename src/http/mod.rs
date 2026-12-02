@@ -164,11 +164,15 @@ pub fn metrics_router(state: AppState) -> Router {
 }
 
 async fn metrics(State(state): State<AppState>) -> Response {
-    (
-        [(header::CONTENT_TYPE, crate::metrics::CONTENT_TYPE)],
-        state.metrics.encode(),
-    )
-        .into_response()
+    let body = state
+        .metrics
+        .scrape(
+            &*state.store,
+            state.clock.now(),
+            state.config.presence_stale,
+        )
+        .await;
+    ([(header::CONTENT_TYPE, crate::metrics::CONTENT_TYPE)], body).into_response()
 }
 
 impl AppState {

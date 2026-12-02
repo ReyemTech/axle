@@ -59,7 +59,7 @@ impl PausingStore {
     }
 
     /// Makes the next call to `method` fail with a store error, before it reaches the inner
-    /// store. Only `record_version` checks it.
+    /// store. Only `record_version` and `metrics_counts` check it.
     pub fn fail_once(&self, method: &'static str) {
         *self.failing.lock().unwrap() = Some(method);
     }
@@ -931,6 +931,18 @@ impl Store for PausingStore {
     async fn sweep_account_limits(&self, before: OffsetDateTime) -> StoreResult<u64> {
         self.before("sweep_account_limits").await;
         self.inner.sweep_account_limits(before).await
+    }
+
+    // ---- metrics ----
+
+    async fn metrics_counts(
+        &self,
+        now: OffsetDateTime,
+        live_since: OffsetDateTime,
+    ) -> StoreResult<MetricsCounts> {
+        self.before("metrics_counts").await;
+        self.maybe_fail("metrics_counts")?;
+        self.inner.metrics_counts(now, live_since).await
     }
 
     async fn archive_schema(&self) -> StoreResult<archive::ArchiveSchema> {
