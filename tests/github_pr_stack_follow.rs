@@ -672,3 +672,31 @@ async fn budget_caps_requests_with_five_prs() {
             .collect::<Vec<_>>()
     );
 }
+
+/// PR 1 merged while PR 2 was open; PR 2 is then closed unmerged (superseded): the stack is
+/// done, and Merged is recorded with PR 1's merge commit.
+#[tokio::test]
+async fn closing_the_last_open_pr_records_the_earlier_merge() {
+    let f = fx().await;
+    let mut prs = chain(&[97, 99]);
+    let t = f.stacked(&prs).await;
+    prs[0].merged = Some(true);
+    prs[1].base = "main".into();
+    f.github(&prs, &|p| vec![unresolved(&p.sha, "2026-11-28T09:40:00Z")]);
+    f.cycles(2).await;
+    assert_eq!(f.task(&t).await.delivery_stage, Some(DeliveryStage::InPr));
+
+    prs[1].merged = Some(false);
+    f.github(&prs, &|p| vec![unresolved(&p.sha, "2026-11-28T09:40:00Z")]);
+    f.cycles(2).await;
+    let now = f.task(&t).await;
+    assert_eq!(now.delivery_stage, Some(DeliveryStage::Merged));
+    assert_eq!(now.status, TaskStatus::Delivering);
+    let signals = f.store.recent_signals(f.project.id, 10).await.unwrap();
+    let merged: Vec<_> = signals
+        .iter()
+        .filter(|s| s.kind == axle::domain::SignalKind::Merged)
+        .collect();
+    assert_eq!(merged.len(), 1, "{signals:?}");
+    assert_eq!(merged[0].sha.as_deref(), Some(prs[0].merge_sha.as_str()));
+}

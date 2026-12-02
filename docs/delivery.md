@@ -394,8 +394,9 @@ request.
 
 - **Merged.** A PR whose `merged_at` is set **and** whose base is the repository's default
   branch moves the task to Merged (recorded as a `github` signal, with the merge commit)
-  once no other PR of the task's stack is open; a merge with PRs still open waits, and the
-  last merge records Merged with its own merge commit, which Released and Deployed follow. At
+  once no other PR of the task's stack is open; a merge with PRs still open waits until the
+  last of them merges or closes, and Merged is recorded with the commit of the last merge
+  into the default branch, which Released and Deployed follow. At
   the project's last stage the task becomes `done`. A task still `claimed` or `blocked` when
   its PR merges is completed by the merge ([auto-complete](#auto-complete)); with that
   setting off, or for a task in another status, the stage is recorded and the status is

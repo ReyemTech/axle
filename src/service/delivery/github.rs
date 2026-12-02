@@ -211,10 +211,11 @@ impl DeliveryService {
     }
 
     /// Records what GitHub says of a PR (`single`: read from `/pulls/{n}`, which carries
-    /// `mergeable`). A merge into the repo's default branch that leaves no PR of the task's
-    /// stack open moves the task to Merged, logged as a GitHub signal with this (the last)
-    /// merge's commit; a merge with PRs still open waits for them. Any other change is
-    /// published so the card and page refresh. Returns the task holding the PR, if any.
+    /// `mergeable`). Once no PR of the task's stack is open and one of them was merged into
+    /// the repo's default branch, the task moves to Merged, logged as a GitHub signal with
+    /// the commit of the last such merge; a merge with PRs still open waits for them (and the
+    /// last one closing, merged or not, ends the wait). Any other change is published so the
+    /// card and page refresh. Returns the task holding the PR, if any.
     pub async fn apply_pr(
         &self,
         repo: &RepoRef,
@@ -240,16 +241,22 @@ impl DeliveryService {
             self.clear_pr_files(&task, &s.repo, s.number, &open_prs)
                 .await?;
         }
-        let into_default =
-            s.state == PrState::Merged && s.default_branch.as_deref() == Some(s.base_ref.as_str());
-        // The stack's last open PR: the others merged, or closed (superseded).
-        let last = into_default
-            && self
-                .store
-                .task_prs(&[task.id])
-                .await?
-                .iter()
-                .all(|p| p.state != PrState::Open);
+        // The last merge into the default branch, once no PR of the stack is open (the
+        // others merged, or closed and superseded).
+        let mut merge: Option<TaskPr> = None;
+        if s.state != PrState::Open
+            && let Some(default) = s.default_branch.as_deref()
+        {
+            let stack = self.store.task_prs(&[task.id]).await?;
+            if stack.iter().all(|p| p.state != PrState::Open) {
+                merge = stack
+                    .into_iter()
+                    .filter(|p| {
+                        p.state == PrState::Merged && p.base_ref.as_deref() == Some(default)
+                    })
+                    .max_by_key(|p| p.merged_at);
+            }
+        }
         let from = self
             .store
             .task_stages(task.id)
@@ -259,19 +266,19 @@ impl DeliveryService {
             .max()
             .max(task.delivery_stage);
         let open = !matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled);
-        if into_default && last && open {
+        if let Some(m) = merge.filter(|_| open) {
             let mut current = None;
             if from.is_none_or(|f| f < DeliveryStage::Merged) {
-                current = self.github_merge(&task, from, &s, pr).await?;
+                current = self.github_merge(&task, from, &m).await?;
             }
             // A task its agent left claimed (or blocked) is finished by the merge
             // (`delivery.auto_complete`), also one whose Merged stage an earlier read recorded.
             if let Some(done) = self
                 .complete_on_merge(
                     current.as_ref().unwrap_or(&task),
-                    s.number,
-                    &previous.url,
-                    s.merge_commit_sha.as_deref(),
+                    m.number.unwrap_or(s.number),
+                    &m.url,
+                    m.merge_commit_sha.as_deref(),
                 )
                 .await?
             {
@@ -296,13 +303,12 @@ impl DeliveryService {
         Ok(Some(task))
     }
 
-    /// The Merged move of a PR merged into the default branch.
+    /// The Merged move of `task` by its PR `m`, merged into the default branch.
     async fn github_merge(
         &self,
         task: &Task,
         from: Option<DeliveryStage>,
-        s: &PrSnapshot,
-        pr: &PullRequest,
+        m: &TaskPr,
     ) -> Result<Option<Task>, DeliveryError> {
         let now = self.clock.now();
         let signal_id = Uuid::now_v7();
@@ -314,7 +320,7 @@ impl DeliveryService {
                 to,
                 implied: implied_between(from, to),
                 signal_id: Some(signal_id),
-                detail: Some(serde_json::json!({ "sha": s.merge_commit_sha })),
+                detail: Some(serde_json::json!({ "sha": m.merge_commit_sha })),
                 actor: Actor::Human,
                 token: None,
                 now,
@@ -331,9 +337,9 @@ impl DeliveryService {
                 kind: signal_kind(to),
                 source: SignalSource::Github,
                 version: None,
-                sha: s.merge_commit_sha.clone(),
+                sha: m.merge_commit_sha.clone(),
                 environment: None,
-                url: Some(cap_chars(&pr.html_url, 2048)).filter(|u| u.starts_with("https://")),
+                url: Some(cap_chars(&m.url, 2048)).filter(|u| u.starts_with("https://")),
                 delivery_id: None,
                 outcome: SignalOutcome::Applied,
                 matched: 1,
