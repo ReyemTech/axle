@@ -772,3 +772,38 @@ async fn merging_the_bottom_pr_keeps_the_top_prs_reservations() {
         )]
     );
 }
+
+/// The reported bottom PR is read merged in the same list that first shows an unreported
+/// open PR on the task's branch: the open PR is added before the merge is applied, so the
+/// task is not finished without it.
+#[tokio::test]
+async fn an_unreported_stack_pr_is_linked_before_the_bottom_merge_applies() {
+    let f = fx().await;
+    let mut prs = chain(&[97, 99]);
+    let t = f.delivering(&prs[..1]).await;
+    // The bottom PR is followed while open, before the other PR exists.
+    f.github(&prs[..1], &|p| vec![clean(&p.sha)]);
+    f.cycles(2).await;
+    assert_eq!(
+        f.store
+            .task_pr(t.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .head_sha
+            .as_deref(),
+        Some(prs[0].sha.as_str())
+    );
+    prs[0].merged = Some(true);
+    prs[1].head = format!("feat/{}-part-2", short_id(t.id));
+    f.github(&prs, &|p| vec![clean(&p.sha)]);
+    f.cycle().await;
+    let linked = f.store.task_prs(&[t.id]).await.unwrap();
+    assert_eq!(
+        linked.iter().map(|p| p.number).collect::<Vec<_>>(),
+        [Some(97), Some(99)]
+    );
+    let now = f.task(&t).await;
+    assert_ne!(now.delivery_stage, Some(DeliveryStage::Merged));
+    assert_eq!(now.status, TaskStatus::Delivering);
+}

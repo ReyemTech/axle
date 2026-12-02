@@ -564,11 +564,13 @@ impl Poller {
         run.report.deferred += deferred;
         let chosen: HashSet<String> = batch.iter().map(work_key).collect();
 
-        // Phase 1: PR state.
-        for item in batch
+        // Phase 1: PR state. The lists go first: they link a task's unreported stack PRs
+        // before any read of a linked PR applies a merge that would finish the task.
+        let lists = batch
             .iter()
-            .filter(|i| matches!(i.kind, WorkKind::PullList | WorkKind::Pull(_)))
-        {
+            .filter(|i| matches!(i.kind, WorkKind::PullList));
+        let pulls = batch.iter().filter(|i| matches!(i.kind, WorkKind::Pull(_)));
+        for item in lists.chain(pulls) {
             if run.stopped {
                 break;
             }
@@ -605,6 +607,15 @@ impl Poller {
                             .filter_map(|f| f.pr.number)
                             .collect();
                         let mut ok = true;
+                        // Unreported PRs of a task's stack are linked first, so a merge read
+                        // below sees them open and does not finish the task without them.
+                        match self.delivery.link_fallback(&item.repo, &body).await {
+                            Ok(found) => self.handle.set_candidates(&item.repo, found),
+                            Err(e) => {
+                                ok = false;
+                                (self.log)(format!("fallback match failed: {e}"));
+                            }
+                        }
                         for pr in body.iter().filter(|p| linked.contains(&p.number)) {
                             let done =
                                 self.applied(self.delivery.apply_pr(&item.repo, pr, false).await);
@@ -612,13 +623,6 @@ impl Poller {
                                 st.head_seen(&item.repo, pr);
                             }
                             ok &= done;
-                        }
-                        match self.delivery.link_fallback(&item.repo, &body).await {
-                            Ok(found) => self.handle.set_candidates(&item.repo, found),
-                            Err(e) => {
-                                ok = false;
-                                (self.log)(format!("fallback match failed: {e}"));
-                            }
                         }
                         if ok {
                             st.lists_applied.insert(item.repo.to_string());
