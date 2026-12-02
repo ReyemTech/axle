@@ -73,6 +73,7 @@ fn reservation(session: SessionId, task: Option<TaskId>, now: OffsetDateTime) ->
         live_since: now - Duration::seconds(90),
         idle_before: now - Duration::seconds(5),
         new_job: true,
+        allow_unsanctioned: false,
     }
 }
 
@@ -368,6 +369,7 @@ store_matrix!(lease_blocks_new_job_not_own_task, |store: Arc<
     );
     let own = Reservation {
         new_job: false,
+        allow_unsanctioned: false,
         ..reservation(s.session.id, Some(held.id), T0)
     };
     assert!(store.reserve_session(&own).await.unwrap());
@@ -873,3 +875,76 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(reserve_unsanctioned_only_when_allowed, |store: Arc<
+    dyn Store,
+>| async move {
+    let s = session(&store).await;
+    let other = session(&store).await;
+    let project = s.agent.project_id.unwrap();
+    for x in [&s, &other] {
+        idle(&store, x.session.id, T0 - Duration::minutes(1), T0).await;
+    }
+    let open = insert(&store, project, "unsanctioned", false).await;
+    // Without the flag the routable rule asks for a sanctioned task.
+    assert!(
+        !store
+            .reserve_session(&reservation(s.session.id, Some(open.id), T0))
+            .await
+            .unwrap()
+    );
+    let allowed = |session, task| Reservation {
+        allow_unsanctioned: true,
+        ..reservation(session, Some(task), T0)
+    };
+    assert!(
+        store
+            .reserve_session(&allowed(s.session.id, open.id))
+            .await
+            .unwrap()
+    );
+    // The rest of the rule still holds: a task reserved by another session is refused.
+    assert!(
+        !store
+            .reserve_session(&allowed(other.session.id, open.id))
+            .await
+            .unwrap()
+    );
+    // So is a `requested` task.
+    let mut requested = task_in(project, "requested", false);
+    requested.status = TaskStatus::Requested;
+    requested.request_depth = 1;
+    let ev = TaskEvent {
+        id: uuid::Uuid::now_v7(),
+        task_id: requested.id,
+        at: SETUP,
+        actor: Actor::Human,
+        kind: TaskEventKind::Created,
+        note: None,
+        payload: None,
+    };
+    let first = Message {
+        id: MessageId::new(),
+        project_id: Some(project),
+        from: Actor::Human,
+        to: Address::Task(requested.id),
+        subject: None,
+        body: String::new(),
+        importance: Importance::Normal,
+        task_id: Some(requested.id),
+        reply_to: None,
+        created_at: SETUP,
+        kind: MessageKind::Message,
+        options: Vec::new(),
+    };
+    store
+        .insert_task(&requested, &[], None, None, &ev, &first)
+        .await
+        .unwrap();
+    assert!(
+        !store
+            .reserve_session(&allowed(other.session.id, requested.id))
+            .await
+            .unwrap()
+    );
+});

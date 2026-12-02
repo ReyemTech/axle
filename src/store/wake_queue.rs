@@ -8,7 +8,8 @@ use crate::domain::{AgentId, SessionId, TaskId, WakeTrigger};
 /// only while the session is wakeable, `idle` since at or before `idle_before`, heartbeating
 /// at or after `live_since` and unreserved at `now`; with `new_job` the session must also own
 /// no task in `planning`, `claimed`, `blocked` or `review`. It sets `wake_task_id = task`,
-/// `wake_until = until` and `last_woken_at = now`.
+/// `wake_until = until` and `last_woken_at = now`. A new job's task must be sanctioned unless
+/// `allow_unsanctioned`.
 #[derive(Debug, Clone)]
 pub struct Reservation {
     pub session: SessionId,
@@ -20,6 +21,9 @@ pub struct Reservation {
     pub idle_before: OffsetDateTime,
     /// A wake for work the session does not already hold.
     pub new_job: bool,
+    /// With `new_job`: the task may be unsanctioned (autonomy's pick up and chain); the rest
+    /// of the routable rule (open or a lapsed claim, no other live reservation) still holds.
+    pub allow_unsanctioned: bool,
 }
 
 /// A wake for the holder of `task` that arrived while `session` was busy

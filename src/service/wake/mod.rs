@@ -186,6 +186,19 @@ impl WakeService {
         trigger: WakeTrigger,
         requester: Option<AgentId>,
     ) -> StoreResult<RouteOutcome> {
+        self.route_with(task, trigger, requester, &RouteOpts::default())
+            .await
+    }
+
+    /// [`Self::route`] with autonomy's options (see [`RouteOpts`]); the default options are
+    /// `route` exactly.
+    pub async fn route_with(
+        &self,
+        task: &Task,
+        trigger: WakeTrigger,
+        requester: Option<AgentId>,
+        opts: &RouteOpts,
+    ) -> StoreResult<RouteOutcome> {
         // Exclusions compare survivors: the requester may be an agent a merge folded away.
         let requester = match requester {
             Some(a) => Some(survivor(&*self.store, a).await?),
@@ -197,21 +210,26 @@ impl WakeService {
             return Ok(RouteOutcome::Routed { session, agent });
         }
         if self.store.server_settings().await?.wake_paused {
-            self.log(Attempt {
-                trigger,
-                task: Some(task.id),
-                session: None,
-                from: requester,
-                outcome: WakeOutcome::Skipped,
-                detail: Some("wake-ups paused".into()),
-                at: now,
-            })
-            .await?;
-            self.mark_queued(task.id, now).await?;
+            if !opts.quiet {
+                self.log(Attempt {
+                    trigger,
+                    task: Some(task.id),
+                    session: None,
+                    from: requester,
+                    outcome: WakeOutcome::Skipped,
+                    detail: Some("wake-ups paused".into()),
+                    at: now,
+                })
+                .await?;
+                self.mark_queued(task.id, now).await?;
+            }
             return Ok(RouteOutcome::Paused);
         }
-        if self
-            .quiet(
+        let quiet_hours = if opts.quiet {
+            self.quiet_hours_hold(Some(task.project_id), trigger)
+                .await?
+        } else {
+            self.quiet(
                 Some(task.project_id),
                 trigger,
                 Some(task.id),
@@ -220,17 +238,26 @@ impl WakeService {
                 now,
             )
             .await?
-        {
-            self.mark_queued(task.id, now).await?;
+        };
+        if quiet_hours {
+            if !opts.quiet {
+                self.mark_queued(task.id, now).await?;
+            }
             return Ok(RouteOutcome::Quiet);
         }
         let extra = self.store.task_projects(task.id).await?;
+        let idle_before = opts.idle_before.unwrap_or(now - IDLE_SETTLE);
         let candidates = self
             .store
-            .wake_candidates(now - self.presence_stale, now - IDLE_SETTLE, now)
+            .wake_candidates(now - self.presence_stale, idle_before, now)
             .await?;
         for (agent, session) in candidates {
-            if requester == Some(agent.id) {
+            if requester == Some(agent.id)
+                || opts
+                    .allow
+                    .as_ref()
+                    .is_some_and(|allow| !allow.contains(&session.id))
+            {
                 continue;
             }
             let claimant = Claimant {
@@ -250,7 +277,11 @@ impl WakeService {
             {
                 continue;
             }
-            let reservation = self.reservation(session.id, Some(task.id), now, true);
+            let reservation = Reservation {
+                idle_before,
+                allow_unsanctioned: opts.allow_unsanctioned,
+                ..self.reservation(session.id, Some(task.id), now, true)
+            };
             if !self.store.reserve_session(&reservation).await? {
                 continue;
             }
@@ -264,25 +295,41 @@ impl WakeService {
                 at: now,
             })
             .await?;
-            self.note(
-                task.id,
-                TaskEventKind::Routed,
-                None,
-                Some(json!({
-                    "session_id": session.id.to_string(),
-                    "agent_id": agent.id.to_string(),
-                })),
-                now,
-            )
-            .await?;
-            self.request_wake(session.id, Some(task), trigger, false)
-                .await;
+            let mut payload = json!({
+                "session_id": session.id.to_string(),
+                "agent_id": agent.id.to_string(),
+            });
+            if let Some(tag) = opts.autonomy {
+                payload["autonomy"] = json!(tag);
+            }
+            self.note(task.id, TaskEventKind::Routed, None, Some(payload), now)
+                .await?;
+            match &opts.text {
+                Some(text) if self.events.is_some() => {
+                    self.emit(Event::WakeRequested {
+                        session: session.id,
+                        task: Some(task.id),
+                        trigger,
+                        text: text.clone(),
+                        steer_ok: false,
+                        id: Some(new_wake_id()),
+                    })
+                    .await;
+                }
+                Some(_) => {}
+                None => {
+                    self.request_wake(session.id, Some(task), trigger, false)
+                        .await;
+                }
+            }
             return Ok(RouteOutcome::Routed {
                 session: session.id,
                 agent: agent.id,
             });
         }
-        self.mark_queued(task.id, now).await?;
+        if !opts.quiet {
+            self.mark_queued(task.id, now).await?;
+        }
         Ok(RouteOutcome::Queued)
     }
 
@@ -1564,6 +1611,7 @@ impl WakeService {
             live_since: now - self.presence_stale,
             idle_before: now - IDLE_SETTLE,
             new_job,
+            allow_unsanctioned: false,
         }
     }
 
@@ -1990,6 +2038,23 @@ impl WakeService {
             bus.emit(event).await;
         }
     }
+}
+
+/// Options of [`WakeService::route_with`]; `Default` is plain [`WakeService::route`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RouteOpts {
+    /// Candidates must be idle since at or before this (default: the settle time).
+    pub idle_before: Option<OffsetDateTime>,
+    /// The task may be unsanctioned (autonomy's pick up and chain).
+    pub allow_unsanctioned: bool,
+    /// Leave no trace when nothing is routed: no `queued` event and no `skipped` rows.
+    pub quiet: bool,
+    /// Only these sessions may be routed to (`None`: any candidate).
+    pub allow: Option<Vec<SessionId>>,
+    /// The prompt to send instead of the trigger's standard wake text.
+    pub text: Option<String>,
+    /// Added to the `routed` event's payload as `"autonomy": <tag>`.
+    pub autonomy: Option<&'static str>,
 }
 
 /// What [`WakeService::nudge_owner`] did.

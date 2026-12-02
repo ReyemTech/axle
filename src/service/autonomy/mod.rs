@@ -20,7 +20,7 @@ pub mod text;
 
 use crate::http::Shutdown;
 use crate::service::tasks::TaskService;
-use crate::service::wake::{NudgeOutcome, WakeService};
+use crate::service::wake::{NudgeOutcome, RouteOpts, RouteOutcome, WakeService};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -128,6 +128,11 @@ pub struct SessionGate {
     /// spend gate.
     pub target: GateVerdict,
 }
+
+/// The most open tasks pick up reads per project and pass.
+const OPEN_TASKS_READ: u32 = 1000;
+/// The most open tasks pick up offers per project and pass.
+const OFFER_MAX: usize = 50;
 
 /// What the target check reads about machines: busy sessions per host, the project's
 /// limit, and the sessions with a subagent still open.
@@ -250,8 +255,290 @@ impl AutonomyService {
                 .await?;
             report.nudged += nudged;
             report.blocked += blocked;
+            if Mode::parse(eff.autonomy().mode).picks_up() {
+                report.routed += self.pickup_pass(&p, eff, &status, &wake, now).await?;
+            }
         }
         Ok(report)
+    }
+
+    /// The open tasks pick up may offer in `project`, oldest first, and those it stopped
+    /// offering with why. Spec "Pick up", with the ruling on new-task wakes (#98): a task is
+    /// offered only once it has been **sitting**, open (or a lapsed claim) for at least the
+    /// idle minutes, with no wake of any kind sent for it within them, so a task still inside
+    /// its new-task fan-out (or just routed) is never woken for again. A task picked up K
+    /// times today without being taken on stops being offered until tomorrow.
+    async fn pickup_candidates(
+        &self,
+        project: ProjectId,
+        eff: &Effective,
+        now: OffsetDateTime,
+    ) -> StoreResult<(Vec<Task>, Vec<(Task, String)>)> {
+        let a = eff.autonomy();
+        let idle = Duration::minutes(i64::from(a.idle_minutes));
+        let today = self.today_starts();
+        let (mut offer, mut not_offered) = (Vec::new(), Vec::new());
+        // The cap applies to what is offered, after the filters: tasks no longer offered (or
+        // not sitting yet) never hide newer ones.
+        for task in self
+            .store
+            .autonomy_open_tasks(project, now, OPEN_TASKS_READ)
+            .await?
+        {
+            if offer.len() >= OFFER_MAX {
+                break;
+            }
+            if now - self.open_since(&task).await? < idle {
+                continue;
+            }
+            let sent = |since, triggers| AttemptQuery {
+                kind: WakeKind::Wake,
+                outcome: WakeOutcome::Sent,
+                session: None,
+                task: Some(task.id),
+                from_agent: None,
+                triggers,
+                since,
+                per_prompt: false,
+            };
+            if self
+                .store
+                .count_wake_attempts(&sent(now - idle, None))
+                .await?
+                > 0
+            {
+                continue;
+            }
+            let picked = self
+                .store
+                .count_wake_attempts(&sent(
+                    today,
+                    Some(vec![
+                        WakeTrigger::AutonomyPickup,
+                        WakeTrigger::AutonomyChain,
+                    ]),
+                ))
+                .await?;
+            if picked >= a.max_nudges {
+                not_offered.push((
+                    task,
+                    format!(
+                        "Routed {picked} time{} today and given back each time; offered again \
+                         tomorrow",
+                        if picked == 1 { "" } else { "s" }
+                    ),
+                ));
+                continue;
+            }
+            offer.push(task);
+        }
+        Ok((offer, not_offered))
+    }
+
+    /// Since when `task` has been waiting for a taker: its creation, its newest release or
+    /// approval, or (a lapsed claim) the end of its lease.
+    async fn open_since(&self, task: &Task) -> StoreResult<OffsetDateTime> {
+        use crate::domain::TaskEventKind as K;
+        let mut since = task.created_at;
+        for e in self.store.task_events(task.id).await? {
+            if matches!(
+                e.kind,
+                K::Released | K::ForceReleased | K::RequestApproved | K::Reopened
+            ) {
+                since = since.max(e.at);
+            }
+        }
+        if matches!(task.status, TaskStatus::Claimed | TaskStatus::Planning)
+            && let Some(lapsed) = task.lease_expires_at
+        {
+            since = since.max(lapsed);
+        }
+        Ok(since)
+    }
+
+    /// The pick up pass of `project` (spec "Pick up" and "Chain"): first, in chain mode, each
+    /// session that finished a task of the project within [`rules::CHAIN_WINDOW`] and holds
+    /// nothing is handed the oldest offered task without waiting out the idle minutes; then
+    /// the remaining offered tasks, oldest first, go to idle sessions holding nothing, each
+    /// idle at least the idle minutes. Only sessions whose target check passes are routed to.
+    /// Stops at the first task nobody can take. Returns how many were routed.
+    async fn pickup_pass(
+        &self,
+        project: &crate::domain::Project,
+        eff: &Effective,
+        status: &ProjectStatus,
+        wake: &WakeService,
+        now: OffsetDateTime,
+    ) -> StoreResult<u32> {
+        let a = eff.autonomy();
+        let mode = Mode::parse(a.mode);
+        let (mut offer, _) = self.pickup_candidates(project.id, eff, now).await?;
+        // Each route starts a turn: the machines' load is tracked through the pass, and a
+        // session on a machine at `work.max_parallel_builds` drops out of the allow-list.
+        let mut load = self.busy_by_host(now).await?;
+        let limit = eff.max_parallel_builds();
+        let host_of: HashMap<SessionId, String> = status
+            .sessions
+            .iter()
+            .map(|g| (g.session, g.host.clone()))
+            .collect();
+        let mut allow: Vec<SessionId> = status
+            .sessions
+            .iter()
+            .filter(|g| g.target == GateVerdict::Ok)
+            .filter(|g| load.get(&g.host).copied().unwrap_or(0) < limit)
+            .map(|g| g.session)
+            .collect();
+        let mut started = |session: SessionId, allow: &mut Vec<SessionId>| {
+            if let Some(host) = host_of.get(&session) {
+                let n = load.entry(host.clone()).or_insert(0);
+                *n += 1;
+                if *n >= limit {
+                    allow.retain(|s| host_of.get(s) != Some(host));
+                }
+            }
+            allow.retain(|s| *s != session);
+        };
+        let mut routed = 0;
+        if mode.chains() {
+            for (session, finished) in self.chain_targets(project.id, &allow, now).await? {
+                // The list was read before this loop; an earlier chain may since have filled
+                // this session's machine.
+                if !allow.contains(&session) {
+                    continue;
+                }
+                let Some(task) = offer.first().cloned() else {
+                    break;
+                };
+                let (key, from) = wake.labels(&task).await?;
+                let opts = RouteOpts {
+                    idle_before: Some(now - crate::service::wake::IDLE_SETTLE),
+                    allow_unsanctioned: true,
+                    quiet: true,
+                    allow: Some(vec![session]),
+                    text: Some(text::autonomy_wake_text(
+                        WakeTrigger::AutonomyChain,
+                        &task,
+                        &key,
+                        &from,
+                        &text::AutonomyDetail::Chain { finished },
+                    )),
+                    autonomy: Some("chain"),
+                };
+                if let RouteOutcome::Routed { .. } = wake
+                    .route_with(&task, WakeTrigger::AutonomyChain, None, &opts)
+                    .await?
+                {
+                    routed += 1;
+                    offer.remove(0);
+                    started(session, &mut allow);
+                }
+            }
+        }
+        for task in offer {
+            if allow.is_empty() {
+                break;
+            }
+            let (key, from) = wake.labels(&task).await?;
+            let opts = RouteOpts {
+                idle_before: Some(now - Duration::minutes(i64::from(a.idle_minutes))),
+                allow_unsanctioned: true,
+                quiet: true,
+                allow: Some(allow.clone()),
+                text: Some(text::autonomy_wake_text(
+                    WakeTrigger::AutonomyPickup,
+                    &task,
+                    &key,
+                    &from,
+                    &text::AutonomyDetail::Pickup,
+                )),
+                autonomy: Some("pickup"),
+            };
+            match wake
+                .route_with(&task, WakeTrigger::AutonomyPickup, None, &opts)
+                .await?
+            {
+                RouteOutcome::Routed { session, .. } => {
+                    routed += 1;
+                    started(session, &mut allow);
+                }
+                // Nobody free (or wake-ups held): the older tasks wait, so the newer do too.
+                _ => break,
+            }
+        }
+        Ok(routed)
+    }
+
+    /// The sessions in `allow` that finished a task of `project` (it entered `done` or
+    /// `delivering`) within [`rules::CHAIN_WINDOW`], with that task's short id; newest first.
+    async fn chain_targets(
+        &self,
+        project: ProjectId,
+        allow: &[SessionId],
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<(SessionId, String)>> {
+        let since = now - rules::CHAIN_WINDOW;
+        let mut finished = Vec::new();
+        // Done tasks newest first by `done_at`, whether the human has acknowledged them or not
+        // (an ack marks the result seen; it does not cancel the hand-over).
+        let done = self
+            .store
+            .list_tasks(&TaskFilter {
+                project: Some(project),
+                status: Some(TaskStatus::Done),
+                order: crate::store::TaskOrder::DoneNewest,
+                limit: Some(OFFER_MAX as u32),
+                ..TaskFilter::default()
+            })
+            .await?;
+        for t in done {
+            let Some(at) = t.done_at else { continue };
+            if at < since {
+                break;
+            }
+            if t.project_id == project
+                && let Some(owner) = t.owner_session_id.filter(|o| allow.contains(o))
+            {
+                finished.push((at, owner, crate::domain::short_id(t.id)));
+            }
+        }
+        // A `delivering` task finished when it entered `delivering`: its newest `done` event
+        // (a completion into delivering records one). Its `updated_at` moves with every stage.
+        let delivering = self
+            .store
+            .list_tasks(&TaskFilter {
+                project: Some(project),
+                status: Some(TaskStatus::Delivering),
+                ..TaskFilter::default()
+            })
+            .await?;
+        for t in delivering {
+            let Some(owner) = t
+                .owner_session_id
+                .filter(|o| t.project_id == project && allow.contains(o))
+            else {
+                continue;
+            };
+            let entered = self
+                .store
+                .task_events(t.id)
+                .await?
+                .into_iter()
+                .filter(|e| e.kind == crate::domain::TaskEventKind::Done)
+                .map(|e| e.at)
+                .max();
+            if let Some(at) = entered.filter(|at| *at >= since) {
+                finished.push((at, owner, crate::domain::short_id(t.id)));
+            }
+        }
+        finished.sort_by_key(|f| std::cmp::Reverse(f.0));
+        let mut out: Vec<(SessionId, String)> = Vec::new();
+        for (_, s, id) in finished {
+            if !out.iter().any(|(o, _)| *o == s) {
+                out.push((s, id));
+            }
+        }
+        Ok(out)
     }
 
     /// Deletes limit readings older than [`limits::LIMIT_KEEP`], at most once a day.
@@ -515,6 +802,13 @@ impl AutonomyService {
                 .collect(),
         };
         let (accounts, sessions) = self.gates(project, &autonomy, &api_holds, &host).await?;
+        let not_offered = if mode.picks_up() {
+            self.pickup_candidates(project, eff, self.clock.now())
+                .await?
+                .1
+        } else {
+            Vec::new()
+        };
         Ok(ProjectStatus {
             project,
             mode,
@@ -523,7 +817,7 @@ impl AutonomyService {
             api_budget,
             api_budget_all,
             nudging,
-            not_offered: Vec::new(),
+            not_offered,
             accounts,
             sessions,
         })

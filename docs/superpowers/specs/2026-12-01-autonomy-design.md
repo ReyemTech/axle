@@ -309,6 +309,22 @@ host_busy_limit })`. That is `route` unchanged except:
 The pass stops when a route returns `Queued` (nobody free). The `routed` event carries
 `{"autonomy": "pickup"}`.
 
+**Ruling: pick up after new-task wakes (coordinator, 2026-12-01, with #98).** With
+`work.wake_on_new_task` on (#98), a new open task already wakes every eligible live session
+and the first claim wins. Pick up therefore covers only open tasks that are **already
+sitting** unclaimed:
+
+- open (or a lapsed claim) for at least `work.autonomy_idle_minutes`, counted from its
+  creation, its newest release or approval, or the end of its lease;
+- with no wake of any kind sent for it within that window: a task still inside its new-task
+  fan-out, just routed, or queued and woken for, is never woken for again, and never twice;
+- the rest of the pickup rule as above (oldest first, an idle agent holding nothing).
+
+Chain is as described below. The "fewer than K pickups since its re-arm point" rule counts
+pickups **per day** instead: a claim is itself a re-arm point, so an agent that claims and
+releases would otherwise reset the count every time. Once #98 merges, its `takes_new_work`
+hook applies autonomy's target check to new-task wakes too.
+
 **Plan-gated tasks** need nothing special: `task_claim` moves a `requires_plan` task to
 `planning`; the agent writes and submits the plan (resume nudges it if it idles while
 drafting); `submitted` holds it; the human's decision wakes it as today (`HumanDecision`).

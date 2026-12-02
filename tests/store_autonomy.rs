@@ -466,6 +466,7 @@ store_matrix!(
                     live_since: now - Duration::seconds(90),
                     idle_before: now - Duration::seconds(5),
                     new_job: false,
+                    allow_unsanctioned: false,
                 })
                 .await
                 .unwrap()

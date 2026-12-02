@@ -427,10 +427,8 @@ percentage.
 ## Autonomy
 
 `work.autonomy` (per project, **off** by default) lets Axle keep a project's agents working
-until its tasks are done, instead of waiting for the human to notice an idle agent. This
-release does **resume**; pick up (route the oldest open task to an idle agent) and chain
-(hand the next task over as soon as one finishes) come later, and until then those modes act
-as resume.
+until its tasks are done, instead of waiting for the human to notice an idle agent. Each mode
+includes the ones before it: **resume**, **pickup**, **chain**.
 
 **Resume.** A task is nudged when it is `claimed` (or `planning` with its plan still being
 written), its owner session is live, has a wake channel and has been idle for
@@ -454,9 +452,26 @@ declared paths, an edit, a plan submitted), or its PR moving (linked, a new push
 stage). Thread posts by the agent are talk, not progress. Progress, a new claim, an unblock, a
 reopen, a plan decision and **your own post in the thread** start the count again.
 
+**Pick up** (`pickup` and `chain`). An open task nobody has taken, not sanctioned (the
+[wake queue](#wake-ups) routes those), not a work request, not a parent with open subtasks,
+goes to an idle agent of the project holding nothing, oldest task first, through the same
+guarded reservation the router uses. A new task already wakes every eligible session
+(`work.wake_on_new_task`), so pick up only takes a task that has **sat**: open (or a lapsed
+claim) for at least the idle minutes, with no wake sent for it within them. It never wakes
+anyone for a task still inside that first window, and never twice. The agent must be idle
+the idle minutes too. The wake tells it to `task_claim` with `paths`, to stop if someone else
+has it, and to submit a plan and stop if the task needs one (autonomy never approves a
+plan). A task routed `work.autonomy_max_nudges` times in a day and given back each time
+stops being offered until the next day.
+
+**Chain** (`chain`). An agent that finished a task of the project (`done`, or `delivering`)
+in the last 10 minutes and holds nothing gets the next task picked up for it at once,
+without waiting out the idle minutes.
+
 **Never on a working agent.** A nudge goes only to an idle session: not mid-turn, not with a
 subagent still open, and not while its machine already runs `work.max_parallel_builds` busy
 (or just woken) sessions, counting the turns the same pass starts. It never steers a running turn.
+The same check, and the spend gate below, apply to every pick up and chain.
 
 **What holds it.** Everything that holds a wake-up holds autonomy, and more: wake-ups
 paused, quiet hours (always: an autonomous wake is never yours, even with "your own mail"

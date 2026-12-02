@@ -1191,6 +1191,7 @@ store_matrix!(
                     live_since: env.now() - Duration::seconds(90),
                     idle_before: env.now() - Duration::seconds(5),
                     new_job: false,
+                    allow_unsanctioned: false,
                 })
                 .await
                 .unwrap()
@@ -1302,6 +1303,7 @@ store_matrix!(autonomy_block_loses_to_a_new_turn, |store: Arc<
                 live_since: now - Duration::minutes(5),
                 idle_before: now,
                 new_job: false,
+                allow_unsanctioned: false,
             })
             .await
             .unwrap()
