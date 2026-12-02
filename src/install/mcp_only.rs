@@ -208,6 +208,15 @@ fn is_yaml_document_marker(line: &str, marker: &str) -> bool {
             && suffix.trim_start().starts_with('#'))
 }
 
+fn has_inline_yaml_document_start(line: &str) -> bool {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let Some(content) = line.strip_prefix("---") else {
+        return false;
+    };
+    let content = content.trim_start();
+    !content.is_empty() && !content.starts_with('#')
+}
+
 /// `body` between the markers, all at `indent`.
 fn marked(body: &str, indent: usize) -> String {
     let pad = " ".repeat(indent);
@@ -236,6 +245,11 @@ pub fn upsert_extension(
         snippet: snippet.to_string(),
     };
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    if lines.iter().any(|line| has_inline_yaml_document_start(line)) {
+        return Err(manual(
+            "it has a YAML document-start marker with inline content; axl will not edit it",
+        ));
+    }
     let first_significant = lines.iter().position(|line| significant(line));
     let document_starts: Vec<usize> = lines
         .iter()
