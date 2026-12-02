@@ -14,6 +14,10 @@ pub enum ConfigError {
     BadNumber(&'static str, String),
     #[error("invalid AXL_BIND address: {0}")]
     BadBind(String),
+    #[error("invalid AXL_METRICS_BIND address: {0}")]
+    BadMetricsBind(String),
+    #[error("AXL_METRICS_BIND must differ from the server's own address {0}")]
+    MetricsBindClash(SocketAddr),
     #[error("{0} must be true or false, got {1:?}")]
     BadBool(&'static str, String),
     #[error("invalid trusted header name: {0:?}")]
@@ -265,6 +269,9 @@ pub struct ServerConfig {
     /// The key that seals delivery webhook secrets (`AXL_SECRET_KEY`); webhooks are off
     /// without it.
     pub secret_key: Option<crate::delivery::seal::SecretKey>,
+    /// Where the unauthenticated Prometheus listener serves `GET /metrics`
+    /// (`AXL_METRICS_BIND`); unset or blank: no metrics listener.
+    pub metrics_bind: Option<SocketAddr>,
 }
 
 /// The server cannot tell clients its own address: it is bound beyond loopback and
@@ -393,6 +400,7 @@ impl ServerConfig {
             Some(bind) => bind,
             None => parse_bind(&get("AXL_BIND").unwrap_or_else(|| DEFAULT_BIND.to_string()))?,
         };
+        let metrics_bind = parse_metrics_bind(get("AXL_METRICS_BIND").as_deref(), bind)?;
         let trusted_header = match overrides
             .trusted_header
             .or_else(|| get("AXL_TRUSTED_HEADER"))
@@ -437,6 +445,7 @@ impl ServerConfig {
                 }
                 _ => None,
             },
+            metrics_bind,
         })
     }
 
@@ -479,14 +488,37 @@ impl ServerConfig {
 
 /// An `AXL_BIND` value: a socket address, or `localhost:<port>` (loopback IPv4).
 fn parse_bind(raw: &str) -> Result<SocketAddr, ConfigError> {
+    parse_addr(raw).ok_or_else(|| ConfigError::BadBind(raw.to_string()))
+}
+
+/// An `AXL_METRICS_BIND` value, in the same forms as `AXL_BIND`; unset or blank is `None`
+/// (no metrics listener). It may not be the server's own address `bind` (port 0, "any free
+/// port", never clashes).
+fn parse_metrics_bind(
+    raw: Option<&str>,
+    bind: SocketAddr,
+) -> Result<Option<SocketAddr>, ConfigError> {
+    let Some(raw) = raw.filter(|r| !r.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let addr = parse_addr(raw).ok_or_else(|| ConfigError::BadMetricsBind(raw.to_string()))?;
+    let overlaps =
+        addr.ip() == bind.ip() || addr.ip().is_unspecified() || bind.ip().is_unspecified();
+    if addr.port() != 0 && addr.port() == bind.port() && overlaps {
+        return Err(ConfigError::MetricsBindClash(bind));
+    }
+    Ok(Some(addr))
+}
+
+/// A socket address, or `localhost:<port>` (loopback IPv4).
+fn parse_addr(raw: &str) -> Option<SocketAddr> {
     if let Ok(addr) = raw.trim().parse() {
-        return Ok(addr);
+        return Some(addr);
     }
     raw.trim()
         .strip_prefix("localhost:")
         .and_then(|port| port.parse::<u16>().ok())
         .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
-        .ok_or_else(|| ConfigError::BadBind(raw.to_string()))
 }
 
 #[cfg(test)]
@@ -759,6 +791,68 @@ mod tests {
         assert!(
             matches!(e, ConfigError::BadBind(ref b) if b == "localhost"),
             "{e}"
+        );
+    }
+
+    #[test]
+    fn metrics_bind() {
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let base = [
+                ("DATABASE_URL", "sqlite://./axl.db"),
+                ("AXL_ADMIN_SECRET", "s3cret-s3cret-s3cret"),
+            ];
+            let vars: Vec<(&str, &str)> = base.iter().chain(extra).copied().collect();
+            ServerConfig::from_lookup(lookup(&vars))
+        };
+        // Off by default, and when blank.
+        assert_eq!(with(&[]).unwrap().metrics_bind, None);
+        assert_eq!(
+            with(&[("AXL_METRICS_BIND", "  ")]).unwrap().metrics_bind,
+            None
+        );
+        assert_eq!(
+            with(&[("AXL_METRICS_BIND", "0.0.0.0:9420")])
+                .unwrap()
+                .metrics_bind
+                .map(|a| a.to_string()),
+            Some("0.0.0.0:9420".into())
+        );
+        assert_eq!(
+            with(&[("AXL_METRICS_BIND", "localhost:9420")])
+                .unwrap()
+                .metrics_bind
+                .map(|a| a.to_string()),
+            Some("127.0.0.1:9420".into())
+        );
+        assert_eq!(
+            with(&[("AXL_METRICS_BIND", "[::1]:9420")])
+                .unwrap()
+                .metrics_bind
+                .map(|a| a.to_string()),
+            Some("[::1]:9420".into())
+        );
+        let e = with(&[("AXL_METRICS_BIND", "9420")]).unwrap_err();
+        assert!(
+            matches!(e, ConfigError::BadMetricsBind(ref b) if b == "9420"),
+            "{e}"
+        );
+        // The server's own address, directly or through a wildcard, is refused.
+        for clash in ["127.0.0.1:7420", "0.0.0.0:7420", "localhost:7420"] {
+            let e = with(&[("AXL_METRICS_BIND", clash)]).unwrap_err();
+            assert!(
+                matches!(e, ConfigError::MetricsBindClash(_)),
+                "{clash}: {e}"
+            );
+        }
+        // Port 0 picks a free port, so it never clashes.
+        assert!(
+            with(&[
+                ("AXL_BIND", "127.0.0.1:0"),
+                ("AXL_METRICS_BIND", "127.0.0.1:0")
+            ])
+            .unwrap()
+            .metrics_bind
+            .is_some()
         );
     }
 

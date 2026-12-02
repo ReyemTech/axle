@@ -50,6 +50,7 @@ flowchart TB
 | Settings registry | `src/settings.rs` | Every settings key with its type, validator and default, and how the owner's defaults and project overrides resolve. |
 | Store | `src/store/` | A `Store` trait (`mod.rs`), the shared request and outcome types by area (`tasks.rs`, `delivery.rs`, …), and the `sqlite/` and `postgres/` implementations, each split into the same area modules plus `common.rs`; migrations in `migrations/`. |
 | Event bus | `src/events.rs` | Publishes changes after each commit. |
+| Metrics | `src/metrics.rs`, `http::metrics_router` | One `Metrics` registry (`prometheus-client`) in `AppState`, handed to the services that count; served as OpenMetrics text on the separate `AXL_METRICS_BIND` listener. |
 | Web UI | `src/ui/`, `templates/`, `static/` | Server-rendered pages and fragments, embedded in the binary. |
 | Bridge | `src/bridge/` | Stdio MCP proxy, project detection, presence loop, session file, per-request chat sessions for shared-process harnesses such as OpenCode (`natives.rs`), wake listener and per-harness wake adapters (`adapters/`). |
 | Hook | `src/hook/` | Claude Code and Codex hooks; strictly fail-open. Each sends an activity report (`POST /v1/activity`): a heartbeat, plus what it saw of subagents. `guard.rs` is the git pre-commit guard (`axl guard pre-commit`, `POST /v1/reservations/check`), also fail-open. |

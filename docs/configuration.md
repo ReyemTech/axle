@@ -28,6 +28,7 @@ variables.
 | `AXL_GITHUB_MAX_REQUESTS_PER_CYCLE` | `100` | The most GitHub requests one cycle makes, `2` to `100` (one CI read is two requests, so a lower value would never read CI; startup refuses it). The poller also stays under a tenth of GitHub's last reported remaining budget; this only lowers the ceiling. |
 | `AXL_GITHUB_API_URL` | `https://api.github.com` | The GitHub API base. Must be `https://`, except for a loopback host (a test stub). The token is sent only here. |
 | `AXL_SECRET_KEY` | unset | 32 random bytes in standard base64 (`openssl rand -base64 32`). Seals each project's [delivery webhook](delivery.md#signed-webhook) secret at rest (XChaCha20-Poly1305). Unset or blank: webhooks are off (their URLs answer `404`) and the Delivery panel says so; `axl report` with an agent token still works. Anything else stops startup naming the variable. Keep it across restarts and upgrades: secrets sealed under another key no longer open, and their webhooks answer `404` until you create a new secret. In Helm: `secretKeySecret`. |
+| `AXL_METRICS_BIND` | unset | Address of a second listener that serves only Prometheus metrics at `GET /metrics`, in the same forms as `AXL_BIND`, such as `0.0.0.0:9420`. It has **no sign-in**: keep it off the public ingress (see [Metrics](#metrics)). Unset or blank: no metrics listener. It must differ from `AXL_BIND`. |
 
 Invalid values stop the server at start with a message naming the variable, for example
 `AXL_RATE_LIMIT_BURST must be a positive whole number, got "0"`.
@@ -140,6 +141,37 @@ long_context = { above = 200000, input = 8.00, output = 30.00 }   # optional
   negative price, a duplicate `id`, a missing `version`). Nothing is half-loaded.
 
 Changing prices does not change the cost of records already stored.
+
+### Metrics
+
+Set `AXL_METRICS_BIND` (for example `0.0.0.0:9420`) and the server opens a second listener
+that answers only `GET /metrics`, in [OpenMetrics](https://openmetrics.io/) text
+(`Content-Type: application/openmetrics-text; version=1.0.0`). Everything else on that port
+is `404`, and `/metrics` does not exist on the main port. The start-up log names the address
+(`axl: metrics: http://0.0.0.0:9420/metrics`) or says `axl: metrics: off`. The listener
+stops with the server.
+
+The endpoint has no authentication, so only the scraper should reach it: a cluster-internal
+Service port, a private network or a loopback bind with a local agent. Never route it through
+the public ingress. See [Security: metrics](security.md#metrics).
+
+Every name starts `axl_`; counters end `_total`. Label values come from fixed sets, so the
+number of series stays small.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `axl_build_info` | gauge (info), always `1` | `version` | The running `axl` version. |
+| `axl_wakes_total` | counter | `trigger`, `outcome` | Wake attempts logged: what caused each (`human_post`, `peer_post`, `queue`, `ci_failing`, `autonomy_resume`, `handoff_continue`, …) and how it turned out (`sent`, `delivered`, `claimed`, `expired`, `failed`, `held`, `refused`, `skipped`, `deferred`). A pair appears after its first attempt. |
+| `axl_sse_subscribers` | gauge | `stream` (`ui`, `v1`) | Open event streams: web UI pages (`/ui/live`) and agent bridges (`/v1/events`). |
+
+Counters start at zero when the server starts. Example queries:
+
+```promql
+# Wakes failing in the last hour, by trigger
+sum by (trigger) (increase(axl_wakes_total{outcome="failed"}[1h]))
+# No bridge connected
+axl_sse_subscribers{stream="v1"} == 0
+```
 
 ## Bridge and hooks (`axl bridge`, `axl hook`)
 

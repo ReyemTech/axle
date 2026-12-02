@@ -179,6 +179,8 @@ pub struct WakeService {
     /// this wakes nobody.
     max_depth: u32,
     events: Option<EventBus>,
+    /// Counts every logged attempt (`axl_wakes_total`).
+    metrics: Arc<crate::metrics::Metrics>,
     /// Serialises routing decisions in this (single-replica) server, so the check that a
     /// task has no reservation and the reservation itself cannot interleave.
     routing: Mutex<()>,
@@ -195,6 +197,7 @@ impl WakeService {
             presence_stale: cfg.presence_stale,
             max_depth: cfg.wake_max_depth,
             events: None,
+            metrics: Arc::new(crate::metrics::Metrics::new()),
             routing: Mutex::new(()),
             steers: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
@@ -203,6 +206,12 @@ impl WakeService {
     /// Publishes `WakeRequested` and `WakeResult` on `bus`.
     pub fn with_events(mut self, bus: EventBus) -> Self {
         self.events = Some(bus);
+        self
+    }
+
+    /// Counts logged attempts in `metrics` (a private registry otherwise).
+    pub fn with_metrics(mut self, metrics: Arc<crate::metrics::Metrics>) -> Self {
+        self.metrics = metrics;
         self
     }
 
@@ -2037,7 +2046,9 @@ impl WakeService {
                 pr_url: None,
                 at: a.at,
             })
-            .await
+            .await?;
+        self.metrics.wake(a.trigger, a.outcome);
+        Ok(())
     }
 
     /// Logs a later outcome of the newest wake sent to `session` (its trigger, sender and,

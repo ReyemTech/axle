@@ -1,0 +1,333 @@
+//! Prometheus metrics: the `AXL_METRICS_BIND` listener, `GET /metrics` as OpenMetrics text,
+//! and the wake and SSE metrics it reports.
+
+#[allow(unused_macros)]
+mod common;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axle::clock::TestClock;
+use axle::config::ServerConfig;
+use axle::domain::SessionId;
+use axle::http::{AppState, router};
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use http_body_util::BodyExt;
+use serde_json::json;
+use time::macros::datetime;
+use tower::ServiceExt;
+
+struct App {
+    state: AppState,
+    _db: common::TempDb,
+}
+
+/// A server state over a fresh SQLite file, with `extra` environment on top of the basics.
+/// The UI runs without sign-in on its loopback bind, so `/ui/live` opens without a login.
+async fn app(extra: &[(&'static str, &'static str)]) -> App {
+    let (store, db) = common::sqlite_store().await;
+    let clock = Arc::new(TestClock::new(datetime!(2026-12-02 9:00 UTC)));
+    let extra = extra.to_vec();
+    let config = ServerConfig::from_lookup(move |k| match k {
+        "DATABASE_URL" => Some("sqlite::memory:".into()),
+        "AXL_UI_AUTH" => Some("none".into()),
+        _ => extra
+            .iter()
+            .find(|(name, _)| *name == k)
+            .map(|(_, v)| (*v).to_string()),
+    })
+    .unwrap();
+    App {
+        state: AppState::new(store, clock, config),
+        _db: db,
+    }
+}
+
+impl App {
+    async fn call(&self, req: Request<Body>) -> axum::response::Response {
+        router(self.state.clone()).oneshot(req).await.unwrap()
+    }
+
+    /// `GET /metrics` on the metrics router: the status, content type and body.
+    async fn scrape(&self) -> (StatusCode, String, String) {
+        let res = axle::http::metrics_router(self.state.clone())
+            .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = res.status();
+        let ctype = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .map(|v| v.to_str().unwrap().to_string())
+            .unwrap_or_default();
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        (status, ctype, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    async fn body(&self) -> String {
+        let (status, _, body) = self.scrape().await;
+        assert_eq!(status, StatusCode::OK);
+        parse_openmetrics(&body);
+        body
+    }
+
+    /// Registers a session through `/v1/register`; returns its token and id.
+    async fn session(&self) -> (String, SessionId) {
+        let token = self.state.auth.create("test").await.unwrap().1;
+        let session = SessionId::new();
+        let res = self
+            .call(
+                Request::post("/v1/register")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "session_id": session,
+                            "host": "mac",
+                            "harness": "claude-code",
+                            "project_key": "github.com/acme/platform",
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        (token, session)
+    }
+}
+
+/// The value of the sample `series` (name and labels exactly as encoded), if present.
+fn sample(body: &str, series: &str) -> Option<f64> {
+    body.lines()
+        .find_map(|l| l.strip_prefix(series)?.strip_prefix(' '))
+        .map(|v| v.parse().unwrap())
+}
+
+/// Checks `body` is well-formed OpenMetrics text: `# TYPE`/`# HELP`/`# UNIT` lines, samples
+/// `name{label="value",...} number` of a declared family, and a final `# EOF`. Returns the
+/// declared families with their types.
+fn parse_openmetrics(body: &str) -> Vec<(String, String)> {
+    let mut families: Vec<(String, String)> = Vec::new();
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(lines.last(), Some(&"# EOF"), "ends with # EOF:\n{body}");
+    assert!(body.ends_with('\n'));
+    for line in &lines[..lines.len() - 1] {
+        if let Some(rest) = line.strip_prefix("# ") {
+            let mut parts = rest.splitn(3, ' ');
+            let kind = parts.next().unwrap();
+            let name = parts.next().expect("metadata names a family");
+            assert!(name.starts_with("axl_"), "prefix: {line}");
+            match kind {
+                "TYPE" => {
+                    let ty = parts.next().expect("a type");
+                    assert!(
+                        ["counter", "gauge", "info", "histogram", "unknown"].contains(&ty),
+                        "{line}"
+                    );
+                    families.push((name.to_string(), ty.to_string()));
+                }
+                "HELP" | "UNIT" => {}
+                other => panic!("unknown metadata {other:?}: {line}"),
+            }
+            continue;
+        }
+        let (series, value) = line.rsplit_once(' ').expect("a sample has a value");
+        value
+            .parse::<f64>()
+            .unwrap_or_else(|_| panic!("numeric value: {line}"));
+        let name = match series.split_once('{') {
+            Some((name, labels)) => {
+                let labels = labels.strip_suffix('}').expect("labels close");
+                for pair in labels.split(',') {
+                    let (k, v) = pair.split_once('=').expect("label=value");
+                    assert!(
+                        k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+                        "{line}"
+                    );
+                    assert!(v.starts_with('"') && v.ends_with('"'), "{line}");
+                }
+                name
+            }
+            None => series,
+        };
+        let declared = families.iter().any(|(family, ty)| match ty.as_str() {
+            "counter" => name == format!("{family}_total") || name == format!("{family}_created"),
+            "info" => name == format!("{family}_info"),
+            _ => name == family,
+        });
+        assert!(declared, "sample of an undeclared family: {line}");
+    }
+    families
+}
+
+#[tokio::test]
+async fn off_by_default() {
+    let off = app(&[]).await;
+    assert_eq!(off.state.config.metrics_bind, None);
+    // The main router never serves metrics, with or without the variable.
+    let on = app(&[("AXL_METRICS_BIND", "127.0.0.1:0")]).await;
+    for app in [&off, &on] {
+        let res = app
+            .call(Request::get("/metrics").body(Body::empty()).unwrap())
+            .await;
+        // Whatever answers there (the UI's sign-in check), it is not the metrics.
+        assert_ne!(res.status(), StatusCode::OK);
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        assert!(!String::from_utf8_lossy(&body).contains("axl_build_info"));
+    }
+}
+
+#[tokio::test]
+async fn listener_serves_metrics_without_auth_and_stops_with_the_server() {
+    let app = app(&[("AXL_METRICS_BIND", "127.0.0.1:0")]).await;
+    let addr = app.state.config.metrics_bind.expect("metrics on");
+    let metrics = tokio::net::TcpListener::bind(addr).await.unwrap();
+    let metrics_addr: SocketAddr = metrics.local_addr().unwrap();
+    let main = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let metrics_server = tokio::spawn(axle::http::serve_metrics(metrics, app.state.clone()));
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(axle::http::serve(main, app.state.clone(), async {
+        let _ = stopped.await;
+    }));
+
+    let client = reqwest::Client::new();
+    let res = client
+        .get(format!("http://{metrics_addr}/metrics"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        res.headers()[reqwest::header::CONTENT_TYPE],
+        axle::metrics::CONTENT_TYPE
+    );
+    let body = res.text().await.unwrap();
+    let families = parse_openmetrics(&body);
+    // `axl_wakes_total` has no series until the first wake, so it is not listed yet.
+    for (family, ty) in [("axl_build", "info"), ("axl_sse_subscribers", "gauge")] {
+        assert!(
+            families.iter().any(|(f, t)| f == family && t == ty),
+            "{family} {ty} in:\n{body}"
+        );
+    }
+    assert_eq!(
+        sample(
+            &body,
+            &format!("axl_build_info{{version=\"{}\"}}", axle::version::VERSION)
+        ),
+        Some(1.0)
+    );
+    // Only `GET /metrics`: nothing else of the server is on this port.
+    for path in ["/", "/healthz", "/ui", "/v1/whoami", "/mcp"] {
+        let res = client
+            .get(format!("http://{metrics_addr}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::NOT_FOUND, "{path}");
+    }
+    let res = client
+        .post(format!("http://{metrics_addr}/metrics"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+
+    // Stopping the server stops the metrics listener too.
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .expect("server stops")
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), metrics_server)
+        .await
+        .expect("metrics listener stops with the server")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn wake_attempts_are_counted_by_trigger_and_outcome() {
+    let app = app(&[]).await;
+    let series = "axl_wakes_total{trigger=\"handoff_continue\",outcome=\"skipped\"}";
+    assert_eq!(sample(&app.body().await, series), None);
+    let (_, session) = app.session().await;
+    app.state
+        .wake
+        .skip_continue(session, "started work")
+        .await
+        .unwrap();
+    assert_eq!(sample(&app.body().await, series), Some(1.0));
+    app.state
+        .wake
+        .skip_continue(session, "started work")
+        .await
+        .unwrap();
+    assert_eq!(sample(&app.body().await, series), Some(2.0));
+}
+
+#[tokio::test]
+async fn sse_subscribers_follow_open_streams() {
+    let app = app(&[]).await;
+    let v1 = "axl_sse_subscribers{stream=\"v1\"}";
+    let ui = "axl_sse_subscribers{stream=\"ui\"}";
+    let body = app.body().await;
+    assert_eq!(sample(&body, v1), Some(0.0));
+    assert_eq!(sample(&body, ui), Some(0.0));
+
+    let (token, session) = app.session().await;
+    let events = app
+        .call(
+            Request::get(format!("/v1/events?session={session}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(events.status(), StatusCode::OK);
+    let live = app
+        .call(
+            Request::get("/ui/live")
+                .header(header::HOST, "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(live.status(), StatusCode::OK);
+    let body = app.body().await;
+    assert_eq!(sample(&body, v1), Some(1.0));
+    assert_eq!(sample(&body, ui), Some(1.0));
+
+    // The client goes away: its stream is dropped and no longer counted.
+    drop(events);
+    let body = app.body().await;
+    assert_eq!(sample(&body, v1), Some(0.0));
+    assert_eq!(sample(&body, ui), Some(1.0));
+    drop(live);
+    assert_eq!(sample(&app.body().await, ui), Some(0.0));
+
+    // A stream the server ends (shutdown) is taken off too.
+    let mut events = app
+        .call(
+            Request::get(format!("/v1/events?session={session}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .into_body()
+        .into_data_stream();
+    assert_eq!(sample(&app.body().await, v1), Some(1.0));
+    app.state.shutdown.trigger();
+    use futures_util::StreamExt;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while events.next().await.is_some() {}
+    })
+    .await
+    .expect("stream ends on shutdown");
+    assert_eq!(sample(&app.body().await, v1), Some(0.0));
+}

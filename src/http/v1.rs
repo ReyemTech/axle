@@ -1439,7 +1439,10 @@ async fn events(
         project: r.agent.project_id,
     };
     let shutdown = state.shutdown.clone();
-    let stream = futures_util::stream::unfold((rx, watcher), move |(mut rx, mut w)| {
+    // Counted while the stream lives: dropped when it ends or the client goes away.
+    let counted = state.metrics.sse_subscriber(crate::metrics::SseStream::V1);
+    let init = (rx, watcher, counted);
+    let stream = futures_util::stream::unfold(init, move |(mut rx, mut w, counted)| {
         let shutdown = shutdown.clone();
         async move {
             loop {
@@ -1453,7 +1456,7 @@ async fn events(
                         if w.wants(&event).await {
                             let data = serde_json::to_string(&event).expect("events serialise");
                             let sse = SseEvent::default().event(event.name()).data(data);
-                            return Some((Ok(sse), (rx, w)));
+                            return Some((Ok(sse), (rx, w, counted)));
                         }
                     }
                     Err(RecvError::Lagged(n)) => {
@@ -1463,7 +1466,7 @@ async fn events(
                             eprintln!("axl: reloading session {} after lag: {e}", w.session);
                         }
                         let sse = SseEvent::default().event("Lagged").data(n.to_string());
-                        return Some((Ok(sse), (rx, w)));
+                        return Some((Ok(sse), (rx, w, counted)));
                     }
                     Err(RecvError::Closed) => return None,
                 }

@@ -77,6 +77,8 @@ pub struct AppState {
     pub admin_grants: Arc<admin::AdminGrants>,
     /// Receiver leases for `axl watch` (in memory until the store holds them, step 1b).
     pub receivers: Arc<dyn crate::service::receiver::ReceiverLeases>,
+    /// Prometheus metrics, served by `metrics_router` on `AXL_METRICS_BIND`.
+    pub metrics: Arc<crate::metrics::Metrics>,
 }
 
 /// A one-way "the server is stopping" flag that any number of tasks can wait on.
@@ -140,12 +142,44 @@ pub async fn serve(
     }
 }
 
+/// Serves `metrics_router(state)` on `listener` until `state.shutdown` fires (which
+/// `serve` does when its signal resolves), so both listeners stop together.
+pub async fn serve_metrics(
+    listener: tokio::net::TcpListener,
+    state: AppState,
+) -> std::io::Result<()> {
+    let shutdown = state.shutdown.clone();
+    axum::serve(listener, metrics_router(state))
+        .with_graceful_shutdown(async move { shutdown.wait().await })
+        .await
+}
+
+/// The metrics listener's whole router: `GET /metrics` (OpenMetrics text), nothing else, no
+/// auth. It is meant for a separate port that only the cluster's scraper reaches, never
+/// for the public ingress.
+pub fn metrics_router(state: AppState) -> Router {
+    Router::new()
+        .route("/metrics", get(metrics))
+        .with_state(state)
+}
+
+async fn metrics(State(state): State<AppState>) -> Response {
+    (
+        [(header::CONTENT_TYPE, crate::metrics::CONTENT_TYPE)],
+        state.metrics.encode(),
+    )
+        .into_response()
+}
+
 impl AppState {
     /// Builds the services over `store`, with message and task changes published on one bus.
     pub fn new(store: Arc<dyn Store>, clock: Arc<dyn Clock>, config: ServerConfig) -> Self {
         let bus = EventBus::new(store.clone(), clock.clone());
+        let metrics = Arc::new(crate::metrics::Metrics::new());
         let wake = Arc::new(
-            WakeService::new(store.clone(), clock.clone(), &config).with_events(bus.clone()),
+            WakeService::new(store.clone(), clock.clone(), &config)
+                .with_events(bus.clone())
+                .with_metrics(metrics.clone()),
         );
         let handoff = Arc::new(
             crate::service::handoff::HandoffService::new(
@@ -229,6 +263,7 @@ impl AppState {
             },
             admin_grants: Arc::new(admin::AdminGrants::default()),
             receivers: Arc::new(crate::service::receiver::MemoryLeases::new()),
+            metrics,
             config: Arc::new(config),
             store,
             clock,

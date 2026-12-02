@@ -18,6 +18,7 @@ pub mod hook;
 pub mod http;
 pub mod install;
 pub mod mcp;
+pub mod metrics;
 pub mod service;
 pub mod settings;
 pub mod statusline;
