@@ -1396,18 +1396,19 @@ impl Poller {
             let Some(id) = pr_id(f) else {
                 continue;
             };
-            if !by_task.contains_key(&f.task.id) {
-                match self.store.review_findings(f.task.id).await {
-                    Ok(found) => {
-                        by_task.insert(f.task.id, found);
-                    }
-                    Err(e) => {
-                        (self.log)(format!("cannot read review findings: {e}"));
-                        continue;
+            let found = match by_task.entry(f.task.id) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    match self.store.review_findings(f.task.id).await {
+                        Ok(found) => e.insert(found),
+                        Err(err) => {
+                            (self.log)(format!("cannot read review findings: {err}"));
+                            continue;
+                        }
                     }
                 }
-            }
-            let ids: Vec<i64> = by_task[&f.task.id]
+            };
+            let ids: Vec<i64> = found
                 .iter()
                 .filter(|x| x.state == FindingState::Open && x.number == id.1)
                 .map(|x| x.comment_id)
