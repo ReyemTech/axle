@@ -1051,6 +1051,12 @@ pub struct TaskPr {
     pub review_cursor: i64,
     /// Review rounds requested on the PR: its `@codex review` comments.
     pub review_rounds: i64,
+    /// When the PR was linked: the tiebreak of the stack order.
+    pub linked_at: OffsetDateTime,
+    /// The PR's place in its task's stack (1-based), computed on read by `stack_order`.
+    pub position: u32,
+    /// How many PRs the task's stack holds (computed on read).
+    pub of: u32,
 }
 
 /// A review comment on a linked PR that carries a severity badge (see `Severity`).

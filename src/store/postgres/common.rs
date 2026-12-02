@@ -821,7 +821,8 @@ macro_rules! pr_cols {
     () => {
         "task_id, project_id, repo, number, url, linked_by, head_ref, base_ref, head_sha, title,
          state, merged_at, merge_commit_sha, ci_state, ci_failing::text AS ci_failing,
-         checked_at, mergeable, review_state, review_comment_cursor, review_cursor, review_rounds"
+         checked_at, mergeable, review_state, review_comment_cursor, review_cursor, review_rounds,
+         linked_at"
     };
 }
 
@@ -849,6 +850,9 @@ pub(super) fn pr_from(row: &PgRow) -> StoreResult<TaskPr> {
         review_comment_cursor: row.try_get("review_comment_cursor")?,
         review_cursor: row.try_get("review_cursor")?,
         review_rounds: row.try_get("review_rounds")?,
+        linked_at: row.try_get("linked_at")?,
+        position: 1,
+        of: 1,
     })
 }
 

@@ -508,6 +508,63 @@ pub(crate) fn push_moved(moved: &mut Vec<Task>, task: Task) {
     moved.push(task);
 }
 
+/// One task's PRs in stack order, with `position` and `of` filled in.
+///
+/// A root is a PR whose `base_ref` is not the `head_ref` of a sibling; after each PR comes
+/// the sibling whose `base_ref` is its `head_ref`. Roots, forks and PRs off any chain follow
+/// by `linked_at` (then URL). Closed, unmerged PRs (superseded) sit last. Positions are
+/// computed on every read, never stored.
+pub fn stack_order(prs: &[TaskPr]) -> Vec<TaskPr> {
+    use crate::domain::PrState;
+    let mut sorted: Vec<&TaskPr> = prs.iter().collect();
+    sorted.sort_by(|a, b| {
+        let closed = |p: &TaskPr| p.state == PrState::Closed;
+        (closed(a), a.linked_at, &a.url).cmp(&(closed(b), b.linked_at, &b.url))
+    });
+    let (live, closed): (Vec<&TaskPr>, Vec<&TaskPr>) =
+        sorted.into_iter().partition(|p| p.state != PrState::Closed);
+    let heads: std::collections::HashSet<&str> =
+        live.iter().filter_map(|p| p.head_ref.as_deref()).collect();
+    let is_root = |p: &TaskPr| p.base_ref.as_deref().is_none_or(|b| !heads.contains(b));
+    let mut placed = vec![false; live.len()];
+    let mut out: Vec<&TaskPr> = Vec::with_capacity(prs.len());
+    // Depth first from each root, children by `linked_at`; a cycle (no root) is picked up
+    // by the second pass, which starts from the first PR not yet placed.
+    for roots_only in [true, false] {
+        for i in 0..live.len() {
+            if placed[i] || (roots_only && !is_root(live[i])) {
+                continue;
+            }
+            let mut stack = vec![i];
+            while let Some(j) = stack.pop() {
+                if placed[j] {
+                    continue;
+                }
+                placed[j] = true;
+                out.push(live[j]);
+                if let Some(head) = live[j].head_ref.as_deref() {
+                    // Pushed in reverse so the earliest-linked child comes next.
+                    for k in (0..live.len()).rev() {
+                        if !placed[k] && live[k].base_ref.as_deref() == Some(head) {
+                            stack.push(k);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.extend(closed);
+    let of = u32::try_from(out.len()).unwrap_or(u32::MAX);
+    out.into_iter()
+        .zip(1..)
+        .map(|(p, position)| TaskPr {
+            position,
+            of,
+            ..p.clone()
+        })
+        .collect()
+}
+
 /// The `project_delivery.stages` column: a JSON array of stage strings.
 pub fn stages_to_json(stages: &[DeliveryStage]) -> String {
     serde_json::Value::from(stages.iter().map(|s| s.as_str()).collect::<Vec<_>>()).to_string()
@@ -561,5 +618,112 @@ pub(crate) fn stages_delivered_event(task: TaskId, d: &ProjectDelivery) -> TaskE
         kind: TaskEventKind::Delivered,
         note: Some(delivered_note(&d.stages)),
         payload: None,
+    }
+}
+
+#[cfg(test)]
+mod stack_tests {
+    use super::*;
+    use crate::domain::{CiState, PrState, ReviewState};
+    use time::macros::datetime;
+
+    fn pr(n: i64, head: &str, base: &str, minute: u8, state: PrState) -> TaskPr {
+        TaskPr {
+            task_id: TaskId::new(),
+            project_id: crate::domain::ProjectId::new(),
+            repo: "acme/web".into(),
+            number: Some(n),
+            url: format!("https://github.com/acme/web/pull/{n}"),
+            linked_by: PrLinkedBy::Agent,
+            head_ref: Some(head.into()),
+            base_ref: Some(base.into()),
+            head_sha: None,
+            title: None,
+            state,
+            merged_at: None,
+            merge_commit_sha: None,
+            ci_state: CiState::None,
+            ci_failing: Vec::new(),
+            checked_at: None,
+            mergeable: None,
+            review_state: ReviewState::None,
+            review_comment_cursor: 0,
+            review_cursor: 0,
+            review_rounds: 0,
+            linked_at: datetime!(2026-12-02 10:00 UTC) + time::Duration::minutes(minute.into()),
+            position: 0,
+            of: 0,
+        }
+    }
+
+    fn order(prs: &[TaskPr]) -> Vec<(Option<i64>, u32, u32)> {
+        stack_order(prs)
+            .into_iter()
+            .map(|p| (p.number, p.position, p.of))
+            .collect()
+    }
+
+    #[test]
+    fn single_pr_is_one_of_one() {
+        let one = [pr(1, "a", "main", 0, PrState::Open)];
+        assert_eq!(order(&one), vec![(Some(1), 1, 1)]);
+        assert!(stack_order(&[]).is_empty());
+    }
+
+    #[test]
+    fn chain_follows_bases_not_link_order() {
+        let prs = [
+            pr(3, "c", "b", 0, PrState::Open),
+            pr(1, "a", "main", 1, PrState::Open),
+            pr(2, "b", "a", 2, PrState::Open),
+        ];
+        assert_eq!(
+            order(&prs),
+            vec![(Some(1), 1, 3), (Some(2), 2, 3), (Some(3), 3, 3)]
+        );
+    }
+
+    #[test]
+    fn independent_prs_and_forks_follow_linked_at() {
+        // #1 and #4 are both roots; #2 and #3 both stack on #1 (a fork).
+        let prs = [
+            pr(4, "d", "main", 3, PrState::Open),
+            pr(3, "c", "a", 2, PrState::Open),
+            pr(2, "b", "a", 1, PrState::Open),
+            pr(1, "a", "main", 0, PrState::Open),
+        ];
+        let numbers: Vec<_> = order(&prs).into_iter().map(|o| o.0).collect();
+        assert_eq!(numbers, vec![Some(1), Some(2), Some(3), Some(4)]);
+    }
+
+    #[test]
+    fn gap_in_the_chain_starts_a_new_root() {
+        // #2 (b on a) was unlinked: #3 (c on b) is a root of its own.
+        let prs = [
+            pr(3, "c", "b", 2, PrState::Open),
+            pr(1, "a", "main", 0, PrState::Open),
+        ];
+        assert_eq!(order(&prs), vec![(Some(1), 1, 2), (Some(3), 2, 2)]);
+    }
+
+    #[test]
+    fn closed_unmerged_prs_sit_last() {
+        let prs = [
+            pr(1, "a", "main", 0, PrState::Closed),
+            pr(2, "a2", "main", 1, PrState::Open),
+            pr(3, "b", "a2", 2, PrState::Open),
+        ];
+        let numbers: Vec<_> = order(&prs).into_iter().map(|o| o.0).collect();
+        assert_eq!(numbers, vec![Some(2), Some(3), Some(1)]);
+    }
+
+    #[test]
+    fn a_base_cycle_still_lists_every_pr_once() {
+        let prs = [
+            pr(1, "a", "b", 0, PrState::Open),
+            pr(2, "b", "a", 1, PrState::Open),
+        ];
+        let numbers: Vec<_> = order(&prs).into_iter().map(|o| o.0).collect();
+        assert_eq!(numbers, vec![Some(1), Some(2)]);
     }
 }

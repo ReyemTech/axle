@@ -382,6 +382,9 @@ mod tests {
             review_comment_cursor: 0,
             review_cursor: 0,
             review_rounds: 1,
+            linked_at: datetime!(2026-11-28 09:00 UTC),
+            position: 1,
+            of: 1,
         }
     }
 
