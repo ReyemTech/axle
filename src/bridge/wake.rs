@@ -29,6 +29,7 @@ const STREAM_IDLE: Duration = Duration::from_secs(90);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longest outcome detail sent back, in characters.
 const DETAIL_MAX: usize = 300;
+const CANCELLED_WAKE_CAPACITY: usize = 1024;
 
 /// How a poke turned out.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,6 +213,7 @@ pub fn select_adapter(config: &Config, env: &Env, harness_pid: u32) -> Box<dyn W
 struct WakeData {
     session: crate::domain::SessionId,
     task: Option<TaskId>,
+    #[serde(default = "default_wake_trigger")]
     trigger: WakeTrigger,
     text: String,
     /// Absent from older servers: never steer.
@@ -221,6 +223,10 @@ struct WakeData {
     /// never taken for a re-send.
     #[serde(default)]
     id: Option<String>,
+}
+
+fn default_wake_trigger() -> WakeTrigger {
+    WakeTrigger::HumanPost
 }
 
 /// Listens for wakes until the process ends; a failing (even panicking) round never ends
@@ -354,8 +360,36 @@ async fn wake_round(
 #[derive(Clone)]
 struct Pending {
     ids: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-    cancelled: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    cancelled: Arc<std::sync::Mutex<CancelledIds>>,
     changes: tokio::sync::watch::Sender<u64>,
+}
+
+#[derive(Default)]
+struct CancelledIds {
+    ids: std::collections::HashSet<String>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl CancelledIds {
+    fn insert(&mut self, id: String) {
+        if self.ids.insert(id.clone()) {
+            self.order.push_back(id);
+        }
+        while self.order.len() > CANCELLED_WAKE_CAPACITY {
+            if let Some(oldest) = self.order.pop_front() {
+                self.ids.remove(&oldest);
+            }
+        }
+    }
+
+    fn remove(&mut self, id: &str) -> bool {
+        if self.ids.remove(id) {
+            self.order.retain(|entry| entry != id);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl Default for Pending {
@@ -371,23 +405,31 @@ impl Default for Pending {
 
 impl Pending {
     fn insert(&self, id: String) -> bool {
-        self.ids.lock().expect("pending lock").insert(id)
+        let mut ids = self.ids.lock().expect("pending lock");
+        if self
+            .cancelled
+            .lock()
+            .expect("cancelled lock")
+            .remove(&id)
+        {
+            return false;
+        }
+        ids.insert(id)
     }
 
     fn cancel(&self, id: &str) {
-        if self.ids.lock().expect("pending lock").contains(id) {
-            self.cancelled
-                .lock()
-                .expect("cancelled lock")
-                .insert(id.to_string());
-            self.changes.send_modify(|version| *version = version.wrapping_add(1));
-        }
+        self.cancelled
+            .lock()
+            .expect("cancelled lock")
+            .insert(id.to_string());
+        self.changes.send_modify(|version| *version = version.wrapping_add(1));
     }
 
     fn is_cancelled(&self, id: &str) -> bool {
         self.cancelled
             .lock()
             .expect("cancelled lock")
+            .ids
             .contains(id)
     }
 
@@ -405,7 +447,10 @@ impl Pending {
 
     fn remove(&self, id: &str) {
         self.ids.lock().expect("pending lock").remove(id);
-        self.cancelled.lock().expect("cancelled lock").remove(id);
+        self.cancelled
+            .lock()
+            .expect("cancelled lock")
+            .remove(id);
     }
 }
 
@@ -547,8 +592,8 @@ async fn handle(
         if autonomy {
             let id = wake.id.as_deref().expect("checked autonomy wake id");
             match bridge.validate_wake(http, wake.session, id).await {
-                Ok(true) => {}
-                Ok(false) => return None,
+                Ok(true) if !pending.is_cancelled(id) => {}
+                Ok(true) | Ok(false) => return None,
                 Err(Rejected::NotFound) => {
                     bridge.problem("wake validation: the server has no such route");
                     return None;
@@ -571,7 +616,7 @@ async fn handle(
         )
     };
     let outcome = tokio::select! {
-        outcome = perform => outcome,
+        biased;
         () = async {
             if let Some(id) = wake.id.as_deref() {
                 pending.wait_cancelled(id).await;
@@ -579,6 +624,7 @@ async fn handle(
                 std::future::pending::<()>().await;
             }
         } => return,
+        outcome = perform => outcome,
     };
     let Some(outcome) = outcome else { return };
     let (name, detail) = match outcome {

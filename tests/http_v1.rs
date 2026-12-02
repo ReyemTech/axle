@@ -896,12 +896,16 @@ async fn wake_requested_reaches_only_its_session() {
         })
         .await
         .unwrap();
-    // The other wake and request events reach no agent at all.
+    // Wake results and request hints reach no agent, while cancellation reaches its session.
     for e in [
         Event::WakeResult {
             session: s1,
             task: None,
             outcome: WakeOutcome::Sent,
+        },
+        Event::WakeCancelled {
+            session: s1,
+            id: "wake-1".into(),
         },
         Event::RequestCreated {
             request: TaskId::new(),
@@ -923,6 +927,12 @@ async fn wake_requested_reaches_only_its_session() {
     assert_eq!(name, "WakeRequested");
     assert_eq!(data["session"], json!(s1));
     assert_eq!(data["trigger"], "human_post");
+    let (name, data) = next_event(&mut st1, Duration::from_secs(1))
+        .await
+        .expect("s1 receives its cancellation");
+    assert_eq!(name, "WakeCancelled");
+    assert_eq!(data["session"], json!(s1));
+    assert_eq!(data["id"], "wake-1");
     assert!(
         next_event(&mut st1, Duration::from_millis(200))
             .await
@@ -935,6 +945,32 @@ async fn wake_requested_reaches_only_its_session() {
             .is_none(),
         "s2 sees nothing"
     );
+}
+
+#[tokio::test]
+async fn wake_validate_is_authenticated_and_fails_closed_for_unknown_ids() {
+    let app = app().await;
+    let token = app.token().await;
+    let other = app.token().await;
+    let (session, _) = app.register(&token, "github.com/acme/validate").await;
+    let (status, body) = app
+        .post(
+            &token,
+            "/v1/wake/validate",
+            json!({"session_id": session, "wake_id": "not-a-wake-id"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["valid"], false);
+
+    let (status, _) = app
+        .post(
+            &other,
+            "/v1/wake/validate",
+            json!({"session_id": session, "wake_id": "not-a-wake-id"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]

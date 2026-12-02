@@ -119,6 +119,10 @@ fn new_wake_id() -> String {
     format!("wake-{}", uuid::Uuid::now_v7())
 }
 
+fn wake_id_for_attempt(id: uuid::Uuid) -> String {
+    format!("wake-{id}")
+}
+
 /// What `WakeService::route` did with a task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteOutcome {
@@ -312,7 +316,7 @@ impl WakeService {
                         trigger,
                         text: text.clone(),
                         steer_ok: false,
-                        id: Some(new_wake_id()),
+                        id: self.wake_id(session.id, trigger).await,
                     })
                     .await;
                 }
@@ -603,7 +607,7 @@ impl WakeService {
                 trigger,
                 text,
                 steer_ok: false,
-                id: Some(new_wake_id()),
+                id: self.wake_id(session, trigger).await,
             })
             .await;
         }
@@ -1372,7 +1376,7 @@ impl WakeService {
             trigger,
             text,
             steer_ok: false,
-            id: Some(new_wake_id()),
+            id: self.wake_id(session, trigger).await,
         })
         .await;
         Ok(Some(session))
@@ -1435,7 +1439,58 @@ impl WakeService {
             now,
         )
         .await?;
+        self.emit(Event::WakeCancelled {
+            session,
+            id: wake_id_for_attempt(attempt),
+        })
+        .await;
         Ok(true)
+    }
+
+    /// Returns whether `wake_id` still names this session's live autonomy reservation and
+    /// its task's effective autonomy mode remains on.
+    pub async fn validate_autonomy_wake(
+        &self,
+        session: SessionId,
+        wake_id: &str,
+    ) -> StoreResult<bool> {
+        let _routing = self.routing.lock().await;
+        let Some(wake_id) = wake_id
+            .strip_prefix("wake-")
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        else {
+            return Ok(false);
+        };
+        let now = self.clock.now();
+        let Some(s) = self.store.get_session(session).await? else {
+            return Ok(false);
+        };
+        if s.wake_until.is_none_or(|until| until <= now) {
+            return Ok(false);
+        }
+        let Some(attempt) = self.store.last_wake_sent(session).await? else {
+            return Ok(false);
+        };
+        if attempt.id != wake_id || !crate::service::autonomy::is_autonomy(attempt.trigger) {
+            return Ok(false);
+        }
+        let Some(task_id) = attempt.task_id else {
+            return Ok(false);
+        };
+        let reservation_matches = if attempt.trigger == WakeTrigger::AutonomyResume {
+            s.wake_task_id.is_none()
+        } else {
+            s.wake_task_id == Some(task_id)
+        };
+        if !reservation_matches {
+            return Ok(false);
+        }
+        let Some(task) = self.store.get_task(task_id).await? else {
+            return Ok(false);
+        };
+        let effective = crate::service::settings::effective(&*self.store, Some(task.project_id))
+            .await?;
+        Ok(crate::service::autonomy::Mode::parse(effective.autonomy().mode).resumes())
     }
 
     /// After `by` claimed `task`: clears every reservation for it, recording `claimed` for
@@ -1646,6 +1701,29 @@ impl WakeService {
     }
 
     // ------------------------------------------------------------ helpers
+
+    /// Uses the sent attempt's stable UUID for autonomy wakes so cancellation and validation
+    /// can prove that an event still refers to the current reservation.
+    async fn wake_id(&self, session: SessionId, trigger: WakeTrigger) -> Option<String> {
+        if !crate::service::autonomy::is_autonomy(trigger) {
+            return Some(new_wake_id());
+        }
+        match self.store.last_wake_sent(session).await {
+            Ok(Some(attempt)) if attempt.trigger == trigger => {
+                Some(wake_id_for_attempt(attempt.id))
+            }
+            Ok(_) => {
+                eprintln!(
+                    "axl: cannot resolve {trigger} wake id for session {session}: no matching sent attempt"
+                );
+                None
+            }
+            Err(e) => {
+                eprintln!("axl: cannot resolve {trigger} wake id for session {session}: {e}");
+                None
+            }
+        }
+    }
 
     fn reservation(
         &self,
@@ -1989,7 +2067,7 @@ impl WakeService {
             trigger,
             text,
             steer_ok: steer_ok(trigger, owns_task),
-            id: Some(new_wake_id()),
+            id: self.wake_id(session, trigger).await,
         })
         .await;
     }

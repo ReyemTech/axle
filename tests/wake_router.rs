@@ -15,7 +15,9 @@ use axle::domain::{
 };
 use axle::events::{Event, EventBus};
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
+use axle::service::settings;
 use axle::service::wake::{RouteOutcome, WakeService, wake_text};
+use axle::settings::SettingScope;
 use axle::store::{
     AttemptQuery, ClaimRequest, Claimant, LeaseUpdate, Reservation, Store, TaskInsert,
     TransitionRequest,
@@ -1607,6 +1609,92 @@ async fn route_with_unsanctioned_needs_the_flag() {
         routed_to(env.route_with(&task, &pickup_opts(env.now())).await),
         s.session.id
     );
+}
+
+#[tokio::test]
+async fn autonomy_wake_validation_tracks_reservation_and_off_emits_cancel() {
+    let env = Env::new().await;
+    let s = env.session("a").await;
+    env.idle_for(&s, Duration::minutes(20)).await;
+    let task = env.unsanctioned("loose work").await;
+    let project = env.project(PROJECT).await;
+    settings::set(
+        &*env.store,
+        env.now(),
+        SettingScope::Project(project),
+        "work.autonomy",
+        &serde_json::json!("pickup"),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        routed_to(env.route_with(&task, &pickup_opts(env.now())).await),
+        s.session.id
+    );
+    let wake_id = loop {
+        if let Event::WakeRequested {
+            session,
+            id: Some(id),
+            trigger: WakeTrigger::AutonomyPickup,
+            ..
+        } = env.events.recv().await.unwrap()
+            && session == s.session.id
+        {
+            break id;
+        }
+    };
+    assert!(
+        env.wake
+            .validate_autonomy_wake(s.session.id, &wake_id)
+            .await
+            .unwrap()
+    );
+
+    settings::set(
+        &*env.store,
+        env.now(),
+        SettingScope::Project(project),
+        "work.autonomy",
+        &serde_json::json!("off"),
+    )
+    .await
+    .unwrap();
+    let current = env.store.get_session(s.session.id).await.unwrap().unwrap();
+    let attempt = env
+        .store
+        .last_wake_sent(s.session.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        env.wake
+            .expire_reservation(
+                s.session.id,
+                attempt.id,
+                current.wake_until.unwrap(),
+                current.wake_task_id,
+                task.id,
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        !env.wake
+            .validate_autonomy_wake(s.session.id, &wake_id)
+            .await
+            .unwrap()
+    );
+
+    loop {
+        match env.events.recv().await.unwrap() {
+            Event::WakeCancelled { session, id } if session == s.session.id => {
+                assert_eq!(id, wake_id);
+                break;
+            }
+            _ => {}
+        }
+    }
 }
 
 #[tokio::test]
