@@ -1,0 +1,502 @@
+//! `account_limits`: the latest harness rate-limit reading per account and window.
+
+#[macro_use]
+mod common;
+
+use std::sync::Arc;
+
+use axle::clock::TestClock;
+use axle::domain::SessionId;
+use axle::service::identity::{IdentityInput, IdentityService, Resolved};
+use axle::store::{AccountKey, LimitReport, LimitSource, LimitWindow, Store};
+use time::macros::datetime;
+use time::{Duration, OffsetDateTime};
+
+const T0: OffsetDateTime = datetime!(2026-12-01 12:00 UTC);
+
+async fn session(store: &Arc<dyn Store>, host: &str, harness: &str) -> Resolved {
+    IdentityService::resolve(
+        &**store,
+        &TestClock::new(T0),
+        IdentityInput {
+            project_key: Some("github.com/acme/a".into()),
+            host: host.into(),
+            harness: harness.into(),
+            session: SessionId::new(),
+            token: common::token(&**store).await,
+            folder: None,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+fn key(host: &str, harness: &str, account: &str) -> AccountKey {
+    AccountKey {
+        host: host.into(),
+        harness: harness.into(),
+        account_ref: account.into(),
+    }
+}
+
+fn window(minutes: i64, used: f64) -> LimitWindow {
+    LimitWindow {
+        minutes,
+        used_percent: used,
+        resets_at: Some(T0 + Duration::hours(3)),
+    }
+}
+
+fn report(
+    s: &Resolved,
+    account: &str,
+    observed: OffsetDateTime,
+    windows: Vec<LimitWindow>,
+) -> LimitReport {
+    LimitReport {
+        key: key(&s.agent.host, &s.agent.harness, account),
+        source: LimitSource::CodexAppServer,
+        plan: Some("prolite".into()),
+        session: s.session.id,
+        observed_at: observed,
+        received_at: observed + Duration::seconds(1),
+        windows,
+    }
+}
+
+store_matrix!(
+    limits_upsert_moves_forward_only,
+    |store: Arc<dyn Store>| async move {
+        let s = session(&store, "mbp", "codex").await;
+        let first = report(&s, "default", T0, vec![window(10080, 30.0)]);
+        assert_eq!(store.record_account_limits(&first).await.unwrap(), 1);
+        // An older reading leaves the row as it is.
+        let older = report(
+            &s,
+            "default",
+            T0 - Duration::minutes(1),
+            vec![window(10080, 90.0)],
+        );
+        assert_eq!(store.record_account_limits(&older).await.unwrap(), 0);
+        // So does the same instant again.
+        assert_eq!(store.record_account_limits(&first).await.unwrap(), 0);
+        let rows = store.account_limits(None).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].window.used_percent, 30.0);
+        assert_eq!(rows[0].observed_at, T0);
+        // A newer one replaces it, every field.
+        let mut newer = report(
+            &s,
+            "default",
+            T0 + Duration::minutes(1),
+            vec![LimitWindow {
+                minutes: 10080,
+                used_percent: 34.5,
+                resets_at: None,
+            }],
+        );
+        newer.plan = None;
+        newer.source = LimitSource::CodexRollout;
+        assert_eq!(store.record_account_limits(&newer).await.unwrap(), 1);
+        let row = store.account_limits(None).await.unwrap().remove(0);
+        assert_eq!(row.key, key("mbp", "codex", "default"));
+        assert_eq!(row.window, newer.windows[0]);
+        assert_eq!(row.plan, None);
+        assert_eq!(row.source, LimitSource::CodexRollout);
+        assert_eq!(row.session, Some(s.session.id));
+        assert_eq!(row.observed_at, newer.observed_at);
+        assert_eq!(row.received_at, newer.received_at);
+    }
+);
+
+store_matrix!(
+    limits_one_row_per_window,
+    |store: Arc<dyn Store>| async move {
+        let s = session(&store, "mbp", "claude-code").await;
+        let other = session(&store, "studio", "claude-code").await;
+        let r = report(
+            &s,
+            "3f9a3f9a3f9a3f9a",
+            T0,
+            vec![window(300, 62.0), window(10080, 81.0), window(1440, 5.0)],
+        );
+        assert_eq!(store.record_account_limits(&r).await.unwrap(), 3);
+        store
+            .record_account_limits(&report(&other, "default", T0, vec![window(300, 1.0)]))
+            .await
+            .unwrap();
+        let rows = store.account_limits(None).await.unwrap();
+        let got: Vec<_> = rows
+            .iter()
+            .map(|l| (l.key.host.as_str(), l.window.minutes, l.window.used_percent))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("mbp", 300, 62.0),
+                ("mbp", 1440, 5.0),
+                ("mbp", 10080, 81.0),
+                ("studio", 300, 1.0)
+            ]
+        );
+        // One host only.
+        let studio = store.account_limits(Some("studio")).await.unwrap();
+        assert_eq!(studio.len(), 1);
+        assert_eq!(studio[0].key, key("studio", "claude-code", "default"));
+    }
+);
+
+store_matrix!(
+    session_accounts_last_reported,
+    |store: Arc<dyn Store>| async move {
+        let a = session(&store, "mbp", "claude-code").await;
+        let b = session(&store, "mbp", "claude-code").await;
+        let quiet = session(&store, "mbp", "claude-code").await;
+        store
+            .record_account_limits(&report(&a, "aaaaaaaaaaaaaaaa", T0, vec![window(300, 1.0)]))
+            .await
+            .unwrap();
+        store
+            .record_account_limits(&report(&b, "bbbbbbbbbbbbbbbb", T0, vec![window(300, 2.0)]))
+            .await
+            .unwrap();
+        // `a` later reports the other account: it uses the one it reported last.
+        store
+            .record_account_limits(&report(
+                &a,
+                "cccccccccccccccc",
+                T0 + Duration::minutes(5),
+                vec![window(10080, 3.0)],
+            ))
+            .await
+            .unwrap();
+        let got = store
+            .session_accounts(&[a.session.id, b.session.id, quiet.session.id])
+            .await
+            .unwrap();
+        assert_eq!(
+            got,
+            vec![
+                (a.session.id, key("mbp", "claude-code", "cccccccccccccccc")),
+                (b.session.id, key("mbp", "claude-code", "bbbbbbbbbbbbbbbb")),
+            ]
+        );
+        assert!(store.session_accounts(&[]).await.unwrap().is_empty());
+    }
+);
+
+store_matrix!(limits_sweep, |store: Arc<dyn Store>| async move {
+    let s = session(&store, "mbp", "codex").await;
+    store
+        .record_account_limits(&report(
+            &s,
+            "old",
+            T0 - Duration::days(9),
+            vec![window(300, 1.0)],
+        ))
+        .await
+        .unwrap();
+    store
+        .record_account_limits(&report(&s, "new", T0, vec![window(300, 1.0)]))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .sweep_account_limits(T0 - Duration::days(8))
+            .await
+            .unwrap(),
+        1
+    );
+    let left = store.account_limits(None).await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].key.account_ref, "new");
+});
+
+store_matrix!(session_binding_survives_another_reporter, |store: Arc<
+    dyn Store,
+>| async move {
+    // Two sessions on one machine use the same account; the second refreshes its windows.
+    let a = session(&store, "mbp", "claude-code").await;
+    let b = session(&store, "mbp", "claude-code").await;
+    let acct = "aaaaaaaaaaaaaaaa";
+    store
+        .record_account_limits(&report(&a, acct, T0, vec![window(300, 1.0)]))
+        .await
+        .unwrap();
+    store
+        .record_account_limits(&report(
+            &b,
+            acct,
+            T0 + Duration::minutes(1),
+            vec![window(300, 2.0)],
+        ))
+        .await
+        .unwrap();
+    let got = store
+        .session_accounts(&[a.session.id, b.session.id])
+        .await
+        .unwrap();
+    assert_eq!(
+        got,
+        vec![
+            (a.session.id, key("mbp", "claude-code", acct)),
+            (b.session.id, key("mbp", "claude-code", acct)),
+        ]
+    );
+    // A report that writes no window (no newer than the stored one) still binds its session.
+    let c = session(&store, "mbp", "claude-code").await;
+    assert_eq!(
+        store
+            .record_account_limits(&report(&c, acct, T0, vec![window(300, 1.0)]))
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store.session_accounts(&[c.session.id]).await.unwrap(),
+        vec![(c.session.id, key("mbp", "claude-code", acct))]
+    );
+    // The sweep drops old bindings with old readings.
+    store
+        .sweep_account_limits(T0 + Duration::days(9))
+        .await
+        .unwrap();
+    assert!(
+        store
+            .session_accounts(&[a.session.id, b.session.id, c.session.id])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+});
+
+// One Codex login is reported two ways: the app-server names its account (hashed), a rollout
+// names none (`default`). Both must land on one account.
+
+store_matrix!(default_reading_joins_the_known_account, |store: Arc<
+    dyn Store,
+>| async move {
+    let app = session(&store, "mbp", "codex").await;
+    let rollout = session(&store, "mbp", "codex").await;
+    let known = "3f9a3f9a3f9a3f9a";
+    store
+        .record_account_limits(&report(&app, known, T0, vec![window(10080, 90.0)]))
+        .await
+        .unwrap();
+    let written = store
+        .record_account_limits(&report(
+            &rollout,
+            "default",
+            T0 + Duration::minutes(1),
+            vec![window(10080, 91.0)],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(written, 1);
+    let rows = store.account_limits(Some("mbp")).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].key.account_ref, known);
+    assert_eq!(rows[0].window.used_percent, 91.0);
+    assert_eq!(
+        store.session_accounts(&[rollout.session.id]).await.unwrap(),
+        vec![(rollout.session.id, key("mbp", "codex", known))]
+    );
+});
+
+store_matrix!(known_account_absorbs_earlier_default, |store: Arc<
+    dyn Store,
+>| async move {
+    let rollout = session(&store, "mbp", "codex").await;
+    let app = session(&store, "mbp", "codex").await;
+    let other_host = session(&store, "studio", "codex").await;
+    store
+        .record_account_limits(&report(&rollout, "default", T0, vec![window(10080, 10.0)]))
+        .await
+        .unwrap();
+    store
+        .record_account_limits(&report(
+            &other_host,
+            "default",
+            T0,
+            vec![window(10080, 5.0)],
+        ))
+        .await
+        .unwrap();
+    let known = "3f9a3f9a3f9a3f9a";
+    store
+        .record_account_limits(&report(
+            &app,
+            known,
+            T0 + Duration::minutes(1),
+            vec![window(10080, 90.0)],
+        ))
+        .await
+        .unwrap();
+    // On this host only the named account is left, and the rollout session moved to it.
+    let mbp = store.account_limits(Some("mbp")).await.unwrap();
+    assert_eq!(
+        mbp.iter()
+            .map(|l| (l.key.account_ref.as_str(), l.window.used_percent))
+            .collect::<Vec<_>>(),
+        vec![(known, 90.0)]
+    );
+    assert_eq!(
+        store.session_accounts(&[rollout.session.id]).await.unwrap(),
+        vec![(rollout.session.id, key("mbp", "codex", known))]
+    );
+    // Another machine's `default` is its own login, untouched.
+    let studio = store.account_limits(Some("studio")).await.unwrap();
+    assert_eq!(studio.len(), 1);
+    assert_eq!(studio[0].key.account_ref, "default");
+});
+
+store_matrix!(
+    default_stays_apart_when_several_accounts_are_known,
+    |store: Arc<dyn Store>| async move {
+        let a = session(&store, "mbp", "codex").await;
+        let b = session(&store, "mbp", "codex").await;
+        let c = session(&store, "mbp", "codex").await;
+        for (s, acct) in [(&a, "aaaaaaaaaaaaaaaa"), (&b, "bbbbbbbbbbbbbbbb")] {
+            store
+                .record_account_limits(&report(s, acct, T0, vec![window(10080, 1.0)]))
+                .await
+                .unwrap();
+        }
+        // Which of the two a rollout is cannot be told: it stays `default`.
+        store
+            .record_account_limits(&report(
+                &c,
+                "default",
+                T0 + Duration::minutes(1),
+                vec![window(10080, 2.0)],
+            ))
+            .await
+            .unwrap();
+        let refs: Vec<String> = store
+            .account_limits(Some("mbp"))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|l| l.key.account_ref)
+            .collect();
+        assert_eq!(refs, ["aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb", "default"]);
+    }
+);
+
+store_matrix!(named_reading_keeps_a_newer_default, |store: Arc<
+    dyn Store,
+>| async move {
+    // A rollout reported the login at 90% at 12:01 (as `default`); the app-server's reading
+    // of 10%, taken at 12:00, arrives late. The newer number must survive the merge.
+    let rollout = session(&store, "mbp", "codex").await;
+    let app = session(&store, "mbp", "codex").await;
+    store
+        .record_account_limits(&report(
+            &rollout,
+            "default",
+            T0 + Duration::minutes(1),
+            vec![window(300, 90.0)],
+        ))
+        .await
+        .unwrap();
+    let known = "3f9a3f9a3f9a3f9a";
+    store
+        .record_account_limits(&report(&app, known, T0, vec![window(300, 10.0)]))
+        .await
+        .unwrap();
+    let rows = store.account_limits(Some("mbp")).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].key.account_ref, known);
+    assert_eq!(rows[0].window.used_percent, 90.0);
+    assert_eq!(rows[0].observed_at, T0 + Duration::minutes(1));
+});
+
+store_matrix!(
+    default_kept_when_its_account_cannot_be_told,
+    |store: Arc<dyn Store>| async move {
+        let a = session(&store, "mbp", "codex").await;
+        let b = session(&store, "mbp", "codex").await;
+        let rollout = session(&store, "mbp", "codex").await;
+        store
+            .record_account_limits(&report(&rollout, "default", T0, vec![window(300, 50.0)]))
+            .await
+            .unwrap();
+        store
+            .record_account_limits(&report(&a, "aaaaaaaaaaaaaaaa", T0, vec![window(300, 1.0)]))
+            .await
+            .unwrap();
+        // A second named account: the `default` reading cannot be told to belong to either.
+        store
+            .record_account_limits(&report(&b, "bbbbbbbbbbbbbbbb", T0, vec![window(300, 2.0)]))
+            .await
+            .unwrap();
+        let refs: Vec<String> = store
+            .account_limits(Some("mbp"))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|l| l.key.account_ref)
+            .collect();
+        // The first named account took the `default` reading over (it was the only one then);
+        // the second leaves what is there alone.
+        assert_eq!(refs, ["aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"]);
+        assert_eq!(
+            store
+                .account_limits(Some("mbp"))
+                .await
+                .unwrap()
+                .iter()
+                .find(|l| l.key.account_ref == "aaaaaaaaaaaaaaaa")
+                .unwrap()
+                .window
+                .used_percent,
+            1.0
+        );
+    }
+);
+
+store_matrix!(
+    concurrent_identities_keep_the_newest_reading,
+    |store: Arc<dyn Store>| async move {
+        // A newer `default` (rollout) reading and an older named (app-server) one for the same
+        // login race each other: whatever order they commit in, the newest number survives.
+        for i in 0..25 {
+            let host = format!("host-{i}");
+            let rollout = session(&store, &host, "codex").await;
+            let app = session(&store, &host, "codex").await;
+            let named = "3f9a3f9a3f9a3f9a";
+            // The named account is already known on this host.
+            store
+                .record_account_limits(&report(
+                    &app,
+                    named,
+                    T0 - Duration::minutes(5),
+                    vec![window(300, 1.0)],
+                ))
+                .await
+                .unwrap();
+            let newer = report(
+                &rollout,
+                "default",
+                T0 + Duration::minutes(2),
+                vec![window(300, 90.0)],
+            );
+            let older = report(
+                &app,
+                named,
+                T0 + Duration::minutes(1),
+                vec![window(300, 10.0)],
+            );
+            let (s1, s2) = (store.clone(), store.clone());
+            let (a, b) = tokio::join!(
+                tokio::spawn(async move { s1.record_account_limits(&newer).await }),
+                tokio::spawn(async move { s2.record_account_limits(&older).await }),
+            );
+            a.unwrap().unwrap();
+            b.unwrap().unwrap();
+            let rows = store.account_limits(Some(&host)).await.unwrap();
+            assert_eq!(rows.len(), 1, "{host}: {rows:?}");
+            assert_eq!(rows[0].window.used_percent, 90.0, "{host}: {rows:?}");
+        }
+    }
+);

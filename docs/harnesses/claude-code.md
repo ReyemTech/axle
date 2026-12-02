@@ -416,6 +416,18 @@ prices it at API rates. An install made before token usage has no `SessionEnd` h
 A problem (an unreadable transcript, a log the parser does not recognise, a server that
 does not answer) is at most one stderr line, after any mail error; the hook still exits 0.
 
+### Rate-limit readings
+
+Autonomy (a project setting, off by default) wakes a subscription session only while its
+account is under `work.autonomy_limit_percent` of its 5-hour and weekly windows. No hook
+payload carries those numbers; Claude Code passes them only to the statusline (`rate_limits`,
+for Pro, Max and Ultra plans, after the first API response). `axl install --statusline` puts
+`axl statusline` in front of your statusline to read them (see
+[the CLI reference](../cli.md#claude-code-statusline-reader)). It is opt-in: without it,
+Claude subscription sessions have no reading and autonomy never wakes them. The reading is
+only as fresh as the last assistant message, so an account whose sessions have all been idle
+for more than 15 minutes holds autonomy until one works again.
+
 ## Instructions
 
 `axl install` writes this block into `~/.claude/CLAUDE.md`, and the `session-start` hook

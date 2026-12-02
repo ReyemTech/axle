@@ -1,0 +1,485 @@
+//! The subscription gate: whether a session's harness account may take an autonomous turn,
+//! from its latest limit readings (`account_limits`). Pure; the service reads the rows.
+//!
+//! Fail-safe: only a usable reading under the limit lets a subscription session be woken.
+//! Stale, past-reset, missing and ambiguous readings all hold.
+
+use time::{Duration, OffsetDateTime, UtcOffset};
+
+use super::rules::Hold;
+use crate::domain::Billing;
+use crate::store::AccountLimit;
+
+/// How long a window reading stays usable after the harness observed it.
+pub const LIMIT_FRESH: Duration = Duration::minutes(15);
+/// How long readings are kept before the daily sweep deletes them.
+pub const LIMIT_KEEP: Duration = Duration::days(8);
+/// The five-hour window, in minutes.
+pub const FIVE_HOUR_MINUTES: i64 = 300;
+/// The weekly window, in minutes.
+pub const WEEKLY_MINUTES: i64 = 10080;
+
+/// A window by its length (never by its position: Codex's `primary` can be the weekly one).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowKind {
+    FiveHour,
+    Weekly,
+    /// Another length, in minutes: stored and shown, not gated.
+    Other(i64),
+}
+
+impl WindowKind {
+    pub fn gated(self) -> bool {
+        matches!(self, WindowKind::FiveHour | WindowKind::Weekly)
+    }
+
+    /// "5h", "week", or the length ("1d", "2h", "45m").
+    pub fn label(self) -> String {
+        match self {
+            WindowKind::FiveHour => "5h".into(),
+            WindowKind::Weekly => "week".into(),
+            WindowKind::Other(m) if m > 0 && m % 1440 == 0 => format!("{}d", m / 1440),
+            WindowKind::Other(m) if m > 0 && m % 60 == 0 => format!("{}h", m / 60),
+            WindowKind::Other(m) => format!("{m}m"),
+        }
+    }
+}
+
+pub fn classify(minutes: i64) -> WindowKind {
+    match minutes {
+        FIVE_HOUR_MINUTES => WindowKind::FiveHour,
+        WEEKLY_MINUTES => WindowKind::Weekly,
+        m => WindowKind::Other(m),
+    }
+}
+
+/// Whether `l` can be trusted at `now`: observed at most [`LIMIT_FRESH`] ago and, when the
+/// harness gave a reset time, before it (the window has rolled after it, and the old number
+/// says nothing about the new one).
+pub fn usable(l: &AccountLimit, now: OffsetDateTime) -> bool {
+    let observed = l.observed_at.min(now);
+    now - observed <= LIMIT_FRESH && l.window.resets_at.is_none_or(|r| now < r)
+}
+
+/// Whether an autonomous turn may start on the account.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GateVerdict {
+    Ok,
+    Hold(Hold),
+}
+
+impl GateVerdict {
+    pub fn holds(&self) -> bool {
+        matches!(self, GateVerdict::Hold(_))
+    }
+}
+
+/// The harness as people name it.
+pub fn harness_name(harness: &str) -> String {
+    match harness {
+        "claude-code" | "claude-sdk" => "Claude".into(),
+        "codex" => "Codex".into(),
+        "opencode" => "OpenCode".into(),
+        other => other.into(),
+    }
+}
+
+/// "Claude (mbp)" or "Codex (mbp, prolite)" for one account's rows (all of one account).
+pub fn account_label(limits: &[AccountLimit]) -> Option<String> {
+    let first = limits.first()?;
+    let plan = newest(limits).iter().find_map(|l| l.plan.clone());
+    Some(match plan {
+        Some(plan) => format!(
+            "{} ({}, {plan})",
+            harness_name(&first.key.harness),
+            first.key.host
+        ),
+        None => format!("{} ({})", harness_name(&first.key.harness), first.key.host),
+    })
+}
+
+/// The rows of the account's newest snapshot: windows a later snapshot no longer names
+/// (Claude drops a window once it resets) are not read.
+fn newest(limits: &[AccountLimit]) -> Vec<&AccountLimit> {
+    let Some(at) = limits.iter().map(|l| l.observed_at).max() else {
+        return Vec::new();
+    };
+    limits.iter().filter(|l| l.observed_at == at).collect()
+}
+
+/// The subscription gate on one account's rows, with `limit_percent` of the target's
+/// project: no reading, or any gated window not usable, holds ("no limit reading"); any
+/// usable gated window at or above the limit holds until the latest reset among those;
+/// otherwise the session may be woken. `local_offset` renders the reset times.
+pub fn subscription_gate(
+    limits: &[AccountLimit],
+    limit_percent: u32,
+    now: OffsetDateTime,
+    local_offset: UtcOffset,
+) -> GateVerdict {
+    let Some(label) = account_label(limits) else {
+        return GateVerdict::Hold(Hold::NoReading {
+            label: "Account".into(),
+            age: None,
+        });
+    };
+    let snapshot = newest(limits);
+    let gated: Vec<_> = snapshot
+        .iter()
+        .filter(|l| classify(l.window.minutes).gated())
+        .collect();
+    if gated.is_empty() || gated.iter().any(|l| !usable(l, now)) {
+        let age = snapshot.iter().map(|l| now - l.observed_at.min(now)).min();
+        return GateVerdict::Hold(Hold::NoReading { label, age });
+    }
+    let limit = f64::from(limit_percent);
+    let holding: Vec<_> = gated
+        .iter()
+        .filter(|l| l.window.used_percent >= limit)
+        .collect();
+    if holding.is_empty() {
+        return GateVerdict::Ok;
+    }
+    let until = holding.iter().filter_map(|l| l.window.resets_at).max();
+    GateVerdict::Hold(Hold::Limit {
+        line: account_line(limits, limit_percent, true, local_offset),
+        label,
+        until,
+    })
+}
+
+/// One line per account: "Claude (mbp) 5h: 62% · week: 81% (resets Tue 09:00) — holding".
+/// Windows of the newest snapshot, five-hour and weekly first; a window at or above the
+/// limit names its reset in `local_offset`. Percentages are rounded down, so a window shown
+/// at 80% with an 80% limit is the one holding.
+pub fn account_line(
+    limits: &[AccountLimit],
+    limit_percent: u32,
+    holding: bool,
+    local_offset: UtcOffset,
+) -> String {
+    let label = account_label(limits).unwrap_or_else(|| "Account".into());
+    let mut snapshot = newest(limits);
+    let rank = |l: &&AccountLimit| match classify(l.window.minutes) {
+        WindowKind::FiveHour => (0, 0),
+        WindowKind::Weekly => (1, 0),
+        WindowKind::Other(m) => (2, m),
+    };
+    snapshot.sort_by_key(rank);
+    let windows: Vec<String> = snapshot
+        .iter()
+        .map(|l| {
+            let kind = classify(l.window.minutes);
+            let pct = l.window.used_percent.floor() as i64;
+            let reset = l
+                .window
+                .resets_at
+                .filter(|_| kind.gated() && l.window.used_percent >= f64::from(limit_percent))
+                .map(|r| format!(" (resets {})", local_time(r, local_offset)))
+                .unwrap_or_default();
+            format!("{}: {pct}%{reset}", kind.label())
+        })
+        .collect();
+    format!(
+        "{label} {} — {}",
+        windows.join(" · "),
+        if holding { "holding" } else { "ok" }
+    )
+}
+
+/// "Tue 09:00" in `offset`.
+fn local_time(t: OffsetDateTime, offset: UtcOffset) -> String {
+    let t = t.to_offset(offset);
+    let day = match t.weekday() {
+        time::Weekday::Monday => "Mon",
+        time::Weekday::Tuesday => "Tue",
+        time::Weekday::Wednesday => "Wed",
+        time::Weekday::Thursday => "Thu",
+        time::Weekday::Friday => "Fri",
+        time::Weekday::Saturday => "Sat",
+        time::Weekday::Sunday => "Sun",
+    };
+    format!("{day} {:02}:{:02}", t.hour(), t.minute())
+}
+
+/// Which gate applies to a session, by its billing (the spec's table):
+///
+/// | billing | gate | no data |
+/// |---|---|---|
+/// | subscription | its account's subscription gate | hold: no limit reading |
+/// | api | the API holds (`api_holds`: budgets, unpriced usage) | — |
+/// | unknown | the subscription gate when its account has a usable reading | not a target |
+///
+/// `who` names the session (`project/host/harness`) and `fallback_label` its harness and
+/// host, for the holds that have no account to name.
+#[allow(clippy::too_many_arguments)]
+pub fn spend_gate(
+    billing: Billing,
+    who: &str,
+    fallback_label: &str,
+    account: Option<&[AccountLimit]>,
+    api_holds: &[Hold],
+    limit_percent: u32,
+    now: OffsetDateTime,
+    local_offset: UtcOffset,
+) -> GateVerdict {
+    match billing {
+        Billing::Api => match api_holds.first() {
+            Some(h) => GateVerdict::Hold(h.clone()),
+            None => GateVerdict::Ok,
+        },
+        Billing::Subscription => match account {
+            Some(rows) if !rows.is_empty() => {
+                subscription_gate(rows, limit_percent, now, local_offset)
+            }
+            _ => GateVerdict::Hold(Hold::NoReading {
+                label: fallback_label.into(),
+                age: None,
+            }),
+        },
+        Billing::Unknown => match account {
+            Some(rows) if newest(rows).iter().any(|l| usable(l, now)) => {
+                subscription_gate(rows, limit_percent, now, local_offset)
+            }
+            _ => GateVerdict::Hold(Hold::UnknownBilling { agent: who.into() }),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::SessionId;
+    use crate::store::{AccountKey, LimitSource, LimitWindow};
+    use time::macros::{datetime, offset};
+
+    /// Tuesday 2026-12-01, 12:00 UTC.
+    const NOW: OffsetDateTime = datetime!(2026-12-01 12:00 UTC);
+
+    fn row(minutes: i64, used: f64, age_min: i64, resets_in_h: Option<i64>) -> AccountLimit {
+        AccountLimit {
+            key: AccountKey {
+                host: "mbp".into(),
+                harness: "claude-code".into(),
+                account_ref: "default".into(),
+            },
+            window: LimitWindow {
+                minutes,
+                used_percent: used,
+                resets_at: resets_in_h.map(|h| NOW + Duration::hours(h)),
+            },
+            plan: None,
+            source: LimitSource::ClaudeStatusline,
+            session: Some(SessionId::new()),
+            observed_at: NOW - Duration::minutes(age_min),
+            received_at: NOW - Duration::minutes(age_min),
+        }
+    }
+
+    fn gate(rows: &[AccountLimit]) -> GateVerdict {
+        subscription_gate(rows, 80, NOW, UtcOffset::UTC)
+    }
+
+    #[test]
+    fn classify_by_length() {
+        assert_eq!(classify(300), WindowKind::FiveHour);
+        assert_eq!(classify(10080), WindowKind::Weekly);
+        assert_eq!(classify(1440), WindowKind::Other(1440));
+        assert!(!classify(1440).gated());
+        assert_eq!(classify(1440).label(), "1d");
+        assert_eq!(classify(120).label(), "2h");
+        assert_eq!(classify(45).label(), "45m");
+        // Codex's `primary` of 10080 minutes is the weekly window, whatever its position.
+        let primary = row(10080, 34.0, 0, Some(24));
+        assert_eq!(classify(primary.window.minutes), WindowKind::Weekly);
+    }
+
+    #[test]
+    fn usable_boundaries() {
+        assert!(usable(&row(300, 1.0, 0, Some(1)), NOW));
+        let fresh = AccountLimit {
+            observed_at: NOW - Duration::minutes(14) - Duration::seconds(59),
+            ..row(300, 1.0, 0, Some(1))
+        };
+        assert!(usable(&fresh, NOW));
+        assert!(usable(&row(300, 1.0, 15, Some(1)), NOW));
+        let stale = AccountLimit {
+            observed_at: NOW - Duration::minutes(15) - Duration::seconds(1),
+            ..row(300, 1.0, 0, Some(1))
+        };
+        assert!(!usable(&stale, NOW));
+        // At the reset it is not usable any more.
+        let at_reset = AccountLimit {
+            window: LimitWindow {
+                resets_at: Some(NOW),
+                ..row(300, 1.0, 0, None).window
+            },
+            ..row(300, 1.0, 0, None)
+        };
+        assert!(!usable(&at_reset, NOW));
+        // No reset time: freshness only.
+        assert!(usable(&row(300, 1.0, 10, None), NOW));
+        assert!(!usable(&row(300, 1.0, 16, None), NOW));
+        // A reading from the future counts as now, never as fresher.
+        assert!(usable(&row(300, 1.0, -60, None), NOW));
+    }
+
+    #[test]
+    fn gate_holds_at_limit() {
+        assert_eq!(gate(&[row(300, 79.9, 1, Some(2))]), GateVerdict::Ok);
+        let held = gate(&[row(300, 80.0, 1, Some(2))]);
+        let GateVerdict::Hold(Hold::Limit { until, line, label }) = held else {
+            panic!("{held:?}");
+        };
+        assert_eq!(until, Some(NOW + Duration::hours(2)));
+        assert_eq!(label, "Claude (mbp)");
+        assert_eq!(line, "Claude (mbp) 5h: 80% (resets Tue 14:00) — holding");
+        // The limit is per project: at 90% the same account runs.
+        assert_eq!(
+            subscription_gate(&[row(300, 80.0, 1, Some(2))], 90, NOW, UtcOffset::UTC),
+            GateVerdict::Ok
+        );
+    }
+
+    #[test]
+    fn gate_holds_on_any_window() {
+        let rows = [row(300, 30.0, 1, Some(2)), row(10080, 81.0, 1, Some(72))];
+        let GateVerdict::Hold(Hold::Limit { until, line, .. }) = gate(&rows) else {
+            panic!();
+        };
+        assert_eq!(until, Some(NOW + Duration::hours(72)));
+        assert_eq!(
+            line,
+            "Claude (mbp) 5h: 30% · week: 81% (resets Fri 12:00) — holding"
+        );
+        // Both holding: until the later reset.
+        let both = [row(300, 95.0, 1, Some(2)), row(10080, 81.0, 1, Some(72))];
+        let GateVerdict::Hold(Hold::Limit { until, .. }) = gate(&both) else {
+            panic!();
+        };
+        assert_eq!(until, Some(NOW + Duration::hours(72)));
+    }
+
+    #[test]
+    fn gate_holds_without_reading() {
+        // None at all.
+        assert!(matches!(
+            gate(&[]),
+            GateVerdict::Hold(Hold::NoReading { age: None, .. })
+        ));
+        // Stale.
+        assert_eq!(
+            gate(&[row(300, 10.0, 40, Some(2))]),
+            GateVerdict::Hold(Hold::NoReading {
+                label: "Claude (mbp)".into(),
+                age: Some(Duration::minutes(40)),
+            })
+        );
+        // Past its reset, however fresh, and however low it read.
+        assert!(matches!(
+            gate(&[row(300, 10.0, 1, Some(-1))]),
+            GateVerdict::Hold(Hold::NoReading { .. })
+        ));
+        // One gated window usable, the other not: hold.
+        assert!(matches!(
+            gate(&[row(300, 10.0, 1, Some(2)), row(10080, 10.0, 1, Some(-1))]),
+            GateVerdict::Hold(Hold::NoReading { .. })
+        ));
+        // A window an older snapshot named and the newest does not is not read.
+        assert_eq!(
+            gate(&[row(300, 99.0, 30, Some(-1)), row(10080, 10.0, 1, Some(72))]),
+            GateVerdict::Ok
+        );
+    }
+
+    #[test]
+    fn other_window_not_gated() {
+        assert_eq!(
+            gate(&[row(300, 10.0, 1, Some(2)), row(1440, 99.0, 1, Some(5))]),
+            GateVerdict::Ok
+        );
+        // A snapshot with no five-hour or weekly window at all cannot clear the gate.
+        assert!(matches!(
+            gate(&[row(1440, 1.0, 1, Some(5))]),
+            GateVerdict::Hold(Hold::NoReading { .. })
+        ));
+    }
+
+    #[test]
+    fn spend_gate_table() {
+        let ok = [row(300, 10.0, 1, Some(2))];
+        let full = [row(300, 90.0, 1, Some(2))];
+        let stale = [row(300, 10.0, 60, Some(2))];
+        let budget = [Hold::ApiBudget {
+            spent: 21e6,
+            limit: 20e6,
+        }];
+        let g = |billing, account: Option<&[AccountLimit]>, api: &[Hold]| {
+            spend_gate(
+                billing,
+                "p/mbp/claude-code",
+                "Claude (mbp)",
+                account,
+                api,
+                80,
+                NOW,
+                UtcOffset::UTC,
+            )
+        };
+        // Subscription: the account's gate; no account is no reading.
+        assert_eq!(g(Billing::Subscription, Some(&ok), &[]), GateVerdict::Ok);
+        assert!(matches!(
+            g(Billing::Subscription, Some(&full), &[]),
+            GateVerdict::Hold(Hold::Limit { .. })
+        ));
+        assert_eq!(
+            g(Billing::Subscription, None, &budget),
+            GateVerdict::Hold(Hold::NoReading {
+                label: "Claude (mbp)".into(),
+                age: None
+            })
+        );
+        // API: only the API holds, whatever the account reads.
+        assert_eq!(g(Billing::Api, Some(&full), &[]), GateVerdict::Ok);
+        assert_eq!(
+            g(Billing::Api, None, &budget),
+            GateVerdict::Hold(budget[0].clone())
+        );
+        // Unknown: the account's gate when it has a usable reading, else not a target.
+        assert_eq!(g(Billing::Unknown, Some(&ok), &[]), GateVerdict::Ok);
+        assert!(matches!(
+            g(Billing::Unknown, Some(&full), &[]),
+            GateVerdict::Hold(Hold::Limit { .. })
+        ));
+        for account in [None, Some(&stale[..])] {
+            assert_eq!(
+                g(Billing::Unknown, account, &[]),
+                GateVerdict::Hold(Hold::UnknownBilling {
+                    agent: "p/mbp/claude-code".into()
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn account_line_text() {
+        let mut codex = row(10080, 34.4, 1, Some(72));
+        codex.key.harness = "codex".into();
+        codex.plan = Some("prolite".into());
+        assert_eq!(
+            account_line(&[codex], 80, false, UtcOffset::UTC),
+            "Codex (mbp, prolite) week: 34% — ok"
+        );
+        // The reset in the server's local time: 2026-12-04 12:00 UTC is Fri 07:00 at UTC−5.
+        let rows = [row(10080, 81.0, 1, Some(72)), row(300, 62.0, 1, Some(2))];
+        assert_eq!(
+            account_line(&rows, 80, true, offset!(-5)),
+            "Claude (mbp) 5h: 62% · week: 81% (resets Fri 07:00) — holding"
+        );
+        // Rounded down: 79.9 reads 79%.
+        assert_eq!(
+            account_line(&[row(300, 79.9, 1, Some(2))], 80, false, UtcOffset::UTC),
+            "Claude (mbp) 5h: 79% — ok"
+        );
+    }
+}

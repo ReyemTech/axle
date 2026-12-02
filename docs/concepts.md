@@ -393,6 +393,31 @@ owner wake and counts toward these budgets when it is sent; if the budget ran ou
 meantime it is logged `skipped` and dropped. Wakes by the human and Axle's
 child notes do not count toward these budgets. No agent is ever woken by its own posts.
 
+### Harness limits and autonomy's gate
+
+Autonomy (`work.autonomy`, off by default and not acted on yet) will wake agents on its own,
+so it must never spend a subscription the human needs. Axle keeps the latest **rate-limit
+reading** of each harness account: an account is one harness login on one machine (`host`,
+`harness`, and a hash of the harness's account id), and its windows are told apart by length:
+**5-hour** (300 minutes) and **weekly** (10080). Codex readings come from its app-server and
+its rollouts; Claude Code readings come from the opt-in statusline reader
+(`axl install --statusline`). See [`POST /v1/limits`](http-api.md#post-v1limits).
+
+The gate a session passes depends on its billing (that of its newest usage record):
+
+| Billing | Gate |
+|---|---|
+| subscription | Its account's 5-hour and weekly windows must both have a **usable** reading under the project's `work.autonomy_limit_percent` (80% by default). At or above it, the account holds until that window resets. |
+| API key | The project's daily API budget, the owner-wide one, and no unpriced API usage today. |
+| unknown | The subscription gate when its account has a usable reading; otherwise it is never woken. |
+
+A reading is usable for **15 minutes** after the harness took it, and only before its window's
+reset time: after the reset the old number says nothing about the new window, so the account
+holds until a fresh reading arrives. Stale, past-reset, missing and ambiguous readings
+(two accounts of one harness on a machine, and the session never said which) all hold. One
+account's windows hold every project whose sessions use it; each project applies its own
+percentage.
+
 ## Session handoff
 
 A long session can hand its work to a fresh context instead of compacting: Axle asks the

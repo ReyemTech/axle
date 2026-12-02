@@ -69,6 +69,15 @@ pub async fn uninstall(env: &mut InstallEnv<'_>, args: UninstallArgs) -> Result<
         problems.push(e.to_string());
     }
 
+    // The statusline reader belongs to no harness either: a full uninstall puts the user's
+    // own statusline back.
+    if args.harness.is_empty()
+        && manifest.statusline.is_some()
+        && let Err(e) = super::statusline::uninstall_statusline(&env.home, env.now, env.out)
+    {
+        problems.push(e.to_string());
+    }
+
     // Before the service goes: a local server must still be up to revoke its own token.
     if args.revoke
         && let Err(e) = logout(&env.home, true, env.out).await

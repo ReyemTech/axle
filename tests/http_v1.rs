@@ -2059,3 +2059,218 @@ async fn pre_compact_activity_cancels_the_handoff() {
     let h = app.state.store.get_handoff(id).await.unwrap().unwrap();
     assert_eq!(h.state, axle::domain::HandoffState::Cancelled);
 }
+
+// ---------------------------------------------------------------- limits
+
+impl App {
+    /// Registers a session of `harness` on host `mac` in `project`.
+    async fn register_as(&self, token: &str, project: &str, harness: &str) -> SessionId {
+        let session = SessionId::new();
+        let (status, body) = self
+            .post(
+                token,
+                "/v1/register",
+                json!({
+                    "session_id": session,
+                    "host": "mac",
+                    "harness": harness,
+                    "project_key": project,
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        session
+    }
+}
+
+/// A valid reading at the test clock's time (2026-11-27 09:00 UTC).
+fn limits_body(session: SessionId) -> Value {
+    json!({
+        "session_id": session,
+        "harness": "codex",
+        "account_ref": "3f9a3f9a3f9a3f9a",
+        "source": "codex_app_server",
+        "plan": "prolite",
+        "observed_at": "2026-11-27T08:59:00Z",
+        "windows": [
+            {"minutes": 10080, "used_percent": 34.0, "resets_at": "2026-11-30T09:00:00Z"},
+            {"minutes": 300, "used_percent": 12.5}
+        ]
+    })
+}
+
+#[tokio::test]
+async fn limits_post_stores_latest() {
+    let app = app().await;
+    let token = app.token().await;
+    let session = app.register_as(&token, "github.com/acme/a", "codex").await;
+    let (status, body) = app.post(&token, "/v1/limits", limits_body(session)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({"written": 2}));
+    let rows = app.state.store.account_limits(Some("mac")).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    let week = rows.iter().find(|r| r.window.minutes == 10080).unwrap();
+    assert_eq!(week.key.host, "mac");
+    assert_eq!(week.key.harness, "codex");
+    assert_eq!(week.key.account_ref, "3f9a3f9a3f9a3f9a");
+    assert_eq!(week.window.used_percent, 34.0);
+    assert_eq!(week.window.resets_at, Some(datetime!(2026-11-30 9:00 UTC)));
+    assert_eq!(week.plan.as_deref(), Some("prolite"));
+    assert_eq!(week.session, Some(session));
+    assert_eq!(week.observed_at, datetime!(2026-11-27 8:59 UTC));
+    assert_eq!(week.received_at, datetime!(2026-11-27 9:00 UTC));
+    // The same reading again writes nothing; a reading from a clock a little ahead is
+    // clamped to the time the server received it.
+    let (_, body) = app.post(&token, "/v1/limits", limits_body(session)).await;
+    assert_eq!(body, json!({"written": 0}));
+    let mut ahead = limits_body(session);
+    ahead["observed_at"] = json!("2026-11-27T09:03:00Z");
+    let (status, body) = app.post(&token, "/v1/limits", ahead).await;
+    assert_eq!((status, body), (StatusCode::OK, json!({"written": 2})));
+    let rows = app.state.store.account_limits(Some("mac")).await.unwrap();
+    assert!(
+        rows.iter()
+            .all(|r| r.observed_at == datetime!(2026-11-27 9:00 UTC))
+    );
+}
+
+#[tokio::test]
+async fn limits_post_scoped_to_identity() {
+    let app = app().await;
+    let token = app.token().await;
+    let claude = app
+        .register_as(&token, "github.com/acme/a", "claude-code")
+        .await;
+    // A Claude session cannot report Codex's account, nor a Codex source.
+    let (status, body) = app.post(&token, "/v1/limits", limits_body(claude)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body["error"],
+        "harness \"codex\" is not this session's harness \"claude-code\""
+    );
+    let mut body = limits_body(claude);
+    body["harness"] = json!("claude-code");
+    let (status, out) = app.post(&token, "/v1/limits", body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        out["error"],
+        "source \"codex_app_server\" does not report claude-code limits"
+    );
+    // Another machine's token cannot report for this session.
+    let other = app.token().await;
+    let (status, _) = app.post(&other, "/v1/limits", limits_body(claude)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(
+        app.state
+            .store
+            .account_limits(None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn limits_post_validation() {
+    let app = app().await;
+    let token = app.token().await;
+    let session = app.register_as(&token, "github.com/acme/a", "codex").await;
+    let bad = |edit: &dyn Fn(&mut Value)| {
+        let mut b = limits_body(session);
+        edit(&mut b);
+        b
+    };
+    let cases: Vec<(Value, &str)> = vec![
+        (
+            bad(&|b| b["account_ref"] = json!("Me@example.com")),
+            "account_ref must be 16 lowercase hex characters or \"default\"",
+        ),
+        (
+            bad(&|b| b["source"] = json!("vendor_api")),
+            "unknown source \"vendor_api\"",
+        ),
+        (
+            bad(&|b| b["observed_at"] = json!("yesterday")),
+            "observed_at must be an RFC 3339 time",
+        ),
+        (
+            bad(&|b| b["observed_at"] = json!("2026-11-26T08:59:00Z")),
+            "observed_at is more than a day old",
+        ),
+        (
+            bad(&|b| b["observed_at"] = json!("2026-11-27T09:06:00Z")),
+            "observed_at is more than 5 minutes ahead of the server",
+        ),
+        (bad(&|b| b["windows"] = json!([])), "no windows"),
+        (
+            bad(&|b| b["windows"] = json!(vec![json!({"minutes": 300, "used_percent": 1.0}); 5])),
+            "more than 4 windows",
+        ),
+        (
+            bad(&|b| {
+                b["windows"] = json!([
+                    {"minutes": 300, "used_percent": 1.0},
+                    {"minutes": 300, "used_percent": 2.0}
+                ])
+            }),
+            "window of 300 minutes given twice",
+        ),
+        (
+            bad(&|b| b["windows"] = json!([{"minutes": 0, "used_percent": 1.0}])),
+            "window minutes must be from 1 to 527040",
+        ),
+        (
+            bad(&|b| b["windows"] = json!([{"minutes": 300, "used_percent": -5.0}])),
+            "used_percent must be from 0 to 100",
+        ),
+        (
+            bad(&|b| b["windows"] = json!([{"minutes": 300, "used_percent": 100.5}])),
+            "used_percent must be from 0 to 100",
+        ),
+        (
+            bad(&|b| {
+                b["windows"] = json!([{"minutes": 300, "used_percent": 1.0, "resets_at": "soon"}])
+            }),
+            "resets_at must be an RFC 3339 time",
+        ),
+        (
+            bad(&|b| b["plan"] = json!("x".repeat(65))),
+            "plan must be at most 64 characters with no control characters",
+        ),
+    ];
+    for (body, message) in cases {
+        let (status, out) = app.post(&token, "/v1/limits", body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(out["error"], message, "{body}");
+    }
+    assert!(
+        app.state
+            .store
+            .account_limits(None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // `default` and a missing plan and reset are fine.
+    let ok = bad(&|b| {
+        b["account_ref"] = json!("default");
+        b["plan"] = Value::Null;
+        b["windows"] = json!([{"minutes": 10080, "used_percent": 100.0}]);
+    });
+    let (status, out) = app.post(&token, "/v1/limits", ok).await;
+    assert_eq!((status, out), (StatusCode::OK, json!({"written": 1})));
+}
+
+#[tokio::test]
+async fn limits_post_requires_token() {
+    let app = app().await;
+    let res = app
+        .call(
+            Request::post("/v1/limits")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(limits_body(SessionId::new()).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+}

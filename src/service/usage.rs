@@ -119,6 +119,34 @@ impl UsageService {
         Ok(outcome)
     }
 
+    /// Stores a harness rate-limit reading for the session `r`: on its own host and
+    /// harness only (the wire cannot name another), validated by
+    /// [`crate::usage::limits::validate`]. Returns the window rows written (0 when the stored
+    /// reading is as new or newer).
+    pub async fn ingest_limits(
+        &self,
+        r: &Resolved,
+        w: &crate::usage::limits::WireLimits,
+    ) -> Result<u32, UsageError> {
+        let now = self.clock.now();
+        let valid = crate::usage::limits::validate(w, &r.agent.harness, now)
+            .map_err(UsageError::Envelope)?;
+        let report = crate::store::LimitReport {
+            key: crate::store::AccountKey {
+                host: r.agent.host.clone(),
+                harness: r.agent.harness.clone(),
+                account_ref: valid.account_ref,
+            },
+            source: valid.source,
+            plan: valid.plan,
+            session: r.session.id,
+            observed_at: valid.observed_at,
+            received_at: now,
+            windows: valid.windows,
+        };
+        Ok(self.store.record_account_limits(&report).await?)
+    }
+
     /// Prices stored records again with the current table, in pages of 500 by id: those
     /// at or after `since` (all when `None`), only the ones without a price when
     /// `unpriced_only`.

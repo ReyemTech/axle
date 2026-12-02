@@ -410,6 +410,16 @@ pub const TABLES: &[TableSpec] = &[
         ),
     },
     TableSpec {
+        name: "account_limits",
+        decision: Decision::Skipped("latest harness readings; agents report again within minutes"),
+    },
+    TableSpec {
+        name: "session_limit_accounts",
+        decision: Decision::Skipped(
+            "which account each session last reported; sessions report again within minutes",
+        ),
+    },
+    TableSpec {
         name: "_sqlx_migrations",
         decision: Decision::Skipped("the target's own migration record; versions must match"),
     },

@@ -483,3 +483,319 @@ store_matrix!(status_lists_nudging_since_the_rearm_point, |store: Arc<
     // After nudge 2 the next waits gap(2) = 30 minutes.
     assert_eq!(n.next_at, Some(T0));
 });
+
+// ---------------------------------------------------------------- the subscription gate
+
+use axle::service::autonomy::limits::GateVerdict;
+use axle::store::{AccountKey, LimitReport, LimitSource, LimitWindow};
+
+impl Env {
+    /// Keeps `a`'s session live at the clock's time.
+    async fn beat(&self, a: &Resolved) {
+        self.store
+            .touch_heartbeat(a.session.id, self.clock.now())
+            .await
+            .unwrap();
+    }
+
+    /// `a` reports `account`'s windows `(minutes, used %)`, resetting in 3 h and 3 days.
+    async fn reading(&self, a: &Resolved, account: &str, windows: &[(i64, f64)]) {
+        let now = self.clock.now();
+        self.store
+            .record_account_limits(&LimitReport {
+                key: AccountKey {
+                    host: a.agent.host.clone(),
+                    harness: a.agent.harness.clone(),
+                    account_ref: account.into(),
+                },
+                source: LimitSource::ClaudeStatusline,
+                plan: None,
+                session: a.session.id,
+                observed_at: now,
+                received_at: now,
+                windows: windows
+                    .iter()
+                    .map(|(minutes, used)| LimitWindow {
+                        minutes: *minutes,
+                        used_percent: *used,
+                        resets_at: Some(
+                            now + if *minutes == 300 {
+                                Duration::hours(3)
+                            } else {
+                                Duration::days(3)
+                            },
+                        ),
+                    })
+                    .collect(),
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn verdict(&self, a: &Resolved) -> GateVerdict {
+        let s = self.autonomy.status(project_of(a)).await.unwrap();
+        s.sessions
+            .into_iter()
+            .find(|g| g.session == a.session.id)
+            .unwrap_or_else(|| panic!("session {} not in the status", a.session.id))
+            .verdict
+    }
+}
+
+async fn subscription(env: &Env, a: &Resolved) {
+    env.usage(
+        a,
+        &format!("u-{}", a.session.id),
+        "m",
+        Billing::Subscription,
+        None,
+        T0,
+    )
+    .await;
+}
+
+store_matrix!(
+    status_shows_account_lines,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.agent(PA).await;
+        subscription(&env, &a).await;
+        env.reading(&a, "default", &[(300, 62.0), (10080, 81.0)])
+            .await;
+        let s = env.autonomy.status(project_of(&a)).await.unwrap();
+        assert_eq!(s.accounts.len(), 1);
+        let acct = &s.accounts[0];
+        assert_eq!(acct.label, "Claude (mbp)");
+        // Tuesday 12:00 UTC + 3 days is Friday 12:00.
+        assert_eq!(
+            acct.line,
+            "Claude (mbp) 5h: 62% · week: 81% (resets Fri 12:00) — holding"
+        );
+        assert!(acct.verdict.holds());
+        assert_eq!(acct.sessions, vec![a.session.id]);
+        assert!(matches!(
+            env.verdict(&a).await,
+            GateVerdict::Hold(Hold::Limit { .. })
+        ));
+        // Under the limit: ok.
+        env.clock.advance(Duration::minutes(1));
+        env.beat(&a).await;
+        env.reading(&a, "default", &[(300, 62.0), (10080, 40.0)])
+            .await;
+        let s = env.autonomy.status(project_of(&a)).await.unwrap();
+        assert_eq!(s.accounts[0].line, "Claude (mbp) 5h: 62% · week: 40% — ok");
+        assert_eq!(env.verdict(&a).await, GateVerdict::Ok);
+    }
+);
+
+store_matrix!(
+    one_account_holds_two_projects,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.agent(PA).await;
+        let b = env.agent(PB).await;
+        subscription(&env, &a).await;
+        subscription(&env, &b).await;
+        // Only A's session reported; B's resolves to the one account seen on its host.
+        env.reading(&a, "default", &[(300, 10.0), (10080, 85.0)])
+            .await;
+        for s in [&a, &b] {
+            assert!(
+                matches!(env.verdict(s).await, GateVerdict::Hold(Hold::Limit { .. })),
+                "{}",
+                s.session.id
+            );
+        }
+    }
+);
+
+store_matrix!(
+    per_project_limit_percent,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.agent(PA).await;
+        let b = env.agent(PB).await;
+        subscription(&env, &a).await;
+        subscription(&env, &b).await;
+        env.set(
+            SettingScope::Project(project_of(&b)),
+            "work.autonomy_limit_percent",
+            json!(90),
+        )
+        .await;
+        env.reading(&a, "default", &[(300, 85.0), (10080, 20.0)])
+            .await;
+        assert!(env.verdict(&a).await.holds());
+        assert_eq!(env.verdict(&b).await, GateVerdict::Ok);
+    }
+);
+
+store_matrix!(stale_reading_holds_after_15_minutes, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.agent(PA).await;
+    subscription(&env, &a).await;
+    env.reading(&a, "default", &[(300, 10.0), (10080, 10.0)])
+        .await;
+    env.clock.advance(Duration::minutes(15));
+    env.beat(&a).await;
+    assert_eq!(env.verdict(&a).await, GateVerdict::Ok);
+    env.clock.advance(Duration::minutes(1));
+    env.beat(&a).await;
+    let v = env.verdict(&a).await;
+    assert_eq!(
+        v,
+        GateVerdict::Hold(Hold::NoReading {
+            label: "Claude (mbp)".into(),
+            age: Some(Duration::minutes(16)),
+        })
+    );
+    let GateVerdict::Hold(h) = v else {
+        unreachable!()
+    };
+    assert_eq!(
+        h.text(),
+        "Claude (mbp): no limit reading for 16 minutes — holding"
+    );
+});
+
+store_matrix!(
+    unknown_billing_without_reading_is_not_a_target,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.agent(PA).await;
+        assert_eq!(
+            env.verdict(&a).await,
+            GateVerdict::Hold(Hold::UnknownBilling {
+                agent: format!("{PA}/mbp/claude-code"),
+            })
+        );
+        // A subscription session with no reading holds on "no limit reading".
+        subscription(&env, &a).await;
+        assert_eq!(
+            env.verdict(&a).await,
+            GateVerdict::Hold(Hold::NoReading {
+                label: "Claude (mbp)".into(),
+                age: None,
+            })
+        );
+        // Unknown billing with a usable reading is gated like a subscription.
+        let b = env.agent(PB).await;
+        env.usage(&b, "unk", "m", Billing::Unknown, None, T0).await;
+        env.reading(&b, "default", &[(300, 5.0), (10080, 5.0)])
+            .await;
+        assert_eq!(env.verdict(&b).await, GateVerdict::Ok);
+    }
+);
+
+store_matrix!(
+    api_session_uses_api_budget_only,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.agent(PA).await;
+        env.usage(&a, "api-1", "m", Billing::Api, Some(USD / 2), T0)
+            .await;
+        // Its account is over the limit, but an API-key session is not on a subscription.
+        env.reading(&a, "default", &[(300, 95.0), (10080, 95.0)])
+            .await;
+        assert_eq!(env.verdict(&a).await, GateVerdict::Ok);
+        env.set(
+            SettingScope::Project(project_of(&a)),
+            "work.autonomy_daily_budget",
+            json!(1),
+        )
+        .await;
+        env.usage(&a, "api-2", "m", Billing::Api, Some(USD / 2), T0)
+            .await;
+        assert_eq!(
+            env.verdict(&a).await,
+            GateVerdict::Hold(Hold::ApiBudget {
+                spent: USD as f64,
+                limit: USD as f64,
+            })
+        );
+    }
+);
+
+store_matrix!(
+    ambiguous_account_holds,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let one = env.agent(PB).await;
+        let two = env.agent(PB).await;
+        env.reading(&one, "aaaaaaaaaaaaaaaa", &[(300, 1.0), (10080, 1.0)])
+            .await;
+        env.reading(&two, "bbbbbbbbbbbbbbbb", &[(300, 1.0), (10080, 1.0)])
+            .await;
+        let a = env.agent(PA).await;
+        subscription(&env, &a).await;
+        assert_eq!(
+            env.verdict(&a).await,
+            GateVerdict::Hold(Hold::AmbiguousAccount {
+                harness: "Claude".into(),
+                host: "mbp".into(),
+                count: 2,
+            })
+        );
+        // Once it reports its own (a newer reading), that one is used.
+        env.clock.advance(Duration::minutes(1));
+        env.beat(&a).await;
+        env.reading(&a, "bbbbbbbbbbbbbbbb", &[(300, 1.0), (10080, 1.0)])
+            .await;
+        assert_eq!(env.verdict(&a).await, GateVerdict::Ok);
+    }
+);
+
+store_matrix!(shared_account_keeps_each_session_bound, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.agent(PA).await;
+    let b = env.agent(PA).await;
+    let other = env.agent(PB).await;
+    subscription(&env, &a).await;
+    subscription(&env, &b).await;
+    // Another account is seen on the same machine, so "the only account here" cannot help.
+    env.reading(&other, "cccccccccccccccc", &[(300, 1.0), (10080, 1.0)])
+        .await;
+    env.reading(&a, "aaaaaaaaaaaaaaaa", &[(300, 1.0), (10080, 1.0)])
+        .await;
+    // B refreshes the same account a minute later.
+    env.clock.advance(Duration::minutes(1));
+    env.beat(&a).await;
+    env.beat(&b).await;
+    env.reading(&b, "aaaaaaaaaaaaaaaa", &[(300, 2.0), (10080, 2.0)])
+        .await;
+    assert_eq!(env.verdict(&a).await, GateVerdict::Ok);
+    assert_eq!(env.verdict(&b).await, GateVerdict::Ok);
+});
+
+store_matrix!(
+    rollout_and_app_server_readings_are_one_account,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let rollout = env.agent(PA).await;
+        let app = env.agent(PA).await;
+        subscription(&env, &rollout).await;
+        subscription(&env, &app).await;
+        // The rollout-only session read its login under the limit, as `default`.
+        env.reading(&rollout, "default", &[(300, 10.0), (10080, 10.0)])
+            .await;
+        // A minute later the app-server poll of another session names the same login, over it.
+        env.clock.advance(Duration::minutes(1));
+        env.beat(&rollout).await;
+        env.beat(&app).await;
+        env.reading(&app, "3f9a3f9a3f9a3f9a", &[(300, 10.0), (10080, 85.0)])
+            .await;
+        for s in [&rollout, &app] {
+            assert!(
+                matches!(env.verdict(s).await, GateVerdict::Hold(Hold::Limit { .. })),
+                "{}",
+                s.session.id
+            );
+        }
+        let s = env.autonomy.status(project_of(&rollout)).await.unwrap();
+        assert_eq!(s.accounts.len(), 1, "{:?}", s.accounts);
+    }
+);

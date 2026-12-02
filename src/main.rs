@@ -72,6 +72,10 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// What Claude Code's statusline runs after `axl install --statusline`: prints your own
+    /// statusline unchanged and passes the rate-limit windows to Axle
+    #[command(hide = true)]
+    Statusline,
     /// Connect this machine to an Axle server: with a one-time code, or by approving in the
     /// browser
     Login {
@@ -134,6 +138,14 @@ enum Command {
             conflicts_with_all = ["server", "code", "local", "port", "harness", "force", "host"]
         )]
         git_guard: bool,
+        /// Only set up the Claude Code statusline reader (opt-in): Claude Code's statusline
+        /// runs through `axl statusline`, which prints your own line unchanged and passes the
+        /// 5-hour and weekly limits to Axle for autonomy
+        #[arg(
+            long,
+            conflicts_with_all = ["server", "code", "local", "port", "harness", "force", "host", "git_guard"]
+        )]
+        statusline: bool,
         /// Turn on remote control for Codex's app-server daemon without asking
         /// (`codex app-server daemon enable-remote-control`), so Axle can wake idle Codex
         /// sessions. `axl uninstall` turns it off again
@@ -159,6 +171,10 @@ enum Command {
         /// uninstall removes them too)
         #[arg(long, conflicts_with_all = ["harness", "service", "purge", "revoke"])]
         git_guard: bool,
+        /// Only put back the Claude Code statusline `axl install --statusline` wrapped (a
+        /// full uninstall puts it back too)
+        #[arg(long, conflicts_with_all = ["harness", "service", "purge", "revoke", "git_guard"])]
+        statusline: bool,
     },
     /// Forget this machine's token (optionally revoking it on the server)
     Logout {
@@ -443,6 +459,11 @@ async fn main() -> ExitCode {
         }
         std::process::exit(0);
     }
+    // The statusline runs inside Claude Code's UI: print the user's own line whatever
+    // happens to Axle's side, and exit with its status.
+    if std::env::args().nth(1).as_deref() == Some("statusline") {
+        std::process::exit(statusline());
+    }
     let cli = Cli::parse();
     if let Some(name) = &cli.server
         && let Ok(home) = home_dir()
@@ -465,7 +486,7 @@ async fn main() -> ExitCode {
         Command::Codex { args } => {
             return axle::cli::codex::run(args, std::env::var_os("PATH")).await;
         }
-        Command::Hook { .. } | Command::Guard { .. } => {
+        Command::Hook { .. } | Command::Guard { .. } | Command::Statusline => {
             unreachable!("handled before argument parsing")
         }
         Command::Serve {
@@ -502,10 +523,14 @@ async fn main() -> ExitCode {
             port,
             host,
             git_guard,
+            statusline,
             codex_remote_control,
         } => {
             if git_guard {
                 return install_git_guard(dry_run);
+            }
+            if statusline {
+                return install_statusline(dry_run);
             }
             return install(axle::cli::InstallArgs {
                 server,
@@ -527,9 +552,13 @@ async fn main() -> ExitCode {
             purge,
             revoke,
             git_guard,
+            statusline,
         } => {
             if git_guard {
                 return uninstall_git_guard();
+            }
+            if statusline {
+                return uninstall_statusline();
             }
             return uninstall(axle::cli::UninstallArgs {
                 harness,
@@ -877,6 +906,78 @@ fn install_git_guard(dry_run: bool) -> ExitCode {
             &std::env::current_dir()?,
             &axl,
             dry_run,
+            time::OffsetDateTime::now_utc(),
+            &mut std::io::stdout(),
+        )?;
+        Ok(())
+    };
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("axl: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `axl statusline`: reads stdin, writes the limits file (fail-open), runs the user's own
+/// statusline from the install manifest and passes its output through.
+fn statusline() -> i32 {
+    use std::io::{Read, Write};
+    let mut stdin = Vec::new();
+    let _ = std::io::stdin().read_to_end(&mut stdin);
+    let home = home_dir().ok();
+    let original = home.as_deref().and_then(|h| {
+        axle::install::Manifest::load(&axle::client::AxlDir::new(h))
+            .ok()
+            .and_then(|m| axle::statusline::original_command(&m))
+    });
+    let Some(home) = home else {
+        return 0;
+    };
+    let pid = axle::statusline::harness_pid(&home);
+    let out = axle::statusline::run(
+        &stdin,
+        original.as_deref(),
+        &home,
+        pid,
+        time::OffsetDateTime::now_utc(),
+    );
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(&out.stdout);
+    let _ = stdout.flush();
+    out.code
+}
+
+/// `axl install --statusline`: the opt-in Claude Code statusline reader.
+fn install_statusline(dry_run: bool) -> ExitCode {
+    let run = || -> Result<(), Box<dyn std::error::Error>> {
+        let home = home_dir()?;
+        let exe = std::env::current_exe()?;
+        let axl = axle::install::axl_path(&exe, std::env::var_os("PATH").as_deref());
+        axle::cli::statusline::install_statusline(
+            &home,
+            &axl,
+            dry_run,
+            time::OffsetDateTime::now_utc(),
+            &mut std::io::stdout(),
+        )?;
+        Ok(())
+    };
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("axl: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `axl uninstall --statusline`: puts the user's own statusline back.
+fn uninstall_statusline() -> ExitCode {
+    let run = || -> Result<(), Box<dyn std::error::Error>> {
+        axle::cli::statusline::uninstall_statusline(
+            &home_dir()?,
             time::OffsetDateTime::now_utc(),
             &mut std::io::stdout(),
         )?;

@@ -3,21 +3,31 @@
 //! See `docs/superpowers/specs/2026-12-01-autonomy-design.md`.
 //!
 //! This release only reads: [`AutonomyService::status`] evaluates a project's mode, its
-//! gates and its API budget from the store, the same evaluation the autonomy pass will act
-//! on. Nothing here wakes a session yet.
+//! gates, its API budget and each live session's spend gate (the subscription limits of its
+//! account, or the API budget) from the store, the same evaluation the autonomy pass will
+//! act on. Nothing here wakes a session yet.
 
+pub mod limits;
 pub mod rules;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 
 use crate::clock::Clock;
 use crate::config::ServerConfig;
-use crate::domain::{Billing, ProjectId, Task, TaskStatus, WakeKind, WakeOutcome, WakeTrigger};
+use crate::domain::{
+    Agent, Billing, ProjectId, Session, SessionId, Task, TaskStatus, WakeKind, WakeOutcome,
+    WakeTrigger,
+};
 use crate::service::settings::{self, AllEffective};
-use crate::settings::Effective;
-use crate::store::{AttemptQuery, Store, StoreResult, TaskFilter, UsageFilter, UsageGroup};
+use crate::settings::{AutonomySettings, Effective};
+use crate::store::{
+    AccountKey, AccountLimit, AttemptQuery, Store, StoreResult, TaskFilter, UsageFilter, UsageGroup,
+};
+
+use limits::GateVerdict;
 
 pub use rules::{Hold, Mode};
 
@@ -67,16 +77,60 @@ pub struct ProjectStatus {
     pub nudging: Vec<Nudging>,
     /// Tasks autonomy stopped offering, with why (filled by the pickup pass).
     pub not_offered: Vec<(Task, String)>,
+    /// One line per harness account the project's live sessions use.
+    pub accounts: Vec<AccountStatus>,
+    /// Each live session of the project and its spend gate.
+    pub sessions: Vec<SessionGate>,
+}
+
+/// One harness account and its subscription gate, for the project's limit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccountStatus {
+    pub key: AccountKey,
+    /// "Claude (mbp)".
+    pub label: String,
+    /// "Claude (mbp) 5h: 62% · week: 81% (resets Tue 09:00) — holding", or the hold
+    /// sentence when there is no usable reading.
+    pub line: String,
+    pub verdict: GateVerdict,
+    /// The project's live sessions on it.
+    pub sessions: Vec<SessionId>,
+}
+
+/// Whether one live session may take an autonomous turn, by its billing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionGate {
+    pub session: SessionId,
+    /// `<project>/<host>/<harness>`.
+    pub who: String,
+    pub billing: Billing,
+    /// The account it resolves to, when its billing needs one.
+    pub account: Option<AccountKey>,
+    pub verdict: GateVerdict,
+}
+
+/// A session's account: its own, the only one seen for its host and harness, none, or
+/// several (which holds).
+enum Resolved {
+    Account(AccountKey),
+    None,
+    Ambiguous(usize),
 }
 
 pub struct AutonomyService {
     store: Arc<dyn Store>,
     clock: Arc<dyn Clock>,
+    /// Sessions whose last heartbeat is older than this are not live.
+    presence_stale: Duration,
 }
 
 impl AutonomyService {
-    pub fn new(store: Arc<dyn Store>, clock: Arc<dyn Clock>, _cfg: &ServerConfig) -> Self {
-        Self { store, clock }
+    pub fn new(store: Arc<dyn Store>, clock: Arc<dyn Clock>, cfg: &ServerConfig) -> Self {
+        Self {
+            store,
+            clock,
+            presence_stale: cfg.presence_stale,
+        }
     }
 
     /// `project`'s autonomy status now.
@@ -124,6 +178,7 @@ impl AutonomyService {
         } else {
             Vec::new()
         };
+        let (accounts, sessions) = self.gates(project, &autonomy, &api_holds).await?;
         Ok(ProjectStatus {
             project,
             mode,
@@ -133,7 +188,139 @@ impl AutonomyService {
             api_budget_all,
             nudging,
             not_offered: Vec::new(),
+            accounts,
+            sessions,
         })
+    }
+
+    /// The spend gate of each live session of `project`, and the accounts they use.
+    async fn gates(
+        &self,
+        project: ProjectId,
+        eff: &AutonomySettings,
+        api_holds: &[Hold],
+    ) -> StoreResult<(Vec<AccountStatus>, Vec<SessionGate>)> {
+        let now = self.clock.now();
+        let offset = self.clock.local_offset(now);
+        let key = match self.store.get_project(project).await? {
+            Some(p) => p.key,
+            None => return Ok((Vec::new(), Vec::new())),
+        };
+        let live: Vec<(Agent, Session)> = self
+            .store
+            .list_sessions(Some(project))
+            .await?
+            .into_iter()
+            .filter(|(_, s)| s.last_heartbeat_at >= now - self.presence_stale)
+            .collect();
+        let ids: Vec<SessionId> = live.iter().map(|(_, s)| s.id).collect();
+        let billing: BTreeMap<SessionId, Billing> = self
+            .store
+            .session_billing(&ids)
+            .await?
+            .into_iter()
+            .collect();
+        let reported: BTreeMap<SessionId, AccountKey> = self
+            .store
+            .session_accounts(&ids)
+            .await?
+            .into_iter()
+            .collect();
+        let mut by_host: BTreeMap<String, Vec<AccountLimit>> = BTreeMap::new();
+        let mut accounts: BTreeMap<AccountKey, AccountStatus> = BTreeMap::new();
+        let mut gates = Vec::with_capacity(live.len());
+        for (agent, session) in &live {
+            if !by_host.contains_key(&agent.host) {
+                let rows = self.store.account_limits(Some(&agent.host)).await?;
+                by_host.insert(agent.host.clone(), rows);
+            }
+            let rows = &by_host[&agent.host];
+            let billing = billing
+                .get(&session.id)
+                .copied()
+                .unwrap_or(Billing::Unknown);
+            let who = format!("{key}/{}/{}", agent.host, agent.harness);
+            let fallback = format!("{} ({})", limits::harness_name(&agent.harness), agent.host);
+            let resolved = match reported.get(&session.id) {
+                Some(k) => Resolved::Account(k.clone()),
+                None => only_account(rows, agent, now),
+            };
+            let (account, verdict) = match resolved {
+                // An API-key session is held by the API budget only.
+                _ if billing == Billing::Api => (
+                    None,
+                    limits::spend_gate(
+                        billing,
+                        &who,
+                        &fallback,
+                        None,
+                        api_holds,
+                        eff.limit_percent,
+                        now,
+                        offset,
+                    ),
+                ),
+                Resolved::Ambiguous(count) => (
+                    None,
+                    GateVerdict::Hold(Hold::AmbiguousAccount {
+                        harness: limits::harness_name(&agent.harness),
+                        host: agent.host.clone(),
+                        count,
+                    }),
+                ),
+                Resolved::None => (
+                    None,
+                    limits::spend_gate(
+                        billing,
+                        &who,
+                        &fallback,
+                        None,
+                        api_holds,
+                        eff.limit_percent,
+                        now,
+                        offset,
+                    ),
+                ),
+                Resolved::Account(k) => {
+                    let mine: Vec<AccountLimit> =
+                        rows.iter().filter(|l| l.key == k).cloned().collect();
+                    let verdict = limits::spend_gate(
+                        billing,
+                        &who,
+                        &fallback,
+                        Some(&mine),
+                        api_holds,
+                        eff.limit_percent,
+                        now,
+                        offset,
+                    );
+                    let entry = accounts.entry(k.clone()).or_insert_with(|| {
+                        let gate = limits::subscription_gate(&mine, eff.limit_percent, now, offset);
+                        let line = match &gate {
+                            GateVerdict::Hold(h @ Hold::NoReading { .. }) => h.text(),
+                            v => limits::account_line(&mine, eff.limit_percent, v.holds(), offset),
+                        };
+                        AccountStatus {
+                            key: k.clone(),
+                            label: limits::account_label(&mine).unwrap_or(fallback.clone()),
+                            line,
+                            verdict: gate,
+                            sessions: Vec::new(),
+                        }
+                    });
+                    entry.sessions.push(session.id);
+                    (Some(k), verdict)
+                }
+            };
+            gates.push(SessionGate {
+                session: session.id,
+                who,
+                billing,
+                account,
+                verdict,
+            });
+        }
+        Ok((accounts.into_values().collect(), gates))
     }
 
     /// The UTC instant today began, at the server's local midnight.
@@ -263,6 +450,23 @@ pub fn project_gates(eff: &Effective, wake_paused: bool, local_now: OffsetDateTi
         });
     }
     holds
+}
+
+/// The one account seen for `agent`'s host and harness in the last [`limits::LIMIT_KEEP`]
+/// (`rows` are the host's), when the session never reported its own.
+fn only_account(rows: &[AccountLimit], agent: &Agent, now: OffsetDateTime) -> Resolved {
+    let mut keys: Vec<&AccountKey> = rows
+        .iter()
+        .filter(|l| l.key.harness == agent.harness && l.observed_at >= now - limits::LIMIT_KEEP)
+        .map(|l| &l.key)
+        .collect();
+    keys.sort();
+    keys.dedup();
+    match keys.as_slice() {
+        [] => Resolved::None,
+        [one] => Resolved::Account((*one).clone()),
+        many => Resolved::Ambiguous(many.len()),
+    }
 }
 
 /// The holds on API-key sessions: a used-up project or owner-wide budget, and API usage

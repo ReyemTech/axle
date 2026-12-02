@@ -1009,3 +1009,175 @@ async fn cursor_from_server_a_never_sends_server_b_token() {
     assert_eq!(seen_a.lock().unwrap().len(), 2);
     assert!(seen_b.lock().unwrap().is_empty());
 }
+
+async fn limits_handler(State(f): State<Fake>, headers: HeaderMap, body: String) -> StatusCode {
+    if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer tok") {
+        return StatusCode::UNAUTHORIZED;
+    }
+    f.bodies
+        .lock()
+        .unwrap()
+        .push(serde_json::from_str(&body).unwrap());
+    StatusCode::OK
+}
+
+/// A server taking `/v1/usage` (bodies in the first list) and `/v1/limits` (the second).
+async fn fake_usage_and_limits() -> (String, Bodies, Bodies) {
+    let (usage, limits) = (Bodies::default(), Bodies::default());
+    let app = Router::new()
+        .route("/v1/usage", post(usage_handler))
+        .with_state(Fake {
+            status: 200,
+            rejected: json!([]),
+            bodies: usage.clone(),
+        })
+        .merge(
+            Router::new()
+                .route("/v1/limits", post(limits_handler))
+                .with_state(Fake {
+                    status: 200,
+                    rejected: json!([]),
+                    bodies: limits.clone(),
+                }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    (url, usage, limits)
+}
+
+#[tokio::test]
+async fn codex_rollout_rate_limits_are_reported() {
+    let h = TempHome::new();
+    let rollout = codex_rollout(&h);
+    // Field names as in local rollouts; values invented. A rate-limit-only `token_count`.
+    let line = |minute: u32, used: f64| {
+        json!({
+            "timestamp": format!("2026-12-01T09:{minute:02}:00.000Z"),
+            "type": "event_msg",
+            "payload": {"type": "token_count", "info": null, "rate_limits": {
+                "limit_id": "codex",
+                "primary": {"used_percent": used, "window_minutes": 10080, "resets_at": 1764838800},
+                "secondary": null,
+                "plan_type": "prolite"
+            }}
+        })
+        .to_string()
+            + "\n"
+    };
+    h.write(&rollout, &(line(0, 30.0) + &line(5, 34.0)));
+    let (url, usage, limits) = fake_usage_and_limits().await;
+    let e = env(&[]);
+    let stdin = stdin_for(&rollout);
+    let s = session(&url);
+    let sid = s.as_ref().unwrap().0.session_id;
+
+    let c = collect_args(Harness::Codex, h.path(), &stdin, s.clone(), e.as_ref());
+    assert_eq!(collect(c).await, None);
+    assert_eq!(count(&usage), 0, "no usage in these lines");
+    assert_eq!(count(&limits), 1);
+    assert_eq!(
+        last(&limits),
+        json!({
+            "session_id": sid,
+            "harness": "codex",
+            "account_ref": "default",
+            "source": "codex_rollout",
+            "plan": "prolite",
+            "observed_at": "2026-12-01T09:05:00Z",
+            "windows": [{"minutes": 10080, "used_percent": 34.0, "resets_at": "2025-12-04T09:00:00Z"}]
+        })
+    );
+    // Nothing new: nothing sent again.
+    let c = collect_args(Harness::Codex, h.path(), &stdin, s.clone(), e.as_ref());
+    assert_eq!(collect(c).await, None);
+    assert_eq!(count(&limits), 1);
+    // A Claude transcript carries none.
+    h.write(&h.transcript(), &lines(&["r1"]));
+    assert_eq!(run(&h, &h.stdin(), s, &e).await, None);
+    assert_eq!(count(&limits), 1);
+}
+
+/// A server whose `/v1/usage` answers at once and whose `/v1/limits` never answers in time.
+async fn fake_with_slow_limits() -> (String, Bodies) {
+    let usage = Bodies::default();
+    let app = Router::new()
+        .route("/v1/usage", post(usage_handler))
+        .with_state(Fake {
+            status: 200,
+            rejected: json!([]),
+            bodies: usage.clone(),
+        })
+        .route(
+            "/v1/limits",
+            post(|| async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                StatusCode::OK
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    (url, usage)
+}
+
+#[tokio::test]
+async fn slow_limits_never_hold_up_usage() {
+    let h = TempHome::new();
+    let rollout = codex_rollout(&h);
+    let fixture =
+        std::fs::read_to_string(Path::new(FIXTURES).join("codex/0.172.0/mixed.jsonl")).unwrap();
+    let limits = json!({
+        "timestamp": "2026-12-01T09:05:00.000Z",
+        "type": "event_msg",
+        "payload": {"type": "token_count", "info": null, "rate_limits": {
+            "primary": {"used_percent": 34.0, "window_minutes": 10080, "resets_at": 1764838800}
+        }}
+    })
+    .to_string();
+    h.write(&rollout, &format!("{fixture}{limits}\n"));
+    let (url, usage) = fake_with_slow_limits().await;
+    let e = env(&[]);
+    let stdin = stdin_for(&rollout);
+    let mut c = collect_args(Harness::Codex, h.path(), &stdin, session(&url), e.as_ref());
+    // SessionEnd: the hook gives the whole run one second.
+    c.session_end = true;
+    let _ = tokio::time::timeout(Duration::from_millis(800), collect(c)).await;
+    assert_eq!(sent_keys(&usage), ["resp_mixed0001", "resp_mixed0002"]);
+    let size = std::fs::metadata(&rollout).unwrap().len();
+    assert_eq!(h.offset(&rollout), size, "the cursors are saved");
+}
+
+#[tokio::test]
+async fn held_fallback_keeps_its_rate_limits() {
+    // A one-response legacy rollout: its `token_count` is both the usage fallback (held
+    // back on a Stop run, waiting for a real record) and the only rate-limit reading.
+    let h = TempHome::new();
+    let rollout = codex_rollout(&h);
+    let lines = [
+        json!({"timestamp": "2026-12-01T09:00:00.000Z", "type": "session_meta",
+               "payload": {"id": "0199a8f2-6c1e-7d30-9a41-0000legacy09"}}),
+        json!({"timestamp": "2026-12-01T09:00:00.100Z", "type": "turn_context",
+               "payload": {"model": "gpt-5.3-codex"}}),
+        json!({"timestamp": "2026-12-01T09:00:07.000Z", "type": "event_msg", "payload": {
+            "type": "token_count",
+            "info": {
+                "total_token_usage": {"input_tokens": 100, "output_tokens": 10, "total_tokens": 110},
+                "last_token_usage": {"input_tokens": 100, "output_tokens": 10, "total_tokens": 110}
+            },
+            "rate_limits": {
+                "primary": {"used_percent": 77.0, "window_minutes": 300, "resets_at": 1764838800}
+            }
+        }}),
+    ];
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    h.write(&rollout, &text);
+    let (url, usage, limits) = fake_usage_and_limits().await;
+    let e = env(&[]);
+    let stdin = stdin_for(&rollout);
+    let c = collect_args(Harness::Codex, h.path(), &stdin, session(&url), e.as_ref());
+    assert_eq!(collect(c).await, None);
+    assert_eq!(count(&usage), 0, "the trailing fallback is held");
+    assert_eq!(count(&limits), 1, "its rate limits are not");
+    assert_eq!(last(&limits)["windows"][0]["used_percent"], 77.0);
+}

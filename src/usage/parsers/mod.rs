@@ -61,6 +61,17 @@ pub struct ParserState {
     /// `token_count` whose total has not moved past it repeats a snapshot and counts nothing.
     #[serde(default)]
     pub codex_total: Option<RunningTotal>,
+    /// Codex: the newest `token_count.rate_limits` this run read. Not kept in the cursor: a
+    /// reading is only worth sending while it is new.
+    #[serde(skip)]
+    pub rate_limits: Option<RateLimitsSeen>,
+}
+
+/// A harness rate-limit snapshot as a log line carried it, and that line's time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateLimitsSeen {
+    pub at: OffsetDateTime,
+    pub snapshot: serde_json::Value,
 }
 
 /// A Codex `info.total_token_usage`, as the fallback compares it.

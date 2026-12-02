@@ -171,6 +171,12 @@ pub trait WakeAdapter: Send + Sync {
     fn reason(&self) -> Option<String> {
         None
     }
+    /// A harness rate-limit reading this adapter has not reported yet, for `POST
+    /// /v1/limits` (autonomy's subscription gate). The bridge asks after each heartbeat.
+    /// The default has none.
+    async fn limits(&self) -> Option<crate::usage::limits::WireLimits> {
+        None
+    }
 }
 
 /// The adapter for a harness with no wake channel: never wakeable.
