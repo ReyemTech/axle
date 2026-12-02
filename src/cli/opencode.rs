@@ -119,7 +119,10 @@ pub fn resolve_directory(
                 .split_once('=')
                 .map_or((arg.as_str(), false), |(flag, _)| (flag, true));
             if !has_value
-                && matches!(flag, "--server" | "--prompt" | "--log-level" | "--completions")
+                && matches!(
+                    flag,
+                    "--server" | "--prompt" | "--log-level" | "--completions"
+                )
             {
                 skip_value = true;
             }

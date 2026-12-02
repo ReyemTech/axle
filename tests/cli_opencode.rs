@@ -118,7 +118,10 @@ fn requested_project_directory_is_used_and_removed_from_tui_args() {
     let (directory, forwarded) = resolve_directory(&args, &current).unwrap();
 
     assert_eq!(directory, requested.canonicalize().unwrap());
-    assert_eq!(forwarded, ["--prompt", "do not interpret /tmp as a project"]);
+    assert_eq!(
+        forwarded,
+        ["--prompt", "do not interpret /tmp as a project"]
+    );
 }
 
 #[test]
@@ -129,9 +132,11 @@ fn project_directory_after_separator_is_resolved() {
     std::fs::create_dir_all(&current).unwrap();
     std::fs::create_dir_all(&requested).unwrap();
 
-    let (directory, forwarded) =
-        resolve_directory(&["--".into(), requested.to_string_lossy().into_owned()], &current)
-            .unwrap();
+    let (directory, forwarded) = resolve_directory(
+        &["--".into(), requested.to_string_lossy().into_owned()],
+        &current,
+    )
+    .unwrap();
 
     assert_eq!(directory, requested.canonicalize().unwrap());
     assert!(forwarded.is_empty());
