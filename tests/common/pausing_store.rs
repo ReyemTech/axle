@@ -1202,6 +1202,55 @@ impl Store for PausingStore {
         self.inner.reviewed_open_prs().await
     }
 
+    async fn set_pr_stack_parent(&self, url: &str, task: TaskId, number: i64) -> StoreResult<bool> {
+        self.before("set_pr_stack_parent").await;
+        self.inner.set_pr_stack_parent(url, task, number).await
+    }
+
+    async fn clear_pr_stack_parent(&self, url: &str) -> StoreResult<bool> {
+        self.before("clear_pr_stack_parent").await;
+        self.inner.clear_pr_stack_parent(url).await
+    }
+
+    async fn claim_restack(&self, url: &str, parent_sha: &str) -> StoreResult<bool> {
+        self.before("claim_restack").await;
+        self.inner.claim_restack(url, parent_sha).await
+    }
+
+    async fn upsert_untracked_pr(
+        &self,
+        seen: &axle::store::UntrackedSeen,
+    ) -> StoreResult<Option<axle::store::UntrackedPr>> {
+        self.before("upsert_untracked_pr").await;
+        self.inner.upsert_untracked_pr(seen).await
+    }
+
+    async fn untracked_prs(
+        &self,
+        project: ProjectId,
+    ) -> StoreResult<Vec<axle::store::UntrackedPr>> {
+        self.before("untracked_prs").await;
+        self.inner.untracked_prs(project).await
+    }
+
+    async fn dismiss_untracked_pr(
+        &self,
+        repo: &str,
+        number: i64,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.before("dismiss_untracked_pr").await;
+        self.inner.dismiss_untracked_pr(repo, number, now).await
+    }
+
+    async fn adopt_untracked_pr(
+        &self,
+        req: &axle::store::AdoptRequest,
+    ) -> StoreResult<Option<Task>> {
+        self.before("adopt_untracked_pr").await;
+        self.inner.adopt_untracked_pr(req).await
+    }
+
     async fn set_github_health(
         &self,
         scope: &str,

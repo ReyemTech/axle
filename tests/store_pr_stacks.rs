@@ -8,10 +8,14 @@ use std::sync::Arc;
 
 use axle::clock::TestClock;
 use axle::domain::{
-    Actor, DeliveryStage, PrLinkedBy, PrState, Project, ProjectDelivery, Task, TaskId,
+    Actor, Address, DeliveryStage, Eligibility, Importance, Message, MessageId, MessageKind,
+    PlanState, PrLinkedBy, PrState, Priority, Project, ProjectDelivery, Task, TaskEvent,
+    TaskEventKind, TaskId, TaskStatus,
 };
 use axle::service::tasks::{Caller, NewTask, TaskService};
-use axle::store::{LinkOutcome, LinkPrRequest, NewTaskPr, PrSnapshot, Store};
+use axle::store::{
+    AdoptRequest, LinkOutcome, LinkPrRequest, NewTaskPr, PrSnapshot, Store, UntrackedSeen,
+};
 use time::OffsetDateTime;
 use time::macros::datetime;
 
@@ -339,5 +343,246 @@ store_matrix!(
             .map(|f| (f.task.id, f.pr.number, f.pr.position))
             .collect();
         assert_eq!(rows, vec![(task.id, Some(1), 1), (task.id, Some(2), 2)]);
+    }
+);
+
+store_matrix!(
+    claim_restack_wins_once_per_sha,
+    |store: Arc<dyn Store>| async move {
+        let sx = Sx::new(store).await;
+        let task = sx.task("ship").await;
+        sx.link_at(task.id, 1, 0).await;
+        assert!(sx.store.claim_restack(&url(1), "p1").await.unwrap());
+        assert!(!sx.store.claim_restack(&url(1), "p1").await.unwrap());
+        assert!(sx.store.claim_restack(&url(1), "p2").await.unwrap());
+        let pr = sx.store.task_pr(task.id).await.unwrap().unwrap();
+        assert_eq!(pr.restack_sha.as_deref(), Some("p2"));
+        // A PR no task holds is never claimed.
+        assert!(!sx.store.claim_restack(&url(9), "p1").await.unwrap());
+    }
+);
+
+store_matrix!(
+    stack_parent_set_and_cleared,
+    |store: Arc<dyn Store>| async move {
+        let sx = Sx::new(store).await;
+        let (parent, child) = (sx.task("parent").await, sx.task("child").await);
+        sx.link_at(parent.id, 1, 0).await;
+        sx.link_at(child.id, 2, 1).await;
+        assert!(
+            sx.store
+                .set_pr_stack_parent(&url(2), parent.id, 1)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !sx.store
+                .set_pr_stack_parent(&url(2), parent.id, 1)
+                .await
+                .unwrap()
+        );
+        let pr = sx.store.task_pr(child.id).await.unwrap().unwrap();
+        assert_eq!(pr.stacked_on, Some((parent.id, 1)));
+        assert!(sx.store.clear_pr_stack_parent(&url(2)).await.unwrap());
+        assert!(!sx.store.clear_pr_stack_parent(&url(2)).await.unwrap());
+        let pr = sx.store.task_pr(child.id).await.unwrap().unwrap();
+        assert_eq!(pr.stacked_on, None);
+    }
+);
+
+fn seen(sx: &Sx, n: i64, sha: &str, at: OffsetDateTime) -> UntrackedSeen {
+    UntrackedSeen {
+        project_id: sx.project.id,
+        repo: REPO.into(),
+        number: n,
+        url: url(n),
+        title: format!("Bump thing {n}"),
+        author: "someone".into(),
+        is_bot: false,
+        head_ref: format!("feature-{n}"),
+        base_ref: "main".into(),
+        head_sha: sha.into(),
+        trouble: vec!["ci_failing".into()],
+        now: at,
+    }
+}
+
+/// The rows `adopt_untracked_pr` inserts for an open, unclaimed task in `sx`'s project.
+fn adopt_req(sx: &Sx, n: i64, at: OffsetDateTime) -> AdoptRequest {
+    let task = Task {
+        id: TaskId::new(),
+        project_id: sx.project.id,
+        parent_id: None,
+        title: format!("Bump thing {n}"),
+        body: String::new(),
+        status: TaskStatus::Open,
+        owner_session_id: None,
+        owner_agent_id: None,
+        lease_expires_at: None,
+        lease_epoch: 0,
+        lease_ttl: None,
+        eligibility: Eligibility::default(),
+        created_by: Actor::Human,
+        created_at: at,
+        updated_at: at,
+        done_at: None,
+        acked_at: None,
+        version: 0,
+        requires_plan: false,
+        plan_state: PlanState::None,
+        block: None,
+        sanctioned: false,
+        request_depth: 0,
+        origin_task_id: None,
+        request_chain: Vec::new(),
+        request_dedupe_key: None,
+        priority: Priority::Normal,
+        delivery_stage: None,
+    };
+    let event = TaskEvent {
+        id: uuid::Uuid::now_v7(),
+        task_id: task.id,
+        at,
+        actor: Actor::Human,
+        kind: TaskEventKind::Created,
+        note: None,
+        payload: None,
+    };
+    let first_message = Message {
+        id: MessageId::new(),
+        project_id: Some(sx.project.id),
+        from: Actor::Human,
+        to: Address::Task(task.id),
+        subject: Some(task.title.clone()),
+        body: String::new(),
+        importance: Importance::Normal,
+        task_id: Some(task.id),
+        reply_to: None,
+        created_at: at,
+        kind: MessageKind::Message,
+        options: Vec::new(),
+    };
+    AdoptRequest {
+        repo: REPO.into(),
+        number: n,
+        task,
+        event,
+        first_message,
+        token: None,
+        now: at,
+    }
+}
+
+store_matrix!(
+    untracked_upsert_dismiss_adopt,
+    |store: Arc<dyn Store>| async move {
+        let sx = Sx::new(store).await;
+        let t1 = T0 + time::Duration::minutes(1);
+        let row = sx
+            .store
+            .upsert_untracked_pr(&seen(&sx, 5, "s1", T0))
+            .await
+            .unwrap()
+            .expect("listed");
+        assert_eq!((row.first_seen_at, row.last_seen_at), (T0, T0));
+        assert_eq!(row.trouble, vec!["ci_failing".to_string()]);
+        let again = sx
+            .store
+            .upsert_untracked_pr(&seen(&sx, 5, "s1", t1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((again.first_seen_at, again.last_seen_at), (T0, t1));
+        assert_eq!(
+            sx.store.untracked_prs(sx.project.id).await.unwrap().len(),
+            1
+        );
+
+        // Dismissed: hidden until the head moves.
+        assert!(sx.store.dismiss_untracked_pr(REPO, 5, t1).await.unwrap());
+        assert!(!sx.store.dismiss_untracked_pr(REPO, 5, t1).await.unwrap());
+        assert!(
+            sx.store
+                .untracked_prs(sx.project.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        sx.store
+            .upsert_untracked_pr(&seen(&sx, 5, "s1", t1))
+            .await
+            .unwrap();
+        assert!(
+            sx.store
+                .untracked_prs(sx.project.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let moved = sx
+            .store
+            .upsert_untracked_pr(&seen(&sx, 5, "s2", t1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved.dismissed_at, None);
+        assert_eq!(
+            sx.store.untracked_prs(sx.project.id).await.unwrap().len(),
+            1
+        );
+
+        // Create task: an open, unclaimed task holding the PR, linked `adopted`.
+        let req = adopt_req(&sx, 5, t1);
+        let task = sx
+            .store
+            .adopt_untracked_pr(&req)
+            .await
+            .unwrap()
+            .expect("adopted");
+        assert_eq!(task.id, req.task.id);
+        assert_eq!(task.status, TaskStatus::Open);
+        assert_eq!(task.owner_session_id, None);
+        assert_eq!(task.delivery_stage, Some(DeliveryStage::InPr));
+        let pr = sx.store.task_pr(task.id).await.unwrap().unwrap();
+        assert_eq!((pr.number, pr.linked_by), (Some(5), PrLinkedBy::Adopted));
+        let kinds: Vec<_> = sx
+            .store
+            .task_events(task.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.kind)
+            .collect();
+        assert!(kinds.contains(&TaskEventKind::PrLinked), "{kinds:?}");
+        assert!(
+            sx.store
+                .untracked_prs(sx.project.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // A second adopt misses, and a held PR is not listed again.
+        assert!(
+            sx.store
+                .adopt_untracked_pr(&adopt_req(&sx, 5, t1))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            sx.store
+                .upsert_untracked_pr(&seen(&sx, 5, "s3", t1))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // An unknown PR is not adopted.
+        assert!(
+            sx.store
+                .adopt_untracked_pr(&adopt_req(&sx, 6, t1))
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 );

@@ -29,6 +29,7 @@ mod reservations;
 mod scopes;
 mod signals;
 mod tasks;
+mod untracked;
 mod usage;
 mod wake;
 mod wake_queue;
@@ -49,6 +50,7 @@ pub use reservations::*;
 pub use scopes::{DEFAULT_SCOPE_NAME, Isolation, ScopeKeyKind};
 pub use signals::*;
 pub use tasks::*;
+pub use untracked::*;
 pub use usage::*;
 pub use wake::*;
 pub use wake_queue::*;
@@ -495,6 +497,37 @@ pub trait Store: Send + Sync {
     /// The open GitHub PRs with at least one review round whose task is not `done` /
     /// `cancelled`, by task id (for the review cap in Needs you).
     async fn reviewed_open_prs(&self) -> StoreResult<Vec<TaskPr>>;
+    /// Records that the PR `url` (held by `task` as PR `number`) is this PR's stack parent:
+    /// its base is another task's PR head. Whether the row changed; `false` when no task
+    /// holds `url`.
+    async fn set_pr_stack_parent(&self, url: &str, task: TaskId, number: i64) -> StoreResult<bool>;
+    /// Clears the PR `url`'s cross-task stack parent. Whether the row changed.
+    async fn clear_pr_stack_parent(&self, url: &str) -> StoreResult<bool>;
+    /// The one-wake rule for a parent force-push: a guarded write of `restack_sha =
+    /// parent_sha` on the PR `url`, applied only if it holds another value. `true` for the
+    /// single winner, which sends the restack wake.
+    async fn claim_restack(&self, url: &str, parent_sha: &str) -> StoreResult<bool>;
+    /// Records a sighting of an open PR no task holds: inserts it, or updates its text,
+    /// refs, trouble and `last_seen_at`; a new head SHA clears `dismissed_at`. `None` (nothing
+    /// written) when a task holds the PR's URL or `(repo, number)`.
+    async fn upsert_untracked_pr(&self, seen: &UntrackedSeen) -> StoreResult<Option<UntrackedPr>>;
+    /// The project's untracked PRs that are neither dismissed nor adopted, by repo and
+    /// number.
+    async fn untracked_prs(&self, project: ProjectId) -> StoreResult<Vec<UntrackedPr>>;
+    /// **Dismiss**: hides the untracked PR until its head moves. Whether it applied (the PR
+    /// is listed, not dismissed and not adopted).
+    async fn dismiss_untracked_pr(
+        &self,
+        repo: &str,
+        number: i64,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// **Create task**, in one transaction: inserts `req.task` (with `delivery_stage =
+    /// in_pr`), its first event and message, links the PR (`linked_by = 'adopted'`,
+    /// `task_stages(in_pr)`, `pr_linked`), and sets `adopted_task`. `None` (nothing written)
+    /// when the PR is not listed, already adopted, held by a task, or in another project
+    /// than `req.task`.
+    async fn adopt_untracked_pr(&self, req: &AdoptRequest) -> StoreResult<Option<Task>>;
     /// Sets a scope's health. An unchanged state keeps `since` and only updates `until`;
     /// `ok` stamps `last_ok_at = now`. Returns whether the state changed (a new scope counts
     /// as changed unless it starts `ok`).

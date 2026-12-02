@@ -455,4 +455,55 @@ impl PostgresStore {
         })
         .collect()
     }
+
+    pub(super) async fn set_pr_stack_parent(
+        &self,
+        url: &str,
+        task: TaskId,
+        number: i64,
+    ) -> StoreResult<bool> {
+        let mut tx = begin(&self.db).await?;
+        let done = sqlx::query(
+            "UPDATE task_prs SET stacked_on_task = $2, stacked_on_number = $3
+              WHERE url = $1 AND (stacked_on_task IS DISTINCT FROM $2
+                                  OR stacked_on_number IS DISTINCT FROM $3)",
+        )
+        .bind(url)
+        .bind(task.as_uuid())
+        .bind(number)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(done == 1)
+    }
+
+    pub(super) async fn clear_pr_stack_parent(&self, url: &str) -> StoreResult<bool> {
+        let mut tx = begin(&self.db).await?;
+        let done = sqlx::query(
+            "UPDATE task_prs SET stacked_on_task = NULL, stacked_on_number = NULL
+              WHERE url = $1 AND (stacked_on_task IS NOT NULL OR stacked_on_number IS NOT NULL)",
+        )
+        .bind(url)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(done == 1)
+    }
+
+    pub(super) async fn claim_restack(&self, url: &str, parent_sha: &str) -> StoreResult<bool> {
+        let mut tx = begin(&self.db).await?;
+        let done = sqlx::query(
+            "UPDATE task_prs SET restack_sha = $2
+              WHERE url = $1 AND restack_sha IS DISTINCT FROM $2",
+        )
+        .bind(url)
+        .bind(parent_sha)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(done == 1)
+    }
 }

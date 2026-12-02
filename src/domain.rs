@@ -754,6 +754,8 @@ pub enum PrLinkedBy {
     BranchMatch,
     TitleMatch,
     CompleteLinks,
+    /// A task was created for an untracked PR (the human's **Create task**, or adoption).
+    Adopted,
 }
 
 text_enum!(PrLinkedBy {
@@ -762,6 +764,7 @@ text_enum!(PrLinkedBy {
     BranchMatch => "branch_match",
     TitleMatch => "title_match",
     CompleteLinks => "complete_links",
+    Adopted => "adopted",
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -55,6 +55,7 @@ mod scopes;
 mod settings;
 mod signals;
 mod tasks;
+mod untracked;
 mod usage;
 mod wake;
 mod wake_queue;
@@ -462,6 +463,48 @@ impl Store for PostgresStore {
 
     async fn reviewed_open_prs(&self) -> StoreResult<Vec<TaskPr>> {
         PostgresStore::reviewed_open_prs(self).await
+    }
+
+    async fn set_pr_stack_parent(&self, url: &str, task: TaskId, number: i64) -> StoreResult<bool> {
+        PostgresStore::set_pr_stack_parent(self, url, task, number).await
+    }
+
+    async fn clear_pr_stack_parent(&self, url: &str) -> StoreResult<bool> {
+        PostgresStore::clear_pr_stack_parent(self, url).await
+    }
+
+    async fn claim_restack(&self, url: &str, parent_sha: &str) -> StoreResult<bool> {
+        PostgresStore::claim_restack(self, url, parent_sha).await
+    }
+
+    async fn upsert_untracked_pr(
+        &self,
+        seen: &crate::store::UntrackedSeen,
+    ) -> StoreResult<Option<crate::store::UntrackedPr>> {
+        PostgresStore::upsert_untracked_pr(self, seen).await
+    }
+
+    async fn untracked_prs(
+        &self,
+        project: ProjectId,
+    ) -> StoreResult<Vec<crate::store::UntrackedPr>> {
+        PostgresStore::untracked_prs(self, project).await
+    }
+
+    async fn dismiss_untracked_pr(
+        &self,
+        repo: &str,
+        number: i64,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        PostgresStore::dismiss_untracked_pr(self, repo, number, now).await
+    }
+
+    async fn adopt_untracked_pr(
+        &self,
+        req: &crate::store::AdoptRequest,
+    ) -> StoreResult<Option<Task>> {
+        PostgresStore::adopt_untracked_pr(self, req).await
     }
 
     async fn set_github_health(
