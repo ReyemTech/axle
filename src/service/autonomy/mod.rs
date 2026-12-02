@@ -832,26 +832,31 @@ impl AutonomyService {
             since: OffsetDateTime::UNIX_EPOCH,
             per_prompt: false,
         };
-        let mut out = Vec::new();
-        // Other projects' wakes share the log: read a wider page and keep this project's.
-        for a in self
-            .store
-            .wake_attempts(&q, limit.saturating_mul(20))
-            .await?
-        {
-            let Some(id) = a.task_id else { continue };
-            let Some(task) = self.store.get_task(id).await? else {
-                continue;
-            };
-            if task.project_id != project {
-                continue;
+        // Other projects' wakes share the log: read growing pages, newest first, until
+        // `limit` of this project's are found or the log is exhausted.
+        let total = self.store.count_wake_attempts(&q).await?;
+        let mut projects: HashMap<crate::domain::TaskId, Option<Task>> = HashMap::new();
+        let mut page = limit.max(1).saturating_mul(20);
+        loop {
+            let rows = self.store.wake_attempts(&q, page).await?;
+            let mut out = Vec::new();
+            for a in &rows {
+                let Some(id) = a.task_id else { continue };
+                if let std::collections::hash_map::Entry::Vacant(e) = projects.entry(id) {
+                    e.insert(self.store.get_task(id).await?);
+                }
+                if let Some(task) = projects[&id].as_ref().filter(|t| t.project_id == project) {
+                    out.push((a.clone(), task.clone()));
+                    if out.len() >= limit as usize {
+                        return Ok(out);
+                    }
+                }
             }
-            out.push((a, task));
-            if out.len() >= limit as usize {
-                break;
+            if (rows.len() as u32) < page || page >= total {
+                return Ok(out);
             }
+            page = page.saturating_mul(4).min(total);
         }
-        Ok(out)
     }
 
     /// The kill switch: sets `work.autonomy` to `off` for `project`, then clears every

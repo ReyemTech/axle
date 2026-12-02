@@ -545,3 +545,51 @@ async fn history_lines_for_autonomy() {
         "{text}"
     );
 }
+
+/// Newer autonomous wakes in other projects do not push a project's own off its panel.
+#[tokio::test]
+async fn recent_wakes_survive_other_projects_traffic() {
+    use axle::domain::{WakeAttempt, WakeKind, WakeOutcome, WakeTrigger};
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB, "mbp", "claude-code").await;
+    let b = app.agent(INFRA, "mbp", "claude-code").await;
+    set_mode(&app, &a, "pickup").await;
+    let mine = app.task(&a, "Mine", None).await;
+    let theirs = app.task(&b, "Theirs", None).await;
+    let wake = |task: TaskId, at| WakeAttempt {
+        id: uuid::Uuid::now_v7(),
+        kind: WakeKind::Wake,
+        trigger: WakeTrigger::AutonomyPickup,
+        task_id: Some(task),
+        session_id: Some(a.session.id),
+        from_agent_id: None,
+        runner_id: None,
+        run_id: None,
+        outcome: WakeOutcome::Sent,
+        detail: None,
+        pr_url: None,
+        at,
+    };
+    let t0 = app.clock.now();
+    app.state
+        .store
+        .insert_wake_attempt(&wake(mine.id, t0))
+        .await
+        .unwrap();
+    for i in 1..=150 {
+        app.state
+            .store
+            .insert_wake_attempt(&wake(theirs.id, t0 + time::Duration::seconds(i)))
+            .await
+            .unwrap();
+    }
+    let page = app.get("/ui/projects", Some(&cookie)).await;
+    let panel = format!(
+        "#autonomy-{} .autonomy-recent li",
+        a.agent.project_id.unwrap()
+    );
+    let recent = select_texts(&page, &panel);
+    assert_eq!(recent.len(), 1, "{recent:?}");
+    assert!(recent[0].contains("Mine"), "{recent:?}");
+}
