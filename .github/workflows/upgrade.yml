@@ -1,0 +1,119 @@
+name: upgrade
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  previous-release:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - name: Resolve and verify the latest stable Linux release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=""
+          for attempt in {1..5}; do
+            tag=$(gh release view --repo "$GITHUB_REPOSITORY" \
+              --json tagName,isDraft,isPrerelease \
+              --jq 'select(.isDraft == false and .isPrerelease == false).tagName // empty') || true
+            [[ -n "$tag" ]] && break
+            sleep "$((attempt * 2))"
+          done
+          [[ -n "$tag" ]] || { echo "No published stable release found" >&2; exit 1; }
+
+          archive=axle-mcp-x86_64-unknown-linux-gnu.tar.xz
+          mkdir -p "$RUNNER_TEMP/previous"
+          for attempt in {1..5}; do
+            if gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+              --dir "$RUNNER_TEMP/previous" --pattern "$archive" \
+              --pattern "$archive.sha256"; then
+              break
+            fi
+            rm -f "$RUNNER_TEMP/previous/$archive" \
+              "$RUNNER_TEMP/previous/$archive.sha256"
+            [[ "$attempt" -lt 5 ]] || exit 1
+            sleep "$((attempt * 2))"
+          done
+          (cd "$RUNNER_TEMP/previous" && sha256sum --check "$archive.sha256")
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Verified release $tag ($archive)"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: previous-release
+          path: ${{ runner.temp }}/previous/
+          if-no-files-found: error
+          retention-days: 1
+
+  upgrade:
+    name: upgrade (${{ matrix.backend }})
+    needs: previous-release
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [sqlite, postgres]
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: axle
+          POSTGRES_PASSWORD: axle
+          POSTGRES_DB: axle_upgrade
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U axle -d axle_upgrade"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      CARGO_TERM_COLOR: always
+      DATABASE_URL: ${{ matrix.backend == 'sqlite' && format('sqlite://{0}/axle-upgrade.sqlite?mode=rwc', runner.temp) || 'postgres://axle:axle@127.0.0.1:5432/axle_upgrade' }}
+      AXL_ADMIN_SECRET: upgrade-test-admin-secret
+      BACKEND: ${{ matrix.backend }}
+      PREVIOUS_RELEASE: ${{ needs.previous-release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: previous-release
+          path: ${{ runner.temp }}/previous/
+
+      - name: Install the verified previous binary
+        run: |
+          set -euo pipefail
+          archive=axle-mcp-x86_64-unknown-linux-gnu.tar.xz
+          (cd "$RUNNER_TEMP/previous" && sha256sum --check "$archive.sha256")
+          mkdir -p "$RUNNER_TEMP/previous/bin"
+          tar -xJf "$RUNNER_TEMP/previous/$archive" \
+            -C "$RUNNER_TEMP/previous/bin" --strip-components=1
+          install -m 755 \
+            "$RUNNER_TEMP/previous/bin/axl" \
+            "$RUNNER_TEMP/previous/axl"
+          echo "OLD_AXL=$RUNNER_TEMP/previous/axl" >> "$GITHUB_ENV"
+          echo "Previous stable release: $PREVIOUS_RELEASE ($($RUNNER_TEMP/previous/axl --version))"
+
+      - name: Build the current binary before seeding
+        run: cargo build --locked --release --bin axl
+
+      - name: Exercise the database upgrade
+        env:
+          NEW_AXL: target/release/axl
+          AXL_BIND: 127.0.0.1:7420
+        run: bash tests/upgrade.sh
