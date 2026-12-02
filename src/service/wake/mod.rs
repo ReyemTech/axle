@@ -1151,7 +1151,7 @@ impl WakeService {
     /// reservation like any other wake. A busy session is not deferred: the handoff asks
     /// again at its next safe point. Quiet hours hold a compose prompt, not a continue one
     /// (it continues work that was already running).
-    pub async fn wake_session(
+    pub async fn wake_handoff(
         &self,
         session: SessionId,
         trigger: WakeTrigger,
