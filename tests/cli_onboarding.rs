@@ -27,6 +27,8 @@ use axle::store::sqlite::SqliteStore;
 use time::OffsetDateTime;
 use time::macros::datetime;
 
+mod common;
+
 struct TempHome(PathBuf);
 
 impl TempHome {
@@ -1067,8 +1069,11 @@ async fn no_harness_found_exits_1() {
 async fn install_warns_but_succeeds_when_opencode_is_below_wake_minimum() {
     let srv = server().await;
     let home = full_home(&srv).await;
-    let bin = home.exe("bin/opencode");
-    std::fs::write(&bin, "#!/bin/sh\necho OpenCode 1.16.0\n").unwrap();
+    let bin = common::fake_bin::fake_bin(
+        &home.path().join("bin"),
+        "opencode",
+        "#!/bin/sh\necho OpenCode 1.16.0\n",
+    );
     let path = std::env::join_paths([bin.parent().unwrap()]).unwrap();
     let service = FakeService::default();
     let mut a = args();

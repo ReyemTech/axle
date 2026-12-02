@@ -1,4 +1,3 @@
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
@@ -6,6 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use axle::bridge::opencode_api::{ApiError, OpencodeRequest};
 use axle::cli::opencode::{new_session_id, prepare_session, refusal, resolve_server, tui_args};
+
+mod common;
 
 struct TempDir(PathBuf);
 
@@ -17,10 +18,11 @@ impl TempDir {
     }
 
     fn fake_opencode(&self, script: &str) -> PathBuf {
-        let bin = self.0.join("opencode");
-        std::fs::write(&bin, format!("#!/bin/sh\n{script}\n")).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        bin
+        common::fake_bin::fake_bin(
+            &self.0,
+            "opencode",
+            &format!("#!/bin/sh\n{script}\n"),
+        )
     }
 }
 

@@ -669,15 +669,14 @@ fn missing_axl_paths(plan: &Plan, manifest: &Manifest, h: Harness) -> Vec<PathBu
 #[cfg(test)]
 mod opencode_status_tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+
+    #[path = "../../../tests/common/fake_bin.rs"]
+    mod shared_fake_bin;
 
     fn fake_opencode(body: &str) -> (PathBuf, PathBuf) {
         let root =
             std::env::temp_dir().join(format!("axl-opencode-version-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&root).unwrap();
-        let bin = root.join("opencode");
-        std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bin = shared_fake_bin::fake_bin(&root, "opencode", &format!("#!/bin/sh\n{body}\n"));
         (root, bin)
     }
 
