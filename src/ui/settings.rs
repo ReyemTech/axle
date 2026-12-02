@@ -292,6 +292,10 @@ fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
             ("work.stall_minutes" | "work.autonomy_idle_minutes", Some(n)) => {
                 format!("{n} minutes")
             }
+            ("needs_you.conflict_after_hours", Some(0)) => "Off (never shown)".into(),
+            ("needs_you.conflict_after_hours", Some(n)) => {
+                format!("{n} hour{}", if n == 1 { "" } else { "s" })
+            }
             ("handoff.context_percent", Some(n)) => format!("{n}% context"),
             ("work.autonomy_max_nudges", Some(n)) => {
                 format!("{n} nudge{}", if n == 1 { "" } else { "s" })

@@ -9,6 +9,8 @@
 //!   reply box that posts into the task's thread;
 //! - a task in `review` (awaiting the coordinator or the human), whoever created it;
 //! - a delivering task whose PR fails CI, closed unmerged or merged elsewhere;
+//! - a claimed or delivering task whose open PR has conflicted with its base for its
+//!   project's `needs_you.conflict_after_hours` ("PR conflict"; its agent was told at once);
 //! - an open task whose open PR reached its project's `review.max_rounds` ("Review cap
 //!   reached", with a link to the PR);
 //! - a stalled delegation or claimed task: no activity for its project's `work.stall_minutes`
@@ -54,6 +56,8 @@ pub enum Need {
     PrClosedUnmerged,
     /// A delivering task's PR was merged into a branch other than the default.
     MergedElsewhere,
+    /// A PR has conflicted with its base for `needs_you.conflict_after_hours`.
+    PrConflict,
     /// An open PR reached its project's `review.max_rounds`.
     ReviewCap,
     /// Autonomy nudged the holder K times without progress and blocked the task on the
@@ -78,6 +82,7 @@ impl Need {
             Need::CiFailing => "ci-failing",
             Need::PrClosedUnmerged => "pr-closed",
             Need::MergedElsewhere => "merged-elsewhere",
+            Need::PrConflict => "pr-conflict",
             Need::ReviewCap => "review-cap",
             Need::NoProgress => "no-progress",
             Need::Stalled => "stalled",
@@ -96,6 +101,7 @@ impl Need {
             Need::CiFailing => "CI failing",
             Need::PrClosedUnmerged => "PR closed unmerged",
             Need::MergedElsewhere => "Merged elsewhere",
+            Need::PrConflict => "PR conflict",
             Need::ReviewCap => "Review cap reached",
             Need::NoProgress => "No progress",
             Need::Stalled => "Stalled",
@@ -382,6 +388,7 @@ pub(super) async fn needs_you(
 
     cards.extend(delivery_needs(state, labels, now).await?);
     let all = settings::all_effective(&*state.store).await?;
+    cards.extend(conflict_needs(state, labels, &all, now).await?);
     cards.extend(review_cap_needs(state, labels, &all, now).await?);
     cards.extend(stalled_needs(state, labels, &all, now).await?);
     cards.extend(handoff_needs(state, labels, now).await?);
@@ -514,6 +521,119 @@ async fn delivery_needs(
             request_head: None,
             request_version: None,
             pr_url: None,
+            autonomy_project: None,
+            stall: None,
+            handoff_id: None,
+            priority: Some(t.priority),
+        });
+    }
+    Ok(cards)
+}
+
+/// "PR conflict" cards: claimed and delivering tasks whose open PR's latest `pr_conflict`
+/// event says it conflicts, recorded at least its project's `needs_you.conflict_after_hours`
+/// ago (0: never). The agent is woken when the conflict starts; the card is for one that
+/// outlasts it. Derived on each read, so it goes away once the conflict clears. Oldest first.
+async fn conflict_needs(
+    state: &AppState,
+    labels: &mut Labels<'_>,
+    all: &settings::AllEffective,
+    now: OffsetDateTime,
+) -> StoreResult<Vec<NeedCard>> {
+    use crate::domain::{PrState, TaskEventKind};
+    use crate::service::delivery::conflict::conflict_word;
+    let mut tasks = Vec::new();
+    for status in [TaskStatus::Claimed, TaskStatus::Delivering] {
+        tasks.extend(
+            state
+                .store
+                .list_tasks(&TaskFilter {
+                    status: Some(status),
+                    ..TaskFilter::default()
+                })
+                .await?
+                .into_iter()
+                .filter(|t| all.get(Some(t.project_id)).conflict_after_hours().is_some()),
+        );
+    }
+    let ids: Vec<TaskId> = tasks.iter().map(|t| t.id).collect();
+    let prs: std::collections::HashMap<TaskId, crate::domain::TaskPr> = state
+        .store
+        .task_prs(&ids)
+        .await?
+        .into_iter()
+        // A known word other than `dirty` was recorded as cleared when it was read: no
+        // history to look at.
+        .filter(|p| {
+            p.state == PrState::Open
+                && p.number.is_some()
+                && conflict_word(p.mergeable.as_deref()) != Some(false)
+        })
+        .map(|p| (p.task_id, p))
+        .collect();
+    let mut long = Vec::new();
+    for t in tasks {
+        let Some(pr) = prs.get(&t.id) else {
+            continue;
+        };
+        let Some(hours) = all.get(Some(t.project_id)).conflict_after_hours() else {
+            continue;
+        };
+        let last = state
+            .store
+            .task_events(t.id)
+            .await?
+            .into_iter()
+            .rev()
+            .find(|e| e.kind == TaskEventKind::PrConflict);
+        let Some((at, base)) = last.and_then(|e| {
+            let p = e.payload?;
+            (p["conflicting"] == true && p["number"].as_i64() == pr.number)
+                .then(|| (e.at, p["base"].as_str().unwrap_or_default().to_string()))
+        }) else {
+            continue;
+        };
+        if now - at >= time::Duration::hours(hours) {
+            long.push((t, pr.clone(), base, at));
+        }
+    }
+    long.sort_by_key(|(t, _, _, at)| (*at, t.id));
+    let mut cards = Vec::with_capacity(long.len());
+    for (t, pr, base, at) in long {
+        let number = pr.number.unwrap_or_default();
+        let base = if base.is_empty() {
+            "its base".to_string()
+        } else {
+            peer_line(&base, 60)
+        };
+        cards.push(NeedCard {
+            need: Need::PrConflict,
+            aspect: "blocked",
+            title: t.title.clone(),
+            href: format!("/ui/tasks/{}", t.id),
+            project: Some(labels.project(t.project_id)),
+            agent: match t.owner_agent_id {
+                Some(a) => Some(labels.agent_label(a).await?),
+                None => None,
+            },
+            task_title: None,
+            preview: Some(format!(
+                "PR #{number} has conflicted with {base} for {}",
+                waited(now, at)
+            )),
+            plan_html: None,
+            waited: waited(now, at),
+            since: at.format(&Rfc3339).unwrap_or_default(),
+            task_id: None,
+            plan_id: None,
+            message_id: None,
+            importance: "high",
+            options: Vec::new(),
+            reply: None,
+            reply_task: None,
+            request_head: None,
+            request_version: None,
+            pr_url: Some(pr.url.clone()),
             autonomy_project: None,
             stall: None,
             handoff_id: None,

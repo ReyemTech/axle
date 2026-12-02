@@ -683,6 +683,19 @@ async fn a_conflict_wakes_the_owner_once_and_never_auto_completes() {
     );
     // CI green and the review clean, but conflicting: not completed.
     assert_eq!(f.task(&t).await.status, TaskStatus::Claimed);
+    // The note is for the agent, who was woken: it does not need the human.
+    let attention = f
+        .store
+        .human_attention(
+            100,
+            &axle::store::AttentionThresholds::all(axle::domain::Importance::Normal),
+        )
+        .await
+        .unwrap();
+    assert!(
+        attention.iter().all(|m| m.task_id != Some(t.id)),
+        "{attention:?}"
+    );
 }
 
 #[tokio::test]

@@ -208,7 +208,7 @@ async fn the_page_lists_every_key_with_its_source() {
         page.texts("nav.tabs a[aria-current=page]"),
         vec!["Settings"]
     );
-    assert_eq!(page.texts("li.setting").len(), 28);
+    assert_eq!(page.texts("li.setting").len(), 29);
     let tabs = page.texts("nav.settings-tabs a");
     assert_eq!(tabs, vec!["Your defaults", "acme/platform-infra"]);
     assert_eq!(
@@ -244,6 +244,7 @@ async fn the_page_lists_every_key_with_its_source() {
         "work.stall_minutes",
         "done.auto_ack_days",
         "needs_you.min_importance",
+        "needs_you.conflict_after_hours",
     ] {
         assert!(
             page.texts(&format!("{} .setting-later", row(wired)))
@@ -254,6 +255,13 @@ async fn the_page_lists_every_key_with_its_source() {
     assert_eq!(
         page.texts(&format!("{} .setting-value", row("work.stall_minutes"))),
         vec!["30 minutes"]
+    );
+    assert_eq!(
+        page.texts(&format!(
+            "{} .setting-value",
+            row("needs_you.conflict_after_hours")
+        )),
+        vec!["6 hours"]
     );
     // `work.max_parallel_builds` is still later; the autonomy and handoff keys act now.
     assert_eq!(page.texts(".setting-later").len(), 1);

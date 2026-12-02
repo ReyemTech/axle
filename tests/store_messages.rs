@@ -1029,3 +1029,100 @@ store_matrix!(attention_thresholds_apply_before_the_limit, |store: Arc<
         .collect::<Vec<_>>();
     assert_eq!(got, vec![urgent, question]);
 });
+
+// Axle's own notes in a task's thread (PR conflict, CI failing, back to claimed, review
+// findings) are written as the human, for the task's agent, who is woken: they never need the
+// human, whatever their importance. Agent posts in the same thread, Axle's notes addressed to
+// the human and questions still do.
+store_matrix!(axle_thread_notes_never_need_the_human, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::domain::{Message, MessageKind};
+    let env = Env::new(store);
+    let agent = env.session(WEB_APP, "mac").await;
+    let task = env
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: project_of(&agent),
+                title: "Ship it".into(),
+                body: "b".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    let note = |to: Address, subject: &str| Message {
+        id: MessageId::new(),
+        project_id: Some(task.project_id),
+        from: Actor::Human,
+        to,
+        subject: Some(subject.into()),
+        body: "rebase onto it".into(),
+        importance: Importance::Urgent,
+        task_id: Some(task.id),
+        reply_to: None,
+        created_at: env.clock.now(),
+        kind: MessageKind::System,
+        options: Vec::new(),
+    };
+    for subject in [
+        "PR #12 conflicts with main",
+        "CI failing on PR #12",
+        "Back to claimed: new review findings on PR #12",
+    ] {
+        env.clock.advance(Duration::seconds(1));
+        env.store
+            .insert_message(&note(Address::Task(task.id), subject), None)
+            .await
+            .unwrap();
+    }
+    env.clock.advance(Duration::seconds(1));
+    let to_human = env
+        .store
+        .insert_message(
+            &Message {
+                importance: Importance::High,
+                ..note(Address::Human, "PR #12 and PR #13 change the same files")
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    env.clock.advance(Duration::seconds(1));
+    let post = env
+        .msgs
+        .send(
+            &actor(&agent),
+            NewMessage {
+                importance: Importance::High,
+                ..msg(Address::Task(task.id), "stuck on the rebase")
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    env.clock.advance(Duration::seconds(1));
+    let question = env
+        .msgs
+        .send_with_options(
+            &actor(&agent),
+            msg(Address::Human, "Rebase or merge first?"),
+            &["Rebase".into(), "Merge".into()],
+        )
+        .await
+        .unwrap()
+        .id;
+    let got: Vec<MessageId> = env
+        .store
+        .human_attention(10, &AttentionThresholds::all(Importance::Normal))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(got, vec![to_human, post, question]);
+    assert!(env.store.urgent_attention_tasks().await.unwrap().is_empty());
+});
