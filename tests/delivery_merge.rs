@@ -846,6 +846,7 @@ async fn a_merge_from_the_ui_records_the_merged_pr_without_the_poller() {
         matches!(again, MergeError::NoPr | MergeError::Finished),
         "the merged PR is not selected again: {again}"
     );
+}
 
 /// A stack of PRs: **Merge PR** merges the bottom open PR (the first in stack order that is
 /// not merged), and a finding on a PR above it does not hold it.
