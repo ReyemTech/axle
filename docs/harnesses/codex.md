@@ -45,7 +45,9 @@ Start Codex in a repository and ask it to call `whoami`. The agent shows up as
   sends with its next heartbeat, so a lost report heals within 30 seconds.
 - At session start, the Axle rules and a status line of what the session holds
   (`You hold no axle task.` or `You hold: <title> (<id>), …`), before any mail. With the
-  server down or no token, the rules alone.
+  server down or no token, the rules alone. After a compaction or resume, a two-line pointer
+  replaces the rules. The whole output stays under the same 8,000-character
+  [output budget](claude-code.md#output-budget) as Claude Code's.
 - Once per session, after a `Bash` or `apply_patch` tool call while the session holds no
   task, a reminder to create or claim one (`task_create` / `task_claim`). It is added
   context, never a `decision: block`. These are the tool names in Codex's PostToolUse
