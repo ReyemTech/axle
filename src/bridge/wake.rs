@@ -485,6 +485,7 @@ impl Pending {
         let cancel_now = !state.active.contains(id) && state.settled_cleanup.ids.contains(id);
         if cancel_now {
             state.cancelled.remove(id);
+            state.settled_cleanup.remove(id);
         }
         cancel_now
     }
@@ -511,6 +512,9 @@ impl Pending {
         }
         let cancelled = state.cancelled.ids.contains(id);
         state.cancelled.remove(id);
+        if cancelled && cleanup_possible {
+            state.settled_cleanup.remove(id);
+        }
         cancelled && cleanup_possible
     }
 
@@ -941,6 +945,7 @@ mod tests {
         pending.begin("wake-2");
         assert!(!pending.finish("wake-2", true));
         assert!(pending.cancel("wake-2"));
+        assert!(!pending.cancel("wake-2"));
     }
 
     #[test]
