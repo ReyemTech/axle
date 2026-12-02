@@ -2623,8 +2623,20 @@ store_matrix!(
 
 /// `store.insert_task` of a new open top-level task with `priority`, cloned from `template`.
 async fn raw_task_with(env: &Env, template: &Task, title: &str, priority: Priority) -> Task {
-    let now = env.clock.now();
     let mut task = template.clone();
+    task.sanctioned = false;
+    raw_insert(env, task, title, priority).await
+}
+
+/// `raw_task_with` of a sanctioned task (the wake queue's).
+async fn raw_sanctioned(env: &Env, template: &Task, title: &str, priority: Priority) -> Task {
+    let mut task = template.clone();
+    task.sanctioned = true;
+    raw_insert(env, task, title, priority).await
+}
+
+async fn raw_insert(env: &Env, mut task: Task, title: &str, priority: Priority) -> Task {
+    let now = env.clock.now();
     task.id = TaskId::new();
     task.parent_id = None;
     task.title = title.into();
@@ -2999,5 +3011,118 @@ store_matrix!(
             .collect();
         assert_eq!(listed, vec![tasks[7].0, tasks[6].0]);
         assert_eq!(env.store.count_tasks(&filter).await.unwrap(), 2);
+    }
+);
+
+/// Old low, then normal, high and urgent, a second apart, all open in `by`'s project; the
+/// template they are cloned from is cancelled so it is not a candidate. Returned oldest first.
+async fn mixed_ages(env: &Env, by: &Resolved, sanctioned: bool) -> Vec<Task> {
+    let template = env.task(by, Eligibility::default()).await;
+    env.svc.cancel(Caller::Human, template.id).await.unwrap();
+    let mut out = Vec::new();
+    for p in [
+        Priority::Low,
+        Priority::Normal,
+        Priority::High,
+        Priority::Urgent,
+    ] {
+        env.clock.advance(Duration::seconds(1));
+        let t = if sanctioned {
+            raw_sanctioned(env, &template, p.as_str(), p).await
+        } else {
+            raw_task_with(env, &template, p.as_str(), p).await
+        };
+        out.push(t);
+    }
+    out
+}
+
+fn ids(tasks: &[Task]) -> Vec<TaskId> {
+    tasks.iter().map(|t| t.id).collect()
+}
+
+/// Highest priority first: urgent, high, normal, low.
+fn by_priority(tasks: &[Task]) -> Vec<TaskId> {
+    let mut v = tasks.to_vec();
+    v.sort_by_key(|t| std::cmp::Reverse(t.priority.rank()));
+    ids(&v)
+}
+
+store_matrix!(autonomy_open_priority_then_oldest, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session("h1", "claude-code").await;
+    let tasks = mixed_ages(&env, &a, false).await;
+    let open = env
+        .store
+        .autonomy_open_tasks(project_of(&a), env.clock.now(), 100)
+        .await
+        .unwrap();
+    assert_eq!(ids(&open), by_priority(&tasks));
+});
+
+store_matrix!(
+    claim_next_priority_then_oldest,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("h1", "claude-code").await;
+        let tasks = mixed_ages(&env, &a, false).await;
+        let listed = env.svc.claimable(&a, project_of(&a), 10).await.unwrap();
+        assert_eq!(ids(&listed.tasks), by_priority(&tasks));
+        let next = env
+            .svc
+            .claim_next(&a, project_of(&a))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.id, tasks[3].id);
+        assert_eq!(next.priority, Priority::Urgent);
+    }
+);
+
+store_matrix!(
+    queue_priority_then_queued,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("h1", "claude-code").await;
+        let tasks = mixed_ages(&env, &a, true).await;
+        let queued = env.store.list_queued(env.clock.now()).await.unwrap();
+        assert_eq!(ids(&queued), by_priority(&tasks));
+    }
+);
+
+store_matrix!(
+    all_normal_order_unchanged,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("h1", "claude-code").await;
+        let template = env.task(&a, Eligibility::default()).await;
+        env.svc.cancel(Caller::Human, template.id).await.unwrap();
+        let mut open = Vec::new();
+        let mut queued = Vec::new();
+        for i in 0..3 {
+            env.clock.advance(Duration::seconds(1));
+            open.push(raw_task_with(&env, &template, &format!("o{i}"), Priority::Normal).await);
+            queued.push(raw_sanctioned(&env, &template, &format!("q{i}"), Priority::Normal).await);
+        }
+        let project = project_of(&a);
+        let got = env
+            .store
+            .autonomy_open_tasks(project, env.clock.now(), 100)
+            .await
+            .unwrap();
+        assert_eq!(ids(&got), ids(&open));
+        assert_eq!(
+            ids(&env.store.list_queued(env.clock.now()).await.unwrap()),
+            ids(&queued)
+        );
+        // `claim_next` and `claimable` see both the open and the sanctioned tasks, oldest first.
+        let mut both: Vec<Task> = open.iter().chain(&queued).cloned().collect();
+        both.sort_by_key(|t| (t.created_at, t.id));
+        let listed = env.svc.claimable(&a, project, 10).await.unwrap();
+        assert_eq!(ids(&listed.tasks), ids(&both));
+        let next = env.svc.claim_next(&a, project).await.unwrap().unwrap();
+        assert_eq!(next.id, both[0].id);
     }
 );

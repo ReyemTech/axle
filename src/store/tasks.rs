@@ -25,11 +25,11 @@ pub fn eligible(task: &Task, extra_projects: &[ProjectId], claimant: &Claimant) 
             .is_some_and(|p| p == task.project_id || extra_projects.contains(&p))
 }
 
-/// What [`Store::claimable_tasks`](super::Store::claimable_tasks) found: the oldest
+/// What [`Store::claimable_tasks`](super::Store::claimable_tasks) found: the first
 /// candidates `claim_next_task` would pick from, and how many there are in all.
 #[derive(Debug, Clone, Default)]
 pub struct Claimable {
-    /// Oldest first, at most the requested limit.
+    /// Highest priority first, then oldest, at most the requested limit.
     pub tasks: Vec<Task>,
     /// Every candidate, past the limit too.
     pub total: u64,

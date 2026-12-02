@@ -802,7 +802,9 @@ impl PostgresStore {
         let picked: Option<Uuid> = sqlx::query_scalar(concat!(
             "SELECT id FROM tasks WHERE ",
             claimable!(),
-            " ORDER BY created_at, id
+            " ORDER BY ",
+            priority_rank!(),
+            " DESC, created_at, id
               LIMIT 1
               FOR UPDATE SKIP LOCKED"
         ))
@@ -840,7 +842,9 @@ impl PostgresStore {
             task_cols!(),
             ", COUNT(*) OVER () AS claimable_total FROM tasks WHERE ",
             claimable!(),
-            " ORDER BY created_at, id LIMIT $6"
+            " ORDER BY ",
+            priority_rank!(),
+            " DESC, created_at, id LIMIT $6"
         ))
         .bind(project.as_uuid())
         .bind(&claimant.harness)

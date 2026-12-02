@@ -763,7 +763,9 @@ impl SqliteStore {
         let picked: Option<String> = sqlx::query_scalar(concat!(
             "SELECT id FROM tasks WHERE ",
             claimable!(),
-            " ORDER BY created_at, id LIMIT 1"
+            " ORDER BY ",
+            priority_rank!(),
+            " DESC, created_at, id LIMIT 1"
         ))
         .bind(project.to_string())
         .bind(ts::enc(req.now))
@@ -800,7 +802,9 @@ impl SqliteStore {
             task_cols!(),
             ", COUNT(*) OVER () AS claimable_total FROM tasks WHERE ",
             claimable!(),
-            " ORDER BY created_at, id LIMIT ?"
+            " ORDER BY ",
+            priority_rank!(),
+            " DESC, created_at, id LIMIT ?"
         ))
         .bind(project.to_string())
         .bind(ts::enc(now))

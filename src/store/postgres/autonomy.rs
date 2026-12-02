@@ -90,7 +90,9 @@ impl PostgresStore {
                                     AND c.status NOT IN ('done', 'cancelled'))
                  AND NOT EXISTS (SELECT 1 FROM sessions s
                                   WHERE s.wake_task_id = tasks.id AND s.wake_until > $2)
-               ORDER BY created_at, id
+               ORDER BY ",
+            priority_rank!(),
+            " DESC, created_at, id
                LIMIT $3"
         ))
         .bind(project.as_uuid())
