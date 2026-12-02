@@ -264,15 +264,17 @@ pub fn upgrade(env: &mut UpgradeEnv<'_>, args: UpgradeArgs) -> io::Result<Upgrad
         env.out,
         "Upgraded. Running harness sessions keep the old axl until they restart."
     )?;
-    let installed = (env.service)()
+    let service = (env.service)()
         .ok()
-        .and_then(|ctl| ctl.status().ok())
-        .is_some_and(|s| s != ServiceState::NotInstalled);
-    if installed {
-        writeln!(
-            env.out,
-            "This machine's background service still runs the old axl: run `axl service restart`."
-        )?;
+        .filter(|ctl| ctl.status().ok() == Some(ServiceState::Running));
+    if let Some(service) = service {
+        match service.restart() {
+            Ok(()) => writeln!(env.out, "This machine's background service restarted.")?,
+            Err(e) => writeln!(
+                env.out,
+                "The package upgrade succeeded, but the background service could not be restarted ({e}); run `axl service restart` manually."
+            )?,
+        }
     }
     Ok(UpgradeOutcome::Upgraded)
 }

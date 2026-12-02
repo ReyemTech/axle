@@ -4,6 +4,8 @@
 mod common;
 
 use std::cell::RefCell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::future::IntoFuture;
 use std::io;
 use std::path::PathBuf;
@@ -273,7 +275,11 @@ impl CommandRunner for Recorder {
     }
 }
 
-struct FakeService(ServiceState);
+struct FakeService {
+    state: ServiceState,
+    restarts: Arc<AtomicUsize>,
+    restart_fails: bool,
+}
 
 impl ServiceControl for FakeService {
     fn install(&self, _: &UnitSpec) -> Result<(), DaemonError> {
@@ -289,10 +295,15 @@ impl ServiceControl for FakeService {
         unreachable!()
     }
     fn restart(&self) -> Result<(), DaemonError> {
-        unreachable!()
+        self.restarts.fetch_add(1, Ordering::SeqCst);
+        if self.restart_fails {
+            Err(DaemonError::Command { command: "restart".into(), detail: "failed".into() })
+        } else {
+            Ok(())
+        }
     }
     fn status(&self) -> Result<ServiceState, DaemonError> {
-        Ok(self.0)
+        Ok(self.state)
     }
 }
 
@@ -301,6 +312,7 @@ struct Run {
     out: String,
     ran: Vec<Vec<String>>,
     asked: u32,
+    restarts: usize,
 }
 
 fn run(
@@ -310,6 +322,7 @@ fn run(
     yes: bool,
     service: ServiceState,
     runner_ok: bool,
+    restart_fails: bool,
 ) -> Run {
     let prompt = FixedPrompt {
         answer,
@@ -319,8 +332,10 @@ fn run(
         ran: RefCell::new(Vec::new()),
         ok: runner_ok,
     };
+    let restarts = Arc::new(AtomicUsize::new(0));
+    let for_service = restarts.clone();
     let factory = move || -> Result<Box<dyn ServiceControl>, NoServiceManager> {
-        Ok(Box::new(FakeService(service)))
+        Ok(Box::new(FakeService { state: service, restarts: for_service.clone(), restart_fails }))
     };
     let mut out = Vec::new();
     let mut env = UpgradeEnv {
@@ -344,11 +359,12 @@ fn run(
         out: String::from_utf8(out).unwrap(),
         ran: runner.ran.into_inner(),
         asked: prompt.asked.into_inner(),
+        restarts: restarts.load(Ordering::SeqCst),
     }
 }
 
 #[test]
-fn yes_runs_without_asking_and_reminds_about_the_service() {
+fn yes_runs_without_asking_and_restarts_a_running_service() {
     let r = run(
         InstallMethod::Homebrew,
         false,
@@ -356,6 +372,7 @@ fn yes_runs_without_asking_and_reminds_about_the_service() {
         true,
         ServiceState::Running,
         true,
+        false,
     );
     assert_eq!(r.outcome, UpgradeOutcome::Upgraded);
     assert_eq!(r.asked, 0);
@@ -373,12 +390,12 @@ fn yes_runs_without_asking_and_reminds_about_the_service() {
         "shows the server's version: {}",
         r.out
     );
-    assert!(r.out.contains("axl service restart"), "{}", r.out);
-    assert!(r.out.contains("restart"), "{}", r.out);
+    assert_eq!(r.restarts, 1);
+    assert!(r.out.contains("service restarted"), "{}", r.out);
 }
 
 #[test]
-fn the_service_reminder_only_when_installed() {
+fn an_uninstalled_service_is_not_restarted() {
     let r = run(
         InstallMethod::Cargo,
         false,
@@ -386,9 +403,64 @@ fn the_service_reminder_only_when_installed() {
         true,
         ServiceState::NotInstalled,
         true,
+        false,
     );
     assert_eq!(r.outcome, UpgradeOutcome::Upgraded);
     assert!(!r.out.contains("axl service restart"), "{}", r.out);
+    assert_eq!(r.restarts, 0);
+}
+
+#[test]
+fn an_unsupported_service_manager_is_left_alone_after_upgrade() {
+    let prompt = FixedPrompt {
+        answer: 0,
+        asked: RefCell::new(0),
+    };
+    let runner = Recorder {
+        ran: RefCell::new(Vec::new()),
+        ok: true,
+    };
+    let service = || {
+        Err(NoServiceManager {
+            home: PathBuf::from("/tmp/axl-test-home"),
+            port: 7420,
+        })
+    };
+    let mut out = Vec::new();
+    let mut env = UpgradeEnv {
+        method: InstallMethod::Cargo,
+        interactive: false,
+        prompt: &prompt,
+        out: &mut out,
+        runner: &runner,
+        service: &service,
+        server: None,
+    };
+    assert_eq!(
+        upgrade(&mut env, UpgradeArgs { yes: true }).unwrap(),
+        UpgradeOutcome::Upgraded
+    );
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("Upgraded."), "{text}");
+    assert!(!text.contains("axl service restart"), "{text}");
+}
+
+#[test]
+fn stopped_service_is_left_alone_after_upgrade() {
+    let r = run(InstallMethod::Cargo, false, 0, true, ServiceState::Stopped, true, false);
+    assert_eq!(r.outcome, UpgradeOutcome::Upgraded);
+    assert_eq!(r.restarts, 0);
+    assert!(!r.out.contains("axl service restart"), "{}", r.out);
+}
+
+#[test]
+fn restart_failure_keeps_package_success_and_gives_recovery_command() {
+    let r = run(InstallMethod::Cargo, false, 0, true, ServiceState::Running, true, true);
+    assert_eq!(r.outcome, UpgradeOutcome::Upgraded);
+    assert_eq!(r.restarts, 1);
+    assert!(r.out.contains("Upgraded."), "{}", r.out);
+    assert!(r.out.contains("could not be restarted"), "{}", r.out);
+    assert!(r.out.contains("axl service restart"), "{}", r.out);
 }
 
 #[test]
@@ -400,6 +472,7 @@ fn interactive_asks_and_no_runs_nothing() {
         false,
         ServiceState::Running,
         true,
+        false,
     );
     assert_eq!(r.outcome, UpgradeOutcome::Printed);
     assert_eq!(r.asked, 1);
@@ -413,6 +486,7 @@ fn interactive_asks_and_no_runs_nothing() {
         false,
         ServiceState::NotInstalled,
         true,
+        false,
     );
     assert_eq!(r.outcome, UpgradeOutcome::Upgraded);
     assert_eq!(r.ran.len(), 1);
@@ -428,6 +502,7 @@ fn without_a_terminal_or_yes_it_only_prints() {
         false,
         ServiceState::Running,
         true,
+        false,
     );
     assert_eq!(r.outcome, UpgradeOutcome::Printed);
     assert_eq!(r.asked, 0);
@@ -449,6 +524,7 @@ fn unknown_installs_only_print_instructions() {
         true,
         ServiceState::Running,
         true,
+        false,
     );
     assert_eq!(r.outcome, UpgradeOutcome::Printed);
     assert_eq!(r.asked, 0);
@@ -466,6 +542,7 @@ fn a_failed_command_is_a_failure() {
         0,
         true,
         ServiceState::Running,
+        false,
         false,
     );
     assert_eq!(r.outcome, UpgradeOutcome::Failed);

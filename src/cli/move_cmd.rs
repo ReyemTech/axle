@@ -30,6 +30,7 @@ use crate::daemon::DEFAULT_PORT;
 
 const QUICK: Duration = Duration::from_secs(15);
 const CONNECT: Duration = Duration::from_secs(15);
+const STALE_RESTART_WAIT: Duration = Duration::from_secs(15);
 const GRANT_WAIT: Duration = Duration::from_secs(10 * 60);
 
 const FROM_QUESTION: &str = "From:";
@@ -87,6 +88,7 @@ pub struct MoveArgs {
 }
 
 /// What `axl move` needs from the process; tests substitute each part.
+#[async_trait::async_trait]
 pub trait MoveHooks: Send + Sync {
     /// The admin secret for this end, if the user supplied one (`AXL_MOVE_FROM_SECRET`,
     /// `AXL_MOVE_TO_SECRET`); otherwise the browser grant is used.
@@ -97,6 +99,31 @@ pub trait MoveHooks: Send + Sync {
     fn poll_interval(&self) -> Option<Duration> {
         None
     }
+    /// The version advertised by `/readyz`, regardless of its HTTP status.
+    async fn readyz_server_version(
+        &self,
+        url: &str,
+    ) -> Result<Option<String>, ClientError> {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| ClientError::Http(format!("cannot inspect {url}/readyz: {e}")))?;
+        let response = client
+            .get(format!("{}/readyz", url.trim_end_matches('/')))
+            .send()
+            .await
+            .map_err(|e| ClientError::Http(format!("cannot inspect {url}/readyz: {e}")))?;
+        Ok(response
+            .headers()
+            .get(crate::version::SERVER_VERSION_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned))
+    }
+    /// The local managed service state. A foreground server is never restarted.
+    fn local_service_state(&self) -> Result<crate::daemon::ServiceState, ClientError>;
+    /// Restart the managed local service.
+    fn restart_local_service(&self) -> Result<(), ClientError>;
     /// Makes sure this machine's local service runs on `url` (installing it if needed).
     fn ensure_local_service(&self, url: &str) -> Result<(), ClientError>;
     /// Stops this machine's local service.
@@ -278,6 +305,95 @@ fn local_url(dir: &AxlDir) -> Result<String, ClientError> {
         "http://127.0.0.1:{}",
         cfg.port.unwrap_or(DEFAULT_PORT)
     ))
+}
+
+fn current_or_newer(version: Option<&str>) -> bool {
+    let Some(server) = version.and_then(crate::version::Version::parse) else {
+        return false;
+    };
+    let Some(current) = crate::version::Version::parse(crate::version::VERSION) else {
+        return false;
+    };
+    server >= current
+}
+
+fn stale_source_recovery(version: Option<&str>) -> ClientError {
+    let observed = version.unwrap_or("no version header");
+    usage(format!(
+        "the local source server is stale ({observed}); run `axl service restart`, then run `axl move` again"
+    ))
+}
+
+fn stale_source_recovery_text(version: Option<&str>) -> String {
+    stale_source_recovery(version).to_string()
+}
+
+async fn restart_stale_local_source(
+    env: &mut MoveEnv<'_>,
+    args: &MoveArgs,
+    url: &str,
+) -> Result<(), ClientError> {
+    let version = match env.hooks.readyz_server_version(url).await {
+        Ok(version) => version,
+        // The ordinary readiness check below reports transport failures as reachability
+        // errors. Only an HTTP response without a version header identifies a stale server.
+        Err(_) => return Ok(()),
+    };
+    if current_or_newer(version.as_deref()) {
+        return Ok(());
+    }
+
+    let recovery = || stale_source_recovery(version.as_deref());
+    if !env.interactive || args.yes || args.dry_run {
+        return Err(recovery());
+    }
+
+    let _ = writeln!(
+        env.out,
+        "The local source server is stale ({}). Restarting its managed service can load the current axl.",
+        version.as_deref().unwrap_or("no version header")
+    );
+    let answer = env
+        .prompt
+        .ask("Restart this machine's managed local service now? [y/N]")
+        .map_err(ClientError::Io)?;
+    if !yes(&answer) {
+        return Err(recovery());
+    }
+    let state = env.hooks.local_service_state().map_err(|e| {
+        usage(format!(
+            "cannot inspect the managed local service ({e}); {}",
+            stale_source_recovery_text(version.as_deref())
+        ))
+    })?;
+    if state != crate::daemon::ServiceState::Running {
+        return Err(recovery());
+    }
+    env.hooks.restart_local_service().map_err(|e| {
+        usage(format!(
+            "cannot restart the managed local service ({e}); {}",
+            stale_source_recovery_text(version.as_deref())
+        ))
+    })?;
+
+    let deadline = Instant::now() + STALE_RESTART_WAIT;
+    let mut latest = version;
+    while Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        latest = env
+            .hooks
+            .readyz_server_version(url)
+            .await
+            .ok()
+            .flatten();
+        if current_or_newer(latest.as_deref()) {
+            let admin = Admin::new(url);
+            if admin.readyz().await.is_ok() {
+                return Ok(());
+            }
+        }
+    }
+    Err(stale_source_recovery(latest.as_deref()))
 }
 
 fn pick_side(
@@ -689,6 +805,9 @@ pub async fn run_move(env: &mut MoveEnv<'_>, args: MoveArgs) -> Result<MoveRepor
     );
     let mut source = Admin::new(&source_url);
     let mut target = Admin::new(&target_url);
+    if from == Side::Local {
+        restart_stale_local_source(env, &args, &source_url).await?;
+    }
     source.readyz().await.map_err(|e| {
         usage(format!(
             "cannot reach the source: {e}{}",
@@ -955,6 +1074,7 @@ impl SystemMoveHooks {
     }
 }
 
+#[async_trait::async_trait]
 impl MoveHooks for SystemMoveHooks {
     fn secret(&self, role: Role) -> Option<String> {
         let var = match role {
@@ -993,6 +1113,18 @@ impl MoveHooks for SystemMoveHooks {
         Err(usage(format!(
             "the local service did not answer on {url} within 15 s; see axl service logs"
         )))
+    }
+
+    fn local_service_state(&self) -> Result<crate::daemon::ServiceState, ClientError> {
+        self.service()?
+            .status()
+            .map_err(|e| usage(format!("cannot inspect the local service: {e}")))
+    }
+
+    fn restart_local_service(&self) -> Result<(), ClientError> {
+        self.service()?
+            .restart()
+            .map_err(|e| usage(format!("cannot restart the local service: {e}")))
     }
 
     fn stop_local_service(&self) -> Result<(), ClientError> {

@@ -86,6 +86,7 @@ struct Hooks {
     stopped: AtomicBool,
 }
 
+#[async_trait::async_trait]
 impl MoveHooks for Hooks {
     fn secret(&self, role: Role) -> Option<String> {
         self.secret_for.contains(&role).then(|| SECRET.to_string())
@@ -103,9 +104,53 @@ impl MoveHooks for Hooks {
     fn ensure_local_service(&self, _url: &str) -> Result<(), ClientError> {
         Err(ClientError::Usage("no service in tests".into()))
     }
+    fn local_service_state(&self) -> Result<axle::daemon::ServiceState, ClientError> {
+        Err(ClientError::Usage("no managed service in tests".into()))
+    }
+    fn restart_local_service(&self) -> Result<(), ClientError> {
+        Err(ClientError::Usage("no managed service in tests".into()))
+    }
     fn stop_local_service(&self) -> Result<(), ClientError> {
         self.stopped.store(true, Ordering::SeqCst);
         Ok(())
+    }
+}
+
+struct StaleHooks {
+    base: Hooks,
+    versions: std::sync::atomic::AtomicUsize,
+    events: std::sync::Mutex<Vec<&'static str>>,
+}
+
+#[async_trait::async_trait]
+impl MoveHooks for StaleHooks {
+    fn secret(&self, role: Role) -> Option<String> {
+        self.base.secret(role)
+    }
+    fn approve(&self, url: &str, code: &str, no_browser: bool) {
+        self.events.lock().unwrap().push("approve");
+        self.base.approve(url, code, no_browser)
+    }
+    fn poll_interval(&self) -> Option<Duration> {
+        self.base.poll_interval()
+    }
+    async fn readyz_server_version(&self, _url: &str) -> Result<Option<String>, ClientError> {
+        let check = self.versions.fetch_add(1, Ordering::SeqCst);
+        self.events.lock().unwrap().push("version");
+        Ok(Some(if check == 0 { "0.0.1" } else { axle::version::VERSION }.into()))
+    }
+    fn local_service_state(&self) -> Result<axle::daemon::ServiceState, ClientError> {
+        Ok(axle::daemon::ServiceState::Running)
+    }
+    fn restart_local_service(&self) -> Result<(), ClientError> {
+        self.events.lock().unwrap().push("restart");
+        Ok(())
+    }
+    fn ensure_local_service(&self, url: &str) -> Result<(), ClientError> {
+        self.base.ensure_local_service(url)
+    }
+    fn stop_local_service(&self) -> Result<(), ClientError> {
+        self.base.stop_local_service()
     }
 }
 
@@ -488,6 +533,162 @@ async fn moves_from_local_with_an_owner_grant_and_stops_it() {
     assert_eq!(dst.state.store.list_projects().await.unwrap().len(), 1);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_local_source_restarts_before_owner_approval_and_waits_for_current_version() {
+    let (src, dst) = (server().await, server().await);
+    seed(&src.state).await;
+    let home = home();
+    save_config(
+        &AxlDir::new(&home.0),
+        &ClientConfig {
+            host: None,
+            server_url: None,
+            port: Some(src.port),
+            usage: None,
+            ..ClientConfig::default()
+        },
+    )
+    .unwrap();
+    let hooks = StaleHooks {
+        base: Hooks {
+            secret_for: vec![Role::Target],
+            approver: Some(src.state.clone()),
+            stopped: AtomicBool::new(false),
+        },
+        versions: std::sync::atomic::AtomicUsize::new(0),
+        events: std::sync::Mutex::new(Vec::new()),
+    };
+    let script = Script::new(&["y", "y", "n", "n"]);
+    let mut out = Vec::new();
+    let report = {
+        let mut env = MoveEnv {
+            home: home.0.clone(),
+            interactive: true,
+            prompt: &script,
+            out: &mut out,
+            hooks: &hooks,
+        };
+        let mut a = args("local", &dst.url);
+        a.yes = false;
+        run_move(&mut env, a).await.unwrap()
+    };
+    let events = hooks.events.lock().unwrap().clone();
+    assert_eq!(events, ["version", "restart", "version", "approve"]);
+    assert_eq!(report.imported["projects"], 1);
+    assert!(String::from_utf8(out).unwrap().contains("local source server is stale"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_local_source_decline_and_noninteractive_modes_stop_before_grant() {
+    let (src, dst) = (server().await, server().await);
+    seed(&src.state).await;
+    let home = home();
+    save_config(
+        &AxlDir::new(&home.0),
+        &ClientConfig {
+            host: None,
+            server_url: None,
+            port: Some(src.port),
+            usage: None,
+            ..ClientConfig::default()
+        },
+    )
+    .unwrap();
+
+    for (interactive, answers, yes, dry_run) in [
+        (true, vec!["n"], false, false),
+        (false, vec![], true, false),
+        (false, vec![], false, true),
+    ] {
+        let hooks = StaleHooks {
+            base: Hooks {
+                secret_for: vec![Role::Target],
+                approver: Some(src.state.clone()),
+                stopped: AtomicBool::new(false),
+            },
+            versions: std::sync::atomic::AtomicUsize::new(0),
+            events: std::sync::Mutex::new(Vec::new()),
+        };
+        let prompt = Script::new(&answers);
+        let mut out = Vec::new();
+        let err = {
+            let mut env = MoveEnv {
+                home: home.0.clone(),
+                interactive,
+                prompt: &prompt,
+                out: &mut out,
+                hooks: &hooks,
+            };
+            let mut a = args("local", &dst.url);
+            a.yes = yes;
+            a.merge = dry_run;
+            a.dry_run = dry_run;
+            run_move(&mut env, a).await.unwrap_err()
+        };
+        assert!(err.to_string().contains("axl service restart"), "{err}");
+        assert!(!hooks.events.lock().unwrap().contains(&"restart"));
+        assert!(!hooks.events.lock().unwrap().contains(&"approve"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_url_source_is_never_treated_as_a_local_stale_service() {
+    let (src, dst) = (server().await, server().await);
+    seed(&src.state).await;
+    let home = home();
+    let hooks = StaleHooks {
+        base: Hooks {
+            secret_for: vec![Role::Source, Role::Target],
+            approver: None,
+            stopped: AtomicBool::new(false),
+        },
+        versions: std::sync::atomic::AtomicUsize::new(0),
+        events: std::sync::Mutex::new(Vec::new()),
+    };
+    let mut out = Vec::new();
+    {
+        let mut env = MoveEnv {
+            home: home.0.clone(),
+            interactive: false,
+            prompt: &NoPrompt,
+            out: &mut out,
+            hooks: &hooks,
+        };
+        run_move(&mut env, args(&src.url, &dst.url)).await.unwrap();
+    }
+    assert!(hooks.events.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn readyz_version_is_read_even_from_an_unauthorized_response() {
+    async fn fake(version: Option<&'static str>) -> String {
+        let app = axum::Router::new().fallback(move || async move {
+            let mut response = axum::response::IntoResponse::into_response(
+                axum::http::StatusCode::UNAUTHORIZED,
+            );
+            if let Some(version) = version {
+                response
+                    .headers_mut()
+                    .insert("x-axl-server-version", version.parse().unwrap());
+            }
+            response
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(axum::serve(listener, app).into_future());
+        url
+    }
+
+    let hooks = secrets();
+    let unauthorized = fake(Some(axle::version::VERSION)).await;
+    assert_eq!(
+        hooks.readyz_server_version(&unauthorized).await.unwrap().as_deref(),
+        Some(axle::version::VERSION)
+    );
+    let missing = fake(None).await;
+    assert_eq!(hooks.readyz_server_version(&missing).await.unwrap(), None);
+}
+
 /// The target writes rows of its own as soon as the import commits (as its wake ticker
 /// does): the move still succeeds and reports what it moved, because the counts were
 /// verified before COMMIT, not re-counted on the live target.
@@ -642,8 +843,7 @@ async fn version_check_is_against_the_moves_servers() {
     assert!(matches!(err, ClientError::TooOld(_)), "{err:?}");
     assert!(err.to_string().contains("axl upgrade"), "{err}");
 
-    // As the configured server only, it does not stop `axl move --from local`: the binary
-    // gets as far as the (unreachable) local source.
+    // An explicit local source with no readyz version header is stale and stops before grant.
     let home_dir = home();
     let dir = AxlDir::new(&home_dir.0);
     save_config(
