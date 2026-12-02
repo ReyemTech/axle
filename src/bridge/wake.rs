@@ -538,7 +538,6 @@ impl Pending {
             }
         }
     }
-
 }
 
 /// A session's wakes are handled off the stream's task, in two lanes, each one at a time
