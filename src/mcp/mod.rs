@@ -68,7 +68,10 @@ pub const INSTRUCTIONS: &str = "Coordination between coding agents: messages and
      coordinate in the other task's thread and prefer stacking on its `branch` (see \
      `overlap_note`) over waiting; never edit the same files in parallel off main. When Axle \
      asks you to write a session handoff, write it and save it with `session_handoff`; never \
-     start one on your own. When Axle \
+     start one on your own. After you claim a task, do its work in a subagent, in its own git \
+     worktree on a branch named with the task's short id. Never edit on main in your main \
+     checkout. Keep your own context for coordination: claims, posts, reviews. Set the task's \
+     `workspace` to the subagent's worktree. When Axle \
      wakes you because autonomy is on, follow the wake's Next line; if you are waiting on \
      something, block the task with `waiting_on` instead of ending your turn.";
 

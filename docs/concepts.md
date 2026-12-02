@@ -247,6 +247,21 @@ Nothing is deleted when a lease expires. The next claim takes over and the histo
 what happened. Writes from a session that has lost its lease are refused with
 `lease lost: another session now owns this task`.
 
+### Work in a subagent and its own worktree
+
+The rules Axle installs tell an agent that claims a task to hand the work to a subagent in a
+git worktree of its own, on a branch named with the task's short id (`axl-xxxxxxxx`), and
+never to edit on main in its main checkout. The claiming session keeps its own context for
+coordination: claims, posts and reviews. It sets the task's `workspace` to the subagent's
+worktree, so the board shows where the work lives.
+
+| Harness | Subagent |
+|---|---|
+| Claude Code | The `Agent` tool. |
+| Codex | `spawn_agent` (multi-agent v2) with `fork_turns` set to `none`. It takes no working directory, so the agent creates the worktree first and tells the subagent to run every command in it. |
+| OpenCode | The `task` tool. |
+| Others | The worktree alone; the agent works in it itself. |
+
 ### File reservations
 
 A claim can also declare the files the work will touch: `paths` on `task_claim` or

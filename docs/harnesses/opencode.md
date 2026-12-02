@@ -33,6 +33,8 @@ Start OpenCode in a repository and ask it to call `whoami`. The agent shows up a
 - All MCP tools: messages, tasks, claims, leases, the plan gate.
 - Presence and lease renewal through the bridge's heartbeat, for every chat.
 - Project detection from `AXL_PROJECT`, a `.axl` file or the git origin.
+- Subagents for claimed work: the Axle rules in `AGENTS.md` ask the agent to hand a claimed
+  task to the `task` tool, in a git worktree on a branch named with the task's short id.
 
 ## One session per chat
 
