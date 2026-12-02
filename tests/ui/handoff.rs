@@ -654,3 +654,40 @@ async fn handoff_page_refreshes_on_change() {
         .is_some()
     );
 }
+
+/// A reset cancelled before the clear was confirmed does not read as cleared.
+#[tokio::test]
+async fn cancelled_reset_is_not_a_clear() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(INFRA, "mac", "claude-code").await;
+    let h = saved(&app, &a, "## Goal").await;
+    move_to(
+        &app,
+        &h,
+        axle::store::HandoffChange {
+            reset_mode: Some(axle::domain::ResetMode::Driver),
+            driver: Some(axle::domain::PaneDriver::Herdr),
+            ..axle::store::HandoffChange::to(HandoffState::Resetting, app.clock.now())
+        },
+    )
+    .await;
+    app.state
+        .handoff
+        .cancel(h.id, "Cancelled by the owner")
+        .await
+        .unwrap()
+        .unwrap();
+    let page = app
+        .get(&format!("/ui/handoffs/{}", h.id), Some(&cookie))
+        .await;
+    assert_eq!(
+        select_texts(&page, ".handoff-line .handoff-line-text"),
+        [
+            "Handoff asked by you",
+            "Handoff saved by claude-code@mac",
+            "Asked herdr to clear it in place",
+            "Handoff cancelled: cancelled by the owner",
+        ]
+    );
+}

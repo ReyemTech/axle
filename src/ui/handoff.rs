@@ -84,10 +84,16 @@ pub fn lines(h: &Handoff, agent: &str) -> Vec<(OffsetDateTime, String)> {
     if let Some(at) = h.reset_at {
         let by = h.driver.map_or("the pane driver", |d| d.as_str());
         match h.reset_mode {
-            Some(ResetMode::Driver) if h.state == HandoffState::Resetting => {
-                out.push((at, format!("Clearing in place by {by}")));
-            }
-            Some(ResetMode::Driver) => out.push((at, format!("Cleared in place by {by}"))),
+            // Cleared only once a session loaded it; a reset that ended otherwise was asked
+            // for, not confirmed (the bridge refuses one no longer wanted).
+            Some(ResetMode::Driver) => out.push((
+                at,
+                match h.state {
+                    HandoffState::Resetting => format!("Clearing in place by {by}"),
+                    HandoffState::Consumed => format!("Cleared in place by {by}"),
+                    _ => format!("Asked {by} to clear it in place"),
+                },
+            )),
             Some(ResetMode::Human) => out.push((
                 at,
                 match h.detail.as_deref().filter(|_| !ended) {
