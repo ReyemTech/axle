@@ -518,9 +518,10 @@ async fn delivering_task(
     );
     if let Some(n) = pr {
         raw.execute(&format!(
-            "INSERT INTO task_prs (task_id, project_id, repo, number, url, linked_by)
+            "INSERT INTO task_prs (task_id, project_id, repo, number, url, linked_by, linked_at)
              VALUES ('{}', '{project}', 'reyemtech/axle', {n},
-                     'https://github.com/reyemtech/axle/pull/{n}', 'agent')",
+                     'https://github.com/reyemtech/axle/pull/{n}', 'agent',
+                     '2026-11-20T00:00:00.000000Z')",
             task.id
         ))
         .await;
@@ -773,22 +774,18 @@ impl Fx {
         settings(&*self.store, &self.project, stages, T0).await
     }
 
-    fn link_req(&self, task: TaskId, n: i64, replace: bool) -> LinkPrRequest {
+    fn link_req(&self, task: TaskId, n: i64) -> LinkPrRequest {
         LinkPrRequest {
             task,
             pr: pr(n, PrLinkedBy::Agent),
             actor: Actor::Agent(self.owner.agent.id, self.owner.session.id),
             token: Some(self.owner.session.token_id),
             now: T1,
-            replace,
         }
     }
 
     async fn link(&self, task: TaskId, n: i64) -> LinkOutcome {
-        self.store
-            .link_pr(&self.link_req(task, n, true))
-            .await
-            .unwrap()
+        self.store.link_pr(&self.link_req(task, n)).await.unwrap()
     }
 
     /// The owner's `task_complete` write at `at`, with `link` from its links.
@@ -931,11 +928,11 @@ fn last_of(events: &[TaskEvent], kind: TaskEventKind) -> TaskEvent {
         .unwrap_or_else(|| panic!("no {kind} event"))
 }
 
-store_matrix!(link_and_relink, |store: Arc<dyn Store>| async move {
+store_matrix!(link_and_append, |store: Arc<dyn Store>| async move {
     let fx = Fx::new(store).await;
     let task = fx.claimed("ship", None).await;
 
-    let LinkOutcome::Linked(linked) = fx.link(task.id, 12).await else {
+    let LinkOutcome::Linked { task: linked, .. } = fx.link(task.id, 12).await else {
         panic!("expected Linked");
     };
     assert_eq!(linked.delivery_stage, Some(DeliveryStage::InPr));
@@ -959,26 +956,25 @@ store_matrix!(link_and_relink, |store: Arc<dyn Store>| async move {
         LinkOutcome::Unchanged(linked.clone())
     );
 
-    let LinkOutcome::Relinked {
+    // A second PR adds to the stack: both rows stay, the task's current PR is the new one.
+    let LinkOutcome::Linked {
         task: relinked,
-        previous,
+        position,
+        of,
     } = fx.link(task.id, 13).await
     else {
-        panic!("expected Relinked");
+        panic!("expected Linked");
     };
-    assert_eq!(previous, stored);
+    assert_eq!((position, of), (2, 2));
     assert_eq!(relinked.delivery_stage, Some(DeliveryStage::InPr));
     assert_eq!(relinked.version, linked.version + 1);
     let ev = last_of(
         &fx.store.task_events(task.id).await.unwrap(),
-        TaskEventKind::PrRelinked,
+        TaskEventKind::PrLinked,
     );
     assert_eq!(
         ev.payload,
-        Some(serde_json::json!({
-            "url": "https://github.com/reyemtech/axle/pull/13",
-            "previous_url": "https://github.com/reyemtech/axle/pull/12",
-        }))
+        Some(serde_json::json!({ "url": "https://github.com/reyemtech/axle/pull/13" }))
     );
     assert_eq!(
         fx.store.task_pr(task.id).await.unwrap().unwrap().number,
@@ -989,24 +985,25 @@ store_matrix!(link_and_relink, |store: Arc<dyn Store>| async move {
     assert_eq!(stages[0].stage, DeliveryStage::InPr);
     assert_eq!(stages[0].reached_at, T1);
     assert!(!stages[0].implied);
-    // The old PR is free again.
+    // Both PRs stay the task's: another task cannot take either.
     let other = fx.claimed("other", None).await;
-    assert!(matches!(
-        fx.link(other.id, 12).await,
-        LinkOutcome::Linked(_)
-    ));
+    assert_eq!(fx.link(other.id, 12).await, LinkOutcome::TakenBy(task.id));
     let both = fx.store.task_prs(&[task.id, other.id]).await.unwrap();
-    assert_eq!(both.len(), 2);
+    let numbers: Vec<_> = both.iter().map(|p| p.number).collect();
+    assert_eq!(numbers, vec![Some(12), Some(13)]);
 });
 
 store_matrix!(link_uniqueness, |store: Arc<dyn Store>| async move {
     let fx = Fx::new(store).await;
     let a = fx.claimed("a", None).await;
     let b = fx.claimed("b", None).await;
-    assert!(matches!(fx.link(a.id, 12).await, LinkOutcome::Linked(_)));
+    assert!(matches!(
+        fx.link(a.id, 12).await,
+        LinkOutcome::Linked { .. }
+    ));
     assert_eq!(fx.link(b.id, 12).await, LinkOutcome::TakenBy(a.id));
     // The same URL without a number is the same PR.
-    let mut req = fx.link_req(b.id, 12, true);
+    let mut req = fx.link_req(b.id, 12);
     req.pr.number = None;
     assert_eq!(
         fx.store.link_pr(&req).await.unwrap(),
@@ -1044,7 +1041,7 @@ store_matrix!(link_and_transition_apply_together, |store: Arc<
     let missed = fx
         .store
         .link_pr_and_transition(
-            &fx.link_req(a.id, 12, true),
+            &fx.link_req(a.id, 12),
             &review(a.id, vec![TaskStatus::Blocked]),
         )
         .await
@@ -1057,7 +1054,7 @@ store_matrix!(link_and_transition_apply_together, |store: Arc<
     let applied = fx
         .store
         .link_pr_and_transition(
-            &fx.link_req(a.id, 12, true),
+            &fx.link_req(a.id, 12),
             &review(a.id, vec![TaskStatus::Claimed]),
         )
         .await
@@ -1065,7 +1062,7 @@ store_matrix!(link_and_transition_apply_together, |store: Arc<
     let LinkedTransition::Applied { link, transitioned } = applied else {
         panic!("{applied:?}");
     };
-    assert!(matches!(link, LinkOutcome::Linked(_)), "{link:?}");
+    assert!(matches!(link, LinkOutcome::Linked { .. }), "{link:?}");
     assert_eq!(transitioned.task.status, TaskStatus::Review);
     assert_eq!(transitioned.task.delivery_stage, Some(DeliveryStage::InPr));
     assert_eq!(fx.get(a.id).await, transitioned.task);
@@ -1074,7 +1071,7 @@ store_matrix!(link_and_transition_apply_together, |store: Arc<
     let refused = fx
         .store
         .link_pr_and_transition(
-            &fx.link_req(b.id, 12, true),
+            &fx.link_req(b.id, 12),
             &review(b.id, vec![TaskStatus::Claimed]),
         )
         .await
@@ -1092,12 +1089,12 @@ store_matrix!(
         let fx = Fx::new(store).await;
         let a = fx.claimed("a", None).await;
         let b = fx.claimed("b", None).await;
-        let (ra, rb) = (fx.link_req(a.id, 40, true), fx.link_req(b.id, 40, true));
+        let (ra, rb) = (fx.link_req(a.id, 40), fx.link_req(b.id, 40));
         let (x, y) = tokio::join!(fx.store.link_pr(&ra), fx.store.link_pr(&rb));
         let outcomes = [x.unwrap(), y.unwrap()];
         let linked = outcomes
             .iter()
-            .filter(|o| matches!(o, LinkOutcome::Linked(_)))
+            .filter(|o| matches!(o, LinkOutcome::Linked { .. }))
             .count();
         let taken = outcomes
             .iter()
@@ -1119,17 +1116,18 @@ store_matrix!(
             // statement, while linking the child locks the child, then its parent.
             let parent = fx.claimed("parent", None).await;
             let child = fx.claimed("child", Some(parent.id)).await;
-            let req = fx.link_req(child.id, 300 + round, true);
+            let req = fx.link_req(child.id, 300 + round);
             let session = fx.owner.session.id;
             let (linked, renewed) = tokio::join!(
                 fx.store.link_pr(&req),
                 fx.store.extend_session_leases(session, T0, ttl)
             );
             let linked = linked.unwrap_or_else(|e| panic!("round {round}: link: {e}"));
-            assert!(matches!(linked, LinkOutcome::Linked(_)), "{linked:?}");
+            assert!(matches!(linked, LinkOutcome::Linked { .. }), "{linked:?}");
             renewed.unwrap_or_else(|e| panic!("round {round}: heartbeat: {e}"));
             let (unlinked, renewed) = tokio::join!(
-                fx.store.unlink_pr(child.id, Actor::Human, None, T1),
+                fx.store
+                    .unlink_pr(child.id, &req.pr.url, Actor::Human, None, T1),
                 fx.store.extend_session_leases(session, T0, ttl)
             );
             let unlinked = unlinked.unwrap_or_else(|e| panic!("round {round}: unlink: {e}"));
@@ -1157,33 +1155,40 @@ store_matrix_raw!(
     }
 );
 
-store_matrix!(
-    fallback_never_replaces,
-    |store: Arc<dyn Store>| async move {
-        let fx = Fx::new(store).await;
-        let task = fx.claimed("ship", None).await;
-        fx.link(task.id, 12).await;
-        let mut req = fx.link_req(task.id, 13, false);
-        req.pr.linked_by = PrLinkedBy::BranchMatch;
-        assert_eq!(fx.store.link_pr(&req).await.unwrap(), LinkOutcome::HasLink);
-        assert_eq!(
-            fx.store.task_pr(task.id).await.unwrap().unwrap().number,
-            Some(12)
-        );
-        // Without a PR the fallback links.
-        let other = fx.claimed("other", None).await;
-        let mut req = fx.link_req(other.id, 13, false);
-        req.pr.linked_by = PrLinkedBy::BranchMatch;
-        assert!(matches!(
-            fx.store.link_pr(&req).await.unwrap(),
-            LinkOutcome::Linked(_)
-        ));
-        assert_eq!(
-            fx.store.task_pr(other.id).await.unwrap().unwrap().linked_by,
-            PrLinkedBy::BranchMatch
-        );
-    }
-);
+store_matrix!(fallback_appends_to_a_task_with_a_pr, |store: Arc<
+    dyn Store,
+>| async move {
+    let fx = Fx::new(store).await;
+    let task = fx.claimed("ship", None).await;
+    fx.link(task.id, 12).await;
+    let mut req = fx.link_req(task.id, 13);
+    req.pr.linked_by = PrLinkedBy::BranchMatch;
+    assert!(matches!(
+        fx.store.link_pr(&req).await.unwrap(),
+        LinkOutcome::Linked {
+            position: 2,
+            of: 2,
+            ..
+        }
+    ));
+    let prs = fx.store.task_prs(&[task.id]).await.unwrap();
+    let links: Vec<_> = prs.iter().map(|p| (p.number, p.linked_by)).collect();
+    assert_eq!(
+        links,
+        vec![
+            (Some(12), PrLinkedBy::Agent),
+            (Some(13), PrLinkedBy::BranchMatch)
+        ]
+    );
+    // A PR linked anywhere is never moved by the fallback.
+    let other = fx.claimed("other", None).await;
+    let mut req = fx.link_req(other.id, 13);
+    req.pr.linked_by = PrLinkedBy::BranchMatch;
+    assert_eq!(
+        fx.store.link_pr(&req).await.unwrap(),
+        LinkOutcome::TakenBy(task.id)
+    );
+});
 
 store_matrix_raw!(
     unlink_rules,
@@ -1193,7 +1198,14 @@ store_matrix_raw!(
         fx.stages(&[InPr, Merged]).await;
         let unlink = |id: TaskId| {
             let store = fx.store.clone();
-            async move { store.unlink_pr(id, Actor::Human, None, T3).await.unwrap() }
+            async move {
+                let url = store.task_pr(id).await.unwrap().map(|p| p.url);
+                let url = url.unwrap_or_default();
+                store
+                    .unlink_pr(id, &url, Actor::Human, None, T3)
+                    .await
+                    .unwrap()
+            }
         };
 
         let delivering = fx.claimed("delivering", None).await;
@@ -1530,7 +1542,7 @@ store_matrix_raw!(
         assert_eq!(p.delivery_stage, Some(Merged));
 
         // Its own PR is not refused as "already merged" by the derived stage.
-        let LinkOutcome::Linked(linked) = fx.link(parent.id, 81).await else {
+        let LinkOutcome::Linked { task: linked, .. } = fx.link(parent.id, 81).await else {
             panic!("expected Linked");
         };
         // The recompute is forward only: the shown stage is not lowered to In PR.
@@ -1683,7 +1695,8 @@ store_matrix!(
         for round in 0..5 {
             let task = fx.claimed("ship", None).await;
             fx.link(task.id, 80 + round).await;
-            let unlink = || fx.store.unlink_pr(task.id, Actor::Human, None, T2);
+            let url = pr(80 + round, PrLinkedBy::Agent).url;
+            let unlink = || fx.store.unlink_pr(task.id, &url, Actor::Human, None, T2);
             let (a, b) = tokio::join!(unlink(), unlink());
             let removed = [a.unwrap(), b.unwrap()];
             assert_eq!(removed.iter().filter(|r| r.is_some()).count(), 1);
@@ -2546,7 +2559,11 @@ store_matrix!(force_release_keeps_pr, |store: Arc<dyn Store>| async move {
     assert_eq!(task.status, TaskStatus::Delivering);
 
     // The PR cannot be unlinked while delivering.
-    let err = dx.svc.unlink_pr(task.id).await.unwrap_err();
+    let err = dx
+        .svc
+        .unlink_pr(task.id, None, Actor::Human, None)
+        .await
+        .unwrap_err();
     assert!(matches!(err, DeliveryError::Delivering), "{err}");
 
     let released = dx.fx.svc.force_release(task.id).await.unwrap();

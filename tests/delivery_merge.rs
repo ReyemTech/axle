@@ -138,6 +138,8 @@ impl Fx {
         self.store
             .set_ci(&CiWrite {
                 task: t.id,
+                repo: "acme/web".into(),
+                number: 12,
                 head_sha: "aa1".into(),
                 state: ci,
                 failing: vec![],

@@ -143,7 +143,10 @@ impl PostgresStore {
             "SELECT ",
             task_cols!(),
             ", r.source AS r_source, r.glob AS r_glob,
-                    (SELECT p.number FROM task_prs p WHERE p.task_id = t.id) AS r_pr
+                    (SELECT p.number FROM task_prs p WHERE p.task_id = t.id
+                      ORDER BY CASE p.state WHEN 'open' THEN 0 WHEN 'merged' THEN 1 ELSE 2 END,
+                               p.linked_at DESC, p.url DESC
+                      LIMIT 1) AS r_pr
                FROM file_reservations r JOIN tasks t ON t.id = r.task_id
               WHERE ($2::uuid IS NULL OR t.project_id = $2) AND ",
             live!(),

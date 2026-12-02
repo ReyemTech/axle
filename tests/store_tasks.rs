@@ -1775,11 +1775,10 @@ async fn link_pr(env: &Env, by: &Resolved, task: &Task, n: i64) {
             actor: Actor::Agent(by.agent.id, by.session.id),
             token: Some(by.session.token_id),
             now: env.clock.now(),
-            replace: true,
         })
         .await
         .unwrap();
-    assert!(matches!(out, LinkOutcome::Linked(_)), "{out:?}");
+    assert!(matches!(out, LinkOutcome::Linked { .. }), "{out:?}");
 }
 
 store_matrix!(x_with_a_linked_pr_gets_p_inserted, |store: Arc<

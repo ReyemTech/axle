@@ -58,6 +58,7 @@ mod scopes;
 mod settings;
 mod signals;
 mod tasks;
+mod untracked;
 mod usage;
 mod wake;
 mod wake_queue;
@@ -285,11 +286,12 @@ impl Store for SqliteStore {
     async fn unlink_pr(
         &self,
         task: TaskId,
+        url: &str,
         actor: Actor,
         token: Option<TokenId>,
         now: OffsetDateTime,
     ) -> StoreResult<Option<TaskPr>> {
-        SqliteStore::unlink_pr(self, task, actor, token, now).await
+        SqliteStore::unlink_pr(self, task, url, actor, token, now).await
     }
 
     async fn task_pr(&self, task: TaskId) -> StoreResult<Option<TaskPr>> {
@@ -481,6 +483,48 @@ impl Store for SqliteStore {
 
     async fn reviewed_open_prs(&self) -> StoreResult<Vec<TaskPr>> {
         SqliteStore::reviewed_open_prs(self).await
+    }
+
+    async fn set_pr_stack_parent(&self, url: &str, task: TaskId, number: i64) -> StoreResult<bool> {
+        SqliteStore::set_pr_stack_parent(self, url, task, number).await
+    }
+
+    async fn clear_pr_stack_parent(&self, url: &str) -> StoreResult<bool> {
+        SqliteStore::clear_pr_stack_parent(self, url).await
+    }
+
+    async fn claim_restack(&self, url: &str, parent_sha: &str) -> StoreResult<bool> {
+        SqliteStore::claim_restack(self, url, parent_sha).await
+    }
+
+    async fn upsert_untracked_pr(
+        &self,
+        seen: &crate::store::UntrackedSeen,
+    ) -> StoreResult<Option<crate::store::UntrackedPr>> {
+        SqliteStore::upsert_untracked_pr(self, seen).await
+    }
+
+    async fn untracked_prs(
+        &self,
+        project: ProjectId,
+    ) -> StoreResult<Vec<crate::store::UntrackedPr>> {
+        SqliteStore::untracked_prs(self, project).await
+    }
+
+    async fn dismiss_untracked_pr(
+        &self,
+        repo: &str,
+        number: i64,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        SqliteStore::dismiss_untracked_pr(self, repo, number, now).await
+    }
+
+    async fn adopt_untracked_pr(
+        &self,
+        req: &crate::store::AdoptRequest,
+    ) -> StoreResult<Option<Task>> {
+        SqliteStore::adopt_untracked_pr(self, req).await
     }
 
     async fn set_github_health(

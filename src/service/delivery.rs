@@ -23,6 +23,7 @@ use crate::delivery::stages::{acting_stage, column, implied_between, next_enable
 use crate::domain::{
     Actor, DeliverySignal, DeliveryStage, PrLinkedBy, Project, ProjectDelivery, SignalKind,
     SignalOutcome, SignalSource, Task, TaskEventKind, TaskId, TaskPr, TaskStageRow, TaskStatus,
+    TokenId,
 };
 use crate::events::EventBus;
 use crate::service::announce::Notifier;
@@ -43,9 +44,7 @@ pub fn link_refused(outcome: LinkOutcome, number: Option<i64>) -> DeliveryError 
         LinkOutcome::AlreadyMerged { number } => DeliveryError::AlreadyMerged { number },
         LinkOutcome::Closed(s) => TaskError::Closed(s).into(),
         LinkOutcome::NotFound => TaskError::NotFound.into(),
-        // `replace` is true, so the store never refuses for an existing link.
-        LinkOutcome::HasLink => StoreError::Corrupt("unexpected HasLink".into()).into(),
-        LinkOutcome::Linked(_) | LinkOutcome::Relinked { .. } | LinkOutcome::Unchanged(_) => {
+        LinkOutcome::Linked { .. } | LinkOutcome::Unchanged(_) => {
             StoreError::Corrupt("a link that applied reported as refused".into()).into()
         }
     }
@@ -66,6 +65,8 @@ pub enum DeliveryError {
     AlreadyMerged { number: Option<i64> },
     #[error("only the task's owner or creator can report its PR")]
     NotAllowed,
+    #[error("{0} is not linked to this task")]
+    NotLinked(String),
     #[error("this task is delivering; use Mark done or Force release")]
     Delivering,
     #[error("this task is already at its last delivery stage")]
@@ -336,8 +337,30 @@ impl DeliveryService {
             actor,
             token,
             now: self.clock.now(),
-            replace: true,
         })
+    }
+
+    /// `task_update { unlink_pr }`'s checks without a write (as `prepare_link`: the task is
+    /// open, the caller is its creator or owner, the URL is a PR of the project's repo), and
+    /// the task holds that PR (`NotLinked` otherwise). The request names the PR to remove.
+    pub async fn prepare_unlink(
+        &self,
+        by: Caller<'_>,
+        task: TaskId,
+        raw_url: &str,
+    ) -> Result<LinkPrRequest, DeliveryError> {
+        let req = self.prepare_link(by, task, raw_url).await?;
+        let held = self.store.task_prs(&[task]).await?;
+        if !held.iter().any(|p| p.url == req.pr.url) {
+            return Err(DeliveryError::NotLinked(req.pr.url));
+        }
+        Ok(req)
+    }
+
+    /// Removes the PR a `prepare_unlink` request names, as its caller.
+    pub async fn unlink_prepared(&self, req: &LinkPrRequest) -> Result<Task, DeliveryError> {
+        self.unlink_pr(req.task, Some(&req.pr.url), req.actor, req.token)
+            .await
     }
 
     /// Announces a link the store made (`number` is the linked PR's) and turns a refusal
@@ -349,12 +372,8 @@ impl DeliveryService {
     ) -> Result<Task, DeliveryError> {
         let notifier = self.notifier();
         match outcome {
-            LinkOutcome::Linked(t) => {
+            LinkOutcome::Linked { task: t, .. } => {
                 notifier.changed(&t, TaskEventKind::PrLinked).await;
-                Ok(t)
-            }
-            LinkOutcome::Relinked { task: t, .. } => {
-                notifier.changed(&t, TaskEventKind::PrRelinked).await;
                 Ok(t)
             }
             LinkOutcome::Unchanged(t) => Ok(t),
@@ -362,12 +381,35 @@ impl DeliveryService {
         }
     }
 
-    /// Human: removes the task's PR link. A task without one is returned unchanged.
-    pub async fn unlink_pr(&self, task: TaskId) -> Result<Task, DeliveryError> {
-        let removed = self
-            .store
-            .unlink_pr(task, Actor::Human, None, self.clock.now())
-            .await?;
+    /// Removes one PR from the task's stack: `url`, or the task's current PR when `None`
+    /// (the human's **Unlink**). A task without a PR is returned unchanged; a `url` the task
+    /// does not hold is `NotLinked`. Who may call is the caller's rule (the human, or the
+    /// task's creator or owner through `task_update`).
+    pub async fn unlink_pr(
+        &self,
+        task: TaskId,
+        url: Option<&str>,
+        actor: Actor,
+        token: Option<TokenId>,
+    ) -> Result<Task, DeliveryError> {
+        let url = match url {
+            Some(u) => {
+                let held = self.store.task_prs(&[task]).await?;
+                match held.iter().find(|p| p.url == u.trim()) {
+                    Some(p) => Some(p.url.clone()),
+                    None => return Err(DeliveryError::NotLinked(u.trim().to_string())),
+                }
+            }
+            None => self.store.task_pr(task).await?.map(|p| p.url),
+        };
+        let removed = match &url {
+            Some(u) => {
+                self.store
+                    .unlink_pr(task, u, actor, token, self.clock.now())
+                    .await?
+            }
+            None => None,
+        };
         let current = self
             .store
             .get_task(task)
@@ -384,9 +426,11 @@ impl DeliveryService {
             TaskStatus::Done | TaskStatus::Cancelled => {
                 Err(TaskError::Closed(current.status).into())
             }
-            _ => match self.store.task_pr(task).await? {
+            _ => match url {
                 // The link is still there: the stage guard (merged) refused.
-                Some(pr) => Err(DeliveryError::AlreadyMerged { number: pr.number }),
+                Some(_) => Err(DeliveryError::AlreadyMerged {
+                    number: self.store.task_pr(task).await?.and_then(|p| p.number),
+                }),
                 None => Ok(current),
             },
         }

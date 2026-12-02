@@ -646,7 +646,8 @@ macro_rules! pr_cols {
     () => {
         "task_id, project_id, repo, number, url, linked_by, head_ref, base_ref, head_sha, title,
          state, merged_at, merge_commit_sha, ci_state, ci_failing, checked_at, mergeable,
-         review_state, review_comment_cursor, review_cursor, review_rounds"
+         review_state, review_comment_cursor, review_cursor, review_rounds,
+         linked_at, stacked_on_task, stacked_on_number, restack_sha"
     };
 }
 
@@ -679,24 +680,42 @@ pub(super) fn pr_from(row: &SqliteRow) -> StoreResult<TaskPr> {
         review_comment_cursor: row.try_get("review_comment_cursor")?,
         review_cursor: row.try_get("review_cursor")?,
         review_rounds: row.try_get("review_rounds")?,
+        linked_at: ts::dec(row.try_get("linked_at")?)?,
+        position: 1,
+        of: 1,
+        stacked_on: match (
+            row.try_get::<Option<&str>, _>("stacked_on_task")?,
+            row.try_get::<Option<i64>, _>("stacked_on_number")?,
+        ) {
+            (Some(t), Some(n)) => Some((uuid_of(t)?, n)),
+            _ => None,
+        },
+        restack_sha: row.try_get("restack_sha")?,
     })
 }
 
-pub(super) async fn pr_of(
-    conn: &mut SqliteConnection,
-    task: TaskId,
-) -> StoreResult<Option<TaskPr>> {
-    sqlx::query(concat!(
+/// The task's PRs in stack order (see `stack_order`).
+pub(super) async fn prs_of(conn: &mut SqliteConnection, task: TaskId) -> StoreResult<Vec<TaskPr>> {
+    let rows = sqlx::query(concat!(
         "SELECT ",
         pr_cols!(),
         " FROM task_prs WHERE task_id = ?"
     ))
     .bind(task.to_string())
-    .fetch_optional(&mut *conn)
+    .fetch_all(&mut *conn)
     .await?
-    .as_ref()
+    .iter()
     .map(pr_from)
-    .transpose()
+    .collect::<StoreResult<Vec<_>>>()?;
+    Ok(crate::store::stack_order(&rows))
+}
+
+/// The task's PR as one: the last open of its stack, else the last merged (`current_pr`).
+pub(super) async fn pr_of(
+    conn: &mut SqliteConnection,
+    task: TaskId,
+) -> StoreResult<Option<TaskPr>> {
+    Ok(crate::store::current_pr(&prs_of(conn, task).await?).cloned())
 }
 
 pub(super) async fn task_locked(

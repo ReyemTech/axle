@@ -47,6 +47,9 @@ pub struct PrSnapshot {
 #[derive(Debug, Clone)]
 pub struct CiWrite {
     pub task: TaskId,
+    /// The PR's `owner/name` and number: the row written (two PRs of a task can share a head).
+    pub repo: String,
+    pub number: i64,
     pub head_sha: String,
     pub state: CiState,
     /// Up to 5 failing check names.

@@ -373,6 +373,8 @@ impl DeliveryService {
             .store
             .set_ci(&CiWrite {
                 task: task.id,
+                repo: pr.repo.clone(),
+                number,
                 head_sha: head_sha.to_string(),
                 state,
                 failing,
@@ -598,6 +600,9 @@ impl DeliveryService {
         let review_cursor = reviews
             .unwrap_or_default()
             .iter()
+            // GitHub creates the token user's pending review before submission. It must not
+            // advance this cursor: submitting it later keeps the same review ID.
+            .filter(|r| r.state != "PENDING")
             .map(|r| r.id)
             .max()
             .unwrap_or(0)
@@ -832,10 +837,9 @@ impl DeliveryService {
                             actor: Actor::Human,
                             token: None,
                             now: self.clock.now(),
-                            replace: false,
                         })
                         .await?;
-                    if let LinkOutcome::Linked(t) = outcome {
+                    if let LinkOutcome::Linked { task: t, .. } = outcome {
                         self.notifier().changed(&t, TaskEventKind::PrLinked).await;
                         self.apply_pr(repo, pull, false).await?;
                     }

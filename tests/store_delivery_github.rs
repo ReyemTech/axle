@@ -296,6 +296,8 @@ store_matrix!(snapshot_updates_row, |store: Arc<dyn Store>| async move {
     store
         .set_ci(&CiWrite {
             task: t.id,
+            repo: "acme/web".into(),
+            number: 12,
             head_sha: "aa1".into(),
             state: CiState::Passing,
             failing: vec![],
@@ -325,6 +327,8 @@ store_matrix!(
             .unwrap();
         let write = |state, failing: Vec<&str>, sha: &str| CiWrite {
             task: t.id,
+            repo: "acme/web".into(),
+            number: 12,
             head_sha: sha.into(),
             state,
             failing: failing.into_iter().map(String::from).collect(),
@@ -600,12 +604,27 @@ store_matrix!(findings_and_rounds_follow_the_linked_pr, |store: Arc<
     assert!(store.reviewed_open_prs().await.unwrap()[0].task_id != quiet.id);
     assert_eq!(store.review_findings(t.id).await.unwrap().len(), 1);
 
-    // A relink starts the new PR from zero: no rounds, none of the old PR's findings.
+    // A second PR starts from zero; the first keeps its rounds and findings (it is still
+    // part of the task's stack).
     g.delivery
         .link_pr(Caller::Human, t.id, "https://github.com/acme/web/pull/14")
         .await
         .unwrap();
     assert_eq!(store.task_pr(t.id).await.unwrap().unwrap().review_rounds, 0);
+    assert_eq!(store.review_findings(t.id).await.unwrap().len(), 1);
+    assert_eq!(store.reviewed_open_prs().await.unwrap().len(), 1);
+    // Unlinking the first PR drops its findings and rounds with it.
+    store
+        .unlink_pr(
+            t.id,
+            "https://github.com/acme/web/pull/12",
+            axle::domain::Actor::Human,
+            None,
+            T1,
+        )
+        .await
+        .unwrap()
+        .expect("unlinked");
     assert!(store.review_findings(t.id).await.unwrap().is_empty());
     assert!(store.reviewed_open_prs().await.unwrap().is_empty());
 });

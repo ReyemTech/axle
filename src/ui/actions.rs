@@ -680,7 +680,10 @@ pub async fn unlink_pr(
     Path(id): Path<String>,
 ) -> UiResult<Response> {
     let id = task_id(&id)?;
-    let result = state.delivery.unlink_pr(id).await;
+    let result = state
+        .delivery
+        .unlink_pr(id, None, crate::domain::Actor::Human, None)
+        .await;
     delivery_outcome(&state, session, id, result).await
 }
 

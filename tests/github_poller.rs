@@ -1174,6 +1174,37 @@ async fn reviews_follow_pagination() {
 }
 
 #[tokio::test]
+async fn pending_review_can_be_submitted_without_losing_its_notification() {
+    let f = fx(&[DeliveryStage::InPr, DeliveryStage::Merged]).await;
+    let t = f.delivering(12).await;
+    f.quiet(12, "aa1");
+    f.stub.get(
+        &reviews_path(12),
+        vec![
+            StubResponse::ok(json!([
+                { "id": 101, "user": {"login": "mario"}, "state": "PENDING", "body": "draft" }
+            ])),
+            StubResponse::ok(json!([
+                { "id": 101, "user": {"login": "mario"}, "state": "CHANGES_REQUESTED",
+                  "body": "Please change this." }
+            ])),
+        ],
+    );
+
+    f.poller.cycle().await;
+    f.clock.advance(time::Duration::minutes(2));
+    f.poller.cycle().await;
+
+    assert!(
+        f.notes(&t)
+            .await
+            .iter()
+            .any(|m| m.subject.as_deref() == Some("Changes requested on PR #12")),
+        "a pending review later submitted as a change request must notify the owner"
+    );
+}
+
+#[tokio::test]
 async fn ci_refetch_counts_against_the_cap() {
     let f = fx_with(
         "t0k",
@@ -1217,6 +1248,139 @@ async fn ci_refetch_counts_against_the_cap() {
         f.store.task_pr(t.id).await.unwrap().unwrap().ci_state,
         CiState::Failing,
         "the changed half is applied once the other is read again"
+    );
+}
+
+#[tokio::test]
+async fn ci_unchanged_pair_keeps_using_conditional_etags() {
+    let f = fx(&[DeliveryStage::InPr, DeliveryStage::Merged]).await;
+    f.auto_complete(false).await;
+    let t = f.delivering(12).await;
+    f.quiet(12, "aa1");
+    f.stub.get(
+        &checks_path("aa1"),
+        vec![
+            StubResponse::ok(checks(&[("lint", "completed", Some("success"))]))
+                .etag("\"c1\"")
+                .conditional(),
+        ],
+    );
+    f.stub.get(
+        &status_path("aa1"),
+        vec![StubResponse::ok(no_status()).etag("\"s1\"").conditional()],
+    );
+
+    f.poller.cycle().await;
+    f.clock.advance(time::Duration::minutes(2));
+    f.poller.cycle().await;
+    assert_eq!(
+        f.store
+            .get_etag("GET /repos/acme/web/commits/aa1/check-runs?per_page=100")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("\"c1\"")
+    );
+    for _ in 0..2 {
+        f.clock.advance(time::Duration::minutes(2));
+        f.stub.clear();
+        let report = f.poller.cycle().await;
+        let requests = f.stub.requests();
+        assert_eq!(
+            report.not_modified, 2,
+            "both CI reads should be unchanged: {requests:?}"
+        );
+        for (path, etag) in [
+            (checks_path("aa1"), "\"c1\""),
+            (status_path("aa1"), "\"s1\""),
+        ] {
+            assert!(
+                requests
+                    .iter()
+                    .any(|r| r.path_and_query == path && r.if_none_match.as_deref() == Some(etag)),
+                "missing conditional request for {path}: {requests:?}"
+            );
+        }
+        assert_eq!(
+            f.store.task_pr(t.id).await.unwrap().unwrap().ci_state,
+            CiState::Passing
+        );
+    }
+}
+
+#[tokio::test]
+async fn changed_ci_half_refetches_unchanged_half_when_budget_remains() {
+    let f = fx_with(
+        "t0k",
+        &[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", "10")],
+        &[DeliveryStage::InPr, DeliveryStage::Merged],
+    )
+    .await;
+    f.auto_complete(false).await;
+    let t = f.delivering(12).await;
+    f.quiet(12, "aa1");
+    f.stub.get(
+        &checks_path("aa1"),
+        vec![StubResponse::ok(checks(&[("lint", "completed", Some("success"))])).etag("\"c1\"")],
+    );
+    f.stub.get(
+        &status_path("aa1"),
+        vec![StubResponse::ok(no_status()).etag("\"s1\"")],
+    );
+
+    for _ in 0..3 {
+        f.poller.cycle().await;
+        if f.store.task_pr(t.id).await.unwrap().unwrap().ci_state == CiState::Passing {
+            break;
+        }
+        f.clock.advance(time::Duration::minutes(2));
+    }
+    assert_eq!(
+        f.store.task_pr(t.id).await.unwrap().unwrap().ci_state,
+        CiState::Passing
+    );
+    assert_eq!(
+        f.store
+            .get_etag("GET /repos/acme/web/commits/aa1/status?per_page=100")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("\"s1\"")
+    );
+
+    f.stub.get(
+        &checks_path("aa1"),
+        vec![StubResponse::ok(checks(&[("lint", "completed", Some("failure"))])).etag("\"c2\"")],
+    );
+    f.stub.get(
+        &status_path("aa1"),
+        vec![
+            StubResponse::not_modified(),
+            StubResponse::ok(no_status()).etag("\"s1\""),
+        ],
+    );
+    f.clock.advance(time::Duration::minutes(2));
+    f.stub.clear();
+    let report = f.poller.cycle().await;
+
+    assert!(report.requests <= 10, "{report:?}");
+    assert_eq!(
+        f.store.task_pr(t.id).await.unwrap().unwrap().ci_state,
+        CiState::Failing
+    );
+    let requests = f.stub.requests();
+    let status_reads: Vec<_> = requests
+        .iter()
+        .filter(|r| r.path_and_query == status_path("aa1"))
+        .collect();
+    assert_eq!(
+        status_reads.len(),
+        2,
+        "the unchanged half is refetched: {requests:?}"
+    );
+    assert_eq!(
+        status_reads[1].if_none_match, None,
+        "refetch must be unconditional"
     );
 }
 
@@ -1380,7 +1544,11 @@ async fn relinked_pr_is_read_again_despite_cached_etags() {
     assert_eq!(first.head_sha.as_deref(), Some("aa1"));
     assert_eq!(first.review_state, ReviewState::Approved);
 
-    f.state.delivery.unlink_pr(t.id).await.unwrap();
+    f.state
+        .delivery
+        .unlink_pr(t.id, None, axle::domain::Actor::Human, None)
+        .await
+        .unwrap();
     f.state
         .delivery
         .link_pr(
@@ -1439,6 +1607,190 @@ async fn check_runs_follow_pagination() {
     let pr = f.store.task_pr(t.id).await.unwrap().unwrap();
     assert_eq!(pr.ci_state, CiState::Failing, "a failure on page 2 counts");
     assert_eq!(pr.ci_failing, vec!["matrix-42".to_string()]);
+}
+
+#[tokio::test]
+async fn ci_pagination_resumes_across_request_limited_cycles() {
+    let f = fx_with(
+        "t0k",
+        &[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", "2")],
+        &[DeliveryStage::InPr, DeliveryStage::Merged],
+    )
+    .await;
+    f.auto_complete(false).await;
+    let t = f.delivering(12).await;
+    f.quiet(12, "aa1");
+    let green: Vec<(&str, &str, Option<&str>)> = (0..100)
+        .map(|_| ("matrix", "completed", Some("success")))
+        .collect();
+    let page2 = "<https://api.github.com/repositories/1/commits/aa1/check-runs?per_page=100&page=2>; \
+                rel=\"next\"";
+    let page3 = "<https://api.github.com/repositories/1/commits/aa1/check-runs?per_page=100&page=3>; \
+                rel=\"next\"";
+    f.stub.get(
+        &checks_path("aa1"),
+        vec![StubResponse::ok(checks(&green)).header("link", page2)],
+    );
+    f.stub.get(
+        &format!("{}&page=2", checks_path("aa1")),
+        vec![StubResponse::ok(checks(&green)).header("link", page3)],
+    );
+    f.stub.get(
+        &format!("{}&page=3", checks_path("aa1")),
+        vec![StubResponse::ok(checks(&[(
+            "matrix-42",
+            "completed",
+            Some("failure"),
+        )]))],
+    );
+    f.stub
+        .get(&status_path("aa1"), vec![StubResponse::ok(no_status())]);
+
+    for _ in 0..16 {
+        let report = f.poller.cycle().await;
+        assert!(report.requests <= 2, "{report:?}");
+        if f.store.task_pr(t.id).await.unwrap().unwrap().ci_state == CiState::Failing {
+            break;
+        }
+        f.clock.advance(time::Duration::minutes(2));
+    }
+
+    let pr = f.store.task_pr(t.id).await.unwrap().unwrap();
+    assert_eq!(pr.ci_state, CiState::Failing);
+    assert_eq!(pr.ci_failing, vec!["matrix-42".to_string()]);
+    let paths = f.stub.paths();
+    for (path, expected) in [
+        (checks_path("aa1"), 1),
+        (format!("{}&page=2", checks_path("aa1")), 1),
+        (format!("{}&page=3", checks_path("aa1")), 1),
+    ] {
+        assert_eq!(
+            paths.iter().filter(|p| **p == path).count(),
+            expected,
+            "{path}: {paths:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn completed_check_runs_wait_for_status_across_cycles() {
+    let f = fx_with(
+        "t0k",
+        &[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", "2")],
+        &[DeliveryStage::InPr, DeliveryStage::Merged],
+    )
+    .await;
+    f.auto_complete(false).await;
+    let t = f.delivering(12).await;
+    f.quiet(12, "aa1");
+    let green: Vec<(&str, &str, Option<&str>)> = (0..100)
+        .map(|_| ("matrix", "completed", Some("success")))
+        .collect();
+    let next = "<https://api.github.com/repositories/1/commits/aa1/check-runs?per_page=100&page=2>; \
+                rel=\"next\"";
+    f.stub.get(
+        &checks_path("aa1"),
+        vec![StubResponse::ok(checks(&green)).header("link", next)],
+    );
+    f.stub.get(
+        &format!("{}&page=2", checks_path("aa1")),
+        vec![StubResponse::ok(checks(&[(
+            "matrix-101",
+            "completed",
+            Some("success"),
+        )]))],
+    );
+    f.stub
+        .get(&status_path("aa1"), vec![StubResponse::ok(no_status())]);
+
+    for _ in 0..16 {
+        let report = f.poller.cycle().await;
+        assert!(report.requests <= 2, "{report:?}");
+        if f.store.task_pr(t.id).await.unwrap().unwrap().ci_state == CiState::Passing {
+            break;
+        }
+        f.clock.advance(time::Duration::minutes(2));
+    }
+
+    let pr = f.store.task_pr(t.id).await.unwrap().unwrap();
+    assert_eq!(pr.ci_state, CiState::Passing);
+    let paths = f.stub.paths();
+    for (path, expected) in [
+        (checks_path("aa1"), 1),
+        (format!("{}&page=2", checks_path("aa1")), 1),
+        (status_path("aa1"), 1),
+    ] {
+        assert_eq!(
+            paths.iter().filter(|p| **p == path).count(),
+            expected,
+            "{path}: {paths:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn review_pagination_resumes_across_request_limited_cycles() {
+    let f = fx_with(
+        "t0k",
+        &[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", "2")],
+        &[DeliveryStage::InPr, DeliveryStage::Merged],
+    )
+    .await;
+    let t = f.delivering(12).await;
+    f.quiet(12, "aa1");
+    let page = |start: i64, end: i64| {
+        (start..=end)
+            .map(|id| {
+                json!({ "id": id, "user": {"login": "carol"}, "state": "APPROVED", "body": "" })
+            })
+            .collect::<Vec<_>>()
+    };
+    let page2 = "<https://api.github.com/repositories/1/pulls/12/reviews?per_page=100&page=2>; \
+                rel=\"next\"";
+    let page3 = "<https://api.github.com/repositories/1/pulls/12/reviews?per_page=100&page=3>; \
+                rel=\"next\"";
+    f.stub.get(
+        &reviews_path(12),
+        vec![StubResponse::ok(json!(page(1, 100))).header("link", page2)],
+    );
+    f.stub.get(
+        &format!("{}&page=2", reviews_path(12)),
+        vec![StubResponse::ok(json!(page(101, 200))).header("link", page3)],
+    );
+    f.stub.get(
+        &format!("{}&page=3", reviews_path(12)),
+        vec![StubResponse::ok(json!([
+            { "id": 201, "user": {"login": "carol"}, "state": "CHANGES_REQUESTED",
+              "body": "Please change this." }
+        ]))],
+    );
+
+    for _ in 0..16 {
+        let report = f.poller.cycle().await;
+        assert!(report.requests <= 2, "{report:?}");
+        if f.store.task_pr(t.id).await.unwrap().unwrap().review_state
+            == ReviewState::ChangesRequested
+        {
+            break;
+        }
+        f.clock.advance(time::Duration::minutes(2));
+    }
+
+    let pr = f.store.task_pr(t.id).await.unwrap().unwrap();
+    assert_eq!(pr.review_state, ReviewState::ChangesRequested);
+    assert_eq!(pr.review_cursor, 201);
+    let paths = f.stub.paths();
+    for (path, expected) in [
+        (reviews_path(12), 1),
+        (format!("{}&page=2", reviews_path(12)), 1),
+        (format!("{}&page=3", reviews_path(12)), 1),
+    ] {
+        assert_eq!(
+            paths.iter().filter(|p| **p == path).count(),
+            expected,
+            "{path}: {paths:?}"
+        );
+    }
 }
 
 /// Review comments `ids`, newest first, as GitHub lists them with `direction=desc`.

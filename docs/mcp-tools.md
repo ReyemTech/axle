@@ -638,7 +638,8 @@ merged) changes no status.
 | `related` | array of `{id, kind}` | Links from this task to others. Creator or owner. `kind` is `relates`, `follow-up` (this task follows up the other) or `duplicate` (this task duplicates the other: it is cancelled with a note in its thread; refused once it is done). The linked task needs no rights; both tasks show the link. At most 20 links per task; one link per pair, so a new kind replaces the old one. |
 | `unrelate` | string array | Task ids whose link with this task to remove, whichever task added it. Creator or owner. Removing does not reopen a duplicate. |
 | `parent` | string | Move this top-level task under this parent (id). Creator or owner. See below. |
-| `pr` | string | URL of the pull request you opened. Creator or owner, in any status except `done` and `cancelled`. Reporting another PR replaces the link until the task is merged. See [delivery](delivery.md#link-a-task-to-its-pull-request). |
+| `pr` | string | URL of a pull request you opened. Creator or owner, in any status except `done` and `cancelled`. Each PR reported is added to the task's stack (until the task is merged); the response's `pr_stack` says where it landed, such as `PR #13 is 2 of 2 of this task`. See [delivery](delivery.md#link-a-task-to-its-pull-request). |
+| `unlink_pr` | string | URL of a PR to remove from the task's stack, such as one opened by mistake. Creator or owner; refused once the task has merged, and for a PR the task does not hold. |
 | `workspace` | object | `{"path": "<absolute path>", "branch": "<git branch>"}` (branch optional): where the task's work lives, when it is not where you run, such as a subagent's worktree. Creator or owner; the host is yours. It then wins over the folder your session reports until the task changes owner. |
 | `paths` | string array | Repo-relative globs this task touches. **Replaces** the task's declared set (`[]` clears it). The session holding the task only; refused before any other write in the call. See [file reservations](#file-reservations). |
 | `priority` | string | `low`, `normal` or `high`. Creator or holder. Checked with the rest before any write, so a refused priority changes nothing; `urgent`, or changing an urgent task's priority, is the human's alone. See [priority](#priority). |
@@ -774,7 +775,7 @@ Either way reservations never block, and agents never merge the other task's PR.
 `path "<p>": expands to more than 64 alternatives`, `path "<p>": not a valid glob (…)`,
 `not the owner of this task`, `lease lost: another session now owns this task`.
 
-Errors: ``nothing to update: pass `status`, `title`, `body`, `add_projects`, `related`, `unrelate`, `parent`, `pr`, `workspace` and/or `paths` ``,
+Errors: ``nothing to update: pass `status`, `title`, `body`, `add_projects`, `related`, `unrelate`, `parent`, `pr`, `unlink_pr`, `workspace`, `paths` and/or `priority` ``,
 `invalid workspace path: must be an absolute path` (or `is longer than 1024 characters`,
 `contains a control character`, which counts invisible formatting characters such as bidi
 overrides), `invalid workspace branch: may only hold letters, digits and / . _ - + @ # = , %`

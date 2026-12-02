@@ -63,6 +63,8 @@ async fn read_by_github(app: &App, task: &Task, title: &str, ci: CiState) {
     store
         .set_ci(&CiWrite {
             task: task.id,
+            repo: "acme/web".into(),
+            number: 12,
             head_sha: "aa1".into(),
             state: ci,
             failing: vec![],

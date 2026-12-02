@@ -14,20 +14,19 @@ use crate::domain::{
 use crate::store::{
     CompleteRequest, Completed, DeliveringRow, Finished, LinkOutcome, LinkPrRequest,
     LinkedTransition, NewTaskPr, SignalInsert, StageMove, StageMoved, StagesApplied, StoreError,
-    StoreResult, TransitionRequest, Transitioned, UnblockRule, completion_event, finished_by,
-    link_applies, link_refusal, marked_done_event, move_delivers, pr_linked_event,
-    pr_unlinked_event, push_moved, stage_delivered_event, stage_reached_event,
-    stages_delivered_event,
+    StoreResult, TransitionRequest, Transitioned, UnblockRule, completion_event, current_pr,
+    finished_by, link_applies, link_refusal, linked_at_position, marked_done_event, move_delivers,
+    pr_linked_event, pr_unlinked_event, push_moved, stacks, stage_delivered_event,
+    stage_reached_event, stages_delivered_event,
 };
 
 use super::SqliteStore;
 use super::common::{
     child_states, delivery_from, follow_children, insert_event, live_project, opt_uuid, own_stage,
-    parse_text, pr_from, pr_of, project_stages, record_event, record_event_into, task_from,
+    parse_text, pr_from, pr_of, project_stages, prs_of, record_event, record_event_into, task_from,
     task_locked, transition_in, ts, unblock_done, upsert_delivery, uuid_of,
 };
 
-/// `unlink_pr`'s guarded clear. Binds: at, id.
 /// A project's `delivering` tasks, deepest first (most ancestors), then by `(created_at,
 /// id)`: children always come before their parents. Binds: project.
 const DELIVERING_LEAF_FIRST_SQL: &str = "WITH RECURSIVE chain(id, up, depth) AS (
@@ -38,9 +37,11 @@ const DELIVERING_LEAF_FIRST_SQL: &str = "WITH RECURSIVE chain(id, up, depth) AS 
       GROUP BY c.id, t.created_at
       ORDER BY MAX(c.depth) DESC, t.created_at, c.id";
 
-/// The task's own stage (its `task_stages`) must be before `merged`.
+/// `unlink_pr`'s guarded write; `delivery_stage` clears when the last PR goes. The task's
+/// own stage (its `task_stages`) must be before `merged`. Binds: at, id, last.
 const UNLINK_SQL: &str = concat!(
-    "UPDATE tasks SET delivery_stage = NULL, version = version + 1, updated_at = ?1
+    "UPDATE tasks SET delivery_stage = CASE WHEN ?3 THEN NULL ELSE delivery_stage END,
+            version = version + 1, updated_at = ?1
       WHERE id = ?2 AND status NOT IN ('done', 'cancelled', 'delivering')
         AND NOT EXISTS (SELECT 1 FROM task_stages s
                          WHERE s.task_id = tasks.id
@@ -72,10 +73,15 @@ async fn pr_owner(
 
 /// Inserts the task's PR row unless the PR (or a row for the task) already exists; whether
 /// it was inserted.
-async fn insert_pr(conn: &mut SqliteConnection, task: &Task, pr: &NewTaskPr) -> StoreResult<bool> {
+async fn insert_pr(
+    conn: &mut SqliteConnection,
+    task: &Task,
+    pr: &NewTaskPr,
+    now: OffsetDateTime,
+) -> StoreResult<bool> {
     let done = sqlx::query(
-        "INSERT INTO task_prs (task_id, project_id, repo, number, url, linked_by)
-         VALUES (?, ?, ?, ?, ?, ?)
+        "INSERT INTO task_prs (task_id, project_id, repo, number, url, linked_by, linked_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT DO NOTHING",
     )
     .bind(task.id.to_string())
@@ -84,6 +90,7 @@ async fn insert_pr(conn: &mut SqliteConnection, task: &Task, pr: &NewTaskPr) -> 
     .bind(pr.number)
     .bind(&pr.url)
     .bind(pr.linked_by.as_str())
+    .bind(ts::enc(now))
     .execute(&mut *conn)
     .await?;
     Ok(done.rows_affected() == 1)
@@ -108,32 +115,40 @@ async fn insert_stage(
     Ok(())
 }
 
-/// `link_pr` inside its write transaction; the caller commits only `Linked` / `Relinked`.
+/// Drops the task's `pr` file reservations: they are the files of the task's current PR
+/// (`current_pr`), so they go when another PR becomes the current one.
+async fn drop_pr_reservations(conn: &mut SqliteConnection, task: TaskId) -> StoreResult<()> {
+    sqlx::query("DELETE FROM file_reservations WHERE task_id = ? AND source = 'pr'")
+        .bind(task.to_string())
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// The URL of the stack's current PR (`current_pr`).
+fn current_url(stack: &[TaskPr]) -> Option<String> {
+    current_pr(stack).map(|p| p.url.clone())
+}
+
+/// `link_pr` inside its write transaction; the caller commits only `Linked`.
 async fn link_locked(conn: &mut SqliteConnection, req: &LinkPrRequest) -> StoreResult<LinkOutcome> {
     let Some(task) = task_locked(conn, req.task).await? else {
         return Ok(LinkOutcome::NotFound);
     };
-    let existing = pr_of(conn, task.id).await?;
+    let stack = prs_of(conn, task.id).await?;
     let own = own_stage(conn, task.id).await?;
-    if let Some(refused) = link_refusal(&task, existing.as_ref(), own, req) {
+    if let Some(refused) = link_refusal(&task, &stack, own, req) {
         return Ok(refused);
     }
     if let Some(owner) = pr_owner(conn, &req.pr, task.id).await? {
         return Ok(LinkOutcome::TakenBy(owner));
     }
-    if existing.is_some() {
-        sqlx::query("DELETE FROM task_prs WHERE task_id = ?")
-            .bind(task.id.to_string())
-            .execute(&mut *conn)
-            .await?;
-        // The old PR's files are not the next one's: its `pr` reservations go with it.
-        sqlx::query("DELETE FROM file_reservations WHERE task_id = ? AND source = 'pr'")
-            .bind(task.id.to_string())
-            .execute(&mut *conn)
-            .await?;
-    }
-    if !insert_pr(conn, &task, &req.pr).await? {
+    if !insert_pr(conn, &task, &req.pr, req.now).await? {
         return Err(StoreError::Corrupt(format!("PR {} conflicts", req.pr.url)));
+    }
+    let after = prs_of(conn, task.id).await?;
+    if current_url(&stack).is_some() && current_url(&stack) != current_url(&after) {
+        drop_pr_reservations(conn, task.id).await?;
     }
     let updated = sqlx::query(concat!(
         "UPDATE tasks SET delivery_stage = COALESCE(delivery_stage, 'in_pr'),
@@ -148,7 +163,7 @@ async fn link_locked(conn: &mut SqliteConnection, req: &LinkPrRequest) -> StoreR
     .await?;
     let mut updated = task_from(&updated)?;
     insert_stage(conn, task.id, DeliveryStage::InPr, req.now).await?;
-    let event = pr_linked_event(task.id, &req.pr.url, existing.as_ref(), req.actor, req.now);
+    let event = pr_linked_event(task.id, &req.pr.url, req.actor, req.now);
     record_event(conn, &updated, &event, req.token).await?;
     if updated.status == TaskStatus::Delivering {
         // A delivering parent now also follows its own PR (forward only).
@@ -165,12 +180,11 @@ async fn link_locked(conn: &mut SqliteConnection, req: &LinkPrRequest) -> StoreR
             updated = p;
         }
     }
-    Ok(match existing {
-        None => LinkOutcome::Linked(updated),
-        Some(previous) => LinkOutcome::Relinked {
-            task: updated,
-            previous,
-        },
+    let (position, of) = linked_at_position(&after, &req.pr.url);
+    Ok(LinkOutcome::Linked {
+        task: updated,
+        position,
+        of,
     })
 }
 
@@ -431,10 +445,7 @@ impl SqliteStore {
     pub(super) async fn link_pr(&self, req: &LinkPrRequest) -> StoreResult<LinkOutcome> {
         let mut tx = self.db.write().await?;
         let outcome = link_locked(&mut tx, req).await?;
-        if matches!(
-            outcome,
-            LinkOutcome::Linked(_) | LinkOutcome::Relinked { .. }
-        ) {
+        if matches!(outcome, LinkOutcome::Linked { .. }) {
             tx.commit().await?;
         } else {
             tx.rollback().await?;
@@ -468,18 +479,21 @@ impl SqliteStore {
     pub(super) async fn unlink_pr(
         &self,
         task: TaskId,
+        url: &str,
         actor: Actor,
         token: Option<TokenId>,
         now: OffsetDateTime,
     ) -> StoreResult<Option<TaskPr>> {
         let mut tx = self.db.write().await?;
-        let Some(previous) = pr_of(&mut tx, task).await? else {
+        let stack = prs_of(&mut tx, task).await?;
+        let Some(previous) = stack.iter().find(|p| p.url == url).cloned() else {
             tx.rollback().await?;
             return Ok(None);
         };
         let updated = sqlx::query(UNLINK_SQL)
             .bind(ts::enc(now))
             .bind(task.to_string())
+            .bind(stack.len() == 1)
             .fetch_optional(&mut *tx)
             .await?
             .as_ref()
@@ -489,15 +503,14 @@ impl SqliteStore {
             tx.rollback().await?;
             return Ok(None);
         };
-        sqlx::query("DELETE FROM task_prs WHERE task_id = ?")
+        sqlx::query("DELETE FROM task_prs WHERE task_id = ? AND url = ?")
             .bind(task.to_string())
+            .bind(url)
             .execute(&mut *tx)
             .await?;
-        // The old PR's files are not the next one's: its `pr` reservations go with it.
-        sqlx::query("DELETE FROM file_reservations WHERE task_id = ? AND source = 'pr'")
-            .bind(task.to_string())
-            .execute(&mut *tx)
-            .await?;
+        if current_url(&stack).as_deref() == Some(url) {
+            drop_pr_reservations(&mut tx, task).await?;
+        }
         let event = pr_unlinked_event(task, &previous, actor, now);
         record_event(&mut tx, &updated, &event, token).await?;
         tx.commit().await?;
@@ -513,7 +526,7 @@ impl SqliteStore {
         let listed =
             serde_json::to_string(&tasks.iter().map(|i| i.to_string()).collect::<Vec<_>>())
                 .expect("strings serialize");
-        sqlx::query(concat!(
+        let rows = sqlx::query(concat!(
             "SELECT ",
             pr_cols!(),
             " FROM task_prs WHERE task_id IN (SELECT value FROM json_each(?)) ORDER BY task_id"
@@ -523,7 +536,8 @@ impl SqliteStore {
         .await?
         .iter()
         .map(pr_from)
-        .collect()
+        .collect::<StoreResult<Vec<_>>>()?;
+        Ok(stacks(rows))
     }
 
     pub(super) async fn task_stages(&self, task: TaskId) -> StoreResult<Vec<TaskStageRow>> {
@@ -585,7 +599,7 @@ impl SqliteStore {
             && !stages.is_empty()
             && let Some(link) = &req.link
         {
-            has_pr = insert_pr(&mut tx, &task, link).await?;
+            has_pr = insert_pr(&mut tx, &task, link, req.transition.now).await?;
             linked = has_pr.then_some(link);
         }
         // The task's own stage is its `task_stages` (see `ParentState`); a link made here
@@ -612,7 +626,7 @@ impl SqliteStore {
         };
         if let Some(link) = linked {
             insert_stage(&mut tx, task.id, DeliveryStage::InPr, t.now).await?;
-            let event = pr_linked_event(task.id, &link.url, None, t.event.actor, t.now);
+            let event = pr_linked_event(task.id, &link.url, t.event.actor, t.now);
             insert_event(&mut tx, &event, t.token).await?;
         }
         tx.commit().await?;

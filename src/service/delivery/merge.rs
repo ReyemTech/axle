@@ -19,7 +19,8 @@ use crate::domain::{
 };
 use crate::service::settings;
 
-/// Why a PR is not ready to merge from the UI, one sentence each (empty: ready).
+/// Why a PR is not ready to merge from the UI, one sentence each (empty: ready). `findings`
+/// may span every PR the task holds; only those left on `pr` count.
 pub fn not_ready(pr: &TaskPr, findings: &[ReviewFinding], cutoff: Severity) -> Vec<String> {
     let mut why = Vec::new();
     if pr.number.is_none() {
@@ -58,6 +59,7 @@ pub fn not_ready(pr: &TaskPr, findings: &[ReviewFinding], cutoff: Severity) -> V
     }
     let blocking = findings
         .iter()
+        .filter(|f| f.repo == pr.repo && pr.number == Some(f.number))
         .filter(|f| f.state == FindingState::Open && f.severity.blocks(cutoff))
         .count();
     if blocking > 0 {
@@ -146,16 +148,18 @@ pub struct Merged {
 }
 
 impl DeliveryService {
-    /// The task's open GitHub PR, when the task is open.
+    /// The task's first open GitHub PR in stack order (the bottom of the stack merges
+    /// first), when the task is open.
     async fn mergeable_pr(&self, task: &Task) -> Result<Option<TaskPr>, MergeError> {
         if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
             return Ok(None);
         }
         Ok(self
             .store
-            .task_pr(task.id)
+            .task_prs(&[task.id])
             .await?
-            .filter(|p| p.number.is_some() && p.state == PrState::Open))
+            .into_iter()
+            .find(|p| p.number.is_some() && p.state == PrState::Open))
     }
 
     /// Whether the task page shows **Merge PR** for `task`: the project allows it, a merge
@@ -382,6 +386,11 @@ mod tests {
             review_comment_cursor: 0,
             review_cursor: 0,
             review_rounds: 1,
+            linked_at: datetime!(2026-11-28 09:00 UTC),
+            position: 1,
+            of: 1,
+            stacked_on: None,
+            restack_sha: None,
         }
     }
 
@@ -441,6 +450,19 @@ mod tests {
             ..pr()
         };
         assert_eq!(not_ready(&none, &[], Severity::P2).len(), 2);
+    }
+
+    #[test]
+    fn findings_on_other_prs_do_not_block() {
+        let other_number = ReviewFinding {
+            number: 11,
+            ..finding(Severity::P1, FindingState::Open)
+        };
+        let other_repo = ReviewFinding {
+            repo: "acme/api".into(),
+            ..finding(Severity::P1, FindingState::Open)
+        };
+        assert!(not_ready(&pr(), &[other_number, other_repo], Severity::P2).is_empty());
     }
 
     #[test]

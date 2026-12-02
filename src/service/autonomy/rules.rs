@@ -539,6 +539,11 @@ mod tests {
             review_comment_cursor: 0,
             review_cursor: 0,
             review_rounds: rounds,
+            linked_at: time::OffsetDateTime::UNIX_EPOCH,
+            position: 1,
+            of: 1,
+            stacked_on: None,
+            restack_sha: None,
         };
         assert_eq!(task_hold(None, 5), None);
         assert_eq!(

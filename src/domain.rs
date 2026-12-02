@@ -754,6 +754,8 @@ pub enum PrLinkedBy {
     BranchMatch,
     TitleMatch,
     CompleteLinks,
+    /// A task was created for an untracked PR (the human's **Create task**, or adoption).
+    Adopted,
 }
 
 text_enum!(PrLinkedBy {
@@ -762,6 +764,7 @@ text_enum!(PrLinkedBy {
     BranchMatch => "branch_match",
     TitleMatch => "title_match",
     CompleteLinks => "complete_links",
+    Adopted => "adopted",
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1051,6 +1054,17 @@ pub struct TaskPr {
     pub review_cursor: i64,
     /// Review rounds requested on the PR: its `@codex review` comments.
     pub review_rounds: i64,
+    /// When the PR was linked: the tiebreak of the stack order.
+    pub linked_at: OffsetDateTime,
+    /// The PR's place in its task's stack (1-based), computed on read by `stack_order`.
+    pub position: u32,
+    /// How many PRs the task's stack holds (computed on read).
+    pub of: u32,
+    /// The parent PR (task and number) when this PR's base is another task's PR head; `None`
+    /// when not stacked or stacked inside its own task. Written by the poller.
+    pub stacked_on: Option<(TaskId, i64)>,
+    /// The parent head SHA this PR was last told to restack onto (one wake per force-push).
+    pub restack_sha: Option<String>,
 }
 
 /// A review comment on a linked PR that carries a severity badge (see `Severity`).

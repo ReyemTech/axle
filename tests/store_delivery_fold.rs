@@ -111,11 +111,10 @@ impl Env {
                 actor: Actor::Agent(by.agent.id, by.session.id),
                 token: Some(by.session.token_id),
                 now: self.clock.now(),
-                replace: true,
             })
             .await
             .unwrap();
-        assert!(matches!(out, LinkOutcome::Linked(_)), "{out:?}");
+        assert!(matches!(out, LinkOutcome::Linked { .. }), "{out:?}");
         self.store.get_task(task.id).await.unwrap().unwrap()
     }
 

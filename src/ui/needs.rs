@@ -466,13 +466,9 @@ async fn delivery_needs(
         .await?;
     delivering.sort_by_key(|t| t.updated_at);
     let ids: Vec<TaskId> = delivering.iter().map(|t| t.id).collect();
-    let prs: std::collections::HashMap<TaskId, crate::domain::TaskPr> = state
-        .store
-        .task_prs(&ids)
-        .await?
-        .into_iter()
-        .map(|p| (p.task_id, p))
-        .collect();
+    // A stall reads the task's current PR (`current_pr`).
+    let prs: std::collections::HashMap<TaskId, crate::domain::TaskPr> =
+        crate::store::current_by_task(&state.store.task_prs(&ids).await?);
     let mut cards = Vec::new();
     for t in delivering {
         let Some(pr) = prs.get(&t.id).filter(|p| p.number.is_some()) else {

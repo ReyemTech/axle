@@ -29,6 +29,7 @@ mod reservations;
 mod scopes;
 mod signals;
 mod tasks;
+mod untracked;
 mod usage;
 mod wake;
 mod wake_queue;
@@ -49,6 +50,7 @@ pub use reservations::*;
 pub use scopes::{DEFAULT_SCOPE_NAME, Isolation, ScopeKeyKind};
 pub use signals::*;
 pub use tasks::*;
+pub use untracked::*;
 pub use usage::*;
 pub use wake::*;
 pub use wake_queue::*;
@@ -222,38 +224,43 @@ pub trait Store: Send + Sync {
 
     // ---- delivery: PR links and completion ----
 
-    /// Links `req.pr` to `req.task` in one transaction (the task row is locked first). Refused
-    /// (`Closed`) for a `done` / `cancelled` task. The task's own PR again is `Unchanged`;
-    /// with a different PR linked, `replace = false` gives `HasLink`, and a task whose
-    /// `delivery_stage` reached `merged` gives `AlreadyMerged` (the linked PR's number). A PR
-    /// whose `(repo, number)` or `url` belongs to another task gives `TakenBy`. On link:
-    /// replaces any previous row, sets `delivery_stage = max(current, in_pr)`, records
-    /// `task_stages(in_pr)` if absent, bumps `version` / `updated_at = now`, and appends
-    /// `pr_linked` (payload `url`) or `pr_relinked` (payload `url`, `previous_url`).
+    /// Adds `req.pr` to `req.task`'s stack in one transaction (the task row is locked
+    /// first). Refused (`Closed`) for a `done` / `cancelled` task. A PR the task already holds
+    /// is `Unchanged`; a task whose own stage reached `merged` gives `AlreadyMerged` (its
+    /// current PR's number). A PR whose `(repo, number)` or `url` belongs to another task
+    /// gives `TakenBy`. On link: appends a row (`linked_at = now`), keeps every other row,
+    /// sets `delivery_stage = max(current, in_pr)`, records `task_stages(in_pr)` if absent,
+    /// bumps `version` / `updated_at = now`, appends `pr_linked` (payload `url`), and reports
+    /// the PR's `position` of `of` in stack order. When the task's current PR (`current_pr`)
+    /// changes, its `pr` file reservations go.
     async fn link_pr(&self, req: &LinkPrRequest) -> StoreResult<LinkOutcome>;
     /// `task_update` with a PR and a status change: `link_pr` of `link`, then the guarded
     /// transition `req`, in one transaction (the task row is locked first). Both apply or
-    /// neither does: a refused link (any outcome but `Linked`, `Relinked` or `Unchanged`)
-    /// gives `LinkRefused`, a transition whose guard did not match gives `Missed`.
+    /// neither does: a refused link (any outcome but `Linked` or `Unchanged`) gives
+    /// `LinkRefused`, a transition whose guard did not match gives `Missed`.
     async fn link_pr_and_transition(
         &self,
         link: &LinkPrRequest,
         req: &TransitionRequest,
     ) -> StoreResult<LinkedTransition>;
-    /// Removes the task's PR link, guarded: the task is not `done` / `cancelled` /
-    /// `delivering` and its stage is before `merged`. Sets `delivery_stage = NULL`, bumps
-    /// `version`, appends `pr_unlinked` (payload `previous_url`). Returns the removed link;
-    /// `None` when there was none or the guard did not match.
+    /// Removes the PR `url` from the task's stack, guarded: the task is not `done` /
+    /// `cancelled` / `delivering` and its own stage is before `merged`. Removing the last PR
+    /// sets `delivery_stage = NULL`; removing the current PR drops its `pr` reservations.
+    /// Bumps `version`, appends `pr_unlinked` (payload `previous_url`). Returns the removed
+    /// link; `None` when the task does not hold `url` or the guard did not match.
     async fn unlink_pr(
         &self,
         task: TaskId,
+        url: &str,
         actor: Actor,
         token: Option<TokenId>,
         now: OffsetDateTime,
     ) -> StoreResult<Option<TaskPr>>;
-    /// The task's PR link.
+    /// The task's current PR: the last open PR of its stack, else the last merged one, else
+    /// the last (closed) one (see `current_pr`).
     async fn task_pr(&self, task: TaskId) -> StoreResult<Option<TaskPr>>;
-    /// The PR links of the listed tasks (tasks without one are left out), by task id.
+    /// Every PR of the listed tasks (tasks without one are left out), grouped by task, each
+    /// task's PRs in stack order with `position` / `of` filled in.
     async fn task_prs(&self, tasks: &[TaskId]) -> StoreResult<Vec<TaskPr>>;
     /// The stages a task reached, in stage order.
     async fn task_stages(&self, task: TaskId) -> StoreResult<Vec<TaskStageRow>>;
@@ -490,6 +497,37 @@ pub trait Store: Send + Sync {
     /// The open GitHub PRs with at least one review round whose task is not `done` /
     /// `cancelled`, by task id (for the review cap in Needs you).
     async fn reviewed_open_prs(&self) -> StoreResult<Vec<TaskPr>>;
+    /// Records that the PR `url` (held by `task` as PR `number`) is this PR's stack parent:
+    /// its base is another task's PR head. Whether the row changed; `false` when no task
+    /// holds `url`.
+    async fn set_pr_stack_parent(&self, url: &str, task: TaskId, number: i64) -> StoreResult<bool>;
+    /// Clears the PR `url`'s cross-task stack parent. Whether the row changed.
+    async fn clear_pr_stack_parent(&self, url: &str) -> StoreResult<bool>;
+    /// The one-wake rule for a parent force-push: a guarded write of `restack_sha =
+    /// parent_sha` on the PR `url`, applied only if it holds another value. `true` for the
+    /// single winner, which sends the restack wake.
+    async fn claim_restack(&self, url: &str, parent_sha: &str) -> StoreResult<bool>;
+    /// Records a sighting of an open PR no task holds: inserts it, or updates its text,
+    /// refs, trouble and `last_seen_at`; a new head SHA clears `dismissed_at`. `None` (nothing
+    /// written) when a task holds the PR's URL or `(repo, number)`.
+    async fn upsert_untracked_pr(&self, seen: &UntrackedSeen) -> StoreResult<Option<UntrackedPr>>;
+    /// The project's untracked PRs that are neither dismissed nor adopted, by repo and
+    /// number.
+    async fn untracked_prs(&self, project: ProjectId) -> StoreResult<Vec<UntrackedPr>>;
+    /// **Dismiss**: hides the untracked PR until its head moves. Whether it applied (the PR
+    /// is listed, not dismissed and not adopted).
+    async fn dismiss_untracked_pr(
+        &self,
+        repo: &str,
+        number: i64,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// **Create task**, in one transaction: inserts `req.task` (with `delivery_stage =
+    /// in_pr`), its first event and message, links the PR (`linked_by = 'adopted'`,
+    /// `task_stages(in_pr)`, `pr_linked`), and sets `adopted_task`. `None` (nothing written)
+    /// when the PR is not listed, already adopted, held by a task, or in another project
+    /// than `req.task`.
+    async fn adopt_untracked_pr(&self, req: &AdoptRequest) -> StoreResult<Option<Task>>;
     /// Sets a scope's health. An unchanged state keeps `since` and only updates `until`;
     /// `ok` stamps `last_ok_at = now`. Returns whether the state changed (a new scope counts
     /// as changed unless it starts `ok`).

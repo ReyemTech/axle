@@ -63,10 +63,9 @@ pub async fn stalls(
     let pr_closed: HashSet<TaskId> = if linked.is_empty() {
         HashSet::new()
     } else {
-        store
-            .task_prs(&linked)
-            .await?
-            .into_iter()
+        // Closed when the task's current PR is: no PR of its stack is still open.
+        crate::store::current_by_task(&store.task_prs(&linked).await?)
+            .into_values()
             .filter(|p| matches!(p.state, PrState::Merged | PrState::Closed))
             .map(|p| p.task_id)
             .collect()

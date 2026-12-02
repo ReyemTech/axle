@@ -3059,9 +3059,10 @@ impl TaskService {
         let ids: Vec<TaskId> = overlaps.iter().map(|o| o.task.id).collect();
         let prs = self.store.task_prs(&ids).await?;
         for o in overlaps.iter_mut() {
+            // The top of the task's stack: new work stacks on its last open PR.
             let open = prs
                 .iter()
-                .find(|p| p.task_id == o.task.id && p.state == PrState::Open);
+                .rfind(|p| p.task_id == o.task.id && p.state == PrState::Open);
             o.open_pr = open.and_then(|p| p.number);
             o.branch = open
                 .and_then(|p| p.head_ref.clone())

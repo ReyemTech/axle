@@ -31,8 +31,6 @@ pub struct LinkPrRequest {
     pub actor: Actor,
     pub token: Option<TokenId>,
     pub now: OffsetDateTime,
-    /// `false` for the fallback match: links only when the task has no PR.
-    pub replace: bool,
 }
 
 /// What `link_pr` did.
@@ -41,10 +39,11 @@ pub struct LinkPrRequest {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkOutcome {
-    Linked(Task),
-    Relinked {
+    /// The PR was added to the task's stack, at `position` of `of`.
+    Linked {
         task: Task,
-        previous: TaskPr,
+        position: u32,
+        of: u32,
     },
     /// The task already has this PR.
     Unchanged(Task),
@@ -54,8 +53,6 @@ pub enum LinkOutcome {
     AlreadyMerged {
         number: Option<i64>,
     },
-    /// `replace = false` and the task has another PR.
-    HasLink,
     Closed(TaskStatus),
     NotFound,
 }
@@ -65,7 +62,7 @@ pub enum LinkOutcome {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum LinkedTransition {
-    /// Both applied; `link` is `Linked`, `Relinked` or `Unchanged`.
+    /// Both applied; `link` is `Linked` or `Unchanged`.
     Applied {
         link: LinkOutcome,
         transitioned: Transitioned,
@@ -80,7 +77,7 @@ pub enum LinkedTransition {
 pub(crate) fn link_applies(outcome: &LinkOutcome) -> bool {
     matches!(
         outcome,
-        LinkOutcome::Linked(_) | LinkOutcome::Relinked { .. } | LinkOutcome::Unchanged(_)
+        LinkOutcome::Linked { .. } | LinkOutcome::Unchanged(_)
     )
 }
 
@@ -221,29 +218,22 @@ pub(crate) fn move_delivers(
         && last_enabled(stages).is_some_and(|last| to >= last)
 }
 
-/// The `pr_linked` (or, replacing `previous`, `pr_relinked`) event of a link.
+/// The `pr_linked` event of a link (payload `url`). `pr_relinked` is history only: a link
+/// now adds to the stack.
 pub(crate) fn pr_linked_event(
     task: TaskId,
     url: &str,
-    previous: Option<&TaskPr>,
     actor: Actor,
     at: OffsetDateTime,
 ) -> TaskEvent {
-    let (kind, payload) = match previous {
-        None => (TaskEventKind::PrLinked, serde_json::json!({ "url": url })),
-        Some(p) => (
-            TaskEventKind::PrRelinked,
-            serde_json::json!({ "url": url, "previous_url": p.url }),
-        ),
-    };
     TaskEvent {
         id: uuid::Uuid::now_v7(),
         task_id: task,
         at,
         actor,
-        kind,
+        kind: TaskEventKind::PrLinked,
         note: None,
-        payload: Some(payload),
+        payload: Some(serde_json::json!({ "url": url })),
     }
 }
 
@@ -315,25 +305,21 @@ pub(crate) struct ParentState {
 
 /// Why `link_pr` refuses before looking for another holder of the PR, if it does: the
 /// task's own stage is `own` (its `task_stages`), never a parent's derived `delivery_stage`.
+/// `stack` is the task's PRs in stack order.
 pub(crate) fn link_refusal(
     task: &Task,
-    existing: Option<&TaskPr>,
+    stack: &[TaskPr],
     own: Option<DeliveryStage>,
     req: &LinkPrRequest,
 ) -> Option<LinkOutcome> {
     if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
         return Some(LinkOutcome::Closed(task.status));
     }
-    if let Some(e) = existing {
-        if same_pr(e, &req.pr) {
-            return Some(LinkOutcome::Unchanged(task.clone()));
-        }
-        if !req.replace {
-            return Some(LinkOutcome::HasLink);
-        }
+    if stack.iter().any(|e| same_pr(e, &req.pr)) {
+        return Some(LinkOutcome::Unchanged(task.clone()));
     }
     (own >= Some(DeliveryStage::Merged)).then(|| LinkOutcome::AlreadyMerged {
-        number: existing.and_then(|e| e.number),
+        number: current_pr(stack).and_then(|e| e.number),
     })
 }
 
@@ -508,6 +494,111 @@ pub(crate) fn push_moved(moved: &mut Vec<Task>, task: Task) {
     moved.push(task);
 }
 
+/// One task's PRs in stack order, with `position` and `of` filled in.
+///
+/// A root is a PR whose `base_ref` is not the `head_ref` of a sibling; after each PR comes
+/// the sibling whose `base_ref` is its `head_ref`. Roots, forks and PRs off any chain follow
+/// by `linked_at` (then URL). Closed, unmerged PRs (superseded) sit last. Positions are
+/// computed on every read, never stored.
+pub fn stack_order(prs: &[TaskPr]) -> Vec<TaskPr> {
+    use crate::domain::PrState;
+    let mut sorted: Vec<&TaskPr> = prs.iter().collect();
+    sorted.sort_by(|a, b| {
+        let closed = |p: &TaskPr| p.state == PrState::Closed;
+        (closed(a), a.linked_at, &a.url).cmp(&(closed(b), b.linked_at, &b.url))
+    });
+    let (live, closed): (Vec<&TaskPr>, Vec<&TaskPr>) =
+        sorted.into_iter().partition(|p| p.state != PrState::Closed);
+    let heads: std::collections::HashSet<&str> =
+        live.iter().filter_map(|p| p.head_ref.as_deref()).collect();
+    let is_root = |p: &TaskPr| p.base_ref.as_deref().is_none_or(|b| !heads.contains(b));
+    let mut placed = vec![false; live.len()];
+    let mut out: Vec<&TaskPr> = Vec::with_capacity(prs.len());
+    // Depth first from each root, children by `linked_at`; a cycle (no root) is picked up
+    // by the second pass, which starts from the first PR not yet placed.
+    for roots_only in [true, false] {
+        for i in 0..live.len() {
+            if placed[i] || (roots_only && !is_root(live[i])) {
+                continue;
+            }
+            let mut stack = vec![i];
+            while let Some(j) = stack.pop() {
+                if placed[j] {
+                    continue;
+                }
+                placed[j] = true;
+                out.push(live[j]);
+                if let Some(head) = live[j].head_ref.as_deref() {
+                    // Pushed in reverse so the earliest-linked child comes next.
+                    for k in (0..live.len()).rev() {
+                        if !placed[k] && live[k].base_ref.as_deref() == Some(head) {
+                            stack.push(k);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.extend(closed);
+    let of = u32::try_from(out.len()).unwrap_or(u32::MAX);
+    out.into_iter()
+        .zip(1..)
+        .map(|(p, position)| TaskPr {
+            position,
+            of,
+            ..p.clone()
+        })
+        .collect()
+}
+
+/// Rows of several tasks, grouped by task (in the order each task first appears) and each
+/// task's PRs in stack order (see `stack_order`).
+pub fn stacks(rows: Vec<TaskPr>) -> Vec<TaskPr> {
+    let mut groups: Vec<(TaskId, Vec<TaskPr>)> = Vec::new();
+    for pr in rows {
+        match groups.iter_mut().find(|(t, _)| *t == pr.task_id) {
+            Some((_, g)) => g.push(pr),
+            None => groups.push((pr.task_id, vec![pr])),
+        }
+    }
+    groups
+        .into_iter()
+        .flat_map(|(_, g)| stack_order(&g))
+        .collect()
+}
+
+/// The one PR a caller means by "the task's PR", from a stack-ordered list: the last open
+/// PR, else the last merged one, else the last (a closed PR).
+pub fn current_pr(stack: &[TaskPr]) -> Option<&TaskPr> {
+    use crate::domain::PrState;
+    let last = |state: PrState| stack.iter().rev().find(|p| p.state == state);
+    last(PrState::Open)
+        .or_else(|| last(PrState::Merged))
+        .or_else(|| stack.last())
+}
+
+/// Each task's current PR (`current_pr`) from `task_prs` rows, by task.
+pub fn current_by_task(rows: &[TaskPr]) -> std::collections::HashMap<TaskId, TaskPr> {
+    let mut by_task: std::collections::HashMap<TaskId, Vec<TaskPr>> =
+        std::collections::HashMap::new();
+    for p in rows {
+        by_task.entry(p.task_id).or_default().push(p.clone());
+    }
+    by_task
+        .into_iter()
+        .filter_map(|(t, stack)| current_pr(&stack).map(|p| (t, p.clone())))
+        .collect()
+}
+
+/// Where the PR `url` sits in a stack-ordered list: `(position, of)`.
+pub(crate) fn linked_at_position(stack: &[TaskPr], url: &str) -> (u32, u32) {
+    let of = u32::try_from(stack.len()).unwrap_or(u32::MAX);
+    stack
+        .iter()
+        .find(|p| p.url == url)
+        .map_or((of, of), |p| (p.position, p.of))
+}
+
 /// The `project_delivery.stages` column: a JSON array of stage strings.
 pub fn stages_to_json(stages: &[DeliveryStage]) -> String {
     serde_json::Value::from(stages.iter().map(|s| s.as_str()).collect::<Vec<_>>()).to_string()
@@ -561,5 +652,166 @@ pub(crate) fn stages_delivered_event(task: TaskId, d: &ProjectDelivery) -> TaskE
         kind: TaskEventKind::Delivered,
         note: Some(delivered_note(&d.stages)),
         payload: None,
+    }
+}
+
+#[cfg(test)]
+mod stack_tests {
+    use super::*;
+    use crate::domain::{CiState, PrState, ReviewState};
+    use time::macros::datetime;
+
+    fn pr(n: i64, head: &str, base: &str, minute: u8, state: PrState) -> TaskPr {
+        TaskPr {
+            task_id: TaskId::new(),
+            project_id: crate::domain::ProjectId::new(),
+            repo: "acme/web".into(),
+            number: Some(n),
+            url: format!("https://github.com/acme/web/pull/{n}"),
+            linked_by: PrLinkedBy::Agent,
+            head_ref: Some(head.into()),
+            base_ref: Some(base.into()),
+            head_sha: None,
+            title: None,
+            state,
+            merged_at: None,
+            merge_commit_sha: None,
+            ci_state: CiState::None,
+            ci_failing: Vec::new(),
+            checked_at: None,
+            mergeable: None,
+            review_state: ReviewState::None,
+            review_comment_cursor: 0,
+            review_cursor: 0,
+            review_rounds: 0,
+            linked_at: datetime!(2026-12-02 10:00 UTC) + time::Duration::minutes(minute.into()),
+            position: 0,
+            of: 0,
+            stacked_on: None,
+            restack_sha: None,
+        }
+    }
+
+    fn order(prs: &[TaskPr]) -> Vec<(Option<i64>, u32, u32)> {
+        stack_order(prs)
+            .into_iter()
+            .map(|p| (p.number, p.position, p.of))
+            .collect()
+    }
+
+    #[test]
+    fn single_pr_is_one_of_one() {
+        let one = [pr(1, "a", "main", 0, PrState::Open)];
+        assert_eq!(order(&one), vec![(Some(1), 1, 1)]);
+        assert!(stack_order(&[]).is_empty());
+    }
+
+    #[test]
+    fn chain_follows_bases_not_link_order() {
+        let prs = [
+            pr(3, "c", "b", 0, PrState::Open),
+            pr(1, "a", "main", 1, PrState::Open),
+            pr(2, "b", "a", 2, PrState::Open),
+        ];
+        assert_eq!(
+            order(&prs),
+            vec![(Some(1), 1, 3), (Some(2), 2, 3), (Some(3), 3, 3)]
+        );
+    }
+
+    #[test]
+    fn independent_prs_and_forks_follow_linked_at() {
+        // #1 and #4 are both roots; #2 and #3 both stack on #1 (a fork).
+        let prs = [
+            pr(4, "d", "main", 3, PrState::Open),
+            pr(3, "c", "a", 2, PrState::Open),
+            pr(2, "b", "a", 1, PrState::Open),
+            pr(1, "a", "main", 0, PrState::Open),
+        ];
+        let numbers: Vec<_> = order(&prs).into_iter().map(|o| o.0).collect();
+        assert_eq!(numbers, vec![Some(1), Some(2), Some(3), Some(4)]);
+    }
+
+    #[test]
+    fn gap_in_the_chain_starts_a_new_root() {
+        // #2 (b on a) was unlinked: #3 (c on b) is a root of its own.
+        let prs = [
+            pr(3, "c", "b", 2, PrState::Open),
+            pr(1, "a", "main", 0, PrState::Open),
+        ];
+        assert_eq!(order(&prs), vec![(Some(1), 1, 2), (Some(3), 2, 2)]);
+    }
+
+    #[test]
+    fn closed_unmerged_prs_sit_last() {
+        let prs = [
+            pr(1, "a", "main", 0, PrState::Closed),
+            pr(2, "a2", "main", 1, PrState::Open),
+            pr(3, "b", "a2", 2, PrState::Open),
+        ];
+        let numbers: Vec<_> = order(&prs).into_iter().map(|o| o.0).collect();
+        assert_eq!(numbers, vec![Some(2), Some(3), Some(1)]);
+    }
+
+    #[test]
+    fn a_base_cycle_still_lists_every_pr_once() {
+        let prs = [
+            pr(1, "a", "b", 0, PrState::Open),
+            pr(2, "b", "a", 1, PrState::Open),
+        ];
+        let numbers: Vec<_> = order(&prs).into_iter().map(|o| o.0).collect();
+        assert_eq!(numbers, vec![Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn current_pr_is_last_open_then_last_merged_then_last() {
+        let stack = stack_order(&[
+            pr(1, "a", "main", 0, PrState::Merged),
+            pr(2, "b", "a", 1, PrState::Open),
+            pr(3, "c", "b", 2, PrState::Open),
+        ]);
+        assert_eq!(current_pr(&stack).and_then(|p| p.number), Some(3));
+        let merged = stack_order(&[
+            pr(1, "a", "main", 0, PrState::Merged),
+            pr(2, "b", "a", 1, PrState::Merged),
+            pr(3, "x", "main", 2, PrState::Closed),
+        ]);
+        assert_eq!(current_pr(&merged).and_then(|p| p.number), Some(2));
+        let closed = stack_order(&[pr(1, "a", "main", 0, PrState::Closed)]);
+        assert_eq!(current_pr(&closed).and_then(|p| p.number), Some(1));
+        assert!(current_pr(&[]).is_none());
+    }
+
+    #[test]
+    fn stacks_group_by_task_and_order_each() {
+        let mut a1 = pr(1, "a", "main", 0, PrState::Open);
+        let mut a2 = pr(2, "b", "a", 1, PrState::Open);
+        let mut b1 = pr(3, "x", "main", 0, PrState::Open);
+        let (ta, tb) = (TaskId::new(), TaskId::new());
+        (a1.task_id, a2.task_id, b1.task_id) = (ta, ta, tb);
+        let out: Vec<_> = stacks(vec![a2, b1, a1])
+            .into_iter()
+            .map(|p| (p.task_id, p.number, p.position, p.of))
+            .collect();
+        assert_eq!(
+            out,
+            vec![
+                (ta, Some(1), 1, 2),
+                (ta, Some(2), 2, 2),
+                (tb, Some(3), 1, 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn current_by_task_picks_each_tasks_current_pr() {
+        let mut a1 = pr(1, "a", "main", 0, PrState::Open);
+        let mut a2 = pr(2, "b", "a", 1, PrState::Open);
+        let mut b1 = pr(3, "x", "main", 0, PrState::Merged);
+        let (ta, tb) = (TaskId::new(), TaskId::new());
+        (a1.task_id, a2.task_id, b1.task_id) = (ta, ta, tb);
+        let by = current_by_task(&stacks(vec![a2, b1, a1]));
+        assert_eq!(by[&ta].number, Some(2));
+        assert_eq!(by[&tb].number, Some(3));
     }
 }

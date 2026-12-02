@@ -440,9 +440,20 @@ async fn seed(raw: &RawDb) {
             "INSERT INTO task_prs (task_id, project_id, repo, number, url, linked_by, head_ref, \
              base_ref, head_sha, title, state, merged_at, merge_commit_sha, ci_state, \
              ci_failing, checked_at, mergeable, review_state, review_comment_cursor, \
-             review_cursor, review_rounds) VALUES ('{K3}', '{P1}', 'acme/web', 12, \
+             review_cursor, review_rounds, linked_at) VALUES ('{K3}', '{P1}', 'acme/web', 12, \
              'https://github.com/acme/web/pull/12', 'agent', 'feat/x', 'main', 'abc', 'PR', \
-             'merged', {}, 'def', 'failing', '[\"lint\"]', {}, 'clean', 'approved', 77, 5, 3)",
+             'merged', {}, 'def', 'failing', '[\"lint\"]', {}, 'clean', 'approved', 77, 5, 3, \
+             {})",
+            ts(22),
+            ts(23),
+            ts(23)
+        ),
+        format!(
+            "INSERT INTO untracked_prs (project_id, repo, number, url, title, author, is_bot, \
+             head_ref, base_ref, head_sha, trouble, first_seen_at, last_seen_at, dismissed_at, \
+             adopted_task) VALUES ('{P1}', 'acme/web', 13, \
+             'https://github.com/acme/web/pull/13', 'Bump deps', 'renovate[bot]', TRUE, \
+             'renovate/x', 'main', 'fed', '[\"ci_failing\"]', {}, {}, NULL, NULL)",
             ts(22),
             ts(23)
         ),
