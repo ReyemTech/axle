@@ -691,3 +691,43 @@ async fn cancelled_reset_is_not_a_clear() {
         ]
     );
 }
+
+/// Newer handoffs of sibling sessions (one agent identity) never hide a session's live one.
+#[tokio::test]
+async fn live_handoff_not_hidden_by_siblings() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(INFRA, "mac", "claude-code").await;
+    let t = app.task(&a, "Ship it", None).await;
+    app.claim(&a, t.id).await;
+    let h = app
+        .state
+        .handoff
+        .request(a.session.id, HandoffTrigger::Human, HandoffBy::Human, None)
+        .await
+        .unwrap()
+        .unwrap();
+    for _ in 0..12 {
+        app.clock.advance(time::Duration::seconds(1));
+        let sib = app.agent(INFRA, "mac", "claude-code").await;
+        assert_eq!(sib.agent.id, a.agent.id);
+        let other = app
+            .state
+            .handoff
+            .request(
+                sib.session.id,
+                HandoffTrigger::Human,
+                HandoffBy::Human,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        app.state.handoff.cancel(other.id, "test").await.unwrap();
+    }
+    let page = app.get(&format!("/ui/tasks/{}", t.id), Some(&cookie)).await;
+    assert_eq!(
+        actions(&page, ".owner-handoff"),
+        [format!("/ui/handoffs/{}/cancel", h.id)]
+    );
+}

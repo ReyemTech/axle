@@ -203,18 +203,39 @@ pub async fn session_panel(
     label: &str,
     now: OffsetDateTime,
 ) -> StoreResult<Option<HandoffPanel>> {
-    let recent = state
-        .store
-        .list_handoffs(&HandoffQuery {
-            agent: Some(agent),
-            limit: 10,
-            ..HandoffQuery::default()
-        })
-        .await?;
-    let found = recent.into_iter().find(|h| {
-        let mine = h.session_id == session || h.to_session_id == Some(session);
-        mine && (h.state.is_live() || now - h.updated_at <= ENDED_SHOWN)
-    });
+    // The live one first: sibling sessions of the same agent never push it out of a list.
+    let found = match state.store.live_handoff(session).await? {
+        Some(h) => Some(h),
+        None => {
+            // Else the newest that ended just now: one this session sent, or one it received
+            // (another session's, so looked for among the agent's latest).
+            let sent = state
+                .store
+                .list_handoffs(&HandoffQuery {
+                    session: Some(session),
+                    limit: 1,
+                    ..HandoffQuery::default()
+                })
+                .await?
+                .into_iter()
+                .next();
+            let received = state
+                .store
+                .list_handoffs(&HandoffQuery {
+                    agent: Some(agent),
+                    states: vec![HandoffState::Consumed],
+                    limit: 20,
+                    ..HandoffQuery::default()
+                })
+                .await?
+                .into_iter()
+                .find(|h| h.to_session_id == Some(session) && h.session_id != session);
+            sent.into_iter()
+                .chain(received)
+                .filter(|h| now - h.updated_at <= ENDED_SHOWN)
+                .max_by_key(|h| h.updated_at)
+        }
+    };
     Ok(found.map(|h| {
         let line = lines(&h, label).pop().map(|(_, l)| l).unwrap_or_default();
         HandoffPanel {
