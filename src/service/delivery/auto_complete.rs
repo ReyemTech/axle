@@ -1,15 +1,21 @@
 //! `delivery.auto_complete`: the GitHub poller finishes a task its agent left `claimed`.
 //!
-//! - **Clean PR.** A `claimed` task whose open PR's head has green CI, a review, and no
-//!   unresolved review threads is completed (`complete_task`, as `task_complete` does).
-//! - **Merged PR.** A `claimed` or `blocked` task whose PR was merged into the default branch
-//!   is completed whatever its review said: the merge is the owner's decision.
-//! - **Reverse.** A `delivering` task before Merged whose open PR gets a review thread after
-//!   the completion that is unresolved and not outdated goes back to `claimed` for its owner,
-//!   who is woken as for any review. A merge never reopens anything.
+//! A task can hold several PRs (a stack); the rules look at all of them (`stack_verdict`).
+//!
+//! - **Clean stack.** A `claimed` task whose every open PR's head has green CI, a review,
+//!   and no unresolved review threads (the others merged, or closed and ignored) is
+//!   completed (`complete_task`, as `task_complete` does). An open PR whose review state was
+//!   not read this cycle keeps it pending.
+//! - **Merged stack.** A `claimed` or `blocked` task whose last open PR was merged into the
+//!   default branch (every other PR merged or closed) is completed whatever its review said:
+//!   the merge is the owner's decision.
+//! - **Reverse.** A `delivering` task before Merged whose open PR (any of them) gets a review
+//!   thread after the completion that is unresolved and not outdated goes back to `claimed`
+//!   for its owner, who is woken as for any review. A merge never reopens anything.
 //!
 //! Every move is a guarded store write (status, owner session, `version`), so the same
-//! state polled twice writes once. The verdict itself (`verdict`) is pure.
+//! state polled twice writes once. The verdicts themselves (`verdict`, `stack_verdict`) are
+//! pure.
 
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -171,6 +177,64 @@ pub fn receipt_commits(body: &str) -> Vec<String> {
     out
 }
 
+/// Where a task's stack of PRs stands (see `stack_verdict`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StackVerdict {
+    /// Every open PR is clean on its head with CI passing (the others merged or closed).
+    Clean,
+    /// Every PR that was not closed unmerged is merged, and there is at least one.
+    Merged,
+    /// Anything else, with the first PR that holds it (its number), when one does.
+    Pending(Option<i64>),
+}
+
+/// Whether the open PR `pr` is clean by `v`: read on the head whose CI Axle read, CI
+/// passing, not seen conflicting by the last single read, and clean by its review state.
+fn pr_clean(pr: &TaskPr, v: Option<&Verdict>) -> bool {
+    let Some(v) = v else {
+        return false;
+    };
+    pr.head_sha
+        .as_deref()
+        .is_some_and(|h| v.head_sha.eq_ignore_ascii_case(h))
+        && v.open
+        && pr.ci_state == CiState::Passing
+        && pr.mergeable.as_deref() != Some("dirty")
+        && v.clean()
+}
+
+/// The task-level rule over each linked PR (in stack order) and its review state as read
+/// this cycle (`None`: not read). Closed, unmerged PRs (superseded) are ignored; an open PR
+/// not read is never clean; a task whose PRs are all closed is pending.
+pub fn stack_verdict(prs: &[(TaskPr, Option<Verdict>)]) -> StackVerdict {
+    let live: Vec<&(TaskPr, Option<Verdict>)> = prs
+        .iter()
+        .filter(|(p, _)| p.state != PrState::Closed)
+        .collect();
+    if live.is_empty() {
+        return StackVerdict::Pending(None);
+    }
+    if live.iter().all(|(p, _)| p.state == PrState::Merged) {
+        return StackVerdict::Merged;
+    }
+    match live
+        .iter()
+        .find(|(p, v)| p.state == PrState::Open && !pr_clean(p, v.as_ref()))
+    {
+        Some((p, _)) => StackVerdict::Pending(p.number),
+        None => StackVerdict::Clean,
+    }
+}
+
+/// " (k of N)" naming `pr`'s place in its task's stack, or nothing for a task with one PR.
+pub fn place(pr: &TaskPr) -> String {
+    if pr.of > 1 {
+        format!(" ({} of {})", pr.position, pr.of)
+    } else {
+        String::new()
+    }
+}
+
 /// How often a merge's completion is tried again after its guard lost a race.
 const MERGE_RETRIES: usize = 3;
 
@@ -196,58 +260,120 @@ impl DeliveryService {
             .auto_complete())
     }
 
-    /// Applies one GraphQL read of `task`'s PR (`pr` as stored, `v` as just read): completes
-    /// a clean `claimed` task, or reopens a `delivering` one with new findings (see the module
-    /// comment). Anything else, or the setting off, does nothing.
-    pub async fn apply_pr_verdict(
+    /// Applies the review state of `task`'s PRs as read this cycle (`reads`: every linked
+    /// PR as stored, in stack order, each with its GraphQL read or `None`): completes a
+    /// `claimed` task whose stack is clean, or reopens a `delivering` one with new findings
+    /// on any open PR (see the module comment). Anything else, or the setting off, does
+    /// nothing.
+    pub async fn apply_stack_verdict(
         &self,
         task: &Task,
-        pr: &TaskPr,
-        v: &Verdict,
+        reads: &[(TaskPr, Option<Verdict>)],
     ) -> Result<AutoOutcome, DeliveryError> {
         if !self.auto_complete_on(task).await? {
             return Ok(AutoOutcome::Nothing);
         }
-        let (Some(number), Some(head)) = (pr.number, pr.head_sha.as_deref()) else {
-            return Ok(AutoOutcome::Nothing);
-        };
-        // Only the head whose CI Axle read counts; an old clean SHA never does.
-        if pr.state != PrState::Open || !v.open || !v.head_sha.eq_ignore_ascii_case(head) {
-            return Ok(AutoOutcome::Nothing);
-        }
-        let short = &head[..head.len().min(7)];
         match task.status {
-            // A PR the last single read saw conflicting (`dirty`) is never clean either.
-            TaskStatus::Claimed
-                if pr.ci_state == CiState::Passing
-                    && pr.mergeable.as_deref() != Some("dirty")
-                    && v.clean() =>
-            {
-                let done = self
-                    .system_complete(
-                        task,
-                        &[TaskStatus::Claimed],
-                        "Auto-completed: review clean, CI green".into(),
-                        format!(
-                            "Auto-completed: review clean, CI green. PR #{number} ({}) at \
-                             `{short}` has passing CI, a review, and no unresolved review \
-                             threads. Delivery tracking (merge, release) carries on from here.",
-                            pr.url
-                        ),
-                        format!(
-                            "Auto-completed by Axle: PR #{number} is clean at {short} (CI green, \
-                             reviewed, no unresolved review threads). {}",
-                            pr.url
-                        ),
-                        serde_json::json!({ "auto": "clean_pr", "head_sha": head }),
-                        &pr.url,
-                    )
-                    .await?;
-                Ok(done.map_or(AutoOutcome::Missed, AutoOutcome::Completed))
+            TaskStatus::Claimed if stack_verdict(reads) == StackVerdict::Clean => {
+                self.complete_clean(task, reads).await
             }
-            TaskStatus::Delivering => self.reopen_on_findings(task, pr, number, v).await,
+            TaskStatus::Delivering => {
+                for (pr, v) in reads {
+                    let (Some(number), Some(head), Some(v)) =
+                        (pr.number, pr.head_sha.as_deref(), v.as_ref())
+                    else {
+                        continue;
+                    };
+                    // Only the head whose CI Axle read counts.
+                    if pr.state != PrState::Open
+                        || !v.open
+                        || !v.head_sha.eq_ignore_ascii_case(head)
+                    {
+                        continue;
+                    }
+                    match self.reopen_on_findings(task, pr, number, v).await? {
+                        AutoOutcome::Nothing => {}
+                        done => return Ok(done),
+                    }
+                }
+                Ok(AutoOutcome::Nothing)
+            }
             _ => Ok(AutoOutcome::Nothing),
         }
+    }
+
+    /// Completes `task`, whose stack is clean (`reads`, see `apply_stack_verdict`).
+    async fn complete_clean(
+        &self,
+        task: &Task,
+        reads: &[(TaskPr, Option<Verdict>)],
+    ) -> Result<AutoOutcome, DeliveryError> {
+        let open: Vec<&TaskPr> = reads
+            .iter()
+            .map(|(p, _)| p)
+            .filter(|p| p.state == PrState::Open)
+            .collect();
+        let Some(top) = open.last() else {
+            return Ok(AutoOutcome::Nothing);
+        };
+        let (Some(number), Some(head)) = (top.number, top.head_sha.as_deref()) else {
+            return Ok(AutoOutcome::Nothing);
+        };
+        let short = &head[..head.len().min(7)];
+        let links: Vec<String> = reads
+            .iter()
+            .filter(|(p, _)| p.state != PrState::Closed)
+            .map(|(p, _)| p.url.clone())
+            .collect();
+        let (body, summary) = if let [pr] = open.as_slice() {
+            (
+                format!(
+                    "Auto-completed: review clean, CI green. PR #{number}{} ({}) at `{short}` \
+                     has passing CI, a review, and no unresolved review threads. Delivery \
+                     tracking (merge, release) carries on from here.",
+                    place(pr),
+                    pr.url
+                ),
+                format!(
+                    "Auto-completed by Axle: PR #{number}{} is clean at {short} (CI green, \
+                     reviewed, no unresolved review threads). {}",
+                    place(pr),
+                    pr.url
+                ),
+            )
+        } else {
+            let names = open
+                .iter()
+                .map(|p| format!("#{}{}", p.number.unwrap_or_default(), place(p)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            (
+                format!(
+                    "Auto-completed: review clean, CI green. Every open PR of this task ({names}) \
+                     has passing CI, a review on its head, and no unresolved review threads. \
+                     Delivery tracking (merge, release) carries on from here.\n\n{}",
+                    links.join("\n")
+                ),
+                format!(
+                    "Auto-completed by Axle: PRs {names} are clean (CI green, reviewed, no \
+                     unresolved review threads). {}",
+                    links.join(" ")
+                ),
+            )
+        };
+        let numbers: Vec<i64> = open.iter().filter_map(|p| p.number).collect();
+        let done = self
+            .system_complete(
+                task,
+                &[TaskStatus::Claimed],
+                "Auto-completed: review clean, CI green".into(),
+                body,
+                summary,
+                serde_json::json!({ "auto": "clean_pr", "head_sha": head, "prs": numbers }),
+                &links,
+            )
+            .await?;
+        Ok(done.map_or(AutoOutcome::Missed, AutoOutcome::Completed))
     }
 
     /// A merge of `task`'s PR into the default branch: a `claimed` or `blocked` task is
@@ -269,6 +395,7 @@ impl DeliveryService {
         if !self.auto_complete_on(task).await? {
             return Ok(None);
         }
+        let links = vec![url.to_string()];
         let mut current = task.clone();
         for _ in 0..MERGE_RETRIES {
             if !matches!(current.status, TaskStatus::Claimed | TaskStatus::Blocked) {
@@ -287,7 +414,7 @@ impl DeliveryService {
                     ),
                     format!("Auto-completed by Axle: PR #{number} was merged. {url}"),
                     serde_json::json!({ "auto": "merged", "merge_commit_sha": merge_sha }),
-                    url,
+                    &links,
                 )
                 .await?
             {
@@ -314,7 +441,7 @@ impl DeliveryService {
         body: String,
         summary: String,
         extra: serde_json::Value,
-        url: &str,
+        links: &[String],
     ) -> Result<Option<Task>, DeliveryError> {
         let now = self.clock.now();
         let note = self.system_note(task, subject, body, false);
@@ -322,7 +449,7 @@ impl DeliveryService {
             "summary": summary,
             "changed_files": [],
             "tests": null,
-            "links": [url],
+            "links": links,
         });
         if let (Some(p), Some(e)) = (payload.as_object_mut(), extra.as_object()) {
             p.extend(e.clone());
@@ -423,11 +550,15 @@ impl DeliveryService {
         };
         let note = self.system_note(
             task,
-            format!("Back to claimed: new review findings on PR #{number}"),
+            format!(
+                "Back to claimed: new review findings on PR #{number}{}",
+                place(pr)
+            ),
             format!(
                 "Back to claimed: a review after this task was completed left {threads} on PR \
-                 #{number} ({}). Address them (or resolve the threads), then complete the task \
+                 #{number}{} ({}). Address them (or resolve the threads), then complete the task \
                  again; Axle completes it by itself once the head is clean.",
+                place(pr),
                 pr.url
             ),
             true,
@@ -636,5 +767,110 @@ mod tests {
         ));
         let since = time::macros::datetime!(2026-11-30 9:00 UTC);
         assert_eq!(v.new_findings(since), 1);
+    }
+
+    fn pr(n: i64, state: PrState, ci: CiState) -> TaskPr {
+        use crate::domain::{PrLinkedBy, ProjectId, ReviewState, TaskId};
+        TaskPr {
+            task_id: TaskId::new(),
+            project_id: ProjectId::new(),
+            repo: "acme/web".into(),
+            number: Some(n),
+            url: format!("https://github.com/acme/web/pull/{n}"),
+            linked_by: PrLinkedBy::Agent,
+            head_ref: Some(format!("feat/{n}")),
+            base_ref: Some("main".into()),
+            head_sha: Some(HEAD.into()),
+            title: None,
+            state,
+            merged_at: None,
+            merge_commit_sha: None,
+            ci_state: ci,
+            ci_failing: Vec::new(),
+            checked_at: None,
+            mergeable: Some("clean".into()),
+            review_state: ReviewState::None,
+            review_comment_cursor: 0,
+            review_cursor: 0,
+            review_rounds: 0,
+            linked_at: time::macros::datetime!(2026-11-28 10:00 UTC),
+            position: 1,
+            of: 1,
+            stacked_on: None,
+            restack_sha: None,
+        }
+    }
+
+    fn clean_read() -> Option<Verdict> {
+        Some(verdict(&pull(
+            json!([review("codex", "APPROVED", HEAD)]),
+            json!([]),
+            json!([]),
+            false,
+        )))
+    }
+
+    #[test]
+    fn stack_verdict_rules() {
+        let open = |n| pr(n, PrState::Open, CiState::Passing);
+        let merged = |n| pr(n, PrState::Merged, CiState::Passing);
+        let closed = |n| pr(n, PrState::Closed, CiState::Passing);
+        // Every open PR clean and green, the rest merged or closed: clean.
+        assert_eq!(
+            stack_verdict(&[
+                (merged(1), None),
+                (open(2), clean_read()),
+                (open(3), clean_read()),
+                (closed(4), None),
+            ]),
+            StackVerdict::Clean
+        );
+        // All merged or closed, one merged at least: merged.
+        assert_eq!(
+            stack_verdict(&[(merged(1), None), (closed(2), None), (merged(3), None)]),
+            StackVerdict::Merged
+        );
+        // An open PR not read this cycle is never clean.
+        assert_eq!(
+            stack_verdict(&[(open(1), clean_read()), (open(2), None)]),
+            StackVerdict::Pending(Some(2))
+        );
+        // A draft is never clean.
+        let mut draft = clean_read().unwrap();
+        draft.draft = true;
+        assert_eq!(
+            stack_verdict(&[(open(1), Some(draft))]),
+            StackVerdict::Pending(Some(1))
+        );
+        // CI not green on one PR holds the stack.
+        assert_eq!(
+            stack_verdict(&[
+                (open(1), clean_read()),
+                (pr(2, PrState::Open, CiState::Failing), clean_read())
+            ]),
+            StackVerdict::Pending(Some(2))
+        );
+        // All closed: nothing to follow, pending.
+        assert_eq!(
+            stack_verdict(&[(closed(1), None), (closed(2), None)]),
+            StackVerdict::Pending(None)
+        );
+        assert_eq!(stack_verdict(&[]), StackVerdict::Pending(None));
+        // A read of another head says nothing of this one.
+        let mut old = open(1);
+        old.head_sha = Some("e2c79055aaaa".into());
+        assert_eq!(
+            stack_verdict(&[(old, clean_read())]),
+            StackVerdict::Pending(Some(1))
+        );
+    }
+
+    #[test]
+    fn place_names_the_pr_only_in_a_stack() {
+        let mut p = pr(109, PrState::Open, CiState::Passing);
+        assert_eq!(place(&p), "");
+        p.position = 5;
+        p.of = 5;
+        assert_eq!(place(&p), " (5 of 5)");
     }
 }

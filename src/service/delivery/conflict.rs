@@ -1,6 +1,6 @@
 //! A linked PR that starts conflicting with its base: the owner of a `claimed` or
 //! `delivering` task is told in the thread and woken (`WakeTrigger::PrConflict`), once per
-//! head SHA and conflict episode. CI on a conflicting PR runs little or nothing, so the
+//! PR, head SHA and conflict episode (each PR of a task's stack has its own episodes). CI on a conflicting PR runs little or nothing, so the
 //! CI-failing wake would never fire for it.
 //!
 //! The episode is kept in the task's history: a `pr_conflict` event with `conflicting: true`
@@ -10,6 +10,7 @@
 
 use uuid::Uuid;
 
+use super::auto_complete::place;
 use super::{DeliveryError, DeliveryService};
 use crate::domain::{Actor, PrState, Task, TaskEvent, TaskEventKind, TaskStatus, WakeTrigger};
 use crate::mcp::defuse;
@@ -62,6 +63,14 @@ impl DeliveryService {
             return Ok(false);
         }
         let number = s.number;
+        let at = self
+            .store
+            .task_prs(&[task.id])
+            .await?
+            .iter()
+            .find(|p| p.number == Some(number))
+            .map(place)
+            .unwrap_or_default();
         let base = defuse(&s.base_ref.replace('`', ""));
         let now = self.clock.now();
         self.store
@@ -72,9 +81,9 @@ impl DeliveryService {
                 actor: Actor::Human,
                 kind: TaskEventKind::PrConflict,
                 note: Some(if conflicting {
-                    format!("PR #{number} conflicts with {base}")
+                    format!("PR #{number}{at} conflicts with {base}")
                 } else {
-                    format!("PR #{number} no longer conflicts with {base}")
+                    format!("PR #{number}{at} no longer conflicts with {base}")
                 }),
                 payload: Some(serde_json::json!({
                     "conflicting": conflicting,
@@ -93,9 +102,9 @@ impl DeliveryService {
         let short = &s.head_sha[..s.head_sha.len().min(7)];
         let note = self.system_note(
             task,
-            format!("PR #{number} conflicts with {base}"),
+            format!("PR #{number}{at} conflicts with {base}"),
             format!(
-                "Your PR #{number} conflicts with `{base}` at `{short}`; rebase onto it (never \
+                "Your PR #{number}{at} conflicts with `{base}` at `{short}`; rebase onto it (never \
                  merge `{base}` in), then push. CI does not run its checks on a conflicting \
                  PR, and Axle does not auto-complete it."
             ),

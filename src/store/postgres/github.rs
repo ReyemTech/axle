@@ -73,7 +73,9 @@ impl PostgresStore {
         let rows = sqlx::query(
             "SELECT t.id AS id, p.url AS url,
                     (SELECT MAX(s.reached_at) FROM task_stages s WHERE s.task_id = t.id)
-                        AS waiting_since
+                        AS waiting_since,
+                    (SELECT s.detail->>'sha' FROM task_stages s
+                      WHERE s.task_id = t.id AND s.stage = 'merged') AS merged_sha
                FROM tasks t
                JOIN task_prs p ON p.task_id = t.id
                JOIN project_delivery d ON d.project_id = t.project_id
@@ -88,6 +90,7 @@ impl PostgresStore {
             let id: TaskId = row.try_get::<Uuid, _>("id")?.into();
             let url: &str = row.try_get("url")?;
             let waiting: Option<OffsetDateTime> = row.try_get("waiting_since")?;
+            let merged_sha: Option<String> = row.try_get("merged_sha")?;
             let task = sqlx::query(concat!(
                 "SELECT ",
                 task_cols!(),
@@ -120,6 +123,7 @@ impl PostgresStore {
                 task,
                 pr,
                 delivery,
+                merged_sha,
             });
         }
         out.sort_by_key(|f| (f.waiting_since, f.task.id, f.pr.position));
@@ -132,7 +136,6 @@ impl PostgresStore {
             task_cols!(),
             " FROM tasks
              WHERE status NOT IN ('done', 'cancelled')
-               AND NOT EXISTS (SELECT 1 FROM task_prs p WHERE p.task_id = tasks.id)
                AND EXISTS (SELECT 1 FROM project_delivery d
                             WHERE d.project_id = tasks.project_id AND d.stages <> '[]'::jsonb
                               AND d.github_enabled AND d.repo = $1)
@@ -256,7 +259,7 @@ impl PostgresStore {
                     noted = true;
                 }
             }
-            insert_event(&mut tx, &ci_changed_event(w), None).await?;
+            insert_event(&mut tx, &ci_changed_event(w, pr.number), None).await?;
         }
         tx.commit().await?;
         Ok(Some(CiWritten {

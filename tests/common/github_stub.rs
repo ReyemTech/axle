@@ -130,14 +130,23 @@ impl GithubStub {
                     path_and_query: path.clone(),
                     if_none_match: inm.clone(),
                     authorization: authorization.clone(),
-                    body: sent,
+                    body: sent.clone(),
                 });
                 let scripted = {
                     let mut routes = routes.lock().unwrap();
                     // A route scripted for this Authorization header wins (see `on_as`).
                     let as_key = (method.clone(), as_route(&path, authorization.as_deref()));
+                    // Then a route scripted for a body holding some text (see `on_body`).
+                    let prefix = body_route(&path, "");
+                    let body_key = routes
+                        .keys()
+                        .filter(|(m, k)| *m == method && k.starts_with(&prefix))
+                        .find(|(_, k)| sent.contains(&k[prefix.len()..]))
+                        .cloned();
                     let key = if routes.contains_key(&as_key) {
                         as_key
+                    } else if let Some(k) = body_key {
+                        k
                     } else {
                         (method, path)
                     };
@@ -200,6 +209,18 @@ impl GithubStub {
         );
     }
 
+    /// `on`, only for requests whose body holds `needle` (they take it over a route
+    /// scripted with `on`): GraphQL reads of different PRs share one path.
+    pub fn on_body(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        needle: &str,
+        responses: Vec<StubResponse>,
+    ) {
+        self.on(method, &body_route(path_and_query, needle), responses);
+    }
+
     pub fn get(&self, path_and_query: &str, responses: Vec<StubResponse>) {
         self.on("GET", path_and_query, responses);
     }
@@ -218,6 +239,11 @@ impl GithubStub {
     pub fn clear(&self) {
         self.requests.lock().unwrap().clear();
     }
+}
+
+/// The route key of a request scripted for a body holding `needle`.
+fn body_route(path_and_query: &str, needle: &str) -> String {
+    format!("{path_and_query} body~{needle}")
 }
 
 /// The route key of a request scripted for one `Authorization` header.

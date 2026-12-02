@@ -28,7 +28,7 @@ use time::OffsetDateTime;
 
 use super::{PollState, Poller, RepoWork, Run, fresh_key, hex};
 use crate::delivery::github::api::{Commit, Compare, Release, Tag};
-use crate::delivery::github::budget::{WorkItem, WorkKind};
+use crate::delivery::github::budget::{PRIORITY_REST, WorkItem, WorkKind};
 use crate::delivery::github::client::Fetched;
 use crate::delivery::github::contain::{CompareRead, Comparer, Waiting, contained};
 use crate::delivery::links::RepoRef;
@@ -105,7 +105,9 @@ pub fn tag_matches(pattern: Option<&str>, tag: &str) -> bool {
 
 /// The tasks of `d`'s project waiting for `stage`: merged (with a merge commit), not at
 /// `stage` yet, and only when the project's stages reach `stage`. `in_flight` already holds
-/// only open tasks before their project's last stage.
+/// only open tasks before their project's last stage. A task with several PRs waits once,
+/// with the merge commit its Merged stage recorded (its last merge into the default branch,
+/// not a later merge into another branch); without one, its PR merged last.
 pub fn waiting_for(
     in_flight: &[InFlight],
     d: &ProjectDelivery,
@@ -114,6 +116,36 @@ pub fn waiting_for(
     if d.last_stage().is_none_or(|last| last < stage) {
         return Vec::new();
     }
+    // The merge commit each task's Merged stage recorded, when one of its PRs has it.
+    let rows = waiting_rows(in_flight, d, stage);
+    let recorded: HashSet<(TaskId, &str)> = in_flight
+        .iter()
+        .filter_map(|f| Some((f.task.id, f.merged_sha.as_deref()?)))
+        .filter(|(t, m)| {
+            rows.iter()
+                .any(|w| w.task == *t && w.merge_sha.eq_ignore_ascii_case(m))
+        })
+        .collect();
+    let mut out: Vec<Waiting> = Vec::new();
+    for w in rows {
+        let follows = |w: &Waiting| {
+            recorded
+                .iter()
+                .any(|(t, m)| *t == w.task && w.merge_sha.eq_ignore_ascii_case(m))
+        };
+        let pinned = recorded.iter().any(|(t, _)| *t == w.task);
+        match out.iter_mut().find(|x| x.task == w.task) {
+            _ if pinned && !follows(&w) => {}
+            Some(x) if pinned || w.merged_at > x.merged_at => *x = w,
+            Some(_) => {}
+            None => out.push(w),
+        }
+    }
+    out
+}
+
+/// `waiting_for`, one entry per merged PR.
+fn waiting_rows(in_flight: &[InFlight], d: &ProjectDelivery, stage: DeliveryStage) -> Vec<Waiting> {
     in_flight
         .iter()
         .filter(|f| f.task.project_id == d.project_id)
@@ -252,9 +284,11 @@ pub(super) fn stage_work(
                 items.push(WorkItem {
                     repo: w.repo.clone(),
                     task: None,
+                    pr: None,
                     kind,
                     waiting_since: first(key, since),
                     serviced: None,
+                    priority: PRIORITY_REST,
                 });
             }
         }

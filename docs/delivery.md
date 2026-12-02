@@ -52,9 +52,10 @@ projects may share one. The owner or creator may report a PR in any status excep
 `cancelled`. A task holds a stack of PRs: each PR reported is added to it, never replacing
 the others, until the task is merged. The stack is ordered by base branches (a PR whose base
 is another PR's head branch follows it), then by when each PR was linked; a closed, unmerged
-PR sits last. Where one PR stands for the task (the card's chip, the stall rules, the GitHub
-poller for now), it is the last open PR of the stack, else the last merged one; **Merge PR**
-merges the first open one. `task_update`'s response says where a reported PR landed
+PR sits last. The GitHub poller follows every PR of the stack
+([PR stacks](#pr-stacks)). Where one PR stands for the task (the card's chip, the stall
+rules), it is the last open PR of the stack, else the last merged one; **Merge PR** merges
+the first open one. `task_update`'s response says where a reported PR landed
 (`pr_stack`: `PR #13 is 2 of 2 of this task`). The owner or creator removes one PR with
 `task_update { unlink_pr: "<url>" }`; you remove the task's current PR with **Unlink PR**.
 Neither works once the task has merged.
@@ -69,7 +70,8 @@ Errors an agent can see:
 **Short id.** Every task has a short id, `axl-` plus the last 8 hex digits of its id, for
 example `axl-4deae8e3`. `task_claim` returns it as `branch_hint` and `task_get` as `short_id`;
 the board card and task page show it. Agents are told to put it in the branch name; with the
-GitHub source on, a PR whose branch or title holds it is linked on its own (see
+GitHub source on, a PR whose branch or title holds it is linked on its own, and a PR whose
+branch holds it is added to the stack of a task that already has PRs (see
 [below](#fallback-match-by-short-id)).
 
 The rules agents get at session start say the same: report the PR at once with
@@ -344,7 +346,8 @@ later.
 Every `AXL_GITHUB_POLL_SECS` (default 90 s), per repository:
 
 1. The 50 most recently updated PRs (state, merge, branch and title, for the fallback
-   match), and each open linked PR on its own (it carries `mergeable`).
+   match), and each open linked PR on its own (it carries `mergeable`). Every PR of a
+   task's stack counts as its own linked PR here and below.
 2. Then, from what step 1 wrote, for each open linked PR: the check runs and combined
    status of its head commit, its reviews (every page; GitHub lists them oldest first), its
    review comments, and its conversation comments (every page, oldest first), which count
@@ -353,8 +356,9 @@ Every `AXL_GITHUB_POLL_SECS` (default 90 s), per repository:
    to 300 files), which become the task's
    [file reservations](mcp-tools.md#file-reservations) from the PR; they end when the PR
    merges or closes.
-3. For a PR whose task [auto-complete](#auto-complete) could move (a `claimed` task
-   with passing CI, or a `delivering` one after new review activity), one GraphQL query for
+3. For a PR whose task [auto-complete](#auto-complete) could move (a `claimed` task whose
+   open PRs all have passing CI, or a `delivering` one after new review activity on that
+   PR), one GraphQL query for
    its review state: reviews and their commits, the conversation, and whether each review
    thread is resolved (REST does not say), with a further request per 100 threads past the
    first 100 (up to 1,000). It needs no permission beyond **Pull requests** and counts
@@ -378,15 +382,21 @@ every linked PR is also read on its own. One cycle makes at most a tenth of GitH
 last reported remaining budget, never more than `AXL_GITHUB_MAX_REQUESTS_PER_CYCLE`, and
 every request counts, further review pages and CI re-reads included; a request the cap
 leaves no room for is not sent, and its work goes first next cycle. Both steps' work is
-planned together: work not yet done goes first (oldest waiting first), then the work done
-longest ago, one repository at a time in turn; the rest rolls to the next cycle, where it
-goes ahead of what this cycle did. So a low cap slows the source down but starves neither
-step nor any PR. A project without stages never causes a request.
+planned together: work not yet done goes first (an open PR whose head moved since its CI
+was read, then a PR reviewed but not clean, then the rest; oldest waiting first within
+each), then the work done longest ago, one repository at a time in turn; the rest rolls to
+the next cycle, where it goes ahead of what this cycle did. So a low cap slows the source
+down but starves neither step nor any PR: a task with five PRs costs five times one PR's
+reads, spread over cycles when the cap is low. A project without stages never causes a
+request.
 
 ### What it does
 
 - **Merged.** A PR whose `merged_at` is set **and** whose base is the repository's default
-  branch moves the task to Merged (recorded as a `github` signal, with the merge commit). At
+  branch moves the task to Merged (recorded as a `github` signal, with the merge commit)
+  once no other PR of the task's stack is open; a merge with PRs still open waits until the
+  last of them merges or closes, and Merged is recorded with the commit of the last merge
+  into the default branch, which Released and Deployed follow. At
   the project's last stage the task becomes `done`. A task still `claimed` or `blocked` when
   its PR merges is completed by the merge ([auto-complete](#auto-complete)); with that
   setting off, or for a task in another status, the stage is recorded and the status is
@@ -400,7 +410,9 @@ step nor any PR. A project without stages never causes a request.
   run is not completed or a status is pending; else `passing` when there is any run or
   status; else `none` (no CI). Up to five failing check names are kept. A new head commit
   starts with no CI word. When CI turns failing, Axle posts one note per head commit into
-  the task's thread, at high importance: "CI failing on PR #12: lint, test (sqlite)".
+  the task's thread, at high importance: "CI failing on PR #12: lint, test (sqlite)". In a
+  task with several PRs every note names the PR with its place in the stack: "CI failing on
+  PR #99 (2 of 5)", "New review comments on PR #109 (5 of 5)".
 - **Reviews.** Each reviewer's latest approval or change request counts; one change
   request outweighs any approval. New change requests and new review comments on the diff
   are posted into the task's thread, once each, as a system note: "Changes requested on PR
@@ -426,7 +438,8 @@ never wakes anyone for it. When the single-PR read first sees a `claimed` or `de
 task's open PR conflicting (`mergeable_state: dirty`), Axle posts "PR #12 conflicts with
 main" into the thread at high importance ("rebase onto it, never merge `main` in") and wakes
 the owner (trigger `pr_conflict`). Once per head commit and conflict episode: the same state
-polled again does nothing, a later read that sees it no longer conflicting ends the episode
+polled again does nothing (each PR of a stack has its own episodes), a later read that sees
+it no longer conflicting ends the episode
 (a `pr_conflict` event with `conflicting: false`), and a new conflict after that, or a new
 head that still conflicts, starts another. `unknown` (GitHub still computing) says nothing
 either way. A conflicting PR is never [auto-completed](#auto-complete).
@@ -437,18 +450,21 @@ With the project setting [`delivery.auto_complete`](web-ui.md#settings) on (the 
 the poller finishes work its agent left `claimed`:
 
 - **Clean PR.** A `claimed` task is completed, exactly as `task_complete` would (into
-  `delivering`, with a `done` event whose summary links the PR, and delivery tracking going
-  on as usual), once all of these hold on the PR's **current head**: CI is `passing`; the
+  `delivering`, with a `done` event whose summary links its PRs, and delivery tracking going
+  on as usual), once all of these hold on **every open PR** of its stack, each on its
+  **current head** (merged PRs count as done, closed unmerged ones are ignored): CI is `passing`; the
   head was reviewed (a review left on that commit by someone other than the PR's author, or
   a bot's review receipt for it in the conversation, such as Codex's "Reviewed commit"
   comment); no reviewer's latest decision is a change request; every review thread is
   resolved, outdated ones included; and the PR is open, not a draft and not conflicting.
   The thread gets "Auto-completed: review clean, CI green". A new push resets everything:
-  the new head needs its own CI and review.
-- **Merged PR.** A `claimed` or `blocked` task whose PR is merged into the default branch is
-  completed (into `delivering` at Merged, or `done` at the last stage), with "Auto-completed:
-  PR merged", whatever the review said: the merge is the owner's decision.
-- **Back to claimed.** A `delivering` task before Merged whose open PR gets a review thread
+  the new head needs its own CI and review. An open PR whose review state the cycle had no
+  room to read keeps the task `claimed` until a cycle reads them all.
+- **Merged PR.** A `claimed` or `blocked` task whose last open PR is merged into the default
+  branch is completed (into `delivering` at Merged, or `done` at the last stage), with
+  "Auto-completed: PR merged", whatever the review said: the merge is the owner's decision.
+  A task whose PRs were all closed unmerged never reaches Merged.
+- **Back to claimed.** A `delivering` task before Merged whose open PR (any of its stack) gets a review thread
   after the completion that is unresolved and still on the diff goes back to `claimed` for
   its owner (a fresh lease), with a high-importance note "Back to claimed: new review
   findings on PR #12", a `reopened` event, and the usual review wake. Threads already open
@@ -501,7 +517,7 @@ fine-grained token for the same repositories with **Contents** and **Pull reques
 
 The button can be pressed only when the PR is ready, from what the poller last read: CI
 `passing`, GitHub's mergeable state `clean` (so not a draft, no conflicts, branch rules met,
-not behind), and no open [finding](#review-rounds-and-findings) at or above
+not behind), and no open [finding](#review-rounds-and-findings) on that PR at or above
 `review.blocking_severity`. A PR whose base branch has a
 [merge queue](#base-branches-with-a-merge-queue) may read `blocked` instead of `clean`; that
 counts as ready when CI passes and no review asks for changes. Otherwise it is disabled and the reasons are listed under it
@@ -554,8 +570,24 @@ For a task with no PR in a project with stages and the GitHub source on, a PR in
 project's repository whose head branch or title holds the task's short id
 (`feat/axl-4deae8e3-rate-limit`, `Rate limit (axl-4deae8e3)`) is linked to it
 (`branch_match` or `title_match`). With several such PRs nothing is linked; the task page
-says "2 PRs mention axl-4deae8e3 — link one" with a **Link** button on each. The fallback
-never replaces a reported or human link, and skips a PR linked to another task.
+says "2 PRs mention axl-4deae8e3 — link one" with a **Link** button on each.
+
+For a task that already has PRs, every open PR whose **head branch** holds its short id is
+added to its stack (`branch_match`): a stacked PR its agent forgot to report. A title that
+mentions the short id is a reference, not ownership, and never adds to such a task. The
+fallback never replaces a reported or human link, and never moves a PR linked to another
+task.
+
+### PR stacks
+
+A task that ships as several PRs (`task_update { pr }` once per PR, or the branch match
+above) is followed PR by PR: each open PR's state, CI, reviews, findings, files and
+conflicts are read and woken on as for a single PR, and every note names the PR with its
+place ("PR #109 (5 of 5)"). The task moves to `delivering` only when every open PR is clean
+and green ([auto-complete](#auto-complete)); a finding on any of them sends a `delivering`
+task back; Merged, Released and Deployed follow the last PR to merge. A closed, unmerged PR
+(superseded) is ignored. **Merge PR** merges the bottom open PR of the stack, and only that
+PR's own findings hold it.
 
 ### Health
 

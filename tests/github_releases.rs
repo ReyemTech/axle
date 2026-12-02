@@ -1905,3 +1905,76 @@ async fn a_task_released_elsewhere_is_checked_against_applied_releases() {
     deploy_named(&f, "v1.0.0").await;
     assert_eq!(f.stage(&b).await, Some(DeliveryStage::Deployed));
 }
+
+/// A task's PR #12 merges into the default branch (its Merged stage records that merge
+/// commit); its PR #14 merges later into another branch. The release wait follows the merge
+/// the Merged stage recorded, not the later one, which no release of `main` contains.
+#[tokio::test]
+async fn release_follows_the_merge_into_the_default_branch() {
+    let f = fx().await;
+    let t = f
+        .state
+        .tasks
+        .create(
+            Caller::Agent(&f.owner),
+            NewTask {
+                project_id: f.project.id,
+                title: "two PRs".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    f.state.tasks.claim(&f.owner, t.id).await.unwrap();
+    for n in [12, 14] {
+        f.state
+            .delivery
+            .link_pr(
+                Caller::Agent(&f.owner),
+                t.id,
+                &format!("https://github.com/{}/pull/{n}", f.repo),
+            )
+            .await
+            .unwrap();
+    }
+    f.state
+        .tasks
+        .complete(
+            &f.owner,
+            t.id,
+            Completion {
+                summary: "shipped".into(),
+                ..Completion::default()
+            },
+        )
+        .await
+        .unwrap();
+    let main = merged_pull(&f.repo, 12, "a1a1");
+    let mut side = merged_pull(&f.repo, 14, "c3c3");
+    side["base"]["ref"] = json!("feat/side");
+    side["merged_at"] = json!("2026-11-28T10:30:00Z");
+    for (n, body) in [(12, &main), (14, &side)] {
+        f.stub.get(
+            &f.p(&format!("/pulls/{n}")),
+            vec![StubResponse::ok(body.clone())],
+        );
+    }
+    f.stub.get(
+        &list_path(&f.repo),
+        vec![StubResponse::ok(json!([side.clone(), main.clone()]))],
+    );
+    f.cycle().await;
+    assert_eq!(f.stage(&t).await, Some(DeliveryStage::Merged));
+
+    f.release_list(vec![fixtures::release(7, "v2.0.0", false, false)]);
+    f.commit("v2.0.0", "f0f0", "2026-11-28T10:59:00Z");
+    f.compare("a1a1", "f0f0", "ahead", &[], 4);
+    f.compare("c3c3", "f0f0", "diverged", &[], 2);
+    let paths = f.cycle().await;
+    assert_eq!(
+        f.stage(&t).await,
+        Some(DeliveryStage::Released),
+        "{paths:?}"
+    );
+    assert_eq!(count(&paths, "/compare/c3c3"), 0, "{paths:?}");
+}
