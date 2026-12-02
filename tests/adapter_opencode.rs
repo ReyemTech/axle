@@ -416,14 +416,13 @@ async fn autonomy_wake_cancelled_before_submission_never_posts_prompt() {
     let validity = ImmediateCancellationValidity;
     let delivery = Delivery::new("autonomous", None, false);
 
-    assert_eq!(
-        adapter
-            .deliver_guarded(&delivery, &validity)
-            .await,
-        None
-    );
+    assert_eq!(adapter.deliver_guarded(&delivery, &validity).await, None);
     assert!(
-        stub.calls.lock().unwrap().iter().all(|(method, _, _)| method != "POST"),
+        stub.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(method, _, _)| method != "POST"),
         "a cancellation already ready before submission must not enqueue a prompt"
     );
 }
