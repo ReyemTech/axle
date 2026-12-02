@@ -812,6 +812,33 @@ impl AutonomyService {
         Ok(out)
     }
 
+    /// Planning tasks autonomy stopped nudging: `of` nudges went out without progress and
+    /// the last backoff has passed. Unlike a claimed task they are not blocked (no plan to
+    /// block yet), so this is how the UI finds them.
+    pub async fn stopped_planning(&self) -> StoreResult<Vec<Nudging>> {
+        let now = self.clock.now();
+        let all = settings::all_effective(&*self.store).await?;
+        let mut out = Vec::new();
+        for p in self.store.list_projects().await? {
+            let a = all.get(Some(p.id)).autonomy();
+            if !Mode::parse(a.mode).resumes() {
+                continue;
+            }
+            out.extend(
+                self.nudging(p.id, a.idle_minutes, a.max_nudges)
+                    .await?
+                    .into_iter()
+                    .filter(|n| {
+                        n.task.status == TaskStatus::Planning
+                            && n.task.project_id == p.id
+                            && n.nudge >= n.of
+                            && n.next_at.is_some_and(|t| t <= now)
+                    }),
+            );
+        }
+        Ok(out)
+    }
+
     /// The newest autonomous wakes sent for `project`'s tasks, newest first, at most `limit`
     /// (filtered by project in the store, before the limit).
     pub async fn recent_wakes(

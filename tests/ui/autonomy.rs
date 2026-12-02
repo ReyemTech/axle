@@ -734,3 +734,79 @@ async fn expire_leaves_a_newer_reservation_alone() {
         .unwrap();
     assert!(s.wake_until.is_some(), "the human post's reservation stays");
 }
+
+/// A planning task autonomy stopped nudging (it is not blocked: no plan yet) shows as No
+/// progress too, with the same actions.
+#[tokio::test]
+async fn planning_stop_shows_card() {
+    let app = app().await;
+    let a = app.agent(WEB, "mbp", "claude-code").await;
+    reading(&app, &a, &[(300, 10.0), (10080, 10.0)]).await;
+    let task = app
+        .state
+        .tasks
+        .create(
+            Caller::Agent(&a),
+            NewTask {
+                project_id: a.agent.project_id.unwrap(),
+                title: "Plan the move".into(),
+                body: "body".into(),
+                requires_plan: Some(true),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    app.claim(&a, task.id).await;
+    assert_eq!(
+        app.state
+            .store
+            .get_task(task.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TaskStatus::Planning
+    );
+    app.state
+        .store
+        .report_turn(
+            a.session.id,
+            Some(TurnState::Idle),
+            Some(WakeChannel::ClaudeSocket),
+            app.clock.now() - time::Duration::minutes(16),
+        )
+        .await
+        .unwrap();
+    set_mode(&app, &a, "resume").await;
+    for _ in 0..3 {
+        assert_eq!(pass(&app, &a).await.nudged, 1);
+        turn(&app, &a, 8 * 60).await;
+    }
+    let stop = pass(&app, &a).await;
+    assert_eq!((stop.nudged, stop.blocked), (0, 0));
+    let cookie = app.login().await;
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    let kinds: Vec<String> = board
+        .html()
+        .select(&Selector::parse("#needs-you .need-card").unwrap())
+        .map(|c| c.value().attr("data-need").unwrap().to_string())
+        .collect();
+    assert_eq!(kinds, vec!["no-progress"], "{kinds:?}");
+    let text = words(&board);
+    assert!(text.contains("Axle nudged this task 3 times"), "{text}");
+    assert!(text.contains("Autonomy stopped for this task."), "{text}");
+    let actions: Vec<String> = board
+        .html()
+        .select(&Selector::parse("#needs-you .need-card form").unwrap())
+        .map(|f| f.value().attr("action").unwrap().to_string())
+        .collect();
+    assert!(
+        actions.contains(&format!("/ui/tasks/{}/post", task.id)),
+        "{actions:?}"
+    );
+    assert!(
+        actions.contains(&format!("/ui/tasks/{}/force-release", task.id)),
+        "{actions:?}"
+    );
+}

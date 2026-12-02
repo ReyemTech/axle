@@ -321,6 +321,7 @@ pub(super) async fn needs_you(
     }
 
     cards.extend(blocked_on_you(state, labels, now).await?);
+    cards.extend(planning_stops(state, labels, now).await?);
 
     let mut reviews: Vec<Task> = state
         .store
@@ -841,6 +842,56 @@ async fn blocked_on_you(
             request_version: None,
             pr_url: None,
             autonomy_project: stopped.as_ref().map(|_| t.project_id.to_string()),
+            stall: None,
+            handoff_id: None,
+        });
+    }
+    Ok(cards)
+}
+
+/// "No progress" cards for planning tasks autonomy stopped nudging (they stay `planning`:
+/// there is no plan to block). Same actions as the blocked kind: reply, release, turn off.
+async fn planning_stops(
+    state: &AppState,
+    labels: &mut Labels<'_>,
+    now: OffsetDateTime,
+) -> StoreResult<Vec<NeedCard>> {
+    let mut cards = Vec::new();
+    for n in state.autonomy.stopped_planning().await? {
+        let t = n.task;
+        let agent = match t.owner_agent_id {
+            Some(a) => Some(labels.agent_label(a).await?),
+            None => None,
+        };
+        let at = n.next_at.unwrap_or(t.updated_at);
+        cards.push(NeedCard {
+            need: Need::NoProgress,
+            aspect: "planning",
+            title: t.title.clone(),
+            href: format!("/ui/tasks/{}", t.id),
+            project: Some(labels.project(t.project_id)),
+            agent,
+            task_title: None,
+            preview: Some(format!(
+                "Axle nudged this task {} time{} with no plan submitted, status change, \
+                 declared paths or push to its PR. Autonomy stopped for this task.",
+                n.nudge,
+                if n.nudge == 1 { "" } else { "s" }
+            )),
+            plan_html: None,
+            waited: waited(now, at),
+            since: at.format(&Rfc3339).unwrap_or_default(),
+            task_id: None,
+            plan_id: None,
+            message_id: None,
+            importance: "high",
+            options: Vec::new(),
+            reply: None,
+            reply_task: Some(t.id.to_string()),
+            request_head: None,
+            request_version: None,
+            pr_url: None,
+            autonomy_project: Some(t.project_id.to_string()),
             stall: None,
             handoff_id: None,
         });

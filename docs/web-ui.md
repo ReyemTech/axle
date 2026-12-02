@@ -245,7 +245,8 @@ oldest first. It appears only when it has items, and its length is the top bar's
 - **No progress**: autonomy nudged the agent holding a task `work.autonomy_max_nudges` times
   with no progress and blocked it on you, in Axle's words: "Axle nudged this task 3 times
   since 10:12 with no status change, declared paths or push to its PR. Autonomy stopped for
-  this task." It replaces that task's Blocked on you card, with a reply box for the thread
+  this task." A planning task autonomy stopped nudging (it stays planning: there is no plan
+  to block) gets the same card. It replaces that task's Blocked on you card, with a reply box for the thread
   (a reply sends the agent on, and autonomy starts counting again), **Release task**, and
   **Turn autonomy off** for the project.
 - **Review**: a task in `review`, with a link to review the work.
