@@ -787,3 +787,105 @@ store_matrix!(
         assert_eq!(env.tick().await.routed, 1);
     }
 );
+
+// ---------------------------------------------------------------- urgent does not sit
+
+/// An agent's open task the human then marks urgent (agents cannot set urgent).
+async fn urgent(env: &Env, by: &Resolved, title: &str) -> Task {
+    let t = env.open(by, title).await;
+    env.tasks
+        .set_priority(Caller::Human, t.id, axle::domain::Priority::Urgent)
+        .await
+        .unwrap()
+}
+
+store_matrix!(
+    urgent_offered_after_urgent_sit,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let author = env.session("author").await;
+        env.to(T0 - Duration::minutes(3));
+        let normal = env.open(&author, "normal").await;
+        let hot = urgent(&env, &author, "hot").await;
+        let s1 = env.session("worker1").await;
+        let s2 = env.session("worker2").await;
+        env.set(&s1, "work.autonomy", json!("pickup")).await;
+        // One minute in: not sitting long enough yet.
+        env.to(T0 - Duration::minutes(2));
+        env.idle(&s1, 20).await;
+        env.idle(&s2, 20).await;
+        assert_eq!(env.tick().await.routed, 0);
+        // Three minutes in: the urgent one is offered, the normal one still waits.
+        env.to(T0);
+        env.idle(&s1, 20).await;
+        env.idle(&s2, 20).await;
+        assert_eq!(env.tick().await.routed, 1);
+        assert_eq!(env.routes(hot.id, WakeTrigger::AutonomyPickup).await, 1);
+        assert_eq!(env.routes(normal.id, WakeTrigger::AutonomyPickup).await, 0);
+    }
+);
+
+store_matrix!(
+    urgent_routes_to_settled_session,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let author = env.session("author").await;
+        env.open(&author, "old normal").await;
+        env.to(T0 - Duration::minutes(3));
+        let hot = urgent(&env, &author, "hot").await;
+        env.to(T0);
+        let s = env.session("worker").await;
+        env.set(&s, "work.autonomy", json!("pickup")).await;
+        // Idle a minute: past the settle time, far short of the idle minutes.
+        env.idle(&s, 1).await;
+        assert_eq!(env.tick().await.routed, 1);
+        assert_eq!(env.reserved_task(&s).await, Some(hot.id));
+    }
+);
+
+store_matrix!(urgent_keeps_daily_cap, |store: Arc<dyn Store>| async move {
+    let env = Env::new(store);
+    let author = env.session("author").await;
+    let task = urgent(&env, &author, "nobody wants it").await;
+    env.to(T0);
+    let s = env.session("worker").await;
+    env.set(&s, "work.autonomy", json!("pickup")).await;
+    env.set(&s, "work.autonomy_max_nudges", json!(2)).await;
+    for round in 0..4 {
+        env.idle(&s, 20).await;
+        env.tick().await;
+        if env.reserved_task(&s).await == Some(task.id) {
+            assert!(matches!(
+                env.tasks.claim(&s, task.id).await.unwrap(),
+                ClaimOutcome::Claimed(_)
+            ));
+            env.tasks
+                .release(&s, task.id, Some("not for me".into()))
+                .await
+                .unwrap();
+        }
+        env.clock.advance(Duration::minutes(30 + round));
+    }
+    assert_eq!(env.routes(task.id, WakeTrigger::AutonomyPickup).await, 2);
+});
+
+store_matrix!(
+    urgent_held_by_quiet_hours,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let author = env.session("author").await;
+        let hot = urgent(&env, &author, "hot").await;
+        env.to(T0);
+        let s = env.session("worker").await;
+        env.set(&s, "work.autonomy", json!("pickup")).await;
+        env.set(
+            &s,
+            "work.quiet_hours",
+            json!({"ranges": [{"start": "08:00", "end": "10:00"}], "human_mail_only": true}),
+        )
+        .await;
+        env.idle(&s, 20).await;
+        assert_eq!(env.tick().await.routed, 0);
+        assert_eq!(env.routes(hot.id, WakeTrigger::AutonomyPickup).await, 0);
+    }
+);

@@ -12,6 +12,10 @@ pub const AUTONOMY_TICK: Duration = Duration::seconds(30);
 /// How long after a session's task finished it may be chained the next one without waiting
 /// out the idle minutes.
 pub const CHAIN_WINDOW: Duration = Duration::minutes(10);
+/// How long an urgent task sits before pick up offers it (instead of the idle minutes), so
+/// the new-task fan-out gets the first chance. It then goes to a session idle for
+/// `IDLE_SETTLE` rather than the idle minutes, as chain does.
+pub const URGENT_SIT: Duration = Duration::minutes(2);
 /// The longest gap between two nudges about one task.
 pub const GAP_CAP: Duration = Duration::hours(8);
 /// Autonomous wakes per task per day: this many times `work.autonomy_max_nudges`.
