@@ -17,7 +17,8 @@ use crate::clock::Clock;
 use crate::config::ServerConfig;
 use crate::domain::{
     HandoffBy, HandoffId, HandoffState, HandoffTrigger, PaneDriver, ProjectId, ResetMode, Session,
-    SessionId, TaskId, TurnState, WakeChannel, WakeKind, WakeOutcome, WakeTrigger, short_id,
+    SessionId, TaskEventKind, TaskId, TaskStatus, TurnState, WakeChannel, WakeKind, WakeOutcome,
+    WakeTrigger, short_id,
 };
 use crate::events::{Event, EventBus};
 use crate::http::Shutdown;
@@ -325,13 +326,14 @@ impl HandoffService {
         reading: Option<ContextReading>,
     ) -> StoreResult<Option<(HandoffId, String)>> {
         let now = self.clock.now();
-        if reading.is_some() {
+        if let Some(r) = &reading {
             self.store
                 .record_runtime(&RuntimeReport {
-                    context: reading,
+                    context: Some(r.clone()),
                     ..RuntimeReport::empty(session, now)
                 })
                 .await?;
+            self.context_trigger(session, r, now).await?;
         }
         if !deliverable {
             return Ok(None);
@@ -560,6 +562,168 @@ impl HandoffService {
             self.emit(m).await;
         }
         Ok(moved.is_some())
+    }
+
+    /// Whether `session` is being handed off (it holds a live handoff): autonomy's hold
+    /// (session handoff design, "With autonomy") reads this so it neither nudges nor routes
+    /// work to a session that is about to be cleared.
+    ///
+    /// TODO(axl-19bc3bff): autonomy's resume (#103) and chain PRs have not merged. When they
+    /// do: add `Hold::HandoffInProgress` ("handing off") from this check in autonomy's
+    /// candidate read, make a session whose `task_done` handoff was consumed within
+    /// `CHAIN_WINDOW` a chain target (its `to_session_id`), and send no continue prompt
+    /// when the project's autonomy mode chains (the routed wake is the first prompt).
+    pub async fn in_progress(&self, session: SessionId) -> StoreResult<bool> {
+        Ok(self.store.live_handoff(session).await?.is_some())
+    }
+
+    /// One bus event (the subscriber): a task its session just finished (moved to `done`
+    /// or `delivering` by a `Done` event, whoever moved it) may ask for a handoff (trigger
+    /// `task_done`). Other events about a finished task (the human's ack, a later delivery
+    /// stage) are not a finish.
+    pub async fn on_event(&self, event: &Event) -> StoreResult<()> {
+        let Event::TaskChanged {
+            id, status, kind, ..
+        } = *event
+        else {
+            return Ok(());
+        };
+        if kind != TaskEventKind::Done
+            || !matches!(status, TaskStatus::Done | TaskStatus::Delivering)
+        {
+            return Ok(());
+        }
+        let Some(task) = self.store.get_task(id).await? else {
+            return Ok(());
+        };
+        let Some(session) = task.owner_session_id else {
+            return Ok(());
+        };
+        let Some(s) = self.store.get_session(session).await? else {
+            return Ok(());
+        };
+        let settings = settings::effective(&*self.store, Some(task.project_id))
+            .await?
+            .handoff();
+        let mode = self.reset_mode(session).await?;
+        let holds_other = self.holds_any(&s).await?;
+        if !rules::task_done_due(settings.enabled, settings.on_task_done, &mode, holds_other) {
+            return Ok(());
+        }
+        // A refusal (not live, one already under way) leaves it be.
+        let _ = self
+            .request(
+                session,
+                HandoffTrigger::TaskDone,
+                HandoffBy::Axle,
+                Some(task.id),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Feeds every bus event to [`Self::on_event`] until `shutdown` fires; a lagged
+    /// subscriber skips what it missed (a missed finished task just asks for no handoff).
+    pub fn spawn_subscriber(
+        self: Arc<Self>,
+        bus: &EventBus,
+        shutdown: Shutdown,
+    ) -> tokio::task::JoinHandle<()> {
+        let mut rx = bus.subscribe();
+        tokio::spawn(async move {
+            loop {
+                let next = tokio::select! {
+                    next = rx.recv() => next,
+                    () = shutdown.wait() => break,
+                };
+                match next {
+                    Ok(e) => {
+                        if let Err(err) = self.on_event(&e).await {
+                            eprintln!("axl: handoff after a task change failed: {err}");
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        })
+    }
+
+    /// The context trigger (spec "Context filling"): with `handoff.enabled` and
+    /// `handoff.on_context`, a fresh reading at or over `handoff.context_percent` asks for a
+    /// handoff, once per episode. An episode ends when the context shrinks (a compaction or
+    /// a clear) after the session's last context handoff, which is no longer live: a reading
+    /// below the threshold since it was asked (kept as `context_low_at`), or this reading
+    /// lower than the one it was asked at.
+    async fn context_trigger(
+        &self,
+        session: SessionId,
+        reading: &ContextReading,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        let Some(s) = self.store.get_session(session).await? else {
+            return Ok(());
+        };
+        let Some(project) = self
+            .store
+            .get_agent(s.agent_id)
+            .await?
+            .and_then(|a| a.project_id)
+        else {
+            return Ok(());
+        };
+        let settings = settings::effective(&*self.store, Some(project))
+            .await?
+            .handoff();
+        if reading.percent < f64::from(settings.context_percent) {
+            // Remembered even while a handoff is live: it ends the episode for the next one.
+            self.store
+                .record_runtime(&RuntimeReport {
+                    context_low_at: Some(reading.at),
+                    ..RuntimeReport::empty(session, now)
+                })
+                .await?;
+            return Ok(());
+        }
+        if self.store.live_handoff(session).await?.is_some() {
+            return Ok(());
+        }
+        let last = self
+            .store
+            .list_handoffs(&HandoffQuery {
+                session: Some(session),
+                limit: 20,
+                ..HandoffQuery::default()
+            })
+            .await?
+            .into_iter()
+            .find(|h| h.trigger == HandoffTrigger::Context);
+        let low_at = self
+            .store
+            .session_runtime(&[session])
+            .await?
+            .into_iter()
+            .next()
+            .and_then(|r| r.context_low_at);
+        let episode_done = last.is_some_and(|h| {
+            h.state.is_live()
+                || (low_at.is_none_or(|low| low < h.created_at)
+                    && h.context_percent.is_none_or(|p| reading.percent >= p))
+        });
+        let due = rules::context_due(&rules::ContextInput {
+            enabled: settings.enabled,
+            on_context: settings.on_context,
+            threshold: settings.context_percent,
+            reading: Some((reading.percent, reading.at)),
+            now,
+            episode_done,
+        });
+        if due {
+            let _ = self
+                .request(session, HandoffTrigger::Context, HandoffBy::Axle, None)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Expiry, dead sessions, the reset fallback, safe-point moves and continue prompts.

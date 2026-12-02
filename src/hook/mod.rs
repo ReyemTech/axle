@@ -46,6 +46,7 @@ use serde_json::{Value, json};
 use crate::bridge::session_file::{self, SessionInfo};
 use crate::domain::{SessionId, TurnState};
 
+pub mod context;
 pub mod guard;
 pub mod rewake;
 
@@ -1373,17 +1374,20 @@ async fn run_mail(
         Err(e) => Err(e.clone()),
     };
     // Urgent mail wins the one block; without it, Axle may ask for a session handoff
-    // (fail-open: any error or an older server is no block). A Codex thread asks only when
-    // it is bound to exactly the bridge the shared session file names (else the request
-    // would be another thread's).
+    // (fail-open: any error or an older server is no block). Either way the context
+    // reading goes along, so the server can tell when the context is filling. A Codex
+    // thread asks only when it is bound to exactly the bridge the shared session file names
+    // (else the request, and the reading, would be another thread's).
     if event == Event::Stop
-        && matches!(result, Ok(None))
         && knows_its_bridge(harness, stdin, home, pid, &info)
-        && let Ok((token, client)) = &found
+        && let (Ok(blocked), Ok((token, client))) = (&result, &found)
     {
+        let deliverable = blocked.is_none();
+        let reading = context_reading(harness, stdin);
         let left = network_budget().saturating_sub(started.elapsed());
-        if let Ok(Some(compose)) =
-            tokio::time::timeout(left, handoff_check(client, &info, token)).await
+        let check = handoff_check(client, &info, token, deliverable, reading);
+        if let Ok(Some(compose)) = tokio::time::timeout(left, check).await
+            && deliverable
         {
             result = Ok(Some(
                 json!({"decision": "block", "reason": compose}).to_string(),
@@ -1428,13 +1432,18 @@ async fn handoff_check(
     client: &reqwest::Client,
     info: &SessionInfo,
     token: &str,
+    deliverable: bool,
+    context: Option<Value>,
 ) -> Option<String> {
     #[derive(Deserialize)]
     struct Check {
         #[serde(default)]
         compose: Option<String>,
     }
-    let body = json!({ "session_id": info.session_id, "deliverable": true });
+    let mut body = json!({ "session_id": info.session_id, "deliverable": deliverable });
+    if let Some(c) = context {
+        body["context"] = c;
+    }
     let res = post_json(client, info, token, "handoff/check", &body)
         .await
         .ok()??;
@@ -1443,6 +1452,30 @@ async fn handoff_check(
         .ok()?
         .compose
         .filter(|c| !c.trim().is_empty())
+}
+
+/// How full the session's context is, from the Stop payload's transcript (Claude Code) or
+/// rollout (Codex), as `POST /v1/handoff/check`'s `context`; `None` without a transcript or
+/// a known window.
+fn context_reading(harness: Harness, stdin: &str) -> Option<Value> {
+    let input: Value = serde_json::from_str(stdin).ok()?;
+    let path = input["transcript_path"].as_str()?;
+    let text = context::read_tail(Path::new(path))?;
+    let (last, source) = match harness {
+        Harness::Codex => (context::codex_last_context(&text)?, "codex_rollout"),
+        _ => (context::claude_last_context(&text)?, "claude_transcript"),
+    };
+    let percent = last.percent()?;
+    let at = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .ok()?;
+    Some(json!({
+        "percent": percent,
+        "tokens": last.tokens,
+        "window": last.window,
+        "source": source,
+        "observed_at": at,
+    }))
 }
 
 /// The mail part of UserPromptSubmit, PostToolUse and Stop, with the busy turn report (made

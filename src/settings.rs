@@ -422,7 +422,7 @@ pub static KEYS: [KeySpec; 28] = [
         default: || json!("high"),
     },
     // Session handoff (docs/superpowers/specs/2026-12-01-session-handoff-design.md).
-    // `handoff.driver` acts (the pane drivers); the triggers' keys come with the triggers.
+    // All five act: the triggers (context, task done) and the pane driver.
     KeySpec {
         key: "handoff.enabled",
         label: "Session handoff",
@@ -430,7 +430,7 @@ pub static KEYS: [KeySpec; 28] = [
                context fills or it finishes a task. The Hand off button works either way.",
         kind: Kind::Bool,
         per_project: true,
-        enforced: false,
+        enforced: true,
         default: || json!(false),
     },
     KeySpec {
@@ -440,7 +440,7 @@ pub static KEYS: [KeySpec; 28] = [
                Below the harness's own auto-compaction.",
         kind: Kind::Int { min: 40, max: 90 },
         per_project: true,
-        enforced: false,
+        enforced: true,
         default: || json!(70),
     },
     KeySpec {
@@ -449,7 +449,7 @@ pub static KEYS: [KeySpec; 28] = [
         help: "Ask for a handoff when the context reaches the threshold above.",
         kind: Kind::Bool,
         per_project: true,
-        enforced: false,
+        enforced: true,
         default: || json!(true),
     },
     KeySpec {
@@ -459,7 +459,7 @@ pub static KEYS: [KeySpec; 28] = [
                where herdr or tmux can clear the session in place.",
         kind: Kind::Bool,
         per_project: true,
-        enforced: false,
+        enforced: true,
         default: || json!(false),
     },
     KeySpec {
@@ -1374,8 +1374,7 @@ mod tests {
         ] {
             let spec = spec(key).unwrap();
             assert!(spec.per_project, "{key}");
-            // The pane drivers act on `handoff.driver`; the triggers come later.
-            assert_eq!(spec.enforced, key == "handoff.driver", "{key}");
+            assert!(spec.enforced, "{key}");
         }
     }
 

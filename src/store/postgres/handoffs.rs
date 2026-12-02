@@ -30,7 +30,8 @@ macro_rules! cols {
 macro_rules! runtime_cols {
     () => {
         "session_id, harness_session, harness_pid, driver, driver_usable, pane_id,
-    context_percent, context_tokens, context_window, context_source, context_at, updated_at"
+    context_percent, context_tokens, context_window, context_source, context_at, context_low_at,
+    updated_at"
     };
 }
 
@@ -89,6 +90,7 @@ fn runtime_from(r: &PgRow) -> StoreResult<SessionRuntime> {
         driver_usable: r.try_get("driver_usable")?,
         pane_id: r.try_get("pane_id")?,
         context,
+        context_low_at: r.try_get("context_low_at")?,
         updated_at: r.try_get("updated_at")?,
     })
 }
@@ -297,6 +299,7 @@ impl PostgresStore {
                                           THEN $16 ELSE context_source END,
                     context_at = CASE WHEN $12 AND (context_at IS NULL OR context_at <= $17)
                                       THEN $17 ELSE context_at END,
+                    context_low_at = GREATEST(context_low_at, $19),
                     updated_at = GREATEST(updated_at, $18)
               WHERE session_id = $1",
         )
@@ -318,6 +321,7 @@ impl PostgresStore {
         .bind(ctx.map(|c| c.source.as_str()))
         .bind(ctx.map(|c| c.at))
         .bind(r.now)
+        .bind(r.context_low_at)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;

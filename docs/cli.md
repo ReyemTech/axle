@@ -409,6 +409,12 @@ Codex wake     none: remote control off (run axl install --codex-remote-control)
 OpenCode wake  opencode-api (OpenCode 2.0.3, minimum 2.0.0)
 ```
 
+A `Handoff driver` line says what clears a session run from this terminal in place after a
+[session handoff](concepts.md#session-handoff): `herdr pane w1:p3, usable`; for tmux, that it
+acts only with `handoff.driver = tmux` (unverified); else `none (you type /clear)`. Inside
+herdr without herdr's Claude hook (`herdr-agent-state.sh`) it warns that Axle cannot verify
+the pane and will ask you to type `/clear`.
+
 A new Claude Code session can show `none` until one of its hooks has run after the bridge
 started (an SDK session: until its first stop), and shows it again once its socket stops
 answering. A session whose bridge talks

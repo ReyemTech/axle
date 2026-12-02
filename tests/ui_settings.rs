@@ -255,9 +255,8 @@ async fn the_page_lists_every_key_with_its_source() {
         page.texts(&format!("{} .setting-value", row("work.stall_minutes"))),
         vec!["30 minutes"]
     );
-    // `work.max_parallel_builds`, the six autonomy keys and four handoff keys
-    // (`handoff.driver` acts now).
-    assert_eq!(page.texts(".setting-later").len(), 11);
+    // `work.max_parallel_builds` and the six autonomy keys; every handoff key acts now.
+    assert_eq!(page.texts(".setting-later").len(), 7);
 
     let tab = app.get(&format!("/ui/settings?scope={project}")).await;
     assert_eq!(tab.status, StatusCode::OK);
@@ -672,19 +671,16 @@ async fn settings_page_labels_handoff() {
         page.texts(&format!("{} option", row("handoff.driver"))),
         vec!["herdr", "tmux (unverified)", "Nothing: I type /clear"]
     );
-    assert!(
-        page.texts(&format!("{} .setting-later", row("handoff.driver")))
-            .is_empty()
-    );
     for key in [
         "handoff.enabled",
         "handoff.context_percent",
         "handoff.on_context",
         "handoff.on_task_done",
+        "handoff.driver",
     ] {
-        assert_eq!(
-            page.texts(&format!("{} .setting-later", row(key))),
-            vec!["Stored now; takes effect in a later release."],
+        assert!(
+            page.texts(&format!("{} .setting-later", row(key)))
+                .is_empty(),
             "{key}"
         );
     }

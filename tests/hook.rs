@@ -3313,3 +3313,88 @@ store_matrix!(pane_file_written_0600, |store: Arc<dyn Store>| async move {
     session_start_ctx(&o);
     assert!(!pane.exists());
 });
+
+/// A transcript in `home` whose last assistant turn used `tokens` (all as cache reads) on
+/// `model`; returns its path.
+fn context_transcript(home: &Path, model: &str, tokens: i64) -> PathBuf {
+    let path = home.join("ctx-transcript.jsonl");
+    let line = json!({
+        "type": "assistant", "isSidechain": false,
+        "message": {"model": model, "usage": {
+            "input_tokens": 0, "cache_read_input_tokens": tokens,
+            "cache_creation_input_tokens": 0, "output_tokens": 0}},
+    });
+    std::fs::write(&path, format!("{line}\n")).unwrap();
+    path
+}
+
+store_matrix!(stop_sends_context, |store: Arc<dyn Store>| async move {
+    let home = TempDir::new();
+    let l = live(store, &home.0).await;
+    let t = context_transcript(&home.0, "claude-opus-5-5", 145_000);
+    let input = json!({"hook_event_name": "Stop", "stop_hook_active": false,
+                       "transcript_path": t})
+    .to_string();
+    let (h, tok) = (home.0.clone(), l.token.clone());
+    let o =
+        tokio::task::spawn_blocking(move || hook_envs(&h, &["stop"], &input, Some(&tok), SLOW_OK))
+            .await
+            .unwrap();
+    assert_eq!((o.code, o.stdout.as_str()), (0, ""), "{o:?}");
+    let rt = l.state.store.session_runtime(&[l.session]).await.unwrap();
+    let ctx = rt
+        .first()
+        .and_then(|r| r.context.clone())
+        .expect("a reading");
+    assert!((ctx.percent - 72.5).abs() < 1e-9, "{}", ctx.percent);
+    assert_eq!(ctx.tokens, Some(145_000));
+    assert_eq!(ctx.window, Some(200_000));
+    assert_eq!(ctx.source, "claude_transcript");
+});
+
+store_matrix!(stop_records_context_behind_urgent_mail, |store: Arc<
+    dyn Store,
+>| async move {
+    // Urgent mail wins the block; the reading is still recorded.
+    let home = TempDir::new();
+    let l = live(store, &home.0).await;
+    l.send("prod down", "check the db", Importance::Urgent)
+        .await;
+    let t = context_transcript(&home.0, "claude-opus-5-5", 50_000);
+    let input = json!({"hook_event_name": "Stop", "stop_hook_active": false,
+                           "transcript_path": t})
+    .to_string();
+    let (h, tok) = (home.0.clone(), l.token.clone());
+    let o =
+        tokio::task::spawn_blocking(move || hook_envs(&h, &["stop"], &input, Some(&tok), SLOW_OK))
+            .await
+            .unwrap();
+    assert!(o.stdout.contains("Urgent axl message"), "{o:?}");
+    let rt = l.state.store.session_runtime(&[l.session]).await.unwrap();
+    let ctx = rt
+        .first()
+        .and_then(|r| r.context.clone())
+        .expect("a reading");
+    assert!((ctx.percent - 25.0).abs() < 1e-9, "{}", ctx.percent);
+});
+
+store_matrix!(
+    unknown_window_sends_no_reading,
+    |store: Arc<dyn Store>| async move {
+        let home = TempDir::new();
+        let l = live(store, &home.0).await;
+        let t = context_transcript(&home.0, "some-other-model", 50_000);
+        let input = json!({"hook_event_name": "Stop", "stop_hook_active": false,
+                           "transcript_path": t})
+        .to_string();
+        let (h, tok) = (home.0.clone(), l.token.clone());
+        tokio::task::spawn_blocking(move || hook_envs(&h, &["stop"], &input, Some(&tok), SLOW_OK))
+            .await
+            .unwrap();
+        let rt = l.state.store.session_runtime(&[l.session]).await.unwrap();
+        assert!(
+            rt.first().and_then(|r| r.context.clone()).is_none(),
+            "{rt:?}"
+        );
+    }
+);

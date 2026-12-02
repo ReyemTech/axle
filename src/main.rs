@@ -751,6 +751,10 @@ async fn serve(bind: Option<SocketAddr>, trusted_header: Option<String>) -> CliR
     let state = AppState::new(store, Arc::new(SystemClock), config).with_prices(prices);
     state.wake.clone().spawn_ticker(state.shutdown.clone());
     state.handoff.clone().spawn_ticker(state.shutdown.clone());
+    state
+        .handoff
+        .clone()
+        .spawn_subscriber(&state.bus, state.shutdown.clone());
     start_github_poller(&state);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     eprintln!("axl: listening on http://{}", listener.local_addr()?);

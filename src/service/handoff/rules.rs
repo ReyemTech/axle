@@ -213,6 +213,7 @@ mod tests {
             driver_usable: usable,
             pane_id: driver.map(|_| "w1:p1".to_string()),
             context: None::<ContextReading>,
+            context_low_at: None,
             updated_at: NOW,
         }
     }
