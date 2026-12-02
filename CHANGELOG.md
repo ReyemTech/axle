@@ -7,6 +7,178 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.1.8](https://github.com/ReyemTech/axle/compare/v0.1.7...v0.1.8) - 2026-12-02
+
+### Added
+
+- *(install)* send claimed work to a subagent in its own worktree
+- *(opencode)* share active session polling
+- *(ui)* No progress card for planning tasks autonomy stopped
+- *(ui)* No progress card and autonomy history
+- *(ui)* autonomy on the board and the top bar
+- *(ui)* autonomy panel on Projects and a per-project kill switch
+- *(http)* autonomy status endpoint
+- *(autonomy)* route open tasks to idle agents and chain the next task
+- *(wake)* route_with options for autonomous routing
+- *(store)* let autonomy reserve a session for an unsanctioned task
+- *(wake)* offer new tasks only to sessions under their limit
+- *(autonomy)* resume idle sessions holding unfinished tasks
+- *(autonomy)* host-busy limit and the per-session target check
+- *(tasks)* guarded block by autonomy
+- *(autonomy)* wake texts
+- *(wake)* nudge_owner for autonomous resume wakes
+- *(ui)* handoff state panel, context chip, handoff page and history lines
+- *(cli)* show the handoff driver in axl status
+- *(handoff)* hand off when the context fills or a task finishes
+- *(handoff)* read the context fill from the transcript at Stop
+- *(opencode)* add wakeable session launcher
+- *(handoff)* clear in place through the pane driver
+- *(bridge)* herdr and tmux pane drivers
+- *(autonomy)* subscription gate in autonomy status
+- *(install)* opt-in statusline reader for Claude Code limits
+- *(bridge)* report Codex rate-limit windows
+- *(http)* limit readings endpoint
+- *(autonomy)* subscription limit gate rules
+- *(store)* account_limits for harness limit readings
+- *(ui)* GitHub release, tag and deployment sources
+- *(delivery)* move tasks to Released and Deployed from GitHub releases, tags and deployments
+- *(delivery)* commit containment through the compare API
+- *(delivery)* GitHub release, tag, compare and deployment types
+- *(ui)* Hand off button and the Handoff ready card
+- *(mcp)* session_handoff tool
+- *(handoff)* compose at the Stop hook, inject at SessionStart and re-key
+- *(wake)* wake agents for new tasks and direct messages
+- *(handoff)* pure rules and texts
+- *(store)* session handoffs, session runtime, re-key and consume
+- *(settings)* session handoff keys (not enforced yet)
+- *(handoff)* domain types, wake triggers and the handed_off history kind
+- *(autonomy)* status with budget accounting and holds
+- *(store)* autonomy marks, open-task rule, session billing and wake log reads
+- *(autonomy)* pure rules for modes, backoff and holds
+- *(wake)* autonomy triggers and the autonomy_nudged history kind
+- *(settings)* autonomy keys (not enforced yet)
+- *(codex)* bind the thread at SessionStart with a daemon-routed probe
+- *(ui)* generic delivery sources, webhook secret and signal log
+- *(cli)* axl report released and deployed
+- *(http)* signed delivery webhook
+- *(http)* delivery report endpoint for agent tokens
+- *(delivery)* sealed webhook secrets under AXL_SECRET_KEY
+- *(delivery)* apply released and deployed signals
+- *(store)* delivery versions, merge-SHA lookup and signal log
+- *(delivery)* generic signal fields and request types
+- *(tasks)* parents Axle created finish on their own
+- *(wake)* steer busy sessions for inbox replies
+
+### Fixed
+
+- *(autonomy)* count a shared task's nudges under its home project
+- *(opencode)* drop unused poll receiver mutability
+- *(opencode)* restore channel after shared poll recovery
+- *(autonomy)* flag a stopped planning task only once its owner is idle
+- *(opencode)* prepare sessions in requested project
+- *(install)* reject property-prefixed Goose flow roots
+- *(autonomy)* recheck the reservation before the off switch clears it
+- *(ui)* refresh the autonomy panel and board chip in place
+- *(autonomy)* find a project's recent wakes past other projects' traffic
+- *(autonomy)* let the off switch wait out a running pass
+- *(autonomy)* recheck the machine limit before each chained wake
+- *(autonomy)* offer newer tasks past stopped ones and time chains from completion
+- *(autonomy)* count the turns pick up starts against the machine limit
+- *(wake)* recheck the limit before sending a deferred new-task wake
+- *(install)* reject indented Goose roots
+- *(opencode)* reuse fake helper in unit tests
+- *(opencode)* include shared fake helper directly
+- *(opencode)* resolve shared test helper path
+- *(opencode)* use shared fake executables
+- *(autonomy)* block only while the owner is still between turns
+- *(store)* take the task lock before the row in autonomy's block
+- *(autonomy)* never stop a task while its owner is reserved for another wake
+- *(autonomy)* count the turns a pass starts against the machine limit
+- *(autonomy)* a working subagent holds before a busy machine
+- *(autonomy)* resume a task by its home project and never stop under a working subagent
+- *(autonomy)* check progress in the block's own transaction
+- *(install)* reject inline Goose document starts
+- *(ui)* read a session's live handoff first on its panel
+- *(ui)* say a reset was asked, not done, when the handoff ended without a load
+- *(ui)* re-render the handoff page when its handoff changes
+- *(handoff)* new context episode after a low reading; task-done only on a finish
+- *(opencode)* reject standalone launcher mode
+- *(opencode)* keep the selected server consistent
+- *(bridge)* handle resets when the pane locator arrives after the stream opened
+- *(bridge)* require the pane to be idle at the last check before typing
+- *(bridge)* re-check the handoff before typing, and bound driver commands
+- *(store)* serialise limit readings per machine and harness on Postgres
+- *(install)* record the statusline a reinstall wraps
+- *(store)* keep the newest reading when a login's two identities merge
+- *(usage)* keep a held rollout line's rate limits
+- *(store)* keep a Codex login one account across rollout and app-server readings
+- *(store)* keep each session's limit account apart from the readings
+- *(usage)* send rollout limits beside the usage report, never ahead of it
+- *(wake)* rename the handoff wake to wake_handoff
+- *(delegations)* keep the stored status as the only truth for handbacks
+- *(handoff)* ask a Codex thread for a handoff only when the hook knows its bridge
+- *(delegations)* clear the handback marker when a subagent is resumed
+- *(handoff)* consume a Codex thread's handoff only when the hook knows its bridge
+- *(handoff)* keep a settled continue when the handoff moves to a new bridge
+- *(delivery)* re-read the release list when a task reaches Released elsewhere
+- *(delegations)* count a SubagentHandback as the last tool as done
+- *(install)* accept whitespace after Goose YAML markers
+- handle Goose YAML document markers safely
+- *(install)* handle Goose YAML document markers
+- *(delivery)* check released tasks against every new release instead of carrying versions over
+- *(delivery)* keep reading releases for released tasks and pass over missing tags
+- *(delivery)* check release ancestry when no waiting task is left to compare
+- *(delivery)* carry tasks a release moved earlier in the same cycle into later versions
+- *(delivery)* rotate pending deployment status reads
+- *(delivery)* carry tasks still waiting for Deployed into a later release's version
+- *(delivery)* check releases already applied against merges recorded later
+- *(delivery)* keep release fallback progress and re-read lists for new projects
+- *(delivery)* never request a release tag with dot segments
+- *(handoff)* keep Codex threads apart, cancel on compaction, ignore stale busy
+- *(handoff)* continue in the session that took over, and only skip after real work
+- *(wake)* keep a pending human inbox wake when a peer message coalesces into it
+- *(wake)* wake the addressed session and recheck peer budgets for deferred DMs
+- *(store)* re-key taskless pending wakes
+- *(store)* session handoffs follow a host rename
+- *(wake)* clear covered taskless inbox wakes
+- *(delivery)* fence taken-over claims and keep the Projects page without a public URL
+- *(delivery)* make delivery-id claims recoverable
+- *(delivery)* claim the delivery id before applying a signal
+- *(delivery)* record a released version even when it ships no task
+- *(tasks)* unblock auto-parent waiters when the last child request is declined
+- *(wake)* defer inbox replies to a wakeable session
+- *(identity)* keep a renamed machine's old names across a re-login
+- *(bridge)* tell re-sent wakes from new ones by a wake id
+- *(cli)* don't ask to start the local service for a remote server
+- *(wake)* skip wakes the owner caused itself
+- *(bridge)* reconnect the wake stream without waiting for held wakes
+- *(wake)* defer capped wakes and let human wakes skip the task gap
+- *(host)* release a reservation the reclaiming machine shares with another
+
+### Other
+
+- *(opencode)* apply rustfmt to shared poller
+- Merge pull request #94 from ReyemTech/feat/axl-10db7b93-opencode-launcher
+- *(opencode)* apply rustfmt to directory resolver
+- *(autonomy)* read a project's recent wakes with a project filter in the store
+- format the autonomy UI
+- *(install)* format Goose root guard
+- *(opencode)* format fake helper call
+- *(opencode)* format shared helper include
+- *(install)* format Goose marker check
+- *(cli)* order OpenCode module declaration
+- *(opencode)* format launcher changes
+- Merge pull request #101 from ReyemTech/feat/axl-48d509df-handoff-compose
+- *(handoff)* session handoff flow, tool, routes and UI
+- Merge pull request #92 from ReyemTech/fix/axl-d03c501b-wake-agent-human-reply
+- line-tables-only debug info for dev and test builds
+- *(usage)* move the dollar formatter out of the UI layer
+- *(delivery)* pass children by slice to announce after rebase
+- generic delivery signals, axl report and the signed webhook
+- Merge pull request #93 from ReyemTech/feat/axl-67197cf1-auto-parent-finish
+- Merge pull request #85 from ReyemTech/fix/axl-376860ff-wake-stream-reconnect
+- format inbox wake changes
+
 ## [0.1.7](https://github.com/ReyemTech/axle/compare/v0.1.6...v0.1.7) - 2026-12-01
 
 ### Added
