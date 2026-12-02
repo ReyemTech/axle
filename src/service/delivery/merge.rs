@@ -385,6 +385,8 @@ mod tests {
             linked_at: datetime!(2026-11-28 09:00 UTC),
             position: 1,
             of: 1,
+            stacked_on: None,
+            restack_sha: None,
         }
     }
 

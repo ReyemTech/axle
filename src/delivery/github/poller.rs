@@ -1252,7 +1252,7 @@ impl Poller {
 
     async fn in_flight(&self) -> Vec<InFlight> {
         match self.store.delivery_in_flight().await {
-            Ok(v) => v,
+            Ok(v) => current_only(v),
             Err(e) => {
                 (self.log)(format!("cannot read tasks in flight: {e}"));
                 Vec::new()
@@ -1640,6 +1640,24 @@ fn finding_turn(ids: &[i64], cursor: Option<i64>) -> Vec<i64> {
     let start = cursor.map_or(0, |c| ids.partition_point(|id| *id <= c));
     let n = ids.len().min(FINDING_CHECKS);
     ids.iter().cycle().skip(start).take(n).copied().collect()
+}
+
+/// One row per task: the row of the task's current PR (`current_pr`). The store returns one
+/// row per PR; the poller still follows a task through one PR.
+fn current_only(rows: Vec<InFlight>) -> Vec<InFlight> {
+    let mut by_task: HashMap<TaskId, Vec<crate::domain::TaskPr>> = HashMap::new();
+    for f in &rows {
+        by_task.entry(f.task.id).or_default().push(f.pr.clone());
+    }
+    let current: HashMap<TaskId, String> = by_task
+        .into_iter()
+        .filter_map(|(t, prs)| {
+            crate::store::current_pr(&crate::store::stack_order(&prs)).map(|p| (t, p.url.clone()))
+        })
+        .collect();
+    rows.into_iter()
+        .filter(|f| current.get(&f.task.id) == Some(&f.pr.url))
+        .collect()
 }
 
 #[cfg(test)]

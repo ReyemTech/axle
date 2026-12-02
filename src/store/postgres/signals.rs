@@ -161,7 +161,7 @@ impl PostgresStore {
         sha_prefix: &str,
     ) -> StoreResult<Vec<TaskId>> {
         let ids: Vec<Uuid> = sqlx::query_scalar(concat!(
-            "SELECT t.id FROM tasks t JOIN task_prs p ON p.task_id = t.id
+            "SELECT DISTINCT t.id FROM tasks t JOIN task_prs p ON p.task_id = t.id
               WHERE t.project_id = ",
             live!(),
             " AND t.status NOT IN ('done', 'cancelled')

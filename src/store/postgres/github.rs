@@ -15,7 +15,7 @@ use crate::store::{
 
 use super::PostgresStore;
 use super::common::{
-    begin, delivery_from, insert_event, insert_message, parse_text, pr_from, pr_of, task_from,
+    begin, delivery_from, insert_event, insert_message, parse_text, pr_from, prs_of, task_from,
     task_lock, task_locked,
 };
 
@@ -71,7 +71,7 @@ impl PostgresStore {
     pub(super) async fn delivery_in_flight(&self) -> StoreResult<Vec<InFlight>> {
         let mut conn = self.db.read().await?;
         let rows = sqlx::query(
-            "SELECT t.id AS id,
+            "SELECT t.id AS id, p.url AS url,
                     (SELECT MAX(s.reached_at) FROM task_stages s WHERE s.task_id = t.id)
                         AS waiting_since
                FROM tasks t
@@ -86,6 +86,7 @@ impl PostgresStore {
         let mut out = Vec::new();
         for row in &rows {
             let id: TaskId = row.try_get::<Uuid, _>("id")?.into();
+            let url: &str = row.try_get("url")?;
             let waiting: Option<OffsetDateTime> = row.try_get("waiting_since")?;
             let task = sqlx::query(concat!(
                 "SELECT ",
@@ -98,7 +99,11 @@ impl PostgresStore {
             .as_ref()
             .map(task_from)
             .transpose()?;
-            let (Some(task), Some(pr)) = (task, pr_of(&mut conn, id).await?) else {
+            let pr = prs_of(&mut conn, id)
+                .await?
+                .into_iter()
+                .find(|p| p.url == url);
+            let (Some(task), Some(pr)) = (task, pr) else {
                 continue;
             };
             let Some(delivery) = delivery_of(&mut conn, task.project_id).await? else {
@@ -117,7 +122,7 @@ impl PostgresStore {
                 delivery,
             });
         }
-        out.sort_by_key(|f| (f.waiting_since, f.task.id));
+        out.sort_by_key(|f| (f.waiting_since, f.task.id, f.pr.position));
         Ok(out)
     }
 
@@ -157,9 +162,10 @@ impl PostgresStore {
                 .fetch_optional(&mut *tx)
                 .await?;
         let previous = match task {
-            Some(t) if task_locked(&mut tx, t.into()).await?.is_some() => {
-                pr_of(&mut tx, t.into()).await?
-            }
+            Some(t) if task_locked(&mut tx, t.into()).await?.is_some() => prs_of(&mut tx, t.into())
+                .await?
+                .into_iter()
+                .find(|p| p.repo == s.repo && p.number == Some(s.number)),
             _ => None,
         };
         let Some(previous) = previous.filter(|p| p.number == Some(s.number)) else {
@@ -174,7 +180,7 @@ impl PostgresStore {
                     head_ref = $1, head_sha = $2, base_ref = $3, title = $4, state = $5,
                     merged_at = $6, merge_commit_sha = $7, mergeable = COALESCE($8, mergeable),
                     checked_at = $9
-              WHERE task_id = $10",
+              WHERE repo = $10 AND number = $11",
         )
         .bind(&s.head_ref)
         .bind(&s.head_sha)
@@ -185,7 +191,8 @@ impl PostgresStore {
         .bind(&s.merge_commit_sha)
         .bind(&s.mergeable)
         .bind(now)
-        .bind(previous.task_id.as_uuid())
+        .bind(&s.repo)
+        .bind(s.number)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -195,11 +202,15 @@ impl PostgresStore {
     pub(super) async fn set_ci(&self, w: &CiWrite) -> StoreResult<Option<CiWritten>> {
         let mut tx = begin(&self.db).await?;
         task_lock(&mut tx).await?;
+        // The task's PR at this head (CI is read per head SHA).
         let pr = match task_locked(&mut tx, w.task).await? {
-            Some(_) => pr_of(&mut tx, w.task).await?,
+            Some(_) => prs_of(&mut tx, w.task)
+                .await?
+                .into_iter()
+                .find(|p| p.head_sha.as_deref() == Some(w.head_sha.as_str())),
             None => None,
         };
-        let Some(pr) = pr.filter(|p| p.head_sha.as_deref() == Some(w.head_sha.as_str())) else {
+        let Some(pr) = pr else {
             tx.rollback().await?;
             return Ok(None);
         };
@@ -214,12 +225,13 @@ impl PostgresStore {
         }
         sqlx::query(
             "UPDATE task_prs SET ci_state = $1, ci_failing = $2::jsonb, checked_at = $3
-              WHERE task_id = $4",
+              WHERE task_id = $4 AND url = $5",
         )
         .bind(w.state.as_str())
         .bind(serde_json::to_string(&w.failing).expect("strings serialize"))
         .bind(w.now)
         .bind(w.task.as_uuid())
+        .bind(&pr.url)
         .execute(&mut *tx)
         .await?;
         let changed = previous != w.state;

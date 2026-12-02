@@ -90,7 +90,6 @@ impl Fx {
                 actor: Actor::Agent(self.owner.agent.id, self.owner.session.id),
                 token: Some(self.owner.session.token_id),
                 now: T0,
-                replace: true,
             })
             .await
             .unwrap();

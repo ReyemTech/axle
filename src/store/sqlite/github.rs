@@ -14,7 +14,7 @@ use crate::store::{
 
 use super::SqliteStore;
 use super::common::{
-    delivery_from, insert_event, insert_message, parse_text, pr_from, pr_of, task_from,
+    delivery_from, insert_event, insert_message, parse_text, pr_from, prs_of, task_from,
     task_locked, ts, uuid_of,
 };
 
@@ -70,7 +70,7 @@ impl SqliteStore {
     pub(super) async fn delivery_in_flight(&self) -> StoreResult<Vec<InFlight>> {
         let mut conn = self.db.read().await?;
         let rows = sqlx::query(
-            "SELECT t.id AS id,
+            "SELECT t.id AS id, p.url AS url,
                     (SELECT MAX(s.reached_at) FROM task_stages s WHERE s.task_id = t.id)
                         AS waiting_since
                FROM tasks t
@@ -85,11 +85,13 @@ impl SqliteStore {
         let mut out = Vec::new();
         for row in &rows {
             let id: TaskId = uuid_of(row.try_get("id")?)?;
+            let url: &str = row.try_get("url")?;
             let waiting: Option<&str> = row.try_get("waiting_since")?;
-            let (Some(task), Some(pr)) = (
-                task_locked(&mut conn, id).await?,
-                pr_of(&mut conn, id).await?,
-            ) else {
+            let pr = prs_of(&mut conn, id)
+                .await?
+                .into_iter()
+                .find(|p| p.url == url);
+            let (Some(task), Some(pr)) = (task_locked(&mut conn, id).await?, pr) else {
                 continue;
             };
             let Some(delivery) = delivery_of(&mut conn, task.project_id).await? else {
@@ -109,7 +111,7 @@ impl SqliteStore {
                 waiting_since,
             });
         }
-        out.sort_by_key(|f| (f.waiting_since, f.task.id));
+        out.sort_by_key(|f| (f.waiting_since, f.task.id, f.pr.position));
         Ok(out)
     }
 
@@ -162,7 +164,7 @@ impl SqliteStore {
                     head_ref = ?1, head_sha = ?2, base_ref = ?3, title = ?4, state = ?5,
                     merged_at = ?6, merge_commit_sha = ?7, mergeable = COALESCE(?8, mergeable),
                     checked_at = ?9
-              WHERE task_id = ?10",
+              WHERE repo = ?10 AND number = ?11",
         )
         .bind(&s.head_ref)
         .bind(&s.head_sha)
@@ -173,7 +175,8 @@ impl SqliteStore {
         .bind(&s.merge_commit_sha)
         .bind(&s.mergeable)
         .bind(ts::enc(now))
-        .bind(previous.task_id.to_string())
+        .bind(&s.repo)
+        .bind(s.number)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -182,11 +185,15 @@ impl SqliteStore {
 
     pub(super) async fn set_ci(&self, w: &CiWrite) -> StoreResult<Option<CiWritten>> {
         let mut tx = self.db.write().await?;
+        // The task's PR at this head (CI is read per head SHA).
         let pr = match task_locked(&mut tx, w.task).await? {
-            Some(_) => pr_of(&mut tx, w.task).await?,
+            Some(_) => prs_of(&mut tx, w.task)
+                .await?
+                .into_iter()
+                .find(|p| p.head_sha.as_deref() == Some(w.head_sha.as_str())),
             None => None,
         };
-        let Some(pr) = pr.filter(|p| p.head_sha.as_deref() == Some(w.head_sha.as_str())) else {
+        let Some(pr) = pr else {
             tx.rollback().await?;
             return Ok(None);
         };
@@ -200,12 +207,14 @@ impl SqliteStore {
             }));
         }
         sqlx::query(
-            "UPDATE task_prs SET ci_state = ?, ci_failing = ?, checked_at = ? WHERE task_id = ?",
+            "UPDATE task_prs SET ci_state = ?, ci_failing = ?, checked_at = ?
+              WHERE task_id = ? AND url = ?",
         )
         .bind(w.state.as_str())
         .bind(serde_json::to_string(&w.failing).expect("strings serialize"))
         .bind(ts::enc(w.now))
         .bind(w.task.to_string())
+        .bind(&pr.url)
         .execute(&mut *tx)
         .await?;
         let changed = previous != w.state;

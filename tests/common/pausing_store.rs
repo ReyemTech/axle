@@ -997,12 +997,13 @@ impl Store for PausingStore {
     async fn unlink_pr(
         &self,
         task: TaskId,
+        url: &str,
         actor: Actor,
         token: Option<TokenId>,
         now: OffsetDateTime,
     ) -> StoreResult<Option<TaskPr>> {
         self.before("unlink_pr").await;
-        self.inner.unlink_pr(task, actor, token, now).await
+        self.inner.unlink_pr(task, url, actor, token, now).await
     }
 
     async fn record_workspace(&self, w: &WorkspaceWrite<'_>) -> StoreResult<Vec<Task>> {

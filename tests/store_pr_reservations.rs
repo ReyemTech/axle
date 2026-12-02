@@ -426,7 +426,10 @@ store_matrix!(
         );
 
         // Unlinked, then PR 14 linked: nothing of PR 13 survives either.
-        px.delivery.unlink_pr(t.id).await.unwrap();
+        px.delivery
+            .unlink_pr(t.id, None, axle::domain::Actor::Human, None)
+            .await
+            .unwrap();
         px.delivery
             .link_pr(Caller::Human, t.id, "https://github.com/acme/web/pull/14")
             .await

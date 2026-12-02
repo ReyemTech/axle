@@ -1057,6 +1057,11 @@ pub struct TaskPr {
     pub position: u32,
     /// How many PRs the task's stack holds (computed on read).
     pub of: u32,
+    /// The parent PR (task and number) when this PR's base is another task's PR head; `None`
+    /// when not stacked or stacked inside its own task. Written by the poller.
+    pub stacked_on: Option<(TaskId, i64)>,
+    /// The parent head SHA this PR was last told to restack onto (one wake per force-push).
+    pub restack_sha: Option<String>,
 }
 
 /// A review comment on a linked PR that carries a severity badge (see `Severity`).

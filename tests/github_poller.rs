@@ -1380,7 +1380,11 @@ async fn relinked_pr_is_read_again_despite_cached_etags() {
     assert_eq!(first.head_sha.as_deref(), Some("aa1"));
     assert_eq!(first.review_state, ReviewState::Approved);
 
-    f.state.delivery.unlink_pr(t.id).await.unwrap();
+    f.state
+        .delivery
+        .unlink_pr(t.id, None, axle::domain::Actor::Human, None)
+        .await
+        .unwrap();
     f.state
         .delivery
         .link_pr(

@@ -265,11 +265,12 @@ impl Store for PostgresStore {
     async fn unlink_pr(
         &self,
         task: TaskId,
+        url: &str,
         actor: Actor,
         token: Option<TokenId>,
         now: OffsetDateTime,
     ) -> StoreResult<Option<TaskPr>> {
-        PostgresStore::unlink_pr(self, task, actor, token, now).await
+        PostgresStore::unlink_pr(self, task, url, actor, token, now).await
     }
 
     async fn task_pr(&self, task: TaskId) -> StoreResult<Option<TaskPr>> {

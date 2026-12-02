@@ -161,7 +161,7 @@ impl SqliteStore {
     ) -> StoreResult<Vec<TaskId>> {
         let prefix = sha_prefix.to_ascii_lowercase();
         let ids: Vec<String> = sqlx::query_scalar(concat!(
-            "SELECT t.id FROM tasks t JOIN task_prs p ON p.task_id = t.id
+            "SELECT DISTINCT t.id FROM tasks t JOIN task_prs p ON p.task_id = t.id
               WHERE t.project_id = ",
             live!(),
             " AND t.status NOT IN ('done', 'cancelled')

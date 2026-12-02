@@ -222,38 +222,43 @@ pub trait Store: Send + Sync {
 
     // ---- delivery: PR links and completion ----
 
-    /// Links `req.pr` to `req.task` in one transaction (the task row is locked first). Refused
-    /// (`Closed`) for a `done` / `cancelled` task. The task's own PR again is `Unchanged`;
-    /// with a different PR linked, `replace = false` gives `HasLink`, and a task whose
-    /// `delivery_stage` reached `merged` gives `AlreadyMerged` (the linked PR's number). A PR
-    /// whose `(repo, number)` or `url` belongs to another task gives `TakenBy`. On link:
-    /// replaces any previous row, sets `delivery_stage = max(current, in_pr)`, records
-    /// `task_stages(in_pr)` if absent, bumps `version` / `updated_at = now`, and appends
-    /// `pr_linked` (payload `url`) or `pr_relinked` (payload `url`, `previous_url`).
+    /// Adds `req.pr` to `req.task`'s stack in one transaction (the task row is locked
+    /// first). Refused (`Closed`) for a `done` / `cancelled` task. A PR the task already holds
+    /// is `Unchanged`; a task whose own stage reached `merged` gives `AlreadyMerged` (its
+    /// current PR's number). A PR whose `(repo, number)` or `url` belongs to another task
+    /// gives `TakenBy`. On link: appends a row (`linked_at = now`), keeps every other row,
+    /// sets `delivery_stage = max(current, in_pr)`, records `task_stages(in_pr)` if absent,
+    /// bumps `version` / `updated_at = now`, appends `pr_linked` (payload `url`), and reports
+    /// the PR's `position` of `of` in stack order. When the task's current PR (`current_pr`)
+    /// changes, its `pr` file reservations go.
     async fn link_pr(&self, req: &LinkPrRequest) -> StoreResult<LinkOutcome>;
     /// `task_update` with a PR and a status change: `link_pr` of `link`, then the guarded
     /// transition `req`, in one transaction (the task row is locked first). Both apply or
-    /// neither does: a refused link (any outcome but `Linked`, `Relinked` or `Unchanged`)
-    /// gives `LinkRefused`, a transition whose guard did not match gives `Missed`.
+    /// neither does: a refused link (any outcome but `Linked` or `Unchanged`) gives
+    /// `LinkRefused`, a transition whose guard did not match gives `Missed`.
     async fn link_pr_and_transition(
         &self,
         link: &LinkPrRequest,
         req: &TransitionRequest,
     ) -> StoreResult<LinkedTransition>;
-    /// Removes the task's PR link, guarded: the task is not `done` / `cancelled` /
-    /// `delivering` and its stage is before `merged`. Sets `delivery_stage = NULL`, bumps
-    /// `version`, appends `pr_unlinked` (payload `previous_url`). Returns the removed link;
-    /// `None` when there was none or the guard did not match.
+    /// Removes the PR `url` from the task's stack, guarded: the task is not `done` /
+    /// `cancelled` / `delivering` and its own stage is before `merged`. Removing the last PR
+    /// sets `delivery_stage = NULL`; removing the current PR drops its `pr` reservations.
+    /// Bumps `version`, appends `pr_unlinked` (payload `previous_url`). Returns the removed
+    /// link; `None` when the task does not hold `url` or the guard did not match.
     async fn unlink_pr(
         &self,
         task: TaskId,
+        url: &str,
         actor: Actor,
         token: Option<TokenId>,
         now: OffsetDateTime,
     ) -> StoreResult<Option<TaskPr>>;
-    /// The task's PR link.
+    /// The task's current PR: the last open PR of its stack, else the last merged one, else
+    /// the last (closed) one (see `current_pr`).
     async fn task_pr(&self, task: TaskId) -> StoreResult<Option<TaskPr>>;
-    /// The PR links of the listed tasks (tasks without one are left out), by task id.
+    /// Every PR of the listed tasks (tasks without one are left out), grouped by task, each
+    /// task's PRs in stack order with `position` / `of` filled in.
     async fn task_prs(&self, tasks: &[TaskId]) -> StoreResult<Vec<TaskPr>>;
     /// The stages a task reached, in stage order.
     async fn task_stages(&self, task: TaskId) -> StoreResult<Vec<TaskStageRow>>;

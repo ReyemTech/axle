@@ -285,11 +285,12 @@ impl Store for SqliteStore {
     async fn unlink_pr(
         &self,
         task: TaskId,
+        url: &str,
         actor: Actor,
         token: Option<TokenId>,
         now: OffsetDateTime,
     ) -> StoreResult<Option<TaskPr>> {
-        SqliteStore::unlink_pr(self, task, actor, token, now).await
+        SqliteStore::unlink_pr(self, task, url, actor, token, now).await
     }
 
     async fn task_pr(&self, task: TaskId) -> StoreResult<Option<TaskPr>> {

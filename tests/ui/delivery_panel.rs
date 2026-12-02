@@ -424,6 +424,10 @@ async fn unlink_follows_the_parents_own_stage() {
     let path = format!("/ui/tasks/{}", parent.id);
     let page = app.get(&path, Some(&cookie)).await;
     assert!(buttons(&page).contains(&"Unlink PR".to_string()));
-    app.state.delivery.unlink_pr(parent.id).await.unwrap();
+    app.state
+        .delivery
+        .unlink_pr(parent.id, None, axle::domain::Actor::Human, None)
+        .await
+        .unwrap();
     assert!(app.state.store.task_pr(parent.id).await.unwrap().is_none());
 }

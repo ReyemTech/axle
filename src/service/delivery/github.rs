@@ -832,10 +832,9 @@ impl DeliveryService {
                             actor: Actor::Human,
                             token: None,
                             now: self.clock.now(),
-                            replace: false,
                         })
                         .await?;
-                    if let LinkOutcome::Linked(t) = outcome {
+                    if let LinkOutcome::Linked { task: t, .. } = outcome {
                         self.notifier().changed(&t, TaskEventKind::PrLinked).await;
                         self.apply_pr(repo, pull, false).await?;
                     }
