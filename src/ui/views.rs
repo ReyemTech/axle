@@ -2,6 +2,7 @@
 //! strings are never marked safe). Projects are labelled by display name; the key is only
 //! ever a `title` (hover) attribute.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 use askama::Template;
@@ -1146,8 +1147,8 @@ pub(super) async fn board_filter(store: &dyn Store, q: &BoardQuery) -> UiResult<
 /// newest first.
 ///
 /// The other columns show at most `ui.board_column_cap` cards (the filtered project's, else
-/// the owner's), those asking for attention first (see `attention`; ties keep the column's
-/// order), unless `expand` names the column or is `all`.
+/// the owner's), those asking for attention first (see `attention`), then by priority (ties
+/// keep the column's order), unless `expand` names the column or is `all`.
 ///
 /// Delivering tasks sit between Review and Done: in one Shipping column (the default), or
 /// with `ui.board_delivery_layout = stages` in one column per delivery stage (see
@@ -1289,10 +1290,11 @@ async fn columns(
                 "Ack all".to_string()
             };
         } else {
-            let mut ranked: Vec<(u8, CardView)> = tasks
+            // Attention first, then priority; ties keep the column's order.
+            let mut ranked: Vec<((u8, Reverse<i64>), CardView)> = tasks
                 .iter()
                 .zip(cards)
-                .map(|(t, c)| (attention(t, &c, &urgent), c))
+                .map(|(t, c)| ((attention(t, &c, &urgent), Reverse(t.priority.rank())), c))
                 .collect();
             ranked.sort_by_key(|(rank, _)| *rank);
             cards = ranked.into_iter().map(|(_, c)| c).collect();
@@ -1309,7 +1311,7 @@ async fn columns(
                 })
                 .await?;
             asks.retain(|t| t.parent_id.is_none());
-            asks.sort_by_key(|t| (t.created_at, t.id));
+            asks.sort_by_key(|t| (Reverse(t.priority.rank()), t.created_at, t.id));
             for t in &asks {
                 requested.push(card(labels, ctx, t).await?);
             }
@@ -1589,7 +1591,8 @@ impl StageBoard {
 
     /// The single Shipping column: every delivering task, capped like the status columns.
     /// The cards that need the human (waiting for its merge, or urgent mail in the thread)
-    /// come first, then by stage (`ShipTag` order); ties keep the store's order. `None` when
+    /// come first, then by stage (`ShipTag` order), then by priority; ties keep the store's
+    /// order. `None` when
     /// the board has no stage column to replace and nothing delivering.
     async fn shipping(
         &self,
@@ -1611,7 +1614,7 @@ impl StageBoard {
             c.nudge = board.overlaps.nudge(t.id);
             c.show_project = board.project.is_none();
             let needs_you = *tag == ShipTag::NeedsMerge || c.urgent;
-            ranked.push(((!needs_you, *tag), c));
+            ranked.push(((!needs_you, *tag, Reverse(t.priority.rank())), c));
         }
         // Stable: ties keep the store's order.
         ranked.sort_by_key(|(rank, _)| *rank);
@@ -1642,8 +1645,8 @@ impl StageBoard {
         }))
     }
 
-    /// One column per stage, uncapped (`compact`, `urgent` and `show_project` as on the
-    /// status columns).
+    /// One column per stage, uncapped, highest priority first (`compact`, `urgent` and
+    /// `show_project` as on the status columns).
     async fn columns(
         &self,
         labels: &mut Labels<'_>,
@@ -1656,18 +1659,19 @@ impl StageBoard {
         let mut out = Vec::with_capacity(self.stages.len());
         for stage in &self.stages {
             let mut cards = Vec::new();
-            for (column, own, t, waiting) in &self.placed {
-                if column == stage {
-                    let mut c = card(labels, ctx, t).await?;
-                    c.stage = Some(own.label());
-                    c.waiting_for = waiting.then(|| own.label());
-                    c.compact = compact;
-                    c.urgent = urgent.contains(&t.id);
-                    c.overlaps = overlaps.of(t.id);
-                    c.nudge = overlaps.nudge(t.id);
-                    c.show_project = show_project;
-                    cards.push(c);
-                }
+            let mut here: Vec<_> = self.placed.iter().filter(|p| p.0 == *stage).collect();
+            // Highest priority first; ties keep the store's order.
+            here.sort_by_key(|(_, _, t, _)| Reverse(t.priority.rank()));
+            for (_, own, t, waiting) in here {
+                let mut c = card(labels, ctx, t).await?;
+                c.stage = Some(own.label());
+                c.waiting_for = waiting.then(|| own.label());
+                c.compact = compact;
+                c.urgent = urgent.contains(&t.id);
+                c.overlaps = overlaps.of(t.id);
+                c.nudge = overlaps.nudge(t.id);
+                c.show_project = show_project;
+                cards.push(c);
             }
             self.decorate(&mut cards).await?;
             out.push(ColumnView {

@@ -299,3 +299,22 @@ async fn no_stages_board_unchanged() {
         ["Open", "Claimed", "Blocked", "Review", "Done"]
     );
 }
+
+#[tokio::test]
+async fn stage_column_sorts_by_priority() {
+    let (app, cookie, web, _shop) = two_projects().await;
+    let normal = app.task(&web, "normal", None).await;
+    deliver(&app, &web, normal, "https://github.com/acme/web/pull/1").await;
+    let high = app.task(&web, "high", None).await;
+    app.state
+        .tasks
+        .set_priority(Caller::Human, high.id, axle::domain::Priority::High)
+        .await
+        .unwrap();
+    deliver(&app, &web, high, "https://github.com/acme/web/pull/2").await;
+    let page = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, "section.column[data-stage=in_pr] .card-title"),
+        ["high", "normal"]
+    );
+}

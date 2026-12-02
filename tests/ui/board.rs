@@ -1036,4 +1036,122 @@ mod priority {
             ["urgent priority", "high priority", "low priority"]
         );
     }
+
+    const OPEN: &str = ".column[data-status=open] .card-title";
+
+    /// A human-created task with urgent mail from `by` in its thread.
+    async fn with_urgent_mail(app: &App, by: &Resolved, title: &str) -> Task {
+        let task = app
+            .state
+            .tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: by.agent.project_id.unwrap(),
+                    title: title.into(),
+                    body: "body".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        app.state
+            .messages
+            .send(
+                &Actor::Agent(by.agent.id, by.session.id),
+                NewMessage {
+                    to: Address::Task(task.id),
+                    subject: Some("Now".into()),
+                    body: "Need you".into(),
+                    importance: Importance::Urgent,
+                    reply_to: None,
+                },
+            )
+            .await
+            .unwrap();
+        task
+    }
+
+    #[tokio::test]
+    async fn column_sorts_priority_after_attention() {
+        let app = app().await;
+        let cookie = app.login().await;
+        let web = app.agent(WEB, "mac", "claude-code").await;
+        with_priority(&app, &web, "low", Priority::Low).await;
+        with_priority(&app, &web, "normal", Priority::Normal).await;
+        with_priority(&app, &web, "high", Priority::High).await;
+        with_priority(&app, &web, "urgent", Priority::Urgent).await;
+        with_urgent_mail(&app, &web, "mail").await;
+        let page = app.get("/ui/board", Some(&cookie)).await;
+        assert_eq!(
+            select_texts(&page, OPEN),
+            ["mail", "urgent", "high", "normal", "low"]
+        );
+    }
+
+    #[tokio::test]
+    async fn cap_keeps_urgent_visible() {
+        let app = app().await;
+        let cookie = app.login().await;
+        let web = app.agent(WEB, "mac", "claude-code").await;
+        for i in 1..=13 {
+            app.task(&web, &format!("normal {i:02}"), None).await;
+        }
+        with_priority(&app, &web, "urgent", Priority::Urgent).await;
+        let page = app.get("/ui/board", Some(&cookie)).await;
+        let titles = select_texts(&page, OPEN);
+        assert_eq!(titles.len(), 12);
+        assert_eq!(titles[0], "urgent");
+        assert_eq!(titles[1], "normal 01", "ties keep the column's order");
+    }
+
+    #[tokio::test]
+    async fn done_column_ignores_priority() {
+        let app = app().await;
+        let cookie = app.login().await;
+        let web = app.agent(WEB, "mac", "claude-code").await;
+        let high = with_priority(&app, &web, "high", Priority::High).await;
+        let low = with_priority(&app, &web, "low", Priority::Low).await;
+        app.complete(&web, high.id).await;
+        app.clock.advance(time::Duration::seconds(5));
+        app.complete(&web, low.id).await;
+        let page = app.get("/ui/board", Some(&cookie)).await;
+        assert_eq!(
+            select_texts(&page, ".column[data-status=done] .card-title"),
+            ["low", "high"],
+            "newest first, whatever the priority"
+        );
+    }
+
+    #[tokio::test]
+    async fn all_normal_board_unchanged() {
+        let app = app().await;
+        let cookie = app.login().await;
+        let web = app.agent(WEB, "mac", "claude-code").await;
+        for t in ["one", "two", "three"] {
+            app.task(&web, t, None).await;
+        }
+        let page = app.get("/ui/board", Some(&cookie)).await;
+        assert_eq!(select_texts(&page, OPEN), ["one", "two", "three"]);
+    }
+
+    #[tokio::test]
+    async fn shipping_priority_tiebreak() {
+        use super::super::stage_board::{deliver, set_stages};
+        use axle::domain::DeliveryStage::{InPr, Merged};
+        let app = app().await;
+        let cookie = app.login().await;
+        let web = app.agent("github.com/acme/web", "mac", "claude-code").await;
+        set_stages(&app, &web, &[InPr, Merged]).await;
+        let pr = |n: u32| format!("https://github.com/acme/web/pull/{n}");
+        let a = app.task(&web, "normal", None).await;
+        deliver(&app, &web, a, &pr(1)).await;
+        let b = with_priority(&app, &web, "high", Priority::High).await;
+        deliver(&app, &web, b, &pr(2)).await;
+        let page = app.get("/ui/board", Some(&cookie)).await;
+        assert_eq!(
+            select_texts(&page, "section.column[data-shipping] .card-title"),
+            ["high", "normal"]
+        );
+    }
 }
