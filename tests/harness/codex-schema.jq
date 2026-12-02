@@ -69,10 +69,10 @@ defs as $d
     methods: ($spec.methods | with_entries(
       .key as $union
       | ([$d[$union].oneOf[]?.properties.method | (.enum // [.const])[]?]) as $have
-      | .value |= (map({key: ., value: ($have | index(.) != null)}) | from_entries))),
+      | .value |= (map(. as $n | {key: $n, value: ($have | index($n) != null)}) | from_entries))),
     enums: (($spec.enums // {}) | with_entries(
       .key as $def
       | ([$d[$def] // {} | consts($d)[]]) as $have
-      | .value |= (map({key: ., value: ($have | index(.) != null)}) | from_entries))),
+      | .value |= (map(. as $n | {key: $n, value: ($have | index($n) != null)}) | from_entries))),
     paths: ($spec.paths | map({key: ., value: resolve($d; .)}) | from_entries)
   }
