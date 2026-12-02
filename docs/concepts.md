@@ -393,6 +393,37 @@ owner wake and counts toward these budgets when it is sent; if the budget ran ou
 meantime it is logged `skipped` and dropped. Wakes by the human and Axle's
 child notes do not count toward these budgets. No agent is ever woken by its own posts.
 
+## Session handoff
+
+A long session can hand its work to a fresh context instead of compacting: Axle asks the
+agent to write a **handoff** (goal, decisions, files, git state, what is done, next steps, open
+questions), clears the session, and the fresh session starts from the handoff. The human never
+types "continue". The flow, one record per handoff, visible in the UI:
+
+1. **Requested.** The owner presses **Hand off** on a live agent's row on the Overview. (The
+   automatic triggers, context filling and a finished task, come in a later release, with the
+   `handoff.*` [settings](web-ui.md#settings).) OpenCode sessions are refused for now.
+2. **Composing.** At the session's next turn end (its Stop hook) or, when it is idle and has a
+   wake channel, right away, Axle asks the agent to write the handoff and save it with the
+   [`session_handoff`](mcp-tools.md#session_handoff) tool. A save Axle did not ask for is
+   refused. Unsaved after 20 minutes, it is asked once more, then the handoff expires.
+3. **Saved.** At the next safe point (idle for 5 seconds, no subagent open, no wake being
+   delivered) the session is reset. For now that is always you: Needs you shows **Handoff
+   ready — type /clear in claude-code on mac**; type `/clear` in that session. (Clearing in place
+   through herdr comes in a later release.) Nothing forces a reset: a busy session waits.
+4. **Consumed.** The fresh session's SessionStart hook injects the handoff once, framed as the
+   agent's words, after the rules; a body over 12 KiB is cut with a pointer to
+   `session_handoff read`. Its tasks, leases, open subagents, pending wakes and unread session
+   mail move to the fresh session if its Axle session changed (Claude Code's `/clear` keeps
+   it; a Codex thread is matched by its own session or pane only, since threads under one
+   app-server share a process). Each held task records **handed off**. Within 15 seconds Axle sends the continue
+   prompt, unless you typed first.
+
+A compaction before the reset, or before you type `/clear`, cancels the handoff (the compacted session continues with the
+[resume block](harnesses/claude-code.md#resuming-after-compaction)); so does the session
+ending. **Cancel handoff** on the row or the card cancels it by hand. The body stays readable
+with `session_handoff read` whatever happens.
+
 ## Subtasks across projects
 
 Work that spans repositories is a **parent** task with **children**:

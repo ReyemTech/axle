@@ -56,6 +56,8 @@ pub enum Need {
     ReviewCap,
     /// A delegation or claimed task with no activity for `work.stall_minutes`.
     Stalled,
+    /// A session handoff is saved and the human types `/clear` (no pane driver).
+    HandoffReady,
 }
 
 impl Need {
@@ -71,6 +73,7 @@ impl Need {
             Need::MergedElsewhere => "merged-elsewhere",
             Need::ReviewCap => "review-cap",
             Need::Stalled => "stalled",
+            Need::HandoffReady => "handoff-ready",
         }
     }
 
@@ -86,6 +89,7 @@ impl Need {
             Need::MergedElsewhere => "Merged elsewhere",
             Need::ReviewCap => "Review cap reached",
             Need::Stalled => "Stalled",
+            Need::HandoffReady => "Handoff ready",
         }
     }
 }
@@ -129,6 +133,8 @@ pub struct NeedCard {
     pub pr_url: Option<String>,
     /// For stalled cards: what the actions act on.
     pub stall: Option<StallCard>,
+    /// For handoff-ready cards: the handoff Cancel acts on.
+    pub handoff_id: Option<String>,
 }
 
 /// The target of a "Stalled" card's actions.
@@ -243,6 +249,7 @@ pub(super) async fn needs_you(
             request_version: Some(t.version),
             pr_url: None,
             stall: None,
+            handoff_id: None,
         });
     }
 
@@ -296,6 +303,7 @@ pub(super) async fn needs_you(
             request_version: None,
             pr_url: None,
             stall: None,
+            handoff_id: None,
         });
     }
 
@@ -337,6 +345,7 @@ pub(super) async fn needs_you(
             request_version: None,
             pr_url: None,
             stall: None,
+            handoff_id: None,
         });
     }
 
@@ -344,6 +353,7 @@ pub(super) async fn needs_you(
     let all = settings::all_effective(&*state.store).await?;
     cards.extend(review_cap_needs(state, labels, &all, now).await?);
     cards.extend(stalled_needs(state, labels, &all, now).await?);
+    cards.extend(handoff_needs(state, labels, now).await?);
 
     // A read-only peek: showing the strip must not mark anything delivered. Each message
     // meets its own project's `needs_you.min_importance`, in the store, before the limit.
@@ -394,6 +404,7 @@ pub(super) async fn needs_you(
             request_version: None,
             pr_url: None,
             stall: None,
+            handoff_id: None,
         });
     }
     Ok(cards)
@@ -471,6 +482,7 @@ async fn delivery_needs(
             request_version: None,
             pr_url: None,
             stall: None,
+            handoff_id: None,
         });
     }
     Ok(cards)
@@ -533,6 +545,7 @@ async fn review_cap_needs(
             request_version: None,
             pr_url: Some(pr.url.clone()),
             stall: None,
+            handoff_id: None,
         });
     }
     Ok(cards)
@@ -621,6 +634,74 @@ async fn stalled_needs(
                 id: st.id.to_string(),
                 can_redispatch: st.kind == StallKind::Delegation,
             }),
+            handoff_id: None,
+        });
+    }
+    Ok(cards)
+}
+
+/// "Handoff ready" cards: a saved session handoff whose reset is the human's (no pane
+/// driver): type `/clear` in that session. Oldest first; Cancel handoff is the action.
+async fn handoff_needs(
+    state: &AppState,
+    labels: &mut Labels<'_>,
+    now: OffsetDateTime,
+) -> StoreResult<Vec<NeedCard>> {
+    use crate::domain::HandoffState;
+    use crate::service::handoff::text::needs_you_ready;
+    let mut ready = state
+        .store
+        .list_handoffs(&crate::store::HandoffQuery {
+            states: vec![HandoffState::AwaitingClear],
+            limit: 100,
+            ..Default::default()
+        })
+        .await?;
+    ready.reverse();
+    let runtime = state
+        .store
+        .session_runtime(&ready.iter().map(|h| h.session_id).collect::<Vec<_>>())
+        .await?;
+    let mut cards = Vec::with_capacity(ready.len());
+    for h in ready {
+        let agent = labels.agent_label(h.agent_id).await?;
+        let (harness, host) = state
+            .store
+            .get_agent(h.agent_id)
+            .await?
+            .map(|a| (a.harness, a.host))
+            .unwrap_or_default();
+        let pane = runtime
+            .iter()
+            .find(|r| r.session_id == h.session_id)
+            .and_then(|r| Some((r.driver?, r.pane_id.as_deref()?)));
+        let since_at = h.reset_at.unwrap_or(h.updated_at);
+        cards.push(NeedCard {
+            need: Need::HandoffReady,
+            aspect: "plan-submitted",
+            title: needs_you_ready(&harness, &host, pane),
+            href: "/ui/".to_string(),
+            project: Some(labels.project(h.project_id)),
+            agent: Some(agent),
+            task_title: None,
+            preview: Some(
+                "Axle loads the handoff in the new session and asks it to continue.".to_string(),
+            ),
+            plan_html: None,
+            waited: waited(now, since_at),
+            since: since_at.format(&Rfc3339).unwrap_or_default(),
+            task_id: None,
+            plan_id: None,
+            message_id: None,
+            importance: "high",
+            options: Vec::new(),
+            reply: None,
+            reply_task: None,
+            request_head: None,
+            request_version: None,
+            pr_url: None,
+            stall: None,
+            handoff_id: Some(h.id.to_string()),
         });
     }
     Ok(cards)
@@ -686,6 +767,7 @@ async fn blocked_on_you(
             request_version: None,
             pr_url: None,
             stall: None,
+            handoff_id: None,
         });
     }
     Ok(cards)

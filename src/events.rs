@@ -12,8 +12,8 @@ use tokio::sync::broadcast;
 
 use crate::clock::Clock;
 use crate::domain::{
-    Address, EnrollmentId, EnrollmentStatus, MessageId, ProjectId, RequestState, SessionId,
-    TaskEventKind, TaskId, TaskStatus, WakeOutcome, WakeTrigger,
+    Address, EnrollmentId, EnrollmentStatus, HandoffId, HandoffState, MessageId, ProjectId,
+    RequestState, SessionId, TaskEventKind, TaskId, TaskStatus, WakeOutcome, WakeTrigger,
 };
 use crate::store::{Store, StoreResult};
 
@@ -84,6 +84,14 @@ pub enum Event {
     /// The GitHub source's health changed (`scope` is `token` or a project id). UI only: the
     /// banner; never sent to agent sessions.
     DeliveryHealthChanged { scope: String, state: String },
+    /// A session handoff changed state (session handoff design). UI only: the overview and
+    /// Needs you re-read; never sent to agent sessions.
+    HandoffChanged {
+        session: SessionId,
+        handoff: HandoffId,
+        project_id: ProjectId,
+        state: HandoffState,
+    },
 }
 
 impl Event {
@@ -100,6 +108,7 @@ impl Event {
             Event::RequestDecided { .. } => "RequestDecided",
             Event::ProjectMerged { .. } => "ProjectMerged",
             Event::DeliveryHealthChanged { .. } => "DeliveryHealthChanged",
+            Event::HandoffChanged { .. } => "HandoffChanged",
         }
     }
 
@@ -111,6 +120,7 @@ impl Event {
                 Some(project_id)
             }
             Event::ProjectMerged { into, .. } => Some(into),
+            Event::HandoffChanged { project_id, .. } => Some(project_id),
             Event::HumanArchived { .. }
             | Event::EnrollmentChanged { .. }
             | Event::WakeRequested { .. }

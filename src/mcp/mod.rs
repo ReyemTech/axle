@@ -10,6 +10,7 @@
 //! instructions)` (spec §7).
 
 mod delegations;
+mod handoff;
 pub mod tools;
 
 use std::collections::HashMap;
@@ -65,7 +66,9 @@ pub const INSTRUCTIONS: &str = "Coordination between coding agents: messages and
      follows the PR to merge, release and deploy; you are done with the task. When you claim \
      larger work, declare the files it touches with `paths`; if a response reports `overlaps`, \
      coordinate in the other task's thread and prefer stacking on its `branch` (see \
-     `overlap_note`) over waiting; never edit the same files in parallel off main.";
+     `overlap_note`) over waiting; never edit the same files in parallel off main. When Axle \
+     asks you to write a session handoff, write it and save it with `session_handoff`; never \
+     start one on your own.";
 
 /// Largest accepted `/mcp` request body, in bytes: a message at the 64 KB body cap fits many
 /// times over even with every character JSON-escaped.

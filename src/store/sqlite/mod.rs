@@ -1224,6 +1224,16 @@ impl Store for SqliteStore {
         SqliteStore::rekey_session(self, from, to, handoff, trigger, now).await
     }
 
+    async fn retarget_handoff(
+        &self,
+        id: crate::domain::HandoffId,
+        from: SessionId,
+        to: SessionId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<super::Handoff>> {
+        SqliteStore::retarget_handoff(self, id, from, to, now).await
+    }
+
     async fn consume_handoff(
         &self,
         id: crate::domain::HandoffId,

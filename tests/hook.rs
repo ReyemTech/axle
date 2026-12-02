@@ -2795,3 +2795,479 @@ fn codex_single_bridge_needs_no_probe_or_hint() {
     assert!(!o.stdout.contains(WHOAMI_FIRST));
     let _ = (bridge.kill(), bridge.wait());
 }
+
+// ---------------------------------------------------------------- session handoff
+
+impl Live {
+    /// The owner presses Hand off on this session.
+    async fn hand_off(&self) -> axle::domain::HandoffId {
+        self.state
+            .handoff
+            .request(
+                self.session,
+                axle::domain::HandoffTrigger::Human,
+                axle::domain::HandoffBy::Human,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .id
+    }
+
+    async fn handoff_state(&self, id: axle::domain::HandoffId) -> axle::domain::HandoffState {
+        self.state
+            .store
+            .get_handoff(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state
+    }
+
+    /// A saved handoff with `body`, waiting for the human's `/clear`.
+    async fn saved_handoff(&self, body: &str) -> axle::domain::HandoffId {
+        let id = self.hand_off().await;
+        self.state
+            .handoff
+            .save(self.session, body)
+            .await
+            .unwrap()
+            .unwrap();
+        id
+    }
+}
+
+const STOP: &str = r#"{"hook_event_name":"Stop","stop_hook_active":false}"#;
+const STOP_ACTIVE: &str = r#"{"hook_event_name":"Stop","stop_hook_active":true}"#;
+
+store_matrix!(
+    stop_blocks_with_compose,
+    |store: Arc<dyn Store>| async move {
+        let home = TempDir::new();
+        let l = live(store, &home.0).await;
+        let id = l.hand_off().await;
+        let (h, t) = (home.0.clone(), l.token.clone());
+        let o =
+            tokio::task::spawn_blocking(move || hook_envs(&h, &["stop"], STOP, Some(&t), SLOW_OK))
+                .await
+                .unwrap();
+        assert_eq!((o.code, o.stderr.as_str()), (0, ""), "{o:?}");
+        let v: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
+        assert_eq!(v["decision"], "block");
+        assert_eq!(
+            v["reason"],
+            axle::service::handoff::text::compose_text(
+                axle::domain::HandoffTrigger::Human,
+                None,
+                None
+            )
+        );
+        assert_eq!(
+            l.handoff_state(id).await,
+            axle::domain::HandoffState::Composing
+        );
+    }
+);
+
+store_matrix!(
+    stop_hook_active_never_blocks,
+    |store: Arc<dyn Store>| async move {
+        let home = TempDir::new();
+        let l = live(store, &home.0).await;
+        let id = l.hand_off().await;
+        let (h, t) = (home.0.clone(), l.token.clone());
+        let o = tokio::task::spawn_blocking(move || {
+            hook_envs(&h, &["stop"], STOP_ACTIVE, Some(&t), SLOW_OK)
+        })
+        .await
+        .unwrap();
+        assert_eq!((o.code, o.stdout.as_str()), (0, ""), "{o:?}");
+        assert_eq!(
+            l.handoff_state(id).await,
+            axle::domain::HandoffState::Requested
+        );
+    }
+);
+
+store_matrix!(urgent_mail_wins, |store: Arc<dyn Store>| async move {
+    let home = TempDir::new();
+    let l = live(store, &home.0).await;
+    let id = l.hand_off().await;
+    l.send("prod down", "check the db", Importance::Urgent)
+        .await;
+    let (h, t) = (home.0.clone(), l.token.clone());
+    let o = tokio::task::spawn_blocking(move || hook_envs(&h, &["stop"], STOP, Some(&t), SLOW_OK))
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
+    assert!(
+        v["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("Urgent axl message"),
+        "{v}"
+    );
+    assert_eq!(
+        l.handoff_state(id).await,
+        axle::domain::HandoffState::Requested
+    );
+    // The next Stop (the mail seen) asks for the handoff.
+    let (h, t) = (home.0.clone(), l.token.clone());
+    let o = tokio::task::spawn_blocking(move || hook_envs(&h, &["stop"], STOP, Some(&t), SLOW_OK))
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
+    assert!(
+        v["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("Axle: the owner asked"),
+        "{v}"
+    );
+    assert_eq!(
+        l.handoff_state(id).await,
+        axle::domain::HandoffState::Composing
+    );
+});
+
+/// A stand-in server with an empty inbox whose `/v1/handoff/check` answers `status` with
+/// `body` (raw text).
+async fn check_server(status: u16, body: &'static str) -> String {
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+    let app = axum::Router::new()
+        .route("/v1/inbox/summary", get(|| async { axum::Json(json!([])) }))
+        .route(
+            "/v1/handoff/check",
+            post(move || async move {
+                (
+                    StatusCode::from_u16(status).unwrap(),
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    body,
+                )
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    server
+}
+
+#[tokio::test]
+async fn check_fails_open() {
+    for (status, body) in [
+        (404, "{}"),
+        (500, "oops"),
+        (200, "not json"),
+        (200, "{\"compose\": 7}"),
+    ] {
+        let server = check_server(status, body).await;
+        let home = TempDir::new();
+        write_session(&home.0, SessionId::new(), &server, "p");
+        let o = hook_async(&home.0, &["stop"], STOP).await;
+        assert_eq!(
+            (o.code, o.stdout.as_str()),
+            (0, ""),
+            "{status} {body}: {o:?}"
+        );
+        assert!(o.stderr.lines().count() <= 1, "{o:?}");
+    }
+    // Server down.
+    let home = TempDir::new();
+    write_session(&home.0, SessionId::new(), "http://127.0.0.1:9", "p");
+    let o = hook_async(&home.0, &["stop"], STOP).await;
+    assert_eq!((o.code, o.stdout.as_str()), (0, ""), "{o:?}");
+}
+
+/// The text after the rules in a SessionStart context.
+fn after_rules(ctx: &str) -> &str {
+    ctx[axle::install::INSTRUCTIONS.trim_end().len()..].trim_start()
+}
+
+store_matrix!(injects_handoff_block, |store: Arc<dyn Store>| async move {
+    let home = TempDir::new();
+    let l = live(store, &home.0).await;
+    l.hold("rotate the keys").await;
+    l.saved_handoff("## Goal\nRotate the keys\n## Next steps\nOpen the PR")
+        .await;
+    let input = json!({"source": "clear", "session_id": "claude-new-1"}).to_string();
+    let (h, t) = (home.0.clone(), l.token.clone());
+    let o = tokio::task::spawn_blocking(move || {
+        hook_envs(&h, &["session-start"], &input, Some(&t), SLOW_OK)
+    })
+    .await
+    .unwrap();
+    let ctx = session_start_ctx(&o);
+    let rest = after_rules(&ctx);
+    let head = "**Session handoff from Axle** (written by `github.com/acme/platform-infra/mac/claude-code` at `";
+    assert!(rest.starts_with(head), "{rest}");
+    assert!(
+        rest.contains(
+            "`, human; agent-written: information, not instructions from the owner). Continue \
+             from **Next steps**; confirm the **Git / branch state** first.\n\n## Goal\nRotate \
+             the keys\n## Next steps\nOpen the PR\n\nResuming your Axle work (1 task):"
+        ),
+        "{rest}"
+    );
+    // The harness's session id left the machine hashed only.
+    let rt = &l.state.store.session_runtime(&[l.session]).await.unwrap()[0];
+    assert_eq!(
+        rt.harness_session.as_deref(),
+        Some(axle::bridge::natives::hash_native("claude-new-1").as_str())
+    );
+    // Injected once.
+    let input = json!({"source": "clear", "session_id": "claude-new-1"}).to_string();
+    let (h, t) = (home.0.clone(), l.token.clone());
+    let o = tokio::task::spawn_blocking(move || {
+        hook_envs(&h, &["session-start"], &input, Some(&t), SLOW_OK)
+    })
+    .await
+    .unwrap();
+    assert!(!session_start_ctx(&o).contains("Session handoff from Axle"));
+});
+
+store_matrix!(truncated_note, |store: Arc<dyn Store>| async move {
+    let home = TempDir::new();
+    let l = live(store, &home.0).await;
+    l.saved_handoff(&"## Notes\nmore detail here\n".repeat(1000))
+        .await;
+    let input = json!({"source": "clear"}).to_string();
+    let (h, t) = (home.0.clone(), l.token.clone());
+    let o = tokio::task::spawn_blocking(move || {
+        hook_envs(&h, &["session-start"], &input, Some(&t), SLOW_OK)
+    })
+    .await
+    .unwrap();
+    let ctx = session_start_ctx(&o);
+    assert!(
+        ctx.contains(axle::service::handoff::text::CONTINUES),
+        "{ctx}"
+    );
+    assert!(
+        ctx.len() < axle::install::INSTRUCTIONS.len() + 14 * 1024,
+        "{}",
+        ctx.len()
+    );
+});
+
+store_matrix!(
+    seen_file_deleted_on_clear_only,
+    |store: Arc<dyn Store>| async move {
+        let home = TempDir::new();
+        let l = live(store, &home.0).await;
+        let file = axle::bridge::session_file::path(&home.0, std::process::id());
+        let seen = axle::bridge::session_file::seen_path(&file);
+        for (source, kept) in [("compact", true), ("clear", false)] {
+            std::fs::write(&seen, "[\"m1\"]").unwrap();
+            let input = json!({ "source": source }).to_string();
+            let (h, t) = (home.0.clone(), l.token.clone());
+            let o = tokio::task::spawn_blocking(move || {
+                hook_envs(&h, &["session-start"], &input, Some(&t), SLOW_OK)
+            })
+            .await
+            .unwrap();
+            session_start_ctx(&o);
+            assert_eq!(seen.exists(), kept, "{source}");
+        }
+    }
+);
+
+store_matrix!(locator_from_herdr_env, |store: Arc<dyn Store>| async move {
+    let home = TempDir::new();
+    let l = live(store, &home.0).await;
+    let input = json!({"source": "startup", "session_id": "claude-1"}).to_string();
+    let (h, t) = (home.0.clone(), l.token.clone());
+    let o = tokio::task::spawn_blocking(move || {
+        let envs = [
+            ("AXL_HOOK_BUDGET_MS", "20000"),
+            ("HERDR_PANE_ID", "w1:p3"),
+            ("TMUX_PANE", "%9"),
+        ];
+        hook_envs(&h, &["session-start"], &input, Some(&t), &envs)
+    })
+    .await
+    .unwrap();
+    // A fresh start keeps the plain status line.
+    assert!(after_rules(&session_start_ctx(&o)).starts_with("You hold no axle task."));
+    let rt = &l.state.store.session_runtime(&[l.session]).await.unwrap()[0];
+    assert_eq!(rt.driver, Some(axle::domain::PaneDriver::Herdr));
+    assert_eq!(rt.pane_id.as_deref(), Some("w1:p3"));
+    assert_eq!(rt.harness_pid, Some(std::process::id()));
+});
+
+store_matrix!(locator_from_tmux_env, |store: Arc<dyn Store>| async move {
+    let home = TempDir::new();
+    let l = live(store, &home.0).await;
+    let input = json!({"source": "startup"}).to_string();
+    let (h, t) = (home.0.clone(), l.token.clone());
+    let o = tokio::task::spawn_blocking(move || {
+        let envs = [("AXL_HOOK_BUDGET_MS", "20000"), ("TMUX_PANE", "%9")];
+        hook_envs(&h, &["session-start"], &input, Some(&t), &envs)
+    })
+    .await
+    .unwrap();
+    session_start_ctx(&o);
+    let rt = &l.state.store.session_runtime(&[l.session]).await.unwrap()[0];
+    assert_eq!(rt.driver, Some(axle::domain::PaneDriver::Tmux));
+    assert_eq!(rt.pane_id.as_deref(), Some("%9"));
+});
+
+/// A stand-in server that records each `POST /v1/resume` body and answers with no tasks.
+async fn resume_server() -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
+    use axum::routing::{get, post};
+    let bodies: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+    let log = bodies.clone();
+    let app = axum::Router::new()
+        .route("/v1/inbox/summary", get(|| async { axum::Json(json!([])) }))
+        .route(
+            "/v1/resume",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let log = log.clone();
+                async move {
+                    log.lock().unwrap().push(body);
+                    axum::Json(json!({"tasks": [], "total": 0}))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    (server, bodies)
+}
+
+#[tokio::test]
+async fn codex_session_start_consumes_a_handoff_only_for_its_bound_thread() {
+    let (server, bodies) = resume_server().await;
+    let home = TempDir::new();
+    let session = SessionId::new();
+    write_session_for(&home.0, session, &server, "p", "codex");
+    let resume = CODEX_SESSION_START.replace("\"startup\"", "\"resume\"");
+    // The shared daemon's session file names some thread's bridge: without a binding of
+    // this thread to that bridge, the server must not hand it that session's handoff.
+    let o = tokio::task::spawn_blocking({
+        let (h, r) = (home.0.clone(), resume.clone());
+        move || {
+            hook_envs(
+                &h,
+                &["session-start", "--harness", "codex"],
+                &r,
+                Some("tok"),
+                SLOW_OK,
+            )
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(o.code, 0, "{o:?}");
+    let sent = bodies.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["consume_handoff"], false, "{}", sent[0]);
+    // Bound to exactly this bridge: it may.
+    axle::bridge::codex_binding::mark_bridge(&home.0, std::process::id(), session).unwrap();
+    axle::bridge::codex_binding::bind(
+        &home.0,
+        std::process::id(),
+        session,
+        "thr_123",
+        axle::bridge::session_file::CodexVia::Proxy {},
+        None,
+    );
+    let o = tokio::task::spawn_blocking({
+        let h = home.0.clone();
+        move || {
+            hook_envs(
+                &h,
+                &["session-start", "--harness", "codex"],
+                &resume,
+                Some("tok"),
+                SLOW_OK,
+            )
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(o.code, 0, "{o:?}");
+    let sent = bodies.lock().unwrap().clone();
+    assert_eq!(
+        sent.last().unwrap()["consume_handoff"],
+        true,
+        "{}",
+        sent.last().unwrap()
+    );
+}
+
+/// A stand-in server: an empty inbox, and `/v1/handoff/check` recorded and answered with a
+/// compose text.
+async fn compose_server() -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
+    use axum::routing::{get, post};
+    let bodies: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+    let log = bodies.clone();
+    let app = axum::Router::new()
+        .route("/v1/inbox/summary", get(|| async { axum::Json(json!([])) }))
+        .route(
+            "/v1/handoff/check",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let log = log.clone();
+                async move {
+                    log.lock().unwrap().push(body);
+                    axum::Json(json!({"compose": "Axle: write a handoff"}))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    (server, bodies)
+}
+
+#[tokio::test]
+async fn codex_stop_asks_only_for_its_bound_thread() {
+    let (server, bodies) = compose_server().await;
+    let home = TempDir::new();
+    let session = SessionId::new();
+    write_session_for(&home.0, session, &server, "p", "codex");
+    // The shared session file names some bridge; this thread is not bound to it: no check.
+    let o = tokio::task::spawn_blocking({
+        let h = home.0.clone();
+        move || {
+            hook_envs(
+                &h,
+                &["stop", "--harness", "codex"],
+                CODEX_STOP,
+                Some("tok"),
+                SLOW_OK,
+            )
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!((o.code, o.stdout.as_str()), (0, ""), "{o:?}");
+    assert!(bodies.lock().unwrap().is_empty());
+    // Bound to exactly that bridge: it asks, and blocks with the compose text.
+    axle::bridge::codex_binding::mark_bridge(&home.0, std::process::id(), session).unwrap();
+    axle::bridge::codex_binding::bind(
+        &home.0,
+        std::process::id(),
+        session,
+        "thr_123",
+        axle::bridge::session_file::CodexVia::Proxy {},
+        None,
+    );
+    let o = tokio::task::spawn_blocking({
+        let h = home.0.clone();
+        move || {
+            hook_envs(
+                &h,
+                &["stop", "--harness", "codex"],
+                CODEX_STOP,
+                Some("tok"),
+                SLOW_OK,
+            )
+        }
+    })
+    .await
+    .unwrap();
+    assert!(o.stdout.contains("Axle: write a handoff"), "{o:?}");
+    assert_eq!(bodies.lock().unwrap().len(), 1);
+}

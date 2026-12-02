@@ -1301,3 +1301,48 @@ pub async fn stall_dismiss(
         .await?;
     Ok(back_to_needs(&form.back))
 }
+
+// ---------------------------------------------------------------- session handoff
+
+#[derive(Deserialize, Default)]
+pub struct HandoffForm {
+    #[serde(default)]
+    back: String,
+}
+
+/// **Hand off** on a live agent row: asks that session for a session handoff (trigger
+/// `human`). A refusal (not live, OpenCode, one already live) comes back in words.
+pub async fn hand_off(State(state): State<AppState>, Path(id): Path<String>) -> UiResult<Response> {
+    let session: crate::domain::SessionId = id.parse().map_err(|_| UiError::NotFound("session"))?;
+    let requested = state
+        .handoff
+        .request(
+            session,
+            crate::domain::HandoffTrigger::Human,
+            crate::domain::HandoffBy::Human,
+            None,
+        )
+        .await?;
+    match requested {
+        Ok(_) => Ok(see_other("/ui/")),
+        Err(e) => Err(UiError::Conflict(e.message())),
+    }
+}
+
+/// **Cancel handoff** (agent row, Needs you card).
+pub async fn cancel_handoff(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Form(form): Form<HandoffForm>,
+) -> UiResult<Response> {
+    let id: crate::domain::HandoffId = id.parse().map_err(|_| UiError::NotFound("handoff"))?;
+    if state
+        .handoff
+        .cancel(id, "Cancelled by the owner")
+        .await?
+        .is_none()
+    {
+        return Err(UiError::Conflict("That handoff has already ended.".into()));
+    }
+    Ok(back_to_needs(&form.back))
+}

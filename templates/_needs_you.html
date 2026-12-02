@@ -129,6 +129,13 @@
         </form>
         <a class="need-open" href="{{ n.href }}">Open the task</a>
       {% endif %}
+      {% else if n.need.key() == "handoff-ready" %}{% if let Some(hid) = n.handoff_id %}
+        <form method="post" action="/ui/handoffs/{{ hid }}/cancel" data-confirm="Cancel this handoff? The session keeps its context.">
+          <input type="hidden" name="csrf" value="{{ token }}">
+          <input type="hidden" name="back" value="{{ back }}">
+          <button type="submit" class="secondary">Cancel handoff</button>
+        </form>
+      {% endif %}
       {% else if n.need.key() == "ci-failing" || n.need.key() == "pr-closed" || n.need.key() == "merged-elsewhere" %}
         <a class="button-like" href="{{ n.href }}">Open the task</a>
         <span class="hint muted">Link another PR, mark it done or force release it there.</span>

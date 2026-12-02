@@ -931,6 +931,8 @@ impl Bridge {
             "harness": c.harness,
             "project_key": c.project_key,
             "folder": c.folder,
+            // The harness process: session handoff re-keys work by it.
+            "harness_pid": std::os::unix::process::parent_id(),
         });
         match self.post(http, "register", body).await {
             Ok(()) => {

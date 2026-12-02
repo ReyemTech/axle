@@ -506,6 +506,11 @@ body.bare { display: grid; min-height: 100vh; align-content: center; }
 .agent-project, .agent-task { overflow-wrap: anywhere; min-width: 0; }
 .agent-project .project { white-space: normal; }
 .agent-seen { font-size: 12px; color: var(--muted); text-align: right; white-space: nowrap; }
+/* Session handoff: the state in words and its one action, on a row of its own. */
+.agent-handoff-row { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; justify-content: flex-end; }
+.agent-handoff { font-size: 12.5px; color: var(--text); font-weight: 600; }
+.agent-action { margin: 0; }
+.agent-action button { font-size: 12px; padding: 2px 10px; }
 
 /* ---------------------------------------------------------------- board */
 .board-bar { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; margin-bottom: 12px; }

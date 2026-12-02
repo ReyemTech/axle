@@ -21,3 +21,4 @@ This machine coordinates with other agents through the `axle` MCP tools.
 - Fix review findings at or above `review.blocking_severity` (P1 is above P2) before merge. File the ones below it as follow-up subtasks.
 - File a follow-up fix that gets its own PR as a subtask (`task_create` with `parent`), not a top-level task.
 - Link follow-ups and duplicates with task_update `related`.
+- When Axle asks you to write a session handoff, write it and save it with `session_handoff`; never start one on your own.

@@ -249,7 +249,9 @@ curl -s http://127.0.0.1:7420/v1/register \
 `project_key` is optional. `folder`, also optional, is the bridge's hash of the session's
 folder (16 lowercase hex digits; anything else is ignored); it is how the server finds a
 [local project](concepts.md#local-projects) and notices that its folder gained a git remote.
-Errors: 400 for a missing or invalid host, harness or key (for
+`harness_pid`, also optional, is the harness process the bridge runs under: when a session
+from that process received a [session handoff](concepts.md#session-handoff) in the last 30
+minutes, its work moves to the registering session. Errors: 400 for a missing or invalid host, harness or key (for
 example `invalid host: only letters, digits and . _ : @ - are allowed`), 409
 `session <id> already belongs to another agent`, 403 for another token's session.
 
@@ -324,7 +326,7 @@ curl -s -X POST http://127.0.0.1:7420/v1/activity \
 | Field | Value | Meaning |
 |---|---|---|
 | `event` | `session_start`, `user_prompt_submit`, `pre_tool_use`, `post_tool_use`, `subagent_start`, `subagent_stop`, `stop`, `pre_compact` | The hook event. Any other word is a heartbeat only. |
-| `source` | string | SessionStart's source. `compact` or `resume` marks the session's open delegations `lost`. |
+| `source` | string | SessionStart's source. `compact` or `resume` marks the session's open delegations `lost`. `pre_compact` (the event) cancels the session's [handoff](concepts.md#session-handoff) unless its reset has started. |
 | `tool_name`, `tool_use_id` | string | The tool, and the harness's id for this call (it pairs a dispatch's PreToolUse with its PostToolUse). |
 | `agent_id`, `agent_type` | string | Set when the event fired inside a subagent: bumps that subagent's delegation. `subagent_stop`, and `post_tool_use` with `tool_name: "SubagentHandback"`, close it; a later report only records the activity. `subagent_start` for a closed one opens it again (a resumed agent). |
 | `dispatch` | `{description, prompt, subagent_type, model, isolation}` | The `Agent`/`Task` tool's input. The prompt is kept up to 64 KB. |
@@ -574,6 +576,44 @@ delivery stage) are `null` when there is none. `delegations` lists the task's
 `description` and `output_path` are agent-written and not framed (`by` names the dispatcher).
 The optional `source` is SessionStart's: `compact` or `resume` first marks the session's open
 delegations `lost`, as the activity report does. An unknown session is 404, another token's session 403.
+
+Session handoff adds optional request fields: `harness_session_id` (the harness's own session
+id, hashed: the first 16 hex digits of its SHA-256), `harness_pid`, and `locator`
+(`{"driver": "herdr" | "tmux", "pane_id": "w1:p3"}`, from `HERDR_PANE_ID` or `TMUX_PANE`). The
+hook also calls this route at a fresh `startup` when it runs in a pane. When the session
+continues a [session handoff](concepts.md#session-handoff) (its own, or one saved in the last
+30 minutes by a session of the same agent under the same harness pid, or for `startup` in the
+same pane), the answer carries it once, and the old session's work moves to this one first:
+
+```json
+{ "tasks": [], "total": 0,
+  "handoff": { "id": "01a2327b-…", "body": "## Goal\n…", "agent": "github.com/acme/web-app/mac/claude-code", "saved_at": "2026-12-01T16:40:00Z", "trigger": "human", "truncated": false } }
+```
+
+`body` is agent-written and not framed; over 12 KiB it is cut at a line and ends with "The
+handoff continues: call `session_handoff` with `action: \"read\"` for the full text."
+(`truncated: true`). Older servers omit `handoff`.
+
+## `POST /v1/handoff/check`
+
+The Stop hook asks whether to block the ending turn with a session handoff request.
+
+```json
+{ "session_id": "0199a000-…", "deliverable": true,
+  "context": { "percent": 72.5, "tokens": 145000, "window": 200000, "source": "claude_transcript", "observed_at": "2026-12-01T16:40:00Z" } }
+```
+
+`deliverable` is whether the hook may block now (not its loop guard, no urgent mail ahead).
+`context` is optional and recorded for the session. When a handoff is requested and the session
+is at a safe point (no subagent open, no wake being delivered), the handoff moves to
+`composing` and the answer carries the text the hook blocks with:
+
+```json
+{ "compose": "Axle: the owner asked for a handoff, so this session will continue in a fresh one. …", "handoff_id": "01a2327b-…" }
+```
+
+Otherwise `{}`. An unknown session is 404, another token's 403. The hook fails open: any
+error, a 404 from an older server or a bad answer is no block.
 
 ## `GET /v1/project`
 

@@ -1205,6 +1205,15 @@ pub trait Store: Send + Sync {
         trigger: crate::domain::HandoffTrigger,
         now: OffsetDateTime,
     ) -> StoreResult<Option<RekeyOutcome>>;
+    /// A consumed handoff received by `from` is now `to`'s (a bridge that registered after
+    /// the hook consumed it); guarded on `to_session_id = from`. `None` when it was not.
+    async fn retarget_handoff(
+        &self,
+        id: crate::domain::HandoffId,
+        from: SessionId,
+        to: SessionId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<Handoff>>;
     /// `saved | resetting | awaiting_clear → consumed`, received by `to`; at most once.
     async fn consume_handoff(
         &self,

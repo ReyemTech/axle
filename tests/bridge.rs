@@ -1017,6 +1017,8 @@ async fn bridge_heartbeats_and_reregisters_when_forgotten() {
             assert_eq!(body["harness"], "test-harness");
             assert_eq!(body["project_key"], "github.com/reyemtech/beat");
             assert!(body["host"].as_str().is_some_and(|h| !h.is_empty()));
+            // The harness process (this test, the bridge's parent), for session handoff.
+            assert_eq!(body["harness_pid"], std::process::id(), "{what}");
         }
     }
 

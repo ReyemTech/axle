@@ -2,8 +2,840 @@
 //! session to write a handoff at a safe point, resets it (a pane driver, or the human typing
 //! `/clear`), and continues in the fresh session.
 //!
-//! This step holds the pure rules (`rules`) and the exact texts (`text`); the service that
-//! drives the state machine over `store::handoffs` comes with the compose and save step.
+//! `HandoffService` drives one `session_handoffs` row per handoff through its states
+//! (`requested → composing → saved → resetting | awaiting_clear → consumed`, or `cancelled` /
+//! `expired`); the pure rules are in `rules`, the exact texts in `text`.
 
 pub mod rules;
 pub mod text;
+
+use std::sync::Arc;
+
+use time::{Duration, OffsetDateTime};
+
+use crate::clock::Clock;
+use crate::config::ServerConfig;
+use crate::domain::{
+    HandoffBy, HandoffId, HandoffState, HandoffTrigger, PaneDriver, ResetMode, Session, SessionId,
+    TaskId, TurnState, WakeChannel, WakeKind, WakeOutcome, WakeTrigger, short_id,
+};
+use crate::events::{Event, EventBus};
+use crate::http::Shutdown;
+use crate::service::identity::Resolved;
+use crate::service::settings;
+use crate::service::wake::{HELD, WakeService};
+use crate::store::{
+    AttemptQuery, CONSUMABLE, ContextReading, DelegationQuery, DelegationStatus, Handoff,
+    HandoffChange, HandoffQuery, NewHandoff, RekeyMatch, RuntimeReport, Store, StoreResult,
+    TaskFilter,
+};
+
+use rules::{Mode, SafeInput};
+
+/// Why a handoff was not requested.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RequestError {
+    /// The session is unknown or has not heartbeated within the presence window.
+    NotLive,
+    /// A headless run: nobody continues it.
+    Headless,
+    /// The harness (or the session) cannot start a fresh session from a handoff.
+    Unsupported(&'static str),
+    /// `handoff.enabled` is off (automatic triggers only).
+    Disabled,
+    /// The session already has a live handoff.
+    AlreadyLive(Box<Handoff>),
+}
+
+impl RequestError {
+    /// The refusal in words, for whoever asked.
+    pub fn message(&self) -> String {
+        match self {
+            Self::NotLive => "That session is not live.".to_string(),
+            Self::Headless => "That session is a headless run.".to_string(),
+            Self::Unsupported(why) => (*why).to_string(),
+            Self::Disabled => "Session handoff is off for this project.".to_string(),
+            Self::AlreadyLive(h) => format!(
+                "That session already has a handoff ({}).",
+                h.state.as_str().replace('_', " ")
+            ),
+        }
+    }
+}
+
+/// Why a save was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveError {
+    /// No live handoff asked for one (an agent-initiated handoff).
+    NotRequested,
+    Empty,
+    TooLong,
+}
+
+impl SaveError {
+    pub fn message(&self) -> &'static str {
+        match self {
+            Self::NotRequested => text::NOT_REQUESTED,
+            Self::Empty => "The handoff is empty.",
+            Self::TooLong => "The handoff is over 32 KiB; shorten it.",
+        }
+    }
+}
+
+/// Where a session runs, as its SessionStart hook saw it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Locator {
+    pub driver: PaneDriver,
+    pub pane_id: String,
+}
+
+/// What a SessionStart hook reports about the session that just started.
+#[derive(Debug, Clone)]
+pub struct StartReport<'a> {
+    /// `startup`, `resume`, `clear` or `compact`.
+    pub source: Option<&'a str>,
+    /// The harness's own session id, hashed.
+    pub harness_session: Option<&'a str>,
+    pub harness_pid: Option<u32>,
+    pub locator: Option<&'a Locator>,
+    /// Whether the hook is sure which session it runs for, so a handoff may be consumed
+    /// (a Codex thread not bound to this bridge is not).
+    pub consume: bool,
+}
+
+impl Default for StartReport<'_> {
+    fn default() -> Self {
+        Self {
+            source: None,
+            harness_session: None,
+            harness_pid: None,
+            locator: None,
+            consume: true,
+        }
+    }
+}
+
+pub struct HandoffService {
+    store: Arc<dyn Store>,
+    clock: Arc<dyn Clock>,
+    wake: Arc<WakeService>,
+    events: Option<EventBus>,
+    /// Sessions heartbeating within this are live.
+    presence_stale: Duration,
+}
+
+impl HandoffService {
+    pub fn new(
+        store: Arc<dyn Store>,
+        clock: Arc<dyn Clock>,
+        wake: Arc<WakeService>,
+        cfg: &ServerConfig,
+    ) -> Self {
+        Self {
+            store,
+            clock,
+            wake,
+            events: None,
+            presence_stale: cfg.presence_stale,
+        }
+    }
+
+    /// Publishes `HandoffChanged` on `bus`.
+    pub fn with_events(mut self, bus: EventBus) -> Self {
+        self.events = Some(bus);
+        self
+    }
+
+    /// Requests a handoff of `session`. A human request on an idle session with a wake
+    /// channel is asked at once (`composing`); otherwise the session is asked at its next
+    /// Stop or safe point.
+    pub async fn request(
+        &self,
+        session: SessionId,
+        trigger: HandoffTrigger,
+        by: HandoffBy,
+        task: Option<TaskId>,
+    ) -> StoreResult<Result<Handoff, RequestError>> {
+        let now = self.clock.now();
+        let Some(s) = self.store.get_session(session).await? else {
+            return Ok(Err(RequestError::NotLive));
+        };
+        if s.last_heartbeat_at < now - self.presence_stale {
+            return Ok(Err(RequestError::NotLive));
+        }
+        if s.run_id.is_some() {
+            return Ok(Err(RequestError::Headless));
+        }
+        let Some(agent) = self.store.get_agent(s.agent_id).await? else {
+            return Ok(Err(RequestError::NotLive));
+        };
+        if agent.harness == "opencode" {
+            return Ok(Err(RequestError::Unsupported(
+                "OpenCode cannot continue in a fresh session from a handoff yet.",
+            )));
+        }
+        let Some(project) = agent.project_id else {
+            return Ok(Err(RequestError::Unsupported(
+                "The session has no project to keep the handoff in.",
+            )));
+        };
+        if trigger != HandoffTrigger::Human
+            && !settings::effective(&*self.store, Some(project))
+                .await?
+                .handoff()
+                .enabled
+        {
+            return Ok(Err(RequestError::Disabled));
+        }
+        let context_percent = self
+            .store
+            .session_runtime(&[session])
+            .await?
+            .into_iter()
+            .next()
+            .and_then(|r| r.context.map(|c| c.percent));
+        let created = self
+            .store
+            .create_handoff(&NewHandoff {
+                session,
+                agent: agent.id,
+                project,
+                trigger,
+                by,
+                task,
+                context_percent,
+                now,
+            })
+            .await?;
+        let Some(h) = created else {
+            return Ok(match self.store.live_handoff(session).await? {
+                Some(live) => Err(RequestError::AlreadyLive(Box::new(live))),
+                None => Err(RequestError::NotLive),
+            });
+        };
+        self.emit(&h).await;
+        let h = if trigger == HandoffTrigger::Human {
+            self.try_compose_wake(h, &s, now).await?
+        } else {
+            h
+        };
+        Ok(Ok(h))
+    }
+
+    /// Cancels a live handoff, with why.
+    pub async fn cancel(&self, id: HandoffId, why: &str) -> StoreResult<Option<Handoff>> {
+        let now = self.clock.now();
+        let out = self
+            .store
+            .transition_handoff(
+                id,
+                &HandoffState::LIVE,
+                &HandoffChange {
+                    detail: Some(why),
+                    ..HandoffChange::to(HandoffState::Cancelled, now)
+                },
+            )
+            .await?;
+        if let Some(h) = &out {
+            self.emit(h).await;
+        }
+        Ok(out)
+    }
+
+    /// The agent saves the handoff it was asked for (trimmed; at most `BODY_MAX` bytes).
+    /// Answers how the session will be reset, which tells the agent what to say.
+    pub async fn save(
+        &self,
+        session: SessionId,
+        body: &str,
+    ) -> StoreResult<Result<(Handoff, Mode), SaveError>> {
+        let body = body.trim();
+        if body.is_empty() {
+            return Ok(Err(SaveError::Empty));
+        }
+        if body.len() > rules::BODY_MAX {
+            return Ok(Err(SaveError::TooLong));
+        }
+        let Some(live) = self.store.live_handoff(session).await? else {
+            return Ok(Err(SaveError::NotRequested));
+        };
+        let from = [HandoffState::Requested, HandoffState::Composing];
+        let saved = self
+            .store
+            .transition_handoff(
+                live.id,
+                &from,
+                &HandoffChange {
+                    body: Some(body),
+                    ..HandoffChange::to(HandoffState::Saved, self.clock.now())
+                },
+            )
+            .await?;
+        let Some(h) = saved else {
+            return Ok(Err(SaveError::NotRequested));
+        };
+        self.emit(&h).await;
+        Ok(Ok((h, self.reset_mode(session).await?)))
+    }
+
+    /// A handoff the caller may read: `id` within its projects (or its agent's), else the
+    /// newest consumed one of its agent.
+    pub async fn read(&self, me: &Resolved, id: Option<HandoffId>) -> StoreResult<Option<Handoff>> {
+        match id {
+            Some(id) => Ok(self.store.get_handoff(id).await?.filter(|h| {
+                h.agent_id == me.agent.id
+                    || me.project.as_ref().is_some_and(|p| p.id == h.project_id)
+            })),
+            None => Ok(self
+                .store
+                .list_handoffs(&HandoffQuery {
+                    agent: Some(me.agent.id),
+                    states: vec![HandoffState::Consumed],
+                    limit: 1,
+                    ..HandoffQuery::default()
+                })
+                .await?
+                .into_iter()
+                .next()),
+        }
+    }
+
+    /// The Stop hook of `session`: records its context reading and, when a handoff is
+    /// requested, `deliverable` (the hook may block) and the session is at a safe point,
+    /// moves it to `composing` and returns the compose text.
+    pub async fn on_stop(
+        &self,
+        session: SessionId,
+        deliverable: bool,
+        reading: Option<ContextReading>,
+    ) -> StoreResult<Option<(HandoffId, String)>> {
+        let now = self.clock.now();
+        if reading.is_some() {
+            self.store
+                .record_runtime(&RuntimeReport {
+                    context: reading,
+                    ..RuntimeReport::empty(session, now)
+                })
+                .await?;
+        }
+        if !deliverable {
+            return Ok(None);
+        }
+        let Some(h) = self.store.live_handoff(session).await? else {
+            return Ok(None);
+        };
+        if h.state != HandoffState::Requested {
+            return Ok(None);
+        }
+        let Some(s) = self.store.get_session(session).await? else {
+            return Ok(None);
+        };
+        if rules::safe_point(&self.safe_input(&s, true, now).await?).is_err() {
+            return Ok(None);
+        }
+        let Some(h) = self.composing(&h, now).await? else {
+            return Ok(None);
+        };
+        Ok(Some((h.id, compose_for(&h))))
+    }
+
+    /// A turn report of `session`: going idle moves its handoff on when it is at a safe
+    /// point (the ticker catches the ones still settling).
+    pub async fn on_turn(&self, session: SessionId, state: Option<TurnState>) -> StoreResult<()> {
+        if state == Some(TurnState::Busy) {
+            return self.started_work(session).await;
+        }
+        if state != Some(TurnState::Idle) {
+            return Ok(());
+        }
+        if let Some(h) = self.store.live_handoff(session).await? {
+            self.advance(h, self.clock.now()).await?;
+        }
+        Ok(())
+    }
+
+    /// SessionStart of `r.session`: records where it runs, finds the handoff it continues
+    /// (its own, or by the re-key match), consumes it and re-keys the old session's work.
+    /// Returns it to inject.
+    pub async fn on_session_start(
+        &self,
+        r: &Resolved,
+        report: &StartReport<'_>,
+    ) -> StoreResult<Option<Handoff>> {
+        let now = self.clock.now();
+        let session = r.session.id;
+        self.store
+            .record_runtime(&RuntimeReport {
+                harness_session: report.harness_session,
+                harness_pid: report.harness_pid,
+                driver: report.locator.map(|l| Some(l.driver)),
+                pane_id: report.locator.map(|l| Some(l.pane_id.as_str())),
+                ..RuntimeReport::empty(session, now)
+            })
+            .await?;
+        // A compaction is not a fresh session: it continues with the resume block. A hook
+        // unsure of its session (a Codex thread not bound to this bridge) consumes nothing.
+        if report.source == Some("compact") || !report.consume {
+            return Ok(None);
+        }
+        let own = self
+            .store
+            .live_handoff(session)
+            .await?
+            .filter(|h| CONSUMABLE.contains(&h.state));
+        let found = match own {
+            Some(h) => Some(h),
+            None => {
+                let pane = report.locator.map(|l| l.pane_id.as_str());
+                // A relaunch has a new pid: only the pane can match it.
+                // Threads of a shared daemon (Codex's app-server) share its pid: only the pane
+                // can tell them apart.
+                let (pid, pane) =
+                    if report.source == Some("startup") || shares_harness_pid(&r.agent.harness) {
+                        (None, pane)
+                    } else {
+                        (
+                            report.harness_pid,
+                            pane.filter(|_| report.harness_pid.is_none()),
+                        )
+                    };
+                self.store
+                    .rekey_match(&RekeyMatch {
+                        to: session,
+                        agent: r.agent.id,
+                        host: &r.agent.host,
+                        harness_pid: pid,
+                        pane_id: pane,
+                        since: now - rules::REKEY_WINDOW,
+                    })
+                    .await?
+            }
+        };
+        let Some(h) = found else {
+            return Ok(None);
+        };
+        // Consume first: of two SessionStarts racing, only the one that consumed re-keys.
+        let Some(consumed) = self.store.consume_handoff(h.id, session, now).await? else {
+            return Ok(None);
+        };
+        self.store
+            .rekey_session(h.session_id, session, h.id, h.trigger, now)
+            .await?;
+        self.emit(&consumed).await;
+        Ok(Some(consumed))
+    }
+
+    /// A bridge registered `r.session` running under `harness_pid`: re-keys the work of a
+    /// session that consumed a handoff from the same harness process within
+    /// `REKEY_WINDOW` (the hook ran before the new bridge registered).
+    pub async fn on_register(&self, r: &Resolved, harness_pid: Option<u32>) -> StoreResult<()> {
+        let Some(pid) = harness_pid else {
+            return Ok(());
+        };
+        // A shared daemon's pid names no one thread: registering under it proves nothing.
+        if shares_harness_pid(&r.agent.harness) {
+            return Ok(());
+        }
+        let now = self.clock.now();
+        let session = r.session.id;
+        self.store
+            .record_runtime(&RuntimeReport {
+                harness_pid: Some(pid),
+                ..RuntimeReport::empty(session, now)
+            })
+            .await?;
+        let consumed = self
+            .store
+            .list_handoffs(&HandoffQuery {
+                agent: Some(r.agent.id),
+                states: vec![HandoffState::Consumed],
+                limit: 20,
+                ..HandoffQuery::default()
+            })
+            .await?;
+        for h in consumed {
+            let (Some(to), Some(at)) = (h.to_session_id, h.consumed_at) else {
+                continue;
+            };
+            if to == session || at < now - rules::REKEY_WINDOW {
+                continue;
+            }
+            let same_process = self
+                .store
+                .session_runtime(&[to])
+                .await?
+                .first()
+                .is_some_and(|rt| rt.harness_pid == Some(pid));
+            if same_process {
+                self.store
+                    .rekey_session(to, session, h.id, h.trigger, now)
+                    .await?;
+                // The registering session is where the handoff now continues: its continue
+                // prompt goes here, and a further restart moves the work from here. A continue
+                // the previous session already got (or skipped) stays settled.
+                let settled = self.continue_settled(to, at).await?;
+                if let Some(h) = self.store.retarget_handoff(h.id, to, session, now).await? {
+                    if settled {
+                        self.wake
+                            .skip_continue(
+                                session,
+                                "the continue prompt was settled in the previous session",
+                            )
+                            .await?;
+                    }
+                    self.emit(&h).await;
+                }
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// The harness is compacting `session`: a handoff not yet reset is cancelled (the
+    /// compacted session continues with the resume block; the body stays readable).
+    pub async fn on_pre_compact(&self, session: SessionId) -> StoreResult<()> {
+        let Some(h) = self.store.live_handoff(session).await? else {
+            return Ok(());
+        };
+        let why = match h.state {
+            HandoffState::Requested | HandoffState::Composing => {
+                "Compacted before the handoff was saved"
+            }
+            HandoffState::Saved => "Compacted before the reset",
+            HandoffState::AwaitingClear => "Compacted before the clear",
+            _ => return Ok(()),
+        };
+        self.cancel(h.id, why).await?;
+        Ok(())
+    }
+
+    /// Expiry, dead sessions, the reset fallback, safe-point moves and continue prompts.
+    pub async fn tick(&self) -> StoreResult<()> {
+        let now = self.clock.now();
+        for h in self
+            .store
+            .due_handoffs(now - rules::COMPOSE_TIMEOUT, now - rules::RESET_CONFIRM)
+            .await?
+        {
+            let change = match h.state {
+                HandoffState::Composing if h.compose_count < rules::COMPOSE_MAX => {
+                    HandoffChange::to(HandoffState::Requested, now)
+                }
+                HandoffState::Composing => HandoffChange {
+                    detail: Some("Not saved"),
+                    ..HandoffChange::to(HandoffState::Expired, now)
+                },
+                HandoffState::Resetting => HandoffChange {
+                    reset_mode: Some(ResetMode::Human),
+                    detail: Some("No new session after the clear"),
+                    ..HandoffChange::to(HandoffState::AwaitingClear, now)
+                },
+                _ => continue,
+            };
+            if let Some(h) = self
+                .store
+                .transition_handoff(h.id, &[h.state], &change)
+                .await?
+            {
+                self.emit(&h).await;
+            }
+        }
+        let live = self
+            .store
+            .list_handoffs(&HandoffQuery {
+                states: HandoffState::LIVE.to_vec(),
+                limit: 500,
+                ..HandoffQuery::default()
+            })
+            .await?;
+        for h in live {
+            let alive = self
+                .store
+                .get_session(h.session_id)
+                .await?
+                .is_some_and(|s| s.last_heartbeat_at >= now - self.presence_stale);
+            if alive {
+                self.advance(h, now).await?;
+            } else {
+                self.cancel(h.id, "Session ended").await?;
+            }
+        }
+        let consumed = self
+            .store
+            .list_handoffs(&HandoffQuery {
+                states: vec![HandoffState::Consumed],
+                limit: 100,
+                ..HandoffQuery::default()
+            })
+            .await?;
+        for h in consumed {
+            if h.consumed_at
+                .is_some_and(|at| at >= now - rules::CONTINUE_WINDOW)
+            {
+                self.send_continue(&h, now).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs `tick` every `rules::HANDOFF_TICK` until `shutdown` fires; a failed tick is logged.
+    pub fn spawn_ticker(self: Arc<Self>, shutdown: Shutdown) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(rules::HANDOFF_TICK);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = every.tick() => {
+                        if let Err(e) = self.tick().await {
+                            eprintln!("axl: handoff tick failed: {e}");
+                        }
+                    }
+                    () = shutdown.wait() => break,
+                }
+            }
+        })
+    }
+
+    /// Moves a live handoff on at a safe point: a requested one gets the compose wake, a
+    /// saved one is reset.
+    async fn advance(&self, h: Handoff, now: OffsetDateTime) -> StoreResult<()> {
+        let Some(s) = self.store.get_session(h.session_id).await? else {
+            return Ok(());
+        };
+        match h.state {
+            HandoffState::Requested => {
+                self.try_compose_wake(h, &s, now).await?;
+            }
+            HandoffState::Saved
+                if rules::safe_point(&self.safe_input(&s, false, now).await?).is_ok() =>
+            {
+                self.start_reset(&h, now).await?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The reset of a saved handoff at a safe point. Until the pane drivers land every reset
+    /// is the human's: `awaiting_clear`, shown in Needs you.
+    async fn start_reset(&self, h: &Handoff, now: OffsetDateTime) -> StoreResult<()> {
+        let change = HandoffChange {
+            reset_mode: Some(ResetMode::Human),
+            ..HandoffChange::to(HandoffState::AwaitingClear, now)
+        };
+        if let Some(h) = self
+            .store
+            .transition_handoff(h.id, &[HandoffState::Saved], &change)
+            .await?
+        {
+            self.emit(&h).await;
+        }
+        Ok(())
+    }
+
+    /// How `session` will be reset. The drivers step chooses with `rules::mode`; until then
+    /// it is always the human.
+    async fn reset_mode(&self, _session: SessionId) -> StoreResult<Mode> {
+        Ok(Mode::Human)
+    }
+
+    /// Wakes an idle `requested` handoff's session with the compose text, when it has a wake
+    /// channel and is at a safe point; then it is `composing`. Returns the handoff as it is.
+    async fn try_compose_wake(
+        &self,
+        h: Handoff,
+        s: &Session,
+        now: OffsetDateTime,
+    ) -> StoreResult<Handoff> {
+        if h.state != HandoffState::Requested
+            || s.wake_channel == WakeChannel::None
+            || rules::safe_point(&self.safe_input(s, false, now).await?).is_err()
+        {
+            return Ok(h);
+        }
+        let sent = self
+            .wake
+            .wake_session(s.id, WakeTrigger::HandoffCompose, compose_for(&h))
+            .await?;
+        if sent.is_none() {
+            return Ok(h);
+        }
+        Ok(self.composing(&h, now).await?.unwrap_or(h))
+    }
+
+    /// `requested → composing`, counting one more compose request.
+    async fn composing(&self, h: &Handoff, now: OffsetDateTime) -> StoreResult<Option<Handoff>> {
+        let out = self
+            .store
+            .transition_handoff(
+                h.id,
+                &[HandoffState::Requested],
+                &HandoffChange {
+                    bump_compose: true,
+                    ..HandoffChange::to(HandoffState::Composing, now)
+                },
+            )
+            .await?;
+        if let Some(h) = &out {
+            self.emit(h).await;
+        }
+        Ok(out)
+    }
+
+    /// The continue prompt of a consumed handoff, once: not when the fresh session went busy
+    /// after it received the handoff (the human typed first), and not for a finished task
+    /// when the session holds nothing.
+    async fn send_continue(&self, h: &Handoff, now: OffsetDateTime) -> StoreResult<()> {
+        let (Some(to), Some(at)) = (h.to_session_id, h.consumed_at) else {
+            return Ok(());
+        };
+        let Some(s) = self.store.get_session(to).await? else {
+            return Ok(());
+        };
+        if h.trigger == HandoffTrigger::TaskDone && !self.holds_any(&s).await? {
+            return Ok(());
+        }
+        if self.continue_settled(to, at).await? || now - at > rules::CONTINUE_WINDOW {
+            return Ok(());
+        }
+        self.wake
+            .wake_session(to, WakeTrigger::HandoffContinue, text::CONTINUE.to_string())
+            .await?;
+        Ok(())
+    }
+
+    /// Whether the continue prompt for `session` since `at` was sent, or skipped because
+    /// the session started work first.
+    async fn continue_settled(&self, session: SessionId, at: OffsetDateTime) -> StoreResult<bool> {
+        for outcome in [WakeOutcome::Sent, WakeOutcome::Skipped] {
+            let n = self
+                .store
+                .count_wake_attempts(&AttemptQuery {
+                    kind: WakeKind::Wake,
+                    outcome,
+                    session: Some(session),
+                    task: None,
+                    from_agent: None,
+                    triggers: Some(vec![WakeTrigger::HandoffContinue]),
+                    since: at,
+                    per_prompt: false,
+                })
+                .await?;
+            if n > 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// `session` went busy: a handoff it received and was not yet sent the continue prompt
+    /// for gets none (the human, or another wake, started the work first).
+    async fn started_work(&self, session: SessionId) -> StoreResult<()> {
+        let Some(s) = self.store.get_session(session).await? else {
+            return Ok(());
+        };
+        // Only a busy state the store accepted counts (a stale report was dropped by
+        // `report_turn_at`), and only one it entered after the handoff was consumed.
+        let Some(busy_at) = s.turn_state_at.filter(|_| s.turn_state == TurnState::Busy) else {
+            return Ok(());
+        };
+        let now = self.clock.now();
+        let consumed = self
+            .store
+            .list_handoffs(&HandoffQuery {
+                agent: Some(s.agent_id),
+                states: vec![HandoffState::Consumed],
+                limit: 5,
+                ..HandoffQuery::default()
+            })
+            .await?;
+        for h in consumed {
+            let Some(at) = h.consumed_at else { continue };
+            if h.to_session_id == Some(session)
+                && busy_at >= at
+                && now - at <= rules::CONTINUE_WINDOW
+                && !self.continue_settled(session, at).await?
+            {
+                self.wake
+                    .skip_continue(
+                        session,
+                        "the session started work before the continue prompt",
+                    )
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether session `s` holds a task.
+    async fn holds_any(&self, s: &Session) -> StoreResult<bool> {
+        Ok(self
+            .store
+            .list_tasks(&TaskFilter {
+                owner: Some(s.agent_id),
+                ..TaskFilter::default()
+            })
+            .await?
+            .iter()
+            .any(|t| t.owner_session_id == Some(s.id) && HELD.contains(&t.status)))
+    }
+
+    /// The safe-point inputs of session `s` at `now`.
+    async fn safe_input(
+        &self,
+        s: &Session,
+        at_stop: bool,
+        now: OffsetDateTime,
+    ) -> StoreResult<SafeInput> {
+        let open = self
+            .store
+            .list_delegations(
+                &DelegationQuery {
+                    session: Some(s.id),
+                    ..DelegationQuery::default()
+                },
+                now,
+            )
+            .await?
+            .iter()
+            .filter(|d| matches!(d.status, DelegationStatus::Active | DelegationStatus::Quiet))
+            .count();
+        Ok(SafeInput {
+            turn: s.turn_state,
+            idle_for: match s.turn_state {
+                TurnState::Idle => s.turn_state_at.map(|t| now - t),
+                _ => None,
+            },
+            at_stop,
+            open_delegations: u32::try_from(open).unwrap_or(u32::MAX),
+            reserved: s.wake_until.is_some_and(|u| u > now),
+        })
+    }
+
+    async fn emit(&self, h: &Handoff) {
+        if let Some(bus) = &self.events {
+            bus.emit(Event::HandoffChanged {
+                session: h.session_id,
+                handoff: h.id,
+                project_id: h.project_id,
+                state: h.state,
+            })
+            .await;
+        }
+    }
+}
+
+/// Whether sessions of `harness` share one harness pid (Codex threads under its app-server
+/// daemon), so a pid cannot identify the session that continues a handoff.
+fn shares_harness_pid(harness: &str) -> bool {
+    harness == "codex"
+}
+
+/// The compose text for `h`: its trigger, context reading and finished task.
+fn compose_for(h: &Handoff) -> String {
+    text::compose_text(
+        h.trigger,
+        h.context_percent,
+        h.task_id.map(short_id).as_deref(),
+    )
+}

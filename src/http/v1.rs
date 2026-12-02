@@ -57,6 +57,7 @@ pub fn routes() -> Router<AppState> {
         .route("/token/revoke", post(revoke_self))
         .route("/reservations/check", post(reservations_check))
         .route("/delivery/report", post(super::delivery::report))
+        .route("/handoff/check", post(handoff_check))
 }
 
 // ---------------------------------------------------------------- whoami
@@ -279,6 +280,10 @@ pub struct RegisterRequest {
     /// The bridge's folder hash (see `bridge::project::folder_hash`).
     #[serde(default)]
     pub folder: Option<String>,
+    /// The harness process the bridge runs under (session handoff: re-keys the work of a
+    /// session that consumed a handoff from the same process). Older bridges omit it.
+    #[serde(default)]
+    pub harness_pid: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -313,6 +318,10 @@ async fn register(
     )
     .await
     .map_err(identity_error)?;
+    // The registration has committed: a re-key error is logged, never a failed register.
+    if let Err(e) = state.handoff.on_register(&r, req.harness_pid).await {
+        eprintln!("axl: handoff re-key at register failed: {e}");
+    }
     Ok(Json(RegisterResponse {
         session_id: r.session.id,
         agent_id: r.agent.id,
@@ -465,6 +474,9 @@ async fn heartbeat(
     {
         eprintln!("axl: wake routing after a heartbeat failed: {e}");
     }
+    if let Err(e) = state.handoff.on_turn(r.session.id, req.turn_state).await {
+        eprintln!("axl: handoff after a heartbeat failed: {e}");
+    }
     let unread = state
         .messages
         .unread_count(&r)
@@ -509,6 +521,9 @@ async fn turn(
         )
         .await
         .map_err(ApiError::internal)?;
+    if let Err(e) = state.handoff.on_turn(r.session.id, Some(req.state)).await {
+        eprintln!("axl: handoff after a turn report failed: {e}");
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -548,6 +563,14 @@ async fn activity(
     )
     .await
     .map_err(ApiError::internal)?;
+    // The harness is compacting: a handoff not yet reset loses the race (session handoff).
+    if req.activity.event == crate::service::delegations::HookEvent::PreCompact {
+        state
+            .handoff
+            .on_pre_compact(r.session.id)
+            .await
+            .map_err(ApiError::internal)?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -813,6 +836,44 @@ pub struct ResumeRequest {
     /// Where the session works now; recorded first, like `POST /v1/workspace`.
     #[serde(default)]
     pub workspace: Option<crate::bridge::workspace::Detected>,
+    /// The harness's own session id, hashed (`bridge::natives::hash_native`); session
+    /// handoff. Older hooks omit it, and the rest of this block.
+    #[serde(default)]
+    pub harness_session_id: Option<String>,
+    /// The harness process the hook runs under.
+    #[serde(default)]
+    pub harness_pid: Option<u32>,
+    /// The terminal pane the harness runs in (herdr or tmux).
+    #[serde(default)]
+    pub locator: Option<ResumeLocator>,
+    /// `false` when the hook cannot tell which session it runs for (a Codex thread not bound
+    /// to this bridge): no handoff is consumed. Absent (older hooks) is `true`.
+    #[serde(default = "yes")]
+    pub consume_handoff: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ResumeLocator {
+    pub driver: crate::domain::PaneDriver,
+    pub pane_id: String,
+}
+
+/// The session handoff a fresh session continues from, injected once at SessionStart.
+#[derive(Debug, Serialize)]
+pub struct ResumeHandoff {
+    pub id: crate::domain::HandoffId,
+    /// Agent-written markdown, cut at `INJECT_MAX` (then ending with the "continues" line);
+    /// the hook frames it as the agent's words.
+    pub body: String,
+    /// The writing agent, as a label.
+    pub agent: String,
+    pub saved_at: Option<String>,
+    pub trigger: crate::domain::HandoffTrigger,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -821,6 +882,8 @@ pub struct ResumeResponse {
     pub tasks: Vec<ResumeItem>,
     /// How many tasks the session holds in all.
     pub total: usize,
+    /// The session handoff this session continues from, once (session handoff).
+    pub handoff: Option<ResumeHandoff>,
 }
 
 #[derive(Debug, Serialize)]
@@ -907,6 +970,8 @@ async fn resume(
         // A bad report only skips the recording; the resume still answers.
         let _ = record_workspace(&state, &r, ws).await;
     }
+    // The handoff first: re-keying moves the old session's tasks here before they are listed.
+    let handoff = resume_handoff(&state, &r, &req).await?;
     if crate::service::delegations::resumed(req.source.as_deref()) {
         state
             .store
@@ -1036,7 +1101,127 @@ async fn resume(
             delegations_total,
         });
     }
-    Ok(Json(ResumeResponse { tasks, total }))
+    Ok(Json(ResumeResponse {
+        tasks,
+        total,
+        handoff,
+    }))
+}
+
+/// Records where the session runs and consumes the handoff it continues, if any.
+async fn resume_handoff(
+    state: &AppState,
+    r: &Resolved,
+    req: &ResumeRequest,
+) -> Result<Option<ResumeHandoff>, ApiError> {
+    use crate::service::handoff::{Locator, StartReport, rules, text};
+    let locator = req.locator.as_ref().map(|l| Locator {
+        driver: l.driver,
+        pane_id: l.pane_id.chars().take(64).collect(),
+    });
+    let harness_session: Option<String> = req
+        .harness_session_id
+        .as_deref()
+        .map(|h| h.chars().take(64).collect());
+    let report = StartReport {
+        source: req.source.as_deref(),
+        harness_session: harness_session.as_deref(),
+        harness_pid: req.harness_pid,
+        locator: locator.as_ref(),
+        consume: req.consume_handoff,
+    };
+    let Some(h) = state
+        .handoff
+        .on_session_start(r, &report)
+        .await
+        .map_err(ApiError::internal)?
+    else {
+        return Ok(None);
+    };
+    let agent = crate::mcp::Labels::new(&*state.store)
+        .agent(h.agent_id)
+        .await
+        .map_err(|_| ApiError::internal("cannot label a handoff"))?;
+    let (body, truncated) =
+        text::inject_body(h.body.as_deref().unwrap_or_default(), rules::INJECT_MAX);
+    Ok(Some(ResumeHandoff {
+        id: h.id,
+        body,
+        agent,
+        saved_at: h.saved_at.map(crate::mcp::timestamp),
+        trigger: h.trigger,
+        truncated,
+    }))
+}
+
+// ---------------------------------------------------------------- handoff check
+
+#[derive(Debug, Deserialize)]
+pub struct HandoffCheckRequest {
+    pub session_id: SessionId,
+    /// Whether the Stop hook may block now (not its loop guard, no urgent mail first).
+    #[serde(default)]
+    pub deliverable: bool,
+    /// The session's context reading, when the hook has one.
+    #[serde(default)]
+    pub context: Option<ContextBody>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ContextBody {
+    pub percent: f64,
+    #[serde(default)]
+    pub tokens: Option<i64>,
+    #[serde(default)]
+    pub window: Option<i64>,
+    pub source: String,
+    /// When the reading was taken (RFC 3339); a missing or malformed one is now.
+    #[serde(default)]
+    pub observed_at: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HandoffCheckResponse {
+    /// The compose request the Stop hook blocks with, when it is due.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compose: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handoff_id: Option<crate::domain::HandoffId>,
+}
+
+/// The Stop hook asks whether a handoff should be composed now (session handoff, "Compose").
+async fn handoff_check(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    Json(req): Json<HandoffCheckRequest>,
+) -> Result<Json<HandoffCheckResponse>, ApiError> {
+    let r = session_for(&state, token, req.session_id).await?;
+    let reading = req.context.and_then(|c| {
+        (c.percent.is_finite() && (0.0..=100.0).contains(&c.percent)).then(|| {
+            crate::store::ContextReading {
+                percent: c.percent,
+                tokens: c.tokens,
+                window: c.window,
+                source: c.source.chars().take(40).collect(),
+                at: report_time(c.observed_at.as_deref()).unwrap_or_else(|| state.clock.now()),
+            }
+        })
+    });
+    let due = state
+        .handoff
+        .on_stop(r.session.id, req.deliverable, reading)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(match due {
+        Some((id, compose)) => HandoffCheckResponse {
+            compose: Some(compose),
+            handoff_id: Some(id),
+        },
+        None => HandoffCheckResponse {
+            compose: None,
+            handoff_id: None,
+        },
+    }))
 }
 
 // ---------------------------------------------------------------- events
@@ -1126,7 +1311,8 @@ impl Watcher {
             | Event::WakeResult { .. }
             | Event::RequestCreated { .. }
             | Event::RequestDecided { .. }
-            | Event::DeliveryHealthChanged { .. } => Ok(false),
+            | Event::DeliveryHealthChanged { .. }
+            | Event::HandoffChanged { .. } => Ok(false),
             // This session's project was merged: its agent and project may have new ids.
             // Re-resolve them, and pass the event on so the client re-reads its inbox.
             Event::ProjectMerged { from, .. } if Some(from) == self.project => self.reload().await,

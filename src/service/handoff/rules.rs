@@ -19,6 +19,10 @@ pub const REKEY_WINDOW: Duration = Duration::minutes(30);
 pub const CONTEXT_FRESH: Duration = Duration::minutes(10);
 /// The longest handoff body the agent may save.
 pub const BODY_MAX: usize = 32 * 1024;
+/// How long after a handoff was consumed its continue prompt may still be sent.
+pub const CONTINUE_WINDOW: Duration = Duration::minutes(10);
+/// The most of a handoff body SessionStart injects; the rest is read with the tool.
+pub const INJECT_MAX: usize = 12 * 1024;
 /// How often the ticker looks at due handoffs.
 pub const HANDOFF_TICK: std::time::Duration = std::time::Duration::from_secs(15);
 

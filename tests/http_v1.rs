@@ -1894,3 +1894,168 @@ async fn reservations_check_reports_other_sessions_overlaps_and_writes_nothing()
         .await;
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 }
+
+// ---------------------------------------------------------------- session handoff
+
+/// Requests a handoff of `session` (the owner's button) and returns its id.
+async fn hand_off(app: &App, session: SessionId) -> axle::domain::HandoffId {
+    app.state
+        .handoff
+        .request(
+            session,
+            axle::domain::HandoffTrigger::Human,
+            axle::domain::HandoffBy::Human,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .id
+}
+
+#[tokio::test]
+async fn handoff_check_returns_compose_once() {
+    let app = app().await;
+    let token = app.token().await;
+    let (session, _) = app.register(&token, "github.com/acme/web").await;
+    let id = hand_off(&app, session).await;
+    let body = json!({"session_id": session, "deliverable": true});
+    let (status, first) = app.post(&token, "/v1/handoff/check", body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["handoff_id"], json!(id));
+    assert!(
+        first["compose"]
+            .as_str()
+            .unwrap()
+            .starts_with("Axle: the owner asked for a handoff, so this session"),
+        "{first}"
+    );
+    let (_, second) = app.post(&token, "/v1/handoff/check", body).await;
+    assert!(second.get("compose").is_none_or(Value::is_null), "{second}");
+    // Another token cannot ask about this session.
+    let other = app.token().await;
+    let (status, _) = app
+        .post(
+            &other,
+            "/v1/handoff/check",
+            json!({"session_id": session, "deliverable": true}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn handoff_check_not_deliverable_records_the_reading() {
+    let app = app().await;
+    let token = app.token().await;
+    let (session, _) = app.register(&token, "github.com/acme/web").await;
+    hand_off(&app, session).await;
+    let (status, out) = app
+        .post(
+            &token,
+            "/v1/handoff/check",
+            json!({
+                "session_id": session,
+                "deliverable": false,
+                "context": {"percent": 55.5, "tokens": 111000, "window": 200000,
+                            "source": "claude_transcript", "observed_at": "2026-11-27T08:59:00Z"},
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert!(out.get("compose").is_none_or(Value::is_null), "{out}");
+    let rt = app.state.store.session_runtime(&[session]).await.unwrap();
+    let ctx = rt[0].context.as_ref().unwrap();
+    assert_eq!(ctx.percent, 55.5);
+    assert_eq!(ctx.source, "claude_transcript");
+}
+
+#[tokio::test]
+async fn resume_returns_the_handoff_once_with_the_locator() {
+    let app = app().await;
+    let token = app.token().await;
+    let (session, _) = app.register(&token, "github.com/acme/web").await;
+    hand_off(&app, session).await;
+    let body = "## Goal\nShip it\n".repeat(1000);
+    app.state
+        .handoff
+        .save(session, &body)
+        .await
+        .unwrap()
+        .unwrap();
+    let req = json!({
+        "session_id": session,
+        "source": "clear",
+        "harness_session_id": "0123456789abcdef",
+        "harness_pid": 4242,
+        "locator": {"driver": "herdr", "pane_id": "w1:p3"},
+    });
+    let (status, out) = app.post(&token, "/v1/resume", req.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    let h = &out["handoff"];
+    assert_eq!(h["trigger"], "human");
+    assert_eq!(h["truncated"], true);
+    let text = h["body"].as_str().unwrap();
+    assert!(text.len() <= 12 * 1024 + 200, "{}", text.len());
+    assert!(
+        text.ends_with(axle::service::handoff::text::CONTINUES),
+        "{text}"
+    );
+    assert!(
+        h["agent"].as_str().unwrap().ends_with("/mac/claude-code"),
+        "{h}"
+    );
+    let rt = &app.state.store.session_runtime(&[session]).await.unwrap()[0];
+    assert_eq!(rt.harness_session.as_deref(), Some("0123456789abcdef"));
+    assert_eq!(rt.harness_pid, Some(4242));
+    assert_eq!(rt.pane_id.as_deref(), Some("w1:p3"));
+    assert_eq!(rt.driver, Some(axle::domain::PaneDriver::Herdr));
+    // A second SessionStart gets no handoff; an older request shape still works.
+    let (_, again) = app.post(&token, "/v1/resume", req).await;
+    assert!(again["handoff"].is_null(), "{again}");
+    let (status, _) = app
+        .post(&token, "/v1/resume", json!({"session_id": session}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn register_records_the_harness_pid() {
+    let app = app().await;
+    let token = app.token().await;
+    let session = SessionId::new();
+    let (status, body) = app
+        .post(
+            &token,
+            "/v1/register",
+            json!({
+                "session_id": session,
+                "host": "mac",
+                "harness": "claude-code",
+                "project_key": "github.com/acme/web",
+                "harness_pid": 777,
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rt = app.state.store.session_runtime(&[session]).await.unwrap();
+    assert_eq!(rt[0].harness_pid, Some(777));
+}
+
+#[tokio::test]
+async fn pre_compact_activity_cancels_the_handoff() {
+    let app = app().await;
+    let token = app.token().await;
+    let (session, _) = app.register(&token, "github.com/acme/web").await;
+    let id = hand_off(&app, session).await;
+    let (status, _) = app
+        .post(
+            &token,
+            "/v1/activity",
+            json!({"session_id": session, "event": "pre_compact"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let h = app.state.store.get_handoff(id).await.unwrap().unwrap();
+    assert_eq!(h.state, axle::domain::HandoffState::Cancelled);
+}

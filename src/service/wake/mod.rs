@@ -1146,6 +1146,111 @@ impl WakeService {
         .await
     }
 
+    /// Wakes the one session `session` with `text` (session handoff: the compose and continue
+    /// prompts), when it is live, idle, wakeable and under its caps, through one guarded
+    /// reservation like any other wake. A busy session is not deferred: the handoff asks
+    /// again at its next safe point. Quiet hours hold a compose prompt, not a continue one
+    /// (it continues work that was already running).
+    pub async fn wake_session(
+        &self,
+        session: SessionId,
+        trigger: WakeTrigger,
+        text: String,
+    ) -> StoreResult<Option<SessionId>> {
+        let _routing = self.routing.lock().await;
+        let now = self.clock.now();
+        // A continue prompt is retried by the handoff ticker, so nothing that holds it back is
+        // logged: its only `skipped` row is `skip_continue`'s, which ends the retries.
+        let continuing = trigger == WakeTrigger::HandoffContinue;
+        if continuing {
+            if self.store.server_settings().await?.wake_paused {
+                return Ok(None);
+            }
+        } else if self.paused(trigger, None, Some(session), None, now).await? {
+            return Ok(None);
+        }
+        let Some(s) = self.store.get_session(session).await? else {
+            return Ok(None);
+        };
+        if !continuing {
+            let home = self
+                .store
+                .get_agent(s.agent_id)
+                .await?
+                .and_then(|a| a.project_id);
+            if self
+                .quiet(home, trigger, None, Some(session), None, now)
+                .await?
+            {
+                return Ok(None);
+            }
+        }
+        if session_busy(&s, now, now - self.presence_stale) {
+            return Ok(None);
+        }
+        let skip = |why: &str| Attempt {
+            trigger,
+            task: None,
+            session: Some(session),
+            from: None,
+            outcome: WakeOutcome::Skipped,
+            detail: Some(why.into()),
+            at: now,
+        };
+        if let Some(why) = self.unwakeable(session, now).await? {
+            if !continuing {
+                self.log(skip(why)).await?;
+            }
+            return Ok(None);
+        }
+        if let Some(why) = self.session_cap(session, now).await? {
+            if !continuing {
+                self.log(skip(why)).await?;
+            }
+            return Ok(None);
+        }
+        let reservation = self.reservation(session, None, now, false);
+        if !self.store.reserve_session(&reservation).await? {
+            return Ok(None);
+        }
+        self.log(Attempt {
+            trigger,
+            task: None,
+            session: Some(session),
+            from: None,
+            outcome: WakeOutcome::Sent,
+            detail: None,
+            at: now,
+        })
+        .await?;
+        self.emit(Event::WakeRequested {
+            session,
+            task: None,
+            trigger,
+            text,
+            steer_ok: false,
+            id: Some(new_wake_id()),
+        })
+        .await;
+        Ok(Some(session))
+    }
+
+    /// Records that `session` will get no session-handoff continue prompt because it started
+    /// work first (`skipped`, with why). The handoff ticker sends no continue once this row
+    /// exists.
+    pub async fn skip_continue(&self, session: SessionId, why: &str) -> StoreResult<()> {
+        self.log(Attempt {
+            trigger: WakeTrigger::HandoffContinue,
+            task: None,
+            session: Some(session),
+            from: None,
+            outcome: WakeOutcome::Skipped,
+            detail: Some(why.into()),
+            at: self.clock.now(),
+        })
+        .await
+    }
+
     /// After `by` claimed `task`: clears every reservation for it, recording `claimed` for
     /// `by` and `expired` for any other session.
     pub async fn on_claimed(&self, task: TaskId, by: SessionId) -> StoreResult<()> {
