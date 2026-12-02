@@ -198,6 +198,25 @@ fn with_newline(mut s: String) -> String {
     s
 }
 
+fn is_yaml_document_marker(line: &str, marker: &str) -> bool {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let Some(suffix) = line.strip_prefix(marker) else {
+        return false;
+    };
+    suffix.chars().all(char::is_whitespace)
+        || (suffix.chars().next().is_some_and(char::is_whitespace)
+            && suffix.trim_start().starts_with('#'))
+}
+
+fn has_inline_yaml_document_start(line: &str) -> bool {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let Some(content) = line.strip_prefix("---") else {
+        return false;
+    };
+    let content = content.trim_start();
+    !content.is_empty() && !content.starts_with('#')
+}
+
 /// `body` between the markers, all at `indent`.
 fn marked(body: &str, indent: usize) -> String {
     let pad = " ".repeat(indent);
@@ -211,8 +230,9 @@ fn marked(body: &str, indent: usize) -> String {
 /// key as a marked block. Text is edited in place, so comments and every other key survive.
 /// A block that is already there is replaced at its own indent. When the file has no
 /// `extensions:` key, axl adds the key *outside* the markers (the returned flag is true),
-/// so extensions the user adds later sit beside the block, not inside it. A file whose `extensions` is not a plain block mapping, or
-/// that already has an unmanaged `axle` entry, is a manual step.
+/// so extensions the user adds later sit beside the block, not inside it. A file whose
+/// `extensions` is not a plain block mapping, that already has an unmanaged `axle` entry,
+/// or that has multiple YAML documents is a manual step.
 pub fn upsert_extension(
     file: &Path,
     text: &str,
@@ -225,6 +245,48 @@ pub fn upsert_extension(
         snippet: snippet.to_string(),
     };
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    if lines
+        .iter()
+        .any(|line| has_inline_yaml_document_start(line))
+    {
+        return Err(manual(
+            "it has a YAML document-start marker with inline content; axl will not edit it",
+        ));
+    }
+    let first_significant = lines.iter().position(|line| significant(line));
+    let document_starts: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| is_yaml_document_marker(line, "---").then_some(index))
+        .collect();
+    let document_ends: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| is_yaml_document_marker(line, "...").then_some(index))
+        .collect();
+    if document_starts
+        .iter()
+        .any(|index| Some(*index) != first_significant)
+        || document_ends.len() > 1
+        || document_ends.first().is_some_and(|end| {
+            lines
+                .iter()
+                .skip(end + 1)
+                .any(|line| significant(line) && !is_yaml_document_marker(line, "---"))
+        })
+    {
+        return Err(manual(
+            "it contains multiple YAML documents; axl will not edit it",
+        ));
+    }
+    let root = lines
+        .iter()
+        .enumerate()
+        .find(|(index, line)| significant(line) && !document_starts.contains(index));
+    if root.is_some_and(|(_, line)| line.starts_with([' ', '\t'])) {
+        return Err(manual("its root mapping is indented; axl will not edit it"));
+    }
+    let trailing_end = document_ends.first().copied();
     if let Some((start, end)) = range(&lines).map_err(|l| orphan(file, l, snippet))? {
         // Keep the indent the block already has, so it stays level with its siblings.
         // Only a block at column 0 (never written by axl) falls back to the default.
@@ -240,11 +302,13 @@ pub fn upsert_extension(
             "it indents with a tab, which YAML does not allow; axl will not edit it",
         ));
     }
-    if let Some(first) = lines.iter().find(|l| significant(l))
-        && (first.starts_with('{') || first.starts_with('[') || first.starts_with("---"))
+    if let Some(first) = lines
+        .iter()
+        .find(|line| significant(line) && !is_yaml_document_marker(line, "---"))
+        && first.starts_with(['{', '[', '!', '&'])
     {
         return Err(manual(
-            "its top level is not a plain block mapping (flow style or a document marker); axl will not edit it",
+            "its top-level root uses flow style or node properties; axl will not edit it",
         ));
     }
     let mut headers = lines
@@ -269,12 +333,21 @@ pub fn upsert_extension(
     }
     match header {
         None => {
-            let mut out = with_newline(text.to_string());
+            let mut out = String::new();
+            if let Some(end) = trailing_end {
+                out.push_str(&lines[..end].concat());
+            } else {
+                out.push_str(text);
+            }
+            out = with_newline(out);
             if !out.is_empty() {
                 out.push('\n');
             }
             out.push_str("extensions:\n");
             out.push_str(&marked(body, 2));
+            if let Some(end) = trailing_end {
+                out.push_str(&lines[end..].concat());
+            }
             Ok((out, true))
         }
         Some(h) => {
