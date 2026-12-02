@@ -57,6 +57,17 @@ impl fmt::Display for DelegationStatus {
     }
 }
 
+/// The tool a Claude Code subagent ends its run with, handing its report back. Recording
+/// it (any report, even a PreToolUse with no stop after it) stores the delegation `done`,
+/// finished then; the stored status stays the only truth, so a reopened delegation is open
+/// whatever its last tool was.
+pub const HANDBACK_TOOL: &str = "SubagentHandback";
+
+/// Whether `tool` is the subagent's handback.
+pub fn handed_back(tool: Option<&str>) -> bool {
+    tool == Some(HANDBACK_TOOL)
+}
+
 /// The status a delegation reads as at `now`: a stored `active` one is `quiet` once its
 /// last activity is `QUIET_AFTER` or more ago.
 pub fn delegation_status(
@@ -142,7 +153,8 @@ pub struct DelegationDispatch<'a> {
 }
 
 /// A subagent's own hook event (`agent_id` set): bumps its delegation's activity and last
-/// tool, revives a `lost` one, and with `finish` (SubagentStop, or the PostToolUse of its
+/// tool (`start` clears a handback's: the resumed run has not handed back yet), revives a
+/// `lost` one, and with `finish` (SubagentStop, or the PostToolUse of its
 /// `SubagentHandback`) marks it `done`. A `done` delegation stays done under later activity
 /// (a tool report that lands after the stop); only `start` (SubagentStart: the agent was
 /// resumed with new work) opens it again. A subagent id no delegation of the session has yet

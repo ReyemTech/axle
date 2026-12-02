@@ -9,7 +9,7 @@ use crate::domain::{DelegationId, SessionId, TaskId};
 use crate::store::{
     DEFAULT_SUBAGENT_TYPE, Delegation, DelegationActivity, DelegationDispatch, DelegationLaunch,
     DelegationQuery, SessionTool, StallDismissal, StallKind, StoreError, StoreResult, TaskHint,
-    delegation_status,
+    delegation_status, handed_back,
 };
 
 use super::PostgresStore;
@@ -169,7 +169,8 @@ async fn apply_launch(
                     SET harness_agent_id = NULL,
                         finished_at = CASE WHEN $1 THEN NULL ELSE finished_at END,
                         finished_by = CASE WHEN $1 THEN NULL ELSE finished_by END,
-                        status = CASE WHEN $1 THEN 'active' ELSE status END
+                        status = CASE WHEN $1 THEN 'active' ELSE status END,
+                        last_tool = CASE WHEN $1 THEN NULL ELSE last_tool END
                   WHERE id = $2",
             )
             .bind(moves)
@@ -215,7 +216,7 @@ macro_rules! bump {
         concat!(
             "UPDATE delegations
                 SET last_activity_at = GREATEST(last_activity_at, $1),
-                    last_tool = COALESCE($2, last_tool),
+                    last_tool = CASE WHEN $6 THEN $2 ELSE COALESCE($2, last_tool) END,
                     status = CASE WHEN $3 THEN 'done' WHEN $6 THEN 'active'
                                   WHEN status = 'done' THEN 'done' ELSE 'active' END,
                     finished_at = CASE WHEN $3 AND (finished_at IS NULL OR finished_by = 'task')
@@ -356,6 +357,9 @@ impl PostgresStore {
         &self,
         a: &DelegationActivity<'_>,
     ) -> StoreResult<Option<Delegation>> {
+        // The handback is the subagent's last call: recording it finishes the delegation,
+        // whether or not its stop arrives.
+        let finish = a.finish || handed_back(a.tool);
         // The common case, one statement: the subagent's delegation is already known (a done
         // one only records the activity, unless this is a SubagentStart: a resume). No
         // project, agent or task id is stored, so neither MERGE_LOCK nor TASK_LOCK.
@@ -364,7 +368,7 @@ impl PostgresStore {
         let row = sqlx::query(known)
             .bind(a.now)
             .bind(a.tool)
-            .bind(a.finish)
+            .bind(finish)
             .bind(a.harness_agent_id)
             .bind(a.session.as_uuid())
             .bind(a.start)
@@ -382,7 +386,7 @@ impl PostgresStore {
         let row = sqlx::query(known)
             .bind(a.now)
             .bind(a.tool)
-            .bind(a.finish)
+            .bind(finish)
             .bind(a.harness_agent_id)
             .bind(a.session.as_uuid())
             .bind(a.start)
@@ -403,7 +407,7 @@ impl PostgresStore {
         let attached = sqlx::query(attach)
             .bind(a.now)
             .bind(a.tool)
-            .bind(a.finish)
+            .bind(finish)
             .bind(a.harness_agent_id)
             .bind(a.session.as_uuid())
             .bind(a.start)
@@ -419,7 +423,7 @@ impl PostgresStore {
                 let row = sqlx::query(known)
                     .bind(a.now)
                     .bind(a.tool)
-                    .bind(a.finish)
+                    .bind(finish)
                     .bind(a.harness_agent_id)
                     .bind(a.session.as_uuid())
                     .bind(a.start)

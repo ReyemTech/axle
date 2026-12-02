@@ -31,7 +31,7 @@ pub const AGENT_TOOLS: [&str; 2] = ["Agent", "Task"];
 /// PostToolUse (fired inside the subagent) finishes the delegation like SubagentStop: the
 /// harness may send no SubagentStop after it, and a stop that came earlier (the agent waited
 /// on background work, then resumed) must not leave the delegation open.
-pub const HANDBACK_TOOL: &str = "SubagentHandback";
+pub const HANDBACK_TOOL: &str = crate::store::HANDBACK_TOOL;
 
 /// Which hook event a report is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
