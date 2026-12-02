@@ -176,7 +176,9 @@ fn cache_merge_queue_state(
     state: Option<String>,
     max_entries: usize,
 ) {
-    cache.retain(|_, (cached_at, _)| checked_at - *cached_at < MERGE_QUEUE_CACHE_TTL);
+    cache.retain(|_, (cached_at, _)| {
+        *cached_at <= checked_at && checked_at - *cached_at < MERGE_QUEUE_CACHE_TTL
+    });
     if !cache.contains_key(&key) && cache.len() >= max_entries {
         if let Some(oldest_key) = cache
             .iter()
@@ -187,6 +189,15 @@ fn cache_merge_queue_state(
         }
     }
     cache.insert(key, (checked_at, state));
+}
+
+fn cached_merge_queue_state(
+    cache: &HashMap<(String, i64), (OffsetDateTime, Option<String>)>,
+    key: &(String, i64),
+    now: OffsetDateTime,
+) -> Option<Option<String>> {
+    let (checked_at, state) = cache.get(key)?;
+    (*checked_at <= now && now - *checked_at < MERGE_QUEUE_CACHE_TTL).then(|| state.clone())
 }
 
 /// Whether `s` is a plain repo path segment (GitHub owners and names use only these).
@@ -398,13 +409,12 @@ impl GithubClient {
     ) -> Result<Option<String>, GhError> {
         let key = (format!("{}/{}", repo.owner, repo.name), number);
         let now = self.clock.now();
-        if let Some((checked_at, state)) = self
+        let cached = self
             .merge_queue_cache
             .lock()
             .ok()
-            .and_then(|cache| cache.get(&key).cloned())
-            && now - checked_at < MERGE_QUEUE_CACHE_TTL
-        {
+            .and_then(|cache| cached_merge_queue_state(&cache, &key, now));
+        if let Some(state) = cached {
             return Ok(state);
         }
         let body: GqlMergeQueueEntryResponse = self
@@ -418,9 +428,11 @@ impl GithubClient {
         if !body.errors.is_empty() {
             return Err(GhError::Graphql);
         }
-        let state = body
-            .data
-            .and_then(|d| d.repository)
+        let Some(data) = body.data else {
+            return Err(GhError::Graphql);
+        };
+        let state = data
+            .repository
             .and_then(|r| r.pull_request)
             .and_then(|p| p.merge_queue_entry)
             .map(|e| e.state);
@@ -920,5 +932,25 @@ mod tests {
         assert!(!cache.contains_key(&("acme/web".into(), 2)));
         assert!(cache.contains_key(&("acme/web".into(), 3)));
         assert!(cache.contains_key(&("acme/web".into(), 4)));
+    }
+
+    #[test]
+    fn merge_queue_cache_rejects_future_dated_entries() {
+        let now = datetime!(2026-11-28 10:40 UTC);
+        let key = ("acme/web".into(), 1);
+        let mut cache = HashMap::from([(
+            key.clone(),
+            (now + time::Duration::seconds(1), Some("QUEUED".into())),
+        )]);
+
+        assert_eq!(cached_merge_queue_state(&cache, &key, now), None);
+        cache_merge_queue_state(
+            &mut cache,
+            ("acme/web".into(), 2),
+            now,
+            None,
+            2,
+        );
+        assert!(!cache.contains_key(&key));
     }
 }

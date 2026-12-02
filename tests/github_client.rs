@@ -355,7 +355,7 @@ async fn merge_queue_state_cache_does_not_cache_errors() {
 }
 
 #[tokio::test]
-async fn merge_queue_state_graphql_errors_are_retried() {
+async fn merge_queue_state_graphql_failures_are_retried() {
     let (store, _db) = common::sqlite_store().await;
     let stub = GithubStub::start().await;
     let c = client(&stub.url, store, Some("t0k"));
@@ -367,6 +367,7 @@ async fn merge_queue_state_graphql_errors_are_retried() {
                 "data": null,
                 "errors": [{"message": "temporary GraphQL execution error"}]
             })),
+            StubResponse::ok(serde_json::json!({"data": null})),
             StubResponse::ok(serde_json::json!({
                 "data": {"repository": {"pullRequest": {
                     "mergeQueueEntry": {"state": "QUEUED"}
@@ -375,11 +376,16 @@ async fn merge_queue_state_graphql_errors_are_retried() {
         ],
     );
     assert!(c.pr_merge_queue_state(&repo(), 12).await.is_err());
+    assert!(c.pr_merge_queue_state(&repo(), 12).await.is_err());
     assert_eq!(
         c.pr_merge_queue_state(&repo(), 12).await.unwrap().as_deref(),
         Some("QUEUED")
     );
-    assert_eq!(stub.requests().len(), 2, "GraphQL errors are not cached as absence");
+    assert_eq!(
+        stub.requests().len(),
+        3,
+        "GraphQL failures are not cached as absence"
+    );
 }
 
 #[tokio::test]
