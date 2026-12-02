@@ -189,7 +189,9 @@ struct PollState {
     /// and review cursors (`verdict_key`) it was read at. A stack with more open PRs than one
     /// cycle's cap reads only some of them each cycle; the others count with their earlier
     /// read while nothing moved since, so the stack can be found clean over several cycles.
-    verdict_reads: HashMap<PrId, (String, Verdict)>,
+    /// Draft and thread resolution are seen only by a new read, so a read counts for at most
+    /// `VERDICT_READ_TTL`.
+    verdict_reads: HashMap<PrId, (String, Verdict, OffsetDateTime)>,
     /// Per PR (`pr_key`): the login that opened it, from the last fresh PR read. Review
     /// replies by it in existing threads do not wake the owner (the agent's own `gh` replies
     /// post as that account). Unknown after a restart until the PR is read again: until
@@ -1054,25 +1056,25 @@ impl Poller {
             if let Some((v, complete)) = self.read_verdict(st, run, repos, &repo, n).await {
                 if complete {
                     complete_reads.push((n, verdict_key(pr)));
-                    st.verdict_reads
-                        .insert((task, n), (verdict_key(pr), v.clone()));
+                    st.verdict_reads.insert(
+                        (task, n),
+                        (verdict_read_key(pr), v.clone(), self.clock.now()),
+                    );
                 }
                 *read = Some(v);
             }
         }
         // A claimed task's PRs not read this cycle (the cap) count with their last complete
-        // read, while their head and review cursors have not moved since.
+        // read, while their head, review cursors and mergeable state have not moved since and
+        // the read is recent (draft and thread state change without moving any of them).
         if t.status == TaskStatus::Claimed {
+            let now = self.clock.now();
             for (pr, read) in &mut reads {
                 let Some(n) = pr.number else {
                     continue;
                 };
-                if read.is_none()
-                    && verdict_wanted(&t, pr)
-                    && let Some((key, v)) = st.verdict_reads.get(&(task, n))
-                    && *key == verdict_key(pr)
-                {
-                    *read = Some(v.clone());
+                if read.is_none() && verdict_wanted(&t, pr) {
+                    *read = carried_verdict(st.verdict_reads.get(&(task, n)), pr, now);
                 }
             }
         }
@@ -1874,6 +1876,31 @@ fn verdict_key(pr: &crate::domain::TaskPr) -> String {
     )
 }
 
+/// How long a PR's review-state read counts for its stack's verdict without being read
+/// again (see `PollState::verdict_reads`).
+const VERDICT_READ_TTL: time::Duration = time::Duration::minutes(10);
+
+/// A PR as `PollState::verdict_reads` remembers it: `verdict_key` and its mergeable state
+/// (GitHub's `draft` among them, on a single PR read).
+fn verdict_read_key(pr: &crate::domain::TaskPr) -> String {
+    format!(
+        "{} {}",
+        verdict_key(pr),
+        pr.mergeable.as_deref().unwrap_or_default()
+    )
+}
+
+/// The earlier read `entry` of `pr` (key, verdict, when), if it still counts at `now`: read
+/// at `pr`'s current head, review cursors and mergeable state, within `VERDICT_READ_TTL`.
+fn carried_verdict(
+    entry: Option<&(String, Verdict, OffsetDateTime)>,
+    pr: &crate::domain::TaskPr,
+    now: OffsetDateTime,
+) -> Option<Verdict> {
+    let (key, v, at) = entry?;
+    (*key == verdict_read_key(pr) && now - *at <= VERDICT_READ_TTL).then(|| v.clone())
+}
+
 /// A linked PR's identity in `in_flight` (`None` for a PR Axle cannot read).
 fn pr_id(f: &InFlight) -> Option<PrId> {
     f.pr.number.map(|n| (f.task.id, n))
@@ -2005,6 +2032,64 @@ fn finding_turn(ids: &[i64], cursor: Option<i64>) -> Vec<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_carried_verdict_counts_only_while_unchanged_and_recent() {
+        use crate::domain::{PrLinkedBy, ProjectId, ReviewState};
+        use time::macros::datetime;
+        let t0 = datetime!(2026-11-28 10:00 UTC);
+        let mut pr = crate::domain::TaskPr {
+            task_id: TaskId::new(),
+            project_id: ProjectId::new(),
+            repo: "acme/web".into(),
+            number: Some(12),
+            url: "https://github.com/acme/web/pull/12".into(),
+            linked_by: PrLinkedBy::Agent,
+            head_ref: Some("feat/x".into()),
+            base_ref: Some("main".into()),
+            head_sha: Some("aa1".into()),
+            title: None,
+            state: PrState::Open,
+            merged_at: None,
+            merge_commit_sha: None,
+            ci_state: CiState::Passing,
+            ci_failing: Vec::new(),
+            checked_at: Some(t0),
+            mergeable: Some("clean".into()),
+            review_state: ReviewState::None,
+            review_comment_cursor: 3,
+            review_cursor: 2,
+            review_rounds: 1,
+            linked_at: t0,
+            position: 1,
+            of: 2,
+            stacked_on: None,
+            restack_sha: None,
+        };
+        let v = Verdict {
+            head_sha: "aa1".into(),
+            open: true,
+            draft: false,
+            conflicting: false,
+            reviewed_on_head: true,
+            changes_requested: false,
+            threads_complete: true,
+            threads: Vec::new(),
+        };
+        let entry = (verdict_read_key(&pr), v.clone(), t0);
+        let minutes = |m: i64| t0 + time::Duration::minutes(m);
+        assert_eq!(carried_verdict(Some(&entry), &pr, minutes(9)), Some(v));
+        // Too old: a thread may have been reopened, or the PR turned draft, since.
+        assert_eq!(carried_verdict(Some(&entry), &pr, minutes(11)), None);
+        // GitHub's mergeable state moved (`draft` on a single PR read).
+        pr.mergeable = Some("draft".into());
+        assert_eq!(carried_verdict(Some(&entry), &pr, minutes(1)), None);
+        pr.mergeable = Some("clean".into());
+        // New review activity.
+        pr.review_comment_cursor = 4;
+        assert_eq!(carried_verdict(Some(&entry), &pr, minutes(1)), None);
+        assert_eq!(carried_verdict(None, &pr, minutes(1)), None);
+    }
 
     #[test]
     fn finding_turns_go_round_every_open_finding() {
