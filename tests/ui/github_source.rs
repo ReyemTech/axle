@@ -509,6 +509,47 @@ async fn merge_button_shows_only_with_the_setting_and_a_merge_token() {
 }
 
 #[tokio::test]
+async fn blocked_passing_pr_keeps_merge_action_and_explains_branch_rules() {
+    let app = with_merge_token().await;
+    let cookie = app.login().await;
+    let (agent, task) = linked(&app).await;
+    set_setting(
+        &app,
+        &agent,
+        "delivery.allow_ui_merge",
+        serde_json::json!(true),
+    )
+    .await;
+    read_by_github(&app, &task, "change", CiState::Passing).await;
+    app.state
+        .store
+        .update_pr_snapshot(
+            &PrSnapshot {
+                repo: "acme/web".into(),
+                number: 12,
+                state: PrState::Open,
+                title: "change".into(),
+                head_ref: "feat/x".into(),
+                head_sha: "aa1".into(),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: None,
+                merge_commit_sha: None,
+                mergeable: Some("blocked".into()),
+            },
+            app.clock.now(),
+        )
+        .await
+        .unwrap();
+
+    let page = app.get(&format!("/ui/tasks/{}", task.id), Some(&cookie)).await;
+    assert_eq!(merge_button(&page), Some((false, vec![])), "{}", page.body);
+    let text = flat(&page);
+    assert!(text.contains("GitHub may queue or reject this request under branch rules."), "{text}");
+    assert!(!text.contains("Ready:"), "{text}");
+}
+
+#[tokio::test]
 async fn merge_button_is_disabled_with_the_reasons_in_words() {
     use axle::domain::Severity;
     let app = with_merge_token().await;

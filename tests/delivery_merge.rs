@@ -526,6 +526,47 @@ async fn unknown_merge_settings_use_the_default_method_once() {
 }
 
 #[tokio::test]
+async fn unknown_merge_settings_retry_only_a_structured_method_rejection() {
+    let f = fx().await;
+    let t = f.linked("clean", CiState::Passing).await;
+    f.allow(true).await;
+    f.github("aa1", "clean", merged());
+    f.stub.get(REPO, vec![StubResponse::ok(json!({"name": "web"}))]);
+    f.stub.on(
+        "PUT",
+        MERGE,
+        vec![
+            StubResponse::json(422, json!({
+                "message": "Validation Failed",
+                "errors": [{"resource": "PullRequest", "field": "merge_method", "code": "invalid"}]
+            })),
+            merged(),
+        ],
+    );
+    let m = f.merge(&t).await.unwrap();
+    assert_eq!(m.method, MergeMethod::Squash);
+    assert_eq!(methods_sent(&f), ["merge", "squash"]);
+
+    // Once GitHub accepts the request, even a pending result is terminal for this call.
+    let f = fx().await;
+    let t = f.linked("clean", CiState::Passing).await;
+    f.allow(true).await;
+    f.github("aa1", "clean", merged());
+    f.stub.get(REPO, vec![StubResponse::ok(json!({"name": "web"}))]);
+    let uuid = "00000000-0000-4000-8000-000000000987";
+    f.stub.on("PUT", MERGE, vec![StubResponse::json(202, json!({"uuid": uuid}))]);
+    f.stub.get(
+        &format!("{MERGE}/{uuid}"),
+        vec![StubResponse::ok(json!({"status": "pending", "details": {}}))],
+    );
+    assert!(matches!(
+        f.submit(&t).await.unwrap(),
+        MergeOutcome::Pending { number: 12, .. }
+    ));
+    assert_eq!(methods_sent(&f), ["merge"]);
+}
+
+#[tokio::test]
 async fn failed_async_merge_is_not_recorded_as_merged() {
     let f = fx().await;
     let t = f.linked("clean", CiState::Passing).await;

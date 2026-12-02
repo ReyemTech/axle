@@ -93,6 +93,9 @@ pub fn not_ready(
 pub struct MergeOffer {
     /// Why it cannot be pressed now (empty: it can).
     pub not_ready: Vec<String>,
+    /// The PR may still be blocked by approvals or other branch rules; GitHub decides
+    /// whether the async request can merge or enter the queue.
+    pub branch_rules_may_block: bool,
 }
 
 /// Why a merge from the UI did not happen.
@@ -133,6 +136,9 @@ fn refusal_hint(r: &MergeRefused) -> &'static str {
         MergeRefused::HeadMoved => "wait for the poller to read the new head, then try again.",
         MergeRefused::NotMergeable | MergeRefused::Invalid => {
             "open the PR on GitHub to see what it needs."
+        }
+        MergeRefused::MethodNotAllowed => {
+            "check the repository's enabled merge methods on GitHub."
         }
         MergeRefused::Forbidden => {
             "give AXL_GITHUB_MERGE_TOKEN the Contents repository permission set to write here."
@@ -222,6 +228,8 @@ impl DeliveryService {
         let findings = self.store.review_findings(task.id).await?;
         Ok(Some(MergeOffer {
             not_ready: not_ready(&pr, &findings, effective.blocking_severity()),
+            branch_rules_may_block: pr.mergeable.as_deref() == Some("blocked")
+                && pr.ci_state == CiState::Passing,
         }))
     }
 
@@ -303,12 +311,20 @@ impl DeliveryService {
         if candidates.is_empty() {
             return Err(MergeError::NoMethod);
         }
-        let method = candidates[0];
-        match merger
-            .merge_async(&repo, number, &head, method)
-            .await
-            .map_err(MergeError::Refused)?
-        {
+        let mut method = candidates[0];
+        let mut result = None;
+        for (index, candidate) in candidates.iter().copied().enumerate() {
+            match merger.merge_async(&repo, number, &head, candidate).await {
+                Ok(accepted) => {
+                    method = candidate;
+                    result = Some(accepted);
+                    break;
+                }
+                Err(MergeRefused::MethodNotAllowed) if index + 1 < candidates.len() => continue,
+                Err(error) => return Err(MergeError::Refused(error)),
+            }
+        }
+        match result.expect("at least one merge method candidate was attempted") {
             AsyncMergeResult::Merged { sha } => {
                 let merged = Merged {
                     number,

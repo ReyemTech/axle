@@ -3,6 +3,7 @@
 //! repo path Axle built from a project key; redirects are not followed, so it never goes
 //! anywhere else. No error carries reqwest's error (which can hold a URL) or the token.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,6 +26,9 @@ use crate::store::Store;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// A rate limit without a usable reset time pauses this long.
 const DEFAULT_PAUSE: time::Duration = time::Duration::minutes(1);
+/// Task pages refresh more often than this; cache successful queue-state reads briefly so
+/// rendering and htmx refreshes do not spend one GraphQL request each.
+const MERGE_QUEUE_CACHE_TTL: time::Duration = time::Duration::seconds(30);
 
 /// What a conditional GET found.
 #[derive(Debug)]
@@ -132,6 +136,9 @@ pub enum MergeRefused {
     HeadMoved,
     #[error("GitHub refused the merge (422): it did not accept the request")]
     Invalid,
+    /// GitHub's structured validation response explicitly rejected `merge_method`.
+    #[error("GitHub refused the selected merge method")]
+    MethodNotAllowed,
     #[error("GitHub refused the merge (403): the merge token may not merge in this repository")]
     Forbidden,
     #[error("GitHub: no access to the repository or pull request")]
@@ -153,6 +160,7 @@ pub struct GithubClient {
     store: Arc<dyn Store>,
     clock: Arc<dyn Clock>,
     rate: Mutex<RateInfo>,
+    merge_queue_cache: Mutex<HashMap<(String, i64), (OffsetDateTime, Option<String>)>>,
     /// Counts requests and keeps the rate reading (`axl_github_*`), when set.
     metrics: Option<Arc<crate::metrics::Metrics>>,
 }
@@ -185,6 +193,7 @@ impl GithubClient {
             store,
             clock,
             rate: Mutex::new(RateInfo::default()),
+            merge_queue_cache: Mutex::new(HashMap::new()),
             metrics: None,
         }
     }
@@ -363,6 +372,17 @@ impl GithubClient {
         repo: &RepoRef,
         number: i64,
     ) -> Result<Option<String>, GhError> {
+        let key = (format!("{}/{}", repo.owner, repo.name), number);
+        let now = self.clock.now();
+        if let Some((checked_at, state)) = self
+            .merge_queue_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&key).cloned())
+            && now - checked_at < MERGE_QUEUE_CACHE_TTL
+        {
+            return Ok(state);
+        }
         let body: GqlMergeQueueEntryResponse = self
             .graphql(
                 repo,
@@ -371,12 +391,16 @@ impl GithubClient {
                 serde_json::json!({ "owner": repo.owner, "name": repo.name, "number": number }),
             )
             .await?;
-        Ok(body
+        let state = body
             .data
             .and_then(|d| d.repository)
             .and_then(|r| r.pull_request)
             .and_then(|p| p.merge_queue_entry)
-            .map(|e| e.state))
+            .map(|e| e.state);
+        if let Ok(mut cache) = self.merge_queue_cache.lock() {
+            cache.insert(key, (now, state.clone()));
+        }
+        Ok(state)
     }
 
     /// `PUT /repos/{o}/{r}/pulls/{number}/merge-async`. On GHES, whose REST API is served
@@ -435,7 +459,26 @@ impl GithubClient {
             }
             return self.async_merge_result(repo, number, &uuid).await;
         }
-        Err(match status.as_u16() {
+        let code = status.as_u16();
+        let body = if matches!(code, 400 | 405 | 422) {
+            resp.bytes().await.ok()
+        } else {
+            None
+        };
+        let method_rejected = body
+            .as_deref()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+            .and_then(|value| value.get("errors").and_then(serde_json::Value::as_array).cloned())
+            .is_some_and(|errors| {
+                errors.iter().any(|error| {
+                    error.get("field").and_then(serde_json::Value::as_str)
+                        == Some("merge_method")
+                })
+            });
+        if method_rejected {
+            return Err(MergeRefused::MethodNotAllowed);
+        }
+        Err(match code {
             400 => MergeRefused::NotMergeable,
             405 => MergeRefused::NotMergeable,
             403 if !headers.get("x-ratelimit-remaining").is_some_and(|v| v.as_bytes() == b"0") => MergeRefused::Forbidden,

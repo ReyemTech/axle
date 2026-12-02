@@ -252,6 +252,109 @@ async fn async_merge_sends_guarded_default_request_and_decodes_200() {
 }
 
 #[tokio::test]
+async fn async_merge_retries_only_a_structured_merge_method_rejection() {
+    let (store, _db) = common::sqlite_store().await;
+    let stub = GithubStub::start().await;
+    let start = "/repos/acme/web/pulls/12/merge-async";
+    stub.on(
+        "PUT",
+        start,
+        vec![
+            StubResponse::json(422, serde_json::json!({
+                "message": "Validation Failed",
+                "errors": [{"resource": "PullRequest", "field": "merge_method", "code": "invalid"}]
+            })),
+            StubResponse::json(422, serde_json::json!({
+                "message": "Validation Failed",
+                "errors": [{"resource": "PullRequest", "field": "base", "code": "invalid"}]
+            })),
+            StubResponse::json(405, serde_json::json!({
+                "message": "The pull request is not mergeable"
+            })),
+        ],
+    );
+    let c = client(&stub.url, store, Some("write-token"));
+    assert!(matches!(
+        c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge).await,
+        Err(axle::delivery::github::client::MergeRefused::MethodNotAllowed)
+    ));
+    assert!(matches!(
+        c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge).await,
+        Err(axle::delivery::github::client::MergeRefused::Invalid)
+    ));
+    assert!(matches!(
+        c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge).await,
+        Err(axle::delivery::github::client::MergeRefused::NotMergeable)
+    ));
+}
+
+#[tokio::test]
+async fn merge_queue_state_cache_expires_and_caches_successful_absence() {
+    let (store, _db) = common::sqlite_store().await;
+    let stub = GithubStub::start().await;
+    let clock = Arc::new(TestClock::new(T0));
+    let c = GithubClient::new(
+        stub.url.clone(),
+        Arc::new(StaticToken(Some(SecretToken::new("t0k".into())))),
+        store,
+        clock.clone(),
+    );
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![
+            StubResponse::ok(serde_json::json!({
+                "data": {"repository": {"pullRequest": {"mergeQueueEntry": null}}}
+            })),
+            StubResponse::ok(serde_json::json!({
+                "data": {"repository": {"pullRequest": {
+                    "mergeQueueEntry": {"state": "QUEUED"}
+                }}}
+            })),
+        ],
+    );
+    assert_eq!(c.pr_merge_queue_state(&repo(), 12).await.unwrap(), None);
+    assert_eq!(c.pr_merge_queue_state(&repo(), 12).await.unwrap(), None);
+    assert_eq!(stub.requests().len(), 1, "successful null is cached");
+    clock.advance(time::Duration::seconds(31));
+    assert_eq!(
+        c.pr_merge_queue_state(&repo(), 12).await.unwrap().as_deref(),
+        Some("QUEUED")
+    );
+    assert_eq!(stub.requests().len(), 2, "expired value is fetched again");
+    assert_eq!(
+        c.pr_merge_queue_state(&repo(), 12).await.unwrap().as_deref(),
+        Some("QUEUED")
+    );
+    assert_eq!(stub.requests().len(), 2, "fresh value is cached");
+}
+
+#[tokio::test]
+async fn merge_queue_state_cache_does_not_cache_errors() {
+    let (store, _db) = common::sqlite_store().await;
+    let stub = GithubStub::start().await;
+    let c = client(&stub.url, store, Some("t0k"));
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![
+            StubResponse::json(500, serde_json::json!({"message": "temporary failure"})),
+            StubResponse::ok(serde_json::json!({
+                "data": {"repository": {"pullRequest": {
+                    "mergeQueueEntry": {"state": "QUEUED"}
+                }}}
+            })),
+        ],
+    );
+    assert!(c.pr_merge_queue_state(&repo(), 12).await.is_err());
+    assert_eq!(
+        c.pr_merge_queue_state(&repo(), 12).await.unwrap().as_deref(),
+        Some("QUEUED")
+    );
+    assert_eq!(stub.requests().len(), 2, "an error is fetched again");
+}
+
+#[tokio::test]
 async fn async_merge_polls_accepted_and_existing_requests() {
     let (store, _db) = common::sqlite_store().await;
     let stub = GithubStub::start().await;

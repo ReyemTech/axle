@@ -520,14 +520,17 @@ The button can be pressed only when the PR is ready, from what the poller last r
 not behind), and no open [finding](#review-rounds-and-findings) on that PR at or above
 `review.blocking_severity`. A PR whose base branch has a
 [merge queue](#base-branches-with-a-merge-queue) may read `blocked` instead of `clean`; that
-counts as ready when CI passes and no review asks for changes. Otherwise it is disabled and the reasons are listed under it
+keeps the button enabled when CI passes and no review asks for changes, with a notice that
+GitHub may still queue or reject the request under branch rules. Otherwise it is disabled and the reasons are listed under it
 ("CI is still running.", "1 open review finding at P2 or above.").
 
 Pressing it checks everything again on the server: the setting, the token, the stored
 readiness, then GitHub's own view of the PR (still open, not a draft, `clean` or `blocked`,
 and its head still the commit whose CI Axle read). It reads the repository's merge settings
 with the merge token and selects the first allowed method (merge commit, then squash, then
-rebase; if GitHub omits the settings it uses merge commit). It sends `sha` with the head and
+rebase; if GitHub omits the settings it uses merge commit). If GitHub returns a structured
+validation error naming `merge_method`, Axle tries the next allowed method; other refusals are
+terminal. It sends `sha` with the head and
 `merge_action: default` to `PUT /pulls/{number}/merge-async`. GitHub decides whether to merge
 directly or enqueue according to branch rules. A 202 response, or a 409 naming an existing
 async request, is checked once through `GET /pulls/{number}/merge-async/{uuid}`; if it remains
@@ -551,7 +554,8 @@ GitHub's own error text is not shown.
 
 The task page reads the linked PR's current `mergeQueueEntry.state` from GitHub and displays
 known states such as **Queued**, **Awaiting checks**, **Ready to merge**, **Locked**, or
-**Cannot merge**. The async merge result's **enqueued** state is reported separately from
+**Cannot merge**. Successful reads, including no queue entry, are cached for 30 seconds per
+repository and PR; failed reads are retried on the next page refresh. The async merge result's **enqueued** state is reported separately from
 **merged**. GitHub's PR page remains the source for details when an entry leaves the queue or
 its checks fail. On GitHub Enterprise Server, whose REST API base is `/api/v3`, Axle uses the
 synchronous merge endpoint because the async endpoint is not available in the documented
