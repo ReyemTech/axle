@@ -944,3 +944,157 @@ async fn auto_parent_page_shows_the_subtask_outcomes() {
         TaskStatus::Done
     );
 }
+
+mod priority {
+    use super::*;
+    use axle::domain::Priority;
+
+    async fn task_priority(app: &App, id: TaskId) -> Priority {
+        app.state
+            .store
+            .get_task(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .priority
+    }
+
+    #[tokio::test]
+    async fn task_page_shows_priority() {
+        let app = app().await;
+        let cookie = app.login().await;
+        let infra = app.agent(INFRA, "mac", "claude-code").await;
+        let task = app.task(&infra, "plain", None).await;
+        let path = format!("/ui/tasks/{}", task.id);
+        let page = app.get(&path, Some(&cookie)).await;
+        assert_eq!(
+            select_texts(&page, ".task-meta .priority"),
+            ["priority: normal"]
+        );
+        app.state
+            .tasks
+            .set_priority(Caller::Human, task.id, Priority::High)
+            .await
+            .unwrap();
+        let page = app.get(&path, Some(&cookie)).await;
+        assert_eq!(
+            select_texts(&page, ".task-meta .priority[data-priority=high]"),
+            ["priority: high"]
+        );
+        // The form offers the four values with the current one selected.
+        let action = format!("form[action='/ui/tasks/{}/priority']", task.id);
+        assert_eq!(
+            select_texts(&page, &format!("{action} select[name=priority] option")),
+            ["urgent", "high", "normal", "low"]
+        );
+        assert_eq!(
+            select_texts(
+                &page,
+                &format!("{action} select[name=priority] option[selected]")
+            ),
+            ["high"]
+        );
+        assert_eq!(
+            select_texts(&page, &format!("{action} button")),
+            ["Set priority"]
+        );
+    }
+
+    #[tokio::test]
+    async fn human_sets_priority() {
+        let app = app().await;
+        let cookie = app.login().await;
+        let infra = app.agent(INFRA, "mac", "claude-code").await;
+        let task = app.task(&infra, "raise me", None).await;
+        let csrf = csrf_for(&app, &cookie).await;
+        let page = app
+            .post_form(
+                &format!("/ui/tasks/{}/priority", task.id),
+                Some(&cookie),
+                &form(&csrf, &[("priority", "urgent")]),
+            )
+            .await;
+        assert_eq!(page.status, StatusCode::SEE_OTHER, "{}", page.body);
+        let path = format!("/ui/tasks/{}", task.id);
+        assert_eq!(page.location.as_deref(), Some(path.as_str()));
+        assert_eq!(task_priority(&app, task.id).await, Priority::Urgent);
+        let page = app.get(&path, Some(&cookie)).await;
+        assert!(
+            select_texts(&page, ".events .event-note")
+                .iter()
+                .any(|n| n == "priority changed from normal to urgent"),
+            "{:?}",
+            select_texts(&page, ".events .event")
+        );
+    }
+
+    #[tokio::test]
+    async fn set_priority_needs_csrf() {
+        let app = app().await;
+        let cookie = app.login().await;
+        let infra = app.agent(INFRA, "mac", "claude-code").await;
+        let task = app.task(&infra, "t", None).await;
+        let page = app
+            .post_form(
+                &format!("/ui/tasks/{}/priority", task.id),
+                Some(&cookie),
+                "priority=urgent",
+            )
+            .await;
+        assert_eq!(page.status, StatusCode::FORBIDDEN);
+        assert_eq!(task_priority(&app, task.id).await, Priority::Normal);
+    }
+
+    #[tokio::test]
+    async fn closed_task_has_no_priority_form() {
+        let app = app().await;
+        let cookie = app.login().await;
+        let infra = app.agent(INFRA, "mac", "claude-code").await;
+        let task = app.task(&infra, "finished", None).await;
+        app.complete(&infra, task.id).await;
+        let path = format!("/ui/tasks/{}", task.id);
+        let page = app.get(&path, Some(&cookie)).await;
+        assert!(select_texts(&page, &format!("form[action='{path}/priority']")).is_empty());
+        assert_eq!(
+            select_texts(&page, ".task-meta .priority"),
+            ["priority: normal"]
+        );
+        let csrf = csrf_for(&app, &cookie).await;
+        let refused = app
+            .post_form(
+                &format!("{path}/priority"),
+                Some(&cookie),
+                &form(&csrf, &[("priority", "high")]),
+            )
+            .await;
+        assert_eq!(refused.status, StatusCode::CONFLICT);
+        assert!(
+            refused.text().contains("The task is done"),
+            "{}",
+            refused.body
+        );
+        assert_eq!(task_priority(&app, task.id).await, Priority::Normal);
+    }
+
+    #[tokio::test]
+    async fn bad_priority_value_refused() {
+        let app = app().await;
+        let cookie = app.login().await;
+        let infra = app.agent(INFRA, "mac", "claude-code").await;
+        let task = app.task(&infra, "t", None).await;
+        let csrf = csrf_for(&app, &cookie).await;
+        let page = app
+            .post_form(
+                &format!("/ui/tasks/{}/priority", task.id),
+                Some(&cookie),
+                &form(&csrf, &[("priority", "p0")]),
+            )
+            .await;
+        assert_eq!(page.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            page.text()
+                .contains("Priority is low, normal, high or urgent.")
+        );
+        assert_eq!(task_priority(&app, task.id).await, Priority::Normal);
+    }
+}

@@ -12,6 +12,7 @@
     <div class="task-meta">
       <span class="status" data-aspect="{{ task.aspect }}"><span class="aspect" data-aspect="{{ task.aspect }}" aria-hidden="true"></span>{{ task.label }}</span>
       <span class="project" data-line="{{ task.project.line }}" title="{{ task.project.key }}">{{ task.project.name }}</span>
+      <span class="priority" data-priority="{{ task.priority }}" title="Task priority: agents pick higher priority work first">priority: {{ task.priority }}</span>
       {% if !task.also.is_empty() %}<span class="also"><span class="muted">also</span> {% for p in task.also %}<span class="project" data-line="{{ p.line }}" title="{{ p.key }}">{{ p.name }}</span>{% endfor %}</span>{% endif %}
       {% if task.requires_plan %}<span class="plan-flag">plan first: {{ task.plan_words }}</span>{% endif %}
       {% if let Some(o) = task.owner %}<span class="owner">{{ o }}</span>{% endif %}
@@ -385,6 +386,20 @@
       <span class="hint" data-send-hint>Ctrl+Enter to send</span>
     </form>
   </section>
+  {% if task.can_set_priority %}
+  <section class="panel">
+    <h2 class="panel-title">Priority</h2>
+    <form class="inline-form" method="post" action="/ui/tasks/{{ task.id }}/priority">
+      <input type="hidden" name="csrf" value="{{ token }}">
+      <label for="task-priority" class="visually-hidden">Priority</label>
+      <select id="task-priority" name="priority">
+        {% for p in ["urgent", "high", "normal", "low"] %}<option value="{{ p }}"{% if *p == task.priority %} selected{% endif %}>{{ p }}</option>{% endfor %}
+      </select>
+      <button type="submit" class="secondary">Set priority</button>
+    </form>
+    <p class="hint">Agents and autonomy pick higher priority work first. Only you can set or clear urgent.</p>
+  </section>
+  {% endif %}
   {% if task.can_release || task.can_cancel %}
   <section class="panel">
     <h2 class="panel-title">Take over</h2>

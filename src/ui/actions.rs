@@ -14,7 +14,7 @@ use super::task_page::{TaskQuery, render_task_page};
 use super::views::{UiError, UiResult};
 use crate::domain::Adoption;
 use crate::domain::{
-    Actor, Address, DeliveryStage, Importance, LinkKind, Message, MessageId, MessageKind,
+    Actor, Address, DeliveryStage, Importance, LinkKind, Message, MessageId, MessageKind, Priority,
     ProjectId, Task, TaskId, TokenId, WakeTrigger, clean_display_name,
 };
 use crate::events::Event;
@@ -422,6 +422,41 @@ pub async fn reply_request(
         }
     }
     Ok(see_other(&back_to(&form.back, id)))
+}
+
+#[derive(Deserialize)]
+pub struct PriorityForm {
+    #[serde(default)]
+    priority: String,
+}
+
+/// `POST /ui/tasks/{id}/priority`: the human sets the task's priority (any value, urgent
+/// included) while it is not done or cancelled.
+pub async fn set_priority(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Form(form): Form<PriorityForm>,
+) -> UiResult<Response> {
+    let id = task_id(&id)?;
+    let priority = parse_priority(&form.priority)?
+        .ok_or_else(|| UiError::Invalid("Priority is low, normal, high or urgent.".into()))?;
+    state
+        .tasks
+        .set_priority(Caller::Human, id, priority)
+        .await
+        .map_err(task_error)?;
+    Ok(see_other(&format!("/ui/tasks/{id}")))
+}
+
+/// A form's priority field: blank is `None`; anything but the four words is refused.
+fn parse_priority(raw: &str) -> UiResult<Option<Priority>> {
+    match raw.trim() {
+        "" => Ok(None),
+        v => v
+            .parse()
+            .map(Some)
+            .map_err(|_| UiError::Invalid("Priority is low, normal, high or urgent.".into())),
+    }
 }
 
 #[derive(Deserialize)]

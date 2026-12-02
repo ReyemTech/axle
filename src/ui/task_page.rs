@@ -289,6 +289,10 @@ pub struct TaskView {
     pub usage: Option<UsageLine>,
     /// Where the task's work lives, when a session reported it or it was set.
     pub workspace: Option<WorkspaceView>,
+    /// The task's priority (`low`, `normal`, `high`, `urgent`).
+    pub priority: &'static str,
+    /// Not done or cancelled: the human can change the priority.
+    pub can_set_priority: bool,
 }
 
 /// The task page's Workspace line (display only). Path and branch are agent-reported text.
@@ -877,6 +881,8 @@ pub(super) async fn render_task_page(
                 | TaskStatus::Delivering
         ),
         can_cancel: !matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled),
+        priority: task.priority.as_str(),
+        can_set_priority: open,
         usage: usage_line(state, id, task.project_id).await?,
         workspace: store.task_workspace(id).await?.map(|w| WorkspaceView {
             host: w.host,
