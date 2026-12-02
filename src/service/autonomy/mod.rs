@@ -70,6 +70,8 @@ pub struct Nudging {
     pub nudge: u32,
     pub of: u32,
     pub next_at: Option<OffsetDateTime>,
+    /// When the newest of those nudges went out.
+    pub last: Option<OffsetDateTime>,
 }
 
 /// What autonomy would do for one project now, and why not.
@@ -824,17 +826,37 @@ impl AutonomyService {
             if !Mode::parse(a.mode).resumes() {
                 continue;
             }
-            out.extend(
-                self.nudging(p.id, a.idle_minutes, a.max_nudges)
-                    .await?
-                    .into_iter()
-                    .filter(|n| {
-                        n.task.status == TaskStatus::Planning
-                            && n.task.project_id == p.id
-                            && n.nudge >= n.of
-                            && n.next_at.is_some_and(|t| t <= now)
-                    }),
-            );
+            for n in self.nudging(p.id, a.idle_minutes, a.max_nudges).await? {
+                if n.task.status != TaskStatus::Planning || n.task.project_id != p.id {
+                    continue;
+                }
+                // A real intervention point only: the owner is between turns (not busy, not
+                // reserved for a wake about to start one) and the resume rule, with the full
+                // idle interval, says stop.
+                let Some(owner) = n.task.owner_session_id else {
+                    continue;
+                };
+                let Some(s) = self.store.get_session(owner).await? else {
+                    continue;
+                };
+                if s.turn_state != TurnState::Idle || s.wake_until.is_some_and(|u| u > now) {
+                    continue;
+                }
+                let Some(idle_since) = s.turn_state_at else {
+                    continue;
+                };
+                let decision = rules::resume_decision(&rules::ResumeInput {
+                    now,
+                    idle_since,
+                    idle_minutes: a.idle_minutes,
+                    max_nudges: a.max_nudges,
+                    sent: n.nudge,
+                    last: n.last,
+                });
+                if decision == rules::ResumeAction::Stop {
+                    out.push(n);
+                }
+            }
         }
         Ok(out)
     }
@@ -1272,6 +1294,7 @@ impl AutonomyService {
                     nudge: sent,
                     of: max_nudges,
                     next_at: last.map(|l| l + rules::gap(idle_minutes, step)),
+                    last,
                 });
             }
         }

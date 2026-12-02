@@ -810,3 +810,101 @@ async fn planning_stop_shows_card() {
         "{actions:?}"
     );
 }
+
+/// A stopped planning task shows as No progress only at a real intervention point: not while
+/// its owner works (the last nudge started a long turn), not the moment it goes idle, but
+/// once it has been idle the full idle interval.
+#[tokio::test]
+async fn planning_stop_waits_for_an_idle_owner() {
+    let app = app().await;
+    let a = app.agent(WEB, "mbp", "claude-code").await;
+    reading(&app, &a, &[(300, 10.0), (10080, 10.0)]).await;
+    let task = app
+        .state
+        .tasks
+        .create(
+            Caller::Agent(&a),
+            NewTask {
+                project_id: a.agent.project_id.unwrap(),
+                title: "Plan the move".into(),
+                body: "body".into(),
+                requires_plan: Some(true),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    app.claim(&a, task.id).await;
+    app.state
+        .store
+        .report_turn(
+            a.session.id,
+            Some(TurnState::Idle),
+            Some(WakeChannel::ClaudeSocket),
+            app.clock.now() - time::Duration::minutes(16),
+        )
+        .await
+        .unwrap();
+    set_mode(&app, &a, "resume").await;
+    for _ in 0..2 {
+        assert_eq!(pass(&app, &a).await.nudged, 1);
+        turn(&app, &a, 8 * 60).await;
+    }
+    // The third nudge starts a long turn: busy well past the last backoff.
+    assert_eq!(pass(&app, &a).await.nudged, 1);
+    app.state
+        .store
+        .report_turn(
+            a.session.id,
+            Some(TurnState::Busy),
+            Some(WakeChannel::ClaudeSocket),
+            app.clock.now(),
+        )
+        .await
+        .unwrap();
+    app.clock.advance(time::Duration::hours(9));
+    keep_alive(&app, &a).await;
+    let need_kinds = |page: &Page| {
+        page.html()
+            .select(&Selector::parse("#needs-you .need-card").unwrap())
+            .map(|c| c.value().attr("data-need").unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let cookie = app.login().await;
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert!(need_kinds(&board).is_empty(), "busy owner: no card");
+    // The turn ends: idle, but not yet for the idle interval.
+    app.state
+        .store
+        .report_turn(
+            a.session.id,
+            Some(TurnState::Idle),
+            Some(WakeChannel::ClaudeSocket),
+            app.clock.now(),
+        )
+        .await
+        .unwrap();
+    app.clock.advance(time::Duration::minutes(1));
+    keep_alive(&app, &a).await;
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert!(need_kinds(&board).is_empty(), "just idle: no card");
+    // Idle the full interval: the card.
+    app.clock.advance(time::Duration::minutes(15));
+    keep_alive(&app, &a).await;
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(need_kinds(&board), vec!["no-progress"]);
+}
+
+/// Keeps `a` live and its leases running, without a pass.
+async fn keep_alive(app: &App, a: &Resolved) {
+    app.state
+        .store
+        .touch_heartbeat(a.session.id, app.clock.now())
+        .await
+        .unwrap();
+    app.state
+        .store
+        .extend_session_leases(a.session.id, app.clock.now(), time::Duration::hours(4))
+        .await
+        .unwrap();
+}
