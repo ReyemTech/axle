@@ -63,6 +63,11 @@
       <input id="new-title" name="title" required>
       <label for="new-body">Details</label>
       <textarea id="new-body" name="body" rows="4"></textarea>
+      <label for="new-priority">Priority</label>
+      <select id="new-priority" name="priority">
+        <option value="urgent">urgent</option><option value="high">high</option><option value="normal" selected>normal</option><option value="low">low</option>
+      </select>
+      <p class="hint">Agents and autonomy pick higher priority work first.</p>
       <label class="check"><input type="checkbox" name="plan_first" value="on" checked> Plan first — I approve before work starts</label>
       <label class="check"><input type="checkbox" name="start_now" value="on" checked> Start now — wake an idle agent to begin</label>
       <button type="submit">Create task</button>

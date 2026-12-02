@@ -478,6 +478,10 @@
       <input id="child-title" name="title" required>
       <label for="child-body">Details</label>
       <textarea id="child-body" name="body" rows="3"></textarea>
+      <label for="child-priority">Priority</label>
+      <select id="child-priority" name="priority">
+        <option value="urgent">urgent</option><option value="high">high</option><option value="normal" selected>normal</option><option value="low">low</option>
+      </select>
       <button type="submit">Create subtask</button>
       <span class="hint" data-send-hint>Ctrl+Enter to send</span>
     </form>

@@ -952,3 +952,60 @@ async fn needs_you_follows_the_importance_threshold() {
         )
     );
 }
+
+mod priority {
+    use super::*;
+    use axle::domain::Priority;
+
+    #[tokio::test]
+    async fn needs_card_shows_priority() {
+        let app = app().await;
+        let cookie = app.login().await;
+        let a = app.agent(INFRA, "mac", "claude-code").await;
+        let b = app.agent(INFRA, "linux", "codex").await;
+        submitted_plan(&app, &a, "plain plan").await;
+        let high = submitted_plan(&app, &b, "high plan").await;
+        app.state
+            .tasks
+            .set_priority(Caller::Human, high.id, Priority::High)
+            .await
+            .unwrap();
+        let board = app.get("/ui/board", Some(&cookie)).await;
+        assert_eq!(
+            select_texts(&board, "#needs-you .need-card [data-chip^=priority-]"),
+            ["high priority"]
+        );
+        assert_eq!(
+            select_texts(&board, "#needs-you .need-card [data-chip=priority-high]"),
+            ["high priority"]
+        );
+    }
+
+    #[tokio::test]
+    async fn needs_sorts_priority_within_kind() {
+        let app = app().await;
+        let cookie = app.login().await;
+        let a = app.agent(INFRA, "mac", "claude-code").await;
+        let b = app.agent(INFRA, "linux", "codex").await;
+        let c = app.agent(INFRA, "pi", "opencode").await;
+        submitted_plan(&app, &a, "older normal").await;
+        app.clock.advance(time::Duration::minutes(1));
+        let low = submitted_plan(&app, &b, "middle low").await;
+        app.clock.advance(time::Duration::minutes(1));
+        let urgent = submitted_plan(&app, &c, "newest urgent").await;
+        for (t, p) in [(low.id, Priority::Low), (urgent.id, Priority::Urgent)] {
+            app.state
+                .tasks
+                .set_priority(Caller::Human, t, p)
+                .await
+                .unwrap();
+        }
+        // A reply card stays after the plans, whatever their priority.
+        urgent_to_human(&app, &a, "question").await;
+        let (titles, _) = need_titles(&app, &cookie).await;
+        assert_eq!(
+            titles,
+            ["newest urgent", "older normal", "middle low", "question"]
+        );
+    }
+}

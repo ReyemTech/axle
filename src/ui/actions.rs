@@ -137,7 +137,7 @@ fn subject(raw: &str) -> Option<String> {
 
 /// The new-task form: `project` (the lead), repeated `also` (other participating projects,
 /// top-level tasks only), `plan_first` and `start_now` (a ticked checkbox sends `on`; an
-/// unticked one sends nothing), `title`, `body` and `parent`. Parsed by hand because a checkbox list repeats its field name.
+/// unticked one sends nothing), `title`, `body`, `parent` and `priority` (blank is normal). Parsed by hand because a checkbox list repeats its field name.
 #[derive(Default)]
 struct CreateTaskForm {
     project: String,
@@ -147,6 +147,7 @@ struct CreateTaskForm {
     title: String,
     body: String,
     parent: String,
+    priority: String,
 }
 
 impl CreateTaskForm {
@@ -163,6 +164,7 @@ impl CreateTaskForm {
                 "title" => form.title = v,
                 "body" => form.body = v,
                 "parent" => form.parent = v,
+                "priority" => form.priority = v,
                 _ => {}
             }
         }
@@ -185,6 +187,7 @@ pub async fn create_task(
         return Err(UiError::Invalid("That project does not exist.".into()));
     }
     let parent = opt_id::<TaskId>(&form.parent, "parent task")?;
+    let priority = parse_priority(&form.priority)?;
     let mut extra_projects = Vec::new();
     for raw in &form.also {
         let Some(id) = opt_id::<ProjectId>(raw, "project")? else {
@@ -209,6 +212,7 @@ pub async fn create_task(
                 extra_projects,
                 requires_plan: Some(form.plan_first),
                 start_now: form.start_now,
+                priority,
                 ..NewTask::default()
             },
         )

@@ -28,7 +28,9 @@ use time::format_description::well_known::Rfc3339;
 use super::SessionCtx;
 use super::inbox::{ReplyTarget, reply_target};
 use super::views::{Labels, ProjectLabel, UiResult, html};
-use crate::domain::{Actor, Message, MessageKind, PlanState, Task, TaskId, TaskStatus, WaitingOn};
+use crate::domain::{
+    Actor, Message, MessageKind, PlanState, Priority, Task, TaskId, TaskStatus, WaitingOn,
+};
 use crate::http::AppState;
 use crate::service::settings;
 use crate::store::{StoreResult, TaskFilter};
@@ -144,8 +146,19 @@ pub struct NeedCard {
     pub stall: Option<StallCard>,
     /// For handoff-ready cards: the handoff Cancel acts on.
     pub handoff_id: Option<String>,
+    /// For cards about a task: its priority (a chip unless normal; orders cards of one kind).
+    pub priority: Option<Priority>,
     /// For No progress cards: the project whose autonomy the card can turn off.
     pub autonomy_project: Option<String>,
+}
+
+impl NeedCard {
+    /// The priority chip's value and words (`high`, `high priority`); `None` for normal and
+    /// for cards not about a task.
+    pub fn priority_chip(&self) -> Option<(&'static str, &'static str)> {
+        let p = self.priority?;
+        Some((p.as_str(), p.label()?))
+    }
 }
 
 /// The target of a "Stalled" card's actions.
@@ -208,7 +221,7 @@ pub async fn latest_plan(state: &AppState, task: TaskId) -> StoreResult<Option<M
 }
 
 /// Every card, plans first, then tasks blocked on the human, then reviews, then messages;
-/// each group oldest first.
+/// each group highest priority first, then oldest.
 pub(super) async fn needs_you(
     state: &AppState,
     labels: &mut Labels<'_>,
@@ -262,6 +275,7 @@ pub(super) async fn needs_you(
             autonomy_project: None,
             stall: None,
             handoff_id: None,
+            priority: Some(t.priority),
         });
     }
 
@@ -317,6 +331,7 @@ pub(super) async fn needs_you(
             autonomy_project: None,
             stall: None,
             handoff_id: None,
+            priority: Some(t.priority),
         });
     }
 
@@ -361,6 +376,7 @@ pub(super) async fn needs_you(
             autonomy_project: None,
             stall: None,
             handoff_id: None,
+            priority: Some(t.priority),
         });
     }
 
@@ -421,7 +437,12 @@ pub(super) async fn needs_you(
             autonomy_project: None,
             stall: None,
             handoff_id: None,
+            priority: None,
         });
+    }
+    // Within each run of one kind, higher priority first; ties keep the kind's own order.
+    for run in cards.chunk_by_mut(|a, b| a.need == b.need) {
+        run.sort_by_key(|c| std::cmp::Reverse(c.priority.unwrap_or_default().rank()));
     }
     Ok(cards)
 }
@@ -500,6 +521,7 @@ async fn delivery_needs(
             autonomy_project: None,
             stall: None,
             handoff_id: None,
+            priority: Some(t.priority),
         });
     }
     Ok(cards)
@@ -564,6 +586,7 @@ async fn review_cap_needs(
             autonomy_project: None,
             stall: None,
             handoff_id: None,
+            priority: Some(t.priority),
         });
     }
     Ok(cards)
@@ -654,6 +677,11 @@ async fn stalled_needs(
                 can_redispatch: st.kind == StallKind::Delegation,
             }),
             handoff_id: None,
+            priority: st
+                .task
+                .as_ref()
+                .filter(|_| st.delegation.is_none())
+                .map(|t| t.priority),
         });
     }
     Ok(cards)
@@ -721,6 +749,7 @@ async fn handoff_needs(
             pr_url: None,
             stall: None,
             handoff_id: Some(h.id.to_string()),
+            priority: None,
             autonomy_project: None,
         });
     }
@@ -771,6 +800,7 @@ async fn handoff_needs(
             autonomy_project: None,
             stall: None,
             handoff_id: Some(h.id.to_string()),
+            priority: None,
         });
     }
     Ok(cards)
@@ -844,6 +874,7 @@ async fn blocked_on_you(
             autonomy_project: stopped.as_ref().map(|_| t.project_id.to_string()),
             stall: None,
             handoff_id: None,
+            priority: Some(t.priority),
         });
     }
     Ok(cards)
@@ -894,6 +925,7 @@ async fn planning_stops(
             autonomy_project: Some(t.project_id.to_string()),
             stall: None,
             handoff_id: None,
+            priority: Some(t.priority),
         });
     }
     Ok(cards)

@@ -1293,4 +1293,76 @@ mod priority {
         let page = app.get("/ui/board?priority=", Some(&cookie)).await;
         assert_eq!(page.status, StatusCode::OK);
     }
+
+    #[tokio::test]
+    async fn new_task_form_priority() {
+        let app = app().await;
+        let cookie = app.login().await;
+        let web = app.agent(WEB, "mac", "claude-code").await;
+        let page = app.get("/ui/board", Some(&cookie)).await;
+        let select = "form[action='/ui/tasks'] select[name=priority]";
+        assert_eq!(
+            select_texts(&page, &format!("{select} option")),
+            ["urgent", "high", "normal", "low"]
+        );
+        assert_eq!(
+            select_texts(&page, &format!("{select} option[selected]")),
+            ["normal"]
+        );
+        let project = web.agent.project_id.unwrap().to_string();
+        let csrf = csrf_of(&page);
+        let created = app
+            .post_form(
+                "/ui/tasks",
+                Some(&cookie),
+                &form(
+                    &csrf,
+                    &[
+                        ("project", &project),
+                        ("title", "hot fix"),
+                        ("body", "now"),
+                        ("priority", "urgent"),
+                    ],
+                ),
+            )
+            .await;
+        assert_eq!(created.status, StatusCode::SEE_OTHER, "{}", created.body);
+        let tasks = app
+            .state
+            .store
+            .list_tasks(&axle::store::TaskFilter::default())
+            .await
+            .unwrap();
+        let hot = tasks.iter().find(|t| t.title == "hot fix").unwrap();
+        assert_eq!(hot.priority, Priority::Urgent);
+        // A blank or missing priority is normal; an unknown word is refused.
+        let plain = app
+            .post_form(
+                "/ui/tasks",
+                Some(&cookie),
+                &form(&csrf, &[("project", &project), ("title", "plain")]),
+            )
+            .await;
+        assert_eq!(plain.status, StatusCode::SEE_OTHER);
+        let bad = app
+            .post_form(
+                "/ui/tasks",
+                Some(&cookie),
+                &form(
+                    &csrf,
+                    &[("project", &project), ("title", "bad"), ("priority", "p0")],
+                ),
+            )
+            .await;
+        assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY);
+        let tasks = app
+            .state
+            .store
+            .list_tasks(&axle::store::TaskFilter::default())
+            .await
+            .unwrap();
+        let plain = tasks.iter().find(|t| t.title == "plain").unwrap();
+        assert_eq!(plain.priority, Priority::Normal);
+        assert!(!tasks.iter().any(|t| t.title == "bad"));
+    }
 }
