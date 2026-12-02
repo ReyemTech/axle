@@ -577,6 +577,19 @@ pub fn current_pr(stack: &[TaskPr]) -> Option<&TaskPr> {
         .or_else(|| stack.last())
 }
 
+/// Each task's current PR (`current_pr`) from `task_prs` rows, by task.
+pub fn current_by_task(rows: &[TaskPr]) -> std::collections::HashMap<TaskId, TaskPr> {
+    let mut by_task: std::collections::HashMap<TaskId, Vec<TaskPr>> =
+        std::collections::HashMap::new();
+    for p in rows {
+        by_task.entry(p.task_id).or_default().push(p.clone());
+    }
+    by_task
+        .into_iter()
+        .filter_map(|(t, stack)| current_pr(&stack).map(|p| (t, p.clone())))
+        .collect()
+}
+
 /// Where the PR `url` sits in a stack-ordered list: `(position, of)`.
 pub(crate) fn linked_at_position(stack: &[TaskPr], url: &str) -> (u32, u32) {
     let of = u32::try_from(stack.len()).unwrap_or(u32::MAX);
@@ -788,5 +801,17 @@ mod stack_tests {
                 (tb, Some(3), 1, 1)
             ]
         );
+    }
+
+    #[test]
+    fn current_by_task_picks_each_tasks_current_pr() {
+        let mut a1 = pr(1, "a", "main", 0, PrState::Open);
+        let mut a2 = pr(2, "b", "a", 1, PrState::Open);
+        let mut b1 = pr(3, "x", "main", 0, PrState::Merged);
+        let (ta, tb) = (TaskId::new(), TaskId::new());
+        (a1.task_id, a2.task_id, b1.task_id) = (ta, ta, tb);
+        let by = current_by_task(&stacks(vec![a2, b1, a1]));
+        assert_eq!(by[&ta].number, Some(2));
+        assert_eq!(by[&tb].number, Some(3));
     }
 }

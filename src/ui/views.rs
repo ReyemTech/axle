@@ -1785,13 +1785,9 @@ impl StageBoard {
         if ids.is_empty() {
             return Ok(());
         }
-        let prs: HashMap<TaskId, _> = self
-            .store
-            .task_prs(&ids)
-            .await?
-            .into_iter()
-            .map(|p| (p.task_id, p))
-            .collect();
+        // A card shows its task's current PR (`current_pr`).
+        let prs: HashMap<TaskId, _> =
+            crate::store::current_by_task(&self.store.task_prs(&ids).await?);
         let subtasks = super::signals::SubtaskVersions::of(&*self.store, &ids).await?;
         for c in cards {
             let Ok(id) = c.id.parse::<TaskId>() else {

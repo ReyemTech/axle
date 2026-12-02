@@ -146,16 +146,18 @@ pub struct Merged {
 }
 
 impl DeliveryService {
-    /// The task's open GitHub PR, when the task is open.
+    /// The task's first open GitHub PR in stack order (the bottom of the stack merges
+    /// first), when the task is open.
     async fn mergeable_pr(&self, task: &Task) -> Result<Option<TaskPr>, MergeError> {
         if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
             return Ok(None);
         }
         Ok(self
             .store
-            .task_pr(task.id)
+            .task_prs(&[task.id])
             .await?
-            .filter(|p| p.number.is_some() && p.state == PrState::Open))
+            .into_iter()
+            .find(|p| p.number.is_some() && p.state == PrState::Open))
     }
 
     /// Whether the task page shows **Merge PR** for `task`: the project allows it, a merge
