@@ -296,6 +296,8 @@ store_matrix!(snapshot_updates_row, |store: Arc<dyn Store>| async move {
     store
         .set_ci(&CiWrite {
             task: t.id,
+            repo: "acme/web".into(),
+            number: 12,
             head_sha: "aa1".into(),
             state: CiState::Passing,
             failing: vec![],
@@ -325,6 +327,8 @@ store_matrix!(
             .unwrap();
         let write = |state, failing: Vec<&str>, sha: &str| CiWrite {
             task: t.id,
+            repo: "acme/web".into(),
+            number: 12,
             head_sha: sha.into(),
             state,
             failing: failing.into_iter().map(String::from).collect(),

@@ -373,6 +373,8 @@ impl DeliveryService {
             .store
             .set_ci(&CiWrite {
                 task: task.id,
+                repo: pr.repo.clone(),
+                number,
                 head_sha: head_sha.to_string(),
                 state,
                 failing,

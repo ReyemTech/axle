@@ -202,12 +202,14 @@ impl PostgresStore {
     pub(super) async fn set_ci(&self, w: &CiWrite) -> StoreResult<Option<CiWritten>> {
         let mut tx = begin(&self.db).await?;
         task_lock(&mut tx).await?;
-        // The task's PR at this head (CI is read per head SHA).
+        // The task's PR, named by repo and number, still at this head (CI is read per head
+        // SHA; two PRs of one task can share a head).
         let pr = match task_locked(&mut tx, w.task).await? {
-            Some(_) => prs_of(&mut tx, w.task)
-                .await?
-                .into_iter()
-                .find(|p| p.head_sha.as_deref() == Some(w.head_sha.as_str())),
+            Some(_) => prs_of(&mut tx, w.task).await?.into_iter().find(|p| {
+                p.repo == w.repo
+                    && p.number == Some(w.number)
+                    && p.head_sha.as_deref() == Some(w.head_sha.as_str())
+            }),
             None => None,
         };
         let Some(pr) = pr else {

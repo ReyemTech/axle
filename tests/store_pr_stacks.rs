@@ -8,13 +8,13 @@ use std::sync::Arc;
 
 use axle::clock::TestClock;
 use axle::domain::{
-    Actor, Address, DeliveryStage, Eligibility, Importance, Message, MessageId, MessageKind,
-    PlanState, PrLinkedBy, PrState, Priority, Project, ProjectDelivery, Task, TaskEvent,
-    TaskEventKind, TaskId, TaskStatus,
+    Actor, Address, CiState, DeliveryStage, Eligibility, Importance, Message, MessageId,
+    MessageKind, PlanState, PrLinkedBy, PrState, Priority, Project, ProjectDelivery, Task,
+    TaskEvent, TaskEventKind, TaskId, TaskStatus,
 };
 use axle::service::tasks::{Caller, NewTask, TaskService};
 use axle::store::{
-    AdoptRequest, LinkOutcome, LinkPrRequest, NewTaskPr, PrSnapshot, Store, UntrackedSeen,
+    AdoptRequest, CiWrite, LinkOutcome, LinkPrRequest, NewTaskPr, PrSnapshot, Store, UntrackedSeen,
 };
 use time::OffsetDateTime;
 use time::macros::datetime;
@@ -586,3 +586,47 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(ci_write_names_its_pr_when_heads_match, |store: Arc<
+    dyn Store,
+>| async move {
+    let sx = Sx::new(store).await;
+    let task = sx.task("ship").await;
+    sx.link_at(task.id, 1, 0).await;
+    sx.link_at(task.id, 2, 1).await;
+    // One branch onto two bases: both PRs share a head SHA.
+    sx.snapshot(1, "feat/a", "main", PrState::Open).await;
+    sx.snapshot(2, "feat/a", "release", PrState::Open).await;
+    let write = |number| CiWrite {
+        task: task.id,
+        repo: REPO.into(),
+        number,
+        head_sha: "feat/a-sha".into(),
+        state: CiState::Passing,
+        failing: vec![],
+        note: None,
+        now: T0,
+    };
+    let ci = || async {
+        sx.store
+            .task_prs(&[task.id])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.number, p.ci_state))
+            .collect::<Vec<_>>()
+    };
+    let w = sx.store.set_ci(&write(2)).await.unwrap().unwrap();
+    assert!(w.changed);
+    assert_eq!(
+        ci().await,
+        vec![(Some(1), CiState::None), (Some(2), CiState::Passing)]
+    );
+    sx.store.set_ci(&write(1)).await.unwrap().unwrap();
+    assert_eq!(
+        ci().await,
+        vec![(Some(1), CiState::Passing), (Some(2), CiState::Passing)]
+    );
+    // A PR the task does not hold is refused.
+    assert!(sx.store.set_ci(&write(3)).await.unwrap().is_none());
+});
