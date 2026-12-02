@@ -425,9 +425,9 @@ pub static KEYS: [KeySpec; 29] = [
     },
     KeySpec {
         key: "needs_you.conflict_after_hours",
-        label: "Conflict card after",
-        help: "Hours a pull request may conflict with its base before it shows in Needs you \
-               (its agent is told at once); 0 never shows it.",
+        label: "PR conflicts and overlaps after",
+        help: "Hours a pull request may conflict with its base, or two open pull requests may \
+               change the same files, before Needs you shows it; 0 never shows them.",
         kind: Kind::Int { min: 0, max: 168 },
         per_project: true,
         enforced: true,

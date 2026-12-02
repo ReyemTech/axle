@@ -1234,6 +1234,11 @@ pub enum TaskEventKind {
     /// with its base, at `head_sha` (payload also `number`, `base`). Recorded by the GitHub
     /// poller; a start wakes the owner once per head and conflict episode.
     PrConflict,
+    /// The linked PR started (payload `overlapping: true`, with up to 10 shared `files`) or
+    /// stopped (`false`) changing the same files as another task's open PR (`other_task`,
+    /// `other_number`; `number` is this PR). Recorded by the GitHub poller when either PR's
+    /// files are read or its reservations end; Needs you shows a lasting overlap.
+    PrOverlap,
     /// A deploy to an environment other than the project's required one named this task
     /// (payload `environment`, `version`, `url`). It never moves a stage.
     EnvironmentDeployed,
@@ -1294,7 +1299,7 @@ text_enum!(TaskEventKind {
     PrPaths => "pr_paths",
     Reopened => "reopened",
     PrConflict => "pr_conflict",
-
+    PrOverlap => "pr_overlap",
     EnvironmentDeployed => "environment_deployed",
     AutonomyNudged => "autonomy_nudged",
     HandedOff => "handed_off",

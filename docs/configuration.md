@@ -69,10 +69,14 @@ work.
 **Needs you stays for what you can act on.** Axle's own notes to a task's agent (its PR
 conflicts with the base, CI fails, a review sends it back to claimed) stay in the task's thread
 and wake the agent; they never make a Needs you card, whatever
-`needs_you.min_importance` says. A conflict that lasts gets one instead:
+`needs_you.min_importance` says. Two open PRs that change the same files no longer send you a
+message either. PR conflicts and overlaps that last get a card instead:
 `needs_you.conflict_after_hours` (per project, 0 to 168, default 6; 0 never) is how long a
-claimed or delivering task's open PR may conflict with its base before Needs you shows
-"PR #12 has conflicted with main for 7h". The card goes away when the conflict clears.
+claimed or delivering task's open PR may conflict with its base ("PR #12 has conflicted with
+main for 7h"), or two open PRs may change the same files ("PR #12 and PR #13 change the same
+files"), before Needs you shows it. The card goes away when the conflict clears, or when one
+of the PRs merges or closes or they stop sharing files. Overlap messages already in your
+inbox stay there.
 
 ### Fixed in this release
 

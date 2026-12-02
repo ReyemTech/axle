@@ -291,7 +291,8 @@ With the [GitHub source](delivery.md#github) on, a task's linked open PR reserve
 changes as well (source `pr`, refreshed when its head commit moves). These live while the PR
 is open, whatever the task's lease, so work that is `delivering` still warns others off its
 files until the PR merges or closes. Overlaps say which kind they are (`declared` or `pr`
-with the PR number), and two open PRs changing the same files raise one note for the human.
+with the PR number), and two open PRs that keep changing the same files show in the human's Needs you once
+the overlap has lasted `needs_you.conflict_after_hours`.
 
 The optional [git guard](cli.md#git-pre-commit-guard) (`axl install --git-guard`) checks at
 commit time too: a pre-commit hook warns when the staged files overlap another live task's
