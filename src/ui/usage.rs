@@ -528,6 +528,7 @@ pub async fn usage_page(
         &BoardQuery {
             project: q.project.clone(),
             expand: None,
+            priority: None,
         },
     )
     .await

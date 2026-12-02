@@ -1036,6 +1036,8 @@ label.check:has(input:disabled) { color: var(--muted); cursor: default; }
 .segmented a { display: flex; align-items: center; height: 28px; padding: 0 12px; color: var(--muted); text-decoration: none; font-size: 13px; }
 .segmented a:hover { color: var(--text); background: var(--surface-2); }
 .segmented a:is([aria-current="page"], [aria-current="true"]) { background: var(--text); color: var(--bg); font-weight: 600; }
+.priority-filter { display: flex; align-items: center; gap: 6px; margin: -4px 0 12px; }
+.priority-filter .filter-label { color: var(--muted); font-size: 12px; }
 .filter { display: flex; gap: 8px; align-items: center; min-width: 0; }
 .inbox-bar .filter { flex: 1 1 220px; max-width: 480px; }
 .search-field { flex: 1; }
@@ -1203,6 +1205,7 @@ label.check:has(input:disabled) { color: var(--muted); cursor: default; }
   .pulse { gap: 10px; }
   .board-bar { flex-wrap: nowrap; }
   .density a { padding: 0 8px; }
+  .priority-filter .segmented a { padding: 0 8px; }
   .board-bar:has(.new-task[open]) { flex-wrap: wrap; }
   .lines {
     flex: 1 1 0;

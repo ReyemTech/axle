@@ -1154,4 +1154,143 @@ mod priority {
             ["high", "normal"]
         );
     }
+
+    fn attr_of(page: &Page, css: &str, attr: &str) -> String {
+        let sel = Selector::parse(css).unwrap();
+        page.html()
+            .select(&sel)
+            .next()
+            .and_then(|e| e.value().attr(attr).map(str::to_string))
+            .unwrap_or_else(|| panic!("no {css}[{attr}]"))
+    }
+
+    #[tokio::test]
+    async fn board_priority_filter() {
+        let app = app().await;
+        let cookie = app.login().await;
+        let web = app.agent(WEB, "mac", "claude-code").await;
+        with_priority(&app, &web, "open high", Priority::High).await;
+        app.task(&web, "open normal", None).await;
+        let held = with_priority(&app, &web, "held high", Priority::High).await;
+        app.claim(&web, held.id).await;
+        let other = with_priority(&app, &web, "held urgent", Priority::Urgent).await;
+        app.claim(&web, other.id).await;
+
+        let page = app.get("/ui/board?priority=high", Some(&cookie)).await;
+        assert_eq!(page.status, StatusCode::OK);
+        assert_eq!(select_texts(&page, OPEN), ["open high"]);
+        assert_eq!(
+            select_texts(&page, ".column[data-status=claimed] .card-title"),
+            ["held high"]
+        );
+        assert_eq!(
+            select_texts(&page, ".column[data-status=open] > header .count"),
+            ["1"]
+        );
+        assert_eq!(
+            select_texts(&page, ".column[data-status=claimed] > header .count"),
+            ["1"]
+        );
+        // The chip row names every choice; the current one is marked.
+        assert_eq!(
+            select_texts(&page, "nav.priority-filter a"),
+            ["Any", "Urgent", "High", "Normal", "Low"]
+        );
+        assert_eq!(
+            select_texts(&page, "nav.priority-filter a[aria-current]"),
+            ["High"]
+        );
+        // The columns re-fetch keeps the filter.
+        let hx = attr_of(&page, "#columns", "hx-get");
+        assert_eq!(hx, "/ui/board/columns?priority=high");
+        let cols = app.get(&hx, Some(&cookie)).await;
+        assert_eq!(select_texts(&cols, OPEN), ["open high"]);
+
+        let any = app.get("/ui/board", Some(&cookie)).await;
+        assert_eq!(
+            select_texts(&any, "nav.priority-filter a[aria-current]"),
+            ["Any"]
+        );
+        assert_eq!(select_texts(&any, OPEN), ["open high", "open normal"]);
+    }
+
+    #[tokio::test]
+    async fn priority_filter_survives_expand_links() {
+        let app = app().await;
+        let cookie = app.login().await;
+        let web = app.agent(WEB, "mac", "claude-code").await;
+        for i in 1..=13 {
+            with_priority(&app, &web, &format!("high {i:02}"), Priority::High).await;
+        }
+        app.task(&web, "normal", None).await;
+        let page = app.get("/ui/board?priority=high", Some(&cookie)).await;
+        assert_eq!(select_texts(&page, OPEN).len(), 12);
+        let more = ".column[data-status=open] .show-more";
+        assert_eq!(select_texts(&page, more), ["Show 1 more"]);
+        assert_eq!(
+            attr_of(&page, more, "href"),
+            "/ui/board?priority=high&expand=open"
+        );
+        let all = app
+            .get("/ui/board?priority=high&expand=open", Some(&cookie))
+            .await;
+        assert_eq!(select_texts(&all, OPEN).len(), 13);
+        // The density links come back to the same filter.
+        let density = attr_of(&page, "a[data-density-link]", "href");
+        assert!(density.contains("priority=high"), "{density}");
+        let back = app.get(&density, Some(&cookie)).await;
+        assert_eq!(back.location.as_deref(), Some("/ui/board?priority=high"));
+    }
+
+    #[tokio::test]
+    async fn priority_filter_with_project() {
+        let app = app().await;
+        let cookie = app.login().await;
+        let web = app.agent(WEB, "mac", "claude-code").await;
+        let shop = app.agent("acme/shop", "mac", "claude-code").await;
+        with_priority(&app, &web, "web high", Priority::High).await;
+        with_priority(&app, &web, "web low", Priority::Low).await;
+        with_priority(&app, &shop, "shop high", Priority::High).await;
+        let project = web.agent.project_id.unwrap();
+        let page = app
+            .get(
+                &format!("/ui/board?project={project}&priority=high"),
+                Some(&cookie),
+            )
+            .await;
+        assert_eq!(select_texts(&page, OPEN), ["web high"]);
+        // Switching project keeps the priority; switching priority keeps the project.
+        let low = format!("/ui/board?project={project}&priority=low");
+        let sel = Selector::parse("nav.priority-filter a").unwrap();
+        let hrefs: Vec<String> = page
+            .html()
+            .select(&sel)
+            .filter_map(|a| a.value().attr("href").map(str::to_string))
+            .collect();
+        assert!(hrefs.contains(&low), "{hrefs:?}");
+        assert!(
+            hrefs.contains(&format!("/ui/board?project={project}")),
+            "{hrefs:?}"
+        );
+        let all_projects = attr_of(&page, "nav.lines a", "href");
+        assert_eq!(all_projects, "/ui/board?priority=high");
+    }
+
+    #[tokio::test]
+    async fn bad_priority_is_400() {
+        let app = app().await;
+        let cookie = app.login().await;
+        for path in ["/ui/board?priority=p0", "/ui/board/columns?priority=URGENT"] {
+            let page = app.get(path, Some(&cookie)).await;
+            assert_eq!(page.status, StatusCode::BAD_REQUEST, "{path}");
+            assert!(
+                page.text()
+                    .contains("Priority is low, normal, high or urgent."),
+                "{path}"
+            );
+        }
+        // Blank reads as Any.
+        let page = app.get("/ui/board?priority=", Some(&cookie)).await;
+        assert_eq!(page.status, StatusCode::OK);
+    }
 }

@@ -110,6 +110,7 @@ pub async fn history(
         &BoardQuery {
             project: q.project.clone(),
             expand: None,
+            priority: None,
         },
     )
     .await?;

@@ -4,8 +4,8 @@
 {% include "_needs_you.html" %}
 <div class="board-bar">
   <nav class="lines" aria-label="Projects">
-    <a href="/ui/board"{% if filter.is_none() %} aria-current="page"{% endif %}><span class="line-swatch" data-line="all" aria-hidden="true"></span>All projects</a>
-    {% for p in projects %}<a href="/ui/board?project={{ p.id }}" title="{{ p.key }}"{% if p.selected %} aria-current="page"{% endif %}><span class="line-swatch" data-line="{{ p.line }}" aria-hidden="true"></span>{{ p.name }}</a>{% endfor %}
+    <a href="/ui/board{% if let Some(pr) = priority %}?priority={{ pr }}{% endif %}"{% if filter.is_none() %} aria-current="page"{% endif %}><span class="line-swatch" data-line="all" aria-hidden="true"></span>All projects</a>
+    {% for p in projects %}<a href="/ui/board?project={{ p.id }}{% if let Some(pr) = priority %}&amp;priority={{ pr }}{% endif %}" title="{{ p.key }}"{% if p.selected %} aria-current="page"{% endif %}><span class="line-swatch" data-line="{{ p.line }}" aria-hidden="true"></span>{{ p.name }}</a>{% endfor %}
   </nav>
   <span id="autonomy-chip" hx-get="/ui/board/autonomy{% if let Some(f) = filter %}?project={{ f }}{% endif %}" hx-trigger="sse:overview delay:300ms, every 30s" hx-swap="innerHTML">{% include "_autonomy_chip.html" %}</span>
   <nav class="segmented density" aria-label="Card view">
@@ -71,8 +71,12 @@
   </details>
   {% endif %}{% endif %}
 </div>
+<nav class="priority-filter" aria-label="Priority filter">
+  <span class="filter-label">Priority</span>
+  <span class="segmented">{% for l in priority_links %}<a href="{{ l.href }}"{% if l.current %} aria-current="true"{% endif %}>{{ l.label }}</a>{% endfor %}</span>
+</nav>
 <div id="columns" class="columns"
-     hx-get="/ui/board/columns{% if let Some(id) = filter %}?project={{ id }}{% endif %}"
+     hx-get="{{ columns_href }}"
      hx-trigger="sse:board delay:300ms, every 60s, axl:refetch" hx-swap="innerHTML">
 {% include "_columns.html" %}
 </div>

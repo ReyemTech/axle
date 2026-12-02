@@ -18,8 +18,8 @@ use super::SessionCtx;
 use super::needs::{NeedCard, needs_you};
 use crate::delivery::stages::column as stage_column;
 use crate::domain::{
-    Actor, Address, Agent, AgentId, DeliveryStage, Importance, PlanState, PrState, Project,
-    ProjectId, SessionId, Task, TaskEventKind, TaskId, TaskStatus, short_id,
+    Actor, Address, Agent, AgentId, DeliveryStage, Importance, PlanState, PrState, Priority,
+    Project, ProjectId, SessionId, Task, TaskEventKind, TaskId, TaskStatus, short_id,
 };
 use crate::events::Event;
 use crate::http::AppState;
@@ -806,6 +806,8 @@ pub struct DensityQuery {
     project: Option<String>,
     #[serde(default)]
     expand: Option<String>,
+    #[serde(default)]
+    priority: Option<String>,
 }
 
 /// `GET /ui/board/density?set=compact|detailed`: stores the viewer's card density in a
@@ -820,14 +822,16 @@ pub async fn set_density(
     } else {
         "detailed"
     };
-    let filter = board_filter(
-        &*state.store,
-        &BoardQuery {
-            project: q.project,
-            expand: None,
-        },
-    )
-    .await?;
+    let query = BoardQuery {
+        project: q.project,
+        expand: None,
+        priority: q.priority,
+    };
+    let filter = board_filter(&*state.store, &query).await?;
+    let scope = Scope {
+        project: filter.map(|p| p.id),
+        priority: board_priority(&query)?,
+    };
     let expand = Expand::parse(q.expand.as_deref());
     let secure = if state.config.cookie_secure {
         "; Secure"
@@ -839,10 +843,7 @@ pub async fn set_density(
     );
     let mut res = (
         StatusCode::SEE_OTHER,
-        [(
-            header::LOCATION,
-            board_href(filter.map(|p| p.id), &expand.statuses),
-        )],
+        [(header::LOCATION, board_href(scope, &expand.statuses))],
     )
         .into_response();
     res.headers_mut().insert(
@@ -941,11 +942,21 @@ impl Expand {
     }
 }
 
-/// `path` with the project filter and the expanded columns as its query.
-fn with_query(path: &str, project: Option<ProjectId>, expand: &[&str]) -> String {
+/// The board's filters: one project and one priority, either or both absent.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Scope {
+    pub project: Option<ProjectId>,
+    pub priority: Option<Priority>,
+}
+
+/// `path` with the board's filters and the expanded columns as its query.
+fn with_query(path: &str, scope: Scope, expand: &[&str]) -> String {
     let mut q = Vec::new();
-    if let Some(p) = project {
+    if let Some(p) = scope.project {
         q.push(format!("project={p}"));
+    }
+    if let Some(p) = scope.priority {
+        q.push(format!("priority={p}"));
     }
     if !expand.is_empty() {
         q.push(format!("expand={}", expand.join(",")));
@@ -957,8 +968,8 @@ fn with_query(path: &str, project: Option<ProjectId>, expand: &[&str]) -> String
     }
 }
 
-fn board_href(project: Option<ProjectId>, expand: &[&str]) -> String {
-    with_query("/ui/board", project, expand)
+fn board_href(scope: Scope, expand: &[&str]) -> String {
+    with_query("/ui/board", scope, expand)
 }
 
 /// How urgently a card asks for attention (lower first): urgent mail in its thread, a plan
@@ -1024,8 +1035,14 @@ struct BoardPage {
     pulse: Option<Pulse>,
     nav: &'static str,
     projects: Vec<ProjectOption>,
-    /// The filtered project's id (for the columns re-fetch URL).
+    /// The filtered project's id (for the autonomy chip's re-fetch URL).
     filter: Option<String>,
+    /// The priority filter (`high`), kept by the project links.
+    priority: Option<&'static str>,
+    /// The board bar's priority choices: Any, Urgent, High, Normal, Low.
+    priority_links: Vec<PriorityLink>,
+    /// The columns re-fetch URL, with the board's filters.
+    columns_href: String,
     columns: Vec<ColumnView>,
     needs: Vec<NeedCard>,
     back: &'static str,
@@ -1101,6 +1118,64 @@ pub struct BoardQuery {
     /// Columns shown uncapped: `open,claimed,blocked,review`, or `all`.
     #[serde(default)]
     pub expand: Option<String>,
+    /// Only tasks with this priority (`low`, `normal`, `high`, `urgent`); blank is any.
+    #[serde(default)]
+    pub priority: Option<String>,
+}
+
+/// The priority named by `?priority=`; `None` when absent or blank, 400 when unknown.
+pub(super) fn board_priority(q: &BoardQuery) -> UiResult<Option<Priority>> {
+    match q
+        .priority
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => Ok(None),
+        Some(raw) => raw
+            .parse()
+            .map(Some)
+            .map_err(|_| UiError::BadRequest("Priority is low, normal, high or urgent.")),
+    }
+}
+
+/// The board bar's priority filter: Any, then each value from the top.
+pub struct PriorityLink {
+    pub label: &'static str,
+    pub href: String,
+    pub current: bool,
+}
+
+fn priority_links(scope: Scope) -> Vec<PriorityLink> {
+    let any = PriorityLink {
+        label: "Any",
+        href: board_href(
+            Scope {
+                priority: None,
+                ..scope
+            },
+            &[],
+        ),
+        current: scope.priority.is_none(),
+    };
+    std::iter::once(any)
+        .chain(Priority::ALL.iter().rev().map(|p| PriorityLink {
+            label: match p {
+                Priority::Urgent => "Urgent",
+                Priority::High => "High",
+                Priority::Normal => "Normal",
+                Priority::Low => "Low",
+            },
+            href: board_href(
+                Scope {
+                    priority: Some(*p),
+                    ..scope
+                },
+                &[],
+            ),
+            current: scope.priority == Some(*p),
+        }))
+        .collect()
 }
 
 /// Every project as a `<select>` option, by name (`selected`: the chosen one).
@@ -1156,10 +1231,11 @@ pub(super) async fn board_filter(store: &dyn Store, q: &BoardQuery) -> UiResult<
 async fn columns(
     state: &AppState,
     labels: &mut Labels<'_>,
-    project: Option<ProjectId>,
+    scope: Scope,
     expand: &Expand,
     compact: bool,
 ) -> StoreResult<Vec<ColumnView>> {
+    let (project, priority) = (scope.project, scope.priority);
     let effective = settings::effective_or_defaults(&*state.store, project).await;
     let cap = effective.board_column_cap();
     let stage_columns = effective.board_stage_columns();
@@ -1176,7 +1252,7 @@ async fn columns(
     // One snapshot of the live reservations for every card on the board.
     let overlaps = OverlapCounts::with_nudges(state, project, ctx.now).await?;
     let mut out = Vec::with_capacity(COLUMNS.len());
-    let stages = StageBoard::load(state, project, stage_columns).await?;
+    let stages = StageBoard::load(state, scope, stage_columns).await?;
     for (status, label) in COLUMNS {
         if status == TaskStatus::Done {
             if stage_columns {
@@ -1190,7 +1266,7 @@ async fn columns(
                     compact,
                     urgent: &urgent,
                     overlaps: &overlaps,
-                    project,
+                    scope,
                     cap,
                     expand,
                 };
@@ -1201,6 +1277,7 @@ async fn columns(
         let mut tasks: Vec<Task> = if status == TaskStatus::Done {
             let mut unseen = TaskFilter {
                 project,
+                priority,
                 status: Some(TaskStatus::Done),
                 top_level: true,
                 order: TaskOrder::DoneNewest,
@@ -1209,6 +1286,7 @@ async fn columns(
             all_settings.done_filter(&mut unseen, false, ctx.now);
             let mut auto = TaskFilter {
                 project,
+                priority,
                 status: Some(TaskStatus::Done),
                 ..TaskFilter::default()
             };
@@ -1239,6 +1317,7 @@ async fn columns(
                 .store
                 .list_tasks(&TaskFilter {
                     project,
+                    priority,
                     status: Some(status),
                     ..TaskFilter::default()
                 })
@@ -1250,6 +1329,7 @@ async fn columns(
                     .store
                     .list_tasks(&TaskFilter {
                         project,
+                        priority,
                         status: Some(TaskStatus::Planning),
                         ..TaskFilter::default()
                     })
@@ -1298,7 +1378,7 @@ async fn columns(
                 .collect();
             ranked.sort_by_key(|(rank, _)| *rank);
             cards = ranked.into_iter().map(|(_, c)| c).collect();
-            (more, fewer, expanded) = cap_cards(&mut cards, key, cap, expand, project);
+            (more, fewer, expanded) = cap_cards(&mut cards, key, cap, expand, scope);
         }
         let mut requested = Vec::new();
         if status == TaskStatus::Open {
@@ -1306,6 +1386,7 @@ async fn columns(
                 .store
                 .list_tasks(&TaskFilter {
                     project,
+                    priority,
                     status: Some(TaskStatus::Requested),
                     ..TaskFilter::default()
                 })
@@ -1351,7 +1432,7 @@ fn cap_cards(
     key: &'static str,
     cap: usize,
     expand: &Expand,
-    project: Option<ProjectId>,
+    scope: Scope,
 ) -> (Option<MoreLink>, Option<MoreLink>, bool) {
     let total = cards.len();
     let expanded = expand.has(key);
@@ -1359,8 +1440,8 @@ fn cap_cards(
         let set = expand.with(key, on);
         MoreLink {
             hidden,
-            href: board_href(project, &set),
-            hx: with_query("/ui/board/columns", project, &set),
+            href: board_href(scope, &set),
+            hx: with_query("/ui/board/columns", scope, &set),
         }
     };
     let (mut more, mut fewer) = (None, None);
@@ -1384,7 +1465,7 @@ struct ShippingCtx<'a> {
     compact: bool,
     urgent: &'a HashSet<TaskId>,
     overlaps: &'a OverlapCounts,
-    project: Option<ProjectId>,
+    scope: Scope,
     cap: usize,
     expand: &'a Expand,
 }
@@ -1486,11 +1567,8 @@ struct StageBoard {
 
 impl StageBoard {
     /// `stage_columns`: the board shows one column per stage (else the Shipping column).
-    async fn load(
-        state: &AppState,
-        project: Option<ProjectId>,
-        stage_columns: bool,
-    ) -> StoreResult<Self> {
+    async fn load(state: &AppState, scope: Scope, stage_columns: bool) -> StoreResult<Self> {
+        let (project, priority) = (scope.project, scope.priority);
         let enabled: HashMap<ProjectId, Vec<DeliveryStage>> = state
             .store
             .list_project_delivery()
@@ -1509,6 +1587,7 @@ impl StageBoard {
             .store
             .list_tasks(&TaskFilter {
                 project,
+                priority,
                 status: Some(TaskStatus::Delivering),
                 ..TaskFilter::default()
             })
@@ -1540,6 +1619,7 @@ impl StageBoard {
             .store
             .list_tasks(&TaskFilter {
                 project,
+                priority,
                 status: Some(TaskStatus::Claimed),
                 top_level: true,
                 ..TaskFilter::default()
@@ -1612,7 +1692,7 @@ impl StageBoard {
             c.urgent = board.urgent.contains(&t.id);
             c.overlaps = board.overlaps.of(t.id);
             c.nudge = board.overlaps.nudge(t.id);
-            c.show_project = board.project.is_none();
+            c.show_project = board.scope.project.is_none();
             let needs_you = *tag == ShipTag::NeedsMerge || c.urgent;
             ranked.push(((!needs_you, *tag, Reverse(t.priority.rank())), c));
         }
@@ -1625,7 +1705,7 @@ impl StageBoard {
             "delivering",
             board.cap,
             board.expand,
-            board.project,
+            board.scope,
         );
         self.decorate(&mut cards).await?;
         Ok(Some(ColumnView {
@@ -1734,11 +1814,15 @@ pub async fn board(
     let filter = board_filter(&*state.store, &q).await?;
     let mut labels = Labels::load(&*state.store).await?;
     let filter_id = filter.as_ref().map(|p| p.id);
+    let scope = Scope {
+        project: filter_id,
+        priority: board_priority(&q)?,
+    };
     let expand = Expand::parse(q.expand.as_deref());
     let compact = compact(&state, &headers).await;
-    let columns = columns(&state, &mut labels, filter_id, &expand, compact).await?;
+    let columns = columns(&state, &mut labels, scope, &expand, compact).await?;
     let density_href = |set: &str| {
-        let base = with_query("/ui/board/density", filter_id, &expand.statuses);
+        let base = with_query("/ui/board/density", scope, &expand.statuses);
         let sep = if base.contains('?') { '&' } else { '?' };
         format!("{base}{sep}set={set}")
     };
@@ -1752,23 +1836,18 @@ pub async fn board(
         nav: "board",
         projects,
         filter: filter.map(|p| p.id.to_string()),
+        priority: scope.priority.map(|p| p.as_str()),
+        priority_links: priority_links(scope),
+        columns_href: with_query("/ui/board/columns", scope, &[]),
         columns,
         needs,
         back: "/ui/board",
-        ack_back: board_url(filter_id),
+        ack_back: board_href(scope, &[]),
         compact,
         detailed_href: density_href("detailed"),
         compact_href: density_href("compact"),
         autonomy_chip: autonomy_chip(&state, filter_id).await?,
     })
-}
-
-/// The board's URL, with the project filter when there is one.
-fn board_url(project: Option<ProjectId>) -> String {
-    match project {
-        Some(p) => format!("/ui/board?project={p}"),
-        None => "/ui/board".to_string(),
-    }
 }
 
 pub async fn board_columns(
@@ -1777,15 +1856,18 @@ pub async fn board_columns(
     headers: HeaderMap,
     Query(q): Query<BoardQuery>,
 ) -> UiResult<Response> {
-    let filter = board_filter(&*state.store, &q).await?.map(|p| p.id);
+    let scope = Scope {
+        project: board_filter(&*state.store, &q).await?.map(|p| p.id),
+        priority: board_priority(&q)?,
+    };
     let mut labels = Labels::load(&*state.store).await?;
     let expand = Expand::parse(q.expand.as_deref());
     let compact = compact(&state, &headers).await;
-    let columns = columns(&state, &mut labels, filter, &expand, compact).await?;
+    let columns = columns(&state, &mut labels, scope, &expand, compact).await?;
     html(&ColumnsFragment {
         csrf: Some(session.csrf),
         columns,
-        ack_back: board_url(filter),
+        ack_back: board_href(scope, &[]),
     })
 }
 
