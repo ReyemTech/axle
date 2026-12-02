@@ -23,19 +23,22 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use reqwest::Method;
 use serde_json::{Value, json};
 
 use crate::bridge::opencode_api::{ApiError, OpencodeRequest};
-use crate::bridge::wake::{Delivery, Gate, PokeOutcome, Version, WakeAdapter};
+use crate::bridge::wake::{Delivery, Gate, PokeOutcome, Version, WakeAdapter, WakeValidity};
 use crate::domain::{SessionId, TurnState, WakeChannel};
 
 /// The oldest OpenCode whose `/api/session` routes Axle uses.
 pub const MINIMUM: Version = Version(2, 0, 0);
 /// Failed probes in a row after which the channel is off until a probe works again.
 pub const MAX_FAILED_POLLS: u32 = 3;
+const AUTONOMY_VALIDITY_POLL: Duration = Duration::from_secs(5);
+const AUTONOMY_HOLD_MAX: Duration = Duration::from_secs(15 * 60);
 
 /// The gate for `opencode --version`'s output (`wake::Gate`, fail closed).
 pub fn gate_for(output: Result<String, ApiError>) -> Gate {
@@ -248,6 +251,60 @@ impl WakeAdapter for OpencodeSession {
     /// otherwise queues behind it.
     async fn deliver(&self, d: &Delivery) -> PokeOutcome {
         self.send(&d.text, d.steer_ok).await
+    }
+
+    async fn deliver_guarded(
+        &self,
+        d: &Delivery,
+        validity: &dyn WakeValidity,
+    ) -> Option<PokeOutcome> {
+        if !validity.autonomy() {
+            return Some(self.deliver(d).await);
+        }
+        if let Some(reason) = self.gate.reason() {
+            return Some(PokeOutcome::Refused(format!("OpenCode wake is off: {reason}")));
+        }
+        let Some(native) = self.native() else {
+            return Some(PokeOutcome::Refused(
+                "no OpenCode chat is mapped to this session".into(),
+            ));
+        };
+        loop {
+            if !validity.is_valid().await {
+                return None;
+            }
+            match self.probe(&native).await {
+                Err(e) => return Some(PokeOutcome::Failed(e.to_string())),
+                Ok(Probe::Busy) => {
+                    tokio::select! {
+                        biased;
+                        () = validity.cancelled() => return None,
+                        _ = tokio::time::sleep(AUTONOMY_VALIDITY_POLL) => {}
+                    }
+                }
+                Ok(Probe::Idle) => {
+                    // Revalidate after the busy wait and immediately before the POST. The
+                    // prompt stays local until this boundary; OpenCode's queue outlives us.
+                    if !validity.is_valid().await {
+                        return None;
+                    }
+                    let path = format!("/api/session/{native}/prompt");
+                    let body = json!({ "text": d.text, "delivery": "queue" }).to_string();
+                    return Some(match (self.request)(Method::POST, &path, Some(body)).await {
+                        Ok(_) => PokeOutcome::Sent,
+                        Err(e) => PokeOutcome::Failed(e.to_string()),
+                    });
+                }
+            }
+        }
+    }
+
+    fn guarded_timeout(&self, validity: &dyn WakeValidity) -> Duration {
+        if validity.autonomy() {
+            AUTONOMY_HOLD_MAX + Duration::from_secs(60)
+        } else {
+            self.deliver_timeout()
+        }
     }
 
     fn reason(&self) -> Option<String> {

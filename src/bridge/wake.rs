@@ -1,5 +1,5 @@
 //! The bridge's wake listener (wake-up spec, bridge side). It subscribes to the server's
-//! `/v1/events` stream for this session; on a `WakeRequested` it hands the wake to the
+//! `/v1/events` stream for this session; on a wake event it hands the wake to the
 //! harness's `WakeAdapter` and reports how that went to `POST /v1/wake/result`.
 //!
 //! It fails open like the rest of the bridge: a server outage, a bad stream or a panicking
@@ -42,6 +42,18 @@ pub enum PokeOutcome {
     Refused(String),
     /// Nothing reached the harness.
     Failed(String),
+}
+
+/// Validity of one wake while an adapter waits before submitting it to a harness.
+#[async_trait]
+pub trait WakeValidity: Send + Sync {
+    /// Whether the wake may still be delivered, including a live server reservation for
+    /// autonomy wakes.
+    async fn is_valid(&self) -> bool;
+    /// Resolves when the bridge receives a cancellation for this wake id.
+    async fn cancelled(&self);
+    /// Whether the wake is an autonomy wake (some adapters must avoid external queues).
+    fn autonomy(&self) -> bool;
 }
 
 /// One wake to deliver.
@@ -159,9 +171,27 @@ pub trait WakeAdapter: Send + Sync {
     async fn deliver(&self, delivery: &Delivery) -> PokeOutcome {
         self.poke(&delivery.text).await
     }
+    /// Delivers only while this wake remains valid. Adapters with a queue or a delayed
+    /// start override this to check validity at their final submission boundary.
+    async fn deliver_guarded(
+        &self,
+        delivery: &Delivery,
+        validity: &dyn WakeValidity,
+    ) -> Option<PokeOutcome> {
+        if validity.is_valid().await {
+            Some(self.deliver(delivery).await)
+        } else {
+            None
+        }
+    }
     /// The longest one `deliver` may take before it counts as failed.
     fn deliver_timeout(&self) -> Duration {
         POKE_TIMEOUT
+    }
+    /// The timeout for a guarded delivery. An adapter can extend the wait only for the
+    /// wake type that may be held locally, while retaining the ordinary delivery timeout.
+    fn guarded_timeout(&self, _validity: &dyn WakeValidity) -> Duration {
+        self.deliver_timeout()
     }
     /// Resolves when the channel `check` found is gone (the harness side closed), so the
     /// listener checks again at once. The default never resolves.
@@ -329,7 +359,7 @@ async fn wake_round(
             };
             for (event, data) in parser.push(&chunk) {
                 match event.as_str() {
-                    "WakeRequested" if usable => lanes.send(data),
+                    "WakeRequested" | "AutonomyWakeRequested" if usable => lanes.send(data),
                     "WakeCancelled" => lanes.cancel(data),
                     "ResetRequested" => {
                         if let Some(r) = &resets {
@@ -406,12 +436,12 @@ impl Default for Pending {
 impl Pending {
     fn insert(&self, id: String) -> bool {
         let mut ids = self.ids.lock().expect("pending lock");
-        if self
-            .cancelled
-            .lock()
-            .expect("cancelled lock")
-            .remove(&id)
-        {
+        if ids.contains(&id) {
+            // A duplicate request must not consume a cancel intended for the in-flight
+            // original. That cancellation remains sticky until the original exits.
+            return false;
+        }
+        if self.cancelled.lock().expect("cancelled lock").remove(&id) {
             return false;
         }
         ids.insert(id)
@@ -587,33 +617,25 @@ async fn handle(
         return;
     }
     let delivery = Delivery::new(wake.text, wake.task, wake.steer_ok);
-    let limit = adapter.deliver_timeout();
+    let validity = DeliveryValidity {
+        bridge,
+        http,
+        session: wake.session,
+        id: wake.id.as_deref(),
+        autonomy,
+        pending,
+    };
+    let limit = adapter.guarded_timeout(&validity);
     let perform = async {
-        if autonomy {
-            let id = wake.id.as_deref().expect("checked autonomy wake id");
-            match bridge.validate_wake(http, wake.session, id).await {
-                Ok(true) if !pending.is_cancelled(id) => {}
-                Ok(true) | Ok(false) => return None,
-                Err(Rejected::NotFound) => {
-                    bridge.problem("wake validation: the server has no such route");
-                    return None;
-                }
-                Err(Rejected::Other(reason)) => {
-                    bridge.problem(&reason);
-                    return None;
-                }
-            }
-        }
-        Some(
-            tokio::time::timeout(limit, adapter.deliver(&delivery))
-                .await
-                .unwrap_or_else(|_| {
-            PokeOutcome::Failed(format!(
+        let result =
+            tokio::time::timeout(limit, adapter.deliver_guarded(&delivery, &validity)).await;
+        match result {
+            Ok(outcome) => outcome,
+            Err(_) => Some(PokeOutcome::Failed(format!(
                 "the wake did not finish within {} s",
                 limit.as_secs()
-            ))
-                }),
-        )
+            ))),
+        }
     };
     let outcome = tokio::select! {
         biased;
@@ -626,7 +648,9 @@ async fn handle(
         } => return,
         outcome = perform => outcome,
     };
-    let Some(outcome) = outcome else { return };
+    let Some(outcome) = outcome.flatten() else {
+        return;
+    };
     let (name, detail) = match outcome {
         PokeOutcome::Sent => ("sent", None),
         PokeOutcome::Held(d) => ("held", Some(d)),
@@ -644,6 +668,55 @@ async fn handle(
         Ok(()) => {}
         Err(Rejected::NotFound) => bridge.problem("wake result: the server has no such route"),
         Err(Rejected::Other(reason)) => bridge.problem(&reason),
+    }
+}
+
+struct DeliveryValidity<'a> {
+    bridge: &'a Bridge,
+    http: &'a reqwest::Client,
+    session: SessionId,
+    id: Option<&'a str>,
+    autonomy: bool,
+    pending: &'a Pending,
+}
+
+#[async_trait]
+impl WakeValidity for DeliveryValidity<'_> {
+    async fn is_valid(&self) -> bool {
+        if let Some(id) = self.id
+            && self.pending.is_cancelled(id)
+        {
+            return false;
+        }
+        if !self.autonomy {
+            return true;
+        }
+        let Some(id) = self.id else {
+            return false;
+        };
+        match self.bridge.validate_wake(self.http, self.session, id).await {
+            Ok(valid) => valid,
+            Err(Rejected::NotFound) => {
+                self.bridge.problem("wake validation: the server has no such route");
+                false
+            }
+            Err(Rejected::Other(reason)) => {
+                self.bridge.problem(&reason);
+                false
+            }
+        }
+    }
+
+    async fn cancelled(&self) {
+        if let Some(id) = self.id {
+            self.pending.wait_cancelled(id).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    fn autonomy(&self) -> bool {
+        self.autonomy
     }
 }
 
@@ -759,6 +832,17 @@ async fn reset(bridge: &Bridge, http: &reqwest::Client, r: &ResetData) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_survives_duplicate_request_until_original_exits() {
+        let pending = Pending::default();
+        assert!(pending.insert("wake-1".into()));
+        pending.cancel("wake-1");
+        assert!(!pending.insert("wake-1".into()));
+        assert!(pending.is_cancelled("wake-1"));
+        pending.remove("wake-1");
+        assert!(!pending.is_cancelled("wake-1"));
+    }
 
     #[test]
     fn version_finds_the_first_triple() {

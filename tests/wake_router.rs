@@ -1349,11 +1349,14 @@ async fn failed_task_less_wakes_clear_their_reservation() {
 fn steer_flags(env: &mut Env) -> Vec<(SessionId, bool)> {
     let mut out = Vec::new();
     while let Ok(e) = env.events.try_recv() {
-        if let Event::WakeRequested {
-            session, steer_ok, ..
-        } = e
-        {
-            out.push((session, steer_ok));
+        match e {
+            Event::WakeRequested {
+                session, steer_ok, ..
+            }
+            | Event::AutonomyWakeRequested {
+                session, steer_ok, ..
+            } => out.push((session, steer_ok)),
+            _ => {}
         }
     }
     out
@@ -1633,7 +1636,7 @@ async fn autonomy_wake_validation_tracks_reservation_and_off_emits_cancel() {
         s.session.id
     );
     let wake_id = loop {
-        if let Event::WakeRequested {
+        if let Event::AutonomyWakeRequested {
             session,
             id: Some(id),
             trigger: WakeTrigger::AutonomyPickup,

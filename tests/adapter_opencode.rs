@@ -5,16 +5,35 @@
 mod common;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axle::bridge::adapters::opencode::{
     Chats, MAX_FAILED_POLLS, OpencodeSession, gate_for, gate_status,
 };
 use axle::bridge::opencode_api::{ApiError, OpencodeRequest, opencode_api_runner};
-use axle::bridge::wake::{Delivery, Gate, PokeOutcome, Version, WakeAdapter};
+use axle::bridge::wake::{Delivery, Gate, PokeOutcome, Version, WakeAdapter, WakeValidity};
 use axle::domain::{SessionId, TurnState, WakeChannel};
 use reqwest::Method;
 use serde_json::{Value, json};
+
+struct TestValidity(Arc<AtomicUsize>);
+
+#[async_trait::async_trait]
+impl WakeValidity for TestValidity {
+    async fn is_valid(&self) -> bool {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    async fn cancelled(&self) {
+        std::future::pending().await
+    }
+
+    fn autonomy(&self) -> bool {
+        true
+    }
+}
 
 const CHAT: &str = "ses_axl0123456789abcdef";
 
@@ -242,6 +261,39 @@ async fn opencode_unmapped_chat_refused() {
         PokeOutcome::Refused(_)
     ));
     assert!(stub.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn autonomy_wake_stays_local_while_opencode_chat_is_busy() {
+    let stub = Stub::default();
+    let (adapter, _, _) = mapped(&stub, supported());
+    stub.busy.lock().unwrap().push(CHAT.into());
+
+    let validity = Arc::new(TestValidity(Arc::new(AtomicUsize::new(0))));
+    let validation_count = validity.0.clone();
+    let attempt = tokio::spawn(async move {
+        adapter
+            .deliver_guarded(&Delivery::new("autonomous", None, false), validity.as_ref())
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        stub.prompts().is_empty(),
+        "busy chat receives no queued prompt"
+    );
+
+    stub.busy.lock().unwrap().clear();
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(7), attempt)
+            .await
+            .expect("wake posts after the chat becomes idle")
+            .unwrap(),
+        Some(PokeOutcome::Sent)
+    );
+    let prompts = stub.prompts();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].1["delivery"], "queue");
+    assert!(validation_count.load(Ordering::SeqCst) >= 2);
 }
 
 #[tokio::test]

@@ -1477,6 +1477,7 @@ impl Watcher {
             Event::TaskChanged { id, project_id, .. } => self.wants_task(id, project_id).await,
             // A wake prompt, and a pane reset, go to the one session they name.
             Event::WakeRequested { session, .. }
+            | Event::AutonomyWakeRequested { session, .. }
             | Event::WakeCancelled { session, .. }
             | Event::ResetRequested { session, .. } => {
                 Ok(session == self.session)

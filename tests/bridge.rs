@@ -1728,7 +1728,7 @@ async fn cancelled_autonomy_wake_waiting_for_busy_codex_turn_never_starts() {
     let wake_id = format!("wake-{}", uuid::Uuid::now_v7());
     frames
         .send(format!(
-            "event: WakeRequested\ndata: {}\n\n",
+            "event: AutonomyWakeRequested\ndata: {}\n\n",
             serde_json::json!({
                 "session": session,
                 "task": null,
@@ -1743,9 +1743,17 @@ async fn cancelled_autonomy_wake_waiting_for_busy_codex_turn_never_starts() {
     tokio::time::timeout(Duration::from_secs(2), adapter.started.notified())
         .await
         .expect("wake reached the busy-turn delivery gate");
+    let wake = serde_json::json!({
+        "session": session,
+        "task": null,
+        "trigger": "autonomy_pickup",
+        "text": "autonomous task prompt",
+        "steer_ok": false,
+        "id": wake_id,
+    });
     frames
         .send(format!(
-            "event: WakeCancelled\ndata: {}\n\n",
+            "event: WakeCancelled\ndata: {}\n\nevent: AutonomyWakeRequested\ndata: {wake}\n\n",
             serde_json::json!({"session": session, "id": wake_id})
         ))
         .unwrap();

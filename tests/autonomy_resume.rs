@@ -487,7 +487,7 @@ impl Env {
     fn prompts(&mut self, session: SessionId) -> Vec<String> {
         let mut out = Vec::new();
         while let Ok(e) = self.events.try_recv() {
-            if let Event::WakeRequested {
+            if let Event::AutonomyWakeRequested {
                 session: s, text, ..
             } = e
                 && s == session
@@ -561,7 +561,7 @@ store_matrix!(
         assert_eq!(env.at(0, &s).await.nudged, 1);
         let wake_id = loop {
             match env.events.recv().await.unwrap() {
-                Event::WakeRequested {
+                Event::AutonomyWakeRequested {
                     session,
                     trigger: WakeTrigger::AutonomyResume,
                     id: Some(id),

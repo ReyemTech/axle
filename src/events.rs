@@ -61,6 +61,18 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
+    /// An autonomy prompt uses a distinct SSE name so older bridges cannot mistake it for
+    /// an ordinary wake and bypass live reservation validation.
+    AutonomyWakeRequested {
+        session: SessionId,
+        task: Option<TaskId>,
+        trigger: WakeTrigger,
+        text: String,
+        #[serde(default)]
+        steer_ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
     /// A previously requested wake must not be delivered (for example, autonomy was
     /// disabled while its wake was queued in a bridge delivery lane).
     WakeCancelled { session: SessionId, id: String },
@@ -119,6 +131,7 @@ impl Event {
             Event::HumanArchived { .. } => "HumanArchived",
             Event::EnrollmentChanged { .. } => "EnrollmentChanged",
             Event::WakeRequested { .. } => "WakeRequested",
+            Event::AutonomyWakeRequested { .. } => "AutonomyWakeRequested",
             Event::WakeCancelled { .. } => "WakeCancelled",
             Event::WakeResult { .. } => "WakeResult",
             Event::RequestCreated { .. } => "RequestCreated",
@@ -142,6 +155,7 @@ impl Event {
             Event::HumanArchived { .. }
             | Event::EnrollmentChanged { .. }
             | Event::WakeRequested { .. }
+            | Event::AutonomyWakeRequested { .. }
             | Event::WakeCancelled { .. }
             | Event::WakeResult { .. }
             | Event::ResetRequested { .. }
@@ -241,6 +255,14 @@ mod tests {
                 steer_ok: false,
                 id: None,
             },
+            Event::AutonomyWakeRequested {
+                session: SessionId::new(),
+                task: Some(TaskId::new()),
+                trigger: WakeTrigger::AutonomyPickup,
+                text: "autonomy".into(),
+                steer_ok: false,
+                id: Some("wake-2".into()),
+            },
             Event::WakeResult {
                 session: SessionId::new(),
                 task: None,
@@ -283,6 +305,16 @@ mod tests {
         };
         assert_eq!(wake.name(), "WakeRequested");
         assert_eq!(wake.project_id(), None);
+        let autonomy = Event::AutonomyWakeRequested {
+            session: SessionId::new(),
+            task: None,
+            trigger: WakeTrigger::AutonomyResume,
+            text: "autonomy".into(),
+            steer_ok: false,
+            id: Some("wake-3".into()),
+        };
+        assert_eq!(autonomy.name(), "AutonomyWakeRequested");
+        assert_eq!(autonomy.project_id(), None);
         let result = Event::WakeResult {
             session: SessionId::new(),
             task: None,

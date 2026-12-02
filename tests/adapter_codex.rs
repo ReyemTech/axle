@@ -5,19 +5,37 @@
 mod common;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axle::bridge::adapters::CodexAdapter;
 use axle::bridge::project::Env;
 use axle::bridge::session_file::{self, ChannelRecord, CodexVia, WakeFile};
-use axle::bridge::wake::{Delivery, PokeOutcome, WakeAdapter};
+use axle::bridge::wake::{Delivery, PokeOutcome, WakeAdapter, WakeValidity};
 use axle::domain::{SessionId, TurnState, WakeChannel};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
+
+struct TestValidity(AtomicBool);
+
+#[async_trait::async_trait]
+impl WakeValidity for TestValidity {
+    async fn is_valid(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    async fn cancelled(&self) {
+        std::future::pending().await
+    }
+
+    fn autonomy(&self) -> bool {
+        true
+    }
+}
 
 const PID: u32 = 5151;
 const THREAD: &str = "019a-thread-1";
@@ -737,6 +755,49 @@ async fn codex_running_turn_is_read_from_the_initial_page() {
         stub.last("turn/steer").unwrap()["params"]["expectedTurnId"],
         "t-run"
     );
+}
+
+#[tokio::test]
+async fn autonomy_turn_off_while_codex_holds_wake_never_starts_without_cancel_frame() {
+    let dir = Scratch::new();
+    let bin = fake_codex(
+        &dir,
+        Fake {
+            version: "0.172.0",
+            daemon: true,
+        },
+    );
+    let stub = Stub::start(
+        &dir.socket(),
+        Behaviour {
+            resume_running: true,
+            ..Behaviour::default()
+        },
+    );
+    let session = SessionId::new();
+    record(&dir, session, None);
+    let adapter = Arc::new(adapter(&dir, bin, session));
+    assert!(adapter.check().await, "check: {:?}", adapter.reason());
+
+    let valid = Arc::new(TestValidity(AtomicBool::new(true)));
+    let delivery = Delivery::new("autonomous", None, false);
+    let attempt = {
+        let adapter = adapter.clone();
+        let valid = valid.clone();
+        tokio::spawn(async move { adapter.deliver_guarded(&delivery, valid.as_ref()).await })
+    };
+    tokio::time::sleep(Duration::from_millis(5100)).await;
+    valid.0.store(false, Ordering::SeqCst);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), attempt)
+            .await
+            .expect("validation polling notices autonomy was turned off")
+            .unwrap(),
+        None
+    );
+    stub.turn("turn/completed", "t-run");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(stub.last("turn/start").is_none());
 }
 
 /// An older Codex that ignores `excludeTurns` sends the whole thread: a long one's answer is

@@ -896,6 +896,18 @@ async fn wake_requested_reaches_only_its_session() {
         })
         .await
         .unwrap();
+    app.state
+        .bus
+        .publish(Event::AutonomyWakeRequested {
+            session: s1,
+            task: None,
+            trigger: WakeTrigger::AutonomyPickup,
+            text: "autonomy prompt".into(),
+            steer_ok: false,
+            id: Some("wake-autonomy-1".into()),
+        })
+        .await
+        .unwrap();
     // Wake results and request hints reach no agent, while cancellation reaches its session.
     for e in [
         Event::WakeResult {
@@ -927,6 +939,12 @@ async fn wake_requested_reaches_only_its_session() {
     assert_eq!(name, "WakeRequested");
     assert_eq!(data["session"], json!(s1));
     assert_eq!(data["trigger"], "human_post");
+    let (name, data) = next_event(&mut st1, Duration::from_secs(1))
+        .await
+        .expect("s1 receives its versioned autonomy wake");
+    assert_eq!(name, "AutonomyWakeRequested");
+    assert_eq!(data["trigger"], "autonomy_pickup");
+    assert_eq!(data["id"], "wake-autonomy-1");
     let (name, data) = next_event(&mut st1, Duration::from_secs(1))
         .await
         .expect("s1 receives its cancellation");

@@ -2,8 +2,8 @@
 //! (spec "When a session is free" and "Routing"), its queue and reservation expiry.
 //!
 //! Every wake is one guarded reservation of a session (`Store::reserve_session`) plus a row in
-//! the wake log and a `WakeRequested` event the session's bridge acts on. The claim stays the
-//! truth: a reservation only stops Axle waking two sessions for one task.
+//! the wake log and a wake event the session's bridge acts on. The claim stays the truth: a
+//! reservation only stops Axle waking two sessions for one task.
 
 pub mod guards;
 mod new_task;
@@ -25,11 +25,43 @@ use crate::http::Shutdown;
 use crate::store::{
     AttemptQuery, Claimant, PendingWake, Reservation, Store, StoreResult, TaskFilter, eligible,
 };
-
 use guards::{
     GuardError, PEER_WAKES_PER_PAIR_HOUR, PEER_WAKES_PER_SESSION_HOUR, SESSION_WAKES_PER_HOUR,
     SESSION_WAKES_PER_MINUTE, TASK_WAKE_GAP,
 };
+
+fn wake_event(
+    session: SessionId,
+    task: Option<TaskId>,
+    trigger: WakeTrigger,
+    text: String,
+    steer_ok: bool,
+    id: Option<String>,
+) -> Event {
+    let autonomy = matches!(
+        trigger,
+        WakeTrigger::AutonomyResume | WakeTrigger::AutonomyPickup | WakeTrigger::AutonomyChain
+    );
+    if autonomy {
+        Event::AutonomyWakeRequested {
+            session,
+            task,
+            trigger,
+            text,
+            steer_ok,
+            id,
+        }
+    } else {
+        Event::WakeRequested {
+            session,
+            task,
+            trigger,
+            text,
+            steer_ok,
+            id,
+        }
+    }
+}
 
 /// How long a woken session has to claim before its reservation lapses.
 pub const RESERVATION: Duration = Duration::minutes(2);
@@ -310,14 +342,14 @@ impl WakeService {
                 .await?;
             match &opts.text {
                 Some(text) if self.events.is_some() => {
-                    self.emit(Event::WakeRequested {
-                        session: session.id,
-                        task: Some(task.id),
+                    self.emit(wake_event(
+                        session.id,
+                        Some(task.id),
                         trigger,
-                        text: text.clone(),
-                        steer_ok: false,
-                        id: self.wake_id(session.id, trigger).await,
-                    })
+                        text.clone(),
+                        false,
+                        self.wake_id(session.id, trigger).await,
+                    ))
                     .await;
                 }
                 Some(_) => {}
@@ -601,14 +633,14 @@ impl WakeService {
         })
         .await?;
         if self.events.is_some() {
-            self.emit(Event::WakeRequested {
+            self.emit(wake_event(
                 session,
-                task: Some(task.id),
+                Some(task.id),
                 trigger,
                 text,
-                steer_ok: false,
-                id: self.wake_id(session, trigger).await,
-            })
+                false,
+                self.wake_id(session, trigger).await,
+            ))
             .await;
         }
         Ok(NudgeOutcome::Sent(session))
@@ -1370,14 +1402,14 @@ impl WakeService {
             at: now,
         })
         .await?;
-        self.emit(Event::WakeRequested {
+        self.emit(wake_event(
             session,
-            task: None,
+            None,
             trigger,
             text,
-            steer_ok: false,
-            id: self.wake_id(session, trigger).await,
-        })
+            false,
+            self.wake_id(session, trigger).await,
+        ))
         .await;
         Ok(Some(session))
     }
@@ -2061,14 +2093,14 @@ impl WakeService {
             },
             None => wake_text(trigger, None),
         };
-        self.emit(Event::WakeRequested {
+        self.emit(wake_event(
             session,
-            task: task.map(|t| t.id),
+            task.map(|t| t.id),
             trigger,
             text,
-            steer_ok: steer_ok(trigger, owns_task),
-            id: self.wake_id(session, trigger).await,
-        })
+            steer_ok(trigger, owns_task),
+            self.wake_id(session, trigger).await,
+        ))
         .await;
     }
 
@@ -2117,15 +2149,15 @@ impl WakeService {
         if inbox_due {
             text.push_str("\nThere is also a taskless inbox wake; call fetch_inbox.");
         }
-        self.emit(Event::WakeRequested {
+        self.emit(wake_event(
             session,
-            task: None,
+            None,
             trigger,
             text,
             // Sent once the session is idle: nothing to steer.
-            steer_ok: false,
-            id: Some(new_wake_id()),
-        })
+            false,
+            Some(new_wake_id()),
+        ))
         .await;
     }
 

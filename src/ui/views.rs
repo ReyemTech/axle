@@ -2209,6 +2209,7 @@ async fn task_frames(state: &AppState, event: &Event) -> UiResult<Frames> {
         }
         // Wake prompts and their results are for the bridge and the wake log, not a page.
         Event::WakeRequested { .. }
+        | Event::AutonomyWakeRequested { .. }
         | Event::WakeCancelled { .. }
         | Event::WakeResult { .. }
         | Event::ResetRequested { .. } => {
