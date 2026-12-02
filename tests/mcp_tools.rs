@@ -2279,6 +2279,49 @@ store_matrix!(
     }
 );
 
+store_matrix!(
+    task_update_pr_adds_to_the_stack_and_unlinks,
+    |store: Arc<dyn Store>| async move {
+        let server = start(store).await;
+        let client = delivering_agent(&server, &[DeliveryStage::InPr, DeliveryStage::Merged]).await;
+        let task = claimed_task(&client).await;
+        let id = task["id"].clone();
+        let pr = |n: i64| format!("https://github.com/acme/web-app/pull/{n}");
+        let first = ok(&client, "task_update", json!({"id": id, "pr": pr(12)})).await;
+        assert_eq!(first["pr_stack"], "PR #12 is 1 of 1 of this task");
+        let second = ok(&client, "task_update", json!({"id": id, "pr": pr(13)})).await;
+        assert_eq!(second["pr_stack"], "PR #13 is 2 of 2 of this task");
+
+        let (is_error, text) = call(
+            &client,
+            "task_update",
+            json!({"id": id, "unlink_pr": pr(14)}),
+        )
+        .await;
+        assert!(is_error);
+        assert_eq!(text, format!("{} is not linked to this task", pr(14)));
+
+        let unlinked = ok(
+            &client,
+            "task_update",
+            json!({"id": id, "unlink_pr": pr(13)}),
+        )
+        .await;
+        assert!(unlinked.get("pr_stack").is_none());
+        let task_id: axle::domain::TaskId = id.as_str().unwrap().parse().unwrap();
+        let left: Vec<_> = server
+            .store
+            .task_prs(&[task_id])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| p.number)
+            .collect();
+        assert_eq!(left, vec![Some(12)]);
+        client.cancel().await.unwrap();
+    }
+);
+
 store_matrix!(task_update_bad_pr_changes_nothing, |store: Arc<
     dyn Store,
 >| async move {

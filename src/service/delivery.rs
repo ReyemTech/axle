@@ -340,6 +340,29 @@ impl DeliveryService {
         })
     }
 
+    /// `task_update { unlink_pr }`'s checks without a write (as `prepare_link`: the task is
+    /// open, the caller is its creator or owner, the URL is a PR of the project's repo), and
+    /// the task holds that PR (`NotLinked` otherwise). The request names the PR to remove.
+    pub async fn prepare_unlink(
+        &self,
+        by: Caller<'_>,
+        task: TaskId,
+        raw_url: &str,
+    ) -> Result<LinkPrRequest, DeliveryError> {
+        let req = self.prepare_link(by, task, raw_url).await?;
+        let held = self.store.task_prs(&[task]).await?;
+        if !held.iter().any(|p| p.url == req.pr.url) {
+            return Err(DeliveryError::NotLinked(req.pr.url));
+        }
+        Ok(req)
+    }
+
+    /// Removes the PR a `prepare_unlink` request names, as its caller.
+    pub async fn unlink_prepared(&self, req: &LinkPrRequest) -> Result<Task, DeliveryError> {
+        self.unlink_pr(req.task, Some(&req.pr.url), req.actor, req.token)
+            .await
+    }
+
     /// Announces a link the store made (`number` is the linked PR's) and turns a refusal
     /// into its error.
     pub async fn linked(

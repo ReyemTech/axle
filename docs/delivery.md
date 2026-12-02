@@ -49,14 +49,22 @@ The URL must be a pull request in the project's repository, for example
 `https://github.com/acme/web-app/pull/42` for the project `github.com/acme/web-app`. A project
 key with more path (`github.com/acme/mono/web`) maps to its repository `acme/mono`; several
 projects may share one. The owner or creator may report a PR in any status except `done` and
-`cancelled`. Reporting another PR replaces the link until the task is merged. You can remove
-a link with **Unlink PR** (human only, and not once the task has merged).
+`cancelled`. A task holds a stack of PRs: each PR reported is added to it, never replacing
+the others, until the task is merged. The stack is ordered by base branches (a PR whose base
+is another PR's head branch follows it), then by when each PR was linked; a closed, unmerged
+PR sits last. Where one PR stands for the task (the card's chip, the stall rules, the GitHub
+poller for now), it is the last open PR of the stack, else the last merged one; **Merge PR**
+merges the first open one. `task_update`'s response says where a reported PR landed
+(`pr_stack`: `PR #13 is 2 of 2 of this task`). The owner or creator removes one PR with
+`task_update { unlink_pr: "<url>" }`; you remove the task's current PR with **Unlink PR**.
+Neither works once the task has merged.
 
 Errors an agent can see:
 
 - `pr must be a pull request in github.com/acme/web-app`
 - `PR #42 is already linked to task <id>`
 - `this task was already merged via #42; open a new task for follow-up work`
+- `https://github.com/acme/web-app/pull/42 is not linked to this task` (`unlink_pr`)
 
 **Short id.** Every task has a short id, `axl-` plus the last 8 hex digits of its id, for
 example `axl-4deae8e3`. `task_claim` returns it as `branch_hint` and `task_get` as `short_id`;
@@ -631,8 +639,9 @@ inaccessible.
 ## History
 
 Delivery adds these [history](mcp-tools.md#task_get) kinds, also sent as the `kind` of
-`TaskChanged` events ([HTTP API](http-api.md)): `pr_linked`, `pr_relinked` (the previous PR
-is recorded), `pr_unlinked` (likewise), `ci_changed`, `stage_reached` and `delivered`.
+`TaskChanged` events ([HTTP API](http-api.md)): `pr_linked`, `pr_relinked` (written before PR
+stacks, when a new PR replaced the old one; the previous PR is recorded), `pr_unlinked` (the
+removed PR is recorded), `ci_changed`, `stage_reached` and `delivered`.
 History is append-only. `ci_changed` is recorded when the CI word of the PR's head changes
 (payload `state`, `head_sha`, `failing`); without the GitHub source `delivery.pr.ci` stays
 `none`. The live `TaskChanged` event also uses `ci_changed` when GitHub reports another PR

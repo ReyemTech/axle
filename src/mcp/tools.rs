@@ -361,9 +361,13 @@ pub struct TaskUpdateParams {
     /// Move this top-level task under this parent task (id; creator or owner only). The
     /// parent must be open for subtasks and in the task's project or one it spans.
     pub parent: Option<String>,
-    /// URL of the pull request you opened for this task (creator or owner). Report it as
-    /// soon as it exists; reporting another PR replaces the link until the task is merged.
+    /// URL of a pull request you opened for this task (creator or owner). Report each PR as
+    /// soon as it exists: every PR you report is added to the task's stack (stacked PRs are
+    /// ordered by their base branches), and the response says where it landed.
     pub pr: Option<String>,
+    /// URL of a PR to remove from this task's stack (creator or owner), such as one opened
+    /// by mistake. Refused once the task's own stage reached `merged`.
+    pub unlink_pr: Option<String>,
     /// Where this task's work lives, when it is not where you run: `{"path": "<absolute
     /// worktree or checkout path>", "branch": "<git branch>"}` (creator or owner only; the
     /// host is yours). Set it when the work moves to another worktree or directory, such as
@@ -1448,13 +1452,15 @@ impl AxleMcp {
             && unrelate.is_empty()
             && parent.is_none()
             && p.pr.is_none()
+            && p.unlink_pr.is_none()
             && workspace.is_none()
             && paths.is_none()
             && p.priority.is_none()
         {
             return Err(ToolError::invalid(
                 "nothing to update: pass `status`, `title`, `body`, `add_projects`, `related`, \
-                 `unrelate`, `parent`, `pr`, `workspace`, `paths` and/or `priority`",
+                 `unrelate`, `parent`, `pr`, `unlink_pr`, `workspace`, `paths` and/or \
+                 `priority`",
             ));
         }
         // Only the holder declares paths: refused before any other write.
@@ -1572,6 +1578,15 @@ impl AxleMcp {
             ),
             None => None,
         };
+        let unlink = match &p.unlink_pr {
+            Some(url) => Some(
+                self.state
+                    .delivery
+                    .prepare_unlink(Caller::Agent(me), id, url)
+                    .await?,
+            ),
+            None => None,
+        };
         // A status change and the PR link are one store transaction, so a refused transition
         // (an unclaimed task to review, a block without a reason) links nothing, and a
         // refused link changes no status. Both are the first writes: everything after them
@@ -1627,6 +1642,9 @@ impl AxleMcp {
                 }
             }
         };
+        if let Some(unlink) = &unlink {
+            task = Some(self.state.delivery.unlink_prepared(unlink).await?);
+        }
         if p.title.is_some() || p.body.is_some() {
             task = Some(self.state.tasks.edit(me, id, p.title, p.body).await?);
         }
@@ -1668,18 +1686,30 @@ impl AxleMcp {
             task = Some(self.state.tasks.set_workspace(me, id, ws).await?);
         }
         let mut labels = self.labels();
-        match paths {
+        let mut v = match paths {
             Some(paths) => {
                 let (declared, overlaps) = self.state.tasks.declare_paths(me, id, &paths).await?;
                 let mut v = self.summary(&mut labels, &declared.task).await?;
                 add_paths(&mut labels, &mut v, &declared.paths, &overlaps).await?;
-                Ok(v)
+                v
             }
             None => {
                 let task = task.expect("at least one update ran");
-                self.summary(&mut labels, &task).await
+                self.summary(&mut labels, &task).await?
+            }
+        };
+        if let Some(link) = &link {
+            let stack = self
+                .state
+                .store
+                .task_prs(&[id])
+                .await
+                .map_err(crate::service::delivery::DeliveryError::from)?;
+            if let Some(pr) = stack.iter().find(|s| s.url == link.pr.url) {
+                v["pr_stack"] = json!(stack_words(pr));
             }
         }
+        Ok(v)
     }
 
     /// `v` (a just-claimed task) with the paths declared for it and their overlaps, when the
@@ -1998,4 +2028,12 @@ fn waiting_on(w: WaitingOnParam) -> Result<WaitingOn, ToolError> {
         },
         _ => Err(ToolError::invalid(SHAPE)),
     }
+}
+
+/// Where a reported PR landed in its task's stack, for `task_update`'s response.
+fn stack_words(pr: &crate::domain::TaskPr) -> String {
+    let name = pr
+        .number
+        .map_or_else(|| "this PR".to_string(), |n| format!("PR #{n}"));
+    format!("{name} is {} of {} of this task", pr.position, pr.of)
 }
