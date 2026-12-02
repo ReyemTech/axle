@@ -262,7 +262,9 @@ impl WakeAdapter for OpencodeSession {
             return Some(self.deliver(d).await);
         }
         if let Some(reason) = self.gate.reason() {
-            return Some(PokeOutcome::Refused(format!("OpenCode wake is off: {reason}")));
+            return Some(PokeOutcome::Refused(format!(
+                "OpenCode wake is off: {reason}"
+            )));
         }
         let Some(native) = self.native() else {
             return Some(PokeOutcome::Refused(
@@ -290,10 +292,12 @@ impl WakeAdapter for OpencodeSession {
                     }
                     let path = format!("/api/session/{native}/prompt");
                     let body = json!({ "text": d.text, "delivery": "queue" }).to_string();
-                    return Some(match (self.request)(Method::POST, &path, Some(body)).await {
-                        Ok(_) => PokeOutcome::Sent,
-                        Err(e) => PokeOutcome::Failed(e.to_string()),
-                    });
+                    return Some(
+                        match (self.request)(Method::POST, &path, Some(body)).await {
+                            Ok(_) => PokeOutcome::Sent,
+                            Err(e) => PokeOutcome::Failed(e.to_string()),
+                        },
+                    );
                 }
             }
         }

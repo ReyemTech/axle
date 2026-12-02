@@ -452,7 +452,8 @@ impl Pending {
             .lock()
             .expect("cancelled lock")
             .insert(id.to_string());
-        self.changes.send_modify(|version| *version = version.wrapping_add(1));
+        self.changes
+            .send_modify(|version| *version = version.wrapping_add(1));
     }
 
     fn is_cancelled(&self, id: &str) -> bool {
@@ -477,10 +478,7 @@ impl Pending {
 
     fn remove(&self, id: &str) {
         self.ids.lock().expect("pending lock").remove(id);
-        self.cancelled
-            .lock()
-            .expect("cancelled lock")
-            .remove(id);
+        self.cancelled.lock().expect("cancelled lock").remove(id);
     }
 }
 
@@ -572,8 +570,8 @@ fn lane(
                 &data,
                 &pending,
             ))
-                .catch_unwind()
-                .await;
+            .catch_unwind()
+            .await;
             if one.is_err() {
                 bridge.problem("a wake failed unexpectedly; continuing");
             }
@@ -648,7 +646,7 @@ async fn handle(
         } => return,
         outcome = perform => outcome,
     };
-    let Some(outcome) = outcome.flatten() else {
+    let Some(outcome) = outcome else {
         return;
     };
     let (name, detail) = match outcome {
@@ -697,7 +695,8 @@ impl WakeValidity for DeliveryValidity<'_> {
         match self.bridge.validate_wake(self.http, self.session, id).await {
             Ok(valid) => valid,
             Err(Rejected::NotFound) => {
-                self.bridge.problem("wake validation: the server has no such route");
+                self.bridge
+                    .problem("wake validation: the server has no such route");
                 false
             }
             Err(Rejected::Other(reason)) => {

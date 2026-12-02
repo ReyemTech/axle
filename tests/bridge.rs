@@ -1689,7 +1689,10 @@ async fn controlled_wake_server() -> (String, tokio::sync::mpsc::UnboundedSender
                 let rx = incoming.lock().unwrap().take().unwrap();
                 let stream = futures_util::stream::unfold(rx, |mut rx| async move {
                     rx.recv().await.map(|frame| {
-                        (Ok::<Bytes, std::convert::Infallible>(Bytes::from(frame)), rx)
+                        (
+                            Ok::<Bytes, std::convert::Infallible>(Bytes::from(frame)),
+                            rx,
+                        )
                     })
                 });
                 Response::builder()

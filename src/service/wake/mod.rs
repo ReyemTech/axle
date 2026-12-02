@@ -1520,8 +1520,8 @@ impl WakeService {
         let Some(task) = self.store.get_task(task_id).await? else {
             return Ok(false);
         };
-        let effective = crate::service::settings::effective(&*self.store, Some(task.project_id))
-            .await?;
+        let effective =
+            crate::service::settings::effective(&*self.store, Some(task.project_id)).await?;
         Ok(crate::service::autonomy::Mode::parse(effective.autonomy().mode).resumes())
     }
 

@@ -1479,9 +1479,7 @@ impl Watcher {
             Event::WakeRequested { session, .. }
             | Event::AutonomyWakeRequested { session, .. }
             | Event::WakeCancelled { session, .. }
-            | Event::ResetRequested { session, .. } => {
-                Ok(session == self.session)
-            }
+            | Event::ResetRequested { session, .. } => Ok(session == self.session),
             // The human's inbox, wake results and work-request hints are not an agent's
             // business, nor is the GitHub source's health (it drives the UI banner only).
             Event::HumanArchived { .. }
