@@ -1252,6 +1252,143 @@ async fn ci_refetch_counts_against_the_cap() {
 }
 
 #[tokio::test]
+async fn ci_unchanged_pair_keeps_using_conditional_etags() {
+    let f = fx(&[DeliveryStage::InPr, DeliveryStage::Merged]).await;
+    f.auto_complete(false).await;
+    let t = f.delivering(12).await;
+    f.quiet(12, "aa1");
+    f.stub.get(
+        &checks_path("aa1"),
+        vec![
+            StubResponse::ok(checks(&[("lint", "completed", Some("success"))]))
+                .etag("\"c1\"")
+                .conditional(),
+        ],
+    );
+    f.stub.get(
+        &status_path("aa1"),
+        vec![StubResponse::ok(no_status()).etag("\"s1\"").conditional()],
+    );
+
+    f.poller.cycle().await;
+    f.clock.advance(time::Duration::minutes(2));
+    f.poller.cycle().await;
+    assert_eq!(
+        f.store
+            .get_etag("GET /repos/acme/web/commits/aa1/check-runs?per_page=100")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("\"c1\"")
+    );
+    for _ in 0..2 {
+        f.clock.advance(time::Duration::minutes(2));
+        f.stub.clear();
+        let report = f.poller.cycle().await;
+        let requests = f.stub.requests();
+        assert_eq!(
+            report.not_modified, 2,
+            "both CI reads should be unchanged: {requests:?}"
+        );
+        for (path, etag) in [
+            (checks_path("aa1"), "\"c1\""),
+            (status_path("aa1"), "\"s1\""),
+        ] {
+            assert!(
+                requests
+                    .iter()
+                    .any(|r| r.path_and_query == path && r.if_none_match.as_deref() == Some(etag)),
+                "missing conditional request for {path}: {requests:?}"
+            );
+        }
+        assert_eq!(
+            f.store.task_pr(t.id).await.unwrap().unwrap().ci_state,
+            CiState::Passing
+        );
+    }
+}
+
+#[tokio::test]
+async fn changed_ci_half_refetches_unchanged_half_when_budget_remains() {
+    let f = fx_with(
+        "t0k",
+        &[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", "10")],
+        &[DeliveryStage::InPr, DeliveryStage::Merged],
+    )
+    .await;
+    f.auto_complete(false).await;
+    let t = f.delivering(12).await;
+    f.quiet(12, "aa1");
+    f.stub.get(
+        &checks_path("aa1"),
+        vec![StubResponse::ok(checks(&[("lint", "completed", Some("success"))]))
+            .etag("\"c1\"")],
+    );
+    f.stub.get(
+        &status_path("aa1"),
+        vec![StubResponse::ok(no_status()).etag("\"s1\"")],
+    );
+
+    for _ in 0..3 {
+        f.poller.cycle().await;
+        if f.store.task_pr(t.id).await.unwrap().unwrap().ci_state == CiState::Passing {
+            break;
+        }
+        f.clock.advance(time::Duration::minutes(2));
+    }
+    assert_eq!(
+        f.store.task_pr(t.id).await.unwrap().unwrap().ci_state,
+        CiState::Passing
+    );
+    assert_eq!(
+        f.store
+            .get_etag("GET /repos/acme/web/commits/aa1/status?per_page=100")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("\"s1\"")
+    );
+
+    f.stub.get(
+        &checks_path("aa1"),
+        vec![
+            StubResponse::ok(checks(&[("lint", "completed", Some("failure"))]))
+                .etag("\"c2\""),
+        ],
+    );
+    f.stub.get(
+        &status_path("aa1"),
+        vec![
+            StubResponse::not_modified(),
+            StubResponse::ok(no_status()).etag("\"s1\""),
+        ],
+    );
+    f.clock.advance(time::Duration::minutes(2));
+    f.stub.clear();
+    let report = f.poller.cycle().await;
+
+    assert!(report.requests <= 10, "{report:?}");
+    assert_eq!(
+        f.store.task_pr(t.id).await.unwrap().unwrap().ci_state,
+        CiState::Failing
+    );
+    let requests = f.stub.requests();
+    let status_reads: Vec<_> = requests
+        .iter()
+        .filter(|r| r.path_and_query == status_path("aa1"))
+        .collect();
+    assert_eq!(
+        status_reads.len(),
+        2,
+        "the unchanged half is refetched: {requests:?}"
+    );
+    assert_eq!(
+        status_reads[1].if_none_match, None,
+        "refetch must be unconditional"
+    );
+}
+
+#[tokio::test]
 async fn review_pages_never_push_planned_work_over_the_cap() {
     let f = fx_with(
         "t0k",

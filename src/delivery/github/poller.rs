@@ -765,18 +765,25 @@ impl Poller {
                                 .await
                         }
                     };
-                    if matches!(&runs, Some(Fetched::NotModified)) {
-                        st.fresh_next.insert(fresh_key(&item.repo, &checks_path));
-                    }
-                    if matches!(&status, Some(Fetched::NotModified)) {
-                        st.fresh_next
-                            .insert(fresh_key(&item.repo, &status_path(sha)));
-                    }
-                    let pair_ready = matches!(&runs, Some(Fetched::Fresh { .. }))
-                        && matches!(&status, Some(Fetched::Fresh { .. }));
+                    let pair_ready = matches!(
+                        &runs,
+                        Some(Fetched::Fresh { .. } | Fetched::NotModified)
+                    ) && matches!(
+                        &status,
+                        Some(Fetched::Fresh { .. } | Fetched::NotModified)
+                    );
                     if pair_ready {
                         checks.insert(task, (runs, status));
                     } else {
+                        // If its partner could not be read this cycle, a 304 cannot be
+                        // applied yet. Re-read that half unconditionally with the partner.
+                        if matches!(&runs, Some(Fetched::NotModified)) {
+                            st.fresh_next.insert(fresh_key(&item.repo, &checks_path));
+                        }
+                        if matches!(&status, Some(Fetched::NotModified)) {
+                            st.fresh_next
+                                .insert(fresh_key(&item.repo, &status_path(sha)));
+                        }
                         pending.checks = cache_fresh(runs);
                         pending.status = cache_fresh(status);
                         if !pending.is_empty() {
