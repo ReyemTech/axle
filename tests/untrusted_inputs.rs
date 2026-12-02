@@ -12,8 +12,8 @@ use axle::delivery::signal::{ReportBody, ReportKind};
 use axle::domain::{ProjectId, SignalSource};
 use axle::hook::Harness;
 use axle::http::{AppState, router};
-use axle::store::sqlite::SqliteStore;
 use axle::store::Store;
+use axle::store::sqlite::SqliteStore;
 use axle::usage::parsers::{self, ParserState, parse_all};
 use axum::body::Body;
 use axum::http::{HeaderName, HeaderValue, Request, header};
@@ -331,7 +331,9 @@ async fn mcp_app() -> McpApp {
 
 #[test]
 fn typed_mcp_arguments_dispatch_numeric_limits_and_return_tool_content() {
-    let _lock = MCP_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _lock = MCP_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let runtime = runtime();
     let app = runtime.block_on(mcp_app());
     let strategy = (1u32..=100, bounded_bytes(), bounded_string(), 0usize..=16);
@@ -367,7 +369,11 @@ fn typed_mcp_arguments_dispatch_numeric_limits_and_return_tool_content() {
             prop_assert!(
                 result.is_ok(),
                 "valid arguments should return an MCP result: {}",
-                result.as_ref().err().map(ToString::to_string).unwrap_or_default()
+                result
+                    .as_ref()
+                    .err()
+                    .map(ToString::to_string)
+                    .unwrap_or_default()
             );
             let result = result.unwrap();
             prop_assert!(!result.is_error.unwrap_or(false));
@@ -377,9 +383,12 @@ fn typed_mcp_arguments_dispatch_numeric_limits_and_return_tool_content() {
                 .filter_map(|item| item.as_text().map(|text| text.text.as_str()))
                 .collect::<Vec<_>>()
                 .join("\n");
-            prop_assert!(!output.is_empty(), "successful tool result must contain text");
-            let output: serde_json::Value = serde_json::from_str(&output)
-                .expect("project_list success content is JSON");
+            prop_assert!(
+                !output.is_empty(),
+                "successful tool result must contain text"
+            );
+            let output: serde_json::Value =
+                serde_json::from_str(&output).expect("project_list success content is JSON");
             prop_assert!(output.get("projects").is_some());
             prop_assert!(output.get("next").is_some());
             Ok(())
@@ -390,7 +399,9 @@ fn typed_mcp_arguments_dispatch_numeric_limits_and_return_tool_content() {
 
 #[test]
 fn typed_mcp_arguments_reject_wrong_limit_types() {
-    let _lock = MCP_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _lock = MCP_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let runtime = runtime();
     let app = runtime.block_on(mcp_app());
     let wrong_limit = prop_oneof![
