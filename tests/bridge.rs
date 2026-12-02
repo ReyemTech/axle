@@ -1536,6 +1536,7 @@ store_matrix!(
 struct Gated {
     gate: tokio::sync::Semaphore,
     done: Mutex<Vec<String>>,
+    delivered_ids: Mutex<Vec<String>>,
     cancelled: Mutex<Vec<String>>,
     started: tokio::sync::Notify,
     dropped: tokio::sync::Notify,
@@ -1566,6 +1567,7 @@ impl WakeAdapter for Gated {
     }
     async fn deliver(&self, d: &axle::bridge::wake::Delivery) -> PokeOutcome {
         let _drop = NotifyOnDrop(&self.dropped);
+        self.delivered_ids.lock().unwrap().push(d.id.clone());
         if !d.steer_ok {
             self.started.notify_one();
             let _open = self.gate.acquire().await.unwrap();
@@ -1669,6 +1671,7 @@ async fn gated_listener(
     let adapter = Arc::new(Gated {
         gate: tokio::sync::Semaphore::new(0),
         done: Mutex::default(),
+        delivered_ids: Mutex::default(),
         cancelled: Mutex::default(),
         started: tokio::sync::Notify::new(),
         dropped: tokio::sync::Notify::new(),
@@ -1729,6 +1732,7 @@ async fn cancelled_autonomy_wake_waiting_for_busy_codex_turn_never_starts() {
     let adapter = Arc::new(Gated {
         gate: tokio::sync::Semaphore::new(0),
         done: Mutex::default(),
+        delivered_ids: Mutex::default(),
         cancelled: Mutex::default(),
         started: tokio::sync::Notify::new(),
         dropped: tokio::sync::Notify::new(),
@@ -1792,6 +1796,7 @@ async fn cancellation_before_wake_arrives_is_remembered() {
     let adapter = Arc::new(Gated {
         gate: tokio::sync::Semaphore::new(0),
         done: Mutex::default(),
+        delivered_ids: Mutex::default(),
         cancelled: Mutex::default(),
         started: tokio::sync::Notify::new(),
         dropped: tokio::sync::Notify::new(),
@@ -1840,6 +1845,7 @@ async fn cancellation_after_delivery_reaches_harness_adapter() {
     let adapter = Arc::new(Gated {
         gate: tokio::sync::Semaphore::new(0),
         done: Mutex::default(),
+        delivered_ids: Mutex::default(),
         cancelled: Mutex::default(),
         started: tokio::sync::Notify::new(),
         dropped: tokio::sync::Notify::new(),
@@ -1872,6 +1878,7 @@ async fn cancellation_after_delivery_reaches_harness_adapter() {
             .contains(&"already handed to the harness".to_string())
     })
     .await;
+    assert_eq!(adapter.delivered_ids.lock().unwrap().as_slice(), &[wake_id.clone()]);
     frames
         .send(format!(
             "event: WakeCancelled\ndata: {}\n\n",
@@ -1882,6 +1889,7 @@ async fn cancellation_after_delivery_reaches_harness_adapter() {
         adapter.cancelled.lock().unwrap().contains(&wake_id)
     })
     .await;
+    assert_eq!(adapter.cancelled.lock().unwrap().as_slice(), &[wake_id]);
     looped.abort();
 }
 

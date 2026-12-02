@@ -318,9 +318,13 @@ impl WakeAdapter for OpencodeSession {
                     .to_string();
                     let submit = (self.request)(Method::POST, &path, Some(body));
                     tokio::pin!(submit);
+                    let submit_started = std::sync::atomic::AtomicBool::new(false);
                     let result = tokio::select! {
                         biased;
                         () = validity.cancelled() => {
+                            if !submit_started.load(Ordering::SeqCst) {
+                                return None;
+                            }
                             // Keep the POST alive so DELETE cannot overtake admission. Even
                             // when the response is lost, delete the stable id afterward.
                             let _ = submit.await;
@@ -331,7 +335,10 @@ impl WakeAdapter for OpencodeSession {
                             }
                             return None;
                         }
-                        result = &mut submit => result,
+                        result = async {
+                            submit_started.store(true, Ordering::SeqCst);
+                            submit.as_mut().await
+                        } => result,
                     };
                     return match result {
                         Ok(_) if !validity.is_valid().await => {

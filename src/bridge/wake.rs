@@ -72,11 +72,26 @@ pub struct Delivery {
 impl Delivery {
     /// A delivery of `text` with a fresh id.
     pub fn new(text: impl Into<String>, task: Option<TaskId>, steer_ok: bool) -> Self {
+        Self::with_id(
+            format!("axl-{}", uuid::Uuid::now_v7()),
+            text,
+            task,
+            steer_ok,
+        )
+    }
+
+    /// A delivery whose id is correlated with the server wake that requested it.
+    pub fn with_id(
+        id: impl Into<String>,
+        text: impl Into<String>,
+        task: Option<TaskId>,
+        steer_ok: bool,
+    ) -> Self {
         Self {
             text: text.into(),
             task,
             steer_ok,
-            id: format!("axl-{}", uuid::Uuid::now_v7()),
+            id: id.into(),
         }
     }
 }
@@ -178,10 +193,13 @@ pub trait WakeAdapter: Send + Sync {
         delivery: &Delivery,
         validity: &dyn WakeValidity,
     ) -> Option<PokeOutcome> {
-        if validity.is_valid().await {
-            Some(self.deliver(delivery).await)
-        } else {
-            None
+        if !validity.is_valid().await {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            () = validity.cancelled() => None,
+            outcome = self.deliver(delivery) => Some(outcome),
         }
     }
     /// Cancels an autonomy delivery that may already be queued in the harness. Most
@@ -395,6 +413,7 @@ async fn wake_round(
 #[derive(Clone)]
 struct Pending {
     ids: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    active: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     cancelled: Arc<std::sync::Mutex<CancelledIds>>,
     changes: tokio::sync::watch::Sender<u64>,
 }
@@ -432,6 +451,7 @@ impl Default for Pending {
         let (changes, _) = tokio::sync::watch::channel(0);
         Self {
             ids: Default::default(),
+            active: Default::default(),
             cancelled: Default::default(),
             changes,
         }
@@ -452,13 +472,34 @@ impl Pending {
         ids.insert(id)
     }
 
-    fn cancel(&self, id: &str) {
+    /// Returns whether adapter cancellation can run now, or must wait for the active
+    /// delivery to settle so a DELETE cannot overtake its submission.
+    fn cancel(&self, id: &str) -> bool {
         self.cancelled
             .lock()
             .expect("cancelled lock")
             .insert(id.to_string());
         self.changes
             .send_modify(|version| *version = version.wrapping_add(1));
+        !self.active.lock().expect("active lock").contains(id)
+    }
+
+    fn begin(&self, id: &str) {
+        self.active
+            .lock()
+            .expect("active lock")
+            .insert(id.to_string());
+    }
+
+    /// Marks a delivery as settled. Returns true if cancellation raced its completion,
+    /// so the adapter needs a final cleanup after submission has finished.
+    fn finish(&self, id: &str) -> bool {
+        self.active.lock().expect("active lock").remove(id);
+        self.cancelled
+            .lock()
+            .expect("cancelled lock")
+            .ids
+            .contains(id)
     }
 
     fn is_cancelled(&self, id: &str) -> bool {
@@ -483,6 +524,7 @@ impl Pending {
 
     fn remove(&self, id: &str) {
         self.ids.lock().expect("pending lock").remove(id);
+        self.active.lock().expect("active lock").remove(id);
         self.cancelled.lock().expect("cancelled lock").remove(id);
     }
 }
@@ -548,13 +590,15 @@ impl Lanes {
             return;
         };
         if cancel.session == self.session {
-            self.pending.cancel(&cancel.id);
-            let (bridge, adapter, id) = (self.bridge.clone(), self.adapter.clone(), cancel.id);
-            tokio::spawn(async move {
-                if let Err(reason) = adapter.cancel_delivery(&id).await {
-                    bridge.problem(&format!("wake cancellation: {reason}"));
-                }
-            });
+            let cancel_now = self.pending.cancel(&cancel.id);
+            if cancel_now {
+                let (bridge, adapter, id) = (self.bridge.clone(), self.adapter.clone(), cancel.id);
+                tokio::spawn(async move {
+                    if let Err(reason) = adapter.cancel_delivery(&id).await {
+                        bridge.problem(&format!("wake cancellation: {reason}"));
+                    }
+                });
+            }
         }
     }
 }
@@ -577,6 +621,12 @@ fn lane(
     );
     tokio::spawn(async move {
         while let Some(data) = work.recv().await {
+            let id = serde_json::from_str::<WakeData>(&data)
+                .ok()
+                .and_then(|wake| wake.id);
+            if let Some(id) = id.as_deref() {
+                pending.begin(id);
+            }
             let one = AssertUnwindSafe(handle(
                 &bridge,
                 adapter.as_ref(),
@@ -591,7 +641,12 @@ fn lane(
                 bridge.problem("a wake failed unexpectedly; continuing");
             }
             // Reported (or given up on): the same wake sent again is a new one.
-            if let Ok(WakeData { id: Some(id), .. }) = serde_json::from_str::<WakeData>(&data) {
+            if let Some(id) = id {
+                if pending.finish(&id)
+                    && let Err(reason) = adapter.cancel_delivery(&id).await
+                {
+                    bridge.problem(&format!("wake cancellation: {reason}"));
+                }
                 pending.remove(&id);
             }
         }
@@ -629,7 +684,10 @@ async fn handle(
         bridge.problem("an autonomy wake had no id; ignoring it");
         return;
     }
-    let delivery = Delivery::new(wake.text, wake.task, wake.steer_ok);
+    let delivery = match wake.id.clone() {
+        Some(id) => Delivery::with_id(id, wake.text, wake.task, wake.steer_ok),
+        None => Delivery::new(wake.text, wake.task, wake.steer_ok),
+    };
     let validity = DeliveryValidity {
         bridge,
         http,
@@ -650,17 +708,7 @@ async fn handle(
             ))),
         }
     };
-    let outcome = tokio::select! {
-        biased;
-        () = async {
-            if let Some(id) = wake.id.as_deref() {
-                pending.wait_cancelled(id).await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        } => return,
-        outcome = perform => outcome,
-    };
+    let outcome = perform.await;
     let Some(outcome) = outcome else {
         return;
     };

@@ -75,6 +75,23 @@ impl WakeValidity for CancellableValidity {
     }
 }
 
+struct ImmediateCancellationValidity;
+
+#[async_trait::async_trait]
+impl WakeValidity for ImmediateCancellationValidity {
+    async fn is_valid(&self) -> bool {
+        true
+    }
+
+    async fn cancelled(&self) {
+        // Model a cancel event already queued when the submission select starts.
+    }
+
+    fn autonomy(&self) -> bool {
+        true
+    }
+}
+
 const CHAT: &str = "ses_axl0123456789abcdef";
 
 /// One recorded call: method, path, JSON body.
@@ -390,6 +407,49 @@ async fn autonomy_wake_cancels_opencode_prompt_queued_during_submission() {
         }),
         "revoking autonomy cancels the prompt queued by OpenCode: {calls:?}"
     );
+}
+
+#[tokio::test]
+async fn autonomy_wake_cancelled_before_submission_never_posts_prompt() {
+    let stub = Stub::default();
+    let (adapter, _, _) = mapped(&stub, supported());
+    let validity = ImmediateCancellationValidity;
+    let delivery = Delivery::new("autonomous", None, false);
+
+    assert_eq!(
+        adapter
+            .deliver_guarded(&delivery, &validity)
+            .await,
+        None
+    );
+    assert!(
+        stub.calls.lock().unwrap().iter().all(|(method, _, _)| method != "POST"),
+        "a cancellation already ready before submission must not enqueue a prompt"
+    );
+}
+
+#[tokio::test]
+async fn late_opencode_cancellation_deletes_the_submitted_prompt_id() {
+    let stub = Stub::default();
+    let (adapter, _, _) = mapped(&stub, supported());
+    let validity = TestValidity(Arc::new(AtomicUsize::new(0)));
+    let wake_id = "wake-123";
+    let delivery = Delivery::with_id(wake_id, "autonomous", None, false);
+
+    assert_eq!(
+        adapter
+            .deliver_guarded(&delivery, &validity)
+            .await,
+        Some(PokeOutcome::Sent)
+    );
+    adapter.cancel_delivery(wake_id).await.unwrap();
+
+    let expected = "/api/session/ses_axl0123456789abcdef/inbox/msg_axl_wake_123";
+    let calls = stub.calls.lock().unwrap();
+    assert!(calls.iter().any(|(method, path, body)| {
+        method == "POST" && path.ends_with("/prompt") && body.as_ref().is_some_and(|body| body["id"] == "msg_axl_wake_123")
+    }));
+    assert!(calls.iter().any(|(method, path, _)| method == "DELETE" && path == expected));
 }
 
 #[tokio::test]
