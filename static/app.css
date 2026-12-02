@@ -984,6 +984,10 @@ button.quick-reply { white-space: normal; height: auto; min-height: 30px; paddin
 .task-head[data-status="review"] .status, .task-head .status[data-aspect="plan-submitted"] { color: var(--warn); }
 .plan-flag { font-size: 12.5px; color: var(--muted); }
 .task-meta .status[data-aspect="plan-submitted"], .task-meta .status[data-aspect="planning"] { text-transform: none; }
+.task-meta .priority { color: var(--muted); }
+.task-meta .priority:is([data-priority="urgent"], [data-priority="high"]) { font-weight: 600; }
+.task-meta .priority[data-priority="urgent"] { color: var(--danger); }
+.task-meta .priority[data-priority="high"] { color: var(--warn); }
 label.check:has(input:disabled) { color: var(--muted); cursor: default; }
 .also { display: inline-flex; flex-wrap: wrap; gap: 2px 10px; align-items: baseline; }
 .task-head[data-status="done"] .status { color: var(--ok); }
@@ -1036,6 +1040,8 @@ label.check:has(input:disabled) { color: var(--muted); cursor: default; }
 .segmented a { display: flex; align-items: center; height: 28px; padding: 0 12px; color: var(--muted); text-decoration: none; font-size: 13px; }
 .segmented a:hover { color: var(--text); background: var(--surface-2); }
 .segmented a:is([aria-current="page"], [aria-current="true"]) { background: var(--text); color: var(--bg); font-weight: 600; }
+.priority-filter { display: flex; align-items: center; gap: 6px; margin: -4px 0 12px; }
+.priority-filter .filter-label { color: var(--muted); font-size: 12px; }
 .filter { display: flex; gap: 8px; align-items: center; min-width: 0; }
 .inbox-bar .filter { flex: 1 1 220px; max-width: 480px; }
 .search-field { flex: 1; }
@@ -1203,6 +1209,7 @@ label.check:has(input:disabled) { color: var(--muted); cursor: default; }
   .pulse { gap: 10px; }
   .board-bar { flex-wrap: nowrap; }
   .density a { padding: 0 8px; }
+  .priority-filter .segmented a { padding: 0 8px; }
   .board-bar:has(.new-task[open]) { flex-wrap: wrap; }
   .lines {
     flex: 1 1 0;
@@ -1333,3 +1340,7 @@ a.chip:hover { text-decoration: underline; }
 .chip[data-chip="autonomy"] { border-color: var(--rule-strong); background: transparent; color: var(--muted); }
 :is(.chip, .key-tag)[data-chip="nudge"] { border-color: var(--warn); background: transparent; color: var(--warn); }
 .board-bar .autonomy-chip { white-space: nowrap; }
+/* Task priority chips (urgent, high, low; normal has none). The word carries the meaning. */
+:is(.chip, .key-tag)[data-chip="priority-urgent"] { border-color: var(--danger); background: var(--danger-soft); color: var(--danger); }
+:is(.chip, .key-tag)[data-chip="priority-high"] { border-color: var(--warn); background: var(--warn-soft); color: var(--warn); }
+:is(.chip, .key-tag)[data-chip="priority-low"] { border-color: var(--rule-strong); background: transparent; color: var(--muted); }

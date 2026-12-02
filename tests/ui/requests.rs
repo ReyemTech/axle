@@ -390,3 +390,25 @@ async fn session_row_shows_woken() {
     let woken = select_texts(&page, ".agents .agent-woken");
     assert_eq!(woken, ["woken 2m ago · Roll the users"], "{}", page.body);
 }
+
+#[tokio::test]
+async fn requested_lane_priority_first() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    ask(&app, &infra, "older normal", "b").await;
+    let high = ask(&app, &infra, "newer high", "b").await;
+    app.state
+        .tasks
+        .set_priority(Caller::Human, high.id, axle::domain::Priority::High)
+        .await
+        .unwrap();
+    let page = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(
+            &page,
+            ".column[data-status=open] [data-lane=requested] .card-title a"
+        ),
+        ["newer high", "older normal"]
+    );
+}

@@ -72,6 +72,18 @@ whose reserved paths (declared, or changed in its open PR) overlap other live wo
 (N other tasks; hover for what it means; see
 [file reservations](mcp-tools.md#file-reservations)).
 
+A task that is not normal priority shows a **priority chip** in words: `urgent priority`,
+`high priority` or `low priority` (normal shows none). It is a different chip from **urgent**,
+which means urgent mail in the task's thread; a task can carry both. See
+[task priority](concepts.md#tasks-are-threads).
+
+**Priority** under the board bar filters the board: **Any** (the default), **Urgent**, **High**,
+**Normal** or **Low**. The choice is kept in the page address (`/ui/board?priority=high`),
+together with the project filter and any expanded columns, so the column refreshes, **Show N
+more** and the Detailed / Compact switch keep it. Every column, its header count and the Done
+column's counts show only that priority. An unknown value is refused ("Priority is low,
+normal, high or urgent.").
+
 When a project has [delivery stages](delivery.md) enabled, work in delivery sits in one
 **Shipping** column between review and done (the default; the
 [`ui.board_delivery_layout` setting](#settings) brings back one column per stage, below).
@@ -92,7 +104,8 @@ matters more. Each card carries a tag saying what it waits on:
 
 The tag follows the furthest stage the task has reached. Cards that need you come first: the
 ones waiting for your merge and any with urgent mail in their thread. Then `PR open · agent
-working`, then merged, released and deployed; ties keep the usual order. Shipping is capped
+working`, then merged, released and deployed; within each, higher priority first; ties keep
+the usual order. Shipping is capped
 like the other columns (below). A board with no delivery stages and nothing in delivery
 shows no Shipping column.
 
@@ -103,13 +116,16 @@ that project's stages; unfiltered, the union, and each task sits only in its own
 column. A task that spans the filtered project but belongs to another sits in the board's
 nearest stage column at or below its own, keeping its own stage word, or in **Review** when
 the board has none. A card in a stage it has not reached yet reads "waiting for Released".
-Stage columns show every card, with no cap. Without stages the board is unchanged.
+Stage columns show every card, with no cap, higher priority first. Without stages the board
+is unchanged.
 
 Open, claimed, blocked, review and shipping each show at most **12 cards** (the
 [`ui.board_column_cap` setting](#settings), per project on a filtered board), the ones asking for
 attention first: urgent mail in the task's thread, a plan awaiting you, blocked (the task or
-one of its subtasks), in review (likewise), a lease expired or under a fifth left; then the
-column's usual order. The header always counts every task in the column. **Show N more**
+one of its subtasks), in review (likewise), a lease expired or under a fifth left; then by
+priority (urgent, high, normal, low), so an urgent task is never hidden behind the cap by
+normal work; then the column's usual order. The Requested lane lists higher priority first,
+then oldest. The done column ignores priority (newest first). The header always counts every task in the column. **Show N more**
 under a capped column shows the rest, and **Show top 12** caps it again. Your expanded
 columns are kept in the page address (`/ui/board?expand=claimed`; Shipping is `delivering`), so they survive live
 updates and reloads, and a link to that address opens the board the same way. While you type
@@ -120,7 +136,7 @@ them, not only the 12 shown.
 for this browser; until you pick one, the layout of the `ui.default_view` setting applies). Compact shows each task as one row: the status glyph with its word, the
 title cut to one line (hover for the full title), the project (only on **All projects**), the
 holder (`harness@host`, or "open" when nobody holds it), the lease time left, and then only
-the chips that ask for attention: **urgent**, **plan awaiting you**, **blocked on you** (hover
+the chips that ask for attention: the priority chip, **urgent**, **plan awaiting you**, **blocked on you** (hover
 for the start of the reason; a blocked task's status word carries the same tooltip),
 **N blocked** and **N review** for subtasks, **overlaps N** when its reserved paths overlap
 other live work, the lease turning into a chip when under a fifth
@@ -152,6 +168,9 @@ Click **Key** for the legend.
 | blocked | Stuck; waiting on someone. |
 | review | Finished work awaiting a check. |
 | done | Finished; on the board until you ack it or it auto-acks. |
+| urgent priority | Set by you: agents and autonomy take it before anything else waiting. Not the same as urgent mail. |
+| high priority | Picked before normal work; sorted above it in each column, after cards that need you. |
+| low priority | Picked after normal work. Normal priority shows no chip. |
 | nudge 2 of 3 | Autonomy woke the idle agent holding this task twice; after the third without progress it hands the task to you as **No progress**. |
 | Autonomy: pick up / Autonomy held | The board bar's autonomy chip: the mode and the harness limits (filtered to one project), or how many projects have it on and how many are held. Held names what stops it. Links to Projects. |
 | needs your merge, PR open · agent working, merged · waiting for release, released · waiting for deploy, deployed, shipping | The Shipping column's tags: what a card waits on (see above). |
@@ -164,7 +183,8 @@ Click **Key** for the legend.
 
 **New task** opens a form: a **lead project** (whose agents claim and coordinate the task),
 **Also involves** (other projects subtasks may go to), a title and details, and **Plan
-first — I approve before work starts**, ticked by default. See
+first — I approve before work starts**, ticked by default, and a **Priority** (urgent,
+high, normal or low; normal is selected). See
 [the plan gate](concepts.md#the-plan-gate). **Start now — wake an idle agent to begin** is
 also ticked by default: the task is routed to a free session at once. Untick it to create a
 plain open task that waits to be claimed.
@@ -225,7 +245,7 @@ The page does not refresh live; reload or press **Show** for new numbers.
 ## Needs you
 
 Everything waiting on the human sits in one strip at the top of the board and the overview,
-oldest first. It appears only when it has items, and its length is the top bar's
+grouped by kind; within a kind, higher priority first, then oldest. It appears only when it has items, and its length is the top bar's
 "need you" count. A card is one of:
 
 - **Approve plan**: a planning task whose plan was submitted, with **Approve plan** and
@@ -297,7 +317,9 @@ oldest first. It appears only when it has items, and its length is the top bar's
   A question with quick replies is here whatever its importance, until you answer or
   dismiss it.
 
-Each card names the task or subject, the project, the agent and how long it has waited.
+Each card names the task or subject, the project, the agent and how long it has waited. A
+card about a task that is not normal priority also shows its priority chip (`high
+priority`).
 
 ## Task page
 
@@ -305,6 +327,9 @@ Each card names the task or subject, the project, the agent and how long it has 
   <source media="(prefers-color-scheme: dark)" srcset="images/task-plan-approval-dark.webp">
   <img src="images/task-plan-approval.webp" width="1440" alt="A task page with a plan awaiting approval: the plan text, an Approve plan button and a Request changes note field, then lease, subtasks, thread and history sections, with Post to the thread, Take over and Projects panels on the right.">
 </picture>
+
+Under the title, the header names the status, the project, the priority ("priority: high";
+normal is shown too), the holder and who created the task.
 
 The task page shows, top to bottom:
 
@@ -393,6 +418,10 @@ list. One-line previews stay plain text.
 On the side:
 
 - **Post to the thread**, as you, with an importance.
+- **Priority** (until the task is done or cancelled): pick urgent, high, normal or low and
+  press **Set priority**. You may set or clear urgent; agents cannot. The change shows in
+  the history as *priority changed* "priority changed from normal to urgent". **Add a
+  subtask** has the same Priority choice (normal selected).
 - **Take over**: **Force release** (back to `open`, also offered while delivering) and
   **Cancel task**. Both ask for confirmation.
 - **Projects**: the lead and participating projects, and **Add project** for a top-level

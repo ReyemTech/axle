@@ -242,6 +242,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         )
         .route("/ui/tasks/{id}/request/reply", post(actions::reply_request))
         .route("/ui/tasks/{id}/projects", post(actions::add_project))
+        .route("/ui/tasks/{id}/priority", post(actions::set_priority))
         .route("/ui/tasks/{id}/related", post(actions::add_related))
         .route("/ui/tasks/{id}/parent", post(actions::move_under))
         .route(

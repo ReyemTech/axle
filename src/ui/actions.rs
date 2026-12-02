@@ -14,7 +14,7 @@ use super::task_page::{TaskQuery, render_task_page};
 use super::views::{UiError, UiResult};
 use crate::domain::Adoption;
 use crate::domain::{
-    Actor, Address, DeliveryStage, Importance, LinkKind, Message, MessageId, MessageKind,
+    Actor, Address, DeliveryStage, Importance, LinkKind, Message, MessageId, MessageKind, Priority,
     ProjectId, Task, TaskId, TokenId, WakeTrigger, clean_display_name,
 };
 use crate::events::Event;
@@ -137,7 +137,7 @@ fn subject(raw: &str) -> Option<String> {
 
 /// The new-task form: `project` (the lead), repeated `also` (other participating projects,
 /// top-level tasks only), `plan_first` and `start_now` (a ticked checkbox sends `on`; an
-/// unticked one sends nothing), `title`, `body` and `parent`. Parsed by hand because a checkbox list repeats its field name.
+/// unticked one sends nothing), `title`, `body`, `parent` and `priority` (blank is normal). Parsed by hand because a checkbox list repeats its field name.
 #[derive(Default)]
 struct CreateTaskForm {
     project: String,
@@ -147,6 +147,7 @@ struct CreateTaskForm {
     title: String,
     body: String,
     parent: String,
+    priority: String,
 }
 
 impl CreateTaskForm {
@@ -163,6 +164,7 @@ impl CreateTaskForm {
                 "title" => form.title = v,
                 "body" => form.body = v,
                 "parent" => form.parent = v,
+                "priority" => form.priority = v,
                 _ => {}
             }
         }
@@ -185,6 +187,7 @@ pub async fn create_task(
         return Err(UiError::Invalid("That project does not exist.".into()));
     }
     let parent = opt_id::<TaskId>(&form.parent, "parent task")?;
+    let priority = parse_priority(&form.priority)?;
     let mut extra_projects = Vec::new();
     for raw in &form.also {
         let Some(id) = opt_id::<ProjectId>(raw, "project")? else {
@@ -209,6 +212,7 @@ pub async fn create_task(
                 extra_projects,
                 requires_plan: Some(form.plan_first),
                 start_now: form.start_now,
+                priority,
                 ..NewTask::default()
             },
         )
@@ -422,6 +426,41 @@ pub async fn reply_request(
         }
     }
     Ok(see_other(&back_to(&form.back, id)))
+}
+
+#[derive(Deserialize)]
+pub struct PriorityForm {
+    #[serde(default)]
+    priority: String,
+}
+
+/// `POST /ui/tasks/{id}/priority`: the human sets the task's priority (any value, urgent
+/// included) while it is not done or cancelled.
+pub async fn set_priority(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Form(form): Form<PriorityForm>,
+) -> UiResult<Response> {
+    let id = task_id(&id)?;
+    let priority = parse_priority(&form.priority)?
+        .ok_or_else(|| UiError::Invalid("Priority is low, normal, high or urgent.".into()))?;
+    state
+        .tasks
+        .set_priority(Caller::Human, id, priority)
+        .await
+        .map_err(task_error)?;
+    Ok(see_other(&format!("/ui/tasks/{id}")))
+}
+
+/// A form's priority field: blank is `None`; anything but the four words is refused.
+fn parse_priority(raw: &str) -> UiResult<Option<Priority>> {
+    match raw.trim() {
+        "" => Ok(None),
+        v => v
+            .parse()
+            .map(Some)
+            .map_err(|_| UiError::Invalid("Priority is low, normal, high or urgent.".into())),
+    }
 }
 
 #[derive(Deserialize)]

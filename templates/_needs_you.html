@@ -5,7 +5,7 @@
     <span class="aspect" data-aspect="plan-submitted" aria-hidden="true"></span>
     <h2>Needs you</h2>
     <span class="count">{{ needs.len() }}</span>
-    <span class="muted needs-note">Oldest first. These are waiting on you, not on an agent.</span>
+    <span class="muted needs-note">Highest priority, then oldest first. These are waiting on you, not on an agent.</span>
   </header>
   <div class="need-cards">
   {% for n in needs %}
@@ -14,6 +14,7 @@
       <h3 class="card-title"><a class="card-link" href="{{ n.href }}">{{ n.title }}</a></h3>
       <div class="card-meta">
         {% if let Some(p) = n.project %}<span class="project" data-line="{{ p.line }}" title="{{ p.key }}">{{ p.name }}</span>{% endif %}
+        {% if let Some((pk, pl)) = n.priority_chip() %}<span class="chip" data-chip="priority-{{ pk }}" title="Task priority: agents pick higher priority work first">{{ pl }}</span>{% endif %}
         {% if let Some(a) = n.agent %}<span class="need-agent"><span class="visually-hidden">from </span><span class="owner">{{ a }}</span></span>{% endif %}
         <span class="need-wait">waiting <time datetime="{{ n.since }}" title="{{ n.since }}">{{ n.waited }}</time></span>
       </div>
