@@ -668,7 +668,7 @@ async fn overlap_needs(
     now: OffsetDateTime,
 ) -> StoreResult<Vec<NeedCard>> {
     use crate::domain::{TaskEvent, TaskEventKind};
-    use crate::store::{ReservationSource, overlaps_with, source_paths};
+    use crate::store::{ReservationSource, overlaps_with};
     let prs: Vec<_> = state
         .store
         .live_reservations(None, now)
@@ -676,16 +676,24 @@ async fn overlap_needs(
         .into_iter()
         .filter(|r| r.source == ReservationSource::Pr)
         .collect();
-    // Both directions of a pair, once: from the task with the lower id.
+    // One pair per two PRs (`live_reservations` gives one entry per PR, so each PR of a
+    // stack pairs on its own, as `pr_overlap` events do), both directions once: from the
+    // task with the lower id.
     let mut pairs = Vec::new();
     for r in &prs {
         let Some(hours) = all.get(Some(r.task.project_id)).conflict_after_hours() else {
             continue;
         };
-        let (mine, _) = source_paths(r.task.id, ReservationSource::Pr, &prs);
-        for o in overlaps_with(r.task.id, r.task.project_id, &mine, &prs) {
-            if r.task.id < o.task.id {
-                pairs.push((r.task.clone(), r.pr, o, hours));
+        for theirs in &prs {
+            for o in overlaps_with(
+                r.task.id,
+                r.task.project_id,
+                &r.paths,
+                std::slice::from_ref(theirs),
+            ) {
+                if r.task.id < o.task.id {
+                    pairs.push((r.task.clone(), r.pr, o, hours));
+                }
             }
         }
     }
@@ -706,7 +714,9 @@ async fn overlap_needs(
                         .then_some((e.at, p["overlapping"] == true))
                 }
                 TaskEventKind::PrPaths
-                    if e.payload.as_ref().is_some_and(|p| p["head_sha"].is_null()) =>
+                    if e.payload.as_ref().is_some_and(|p| {
+                        p["head_sha"].is_null() && p["number"].as_i64() == mine
+                    }) =>
                 {
                     stop
                 }
