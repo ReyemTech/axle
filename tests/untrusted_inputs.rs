@@ -176,8 +176,11 @@ proptest! {
     fn markdown_from_authors_keeps_active_markup_and_schemes_inert(
         text in bounded_string(),
     ) {
-        let source = format!("{text}\n\n<script>alert(1)</script>\n\n[x](javascript:alert(1))");
-        let rendered = axle::ui::markdown::render(&source, Some("prop-test"));
+        let source = format!(
+            "{text}\n\n<script>alert(1)</script>\n\n[x](javascript:alert(1))\n\n\
+             [fragment](#md-prop-test-1)"
+        );
+        let rendered = axle::ui::markdown::render(&source, None);
         let html = scraper::Html::parse_fragment(&rendered);
         for selector in ["script", "iframe", "object", "embed", "svg", "math"] {
             prop_assert_eq!(html.select(&scraper::Selector::parse(selector).unwrap()).count(), 0);
@@ -191,7 +194,47 @@ proptest! {
             let href = link.value().attr("href").unwrap_or_default().to_ascii_lowercase();
             prop_assert!(href.starts_with("https://") || href.starts_with("http://") || href.starts_with("mailto:"), "unsafe href: {href}");
         }
+        prop_assert_eq!(
+            html.select(&scraper::Selector::parse("a[href^='#']").unwrap())
+                .count(),
+            0
+        );
     }
+}
+
+#[test]
+fn markdown_contents_anchors_are_namespaced_and_author_fragments_stay_inert() {
+    let source = "# One\n\n## Two\n\n## Three\n\n## Four\n\n## Five\n\n\
+                 [fragment](#md-prop-test-1)\n\n[javascript](javascript:alert(1))";
+    let rendered = axle::ui::markdown::render(source, Some("prop-test"));
+    let html = scraper::Html::parse_fragment(&rendered);
+    let selector = scraper::Selector::parse("details.md-toc a[href]").unwrap();
+    let links: Vec<_> = html.select(&selector).collect();
+    assert_eq!(links.len(), 5, "{rendered}");
+    for link in links {
+        let href = link.value().attr("href").unwrap();
+        let number = href
+            .strip_prefix("#md-prop-test-")
+            .expect("contents anchor has the caller namespace")
+            .parse::<usize>()
+            .expect("contents anchor has a numeric heading index");
+        assert!((1..=5).contains(&number), "{href}");
+        let id = format!("[id=\"md-prop-test-{number}\"]");
+        assert_eq!(
+            html.select(&scraper::Selector::parse(&id).unwrap()).count(),
+            1
+        );
+    }
+    assert_eq!(
+        html.select(&scraper::Selector::parse("a[href='#md-prop-test-1']").unwrap())
+            .count(),
+        1
+    );
+    assert_eq!(
+        html.select(&scraper::Selector::parse("a[href^='javascript:']").unwrap())
+            .count(),
+        0
+    );
 }
 
 struct HttpApp {
