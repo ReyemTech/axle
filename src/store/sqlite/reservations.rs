@@ -13,13 +13,14 @@ use crate::store::{
 
 use super::SqliteStore;
 use super::common::{
-    insert_event, insert_message, live_project, parse_text, pr_of, task_from, task_locked, ts,
+    insert_event, insert_message, live_project, parse_text, prs_of, task_from, task_locked, ts,
     uuid_of,
 };
 
 /// The rule that makes a reservation live (`t` is the task, `r` the reservation, `?1` now): a
-/// declared one while its declarer holds the task with a live lease; a PR one while the task's
-/// linked PR is open and the task is not closed, whatever its lease.
+/// declared one while its declarer holds the task with a live lease; a PR one while its own PR
+/// (`pr_repo`, `pr_number`) is linked to the task and open, and the task is not closed,
+/// whatever its lease.
 macro_rules! live {
     () => {
         "((r.source = 'declared'
@@ -28,7 +29,9 @@ macro_rules! live {
            AND r.agent_id = t.owner_agent_id)
           OR (r.source = 'pr'
            AND t.status NOT IN ('done', 'cancelled')
-           AND EXISTS (SELECT 1 FROM task_prs p WHERE p.task_id = t.id AND p.state = 'open')))"
+           AND EXISTS (SELECT 1 FROM task_prs p
+                       WHERE p.task_id = t.id AND p.repo = r.pr_repo
+                         AND p.number = r.pr_number AND p.state = 'open')))"
     };
 }
 
@@ -141,38 +144,47 @@ impl SqliteStore {
         let rows = sqlx::query(concat!(
             "SELECT ",
             task_cols!(),
-            ", r.source AS r_source, r.glob AS r_glob,
-                    (SELECT p.number FROM task_prs p WHERE p.task_id = t.id
-                      ORDER BY CASE p.state WHEN 'open' THEN 0 WHEN 'merged' THEN 1 ELSE 2 END,
-                               p.linked_at DESC, p.url DESC
-                      LIMIT 1) AS r_pr
+            ", r.source AS r_source, r.glob AS r_glob, r.pr_repo AS r_repo,
+                    r.pr_number AS r_pr
                FROM file_reservations r JOIN tasks t ON t.id = r.task_id
               WHERE (?2 IS NULL OR t.project_id = ?2) AND ",
             live!(),
-            " ORDER BY t.id, r.source, r.glob"
+            " ORDER BY t.id, r.source, r.pr_repo, r.pr_number, r.glob"
         ))
         .bind(ts::enc(now))
         .bind(&project)
         .fetch_all(&mut *c)
         .await?;
+        // One entry per task, source and (for `pr`) PR.
         let mut out: Vec<LiveReservation> = Vec::new();
+        let mut last_repo = String::new();
         for r in rows {
             let task_id = uuid_of(r.try_get::<&str, _>("id")?)?;
             let source = parse_text(r.try_get::<&str, _>("r_source")?)?;
             let glob: String = r.try_get("r_glob")?;
+            let repo: String = r.try_get("r_repo")?;
+            let pr: Option<i64> = match source {
+                ReservationSource::Pr => Some(r.try_get("r_pr")?),
+                ReservationSource::Declared => None,
+            };
             match out.last_mut() {
-                Some(last) if last.task.id == task_id && last.source == source => {
+                Some(last)
+                    if last.task.id == task_id
+                        && last.source == source
+                        && last.pr == pr
+                        && last_repo == repo =>
+                {
                     last.paths.push(glob)
                 }
-                _ => out.push(LiveReservation {
-                    task: task_from(&r)?,
-                    source,
-                    paths: vec![glob],
-                    pr: match source {
-                        ReservationSource::Pr => r.try_get("r_pr")?,
-                        ReservationSource::Declared => None,
-                    },
-                }),
+                _ => {
+                    last_repo = repo;
+                    out.push(LiveReservation {
+                        task: task_from(&r)?,
+                        source,
+                        paths: vec![glob],
+                        pr,
+                    })
+                }
             }
         }
         Ok(out)
@@ -188,31 +200,40 @@ impl SqliteStore {
             return Ok(None);
         };
         if let Some(sha) = &w.head_sha {
-            let pr = pr_of(&mut tx, w.task).await?;
-            let current = pr.is_some_and(|p| {
-                p.number == Some(w.number)
+            // Any open PR of the task's stack reserves its own files, at the head read.
+            let open = prs_of(&mut tx, w.task).await?.into_iter().any(|p| {
+                p.repo == w.repo
+                    && p.number == Some(w.number)
                     && p.state == PrState::Open
                     && p.head_sha.as_deref() == Some(sha.as_str())
             });
-            if !current {
+            if !open {
                 tx.rollback().await?;
                 return Ok(None);
             }
         }
         let id = task.id.to_string();
-        // The head the last `pr_paths` event recorded (`None`: never, or cleared since).
+        // The head the last `pr_paths` event of this PR recorded (`None`: never, or cleared
+        // since). An event from before stacks names no repo: it was the task's one PR's.
         let last: Option<Option<String>> = sqlx::query_scalar(
             "SELECT json_extract(payload, '$.head_sha') FROM task_events
-              WHERE task_id = ? AND kind = 'pr_paths'
+              WHERE task_id = ?1 AND kind = 'pr_paths'
+                AND json_extract(payload, '$.number') = ?2
+                AND COALESCE(json_extract(payload, '$.repo'), ?3) = ?3
               ORDER BY created_at DESC, id DESC LIMIT 1",
         )
         .bind(&id)
+        .bind(w.number)
+        .bind(&w.repo)
         .fetch_optional(&mut *tx)
         .await?;
         let current: BTreeSet<String> = sqlx::query_scalar(
-            "SELECT glob FROM file_reservations WHERE task_id = ? AND source = 'pr'",
+            "SELECT glob FROM file_reservations
+              WHERE task_id = ? AND source = 'pr' AND pr_repo = ? AND pr_number = ?",
         )
         .bind(&id)
+        .bind(&w.repo)
+        .bind(w.number)
         .fetch_all(&mut *tx)
         .await?
         .into_iter()
@@ -229,21 +250,28 @@ impl SqliteStore {
         }
         for glob in current.difference(&next) {
             sqlx::query(
-                "DELETE FROM file_reservations WHERE task_id = ? AND source = 'pr' AND glob = ?",
+                "DELETE FROM file_reservations
+                  WHERE task_id = ? AND source = 'pr' AND glob = ?
+                    AND pr_repo = ? AND pr_number = ?",
             )
             .bind(&id)
             .bind(glob)
+            .bind(&w.repo)
+            .bind(w.number)
             .execute(&mut *tx)
             .await?;
         }
         for glob in next.difference(&current) {
             sqlx::query(
-                "INSERT INTO file_reservations (task_id, source, glob, agent_id, declared_at)
-                 VALUES (?, 'pr', ?, NULL, ?)",
+                "INSERT INTO file_reservations
+                        (task_id, source, glob, agent_id, declared_at, pr_repo, pr_number)
+                 VALUES (?, 'pr', ?, NULL, ?, ?, ?)",
             )
             .bind(&id)
             .bind(glob)
             .bind(ts::enc(w.now))
+            .bind(&w.repo)
+            .bind(w.number)
             .execute(&mut *tx)
             .await?;
         }

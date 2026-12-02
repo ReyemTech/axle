@@ -724,10 +724,12 @@ Reservations **warn, they never block**: nothing is refused because of an overla
   whenever the PR's head commit moves (at most 300 files; a renamed file reserves its old
   path as well). They are live while the PR is open and the task is neither done nor
   cancelled, whatever its lease, so a `delivering` task's PR still reserves its files; they
-  end when the PR merges or closes. Each change records a `pr_paths` event ("PR #12 changes
-  4 files"). When two open PRs in a project start or stop changing the same files, a
-  `pr_overlap` event is recorded; an overlap that lasts `needs_you.conflict_after_hours` shows
-  in the human's Needs you (no message is sent).
+  end when the PR merges, closes or is unlinked. With a stack of PRs, each PR reserves its
+  own files and is named as their PR: merging the bottom PR ends only its reservations. Each
+  change records a `pr_paths` event ("PR #12 changes 4 files"). When two open PRs in a
+  project start or stop changing the same files, a `pr_overlap` event is recorded per pair of
+  PRs (each PR of a stack separately); an overlap that lasts
+  `needs_you.conflict_after_hours` shows in the human's Needs you (no message is sent).
 
 The result adds `paths` (the declared set, normalised and sorted) and, when other live tasks
 overlap it, `overlaps` and an `overlap_note`. The other task's title and each of its `paths` are framed as peer data from its holder (`yours` are your own globs, unframed). `sources` says where its overlapping paths come from: `declared` (its holder's `paths`), `pr` (the files its open PR changes, with `pr` the PR number; `null` otherwise), or both. `branch` is the branch its work is on, to stack on: its open PR's head branch when Axle has read it, else its recorded [workspace](#task_update) branch; `null` when neither is known, or when it is a default branch (`main`, `master`, `trunk`, `develop`) or a name that is not a plain git branch name:

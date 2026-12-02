@@ -663,7 +663,9 @@ pub fn pr_file_globs(files: &[String]) -> (Vec<String>, usize) {
 #[derive(Debug, Clone)]
 pub struct PrPathsWrite {
     pub task: TaskId,
-    /// The linked PR's number.
+    /// The linked PR's repository (`owner/name`) and number: the write replaces, or clears,
+    /// that PR's reservations only.
+    pub repo: String,
     pub number: i64,
     /// The head commit the files were read at; `None` clears the reservations (the PR was
     /// merged or closed).
@@ -693,6 +695,7 @@ pub struct PrPathsRecorded {
 /// The `pr_paths` event's payload.
 pub fn pr_paths_payload(w: &PrPathsWrite) -> serde_json::Value {
     serde_json::json!({
+        "repo": w.repo,
         "number": w.number,
         "head_sha": w.head_sha,
         "count": w.paths.len(),
@@ -979,6 +982,7 @@ mod tests {
     fn pr_notes() {
         let w = |sha: Option<&str>, n: usize, truncated: bool, skipped: usize| PrPathsWrite {
             task: TaskId::new(),
+            repo: "acme/web".into(),
             number: 7,
             head_sha: sha.map(str::to_string),
             paths: (0..n).map(|i| format!("f{i}")).collect(),
