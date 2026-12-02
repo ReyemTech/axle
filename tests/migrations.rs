@@ -377,3 +377,233 @@ async fn auto_parent_backfill_marks_existing_containers_postgres() {
     schema.drop().await;
     common::resume(outcome);
 }
+
+/// The `task_priority` migration's version: its tests build a database just before it.
+const TASK_PRIORITY: i64 = 202612020524;
+
+/// Titles the priority backfill reads, the status each task has, and the priority it must
+/// get: only a bracketed `[P0]`..`[P3]` at the start (after spaces, any case) counts.
+const PRIORITY_TITLES: [(&str, &str, &str); 7] = [
+    ("[P0] a", "open", "urgent"),
+    ("  [p1] b", "open", "high"),
+    ("[P2] c", "open", "normal"),
+    ("[P3] d", "open", "low"),
+    ("P1: e", "open", "normal"),
+    ("fix [P0] later", "open", "normal"),
+    ("[P1] finished", "done", "high"),
+];
+
+/// The priority backfill maps `[P0]`..`[P3]` title prefixes once, closed tasks too, and
+/// changes no title and writes no event.
+#[tokio::test]
+async fn priority_backfill_from_title_prefix() {
+    let dir = migrations_below("sqlite", TASK_PRIORITY);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .expect("sqlite");
+    Migrator::new(dir.0.as_path())
+        .await
+        .expect("source")
+        .run(&pool)
+        .await
+        .expect("earlier migrations");
+    let project = uuid::Uuid::now_v7().to_string();
+    sqlx::query(
+        "INSERT INTO projects (id, key, display_name, created_at)
+         VALUES (?, 'p', 'p', '2026-11-01T00:00:00.000000Z')",
+    )
+    .bind(&project)
+    .execute(&pool)
+    .await
+    .expect("project");
+    let mut ids = Vec::new();
+    for (title, status, _) in PRIORITY_TITLES {
+        let id = uuid::Uuid::now_v7().to_string();
+        sqlx::query(
+            "INSERT INTO tasks (id, project_id, title, status, created_at, updated_at)
+             VALUES (?, ?, ?, ?, '2026-11-20T00:00:00.000000Z', '2026-11-20T00:00:00.000000Z')",
+        )
+        .bind(&id)
+        .bind(&project)
+        .bind(title)
+        .bind(status)
+        .execute(&pool)
+        .await
+        .expect("task");
+        sqlx::query(
+            "INSERT INTO task_events (id, task_id, kind, created_at)
+             VALUES (?, ?, 'created', '2026-11-20T00:00:00.000000Z')",
+        )
+        .bind(uuid::Uuid::now_v7().to_string())
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .expect("event");
+        ids.push(id);
+    }
+    let events_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM task_events")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+
+    add_migration(&dir, "sqlite", TASK_PRIORITY);
+    Migrator::new(dir.0.as_path())
+        .await
+        .expect("source")
+        .run(&pool)
+        .await
+        .expect("task_priority migration");
+    for (id, (title, _, priority)) in ids.iter().zip(PRIORITY_TITLES) {
+        let (got_title, got): (String, String) =
+            sqlx::query_as("SELECT title, priority FROM tasks WHERE id = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("row");
+        assert_eq!(got_title, title);
+        assert_eq!(got, priority, "{title}");
+    }
+    let events_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM task_events")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!(events_after, events_before);
+}
+
+/// The column's `CHECK` refuses any value but the four words.
+#[tokio::test]
+async fn priority_check_refuses_other_values() {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .expect("sqlite");
+    sqlx::migrate!("migrations/sqlite")
+        .run(&pool)
+        .await
+        .expect("migrations");
+    let project = uuid::Uuid::now_v7().to_string();
+    sqlx::query(
+        "INSERT INTO projects (id, key, display_name, created_at)
+         VALUES (?, 'p', 'p', '2026-11-01T00:00:00.000000Z')",
+    )
+    .bind(&project)
+    .execute(&pool)
+    .await
+    .expect("project");
+    let id = uuid::Uuid::now_v7().to_string();
+    sqlx::query(
+        "INSERT INTO tasks (id, project_id, title, status, created_at, updated_at)
+         VALUES (?, ?, 't', 'open', '2026-11-20T00:00:00.000000Z', '2026-11-20T00:00:00.000000Z')",
+    )
+    .bind(&id)
+    .bind(&project)
+    .execute(&pool)
+    .await
+    .expect("task");
+    let default: String = sqlx::query_scalar("SELECT priority FROM tasks WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&pool)
+        .await
+        .expect("priority");
+    assert_eq!(default, "normal");
+    let refused = sqlx::query("UPDATE tasks SET priority = 'p1' WHERE id = ?")
+        .bind(&id)
+        .execute(&pool)
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+}
+
+/// `priority_backfill_from_title_prefix` and the `CHECK` on Postgres
+/// (`upper(left(ltrim(title), 4))`).
+#[cfg(feature = "pg-tests")]
+#[tokio::test]
+async fn priority_backfill_from_title_prefix_postgres() {
+    let schema = common::pg_bare_schema().await;
+    let pool = schema.pool().await;
+    let dir = migrations_below("postgres", TASK_PRIORITY);
+    let path = dir.0.clone();
+    let outcome = common::catch_body({
+        let pool = pool.clone();
+        async move {
+            Migrator::new(path.as_path())
+                .await
+                .expect("source")
+                .run(&pool)
+                .await
+                .expect("earlier migrations");
+            let project = uuid::Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO projects (id, key, display_name, created_at)
+                 VALUES ($1, 'p', 'p', '2026-11-01T00:00:00Z')",
+            )
+            .bind(project)
+            .execute(&pool)
+            .await
+            .expect("project");
+            let mut ids = Vec::new();
+            for (title, status, _) in PRIORITY_TITLES {
+                let id = uuid::Uuid::now_v7();
+                sqlx::query(
+                    "INSERT INTO tasks (id, project_id, title, status, created_at, updated_at)
+                     VALUES ($1, $2, $3, $4, '2026-11-20T00:00:00Z', '2026-11-20T00:00:00Z')",
+                )
+                .bind(id)
+                .bind(project)
+                .bind(title)
+                .bind(status)
+                .execute(&pool)
+                .await
+                .expect("task");
+                sqlx::query(
+                    "INSERT INTO task_events (id, task_id, kind, created_at)
+                     VALUES ($1, $2, 'created', '2026-11-20T00:00:00Z')",
+                )
+                .bind(uuid::Uuid::now_v7())
+                .bind(id)
+                .execute(&pool)
+                .await
+                .expect("event");
+                ids.push(id);
+            }
+            let events_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM task_events")
+                .fetch_one(&pool)
+                .await
+                .expect("count");
+            let full = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations/postgres");
+            Migrator::new(full.as_path())
+                .await
+                .expect("source")
+                .run(&pool)
+                .await
+                .expect("task_priority migration");
+            for (id, (title, _, priority)) in ids.iter().zip(PRIORITY_TITLES) {
+                let (got_title, got): (String, String) =
+                    sqlx::query_as("SELECT title, priority FROM tasks WHERE id = $1")
+                        .bind(id)
+                        .fetch_one(&pool)
+                        .await
+                        .expect("row");
+                assert_eq!(got_title, title);
+                assert_eq!(got, priority, "{title}");
+            }
+            let events_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM task_events")
+                .fetch_one(&pool)
+                .await
+                .expect("count");
+            assert_eq!(events_after, events_before);
+            let refused = sqlx::query("UPDATE tasks SET priority = 'p1' WHERE id = $1")
+                .bind(ids[0])
+                .execute(&pool)
+                .await;
+            assert!(refused.is_err(), "{refused:?}");
+        }
+    })
+    .await;
+    pool.close().await;
+    drop(dir);
+    schema.drop().await;
+    common::resume(outcome);
+}
