@@ -7,6 +7,42 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.1.9](https://github.com/ReyemTech/axle/compare/v0.1.8...v0.1.9) - 2026-12-02
+
+### Added
+
+- *(install)* tell agents to use task priority, not title prefixes
+- *(http)* task priority in /v1/leases
+- *(mcp)* task priority on create, request, update and list
+- *(autonomy)* pick up urgent tasks without waiting out the idle minutes
+- *(wake)* name a task's priority in wake prompts
+- *(tasks)* set priority on create, request and update; only the human sets urgent
+- *(tasks)* pick waiting work by priority, then age
+- *(store)* filter tasks by priority
+- *(store)* guarded task priority changes with history
+- *(store)* read, write and export task priority
+- *(store)* task priority column, filled once from [P0]-[P3] title prefixes
+- *(tasks)* priority domain type and the priority_changed history kind
+
+### Fixed
+
+- *(bridge)* collapse wake cleanup guard
+- *(bridge)* make wake cleanup one-shot
+- *(bridge)* skip cleanup for unsubmitted wakes
+- *(bridge)* correlate wake cancellation with prompt IDs
+- *(bridge)* cancel queued OpenCode autonomy prompts
+- resolve autonomy wake CI failures
+- guard autonomy wakes at harness submission
+- validate and cancel autonomy wake deliveries
+- cancel stale autonomy wakes in bridge lanes
+- *(mcp)* set a task's priority before a duplicate link cancels it
+
+### Other
+
+- remove extra blank line in wake state
+- handle autonomy wake CI failures
+- *(tasks)* task priority
+
 ## [0.1.8](https://github.com/ReyemTech/axle/compare/v0.1.7...v0.1.8) - 2026-12-02
 
 ### Added
