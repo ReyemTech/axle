@@ -656,12 +656,11 @@ fn lane(
                 }
             };
             // Reported (or given up on): the same wake sent again is a new one.
-            if let Some(id) = id {
-                if pending.finish(&id, cleanup_possible)
-                    && let Err(reason) = adapter.cancel_delivery(&id).await
-                {
-                    bridge.problem(&format!("wake cancellation: {reason}"));
-                }
+            if let Some(id) = id
+                && pending.finish(&id, cleanup_possible)
+                && let Err(reason) = adapter.cancel_delivery(&id).await
+            {
+                bridge.problem(&format!("wake cancellation: {reason}"));
             }
         }
     });
