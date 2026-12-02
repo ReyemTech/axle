@@ -45,6 +45,10 @@ Start Codex in a repository and ask it to call `whoami`. The agent shows up as
   context, never a `decision: block`. These are the tool names in Codex's PostToolUse
   payloads; other tools never trigger it.
 - Token usage, reported on `Stop` and `SessionEnd` (below).
+- Subagents for claimed work: the Axle rules ask for `spawn_agent` (multi-agent v2) in a
+  worktree of the task's own. `spawn_agent` takes no working directory, so the agent creates
+  the worktree and tells the subagent to run every command there. Axle does not yet show a
+  Codex subagent under its task.
 
 ## Waking an idle session
 
