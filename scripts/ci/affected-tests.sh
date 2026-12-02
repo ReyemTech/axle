@@ -62,6 +62,7 @@ if [[ $all == false ]]; then
 
       # A test file runs its own binary. `tests/ui/` is the one directory binary (`ui`).
       tests/ui/*) rust 'binary(ui)' ;;
+      tests/untrusted_inputs.rs) rust 'binary(untrusted_inputs)' ;;
       tests/*.rs)
         name=${path#tests/}
         rust "binary(${name%.rs})"
