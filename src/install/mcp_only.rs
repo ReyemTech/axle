@@ -305,10 +305,10 @@ pub fn upsert_extension(
     if let Some(first) = lines
         .iter()
         .find(|line| significant(line) && !is_yaml_document_marker(line, "---"))
-        && (first.starts_with('{') || first.starts_with('['))
+        && first.starts_with(['{', '[', '!', '&'])
     {
         return Err(manual(
-            "its top level is not a plain block mapping (flow style); axl will not edit it",
+            "its top-level root uses flow style or node properties; axl will not edit it",
         ));
     }
     let mut headers = lines
