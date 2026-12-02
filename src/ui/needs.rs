@@ -9,6 +9,10 @@
 //!   reply box that posts into the task's thread;
 //! - a task in `review` (awaiting the coordinator or the human), whoever created it;
 //! - a delivering task whose PR fails CI, closed unmerged or merged elsewhere;
+//! - a claimed or delivering task whose open PR has conflicted with its base for its
+//!   project's `needs_you.conflict_after_hours` ("PR conflict"; its agent was told at once);
+//! - two open PRs in a project that have changed the same files for that long ("PR
+//!   overlap", naming both PRs and the shared files);
 //! - an open task whose open PR reached its project's `review.max_rounds` ("Review cap
 //!   reached", with a link to the PR);
 //! - a stalled delegation or claimed task: no activity for its project's `work.stall_minutes`
@@ -54,6 +58,10 @@ pub enum Need {
     PrClosedUnmerged,
     /// A delivering task's PR was merged into a branch other than the default.
     MergedElsewhere,
+    /// A PR has conflicted with its base for `needs_you.conflict_after_hours`.
+    PrConflict,
+    /// Two open PRs have changed the same files for `needs_you.conflict_after_hours`.
+    PrOverlap,
     /// An open PR reached its project's `review.max_rounds`.
     ReviewCap,
     /// Autonomy nudged the holder K times without progress and blocked the task on the
@@ -78,6 +86,8 @@ impl Need {
             Need::CiFailing => "ci-failing",
             Need::PrClosedUnmerged => "pr-closed",
             Need::MergedElsewhere => "merged-elsewhere",
+            Need::PrConflict => "pr-conflict",
+            Need::PrOverlap => "pr-overlap",
             Need::ReviewCap => "review-cap",
             Need::NoProgress => "no-progress",
             Need::Stalled => "stalled",
@@ -96,6 +106,8 @@ impl Need {
             Need::CiFailing => "CI failing",
             Need::PrClosedUnmerged => "PR closed unmerged",
             Need::MergedElsewhere => "Merged elsewhere",
+            Need::PrConflict => "PR conflict",
+            Need::PrOverlap => "PR overlap",
             Need::ReviewCap => "Review cap reached",
             Need::NoProgress => "No progress",
             Need::Stalled => "Stalled",
@@ -382,6 +394,8 @@ pub(super) async fn needs_you(
 
     cards.extend(delivery_needs(state, labels, now).await?);
     let all = settings::all_effective(&*state.store).await?;
+    cards.extend(conflict_needs(state, labels, &all, now).await?);
+    cards.extend(overlap_needs(state, labels, &all, now).await?);
     cards.extend(review_cap_needs(state, labels, &all, now).await?);
     cards.extend(stalled_needs(state, labels, &all, now).await?);
     cards.extend(handoff_needs(state, labels, now).await?);
@@ -518,6 +532,280 @@ async fn delivery_needs(
             stall: None,
             handoff_id: None,
             priority: Some(t.priority),
+        });
+    }
+    Ok(cards)
+}
+
+/// "PR conflict" cards: claimed and delivering tasks whose open PR's latest `pr_conflict`
+/// event says it conflicts, recorded at least its project's `needs_you.conflict_after_hours`
+/// ago (0: never). The agent is woken when the conflict starts; the card is for one that
+/// outlasts it. Derived on each read, so it goes away once the conflict clears. Oldest first.
+async fn conflict_needs(
+    state: &AppState,
+    labels: &mut Labels<'_>,
+    all: &settings::AllEffective,
+    now: OffsetDateTime,
+) -> StoreResult<Vec<NeedCard>> {
+    use crate::domain::{PrState, TaskEventKind};
+    use crate::service::delivery::conflict::conflict_word;
+    let mut tasks = Vec::new();
+    for status in [TaskStatus::Claimed, TaskStatus::Delivering] {
+        tasks.extend(
+            state
+                .store
+                .list_tasks(&TaskFilter {
+                    status: Some(status),
+                    ..TaskFilter::default()
+                })
+                .await?
+                .into_iter()
+                .filter(|t| all.get(Some(t.project_id)).conflict_after_hours().is_some()),
+        );
+    }
+    let ids: Vec<TaskId> = tasks.iter().map(|t| t.id).collect();
+    // The task's current PR (`current_pr`), the one conflicts are tracked for.
+    let prs: std::collections::HashMap<TaskId, crate::domain::TaskPr> =
+        crate::store::current_by_task(&state.store.task_prs(&ids).await?)
+            .into_iter()
+            // A known word other than `dirty` was recorded as cleared when it was read: no
+            // history to look at.
+            .filter(|(_, p)| {
+                p.state == PrState::Open
+                    && p.number.is_some()
+                    && conflict_word(p.mergeable.as_deref()) != Some(false)
+            })
+            .collect();
+    let mut long = Vec::new();
+    for t in tasks {
+        let Some(pr) = prs.get(&t.id) else {
+            continue;
+        };
+        let Some(hours) = all.get(Some(t.project_id)).conflict_after_hours() else {
+            continue;
+        };
+        // The episode: the run of `conflicting: true` events for this PR up to the latest
+        // one. A push that still conflicts records another start, which must not reset it.
+        let events = state.store.task_events(t.id).await?;
+        let run: Vec<_> = events
+            .iter()
+            .rev()
+            // Only this PR's events: in a stack, another open PR's conflict episode is its own.
+            .filter_map(|e| {
+                let p = e.payload.as_ref()?;
+                (e.kind == TaskEventKind::PrConflict && p["number"].as_i64() == pr.number)
+                    .then_some((e.at, p))
+            })
+            .take_while(|(_, p)| p["conflicting"] == true)
+            .collect();
+        let (Some((_, latest)), Some(&(at, _))) = (run.first(), run.last()) else {
+            continue;
+        };
+        let base = latest["base"].as_str().unwrap_or_default().to_string();
+        if now - at >= time::Duration::hours(hours) {
+            long.push((t, pr.clone(), base, at));
+        }
+    }
+    long.sort_by_key(|(t, _, _, at)| (*at, t.id));
+    let mut cards = Vec::with_capacity(long.len());
+    for (t, pr, base, at) in long {
+        let number = pr.number.unwrap_or_default();
+        let base = if base.is_empty() {
+            "its base".to_string()
+        } else {
+            peer_line(&base, 60)
+        };
+        cards.push(NeedCard {
+            need: Need::PrConflict,
+            aspect: "blocked",
+            title: t.title.clone(),
+            href: format!("/ui/tasks/{}", t.id),
+            project: Some(labels.project(t.project_id)),
+            agent: match t.owner_agent_id {
+                Some(a) => Some(labels.agent_label(a).await?),
+                None => None,
+            },
+            task_title: None,
+            preview: Some(format!(
+                "PR #{number} has conflicted with {base} for {}",
+                waited(now, at)
+            )),
+            plan_html: None,
+            waited: waited(now, at),
+            since: at.format(&Rfc3339).unwrap_or_default(),
+            task_id: None,
+            plan_id: None,
+            message_id: None,
+            importance: "high",
+            options: Vec::new(),
+            reply: None,
+            reply_task: None,
+            request_head: None,
+            request_version: None,
+            pr_url: Some(pr.url.clone()),
+            autonomy_project: None,
+            stall: None,
+            handoff_id: None,
+            priority: Some(t.priority),
+        });
+    }
+    Ok(cards)
+}
+
+/// Shared files named on a "PR overlap" card; the rest are counted.
+const OVERLAP_FILES: usize = 3;
+
+/// "PR overlap" cards: pairs of tasks whose open PRs change the same files now (their live
+/// `pr` reservations overlap) and have since a `pr_overlap` start recorded at least the
+/// project's `needs_you.conflict_after_hours` ago (0: never). The episode starts at the
+/// first start after the pair's latest stop, from either task's history. Derived on each
+/// read, so the card goes away once a PR merges or closes or the files stop overlapping.
+/// Oldest first.
+async fn overlap_needs(
+    state: &AppState,
+    labels: &mut Labels<'_>,
+    all: &settings::AllEffective,
+    now: OffsetDateTime,
+) -> StoreResult<Vec<NeedCard>> {
+    use crate::domain::{TaskEvent, TaskEventKind};
+    use crate::store::{ReservationSource, overlaps_with, source_paths};
+    let prs: Vec<_> = state
+        .store
+        .live_reservations(None, now)
+        .await?
+        .into_iter()
+        .filter(|r| r.source == ReservationSource::Pr)
+        .collect();
+    // Both directions of a pair, once: from the task with the lower id.
+    let mut pairs = Vec::new();
+    for r in &prs {
+        let Some(hours) = all.get(Some(r.task.project_id)).conflict_after_hours() else {
+            continue;
+        };
+        let (mine, _) = source_paths(r.task.id, ReservationSource::Pr, &prs);
+        for o in overlaps_with(r.task.id, r.task.project_id, &mine, &prs) {
+            if r.task.id < o.task.id {
+                pairs.push((r.task.clone(), r.pr, o, hours));
+            }
+        }
+    }
+    // Starts (`true`) and stops (`false`) of the pair, from one task's history: `pr_overlap`
+    // events between exactly these two PRs (`mine` on this task, `theirs` on the other), so a
+    // replacement PR never inherits an older pair's start. Anything that may have ended this
+    // task's `pr` reservations is a stop too: a `pr_paths` event with no head (the PR merged
+    // or closed) and a PR linked or unlinked (the current PR may have changed).
+    let flips = |events: Vec<TaskEvent>, other: TaskId, mine: Option<i64>, theirs: Option<i64>| {
+        events.into_iter().filter_map(move |e| {
+            let stop = Some((e.at, false));
+            match e.kind {
+                TaskEventKind::PrOverlap => {
+                    let p = e.payload.as_ref()?;
+                    (p["other_task"].as_str() == Some(other.to_string().as_str())
+                        && p["number"].as_i64() == mine
+                        && p["other_number"].as_i64() == theirs)
+                        .then_some((e.at, p["overlapping"] == true))
+                }
+                TaskEventKind::PrPaths
+                    if e.payload.as_ref().is_some_and(|p| p["head_sha"].is_null()) =>
+                {
+                    stop
+                }
+                TaskEventKind::PrLinked | TaskEventKind::PrRelinked | TaskEventKind::PrUnlinked => {
+                    stop
+                }
+                _ => None,
+            }
+        })
+    };
+    let mut long = Vec::new();
+    for (a, number, o, hours) in pairs {
+        let mut all_flips: Vec<(OffsetDateTime, bool)> = flips(
+            state.store.task_events(a.id).await?,
+            o.task.id,
+            number,
+            o.pr,
+        )
+        .chain(flips(
+            state.store.task_events(o.task.id).await?,
+            a.id,
+            o.pr,
+            number,
+        ))
+        .collect();
+        all_flips.sort_by_key(|(at, _)| *at);
+        // No start recorded for this pair (an overlap from before Axle tracked them): no card.
+        if !all_flips.iter().any(|(_, start)| *start) {
+            continue;
+        }
+        // The episode starts at the first start after the latest stop. A stop with no start
+        // after it while the PRs still overlap was one that did not end the reservations
+        // (a link or unlink of another PR in a stack): count from it.
+        let since = match all_flips.iter().rposition(|(_, start)| !start) {
+            None => all_flips[0].0,
+            Some(i) => {
+                all_flips[i + 1..]
+                    .iter()
+                    .find(|(_, start)| *start)
+                    .unwrap_or(&all_flips[i])
+                    .0
+            }
+        };
+        if now - since >= time::Duration::hours(hours) {
+            long.push((a, number, o, since));
+        }
+    }
+    long.sort_by_key(|(a, _, _, since)| (*since, a.id));
+    let mut cards = Vec::with_capacity(long.len());
+    for (a, number, o, since) in long {
+        let pr =
+            |n: Option<i64>| n.map_or_else(|| "an open PR".to_string(), |n| format!("PR #{n}"));
+        let (mine, theirs) = (pr(number), pr(o.pr));
+        let mut files: Vec<String> = o
+            .mine
+            .iter()
+            .take(OVERLAP_FILES)
+            .map(|f| peer_line(f, 80))
+            .collect();
+        if o.mine.len() > OVERLAP_FILES {
+            files.push(format!("and {} more", o.mine.len() - OVERLAP_FILES));
+        }
+        let url = state.store.task_pr(a.id).await?.map(|p| p.url);
+        cards.push(NeedCard {
+            need: Need::PrOverlap,
+            aspect: "blocked",
+            title: format!("{mine} and {theirs} change the same files"),
+            href: format!("/ui/tasks/{}", a.id),
+            project: Some(labels.project(a.project_id)),
+            agent: None,
+            task_title: None,
+            preview: Some(format!(
+                "{mine} (\"{}\") and {theirs} (\"{}\") have changed the same files for {}: {}",
+                peer_line(&a.title, TITLE_CUT),
+                peer_line(&o.task.title, TITLE_CUT),
+                waited(now, since),
+                files.join(", ")
+            )),
+            plan_html: None,
+            waited: waited(now, since),
+            since: since.format(&Rfc3339).unwrap_or_default(),
+            task_id: None,
+            plan_id: None,
+            message_id: None,
+            importance: "high",
+            options: Vec::new(),
+            reply: None,
+            reply_task: Some(o.task.id.to_string()),
+            request_head: None,
+            request_version: None,
+            pr_url: url,
+            autonomy_project: None,
+            stall: None,
+            handoff_id: None,
+            priority: Some(if o.task.priority.rank() > a.priority.rank() {
+                o.task.priority
+            } else {
+                a.priority
+            }),
         });
     }
     Ok(cards)

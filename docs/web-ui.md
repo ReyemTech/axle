@@ -286,6 +286,21 @@ grouped by kind; within a kind, higher priority first, then oldest. It appears o
   fails CI, was closed without merging, or was merged into a branch other than the default
   (from the [GitHub source](delivery.md#github)), with the PR and a link to the task page,
   where you can link another PR, mark it done or force release it.
+- **PR conflict**: a claimed or delivering task whose open PR has conflicted with its base
+  for its project's [`needs_you.conflict_after_hours`](#settings) (6 hours by default):
+  "PR #12 has conflicted with main for 7h", with **Open the PR** and a link to the task. Its
+  agent was told to rebase, in the thread, when the conflict started; the card is for a
+  conflict that outlasts that, counted from when it started (a push that still conflicts
+  does not restart it). It goes away as soon as the PR stops conflicting.
+- **PR overlap**: two open PRs in a project have changed the same files for the same
+  setting's hours, counted from when the overlap started (a new head that still shares files
+  does not restart it): "PR #12 and PR #13 change the same files", with both tasks' titles,
+  how long, and the first three shared files ("and 2 more"); **Open the first PR**, **Open
+  the first task** and **Open the other task**. Decide which merges first, or ask the other
+  task's agent to rebase once it has. It goes away when either PR merges or closes or they
+  stop sharing files; a PR closed and reopened, or replaced by another PR, starts a new
+  count. No message is sent for an
+  overlap.
 - **Review cap reached**: an open task whose open PR has as many review rounds (`@codex review`
   comments, counted by the [GitHub source](delivery.md#review-rounds-and-findings)) as its
   project's [`review.max_rounds`](#settings), or more: "5 of 5 review rounds on PR #12", with
@@ -319,7 +334,8 @@ grouped by kind; within a kind, higher priority first, then oldest. It appears o
   **Dismiss**. Reading a preview here marks nothing as delivered. If the agent offered
   [quick replies](#quick-replies), the card shows them too, with an optional note box.
   A question with quick replies is here whatever its importance, until you answer or
-  dismiss it.
+  dismiss it. Axle's own notes to a task's agent (its PR conflicts, CI fails, a review sends
+  it back to claimed) are not: they stay in the task's thread, and the agent is woken.
 
 Each card names the task or subject, the project, the agent and how long it has waited. A
 card about a task that is not normal priority also shows its priority chip (`high
@@ -393,8 +409,8 @@ The task page shows, top to bottom:
   (*declared*, *in PR #N*, or both) and which of its paths overlap which of yours (the first
   10 of each). Paths and titles are agent- or GitHub-written and shown as text. A declaration
   shows in the history as *paths declared*, a PR's files as *pr paths*. When two open PRs in
-  a project change the same files, you get one note per pair and head commit in your inbox,
-  shown in Needs you.
+  a project start or stop changing the same files, the history shows *pr overlap*; an
+  overlap that lasts shows in Needs you as **PR overlap**.
 - **Related**: [linked tasks](concepts.md#related-tasks), each with the link in words
   (*follow-up of*, *duplicated by*, …), the other task's project, title and status, and
   **Unlink**, which removes it from both tasks.
@@ -666,7 +682,8 @@ that project's row on **Projects**, where they are set.
 | `work.autonomy_daily_budget_all` | 0 to 100000 US dollars, default 0 (none) | The same across all projects. Your defaults only. |
 | `work.max_parallel_builds` | 1 to 16, default 3 | Builds an agent should run at once on one machine (advisory). |
 | `done.auto_ack_days` | 0 to 90, default 7 (0 is off) | Days before finished work leaves the Done column on its own, by each task's own project. Replaces `AXL_DONE_AUTO_ACK_DAYS`. |
-| `needs_you.min_importance` | high, normal, urgent | The least important mail that makes a Needs you card, by the sending project (your default for mail with no project). A question with quick replies shows whatever its importance. |
+| `needs_you.min_importance` | high, normal, urgent | The least important mail that makes a Needs you card, by the sending project (your default for mail with no project). A question with quick replies shows whatever its importance. Axle's own notes to a task's agent (PR conflict, CI failing, back to claimed, review findings) never make a card: they stay in the thread and wake the agent. |
+| `needs_you.conflict_after_hours` | 0 to 168, default 6 (0 is never) | PR conflicts and overlaps: hours a claimed or delivering task's open PR may conflict with its base, or two open PRs may change the same files, before Needs you shows **PR conflict** or **PR overlap**. |
 | `handoff.enabled` | off, on | [Session handoff](concepts.md#session-handoff): Axle asks a session to write a handoff and continues in a fresh one when its context fills or it finishes a task. The **Hand off** button works either way. |
 | `handoff.context_percent` | 40 to 90, default 70 | How full a session's context is, in percent, before Axle asks for a handoff; below the harness's own auto-compaction. |
 | `handoff.on_context` | on, off | Ask for a handoff when the context reaches `handoff.context_percent`. |
@@ -676,7 +693,7 @@ that project's row on **Projects**, where they are set.
 The `ui.*`, `review.*`, `delivery.auto_complete`, `delivery.allow_ui_merge`,
 `work.auto_start_peer_requests`,
 `work.quiet_hours`, `work.require_plan_default`, `work.wake_on_new_task`, `work.stall_minutes`, the `work.autonomy*`
-keys, `done.auto_ack_days`, `needs_you.min_importance` and
+keys, `done.auto_ack_days`, `needs_you.min_importance`, `needs_you.conflict_after_hours` and
 `handoff.*` keys work now
 (the review keys partly through the agents' rules: the server counts rounds and sorts findings,
 agents stop at the cap and fix or file findings). The others are stored and shown, marked

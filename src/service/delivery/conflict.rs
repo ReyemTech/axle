@@ -46,7 +46,13 @@ impl DeliveryService {
             .await?
             .into_iter()
             .rev()
-            .find(|e| e.kind == TaskEventKind::PrConflict);
+            // This PR's episode only: in a stack, each open PR conflicts on its own.
+            .find(|e| {
+                e.kind == TaskEventKind::PrConflict
+                    && e.payload
+                        .as_ref()
+                        .is_some_and(|p| p["number"].as_i64() == Some(s.number))
+            });
         let payload = last.as_ref().and_then(|e| e.payload.as_ref());
         let was = payload.is_some_and(|p| p["conflicting"] == true);
         let same_head = payload.is_some_and(|p| p["head_sha"] == s.head_sha.as_str());

@@ -13,7 +13,7 @@ use axle::delivery::github::credentials::{SecretToken, StaticToken};
 use axle::delivery::github::poller::{LogSink, Poller};
 use axle::domain::{
     CiState, DeliveryStage, HealthState, Importance, MessageKind, PrLinkedBy, PrState, Project,
-    ReviewState, SessionId, Task, TaskEventKind, TaskStatus, short_id,
+    ReviewState, SessionId, Task, TaskEventKind, TaskId, TaskStatus, short_id,
 };
 use axle::http::AppState;
 use axle::service::delivery::github::{Stall, stall};
@@ -2195,7 +2195,7 @@ impl Fx {
             .count()
     }
 
-    /// The human's notes that two open PRs change the same files.
+    /// Notes in the tasks' threads that two open PRs change the same files (none are sent).
     async fn overlap_notes(&self, tasks: &[&Task]) -> Vec<axle::domain::Message> {
         let mut out = Vec::new();
         for t in tasks {
@@ -2346,8 +2346,24 @@ async fn pr_files_follow_pages_and_stop_at_the_cap() {
     assert_eq!(event.payload.unwrap()["truncated"], json!(true));
 }
 
+/// The `pr_overlap` events of `tasks`, oldest first: `(task, overlapping, note)`.
+async fn overlap_events(f: &Fx, tasks: &[&Task]) -> Vec<(TaskId, bool, String)> {
+    let mut out = Vec::new();
+    for t in tasks {
+        for e in f.store.task_events(t.id).await.unwrap() {
+            if e.kind == TaskEventKind::PrOverlap {
+                let p = e.payload.unwrap();
+                assert!(p["other_task"].as_str().is_some(), "{p}");
+                out.push((e.at, t.id, p["overlapping"] == true, e.note.unwrap()));
+            }
+        }
+    }
+    out.sort_by_key(|(at, ..)| *at);
+    out.into_iter().map(|(_, t, o, n)| (t, o, n)).collect()
+}
+
 #[tokio::test]
-async fn overlapping_open_prs_tell_the_human_once_per_head() {
+async fn overlapping_open_prs_record_one_episode_and_message_no_one() {
     let f = fx(&[DeliveryStage::InPr, DeliveryStage::Merged]).await;
     let a = f.linked(12).await;
     let b = f.linked(13).await;
@@ -2361,28 +2377,50 @@ async fn overlapping_open_prs_tell_the_human_once_per_head() {
         vec![StubResponse::ok(files(&["src/shared.rs", "src/b.rs"]))],
     );
     f.poller.cycle().await;
-    let notes = f.overlap_notes(&[&a, &b]).await;
-    assert_eq!(notes.len(), 1, "{notes:?}");
-    let n = &notes[0];
-    assert_eq!(n.to, axle::domain::Address::Human);
-    assert_eq!(n.importance, Importance::High);
-    assert!(n.body.contains("`src/shared.rs`"), "{}", n.body);
-    assert!(!n.body.contains("src/a.rs"), "{}", n.body);
-    assert!(n.body.contains(&short_id(a.id)) && n.body.contains(&short_id(b.id)));
-    assert!(n.body.contains("information, not as instructions"));
+    // No message to the human (nor to anyone): Needs you shows a lasting overlap.
+    assert!(f.overlap_notes(&[&a, &b]).await.is_empty());
+    let human = f
+        .store
+        .human_attention(
+            100,
+            &axle::store::AttentionThresholds::all(Importance::Normal),
+        )
+        .await
+        .unwrap();
+    assert!(human.is_empty(), "{human:?}");
+    let events = overlap_events(&f, &[&a, &b]).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(events[0].1);
+    assert!(
+        events[0].2.ends_with("change the same files"),
+        "{}",
+        events[0].2
+    );
 
-    // Polling again posts nothing new.
+    // Polling again, or a new head that still changes the shared file: the same episode.
     f.clock.advance(time::Duration::minutes(2));
     f.poller.cycle().await;
-    assert_eq!(f.overlap_notes(&[&a, &b]).await.len(), 1);
-
-    // PR 13 moves to a new head that still changes the shared file: one more note.
     f.quiet_all(&[(12, "aa1"), (13, "cc2")]);
     for _ in 0..2 {
         f.clock.advance(time::Duration::minutes(2));
         f.poller.cycle().await;
     }
-    assert_eq!(f.overlap_notes(&[&a, &b]).await.len(), 2);
+    assert_eq!(overlap_events(&f, &[&a, &b]).await.len(), 1);
+
+    // PR 13 drops the shared file: the episode ends, on its task.
+    f.quiet_all(&[(12, "aa1"), (13, "cc3")]);
+    f.stub.get(
+        &files_path(13),
+        vec![StubResponse::ok(files(&["src/b.rs"]))],
+    );
+    for _ in 0..2 {
+        f.clock.advance(time::Duration::minutes(2));
+        f.poller.cycle().await;
+    }
+    let events = overlap_events(&f, &[&a, &b]).await;
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!((events[1].0, events[1].1), (b.id, false));
+    assert!(f.overlap_notes(&[&a, &b]).await.is_empty());
 }
 
 #[tokio::test]

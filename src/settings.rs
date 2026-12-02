@@ -186,7 +186,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 28] = [
+pub static KEYS: [KeySpec; 29] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -423,6 +423,16 @@ pub static KEYS: [KeySpec; 28] = [
         per_project: true,
         enforced: true,
         default: || json!("high"),
+    },
+    KeySpec {
+        key: "needs_you.conflict_after_hours",
+        label: "PR conflicts and overlaps after",
+        help: "Hours a pull request may conflict with its base, or two open pull requests may \
+               change the same files, before Needs you shows it; 0 never shows them.",
+        kind: Kind::Int { min: 0, max: 168 },
+        per_project: true,
+        enforced: true,
+        default: || json!(6),
     },
     // Session handoff (docs/superpowers/specs/2026-12-01-session-handoff-design.md).
     // All five act: the triggers (context, task done) and the pane driver.
@@ -950,6 +960,16 @@ impl Effective {
         }
     }
 
+    /// `needs_you.conflict_after_hours`: how long a PR conflicts before Needs you shows it;
+    /// `None` when 0 (never).
+    pub fn conflict_after_hours(&self) -> Option<i64> {
+        let hours = self
+            .value("needs_you.conflict_after_hours")
+            .as_i64()
+            .unwrap_or(6);
+        (hours > 0).then_some(hours)
+    }
+
     /// The `handoff.*` keys.
     pub fn handoff(&self) -> HandoffSettings {
         let flag = |key: &str, fallback: bool| self.value(key).as_bool().unwrap_or(fallback);
@@ -1184,6 +1204,7 @@ mod tests {
         assert_eq!(d.quiet_hours(), QuietHours::default());
         assert_eq!(d.auto_ack_days(), Some(DEFAULT_AUTO_ACK_DAYS));
         assert_eq!(d.needs_you_min_importance(), Importance::High);
+        assert_eq!(d.conflict_after_hours(), Some(6));
         assert_eq!(d.get("work.stall_minutes").unwrap().value, json!(30));
         assert!(d.get("work.stall_minutes").unwrap().spec.enforced);
         let user = [
@@ -1192,6 +1213,7 @@ mod tests {
             row("work.wake_on_new_task", json!(false)),
             row("done.auto_ack_days", json!(0)),
             row("needs_you.min_importance", json!("normal")),
+            row("needs_you.conflict_after_hours", json!(0)),
             row(
                 "work.quiet_hours",
                 json!({"ranges": [{"start": "22:30", "end": "07:00"}], "human_mail_only": true}),
@@ -1203,6 +1225,7 @@ mod tests {
         assert!(!e.wake_on_new_task());
         assert_eq!(e.auto_ack_days(), None);
         assert_eq!(e.needs_you_min_importance(), Importance::Normal);
+        assert_eq!(e.conflict_after_hours(), None);
         let q = e.quiet_hours();
         assert!(q.human_mail_only);
         assert_eq!(
@@ -1253,6 +1276,20 @@ mod tests {
     }
 
     // ------------------------------------------------------------ autonomy keys
+
+    #[test]
+    fn conflict_after_hours_validates_per_project() {
+        let key = "needs_you.conflict_after_hours";
+        let s = spec(key).unwrap();
+        assert!(s.per_project && s.enforced);
+        let p = SettingScope::Project(ProjectId::new());
+        for ok in [0, 6, 168] {
+            assert_eq!(check(p, key, &json!(ok)).unwrap().1, json!(ok));
+        }
+        for bad in [json!(-1), json!(169), json!("6")] {
+            assert!(check(p, key, &bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn autonomy_keys_validate() {

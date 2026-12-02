@@ -1,0 +1,641 @@
+//! The "Needs you" strip: Axle's own notes to a task's agent stay out of it, and a PR that
+//! has conflicted with its base for `needs_you.conflict_after_hours` gets a card.
+
+use super::*;
+use axle::clock::Clock;
+use axle::domain::{Message, MessageId, MessageKind, TaskEvent, TaskEventKind};
+use axle::settings::SettingScope;
+
+/// A claimed, human-created task in `by`'s project with GitHub PR #12 linked.
+async fn claimed_with_pr(app: &App, by: &Resolved, title: &str) -> Task {
+    claimed_with(app, by, title, 12).await
+}
+
+/// A claimed, human-created task in `by`'s project with GitHub PR `n` linked.
+async fn claimed_with(app: &App, by: &Resolved, title: &str, n: i64) -> Task {
+    let task = app
+        .state
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: by.agent.project_id.unwrap(),
+                title: title.into(),
+                body: "b".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    app.claim(by, task.id).await;
+    app.state
+        .delivery
+        .link_pr(
+            Caller::Agent(by),
+            task.id,
+            &format!("https://github.com/acme/web-app/pull/{n}"),
+        )
+        .await
+        .unwrap();
+    task
+}
+
+/// What the GitHub source records when PR #12 starts or stops conflicting with `main`.
+async fn conflict(app: &App, task: &Task, conflicting: bool) {
+    conflict_at(app, task, conflicting, "abc1234").await;
+}
+
+/// `conflict`, at head `sha`.
+async fn conflict_at(app: &App, task: &Task, conflicting: bool, sha: &str) {
+    conflict_of(app, task, 12, conflicting, sha).await;
+}
+
+/// `conflict_at`, for PR `n`.
+async fn conflict_of(app: &App, task: &Task, n: i64, conflicting: bool, sha: &str) {
+    app.state
+        .store
+        .append_task_event(&TaskEvent {
+            id: uuid::Uuid::now_v7(),
+            task_id: task.id,
+            at: app.clock.now(),
+            actor: Actor::Human,
+            kind: TaskEventKind::PrConflict,
+            note: None,
+            payload: Some(serde_json::json!({
+                "conflicting": conflicting,
+                "head_sha": sha,
+                "number": n,
+                "base": "main",
+            })),
+        })
+        .await
+        .unwrap();
+}
+
+/// A note like the ones the GitHub source writes into a task's thread for its agent.
+async fn axle_note(app: &App, task: &Task, subject: &str) {
+    let note = Message {
+        id: MessageId::new(),
+        project_id: Some(task.project_id),
+        from: Actor::Human,
+        to: Address::Task(task.id),
+        subject: Some(subject.into()),
+        body: "rebase onto it, then push".into(),
+        importance: Importance::High,
+        task_id: Some(task.id),
+        reply_to: None,
+        created_at: app.clock.now(),
+        kind: MessageKind::System,
+        options: Vec::new(),
+    };
+    app.state.store.insert_message(&note, None).await.unwrap();
+}
+
+async fn conflict_previews(app: &App, cookie: &str) -> Vec<String> {
+    let board = app.get("/ui/board", Some(cookie)).await;
+    select_texts(
+        &board,
+        "#needs-you .need-card[data-need=pr-conflict] .need-preview",
+    )
+}
+
+#[tokio::test]
+async fn axle_notes_to_the_agent_stay_out_but_agent_mail_shows() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let t = claimed_with_pr(&app, &a, "Ship it").await;
+    for subject in [
+        "PR #12 conflicts with main",
+        "CI failing on PR #12",
+        "Back to claimed: new review findings on PR #12",
+    ] {
+        axle_note(&app, &t, subject).await;
+    }
+    assert_eq!(need_titles(&app, &cookie).await.0, Vec::<String>::new());
+    // The notes are still in the thread.
+    let page = app.get(&format!("/ui/tasks/{}", t.id), Some(&cookie)).await;
+    assert!(page.text().contains("PR #12 conflicts with main"));
+
+    app.state
+        .messages
+        .send(
+            &Actor::Agent(a.agent.id, a.session.id),
+            NewMessage {
+                to: Address::Task(t.id),
+                subject: Some("Which goes first?".into()),
+                body: "PR #12 and #13 overlap".into(),
+                importance: Importance::High,
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+    urgent_to_human(&app, &a, "Need a token").await;
+    question(&app, &a, "Rebase or wait?", &["Rebase", "Wait"]).await;
+    assert_eq!(
+        need_titles(&app, &cookie).await.0,
+        vec!["Which goes first?", "Need a token", "Rebase or wait?"]
+    );
+}
+
+#[tokio::test]
+async fn a_long_conflict_shows_after_six_hours_until_it_clears() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let t = claimed_with_pr(&app, &a, "Ship it").await;
+    conflict(&app, &t, true).await;
+    axle_note(&app, &t, "PR #12 conflicts with main").await;
+    app.clock
+        .advance(time::Duration::hours(5) + time::Duration::minutes(59));
+    assert!(conflict_previews(&app, &cookie).await.is_empty());
+
+    app.clock.advance(time::Duration::minutes(1));
+    assert_eq!(
+        conflict_previews(&app, &cookie).await,
+        ["PR #12 has conflicted with main for 6h"]
+    );
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(
+            &board,
+            "#needs-you .need-card[data-need=pr-conflict] .need-what"
+        ),
+        ["PR conflict"]
+    );
+    assert_eq!(
+        select_texts(
+            &board,
+            "#needs-you .need-card[data-need=pr-conflict] .card-title"
+        ),
+        ["Ship it"]
+    );
+    assert_eq!(
+        href_of(
+            &board,
+            "#needs-you .need-card[data-need=pr-conflict] a.button-like"
+        ),
+        "https://github.com/acme/web-app/pull/12"
+    );
+    // The card, not the note to the agent (the quiet claimed task is also Stalled).
+    assert!(select_texts(&board, "#needs-you .need-card[data-need=reply]").is_empty());
+
+    app.clock.advance(time::Duration::hours(1));
+    assert_eq!(
+        conflict_previews(&app, &cookie).await,
+        ["PR #12 has conflicted with main for 7h"]
+    );
+    conflict(&app, &t, false).await;
+    assert!(conflict_previews(&app, &cookie).await.is_empty());
+}
+
+#[tokio::test]
+async fn the_conflict_card_follows_the_project_setting() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let project = a.agent.project_id.unwrap();
+    let t = claimed_with_pr(&app, &a, "Ship it").await;
+    conflict(&app, &t, true).await;
+    app.clock.advance(time::Duration::hours(2));
+    let set = |scope: SettingScope, hours: i64| {
+        let state = app.state.clone();
+        async move {
+            axle::service::settings::set(
+                &*state.store,
+                state.clock.now(),
+                scope,
+                "needs_you.conflict_after_hours",
+                &serde_json::json!(hours),
+            )
+            .await
+            .unwrap();
+        }
+    };
+    assert!(conflict_previews(&app, &cookie).await.is_empty());
+    set(SettingScope::User, 1).await;
+    assert_eq!(
+        conflict_previews(&app, &cookie).await,
+        ["PR #12 has conflicted with main for 2h"]
+    );
+    // The project's own value wins; 0 never shows the card.
+    set(SettingScope::Project(project), 0).await;
+    assert!(conflict_previews(&app, &cookie).await.is_empty());
+    app.clock.advance(time::Duration::days(3));
+    assert!(conflict_previews(&app, &cookie).await.is_empty());
+}
+
+/// What the GitHub source records when it reads that `task`'s PR `n` is at `sha` and changes
+/// `files`.
+async fn pr_files(app: &App, task: &Task, n: i64, sha: &str, files: &[&str]) {
+    app.state
+        .store
+        .update_pr_snapshot(
+            &axle::store::PrSnapshot {
+                repo: "acme/web-app".into(),
+                number: n,
+                state: axle::domain::PrState::Open,
+                title: "t".into(),
+                head_ref: "feat/x".into(),
+                head_sha: sha.into(),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: None,
+                merge_commit_sha: None,
+                mergeable: None,
+            },
+            app.clock.now(),
+        )
+        .await
+        .unwrap();
+    let pr = app.state.store.task_pr(task.id).await.unwrap().unwrap();
+    let files: Vec<String> = files.iter().map(|f| f.to_string()).collect();
+    assert!(
+        app.state
+            .delivery
+            .apply_pr_files(task, &pr, sha, &files, false)
+            .await
+            .unwrap()
+    );
+}
+
+async fn overlap_cards(app: &App, cookie: &str) -> Vec<(String, String)> {
+    let board = app.get("/ui/board", Some(cookie)).await;
+    let titles = select_texts(
+        &board,
+        "#needs-you .need-card[data-need=pr-overlap] .card-title",
+    );
+    let previews = select_texts(
+        &board,
+        "#needs-you .need-card[data-need=pr-overlap] .need-preview",
+    );
+    titles.into_iter().zip(previews).collect()
+}
+
+/// Two claimed tasks whose PRs 12 and 13 change the same five files.
+async fn overlapping(app: &App) -> (Resolved, Task, Task) {
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let b = app.agent(WEB_APP, "linux", "codex").await;
+    let one = claimed_with(app, &a, "Billing", 12).await;
+    let two = claimed_with(app, &b, "Invoices", 13).await;
+    let shared = ["src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs", "src/e.rs"];
+    pr_files(app, &one, 12, "aa1", &shared).await;
+    pr_files(
+        app,
+        &two,
+        13,
+        "bb1",
+        &[&shared[..], &["src/only.rs"]].concat(),
+    )
+    .await;
+    (a, one, two)
+}
+
+#[tokio::test]
+async fn a_lasting_overlap_shows_and_sends_the_human_nothing() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let (_, one, two) = overlapping(&app).await;
+    // No message to the human for a new overlap.
+    let attention = app
+        .state
+        .store
+        .human_attention(
+            100,
+            &axle::store::AttentionThresholds::all(Importance::Normal),
+        )
+        .await
+        .unwrap();
+    assert!(attention.is_empty(), "{attention:?}");
+    app.clock
+        .advance(time::Duration::hours(5) + time::Duration::minutes(59));
+    assert!(overlap_cards(&app, &cookie).await.is_empty());
+
+    // A new head that still changes the files keeps the episode's start.
+    pr_files(
+        &app,
+        &one,
+        12,
+        "aa2",
+        &["src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs", "src/e.rs"],
+    )
+    .await;
+    app.clock.advance(time::Duration::minutes(1));
+    assert_eq!(
+        overlap_cards(&app, &cookie).await,
+        [(
+            "PR #12 and PR #13 change the same files".to_string(),
+            "PR #12 (\"Billing\") and PR #13 (\"Invoices\") have changed the same files for 6h: \
+             src/a.rs, src/b.rs, src/c.rs, and 2 more"
+                .to_string()
+        )]
+    );
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(
+        href_of(
+            &board,
+            "#needs-you .need-card[data-need=pr-overlap] a.button-like"
+        ),
+        "https://github.com/acme/web-app/pull/12"
+    );
+    let links: Vec<String> = select_texts(
+        &board,
+        "#needs-you .need-card[data-need=pr-overlap] a.need-open",
+    );
+    assert_eq!(links, ["Open the first task", "Open the other task"]);
+    assert!(board.body.contains(&format!("/ui/tasks/{}", two.id)));
+
+    // PR 13 stops changing the shared files: gone.
+    pr_files(&app, &two, 13, "bb2", &["src/only.rs"]).await;
+    assert!(overlap_cards(&app, &cookie).await.is_empty());
+    // A new overlap is a new episode: not shown until it has lasted too.
+    pr_files(&app, &two, 13, "bb3", &["src/a.rs"]).await;
+    assert!(overlap_cards(&app, &cookie).await.is_empty());
+    app.clock.advance(time::Duration::hours(6));
+    // (The UI session lapsed meanwhile: sign in again.)
+    let cookie = app.login().await;
+    assert_eq!(overlap_cards(&app, &cookie).await.len(), 1);
+}
+
+#[tokio::test]
+async fn an_overlap_ends_when_a_pr_closes_and_follows_the_setting() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let (a, _, _) = overlapping(&app).await;
+    app.clock.advance(time::Duration::hours(7));
+    assert_eq!(overlap_cards(&app, &cookie).await.len(), 1);
+    axle::service::settings::set(
+        &*app.state.store,
+        app.clock.now(),
+        SettingScope::Project(a.agent.project_id.unwrap()),
+        "needs_you.conflict_after_hours",
+        &serde_json::json!(0),
+    )
+    .await
+    .unwrap();
+    assert!(overlap_cards(&app, &cookie).await.is_empty());
+    axle::service::settings::set(
+        &*app.state.store,
+        app.clock.now(),
+        SettingScope::Project(a.agent.project_id.unwrap()),
+        "needs_you.conflict_after_hours",
+        &serde_json::json!(6),
+    )
+    .await
+    .unwrap();
+    assert_eq!(overlap_cards(&app, &cookie).await.len(), 1);
+    // PR 12 closes: its reservations end, and so does the card.
+    let closed = axle::store::PrSnapshot {
+        repo: "acme/web-app".into(),
+        number: 12,
+        state: axle::domain::PrState::Closed,
+        title: "t".into(),
+        head_ref: "feat/x".into(),
+        head_sha: "aa1".into(),
+        base_ref: "main".into(),
+        default_branch: Some("main".into()),
+        merged_at: None,
+        merge_commit_sha: None,
+        mergeable: None,
+    };
+    app.state
+        .store
+        .update_pr_snapshot(&closed, app.clock.now())
+        .await
+        .unwrap();
+    assert!(overlap_cards(&app, &cookie).await.is_empty());
+}
+
+// Regression (review): a push that still conflicts records another start; the card keeps
+// counting from the first one.
+#[tokio::test]
+async fn a_push_that_still_conflicts_keeps_the_conflict_age() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let t = claimed_with_pr(&app, &a, "Ship it").await;
+    conflict(&app, &t, true).await;
+    app.clock.advance(time::Duration::hours(4));
+    conflict_at(&app, &t, true, "def5678").await;
+    app.clock.advance(time::Duration::hours(2));
+    assert_eq!(
+        conflict_previews(&app, &cookie).await,
+        ["PR #12 has conflicted with main for 6h"]
+    );
+    // After a clear, a new conflict starts a new episode.
+    conflict(&app, &t, false).await;
+    conflict_at(&app, &t, true, "0a0a0a0").await;
+    assert!(conflict_previews(&app, &cookie).await.is_empty());
+}
+
+/// What the GitHub source applies when it reads PR `n` of acme/web-app at `sha` as `state`
+/// (`open` or `closed`, unmerged).
+async fn read_pr(app: &App, n: i64, sha: &str, state: &str) {
+    read_pr_word(app, n, sha, state, None).await;
+}
+
+/// `read_pr`, from the single-PR endpoint with `mergeable_state` `word`.
+async fn read_pr_word(app: &App, n: i64, sha: &str, state: &str, word: Option<&str>) {
+    let pr: axle::delivery::github::api::PullRequest = serde_json::from_value(serde_json::json!({
+        "mergeable_state": word,
+        "number": n,
+        "state": state,
+        "title": "t",
+        "html_url": format!("https://github.com/acme/web-app/pull/{n}"),
+        "merged_at": null,
+        "merge_commit_sha": null,
+        "head": { "ref": "feat/x", "sha": sha },
+        "base": { "ref": "main", "repo": { "default_branch": "main" } },
+    }))
+    .unwrap();
+    let repo = axle::delivery::links::RepoRef::parse("acme/web-app").unwrap();
+    app.state.delivery.apply_pr(&repo, &pr, true).await.unwrap();
+}
+
+// Regression (review): closing a PR ends its overlaps, so reopening it starts a new episode
+// whose age counts from the reopening.
+#[tokio::test]
+async fn a_closed_then_reopened_pr_starts_a_new_overlap() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let (_, one, two) = overlapping(&app).await;
+    app.clock.advance(time::Duration::hours(7));
+    assert_eq!(overlap_cards(&app, &cookie).await.len(), 1);
+
+    read_pr(&app, 13, "bb1", "closed").await;
+    assert!(overlap_cards(&app, &cookie).await.is_empty());
+    let stops: Vec<bool> = app
+        .state
+        .store
+        .task_events(two.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == TaskEventKind::PrOverlap)
+        .map(|e| e.payload.unwrap()["overlapping"] == true)
+        .collect();
+    assert_eq!(stops, [true, false], "the close records the stop");
+
+    app.clock.advance(time::Duration::hours(1));
+    read_pr(&app, 13, "bb1", "open").await;
+    pr_files(&app, &two, 13, "bb1", &["src/a.rs"]).await;
+    // (Sign in again: the UI session would lapse during the waits below.)
+    let cookie = app.login().await;
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(board.status, StatusCode::OK);
+    assert!(
+        overlap_cards(&app, &cookie).await.is_empty(),
+        "a new episode"
+    );
+    app.clock
+        .advance(time::Duration::hours(5) + time::Duration::minutes(59));
+    assert!(overlap_cards(&app, &cookie).await.is_empty());
+    app.clock.advance(time::Duration::minutes(1));
+    let cards = overlap_cards(&app, &cookie).await;
+    assert_eq!(cards.len(), 1, "{cards:?}");
+    assert!(cards[0].1.contains("for 6h"), "{}", cards[0].1);
+    let _ = one;
+}
+
+// Regression (review): a replacement PR does not inherit the old pair's start. #12 overlaps
+// #13 for 6h, then #14 replaces #12 with the same files: no card until #14 and #13 have
+// overlapped for 6h.
+#[tokio::test]
+async fn a_replacement_pr_starts_a_new_overlap() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let (a, one, _) = overlapping(&app).await;
+    app.clock.advance(time::Duration::hours(6));
+    assert_eq!(overlap_cards(&app, &cookie).await.len(), 1);
+
+    app.state
+        .delivery
+        .unlink_pr(
+            one.id,
+            Some("https://github.com/acme/web-app/pull/12"),
+            Actor::Agent(a.agent.id, a.session.id),
+            None,
+        )
+        .await
+        .unwrap();
+    app.state
+        .delivery
+        .link_pr(
+            Caller::Agent(&a),
+            one.id,
+            "https://github.com/acme/web-app/pull/14",
+        )
+        .await
+        .unwrap();
+    pr_files(
+        &app,
+        &one,
+        14,
+        "dd1",
+        &["src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs", "src/e.rs"],
+    )
+    .await;
+    // (Sign in again: the UI session would lapse during the waits below.)
+    let cookie = app.login().await;
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(board.status, StatusCode::OK);
+    assert!(overlap_cards(&app, &cookie).await.is_empty(), "a new pair");
+    app.clock
+        .advance(time::Duration::hours(5) + time::Duration::minutes(59));
+    assert!(overlap_cards(&app, &cookie).await.is_empty());
+    app.clock.advance(time::Duration::minutes(1));
+    let cards = overlap_cards(&app, &cookie).await;
+    assert_eq!(cards.len(), 1, "{cards:?}");
+    assert_eq!(cards[0].0, "PR #14 and PR #13 change the same files");
+    assert!(cards[0].1.contains("for 6h"), "{}", cards[0].1);
+}
+
+// Regression (review): with two open PRs in a stack, the other PR's conflict events do not
+// break the current PR's run.
+#[tokio::test]
+async fn a_stacked_prs_conflicts_do_not_reset_the_current_one() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let t = claimed_with_pr(&app, &a, "Ship it").await;
+    // PR #13 stacks on #12 and becomes the task's current PR.
+    app.state
+        .delivery
+        .link_pr(
+            Caller::Agent(&a),
+            t.id,
+            "https://github.com/acme/web-app/pull/13",
+        )
+        .await
+        .unwrap();
+    // Both conflict, polled alternately with new heads each hour.
+    for h in 0..6 {
+        conflict_of(&app, &t, 13, true, &format!("d{h}")).await;
+        conflict_of(&app, &t, 12, true, &format!("c{h}")).await;
+        app.clock.advance(time::Duration::hours(1));
+    }
+    assert_eq!(
+        conflict_previews(&app, &cookie).await,
+        ["PR #13 has conflicted with main for 6h"]
+    );
+    // #12 clearing does not clear #13's card.
+    conflict_of(&app, &t, 12, false, "c9").await;
+    assert_eq!(conflict_previews(&app, &cookie).await.len(), 1);
+}
+
+// Regression (review): each PR of a stack has its own conflict episode in `track_conflict`.
+// #13 conflicts, #12 clears, #13 clears: #13's clear is recorded, so its next conflict is a
+// new episode rather than joining the first.
+#[tokio::test]
+async fn each_stacked_pr_tracks_its_own_conflict_episode() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let t = claimed_with_pr(&app, &a, "Ship it").await;
+    app.state
+        .delivery
+        .link_pr(
+            Caller::Agent(&a),
+            t.id,
+            "https://github.com/acme/web-app/pull/13",
+        )
+        .await
+        .unwrap();
+    read_pr_word(&app, 12, "c1", "open", Some("dirty")).await;
+    read_pr_word(&app, 13, "d1", "open", Some("dirty")).await;
+    read_pr_word(&app, 12, "c1", "open", Some("clean")).await;
+    app.clock.advance(time::Duration::hours(1));
+    read_pr_word(&app, 13, "d1", "open", Some("clean")).await;
+    let of = |n: i64| {
+        let state = app.state.clone();
+        async move {
+            state
+                .store
+                .task_events(t.id)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.kind == TaskEventKind::PrConflict)
+                .map(|e| e.payload.unwrap())
+                .filter(|p| p["number"] == n)
+                .map(|p| p["conflicting"] == true)
+                .collect::<Vec<bool>>()
+        }
+    };
+    assert_eq!(of(13).await, [true, false], "#13's clear is recorded");
+    assert_eq!(of(12).await, [true, false]);
+
+    app.clock.advance(time::Duration::hours(4));
+    read_pr_word(&app, 13, "d2", "open", Some("dirty")).await;
+    assert_eq!(of(13).await, [true, false, true]);
+    app.clock.advance(time::Duration::hours(2));
+    // Two hours into the new episode: no card (one spanning both would read 7h).
+    assert!(conflict_previews(&app, &cookie).await.is_empty());
+    app.clock.advance(time::Duration::hours(4));
+    let cookie = app.login().await;
+    assert_eq!(
+        conflict_previews(&app, &cookie).await,
+        ["PR #13 has conflicted with main for 6h"]
+    );
+}

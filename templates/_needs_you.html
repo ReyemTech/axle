@@ -133,6 +133,15 @@
         {% if let Some(u) = n.pr_url %}<a class="button-like" href="{{ u }}" rel="noopener noreferrer" target="_blank">Open the PR</a>{% endif %}
         <a class="need-open" href="{{ n.href }}">Open the task</a>
         <span class="hint muted">Agents stop requesting reviews at the cap. Raise review.max_rounds in Settings to allow more.</span>
+      {% else if n.need.key() == "pr-conflict" %}
+        {% if let Some(u) = n.pr_url %}<a class="button-like" href="{{ u }}" rel="noopener noreferrer" target="_blank">Open the PR</a>{% endif %}
+        <a class="need-open" href="{{ n.href }}">Open the task</a>
+        <span class="hint muted">Its agent was told to rebase when the conflict started. Set needs_you.conflict_after_hours in Settings.</span>
+      {% else if n.need.key() == "pr-overlap" %}
+        {% if let Some(u) = n.pr_url %}<a class="button-like" href="{{ u }}" rel="noopener noreferrer" target="_blank">Open the first PR</a>{% endif %}
+        <a class="need-open" href="{{ n.href }}">Open the first task</a>
+        {% if let Some(other) = n.reply_task %}<a class="need-open" href="/ui/tasks/{{ other }}">Open the other task</a>{% endif %}
+        <span class="hint muted">Decide which merges first, or ask the other task's agent to rebase once it has. Set needs_you.conflict_after_hours in Settings.</span>
       {% else if n.need.key() == "stalled" %}{% if let Some(st) = n.stall %}
         {% if st.can_redispatch %}
         <form method="post" action="/ui/stalls/{{ st.kind }}/{{ st.id }}/redispatch">

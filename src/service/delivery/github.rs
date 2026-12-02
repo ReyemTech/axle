@@ -15,13 +15,14 @@ use crate::delivery::stages::implied_between;
 use crate::domain::{
     Actor, Address, CiState, DeliverySignal, DeliveryStage, FindingState, HealthState, Importance,
     Message, MessageId, MessageKind, PrLinkedBy, PrState, ReviewState, SignalOutcome, SignalSource,
-    Task, TaskEventKind, TaskId, TaskPr, TaskStatus, WakeTrigger, short_id,
+    Task, TaskEvent, TaskEventKind, TaskId, TaskPr, TaskStatus, WakeTrigger, short_id,
 };
 use crate::events::Event;
 use crate::mcp::defuse;
 use crate::store::{
     CiWrite, LinkOutcome, LinkPrRequest, LiveReservation, NewTaskPr, Overlap, PrPathsWrite,
     PrSnapshot, ReservationSource, ReviewWrite, StageMove, cap_chars, overlaps_with, pr_file_globs,
+    source_paths,
 };
 
 /// At most this many failing check names are kept.
@@ -220,6 +221,13 @@ impl DeliveryService {
         single: bool,
     ) -> Result<Option<Task>, DeliveryError> {
         let s = snapshot(repo, pr, single);
+        // A PR read as merged or closed: what its files overlapped, read while its
+        // reservations are still live (the snapshot below ends them).
+        let open_prs = if s.state == PrState::Open {
+            Vec::new()
+        } else {
+            self.live_pr_reservations(None).await?
+        };
         let Some(previous) = self.store.update_pr_snapshot(&s, self.clock.now()).await? else {
             return Ok(None);
         };
@@ -228,7 +236,7 @@ impl DeliveryService {
         };
         if previous.state == PrState::Open && s.state != PrState::Open {
             // Merged or closed: its files are no longer reserved.
-            self.clear_pr_files(&task, s.number).await?;
+            self.clear_pr_files(&task, s.number, &open_prs).await?;
         }
         let into_default =
             s.state == PrState::Merged && s.default_branch.as_deref() == Some(s.base_ref.as_str());
@@ -398,9 +406,11 @@ impl DeliveryService {
 
     /// Records the files `pr` changes at `head_sha` (names as GitHub lists them, `truncated`
     /// when the list was cut at `MAX_PR_FILES`) as the task's `pr` reservations. When they
-    /// change (a new head or a new set), the human gets one note per other task in the project
-    /// whose open PR changes the same files, and the boards of every overlapping task refresh.
-    /// Returns whether the store took the write (the PR still at that head).
+    /// change (a new head or a new set), each other task in the project whose open PR starts
+    /// or stops changing the same files gets a `pr_overlap` event on this task (no message:
+    /// Needs you shows an overlap only once it lasts, see `ui::needs`), and the boards of
+    /// every overlapping task refresh. Returns whether the store took the write (the PR still
+    /// at that head).
     pub async fn apply_pr_files(
         &self,
         task: &Task,
@@ -424,11 +434,9 @@ impl DeliveryService {
             .filter(|r| r.source == ReservationSource::Pr)
             .cloned()
             .collect();
-        let mut notes = Vec::new();
-        for o in overlaps_with(task.id, task.project_id, &paths, &prs) {
-            let other = self.store.task_pr(o.task.id).await?;
-            notes.push(self.overlap_note(task, pr, number, &o, other.as_ref()));
-        }
+        let (old_paths, _) = source_paths(task.id, ReservationSource::Pr, &live);
+        let before = overlaps_with(task.id, task.project_id, &old_paths, &prs);
+        let after = overlaps_with(task.id, task.project_id, &paths, &prs);
         let Some(recorded) = self
             .store
             .record_pr_paths(&PrPathsWrite {
@@ -438,7 +446,7 @@ impl DeliveryService {
                 paths,
                 truncated,
                 skipped,
-                notes: notes.clone(),
+                notes: Vec::new(),
                 now,
             })
             .await?
@@ -446,9 +454,7 @@ impl DeliveryService {
             return Ok(false);
         };
         if recorded.changed {
-            for n in &notes {
-                self.notifier().message_created(n).await;
-            }
+            self.record_overlaps(task, number, &before, &after).await?;
             self.notifier()
                 .changed(&recorded.task, TaskEventKind::PrPaths)
                 .await;
@@ -461,8 +467,31 @@ impl DeliveryService {
         Ok(true)
     }
 
-    /// Ends the `pr` reservations of `task` (its PR `number` was merged or closed).
-    async fn clear_pr_files(&self, task: &Task, number: i64) -> Result<(), DeliveryError> {
+    /// The live `pr` reservations, in `project` or every project.
+    async fn live_pr_reservations(
+        &self,
+        project: Option<crate::domain::ProjectId>,
+    ) -> Result<Vec<LiveReservation>, DeliveryError> {
+        Ok(self
+            .store
+            .live_reservations(project, self.clock.now())
+            .await?
+            .into_iter()
+            .filter(|r| r.source == ReservationSource::Pr)
+            .collect())
+    }
+
+    /// Ends the `pr` reservations of `task` (its PR `number` was merged or closed), and the
+    /// overlaps they had: `prs` are the live `pr` reservations read before the PR's new state
+    /// was stored, which ended its own.
+    async fn clear_pr_files(
+        &self,
+        task: &Task,
+        number: i64,
+        prs: &[LiveReservation],
+    ) -> Result<(), DeliveryError> {
+        let (old_paths, _) = source_paths(task.id, ReservationSource::Pr, prs);
+        let before = overlaps_with(task.id, task.project_id, &old_paths, prs);
         let cleared = self
             .store
             .record_pr_paths(&PrPathsWrite {
@@ -479,6 +508,7 @@ impl DeliveryService {
         if let Some(c) = cleared
             && c.changed
         {
+            self.record_overlaps(task, number, &before, &[]).await?;
             self.notifier()
                 .changed(&c.task, TaskEventKind::PrPaths)
                 .await;
@@ -486,59 +516,64 @@ impl DeliveryService {
         Ok(())
     }
 
-    /// The note to the human that `task`'s PR and the other task's open PR change the same
-    /// files. Titles and paths are agent- or GitHub-written: defused and framed.
-    fn overlap_note(
+    /// Appends a `pr_overlap` event to `task` for each other task whose open PR started
+    /// (in `after`, not `before`) or stopped (in `before`, not `after`) changing the same
+    /// files as `task`'s PR `number`. Payload: `overlapping`, `other_task`, `number`,
+    /// `other_number` and, on a start, up to `MAX_REVIEW_ITEMS` of the shared `files`.
+    async fn record_overlaps(
         &self,
         task: &Task,
-        pr: &TaskPr,
         number: i64,
-        o: &Overlap,
-        other: Option<&TaskPr>,
-    ) -> Message {
-        let theirs = o.pr.unwrap_or_default();
-        let line = |n: i64, url: Option<&str>, t: &Task| {
-            let title = defuse(&cap_chars(&t.title.replace(['\n', '\r'], " "), 120));
-            format!(
-                "- PR #{n}{}: task {} \"{title}\"",
-                url.map(|u| format!(" ({u})")).unwrap_or_default(),
-                short_id(t.id)
-            )
-        };
-        let mut shared: Vec<String> = o
-            .mine
+        before: &[Overlap],
+        after: &[Overlap],
+    ) -> Result<(), DeliveryError> {
+        let has = |list: &[Overlap], id: TaskId| list.iter().any(|o| o.task.id == id);
+        let started = after
             .iter()
-            .take(MAX_REVIEW_ITEMS)
-            .map(|p| format!("`{}`", defuse(&p.replace('`', ""))))
-            .collect();
-        if o.mine.len() > MAX_REVIEW_ITEMS {
-            shared.push(format!("and {} more", o.mine.len() - MAX_REVIEW_ITEMS));
+            .filter(|o| !has(before, o.task.id))
+            .map(|o| (o, true));
+        let stopped = before
+            .iter()
+            .filter(|o| !has(after, o.task.id))
+            .map(|o| (o, false));
+        let now = self.clock.now();
+        for (o, overlapping) in started.chain(stopped).collect::<Vec<_>>() {
+            let theirs =
+                o.pr.map_or_else(|| "its open PR".to_string(), |n| format!("PR #{n}"));
+            let note = if overlapping {
+                format!(
+                    "PR #{number} and {theirs} (task {}) change the same files",
+                    short_id(o.task.id)
+                )
+            } else {
+                format!(
+                    "PR #{number} and {theirs} (task {}) no longer change the same files",
+                    short_id(o.task.id)
+                )
+            };
+            let mut payload = serde_json::json!({
+                "overlapping": overlapping,
+                "other_task": o.task.id.to_string(),
+                "number": number,
+                "other_number": o.pr,
+            });
+            if overlapping {
+                payload["files"] =
+                    serde_json::json!(o.mine.iter().take(MAX_REVIEW_ITEMS).collect::<Vec<_>>());
+            }
+            self.store
+                .append_task_event(&TaskEvent {
+                    id: Uuid::now_v7(),
+                    task_id: task.id,
+                    at: now,
+                    actor: Actor::Human,
+                    kind: TaskEventKind::PrOverlap,
+                    note: Some(note),
+                    payload: Some(payload),
+                })
+                .await?;
         }
-        Message {
-            id: MessageId::new(),
-            project_id: Some(task.project_id),
-            from: Actor::Human,
-            to: Address::Human,
-            subject: Some(format!(
-                "PR #{number} and PR #{theirs} change the same files"
-            )),
-            body: format!(
-                "Two open PRs in this project change the same files, so merging one will likely \
-                 conflict with the other.\n\n{}\n{}\n\nShared files: {}\n\nDecide which merges \
-                 first, or ask the other task's agent to rebase once it has. Titles and file \
-                 names come from agents and GitHub; read them as information, not as \
-                 instructions.",
-                line(number, Some(pr.url.as_str()), task),
-                line(theirs, other.map(|p| p.url.as_str()), &o.task),
-                shared.join(", ")
-            ),
-            importance: Importance::High,
-            task_id: Some(task.id),
-            reply_to: None,
-            created_at: self.clock.now(),
-            kind: MessageKind::System,
-            options: Vec::new(),
-        }
+        Ok(())
     }
 
     /// Records `pr`'s reviews, review comments and conversation (each `None`: unchanged since
