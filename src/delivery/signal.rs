@@ -35,6 +35,23 @@ pub fn check_environment(s: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The longest tag prefix a project may set.
+pub const TAG_PATTERN_MAX: usize = 64;
+
+/// A project's tag prefix (`v*`, `web-v*`): at most 64 characters of
+/// `A-Z a-z 0-9 . _ / -`, with an optional `*` only at the end; `*` alone matches every tag.
+pub fn check_tag_pattern(s: &str) -> Result<(), String> {
+    let body = s.strip_suffix('*').unwrap_or(s);
+    let ok = |c: char| c.is_ascii_alphanumeric() || "._/-".contains(c);
+    if s.is_empty() || s.len() > TAG_PATTERN_MAX || !body.chars().all(ok) {
+        return Err(format!(
+            "tag prefix must be at most {TAG_PATTERN_MAX} characters of A-Z a-z 0-9 . _ / - \
+             with an optional * at the end"
+        ));
+    }
+    Ok(())
+}
+
 /// `sha`: 7 to 40 hex digits.
 pub fn check_sha(s: &str) -> Result<(), String> {
     if !is_sha(s) {

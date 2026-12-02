@@ -15,6 +15,7 @@ behaves exactly as before.
 - [Turning stages off](#turning-stages-off)
 - [Released and Deployed: generic signals](#released-and-deployed-generic-signals)
 - [GitHub](#github)
+- [Released and Deployed from GitHub](#released-and-deployed-from-github)
 - [History](#history)
 
 ## Stages
@@ -153,17 +154,23 @@ ArgoCD hook, or you at a terminal. It works for every project key, on GitHub or 
 
 In the project's **Delivery** panel on the Projects page:
 
-- **Release source**: **Generic only** (signals from `axl report` and the webhook) or
-  **None** (released signals are refused and logged as `refused`).
-- **Deploy source**: likewise, for deployed signals.
+- **Release source**: **GitHub releases** or **GitHub tags** (`github.com` projects only;
+  see [Released and Deployed from GitHub](#released-and-deployed-from-github)), **Generic
+  only** (signals from `axl report` and the webhook) or **None** (released signals are
+  refused and logged as `refused`).
+- **Tag prefix** (`github.com` projects only): scopes GitHub releases and tags, for example
+  `v*` or `web-v*`.
+- **Deploy source**: **GitHub deployments** (`github.com` projects only), **Generic only**
+  or **None**, for deployed signals.
 - **Required environment** (default `production`): only a deploy to this environment moves a
   task to **Deployed**. The match ignores letter case and is exact otherwise, so `prod` is not
   `production`: such a deploy is noted on the task (`deployed staging` on its card,
   `environment_deployed` in its history) and moves nothing.
 
-A project on `github.com` keeps its GitHub source selected (the GitHub releases and
-deployments source comes in a later release); generic signals are accepted with it too, and
-the first signal wins. A signal is refused while the project has no stages turned on.
+A `github.com` project starts with GitHub releases and GitHub deployments; other keys never
+see the GitHub options (a form that sends one anyway is refused). Generic signals are accepted
+alongside a GitHub source too, and the first signal wins. A signal is refused while the
+project has no stages turned on.
 
 ### How a signal finds its tasks
 
@@ -291,9 +298,9 @@ for the tasks in flight: tasks with a linked GitHub PR, in a project with stages
 furthest stage is before the project's last one, in any status but `done` and `cancelled`
 (so CI shows while the task is still in review). It moves a task to **Merged** when its PR
 merges, tracks CI, reviews and mergeability, and posts review feedback into the task's
-thread. Releases and deployments from GitHub come in a later release; until then, report
-them with [generic signals](#released-and-deployed-generic-signals). `task_complete`, the
-board and the hooks never wait on GitHub.
+thread. With a GitHub release or deploy source it also moves merged tasks to **Released**
+and **Deployed** ([below](#released-and-deployed-from-github)). `task_complete`, the board
+and the hooks never wait on GitHub.
 
 ### The token
 
@@ -306,8 +313,8 @@ use, with these repository permissions, all **Read-only**:
 | Pull requests | PR state, head SHA, merge commit, branch, title, changed files, reviews, review comments, review threads (resolved or not, through GraphQL) and the PR's conversation comments (review rounds) |
 | Checks | Check runs on the head SHA |
 | Commit statuses | Legacy commit statuses on the head SHA |
-| Contents | Releases, tags, commits, compare (used by the releases source, later) |
-| Deployments | Deployments and their statuses (used by the deploy source, later) |
+| Contents | Releases, tags, commits and compare (the releases and tags sources) |
+| Deployments | Deployments and their statuses (the deployments source) |
 
 The poller only reads. **Merge PR** on the task page
 ([merging from the task page](#merging-from-the-task-page)) writes with a second token,
@@ -331,13 +338,16 @@ Every `AXL_GITHUB_POLL_SECS` (default 90 s), per repository:
    to 300 files), which become the task's
    [file reservations](mcp-tools.md#file-reservations) from the PR; they end when the PR
    merges or closes.
-3. Last, for a PR whose task [auto-complete](#auto-complete) could move (a `claimed` task
+3. For a PR whose task [auto-complete](#auto-complete) could move (a `claimed` task
    with passing CI, or a `delivering` one after new review activity), one GraphQL query for
    its review state: reviews and their commits, the conversation, and whether each review
    thread is resolved (REST does not say), with a further request per 100 threads past the
    first 100 (up to 1,000). It needs no permission beyond **Pull requests** and counts
    against the cycle's cap like any request. A read cut short, or a move that lost a race
    with another change to the task, is tried again next cycle.
+4. Last, only while merged tasks wait for them, the repository's releases (or tags) and
+   deployments, with the commit and compare reads they need
+   ([Released and Deployed from GitHub](#released-and-deployed-from-github)).
 
 Every request is conditional (`If-None-Match` with the stored ETag); a `304` changes nothing
 and does not count against GitHub's rate limit. A `304` is trusted only when the task's PR link already
@@ -527,6 +537,89 @@ reads the current state. Cards of affected projects show `stalled · GitHub toke
 ("GitHub: ok, checked 40s ago") and the token's expiry, if GitHub reports one (highlighted
 within 7 days). **Recheck now** on the task page asks the poller to read the task's
 repository at once.
+
+## Released and Deployed from GitHub
+
+For a `github.com` project with stages that reach Released or Deployed, the poller reads
+GitHub's releases, tags and deployments, but only while a merged task waits for that stage
+(releases also while a released task waits for Deployed, so a newer release records it in its
+version): a repository with nothing waiting costs no request for them. It needs the **Contents** and
+**Deployments** read permissions ([the token](#the-token)) and GitHub PR polling on for the
+project (the merge commit comes from it).
+
+### Releases or tags
+
+- **GitHub releases** (the default): the 20 newest releases. Drafts and prereleases never
+  count; a draft counts once it is published.
+- **GitHub tags**: the 50 tags GitHub lists, for repositories that tag without making
+  releases. A tag carries no date, so the first time a tag is seen its commit is read once to
+  date it.
+- **Tag prefix**: with `v*`, only tags starting with `v` count; with `web-v*`, only `web-v…`.
+  The `*` may only come last, and a prefix without `*` matches that one tag. Use it in a
+  **monorepo** where several projects share one repository: give `web` the prefix `web-v*`
+  and `api` the prefix `api-v*`, and a `web-v2.0.0` release never moves an `api` task.
+- Only releases published (or tags committed) after the oldest waiting task merged count, so
+  turning the source on does not replay the repository's history. Each counts once: its
+  delivery id (`github:release:<id>`, `github:tag:<name>`) goes into the signal log. A task
+  whose merge Axle records only later (its PR read waited for room under the cap, or an
+  already merged PR was linked late) is still checked against the releases already applied,
+  and moves with one that contains it.
+
+A release moves each waiting task whose merge commit it **contains**, records the version
+with those tasks (a later deploy of that version moves them), and logs a `released` signal
+with source `github`. A task the release does not contain stays at Merged for the next one.
+Tasks already at Released that still wait for Deployed are checked against each new release
+too, and the version records those it contains (they do not move), whatever released them
+first (an older release, a generic report) and whatever was released in between (a hotfix
+from an older line). So a deploy report that names only the newest version moves every task
+that version contains.
+
+### What "contains" means
+
+A release contains a merge commit when GitHub's compare of the two
+(`compare/{merge}...{release}`) says `ahead` or `identical`; `behind` or `diverged` (a
+hotfix release cut from an old tag, say) do not. To save requests, a new release is first
+compared with the project's previous release (with a prefix, its previous `web-v*` one):
+every merge commit in that list is contained, and a task merged after the previous release
+but absent from the list is not. When the list is cut off (more than 250 commits), the new
+release does not descend from the previous one, there is no previous release, or a task
+merged before the previous one, that task gets a compare of its own.
+
+### Deployments
+
+**GitHub deployments** reads the 30 newest deployments and, for each one created after the
+oldest waiting task merged, its latest status. It counts once that status is `success`;
+`queued`, `pending` and `in_progress` are read again next cycle and write nothing, and
+`failure`, `error` and `inactive` never count. A counted deployment is never read again, so
+a later failure moves nothing back.
+
+- To the project's **required environment** (default `production`, any letter case), each
+  waiting task whose merge commit the deployed commit contains (same test as releases) moves
+  to **Deployed**, with the tasks of a stored version the deployment's `ref` names (no
+  compare needed). A task not yet released gets Released as implied. At the last stage the
+  task is done.
+- To another environment, the deployment is logged and noted on the tasks its version or
+  exact commit names (`deployed staging` on the card); nothing moves, and no compare is
+  spent on it.
+- The deploy link on the card is the status's environment URL, else its log URL, else its
+  target URL.
+
+### Rate-limit cost
+
+These reads come out of the same per-cycle cap as PR reads and take turns with them. Per
+repository and cycle, while something waits: one list read per source (a `304` when nothing
+changed, which GitHub does not count), plus, for a new release, one read of its tag's commit
+and one compare against the previous release (one per waiting task when that cannot decide),
+plus one per task at Released still waiting for Deployed that the list does not settle,
+and for a new deployment one status read per cycle until it settles and one compare per
+waiting task. Compares are never conditional. A release or deployment whose compares the cap
+cuts short moves the tasks it could check, and the rest are checked against it next cycle,
+each with its own compare (the compare against the previous release is not repeated). A list
+is read in full again whenever the set of projects reading it, or their sources or prefixes,
+changes. A release whose compares are cut short stays in hand until it is finished, even
+if newer releases push it off the 20-entry list (until a server restart). A
+`404` on any of these reads skips only that read; it never marks the repository as
+inaccessible.
 
 ## History
 

@@ -1,10 +1,12 @@
 //! The GitHub poller: one loop in `axl serve` that reads the PRs of tasks in flight and hands
 //! the results to `DeliveryService`.
 //!
-//! Each cycle has two phases under one cap (`budget::cycle_cap`): first the PR state (each
+//! Each cycle has three phases under one cap (`budget::cycle_cap`): first the PR state (each
 //! repo's recently updated list, which also feeds the fallback match, and each open linked
 //! PR on its own for `mergeable`), then, from the state just written, CI (check runs and
-//! combined status of each open PR's head) and reviews. Both phases' work is planned
+//! combined status of each open PR's head) and reviews, and last the releases, tags and
+//! deployments of merged tasks waiting for Released or Deployed (`releases`, `deploys`).
+//! All phases' work is planned
 //! together (`budget::plan`): work not done yet goes first, then the work done longest ago,
 //! round-robin across repos; what does not fit rolls to the next cycle, ahead of what this
 //! one did. Every request passes one gate and counts against the cap, further review pages
@@ -16,6 +18,9 @@
 //! except the PR list, whose linked PRs are each read on their own. Failures pause the poller or
 //! skip a repo (see `on_error`) and set the source's health, which drives the banner.
 //! Nothing outside this loop waits on GitHub.
+
+mod deploys;
+pub mod releases;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -31,8 +36,8 @@ use super::client::{Fetched, GhError, GithubClient};
 use crate::clock::Clock;
 use crate::delivery::links::RepoRef;
 use crate::domain::{
-    CiState, DeliveryStage, FindingState, HealthState, PrState, ProjectId, ReviewState, TaskId,
-    TaskStatus,
+    CiState, DeliveryStage, FindingState, HealthState, PrState, ProjectDelivery, ProjectId,
+    ReviewState, TaskId, TaskStatus,
 };
 use crate::http::{AppState, Shutdown};
 use crate::service::delivery::DeliveryService;
@@ -174,6 +179,8 @@ struct PollState {
     /// post as that account). Unknown after a restart until the PR is read again: until
     /// then every review comment wakes, as before.
     pr_authors: HashMap<String, String>,
+    /// Release, tag and deployment state (see `releases` and `deploys`).
+    stages: releases::StageState,
 }
 
 /// A PR's changed-files list read part way (see `PollState::files_partial`).
@@ -263,6 +270,8 @@ impl Run {
 struct RepoWork {
     repo: RepoRef,
     projects: Vec<ProjectId>,
+    /// Those projects' delivery settings, in the same order.
+    deliveries: Vec<ProjectDelivery>,
 }
 
 pub struct Poller {
@@ -334,14 +343,13 @@ impl Poller {
             let Some(repo) = d.repo.as_deref().and_then(RepoRef::parse) else {
                 continue;
             };
-            repos
-                .entry(repo.to_string())
-                .or_insert_with(|| RepoWork {
-                    repo,
-                    projects: Vec::new(),
-                })
-                .projects
-                .push(d.project_id);
+            let w = repos.entry(repo.to_string()).or_insert_with(|| RepoWork {
+                repo,
+                projects: Vec::new(),
+                deliveries: Vec::new(),
+            });
+            w.projects.push(d.project_id);
+            w.deliveries.push(d);
         }
         Ok(repos)
     }
@@ -446,6 +454,8 @@ impl Poller {
             &st.verdicts_seen,
             &auto,
         ));
+        // Phase 3's work: releases, tags and deployments for tasks waiting on them.
+        items.extend(releases::stage_work(&in_flight, &repos, &run.skip, &first));
         for item in &mut items {
             item.serviced = st.serviced.get(&work_key(item)).copied();
         }
@@ -555,6 +565,12 @@ impl Poller {
         // Phase 2: CI and reviews, from the state phase 1 wrote.
         if !run.stopped {
             self.checks_and_reviews(&mut st, &mut run, &repos, &chosen, now)
+                .await;
+        }
+
+        // Phase 3: releases, tags and deployments, from the merges phase 1 wrote.
+        if !run.stopped {
+            self.stage_phase(&mut st, &mut run, &repos, &batch, now)
                 .await;
         }
 
@@ -1509,6 +1525,9 @@ fn work_key(item: &WorkItem) -> String {
         WorkKind::Finding(id) => finding_key(repo, *id),
         WorkKind::Files(n) => format!("files {repo}#{n}"),
         WorkKind::Verdict(n) => format!("verdict {repo}#{n}"),
+        WorkKind::Releases => format!("releases {repo}"),
+        WorkKind::Tags => format!("tags {repo}"),
+        WorkKind::Deployments => format!("deployments {repo}"),
     }
 }
 

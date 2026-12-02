@@ -189,7 +189,7 @@ impl Fx {
 
     async fn sources(&self, release: ReleaseSource, deploy: DeploySource) {
         self.delivery
-            .set_sources(&self.project, release, deploy, "production")
+            .set_sources(&self.project, release, deploy, None, "production")
             .await
             .unwrap();
     }

@@ -111,6 +111,14 @@ pub enum WorkKind {
     /// for a task that could move: claimed with green CI, or delivering with new review
     /// activity.
     Verdict(i64),
+    /// `GET /releases?per_page=20` for the repo's projects with merged tasks waiting for
+    /// Released (and, within what the cycle has left, the tags' commits and compares).
+    Releases,
+    /// `GET /tags?per_page=50`, as `Releases` for projects whose release source is tags.
+    Tags,
+    /// `GET /deployments?per_page=30` for the repo's projects with merged tasks waiting for
+    /// Deployed (and, within what the cycle has left, statuses and compares).
+    Deployments,
 }
 
 impl WorkKind {
@@ -118,6 +126,12 @@ impl WorkKind {
     pub fn cost(&self) -> u32 {
         match self {
             WorkKind::Ci(_) => super::MIN_REQUESTS_PER_CYCLE,
+            // The list and at least one read after it (a tag's commit, a status, a
+            // compare): planned with less, a release behind other work would read its
+            // list every cycle and never get further.
+            WorkKind::Releases | WorkKind::Tags | WorkKind::Deployments => {
+                super::MIN_REQUESTS_PER_CYCLE
+            }
             _ => 1,
         }
     }

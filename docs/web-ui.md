@@ -440,9 +440,13 @@ Each project row has a **Delivery** disclosure with four checkboxes (**In PR**,
 **Merged**, **Released**, **Deployed**) and **Save stages**. Tasks with a PR move through the
 ticked stages after the agent completes them; done means the last one ticked. Unticking all
 turns stages off and finishes any task still delivering. See [Delivery stages](delivery.md).
-The same form sets the **Release source** and **Deploy source** (**Generic only** or
-**None**; a `github.com` project keeps its GitHub source listed) and the **Required
-environment** (default `production`; letters, digits and `. _ -`, at most 64).
+The same form sets the **Release source** (**GitHub releases**, **GitHub tags**, **Generic
+only** or **None**), the **Tag prefix** (such as `v*` or `web-v*`: at most 64 characters of
+letters, digits and `. _ / -`, with an optional `*` at the end; blank for every tag), the
+**Deploy source** (**GitHub deployments**, **Generic only** or **None**) and the **Required
+environment** (default `production`; letters, digits and `. _ -`, at most 64). The GitHub
+options and the tag prefix appear only for `github.com` projects; see
+[Released and Deployed from GitHub](delivery.md#released-and-deployed-from-github).
 
 Below it, the **Webhook** block (only when the server has `AXL_SECRET_KEY`; otherwise it
 reads "Webhooks need AXL_SECRET_KEY on the server."): **Create signing secret** shows the

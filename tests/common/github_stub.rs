@@ -224,3 +224,85 @@ impl GithubStub {
 fn as_route(path_and_query: &str, authorization: Option<&str>) -> String {
     format!("{path_and_query} as {}", authorization.unwrap_or("-"))
 }
+
+/// Response bodies for the release, tag, compare and deployment endpoints, as GitHub sends
+/// them (with a few fields Axle ignores).
+pub mod fixtures {
+    use serde_json::{Value, json};
+
+    /// `GET /releases` entry, published at `2026-11-28T11:00:00Z` (`published` overrides).
+    pub fn release(id: i64, tag: &str, draft: bool, prerelease: bool) -> Value {
+        json!({
+            "id": id,
+            "tag_name": tag,
+            "name": format!("Release {tag}"),
+            "draft": draft,
+            "prerelease": prerelease,
+            "html_url": format!("https://github.com/acme/web/releases/tag/{tag}"),
+            "published_at": if draft { Value::Null } else { json!("2026-11-28T11:00:00Z") },
+            "target_commitish": "main",
+            "assets": [],
+        })
+    }
+
+    /// A release published at `published` (RFC 3339).
+    pub fn release_at(id: i64, tag: &str, published: &str) -> Value {
+        let mut r = release(id, tag, false, false);
+        r["published_at"] = json!(published);
+        r
+    }
+
+    /// `GET /tags` entry.
+    pub fn tag(name: &str, sha: &str) -> Value {
+        json!({
+            "name": name,
+            "commit": { "sha": sha, "url": "https://api.github.com/x" },
+            "zipball_url": "https://api.github.com/z",
+        })
+    }
+
+    /// `GET /commits/{ref}`: the commit, committed at `date` (RFC 3339).
+    pub fn commit(sha: &str, date: &str) -> Value {
+        json!({
+            "sha": sha,
+            "commit": { "message": "m", "committer": { "name": "x", "date": date } },
+            "files": [],
+        })
+    }
+
+    /// `GET /compare/{base}...{head}`; `total` is GitHub's `total_commits`.
+    pub fn compare(status: &str, shas: &[&str], total: u32) -> Value {
+        json!({
+            "status": status,
+            "ahead_by": shas.len(),
+            "behind_by": 0,
+            "total_commits": total,
+            "commits": shas.iter().map(|s| json!({ "sha": s, "commit": {} })).collect::<Vec<_>>(),
+            "files": [],
+        })
+    }
+
+    /// `GET /deployments` entry, created at `2026-11-28T11:00:00Z`.
+    pub fn deployment(id: i64, sha: &str, git_ref: &str, env: &str) -> Value {
+        json!({
+            "id": id,
+            "sha": sha,
+            "ref": git_ref,
+            "environment": env,
+            "created_at": "2026-11-28T11:00:00Z",
+            "task": "deploy",
+            "payload": {},
+        })
+    }
+
+    /// `GET /deployments/{id}/statuses?per_page=1` (the latest status first).
+    pub fn deployment_status(state: &str) -> Value {
+        json!([{
+            "state": state,
+            "environment_url": "https://web.example.com",
+            "log_url": "https://ci.example.com/run/1",
+            "target_url": "https://ci.example.com/old",
+            "created_at": "2026-11-28T11:01:00Z",
+        }])
+    }
+}

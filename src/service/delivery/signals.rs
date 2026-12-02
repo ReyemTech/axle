@@ -44,21 +44,27 @@ struct LogEntry<'a> {
 }
 
 impl DeliveryService {
-    /// Sets the project's release and deploy sources and its required environment (the
-    /// stages are kept). The environment must pass `check_environment`.
+    /// Sets the project's release and deploy sources, its tag prefix and its required
+    /// environment (the stages are kept). The environment must pass `check_environment` and
+    /// the prefix `check_tag_pattern`.
     pub async fn set_sources(
         &self,
         project: &Project,
         release: ReleaseSource,
         deploy: DeploySource,
+        tag_pattern: Option<&str>,
         required_environment: &str,
     ) -> Result<ProjectDelivery, DeliveryError> {
         crate::delivery::signal::check_environment(required_environment)
             .map_err(DeliveryError::BadField)?;
+        if let Some(p) = tag_pattern {
+            crate::delivery::signal::check_tag_pattern(p).map_err(DeliveryError::BadField)?;
+        }
         let project = self.live_project(project.id).await?;
         let mut d = self.settings(&project).await?;
         d.release_source = release;
         d.deploy_source = deploy;
+        d.tag_pattern = tag_pattern.map(str::to_string);
         d.required_environment = required_environment.to_string();
         d.updated_at = self.clock.now();
         // The stages are unchanged, so the recompute moves nothing.

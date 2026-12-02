@@ -39,13 +39,17 @@
           <select id="release-{{ p.id }}" name="release_source">
             {% for o in p.signals.release %}<option value="{{ o.value }}"{% if o.on %} selected{% endif %}>{{ o.label }}</option>{% endfor %}
           </select>
+          {% if p.signals.github %}
+          <label for="tags-{{ p.id }}">Tag prefix</label>
+          <input id="tags-{{ p.id }}" name="tag_pattern" value="{{ p.signals.tag_pattern }}" maxlength="64" placeholder="v*" pattern="[A-Za-z0-9._\/\-]*\*?">
+          {% endif %}
           <label for="deploy-{{ p.id }}">Deploy source</label>
           <select id="deploy-{{ p.id }}" name="deploy_source">
             {% for o in p.signals.deploy %}<option value="{{ o.value }}"{% if o.on %} selected{% endif %}>{{ o.label }}</option>{% endfor %}
           </select>
           <label for="env-{{ p.id }}">Required environment</label>
           <input id="env-{{ p.id }}" name="required_environment" value="{{ p.signals.environment }}" maxlength="64" required pattern="[A-Za-z0-9._\-]+">
-          <p class="hint muted">Generic signals come from <code>axl report</code> or the signed webhook. Only a deploy to the required environment (any letter case) moves a task to Deployed; other environments are noted on the task.</p>
+          <p class="hint muted">{% if p.signals.github %}GitHub releases and tags move a merged task to Released once the release's commit contains its merge; drafts and prereleases never count. A tag prefix such as <code>web-v*</code> keeps a monorepo project to its own tags. GitHub deployments count at status success. {% endif %}Generic signals come from <code>axl report</code> or the signed webhook. Only a deploy to the required environment (any letter case) moves a task to Deployed; other environments are noted on the task.</p>
         </div>
         <button type="submit" class="secondary">Save stages</button>
       </form>

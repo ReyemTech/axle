@@ -30,14 +30,13 @@ pub struct SourceOption {
     pub on: bool,
 }
 
-/// The release source options: Generic only and None, plus the stored GitHub source of a
-/// project that uses one (so saving the form keeps it).
-pub fn release_options(current: ReleaseSource) -> Vec<SourceOption> {
+/// The release source options: GitHub releases and GitHub tags for a `github.com` project
+/// (`github`), then Generic only and None.
+pub fn release_options(current: ReleaseSource, github: bool) -> Vec<SourceOption> {
     let mut out = Vec::new();
-    match current {
-        ReleaseSource::GithubReleases => out.push(("github_releases", "GitHub releases")),
-        ReleaseSource::GithubTags => out.push(("github_tags", "GitHub tags")),
-        ReleaseSource::Generic | ReleaseSource::None => {}
+    if github {
+        out.push(("github_releases", "GitHub releases"));
+        out.push(("github_tags", "GitHub tags"));
     }
     out.push(("generic", "Generic only"));
     out.push(("none", "None"));
@@ -51,9 +50,9 @@ pub fn release_options(current: ReleaseSource) -> Vec<SourceOption> {
 }
 
 /// The deploy source options, as `release_options`.
-pub fn deploy_options(current: DeploySource) -> Vec<SourceOption> {
+pub fn deploy_options(current: DeploySource, github: bool) -> Vec<SourceOption> {
     let mut out = Vec::new();
-    if current == DeploySource::GithubDeployments {
+    if github {
         out.push(("github_deployments", "GitHub deployments"));
     }
     out.push(("generic", "Generic only"));
@@ -67,9 +66,9 @@ pub fn deploy_options(current: DeploySource) -> Vec<SourceOption> {
         .collect()
 }
 
-/// A release source the form may set for a project whose stored source is `current`.
-pub fn parse_release(v: &str, current: ReleaseSource) -> Option<ReleaseSource> {
-    release_options(current)
+/// A release source the form may set: a GitHub one only for a `github.com` project.
+pub fn parse_release(v: &str, github: bool) -> Option<ReleaseSource> {
+    release_options(ReleaseSource::None, github)
         .iter()
         .any(|o| o.value == v)
         .then(|| v.parse().ok())
@@ -77,8 +76,8 @@ pub fn parse_release(v: &str, current: ReleaseSource) -> Option<ReleaseSource> {
 }
 
 /// A deploy source the form may set, as `parse_release`.
-pub fn parse_deploy(v: &str, current: DeploySource) -> Option<DeploySource> {
-    deploy_options(current)
+pub fn parse_deploy(v: &str, github: bool) -> Option<DeploySource> {
+    deploy_options(DeploySource::None, github)
         .iter()
         .any(|o| o.value == v)
         .then(|| v.parse().ok())
@@ -122,7 +121,11 @@ pub struct SignalRow {
 
 /// What the Projects page adds to a project's Delivery panel.
 pub struct SignalPanel {
+    /// A `github.com` project: the GitHub sources and the tag prefix are offered.
+    pub github: bool,
     pub release: Vec<SourceOption>,
+    /// The tag prefix, or empty.
+    pub tag_pattern: String,
     pub deploy: Vec<SourceOption>,
     pub environment: String,
     pub webhook: WebhookView,
@@ -154,9 +157,12 @@ impl SignalPanel {
             .into_iter()
             .map(|s| signal_row(&s, now))
             .collect();
+        let github = crate::delivery::links::is_github_key(&project.key);
         Ok(Self {
-            release: release_options(d.release_source),
-            deploy: deploy_options(d.deploy_source),
+            github,
+            release: release_options(d.release_source, github),
+            tag_pattern: d.tag_pattern.clone().unwrap_or_default(),
+            deploy: deploy_options(d.deploy_source, github),
             environment: d.required_environment.clone(),
             webhook: WebhookView {
                 enabled: state.delivery.webhooks_enabled(),
