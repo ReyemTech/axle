@@ -32,6 +32,10 @@ paused**, no agent is woken, and work that would have been routed waits in the q
 attempt is logged as skipped, "wake-ups paused"). **Resume wake-ups** turns it off and places
 the queued work. Each change leaves a system note in your inbox.
 
+When [autonomy](concepts.md#autonomy) is on in a project but held there (a limit window at
+`work.autonomy_limit_percent`, no limit reading, the API budget, quiet hours), the bar shows
+**autonomy held**, linking to the Projects page that says why.
+
 ## Board
 
 <picture>
@@ -148,6 +152,8 @@ Click **Key** for the legend.
 | blocked | Stuck; waiting on someone. |
 | review | Finished work awaiting a check. |
 | done | Finished; on the board until you ack it or it auto-acks. |
+| nudge 2 of 3 | Autonomy woke the idle agent holding this task twice; after the third without progress it hands the task to you as **No progress**. |
+| Autonomy: pick up / Autonomy held | The board bar's autonomy chip: the mode and the harness limits (filtered to one project), or how many projects have it on and how many are held. Held names what stops it. Links to Projects. |
 | needs your merge, PR open · agent working, merged · waiting for release, released · waiting for deploy, deployed, shipping | The Shipping column's tags: what a card waits on (see above). |
 | lease | Bar length is the time left on the claim; amber when under a fifth remains. |
 | subtasks | One stop per subtask, in order; hover a stop for its title. |
@@ -236,6 +242,13 @@ oldest first. It appears only when it has items, and its length is the top bar's
 - **Blocked on you**: a blocked task whose agent said it waits on you. The card shows what
   would unblock it (else why it is blocked) and a reply box that posts your answer into the
   task's thread, where the agent reads it.
+- **No progress**: autonomy nudged the agent holding a task `work.autonomy_max_nudges` times
+  with no progress and blocked it on you, in Axle's words: "Axle nudged this task 3 times
+  since 10:12 with no status change, declared paths or push to its PR. Autonomy stopped for
+  this task." A planning task autonomy stopped nudging (it stays planning: there is no plan
+  to block) gets the same card. It replaces that task's Blocked on you card, with a reply box for the thread
+  (a reply sends the agent on, and autonomy starts counting again), **Release task**, and
+  **Turn autonomy off** for the project.
 - **Review**: a task in `review`, with a link to review the work.
 - **Work request**: another agent asked for work in a project, headed
   `Work request · <project> ← <agent> · <age>`. The title and the first line of the body are
@@ -372,6 +385,10 @@ list. One-line previews stay plain text.
   the note *busy* when your post or decision reached the agent mid-turn (or the cap that held
   it, such as *session cap: 1 wake per minute*), then *wake sent* once its session was idle
   and the cap allowed it ([wake-ups](concepts.md#wake-ups)).
+  Autonomy's own steps say why: *autonomy nudged* "Autonomy nudge 2 of 3: Axle started this
+  turn because the agent was idle 15 minutes holding this task", *routed* "Routed to
+  `project/host/harness` by autonomy (oldest open task)" or "(next after a finished task)",
+  and *blocked* "Axle blocked this task: no progress after 3 nudges".
 
 On the side:
 
@@ -504,6 +521,29 @@ work there without asking you; "Changes still land on branches and PRs you merge
 **Change it in Settings** link to the project's `work.auto_start_peer_requests` row on the
 [Settings page](#settings), where it, quiet hours and the other wake-up settings are changed.
 Every change is in the settings change log.
+
+Each row has an **Autonomy** panel too. Its summary reads **Autonomy · off**, **Autonomy ·
+pick up · running**, or, when held, **Autonomy · held: Claude week 81%** (an amber chip with
+the word "held" and what holds it). Expanded, it shows:
+
+- the mode, with **Change it in Settings** (the project's `work.autonomy` row);
+- **Limits**: one line per harness account the project's live sessions use, such as "Claude
+  (mbp) 5h: 62% · week: 81% (resets Tue 09:00) — holding" (a window at the limit names its
+  reset; holding lines are amber);
+- a hint to run `axl install --statusline` when a subscription session has no limit reading
+  (autonomy holds it until one arrives);
+- "API budget: $4.10 of $20.00 used today, $15.90 left", only while an API-key session is live;
+- **Holding**: every hold in words; **Nudging**: the tasks autonomy is resuming, "nudge 2 of 3"
+  and when the next step is due; **Not offered**: tasks pick up stopped offering, and why;
+- **Recent autonomous wakes**: the last five, with what started each one (resume, pick up,
+  chain) and why;
+- **Turn autonomy off** (with a confirmation): the kill switch. It sets the project's
+  `work.autonomy` to `off` at once and clears the wake reservations autonomous wakes left
+  (logged `expired`). A turn already running is not interrupted; no new one starts. It
+  leaves other projects alone; Settings turns it back on.
+
+The panel, like the board bar's autonomy chip, refreshes in place on live updates and every 30
+seconds, keeping it open or closed as you left it.
 
 A folder without a git remote has a [local project](concepts.md#local-projects), shown as
 "axl-saas · local to mac", with no repository link. Once that folder has a remote and an

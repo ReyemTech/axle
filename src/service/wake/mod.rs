@@ -1387,6 +1387,50 @@ impl WakeService {
         .await
     }
 
+    /// Clears `session`'s wake reservation (task-less, or for `reserved`) left by the wake
+    /// `attempt` for `task`, reserved until `until` (the owner turned autonomy off), and logs
+    /// it `expired`. Re-read under the routing lock: when the session's reservation or its
+    /// newest sent wake is no longer that one (a newer wake replaced it), nothing is cleared
+    /// and `false` is returned.
+    pub async fn expire_reservation(
+        &self,
+        session: SessionId,
+        attempt: uuid::Uuid,
+        until: OffsetDateTime,
+        reserved: Option<TaskId>,
+        task: TaskId,
+    ) -> StoreResult<bool> {
+        let _routing = self.routing.lock().await;
+        let same = self
+            .store
+            .get_session(session)
+            .await?
+            .is_some_and(|s| s.wake_until == Some(until) && s.wake_task_id == reserved)
+            && self
+                .store
+                .last_wake_sent(session)
+                .await?
+                .is_some_and(|l| l.id == attempt);
+        if !same
+            || !self
+                .store
+                .clear_session_reservation(session, reserved)
+                .await?
+        {
+            return Ok(false);
+        }
+        let now = self.clock.now();
+        self.follow_up(
+            session,
+            Some(task),
+            WakeOutcome::Expired,
+            Some("autonomy turned off".into()),
+            now,
+        )
+        .await?;
+        Ok(true)
+    }
+
     /// After `by` claimed `task`: clears every reservation for it, recording `claimed` for
     /// `by` and `expired` for any other session.
     pub async fn on_claimed(&self, task: TaskId, by: SessionId) -> StoreResult<()> {

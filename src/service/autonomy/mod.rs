@@ -16,6 +16,7 @@
 
 pub mod limits;
 pub mod rules;
+pub mod summary;
 pub mod text;
 
 use crate::http::Shutdown;
@@ -69,6 +70,8 @@ pub struct Nudging {
     pub nudge: u32,
     pub of: u32,
     pub next_at: Option<OffsetDateTime>,
+    /// When the newest of those nudges went out.
+    pub last: Option<OffsetDateTime>,
 }
 
 /// What autonomy would do for one project now, and why not.
@@ -93,6 +96,8 @@ pub struct ProjectStatus {
     pub accounts: Vec<AccountStatus>,
     /// Each live session of the project and its spend gate.
     pub sessions: Vec<SessionGate>,
+    /// `work.autonomy_limit_percent`: the share of a window that holds.
+    pub limit_percent: u32,
 }
 
 /// One harness account and its subscription gate, for the project's limit.
@@ -107,6 +112,8 @@ pub struct AccountStatus {
     pub verdict: GateVerdict,
     /// The project's live sessions on it.
     pub sessions: Vec<SessionId>,
+    /// Its stored readings (every window, newest snapshot and older).
+    pub limits: Vec<AccountLimit>,
 }
 
 /// Whether one live session may take an autonomous turn, by its billing.
@@ -763,6 +770,164 @@ impl AutonomyService {
         Ok(out)
     }
 
+    /// The status of every project whose autonomy is on (an off project is simply off).
+    pub async fn status_on(&self) -> StoreResult<Vec<ProjectStatus>> {
+        let all = settings::all_effective(&*self.store).await?;
+        let paused = self.store.server_settings().await?.wake_paused;
+        let mut out = Vec::new();
+        for p in self.store.list_projects().await? {
+            if Mode::parse(all.get(Some(p.id)).autonomy().mode) == Mode::Off {
+                continue;
+            }
+            out.push(self.status_with(p.id, &all, paused).await?);
+        }
+        Ok(out)
+    }
+
+    /// The nudge reached by each task autonomy is resuming: task → (nudge, of), each under
+    /// its home project's mode and threshold. Every resuming project is read, so a card shown
+    /// on another project's board (a shared task) still carries its home project's numbers.
+    pub async fn nudge_counts(&self) -> StoreResult<HashMap<crate::domain::TaskId, (u32, u32)>> {
+        let all = settings::all_effective(&*self.store).await?;
+        let mut out = HashMap::new();
+        for p in self.store.list_projects().await? {
+            let a = all.get(Some(p.id)).autonomy();
+            if !Mode::parse(a.mode).resumes() {
+                continue;
+            }
+            for n in self.nudging(p.id, a.idle_minutes, a.max_nudges).await? {
+                out.insert(n.task.id, (n.nudge, n.of));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Planning tasks autonomy stopped nudging: `of` nudges went out without progress and
+    /// the last backoff has passed. Unlike a claimed task they are not blocked (no plan to
+    /// block yet), so this is how the UI finds them.
+    pub async fn stopped_planning(&self) -> StoreResult<Vec<Nudging>> {
+        let now = self.clock.now();
+        let all = settings::all_effective(&*self.store).await?;
+        let mut out = Vec::new();
+        for p in self.store.list_projects().await? {
+            let a = all.get(Some(p.id)).autonomy();
+            if !Mode::parse(a.mode).resumes() {
+                continue;
+            }
+            for n in self.nudging(p.id, a.idle_minutes, a.max_nudges).await? {
+                if n.task.status != TaskStatus::Planning || n.task.project_id != p.id {
+                    continue;
+                }
+                // A real intervention point only: the owner is between turns (not busy, not
+                // reserved for a wake about to start one) and the resume rule, with the full
+                // idle interval, says stop.
+                let Some(owner) = n.task.owner_session_id else {
+                    continue;
+                };
+                let Some(s) = self.store.get_session(owner).await? else {
+                    continue;
+                };
+                if s.turn_state != TurnState::Idle || s.wake_until.is_some_and(|u| u > now) {
+                    continue;
+                }
+                let Some(idle_since) = s.turn_state_at else {
+                    continue;
+                };
+                let decision = rules::resume_decision(&rules::ResumeInput {
+                    now,
+                    idle_since,
+                    idle_minutes: a.idle_minutes,
+                    max_nudges: a.max_nudges,
+                    sent: n.nudge,
+                    last: n.last,
+                });
+                if decision == rules::ResumeAction::Stop {
+                    out.push(n);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The newest autonomous wakes sent for `project`'s tasks, newest first, at most `limit`
+    /// (filtered by project in the store, before the limit).
+    pub async fn recent_wakes(
+        &self,
+        project: ProjectId,
+        limit: u32,
+    ) -> StoreResult<Vec<(crate::domain::WakeAttempt, Task)>> {
+        let rows = self
+            .store
+            .project_wake_attempts(
+                project,
+                &[
+                    WakeTrigger::AutonomyResume,
+                    WakeTrigger::AutonomyPickup,
+                    WakeTrigger::AutonomyChain,
+                ],
+                limit,
+            )
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for a in rows {
+            let Some(id) = a.task_id else { continue };
+            if let Some(task) = self.store.get_task(id).await? {
+                out.push((a, task));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The kill switch: sets `work.autonomy` to `off` for `project`, then clears every
+    /// unexpired wake reservation an autonomous wake left on the project's tasks (logged
+    /// `expired`). Returns how many it cleared. A turn already started is not interrupted.
+    pub async fn turn_off(&self, project: ProjectId) -> Result<u32, settings::SettingsError> {
+        // Waits out a running pass: it read the mode before this call and could still send
+        // wakes after it. The next pass reads `off`, and the reservations a finished pass
+        // left are all visible to the sweep below.
+        let _pass = self.pass.lock().await;
+        let now = self.clock.now();
+        settings::set(
+            &*self.store,
+            now,
+            crate::settings::SettingScope::Project(project),
+            "work.autonomy",
+            &serde_json::json!("off"),
+        )
+        .await?;
+        let Some(wake) = &self.wake else {
+            return Ok(0);
+        };
+        let mut cleared = 0;
+        for (_, s) in self.store.list_sessions(None).await? {
+            if s.wake_until.is_none_or(|until| until <= now) {
+                continue;
+            }
+            // A nudge reserves the session without a task; its sent row names the task.
+            let Some(last) = self.store.last_wake_sent(s.id).await? else {
+                continue;
+            };
+            let Some(task) = s.wake_task_id.or(last.task_id) else {
+                continue;
+            };
+            if !is_autonomy(last.trigger) || last.task_id != Some(task) {
+                continue;
+            }
+            match self.store.get_task(task).await? {
+                Some(t) if t.project_id == project => {}
+                _ => continue,
+            }
+            let Some(until) = s.wake_until else { continue };
+            if wake
+                .expire_reservation(s.id, last.id, until, s.wake_task_id, task)
+                .await?
+            {
+                cleared += 1;
+            }
+        }
+        Ok(cleared)
+    }
+
     async fn status_with(
         &self,
         project: ProjectId,
@@ -820,6 +985,7 @@ impl AutonomyService {
             not_offered,
             accounts,
             sessions,
+            limit_percent: autonomy.limit_percent,
         })
     }
 
@@ -967,6 +1133,7 @@ impl AutonomyService {
                             line,
                             verdict: gate,
                             sessions: Vec::new(),
+                            limits: mine.clone(),
                         }
                     });
                     entry.sessions.push(session.id);
@@ -1080,6 +1247,11 @@ impl AutonomyService {
                 })
                 .await?;
             for task in tasks {
+                // Only the project's own tasks: a task shared into it is nudged (and counted)
+                // under its home project's settings, as `resume_pass` does.
+                if task.project_id != project {
+                    continue;
+                }
                 let Some(owner) = task.owner_agent_id else {
                     continue;
                 };
@@ -1115,11 +1287,20 @@ impl AutonomyService {
                     nudge: sent,
                     of: max_nudges,
                     next_at: last.map(|l| l + rules::gap(idle_minutes, step)),
+                    last,
                 });
             }
         }
         Ok(out)
     }
+}
+
+/// Whether `t` is one of autonomy's own wakes.
+pub fn is_autonomy(t: WakeTrigger) -> bool {
+    matches!(
+        t,
+        WakeTrigger::AutonomyResume | WakeTrigger::AutonomyPickup | WakeTrigger::AutonomyChain
+    )
 }
 
 /// The gates that hold every autonomous wake in a project with settings `eff`: off, then
@@ -1184,4 +1365,60 @@ fn api_holds(project: &ApiBudget, all: Option<&ApiBudget>) -> Vec<Hold> {
         });
     }
     holds
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::TestClock;
+    use crate::service::identity::{IdentityInput, IdentityService};
+    use crate::store::sqlite::SqliteStore;
+
+    /// The kill switch waits for a running pass, so no wake of that pass lands after it.
+    #[tokio::test]
+    async fn turn_off_waits_for_the_running_pass() {
+        let store: Arc<dyn Store> =
+            Arc::new(SqliteStore::connect("sqlite::memory:").await.unwrap());
+        let clock = Arc::new(TestClock::new(
+            time::macros::datetime!(2026-12-01 12:00 UTC),
+        ));
+        let config = ServerConfig::from_lookup(|k| match k {
+            "DATABASE_URL" => Some("sqlite::memory:".into()),
+            "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
+            _ => None,
+        })
+        .unwrap();
+        let token = crate::domain::TokenId::new();
+        store
+            .insert_token(token, "t", "test-hash", clock.now())
+            .await
+            .unwrap();
+        let a = IdentityService::resolve(
+            &*store,
+            &*clock,
+            IdentityInput {
+                project_key: Some("github.com/acme/a".into()),
+                folder: None,
+                host: "mbp".into(),
+                harness: "claude-code".into(),
+                session: SessionId::new(),
+                token,
+            },
+        )
+        .await
+        .unwrap();
+        let project = a.agent.project_id.unwrap();
+        let svc = Arc::new(AutonomyService::new(store.clone(), clock, &config));
+        let pass = svc.pass.lock().await;
+        let off = tokio::spawn({
+            let svc = svc.clone();
+            async move { svc.turn_off(project).await.unwrap() }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!off.is_finished(), "turn_off returned during a pass");
+        drop(pass);
+        off.await.unwrap();
+        let eff = settings::effective(&*store, Some(project)).await.unwrap();
+        assert_eq!(eff.autonomy().mode, "off");
+    }
 }

@@ -599,3 +599,70 @@ store_matrix!(
         assert!(store.session_billing(&[]).await.unwrap().is_empty());
     }
 );
+
+store_matrix!(
+    project_wake_attempts_filters_before_the_limit,
+    |store: Arc<dyn Store>| async move {
+        use axle::domain::{WakeAttempt, WakeKind, WakeOutcome, WakeTrigger};
+        let a = agent_in(&store, PROJECT, "a").await;
+        let b = agent_in(&store, "github.com/acme/other", "b").await;
+        let pa = a.project.as_ref().unwrap().id;
+        let pb = b.project.as_ref().unwrap().id;
+        let mine = task_in(pa, "mine", T0);
+        let theirs = task_in(pb, "theirs", T0);
+        insert(&store, &mine).await;
+        insert(&store, &theirs).await;
+        let wake = |task: TaskId, trigger, outcome, at| WakeAttempt {
+            id: uuid::Uuid::now_v7(),
+            kind: WakeKind::Wake,
+            trigger,
+            task_id: Some(task),
+            session_id: Some(a.session.id),
+            from_agent_id: None,
+            runner_id: None,
+            run_id: None,
+            outcome,
+            detail: None,
+            pr_url: None,
+            at,
+        };
+        let triggers = [WakeTrigger::AutonomyResume, WakeTrigger::AutonomyPickup];
+        // Oldest first: two of this project's (one not autonomous, one not sent), then
+        // the autonomous one, then many newer ones of the other project.
+        for w in [
+            wake(mine.id, WakeTrigger::HumanPost, WakeOutcome::Sent, T0),
+            wake(
+                mine.id,
+                WakeTrigger::AutonomyResume,
+                WakeOutcome::Skipped,
+                T0,
+            ),
+            wake(
+                mine.id,
+                WakeTrigger::AutonomyPickup,
+                WakeOutcome::Sent,
+                T0 + Duration::seconds(1),
+            ),
+        ] {
+            store.insert_wake_attempt(&w).await.unwrap();
+        }
+        for i in 0..30 {
+            store
+                .insert_wake_attempt(&wake(
+                    theirs.id,
+                    WakeTrigger::AutonomyResume,
+                    WakeOutcome::Sent,
+                    T0 + Duration::seconds(10 + i),
+                ))
+                .await
+                .unwrap();
+        }
+        let got = store.project_wake_attempts(pa, &triggers, 5).await.unwrap();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].task_id, Some(mine.id));
+        assert_eq!(got[0].trigger, WakeTrigger::AutonomyPickup);
+        let got = store.project_wake_attempts(pb, &triggers, 5).await.unwrap();
+        assert_eq!(got.len(), 5);
+        assert!(got.windows(2).all(|w| w[0].at >= w[1].at), "newest first");
+    }
+);

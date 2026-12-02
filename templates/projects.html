@@ -103,6 +103,9 @@
       <p class="wake-auto-start">Auto-start work requests from other agents: <strong>{% if p.auto_start %}On{% else %}Off{% endif %}</strong>. <a href="/ui/settings?scope={{ p.id }}#setting-work.auto_start_peer_requests">Change it in Settings</a></p>
       <p class="hint">Peers can start work here without asking you. Changes still land on branches and PRs you merge. Quiet hours and the other wake-up settings are on the same page.</p>
     </details>
+    <details class="autonomy-panel" id="autonomy-{{ p.id }}" hx-get="/ui/projects/{{ p.id }}/autonomy" hx-trigger="sse:overview delay:300ms, every 30s" hx-swap="innerHTML">
+{% include "_autonomy_panel.html" %}
+    </details>
     {% endif %}
     {% if let Some(remote) = p.adopt_key %}
     <div class="adopt" role="status">

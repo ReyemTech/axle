@@ -856,6 +856,18 @@ impl Store for PausingStore {
         self.inner.wake_attempts(q, limit).await
     }
 
+    async fn project_wake_attempts(
+        &self,
+        project: ProjectId,
+        triggers: &[WakeTrigger],
+        limit: u32,
+    ) -> StoreResult<Vec<WakeAttempt>> {
+        self.before("project_wake_attempts").await;
+        self.inner
+            .project_wake_attempts(project, triggers, limit)
+            .await
+    }
+
     async fn autonomy_marks(
         &self,
         task: TaskId,
