@@ -534,7 +534,13 @@ directly or enqueue according to branch rules. A 202 response, or a 409 naming a
 async request, is saved against the submitted PR before Axle checks it through
 `GET /pulls/{number}/merge-async/{uuid}`. While it is pending, **Merge PR** checks that
 same request, including after a reload or server restart. Axle clears the pending request
-when GitHub reports a merge, an enqueue, or a failure.
+when GitHub reports a merge, an enqueue, or a failure. GitHub keeps async merge results for
+24 hours. If the result endpoint returns `404` after that window, Axle freshly reads the
+original PR, then reads its merge-queue entry if the PR remains open, before clearing the
+saved UUID: it records a merge or enqueue already visible at GitHub, and only marks the request
+failed when the PR is neither merged nor queued. If a required reconciliation read fails or
+GitHub returns an unrecognized PR state, Axle keeps the UUID so a later click can check again
+without submitting another merge request.
 On a merge the task history records `merged_from_ui` and the thread gets a note. Axle
 refreshes the merged PR immediately, with the poller as a fallback if that refresh fails.
 An enqueue records `queued_from_ui` and a failed result records `merge_failed_from_ui`.

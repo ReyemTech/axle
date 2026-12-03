@@ -312,10 +312,17 @@ impl DeliveryService {
         };
         let (result, pending_uuid) = match initial_result {
             AsyncMergeResult::Pending { uuid } => {
-                let result = merger
-                    .async_merge_result(&repo, number, &uuid)
-                    .await
-                    .map_err(MergeError::PendingResult)?;
+                let result = match merger.async_merge_result(&repo, number, &uuid).await {
+                    Ok(result) => result,
+                    Err(MergeRefused::Gh(GhError::NotFound)) => {
+                        return self
+                            .reconcile_expired_pending(
+                                &task, &pr, merger, &repo, number, &uuid, &head, method,
+                            )
+                            .await;
+                    }
+                    Err(error) => return Err(MergeError::PendingResult(error)),
+                };
                 (result, Some(uuid))
             }
             result => (result, None),
@@ -364,6 +371,82 @@ impl DeliveryService {
                 Ok(MergeOutcome::Failed { number })
             }
         }
+    }
+
+    /// GitHub retains async merge results for only 24 hours. A 404 therefore means the UUID
+    /// cannot be checked anymore, not that its merge failed. Read the PR and its queue entry
+    /// before clearing the UUID so a completed merge or a live queue entry is recorded rather
+    /// than submitting a duplicate request. Any failed reconciliation leaves the UUID intact.
+    #[allow(clippy::too_many_arguments)]
+    async fn reconcile_expired_pending(
+        &self,
+        task: &Task,
+        pr: &TaskPr,
+        merger: &GithubClient,
+        repo: &RepoRef,
+        number: i64,
+        uuid: &str,
+        head: &str,
+        method: MergeMethod,
+    ) -> Result<MergeOutcome, MergeError> {
+        let live: PullRequest = match merger
+            .get_fresh(repo, &format!("/pulls/{number}"))
+            .await
+            .map_err(MergeError::Read)?
+        {
+            Fetched::Fresh { body, .. } => body,
+            Fetched::NotModified => return Err(MergeError::Read(GhError::Unexpected(304))),
+        };
+        self.apply_pr(repo, &live, true).await?;
+
+        if live.merged_at.is_some() {
+            let merged = Merged {
+                number,
+                method,
+                sha: live.merge_commit_sha.filter(|s| {
+                    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+                }),
+            };
+            self.record_ui_merge(task, pr, head, &merged, Some(uuid))
+                .await?;
+            self.refresh_merged(merger, repo, number).await;
+            return Ok(MergeOutcome::Merged(merged));
+        }
+
+        if live.state == "open" {
+            if let Some(state) = merger
+                .pr_merge_queue_state(repo, number)
+                .await
+                .map_err(MergeError::Read)?
+            {
+                let queued = Queued {
+                    number,
+                    position: None,
+                    state: (!state.is_empty() && state.len() <= 32)
+                        .then_some(state)
+                        .filter(|s| s.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')),
+                };
+                self.record_ui_enqueue(task, pr, head, &queued, Some(uuid))
+                    .await?;
+                return Ok(MergeOutcome::Queued(queued));
+            }
+        } else if live.state != "closed" {
+            // Do not discard the UUID if GitHub returns a state Axle does not understand.
+            return Err(MergeError::Read(GhError::Decode));
+        }
+
+        let event = TaskEvent {
+            id: Uuid::now_v7(),
+            task_id: task.id,
+            at: self.clock.now(),
+            actor: Actor::Human,
+            kind: TaskEventKind::MergeFailedFromUi,
+            note: Some(format!("GitHub's merge request for PR #{number} expired")),
+            payload: Some(serde_json::json!({ "number": number, "head_sha": head })),
+        };
+        self.record_merge_outcome(task, &event, None, Some(uuid))
+            .await?;
+        Ok(MergeOutcome::Failed { number })
     }
 
     async fn submit_merge_request(

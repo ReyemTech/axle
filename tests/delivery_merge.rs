@@ -764,6 +764,154 @@ async fn pending_request_survives_a_failed_status_check_and_can_enqueue() {
 }
 
 #[tokio::test]
+async fn expired_pending_result_reconciles_queued_pr_without_submitting_again() {
+    let f = fx().await;
+    let task = f.linked("clean", CiState::Passing).await;
+    f.allow(true).await;
+    let uuid = "00000000-0000-4000-8000-000000000793";
+    f.github(
+        "aa1",
+        "clean",
+        StubResponse::json(202, json!({ "uuid": uuid })),
+    );
+    let result = format!("{MERGE}/{uuid}");
+    f.stub.get(
+        &result,
+        vec![
+            StubResponse::ok(json!({ "status": "pending" })),
+            StubResponse::status(404),
+        ],
+    );
+    assert!(matches!(
+        f.submit(&task).await.unwrap(),
+        MergeOutcome::Pending { .. }
+    ));
+    f.stub
+        .get(PULL, vec![StubResponse::ok(live("aa1", "clean"))]);
+    f.stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(json!({
+            "data": {"repository": {"pullRequest": {
+                "mergeQueueEntry": {"state": "QUEUED"}
+            }}}
+        }))],
+    );
+    assert!(matches!(
+        f.submit(&task).await.unwrap(),
+        MergeOutcome::Queued(q) if q.number == 12 && q.state.as_deref() == Some("QUEUED")
+    ));
+    assert_eq!(
+        f.puts().len(),
+        1,
+        "reconciliation must not submit another merge"
+    );
+    assert!(f.store.pending_pr_merge(task.id).await.unwrap().is_none());
+    assert!(
+        f.store
+            .task_events(task.id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| { event.kind == TaskEventKind::QueuedFromUi })
+    );
+}
+
+#[tokio::test]
+async fn expired_pending_result_records_a_merge_that_already_finished() {
+    let f = fx().await;
+    let task = f.linked("clean", CiState::Passing).await;
+    f.allow(true).await;
+    let uuid = "00000000-0000-4000-8000-000000000794";
+    f.github(
+        "aa1",
+        "clean",
+        StubResponse::json(202, json!({ "uuid": uuid })),
+    );
+    let result = format!("{MERGE}/{uuid}");
+    f.stub.get(
+        &result,
+        vec![
+            StubResponse::ok(json!({ "status": "pending" })),
+            StubResponse::status(404),
+        ],
+    );
+    assert!(matches!(
+        f.submit(&task).await.unwrap(),
+        MergeOutcome::Pending { .. }
+    ));
+    f.stub.get(PULL, vec![StubResponse::ok(live_merged())]);
+    assert!(matches!(
+        f.submit(&task).await.unwrap(),
+        MergeOutcome::Merged(m) if m.number == 12
+    ));
+    assert_eq!(
+        f.puts().len(),
+        1,
+        "reconciliation must not submit another merge"
+    );
+    assert!(f.store.pending_pr_merge(task.id).await.unwrap().is_none());
+    assert!(
+        f.store
+            .task_events(task.id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| { event.kind == TaskEventKind::MergedFromUi })
+    );
+}
+
+#[tokio::test]
+async fn expired_pending_result_clears_only_after_successful_reconciliation() {
+    let f = fx().await;
+    let task = f.linked("clean", CiState::Passing).await;
+    f.allow(true).await;
+    let uuid = "00000000-0000-4000-8000-000000000795";
+    f.github(
+        "aa1",
+        "clean",
+        StubResponse::json(202, json!({ "uuid": uuid })),
+    );
+    let result = format!("{MERGE}/{uuid}");
+    f.stub.get(
+        &result,
+        vec![
+            StubResponse::ok(json!({ "status": "pending" })),
+            StubResponse::status(404),
+        ],
+    );
+    assert!(matches!(
+        f.submit(&task).await.unwrap(),
+        MergeOutcome::Pending { .. }
+    ));
+
+    f.stub.get(PULL, vec![StubResponse::status(503)]);
+    assert!(matches!(f.submit(&task).await, Err(MergeError::Read(_))));
+    assert!(f.store.pending_pr_merge(task.id).await.unwrap().is_some());
+    assert_eq!(f.puts().len(), 1);
+
+    f.stub
+        .get(PULL, vec![StubResponse::ok(live("aa1", "clean"))]);
+    f.stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(json!({
+            "data": {"repository": {"pullRequest": {"mergeQueueEntry": null}}}
+        }))],
+    );
+    assert!(matches!(
+        f.submit(&task).await.unwrap(),
+        MergeOutcome::Failed { number: 12 }
+    ));
+    assert!(f.store.pending_pr_merge(task.id).await.unwrap().is_none());
+    assert_eq!(
+        f.puts().len(),
+        1,
+        "reconciliation must not resubmit the request"
+    );
+}
+
+#[tokio::test]
 async fn pending_merge_records_success_for_the_original_request() {
     let f = fx().await;
     let task = f.linked("clean", CiState::Passing).await;
