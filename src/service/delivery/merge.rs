@@ -29,11 +29,7 @@ use crate::service::settings;
 /// protected branch may read `blocked`; async merge lets GitHub decide whether to enqueue or
 /// merge directly, while CI and requested changes still gate the request. `findings` may
 /// span every PR the task holds. Only those left on `pr` count.
-pub fn not_ready(
-    pr: &TaskPr,
-    findings: &[ReviewFinding],
-    cutoff: Severity,
-) -> Vec<String> {
+pub fn not_ready(pr: &TaskPr, findings: &[ReviewFinding], cutoff: Severity) -> Vec<String> {
     let mut why = Vec::new();
     if pr.number.is_none() {
         why.push("The PR is not on GitHub, so Axle cannot merge it.".to_string());
@@ -137,9 +133,7 @@ fn refusal_hint(r: &MergeRefused) -> &'static str {
         MergeRefused::NotMergeable | MergeRefused::Invalid => {
             "open the PR on GitHub to see what it needs."
         }
-        MergeRefused::MethodNotAllowed => {
-            "check the repository's enabled merge methods on GitHub."
-        }
+        MergeRefused::MethodNotAllowed => "check the repository's enabled merge methods on GitHub.",
         MergeRefused::Forbidden => {
             "give AXL_GITHUB_MERGE_TOKEN the Contents repository permission set to write here."
         }
@@ -181,9 +175,14 @@ pub enum MergeOutcome {
     /// Added to the merge queue; GitHub merges it later.
     Queued(Queued),
     /// GitHub accepted the merge request, but its background work is not complete yet.
-    Pending { number: i64, uuid: String },
+    Pending {
+        number: i64,
+        uuid: String,
+    },
     /// GitHub finished processing the request without merging or enqueuing the PR.
-    Failed { number: i64 },
+    Failed {
+        number: i64,
+    },
 }
 
 impl DeliveryService {

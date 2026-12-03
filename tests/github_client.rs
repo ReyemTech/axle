@@ -7,7 +7,9 @@ mod common;
 use std::sync::Arc;
 
 use axle::clock::TestClock;
-use axle::delivery::github::client::{AsyncMergeResult, Fetched, GhError, GithubClient, MergeMethod};
+use axle::delivery::github::client::{
+    AsyncMergeResult, Fetched, GhError, GithubClient, MergeMethod,
+};
 use axle::delivery::github::credentials::{SecretToken, StaticToken};
 use axle::delivery::links::RepoRef;
 use axle::store::Store;
@@ -242,7 +244,10 @@ async fn async_merge_sends_guarded_default_request_and_decodes_200() {
         requests[0].path_and_query,
         "/repos/acme/web/pulls/12/merge-async"
     );
-    assert_eq!(requests[0].authorization.as_deref(), Some("Bearer write-token"));
+    assert_eq!(
+        requests[0].authorization.as_deref(),
+        Some("Bearer write-token")
+    );
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&requests[0].body).unwrap(),
         serde_json::json!({
@@ -275,15 +280,18 @@ async fn async_merge_retries_only_a_structured_merge_method_rejection() {
     );
     let c = client(&stub.url, store, Some("write-token"));
     assert!(matches!(
-        c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge).await,
+        c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge)
+            .await,
         Err(axle::delivery::github::client::MergeRefused::MethodNotAllowed)
     ));
     assert!(matches!(
-        c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge).await,
+        c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge)
+            .await,
         Err(axle::delivery::github::client::MergeRefused::Invalid)
     ));
     assert!(matches!(
-        c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge).await,
+        c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge)
+            .await,
         Err(axle::delivery::github::client::MergeRefused::NotMergeable)
     ));
 }
@@ -318,12 +326,18 @@ async fn merge_queue_state_cache_expires_and_caches_successful_absence() {
     assert_eq!(stub.requests().len(), 1, "successful null is cached");
     clock.advance(time::Duration::seconds(31));
     assert_eq!(
-        c.pr_merge_queue_state(&repo(), 12).await.unwrap().as_deref(),
+        c.pr_merge_queue_state(&repo(), 12)
+            .await
+            .unwrap()
+            .as_deref(),
         Some("QUEUED")
     );
     assert_eq!(stub.requests().len(), 2, "expired value is fetched again");
     assert_eq!(
-        c.pr_merge_queue_state(&repo(), 12).await.unwrap().as_deref(),
+        c.pr_merge_queue_state(&repo(), 12)
+            .await
+            .unwrap()
+            .as_deref(),
         Some("QUEUED")
     );
     assert_eq!(stub.requests().len(), 2, "fresh value is cached");
@@ -348,7 +362,10 @@ async fn merge_queue_state_cache_does_not_cache_errors() {
     );
     assert!(c.pr_merge_queue_state(&repo(), 12).await.is_err());
     assert_eq!(
-        c.pr_merge_queue_state(&repo(), 12).await.unwrap().as_deref(),
+        c.pr_merge_queue_state(&repo(), 12)
+            .await
+            .unwrap()
+            .as_deref(),
         Some("QUEUED")
     );
     assert_eq!(stub.requests().len(), 2, "an error is fetched again");
@@ -378,7 +395,10 @@ async fn merge_queue_state_graphql_failures_are_retried() {
     assert!(c.pr_merge_queue_state(&repo(), 12).await.is_err());
     assert!(c.pr_merge_queue_state(&repo(), 12).await.is_err());
     assert_eq!(
-        c.pr_merge_queue_state(&repo(), 12).await.unwrap().as_deref(),
+        c.pr_merge_queue_state(&repo(), 12)
+            .await
+            .unwrap()
+            .as_deref(),
         Some("QUEUED")
     );
     assert_eq!(
@@ -421,9 +441,15 @@ async fn async_merge_polls_accepted_and_existing_requests() {
         c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge)
             .await
             .unwrap(),
-        AsyncMergeResult::Enqueued { state: None, position: None }
+        AsyncMergeResult::Enqueued {
+            state: None,
+            position: None
+        }
     );
-    assert_eq!(stub.paths(), [start, result.as_str(), start, result.as_str()]);
+    assert_eq!(
+        stub.paths(),
+        [start, result.as_str(), start, result.as_str()]
+    );
 }
 
 #[tokio::test]
@@ -435,13 +461,19 @@ async fn async_merge_409_without_uuid_is_a_decode_error() {
     stub.on(
         "PUT",
         start,
-        vec![StubResponse::json(409, serde_json::json!({
-            "message": "conflict without an async request UUID"
-        }))],
+        vec![StubResponse::json(
+            409,
+            serde_json::json!({
+                "message": "conflict without an async request UUID"
+            }),
+        )],
     );
     assert!(matches!(
-        c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge).await,
-        Err(axle::delivery::github::client::MergeRefused::Gh(GhError::Decode))
+        c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge)
+            .await,
+        Err(axle::delivery::github::client::MergeRefused::Gh(
+            GhError::Decode
+        ))
     ));
     assert_eq!(stub.paths(), [start]);
 }
@@ -475,25 +507,36 @@ async fn async_merge_decodes_failed_result_and_does_not_fallback_on_http_errors(
         c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge)
             .await
             .unwrap(),
-        AsyncMergeResult::Failed { message: "merge checks failed".into() }
+        AsyncMergeResult::Failed {
+            message: "merge checks failed".into()
+        }
     );
     assert!(matches!(
-        c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge).await,
+        c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge)
+            .await,
         Err(axle::delivery::github::client::MergeRefused::Forbidden)
     ));
     assert!(matches!(
-        c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge).await,
+        c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge)
+            .await,
         Err(axle::delivery::github::client::MergeRefused::NoAccess)
     ));
     assert!(matches!(
-        c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge).await,
+        c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge)
+            .await,
         Err(axle::delivery::github::client::MergeRefused::NotMergeable)
     ));
     assert!(matches!(
-        c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge).await,
-        Err(axle::delivery::github::client::MergeRefused::Gh(GhError::Unauthorized))
+        c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge)
+            .await,
+        Err(axle::delivery::github::client::MergeRefused::Gh(
+            GhError::Unauthorized
+        ))
     ));
-    assert_eq!(stub.paths(), [start, result.as_str(), start, start, start, start]);
+    assert_eq!(
+        stub.paths(),
+        [start, result.as_str(), start, start, start, start]
+    );
 }
 
 #[tokio::test]
@@ -512,11 +555,16 @@ async fn gh_enterprise_server_uses_sync_endpoint_only_for_its_configured_api_bas
         c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge)
             .await
             .unwrap(),
-        AsyncMergeResult::Merged { sha: Some("merge-123".into()) }
+        AsyncMergeResult::Merged {
+            sha: Some("merge-123".into())
+        }
     );
     let requests = stub.requests();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].path_and_query, "/api/v3/repos/acme/web/pulls/12/merge");
+    assert_eq!(
+        requests[0].path_and_query,
+        "/api/v3/repos/acme/web/pulls/12/merge"
+    );
 }
 
 #[tokio::test]
@@ -624,7 +672,10 @@ async fn merge_queue_entry_state_is_read_from_the_pr() {
         }))],
     );
     assert_eq!(
-        c.pr_merge_queue_state(&repo(), 12).await.unwrap().as_deref(),
+        c.pr_merge_queue_state(&repo(), 12)
+            .await
+            .unwrap()
+            .as_deref(),
         Some("AWAITING_CHECKS")
     );
 }

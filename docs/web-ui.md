@@ -392,12 +392,11 @@ The task page shows, top to bottom:
   PR** sits under the status line: pressable only when the PR is ready, otherwise disabled
   with the reasons listed in words. It checks again and merges on GitHub, guarded by the
   head commit ([merging from the task page](delivery.md#merging-from-the-task-page)); a
-  refusal is shown above the panel and merges nothing. When the base branch requires a
-  merge queue, the ready line says so and pressing adds the PR to the queue instead; the
-  panel then says "Added to the merge queue" and GitHub merges it once the queue's checks
-  pass ([merge queues](delivery.md#base-branches-with-a-merge-queue)). **Recheck now** asks the poller to
-  read the repository at once; and when
+  refusal is shown above the panel. GitHub applies its branch rules and may add the PR to
+  the merge queue. The panel reports a queued or pending request and shows any known
+  queue state. **Recheck now** asks the poller to read the repository immediately. When
   several PRs mention the task's short id, each is listed with a **Link** button.
+  [Merge queue state](delivery.md#merge-queue-state)
 - **Subtasks**: children with their status and progress; a subtask a release reached
   shows `released v0.1.9`, linking to the release.
 - **Paths** (only when the task has some): the files the task touches

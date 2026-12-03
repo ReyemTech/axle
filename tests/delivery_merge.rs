@@ -223,9 +223,7 @@ fn live(head: &str, mergeable_state: &str) -> Value {
 }
 
 fn merged() -> StubResponse {
-    StubResponse::ok(
-        json!({ "status": "merged", "details": { "sha": "abc123" } }),
-    )
+    StubResponse::ok(json!({ "status": "merged", "details": { "sha": "abc123" } }))
 }
 
 #[tokio::test]
@@ -531,7 +529,8 @@ async fn unknown_merge_settings_retry_only_a_structured_method_rejection() {
     let t = f.linked("clean", CiState::Passing).await;
     f.allow(true).await;
     f.github("aa1", "clean", merged());
-    f.stub.get(REPO, vec![StubResponse::ok(json!({"name": "web"}))]);
+    f.stub
+        .get(REPO, vec![StubResponse::ok(json!({"name": "web"}))]);
     f.stub.on(
         "PUT",
         MERGE,
@@ -552,12 +551,19 @@ async fn unknown_merge_settings_retry_only_a_structured_method_rejection() {
     let t = f.linked("clean", CiState::Passing).await;
     f.allow(true).await;
     f.github("aa1", "clean", merged());
-    f.stub.get(REPO, vec![StubResponse::ok(json!({"name": "web"}))]);
+    f.stub
+        .get(REPO, vec![StubResponse::ok(json!({"name": "web"}))]);
     let uuid = "00000000-0000-4000-8000-000000000987";
-    f.stub.on("PUT", MERGE, vec![StubResponse::json(202, json!({"uuid": uuid}))]);
+    f.stub.on(
+        "PUT",
+        MERGE,
+        vec![StubResponse::json(202, json!({"uuid": uuid}))],
+    );
     f.stub.get(
         &format!("{MERGE}/{uuid}"),
-        vec![StubResponse::ok(json!({"status": "pending", "details": {}}))],
+        vec![StubResponse::ok(
+            json!({"status": "pending", "details": {}}),
+        )],
     );
     assert!(matches!(
         f.submit(&t).await.unwrap(),
@@ -573,9 +579,13 @@ async fn failed_async_merge_is_not_recorded_as_merged() {
     f.allow(true).await;
     f.github("aa1", "clean", merged());
     f.stub.get(REPO, vec![StubResponse::ok(json!({}))]);
-    f.stub.on("PUT", MERGE, vec![StubResponse::ok(json!({
-        "status": "failed", "details": { "message": "checks failed" }
-    }))]);
+    f.stub.on(
+        "PUT",
+        MERGE,
+        vec![StubResponse::ok(json!({
+            "status": "failed", "details": { "message": "checks failed" }
+        }))],
+    );
     assert!(matches!(
         f.submit(&t).await.unwrap(),
         MergeOutcome::Failed { number: 12 }
@@ -586,7 +596,10 @@ async fn failed_async_merge_is_not_recorded_as_merged() {
             .await
             .unwrap()
             .iter()
-            .any(|e| matches!(e.kind, TaskEventKind::MergedFromUi | TaskEventKind::QueuedFromUi))
+            .any(|e| matches!(
+                e.kind,
+                TaskEventKind::MergedFromUi | TaskEventKind::QueuedFromUi
+            ))
     );
 }
 
@@ -617,7 +630,10 @@ async fn pending_async_merge_is_not_recorded_as_merged_or_queued() {
             .await
             .unwrap()
             .iter()
-            .all(|e| !matches!(e.kind, TaskEventKind::MergedFromUi | TaskEventKind::QueuedFromUi))
+            .all(|e| !matches!(
+                e.kind,
+                TaskEventKind::MergedFromUi | TaskEventKind::QueuedFromUi
+            ))
     );
 }
 

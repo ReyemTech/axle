@@ -99,10 +99,19 @@ pub enum MergeMethod {
 /// The current status returned by GitHub's asynchronous merge API.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AsyncMergeResult {
-    Merged { sha: Option<String> },
-    Enqueued { state: Option<String>, position: Option<i64> },
-    Pending { uuid: String },
-    Failed { message: String },
+    Merged {
+        sha: Option<String>,
+    },
+    Enqueued {
+        state: Option<String>,
+        position: Option<i64>,
+    },
+    Pending {
+        uuid: String,
+    },
+    Failed {
+        message: String,
+    },
 }
 
 impl MergeMethod {
@@ -470,7 +479,10 @@ impl GithubClient {
             };
         }
         let token = self.merge_token(repo).await?;
-        let path = format!("/repos/{}/{}/pulls/{number}/merge-async", repo.owner, repo.name);
+        let path = format!(
+            "/repos/{}/{}/pulls/{number}/merge-async",
+            repo.owner, repo.name
+        );
         let req = self
             .http
             .put(format!("{}{path}", self.api_url))
@@ -484,7 +496,10 @@ impl GithubClient {
                 "merge_action": "default"
             }));
         drop(token);
-        let resp = req.send().await.map_err(|_| MergeRefused::Gh(GhError::Unreachable))?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|_| MergeRefused::Gh(GhError::Unreachable))?;
         self.count(crate::metrics::GithubResult::Sent);
         let now = self.clock.now();
         self.read_rate(resp.headers());
@@ -513,11 +528,15 @@ impl GithubClient {
         let method_rejected = body
             .as_deref()
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
-            .and_then(|value| value.get("errors").and_then(serde_json::Value::as_array).cloned())
+            .and_then(|value| {
+                value
+                    .get("errors")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+            })
             .is_some_and(|errors| {
                 errors.iter().any(|error| {
-                    error.get("field").and_then(serde_json::Value::as_str)
-                        == Some("merge_method")
+                    error.get("field").and_then(serde_json::Value::as_str) == Some("merge_method")
                 })
             });
         if method_rejected {
@@ -526,7 +545,12 @@ impl GithubClient {
         Err(match code {
             400 => MergeRefused::NotMergeable,
             405 => MergeRefused::NotMergeable,
-            403 if !headers.get("x-ratelimit-remaining").is_some_and(|v| v.as_bytes() == b"0") => MergeRefused::Forbidden,
+            403 if !headers
+                .get("x-ratelimit-remaining")
+                .is_some_and(|v| v.as_bytes() == b"0") =>
+            {
+                MergeRefused::Forbidden
+            }
             404 => MergeRefused::NoAccess,
             422 => MergeRefused::Invalid,
             _ => MergeRefused::Gh(classify(status, &headers, now)),
@@ -546,13 +570,20 @@ impl GithubClient {
             return Err(MergeRefused::Gh(GhError::Decode));
         }
         let token = self.merge_token(repo).await?;
-        let path = format!("/repos/{}/{}/pulls/{number}/merge-async/{uuid}", repo.owner, repo.name);
-        let resp = self.http.get(format!("{}{path}", self.api_url))
+        let path = format!(
+            "/repos/{}/{}/pulls/{number}/merge-async/{uuid}",
+            repo.owner, repo.name
+        );
+        let resp = self
+            .http
+            .get(format!("{}{path}", self.api_url))
             .header(ACCEPT, "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2026-03-10")
             .header(USER_AGENT, "axle")
             .header(AUTHORIZATION, format!("Bearer {}", token.expose()))
-            .send().await.map_err(|_| MergeRefused::Gh(GhError::Unreachable))?;
+            .send()
+            .await
+            .map_err(|_| MergeRefused::Gh(GhError::Unreachable))?;
         drop(token);
         self.count(crate::metrics::GithubResult::Sent);
         let now = self.clock.now();
@@ -564,11 +595,16 @@ impl GithubClient {
         parse_async_merge(read_json::<AsyncMergeResponse>(resp).await?, Some(uuid))
     }
 
-    async fn merge_token(&self, repo: &RepoRef) -> Result<super::credentials::SecretToken, MergeRefused> {
+    async fn merge_token(
+        &self,
+        repo: &RepoRef,
+    ) -> Result<super::credentials::SecretToken, MergeRefused> {
         if !plain_segment(&repo.owner) || !plain_segment(&repo.name) {
             return Err(MergeRefused::NoAccess);
         }
-        self.creds.token_for(repo, TokenPurpose::Merge).await
+        self.creds
+            .token_for(repo, TokenPurpose::Merge)
+            .await
             .map_err(|_| MergeRefused::Gh(GhError::Credentials))?
             .ok_or(MergeRefused::NoMergeToken)
     }
@@ -705,9 +741,7 @@ impl GithubClient {
     }
 }
 
-async fn read_json<T: DeserializeOwned>(
-    response: reqwest::Response,
-) -> Result<T, MergeRefused> {
+async fn read_json<T: DeserializeOwned>(response: reqwest::Response) -> Result<T, MergeRefused> {
     let bytes = response
         .bytes()
         .await
@@ -903,15 +937,12 @@ mod tests {
         let mut cache = HashMap::new();
         cache.insert(
             ("acme/web".into(), 1),
-            (now - MERGE_QUEUE_CACHE_TTL - time::Duration::seconds(1), None),
+            (
+                now - MERGE_QUEUE_CACHE_TTL - time::Duration::seconds(1),
+                None,
+            ),
         );
-        cache_merge_queue_state(
-            &mut cache,
-            ("acme/web".into(), 2),
-            now,
-            None,
-            2,
-        );
+        cache_merge_queue_state(&mut cache, ("acme/web".into(), 2), now, None, 2);
         assert!(!cache.contains_key(&("acme/web".into(), 1)));
 
         cache_merge_queue_state(
@@ -944,13 +975,7 @@ mod tests {
         )]);
 
         assert_eq!(cached_merge_queue_state(&cache, &key, now), None);
-        cache_merge_queue_state(
-            &mut cache,
-            ("acme/web".into(), 2),
-            now,
-            None,
-            2,
-        );
+        cache_merge_queue_state(&mut cache, ("acme/web".into(), 2), now, None, 2);
         assert!(!cache.contains_key(&key));
     }
 }

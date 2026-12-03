@@ -542,10 +542,15 @@ async fn blocked_passing_pr_keeps_merge_action_and_explains_branch_rules() {
         .await
         .unwrap();
 
-    let page = app.get(&format!("/ui/tasks/{}", task.id), Some(&cookie)).await;
+    let page = app
+        .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
+        .await;
     assert_eq!(merge_button(&page), Some((false, vec![])), "{}", page.body);
     let text = flat(&page);
-    assert!(text.contains("GitHub may queue or reject this request under branch rules."), "{text}");
+    assert!(
+        text.contains("GitHub may queue or reject this request under branch rules."),
+        "{text}"
+    );
     assert!(!text.contains("Ready:"), "{text}");
 }
 

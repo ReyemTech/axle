@@ -725,7 +725,9 @@ fn notice_of(q: &TaskQuery) -> Option<&'static str> {
              poller records the Merged stage then.",
         )
     } else if q.pending.is_some() {
-        Some("GitHub accepted the merge request; it is still processing. Press Merge PR again to check its status.")
+        Some(
+            "GitHub accepted the merge request; it is still processing. Press Merge PR again to check its status.",
+        )
     } else if q.merge_failed.is_some() {
         Some("GitHub could not merge this PR. Open the pull request on GitHub to see why.")
     } else if q.rechecked.is_some() {
