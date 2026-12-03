@@ -317,6 +317,76 @@ fn gemini_uninstall_removes_quoted_hooks_and_restores_other_settings() {
 }
 
 #[test]
+fn gemini_does_not_adopt_a_custom_hook_with_an_axle_name() {
+    let home = Temp::new();
+    let custom_hook = serde_json::json!({
+        "matcher": "*",
+        "hooks": [{
+            "name": "axle-stop",
+            "type": "command",
+            "command": "custom-wrapper hook stop --harness gemini"
+        }]
+    });
+    let original = serde_json::json!({
+        "theme": "dark",
+        "tools": {
+            "shell": {"backgroundCompletionBehavior": "notify"}
+        },
+        "hooks": {
+            "AfterAgent": [custom_hook.clone()],
+            "BeforeAgent": [{
+                "matcher": "*",
+                "hooks": [{"name": "local", "type": "command", "command": "local-hook"}]
+            }]
+        }
+    });
+    home.write(
+        ".gemini/settings.json",
+        &serde_json::to_string_pretty(&original).unwrap(),
+    );
+    let axl = Path::new("/Users/a b/O'Neil/bin/axl");
+    let mut manifest = Manifest::default();
+    let (plan, entries, _) = installer::plan_install(home.path(), axl, &manifest).unwrap();
+    apply(&plan, datetime!(2026-12-03 12:00:00 UTC)).unwrap();
+    for entry in entries {
+        manifest.record(entry);
+    }
+
+    let installed: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(home.path().join(".gemini/settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(installed["hooks"]["AfterAgent"][0], custom_hook);
+    let managed: Vec<_> = installed["hooks"]["AfterAgent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["hooks"].as_array().unwrap())
+        .filter(|hook| hook["name"] == "axle-stop")
+        .collect();
+    assert_eq!(managed.len(), 2);
+    assert_eq!(
+        managed[1]["command"],
+        "'/Users/a b/O'\\''Neil/bin/axl' hook stop --harness gemini"
+    );
+
+    let uninstall = installer::plan_uninstall(home.path(), &manifest).unwrap();
+    apply(&uninstall, datetime!(2026-12-03 12:30:00 UTC)).unwrap();
+    let restored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(home.path().join(".gemini/settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        restored["hooks"]["AfterAgent"],
+        original["hooks"]["AfterAgent"]
+    );
+    assert_eq!(
+        restored["hooks"]["BeforeAgent"],
+        original["hooks"]["BeforeAgent"]
+    );
+    assert_eq!(restored["tools"], original["tools"]);
+    assert_eq!(restored["theme"], original["theme"]);
+}
+
+#[test]
 fn gemini_after_agent_denies_with_wake() {
     let output = gemini::format(
         Event::Stop,

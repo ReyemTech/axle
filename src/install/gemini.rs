@@ -346,7 +346,48 @@ fn ensure_axle_hook(groups: &CstArray, axl: &str, matcher: &str, event: &str) ->
 }
 
 fn is_gemini_hook_command(command: &str, event: &str) -> bool {
-    command.ends_with(&format!(" hook {event} --harness gemini"))
+    let suffix = format!(" hook {event} --harness gemini");
+    let Some(program) = command.strip_suffix(&suffix) else {
+        return false;
+    };
+    decode_shell_word(program).is_some_and(|program| {
+        Path::new(&program)
+            .file_name()
+            .and_then(|name| name.to_str())
+            == Some("axl")
+    })
+}
+
+fn decode_shell_word(word: &str) -> Option<String> {
+    if !word.starts_with('\'') {
+        return (!word.is_empty()
+            && word
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "/._-+@:".contains(c)))
+        .then(|| word.to_string());
+    }
+
+    let chars: Vec<_> = word.chars().collect();
+    if chars.last() != Some(&'\'') {
+        return None;
+    }
+    let end = chars.len() - 1;
+    let mut decoded = String::new();
+    let mut i = 1;
+    while i < end {
+        if chars[i] == '\'' {
+            if i + 3 >= end || chars[i + 1] != '\\' || chars[i + 2] != '\'' || chars[i + 3] != '\''
+            {
+                return None;
+            }
+            decoded.push('\'');
+            i += 4;
+        } else {
+            decoded.push(chars[i]);
+            i += 1;
+        }
+    }
+    Some(decoded)
 }
 
 pub fn plan_uninstall(_home: &Path, manifest: &Manifest) -> Result<Plan, EditError> {
