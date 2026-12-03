@@ -582,6 +582,7 @@ impl Poller {
         // before any read of a linked PR applies a merge that would finish the task.
         let mut listed_prs = HashSet::new();
         let mut retargeted_merged_parents = HashSet::new();
+        let mut retargeted_children = HashMap::new();
         let lists = batch
             .iter()
             .filter(|i| matches!(i.kind, WorkKind::PullList));
@@ -619,12 +620,12 @@ impl Poller {
                     {
                         listed_prs
                             .extend(body.iter().map(|pull| (item.repo.to_string(), pull.number)));
-                        let linked: HashSet<i64> = stack_rows
+                        let mut linked: HashSet<i64> = stack_rows
                             .iter()
                             .filter(|f| f.pr.repo == item.repo.to_string())
                             .filter_map(|f| f.pr.number)
                             .collect();
-                        let current: HashSet<i64> = in_flight
+                        let mut current: HashSet<i64> = in_flight
                             .iter()
                             .filter(|f| f.pr.repo == item.repo.to_string())
                             .filter_map(|f| f.pr.number)
@@ -658,13 +659,66 @@ impl Poller {
                                 (self.log)(format!("fallback match failed: {e}"));
                             }
                         }
+                        // A fallback link writes a PR row during this list pass. Refresh the
+                        // rows so the child participates in retargeting and is not treated as
+                        // an untracked snapshot below. Keep the cycle-start parent snapshot:
+                        // it identifies the branch that was merged and remains useful if a
+                        // retarget read must be retried.
+                        let mut retarget_rows = stack_rows.clone();
+                        let mut rows_refreshed = true;
+                        match self.store.delivery_in_flight().await {
+                            Ok(rows) => {
+                                for row in rows
+                                    .iter()
+                                    .filter(|row| row.pr.repo == item.repo.to_string())
+                                {
+                                    let Some(number) = row.pr.number else {
+                                        continue;
+                                    };
+                                    linked.insert(number);
+                                    current.insert(number);
+                                    if !stack_rows
+                                        .iter()
+                                        .any(|previous| previous.pr.url == row.pr.url)
+                                    {
+                                        retarget_rows.push(row.clone());
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                rows_refreshed = false;
+                                ok = false;
+                                let repo_key = item.repo.to_string();
+                                run.skip.insert(repo_key.clone());
+                                run.ok_repos.remove(&repo_key);
+                                (self.log)(format!(
+                                    "cannot refresh linked PRs before stack retarget: {e}"
+                                ));
+                            }
+                        }
+                        // The list is also the freshest base relationship for PRs that are
+                        // already linked but have not yet had an individual snapshot read.
+                        // Overlay open children only; the parent row must retain its previous
+                        // head snapshot for merged-parent detection and retry guidance.
+                        for row in &mut retarget_rows {
+                            let Some(number) = row.pr.number else {
+                                continue;
+                            };
+                            if let Some(pull) = body.iter().find(|pull| pull.number == number)
+                                && pull.state == "open"
+                                && pull.merged_at.is_none()
+                                && !pull.base.ref_.is_empty()
+                            {
+                                row.pr.base_ref = Some(pull.base.ref_.clone());
+                            }
+                        }
                         // Retarget merged-parent children before applying the merge. Applying
                         // a merged parent can complete its task and remove the row needed to
                         // discover its children on a retry of this list pass.
-                        let mut retarget_ok = true;
-                        let mut retargeted_children = HashSet::new();
+                        let mut retarget_ok = rows_refreshed;
+                        let mut list_retargeted_children = HashSet::new();
                         let mut stack_pulls = body.clone();
-                        if restack_ok {
+                        if restack_ok && retarget_ok {
                             match self
                                 .retarget_merged_children(
                                     &mut st,
@@ -672,7 +726,7 @@ impl Poller {
                                     &item.repo,
                                     projects,
                                     &body,
-                                    &stack_rows,
+                                    &retarget_rows,
                                 )
                                 .await
                             {
@@ -692,7 +746,15 @@ impl Poller {
                                         {
                                             *pull = refreshed;
                                         }
-                                        retargeted_children.insert(number);
+                                        list_retargeted_children.insert(number);
+                                        if let Some(pull) =
+                                            stack_pulls.iter().find(|pull| pull.number == number)
+                                        {
+                                            retargeted_children.insert(
+                                                (item.repo.to_string(), number),
+                                                pull.clone(),
+                                            );
+                                        }
                                     }
                                     ok &= complete;
                                     if !complete {
@@ -718,7 +780,7 @@ impl Poller {
                             for pr in body.iter().filter(|p| {
                                 linked.contains(&p.number)
                                     && current.contains(&p.number)
-                                    && !retargeted_children.contains(&p.number)
+                                    && !list_retargeted_children.contains(&p.number)
                             }) {
                                 let done = self
                                     .applied(self.delivery.apply_pr(&item.repo, pr, false).await);
@@ -770,11 +832,18 @@ impl Poller {
                         st.fresh_next.insert(fresh_key(&item.repo, &path));
                     }
                     if let Some(Fetched::Fresh {
-                        body, etag, key, ..
+                        body: fetched_body,
+                        etag,
+                        key,
+                        ..
                     }) = self
                         .request::<PullRequest>(&mut st, &mut run, &item.repo, projects, &path)
                         .await
                     {
+                        let body = retargeted_children
+                            .get(&(item.repo.to_string(), n))
+                            .cloned()
+                            .unwrap_or(fetched_body);
                         let rewritten_parent = stack_rows.iter().any(|parent| {
                             parent.pr.repo == item.repo.to_string()
                                 && parent.pr.number == Some(n)
