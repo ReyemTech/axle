@@ -103,7 +103,7 @@ fn gemini_settings_inject_set() {
         settings["hooks"]["BeforeAgent"][0]["hooks"][0]["command"],
         "local-hook"
     );
-    for event in ["SessionStart", "AfterAgent"] {
+    for event in ["SessionStart", "BeforeAgent", "AfterAgent"] {
         assert!(
             settings["hooks"][event].as_array().is_some(),
             "missing {event}: {settings}"
@@ -116,6 +116,83 @@ fn gemini_settings_inject_set() {
         .map(|group| group["matcher"].as_str().unwrap())
         .collect();
     assert_eq!(matchers, ["startup", "resume", "clear"]);
+}
+
+#[test]
+fn gemini_before_agent_registers_once_and_uninstalls() {
+    let home = Temp::new();
+    let original = serde_json::json!({
+        "hooks": {
+            "BeforeAgent": [{
+                "matcher": "*",
+                "hooks": [{"name": "local", "type": "command", "command": "local-hook"}]
+            }],
+            "AfterAgent": [{
+                "matcher": "other",
+                "hooks": [{"name": "other", "type": "command", "command": "other-hook"}]
+            }]
+        },
+        "theme": "dark"
+    });
+    home.write(
+        ".gemini/settings.json",
+        &serde_json::to_string_pretty(&original).unwrap(),
+    );
+    let mut manifest = Manifest::default();
+    let (plan, entries, _) =
+        installer::plan_install(home.path(), Path::new(AXL), &manifest).unwrap();
+    apply(&plan, datetime!(2026-12-03 12:00:00 UTC)).unwrap();
+    for entry in entries {
+        manifest.record(entry);
+    }
+
+    let before_rerun = std::fs::read(home.path().join(".gemini/settings.json")).unwrap();
+    let (rerun, entries, _) =
+        installer::plan_install(home.path(), Path::new(AXL), &manifest).unwrap();
+    assert!(rerun.edits.iter().all(|edit| edit.before == edit.after));
+    apply(&rerun, datetime!(2026-12-03 12:15:00 UTC)).unwrap();
+    for entry in entries {
+        manifest.record(entry);
+    }
+    assert_eq!(
+        std::fs::read(home.path().join(".gemini/settings.json")).unwrap(),
+        before_rerun
+    );
+
+    let installed: serde_json::Value = serde_json::from_slice(&before_rerun).unwrap();
+    let before_agent = installed["hooks"]["BeforeAgent"].as_array().unwrap();
+    let axle_hooks: Vec<_> = before_agent
+        .iter()
+        .flat_map(|group| group["hooks"].as_array().unwrap())
+        .filter(|hook| hook["name"] == "axle-user-prompt-submit")
+        .collect();
+    assert_eq!(axle_hooks.len(), 1);
+    assert_eq!(
+        axle_hooks[0]["command"],
+        format!("{AXL} hook user-prompt-submit --harness gemini")
+    );
+    assert!(before_agent.iter().any(|group| {
+        group["hooks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hook| hook["command"] == "local-hook")
+    }));
+
+    let uninstall = installer::plan_uninstall(home.path(), &manifest).unwrap();
+    apply(&uninstall, datetime!(2026-12-03 12:30:00 UTC)).unwrap();
+    let restored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(home.path().join(".gemini/settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        restored["hooks"]["BeforeAgent"],
+        original["hooks"]["BeforeAgent"]
+    );
+    assert_eq!(
+        restored["hooks"]["AfterAgent"],
+        original["hooks"]["AfterAgent"]
+    );
+    assert_eq!(restored["theme"], "dark");
 }
 
 #[test]

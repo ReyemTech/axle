@@ -1932,6 +1932,37 @@ async fn prompt_and_tool_report_busy() {
 }
 
 #[tokio::test]
+async fn gemini_before_agent_reports_busy_and_uses_gemini_payload() {
+    let (server, reports) = turn_server(urgent_item(), TurnAnswer::Ok).await;
+    let home = TempDir::new();
+    let session = SessionId::new();
+    write_session_for(&home.0, session, &server, "p", "gemini");
+    let input = json!({
+        "session_id": "s1",
+        "hook_event_name": "BeforeAgent",
+        "prompt": "check the deployment"
+    })
+    .to_string();
+
+    let o = hook_async(
+        &home.0,
+        &["user-prompt-submit", "--harness", "gemini"],
+        &input,
+    )
+    .await;
+    assert_eq!((o.code, o.stderr.as_str()), (0, ""));
+    let output: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(output["hookSpecificOutput"]["hookEventName"], "BeforeAgent");
+    assert!(
+        output["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("prod down")
+    );
+    assert_eq!(states(&reports, session), ["busy"]);
+}
+
+#[tokio::test]
 async fn stop_reports_idle_only_without_block() {
     let (server, reports) = turn_server(urgent_item(), TurnAnswer::Ok).await;
     let home = TempDir::new();

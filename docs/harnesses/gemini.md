@@ -17,7 +17,8 @@ axl gemini
 
 The first turn asks Gemini to start `axl watch --session-from-hook --once` as a background
 task and call `whoami`. After each background completion, Gemini handles the wake and starts
-another one-shot watcher. The `AfterAgent` hook also checks for urgent Axle messages when a
+another one-shot watcher. Axle's `BeforeAgent` hook marks each active turn busy and can add
+unread messages to the prompt. The `AfterAgent` hook checks for urgent Axle messages when a
 turn ends and asks Gemini to retry with the message.
 
 If you start `gemini` directly, ask it to run this command as a background task before

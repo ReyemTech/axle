@@ -13,10 +13,11 @@ use super::{EditError, EntryKind, FileEdit, Harness, Manifest, ManifestEntry, Pl
 
 const MCP_KEY: &str = "mcpServers.axle";
 const BACKGROUND_COMPLETION_KEY: &str = "tools.shell.backgroundCompletionBehavior";
-const HOOKS: [(&str, &str, &str); 4] = [
+const HOOKS: [(&str, &str, &str); 5] = [
     ("SessionStart", "startup", "session-start"),
     ("SessionStart", "resume", "session-start"),
     ("SessionStart", "clear", "session-start"),
+    ("BeforeAgent", "*", "user-prompt-submit"),
     ("AfterAgent", "*", "stop"),
 ];
 
@@ -132,6 +133,11 @@ fn snippet(axl: &str) -> String {
         .filter(|(name, _, _)| *name == "SessionStart")
         .map(|(_, matcher, event)| hook_group(axl, matcher, event))
         .collect();
+    let before_agent = HOOKS
+        .iter()
+        .filter(|(name, _, _)| *name == "BeforeAgent")
+        .map(|(_, matcher, event)| hook_group(axl, matcher, event))
+        .collect();
     let after_agent = HOOKS
         .iter()
         .filter(|(name, _, _)| *name == "AfterAgent")
@@ -150,6 +156,7 @@ fn snippet(axl: &str) -> String {
             "hooks",
             object(vec![
                 ("SessionStart", CstInputValue::Array(session_start)),
+                ("BeforeAgent", CstInputValue::Array(before_agent)),
                 ("AfterAgent", CstInputValue::Array(after_agent)),
             ]),
         ),
@@ -408,9 +415,7 @@ pub fn plan_uninstall(_home: &Path, manifest: &Manifest) -> Result<Plan, EditErr
                     .ok_or_else(|| EditError::NeedsManual {
                         file: file.clone(),
                         reason: "`hooks` is not an object".into(),
-                        snippet:
-                            "remove Axle's hooks from `hooks.SessionStart` and `hooks.AfterAgent`"
-                                .into(),
+                        snippet: "remove Axle's hooks from `hooks.SessionStart`, `hooks.BeforeAgent` and `hooks.AfterAgent`".into(),
                     })
             })
             .transpose()?;
@@ -546,7 +551,7 @@ fn from_value(value: &Value) -> CstInputValue {
 }
 
 fn remove_axle_hooks(hooks: &CstObject) {
-    for event in ["SessionStart", "AfterAgent"] {
+    for event in ["SessionStart", "BeforeAgent", "AfterAgent"] {
         let Some(prop) = hooks.get(event) else {
             continue;
         };
@@ -568,9 +573,9 @@ fn remove_axle_hooks(hooks: &CstObject) {
                     .and_then(|n| n.as_string_lit())
                     .and_then(|s| s.decoded_value().ok())
                     .and_then(|name| name.strip_prefix("axle-").map(str::to_owned));
-                let event = name
-                    .as_deref()
-                    .filter(|event| matches!(*event, "session-start" | "stop"));
+                let event = name.as_deref().filter(|event| {
+                    matches!(*event, "session-start" | "user-prompt-submit" | "stop")
+                });
                 let is_axle = event.is_some_and(|event| {
                     handler
                         .as_object()
