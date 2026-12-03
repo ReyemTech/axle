@@ -420,13 +420,28 @@ async fn async_merge_returns_the_uuid_for_accepted_and_existing_requests() {
         start,
         vec![
             StubResponse::json(202, serde_json::json!({"uuid":uuid})),
-            StubResponse::json(409, serde_json::json!({"uuid":uuid})),
+            StubResponse::json(
+                409,
+                serde_json::json!({
+                    "uuid": uuid,
+                    "details": {
+                        "merge_method": "squash",
+                        "expected_head_sha": "b".repeat(40),
+                    }
+                }),
+            ),
         ],
     );
     stub.get(
         &result,
         vec![
-            StubResponse::ok(serde_json::json!({"status": "pending", "details": {}})),
+            StubResponse::ok(serde_json::json!({
+                "status": "pending",
+                "details": {
+                    "merge_method": "merge",
+                    "expected_head_sha": "d".repeat(40),
+                }
+            })),
             StubResponse::ok(serde_json::json!({ "status": "enqueued", "details": {} })),
         ],
     );
@@ -435,17 +450,29 @@ async fn async_merge_returns_the_uuid_for_accepted_and_existing_requests() {
         c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge)
             .await
             .unwrap(),
-        AsyncMergeResult::Pending { uuid: uuid.into() }
+        AsyncMergeResult::Pending {
+            uuid: uuid.into(),
+            merge_method: Some(MergeMethod::Merge),
+            expected_head_sha: Some("head-123".into()),
+        }
     );
     assert_eq!(
         c.async_merge_result(&repo(), 12, uuid).await.unwrap(),
-        AsyncMergeResult::Pending { uuid: uuid.into() }
+        AsyncMergeResult::Pending {
+            uuid: uuid.into(),
+            merge_method: Some(MergeMethod::Merge),
+            expected_head_sha: Some("d".repeat(40)),
+        }
     );
     assert_eq!(
         c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge)
             .await
             .unwrap(),
-        AsyncMergeResult::Pending { uuid: uuid.into() }
+        AsyncMergeResult::Pending {
+            uuid: uuid.into(),
+            merge_method: Some(MergeMethod::Squash),
+            expected_head_sha: Some("b".repeat(40)),
+        }
     );
     assert_eq!(
         c.async_merge_result(&repo(), 12, uuid).await.unwrap(),
@@ -487,6 +514,85 @@ async fn async_merge_409_without_uuid_is_a_decode_error() {
 }
 
 #[tokio::test]
+async fn async_merge_409_requires_existing_request_options() {
+    let (store, _db) = common::sqlite_store().await;
+    let stub = GithubStub::start().await;
+    let start = "/repos/acme/web/pulls/12/merge-async";
+    let uuid = "00000000-0000-4000-8000-000000000124";
+    stub.on(
+        "PUT",
+        start,
+        vec![
+            StubResponse::json(409, serde_json::json!({ "uuid": uuid })),
+            StubResponse::json(
+                409,
+                serde_json::json!({
+                    "uuid": uuid,
+                    "details": {
+                        "merge_method": "fast",
+                        "expected_head_sha": "b".repeat(40),
+                    }
+                }),
+            ),
+            StubResponse::json(
+                409,
+                serde_json::json!({
+                    "uuid": uuid,
+                    "details": {
+                        "merge_method": "squash",
+                        "expected_head_sha": "not-a-sha",
+                    }
+                }),
+            ),
+        ],
+    );
+    let c = client(&stub.url, store, Some("write-token"));
+    for _ in 0..3 {
+        assert!(matches!(
+            c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge)
+                .await,
+            Err(axle::delivery::github::client::MergeRefused::Gh(
+                GhError::Decode
+            ))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn async_merge_202_uses_returned_options_when_present() {
+    let (store, _db) = common::sqlite_store().await;
+    let stub = GithubStub::start().await;
+    let start = "/repos/acme/web/pulls/12/merge-async";
+    let uuid = "00000000-0000-4000-8000-000000000125";
+    let accepted_head = "c".repeat(40);
+    stub.on(
+        "PUT",
+        start,
+        vec![StubResponse::json(
+            202,
+            serde_json::json!({
+                "uuid": uuid,
+                "details": {
+                    "merge_method": "rebase",
+                    "expected_head_sha": accepted_head,
+                }
+            }),
+        )],
+    );
+    let c = client(&stub.url, store, Some("write-token"));
+    assert_eq!(
+        c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge)
+            .await
+            .unwrap(),
+        AsyncMergeResult::Pending {
+            uuid: uuid.into(),
+            merge_method: Some(MergeMethod::Rebase),
+            expected_head_sha: Some(accepted_head),
+        }
+    );
+}
+
+#[tokio::test]
 async fn async_merge_decodes_failed_result_and_does_not_fallback_on_http_errors() {
     let (store, _db) = common::sqlite_store().await;
     let stub = GithubStub::start().await;
@@ -515,7 +621,11 @@ async fn async_merge_decodes_failed_result_and_does_not_fallback_on_http_errors(
         c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge)
             .await
             .unwrap(),
-        AsyncMergeResult::Pending { uuid: uuid.into() }
+        AsyncMergeResult::Pending {
+            uuid: uuid.into(),
+            merge_method: Some(MergeMethod::Merge),
+            expected_head_sha: Some("head-123".into()),
+        }
     );
     assert_eq!(
         c.async_merge_result(&repo(), 12, uuid).await.unwrap(),

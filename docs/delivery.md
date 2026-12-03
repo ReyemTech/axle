@@ -533,7 +533,9 @@ The request sends the head commit in `sha` and sets
 directly or enqueue according to branch rules. A 202 response, or a 409 naming an existing
 async request, is saved against the submitted PR before Axle checks it through
 `GET /pulls/{number}/merge-async/{uuid}`. While it is pending, **Merge PR** checks that
-same request, including after a reload or server restart. Axle clears the pending request
+same request, including after a reload or server restart. For a 409, Axle stores the
+existing request's returned method and expected head SHA; a 202 uses returned options when
+present and otherwise retains the values Axle submitted. Axle clears the pending request
 when GitHub reports a merge, an enqueue, or a failure. GitHub keeps async merge results for
 24 hours. If the result endpoint returns `404` after that window, Axle freshly reads the
 original PR, then reads its merge-queue entry if the PR remains open, before clearing the

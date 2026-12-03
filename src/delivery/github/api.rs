@@ -182,6 +182,10 @@ pub struct AsyncMergeDetails {
     #[serde(default)]
     pub uuid: Option<String>,
     #[serde(default)]
+    pub merge_method: Option<String>,
+    #[serde(default)]
+    pub expected_head_sha: Option<String>,
+    #[serde(default)]
     pub sha: Option<String>,
     #[serde(default)]
     pub message: Option<String>,

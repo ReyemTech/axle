@@ -21,6 +21,10 @@ terminal outcomes, and recover safely after GitHub expires a result.
   `PUT /pulls/{number}/merge-async`.
 - A `202` or a `409` identifying an existing request supplies a UUID. Axle persists that UUID
   against the task, PR URL, head SHA and method before reading its result.
+- On `202`, Axle uses any accepted `merge_method` and `expected_head_sha` returned by GitHub,
+  falling back to the attempted values only when those response fields are omitted. On `409`,
+  GitHub's existing request options are authoritative: both fields must be present and valid,
+  and Axle persists those returned values rather than its current attempted options.
 - A pending request is resumed by UUID after a reload or server restart. No new merge request
   is sent while that persisted request is unresolved.
 - A terminal merge or enqueue is recorded once in task history and clears the matching UUID;

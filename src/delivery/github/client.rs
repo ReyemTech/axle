@@ -99,8 +99,12 @@ pub enum AsyncMergeResult {
         state: Option<String>,
         position: Option<i64>,
     },
+    /// Accepted request identity. Options can be absent on result reads, but `merge_async`
+    /// always supplies the accepted or attempted fallback values before returning.
     Pending {
         uuid: String,
+        merge_method: Option<MergeMethod>,
+        expected_head_sha: Option<String>,
     },
     Failed {
         message: String,
@@ -498,14 +502,37 @@ impl GithubClient {
             if status.as_u16() == 200 {
                 return parse_async_merge(response, None);
             }
-            let uuid = response.uuid.or(response.details.uuid);
+            let uuid = response.uuid.or(response.details.uuid.clone());
             let Some(uuid) = uuid else {
                 return Err(MergeRefused::Gh(GhError::Decode));
             };
             if !valid_uuid(&uuid) {
                 return Err(MergeRefused::Gh(GhError::Decode));
             }
-            return Ok(AsyncMergeResult::Pending { uuid });
+            let merge_method = match response.details.merge_method {
+                Some(value) => Some(
+                    value
+                        .parse::<MergeMethod>()
+                        .map_err(|_| MergeRefused::Gh(GhError::Decode))?,
+                ),
+                None if status.as_u16() == 409 => {
+                    return Err(MergeRefused::Gh(GhError::Decode));
+                }
+                None => Some(method),
+            };
+            let expected_head_sha = match response.details.expected_head_sha {
+                Some(value) if valid_sha(&value) => Some(value),
+                Some(_) => return Err(MergeRefused::Gh(GhError::Decode)),
+                None if status.as_u16() == 409 => {
+                    return Err(MergeRefused::Gh(GhError::Decode));
+                }
+                None => Some(sha.to_owned()),
+            };
+            return Ok(AsyncMergeResult::Pending {
+                uuid,
+                merge_method,
+                expected_head_sha,
+            });
         }
         let code = status.as_u16();
         let body = if matches!(code, 400 | 405 | 422) {
@@ -745,6 +772,10 @@ fn valid_uuid(value: &str) -> bool {
         })
 }
 
+fn valid_sha(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn parse_async_merge(
     response: AsyncMergeResponse,
     pending_uuid: Option<&str>,
@@ -765,7 +796,28 @@ fn parse_async_merge(
             .or(uuid)
             .or(details.uuid)
             .filter(|uuid| valid_uuid(uuid))
-            .map(|uuid| AsyncMergeResult::Pending { uuid })
+            .map(|uuid| {
+                let merge_method = details
+                    .merge_method
+                    .as_deref()
+                    .map(str::parse::<MergeMethod>)
+                    .transpose()
+                    .map_err(|_| MergeRefused::Gh(GhError::Decode))?;
+                let expected_head_sha = details
+                    .expected_head_sha
+                    .as_deref()
+                    .filter(|sha| valid_sha(sha))
+                    .map(str::to_owned);
+                if details.expected_head_sha.is_some() && expected_head_sha.is_none() {
+                    return Err(MergeRefused::Gh(GhError::Decode));
+                }
+                Ok(AsyncMergeResult::Pending {
+                    uuid,
+                    merge_method,
+                    expected_head_sha,
+                })
+            })
+            .transpose()?
             .ok_or(MergeRefused::Gh(GhError::Decode)),
         Some("failed") => Ok(AsyncMergeResult::Failed {
             message: details.message.unwrap_or_else(|| "merge failed".into()),

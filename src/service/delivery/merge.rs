@@ -288,16 +288,30 @@ impl DeliveryService {
             return Err(MergeError::NoCredential);
         }
         let (head, method, initial_result) = if let Some(pending) = pending {
+            let head = pending.head_sha;
+            let method = pending.method;
             (
-                pending.head_sha,
-                pending.method,
-                AsyncMergeResult::Pending { uuid: pending.uuid },
+                head.clone(),
+                method,
+                AsyncMergeResult::Pending {
+                    uuid: pending.uuid,
+                    merge_method: Some(method),
+                    expected_head_sha: Some(head),
+                },
             )
         } else {
-            let (head, method, result) = self
+            let (attempted_head, attempted_method, result) = self
                 .submit_merge_request(merger, &repo, &pr, number, effective.blocking_severity())
                 .await?;
-            if let AsyncMergeResult::Pending { uuid } = &result {
+            let (head, method) = if let AsyncMergeResult::Pending {
+                uuid,
+                merge_method,
+                expected_head_sha,
+            } = &result
+            {
+                let (Some(method), Some(head)) = (*merge_method, expected_head_sha.as_ref()) else {
+                    return Err(MergeError::Read(GhError::Decode));
+                };
                 let pending = PendingPrMerge {
                     pr_url: pr.url.clone(),
                     uuid: uuid.clone(),
@@ -307,11 +321,14 @@ impl DeliveryService {
                 if !self.store.start_pr_merge(id, &pending).await? {
                     return Err(MergeError::AlreadyPending);
                 }
-            }
+                (head.clone(), method)
+            } else {
+                (attempted_head, attempted_method)
+            };
             (head, method, result)
         };
         let (result, pending_uuid) = match initial_result {
-            AsyncMergeResult::Pending { uuid } => {
+            AsyncMergeResult::Pending { uuid, .. } => {
                 let result = match merger.async_merge_result(&repo, number, &uuid).await {
                     Ok(result) => result,
                     Err(MergeRefused::Gh(GhError::NotFound)) => {
@@ -355,7 +372,7 @@ impl DeliveryService {
                     .await?;
                 Ok(MergeOutcome::Queued(queued))
             }
-            AsyncMergeResult::Pending { uuid } => Ok(MergeOutcome::Pending { number, uuid }),
+            AsyncMergeResult::Pending { uuid, .. } => Ok(MergeOutcome::Pending { number, uuid }),
             AsyncMergeResult::Failed { .. } => {
                 let event = TaskEvent {
                     id: Uuid::now_v7(),

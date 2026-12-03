@@ -717,6 +717,62 @@ async fn pending_merge_survives_restart_and_checks_the_same_request() {
 }
 
 #[tokio::test]
+async fn existing_request_persists_and_records_githubs_accepted_options() {
+    let f = fx().await;
+    let task = f.linked("clean", CiState::Passing).await;
+    f.allow(true).await;
+    let uuid = "00000000-0000-4000-8000-000000000796";
+    let accepted_head = "b".repeat(40);
+    f.github(
+        "aa1",
+        "clean",
+        StubResponse::json(
+            409,
+            json!({
+                "uuid": uuid,
+                "details": {
+                    "merge_method": "squash",
+                    "expected_head_sha": accepted_head,
+                }
+            }),
+        ),
+    );
+    let result = format!("{MERGE}/{uuid}");
+    f.stub.get(
+        &result,
+        vec![
+            StubResponse::ok(json!({ "status": "pending" })),
+            StubResponse::ok(json!({ "status": "merged", "details": { "sha": "cafe" } })),
+        ],
+    );
+
+    assert!(matches!(
+        f.submit(&task).await.unwrap(),
+        MergeOutcome::Pending { uuid: pending_uuid, .. } if pending_uuid == uuid
+    ));
+    let pending = f.store.pending_pr_merge(task.id).await.unwrap().unwrap();
+    assert_eq!(pending.uuid, uuid);
+    assert_eq!(pending.head_sha, accepted_head);
+    assert_eq!(pending.method, MergeMethod::Squash);
+
+    assert!(matches!(
+        f.submit(&task).await.unwrap(),
+        MergeOutcome::Merged(merged) if merged.method == MergeMethod::Squash
+    ));
+    let event = f
+        .store
+        .task_events(task.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|event| event.kind == TaskEventKind::MergedFromUi)
+        .unwrap();
+    assert_eq!(event.payload.as_ref().unwrap()["head_sha"], accepted_head);
+    assert_eq!(event.payload.as_ref().unwrap()["method"], "squash");
+    assert_eq!(f.puts().len(), 1);
+}
+
+#[tokio::test]
 async fn pending_request_survives_a_failed_status_check_and_can_enqueue() {
     let f = fx().await;
     let task = f.linked("clean", CiState::Passing).await;
