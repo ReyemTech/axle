@@ -392,12 +392,12 @@ The task page shows, top to bottom:
   PR** sits under the status line: pressable only when the PR is ready, otherwise disabled
   with the reasons listed in words. It checks again and merges on GitHub, guarded by the
   head commit ([merging from the task page](delivery.md#merging-from-the-task-page)); a
-  refusal is shown above the panel and merges nothing. When the base branch requires a
-  merge queue, the ready line says so and pressing adds the PR to the queue instead; the
-  panel then says "Added to the merge queue" and GitHub merges it once the queue's checks
-  pass ([merge queues](delivery.md#base-branches-with-a-merge-queue)). **Recheck now** asks the poller to
-  read the repository at once; and when
+  refusal is shown above the panel. GitHub applies its branch rules and may add the PR to
+  the merge queue. The panel reports a queued or pending request and shows any known
+  queue state. While a request is pending, **Merge PR** checks that request, including
+  after a reload. **Recheck now** asks the poller to read the repository immediately. When
   several PRs mention the task's short id, each is listed with a **Link** button.
+  [Merge queue state](delivery.md#merge-queue-state)
 - **Subtasks**: children with their status and progress; a subtask a release reached
   shows `released v0.1.9`, linking to the release.
 - **Paths** (only when the task has some): the files the task touches
@@ -669,7 +669,7 @@ that project's row on **Projects**, where they are set.
 | `review.max_rounds` | 1 to 20, default 5 | Review rounds (`@codex review` comments) on one pull request. At the cap agents stop requesting reviews and tell you, and the task shows in Needs you as "Review cap reached" until you raise it above the count. |
 | `review.blocking_severity` | P2, P1, P3 | Review findings at this severity or worse (P1 is worse than P2) must be fixed before merge; agents file the rest as follow-up subtasks. The task page splits a PR's open findings into blocking and not blocking by it. |
 | `delivery.auto_complete` | on, off | The GitHub poller completes a `claimed` task by itself once its PR's head has passing CI, a review and no unresolved review threads, or once the PR is merged (a `blocked` task too), and sends a `delivering` task back to its owner when a later review leaves new findings before merge. See [Auto-complete](delivery.md#auto-complete). |
-| `delivery.allow_ui_merge` | off, on | Show **Merge PR** on the task page (needs `AXL_GITHUB_MERGE_TOKEN`). It can be pressed only for a ready PR: CI passing, mergeable and clean (or `blocked` only by a merge queue), not a draft, no open finding at or above `review.blocking_severity`. On a branch with a merge queue it adds the PR to the queue. |
+| `delivery.allow_ui_merge` | off, on | Show **Merge PR** on the task page (needs `AXL_GITHUB_MERGE_TOKEN`). It can be pressed only for a ready PR: CI passing, mergeable and clean (or `blocked` with passing CI and no review blockers), not a draft, no open finding at or above `review.blocking_severity`. For a blocked PR, the page says GitHub may still queue or reject the request under branch rules. On a branch with a merge queue it adds the PR to the queue. |
 | `work.auto_start_peer_requests` | off, on | Peers' work requests start without your approval and are routed at once. The **Wake-ups** panel on Projects shows it and links here. |
 | `work.quiet_hours` | none; ranges like `22:00-07:00` (at most 8), plus "still wake agents for your own mail" | No wake-ups inside the ranges, in the server's local time (see [configuration](configuration.md#settings-in-the-database)). Work that would have been routed waits in the queue and is placed when the hours end. With "your own mail" on, your posts, messages, replies, plan decisions, **Start now** and approved requests still wake agents. |
 | `work.wake_on_new_task` | on, off | A new open task that nobody is routed to wakes every live session that may claim it (busy ones when their turn ends), except the creator's; the first claim wins. Off: agents find it by pull. See [new tasks](concepts.md#new-tasks). |

@@ -398,8 +398,46 @@ async fn with_merge_token() -> App {
     app_with(|c| {
         c.github.token = Some(SecretToken::new("ghp_READ".into()));
         c.github.merge_token = Some(SecretToken::new("ghp_WRITE".into()));
+        c.github.api_url = "http://127.0.0.1:1".into();
     })
     .await
+}
+
+#[tokio::test]
+async fn task_page_shows_the_live_merge_queue_state() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let app = axum::Router::new().route(
+            "/graphql",
+            axum::routing::post(|| async {
+                axum::Json(serde_json::json!({
+                    "data": { "repository": { "pullRequest": {
+                        "mergeQueueEntry": { "state": "AWAITING_CHECKS" }
+                    } } }
+                }))
+            }),
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+    let app = app_with(|c| {
+        c.github.token = Some(SecretToken::new("ghp_READ".into()));
+        c.github.merge_token = Some(SecretToken::new("ghp_WRITE".into()));
+        c.github.api_url = api_url;
+    })
+    .await;
+    let cookie = app.login().await;
+    let (_, task) = linked(&app).await;
+    read_by_github(&app, &task, "change", CiState::Passing).await;
+    let page = app
+        .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
+        .await;
+    assert!(
+        flat(&page).contains("Merge queue: Awaiting checks"),
+        "{}",
+        page.body
+    );
+    server.abort();
 }
 
 fn merge_button(page: &Page) -> Option<(bool, Vec<String>)> {
@@ -431,7 +469,9 @@ async fn merge_button_shows_only_with_the_setting_and_a_merge_token() {
     .await;
     let page = app.get(&path, Some(&cookie)).await;
     assert_eq!(merge_button(&page), Some((false, vec![])), "{}", page.body);
-    assert!(flat(&page).contains("Ready: merges on GitHub"));
+    assert!(flat(&page).contains(
+        "Ready: GitHub will merge this PR directly or add it to the merge queue according to the branch rules."
+    ));
 
     // After Merge PR added the PR to a merge queue, the page says so.
     let page = app.get(&format!("{path}?queued=1"), Some(&cookie)).await;
@@ -440,6 +480,32 @@ async fn merge_button_shows_only_with_the_setting_and_a_merge_token() {
         "{}",
         page.body
     );
+    assert!(!flat(&page).contains("Merged on GitHub."));
+
+    let pr = app.state.store.task_pr(task.id).await.unwrap().unwrap();
+    assert!(
+        app.state
+            .store
+            .start_pr_merge(
+                task.id,
+                &axle::store::PendingPrMerge {
+                    pr_url: pr.url,
+                    uuid: "00000000-0000-4000-8000-000000000790".into(),
+                    head_sha: pr.head_sha.unwrap(),
+                    method: axle::domain::MergeMethod::Merge,
+                },
+            )
+            .await
+            .unwrap()
+    );
+    let page = app.get(&path, Some(&cookie)).await;
+    assert!(
+        flat(&page)
+            .contains("GitHub accepted the merge request. Press Merge PR to check its status."),
+        "{}",
+        page.body
+    );
+    assert_eq!(merge_button(&page), Some((false, vec![])));
     assert!(!flat(&page).contains("Merged on GitHub."));
 
     // A read token alone can merge nothing, so there is no button.
@@ -458,6 +524,52 @@ async fn merge_button_shows_only_with_the_setting_and_a_merge_token() {
         .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
         .await;
     assert_eq!(merge_button(&page), None);
+}
+
+#[tokio::test]
+async fn blocked_passing_pr_keeps_merge_action_and_explains_branch_rules() {
+    let app = with_merge_token().await;
+    let cookie = app.login().await;
+    let (agent, task) = linked(&app).await;
+    set_setting(
+        &app,
+        &agent,
+        "delivery.allow_ui_merge",
+        serde_json::json!(true),
+    )
+    .await;
+    read_by_github(&app, &task, "change", CiState::Passing).await;
+    app.state
+        .store
+        .update_pr_snapshot(
+            &PrSnapshot {
+                repo: "acme/web".into(),
+                number: 12,
+                state: PrState::Open,
+                title: "change".into(),
+                head_ref: "feat/x".into(),
+                head_sha: "aa1".into(),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: None,
+                merge_commit_sha: None,
+                mergeable: Some("blocked".into()),
+            },
+            app.clock.now(),
+        )
+        .await
+        .unwrap();
+
+    let page = app
+        .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
+        .await;
+    assert_eq!(merge_button(&page), Some((false, vec![])), "{}", page.body);
+    let text = flat(&page);
+    assert!(
+        text.contains("GitHub may queue or reject this request under branch rules."),
+        "{text}"
+    );
+    assert!(!text.contains("Ready:"), "{text}");
 }
 
 #[tokio::test]

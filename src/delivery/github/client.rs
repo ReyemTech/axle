@@ -3,6 +3,7 @@
 //! repo path Axle built from a project key; redirects are not followed, so it never goes
 //! anywhere else. No error carries reqwest's error (which can hold a URL) or the token.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,20 +13,26 @@ use serde::de::DeserializeOwned;
 use time::OffsetDateTime;
 
 use super::api::{
-    ENQUEUE_MUTATION, GqlEnqueueResponse, GqlError, GqlPull, GqlQueueResponse, GqlResponse,
-    GqlThreads, GqlThreadsResponse, MERGE_QUEUE_QUERY, MergeQueueEntry, MergeResult,
+    AsyncMergeResponse, ENQUEUE_PULL_REQUEST, GqlEnqueueResponse, GqlError,
+    GqlMergeQueueEntryResponse, GqlMergeQueueResponse, GqlPull, GqlResponse, GqlThreads,
+    GqlThreadsResponse, MERGE_QUEUE_ENTRY_QUERY, MERGE_QUEUE_QUERY, MergeQueueEntry, MergeResult,
     REVIEW_STATE_QUERY, REVIEW_THREADS_QUERY,
 };
-use super::budget::QueueCache;
 use super::credentials::{GithubCredentials, TokenPurpose};
 use crate::clock::Clock;
 use crate::delivery::links::RepoRef;
+pub use crate::domain::MergeMethod;
 use crate::store::Store;
 
 /// How long one request may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// A rate limit without a usable reset time pauses this long.
 const DEFAULT_PAUSE: time::Duration = time::Duration::minutes(1);
+/// Task pages refresh more often than this; cache successful queue-state reads briefly so
+/// rendering and htmx refreshes do not spend one GraphQL request each.
+const MERGE_QUEUE_CACHE_TTL: time::Duration = time::Duration::seconds(30);
+/// Bound retained entries even when a server observes many short-lived pull requests.
+const MERGE_QUEUE_CACHE_MAX_ENTRIES: usize = 1024;
 
 /// What a conditional GET found.
 #[derive(Debug)]
@@ -77,30 +84,37 @@ pub enum GhError {
     Unreachable,
     #[error("GitHub sent a response Axle could not read")]
     Decode,
+    #[error("GitHub GraphQL query failed")]
+    Graphql,
     #[error("storage error: {0}")]
     Store(String),
 }
 
-/// How a PR is merged, in GitHub's words (`merge_method`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MergeMethod {
-    Merge,
-    Squash,
-    Rebase,
+/// The current status returned by GitHub's asynchronous merge API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AsyncMergeResult {
+    Merged {
+        sha: Option<String>,
+    },
+    Enqueued {
+        state: Option<String>,
+        position: Option<i64>,
+    },
+    /// Accepted request identity. Options can be absent on result reads, but `merge_async`
+    /// always supplies the accepted or attempted fallback values before returning.
+    Pending {
+        uuid: String,
+        merge_method: Option<MergeMethod>,
+        expected_head_sha: Option<String>,
+    },
+    Failed {
+        message: String,
+    },
 }
 
 impl MergeMethod {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Merge => "merge",
-            Self::Squash => "squash",
-            Self::Rebase => "rebase",
-        }
-    }
-
-    /// The methods to try, in order (a merge commit, then squash, then rebase): those the
-    /// repository allows, and those GitHub did not say (a field it left out), never one it
-    /// says is off. At most the three.
+    /// Candidate methods in preference order (merge commit, then squash, then rebase): those
+    /// the repository allows, plus methods GitHub did not report, never one it says is off.
     pub fn candidates(repo: &super::api::Repository) -> Vec<Self> {
         [
             (repo.allow_merge_commit, Self::Merge),
@@ -119,20 +133,19 @@ impl MergeMethod {
 pub enum MergeRefused {
     #[error("no merge token is configured (AXL_GITHUB_MERGE_TOKEN)")]
     NoMergeToken,
-    #[error("GitHub refused the merge (405): the pull request cannot be merged as it stands")]
+    #[error("GitHub refused the merge: the pull request cannot be merged as it stands")]
     NotMergeable,
-    #[error("GitHub refused the merge (405): the repository does not allow that merge method")]
-    MethodNotAllowed,
-    /// The base branch takes changes only through its merge queue; the PR is enqueued
-    /// instead (`GithubClient::enqueue`).
-    #[error("GitHub refused the merge (405): the base branch requires its merge queue")]
-    QueueRequired,
-    #[error("GitHub did not add the pull request to the merge queue")]
-    QueueRefused,
     #[error("GitHub refused the merge (409): the pull request's head moved since Axle read it")]
     HeadMoved,
     #[error("GitHub refused the merge (422): it did not accept the request")]
     Invalid,
+    /// GitHub's structured validation response explicitly rejected `merge_method`.
+    #[error("GitHub refused the selected merge method")]
+    MethodNotAllowed,
+    #[error("GitHub says the base branch requires its merge queue")]
+    QueueRequired,
+    #[error("GitHub did not add the pull request to its merge queue")]
+    QueueRefused,
     #[error("GitHub refused the merge (403): the merge token may not merge in this repository")]
     Forbidden,
     #[error("GitHub: no access to the repository or pull request")]
@@ -147,6 +160,8 @@ pub fn hhmm(t: OffsetDateTime) -> String {
     format!("{:02}:{:02}", t.hour(), t.minute())
 }
 
+type MergeQueueCache = HashMap<(String, i64), (OffsetDateTime, Option<String>)>;
+
 pub struct GithubClient {
     http: reqwest::Client,
     api_url: String,
@@ -154,10 +169,40 @@ pub struct GithubClient {
     store: Arc<dyn Store>,
     clock: Arc<dyn Clock>,
     rate: Mutex<RateInfo>,
-    /// Which base branches have a merge queue, as last read (`has_merge_queue`).
-    queues: Mutex<QueueCache>,
+    merge_queue_cache: Mutex<MergeQueueCache>,
     /// Counts requests and keeps the rate reading (`axl_github_*`), when set.
     metrics: Option<Arc<crate::metrics::Metrics>>,
+}
+
+fn cache_merge_queue_state(
+    cache: &mut MergeQueueCache,
+    key: (String, i64),
+    checked_at: OffsetDateTime,
+    state: Option<String>,
+    max_entries: usize,
+) {
+    cache.retain(|_, (cached_at, _)| {
+        *cached_at <= checked_at && checked_at - *cached_at < MERGE_QUEUE_CACHE_TTL
+    });
+    if !cache.contains_key(&key)
+        && cache.len() >= max_entries
+        && let Some(oldest_key) = cache
+            .iter()
+            .min_by_key(|(_, (cached_at, _))| *cached_at)
+            .map(|(cached_key, _)| (*cached_key).clone())
+    {
+        cache.remove(&oldest_key);
+    }
+    cache.insert(key, (checked_at, state));
+}
+
+fn cached_merge_queue_state(
+    cache: &MergeQueueCache,
+    key: &(String, i64),
+    now: OffsetDateTime,
+) -> Option<Option<String>> {
+    let (checked_at, state) = cache.get(key)?;
+    (*checked_at <= now && now - *checked_at < MERGE_QUEUE_CACHE_TTL).then(|| state.clone())
 }
 
 /// Whether `s` is a plain repo path segment (GitHub owners and names use only these).
@@ -188,9 +233,14 @@ impl GithubClient {
             store,
             clock,
             rate: Mutex::new(RateInfo::default()),
-            queues: Mutex::new(QueueCache::default()),
+            merge_queue_cache: Mutex::new(HashMap::new()),
             metrics: None,
         }
+    }
+
+    /// Whether this client targets GitHub Enterprise Server's REST API base.
+    pub fn is_github_enterprise_server(&self) -> bool {
+        self.api_url.trim_end_matches('/').ends_with("/api/v3")
     }
 
     /// Counts requests in `metrics` and reports the rate reading there.
@@ -361,17 +411,56 @@ impl GithubClient {
             .map(|p| p.review_threads))
     }
 
-    /// Whether `branch` of `repo` has a merge queue (`MERGE_QUEUE_QUERY`, one GraphQL `POST`
-    /// with the read token). The answer is kept for a poll interval per repo and branch
-    /// (`budget::QueueCache`), so a task page that renders often asks GitHub at most once a
-    /// cycle; a failed read is not kept.
-    pub async fn has_merge_queue(&self, repo: &RepoRef, branch: &str) -> Result<bool, GhError> {
-        let key = format!("{repo}:{branch}");
+    /// The current state of PR `number`'s merge-queue entry, when it has one.
+    pub async fn pr_merge_queue_state(
+        &self,
+        repo: &RepoRef,
+        number: i64,
+    ) -> Result<Option<String>, GhError> {
+        let key = (format!("{}/{}", repo.owner, repo.name), number);
         let now = self.clock.now();
-        if let Some(known) = self.queues.lock().expect("queue lock").get(&key, now) {
-            return Ok(known);
+        let cached = self
+            .merge_queue_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cached_merge_queue_state(&cache, &key, now));
+        if let Some(state) = cached {
+            return Ok(state);
         }
-        let body: GqlQueueResponse = self
+        let body: GqlMergeQueueEntryResponse = self
+            .graphql(
+                repo,
+                TokenPurpose::Read,
+                MERGE_QUEUE_ENTRY_QUERY,
+                serde_json::json!({ "owner": repo.owner, "name": repo.name, "number": number }),
+            )
+            .await?;
+        if !body.errors.is_empty() {
+            return Err(GhError::Graphql);
+        }
+        let Some(data) = body.data else {
+            return Err(GhError::Graphql);
+        };
+        let state = data
+            .repository
+            .and_then(|r| r.pull_request)
+            .and_then(|p| p.merge_queue_entry)
+            .map(|e| e.state);
+        if let Ok(mut cache) = self.merge_queue_cache.lock() {
+            cache_merge_queue_state(
+                &mut cache,
+                key,
+                now,
+                state.clone(),
+                MERGE_QUEUE_CACHE_MAX_ENTRIES,
+            );
+        }
+        Ok(state)
+    }
+
+    /// Whether `branch` in `repo` has a merge queue, as required by the GHES merge fallback.
+    pub async fn has_merge_queue(&self, repo: &RepoRef, branch: &str) -> Result<bool, GhError> {
+        let body: GqlMergeQueueResponse = self
             .graphql(
                 repo,
                 TokenPurpose::Read,
@@ -379,27 +468,25 @@ impl GithubClient {
                 serde_json::json!({ "owner": repo.owner, "name": repo.name, "branch": branch }),
             )
             .await?;
-        let Some(repository) = body.data.and_then(|d| d.repository) else {
-            return Err(GhError::NotFound);
+        if !body.errors.is_empty() {
+            return Err(GhError::Graphql);
+        }
+        let Some(repository) = body.data.and_then(|data| data.repository) else {
+            return Err(GhError::Graphql);
         };
-        let queued = repository.merge_queue.is_some();
-        self.queues
-            .lock()
-            .expect("queue lock")
-            .put(key, queued, now);
-        Ok(queued)
+        Ok(repository.merge_queue.is_some())
     }
 
-    /// Adds PR `node_id` (the REST payload's `node_id`) to its base branch's merge queue
-    /// with the merge token (`ENQUEUE_MUTATION`), only while its head is still `sha`
-    /// (`expectedHeadOid`). Nothing is retried; GitHub's error text is read only to choose
-    /// our words, never shown.
+    /// Add PR `node_id` to the merge queue only if its head still matches `expected_head_oid`.
     pub async fn enqueue(
         &self,
         repo: &RepoRef,
         node_id: &str,
-        sha: &str,
+        expected_head_oid: &str,
     ) -> Result<MergeQueueEntry, MergeRefused> {
+        if node_id.is_empty() {
+            return Err(MergeRefused::QueueRefused);
+        }
         if !self.can_merge(repo).await {
             return Err(MergeRefused::NoMergeToken);
         }
@@ -407,11 +494,11 @@ impl GithubClient {
             .graphql(
                 repo,
                 TokenPurpose::Merge,
-                ENQUEUE_MUTATION,
-                serde_json::json!({ "id": node_id, "head": sha }),
+                ENQUEUE_PULL_REQUEST,
+                serde_json::json!({ "id": node_id, "head": expected_head_oid }),
             )
             .await
-            .map_err(|e| match e {
+            .map_err(|error| match error {
                 GhError::NotFound => MergeRefused::NoAccess,
                 other => MergeRefused::Gh(other),
             })?;
@@ -419,9 +506,185 @@ impl GithubClient {
             return Err(enqueue_refusal(&body.errors));
         }
         body.data
-            .and_then(|d| d.enqueue_pull_request)
-            .and_then(|p| p.merge_queue_entry)
+            .and_then(|data| data.enqueue_pull_request)
+            .and_then(|payload| payload.merge_queue_entry)
             .ok_or(MergeRefused::QueueRefused)
+    }
+
+    /// `PUT /repos/{o}/{r}/pulls/{number}/merge-async`. On GHES, whose REST API is served
+    /// from `/api/v3` and whose current API docs do not expose the async route, use the
+    /// synchronous REST endpoint. A 404/405 from an async request is never treated as proof
+    /// that the endpoint is unsupported. Return the accepted UUID before polling so the caller
+    /// can save it even if the result check fails or the server restarts.
+    pub async fn merge_async(
+        &self,
+        repo: &RepoRef,
+        number: i64,
+        sha: &str,
+        method: MergeMethod,
+    ) -> Result<AsyncMergeResult, MergeRefused> {
+        if self.is_github_enterprise_server() {
+            let merged = self.merge_sync(repo, number, sha, method).await?;
+            return if merged.merged {
+                Ok(AsyncMergeResult::Merged { sha: merged.sha })
+            } else {
+                Ok(AsyncMergeResult::Failed {
+                    message: "GitHub did not merge the pull request".into(),
+                })
+            };
+        }
+        let token = self.merge_token(repo).await?;
+        let path = format!(
+            "/repos/{}/{}/pulls/{number}/merge-async",
+            repo.owner, repo.name
+        );
+        let req = self
+            .http
+            .put(format!("{}{path}", self.api_url))
+            .header(ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2026-03-10")
+            .header(USER_AGENT, "axle")
+            .header(AUTHORIZATION, format!("Bearer {}", token.expose()))
+            .json(&serde_json::json!({
+                "sha": sha,
+                "merge_method": method.as_str(),
+                "merge_action": "default"
+            }));
+        drop(token);
+        let resp = req
+            .send()
+            .await
+            .map_err(|_| MergeRefused::Gh(GhError::Unreachable))?;
+        self.count(crate::metrics::GithubResult::Sent);
+        let now = self.clock.now();
+        self.read_rate(resp.headers());
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        if matches!(status.as_u16(), 200 | 202 | 409) {
+            let response = read_json::<AsyncMergeResponse>(resp).await?;
+            if status.as_u16() == 200 {
+                return parse_async_merge(response, None);
+            }
+            let uuid = response.uuid.or(response.details.uuid.clone());
+            let Some(uuid) = uuid else {
+                return Err(MergeRefused::Gh(GhError::Decode));
+            };
+            if !valid_uuid(&uuid) {
+                return Err(MergeRefused::Gh(GhError::Decode));
+            }
+            let merge_method = match response.details.merge_method {
+                Some(value) => Some(
+                    value
+                        .parse::<MergeMethod>()
+                        .map_err(|_| MergeRefused::Gh(GhError::Decode))?,
+                ),
+                None if status.as_u16() == 409 => {
+                    return Err(MergeRefused::Gh(GhError::Decode));
+                }
+                None => Some(method),
+            };
+            let expected_head_sha = match response.details.expected_head_sha {
+                Some(value) if valid_sha(&value) => Some(value),
+                Some(_) => return Err(MergeRefused::Gh(GhError::Decode)),
+                None if status.as_u16() == 409 => {
+                    return Err(MergeRefused::Gh(GhError::Decode));
+                }
+                None => Some(sha.to_owned()),
+            };
+            return Ok(AsyncMergeResult::Pending {
+                uuid,
+                merge_method,
+                expected_head_sha,
+            });
+        }
+        let code = status.as_u16();
+        let body = if matches!(code, 400 | 405 | 422) {
+            resp.bytes().await.ok()
+        } else {
+            None
+        };
+        let method_rejected = body
+            .as_deref()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+            .and_then(|value| {
+                value
+                    .get("errors")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+            })
+            .is_some_and(|errors| {
+                errors.iter().any(|error| {
+                    error.get("field").and_then(serde_json::Value::as_str) == Some("merge_method")
+                })
+            });
+        if method_rejected {
+            return Err(MergeRefused::MethodNotAllowed);
+        }
+        Err(match code {
+            400 => MergeRefused::NotMergeable,
+            405 => MergeRefused::NotMergeable,
+            403 if !headers
+                .get("x-ratelimit-remaining")
+                .is_some_and(|v| v.as_bytes() == b"0") =>
+            {
+                MergeRefused::Forbidden
+            }
+            404 => MergeRefused::NoAccess,
+            422 => MergeRefused::Invalid,
+            _ => MergeRefused::Gh(classify(status, &headers, now)),
+        })
+    }
+
+    /// Poll one result immediately after a `202` or existing-request `409` response. If it
+    /// remains pending, the UUID is returned to the caller; the UI request never waits on a
+    /// background merge indefinitely.
+    pub async fn async_merge_result(
+        &self,
+        repo: &RepoRef,
+        number: i64,
+        uuid: &str,
+    ) -> Result<AsyncMergeResult, MergeRefused> {
+        if !valid_uuid(uuid) {
+            return Err(MergeRefused::Gh(GhError::Decode));
+        }
+        let token = self.merge_token(repo).await?;
+        let path = format!(
+            "/repos/{}/{}/pulls/{number}/merge-async/{uuid}",
+            repo.owner, repo.name
+        );
+        let resp = self
+            .http
+            .get(format!("{}{path}", self.api_url))
+            .header(ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2026-03-10")
+            .header(USER_AGENT, "axle")
+            .header(AUTHORIZATION, format!("Bearer {}", token.expose()))
+            .send()
+            .await
+            .map_err(|_| MergeRefused::Gh(GhError::Unreachable))?;
+        drop(token);
+        self.count(crate::metrics::GithubResult::Sent);
+        let now = self.clock.now();
+        self.read_rate(resp.headers());
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(MergeRefused::Gh(classify(status, resp.headers(), now)));
+        }
+        parse_async_merge(read_json::<AsyncMergeResponse>(resp).await?, Some(uuid))
+    }
+
+    async fn merge_token(
+        &self,
+        repo: &RepoRef,
+    ) -> Result<super::credentials::SecretToken, MergeRefused> {
+        if !plain_segment(&repo.owner) || !plain_segment(&repo.name) {
+            return Err(MergeRefused::NoAccess);
+        }
+        self.creds
+            .token_for(repo, TokenPurpose::Merge)
+            .await
+            .map_err(|_| MergeRefused::Gh(GhError::Credentials))?
+            .ok_or(MergeRefused::NoMergeToken)
     }
 
     /// One GraphQL `POST` with `purpose`'s token for `repo`. GraphQL has its own rate budget,
@@ -473,7 +736,7 @@ impl GithubClient {
 
     /// `PUT /repos/{o}/{r}/pulls/{number}/merge` with the merge token, merging only while the
     /// head is still `sha`. Nothing is retried; a refusal comes back in our own words.
-    pub async fn merge(
+    pub async fn merge_sync(
         &self,
         repo: &RepoRef,
         number: i64,
@@ -517,21 +780,13 @@ impl GithubClient {
         let headers = resp.headers().clone();
         Err(match status.as_u16() {
             405 => {
-                // GitHub's message is read only to tell "this method is off" from "this PR
-                // cannot merge"; it is never shown.
-                let bytes = resp.bytes().await.unwrap_or_default();
-                let message = serde_json::from_slice::<serde_json::Value>(&bytes)
+                let body = resp.bytes().await.unwrap_or_default();
+                let message = serde_json::from_slice::<serde_json::Value>(&body)
                     .ok()
-                    .and_then(|v| {
-                        v.get("message")
-                            .and_then(|m| m.as_str())
-                            .map(str::to_lowercase)
-                    })
+                    .and_then(|value| value.get("message")?.as_str().map(str::to_lowercase))
                     .unwrap_or_default();
                 if message.contains("merge queue") {
                     MergeRefused::QueueRequired
-                } else if message.contains("not allowed") {
-                    MergeRefused::MethodNotAllowed
                 } else {
                     MergeRefused::NotMergeable
                 }
@@ -575,24 +830,99 @@ impl GithubClient {
     }
 }
 
-/// Our word for GitHub's refusal of `enqueuePullRequest`: by the error's `type` where GitHub
-/// gives one, else a moved head when the message speaks of the expected head.
+async fn read_json<T: DeserializeOwned>(response: reqwest::Response) -> Result<T, MergeRefused> {
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|_| MergeRefused::Gh(GhError::Unreachable))?;
+    serde_json::from_slice(&bytes).map_err(|_| MergeRefused::Gh(GhError::Decode))
+}
+
+fn valid_uuid(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+fn valid_sha(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Classify GraphQL enqueue errors using only stable codes and expected-head wording.
 fn enqueue_refusal(errors: &[GqlError]) -> MergeRefused {
-    let kinds = |k: &str| errors.iter().any(|e| e.kind.as_deref() == Some(k));
-    if kinds("FORBIDDEN") {
+    if errors
+        .iter()
+        .any(|error| error.kind.as_deref() == Some("FORBIDDEN"))
+    {
         return MergeRefused::Forbidden;
     }
-    if kinds("NOT_FOUND") {
+    if errors
+        .iter()
+        .any(|error| error.kind.as_deref() == Some("NOT_FOUND"))
+    {
         return MergeRefused::NoAccess;
     }
-    let head_moved = errors.iter().any(|e| {
-        let m = e.message.to_lowercase();
-        m.contains("expected head") || m.contains("head oid") || m.contains("expectedheadoid")
-    });
-    if head_moved {
+    if errors.iter().any(|error| {
+        let message = error.message.to_ascii_lowercase();
+        message.contains("expected head")
+            || message.contains("head oid")
+            || message.contains("expectedheadoid")
+    }) {
         MergeRefused::HeadMoved
     } else {
         MergeRefused::QueueRefused
+    }
+}
+
+fn parse_async_merge(
+    response: AsyncMergeResponse,
+    pending_uuid: Option<&str>,
+) -> Result<AsyncMergeResult, MergeRefused> {
+    let AsyncMergeResponse {
+        status,
+        details,
+        uuid,
+    } = response;
+    match status.as_deref() {
+        Some("merged") => Ok(AsyncMergeResult::Merged { sha: details.sha }),
+        Some("enqueued") => Ok(AsyncMergeResult::Enqueued {
+            state: details.state,
+            position: details.position,
+        }),
+        Some("pending") => pending_uuid
+            .map(str::to_owned)
+            .or(uuid)
+            .or(details.uuid)
+            .filter(|uuid| valid_uuid(uuid))
+            .map(|uuid| {
+                let merge_method = details
+                    .merge_method
+                    .as_deref()
+                    .map(str::parse::<MergeMethod>)
+                    .transpose()
+                    .map_err(|_| MergeRefused::Gh(GhError::Decode))?;
+                let expected_head_sha = details
+                    .expected_head_sha
+                    .as_deref()
+                    .filter(|sha| valid_sha(sha))
+                    .map(str::to_owned);
+                if details.expected_head_sha.is_some() && expected_head_sha.is_none() {
+                    return Err(MergeRefused::Gh(GhError::Decode));
+                }
+                Ok(AsyncMergeResult::Pending {
+                    uuid,
+                    merge_method,
+                    expected_head_sha,
+                })
+            })
+            .transpose()?
+            .ok_or(MergeRefused::Gh(GhError::Decode)),
+        Some("failed") => Ok(AsyncMergeResult::Failed {
+            message: details.message.unwrap_or_else(|| "merge failed".into()),
+        }),
+        _ => Err(MergeRefused::Gh(GhError::Decode)),
     }
 }
 
@@ -740,5 +1070,53 @@ mod tests {
             "GitHub rate limited until 10:40"
         );
         assert_eq!(GhError::Unauthorized.to_string(), "GitHub token rejected");
+    }
+
+    #[test]
+    fn merge_queue_cache_prunes_expired_and_evicts_oldest_at_capacity() {
+        let now = datetime!(2026-11-28 10:40 UTC);
+        let mut cache = HashMap::new();
+        cache.insert(
+            ("acme/web".into(), 1),
+            (
+                now - MERGE_QUEUE_CACHE_TTL - time::Duration::seconds(1),
+                None,
+            ),
+        );
+        cache_merge_queue_state(&mut cache, ("acme/web".into(), 2), now, None, 2);
+        assert!(!cache.contains_key(&("acme/web".into(), 1)));
+
+        cache_merge_queue_state(
+            &mut cache,
+            ("acme/web".into(), 3),
+            now + time::Duration::seconds(1),
+            None,
+            2,
+        );
+        cache_merge_queue_state(
+            &mut cache,
+            ("acme/web".into(), 4),
+            now + time::Duration::seconds(2),
+            None,
+            2,
+        );
+        assert_eq!(cache.len(), 2);
+        assert!(!cache.contains_key(&("acme/web".into(), 2)));
+        assert!(cache.contains_key(&("acme/web".into(), 3)));
+        assert!(cache.contains_key(&("acme/web".into(), 4)));
+    }
+
+    #[test]
+    fn merge_queue_cache_rejects_future_dated_entries() {
+        let now = datetime!(2026-11-28 10:40 UTC);
+        let key = ("acme/web".into(), 1);
+        let mut cache = HashMap::from([(
+            key.clone(),
+            (now + time::Duration::seconds(1), Some("QUEUED".into())),
+        )]);
+
+        assert_eq!(cached_merge_queue_state(&cache, &key, now), None);
+        cache_merge_queue_state(&mut cache, ("acme/web".into(), 2), now, None, 2);
+        assert!(!cache.contains_key(&key));
     }
 }

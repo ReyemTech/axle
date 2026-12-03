@@ -5,12 +5,12 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::domain::{
-    CiState, GithubHealth, HealthState, ProjectDelivery, ProjectId, ReviewFinding, Task, TaskId,
-    TaskPr,
+    CiState, GithubHealth, HealthState, Message, ProjectDelivery, ProjectId, ReviewFinding, Task,
+    TaskEvent, TaskId, TaskPr,
 };
 use crate::store::{
-    CiWrite, CiWritten, FINDING_TEXT_MAX, InFlight, PR_TITLE_MAX, PrSnapshot, ReviewWrite,
-    StoreResult, cap_chars, ci_changed_event,
+    CiWrite, CiWritten, FINDING_TEXT_MAX, InFlight, PR_TITLE_MAX, PendingPrMerge, PrSnapshot,
+    ReviewWrite, StoreResult, cap_chars, ci_changed_event,
 };
 
 use super::PostgresStore;
@@ -66,6 +66,78 @@ impl PostgresStore {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    pub(super) async fn pending_pr_merge(
+        &self,
+        task: TaskId,
+    ) -> StoreResult<Option<PendingPrMerge>> {
+        let row = sqlx::query(
+            "SELECT pr_url, uuid, head_sha, method FROM pending_pr_merges WHERE task_id = $1",
+        )
+        .bind(task.as_uuid())
+        .fetch_optional(&mut *self.db.read().await?)
+        .await?;
+        row.map(|row| {
+            Ok(PendingPrMerge {
+                pr_url: row.try_get("pr_url")?,
+                uuid: row.try_get("uuid")?,
+                head_sha: row.try_get("head_sha")?,
+                method: parse_text(row.try_get("method")?)?,
+            })
+        })
+        .transpose()
+    }
+
+    pub(super) async fn start_pr_merge(
+        &self,
+        task: TaskId,
+        pending: &PendingPrMerge,
+    ) -> StoreResult<bool> {
+        let mut tx = begin(&self.db).await?;
+        let inserted = sqlx::query(
+            "INSERT INTO pending_pr_merges (task_id, pr_url, uuid, head_sha, method)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (task_id) DO NOTHING",
+        )
+        .bind(task.as_uuid())
+        .bind(&pending.pr_url)
+        .bind(&pending.uuid)
+        .bind(&pending.head_sha)
+        .bind(pending.method.as_str())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(inserted != 0)
+    }
+
+    pub(super) async fn finish_pr_merge(
+        &self,
+        event: &TaskEvent,
+        note: Option<&Message>,
+        pending_uuid: Option<&str>,
+    ) -> StoreResult<bool> {
+        let mut tx = begin(&self.db).await?;
+        task_lock(&mut tx).await?;
+        if let Some(uuid) = pending_uuid {
+            let removed =
+                sqlx::query("DELETE FROM pending_pr_merges WHERE task_id = $1 AND uuid = $2")
+                    .bind(event.task_id.as_uuid())
+                    .bind(uuid)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+            if removed == 0 {
+                return Ok(false);
+            }
+        }
+        insert_event(&mut tx, event, None).await?;
+        if let Some(note) = note {
+            insert_message(&mut tx, note, None).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     pub(super) async fn delivery_in_flight(&self) -> StoreResult<Vec<InFlight>> {

@@ -3,9 +3,18 @@
 use time::OffsetDateTime;
 
 use crate::domain::{
-    Actor, CiState, FindingState, Message, PrState, ProjectDelivery, ReviewState, Severity, Task,
-    TaskEvent, TaskEventKind, TaskId, TaskPr,
+    Actor, CiState, FindingState, MergeMethod, Message, PrState, ProjectDelivery, ReviewState,
+    Severity, Task, TaskEvent, TaskEventKind, TaskId, TaskPr,
 };
+
+/// An async merge accepted by GitHub for this task's linked PR.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPrMerge {
+    pub pr_url: String,
+    pub uuid: String,
+    pub head_sha: String,
+    pub method: MergeMethod,
+}
 
 /// A task the GitHub poller follows (see `Store::delivery_in_flight`).
 #[derive(Debug, Clone)]

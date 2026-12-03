@@ -125,6 +125,8 @@ pub struct DeliveryService {
     secret_key: Option<crate::delivery::seal::SecretKey>,
     /// The address webhook URLs start with (`ServerConfig::advertised_url`).
     base_url: Option<String>,
+    /// Serializes submissions for the same task on the single server replica.
+    merge_locks: [tokio::sync::Mutex<()>; 32],
 }
 
 impl DeliveryService {
@@ -139,6 +141,7 @@ impl DeliveryService {
             presence_stale: Duration::seconds(90),
             secret_key: None,
             base_url: None,
+            merge_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
         }
     }
 

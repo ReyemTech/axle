@@ -919,6 +919,61 @@ store_matrix_raw!(
     }
 );
 
+store_matrix_raw!(
+    pending_merge_only_moves_with_its_pr,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        let pr = |task_id: &str, project_id: &str, number: i32| {
+            format!(
+                "INSERT INTO task_prs (task_id, project_id, repo, number, url, linked_by, linked_at) \
+                 VALUES ('{task_id}', '{project_id}', 'acme/web', {number}, \
+                 'https://github.com/acme/web/pull/{number}', 'agent', {})",
+                at(7)
+            )
+        };
+        let pending = |task_id: &str, number: i32| {
+            format!(
+                "INSERT INTO pending_pr_merges (task_id, pr_url, uuid, head_sha, method) \
+                 VALUES ('{task_id}', 'https://github.com/acme/web/pull/{number}', \
+                 '00000000-0000-4000-8000-000000000789', 'abc', 'squash')"
+            )
+        };
+        let target_task = "01900000-0000-7000-8000-000000002401";
+        seed(
+            &raw,
+            &[
+                project(TP, "github.com/acme/web", 0),
+                task(target_task, TP, "[]"),
+                pr(target_task, TP, 12),
+            ],
+        )
+        .await;
+        let source_other = "01900000-0000-7000-8000-000000001a13";
+        let archive = archive_of(&[
+            project(SP, "github.com/acme/web", 5),
+            task(SK, SP, "[]"),
+            task(source_other, SP, "[]"),
+            pr(SK, SP, 12),
+            pr(source_other, SP, 13),
+            pending(SK, 12),
+            pending(source_other, 13),
+        ])
+        .await;
+        merge(&*dst, &archive).await;
+        assert!(
+            dst.pending_pr_merge(SK.parse().unwrap())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let imported = dst
+            .pending_pr_merge(source_other.parse().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(imported.pr_url, "https://github.com/acme/web/pull/13");
+    }
+);
+
 // ---------------------------------------------------------------- late references
 
 // `task_stages` is imported before `delivery_signals`: a stage's signal that folds into the

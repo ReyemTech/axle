@@ -331,6 +331,11 @@ pub const TABLES: &[TableSpec] = &[
         "linked_at" => Ts, "stacked_on_task" => Uuid, "stacked_on_number" => Int,
         "restack_sha" => Text,
     ]),
+    export!("pending_pr_merges", key: ["task_id"], order: "task_id", deferred: [],
+        identity: None, columns: [
+        "task_id" => Uuid, "pr_url" => Text, "uuid" => Text, "head_sha" => Text,
+        "method" => Text,
+    ]),
     export!("untracked_prs", key: ["repo", "number"], order: "repo, number", deferred: [],
         identity: None, columns: [
         "project_id" => Uuid, "repo" => Text, "number" => Int, "url" => Text,

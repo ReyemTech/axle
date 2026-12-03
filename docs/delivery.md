@@ -512,57 +512,67 @@ installed rules; the server counts and shows what they act on.
 With the [`delivery.allow_ui_merge`](web-ui.md#settings) setting on for a project and both
 `AXL_GITHUB_TOKEN` and `AXL_GITHUB_MERGE_TOKEN` set ([configuration](configuration.md)), the
 task page of an open task with an open GitHub PR shows **Merge PR**. The merge token is a
-fine-grained token for the same repositories with **Contents** and **Pull requests** set to
-**Read and write**; Axle uses it for the merge request and nothing else.
+fine-grained token for the same repositories with the **Contents** repository permission set
+to **write**; Axle uses it for the merge request and nothing else.
 
-The button can be pressed only when the PR is ready, from what the poller last read: CI
+A new request requires the PR to be ready based on what the poller last read. It requires CI
 `passing`, GitHub's mergeable state `clean` (so not a draft, no conflicts, branch rules met,
 not behind), and no open [finding](#review-rounds-and-findings) on that PR at or above
-`review.blocking_severity`. A PR whose base branch has a
-[merge queue](#base-branches-with-a-merge-queue) may read `blocked` instead of `clean`; that
-counts as ready when CI passes and no review asks for changes. Otherwise it is disabled and the reasons are listed under it
-("CI is still running.", "1 open review finding at P2 or above.").
+`review.blocking_severity`. A PR marked `blocked` can still be submitted when CI passes and
+no review asks for changes. The page says GitHub may still queue or reject the request
+under branch rules. If the button is disabled, the page lists the reasons.
 
-Pressing it checks everything again on the server: the setting, the token, the stored
-readiness, then GitHub's own view of the PR (still open, not a draft, `clean`, and its head
-still the commit whose CI Axle read). It reads the repository's merge settings with the merge
-token and merges with the first method allowed (a merge commit, then squash, then rebase);
-when GitHub leaves the settings out it tries them in that order, moving on only when GitHub
-says a method is not allowed. It sends `sha` with the head, so a push in
-between is refused rather than merged. On success the task's history records
-`merged_from_ui`, the thread gets a note, and the poller is asked to read the repository; it
-moves the task to Merged as for any merge. A refusal merges nothing and says what to do:
+For a new merge request, Axle checks the setting, the token, the stored
+readiness, then GitHub's own view of the PR (still open, not a draft, `clean` or `blocked`,
+and its head still the commit whose CI Axle read). It reads the repository's merge settings
+with the merge token and selects the first allowed method (merge commit, then squash, then
+rebase). If GitHub omits the settings, Axle uses the same order. Axle tries the next
+candidate only if GitHub returns a structured validation error naming `merge_method`.
+The request sends the head commit in `sha` and sets
+`merge_action: default` to `PUT /pulls/{number}/merge-async`. GitHub decides whether to merge
+directly or enqueue according to branch rules. A 202 response, or a 409 naming an existing
+async request, is saved against the submitted PR before Axle checks it through
+`GET /pulls/{number}/merge-async/{uuid}`. While it is pending, **Merge PR** checks that
+same request, including after a reload or server restart. For a 409, Axle stores the
+existing request's returned method and expected head SHA; a 202 uses returned options when
+present and otherwise retains the values Axle submitted. Axle clears the pending request
+when GitHub reports a merge, an enqueue, or a failure. GitHub keeps async merge results for
+24 hours. If the result endpoint returns `404` after that window, Axle freshly reads the
+original PR, then reads its merge-queue entry if the PR remains open, before clearing the
+saved UUID: it records a merge or enqueue already visible at GitHub, and only marks the request
+failed when the PR is neither merged nor queued. If a required reconciliation read fails or
+GitHub returns an unrecognized PR state, Axle keeps the UUID so a later click can check again
+without submitting another merge request.
+On a merge the task history records `merged_from_ui` and the thread gets a note. Axle
+refreshes the merged PR immediately, with the poller as a fallback if that refresh fails.
+An enqueue records `queued_from_ui` and a failed result records `merge_failed_from_ui`.
+The page also reports refusals.
 
 | GitHub answers | What the page says |
 |---|---|
-| head moved (before sending, or `409`) | Wait for the poller to read the new commit, then try again. |
-| `405` (not mergeable) or `422` | Open the PR on GitHub to see what it needs. |
-| `403` | Give the merge token write access to contents and pull requests. |
-| not `clean`, a draft, closed | GitHub says the PR is not ready; nothing was merged. |
-| the merge queue refuses the PR | Open the PR on GitHub to see what its merge queue needs. |
+| head moved (before sending, or GitHub reports a head mismatch) | Wait for the poller to read the new commit, then try again. |
+| an async response is missing its request UUID | Axle could not read GitHub's response. Try again shortly. |
+| `400` (not mergeable), `405`, or `422` | Open the PR on GitHub to see what it needs. |
+| `403` | Give the merge token the **Contents** repository permission set to **write**. |
+| conflicts, draft, closed, or an unknown mergeable state | GitHub says the PR is not ready; nothing was merged. |
+| async merge result is `failed` | Open the PR on GitHub to see what needs attention. |
 
 GitHub's own error text is not shown.
 
-#### Base branches with a merge queue
+#### Merge queue state
 
-GitHub's merge endpoint does not merge into a branch whose rules require a merge queue; it
-answers `405`. **Merge PR** then adds the PR to the queue instead, with the merge token and
-GraphQL `enqueuePullRequest`, guarded by the same head commit (`expectedHeadOid`), and GitHub
-merges it once the queue's own checks pass. Axle goes to the queue when:
-
-- GitHub reads the PR `blocked` and its base branch has a merge queue (no direct merge is
-  tried), or
-- the merge is refused with a `405` that names the merge queue, or with any `405` on a
-  branch that has one.
-
-Whether a branch has a queue is read with GraphQL (`repository.mergeQueue(branch:)`, the
-read token), only for a `blocked` PR or after a `405`, and kept for a poll interval per
-repository and branch. The page then says "Added to the merge queue", the history records
-`queued_from_ui` (number, head, place in the queue) and the thread gets a note. The poller
-records the Merged stage when the queue merges the PR, as for any merge. A head that moved
-before the PR entered the queue is refused like a `409` merge; any other refusal from the
-queue merges nothing and says to open the PR on GitHub. Axle does not yet show a PR that
-leaves the queue without merging (its queue checks failed); GitHub's PR page does.
+The task page reads the linked PR's current `mergeQueueEntry.state` from GitHub and displays
+known states such as **Queued**, **Awaiting checks**, **Ready to merge**, **Locked**, or
+**Cannot merge**. Successful reads, including no queue entry, are cached for 30 seconds per
+repository and PR. Failed reads are retried on the next page refresh. GitHub's PR page has
+details when an entry leaves the queue or its checks fail. On GitHub Enterprise Server,
+whose REST API base is `/api/v3`, Axle uses the
+synchronous merge endpoint because the async endpoint is not available in the documented
+GHES API. A PR GitHub marks `blocked` is enqueued through GraphQL when its base branch has a
+merge queue; a clean PR without a required queue uses the synchronous merge endpoint. If that
+endpoint returns a `405` explicitly naming the merge queue, Axle enqueues with
+`expectedHeadOid` set to the head it checked. Other failures, including unrelated `404` and
+`405` responses, do not trigger enqueueing.
 
 ### Fallback match by short id
 

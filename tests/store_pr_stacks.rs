@@ -8,13 +8,14 @@ use std::sync::Arc;
 
 use axle::clock::TestClock;
 use axle::domain::{
-    Actor, Address, CiState, DeliveryStage, Eligibility, Importance, Message, MessageId,
-    MessageKind, PlanState, PrLinkedBy, PrState, Priority, Project, ProjectDelivery, Task,
-    TaskEvent, TaskEventKind, TaskId, TaskStatus,
+    Actor, Address, CiState, DeliveryStage, Eligibility, Importance, MergeMethod, Message,
+    MessageId, MessageKind, PlanState, PrLinkedBy, PrState, Priority, Project, ProjectDelivery,
+    Task, TaskEvent, TaskEventKind, TaskId, TaskStatus,
 };
 use axle::service::tasks::{Caller, NewTask, TaskService};
 use axle::store::{
-    AdoptRequest, CiWrite, LinkOutcome, LinkPrRequest, NewTaskPr, PrSnapshot, Store, UntrackedSeen,
+    AdoptRequest, CiWrite, LinkOutcome, LinkPrRequest, NewTaskPr, PendingPrMerge, PrSnapshot,
+    Store, UntrackedSeen,
 };
 use time::OffsetDateTime;
 use time::macros::datetime;
@@ -183,6 +184,71 @@ store_matrix!(
             LinkOutcome::Unchanged(_)
         ));
         assert_eq!(sx.stack(task.id).await.len(), 2);
+    }
+);
+
+store_matrix!(
+    pending_merge_finishes_once_for_the_same_request,
+    |store: Arc<dyn Store>| async move {
+        let sx = Sx::new(store).await;
+        let task = sx.task("ship").await;
+        sx.link_at(task.id, 1, 0).await;
+        sx.link_at(task.id, 2, 1).await;
+        let pending = PendingPrMerge {
+            pr_url: url(1),
+            uuid: "00000000-0000-4000-8000-000000000790".into(),
+            head_sha: "original-head".into(),
+            method: MergeMethod::Squash,
+        };
+        assert!(sx.store.start_pr_merge(task.id, &pending).await.unwrap());
+        let other = PendingPrMerge {
+            pr_url: url(2),
+            uuid: "00000000-0000-4000-8000-000000000791".into(),
+            ..pending.clone()
+        };
+        assert!(!sx.store.start_pr_merge(task.id, &other).await.unwrap());
+        assert_eq!(
+            sx.store.pending_pr_merge(task.id).await.unwrap(),
+            Some(pending.clone())
+        );
+        let event = TaskEvent {
+            id: uuid::Uuid::now_v7(),
+            task_id: task.id,
+            at: T0,
+            actor: Actor::Human,
+            kind: TaskEventKind::MergeFailedFromUi,
+            note: None,
+            payload: None,
+        };
+        assert!(
+            !sx.store
+                .finish_pr_merge(&event, None, Some(&other.uuid))
+                .await
+                .unwrap()
+        );
+        assert!(
+            sx.store
+                .finish_pr_merge(&event, None, Some(&pending.uuid))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !sx.store
+                .finish_pr_merge(&event, None, Some(&pending.uuid))
+                .await
+                .unwrap()
+        );
+        assert_eq!(sx.store.pending_pr_merge(task.id).await.unwrap(), None);
+        assert_eq!(
+            sx.store
+                .task_events(task.id)
+                .await
+                .unwrap()
+                .iter()
+                .filter(|entry| entry.id == event.id)
+                .count(),
+            1
+        );
     }
 );
 

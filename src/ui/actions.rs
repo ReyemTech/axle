@@ -754,11 +754,13 @@ pub async fn merge_pr(
             ) {
                 poller.nudge(repo);
             }
-            let done = match outcome {
-                crate::service::delivery::merge::MergeOutcome::Merged(_) => "merged",
-                crate::service::delivery::merge::MergeOutcome::Queued(_) => "queued",
+            let notice = match outcome {
+                crate::service::delivery::merge::MergeOutcome::Merged(_) => "?merged=1",
+                crate::service::delivery::merge::MergeOutcome::Queued(_) => "?queued=1",
+                crate::service::delivery::merge::MergeOutcome::Pending { .. } => "",
+                crate::service::delivery::merge::MergeOutcome::Failed { .. } => "?merge_failed=1",
             };
-            return Ok(see_other(&format!("/ui/tasks/{id}?{done}=1")));
+            return Ok(see_other(&format!("/ui/tasks/{id}{notice}")));
         }
         Err(crate::service::delivery::merge::MergeError::Delivery(
             e @ crate::service::delivery::DeliveryError::Store(_),

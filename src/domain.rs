@@ -796,6 +796,20 @@ text_enum!(PrState {
     Merged => "merged",
 });
 
+/// A repository's merge method (`merge_method` in GitHub's API).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeMethod {
+    Merge,
+    Squash,
+    Rebase,
+}
+
+text_enum!(MergeMethod {
+    Merge => "merge",
+    Squash => "squash",
+    Rebase => "rebase",
+});
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CiState {
@@ -1238,6 +1252,8 @@ pub enum TaskEventKind {
     /// added the PR to it (payload: `number`, `head_sha`, `position`, `state`); GitHub
     /// merges it once the queue's checks pass, and the poller records the Merged stage.
     QueuedFromUi,
+    /// GitHub finished processing a merge request from the task page without merging the PR.
+    MergeFailedFromUi,
     /// The holder declared the paths the task touches (payload: `paths`, `added`,
     /// `removed`; the note lists the set). Advisory file reservations.
     PathsDeclared,
@@ -1315,6 +1331,7 @@ text_enum!(TaskEventKind {
     Workspace => "workspace",
     MergedFromUi => "merged_from_ui",
     QueuedFromUi => "queued_from_ui",
+    MergeFailedFromUi => "merge_failed_from_ui",
     PathsDeclared => "paths_declared",
     PrPaths => "pr_paths",
     Reopened => "reopened",

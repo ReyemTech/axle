@@ -459,6 +459,18 @@ pub trait Store: Send + Sync {
     async fn get_etag(&self, key: &str) -> StoreResult<Option<String>>;
     /// Upserts the ETag of a GitHub request whose result has been applied.
     async fn put_etag(&self, key: &str, etag: &str, now: OffsetDateTime) -> StoreResult<()>;
+    /// The task's pending GitHub merge, if any, linked to the PR that was submitted.
+    async fn pending_pr_merge(&self, task: TaskId) -> StoreResult<Option<PendingPrMerge>>;
+    /// Records an accepted GitHub request if the task has no pending request already.
+    async fn start_pr_merge(&self, task: TaskId, pending: &PendingPrMerge) -> StoreResult<bool>;
+    /// Records a terminal GitHub merge outcome. For an async request, removes the matching
+    /// pending row in the same transaction and does nothing when that row is already gone.
+    async fn finish_pr_merge(
+        &self,
+        event: &TaskEvent,
+        note: Option<&Message>,
+        pending_uuid: Option<&str>,
+    ) -> StoreResult<bool>;
     /// What the poller follows: tasks that are not `done` / `cancelled` with a linked GitHub
     /// PR (a number), in projects with enabled stages, `github_enabled` and a repo, whose
     /// furthest stage is before the project's last enabled stage. Oldest waiting first:
