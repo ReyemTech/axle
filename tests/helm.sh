@@ -219,6 +219,14 @@ expect "$(svc t-axle-metrics -f "$S" --set metrics.enabled=true | yq '.metadata.
   metrics "metrics Service component label"
 expect "$(svc t-axle-metrics -f "$S" --set metrics.enabled=true | yq '.spec.selector | to_entries | map(.key + "=" + .value) | sort | join(",")')" \
   "app.kubernetes.io/instance=t,app.kubernetes.io/name=axle" "metrics Service pod selector"
+# a long fullname still gives a valid metrics Service name: at most 63 characters, no `--`
+long="$(printf 'a%.0s' $(seq 54))-bbbbbbbb"   # 63 characters, a hyphen at position 55
+expect "${#long}" 63 "long fullnameOverride length"
+mname="$(render -f "$S" --set metrics.enabled=true --set fullnameOverride="$long" \
+  | yq 'select(.kind == "Service" and .metadata.labels."app.kubernetes.io/component" == "metrics") | .metadata.name')"
+[ "${#mname}" -le 63 ] || fail "metrics Service name too long: ${#mname} ($mname)"
+[[ "$mname" == *-metrics ]] || fail "metrics Service name lacks -metrics: $mname"
+[[ "$mname" != *--* ]] || fail "metrics Service name has --: $mname"
 # the ServiceMonitor's matchLabels match exactly one Service: the metrics one
 sel="$(doc ServiceMonitor -f "$M" | yq -o=json -I=0 '.spec.selector.matchLabels')"
 matched="$(render -f "$M" --set service.type=LoadBalancer | SEL="$sel" yq 'select(.kind == "Service") | select((.metadata.labels // {}) as $l | (env(SEL) | to_entries | all_c($l[.key] == .value))) | .metadata.name' | grep -v '^---$' | paste -sd, -)"

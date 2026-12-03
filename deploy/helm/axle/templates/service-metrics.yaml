@@ -4,7 +4,7 @@ never ride on a LoadBalancer or NodePort `service.type`. */}}
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "axle.fullname" . }}-metrics
+  name: {{ include "axle.metricsServiceName" . }}
   labels:
     {{- include "axle.labels" . | nindent 4 }}
     app.kubernetes.io/component: metrics

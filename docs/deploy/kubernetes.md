@@ -182,7 +182,7 @@ With `ingress.tls` set, `ui.cookieSecure` turns on automatically. Harnesses then
 
 `metrics.enabled` turns on the server's Prometheus listener: the chart sets
 `AXL_METRICS_BIND=0.0.0.0:<metrics.port>`, adds a `metrics` port to the pod, and creates a
-separate `<release>-axle-metrics` Service, always `ClusterIP`. The listener answers only
+separate `<release>-axle-metrics` Service (the base name cut to 55 characters), always `ClusterIP`. The listener answers only
 `GET /metrics` and has **no sign-in**, so the main Service never carries the metrics port
 (a `LoadBalancer` or `NodePort` `service.type` does not expose it) and the ingress always
 routes to `http`; scrape it from inside the cluster.
