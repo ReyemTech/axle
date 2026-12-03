@@ -947,6 +947,10 @@ async fn full_home(srv: &Server) -> TempHome {
         .write(
             ".gemini/settings.json",
             "{\n  \"theme\": \"dark\",\n  \"tools\": {\n    \"shell\": {\n      \"pager\": \"less\"\n    }\n  }\n}\n",
+        )
+        .write(
+            ".cursor/mcp.json",
+            "{\n  \"mcpServers\": {\n    \"docs\": {\n      \"command\": \"docs-mcp\"\n    }\n  }\n}\n",
         );
     connect(&home, srv).await;
     home

@@ -481,7 +481,8 @@ fn uninstall_hooks(file: &Path, obj: &CstObject, mine: &[&ManifestEntry]) -> Res
         && let Some(version) = obj.get("version")
     {
         match version_entry.kind {
-            EntryKind::Added => version.remove(),
+            EntryKind::Added if hooks.properties().is_empty() => version.remove(),
+            EntryKind::Added => {}
             EntryKind::Adopted => {
                 if let Some(original) = &version_entry.original {
                     version.set_value(from_value(original));
