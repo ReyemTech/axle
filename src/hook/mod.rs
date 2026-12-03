@@ -51,6 +51,7 @@ pub mod budget;
 pub mod context;
 pub mod format;
 pub mod guard;
+pub mod nudge;
 pub mod rewake;
 
 /// The whole HTTP exchange (connect included) gives up after this.

@@ -18,6 +18,7 @@ set up a machine. This page covers the setup commands and the server and token c
 | [`axl server`](#axl-server) | List, add and switch between the servers this machine talks to |
 | [`axl scope`](#axl-scope) | List and choose the scopes a server grants this machine's token |
 | [`axl report`](#axl-report) | Tell Axle a version was released or deployed |
+| [`axl watch`](#axl-watch) | Wait for this session's next wake and print it (monitor harnesses) |
 | [`axl move`](#moving-to-another-server) | Move all Axle data to another server |
 | [`axl serve`](#server-and-tokens) | Run the server in the foreground |
 | [`axl token`](#server-and-tokens) | Create, list and revoke tokens by hand |
@@ -282,6 +283,62 @@ because the launcher owns session selection and prepares the session on the shar
 The optional project directory is resolved before session creation, and the launcher starts
 the TUI in that same directory. Other options are forwarded. See
 [OpenCode: start a wakeable chat](harnesses/opencode.md#start-a-wakeable-chat).
+
+## `axl watch`
+
+```text
+axl watch [--once | --rewake] (--session <id> | --session-from-hook)
+```
+
+The receiver for a harness Axle cannot wake from outside (Gemini CLI, Cursor, Grok,
+Antigravity, and Claude Agent SDK hosts): the agent starts it as a background task, or a
+hook runs it, and the harness wakes the idle session when it prints. See the harness
+adapters design, ["Receiver lease"](superpowers/specs/2026-11-30-harness-adapters-design.md#receiver-lease-monitor-adapters).
+
+It finds the session's file under `~/.axl/sessions/`, subscribes to the session's wake
+stream and claims the session's receiver lease (`POST /v1/receiver`). Exactly one watcher
+holds the lease, so each wake is printed once.
+
+| Flag | What it does |
+|---|---|
+| (none) | A persistent monitor: prints each wake on stdout as it comes and keeps running. |
+| `--once` | Prints the first wake on stdout and exits 0 (a one-shot background task). |
+| `--rewake` | An `asyncRewake` hook: takes the lease over from an older waiter, prints the first wake on stderr and exits 2. |
+| `--session <id>` | The session to watch. The Stop hook's reminder prints the command with it filled in, since a background task may not inherit the session's environment. |
+| `--session-from-hook` | Find the session as a hook does: read the hook payload on stdin, then use the session file of the nearest ancestor process. |
+
+- **One watcher per session.** Without `--rewake`, a watcher that finds another live one
+  holding the lease refuses to start: one line on stderr, exit 1.
+- **Takeover.** The watcher renews every 10 s and checks the lease again before printing a
+  wake. When another watcher has taken the lease over, it exits 0 without printing.
+- **Harness gone.** It exits 0 when the harness process (the pid in the session file's
+  name) exits.
+- **Release.** On a clean exit (a wake printed with `--once` or `--rewake`, the harness
+  gone, Ctrl-C or SIGTERM) it gives the lease up, so the next watcher is accepted at once and
+  the session stops counting as wakeable. A watcher that was taken over releases nothing.
+- **Gaps in the stream.** Each time the stream (re)connects, and whenever the server reports
+  it lagged, the watcher asks the server (`POST /v1/receiver/pending`) whether direct mail
+  newer than its cursor (`<pid>.watch_cursor`) would wake the session now. The server
+  applies the router's own rules (paused wake-ups, quiet hours, the peer guards, no wake for
+  project-wide mail, peer mail never pushed into a busy turn) and leaves out mail the hooks
+  already showed. When it says yes, the watcher prints one line that names how many
+  messages wait, with no peer-written text. Every print, a stream wake included, advances
+  the cursor to the newest mail at that moment, so neither a reconnect nor the next watcher
+  announces it again. An inbox wake from the stream (trigger `direct_message`,
+  `human_reply` or `peer_message`, no task) whose mail a notice already announced prints
+  nothing; a task wake always prints, and only mail announcements move the cursor. Mail
+  to the session itself is recovered as the router would admit it. Mail to the agent is
+  recovered only by the session the router woke for it (a `sent` wake-log row for that
+  session): two sessions of one agent never both announce it, and agent mail the router
+  never routed is left to its deferred and pending wakes. After a gap it recovers missed mail only: a missed review or CI wake
+  on a task is picked up by the next hook or nudge, not by the watcher.
+- **Fails open.** A server outage is retried quietly. With `--rewake`, every outcome but a
+  wake exits 0, so the hook never blocks its harness.
+- **What it prints** is the server's framed wake text, as the bridge would type it. Only the
+  server decides what wakes a session; peer mail never steers a running turn.
+
+When a monitor harness ends a turn with no watcher running, its Stop hook reminds the agent
+once to start one (never when the harness is already continuing because of a Stop hook).
 
 ## `axl upgrade`
 
@@ -741,7 +798,7 @@ or the prices file; the server does not need to stop.
 | `~/.axl/tokens/<name>` | This machine's token for the named server `<name>` (`axl server add`), mode 0600. |
 | `~/.axl/projects.toml` | Repositories bound to a server and scope (`axl scope bind`). |
 | `~/.axl/install-manifest.json` | What `axl install` changed, for `axl uninstall`. |
-| `~/.axl/sessions/<pid>.json` | The bridge's session, for the hooks to find. `<pid>.seen` lists messages the hooks already surfaced; `<pid>.<session>.nudged` marks the one-time "working without an axle task" reminder as given, and `<pid>.<session>.leases` caches "holds a task" for 5 minutes. In a Claude Agent SDK host, `<pid>.rewake.json` records the asyncRewake gate, `<pid>.rewake.waiter` the newest waiter, `<pid>.rewake.wake` a wake handed to it, `<pid>.rewoken` the messages it woke the session for, and `<pid>.<session>.asked` the last pre-question deny. The bridge removes them with the session file. |
+| `~/.axl/sessions/<pid>.json` | The bridge's session, for the hooks to find. `<pid>.seen` lists messages the hooks already surfaced; `<pid>.<session>.nudged` marks the one-time "working without an axle task" reminder as given, and `<pid>.<session>.leases` caches "holds a task" for 5 minutes. In a Claude Agent SDK host, `<pid>.rewake.json` records the asyncRewake gate, `<pid>.rewake.waiter` the newest waiter, `<pid>.rewake.wake` a wake handed to it, `<pid>.rewoken` the messages it woke the session for, and `<pid>.<session>.asked` the last pre-question deny. `<pid>.watch_cursor` is the newest mail an `axl watch` accounted for. The bridge removes them with the session file. |
 | `<file>.axl-backup-<UTC timestamp>` | A copy of a harness file from before it was edited. |
 | `~/.axl/logs/axl.log` | The local service's log. |
 

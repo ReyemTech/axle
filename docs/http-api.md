@@ -16,6 +16,8 @@ treat `/v1` as internal: it may change between releases.
 | `POST /v1/activity` | bearer token | A hook event: a heartbeat that renews leases, and what it says about subagents |
 | `POST /v1/wake/result` | bearer token | A bridge's report of what its adapter did with a wake |
 | `POST /v1/receiver` | bearer token | Claim or renew a session's receiver lease (for `axl watch`) |
+| `DELETE /v1/receiver` | bearer token | Give a session's receiver lease up (`axl watch` exiting) |
+| `POST /v1/receiver/pending` | bearer token | Whether mail missed in a stream gap would wake the session (`axl watch`) |
 | `GET /v1/session` | bearer token | One session's wake channel and turn state, for `axl status` |
 | `GET /v1/events` | bearer token | Server-sent events for one session |
 | `GET /v1/inbox/summary` | bearer token | Unread mail, for hooks |
@@ -319,7 +321,7 @@ and a missing field leaves the stored value as it is:
 |---|---|---|
 | `turn_state` | `busy`, `idle` | The hooks' last turn report, read from `~/.axl/sessions/<harness-pid>.turn`, so a report the server missed heals within 30 seconds. |
 | `turn_state_at` | RFC 3339 time | When the hooks wrote that state, from the same file. A `turn_state` older than the last report the server applied is ignored, so a heartbeat cannot undo a newer hook report. A malformed time counts as absent. |
-| `wake_channel` | `none`, `claude-socket`, `claude-monitor`, `codex-app-server`, `opencode-api`, `copilot-ui`, `monitor`, `gateway` | How Axle can wake the session when it is idle. |
+| `wake_channel` | `none`, `claude-socket`, `claude-monitor`, `codex-app-server`, `opencode-api`, `copilot-ui`, `monitor`, `gateway` | How Axle can wake the session when it is idle. While an `axl watch` holds the session's [receiver lease](#post-v1receiver), `none` is recorded as `monitor`: the bridge cannot see the watcher. |
 | `driver` | `{"driver": "herdr" \| "tmux", "pane_id": "w1:p3"}` | The terminal pane the bridge found its harness in, for a [session handoff](concepts.md#session-handoff) reset. Absent outside herdr and tmux. |
 | `driver_usable` | boolean | Whether that pane's driver can run on the machine. |
 
@@ -400,6 +402,40 @@ holds an unexpired lease, when the caller already holds it, or with `replace`. `
 {"held": true, "ttl_s"}` on success; `409 {"held": false, "ttl_s"}` (seconds left on the
 holder's lease) when another receiver holds it. Errors as for `/v1/turn`. The lease is
 stored on the session (`receiver_id`, `receiver_until`), so it survives a server restart.
+A successful claim on a session whose wake channel is `none` records it as `monitor`, so
+the router can wake the session through the watcher at once.
+
+## `DELETE /v1/receiver`
+
+Gives the receiver lease up, when an `axl watch` exits cleanly (after printing a wake in
+`--once` or `--rewake` mode, when its harness is gone, or on a signal). Body:
+`{"session_id", "receiver_id"}`. The lease is cleared only while `receiver_id` holds it, so a
+watcher that was taken over never clears its successor's claim; a `monitor` wake channel
+falls back to `none` in the same write. `200 {"released": bool}`. Errors as for `/v1/turn`.
+
+## `POST /v1/receiver/pending`
+
+What an `axl watch` asks after a gap in its event stream (a reconnect or a `Lagged` event),
+since a wake published during the gap is not sent again. Body:
+`{"session_id", "receiver_id", "after"}`, where `after` is the newest message id the watcher
+has accounted for (absent on its first call). Only the live holder of the session's receiver
+lease is answered; anyone else gets `409 {"wake": false, "count": 0, "cursor": after}`.
+
+The server looks at direct mail to the session or its agent that is neither acked nor
+delivered (mail the hooks showed is delivered) and newer than `after`, with no page limit,
+and applies the router's rules: paused wake-ups and quiet hours refuse it, project-wide and
+task-thread mail never count, and a peer's mail never counts while the session is busy. A
+peer's message the router already sent this session a wake for (a `sent` `peer_message`
+row from its poster since the message) is recovered as it is, since that row may itself
+use up the peer budgets; any other peer message must pass the peer guards. Mail addressed
+to the agent (not the session) counts only when the router already sent this session a wake
+for it, since the router picks one of the agent's sessions; agent mail it never routed is
+left to its deferred and pending wakes. The session caps are not applied, since this stands in for a
+wake already counted against them. `200 {"wake": bool, "count", "newer", "held", "cursor"}`: `count` messages
+would wake the session, `newer` undelivered direct messages are newer than `after` whatever
+the rules say, `held` would wake it but are held for now (wake-ups paused, quiet hours, peer
+mail while the session is busy; the watcher asks again after its next renewal), and `cursor` is the newest message considered (the caller's `after`
+when there is none), which the watcher stores once it has printed.
 
 ## `GET /v1/session`
 

@@ -453,6 +453,14 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn release_receiver(&self, session: SessionId, receiver: &str) -> StoreResult<bool> {
+        self.timed(
+            "release_receiver",
+            self.inner.release_receiver(session, receiver),
+        )
+        .await
+    }
+
     async fn receiver_lease(&self, session: SessionId) -> StoreResult<Option<ReceiverLease>> {
         self.timed("receiver_lease", self.inner.receiver_lease(session))
             .await
@@ -795,6 +803,18 @@ impl Store for MeteredStore {
     ) -> StoreResult<u64> {
         self.timed("unread_count", self.inner.unread_count(to, importance))
             .await
+    }
+
+    async fn undelivered_direct_mail(
+        &self,
+        to: Recipient,
+        after: Option<MessageId>,
+    ) -> StoreResult<Vec<Message>> {
+        self.timed(
+            "undelivered_direct_mail",
+            self.inner.undelivered_direct_mail(to, after),
+        )
+        .await
     }
 
     async fn search_messages(

@@ -480,6 +480,11 @@ impl Store for PausingStore {
         self.inner.renew_receiver(session, receiver, until).await
     }
 
+    async fn release_receiver(&self, session: SessionId, receiver: &str) -> StoreResult<bool> {
+        self.before("release_receiver").await;
+        self.inner.release_receiver(session, receiver).await
+    }
+
     async fn receiver_lease(&self, session: SessionId) -> StoreResult<Option<ReceiverLease>> {
         self.before("receiver_lease").await;
         self.inner.receiver_lease(session).await
@@ -776,6 +781,15 @@ impl Store for PausingStore {
     ) -> StoreResult<u64> {
         self.before("unread_count").await;
         self.inner.unread_count(to, importance).await
+    }
+
+    async fn undelivered_direct_mail(
+        &self,
+        to: Recipient,
+        after: Option<MessageId>,
+    ) -> StoreResult<Vec<Message>> {
+        self.before("undelivered_direct_mail").await;
+        self.inner.undelivered_direct_mail(to, after).await
     }
 
     async fn search_messages(

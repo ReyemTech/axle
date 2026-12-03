@@ -519,6 +519,8 @@ impl SessionFile {
             self.path.with_extension("rewake.waiter"),
             self.path.with_extension("rewake.wake"),
             rewoken_path(&self.path),
+            // `axl watch`'s cursor (the newest mail its watchers accounted for).
+            self.path.with_extension("watch_cursor"),
             asked_path(&self.path, self.session_id),
         ] {
             // Absent is the common case; a leftover is harmless, so no line for it.

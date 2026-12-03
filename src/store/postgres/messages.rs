@@ -300,6 +300,32 @@ impl PostgresStore {
         Ok(n as u64)
     }
 
+    pub(super) async fn undelivered_direct_mail(
+        &self,
+        to: Recipient,
+        after: Option<MessageId>,
+    ) -> StoreResult<Vec<Message>> {
+        let (agent, session) = recipient_binds(to);
+        sqlx::query(concat!(
+            "SELECT ",
+            message_cols!(),
+            " FROM message_recipients r JOIN messages m ON m.id = r.message_id
+             WHERE r.acked_at IS NULL AND r.delivered_at IS NULL AND ",
+            inbox_rows!(),
+            " AND m.to_kind IN ('agent', 'session')
+              AND m.seq > COALESCE((SELECT c.seq FROM messages c WHERE c.id = $3), 0)
+             ORDER BY m.seq"
+        ))
+        .bind(agent)
+        .bind(session)
+        .bind(after.map(|a| a.as_uuid()))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(message_from)
+        .collect()
+    }
+
     pub(super) async fn search_messages(
         &self,
         query: &str,

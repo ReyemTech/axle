@@ -771,6 +771,10 @@ impl Store for SqliteStore {
         SqliteStore::renew_receiver(self, session, receiver, until).await
     }
 
+    async fn release_receiver(&self, session: SessionId, receiver: &str) -> StoreResult<bool> {
+        SqliteStore::release_receiver(self, session, receiver).await
+    }
+
     async fn receiver_lease(&self, session: SessionId) -> StoreResult<Option<ReceiverLease>> {
         SqliteStore::receiver_lease(self, session).await
     }
@@ -1123,6 +1127,14 @@ impl Store for SqliteStore {
         importance: Option<Importance>,
     ) -> StoreResult<u64> {
         SqliteStore::unread_count(self, to, importance).await
+    }
+
+    async fn undelivered_direct_mail(
+        &self,
+        to: Recipient,
+        after: Option<MessageId>,
+    ) -> StoreResult<Vec<Message>> {
+        SqliteStore::undelivered_direct_mail(self, to, after).await
     }
 
     async fn search_messages(

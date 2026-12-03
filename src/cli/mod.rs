@@ -16,6 +16,7 @@ pub mod status;
 pub mod statusline;
 pub mod uninstall;
 pub mod upgrade;
+pub mod watch;
 
 pub use install::{
     HarnessRow, InstallArgs, InstallEnv, InstallReport, Outcome, Prompt, ServiceFactory,

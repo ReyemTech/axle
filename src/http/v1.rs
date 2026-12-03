@@ -43,7 +43,8 @@ pub fn routes() -> Router<AppState> {
         .route("/activity", post(activity))
         .route("/wake/result", post(wake_result))
         .route("/wake/validate", post(wake_validate))
-        .route("/receiver", post(receiver))
+        .route("/receiver", post(receiver).delete(release_receiver))
+        .route("/receiver/pending", post(receiver_pending))
         .route("/session", get(session_state))
         .route("/events", get(events))
         .route("/inbox/summary", get(inbox_summary))
@@ -621,7 +622,7 @@ async fn heartbeat(
         .on_turn_report(
             r.session.id,
             req.turn_state,
-            req.wake_channel,
+            with_receiver(&state, r.session.id, req.wake_channel).await,
             report_time(req.turn_state_at.as_deref()),
         )
         .await
@@ -868,6 +869,17 @@ async fn receiver(
         .claim(claim)
         .await
         .map_err(ApiError::internal)?;
+    // The bridge cannot see a watcher, so its session may still say `none`: the lease is
+    // what makes it wakeable now (a channel the bridge found itself is kept).
+    if matches!(claimed, ReceiverClaim::Held { .. })
+        && r.session.wake_channel == WakeChannel::None
+        && let Err(e) = state
+            .wake
+            .on_turn_report(r.session.id, None, Some(WakeChannel::Monitor), None)
+            .await
+    {
+        eprintln!("axl: recording the monitor channel failed: {e}");
+    }
     Ok(match claimed {
         ReceiverClaim::Held { until } => Json(ReceiverResponse {
             held: true,
@@ -883,6 +895,108 @@ async fn receiver(
         )
             .into_response(),
     })
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReleaseRequest {
+    pub session_id: SessionId,
+    pub receiver_id: String,
+}
+
+/// Gives a session's receiver lease up (`axl watch` exiting cleanly). It clears the lease
+/// only while the caller's `receiver_id` holds it, so a watcher that was taken over never
+/// clears its successor's claim; a `monitor` wake channel falls back to `none`.
+/// `200 {"released": bool}`.
+async fn release_receiver(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    Json(req): Json<ReleaseRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let r = session_for(&state, token, req.session_id).await?;
+    let released = state
+        .receivers
+        .release(r.session.id, req.receiver_id.trim())
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(serde_json::json!({ "released": released })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PendingRequest {
+    pub session_id: SessionId,
+    pub receiver_id: String,
+    /// The newest message the watcher has already accounted for; absent on its first call.
+    #[serde(default)]
+    pub after: Option<MessageId>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PendingResponse {
+    pub wake: bool,
+    pub count: u32,
+    pub newer: u32,
+    pub held: u32,
+    pub cursor: Option<MessageId>,
+}
+
+/// An `axl watch` reconciling after a gap in its event stream: whether direct mail newer
+/// than `after` would wake the session now, by the router's own rules
+/// (`WakeService::receiver_pending`). Only the live holder of the session's receiver lease
+/// may ask: `409 {"wake": false}` otherwise, so a watcher that lost its lease prints nothing.
+async fn receiver_pending(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    Json(req): Json<PendingRequest>,
+) -> Result<Response, ApiError> {
+    let r = session_for(&state, token, req.session_id).await?;
+    let holds = state
+        .receivers
+        .holds(r.session.id, req.receiver_id.trim(), state.clock.now())
+        .await
+        .map_err(ApiError::internal)?;
+    if !holds {
+        return Ok((
+            StatusCode::CONFLICT,
+            Json(PendingResponse {
+                wake: false,
+                count: 0,
+                newer: 0,
+                held: 0,
+                cursor: req.after,
+            }),
+        )
+            .into_response());
+    }
+    let p = state
+        .wake
+        .receiver_pending(r.session.id, req.after)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(PendingResponse {
+        wake: p.wake,
+        count: p.count,
+        newer: p.newer,
+        held: p.held,
+        cursor: p.cursor,
+    })
+    .into_response())
+}
+
+/// The wake channel a heartbeat records: a live receiver lease (an `axl watch`) makes a
+/// session the bridge reports as `none` wakeable as `monitor`, since the bridge cannot see
+/// the watcher. Once the lease lapses, the bridge's own report stands again.
+async fn with_receiver(
+    state: &AppState,
+    session: SessionId,
+    reported: Option<WakeChannel>,
+) -> Option<WakeChannel> {
+    if reported != Some(WakeChannel::None) {
+        return reported;
+    }
+    match state.receivers.live(session, state.clock.now()).await {
+        Ok(true) => Some(WakeChannel::Monitor),
+        _ => reported,
+    }
 }
 
 #[derive(Debug, Serialize)]
