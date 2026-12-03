@@ -63,10 +63,17 @@
       matchUpdateTypes: ['minor', 'patch', 'digest'],
       groupName: 'docker minor and patch',
     },
-    // Majors (a 0.x minor counts as one) wait for a tick on the Dependency Dashboard and
-    // then open one PR each.
+    // Breaking updates wait for a tick on the Dependency Dashboard and then open one PR
+    // each. Renovate calls a 0.x minor (sqlx 0.9 -> 0.10) a `minor` update but flags it
+    // `isBreaking`, so the second rule takes it back out of the minor and patch groups.
     {
       matchUpdateTypes: ['major'],
+      dependencyDashboardApproval: true,
+      addLabels: ['major'],
+    },
+    {
+      matchIsBreaking: true,
+      groupName: null,
       dependencyDashboardApproval: true,
       addLabels: ['major'],
     },
