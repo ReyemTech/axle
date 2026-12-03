@@ -26,6 +26,17 @@
     semanticCommitScope: 'deps',
     schedule: ['at any time'],
   },
+  customManagers: [
+    {
+      customType: 'regex',
+      managerFilePatterns: ['static/vendor.json'],
+      matchStrings: [
+        '"(?<depName>htmx\\.org|htmx-ext-sse)"\\s*:\\s*\\{\\s*"version"\\s*:\\s*"(?<currentValue>[^"\\s]+)"',
+      ],
+      datasourceTemplate: 'npm',
+      versioningTemplate: 'npm',
+    },
+  ],
   packageRules: [
     // Commit types: see release-plz.toml `release_commits`.
     {
@@ -46,6 +57,15 @@
       matchManagers: ['dockerfile'],
       semanticCommitType: 'chore',
       semanticCommitScope: 'docker',
+    },
+    {
+      matchManagers: ['custom.regex'],
+      matchFileNames: ['static/vendor.json'],
+      semanticCommitType: 'chore',
+      semanticCommitScope: 'deps',
+      prBodyNotes: [
+        'Run `scripts/vendor-static.sh` on this branch, then commit the refreshed JavaScript and `static/vendor.json` before merging.',
+      ],
     },
     // Groups: one PR per ecosystem for minor and patch updates.
     {
