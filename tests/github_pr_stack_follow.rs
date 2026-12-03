@@ -957,5 +957,70 @@ async fn merged_parent_uses_list_base_for_child_with_empty_snapshot_base() {
     );
 }
 
+/// A later Pull read can have newer PR state than the retarget read. Preserve its snapshot
+/// fields while carrying forward only the base updated by the earlier retarget.
+#[tokio::test]
+async fn later_pull_snapshot_keeps_newer_child_head_and_state_after_retarget() {
+    let f = fx().await;
+    let mut parent_prs = chain(&[97]);
+    let parent_task = f.delivering(&parent_prs).await;
+    f.github(&parent_prs, &|p| vec![clean(&p.sha)]);
+    f.cycle().await;
+
+    parent_prs[0].merged = Some(true);
+    let mut child_pr = chain(&[99]).remove(0);
+    child_pr.base = parent_prs[0].head.clone();
+    let child_task = f.delivering(std::slice::from_ref(&child_pr)).await;
+    let pulls = vec![parent_prs[0].clone(), child_pr.clone()];
+    f.github(&pulls, &|p| vec![clean(&p.sha)]);
+
+    let mut later_child = child_pr.clone();
+    later_child.sha = sha(99, 2);
+    later_child.merged = Some(false);
+    f.stub.get(
+        "/repos/acme/web/pulls/99",
+        vec![
+            StubResponse::ok(child_pr.json()),
+            StubResponse::ok(later_child.json())
+                .etag("\"child-v2\"")
+                .conditional(),
+        ],
+    );
+    f.stub.on(
+        "PATCH",
+        "/repos/acme/web/pulls/99",
+        vec![StubResponse::ok(json!({ "base": "main" }))],
+    );
+    f.stub.clear();
+    f.cycle().await;
+
+    let child_snapshot = f
+        .store
+        .task_prs(&[child_task.id])
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|pr| pr.number == Some(99))
+        .unwrap();
+    assert_eq!(
+        child_snapshot.head_sha.as_deref(),
+        Some(later_child.sha.as_str())
+    );
+    assert_eq!(child_snapshot.state, PrState::Closed);
+    assert_eq!(child_snapshot.base_ref.as_deref(), Some("main"));
+    assert_eq!(
+        f.store
+            .get_etag("GET /repos/acme/web/pulls/99")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("\"child-v2\"")
+    );
+    assert_eq!(
+        f.task(&parent_task).await.delivery_stage,
+        Some(DeliveryStage::Merged)
+    );
+}
+
 #[path = "common/github_pr_stack_follow_task.rs"]
 mod task_follow_tests;

@@ -840,10 +840,15 @@ impl Poller {
                         .request::<PullRequest>(&mut st, &mut run, &item.repo, projects, &path)
                         .await
                     {
-                        let body = retargeted_children
-                            .get(&(item.repo.to_string(), n))
-                            .cloned()
-                            .unwrap_or(fetched_body);
+                        let mut body = fetched_body;
+                        if let Some(retargeted) =
+                            retargeted_children.get(&(item.repo.to_string(), n))
+                        {
+                            // This Pull read may be newer than the GET used to retarget the
+                            // child. Keep its head and state, carrying over only the base
+                            // that the earlier PATCH changed.
+                            body.base.ref_ = retargeted.base.ref_.clone();
+                        }
                         let rewritten_parent = stack_rows.iter().any(|parent| {
                             parent.pr.repo == item.repo.to_string()
                                 && parent.pr.number == Some(n)
