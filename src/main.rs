@@ -41,13 +41,13 @@ enum Command {
     /// Stdio MCP bridge a harness spawns per session (reads AXL_TOKEN or ~/.axl/token,
     /// AXL_SERVER_URL, AXL_PROJECT)
     Bridge {
-        /// The harness this session runs in, e.g. claude-code, codex, copilot, opencode, gemini, qwen, goose, deepseek
+        /// The harness this session runs in, e.g. claude-code, codex, copilot, opencode, gemini, cursor, qwen, goose, deepseek
         #[arg(long)]
         harness: String,
     },
-    /// Claude Code, Codex, Copilot CLI or Gemini CLI hook: reads hook JSON on stdin and prints hook JSON on stdout.
-    /// Always exits 0 (fail-open); problems are one line on stderr. Codex, Copilot and Gemini commands
-    /// add `--harness codex`, `--harness copilot` or `--harness gemini`. `rewake` exits 2 when it
+    /// Claude Code, Codex, Copilot CLI, Gemini CLI or Cursor hook: reads hook JSON on stdin and prints hook JSON on stdout.
+    /// Always exits 0 (fail-open); problems are one line on stderr. Codex, Copilot, Gemini and Cursor commands
+    /// add their matching `--harness` value. `rewake` exits 2 when it
     /// wakes an idle Claude Agent SDK session.
     Hook {
         /// session-start | user-prompt-submit | pre-tool-use | post-tool-use | stop | session-end |
