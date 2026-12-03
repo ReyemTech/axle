@@ -173,6 +173,8 @@ pub const USAGE_SHOW: &[&str] = &["tokens", "cost", "both"];
 /// has no exchange rates, so this is only USD until it does.
 pub const CURRENCIES: &[&str] = &["USD"];
 pub const SEVERITIES: &[&str] = &["P1", "P2", "P3"];
+/// `review.local_reviewer`: `auto` picks the other vendor first.
+pub const LOCAL_REVIEWERS: &[&str] = &["auto", "codex", "claude"];
 pub const IMPORTANCES: &[&str] = &["normal", "high", "urgent"];
 /// `work.autonomy`, each mode including the ones before it.
 pub const AUTONOMY_MODES: &[&str] = &["off", "resume", "pickup", "chain"];
@@ -186,7 +188,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 30] = [
+pub static KEYS: [KeySpec; 33] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -254,6 +256,39 @@ pub static KEYS: [KeySpec; 30] = [
         per_project: true,
         enforced: true,
         default: || json!("P2"),
+    },
+    KeySpec {
+        key: "review.local",
+        label: "Review locally before pushing",
+        help: "Agents review their own diff locally before each push of a pull request branch \
+               and fix what it finds, when the reviewer's subscription has headroom; \
+               @codex review stays the final check.",
+        kind: Kind::Bool,
+        per_project: true,
+        enforced: true,
+        default: || json!(true),
+    },
+    KeySpec {
+        key: "review.local_rounds",
+        label: "Local review rounds",
+        help: "Most local review rounds (a review run plus its fixes) before a push; agents \
+               stop early once a round finds nothing at the blocking severity or worse. They \
+               do not count toward the review rounds cap.",
+        kind: Kind::Int { min: 1, max: 5 },
+        per_project: true,
+        enforced: true,
+        default: || json!(2),
+    },
+    KeySpec {
+        key: "review.local_reviewer",
+        label: "Local reviewer",
+        help: "Who reviews locally: auto uses the other vendor first (Codex for a Claude agent, \
+               Claude for a Codex agent) and falls back to the agent's own; codex or claude \
+               always uses that one.",
+        kind: Kind::Choice(LOCAL_REVIEWERS),
+        per_project: true,
+        enforced: true,
+        default: || json!("auto"),
     },
     KeySpec {
         key: "delivery.allow_ui_merge",
@@ -956,6 +991,29 @@ impl Effective {
     /// `review.max_rounds`.
     pub fn review_max_rounds(&self) -> i64 {
         self.value("review.max_rounds").as_i64().unwrap_or(5)
+    }
+
+    /// `review.local`: agents review their diff locally before pushing.
+    pub fn review_local(&self) -> bool {
+        self.value("review.local").as_bool().unwrap_or(true)
+    }
+
+    /// `review.local_rounds`.
+    pub fn review_local_rounds(&self) -> u32 {
+        self.value("review.local_rounds")
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(2)
+    }
+
+    /// `review.local_reviewer`: `auto`, `codex` or `claude`.
+    pub fn review_local_reviewer(&self) -> &'static str {
+        let v = self.value("review.local_reviewer");
+        LOCAL_REVIEWERS
+            .iter()
+            .copied()
+            .find(|r| v.as_str() == Some(*r))
+            .unwrap_or("auto")
     }
 
     /// `review.blocking_severity`: findings at it or more severe block a merge.

@@ -362,6 +362,10 @@ fn manifest_roundtrip_dedupes_and_is_private() {
 fn instructions_text_is_shared_source() {
     assert!(INSTRUCTIONS.starts_with("## Axle\n"));
     assert!(INSTRUCTIONS.contains("`whoami`"));
+    // The local review rule: gated by whoami, bounded by its own rounds setting.
+    assert!(INSTRUCTIONS.contains("`review_local.allowed`"));
+    assert!(INSTRUCTIONS.contains("`review.local_rounds`"));
+    assert!(INSTRUCTIONS.contains("Local rounds do not count toward `review.max_rounds`"));
 }
 
 #[test]

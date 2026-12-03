@@ -60,6 +60,23 @@ account's 5-hour or weekly window at which autonomy will stop waking its session
 window resets; a reading older than 15 minutes, or past its reset, counts as no reading (see
 [harness limits](concepts.md#harness-limits-and-autonomys-gate)).
 
+**Local review before pushing** (per project, all enforced): agents review their own diff
+locally before each push of a pull request branch and fix what it finds, so `@codex review`
+on GitHub becomes a final check. Local rounds do not count toward `review.max_rounds`.
+
+| Key | Values | Default | What it does |
+|---|---|---|---|
+| `review.local` | on / off | on | "Review locally before pushing". Off: agents skip it. |
+| `review.local_rounds` | 1 to 5 | 2 | Most rounds (a review run plus its fixes) before a push; agents stop early once a round finds nothing at `review.blocking_severity` or worse. |
+| `review.local_reviewer` | `auto`, `codex`, `claude` | `auto` | Who reviews. `auto` uses the other vendor (Codex for a Claude agent, Claude for a Codex agent) when it is available, else the agent's own; for other harnesses, whichever has headroom, Codex first. |
+
+Agents learn whether to review, and with whom, from `review_local` in
+[`whoami`](mcp-tools.md#whoami). It is gated on subscription headroom at
+`work.autonomy_limit_percent`, read from the limit readings of the reviewer's account on the
+agent's machine. The other vendor counts as available only when that machine has a usable
+reading for it under the limit; the agent's own vendor, or a reviewer named outright, fails
+open: no usable reading allows it, and only a reading at the limit holds it.
+
 **New tasks wake agents.** `work.wake_on_new_task` (per project, on by default) makes a new
 open task that nobody is routed to wake every live session that may claim it, except its
 creator's; busy sessions get it when their turn ends, and the first claim wins (see

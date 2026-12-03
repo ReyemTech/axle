@@ -153,7 +153,8 @@ No parameters.
   "leases": [],
   "unread": 0,
   "wake": { "channel": "claude-socket", "turn_state": "idle" },
-  "settings": { "review.max_rounds": { "value": 5, "source": "default", "enforced": true }, "…": "…" }
+  "settings": { "review.max_rounds": { "value": 5, "source": "default", "enforced": true }, "…": "…" },
+  "review_local": { "allowed": true, "reason": "Codex has headroom", "reviewer": "codex" }
 }
 ```
 
@@ -166,6 +167,17 @@ Each entry in `leases` has `id`, `title`, `status`, `project` and `lease_expires
 
 `settings` is the same object [`settings_get`](#settings_get) returns for your home project
 (the owner's defaults when you have none).
+
+`review_local` says whether to review your diff locally before you push a pull request branch
+(see [local review](configuration.md#settings-in-the-database)), and with which reviewer:
+`codex` (`codex review --base <base>`) or `claude` (a Claude review subagent); `reviewer` is
+`null` when `allowed` is false. `reason` says why, for example `review.local is off`,
+`no usage reading`, or `Codex at 83% of the 5-hour window` when the reviewer's subscription
+account on your machine is at `work.autonomy_limit_percent`. Under `review.local_reviewer =
+auto` the other vendor is used only when your machine has a usable reading for it under the
+limit; otherwise your own vendor, which a missing reading does not hold. With both at the
+limit, `allowed` is false and `reason` names both. Give the reason in the PR body when you
+skip the review.
 
 A `whoami` call whose `_meta` has `"axl/bind": true` and a `threadId` is the Codex hook's
 bind probe ([Which thread is whose](harnesses/codex.md)): the local bridge answers it with

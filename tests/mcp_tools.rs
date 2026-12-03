@@ -3061,6 +3061,30 @@ store_matrix!(
         assert_eq!(asked["settings"]["review.max_rounds"]["value"], 3);
         let me = ok(&agent, "whoami", json!({})).await;
         assert_eq!(me["settings"]["review.max_rounds"]["value"], 3);
+        // No usage reading on the host: local review fails open.
+        assert_eq!(me["review_local"]["allowed"], true, "{me}");
+        assert!(
+            me["review_local"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("no usage reading"),
+            "{me}"
+        );
+        assert!(me["review_local"]["reviewer"].is_string(), "{me}");
+        settings::set(
+            &*server.store,
+            now,
+            SettingScope::Project(project.id),
+            "review.local",
+            &json!(false),
+        )
+        .await
+        .unwrap();
+        let me = ok(&agent, "whoami", json!({})).await;
+        assert_eq!(
+            me["review_local"],
+            json!({"allowed": false, "reason": "review.local is off", "reviewer": null})
+        );
         let (is_error, text) = call(&agent, "settings_get", json!({"project": "nope"})).await;
         assert!(is_error, "{text}");
         // The tool has no way to write.
