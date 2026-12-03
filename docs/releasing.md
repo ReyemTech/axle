@@ -15,6 +15,15 @@ Releases are automated with [release-plz](https://release-plz.dev) (`release-plz
 2. **Merging the release PR** creates the tag `vX.Y.Z`. Nothing else is released by
    release-plz: it does not publish to crates.io and does not create the GitHub Release.
 
+Dependency bumps from Renovate follow the same rule. Scheduled bumps are `chore(deps):`
+(Cargo and `Cargo.lock`), `ci(deps):` (GitHub Actions, CI service images) or
+`chore(docker):` (base images), so they never open a release PR on their own and show up in
+the next release's changelog. Fixes for a security advisory are `fix(deps):` and do open
+one. Majors never use `!`: a new major of a dependency is not a breaking change for Axle's
+users. Merges use merge commits, so release-plz reads the commit subjects inside the PR (which
+Renovate writes with these types), not the PR title. See
+[CONTRIBUTING.md](../CONTRIBUTING.md#dependency-updates).
+
 Versions come from git tags (`git_only = true`), not from crates.io. Before 1.0, a breaking
 change bumps the minor version and everything else bumps the patch.
 
