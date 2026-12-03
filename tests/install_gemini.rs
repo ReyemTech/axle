@@ -191,6 +191,77 @@ fn gemini_background_completion_behavior_is_removed_when_added() {
 }
 
 #[test]
+fn gemini_hook_paths_with_spaces_are_quoted_and_rewritten_once() {
+    let home = Temp::new();
+    home.write(
+        ".gemini/settings.json",
+        r#"{"hooks":{"BeforeAgent":[{"matcher":"*","hooks":[{"name":"local","type":"command","command":"local-hook"}]}],"AfterAgent":[{"matcher":"other","hooks":[{"name":"other","type":"command","command":"other-hook"}]}]}}"#,
+    );
+    let old_axl = Path::new("/Users/a b/bin/axl");
+    let new_axl = Path::new("/Users/c d/bin/axl");
+    let mut manifest = Manifest::default();
+
+    let (plan, entries, _) = installer::plan_install(home.path(), old_axl, &manifest).unwrap();
+    apply(&plan, datetime!(2026-12-03 12:00:00 UTC)).unwrap();
+    for entry in entries {
+        manifest.record(entry);
+    }
+    let installed: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(home.path().join(".gemini/settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        installed["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+        "'/Users/a b/bin/axl' hook session-start --harness gemini"
+    );
+
+    let (plan, entries, _) = installer::plan_install(home.path(), new_axl, &manifest).unwrap();
+    apply(&plan, datetime!(2026-12-03 12:30:00 UTC)).unwrap();
+    for entry in entries {
+        manifest.record(entry);
+    }
+    let rewritten: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(home.path().join(".gemini/settings.json")).unwrap())
+            .unwrap();
+    for (event, matcher, hook_name) in [
+        ("SessionStart", "startup", "axle-session-start"),
+        ("SessionStart", "resume", "axle-session-start"),
+        ("SessionStart", "clear", "axle-session-start"),
+        ("AfterAgent", "*", "axle-stop"),
+    ] {
+        let groups = rewritten["hooks"][event].as_array().unwrap();
+        let group = groups
+            .iter()
+            .find(|group| group["matcher"] == matcher)
+            .unwrap();
+        let axle_hooks: Vec<_> = group["hooks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|hook| hook["name"] == hook_name)
+            .collect();
+        let hook_event = if event == "AfterAgent" {
+            "stop"
+        } else {
+            "session-start"
+        };
+        assert_eq!(axle_hooks.len(), 1, "{event} matcher {matcher}");
+        assert_eq!(
+            axle_hooks[0]["command"],
+            format!("'/Users/c d/bin/axl' hook {hook_event} --harness gemini")
+        );
+    }
+    assert_eq!(
+        rewritten["hooks"]["BeforeAgent"][0]["hooks"][0]["command"],
+        "local-hook"
+    );
+    assert_eq!(rewritten["hooks"]["AfterAgent"][0]["matcher"], "other");
+    assert_eq!(
+        rewritten["hooks"]["AfterAgent"][0]["hooks"][0]["command"],
+        "other-hook"
+    );
+}
+
+#[test]
 fn gemini_after_agent_denies_with_wake() {
     let output = gemini::format(
         Event::Stop,

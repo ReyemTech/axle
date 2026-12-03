@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use jsonc_parser::cst::{CstArray, CstInputValue, CstObject};
 use serde_json::Value;
 
-use super::claude_code::read;
+use super::claude_code::{read, shell_word};
 use super::jsonc::{self, object, string, strings};
 use super::mcp_only::{created, entry, mine, plan_instructions, plan_remove_instructions};
 use super::{EditError, EntryKind, FileEdit, Harness, Manifest, ManifestEntry, Plan};
@@ -115,14 +115,15 @@ fn hook_group(axl: &str, matcher: &str, event: &str) -> CstInputValue {
             CstInputValue::Array(vec![object(vec![
                 ("name", string(&format!("axle-{event}"))),
                 ("type", string("command")),
-                (
-                    "command",
-                    string(&format!("{axl} hook {event} --harness gemini")),
-                ),
+                ("command", string(&hook_command(axl, event))),
                 ("timeout", jsonc::number(4000)),
             ])]),
         ),
     ])
+}
+
+fn hook_command(axl: &str, event: &str) -> String {
+    format!("{} hook {event} --harness gemini", shell_word(axl))
 }
 
 fn snippet(axl: &str) -> String {
@@ -294,7 +295,7 @@ pub fn plan_install(
 }
 
 fn ensure_axle_hook(groups: &CstArray, axl: &str, matcher: &str, event: &str) -> bool {
-    let command = format!("{axl} hook {event} --harness gemini");
+    let command = hook_command(axl, event);
     let name = format!("axle-{event}");
     for group in groups.elements() {
         let Some(group) = group.as_object() else {
@@ -345,13 +346,7 @@ fn ensure_axle_hook(groups: &CstArray, axl: &str, matcher: &str, event: &str) ->
 }
 
 fn is_gemini_hook_command(command: &str, event: &str) -> bool {
-    let parts: Vec<_> = command.split_whitespace().collect();
-    parts.len() >= 5
-        && parts[0].rsplit('/').next() == Some("axl")
-        && parts[parts.len() - 4] == "hook"
-        && parts[parts.len() - 3] == event
-        && parts[parts.len() - 2] == "--harness"
-        && parts[parts.len() - 1] == "gemini"
+    command.ends_with(&format!(" hook {event} --harness gemini"))
 }
 
 pub fn plan_uninstall(_home: &Path, manifest: &Manifest) -> Result<Plan, EditError> {
