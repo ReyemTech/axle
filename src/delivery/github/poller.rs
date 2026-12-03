@@ -1891,79 +1891,96 @@ impl Poller {
             if comparison.status == "ahead" && comparison.behind_by == 0 {
                 continue;
             }
-            let top = children
+            let leaves = children
                 .iter()
                 .copied()
-                .max_by_key(|child| stack_distance(previous, child, parent_ref));
-            let Some(top) = top else { continue };
-            if top.pr.restack_sha.as_deref() == Some(updated.head.sha.as_str()) {
-                continue;
-            }
-            let current_stack = self.store.task_prs(&[top.task.id]).await?;
-            if current_stack.iter().any(|pr| {
-                pr.url == top.pr.url && pr.restack_sha.as_deref() == Some(updated.head.sha.as_str())
-            }) {
-                continue;
-            }
-            let chain = stack_chain(previous, parent, parent_ref, top);
-            let markers = children
-                .iter()
-                .filter_map(|child| {
-                    let child_number = child.pr.number?;
-                    let immediate_parent = previous.iter().find(|candidate| {
-                        candidate.pr.repo == child.pr.repo
-                            && candidate.pr.state == PrState::Open
-                            && candidate.pr.head_ref.as_deref() == child.pr.base_ref.as_deref()
-                    })?;
-                    let parent_number = immediate_parent.pr.number?;
-                    let parent_ref = immediate_parent.pr.head_ref.as_deref()?;
-                    let old_parent_tip = immediate_parent.pr.head_sha.as_deref()?;
-                    let new_parent_tip = pulls
-                        .iter()
-                        .find(|pull| Some(pull.number) == Some(parent_number))
-                        .map_or(old_parent_tip, |pull| pull.head.sha.as_str());
-                    Some(crate::service::delivery::github::RestackMarker {
-                        task_id: child.task.id,
-                        child_number,
-                        parent_number,
-                        parent_ref: parent_ref.to_string(),
-                        old_parent_tip: old_parent_tip.to_string(),
-                        new_parent_tip: new_parent_tip.to_string(),
-                        rewrite_parent_number: number,
-                        rewrite_parent_tip: updated.head.sha.clone(),
+                .filter(|child| {
+                    !children.iter().any(|candidate| {
+                        candidate.pr.url != child.pr.url
+                            && child.pr.head_ref.as_deref().is_some_and(|head_ref| {
+                                candidate.pr.base_ref.as_deref() == Some(head_ref)
+                            })
                     })
                 })
                 .collect::<Vec<_>>();
-            let Some(parent_ref) = parent.pr.head_ref.as_deref() else {
-                continue;
-            };
-            self.delivery
-                .notify_restack(
-                    &top.task,
-                    number,
-                    parent_ref,
-                    old_head,
-                    &updated.head.sha,
-                    &chain,
-                    &markers,
-                )
-                .await?;
-            // A busy or unwakeable owner leaves this head eligible for a later poll; only a
-            // durable stable-ID event publication completes the wake side of the cursor.
-            let woke = self
-                .delivery
-                .wake_restack_owner(&top.task, &updated.head.sha)
-                .await?;
-            if !woke {
-                complete = false;
-                continue;
-            }
-            let claimed = self
-                .store
-                .claim_restack(&top.pr.url, &updated.head.sha)
-                .await?;
-            if !claimed {
-                continue;
+            for leaf in leaves {
+                if leaf.pr.restack_sha.as_deref() == Some(updated.head.sha.as_str()) {
+                    continue;
+                }
+                let current_stack = self.store.task_prs(&[leaf.task.id]).await?;
+                if current_stack.iter().any(|pr| {
+                    pr.url == leaf.pr.url
+                        && pr.restack_sha.as_deref() == Some(updated.head.sha.as_str())
+                }) {
+                    continue;
+                }
+                let chain = stack_chain(previous, parent, parent_ref, leaf);
+                let covered_children = chain.iter().skip(1).copied().collect::<HashSet<_>>();
+                let markers = children
+                    .iter()
+                    .filter(|child| {
+                        child
+                            .pr
+                            .number
+                            .is_some_and(|number| covered_children.contains(&number))
+                    })
+                    .filter_map(|child| {
+                        let child_number = child.pr.number?;
+                        let immediate_parent = previous.iter().find(|candidate| {
+                            candidate.pr.repo == child.pr.repo
+                                && candidate.pr.state == PrState::Open
+                                && candidate.pr.head_ref.as_deref() == child.pr.base_ref.as_deref()
+                        })?;
+                        let parent_number = immediate_parent.pr.number?;
+                        let parent_ref = immediate_parent.pr.head_ref.as_deref()?;
+                        let old_parent_tip = immediate_parent.pr.head_sha.as_deref()?;
+                        let new_parent_tip = pulls
+                            .iter()
+                            .find(|pull| Some(pull.number) == Some(parent_number))
+                            .map_or(old_parent_tip, |pull| pull.head.sha.as_str());
+                        Some(crate::service::delivery::github::RestackMarker {
+                            task_id: child.task.id,
+                            child_number,
+                            parent_number,
+                            parent_ref: parent_ref.to_string(),
+                            old_parent_tip: old_parent_tip.to_string(),
+                            new_parent_tip: new_parent_tip.to_string(),
+                            rewrite_parent_number: number,
+                            rewrite_parent_tip: updated.head.sha.clone(),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let Some(parent_ref) = parent.pr.head_ref.as_deref() else {
+                    continue;
+                };
+                self.delivery
+                    .notify_restack(
+                        &leaf.task,
+                        number,
+                        parent_ref,
+                        old_head,
+                        &updated.head.sha,
+                        &chain,
+                        &markers,
+                    )
+                    .await?;
+                // A busy or unwakeable owner leaves this leaf eligible for a later poll;
+                // only a durable stable-ID event publication advances its cursor.
+                let woke = self
+                    .delivery
+                    .wake_restack_owner(&leaf.task, &updated.head.sha)
+                    .await?;
+                if !woke {
+                    complete = false;
+                    continue;
+                }
+                let claimed = self
+                    .store
+                    .claim_restack(&leaf.pr.url, &updated.head.sha)
+                    .await?;
+                if !claimed {
+                    continue;
+                }
             }
         }
         Ok(complete)
@@ -1986,11 +2003,9 @@ impl Poller {
             .iter()
             .filter(|f| f.pr.repo == repo.to_string() && f.pr.state == PrState::Open)
         {
-            let (Some(parent_number), Some(parent_ref), Some(old_tip)) = (
-                parent.pr.number,
-                parent.pr.head_ref.as_deref(),
-                parent.pr.head_sha.as_deref(),
-            ) else {
+            let (Some(parent_number), Some(parent_ref)) =
+                (parent.pr.number, parent.pr.head_ref.as_deref())
+            else {
                 continue;
             };
             let Some(merged) = pulls.iter().find(|p| p.number == parent_number) else {
@@ -2003,9 +2018,7 @@ impl Poller {
             if merged.merged_at.is_none() || merged.head.ref_ != parent_ref {
                 continue;
             }
-            let guidance = self
-                .merge_restack_guidance(run, repo, merged, base, old_tip)
-                .await;
+            let guidance = self.merge_restack_guidance(run, repo, merged, base).await;
             for child in previous.iter().filter(|f| {
                 f.pr.repo == parent.pr.repo
                     && f.pr.state == PrState::Open
@@ -2110,7 +2123,6 @@ impl Poller {
         repo: &RepoRef,
         merged: &PullRequest,
         default: &str,
-        old_tip: &str,
     ) -> String {
         if let Some(sha) = merged.merge_commit_sha.as_deref()
             && run.left() > 0
@@ -2127,7 +2139,8 @@ impl Poller {
         }
         format!(
             "The parent was squash- or rebase-merged. Restack onto `origin/{default}` with \
-             `gh stack rebase`, or `git rebase --onto origin/{default} {old_tip}`."
+             `gh stack rebase`, or `git rebase --onto origin/{default} {}`.",
+            merged.head.sha
         )
     }
 
@@ -2473,83 +2486,44 @@ fn stack_descendants<'a>(
     descendants
 }
 
-/// Number of child links below `child`, following known PR bases without revisiting a branch.
-fn stack_depth(rows: &[InFlight], child: &InFlight, parent_ref: &str) -> usize {
-    let mut depth = 1;
-    let mut current_ref = child.pr.head_ref.as_deref();
-    let mut seen = HashSet::from([parent_ref.to_string()]);
-    while let Some(head_ref) = current_ref {
-        if !seen.insert(head_ref.to_string()) {
+fn stack_chain(
+    rows: &[InFlight],
+    parent: &InFlight,
+    parent_ref: &str,
+    leaf: &InFlight,
+) -> Vec<i64> {
+    let mut chain = parent.pr.number.into_iter().collect::<Vec<_>>();
+    let Some(leaf_number) = leaf.pr.number else {
+        return chain;
+    };
+    let mut path = Vec::new();
+    let mut current = leaf;
+    let mut seen = HashSet::new();
+    loop {
+        let Some(base_ref) = current.pr.base_ref.as_deref() else {
+            return chain;
+        };
+        path.push(current);
+        if base_ref == parent_ref {
             break;
         }
-        let next = rows.iter().find(|row| {
-            row.pr.url != child.pr.url
-                && row.pr.repo == child.pr.repo
-                && row.pr.state == PrState::Open
-                && row.pr.base_ref.as_deref() == Some(head_ref)
-        });
-        let Some(next) = next else { break };
-        depth += 1;
-        current_ref = next.pr.head_ref.as_deref();
-    }
-    depth
-}
-
-/// Number of child links from the rewritten parent to `child`.
-fn stack_distance(rows: &[InFlight], child: &InFlight, parent_ref: &str) -> usize {
-    let mut distance = 1;
-    let mut current_base = child.pr.base_ref.as_deref();
-    let mut seen = HashSet::from([parent_ref.to_string()]);
-    while let Some(base_ref) = current_base {
-        if base_ref == parent_ref {
-            return distance;
-        }
         if !seen.insert(base_ref.to_string()) {
-            return 0;
+            return chain;
         }
-        let Some(parent) = rows.iter().find(|row| {
-            row.pr.url != child.pr.url
-                && row.pr.repo == child.pr.repo
+        let Some(next) = rows.iter().find(|row| {
+            row.pr.url != current.pr.url
+                && row.pr.repo == parent.pr.repo
                 && row.pr.state == PrState::Open
                 && row.pr.head_ref.as_deref() == Some(base_ref)
         }) else {
-            return 0;
+            return chain;
         };
-        current_base = parent.pr.base_ref.as_deref();
-        distance += 1;
+        current = next;
     }
-    0
-}
-
-fn stack_chain(rows: &[InFlight], parent: &InFlight, parent_ref: &str, top: &InFlight) -> Vec<i64> {
-    let mut chain = parent.pr.number.into_iter().collect::<Vec<_>>();
-    let Some(top_number) = top.pr.number else {
-        return chain;
-    };
-    let mut base = parent_ref.to_string();
-    let mut seen = HashSet::new();
-    for _ in 0..rows.len() {
-        if !seen.insert(base.clone()) {
-            break;
-        }
-        let next = rows
-            .iter()
-            .filter(|row| {
-                row.pr.repo == parent.pr.repo
-                    && row.pr.state == PrState::Open
-                    && row.pr.base_ref.as_deref() == Some(base.as_str())
-            })
-            .max_by_key(|row| stack_depth(rows, row, parent_ref));
-        let Some(next) = next else { break };
-        let Some(number) = next.pr.number else { break };
-        chain.push(number);
-        if number == top_number {
-            break;
-        }
-        let Some(head_ref) = next.pr.head_ref.as_deref() else {
-            break;
-        };
-        base = head_ref.to_string();
+    path.reverse();
+    chain.extend(path.iter().filter_map(|row| row.pr.number));
+    if chain.last() != Some(&leaf_number) {
+        chain.push(leaf_number);
     }
     chain
 }

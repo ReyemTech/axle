@@ -1247,6 +1247,124 @@ async fn parent_force_push_sends_one_restack_note_to_the_top_task() {
 }
 
 #[tokio::test]
+async fn parent_force_push_notifies_each_sibling_leaf_owner() {
+    let f = fx().await;
+    let parent = f.claimed("Parent", 101).await;
+    let first = f.claimed("First child", 102).await;
+    let (token, _) = f.state.auth.create("sibling-owner").await.unwrap();
+    let sibling_owner = IdentityService::resolve(
+        &*f.store,
+        &TestClock::new(T0),
+        IdentityInput {
+            project_key: Some(REPO.into()),
+            host: "sibling-host".into(),
+            harness: "claude-code".into(),
+            session: SessionId::new(),
+            token,
+            folder: None,
+        },
+    )
+    .await
+    .unwrap();
+    let second = f
+        .state
+        .tasks
+        .create(
+            Caller::Agent(&sibling_owner),
+            NewTask {
+                project_id: f.project.id,
+                title: "Second child".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    f.state
+        .tasks
+        .claim(&sibling_owner, second.id)
+        .await
+        .unwrap();
+    let second = f
+        .state
+        .delivery
+        .link_pr(
+            Caller::Agent(&sibling_owner),
+            second.id,
+            "https://github.com/acme/web/pull/103",
+        )
+        .await
+        .unwrap();
+    let parent_ref = format!("feat/{}-parent", axle::domain::short_id(parent.id));
+    let first_ref = format!("feat/{}-first", axle::domain::short_id(first.id));
+    let second_ref = format!("feat/{}-second", axle::domain::short_id(second.id));
+    let initial = vec![
+        pull(101, &parent_ref, "aa1111", "main"),
+        pull(102, &first_ref, "bb2222", &parent_ref),
+        pull(103, &second_ref, "dd4444", &parent_ref),
+    ];
+    f.list(initial.clone());
+    f.reads(initial);
+    f.quiet(&[(101, "aa1111"), (102, "bb2222"), (103, "dd4444")]);
+    f.poller.cycle().await;
+
+    f.advance_poll_interval();
+    let rewritten = vec![
+        pull(101, &parent_ref, "cc3333", "main"),
+        pull(102, &first_ref, "bb2222", &parent_ref),
+        pull(103, &second_ref, "dd4444", &parent_ref),
+    ];
+    f.list(rewritten.clone());
+    f.reads(rewritten);
+    f.quiet(&[(101, "cc3333"), (102, "bb2222"), (103, "dd4444")]);
+    f.stub.get(
+        "/repos/acme/web/compare/aa1111...cc3333",
+        vec![StubResponse::ok(json!({
+            "status": "diverged",
+            "ahead_by": 1,
+            "behind_by": 2
+        }))],
+    );
+    idle_owner(&f).await;
+    let now = f.clock.now();
+    f.store
+        .report_turn(
+            sibling_owner.session.id,
+            Some(axle::domain::TurnState::Idle),
+            Some(axle::domain::WakeChannel::ClaudeSocket),
+            now - time::Duration::seconds(10),
+        )
+        .await
+        .unwrap();
+    f.store
+        .touch_heartbeat(sibling_owner.session.id, now)
+        .await
+        .unwrap();
+    f.poller.cycle().await;
+
+    for (task, leaf_number) in [(&first, 102), (&second, 103)] {
+        assert_eq!(f.restack_wakes(task.id).await, 1, "task {}", task.id);
+        let note = f
+            .store
+            .task_thread(task.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|message| {
+                message
+                    .subject
+                    .as_deref()
+                    .is_some_and(|subject| subject.contains("Restack"))
+            })
+            .expect("each sibling owner gets a restack note");
+        assert!(
+            note.body.contains(&format!("#101 → #{leaf_number}")),
+            "task {} must receive restack guidance",
+            task.id
+        );
+    }
+}
+
+#[tokio::test]
 async fn parent_force_push_targets_deepest_child_in_three_task_stack() {
     let f = fx().await;
     let parent = f.claimed("Parent", 101).await;
@@ -1772,6 +1890,75 @@ async fn merged_parent_retargets_open_child_with_write_token() {
             .iter()
             .any(|message| message.body.contains("no rebase is needed")),
         "{notes:?}"
+    );
+}
+
+#[tokio::test]
+async fn squash_merge_guidance_uses_the_latest_merged_parent_head_as_cutoff() {
+    let f = fx().await;
+    let parent = f.claimed("Parent", 101).await;
+    let child = f.claimed("Child", 102).await;
+    let parent_ref = format!("feat/{}-parent", axle::domain::short_id(parent.id));
+    let child_ref = format!("feat/{}-child", axle::domain::short_id(child.id));
+    let initial = vec![
+        pull(101, &parent_ref, "aa1111", "main"),
+        pull(102, &child_ref, "dd4444", &parent_ref),
+    ];
+    f.list(initial.clone());
+    f.reads(initial);
+    f.quiet(&[(101, "aa1111"), (102, "dd4444")]);
+    f.poller.cycle().await;
+
+    f.advance_poll_interval();
+    let mut merged_parent = merged_pull(101, &parent_ref, "cc3333");
+    merged_parent["merge_commit_sha"] = Value::Null;
+    let merged = vec![
+        merged_parent.clone(),
+        pull(102, &child_ref, "dd4444", &parent_ref),
+    ];
+    f.list(merged.clone());
+    f.reads(merged);
+    f.quiet(&[(101, "cc3333"), (102, "dd4444")]);
+    f.stub.get(
+        "/repos/acme/web/pulls/102",
+        vec![StubResponse::ok(pull(
+            102,
+            &child_ref,
+            "dd4444",
+            &parent_ref,
+        ))],
+    );
+    f.stub.on(
+        "PATCH",
+        "/repos/acme/web/pulls/102",
+        vec![StubResponse::ok(json!({"base": "main"}))],
+    );
+    f.poller.cycle().await;
+
+    // The parent advanced from aa1111 to cc3333 after the last poll, and the child head
+    // already contains those parent commits. Replaying them from aa1111 would duplicate work.
+    let note = f
+        .store
+        .task_thread(child.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|message| {
+            message
+                .subject
+                .as_deref()
+                .is_some_and(|subject| subject.contains("retargeted"))
+        })
+        .expect("merged parent retarget guidance");
+    assert!(
+        note.body.contains("git rebase --onto origin/main cc3333"),
+        "{}",
+        note.body
+    );
+    assert!(
+        !note.body.contains("git rebase --onto origin/main aa1111"),
+        "{}",
+        note.body
     );
 }
 
