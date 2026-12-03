@@ -657,9 +657,60 @@ impl Poller {
                                 (self.log)(format!("fallback match failed: {e}"));
                             }
                         }
+                        // Retarget merged-parent children before applying the merge. Applying
+                        // a merged parent can complete its task and remove the row needed to
+                        // discover its children on a retry of this list pass.
+                        let mut retarget_ok = true;
+                        let mut retargeted_children = HashSet::new();
+                        let mut stack_pulls = body.clone();
                         if restack_ok {
+                            match self
+                                .retarget_merged_children(
+                                    &mut st,
+                                    &mut run,
+                                    &item.repo,
+                                    projects,
+                                    &body,
+                                    &stack_rows,
+                                )
+                                .await
+                            {
+                                Ok((complete, refreshed_children)) => {
+                                    retarget_ok = complete;
+                                    for (number, refreshed) in refreshed_children {
+                                        if let Some(pull) = stack_pulls
+                                            .iter_mut()
+                                            .find(|pull| pull.number == number)
+                                        {
+                                            *pull = refreshed;
+                                        }
+                                        retargeted_children.insert(number);
+                                    }
+                                    ok &= complete;
+                                    if !complete {
+                                        // Do not let the later single-PR work item apply a
+                                        // merge from this same list before its failed child
+                                        // retarget read is retried.
+                                        let repo_key = item.repo.to_string();
+                                        run.skip.insert(repo_key.clone());
+                                        run.ok_repos.remove(&repo_key);
+                                    }
+                                }
+                                Err(e) => {
+                                    retarget_ok = false;
+                                    ok = false;
+                                    let repo_key = item.repo.to_string();
+                                    run.skip.insert(repo_key.clone());
+                                    run.ok_repos.remove(&repo_key);
+                                    (self.log)(format!("stack retarget failed: {e}"));
+                                }
+                            }
+                        }
+                        if restack_ok && retarget_ok {
                             for pr in body.iter().filter(|p| {
-                                linked.contains(&p.number) && current.contains(&p.number)
+                                linked.contains(&p.number)
+                                    && current.contains(&p.number)
+                                    && !retargeted_children.contains(&p.number)
                             }) {
                                 let done = self
                                     .applied(self.delivery.apply_pr(&item.repo, pr, false).await);
@@ -687,25 +738,12 @@ impl Poller {
                                 }
                             }
                         }
-                        if restack_ok {
-                            if let Err(e) = self.sync_stack_parents(&item.repo, &body).await {
-                                ok = false;
-                                (self.log)(format!("stack parent sync failed: {e}"));
-                            }
-                            if let Err(e) = self
-                                .retarget_merged_children(
-                                    &mut st,
-                                    &mut run,
-                                    &item.repo,
-                                    projects,
-                                    &body,
-                                    &stack_rows,
-                                )
-                                .await
-                            {
-                                ok = false;
-                                (self.log)(format!("stack retarget failed: {e}"));
-                            }
+                        if restack_ok
+                            && retarget_ok
+                            && let Err(e) = self.sync_stack_parents(&item.repo, &stack_pulls).await
+                        {
+                            ok = false;
+                            (self.log)(format!("stack parent sync failed: {e}"));
                         }
                         if ok {
                             st.lists_applied.insert(item.repo.to_string());
@@ -1805,7 +1843,9 @@ impl Poller {
         projects: &[ProjectId],
         pulls: &[PullRequest],
         previous: &[InFlight],
-    ) -> Result<(), crate::service::delivery::DeliveryError> {
+    ) -> Result<(bool, HashMap<i64, PullRequest>), crate::service::delivery::DeliveryError> {
+        let mut complete = true;
+        let mut refreshed_children = HashMap::new();
         for parent in previous
             .iter()
             .filter(|f| f.pr.repo == repo.to_string() && f.pr.state == PrState::Open)
@@ -1840,19 +1880,32 @@ impl Poller {
                 };
                 let child_path = format!("/pulls/{child_number}");
                 st.fresh_next.insert(fresh_key(repo, &child_path));
-                let Some(Fetched::Fresh {
-                    body: child_pull, ..
-                }) = self
-                    .request::<PullRequest>(st, run, repo, projects, &child_path)
-                    .await
-                else {
-                    continue;
+                let child_fetch = self
+                    .send::<PullRequest>(st, run, repo, projects, &child_path, true)
+                    .await;
+                let mut child_pull = match child_fetch {
+                    Some(Some(Fetched::Fresh { body, .. })) => body,
+                    // A confirmed 404 means the child is gone, so no retarget remains to do.
+                    Some(None) => continue,
+                    // Keep the list pass incomplete on errors, cap deferrals, or an unexpected
+                    // 304. The list ETag must not hide this child from the next cycle.
+                    Some(Some(Fetched::NotModified)) | None => {
+                        st.fresh_next.insert(fresh_key(repo, &child_path));
+                        complete = false;
+                        continue;
+                    }
                 };
                 if child_pull.state != "open" || child_pull.merged_at.is_some() {
                     continue;
                 }
                 if child_pull.base.ref_ != parent_ref {
                     if child_pull.base.ref_ == base {
+                        let snapshot =
+                            crate::service::delivery::github::snapshot(repo, &child_pull, false);
+                        self.store
+                            .update_pr_snapshot(&snapshot, self.clock.now())
+                            .await?;
+                        refreshed_children.insert(child_number, child_pull.clone());
                         self.delivery
                             .notify_retarget(
                                 &child.task,
@@ -1885,6 +1938,15 @@ impl Poller {
                     }
                     false
                 };
+                if patched {
+                    child_pull.base.ref_ = base.to_string();
+                    let snapshot =
+                        crate::service::delivery::github::snapshot(repo, &child_pull, false);
+                    self.store
+                        .update_pr_snapshot(&snapshot, self.clock.now())
+                        .await?;
+                    refreshed_children.insert(child_number, child_pull);
+                }
                 self.delivery
                     .notify_retarget(
                         &child.task,
@@ -1897,7 +1959,7 @@ impl Poller {
                     .await?;
             }
         }
-        Ok(())
+        Ok((complete, refreshed_children))
     }
 
     async fn merge_restack_guidance(

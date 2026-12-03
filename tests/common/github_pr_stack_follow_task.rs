@@ -1434,6 +1434,125 @@ async fn rewritten_ancestor_marker_suppresses_lower_child_conflict_wake() {
 }
 
 #[tokio::test]
+async fn failed_child_get_keeps_merged_parent_list_retryable() {
+    let f = fx().await;
+    let parent = f.claimed("Parent", 101).await;
+    let child = f.claimed("Child", 102).await;
+    let parent_ref = format!("feat/{}-parent", axle::domain::short_id(parent.id));
+    let child_ref = format!("feat/{}-child", axle::domain::short_id(child.id));
+    let initial = vec![
+        pull(101, &parent_ref, "aa1111", "main"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+    ];
+    f.stub.get(
+        LIST,
+        vec![
+            StubResponse::ok(json!(initial.clone()))
+                .etag("\"stack-v1\"")
+                .conditional(),
+        ],
+    );
+    f.reads(initial.clone());
+    f.quiet(&[(101, "aa1111"), (102, "bb2222")]);
+    f.poller.cycle().await;
+    let list_key = format!("GET {LIST}");
+    assert_eq!(
+        f.store.get_etag(&list_key).await.unwrap().as_deref(),
+        Some("\"stack-v1\"")
+    );
+
+    f.advance_poll_interval();
+    let merged = vec![
+        merged_pull(101, &parent_ref, "aa1111"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+    ];
+    f.stub.get(
+        LIST,
+        vec![
+            StubResponse::ok(json!(merged.clone()))
+                .etag("\"stack-v2\"")
+                .conditional(),
+        ],
+    );
+    f.reads(merged);
+    f.stub.get(
+        "/repos/acme/web/pulls/102",
+        vec![
+            StubResponse::json(422, json!({"message": "temporary failure"})),
+            StubResponse::ok(pull(102, &child_ref, "bb2222", &parent_ref)),
+            StubResponse::ok(pull(102, &child_ref, "bb2222", "main")),
+        ],
+    );
+    f.stub.get(
+        "/repos/acme/web/commits/deaf123",
+        vec![StubResponse::ok(
+            json!({"parents": [{"sha": "aa"}, {"sha": "bb"}]}),
+        )],
+    );
+    f.stub.on(
+        "PATCH",
+        "/repos/acme/web/pulls/102",
+        vec![StubResponse::ok(json!({"base": "main"}))],
+    );
+    f.poller.cycle().await;
+    let remaining = f.store.delivery_in_flight().await.unwrap();
+    assert!(
+        remaining.iter().any(|row| row.task.id == parent.id),
+        "the failed retarget must leave the parent row available for retry"
+    );
+    assert_eq!(
+        f.store.get_etag(&list_key).await.unwrap().as_deref(),
+        Some("\"stack-v1\""),
+        "a failed child read must not commit the changed list ETag"
+    );
+
+    f.advance_poll_interval();
+    f.stub.clear();
+    f.poller.cycle().await;
+    let list_request = f
+        .stub
+        .requests()
+        .into_iter()
+        .find(|request| request.path_and_query == LIST)
+        .expect("the failed list pass must be fetched again");
+    assert_eq!(
+        list_request.if_none_match, None,
+        "an incomplete list pass is fetched unconditionally on retry"
+    );
+    assert_eq!(
+        f.store.get_etag(&list_key).await.unwrap().as_deref(),
+        Some("\"stack-v2\"")
+    );
+    assert_eq!(
+        f.stub
+            .requests()
+            .iter()
+            .filter(|request| request.method == "PATCH"
+                && request.path_and_query == "/repos/acme/web/pulls/102")
+            .count(),
+        1,
+        "the retried child read must retarget the PR"
+    );
+    let child_snapshot = f.store.task_pr(child.id).await.unwrap().unwrap();
+    assert_eq!(child_snapshot.base_ref.as_deref(), Some("main"));
+    assert_eq!(child_snapshot.stacked_on, None);
+    assert_eq!(
+        f.store
+            .task_thread(child.id)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|message| message
+                .subject
+                .as_deref()
+                .is_some_and(|subject| subject.contains("retarget")))
+            .count(),
+        1,
+        "a successful retry records one retarget notice"
+    );
+}
+
+#[tokio::test]
 async fn merged_parent_retargets_open_child_with_write_token() {
     let f = fx().await;
     assert!(
