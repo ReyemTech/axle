@@ -19,6 +19,7 @@ set up a machine. This page covers the setup commands and the server and token c
 | [`axl scope`](#axl-scope) | List and choose the scopes a server grants this machine's token |
 | [`axl report`](#axl-report) | Tell Axle a version was released or deployed |
 | [`axl watch`](#axl-watch) | Wait for this session's next wake and print it (monitor harnesses) |
+| [`axl gemini`](#axl-gemini) | Start a Gemini CLI session with Axle setup |
 | [`axl move`](#moving-to-another-server) | Move all Axle data to another server |
 | [`axl serve`](#server-and-tokens) | Run the server in the foreground |
 | [`axl token`](#server-and-tokens) | Create, list and revoke tokens by hand |
@@ -339,6 +340,17 @@ holds the lease, so each wake is printed once.
 
 When a monitor harness ends a turn with no watcher running, its Stop hook reminds the agent
 once to start one (never when the harness is already continuing because of a Stop hook).
+
+## `axl gemini`
+
+```text
+axl gemini [Gemini CLI arguments…]
+```
+
+Starts Gemini CLI with an initial prompt to start `axl watch --session-from-hook` in the
+background and call `whoami`. Keep the watcher running to receive idle-session wakes.
+Install Gemini's MCP bridge and hooks first with `axl install`; see the
+[Gemini CLI guide](harnesses/gemini.md).
 
 ## `axl upgrade`
 
