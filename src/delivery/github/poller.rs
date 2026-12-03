@@ -1994,14 +1994,17 @@ impl Poller {
             let Some(merged) = pulls.iter().find(|p| p.number == parent_number) else {
                 continue;
             };
-            let base = merged.base.ref_.as_str();
+            let (merge_chain, base) = Self::surviving_merge_chain(pulls, merged);
+            let base = base.as_str();
             if base.is_empty() {
                 continue;
             }
             if merged.merged_at.is_none() || merged.head.ref_ != parent_ref {
                 continue;
             }
-            let guidance = self.merge_restack_guidance(run, repo, merged, base).await;
+            let guidance = self
+                .merge_restack_guidance(run, repo, &merge_chain, base)
+                .await;
             for child in previous.iter().filter(|f| {
                 f.pr.repo == parent.pr.repo
                     && f.pr.state == PrState::Open
@@ -2032,15 +2035,6 @@ impl Poller {
                 }
                 if child_pull.base.ref_ != parent_ref {
                     if child_pull.base.ref_ == base {
-                        let snapshot =
-                            crate::service::delivery::github::snapshot(repo, &child_pull, false);
-                        self.store
-                            .update_pr_snapshot(&snapshot, self.clock.now())
-                            .await?;
-                        self.store
-                            .clear_pr_stack_parent(&child_pull.html_url)
-                            .await?;
-                        refreshed_children.insert(child_number, child_pull.clone());
                         self.delivery
                             .notify_retarget(
                                 &child.task,
@@ -2051,6 +2045,15 @@ impl Poller {
                                 &guidance,
                             )
                             .await?;
+                        let snapshot =
+                            crate::service::delivery::github::snapshot(repo, &child_pull, false);
+                        self.store
+                            .update_pr_snapshot(&snapshot, self.clock.now())
+                            .await?;
+                        self.store
+                            .clear_pr_stack_parent(&child_pull.html_url)
+                            .await?;
+                        refreshed_children.insert(child_number, child_pull.clone());
                     }
                     continue;
                 }
@@ -2075,15 +2078,6 @@ impl Poller {
                 };
                 if patched {
                     child_pull.base.ref_ = base.to_string();
-                    let snapshot =
-                        crate::service::delivery::github::snapshot(repo, &child_pull, false);
-                    self.store
-                        .update_pr_snapshot(&snapshot, self.clock.now())
-                        .await?;
-                    self.store
-                        .clear_pr_stack_parent(&child_pull.html_url)
-                        .await?;
-                    refreshed_children.insert(child_number, child_pull);
                 }
                 self.delivery
                     .notify_retarget(
@@ -2095,35 +2089,82 @@ impl Poller {
                         &guidance,
                     )
                     .await?;
+                if patched {
+                    let snapshot =
+                        crate::service::delivery::github::snapshot(repo, &child_pull, false);
+                    self.store
+                        .update_pr_snapshot(&snapshot, self.clock.now())
+                        .await?;
+                    self.store
+                        .clear_pr_stack_parent(&child_pull.html_url)
+                        .await?;
+                    refreshed_children.insert(child_number, child_pull.clone());
+                }
             }
         }
         Ok((complete, refreshed_children))
+    }
+
+    /// Follow merged PR bases through the same list snapshot so a child of multiple merged
+    /// ancestors lands on the first branch that still exists. Keep the immediate merged
+    /// parent for the rebase cutoff; later ancestors determine only the destination and whether
+    /// the whole chain was merged with true merge commits.
+    fn surviving_merge_chain(
+        pulls: &[PullRequest],
+        merged: &PullRequest,
+    ) -> (Vec<PullRequest>, String) {
+        let mut chain = vec![merged.clone()];
+        let mut base = merged.base.ref_.clone();
+        let mut visited = HashSet::from([merged.head.ref_.clone()]);
+        while let Some(ancestor) = pulls.iter().find(|pull| {
+            pull.merged_at.is_some()
+                && pull.head.ref_ == base
+                && visited.insert(pull.head.ref_.clone())
+        }) {
+            chain.push(ancestor.clone());
+            base.clone_from(&ancestor.base.ref_);
+        }
+        (chain, base)
     }
 
     async fn merge_restack_guidance(
         &self,
         run: &mut Run,
         repo: &RepoRef,
-        merged: &PullRequest,
+        merge_chain: &[PullRequest],
         default: &str,
     ) -> String {
-        if let Some(sha) = merged.merge_commit_sha.as_deref()
-            && run.left() > 0
-        {
+        let Some(immediate) = merge_chain.first() else {
+            return format!("Restack onto `origin/{default}` with `gh stack rebase`.");
+        };
+        let mut all_merge_commits = !merge_chain.is_empty();
+        for merged in merge_chain {
+            let Some(sha) = merged.merge_commit_sha.as_deref() else {
+                all_merge_commits = false;
+                break;
+            };
+            if run.left() == 0 {
+                all_merge_commits = false;
+                break;
+            }
             run.report.requests += 1;
-            if self
+            if !self
                 .client
                 .merge_parent_count(repo, sha)
                 .await
                 .is_ok_and(|parents| parents > 1)
             {
-                return "The parent was merged with a merge commit; no rebase is needed.".into();
+                all_merge_commits = false;
+                break;
             }
         }
+        if all_merge_commits {
+            return "The parent chain was merged with merge commits; no rebase is needed.".into();
+        }
         format!(
-            "The parent was squash- or rebase-merged. Restack onto `origin/{default}` with \
+            "At least one parent in the merged chain was squash- or rebase-merged. Restack onto `origin/{default}` with \
              `gh stack rebase`, or `git rebase --onto origin/{default} {}`.",
-            merged.head.sha
+            immediate.head.sha
         )
     }
 

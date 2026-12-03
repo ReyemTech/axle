@@ -1808,6 +1808,147 @@ async fn failed_child_get_keeps_merged_parent_list_retryable() {
 }
 
 #[tokio::test]
+async fn failed_retarget_notice_keeps_patched_child_linked_for_retry() {
+    let mut f = fx().await;
+    let parent = f.claimed("Parent", 101).await;
+    let child = f.claimed("Child", 102).await;
+    let parent_ref = format!("feat/{}-parent", axle::domain::short_id(parent.id));
+    let child_ref = format!("feat/{}-child", axle::domain::short_id(child.id));
+    let initial = vec![
+        pull(101, &parent_ref, "aa1111", "main"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+    ];
+    f.list(initial.clone());
+    f.reads(initial.clone());
+    f.quiet(&[(101, "aa1111"), (102, "bb2222")]);
+    f.poller.cycle().await;
+    f.fail_poll_store_once("insert_message");
+
+    f.advance_poll_interval();
+    let mut merged = merged_pull(101, &parent_ref, "aa1111");
+    merged["merge_commit_sha"] = Value::Null;
+    let pulls = vec![merged, pull(102, &child_ref, "bb2222", &parent_ref)];
+    f.list(pulls.clone());
+    f.reads(pulls.clone());
+    f.stub.on(
+        "PATCH",
+        "/repos/acme/web/pulls/102",
+        vec![StubResponse::ok(json!({"base": "main"}))],
+    );
+    f.poller.cycle().await;
+
+    let pending = f.store.task_pr(child.id).await.unwrap().unwrap();
+    assert_eq!(pending.base_ref.as_deref(), Some(parent_ref.as_str()));
+    assert_eq!(pending.stacked_on, Some((parent.id, 101)));
+    assert_eq!(
+        f.store
+            .task_thread(child.id)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|message| message
+                .subject
+                .as_deref()
+                .is_some_and(|subject| subject.contains("retargeted after parent")))
+            .count(),
+        0,
+        "a failed notice must not be treated as delivered"
+    );
+
+    f.advance_poll_interval();
+    f.stub.clear();
+    let retry = vec![
+        merged_pull(101, &parent_ref, "aa1111"),
+        pull(102, &child_ref, "bb2222", "main"),
+    ];
+    f.list(retry.clone());
+    f.reads(retry);
+    f.poller.cycle().await;
+
+    assert_eq!(
+        f.stub
+            .requests()
+            .iter()
+            .filter(|request| request.method == "PATCH"
+                && request.path_and_query == "/repos/acme/web/pulls/102")
+            .count(),
+        0,
+        "the already successful GitHub patch must not be repeated"
+    );
+    assert_eq!(
+        f.store
+            .task_thread(child.id)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|message| message
+                .subject
+                .as_deref()
+                .is_some_and(|subject| subject.contains("retargeted after parent")))
+            .count(),
+        1,
+        "the retry must persist exactly one notice before clearing the stack link"
+    );
+    let after = f.store.task_pr(child.id).await.unwrap().unwrap();
+    assert_eq!(after.base_ref.as_deref(), Some("main"));
+    assert_eq!(after.stacked_on, None);
+}
+
+#[tokio::test]
+async fn failed_notice_for_already_retargeted_child_keeps_linked_child_for_retry() {
+    let mut f = fx().await;
+    let parent = f.claimed("Parent", 101).await;
+    let child = f.claimed("Child", 102).await;
+    let parent_ref = format!("feat/{}-parent", axle::domain::short_id(parent.id));
+    let child_ref = format!("feat/{}-child", axle::domain::short_id(child.id));
+    let initial = vec![
+        pull(101, &parent_ref, "aa1111", "main"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+    ];
+    f.list(initial.clone());
+    f.reads(initial.clone());
+    f.quiet(&[(101, "aa1111"), (102, "bb2222")]);
+    f.poller.cycle().await;
+    f.fail_poll_store_once("insert_message");
+
+    f.advance_poll_interval();
+    let mut merged = merged_pull(101, &parent_ref, "aa1111");
+    merged["merge_commit_sha"] = Value::Null;
+    let pulls = vec![merged, pull(102, &child_ref, "bb2222", "main")];
+    f.list(pulls.clone());
+    f.reads(pulls.clone());
+    f.poller.cycle().await;
+
+    let pending = f.store.task_pr(child.id).await.unwrap().unwrap();
+    assert_eq!(pending.base_ref.as_deref(), Some(parent_ref.as_str()));
+    assert_eq!(pending.stacked_on, Some((parent.id, 101)));
+
+    f.advance_poll_interval();
+    f.stub.clear();
+    f.list(pulls.clone());
+    f.reads(pulls);
+    f.poller.cycle().await;
+
+    assert_eq!(
+        f.store
+            .task_thread(child.id)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|message| message
+                .subject
+                .as_deref()
+                .is_some_and(|subject| subject.contains("retargeted after parent")))
+            .count(),
+        1,
+        "a retry must persist exactly one notice even when GitHub retargeted before the first read"
+    );
+    let after = f.store.task_pr(child.id).await.unwrap().unwrap();
+    assert_eq!(after.base_ref.as_deref(), Some("main"));
+    assert_eq!(after.stacked_on, None);
+}
+
+#[tokio::test]
 async fn merged_parent_retargets_open_child_with_write_token() {
     let f = fx().await;
     assert!(
@@ -2156,6 +2297,95 @@ async fn merged_parent_list_preserves_child_base_before_github_retarget_read() {
             .count(),
         1,
         "the child owner must still receive post-merge retarget guidance"
+    );
+}
+
+#[tokio::test]
+async fn merging_multiple_stack_ancestors_retargets_and_guides_leaf_to_surviving_base() {
+    let f = fx().await;
+    let ancestor = f.claimed("Ancestor", 101).await;
+    let middle = f.claimed("Middle", 102).await;
+    let leaf = f.claimed("Leaf", 103).await;
+    let ancestor_ref = format!("feat/{}-ancestor", axle::domain::short_id(ancestor.id));
+    let middle_ref = format!("feat/{}-middle", axle::domain::short_id(middle.id));
+    let leaf_ref = format!("feat/{}-leaf", axle::domain::short_id(leaf.id));
+    let initial = vec![
+        pull(101, &ancestor_ref, "aa1111", "main"),
+        pull(102, &middle_ref, "bb2222", &ancestor_ref),
+        pull(103, &leaf_ref, "cc3333", &middle_ref),
+    ];
+    f.list(initial.clone());
+    f.reads(initial.clone());
+    f.quiet(&[(101, "aa1111"), (102, "bb2222"), (103, "cc3333")]);
+    f.poller.cycle().await;
+
+    f.advance_poll_interval();
+    let mut merged_ancestor = merged_pull(101, &ancestor_ref, "aa1111");
+    merged_ancestor["merge_commit_sha"] = json!("ancestor-merge");
+    let mut merged_middle = merged_pull(102, &middle_ref, "bb2222");
+    merged_middle["base"]["ref"] = json!(ancestor_ref);
+    merged_middle["merge_commit_sha"] = json!("middle-merge");
+    let merged = vec![
+        merged_ancestor,
+        merged_middle,
+        pull(103, &leaf_ref, "cc3333", &middle_ref),
+    ];
+    f.list(merged.clone());
+    f.reads(merged);
+    f.stub.get(
+        "/repos/acme/web/commits/ancestor-merge",
+        vec![StubResponse::ok(json!({"parents": [{"sha": "base"}]}))],
+    );
+    f.stub.get(
+        "/repos/acme/web/commits/middle-merge",
+        vec![StubResponse::ok(json!({
+            "parents": [{"sha": "ancestor"}, {"sha": "other"}]
+        }))],
+    );
+    f.stub.on(
+        "PATCH",
+        "/repos/acme/web/pulls/103",
+        vec![StubResponse::ok(json!({"base": "main"}))],
+    );
+
+    f.poller.cycle().await;
+
+    assert!(
+        f.stub.requests().iter().any(|request| {
+            request.method == "PATCH"
+                && request.path_and_query == "/repos/acme/web/pulls/103"
+                && request.body.contains("main")
+        }),
+        "requests: {:?}",
+        f.stub.requests()
+    );
+    let leaf_snapshot = f.store.task_pr(leaf.id).await.unwrap().unwrap();
+    assert_eq!(leaf_snapshot.base_ref.as_deref(), Some("main"));
+    assert_eq!(leaf_snapshot.stacked_on, None);
+    let note = f
+        .store
+        .task_thread(leaf.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|message| {
+            message
+                .subject
+                .as_deref()
+                .is_some_and(|subject| subject.contains("retargeted after parent PR #102"))
+        })
+        .expect("the leaf owner must receive guidance after both ancestors merged");
+    assert!(note.body.contains("origin/main"), "{}", note.body);
+    assert!(
+        note.body.contains("git rebase --onto origin/main bb2222"),
+        "{}",
+        note.body
+    );
+    assert!(!note.body.contains("aa1111"), "{}", note.body);
+    assert!(
+        !note.body.contains(&format!("origin/{ancestor_ref}")),
+        "{}",
+        note.body
     );
 }
 
