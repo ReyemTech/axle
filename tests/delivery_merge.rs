@@ -857,8 +857,11 @@ async fn merging_a_stacks_bottom_pr_leaves_the_task_open_for_the_next() {
             StubResponse::ok(top("closed", json!("2026-11-28T10:10:00Z"))),
         ],
     );
-    f.stub
-        .on("PUT", "/repos/acme/web/pulls/13/merge", vec![merged()]);
+    f.stub.on(
+        "PUT",
+        "/repos/acme/web/pulls/13/merge-async",
+        vec![merged()],
+    );
     assert_eq!(f.merge(&t).await.unwrap().number, 13);
     let task = f.store.get_task(t.id).await.unwrap().unwrap();
     assert_eq!(task.delivery_stage, Some(DeliveryStage::Merged));
