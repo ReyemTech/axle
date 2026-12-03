@@ -1049,6 +1049,71 @@ async fn pending_recovers_a_routed_peer_wake_over_budget() {
 }
 
 #[tokio::test]
+async fn never_routed_peer_mail_passes_the_session_caps_but_human_mail_is_exempt() {
+    use axle::domain::{Message, MessageKind, WakeAttempt, WakeKind, WakeOutcome};
+    let srv = server().await;
+    let me = srv.register().await;
+    let peer = srv.register_in("github.com/acme/api").await;
+    let peer_agent = srv.agent_of(peer).await;
+    srv.claim(me, "w").await;
+    // The session was just woken: it is at its one-wake-per-minute cap.
+    srv.state
+        .store
+        .insert_wake_attempt(&WakeAttempt {
+            id: uuid::Uuid::now_v7(),
+            kind: WakeKind::Wake,
+            trigger: WakeTrigger::DirectMessage,
+            task_id: None,
+            session_id: Some(me),
+            from_agent_id: None,
+            runner_id: None,
+            run_id: None,
+            outcome: WakeOutcome::Sent,
+            detail: None,
+            pr_url: None,
+            at: srv.state.clock.now(),
+        })
+        .await
+        .unwrap();
+    let peer_mail = srv
+        .state
+        .store
+        .insert_message(
+            &Message {
+                id: MessageId::new(),
+                project_id: None,
+                from: Actor::Agent(peer_agent, peer),
+                to: Address::Session(me),
+                subject: None,
+                body: "from a peer".into(),
+                importance: Importance::Normal,
+                task_id: None,
+                reply_to: None,
+                created_at: srv.state.clock.now(),
+                kind: MessageKind::Message,
+                options: Vec::new(),
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    // Never routed, so admitting it is a new wake: the cap refuses it.
+    let (_, body) = srv.pending(me, "w", None).await;
+    assert_eq!(body["wake"], json!(false), "{body}");
+    assert_eq!(body["cursor"], json!(peer_mail), "{body}");
+    // The human's mail is exempt from the session caps.
+    srv.clock.advance(time::Duration::seconds(1));
+    srv.send(Address::Session(me), "from the human").await;
+    let (_, body) = srv.pending(me, "w", Some(peer_mail)).await;
+    assert_eq!(
+        (body["wake"].clone(), body["count"].clone()),
+        (json!(true), json!(1)),
+        "{body}"
+    );
+}
+
+#[tokio::test]
 async fn buffered_mail_wake_after_a_notice_does_not_print_again() {
     let home = TempDir::new();
     let fake = fake_server().await;

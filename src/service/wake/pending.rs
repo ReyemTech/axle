@@ -71,9 +71,10 @@ impl WakeService {
             held: 0,
             cursor,
         };
-        // The session caps are not applied: this replaces a wake the router already counted
-        // against them (the one lost in the gap), so they would refuse exactly the case it
-        // exists for. Mail the caps deferred comes back as the deferred wake, at least once.
+        // The session caps are not applied to mail the router already routed: this replaces a
+        // wake it already counted against them (the one lost in the gap), so they would refuse
+        // exactly the case it exists for. Never-routed peer mail is a new wake and passes them
+        // (see `mail_trigger`); the human's mail is exempt from them.
         if mail.is_empty() {
             return Ok(none);
         }
@@ -190,6 +191,9 @@ impl WakeService {
                         .await?
                         .is_some()
                     || self.peer_session_spent(session, now).await?.is_some()
+                    // Never routed, so admitting it is a new wake: the session caps apply.
+                    // The human's mail is exempt from them, as in the router.
+                    || self.session_cap(session, now).await?.is_some()
                 {
                     return Ok(None);
                 }
