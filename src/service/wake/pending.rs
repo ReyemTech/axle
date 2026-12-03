@@ -193,7 +193,9 @@ impl WakeService {
                     || self.peer_session_spent(session, now).await?.is_some()
                     // Never routed, so admitting it is a new wake: the session caps apply.
                     // The human's mail is exempt from them, as in the router.
-                    || self.session_cap(session, now).await?.is_some()
+                    || self.session_cap(session, WakeTrigger::PeerMessage, now)
+                        .await?
+                        .is_some()
                 {
                     return Ok(None);
                 }
