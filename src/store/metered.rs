@@ -805,6 +805,18 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn undelivered_direct_mail(
+        &self,
+        to: Recipient,
+        after: Option<MessageId>,
+    ) -> StoreResult<Vec<Message>> {
+        self.timed(
+            "undelivered_direct_mail",
+            self.inner.undelivered_direct_mail(to, after),
+        )
+        .await
+    }
+
     async fn search_messages(
         &self,
         query: &str,

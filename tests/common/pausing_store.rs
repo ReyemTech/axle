@@ -783,6 +783,15 @@ impl Store for PausingStore {
         self.inner.unread_count(to, importance).await
     }
 
+    async fn undelivered_direct_mail(
+        &self,
+        to: Recipient,
+        after: Option<MessageId>,
+    ) -> StoreResult<Vec<Message>> {
+        self.before("undelivered_direct_mail").await;
+        self.inner.undelivered_direct_mail(to, after).await
+    }
+
     async fn search_messages(
         &self,
         query: &str,

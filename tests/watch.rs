@@ -11,9 +11,14 @@ use std::time::{Duration, Instant};
 
 use axle::clock::TestClock;
 use axle::config::ServerConfig;
-use axle::domain::{SessionId, WakeChannel, WakeTrigger};
+use axle::domain::{
+    Actor, Address, Importance, MessageId, ServerSettings, SessionId, WakeChannel, WakeTrigger,
+};
 use axle::events::Event;
 use axle::http::{AppState, router};
+use axle::service::messages::NewMessage;
+use axle::settings::SettingScope;
+
 use axle::store::sqlite::SqliteStore;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -472,30 +477,234 @@ async fn watch_without_a_session_fails() {
     assert_eq!(out.stdout, b"");
 }
 
-// ---- stream gaps: a fake server whose event stream and inbox the test controls ----
+// ---- the server's reconcile answer (`POST /v1/receiver/pending`) ----
+
+impl Server {
+    async fn pending(
+        &self,
+        session: SessionId,
+        receiver: &str,
+        after: Option<MessageId>,
+    ) -> (u16, Value) {
+        self.post(
+            "/v1/receiver/pending",
+            json!({"session_id": session, "receiver_id": receiver, "after": after}),
+        )
+        .await
+    }
+
+    async fn claim(&self, session: SessionId, receiver: &str) {
+        let (status, body) = self
+            .post(
+                "/v1/receiver",
+                json!({"session_id": session, "receiver_id": receiver}),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+    }
+
+    async fn send(&self, to: Address, body: &str) -> MessageId {
+        self.state
+            .messages
+            .send(
+                &Actor::Human,
+                NewMessage {
+                    to,
+                    subject: None,
+                    body: body.into(),
+                    importance: Importance::Normal,
+                    reply_to: None,
+                },
+            )
+            .await
+            .unwrap()
+            .id
+    }
+
+    async fn agent_of(&self, session: SessionId) -> axle::domain::AgentId {
+        self.state
+            .store
+            .get_session(session)
+            .await
+            .unwrap()
+            .unwrap()
+            .agent_id
+    }
+}
+
+#[tokio::test]
+async fn pending_refused_without_lease() {
+    let srv = server().await;
+    let session = srv.register().await;
+    srv.send(Address::Session(session), "hello").await;
+    // Nobody holds the lease.
+    let (status, body) = srv.pending(session, "w", None).await;
+    assert_eq!(
+        (status, body["wake"].clone()),
+        (409, json!(false)),
+        "{body}"
+    );
+    // Another receiver holds it.
+    srv.claim(session, "holder").await;
+    let (status, body) = srv.pending(session, "w", None).await;
+    assert_eq!(
+        (status, body["wake"].clone()),
+        (409, json!(false)),
+        "{body}"
+    );
+    // The holder is answered.
+    let (status, body) = srv.pending(session, "holder", None).await;
+    assert_eq!((status, body["wake"].clone()), (200, json!(true)), "{body}");
+}
+
+#[tokio::test]
+async fn pending_respects_quiet_hours_and_pause() {
+    let srv = server().await;
+    let session = srv.register().await;
+    srv.claim(session, "w").await;
+    let id = srv.send(Address::Session(session), "hello").await;
+    let (status, body) = srv.pending(session, "w", None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, json!({"wake": true, "count": 1, "cursor": id}));
+
+    // Paused wake-ups wake nobody; the cursor still names what was considered.
+    let now = srv.state.clock.now();
+    srv.state
+        .store
+        .put_server_settings(
+            &ServerSettings {
+                wake_paused: true,
+                headless_paused: false,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    let (_, body) = srv.pending(session, "w", None).await;
+    assert_eq!(body, json!({"wake": false, "count": 0, "cursor": id}));
+    srv.state
+        .store
+        .put_server_settings(&ServerSettings::default(), now)
+        .await
+        .unwrap();
+
+    // Quiet hours (the test clock reads 09:00 UTC) hold it back...
+    let project = srv
+        .state
+        .store
+        .get_project_by_key("github.com/acme/web")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let quiet = |human_mail_only: bool| json!({"ranges": [{"start": "08:00", "end": "10:00"}], "human_mail_only": human_mail_only});
+    axle::service::settings::set(
+        &*srv.state.store,
+        now,
+        SettingScope::Project(project),
+        "work.quiet_hours",
+        &quiet(false),
+    )
+    .await
+    .unwrap();
+    let (_, body) = srv.pending(session, "w", None).await;
+    assert_eq!(body["wake"], json!(false), "{body}");
+    // ...except the human's own mail, with human_mail_only.
+    axle::service::settings::set(
+        &*srv.state.store,
+        now,
+        SettingScope::Project(project),
+        "work.quiet_hours",
+        &quiet(true),
+    )
+    .await
+    .unwrap();
+    let (_, body) = srv.pending(session, "w", None).await;
+    assert_eq!(body["wake"], json!(true), "{body}");
+    // Nothing after the cursor: nothing to wake for.
+    let (_, body) = srv.pending(session, "w", Some(id)).await;
+    assert_eq!(body, json!({"wake": false, "count": 0, "cursor": id}));
+}
+
+#[tokio::test]
+async fn pending_skips_project_wide_mail() {
+    let srv = server().await;
+    let session = srv.register().await;
+    srv.claim(session, "w").await;
+    let project = srv
+        .state
+        .store
+        .get_project_by_key("github.com/acme/web")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    srv.send(Address::Project(project), "everyone").await;
+    let (_, body) = srv.pending(session, "w", None).await;
+    assert_eq!(body["wake"], json!(false), "{body}");
+    // Mail to the session's agent does wake it.
+    let agent = srv.agent_of(session).await;
+    let id = srv.send(Address::Agent(agent), "you").await;
+    let (_, body) = srv.pending(session, "w", None).await;
+    assert_eq!(body, json!({"wake": true, "count": 1, "cursor": id}));
+}
+
+#[tokio::test]
+async fn pending_ignores_mail_the_hooks_already_showed() {
+    let srv = server().await;
+    let session = srv.register().await;
+    srv.claim(session, "w").await;
+    srv.send(Address::Session(session), "old").await;
+    // The hooks' inbox summary delivers it.
+    let res = reqwest::Client::new()
+        .get(format!("{}/v1/inbox/summary?session={session}", srv.url))
+        .bearer_auth(&srv.token)
+        .send()
+        .await
+        .unwrap();
+    assert!(res.status().is_success());
+    let (_, body) = srv.pending(session, "w", None).await;
+    assert_eq!(body["wake"], json!(false), "{body}");
+}
+
+// ---- stream gaps: a fake server whose event stream and mail the test controls ----
 
 #[derive(Clone, Default)]
 struct Counters {
     connects: Arc<AtomicUsize>,
-    inbox_reads: Arc<AtomicUsize>,
+    pending_calls: Arc<AtomicUsize>,
     released: Arc<AtomicUsize>,
 }
 
 struct Fake {
     url: String,
-    inbox: Arc<Mutex<Vec<Value>>>,
+    /// The ids of the session's undelivered direct mail, oldest first.
+    mail: Arc<Mutex<Vec<String>>>,
     /// `Some(raw SSE)` is written to every open stream; `None` ends them all.
     events: tokio::sync::broadcast::Sender<Option<String>>,
     counters: Counters,
 }
 
+/// The fake's `/v1/receiver/pending`: mail after `after`, by position.
+fn fake_pending(mail: &[String], after: Option<&str>) -> Value {
+    let start = after
+        .and_then(|a| mail.iter().position(|m| m == a))
+        .map_or(0, |i| i + 1);
+    let newer = &mail[start..];
+    json!({
+        "wake": !newer.is_empty(),
+        "count": newer.len(),
+        "cursor": mail.last().map(String::as_str).or(after),
+    })
+}
+
 async fn fake_server() -> Fake {
-    let inbox = Arc::new(Mutex::new(Vec::new()));
+    let mail = Arc::new(Mutex::new(Vec::<String>::new()));
     let (events, _) = tokio::sync::broadcast::channel::<Option<String>>(16);
     let counters = Counters::default();
     let app = {
-        let (inbox, events, c1, c2, c3) = (
-            inbox.clone(),
+        let (mail, events, c1, c2, c3) = (
+            mail.clone(),
             events.clone(),
             counters.clone(),
             counters.clone(),
@@ -514,12 +723,13 @@ async fn fake_server() -> Fake {
                     }),
             )
             .route(
-                "/v1/inbox/summary",
-                axum::routing::get(move || {
-                    let (inbox, c) = (inbox.clone(), c2.clone());
+                "/v1/receiver/pending",
+                axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                    let (mail, c) = (mail.clone(), c2.clone());
                     async move {
-                        c.inbox_reads.fetch_add(1, Ordering::SeqCst);
-                        axum::Json(Value::Array(inbox.lock().unwrap().clone()))
+                        c.pending_calls.fetch_add(1, Ordering::SeqCst);
+                        let mail = mail.lock().unwrap().clone();
+                        axum::Json(fake_pending(&mail, body["after"].as_str()))
                     }
                 }),
             )
@@ -552,9 +762,20 @@ async fn fake_server() -> Fake {
     tokio::spawn(axum::serve(listener, app).into_future());
     Fake {
         url,
-        inbox,
+        mail,
         events,
         counters,
+    }
+}
+
+impl Fake {
+    fn mail(&self, id: &str) {
+        self.mail.lock().unwrap().push(id.to_string());
+    }
+
+    fn calls(&self) -> impl Fn() -> usize + use<> {
+        let c = self.counters.clone();
+        move || c.pending_calls.load(Ordering::SeqCst)
     }
 }
 
@@ -566,44 +787,55 @@ async fn until(what: &str, check: impl Fn() -> bool) {
     }
 }
 
+/// One `WakeRequested` SSE event for `session`, as the server writes it.
+fn wake_event(session: SessionId, id: &str, text: &str) -> String {
+    let data = json!({
+        "session": session, "task": null, "trigger": "human_post",
+        "text": text, "steer_ok": false, "id": id,
+    });
+    format!("event: WakeRequested\ndata: {data}\n\n")
+}
+
+fn cursor_file(home: &Path, harness: &Reaped) -> Value {
+    let path = home
+        .join(".axl/sessions")
+        .join(format!("{}.watch_cursor", harness.0.id()));
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+const ONE: &str =
+    "[axle] 1 unread Axle message is waiting for this session. Read them with fetch_inbox.\n";
+
 #[tokio::test]
 async fn watch_prints_mail_missed_while_the_stream_was_down() {
     let home = TempDir::new();
     let fake = fake_server().await;
     let session = SessionId::new();
     let harness = harness(&home.0, session, &fake.url);
+    let calls = fake.calls();
     let c = fake.counters.clone();
 
     let mut watcher = watch(&home.0, "tok", session, &["--once"]);
-    // Subscribed, and the first reconcile found nothing.
-    until("the first reconcile", || {
-        c.inbox_reads.load(Ordering::SeqCst) >= 1
-    })
-    .await;
+    // Subscribed, and the first reconcile (no cursor yet) found nothing.
+    until("the first reconcile", || calls() >= 1).await;
     assert!(running(&mut watcher));
 
     // The stream drops; mail arrives (and its wake event is lost) before it reconnects.
-    fake.inbox.lock().unwrap().push(json!({"id": "m1"}));
+    fake.mail("m1");
     let _ = fake.events.send(None);
 
     let out = finish(&mut watcher, Duration::from_secs(10)).await;
-    assert_eq!(out.code, 0, "{out:?}");
-    assert_eq!(
-        out.stdout,
-        "[axle] 1 unread Axle message is waiting for this session. Read them with fetch_inbox.\n"
-    );
+    assert_eq!((out.code, out.stdout.as_str()), (0, ONE), "{out:?}");
     assert!(c.connects.load(Ordering::SeqCst) >= 2, "it reconnected");
     assert_eq!(
         c.released.load(Ordering::SeqCst),
         1,
         "a clean exit releases"
     );
-    // The next watcher is not woken for the same mail again.
-    let rewoken = home
-        .0
-        .join(".axl/sessions")
-        .join(format!("{}.rewoken", harness.0.id()));
-    assert_eq!(std::fs::read_to_string(rewoken).unwrap(), "m1");
+    assert_eq!(
+        cursor_file(&home.0, &harness),
+        json!({"session_id": session, "message_id": "m1"})
+    );
 }
 
 #[tokio::test]
@@ -611,26 +843,14 @@ async fn watch_reconciles_on_lagged() {
     let home = TempDir::new();
     let fake = fake_server().await;
     let session = SessionId::new();
-    let harness = harness(&home.0, session, &fake.url);
-    // Mail the hooks already showed never wakes.
-    let seen = home
-        .0
-        .join(".axl/sessions")
-        .join(format!("{}.seen", harness.0.id()));
-    std::fs::write(&seen, "m0").unwrap();
-    fake.inbox.lock().unwrap().push(json!({"id": "m0"}));
+    let _harness = harness(&home.0, session, &fake.url);
+    let calls = fake.calls();
     let c = fake.counters.clone();
 
     let mut watcher = watch(&home.0, "tok", session, &["--once"]);
-    until("the first reconcile", || {
-        c.inbox_reads.load(Ordering::SeqCst) >= 1
-    })
-    .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(running(&mut watcher), "already-seen mail woke the session");
-
-    fake.inbox.lock().unwrap().push(json!({"id": "m1"}));
-    fake.inbox.lock().unwrap().push(json!({"id": "m2"}));
+    until("the first reconcile", || calls() >= 1).await;
+    fake.mail("m1");
+    fake.mail("m2");
     let _ = fake
         .events
         .send(Some("event: Lagged\ndata: 7\n\n".to_string()));
@@ -648,64 +868,47 @@ async fn watch_reconciles_on_lagged() {
     );
 }
 
-/// One `WakeRequested` SSE event for `session`, as the server writes it.
-fn wake_event(session: SessionId, id: &str, text: &str) -> String {
-    let data = json!({
-        "session": session, "task": null, "trigger": "human_post",
-        "text": text, "steer_ok": false, "id": id,
-    });
-    format!("event: WakeRequested\ndata: {data}\n\n")
-}
-
 #[tokio::test]
 async fn stream_wake_mail_is_not_announced_again_after_a_reconnect() {
     let home = TempDir::new();
     let fake = fake_server().await;
     let session = SessionId::new();
     let mut harness = harness(&home.0, session, &fake.url);
+    let calls = fake.calls();
     let c = fake.counters.clone();
-    let reads = |n: usize| {
-        let c = c.clone();
-        move || c.inbox_reads.load(Ordering::SeqCst) >= n
-    };
-    let connects = |n: usize| {
+    let connects = move |n: usize| {
         let c = c.clone();
         move || c.connects.load(Ordering::SeqCst) >= n
     };
 
     let mut watcher = watch(&home.0, "tok", session, &[]);
-    until("the first reconcile", reads(1)).await;
+    until("the first reconcile", || calls() >= 1).await;
 
-    // Mail arrives and its wake comes down the stream: printed once.
-    fake.inbox.lock().unwrap().push(json!({"id": "m1"}));
+    // Mail arrives and its wake comes down the stream: printed once, cursor at m1.
+    fake.mail("m1");
     let _ = fake
         .events
         .send(Some(wake_event(session, "w1", "[axle] mail")));
-    until("the wake's inbox read", reads(2)).await;
+    until("the wake's cursor read", || calls() >= 2).await;
 
-    // The stream drops while m1 is still unread: the reconcile does not announce it again.
+    // The stream drops while m1 is still undelivered: no second announcement.
     tokio::time::sleep(Duration::from_millis(100)).await;
     let _ = fake.events.send(None);
     until("a reconnect", connects(2)).await;
-    until("the reconnect's reconcile", reads(3)).await;
+    until("the reconnect's reconcile", || calls() >= 3).await;
 
-    // Genuinely new mail still wakes.
-    fake.inbox.lock().unwrap().push(json!({"id": "m2"}));
+    // Genuinely new mail still wakes (one call to decide, one for the cursor).
+    fake.mail("m2");
     let _ = fake.events.send(None);
     until("a second reconnect", connects(3)).await;
-    until("the second reconcile", reads(4)).await;
+    until("the second reconcile", || calls() >= 5).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     harness.0.kill().unwrap();
     harness.0.wait().unwrap();
     let out = finish(&mut watcher, Duration::from_secs(5)).await;
     assert_eq!(out.code, 0, "{out:?}");
-    assert_eq!(
-        out.stdout,
-        "[axle] mail\n[axle] 1 unread Axle message is waiting for this session. Read them with \
-         fetch_inbox.\n",
-        "{out:?}"
-    );
+    assert_eq!(out.stdout, format!("[axle] mail\n{ONE}"), "{out:?}");
 }
 
 #[tokio::test]
@@ -713,15 +916,12 @@ async fn next_once_watcher_ignores_mail_already_announced() {
     let home = TempDir::new();
     let fake = fake_server().await;
     let session = SessionId::new();
-    let _harness = harness(&home.0, session, &fake.url);
-    let c = fake.counters.clone();
+    let harness = harness(&home.0, session, &fake.url);
+    let calls = fake.calls();
 
     let mut first = watch(&home.0, "tok", session, &["--once"]);
-    until("the first reconcile", || {
-        c.inbox_reads.load(Ordering::SeqCst) >= 1
-    })
-    .await;
-    fake.inbox.lock().unwrap().push(json!({"id": "m1"}));
+    until("the first reconcile", || calls() >= 1).await;
+    fake.mail("m1");
     let _ = fake
         .events
         .send(Some(wake_event(session, "w1", "[axle] mail")));
@@ -731,26 +931,21 @@ async fn next_once_watcher_ignores_mail_already_announced() {
         (0, "[axle] mail\n"),
         "{out:?}"
     );
+    assert_eq!(cursor_file(&home.0, &harness)["message_id"], json!("m1"));
 
-    // Re-armed while m1 is still unread: it waits instead of exiting for it.
-    let before = c.inbox_reads.load(Ordering::SeqCst);
+    // Re-armed while m1 is still undelivered: it waits instead of exiting for it.
+    let before = calls();
     let mut second = watch(&home.0, "tok", session, &["--once"]);
-    until("the second watcher's reconcile", || {
-        c.inbox_reads.load(Ordering::SeqCst) > before
-    })
-    .await;
+    until("the second watcher's reconcile", || calls() > before).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(running(&mut second), "it woke for mail already announced");
 
     // New mail wakes it.
-    fake.inbox.lock().unwrap().push(json!({"id": "m2"}));
+    fake.mail("m2");
     let _ = fake
         .events
         .send(Some("event: Lagged\ndata: 1\n\n".to_string()));
     let out = finish(&mut second, Duration::from_secs(10)).await;
-    assert_eq!(out.code, 0, "{out:?}");
-    assert!(
-        out.stdout.contains("1 unread Axle message is waiting"),
-        "{out:?}"
-    );
+    assert_eq!((out.code, out.stdout.as_str()), (0, ONE), "{out:?}");
+    assert_eq!(cursor_file(&home.0, &harness)["message_id"], json!("m2"));
 }

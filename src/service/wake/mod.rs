@@ -7,6 +7,9 @@
 
 pub mod guards;
 mod new_task;
+mod pending;
+
+pub use pending::PendingMail;
 
 use std::sync::Arc;
 

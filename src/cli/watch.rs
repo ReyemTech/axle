@@ -50,8 +50,6 @@ const STDIN_WAIT: Duration = Duration::from_millis(500);
 pub const REWAKE_EXIT: u8 = 2;
 /// Wake ids remembered, so one re-sent after a reconnect is printed once.
 const SEEN_KEEP: usize = 256;
-/// Message ids kept in `<pid>.rewoken`.
-const WOKEN_KEEP: usize = 500;
 
 #[derive(Debug, Clone, Default, clap::Args)]
 pub struct WatchArgs {
@@ -192,7 +190,7 @@ struct Watcher {
     client: ReceiverClient,
     stream_http: reqwest::Client,
     harness_pid: u32,
-    /// `~/.axl/sessions/<harness-pid>.json`, beside which `.seen` and `.rewoken` live.
+    /// `~/.axl/sessions/<harness-pid>.json`, beside which `.watch_cursor` lives.
     session_file: PathBuf,
     mode: Mode,
     renew: Duration,
@@ -309,12 +307,19 @@ impl Watcher {
                             if !self.wanted(&wake, &seen).await {
                                 continue;
                             }
-                            (wake.data.text, wake.data.task, wake.data.id, None)
+                            (wake.data.text, wake.data.task, wake.data.id, false)
                         }
-                        Signal::Reconcile => match self.pending_mail().await {
-                            Some(ids) => (mail_notice(ids.len()), None, None, Some(ids)),
-                            None => continue,
-                        },
+                        Signal::Reconcile => {
+                            let cursor = self.read_cursor();
+                            match self.client.pending(cursor.as_deref()).await {
+                                Ok(Some(p)) if p.wake => {
+                                    (mail_notice(p.count as usize), None, None, true)
+                                }
+                                // Nothing that would wake it, the lease is gone (the next
+                                // renewal says so), or the server cannot say now.
+                                _ => continue,
+                            }
+                        }
                     };
                     // Print only while this watcher still holds the lease: a superseded one
                     // must stay silent so the session is woken once.
@@ -323,18 +328,20 @@ impl Watcher {
                         Ok(false) => return End::Quiet,
                         Err(_) => continue,
                     }
-                    // The mail this print covers. A stream wake names no messages, so the
-                    // unread ids are read just before printing: whatever is unread now is what
-                    // the woken agent will find (best effort: none recorded if the read fails).
-                    let covered = match &reconciled {
-                        Some(ids) => ids.clone(),
-                        None => self.client.unread_ids().await.unwrap_or_default(),
+                    // The newest mail this print accounts for, read just before printing (a
+                    // stream wake names no messages): mail sent after it stays after the
+                    // cursor and is still found by the next reconcile.
+                    let next = match self.client.pending(self.read_cursor().as_deref()).await {
+                        Ok(Some(p)) => p.cursor,
+                        // The lease went in the meantime: print nothing.
+                        Ok(None) => continue,
+                        Err(_) => None,
                     };
                     self.print(&text);
-                    // Recorded only after the print, while holding the lease: neither this
-                    // watcher after a reconnect nor the next one wakes for this mail again.
-                    if !covered.is_empty() {
-                        remember_woken(&self.session_file, &covered);
+                    // Advanced only after the print, while holding the lease: neither this
+                    // watcher after a reconnect nor the next one announces this mail again.
+                    if let Some(next) = next {
+                        self.write_cursor(&next);
                     }
                     if let Some(id) = wake_id {
                         seen.push(id);
@@ -342,7 +349,7 @@ impl Watcher {
                             seen.remove(0);
                         }
                     }
-                    if reconciled.is_none() || task.is_some() {
+                    if !reconciled || task.is_some() {
                         let _ = self.client.report_sent(task).await;
                     }
                     if self.mode != Mode::Stream {
@@ -371,18 +378,24 @@ impl Watcher {
         true
     }
 
-    /// Unread messages the session has neither been shown by its hooks (`<pid>.seen`) nor
-    /// been woken for (`<pid>.rewoken`), or `None` when there are none (or the server
-    /// cannot say). This is the durable state behind any wake lost in a stream gap.
-    async fn pending_mail(&self) -> Option<Vec<String>> {
-        let unread = self.client.unread_ids().await.ok()?;
-        let seen = read_ids(&session_file::seen_path(&self.session_file));
-        let woken = read_ids(&session_file::rewoken_path(&self.session_file));
-        let fresh: Vec<String> = unread
-            .into_iter()
-            .filter(|id| !seen.contains(id) && !woken.contains(id))
-            .collect();
-        (!fresh.is_empty()).then_some(fresh)
+    /// The newest message this session's watchers have accounted for (`<pid>.watch_cursor`,
+    /// `{session_id, message_id}`), or `None` on a first run or for another session's file.
+    /// Mail the hooks already showed is excluded on the server (it is delivered), so no
+    /// `.seen` list is read here.
+    fn read_cursor(&self) -> Option<String> {
+        let c: Cursor = session_file::read_json(&cursor_path(&self.session_file))?;
+        (c.session_id == self.client.session()).then_some(c.message_id)
+    }
+
+    /// Records `id` as the session's cursor (0600, replaced atomically).
+    fn write_cursor(&self, id: &str) {
+        let _ = session_file::write_private_json(
+            &cursor_path(&self.session_file),
+            &Cursor {
+                session_id: self.client.session(),
+                message_id: id.to_string(),
+            },
+        );
     }
 
     fn print(&self, text: &str) {
@@ -430,30 +443,16 @@ async fn stop_signal() {
     }
 }
 
-/// Ids in a `<pid>.seen` / `<pid>.rewoken` file, one per line; missing reads as empty.
-fn read_ids(path: &Path) -> Vec<String> {
-    std::fs::read_to_string(path)
-        .map(|s| s.lines().map(str::to_string).collect())
-        .unwrap_or_default()
+/// What `<pid>.watch_cursor` holds.
+#[derive(Debug, serde::Serialize, Deserialize)]
+struct Cursor {
+    session_id: SessionId,
+    message_id: String,
 }
 
-/// Adds `ids` to `<pid>.rewoken` (0600, the newest [`WOKEN_KEEP`] kept), so neither this
-/// watcher nor the next wakes the session for the same mail again.
-fn remember_woken(session_file: &Path, ids: &[String]) {
-    use std::os::unix::fs::OpenOptionsExt;
-    let path = session_file::rewoken_path(session_file);
-    let mut all = read_ids(&path);
-    all.extend(ids.iter().cloned());
-    let start = all.len().saturating_sub(WOKEN_KEEP);
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&path)
-    {
-        let _ = file.write_all(all[start..].join("\n").as_bytes());
-    }
+/// `<pid>.watch_cursor`, beside the session file.
+fn cursor_path(session_file: &Path) -> PathBuf {
+    session_file.with_extension("watch_cursor")
 }
 
 /// Reads the stream into `tx`, reconnecting after `delay` whenever it ends or fails. Every

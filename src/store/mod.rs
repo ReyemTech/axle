@@ -1152,6 +1152,15 @@ pub trait Store: Send + Sync {
     /// return, without writing anything.
     async fn unread_count(&self, to: Recipient, importance: Option<Importance>)
     -> StoreResult<u64>;
+    /// The recipient's direct mail (addressed to its agent or its session, never project or
+    /// task mail) that is neither acked nor delivered, sent after the message `after` (all
+    /// such mail when `None` or unknown), oldest first, without writing anything and with
+    /// no page limit. What an `axl watch` reconciles from after a gap in its event stream.
+    async fn undelivered_direct_mail(
+        &self,
+        to: Recipient,
+        after: Option<MessageId>,
+    ) -> StoreResult<Vec<Message>>;
     /// Full-text match of every word of `query` over subject + body, newest first.
     /// `query` must contain at least one non-blank word.
     async fn search_messages(

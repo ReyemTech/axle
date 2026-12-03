@@ -1129,6 +1129,14 @@ impl Store for SqliteStore {
         SqliteStore::unread_count(self, to, importance).await
     }
 
+    async fn undelivered_direct_mail(
+        &self,
+        to: Recipient,
+        after: Option<MessageId>,
+    ) -> StoreResult<Vec<Message>> {
+        SqliteStore::undelivered_direct_mail(self, to, after).await
+    }
+
     async fn search_messages(
         &self,
         query: &str,

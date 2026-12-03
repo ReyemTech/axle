@@ -17,6 +17,7 @@ treat `/v1` as internal: it may change between releases.
 | `POST /v1/wake/result` | bearer token | A bridge's report of what its adapter did with a wake |
 | `POST /v1/receiver` | bearer token | Claim or renew a session's receiver lease (for `axl watch`) |
 | `DELETE /v1/receiver` | bearer token | Give a session's receiver lease up (`axl watch` exiting) |
+| `POST /v1/receiver/pending` | bearer token | Whether mail missed in a stream gap would wake the session (`axl watch`) |
 | `GET /v1/session` | bearer token | One session's wake channel and turn state, for `axl status` |
 | `GET /v1/events` | bearer token | Server-sent events for one session |
 | `GET /v1/inbox/summary` | bearer token | Unread mail, for hooks |
@@ -411,6 +412,23 @@ Gives the receiver lease up, when an `axl watch` exits cleanly (after printing a
 `{"session_id", "receiver_id"}`. The lease is cleared only while `receiver_id` holds it, so a
 watcher that was taken over never clears its successor's claim; a `monitor` wake channel
 falls back to `none` in the same write. `200 {"released": bool}`. Errors as for `/v1/turn`.
+
+## `POST /v1/receiver/pending`
+
+What an `axl watch` asks after a gap in its event stream (a reconnect or a `Lagged` event),
+since a wake published during the gap is not sent again. Body:
+`{"session_id", "receiver_id", "after"}`, where `after` is the newest message id the watcher
+has accounted for (absent on its first call). Only the live holder of the session's receiver
+lease is answered; anyone else gets `409 {"wake": false, "count": 0, "cursor": after}`.
+
+The server looks at direct mail to the session or its agent that is neither acked nor
+delivered (mail the hooks showed is delivered) and newer than `after`, with no page limit,
+and applies the router's rules: paused wake-ups and quiet hours refuse it, project-wide and
+task-thread mail never count, a peer's mail must be within the peer guards and never counts
+while the session is busy. The session caps are not applied, since this stands in for a
+wake already counted against them. `200 {"wake": bool, "count", "cursor"}`: `count` messages
+would wake the session, and `cursor` is the newest message considered (the caller's `after`
+when there is none), which the watcher stores once it has printed.
 
 ## `GET /v1/session`
 

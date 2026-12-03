@@ -1126,3 +1126,84 @@ store_matrix!(axle_thread_notes_never_need_the_human, |store: Arc<
     assert_eq!(got, vec![to_human, post, question]);
     assert!(env.store.urgent_attention_tasks().await.unwrap().is_empty());
 });
+
+store_matrix!(
+    pending_finds_new_mail_behind_100_old_unacked,
+    |store: Arc<dyn Store>| async move {
+        use axle::store::Recipient;
+        let env = Env::new(store.clone());
+        let sender = env.session(INFRA, "mac").await;
+        let me = env.session(WEB_APP, "laptop-01").await;
+        let to = Recipient::Agent {
+            agent: me.agent.id,
+            session: me.session.id,
+        };
+        // 120 old messages, unacked but delivered (the hooks showed them).
+        for i in 0..120 {
+            env.send(
+                &sender,
+                Address::Session(me.session.id),
+                &format!("old {i}"),
+            )
+            .await;
+        }
+        assert_eq!(env.inbox_ids(&me).await.len(), 120);
+        assert!(
+            store
+                .undelivered_direct_mail(to, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // A new one behind them is found, with no page limit in the way.
+        let new = env.send(&sender, Address::Agent(me.agent.id), "new").await;
+        let found: Vec<_> = store
+            .undelivered_direct_mail(to, None)
+            .await
+            .unwrap()
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(found, vec![new]);
+        // 120 more undelivered: all of them, oldest first, and only those after a cursor.
+        let mut more = Vec::new();
+        for i in 0..120 {
+            more.push(
+                env.send(
+                    &sender,
+                    Address::Session(me.session.id),
+                    &format!("more {i}"),
+                )
+                .await,
+            );
+        }
+        let all = store.undelivered_direct_mail(to, None).await.unwrap();
+        assert_eq!(all.len(), 121);
+        assert_eq!(all.last().unwrap().id, *more.last().unwrap());
+        let after = store
+            .undelivered_direct_mail(to, Some(more[99]))
+            .await
+            .unwrap();
+        assert_eq!(
+            after.iter().map(|m| m.id).collect::<Vec<_>>(),
+            more[100..].to_vec()
+        );
+        // Project-wide mail is never direct mail; an unknown cursor reads as none.
+        env.send(&sender, Address::Project(project_of(&me)), "everyone")
+            .await;
+        assert_eq!(
+            store
+                .undelivered_direct_mail(to, Some(MessageId::new()))
+                .await
+                .unwrap()
+                .len(),
+            121
+        );
+        // Acked mail is gone.
+        env.msgs.ack(Caller::Agent(&me), &[new]).await.unwrap();
+        assert_eq!(
+            store.undelivered_direct_mail(to, None).await.unwrap().len(),
+            120
+        );
+    }
+);

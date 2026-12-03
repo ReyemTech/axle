@@ -32,6 +32,13 @@ pub trait ReceiverLeases: Send + Sync {
     /// Gives the lease up, only for its current holder (a taken-over watcher's release
     /// clears nothing). A `monitor` wake channel falls back to `none`.
     async fn release(&self, session: SessionId, receiver: &str) -> StoreResult<bool>;
+    /// Whether `receiver` holds an unexpired lease for `session` at `now`.
+    async fn holds(
+        &self,
+        session: SessionId,
+        receiver: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
     /// Whether any receiver holds an unexpired lease for `session`.
     async fn live(&self, session: SessionId, now: OffsetDateTime) -> StoreResult<bool>;
 }
@@ -65,6 +72,19 @@ impl ReceiverLeases for StoreLeases {
 
     async fn release(&self, session: SessionId, receiver: &str) -> StoreResult<bool> {
         self.store.release_receiver(session, receiver).await
+    }
+
+    async fn holds(
+        &self,
+        session: SessionId,
+        receiver: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        Ok(self
+            .store
+            .receiver_lease(session)
+            .await?
+            .is_some_and(|lease| lease.receiver == receiver && lease.until > now))
     }
 
     async fn live(&self, session: SessionId, now: OffsetDateTime) -> StoreResult<bool> {

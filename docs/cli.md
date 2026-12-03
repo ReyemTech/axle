@@ -298,13 +298,15 @@ holds the lease, so each wake is printed once.
   gone, Ctrl-C or SIGTERM) it gives the lease up, so the next watcher is accepted at once and
   the session stops counting as wakeable. A watcher that was taken over releases nothing.
 - **Gaps in the stream.** Each time the stream (re)connects, and whenever the server reports
-  it lagged, the watcher re-reads the session's unread mail. Mail the hooks have not shown
-  and no watcher has woken the session for (`<pid>.seen`, `<pid>.rewoken`) prints one line
-  that names how many messages wait, with no peer-written text. Every print, a stream wake
-  included, records the mail unread at that moment in `<pid>.rewoken`, so neither a
-  reconnect nor the next watcher announces it again. After a gap it recovers missed mail
-  only: a missed review or CI wake on a task is picked up by the next hook or nudge, not by
-  the watcher.
+  it lagged, the watcher asks the server (`POST /v1/receiver/pending`) whether direct mail
+  newer than its cursor (`<pid>.watch_cursor`) would wake the session now. The server
+  applies the router's own rules (paused wake-ups, quiet hours, the peer guards, no wake for
+  project-wide mail, peer mail never pushed into a busy turn) and leaves out mail the hooks
+  already showed. When it says yes, the watcher prints one line that names how many
+  messages wait, with no peer-written text. Every print, a stream wake included, advances
+  the cursor to the newest mail at that moment, so neither a reconnect nor the next watcher
+  announces it again. After a gap it recovers missed mail only: a missed review or CI wake
+  on a task is picked up by the next hook or nudge, not by the watcher.
 - **Fails open.** A server outage is retried quietly. With `--rewake`, every outcome but a
   wake exits 0, so the hook never blocks its harness.
 - **What it prints** is the server's framed wake text, as the bridge would type it. Only the
@@ -768,7 +770,7 @@ or the prices file; the server does not need to stop.
 | `~/.axl/tokens/<name>` | This machine's token for the named server `<name>` (`axl server add`), mode 0600. |
 | `~/.axl/projects.toml` | Repositories bound to a server and scope (`axl scope bind`). |
 | `~/.axl/install-manifest.json` | What `axl install` changed, for `axl uninstall`. |
-| `~/.axl/sessions/<pid>.json` | The bridge's session, for the hooks to find. `<pid>.seen` lists messages the hooks already surfaced; `<pid>.<session>.nudged` marks the one-time "working without an axle task" reminder as given, and `<pid>.<session>.leases` caches "holds a task" for 5 minutes. In a Claude Agent SDK host, `<pid>.rewake.json` records the asyncRewake gate, `<pid>.rewake.waiter` the newest waiter, `<pid>.rewake.wake` a wake handed to it, `<pid>.rewoken` the messages it woke the session for, and `<pid>.<session>.asked` the last pre-question deny. The bridge removes them with the session file. |
+| `~/.axl/sessions/<pid>.json` | The bridge's session, for the hooks to find. `<pid>.seen` lists messages the hooks already surfaced; `<pid>.<session>.nudged` marks the one-time "working without an axle task" reminder as given, and `<pid>.<session>.leases` caches "holds a task" for 5 minutes. In a Claude Agent SDK host, `<pid>.rewake.json` records the asyncRewake gate, `<pid>.rewake.waiter` the newest waiter, `<pid>.rewake.wake` a wake handed to it, `<pid>.rewoken` the messages it woke the session for, and `<pid>.<session>.asked` the last pre-question deny. `<pid>.watch_cursor` is the newest mail an `axl watch` accounted for. The bridge removes them with the session file. |
 | `<file>.axl-backup-<UTC timestamp>` | A copy of a harness file from before it was edited. |
 | `~/.axl/logs/axl.log` | The local service's log. |
 

@@ -55,9 +55,17 @@ struct ClaimBody {
     ttl_s: i64,
 }
 
-#[derive(Debug, Deserialize)]
-struct IdOnly {
-    id: String,
+/// The server's answer to [`ReceiverClient::pending`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Pending {
+    /// Whether the session should be woken now.
+    pub wake: bool,
+    /// How many messages would wake it.
+    #[serde(default)]
+    pub count: u32,
+    /// The newest message the server considered: the next cursor once printed.
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 /// One watcher's connection to its session's receiver lease.
@@ -188,31 +196,27 @@ impl ReceiverClient {
             .unwrap_or(false))
     }
 
-    /// The ids of the session's unread messages (`GET /v1/inbox/summary`), the durable state
-    /// a watcher re-reads after a gap in its event stream.
-    pub async fn unread_ids(&self) -> Result<Vec<String>, Rejected> {
-        let url = format!(
-            "{}/v1/inbox/summary?session={}&limit=100",
-            self.server_url, self.session
-        );
-        let res = self
-            .http
-            .get(url)
-            .bearer_auth(&self.token)
-            .send()
-            .await
-            .map_err(|e| {
-                Rejected::Unreachable(format!("axle server unreachable: {}", e.without_url()))
-            })?;
+    /// Asks the server whether direct mail newer than `after` (a message id) would wake the
+    /// session now (`POST /v1/receiver/pending`), by the router's rules. `Ok(None)` when this
+    /// watcher no longer holds the lease (`409`): it must print nothing.
+    pub async fn pending(&self, after: Option<&str>) -> Result<Option<Pending>, Rejected> {
+        let body = json!({
+            "session_id": self.session,
+            "receiver_id": self.receiver_id,
+            "after": after,
+        });
+        let res = self.post("receiver/pending", &body).await?;
         let status = res.status();
+        if status == StatusCode::CONFLICT {
+            return Ok(None);
+        }
         if !status.is_success() {
             return Err(refusal(status, res).await);
         }
-        let items: Vec<IdOnly> = res
-            .json()
+        res.json::<Pending>()
             .await
-            .map_err(|e| Rejected::Other(format!("bad inbox summary: {}", e.without_url())))?;
-        Ok(items.into_iter().map(|i| i.id).collect())
+            .map(Some)
+            .map_err(|e| Rejected::Other(format!("bad pending answer: {}", e.without_url())))
     }
 
     /// Reports that this watcher printed a wake (`POST /v1/wake/result`, outcome `sent`).

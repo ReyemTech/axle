@@ -44,6 +44,7 @@ pub fn routes() -> Router<AppState> {
         .route("/wake/result", post(wake_result))
         .route("/wake/validate", post(wake_validate))
         .route("/receiver", post(receiver).delete(release_receiver))
+        .route("/receiver/pending", post(receiver_pending))
         .route("/session", get(session_state))
         .route("/events", get(events))
         .route("/inbox/summary", get(inbox_summary))
@@ -918,6 +919,61 @@ async fn release_receiver(
         .await
         .map_err(ApiError::internal)?;
     Ok(Json(serde_json::json!({ "released": released })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PendingRequest {
+    pub session_id: SessionId,
+    pub receiver_id: String,
+    /// The newest message the watcher has already accounted for; absent on its first call.
+    #[serde(default)]
+    pub after: Option<MessageId>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PendingResponse {
+    pub wake: bool,
+    pub count: u32,
+    pub cursor: Option<MessageId>,
+}
+
+/// An `axl watch` reconciling after a gap in its event stream: whether direct mail newer
+/// than `after` would wake the session now, by the router's own rules
+/// (`WakeService::receiver_pending`). Only the live holder of the session's receiver lease
+/// may ask: `409 {"wake": false}` otherwise, so a watcher that lost its lease prints nothing.
+async fn receiver_pending(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    Json(req): Json<PendingRequest>,
+) -> Result<Response, ApiError> {
+    let r = session_for(&state, token, req.session_id).await?;
+    let holds = state
+        .receivers
+        .holds(r.session.id, req.receiver_id.trim(), state.clock.now())
+        .await
+        .map_err(ApiError::internal)?;
+    if !holds {
+        return Ok((
+            StatusCode::CONFLICT,
+            Json(PendingResponse {
+                wake: false,
+                count: 0,
+                cursor: req.after,
+            }),
+        )
+            .into_response());
+    }
+    let p = state
+        .wake
+        .receiver_pending(r.session.id, req.after)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(PendingResponse {
+        wake: p.wake,
+        count: p.count,
+        cursor: p.cursor,
+    })
+    .into_response())
 }
 
 /// The wake channel a heartbeat records: a live receiver lease (an `axl watch`) makes a
