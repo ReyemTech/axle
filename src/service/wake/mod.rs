@@ -1034,8 +1034,17 @@ impl WakeService {
             }
             return Ok(None);
         }
-        if self.session_cap(session, now).await?.is_some() {
-            return Ok(None);
+        if let Some(trigger) = due
+            .iter()
+            .map(|(row, _)| row.trigger)
+            .find(|trigger| !human_trigger(*trigger))
+            && self.session_cap(session, trigger, now).await?.is_some()
+        {
+            // Send only human-triggered rows now; capped peer/task rows stay pending.
+            due.retain(|(row, _)| human_trigger(row.trigger));
+            if due.is_empty() {
+                return Ok(None);
+            }
         }
         let reservation = self.reservation(session, None, now, false);
         if !self.store.reserve_session(&reservation).await? {
@@ -1295,7 +1304,7 @@ impl WakeService {
             if from.is_some() && self.peer_session_spent(session.id, now).await?.is_some() {
                 continue;
             }
-            if self.session_cap(session.id, now).await?.is_some() {
+            if self.session_cap(session.id, trigger, now).await?.is_some() {
                 continue;
             }
             let reservation = self.reservation(session.id, None, now, false);
@@ -1395,7 +1404,7 @@ impl WakeService {
             let why = if session.turn_state == TurnState::Idle
                 && session.wake_channel != WakeChannel::None
             {
-                self.session_cap(session.id, now)
+                self.session_cap(session.id, trigger, now)
                     .await?
                     .unwrap_or(DEFERRED_BUSY)
             } else {
@@ -1459,7 +1468,7 @@ impl WakeService {
                 return Ok(SteerResult::Reserved);
             }
         }
-        if let Some(why) = self.session_cap(session, now).await? {
+        if let Some(why) = self.session_cap(session, trigger, now).await? {
             return Ok(SteerResult::Capped(why));
         }
         {
@@ -1585,7 +1594,7 @@ impl WakeService {
             }
             return Ok(None);
         }
-        if let Some(why) = self.session_cap(session, now).await? {
+        if let Some(why) = self.session_cap(session, trigger, now).await? {
             if !continuing {
                 self.log(skip(why)).await?;
             }
@@ -2074,7 +2083,7 @@ impl WakeService {
         trigger: WakeTrigger,
         now: OffsetDateTime,
     ) -> StoreResult<Option<&'static str>> {
-        if let Some(why) = self.session_cap(session, now).await? {
+        if let Some(why) = self.session_cap(session, trigger, now).await? {
             return Ok(Some(why));
         }
         if let Some(t) = task
@@ -2086,12 +2095,16 @@ impl WakeService {
     }
 
     /// Which session cap `session` is over, if any: `sent` prompts in the last minute and
-    /// hour (a coalesced deferred wake counts once).
+    /// hour (a coalesced deferred wake counts once). Human-caused triggers bypass both caps.
     async fn session_cap(
         &self,
         session: SessionId,
+        trigger: WakeTrigger,
         now: OffsetDateTime,
     ) -> StoreResult<Option<&'static str>> {
+        if human_trigger(trigger) {
+            return Ok(None);
+        }
         let sent = |window: Duration| AttemptQuery {
             kind: WakeKind::Wake,
             outcome: WakeOutcome::Sent,

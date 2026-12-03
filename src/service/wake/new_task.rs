@@ -95,7 +95,7 @@ impl WakeService {
             if session.turn_state != TurnState::Idle {
                 continue;
             }
-            if let Some(why) = self.session_cap(session.id, now).await? {
+            if let Some(why) = self.session_cap(session.id, trigger, now).await? {
                 self.defer_new_task(task, session.id, why, now).await?;
                 continue;
             }
@@ -341,7 +341,7 @@ impl WakeService {
             self.defer_inbox(session, trigger, from, why, now).await?;
             return Ok(None);
         }
-        if let Some(why) = self.session_cap(session, now).await? {
+        if let Some(why) = self.session_cap(session, trigger, now).await? {
             self.defer_inbox(session, trigger, from, why, now).await?;
             return Ok(None);
         }

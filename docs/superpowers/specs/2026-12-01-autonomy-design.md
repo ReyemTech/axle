@@ -627,7 +627,7 @@ false for resume. `ignored_for_routing` gains `autonomy_nudged`.
 | Two passes, or a pass and `place_queued`, at once | One pass at a time (`try_lock`); routing decisions under the router's `routing` mutex, as today |
 | The owner session disappears | Owner offline holds resume; its heartbeat stops renewing the lease, the lease lapses, and (pickup mode) the lapsed claim is routed to another session through the takeover claim |
 | Server restart | Nothing to lose: counts, times and holds are re-derived from the store on the first pass |
-| The human posts while autonomy is nudging | The human's wake is `HumanPost` as today; session caps keep it to one prompt a minute; the post re-arms the count |
+| The human posts while autonomy is nudging | The human's wake is `HumanPost`; human-triggered mail bypasses session caps and the task gap; the post re-arms the count |
 | Limit or budget crossed mid-turn | That turn finishes; no new autonomous wake on that account until the window's reset and a fresh reading (subscription), or tomorrow (API) |
 | Limit readings stop (statusline wrapper removed, bridge down, app-server without the method) | Readings go stale after 15 minutes and the account holds; the panel says "no limit reading for N minutes" |
 | A reading from the harness's clock in the future or far past | `observed_at` is clamped to `received_at` and refused when more than a day old, so a bad clock cannot keep a reading fresh |
