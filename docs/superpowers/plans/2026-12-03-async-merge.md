@@ -10,7 +10,8 @@ UUIDs durably across restarts, and safely reconcile results after GitHub's 24-ho
 owns readiness, per-task serialization, persistence, and event/note recording. A pending row
 identifies the original PR and submitted head. Both stores use UUID-guarded writes. On expired
 result `404`, the service freshly reads PR state and, for an open PR, its merge-queue entry
-before clearing the row.
+before clearing the row. GHES uses synchronous merge for clean PRs without a queue; blocked
+PRs with a confirmed base queue use GraphQL `enqueuePullRequest` guarded by `expectedHeadOid`.
 
 ## Tasks
 

@@ -13,9 +13,10 @@ use serde::de::DeserializeOwned;
 use time::OffsetDateTime;
 
 use super::api::{
-    AsyncMergeResponse, GqlMergeQueueEntryResponse, GqlPull, GqlResponse, GqlThreads,
-    GqlThreadsResponse, MERGE_QUEUE_ENTRY_QUERY, MergeResult, REVIEW_STATE_QUERY,
-    REVIEW_THREADS_QUERY,
+    AsyncMergeResponse, ENQUEUE_PULL_REQUEST, GqlEnqueueResponse, GqlError,
+    GqlMergeQueueEntryResponse, GqlMergeQueueResponse, GqlPull, GqlResponse, GqlThreads,
+    GqlThreadsResponse, MERGE_QUEUE_ENTRY_QUERY, MERGE_QUEUE_QUERY, MergeQueueEntry, MergeResult,
+    REVIEW_STATE_QUERY, REVIEW_THREADS_QUERY,
 };
 use super::credentials::{GithubCredentials, TokenPurpose};
 use crate::clock::Clock;
@@ -141,6 +142,10 @@ pub enum MergeRefused {
     /// GitHub's structured validation response explicitly rejected `merge_method`.
     #[error("GitHub refused the selected merge method")]
     MethodNotAllowed,
+    #[error("GitHub says the base branch requires its merge queue")]
+    QueueRequired,
+    #[error("GitHub did not add the pull request to its merge queue")]
+    QueueRefused,
     #[error("GitHub refused the merge (403): the merge token may not merge in this repository")]
     Forbidden,
     #[error("GitHub: no access to the repository or pull request")]
@@ -231,6 +236,11 @@ impl GithubClient {
             merge_queue_cache: Mutex::new(HashMap::new()),
             metrics: None,
         }
+    }
+
+    /// Whether this client targets GitHub Enterprise Server's REST API base.
+    pub fn is_github_enterprise_server(&self) -> bool {
+        self.api_url.trim_end_matches('/').ends_with("/api/v3")
     }
 
     /// Counts requests in `metrics` and reports the rate reading there.
@@ -448,6 +458,59 @@ impl GithubClient {
         Ok(state)
     }
 
+    /// Whether `branch` in `repo` has a merge queue, as required by the GHES merge fallback.
+    pub async fn has_merge_queue(&self, repo: &RepoRef, branch: &str) -> Result<bool, GhError> {
+        let body: GqlMergeQueueResponse = self
+            .graphql(
+                repo,
+                TokenPurpose::Read,
+                MERGE_QUEUE_QUERY,
+                serde_json::json!({ "owner": repo.owner, "name": repo.name, "branch": branch }),
+            )
+            .await?;
+        if !body.errors.is_empty() {
+            return Err(GhError::Graphql);
+        }
+        let Some(repository) = body.data.and_then(|data| data.repository) else {
+            return Err(GhError::Graphql);
+        };
+        Ok(repository.merge_queue.is_some())
+    }
+
+    /// Add PR `node_id` to the merge queue only if its head still matches `expected_head_oid`.
+    pub async fn enqueue(
+        &self,
+        repo: &RepoRef,
+        node_id: &str,
+        expected_head_oid: &str,
+    ) -> Result<MergeQueueEntry, MergeRefused> {
+        if node_id.is_empty() {
+            return Err(MergeRefused::QueueRefused);
+        }
+        if !self.can_merge(repo).await {
+            return Err(MergeRefused::NoMergeToken);
+        }
+        let body: GqlEnqueueResponse = self
+            .graphql(
+                repo,
+                TokenPurpose::Merge,
+                ENQUEUE_PULL_REQUEST,
+                serde_json::json!({ "id": node_id, "head": expected_head_oid }),
+            )
+            .await
+            .map_err(|error| match error {
+                GhError::NotFound => MergeRefused::NoAccess,
+                other => MergeRefused::Gh(other),
+            })?;
+        if !body.errors.is_empty() {
+            return Err(enqueue_refusal(&body.errors));
+        }
+        body.data
+            .and_then(|data| data.enqueue_pull_request)
+            .and_then(|payload| payload.merge_queue_entry)
+            .ok_or(MergeRefused::QueueRefused)
+    }
+
     /// `PUT /repos/{o}/{r}/pulls/{number}/merge-async`. On GHES, whose REST API is served
     /// from `/api/v3` and whose current API docs do not expose the async route, use the
     /// synchronous REST endpoint. A 404/405 from an async request is never treated as proof
@@ -460,7 +523,7 @@ impl GithubClient {
         sha: &str,
         method: MergeMethod,
     ) -> Result<AsyncMergeResult, MergeRefused> {
-        if self.api_url.trim_end_matches('/').ends_with("/api/v3") {
+        if self.is_github_enterprise_server() {
             let merged = self.merge_sync(repo, number, sha, method).await?;
             return if merged.merged {
                 Ok(AsyncMergeResult::Merged { sha: merged.sha })
@@ -716,7 +779,18 @@ impl GithubClient {
         }
         let headers = resp.headers().clone();
         Err(match status.as_u16() {
-            405 => MergeRefused::NotMergeable,
+            405 => {
+                let body = resp.bytes().await.unwrap_or_default();
+                let message = serde_json::from_slice::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|value| value.get("message")?.as_str().map(str::to_lowercase))
+                    .unwrap_or_default();
+                if message.contains("merge queue") {
+                    MergeRefused::QueueRequired
+                } else {
+                    MergeRefused::NotMergeable
+                }
+            }
             409 => MergeRefused::HeadMoved,
             422 => MergeRefused::Invalid,
             403 if !headers
@@ -774,6 +848,32 @@ fn valid_uuid(value: &str) -> bool {
 
 fn valid_sha(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Classify GraphQL enqueue errors using only stable codes and expected-head wording.
+fn enqueue_refusal(errors: &[GqlError]) -> MergeRefused {
+    if errors
+        .iter()
+        .any(|error| error.kind.as_deref() == Some("FORBIDDEN"))
+    {
+        return MergeRefused::Forbidden;
+    }
+    if errors
+        .iter()
+        .any(|error| error.kind.as_deref() == Some("NOT_FOUND"))
+    {
+        return MergeRefused::NoAccess;
+    }
+    if errors.iter().any(|error| {
+        let message = error.message.to_ascii_lowercase();
+        message.contains("expected head")
+            || message.contains("head oid")
+            || message.contains("expectedheadoid")
+    }) {
+        MergeRefused::HeadMoved
+    } else {
+        MergeRefused::QueueRefused
+    }
 }
 
 fn parse_async_merge(

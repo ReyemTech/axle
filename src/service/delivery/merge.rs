@@ -141,6 +141,9 @@ fn refusal_hint(r: &MergeRefused) -> &'static str {
             "open the PR on GitHub to see what it needs."
         }
         MergeRefused::MethodNotAllowed => "check the repository's enabled merge methods on GitHub.",
+        MergeRefused::QueueRequired | MergeRefused::QueueRefused => {
+            "open the PR on GitHub to see what its merge queue needs."
+        }
         MergeRefused::Forbidden => {
             "give AXL_GITHUB_MERGE_TOKEN the Contents repository permission set to write here."
         }
@@ -247,8 +250,20 @@ impl DeliveryService {
             }));
         }
         let findings = self.store.review_findings(task.id).await?;
+        let mut reasons = not_ready(&pr, &findings, effective.blocking_severity());
+        if merger.is_github_enterprise_server()
+            && pr.mergeable.as_deref() == Some("blocked")
+            && pr.ci_state == CiState::Passing
+            && let Some(base) = pr.base_ref.as_deref()
+            && !merger
+                .has_merge_queue(&repo, base)
+                .await
+                .map_err(MergeError::Read)?
+        {
+            reasons.push("Branch rules block the merge.".into());
+        }
         Ok(Some(MergeOffer {
-            not_ready: not_ready(&pr, &findings, effective.blocking_severity()),
+            not_ready: reasons,
             branch_rules_may_block: pr.mergeable.as_deref() == Some("blocked")
                 && pr.ci_state == CiState::Passing,
             pending: false,
@@ -503,7 +518,21 @@ impl DeliveryService {
             return Err(MergeError::GithubNotReady("it is a draft".into()));
         }
         match live.mergeable_state.as_deref() {
-            Some("clean") | Some("blocked") => {}
+            Some("clean") => {}
+            Some("blocked") if !merger.is_github_enterprise_server() => {}
+            Some("blocked") => {
+                if merger
+                    .has_merge_queue(repo, &live.base.ref_)
+                    .await
+                    .map_err(MergeError::Read)?
+                {
+                    let queued = self.enqueue_for_ui(merger, repo, &head, &live).await?;
+                    return Ok((head, MergeMethod::Merge, queued));
+                }
+                return Err(MergeError::GithubNotReady(
+                    "branch rules block the merge".into(),
+                ));
+            }
             other => {
                 return Err(MergeError::GithubNotReady(format!(
                     "mergeable state {}",
@@ -527,10 +556,42 @@ impl DeliveryService {
             match merger.merge_async(repo, number, &head, candidate).await {
                 Ok(accepted) => return Ok((head, candidate, accepted)),
                 Err(MergeRefused::MethodNotAllowed) if index + 1 < candidates.len() => continue,
+                Err(MergeRefused::QueueRequired) => {
+                    let queued = self.enqueue_for_ui(merger, repo, &head, &live).await?;
+                    return Ok((head, candidate, queued));
+                }
                 Err(error) => return Err(MergeError::Refused(error)),
             }
         }
         Err(MergeError::NoMethod)
+    }
+
+    /// Enqueues only after a blocked GHES PR's base queue was confirmed or its sync endpoint
+    /// explicitly reported that the branch requires a queue.
+    async fn enqueue_for_ui(
+        &self,
+        merger: &GithubClient,
+        repo: &RepoRef,
+        head: &str,
+        live: &PullRequest,
+    ) -> Result<AsyncMergeResult, MergeError> {
+        let node_id = live
+            .node_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .ok_or(MergeError::Refused(MergeRefused::QueueRefused))?;
+        let entry = merger
+            .enqueue(repo, node_id, head)
+            .await
+            .map_err(MergeError::Refused)?;
+        Ok(AsyncMergeResult::Enqueued {
+            state: entry.state.filter(|state| {
+                !state.is_empty()
+                    && state.len() <= 32
+                    && state.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+            }),
+            position: entry.position.filter(|position| *position > 0),
+        })
     }
 
     /// The history event and the thread note of an enqueue from the UI.

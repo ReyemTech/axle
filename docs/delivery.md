@@ -568,7 +568,11 @@ repository and PR. Failed reads are retried on the next page refresh. GitHub's P
 details when an entry leaves the queue or its checks fail. On GitHub Enterprise Server,
 whose REST API base is `/api/v3`, Axle uses the
 synchronous merge endpoint because the async endpoint is not available in the documented
-GHES API. Other HTTP errors, including `404` and `405`, do not trigger that fallback.
+GHES API. A PR GitHub marks `blocked` is enqueued through GraphQL when its base branch has a
+merge queue; a clean PR without a required queue uses the synchronous merge endpoint. If that
+endpoint returns a `405` explicitly naming the merge queue, Axle enqueues with
+`expectedHeadOid` set to the head it checked. Other failures, including unrelated `404` and
+`405` responses, do not trigger enqueueing.
 
 ### Fallback match by short id
 

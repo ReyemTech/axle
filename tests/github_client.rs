@@ -668,9 +668,23 @@ async fn gh_enterprise_server_uses_sync_endpoint_only_for_its_configured_api_bas
     stub.on(
         "PUT",
         "/api/v3/repos/acme/web/pulls/12/merge",
-        vec![StubResponse::ok(serde_json::json!({
-            "merged": true, "sha": "merge-123"
-        }))],
+        vec![
+            StubResponse::ok(serde_json::json!({
+                "merged": true, "sha": "merge-123"
+            })),
+            StubResponse::json(
+                405,
+                serde_json::json!({
+                    "message": "Pull Request is not mergeable"
+                }),
+            ),
+            StubResponse::json(
+                405,
+                serde_json::json!({
+                    "message": "Changes must be made through the merge queue"
+                }),
+            ),
+        ],
     );
     let c = client(&format!("{}/api/v3", stub.url), store, Some("write-token"));
     assert_eq!(
@@ -681,11 +695,58 @@ async fn gh_enterprise_server_uses_sync_endpoint_only_for_its_configured_api_bas
             sha: Some("merge-123".into())
         }
     );
+    assert!(matches!(
+        c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge)
+            .await,
+        Err(axle::delivery::github::client::MergeRefused::NotMergeable)
+    ));
+    assert!(matches!(
+        c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge)
+            .await,
+        Err(axle::delivery::github::client::MergeRefused::QueueRequired)
+    ));
     let requests = stub.requests();
-    assert_eq!(requests.len(), 1);
+    assert_eq!(requests.len(), 3);
     assert_eq!(
         requests[0].path_and_query,
         "/api/v3/repos/acme/web/pulls/12/merge"
+    );
+}
+
+#[tokio::test]
+async fn ghes_merge_queue_lookup_and_enqueue_use_expected_head_oid() {
+    let (store, _db) = common::sqlite_store().await;
+    let stub = GithubStub::start().await;
+    let c = client(&format!("{}/api/v3", stub.url), store, Some("write-token"));
+    stub.on_as(
+        "POST",
+        "/api/graphql",
+        "Bearer write-token",
+        vec![
+            StubResponse::ok(serde_json::json!({
+                "data": { "repository": { "mergeQueue": { "id": "MQ_main" } } }
+            })),
+            StubResponse::ok(serde_json::json!({
+                "data": { "enqueuePullRequest": { "mergeQueueEntry": {
+                    "id": "MQE_1", "position": 1, "state": "QUEUED"
+                } } }
+            })),
+        ],
+    );
+    assert!(c.has_merge_queue(&repo(), "main").await.unwrap());
+    let entry = c
+        .enqueue(&repo(), "PR_kwDOacme12", "a".repeat(40).as_str())
+        .await
+        .unwrap();
+    assert_eq!(entry.position, Some(1));
+    let requests = stub.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].path_and_query, "/api/graphql");
+    let body: serde_json::Value = serde_json::from_str(&requests[1].body).unwrap();
+    assert!(body["query"].as_str().unwrap().contains("expectedHeadOid"));
+    assert_eq!(
+        body["variables"],
+        serde_json::json!({"id": "PR_kwDOacme12", "head": "a".repeat(40)})
     );
 }
 

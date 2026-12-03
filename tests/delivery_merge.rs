@@ -28,6 +28,8 @@ const KEY: &str = "github.com/acme/web";
 const PULL: &str = "/repos/acme/web/pulls/12";
 const REPO: &str = "/repos/acme/web";
 const MERGE: &str = "/repos/acme/web/pulls/12/merge-async";
+const GHES_PULL: &str = "/api/v3/repos/acme/web/pulls/12";
+const GHES_REPO: &str = "/api/v3/repos/acme/web";
 
 struct Fx {
     stub: GithubStub,
@@ -39,10 +41,18 @@ struct Fx {
 }
 
 async fn fx_with(merge_token: Option<&str>) -> Fx {
+    fx_with_api(merge_token, false).await
+}
+
+async fn fx_with_api(merge_token: Option<&str>, ghes: bool) -> Fx {
     let stub = GithubStub::start().await;
     let (store, db) = common::sqlite_store().await;
     let clock = Arc::new(TestClock::new(T0));
-    let url = stub.url.clone();
+    let url = if ghes {
+        format!("{}/api/v3", stub.url)
+    } else {
+        stub.url.clone()
+    };
     let merge_token = merge_token.map(str::to_string);
     let config = ServerConfig::from_lookup(|k| match k {
         "DATABASE_URL" => Some("sqlite::memory:".into()),
@@ -87,6 +97,10 @@ async fn fx_with(merge_token: Option<&str>) -> Fx {
 
 async fn fx() -> Fx {
     fx_with(Some("w0k")).await
+}
+
+async fn fx_ghes() -> Fx {
+    fx_with_api(Some("w0k"), true).await
 }
 
 impl Fx {
@@ -219,6 +233,7 @@ fn live(head: &str, mergeable_state: &str) -> Value {
         "base": { "ref": "main", "repo": { "default_branch": "main" } },
         "mergeable": mergeable_state == "clean", "mergeable_state": mergeable_state,
         "draft": mergeable_state == "draft",
+        "node_id": "PR_kwDOacme12",
     })
 }
 
@@ -713,6 +728,144 @@ async fn pending_merge_survives_restart_and_checks_the_same_request() {
             .unwrap()
             .iter()
             .any(|event| event.kind == TaskEventKind::MergeFailedFromUi)
+    );
+}
+
+#[tokio::test]
+async fn ghes_queue_required_pr_is_enqueued_with_an_expected_head() {
+    let f = fx_ghes().await;
+    let task = f.linked("blocked", CiState::Passing).await;
+    f.allow(true).await;
+    let graphql = "/api/graphql";
+    f.stub
+        .get(GHES_PULL, vec![StubResponse::ok(live("aa1", "blocked"))]);
+    f.stub.on_as(
+        "POST",
+        graphql,
+        "Bearer r0k",
+        vec![StubResponse::ok(json!({
+            "data": {"repository": {"mergeQueue": {"id": "MQ_main"}}}
+        }))],
+    );
+    f.stub.on_as(
+        "POST",
+        graphql,
+        "Bearer w0k",
+        vec![StubResponse::ok(json!({
+            "data": {"enqueuePullRequest": {"mergeQueueEntry": {
+                "id": "MQE_1", "position": 2, "state": "QUEUED"
+            }}}
+        }))],
+    );
+
+    assert!(matches!(
+        f.submit(&task).await.unwrap(),
+        MergeOutcome::Queued(q) if q.number == 12 && q.position == Some(2) && q.state.as_deref() == Some("QUEUED")
+    ));
+    let requests = f.stub.requests();
+    assert!(
+        requests.iter().all(|request| request.method != "PUT"),
+        "queue-required PRs must not use the synchronous merge endpoint"
+    );
+    let read = requests
+        .iter()
+        .find(|request| {
+            request.method == "POST" && request.authorization.as_deref() == Some("Bearer r0k")
+        })
+        .unwrap();
+    let read_body: Value = serde_json::from_str(&read.body).unwrap();
+    assert!(read_body["query"].as_str().unwrap().contains("mergeQueue"));
+    assert_eq!(read_body["variables"]["branch"], "main");
+    let enqueue = requests
+        .iter()
+        .find(|request| {
+            request.method == "POST" && request.authorization.as_deref() == Some("Bearer w0k")
+        })
+        .unwrap();
+    let enqueue_body: Value = serde_json::from_str(&enqueue.body).unwrap();
+    assert!(
+        enqueue_body["query"]
+            .as_str()
+            .unwrap()
+            .contains("expectedHeadOid")
+    );
+    assert_eq!(
+        enqueue_body["variables"],
+        json!({ "id": "PR_kwDOacme12", "head": "aa1" })
+    );
+    let event = f
+        .store
+        .task_events(task.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|event| event.kind == TaskEventKind::QueuedFromUi)
+        .unwrap();
+    assert_eq!(event.payload.as_ref().unwrap()["head_sha"], "aa1");
+}
+
+#[tokio::test]
+async fn ghes_clean_pr_without_queue_uses_synchronous_merge() {
+    let f = fx_ghes().await;
+    let task = f.linked("clean", CiState::Passing).await;
+    f.allow(true).await;
+    f.stub
+        .get(GHES_PULL, vec![StubResponse::ok(live("aa1", "clean"))]);
+    f.stub.get(
+        GHES_REPO,
+        vec![StubResponse::ok(json!({
+            "allow_merge_commit": true,
+            "allow_squash_merge": true,
+            "allow_rebase_merge": false
+        }))],
+    );
+    f.stub.on(
+        "PUT",
+        "/api/v3/repos/acme/web/pulls/12/merge",
+        vec![StubResponse::ok(json!({ "merged": true, "sha": "cafe" }))],
+    );
+
+    assert!(matches!(
+        f.submit(&task).await.unwrap(),
+        MergeOutcome::Merged(merged) if merged.number == 12
+    ));
+    let requests = f.stub.requests();
+    assert!(requests.len() >= 3);
+    assert!(requests.iter().any(|request| {
+        request.method == "PUT" && request.path_and_query == "/api/v3/repos/acme/web/pulls/12/merge"
+    }));
+    assert!(requests.iter().all(|request| request.method != "POST"));
+}
+
+#[tokio::test]
+async fn ghes_unrelated_sync_405_does_not_enqueue() {
+    let f = fx_ghes().await;
+    let task = f.linked("clean", CiState::Passing).await;
+    f.allow(true).await;
+    f.stub
+        .get(GHES_PULL, vec![StubResponse::ok(live("aa1", "clean"))]);
+    f.stub.get(
+        GHES_REPO,
+        vec![StubResponse::ok(json!({ "allow_merge_commit": true }))],
+    );
+    f.stub.on(
+        "PUT",
+        "/api/v3/repos/acme/web/pulls/12/merge",
+        vec![StubResponse::json(
+            405,
+            json!({ "message": "Pull Request is not mergeable" }),
+        )],
+    );
+
+    assert!(matches!(
+        f.submit(&task).await,
+        Err(MergeError::Refused(MergeRefused::NotMergeable))
+    ));
+    assert!(
+        f.stub
+            .requests()
+            .iter()
+            .all(|request| request.method != "POST")
     );
 }
 

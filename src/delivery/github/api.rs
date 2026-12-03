@@ -28,6 +28,9 @@ pub struct PullRequest {
     pub mergeable_state: Option<String>,
     #[serde(default)]
     pub draft: bool,
+    /// GraphQL node id used by `enqueuePullRequest`.
+    #[serde(default)]
+    pub node_id: Option<String>,
     /// Who opened the PR. An agent replying in its review threads with `gh` posts as this
     /// account, so replies by it are the owner's own (see `only_author_replies`).
     #[serde(default)]
@@ -231,6 +234,78 @@ pub const MERGE_QUEUE_ENTRY_QUERY: &str = "query($owner: String!, $name: String!
     pullRequest(number: $number) { mergeQueueEntry { state } }
   }
 }";
+
+/// Whether a base branch requires merging through a queue (GHES fallback path).
+pub const MERGE_QUEUE_QUERY: &str = "query($owner: String!, $name: String!, $branch: String!) {
+  repository(owner: $owner, name: $name) { mergeQueue(branch: $branch) { id } }
+}";
+
+/// Add a PR to the queue only while its head still matches the SHA Axle checked.
+pub const ENQUEUE_PULL_REQUEST: &str = "mutation($id: ID!, $head: GitObjectID!) {
+  enqueuePullRequest(input: { pullRequestId: $id, expectedHeadOid: $head }) {
+    mergeQueueEntry { id position state }
+  }
+}";
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GqlMergeQueueResponse {
+    pub data: Option<GqlMergeQueueData>,
+    #[serde(default)]
+    pub errors: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GqlMergeQueueData {
+    pub repository: Option<GqlMergeQueueRepository>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GqlMergeQueueRepository {
+    pub merge_queue: Option<GqlMergeQueueId>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GqlMergeQueueId {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GqlEnqueueResponse {
+    pub data: Option<GqlEnqueueData>,
+    #[serde(default)]
+    pub errors: Vec<GqlError>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GqlEnqueueData {
+    pub enqueue_pull_request: Option<GqlEnqueuePayload>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GqlEnqueuePayload {
+    pub merge_queue_entry: Option<MergeQueueEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MergeQueueEntry {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub position: Option<i64>,
+    #[serde(default)]
+    pub state: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GqlError {
+    #[serde(rename = "type", default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub message: String,
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]

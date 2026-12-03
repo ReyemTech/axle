@@ -19,6 +19,11 @@ terminal outcomes, and recover safely after GitHub expires a result.
   draft and mergeable state, and the repository's allowed merge methods.
 - Axle sends the tested head SHA and `merge_action: default` to
   `PUT /pulls/{number}/merge-async`.
+- On GitHub Enterprise Server (`/api/v3`), where the async endpoint is unavailable, clean PRs
+  without a queue keep the synchronous merge path. A blocked PR is enqueued through GraphQL
+  only after the base branch's queue is confirmed; a sync `405` triggers enqueue only when
+  GitHub's response explicitly says the merge queue is required. Enqueue uses
+  `expectedHeadOid` with the head Axle checked.
 - A `202` or a `409` identifying an existing request supplies a UUID. Axle persists that UUID
   against the task, PR URL, head SHA and method before reading its result.
 - On `202`, Axle uses any accepted `merge_method` and `expected_head_sha` returned by GitHub,
