@@ -59,6 +59,9 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const HOLD_MAX: Duration = Duration::from_secs(15 * 60);
 /// How long a failed `immediate` waits for the turn's `session.idle` before giving up.
 const STALE_SETTLE: Duration = Duration::from_secs(2);
+/// How often an attached adapter re-reads the wake file for a new target (`/new`,
+/// `/resume` and a restarted `axl copilot` record another session or server).
+pub const TARGET_POLL: Duration = Duration::from_secs(1);
 /// The longest a Copilot session id taken from a record or the environment, in bytes.
 const ID_MAX: usize = 256;
 
@@ -472,14 +475,39 @@ impl WakeAdapter for CopilotAdapter {
         HOLD_MAX + Duration::from_secs(60)
     }
 
+    /// Resolves when the channel is turned off, the connection drops, or the hooks record
+    /// another target (session id or address) than the attached one. On a new target the
+    /// connection is dropped at once, so the old session's turn stops overriding the hooks'
+    /// report, and the next `check` attaches to the new one.
     async fn closed(&self) {
         let mut off = self.off.subscribe();
         let Some(conn) = self.conn.lock().await.clone() else {
             return;
         };
-        tokio::select! {
-            _ = off.wait_for(|o| *o) => {}
-            () = conn.rpc.closed() => {}
+        let moved = async {
+            let mut tick = tokio::time::interval(TARGET_POLL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                let same = self
+                    .target()
+                    .and_then(|(a, s)| Some((loopback(&a)?, s)))
+                    .is_some_and(|(a, s)| a == conn.address && s == conn.session);
+                if !same {
+                    return;
+                }
+            }
+        };
+        let target_changed = tokio::select! {
+            _ = off.wait_for(|o| *o) => false,
+            () = conn.rpc.closed() => false,
+            () = moved => true,
+        };
+        if target_changed {
+            let mut current = self.conn.lock().await;
+            if current.as_ref().is_some_and(|c| Arc::ptr_eq(c, &conn)) {
+                *current = None;
+            }
         }
     }
 

@@ -55,7 +55,8 @@ fn fake_copilot(dir: &Scratch, version: &str) -> PathBuf {
 
 /// A fake Copilot server: every request it receives goes to `requests`; it answers each
 /// one (`session.send` with a `messageId`), and sends whatever is pushed on the returned
-/// sender to the client as a notification.
+/// sender as a notification to the newest connection. It accepts any number of
+/// connections, as Copilot's does.
 struct FakeServer {
     address: String,
     requests: mpsc::UnboundedReceiver<Value>,
@@ -67,41 +68,52 @@ async fn fake_server() -> FakeServer {
     let address = listener.local_addr().unwrap().to_string();
     let (req_tx, requests) = mpsc::unbounded_channel();
     let (notify, mut note_rx) = mpsc::unbounded_channel::<Value>();
+    let newest: Arc<std::sync::Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>> = Arc::default();
+    let notes_to = newest.clone();
     tokio::spawn(async move {
-        let (sock, _) = listener.accept().await.unwrap();
-        let (mut read, mut write) = sock.into_split();
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let notes_out = out_tx.clone();
-        tokio::spawn(async move {
-            while let Some(n) = note_rx.recv().await {
-                let _ = notes_out.send(encode_frame(&n));
+        while let Some(n) = note_rx.recv().await {
+            if let Some(out) = notes_to.lock().unwrap().as_ref() {
+                let _ = out.send(encode_frame(&n));
             }
-        });
-        tokio::spawn(async move {
-            while let Some(f) = out_rx.recv().await {
-                if write.write_all(&f).await.is_err() {
-                    break;
-                }
-            }
-        });
-        let mut buf = BytesMut::new();
+        }
+    });
+    tokio::spawn(async move {
         loop {
-            match read.read_buf(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-            for msg in decode_frames(&mut buf).unwrap() {
-                let id = msg["id"].clone();
-                let result = match msg["method"].as_str() {
-                    Some("connect") => json!({"protocolVersion": 4}),
-                    Some("session.send") => json!({"messageId": "m-1"}),
-                    _ => json!({}),
-                };
-                let _ = req_tx.send(msg);
-                let _ = out_tx.send(encode_frame(
-                    &json!({"jsonrpc": "2.0", "id": id, "result": result}),
-                ));
-            }
+            let Ok((sock, _)) = listener.accept().await else {
+                return;
+            };
+            let (mut read, mut write) = sock.into_split();
+            let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+            *newest.lock().unwrap() = Some(out_tx.clone());
+            tokio::spawn(async move {
+                while let Some(f) = out_rx.recv().await {
+                    if write.write_all(&f).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let req_tx = req_tx.clone();
+            tokio::spawn(async move {
+                let mut buf = BytesMut::new();
+                loop {
+                    match read.read_buf(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    for msg in decode_frames(&mut buf).unwrap() {
+                        let id = msg["id"].clone();
+                        let result = match msg["method"].as_str() {
+                            Some("connect") => json!({"protocolVersion": 4}),
+                            Some("session.send") => json!({"messageId": "m-1"}),
+                            _ => json!({}),
+                        };
+                        let _ = req_tx.send(msg);
+                        let _ = out_tx.send(encode_frame(
+                            &json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                        ));
+                    }
+                }
+            });
         }
     });
     FakeServer {
@@ -117,13 +129,17 @@ fn event(session: &str, kind: &str) -> Value {
 }
 
 fn record(dir: &Scratch, session: SessionId, address: &str) {
+    record_native(dir, session, address, NATIVE);
+}
+
+fn record_native(dir: &Scratch, session: SessionId, address: &str, native: &str) {
     session_file::write_wake(
         &session_file::wake_path(&dir.0, PID),
         &WakeFile {
             session_id: session,
             channels: vec![ChannelRecord::CopilotUi {
                 address: address.into(),
-                session_id: NATIVE.into(),
+                session_id: native.into(),
             }],
         },
     )
@@ -509,4 +525,69 @@ async fn copilot_turn_reaches_the_heartbeat_without_a_channel() {
         "{seen:?}"
     );
     assert!(copilot.requests.try_recv().is_err(), "connected anyway");
+}
+
+/// `/new` or `/resume` records another Copilot session while the connection stays open:
+/// the round ends, the old session's busy turn stops showing, and the next `check`
+/// attaches to the new session, whose events are then followed.
+#[tokio::test]
+async fn copilot_reattaches_when_the_recorded_session_changes() {
+    let dir = Scratch::new();
+    let mut server = fake_server().await;
+    let session = SessionId::new();
+    record(&dir, session, &server.address);
+    let a = Arc::new(adapter(
+        &dir,
+        fake_copilot(&dir, "1.0.119"),
+        session,
+        &Env::from_pairs([("A", "b")]),
+    ));
+    assert!(a.check().await, "{:?}", a.reason());
+    next(&mut server.requests).await;
+    next(&mut server.requests).await;
+    server
+        .notify
+        .send(event(NATIVE, "assistant.turn_start"))
+        .unwrap();
+    turn_becomes(&a, TurnState::Busy).await;
+
+    // The round is watching; the hook records the new session.
+    let closed = {
+        let a = a.clone();
+        tokio::spawn(async move { a.closed().await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!closed.is_finished(), "closed with nothing changed");
+    record_native(&dir, session, &server.address, "copilot-session-2");
+    tokio::time::timeout(Duration::from_secs(5), closed)
+        .await
+        .expect("the round ends on a new target")
+        .unwrap();
+    assert_eq!(a.turn_state().await, None, "the old busy turn still shows");
+
+    // The next check attaches to the new session.
+    assert!(a.check().await, "{:?}", a.reason());
+    assert_eq!(next(&mut server.requests).await["method"], "connect");
+    let resume = next(&mut server.requests).await;
+    assert_eq!(resume["params"]["sessionId"], "copilot-session-2");
+    // The old session's events no longer count; the new one's do.
+    server
+        .notify
+        .send(event(NATIVE, "assistant.turn_start"))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        a.turn_state().await,
+        None,
+        "an old-session event moved the turn"
+    );
+    server
+        .notify
+        .send(event("copilot-session-2", "session.idle"))
+        .unwrap();
+    turn_becomes(&a, TurnState::Idle).await;
+    let out = a.deliver(&Delivery::new("hi", None, false)).await;
+    assert_eq!(out, PokeOutcome::Sent);
+    let send = next(&mut server.requests).await;
+    assert_eq!(send["params"]["sessionId"], "copilot-session-2");
 }
