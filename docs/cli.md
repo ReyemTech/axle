@@ -300,8 +300,11 @@ holds the lease, so each wake is printed once.
 - **Gaps in the stream.** Each time the stream (re)connects, and whenever the server reports
   it lagged, the watcher re-reads the session's unread mail. Mail the hooks have not shown
   and no watcher has woken the session for (`<pid>.seen`, `<pid>.rewoken`) prints one line
-  that names how many messages wait, with no peer-written text. After a gap it recovers missed mail only: a missed
-  review or CI wake on a task is picked up by the next hook or nudge, not by the watcher.
+  that names how many messages wait, with no peer-written text. Every print, a stream wake
+  included, records the mail unread at that moment in `<pid>.rewoken`, so neither a
+  reconnect nor the next watcher announces it again. After a gap it recovers missed mail
+  only: a missed review or CI wake on a task is picked up by the next hook or nudge, not by
+  the watcher.
 - **Fails open.** A server outage is retried quietly. With `--rewake`, every outcome but a
   wake exits 0, so the hook never blocks its harness.
 - **What it prints** is the server's framed wake text, as the bridge would type it. Only the

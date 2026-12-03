@@ -304,21 +304,15 @@ impl Watcher {
                     let Some(signal) = signal else {
                         return End::Failed("the event stream ended".into());
                     };
-                    let (text, task, mail) = match signal {
+                    let (text, task, wake_id, reconciled) = match signal {
                         Signal::Wake(wake) => {
                             if !self.wanted(&wake, &seen).await {
                                 continue;
                             }
-                            if let Some(id) = wake.data.id.clone() {
-                                seen.push(id);
-                                if seen.len() > SEEN_KEEP {
-                                    seen.remove(0);
-                                }
-                            }
-                            (wake.data.text, wake.data.task, Vec::new())
+                            (wake.data.text, wake.data.task, wake.data.id, None)
                         }
                         Signal::Reconcile => match self.pending_mail().await {
-                            Some(ids) => (mail_notice(ids.len()), None, ids),
+                            Some(ids) => (mail_notice(ids.len()), None, None, Some(ids)),
                             None => continue,
                         },
                     };
@@ -329,11 +323,26 @@ impl Watcher {
                         Ok(false) => return End::Quiet,
                         Err(_) => continue,
                     }
+                    // The mail this print covers. A stream wake names no messages, so the
+                    // unread ids are read just before printing: whatever is unread now is what
+                    // the woken agent will find (best effort: none recorded if the read fails).
+                    let covered = match &reconciled {
+                        Some(ids) => ids.clone(),
+                        None => self.client.unread_ids().await.unwrap_or_default(),
+                    };
                     self.print(&text);
-                    if !mail.is_empty() {
-                        remember_woken(&self.session_file, &mail);
+                    // Recorded only after the print, while holding the lease: neither this
+                    // watcher after a reconnect nor the next one wakes for this mail again.
+                    if !covered.is_empty() {
+                        remember_woken(&self.session_file, &covered);
                     }
-                    if task.is_some() || mail.is_empty() {
+                    if let Some(id) = wake_id {
+                        seen.push(id);
+                        if seen.len() > SEEN_KEEP {
+                            seen.remove(0);
+                        }
+                    }
+                    if reconciled.is_none() || task.is_some() {
                         let _ = self.client.report_sent(task).await;
                     }
                     if self.mode != Mode::Stream {

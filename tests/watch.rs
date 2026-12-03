@@ -647,3 +647,110 @@ async fn watch_reconciles_on_lagged() {
         "no reconnect: the lag alone"
     );
 }
+
+/// One `WakeRequested` SSE event for `session`, as the server writes it.
+fn wake_event(session: SessionId, id: &str, text: &str) -> String {
+    let data = json!({
+        "session": session, "task": null, "trigger": "human_post",
+        "text": text, "steer_ok": false, "id": id,
+    });
+    format!("event: WakeRequested\ndata: {data}\n\n")
+}
+
+#[tokio::test]
+async fn stream_wake_mail_is_not_announced_again_after_a_reconnect() {
+    let home = TempDir::new();
+    let fake = fake_server().await;
+    let session = SessionId::new();
+    let mut harness = harness(&home.0, session, &fake.url);
+    let c = fake.counters.clone();
+    let reads = |n: usize| {
+        let c = c.clone();
+        move || c.inbox_reads.load(Ordering::SeqCst) >= n
+    };
+    let connects = |n: usize| {
+        let c = c.clone();
+        move || c.connects.load(Ordering::SeqCst) >= n
+    };
+
+    let mut watcher = watch(&home.0, "tok", session, &[]);
+    until("the first reconcile", reads(1)).await;
+
+    // Mail arrives and its wake comes down the stream: printed once.
+    fake.inbox.lock().unwrap().push(json!({"id": "m1"}));
+    let _ = fake
+        .events
+        .send(Some(wake_event(session, "w1", "[axle] mail")));
+    until("the wake's inbox read", reads(2)).await;
+
+    // The stream drops while m1 is still unread: the reconcile does not announce it again.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _ = fake.events.send(None);
+    until("a reconnect", connects(2)).await;
+    until("the reconnect's reconcile", reads(3)).await;
+
+    // Genuinely new mail still wakes.
+    fake.inbox.lock().unwrap().push(json!({"id": "m2"}));
+    let _ = fake.events.send(None);
+    until("a second reconnect", connects(3)).await;
+    until("the second reconcile", reads(4)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    harness.0.kill().unwrap();
+    harness.0.wait().unwrap();
+    let out = finish(&mut watcher, Duration::from_secs(5)).await;
+    assert_eq!(out.code, 0, "{out:?}");
+    assert_eq!(
+        out.stdout,
+        "[axle] mail\n[axle] 1 unread Axle message is waiting for this session. Read them with \
+         fetch_inbox.\n",
+        "{out:?}"
+    );
+}
+
+#[tokio::test]
+async fn next_once_watcher_ignores_mail_already_announced() {
+    let home = TempDir::new();
+    let fake = fake_server().await;
+    let session = SessionId::new();
+    let _harness = harness(&home.0, session, &fake.url);
+    let c = fake.counters.clone();
+
+    let mut first = watch(&home.0, "tok", session, &["--once"]);
+    until("the first reconcile", || {
+        c.inbox_reads.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    fake.inbox.lock().unwrap().push(json!({"id": "m1"}));
+    let _ = fake
+        .events
+        .send(Some(wake_event(session, "w1", "[axle] mail")));
+    let out = finish(&mut first, Duration::from_secs(10)).await;
+    assert_eq!(
+        (out.code, out.stdout.as_str()),
+        (0, "[axle] mail\n"),
+        "{out:?}"
+    );
+
+    // Re-armed while m1 is still unread: it waits instead of exiting for it.
+    let before = c.inbox_reads.load(Ordering::SeqCst);
+    let mut second = watch(&home.0, "tok", session, &["--once"]);
+    until("the second watcher's reconcile", || {
+        c.inbox_reads.load(Ordering::SeqCst) > before
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(running(&mut second), "it woke for mail already announced");
+
+    // New mail wakes it.
+    fake.inbox.lock().unwrap().push(json!({"id": "m2"}));
+    let _ = fake
+        .events
+        .send(Some("event: Lagged\ndata: 1\n\n".to_string()));
+    let out = finish(&mut second, Duration::from_secs(10)).await;
+    assert_eq!(out.code, 0, "{out:?}");
+    assert!(
+        out.stdout.contains("1 unread Axle message is waiting"),
+        "{out:?}"
+    );
+}
