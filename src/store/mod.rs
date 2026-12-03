@@ -773,6 +773,22 @@ pub trait Store: Send + Sync {
     async fn last_wake_sent(&self, session: SessionId) -> StoreResult<Option<WakeAttempt>>;
     /// How many wake-log rows match `q`.
     async fn count_wake_attempts(&self, q: &AttemptQuery) -> StoreResult<u32>;
+    /// Claims `c.session`'s receiver lease for `c.receiver` until `c.until`, in one guarded
+    /// write: it wins when no lease is stored, the stored one ended at or before `c.now`, the
+    /// holder is `c.receiver` (a renewal), or with `c.replace`. Otherwise `Taken` names the
+    /// live holder. `NotFound` when the session does not exist.
+    async fn claim_receiver(&self, c: ClaimReceiver) -> StoreResult<ReceiverClaim>;
+    /// Extends `session`'s receiver lease to `until`, only when `receiver` holds it (so a
+    /// taken-over watcher's renewal fails). False when it does not, or there is no session.
+    async fn renew_receiver(
+        &self,
+        session: SessionId,
+        receiver: &str,
+        until: OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// `session`'s stored receiver lease, expired or not; `None` when none was ever claimed
+    /// or there is no such session.
+    async fn receiver_lease(&self, session: SessionId) -> StoreResult<Option<ReceiverLease>>;
     /// The newest task in `project` with this dedupe key that `from` created at or after
     /// `since`, whatever its status.
     async fn find_request(

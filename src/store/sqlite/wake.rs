@@ -9,7 +9,8 @@ use crate::domain::{
     TokenId, WakeAttempt,
 };
 use crate::store::{
-    AttemptQuery, RequestAdmission, RequestInsert, StoreError, StoreResult, to_u32,
+    AttemptQuery, ClaimReceiver, ReceiverClaim, ReceiverLease, RequestAdmission, RequestInsert,
+    StoreError, StoreResult, to_u32,
 };
 
 use super::SqliteStore;
@@ -478,5 +479,88 @@ impl SqliteStore {
         write_task_rows(&mut tx, task, &[], token, event, first_message).await?;
         tx.commit().await?;
         Ok(RequestInsert::Inserted)
+    }
+
+    // ---- receiver leases (harness adapters, step 1b) ----
+
+    pub(super) async fn claim_receiver(&self, c: ClaimReceiver) -> StoreResult<ReceiverClaim> {
+        let mut tx = self.db.write().await?;
+        // The WHERE clause is the rule: no lease, an expired one, our own, or a takeover.
+        let won = sqlx::query_scalar::<_, String>(
+            "UPDATE sessions SET receiver_id = ?1, receiver_until = ?2
+              WHERE id = ?3
+                AND (receiver_id IS NULL OR receiver_until IS NULL OR receiver_until <= ?4
+                     OR receiver_id = ?1 OR ?5)
+             RETURNING receiver_until",
+        )
+        .bind(&c.receiver)
+        .bind(ts::enc(c.until))
+        .bind(c.session.to_string())
+        .bind(ts::enc(c.now))
+        .bind(c.replace)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let claim = match won {
+            Some(until) => ReceiverClaim::Held {
+                until: ts::dec(&until)?,
+            },
+            None => {
+                let row =
+                    sqlx::query("SELECT receiver_id, receiver_until FROM sessions WHERE id = ?")
+                        .bind(c.session.to_string())
+                        .fetch_optional(&mut *tx)
+                        .await?
+                        .ok_or(StoreError::NotFound("session"))?;
+                let holder: Option<String> = row.try_get("receiver_id")?;
+                let until: Option<String> = row.try_get("receiver_until")?;
+                match (holder, until) {
+                    (Some(holder), Some(until)) => ReceiverClaim::Taken {
+                        holder,
+                        until: ts::dec(&until)?,
+                    },
+                    _ => return Err(StoreError::Corrupt("receiver lease without holder".into())),
+                }
+            }
+        };
+        tx.commit().await?;
+        Ok(claim)
+    }
+
+    pub(super) async fn renew_receiver(
+        &self,
+        session: SessionId,
+        receiver: &str,
+        until: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let mut tx = self.db.write().await?;
+        let done =
+            sqlx::query("UPDATE sessions SET receiver_until = ? WHERE id = ? AND receiver_id = ?")
+                .bind(ts::enc(until))
+                .bind(session.to_string())
+                .bind(receiver)
+                .execute(&mut *tx)
+                .await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    pub(super) async fn receiver_lease(
+        &self,
+        session: SessionId,
+    ) -> StoreResult<Option<ReceiverLease>> {
+        let row = sqlx::query(
+            "SELECT receiver_id, receiver_until FROM sessions
+              WHERE id = ? AND receiver_id IS NOT NULL AND receiver_until IS NOT NULL",
+        )
+        .bind(session.to_string())
+        .fetch_optional(&mut *self.db.read().await?)
+        .await?;
+        row.map(|row| {
+            Ok(ReceiverLease {
+                receiver: row.try_get("receiver_id")?,
+                until: ts::dec(row.try_get("receiver_until")?)?,
+            })
+        })
+        .transpose()
     }
 }

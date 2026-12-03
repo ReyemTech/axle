@@ -465,6 +465,26 @@ impl Store for PausingStore {
         self.inner.count_wake_attempts(q).await
     }
 
+    async fn claim_receiver(&self, c: ClaimReceiver) -> StoreResult<ReceiverClaim> {
+        self.before("claim_receiver").await;
+        self.inner.claim_receiver(c).await
+    }
+
+    async fn renew_receiver(
+        &self,
+        session: SessionId,
+        receiver: &str,
+        until: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.before("renew_receiver").await;
+        self.inner.renew_receiver(session, receiver, until).await
+    }
+
+    async fn receiver_lease(&self, session: SessionId) -> StoreResult<Option<ReceiverLease>> {
+        self.before("receiver_lease").await;
+        self.inner.receiver_lease(session).await
+    }
+
     async fn find_request(
         &self,
         from: AgentId,

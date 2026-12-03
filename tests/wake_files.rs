@@ -1,12 +1,11 @@
 //! The `wake.json` union (harness adapters design, "`wake.json`: one file, a union of
-//! channels"), the steer rule, the in-memory receiver lease and the `axl codex` argv.
+//! channels"), the steer rule and the `axl codex` argv. The receiver lease is tested
+//! against the store in `store_receiver.rs`.
 
 use axle::bridge::session_file::{self, ChannelRecord, CodexVia, WakeFile};
 use axle::cli::codex::launch_plan;
 use axle::domain::{SessionId, WakeTrigger};
-use axle::service::receiver::{ClaimReceiver, MemoryLeases, ReceiverClaim, ReceiverLeases};
 use axle::service::wake::steer_ok;
-use time::macros::datetime;
 
 #[test]
 fn wake_file_reads_legacy_claude_shape() {
@@ -112,87 +111,6 @@ fn steer_refused_for_peer_mail() {
     ] {
         assert!(!steer_ok(t, true), "{t:?}");
     }
-}
-
-const T0: time::OffsetDateTime = datetime!(2026-11-30 12:00 UTC);
-
-fn claim(session: SessionId, receiver: &str, secs: i64, replace: bool) -> ClaimReceiver {
-    ClaimReceiver {
-        session,
-        receiver: receiver.into(),
-        until: T0 + time::Duration::seconds(secs),
-        replace,
-    }
-}
-
-#[test]
-fn memory_lease_one_winner() {
-    let leases = std::sync::Arc::new(MemoryLeases::new());
-    let s = SessionId::new();
-    let handles: Vec<_> = (0..8)
-        .map(|i| {
-            let leases = leases.clone();
-            std::thread::spawn(move || leases.claim(claim(s, &format!("w{i}"), 30, false), T0))
-        })
-        .collect();
-    let won = handles
-        .into_iter()
-        .map(|h| h.join().unwrap())
-        .filter(|c| matches!(c, ReceiverClaim::Held { .. }))
-        .count();
-    assert_eq!(won, 1);
-    assert!(leases.live(s, T0));
-}
-
-#[test]
-fn memory_lease_renew_by_holder_only() {
-    let leases = MemoryLeases::new();
-    let s = SessionId::new();
-    leases.claim(claim(s, "a", 30, false), T0);
-    assert!(leases.renew(s, "a", T0 + time::Duration::seconds(60)));
-    assert!(!leases.renew(s, "b", T0 + time::Duration::seconds(60)));
-    // The holder re-claiming is a renewal.
-    assert!(matches!(
-        leases.claim(claim(s, "a", 90, false), T0),
-        ReceiverClaim::Held { .. }
-    ));
-}
-
-#[test]
-fn memory_lease_takeover_with_replace() {
-    let leases = MemoryLeases::new();
-    let s = SessionId::new();
-    leases.claim(claim(s, "old", 30, false), T0);
-    assert!(matches!(
-        leases.claim(claim(s, "new", 30, false), T0),
-        ReceiverClaim::Taken { .. }
-    ));
-    assert!(matches!(
-        leases.claim(claim(s, "new", 30, true), T0),
-        ReceiverClaim::Held { .. }
-    ));
-    assert!(!leases.renew(s, "old", T0 + time::Duration::seconds(40)));
-}
-
-#[test]
-fn memory_lease_expires() {
-    let leases = MemoryLeases::new();
-    let s = SessionId::new();
-    leases.claim(claim(s, "a", 30, false), T0);
-    let later = T0 + time::Duration::seconds(31);
-    assert!(!leases.live(s, later));
-    assert!(matches!(
-        leases.claim(claim(s, "b", 60, false), later),
-        ReceiverClaim::Held { .. }
-    ));
-}
-
-#[test]
-fn memory_lease_empty_after_restart() {
-    // A new table (a restarted server) holds nothing: live watchers re-claim.
-    let s = SessionId::new();
-    MemoryLeases::new().claim(claim(s, "a", 30, false), T0);
-    assert!(!MemoryLeases::new().live(s, T0));
 }
 
 fn argv(args: &[&str]) -> axle::cli::codex::LaunchPlan {

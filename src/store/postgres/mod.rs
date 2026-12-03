@@ -21,6 +21,7 @@ use super::{
     Transitioned, UnblockRule, UsageBatch, UsageFilter, UsageGroup, UsageRow, UsageWritten,
     WorkspaceWrite,
 };
+use super::{ClaimReceiver, ReceiverClaim, ReceiverLease};
 use super::{LiveReservation, PathsDeclaration, PathsDeclared};
 use crate::domain::{
     Actor, Adoption, Agent, AgentId, DeliverySignal, DeliveryVersion, Enrollment, EnrollmentId,
@@ -714,6 +715,23 @@ impl Store for PostgresStore {
 
     async fn count_wake_attempts(&self, q: &AttemptQuery) -> StoreResult<u32> {
         PostgresStore::count_wake_attempts(self, q).await
+    }
+
+    async fn claim_receiver(&self, c: ClaimReceiver) -> StoreResult<ReceiverClaim> {
+        PostgresStore::claim_receiver(self, c).await
+    }
+
+    async fn renew_receiver(
+        &self,
+        session: SessionId,
+        receiver: &str,
+        until: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        PostgresStore::renew_receiver(self, session, receiver, until).await
+    }
+
+    async fn receiver_lease(&self, session: SessionId) -> StoreResult<Option<ReceiverLease>> {
+        PostgresStore::receiver_lease(self, session).await
     }
 
     async fn find_request(

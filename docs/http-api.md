@@ -319,7 +319,7 @@ and a missing field leaves the stored value as it is:
 |---|---|---|
 | `turn_state` | `busy`, `idle` | The hooks' last turn report, read from `~/.axl/sessions/<harness-pid>.turn`, so a report the server missed heals within 30 seconds. |
 | `turn_state_at` | RFC 3339 time | When the hooks wrote that state, from the same file. A `turn_state` older than the last report the server applied is ignored, so a heartbeat cannot undo a newer hook report. A malformed time counts as absent. |
-| `wake_channel` | `none`, `claude-socket`, `claude-monitor`, `codex-app-server`, `opencode-api` | How Axle can wake the session when it is idle. |
+| `wake_channel` | `none`, `claude-socket`, `claude-monitor`, `codex-app-server`, `opencode-api`, `copilot-ui`, `monitor`, `gateway` | How Axle can wake the session when it is idle. |
 | `driver` | `{"driver": "herdr" \| "tmux", "pane_id": "w1:p3"}` | The terminal pane the bridge found its harness in, for a [session handoff](concepts.md#session-handoff) reset. Absent outside herdr and tmux. |
 | `driver_usable` | boolean | Whether that pane's driver can run on the machine. |
 
@@ -398,9 +398,8 @@ Claims, or renews, the receiver lease of one of the calling token's sessions: wh
 over from another live holder. The claim is guarded: it succeeds when no other receiver
 holds an unexpired lease, when the caller already holds it, or with `replace`. `200
 {"held": true, "ttl_s"}` on success; `409 {"held": false, "ttl_s"}` (seconds left on the
-holder's lease) when another receiver holds it. Errors as for `/v1/turn`. The lease is kept
-in the server's memory: a restart drops every lease, and live watchers claim again on their
-next renewal.
+holder's lease) when another receiver holds it. Errors as for `/v1/turn`. The lease is
+stored on the session (`receiver_id`, `receiver_until`), so it survives a server restart.
 
 ## `GET /v1/session`
 

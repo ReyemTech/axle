@@ -292,6 +292,15 @@ pub enum WakeChannel {
     CodexAppServer,
     #[serde(rename = "opencode-api")]
     OpencodeApi,
+    /// The Copilot CLI's UI server (harness adapters step 5).
+    #[serde(rename = "copilot-ui")]
+    CopilotUi,
+    /// An `axl watch` process the harness runs, reached through the receiver lease.
+    #[serde(rename = "monitor")]
+    Monitor,
+    /// A harness gateway RPC, reached through the receiver lease like a monitor.
+    #[serde(rename = "gateway")]
+    Gateway,
 }
 
 text_enum!(WakeChannel {
@@ -300,6 +309,9 @@ text_enum!(WakeChannel {
     ClaudeMonitor => "claude-monitor",
     CodexAppServer => "codex-app-server",
     OpencodeApi => "opencode-api",
+    CopilotUi => "copilot-ui",
+    Monitor => "monitor",
+    Gateway => "gateway",
 });
 
 /// Whether an attempt woke a live session or started a headless run.
@@ -1720,6 +1732,9 @@ mod tests {
             (WakeChannel::ClaudeMonitor, "claude-monitor"),
             (WakeChannel::CodexAppServer, "codex-app-server"),
             (WakeChannel::OpencodeApi, "opencode-api"),
+            (WakeChannel::CopilotUi, "copilot-ui"),
+            (WakeChannel::Monitor, "monitor"),
+            (WakeChannel::Gateway, "gateway"),
         ] {
             assert_eq!(c.as_str(), text);
             assert_eq!(text.parse::<WakeChannel>().unwrap(), c);
