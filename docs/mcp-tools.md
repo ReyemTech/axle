@@ -728,7 +728,8 @@ Reservations **warn, they never block**: nothing is refused because of an overla
   own files and is named as their PR: merging the bottom PR ends only its reservations. Each
   change records a `pr_paths` event ("PR #12 changes 4 files"). When two open PRs in a
   project start or stop changing the same files, a `pr_overlap` event is recorded per pair of
-  PRs (each PR of a stack separately); an overlap that lasts
+  PRs (each PR of a stack separately), and a task done or cancelled with its PR still open
+  records the stop of each overlap it had; an overlap that lasts
   `needs_you.conflict_after_hours` shows in the human's Needs you (no message is sent).
 
 The result adds `paths` (the declared set, normalised and sorted) and, when other live tasks

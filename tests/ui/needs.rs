@@ -688,3 +688,85 @@ async fn each_pr_of_a_stack_is_its_own_overlap_pair() {
     assert!(pair(12).contains("src/a.rs") && !pair(12).contains("src/b.rs"));
     assert!(pair(13).contains("src/b.rs") && !pair(13).contains("src/a.rs"));
 }
+
+/// Each `pr_overlap` event of `task`, oldest first: `(other task, number, other number,
+/// overlapping)`.
+async fn overlap_flips(app: &App, task: &Task) -> Vec<(String, i64, i64, bool)> {
+    app.state
+        .store
+        .task_events(task.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == TaskEventKind::PrOverlap)
+        .map(|e| {
+            let p = e.payload.unwrap();
+            (
+                p["other_task"].as_str().unwrap().to_string(),
+                p["number"].as_i64().unwrap(),
+                p["other_number"].as_i64().unwrap(),
+                p["overlapping"] == true,
+            )
+        })
+        .collect()
+}
+
+// Regression: a task that becomes done while its PR stays open ends the overlap, and its
+// history records the stop (the poller no longer reads a closed task's PR).
+#[tokio::test]
+async fn an_overlap_ends_when_a_task_is_done_with_its_pr_open() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let (a, one, two) = overlapping(&app).await;
+    app.clock.advance(time::Duration::hours(7));
+    assert_eq!(overlap_cards(&app, &cookie).await.len(), 1);
+    // The start is on PR 13's side only (its files were read after PR 12's).
+    assert!(overlap_flips(&app, &one).await.is_empty());
+
+    let done = app
+        .state
+        .tasks
+        .complete(
+            &a,
+            one.id,
+            Completion {
+                summary: "done".into(),
+                ..Completion::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(done.status, TaskStatus::Done);
+    assert!(overlap_cards(&app, &cookie).await.is_empty());
+    let other = two.id.to_string();
+    assert_eq!(
+        overlap_flips(&app, &one).await,
+        [(other, 12, 13, false)],
+        "the stop is recorded on the done task"
+    );
+    // Recorded once: a later change of the done task adds nothing.
+    app.state.tasks.ack_done(&[one.id]).await.unwrap();
+    assert_eq!(overlap_flips(&app, &one).await.len(), 1);
+}
+
+// Regression: likewise when the task is cancelled with its PR open.
+#[tokio::test]
+async fn an_overlap_ends_when_a_task_is_cancelled_with_its_pr_open() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let (_, one, two) = overlapping(&app).await;
+    app.clock.advance(time::Duration::hours(7));
+    assert_eq!(overlap_cards(&app, &cookie).await.len(), 1);
+
+    app.state.tasks.cancel(Caller::Human, two.id).await.unwrap();
+    assert!(overlap_cards(&app, &cookie).await.is_empty());
+    assert_eq!(
+        overlap_flips(&app, &two).await,
+        [
+            (one.id.to_string(), 13, 12, true),
+            (one.id.to_string(), 13, 12, false)
+        ],
+        "the stop follows the start on the cancelled task"
+    );
+    assert!(overlap_flips(&app, &one).await.is_empty());
+}
