@@ -16,6 +16,7 @@ treat `/v1` as internal: it may change between releases.
 | `POST /v1/activity` | bearer token | A hook event: a heartbeat that renews leases, and what it says about subagents |
 | `POST /v1/wake/result` | bearer token | A bridge's report of what its adapter did with a wake |
 | `POST /v1/receiver` | bearer token | Claim or renew a session's receiver lease (for `axl watch`) |
+| `DELETE /v1/receiver` | bearer token | Give a session's receiver lease up (`axl watch` exiting) |
 | `GET /v1/session` | bearer token | One session's wake channel and turn state, for `axl status` |
 | `GET /v1/events` | bearer token | Server-sent events for one session |
 | `GET /v1/inbox/summary` | bearer token | Unread mail, for hooks |
@@ -402,6 +403,14 @@ holder's lease) when another receiver holds it. Errors as for `/v1/turn`. The le
 stored on the session (`receiver_id`, `receiver_until`), so it survives a server restart.
 A successful claim on a session whose wake channel is `none` records it as `monitor`, so
 the router can wake the session through the watcher at once.
+
+## `DELETE /v1/receiver`
+
+Gives the receiver lease up, when an `axl watch` exits cleanly (after printing a wake in
+`--once` or `--rewake` mode, when its harness is gone, or on a signal). Body:
+`{"session_id", "receiver_id"}`. The lease is cleared only while `receiver_id` holds it, so a
+watcher that was taken over never clears its successor's claim; a `monitor` wake channel
+falls back to `none` in the same write. `200 {"released": bool}`. Errors as for `/v1/turn`.
 
 ## `GET /v1/session`
 

@@ -453,6 +453,14 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn release_receiver(&self, session: SessionId, receiver: &str) -> StoreResult<bool> {
+        self.timed(
+            "release_receiver",
+            self.inner.release_receiver(session, receiver),
+        )
+        .await
+    }
+
     async fn receiver_lease(&self, session: SessionId) -> StoreResult<Option<ReceiverLease>> {
         self.timed("receiver_lease", self.inner.receiver_lease(session))
             .await

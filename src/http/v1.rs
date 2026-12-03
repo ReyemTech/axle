@@ -43,7 +43,7 @@ pub fn routes() -> Router<AppState> {
         .route("/activity", post(activity))
         .route("/wake/result", post(wake_result))
         .route("/wake/validate", post(wake_validate))
-        .route("/receiver", post(receiver))
+        .route("/receiver", post(receiver).delete(release_receiver))
         .route("/session", get(session_state))
         .route("/events", get(events))
         .route("/inbox/summary", get(inbox_summary))
@@ -894,6 +894,30 @@ async fn receiver(
         )
             .into_response(),
     })
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReleaseRequest {
+    pub session_id: SessionId,
+    pub receiver_id: String,
+}
+
+/// Gives a session's receiver lease up (`axl watch` exiting cleanly). It clears the lease
+/// only while the caller's `receiver_id` holds it, so a watcher that was taken over never
+/// clears its successor's claim; a `monitor` wake channel falls back to `none`.
+/// `200 {"released": bool}`.
+async fn release_receiver(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    Json(req): Json<ReleaseRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let r = session_for(&state, token, req.session_id).await?;
+    let released = state
+        .receivers
+        .release(r.session.id, req.receiver_id.trim())
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(serde_json::json!({ "released": released })))
 }
 
 /// The wake channel a heartbeat records: a live receiver lease (an `axl watch`) makes a

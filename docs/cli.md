@@ -294,6 +294,13 @@ holds the lease, so each wake is printed once.
   wake. When another watcher has taken the lease over, it exits 0 without printing.
 - **Harness gone.** It exits 0 when the harness process (the pid in the session file's
   name) exits.
+- **Release.** On a clean exit (a wake printed with `--once` or `--rewake`, the harness
+  gone, Ctrl-C or SIGTERM) it gives the lease up, so the next watcher is accepted at once and
+  the session stops counting as wakeable. A watcher that was taken over releases nothing.
+- **Gaps in the stream.** Each time the stream (re)connects, and whenever the server reports
+  it lagged, the watcher re-reads the session's unread mail. Mail the hooks have not shown
+  and no watcher has woken the session for (`<pid>.seen`, `<pid>.rewoken`) prints one line
+  that names how many messages wait, with no peer-written text.
 - **Fails open.** A server outage is retried quietly. With `--rewake`, every outcome but a
   wake exits 0, so the hook never blocks its harness.
 - **What it prints** is the server's framed wake text, as the bridge would type it. Only the

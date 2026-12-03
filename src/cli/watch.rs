@@ -50,6 +50,8 @@ const STDIN_WAIT: Duration = Duration::from_millis(500);
 pub const REWAKE_EXIT: u8 = 2;
 /// Wake ids remembered, so one re-sent after a reconnect is printed once.
 const SEEN_KEEP: usize = 256;
+/// Message ids kept in `<pid>.rewoken`.
+const WOKEN_KEEP: usize = 500;
 
 #[derive(Debug, Clone, Default, clap::Args)]
 pub struct WatchArgs {
@@ -177,6 +179,7 @@ async fn watch(args: &WatchArgs, mode: Mode) -> End {
         client,
         stream_http,
         harness_pid,
+        session_file: session_file::path(&home, harness_pid),
         mode,
         renew: env_ms(RENEW_ENV, RENEW),
         poll: env_ms(POLL_ENV, POLL),
@@ -189,6 +192,8 @@ struct Watcher {
     client: ReceiverClient,
     stream_http: reqwest::Client,
     harness_pid: u32,
+    /// `~/.axl/sessions/<harness-pid>.json`, beside which `.seen` and `.rewoken` live.
+    session_file: PathBuf,
     mode: Mode,
     renew: Duration,
     poll: Duration,
@@ -207,6 +212,14 @@ struct WakeData {
 struct Wake {
     data: WakeData,
     autonomy: bool,
+}
+
+/// What the stream reader hands the watcher.
+enum Signal {
+    Wake(Wake),
+    /// The stream was (re)opened or lagged: a wake routed in the gap may be lost, so the
+    /// watcher re-reads durable state (the session's unread mail).
+    Reconcile,
 }
 
 impl Watcher {
@@ -239,7 +252,7 @@ impl Watcher {
                 Err(e) => return End::Failed(e.to_string()),
             }
         }
-        let (tx, mut wakes) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut signals) = tokio::sync::mpsc::unbounded_channel();
         let reader = tokio::spawn(read_stream(
             self.client.clone(),
             self.stream_http.clone(),
@@ -247,27 +260,39 @@ impl Watcher {
             tx,
             self.renew,
         ));
-        let end = self.hold(&mut wakes).await;
+        let end = self.hold(&mut signals).await;
         reader.abort();
+        end
+    }
+
+    /// Ends the watch after a clean exit (a wake printed in a one-shot mode, the harness
+    /// gone, a signal): gives the lease up so the next watcher can claim it at once and the
+    /// session stops counting as wakeable through this one. Never after a takeover.
+    async fn release(&self, end: End) -> End {
+        let _ = self.client.release().await;
         end
     }
 
     /// Holds the lease and prints wakes until the mode is done, the lease is taken over or
     /// the harness is gone.
-    async fn hold(&self, wakes: &mut tokio::sync::mpsc::UnboundedReceiver<Wake>) -> End {
+    async fn hold(&self, signals: &mut tokio::sync::mpsc::UnboundedReceiver<Signal>) -> End {
         let mut renew = tokio::time::interval(self.renew);
         renew.tick().await;
         let mut poll = tokio::time::interval(self.poll);
         let mut seen: Vec<String> = Vec::new();
+        let stop = stop_signal();
+        tokio::pin!(stop);
         loop {
             tokio::select! {
+                () = &mut stop => return self.release(End::Quiet).await,
                 _ = poll.tick() => {
                     if !alive(self.harness_pid) {
-                        return End::Quiet;
+                        return self.release(End::Quiet).await;
                     }
                 }
                 _ = renew.tick() => match self.client.renew().await {
                     Ok(true) => {}
+                    // Taken over: leave without a word, and without touching its lease.
                     Ok(false) => return End::Quiet,
                     Err(Rejected::NotFound) => {
                         return End::Failed(Rejected::NotFound.to_string());
@@ -275,22 +300,28 @@ impl Watcher {
                     // An outage or a refusal is retried at the next renewal.
                     Err(_) => {}
                 },
-                wake = wakes.recv() => {
-                    let Some(wake) = wake else {
+                signal = signals.recv() => {
+                    let Some(signal) = signal else {
                         return End::Failed("the event stream ended".into());
                     };
-                    if wake.data.session != self.client.session() {
-                        continue;
-                    }
-                    if wake.data.id.as_ref().is_some_and(|id| seen.contains(id)) {
-                        continue;
-                    }
-                    if wake.autonomy {
-                        let Some(id) = wake.data.id.as_deref() else { continue };
-                        if !self.client.validate_wake(id).await {
-                            continue;
+                    let (text, task, mail) = match signal {
+                        Signal::Wake(wake) => {
+                            if !self.wanted(&wake, &seen).await {
+                                continue;
+                            }
+                            if let Some(id) = wake.data.id.clone() {
+                                seen.push(id);
+                                if seen.len() > SEEN_KEEP {
+                                    seen.remove(0);
+                                }
+                            }
+                            (wake.data.text, wake.data.task, Vec::new())
                         }
-                    }
+                        Signal::Reconcile => match self.pending_mail().await {
+                            Some(ids) => (mail_notice(ids.len()), None, ids),
+                            None => continue,
+                        },
+                    };
                     // Print only while this watcher still holds the lease: a superseded one
                     // must stay silent so the session is woken once.
                     match self.client.renew().await {
@@ -298,20 +329,51 @@ impl Watcher {
                         Ok(false) => return End::Quiet,
                         Err(_) => continue,
                     }
-                    self.print(&wake.data.text);
-                    if let Some(id) = wake.data.id.clone() {
-                        seen.push(id);
-                        if seen.len() > SEEN_KEEP {
-                            seen.remove(0);
-                        }
+                    self.print(&text);
+                    if !mail.is_empty() {
+                        remember_woken(&self.session_file, &mail);
                     }
-                    let _ = self.client.report_sent(wake.data.task).await;
+                    if task.is_some() || mail.is_empty() {
+                        let _ = self.client.report_sent(task).await;
+                    }
                     if self.mode != Mode::Stream {
-                        return End::Woke;
+                        return self.release(End::Woke).await;
                     }
                 }
             }
         }
+    }
+
+    /// Whether a wake off the stream is this watcher's to print: this session's, not one it
+    /// already printed, and (for an autonomy wake) still holding its reservation.
+    async fn wanted(&self, wake: &Wake, seen: &[String]) -> bool {
+        if wake.data.session != self.client.session() {
+            return false;
+        }
+        if wake.data.id.as_ref().is_some_and(|id| seen.contains(id)) {
+            return false;
+        }
+        if wake.autonomy {
+            let Some(id) = wake.data.id.as_deref() else {
+                return false;
+            };
+            return self.client.validate_wake(id).await;
+        }
+        true
+    }
+
+    /// Unread messages the session has neither been shown by its hooks (`<pid>.seen`) nor
+    /// been woken for (`<pid>.rewoken`), or `None` when there are none (or the server
+    /// cannot say). This is the durable state behind any wake lost in a stream gap.
+    async fn pending_mail(&self) -> Option<Vec<String>> {
+        let unread = self.client.unread_ids().await.ok()?;
+        let seen = read_ids(&session_file::seen_path(&self.session_file));
+        let woken = read_ids(&session_file::rewoken_path(&self.session_file));
+        let fresh: Vec<String> = unread
+            .into_iter()
+            .filter(|id| !seen.contains(id) && !woken.contains(id))
+            .collect();
+        (!fresh.is_empty()).then_some(fresh)
     }
 
     fn print(&self, text: &str) {
@@ -327,13 +389,72 @@ impl Watcher {
     }
 }
 
-/// Reads wakes off the stream into `tx`, reconnecting after `delay` whenever it ends or
-/// fails. Ends when the receiving side is gone.
+/// What a watcher prints for mail found by re-reading the inbox. It carries no peer-written
+/// text: the agent reads the messages, framed, through `fetch_inbox`.
+pub fn mail_notice(count: usize) -> String {
+    let what = if count == 1 {
+        "1 unread Axle message is".to_string()
+    } else {
+        format!("{count} unread Axle messages are")
+    };
+    format!("[axle] {what} waiting for this session. Read them with fetch_inbox.")
+}
+
+/// Resolves on Ctrl-C or SIGTERM; never, if neither can be listened for.
+async fn stop_signal() {
+    let interrupt = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    tokio::select! {
+        () = interrupt => {}
+        () = terminate => {}
+    }
+}
+
+/// Ids in a `<pid>.seen` / `<pid>.rewoken` file, one per line; missing reads as empty.
+fn read_ids(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .map(|s| s.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// Adds `ids` to `<pid>.rewoken` (0600, the newest [`WOKEN_KEEP`] kept), so neither this
+/// watcher nor the next wakes the session for the same mail again.
+fn remember_woken(session_file: &Path, ids: &[String]) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = session_file::rewoken_path(session_file);
+    let mut all = read_ids(&path);
+    all.extend(ids.iter().cloned());
+    let start = all.len().saturating_sub(WOKEN_KEEP);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)
+    {
+        let _ = file.write_all(all[start..].join("\n").as_bytes());
+    }
+}
+
+/// Reads the stream into `tx`, reconnecting after `delay` whenever it ends or fails. Every
+/// (re)connect, the first included, and every `Lagged` event also sends
+/// [`Signal::Reconcile`]. Ends when the receiving side is gone.
 async fn read_stream(
     client: ReceiverClient,
     http: reqwest::Client,
     first: reqwest::Response,
-    tx: tokio::sync::mpsc::UnboundedSender<Wake>,
+    tx: tokio::sync::mpsc::UnboundedSender<Signal>,
     delay: Duration,
 ) {
     let mut response = Some(first);
@@ -343,6 +464,9 @@ async fn read_stream(
             None => client.events(&http).await.ok(),
         };
         if let Some(mut res) = res {
+            if tx.send(Signal::Reconcile).is_err() {
+                return;
+            }
             let mut parser = SseParser::default();
             loop {
                 let chunk = match tokio::time::timeout(STREAM_IDLE, res.chunk()).await {
@@ -350,15 +474,10 @@ async fn read_stream(
                     _ => break,
                 };
                 for (event, data) in parser.push(&chunk) {
-                    let autonomy = match event.as_str() {
-                        "WakeRequested" => false,
-                        "AutonomyWakeRequested" => true,
-                        _ => continue,
-                    };
-                    let Ok(data) = serde_json::from_str::<WakeData>(&data) else {
+                    let Some(signal) = signal_for(&event, &data) else {
                         continue;
                     };
-                    if tx.send(Wake { data, autonomy }).is_err() {
+                    if tx.send(signal).is_err() {
                         return;
                     }
                 }
@@ -369,6 +488,18 @@ async fn read_stream(
         }
         tokio::time::sleep(delay).await;
     }
+}
+
+/// What one stream event means to a watcher.
+fn signal_for(event: &str, data: &str) -> Option<Signal> {
+    let autonomy = match event {
+        "WakeRequested" => false,
+        "AutonomyWakeRequested" => true,
+        "Lagged" => return Some(Signal::Reconcile),
+        _ => return None,
+    };
+    let data = serde_json::from_str::<WakeData>(data).ok()?;
+    Some(Signal::Wake(Wake { data, autonomy }))
 }
 
 /// Whether process `pid` still exists.
@@ -448,6 +579,27 @@ mod tests {
         assert!(alive(std::process::id()));
         assert!(!alive(0));
         assert!(!alive(u32::MAX));
+    }
+
+    #[test]
+    fn lagged_means_reconcile() {
+        assert!(matches!(
+            signal_for("Lagged", "12"),
+            Some(Signal::Reconcile)
+        ));
+        assert!(signal_for("MessageCreated", "{}").is_none());
+        let session = SessionId::new();
+        let data = format!(r#"{{"session":"{session}","task":null,"text":"hi","id":"w1"}}"#);
+        match signal_for("AutonomyWakeRequested", &data) {
+            Some(Signal::Wake(w)) => assert!(w.autonomy && w.data.text == "hi"),
+            _ => panic!("an autonomy wake"),
+        }
+    }
+
+    #[test]
+    fn mail_notice_counts() {
+        assert!(mail_notice(1).contains("1 unread Axle message is"));
+        assert!(mail_notice(3).contains("3 unread Axle messages are"));
     }
 
     #[test]

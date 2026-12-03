@@ -55,6 +55,11 @@ struct ClaimBody {
     ttl_s: i64,
 }
 
+#[derive(Debug, Deserialize)]
+struct IdOnly {
+    id: String,
+}
+
 /// One watcher's connection to its session's receiver lease.
 #[derive(Clone)]
 pub struct ReceiverClient {
@@ -152,6 +157,62 @@ impl ReceiverClient {
             self.claim(false).await?,
             ReceiverClaim::Held { .. }
         ))
+    }
+
+    /// Gives the lease up (`DELETE /v1/receiver`), so the next watcher can claim it at once
+    /// and the session stops counting as wakeable through this one. The server clears it
+    /// only while this watcher holds it: `false` when another holds it now (or none does).
+    /// Never call it after a takeover is known; it would be a no-op anyway.
+    pub async fn release(&self) -> Result<bool, Rejected> {
+        let url = format!("{}/v1/receiver", self.server_url);
+        let body = json!({ "session_id": self.session, "receiver_id": self.receiver_id });
+        let res = self
+            .http
+            .delete(url)
+            .bearer_auth(&self.token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| {
+                Rejected::Unreachable(format!("axle server unreachable: {}", e.without_url()))
+            })?;
+        let status = res.status();
+        if !status.is_success() {
+            return Err(refusal(status, res).await);
+        }
+        Ok(res
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|v| v.get("released").and_then(serde_json::Value::as_bool))
+            .unwrap_or(false))
+    }
+
+    /// The ids of the session's unread messages (`GET /v1/inbox/summary`), the durable state
+    /// a watcher re-reads after a gap in its event stream.
+    pub async fn unread_ids(&self) -> Result<Vec<String>, Rejected> {
+        let url = format!(
+            "{}/v1/inbox/summary?session={}&limit=100",
+            self.server_url, self.session
+        );
+        let res = self
+            .http
+            .get(url)
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(|e| {
+                Rejected::Unreachable(format!("axle server unreachable: {}", e.without_url()))
+            })?;
+        let status = res.status();
+        if !status.is_success() {
+            return Err(refusal(status, res).await);
+        }
+        let items: Vec<IdOnly> = res
+            .json()
+            .await
+            .map_err(|e| Rejected::Other(format!("bad inbox summary: {}", e.without_url())))?;
+        Ok(items.into_iter().map(|i| i.id).collect())
     }
 
     /// Reports that this watcher printed a wake (`POST /v1/wake/result`, outcome `sent`).

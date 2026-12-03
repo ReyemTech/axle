@@ -5,7 +5,8 @@
 use std::future::IntoFuture;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axle::clock::TestClock;
@@ -14,9 +15,11 @@ use axle::domain::{SessionId, WakeChannel, WakeTrigger};
 use axle::events::Event;
 use axle::http::{AppState, router};
 use axle::store::sqlite::SqliteStore;
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use time::macros::datetime;
+use tokio::sync::broadcast::error::RecvError;
 
 struct TempDir(PathBuf);
 
@@ -80,6 +83,18 @@ impl Server {
     async fn post(&self, path: &str, body: Value) -> (u16, Value) {
         let res = reqwest::Client::new()
             .post(format!("{}{path}", self.url))
+            .bearer_auth(&self.token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = res.status().as_u16();
+        (status, res.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn delete(&self, path: &str, body: Value) -> (u16, Value) {
+        let res = reqwest::Client::new()
+            .delete(format!("{}{path}", self.url))
             .bearer_auth(&self.token)
             .json(&body)
             .send()
@@ -259,6 +274,70 @@ async fn watch_once_prints_and_exits() {
     assert_eq!(out.code, 0, "{out:?}");
     assert_eq!(out.stdout, "[axle] a human wrote to this session\n");
     assert_eq!(out.stderr, "");
+    // It gave the lease up on the way out: nothing receives for the session now.
+    assert_eq!(srv.state.store.receiver_lease(session).await.unwrap(), None);
+    assert_eq!(srv.channel(session).await, WakeChannel::None);
+}
+
+#[tokio::test]
+async fn watch_once_releases_so_the_next_once_is_accepted() {
+    let home = TempDir::new();
+    let srv = server().await;
+    let session = srv.register().await;
+    let _harness = harness(&home.0, session, &srv.url);
+
+    let mut first = watch(&home.0, &srv.token, session, &["--once"]);
+    let first_id = srv.holder(session, None).await;
+    srv.wake(session, "wake-1", "one").await;
+    let out = finish(&mut first, Duration::from_secs(10)).await;
+    assert_eq!((out.code, out.stdout.as_str()), (0, "one\n"), "{out:?}");
+
+    // The agent re-arms at once, well inside the old 30 s lease: accepted.
+    let mut second = watch(&home.0, &srv.token, session, &["--once"]);
+    let second_id = srv.holder(session, Some(&first_id)).await;
+    assert_ne!(second_id, first_id);
+    assert!(running(&mut second));
+    assert_eq!(srv.channel(session).await, WakeChannel::Monitor);
+    srv.wake(session, "wake-2", "two").await;
+    let out = finish(&mut second, Duration::from_secs(10)).await;
+    assert_eq!((out.code, out.stdout.as_str()), (0, "two\n"), "{out:?}");
+}
+
+#[tokio::test]
+async fn stale_release_never_clears_a_newer_holder() {
+    let srv = server().await;
+    let session = srv.register().await;
+    let claim = |id: &str, replace: bool| json!({"session_id": session, "receiver_id": id, "replace": replace});
+    assert_eq!(srv.post("/v1/receiver", claim("old", false)).await.0, 200);
+    assert_eq!(srv.post("/v1/receiver", claim("new", true)).await.0, 200);
+    let (status, body) = srv
+        .delete(
+            "/v1/receiver",
+            json!({"session_id": session, "receiver_id": "old"}),
+        )
+        .await;
+    assert_eq!((status, &body), (200, &json!({"released": false})));
+    assert_eq!(srv.holder(session, None).await, "new");
+    assert_eq!(srv.channel(session).await, WakeChannel::Monitor);
+    let (status, body) = srv
+        .delete(
+            "/v1/receiver",
+            json!({"session_id": session, "receiver_id": "new"}),
+        )
+        .await;
+    assert_eq!((status, &body), (200, &json!({"released": true})));
+    assert_eq!(srv.state.store.receiver_lease(session).await.unwrap(), None);
+    assert_eq!(srv.channel(session).await, WakeChannel::None);
+    // Another token's session is not this caller's to release.
+    let other = srv.state.auth.create("other").await.unwrap().1;
+    let res = reqwest::Client::new()
+        .delete(format!("{}/v1/receiver", srv.url))
+        .bearer_auth(other)
+        .json(&json!({"session_id": session, "receiver_id": "new"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(!res.status().is_success());
 }
 
 #[tokio::test]
@@ -307,6 +386,7 @@ async fn watch_exits_when_parent_gone() {
     assert_eq!(out.code, 0, "{out:?}");
     assert_eq!(out.stdout, "");
     assert_eq!(out.stderr, "");
+    assert_eq!(srv.state.store.receiver_lease(session).await.unwrap(), None);
 }
 
 #[tokio::test]
@@ -328,6 +408,9 @@ async fn watch_loses_takeover_silently() {
     assert_eq!(out.code, 0, "{out:?}");
     assert_eq!(out.stdout, "");
     assert_eq!(out.stderr, "");
+
+    // It left the newer watcher's claim alone.
+    assert_ne!(srv.holder(session, None).await, old_id);
 
     // The new one serves the next wake: on stderr, exit 2.
     srv.wake(session, "wake-1", "wake up").await;
@@ -387,4 +470,180 @@ async fn watch_without_a_session_fails() {
         .unwrap();
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(out.stdout, b"");
+}
+
+// ---- stream gaps: a fake server whose event stream and inbox the test controls ----
+
+#[derive(Clone, Default)]
+struct Counters {
+    connects: Arc<AtomicUsize>,
+    inbox_reads: Arc<AtomicUsize>,
+    released: Arc<AtomicUsize>,
+}
+
+struct Fake {
+    url: String,
+    inbox: Arc<Mutex<Vec<Value>>>,
+    /// `Some(raw SSE)` is written to every open stream; `None` ends them all.
+    events: tokio::sync::broadcast::Sender<Option<String>>,
+    counters: Counters,
+}
+
+async fn fake_server() -> Fake {
+    let inbox = Arc::new(Mutex::new(Vec::new()));
+    let (events, _) = tokio::sync::broadcast::channel::<Option<String>>(16);
+    let counters = Counters::default();
+    let app = {
+        let (inbox, events, c1, c2, c3) = (
+            inbox.clone(),
+            events.clone(),
+            counters.clone(),
+            counters.clone(),
+            counters.clone(),
+        );
+        axum::Router::new()
+            .route(
+                "/v1/receiver",
+                axum::routing::post(|| async { axum::Json(json!({"held": true, "ttl_s": 30})) })
+                    .delete(move || {
+                        let c = c1.clone();
+                        async move {
+                            c.released.fetch_add(1, Ordering::SeqCst);
+                            axum::Json(json!({"released": true}))
+                        }
+                    }),
+            )
+            .route(
+                "/v1/inbox/summary",
+                axum::routing::get(move || {
+                    let (inbox, c) = (inbox.clone(), c2.clone());
+                    async move {
+                        c.inbox_reads.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(Value::Array(inbox.lock().unwrap().clone()))
+                    }
+                }),
+            )
+            .route(
+                "/v1/events",
+                axum::routing::get(move || {
+                    let rx = events.subscribe();
+                    c3.connects.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        let first = futures_util::stream::once(async {
+                            Ok::<_, std::convert::Infallible>(": open\n\n".to_string())
+                        });
+                        let rest = futures_util::stream::unfold(rx, |mut rx| async move {
+                            loop {
+                                match rx.recv().await {
+                                    Ok(Some(raw)) => return Some((Ok(raw), rx)),
+                                    Ok(None) | Err(RecvError::Closed) => return None,
+                                    Err(RecvError::Lagged(_)) => {}
+                                }
+                            }
+                        });
+                        axum::body::Body::from_stream(first.chain(rest))
+                    }
+                }),
+            )
+            .fallback(|| async { axum::http::StatusCode::NO_CONTENT })
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    Fake {
+        url,
+        inbox,
+        events,
+        counters,
+    }
+}
+
+async fn until(what: &str, check: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !check() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn watch_prints_mail_missed_while_the_stream_was_down() {
+    let home = TempDir::new();
+    let fake = fake_server().await;
+    let session = SessionId::new();
+    let harness = harness(&home.0, session, &fake.url);
+    let c = fake.counters.clone();
+
+    let mut watcher = watch(&home.0, "tok", session, &["--once"]);
+    // Subscribed, and the first reconcile found nothing.
+    until("the first reconcile", || {
+        c.inbox_reads.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    assert!(running(&mut watcher));
+
+    // The stream drops; mail arrives (and its wake event is lost) before it reconnects.
+    fake.inbox.lock().unwrap().push(json!({"id": "m1"}));
+    let _ = fake.events.send(None);
+
+    let out = finish(&mut watcher, Duration::from_secs(10)).await;
+    assert_eq!(out.code, 0, "{out:?}");
+    assert_eq!(
+        out.stdout,
+        "[axle] 1 unread Axle message is waiting for this session. Read them with fetch_inbox.\n"
+    );
+    assert!(c.connects.load(Ordering::SeqCst) >= 2, "it reconnected");
+    assert_eq!(
+        c.released.load(Ordering::SeqCst),
+        1,
+        "a clean exit releases"
+    );
+    // The next watcher is not woken for the same mail again.
+    let rewoken = home
+        .0
+        .join(".axl/sessions")
+        .join(format!("{}.rewoken", harness.0.id()));
+    assert_eq!(std::fs::read_to_string(rewoken).unwrap(), "m1");
+}
+
+#[tokio::test]
+async fn watch_reconciles_on_lagged() {
+    let home = TempDir::new();
+    let fake = fake_server().await;
+    let session = SessionId::new();
+    let harness = harness(&home.0, session, &fake.url);
+    // Mail the hooks already showed never wakes.
+    let seen = home
+        .0
+        .join(".axl/sessions")
+        .join(format!("{}.seen", harness.0.id()));
+    std::fs::write(&seen, "m0").unwrap();
+    fake.inbox.lock().unwrap().push(json!({"id": "m0"}));
+    let c = fake.counters.clone();
+
+    let mut watcher = watch(&home.0, "tok", session, &["--once"]);
+    until("the first reconcile", || {
+        c.inbox_reads.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(running(&mut watcher), "already-seen mail woke the session");
+
+    fake.inbox.lock().unwrap().push(json!({"id": "m1"}));
+    fake.inbox.lock().unwrap().push(json!({"id": "m2"}));
+    let _ = fake
+        .events
+        .send(Some("event: Lagged\ndata: 7\n\n".to_string()));
+
+    let out = finish(&mut watcher, Duration::from_secs(10)).await;
+    assert_eq!(out.code, 0, "{out:?}");
+    assert!(
+        out.stdout.contains("2 unread Axle messages are waiting"),
+        "{out:?}"
+    );
+    assert_eq!(
+        c.connects.load(Ordering::SeqCst),
+        1,
+        "no reconnect: the lag alone"
+    );
 }

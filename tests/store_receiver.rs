@@ -169,6 +169,63 @@ store_matrix!(
     }
 );
 
+store_matrix!(
+    release_receiver_by_holder_only,
+    |store: Arc<dyn Store>| async move {
+        let channel = |store: Arc<dyn Store>, s: SessionId| async move {
+            store.get_session(s).await.unwrap().unwrap().wake_channel
+        };
+        let s = session(&store).await;
+        store
+            .report_turn_at(s, None, Some(WakeChannel::Monitor), None, T0)
+            .await
+            .unwrap();
+        store
+            .claim_receiver(claim(s, "old", 30, false))
+            .await
+            .unwrap();
+        store
+            .claim_receiver(claim(s, "new", 30, true))
+            .await
+            .unwrap();
+        // A taken-over watcher's (stale) release clears nothing.
+        assert!(!store.release_receiver(s, "old").await.unwrap());
+        assert_eq!(
+            store.receiver_lease(s).await.unwrap().unwrap().receiver,
+            "new"
+        );
+        assert_eq!(channel(store.clone(), s).await, WakeChannel::Monitor);
+        // The holder's release clears the lease and the monitor channel with it.
+        assert!(store.release_receiver(s, "new").await.unwrap());
+        assert_eq!(store.receiver_lease(s).await.unwrap(), None);
+        assert_eq!(channel(store.clone(), s).await, WakeChannel::None);
+        // Released twice: nothing left to clear.
+        assert!(!store.release_receiver(s, "new").await.unwrap());
+        // The next watcher claims at once, well before the old lease would have ended.
+        assert!(matches!(
+            store
+                .claim_receiver(claim(s, "next", 30, false))
+                .await
+                .unwrap(),
+            ReceiverClaim::Held { .. }
+        ));
+        // A channel the bridge found itself survives a release.
+        store
+            .report_turn_at(s, None, Some(WakeChannel::ClaudeSocket), None, T0)
+            .await
+            .unwrap();
+        assert!(store.release_receiver(s, "next").await.unwrap());
+        assert_eq!(channel(store.clone(), s).await, WakeChannel::ClaudeSocket);
+        // No session.
+        assert!(
+            !store
+                .release_receiver(SessionId::new(), "next")
+                .await
+                .unwrap()
+        );
+    }
+);
+
 store_matrix!(receiver_expires, |store: Arc<dyn Store>| async move {
     let s = session(&store).await;
     store

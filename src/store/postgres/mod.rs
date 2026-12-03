@@ -751,6 +751,10 @@ impl Store for PostgresStore {
         PostgresStore::renew_receiver(self, session, receiver, until).await
     }
 
+    async fn release_receiver(&self, session: SessionId, receiver: &str) -> StoreResult<bool> {
+        PostgresStore::release_receiver(self, session, receiver).await
+    }
+
     async fn receiver_lease(&self, session: SessionId) -> StoreResult<Option<ReceiverLease>> {
         PostgresStore::receiver_lease(self, session).await
     }

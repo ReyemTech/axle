@@ -511,6 +511,26 @@ impl PostgresStore {
         Ok(done.rows_affected() == 1)
     }
 
+    pub(super) async fn release_receiver(
+        &self,
+        session: SessionId,
+        receiver: &str,
+    ) -> StoreResult<bool> {
+        let mut tx = begin(&self.db).await?;
+        let done = sqlx::query(
+            "UPDATE sessions SET receiver_id = NULL, receiver_until = NULL,
+                    wake_channel = CASE WHEN wake_channel = 'monitor' THEN 'none'
+                                        ELSE wake_channel END
+              WHERE id = $1 AND receiver_id = $2",
+        )
+        .bind(session.as_uuid())
+        .bind(receiver)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() == 1)
+    }
+
     pub(super) async fn receiver_lease(
         &self,
         session: SessionId,

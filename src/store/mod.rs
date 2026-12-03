@@ -798,6 +798,11 @@ pub trait Store: Send + Sync {
         receiver: &str,
         until: OffsetDateTime,
     ) -> StoreResult<bool>;
+    /// Clears `session`'s receiver lease, only when `receiver` holds it (so a watcher that
+    /// was taken over never clears its successor's claim). A session whose wake channel is
+    /// `monitor` falls back to `none` in the same write: nothing receives for it now. False
+    /// when `receiver` does not hold the lease, or there is no session.
+    async fn release_receiver(&self, session: SessionId, receiver: &str) -> StoreResult<bool>;
     /// `session`'s stored receiver lease, expired or not; `None` when none was ever claimed
     /// or there is no such session.
     async fn receiver_lease(&self, session: SessionId) -> StoreResult<Option<ReceiverLease>>;

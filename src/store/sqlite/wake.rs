@@ -544,6 +544,26 @@ impl SqliteStore {
         Ok(done.rows_affected() == 1)
     }
 
+    pub(super) async fn release_receiver(
+        &self,
+        session: SessionId,
+        receiver: &str,
+    ) -> StoreResult<bool> {
+        let mut tx = self.db.write().await?;
+        let done = sqlx::query(
+            "UPDATE sessions SET receiver_id = NULL, receiver_until = NULL,
+                    wake_channel = CASE WHEN wake_channel = 'monitor' THEN 'none'
+                                        ELSE wake_channel END
+              WHERE id = ? AND receiver_id = ?",
+        )
+        .bind(session.to_string())
+        .bind(receiver)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() == 1)
+    }
+
     pub(super) async fn receiver_lease(
         &self,
         session: SessionId,
