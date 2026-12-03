@@ -276,10 +276,10 @@ impl Watcher {
             self.client.clone(),
             self.stream_http.clone(),
             first,
-            tx,
+            tx.clone(),
             self.renew,
         ));
-        let end = self.hold(&mut signals).await;
+        let end = self.hold(&mut signals, &tx).await;
         reader.abort();
         end
     }
@@ -294,11 +294,19 @@ impl Watcher {
 
     /// Holds the lease and prints wakes until the mode is done, the lease is taken over or
     /// the harness is gone.
-    async fn hold(&self, signals: &mut tokio::sync::mpsc::UnboundedReceiver<Signal>) -> End {
+    async fn hold(
+        &self,
+        signals: &mut tokio::sync::mpsc::UnboundedReceiver<Signal>,
+        tx: &tokio::sync::mpsc::UnboundedSender<Signal>,
+    ) -> End {
         let mut renew = tokio::time::interval(self.renew);
         renew.tick().await;
         let mut poll = tokio::time::interval(self.poll);
         let mut seen: Vec<String> = Vec::new();
+        // A wake consumed while the lease could not be confirmed (an outage on the pre-print
+        // renewal) was not printed: once a renewal succeeds again, durable state is
+        // re-read, so its mail is still announced without waiting for a stream interruption.
+        let mut reconcile_owed = false;
         let stop = stop_signal();
         tokio::pin!(stop);
         loop {
@@ -310,7 +318,11 @@ impl Watcher {
                     }
                 }
                 _ = renew.tick() => match self.client.renew().await {
-                    Ok(true) => {}
+                    Ok(true) => {
+                        if std::mem::take(&mut reconcile_owed) {
+                            let _ = tx.send(Signal::Reconcile);
+                        }
+                    }
                     // Taken over: leave without a word, and without touching its lease.
                     Ok(false) => return End::Quiet,
                     Err(Rejected::NotFound) => {
@@ -348,7 +360,10 @@ impl Watcher {
                     match self.client.renew().await {
                         Ok(true) => {}
                         Ok(false) => return End::Quiet,
-                        Err(_) => continue,
+                        Err(_) => {
+                            reconcile_owed = true;
+                            continue;
+                        }
                     }
                     // The newest mail this print accounts for, read just before printing (a
                     // stream wake names no messages): mail sent after it stays after the
