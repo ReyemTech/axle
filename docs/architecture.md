@@ -60,6 +60,16 @@ flowchart TB
 | Install | `src/install/`, `src/service/` (service units) | Edits each harness's config with backups and a manifest; writes the launchd or systemd unit. `git_guard.rs` (with `src/cli/git_guard.rs`) writes and removes the git pre-commit guard. |
 | Enrollment | `src/http/enroll.rs`, `src/http/install_script.rs`, `src/ui/connect.rs` | Unauthenticated `/v1/enroll` and `/v1/login/*` (per-IP limited), `GET /install.sh`, and the Connect a machine and `/ui/connect` pages. |
 
+### Vendored web UI scripts
+
+Axle embeds the htmx and SSE scripts from `static/`. [`static/vendor.json`](../static/vendor.json)
+records the pinned npm versions and the SHA-256 of each vendored file. When Renovate bumps
+a pin, run [`scripts/vendor-static.sh`](../scripts/vendor-static.sh) on the update branch and
+commit the refreshed assets and manifest. The script needs Bash, curl, tar, jq and shasum
+to download and extract the pinned npm tarballs. CI runs `scripts/vendor-static.sh --check`
+offline to check that the pins match the versions used to generate the checksums and that
+the checksums match the vendored files.
+
 ### Token usage
 
 The hook (`Stop` and `SessionEnd`) reads the harness's own session logs on the agent machine, turns new lines into usage records and sends them to `POST /v1/usage`. The server stores each record once, with its allocations to the tasks the session held at the time. Costs are derived from the price table when a record is stored and are rewritten only by `axl usage reprice`.
