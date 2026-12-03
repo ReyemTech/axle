@@ -202,9 +202,30 @@ struct Watcher {
 struct WakeData {
     session: SessionId,
     task: Option<TaskId>,
+    /// The `WakeTrigger` that caused it (`direct_message`, `review_changes`, …); absent
+    /// from older servers.
+    #[serde(default)]
+    trigger: Option<String>,
     text: String,
     #[serde(default)]
     id: Option<String>,
+}
+
+/// The triggers of an inbox wake: mail to the session or its agent, with no task. These
+/// are what a reconcile notice also announces; every other wake (review, CI, autonomy,
+/// new work, a thread post) is about a task and always prints.
+const MAIL_TRIGGERS: [&str; 3] = ["direct_message", "human_reply", "peer_message"];
+
+impl WakeData {
+    /// Whether this is an inbox (mail) wake, by its `trigger` field and the absence of a
+    /// task. An unknown or missing trigger counts as a task wake, so it prints.
+    fn is_mail(&self) -> bool {
+        self.task.is_none()
+            && self
+                .trigger
+                .as_deref()
+                .is_some_and(|t| MAIL_TRIGGERS.contains(&t))
+    }
 }
 
 struct Wake {
@@ -302,18 +323,19 @@ impl Watcher {
                     let Some(signal) = signal else {
                         return End::Failed("the event stream ended".into());
                     };
-                    let (text, task, wake_id, reconciled) = match signal {
+                    let (text, task, wake_id, reconciled, mail) = match signal {
                         Signal::Wake(wake) => {
                             if !self.wanted(&wake, &seen).await {
                                 continue;
                             }
-                            (wake.data.text, wake.data.task, wake.data.id, false)
+                            let mail = wake.data.is_mail();
+                            (wake.data.text, wake.data.task, wake.data.id, false, mail)
                         }
                         Signal::Reconcile => {
                             let cursor = self.read_cursor();
                             match self.client.pending(cursor.as_deref()).await {
                                 Ok(Some(p)) if p.wake => {
-                                    (mail_notice(p.count as usize), None, None, true)
+                                    (mail_notice(p.count as usize), None, None, true, true)
                                 }
                                 // Nothing that would wake it, the lease is gone (the next
                                 // renewal says so), or the server cannot say now.
@@ -331,12 +353,26 @@ impl Watcher {
                     // The newest mail this print accounts for, read just before printing (a
                     // stream wake names no messages): mail sent after it stays after the
                     // cursor and is still found by the next reconcile.
-                    let next = match self.client.pending(self.read_cursor().as_deref()).await {
-                        Ok(Some(p)) => p.cursor,
-                        // The lease went in the meantime: print nothing.
-                        Ok(None) => continue,
-                        Err(_) => None,
-                    };
+                    let (next, newer) =
+                        match self.client.pending(self.read_cursor().as_deref()).await {
+                            Ok(Some(p)) => (p.cursor, p.newer),
+                            // The lease went in the meantime: print nothing.
+                            Ok(None) => continue,
+                            Err(_) => (None, None),
+                        };
+                    // A mail wake whose mail an earlier print (a reconcile notice, in either
+                    // order) already announced has nothing left to say: no mail newer than
+                    // the cursor. It is settled without printing. Task wakes always print.
+                    if mail && !reconciled && newer == Some(0) {
+                        if let Some(id) = wake_id {
+                            seen.push(id);
+                            if seen.len() > SEEN_KEEP {
+                                seen.remove(0);
+                            }
+                        }
+                        let _ = self.client.report_sent(task).await;
+                        continue;
+                    }
                     self.print(&text);
                     // Advanced only after the print, while holding the lease: neither this
                     // watcher after a reconnect nor the next one announces this mail again.

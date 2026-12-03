@@ -63,6 +63,10 @@ pub struct Pending {
     /// How many messages would wake it.
     #[serde(default)]
     pub count: u32,
+    /// How many undelivered direct messages are newer than the cursor, whatever the rules
+    /// say (`None` from a server that does not send it).
+    #[serde(default)]
+    pub newer: Option<u32>,
     /// The newest message the server considered: the next cursor once printed.
     #[serde(default)]
     pub cursor: Option<String>,

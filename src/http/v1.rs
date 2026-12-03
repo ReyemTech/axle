@@ -934,6 +934,7 @@ pub struct PendingRequest {
 pub struct PendingResponse {
     pub wake: bool,
     pub count: u32,
+    pub newer: u32,
     pub cursor: Option<MessageId>,
 }
 
@@ -958,6 +959,7 @@ async fn receiver_pending(
             Json(PendingResponse {
                 wake: false,
                 count: 0,
+                newer: 0,
                 cursor: req.after,
             }),
         )
@@ -971,6 +973,7 @@ async fn receiver_pending(
     Ok(Json(PendingResponse {
         wake: p.wake,
         count: p.count,
+        newer: p.newer,
         cursor: p.cursor,
     })
     .into_response())

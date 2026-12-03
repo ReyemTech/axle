@@ -305,7 +305,9 @@ holds the lease, so each wake is printed once.
   already showed. When it says yes, the watcher prints one line that names how many
   messages wait, with no peer-written text. Every print, a stream wake included, advances
   the cursor to the newest mail at that moment, so neither a reconnect nor the next watcher
-  announces it again. After a gap it recovers missed mail only: a missed review or CI wake
+  announces it again. An inbox wake from the stream (trigger `direct_message`,
+  `human_reply` or `peer_message`, no task) whose mail a notice already announced prints
+  nothing; a task wake always prints. After a gap it recovers missed mail only: a missed review or CI wake
   on a task is picked up by the next hook or nudge, not by the watcher.
 - **Fails open.** A server outage is retried quietly. With `--rewake`, every outcome but a
   wake exits 0, so the hook never blocks its harness.

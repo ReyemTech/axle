@@ -54,6 +54,7 @@ impl Drop for Reaped {
 
 struct Server {
     state: AppState,
+    clock: Arc<TestClock>,
     url: String,
     token: String,
 }
@@ -76,12 +77,17 @@ async fn server() -> Server {
         _ => None,
     })
     .unwrap();
-    let state = AppState::new(store, clock, config);
+    let state = AppState::new(store, clock.clone(), config);
     let token = state.auth.create("test").await.unwrap().1;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(axum::serve(listener, router(state.clone())).into_future());
-    Server { state, url, token }
+    Server {
+        state,
+        clock,
+        url,
+        token,
+    }
 }
 
 impl Server {
@@ -110,6 +116,10 @@ impl Server {
     }
 
     async fn register(&self) -> SessionId {
+        self.register_in("github.com/acme/web").await
+    }
+
+    async fn register_in(&self, project: &str) -> SessionId {
         let session = SessionId::new();
         let (status, body) = self
             .post(
@@ -118,7 +128,7 @@ impl Server {
                     "session_id": session,
                     "host": "mac",
                     "harness": "gemini",
-                    "project_key": "github.com/acme/web",
+                    "project_key": project,
                 }),
             )
             .await;
@@ -565,7 +575,10 @@ async fn pending_respects_quiet_hours_and_pause() {
     let id = srv.send(Address::Session(session), "hello").await;
     let (status, body) = srv.pending(session, "w", None).await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body, json!({"wake": true, "count": 1, "cursor": id}));
+    assert_eq!(
+        body,
+        json!({"wake": true, "count": 1, "newer": 1, "cursor": id})
+    );
 
     // Paused wake-ups wake nobody; the cursor still names what was considered.
     let now = srv.state.clock.now();
@@ -581,7 +594,10 @@ async fn pending_respects_quiet_hours_and_pause() {
         .await
         .unwrap();
     let (_, body) = srv.pending(session, "w", None).await;
-    assert_eq!(body, json!({"wake": false, "count": 0, "cursor": id}));
+    assert_eq!(
+        body,
+        json!({"wake": false, "count": 0, "newer": 1, "cursor": id})
+    );
     srv.state
         .store
         .put_server_settings(&ServerSettings::default(), now)
@@ -623,7 +639,10 @@ async fn pending_respects_quiet_hours_and_pause() {
     assert_eq!(body["wake"], json!(true), "{body}");
     // Nothing after the cursor: nothing to wake for.
     let (_, body) = srv.pending(session, "w", Some(id)).await;
-    assert_eq!(body, json!({"wake": false, "count": 0, "cursor": id}));
+    assert_eq!(
+        body,
+        json!({"wake": false, "count": 0, "newer": 0, "cursor": id})
+    );
 }
 
 #[tokio::test]
@@ -646,7 +665,10 @@ async fn pending_skips_project_wide_mail() {
     let agent = srv.agent_of(session).await;
     let id = srv.send(Address::Agent(agent), "you").await;
     let (_, body) = srv.pending(session, "w", None).await;
-    assert_eq!(body, json!({"wake": true, "count": 1, "cursor": id}));
+    assert_eq!(
+        body,
+        json!({"wake": true, "count": 1, "newer": 1, "cursor": id})
+    );
 }
 
 #[tokio::test]
@@ -694,6 +716,7 @@ fn fake_pending(mail: &[String], after: Option<&str>) -> Value {
     json!({
         "wake": !newer.is_empty(),
         "count": newer.len(),
+        "newer": newer.len(),
         "cursor": mail.last().map(String::as_str).or(after),
     })
 }
@@ -948,4 +971,121 @@ async fn next_once_watcher_ignores_mail_already_announced() {
     let out = finish(&mut second, Duration::from_secs(10)).await;
     assert_eq!((out.code, out.stdout.as_str()), (0, ONE), "{out:?}");
     assert_eq!(cursor_file(&home.0, &harness)["message_id"], json!("m2"));
+}
+
+#[tokio::test]
+async fn pending_recovers_a_routed_peer_wake_over_budget() {
+    use axle::domain::{Message, MessageKind, WakeAttempt, WakeKind, WakeOutcome};
+    let srv = server().await;
+    let me = srv.register().await;
+    let peer = srv.register_in("github.com/acme/api").await;
+    let peer_agent = srv.agent_of(peer).await;
+    srv.claim(me, "w").await;
+    let insert = |body: &'static str| {
+        let store = srv.state.store.clone();
+        let now = srv.state.clock.now();
+        async move {
+            store
+                .insert_message(
+                    &Message {
+                        id: MessageId::new(),
+                        project_id: None,
+                        from: Actor::Agent(peer_agent, peer),
+                        to: Address::Session(me),
+                        subject: None,
+                        body: body.into(),
+                        importance: Importance::Normal,
+                        task_id: None,
+                        reply_to: None,
+                        created_at: now,
+                        kind: MessageKind::Message,
+                        options: Vec::new(),
+                    },
+                    None,
+                )
+                .await
+                .unwrap()
+                .id
+        }
+    };
+    // The router routed this message: its `sent` row is the last of the pair budget (3/h).
+    let routed = insert("routed").await;
+    for _ in 0..3 {
+        srv.state
+            .store
+            .insert_wake_attempt(&WakeAttempt {
+                id: uuid::Uuid::now_v7(),
+                kind: WakeKind::Wake,
+                trigger: WakeTrigger::PeerMessage,
+                task_id: None,
+                session_id: Some(me),
+                from_agent_id: Some(peer_agent),
+                runner_id: None,
+                run_id: None,
+                outcome: WakeOutcome::Sent,
+                detail: None,
+                pr_url: None,
+                at: srv.state.clock.now(),
+            })
+            .await
+            .unwrap();
+    }
+    // Its event was lost: recovered, though the budget is spent now.
+    let (status, body) = srv.pending(me, "w", None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["wake"], json!(true), "{body}");
+    assert_eq!(body["cursor"], json!(routed));
+
+    // A later message the router never routed is a new admission: over budget, refused.
+    srv.clock.advance(time::Duration::seconds(1));
+    let fresh = insert("fresh").await;
+    let (_, body) = srv.pending(me, "w", Some(routed)).await;
+    assert_eq!(
+        body,
+        json!({"wake": false, "count": 0, "newer": 1, "cursor": fresh})
+    );
+}
+
+#[tokio::test]
+async fn buffered_mail_wake_after_a_notice_does_not_print_again() {
+    let home = TempDir::new();
+    let fake = fake_server().await;
+    let session = SessionId::new();
+    let mut harness = harness(&home.0, session, &fake.url);
+    let calls = fake.calls();
+    // Mail arrives right as the watcher subscribes: the first reconcile announces it.
+    fake.mail("m1");
+    let mut watcher = watch(&home.0, "tok", session, &[]);
+    until("the first reconcile's print", || calls() >= 2).await;
+
+    // The buffered inbox wake for the same mail follows: nothing newer, so no print.
+    let data = json!({
+        "session": session, "task": null, "trigger": "direct_message",
+        "text": "[axle] mail wake", "steer_ok": false, "id": "w-mail",
+    });
+    let _ = fake
+        .events
+        .send(Some(format!("event: WakeRequested\ndata: {data}\n\n")));
+    until("the mail wake's check", || calls() >= 3).await;
+
+    // A task wake in the same window always prints.
+    let data = json!({
+        "session": session, "task": axle::domain::TaskId::new(), "trigger": "review_activity",
+        "text": "[axle] review on your task", "steer_ok": false, "id": "w-task",
+    });
+    let _ = fake
+        .events
+        .send(Some(format!("event: WakeRequested\ndata: {data}\n\n")));
+    until("the task wake's check", || calls() >= 4).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    harness.0.kill().unwrap();
+    harness.0.wait().unwrap();
+    let out = finish(&mut watcher, Duration::from_secs(5)).await;
+    assert_eq!(out.code, 0, "{out:?}");
+    assert_eq!(
+        out.stdout,
+        format!("{ONE}[axle] review on your task\n"),
+        "{out:?}"
+    );
 }

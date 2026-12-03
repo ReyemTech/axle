@@ -424,10 +424,13 @@ lease is answered; anyone else gets `409 {"wake": false, "count": 0, "cursor": a
 The server looks at direct mail to the session or its agent that is neither acked nor
 delivered (mail the hooks showed is delivered) and newer than `after`, with no page limit,
 and applies the router's rules: paused wake-ups and quiet hours refuse it, project-wide and
-task-thread mail never count, a peer's mail must be within the peer guards and never counts
-while the session is busy. The session caps are not applied, since this stands in for a
-wake already counted against them. `200 {"wake": bool, "count", "cursor"}`: `count` messages
-would wake the session, and `cursor` is the newest message considered (the caller's `after`
+task-thread mail never count, and a peer's mail never counts while the session is busy. A
+peer's message the router already sent this session a wake for (a `sent` `peer_message`
+row from its poster since the message) is recovered as it is, since that row may itself
+use up the peer budgets; any other peer message must pass the peer guards. The session caps are not applied, since this stands in for a
+wake already counted against them. `200 {"wake": bool, "count", "newer", "cursor"}`: `count` messages
+would wake the session, `newer` undelivered direct messages are newer than `after` whatever
+the rules say, and `cursor` is the newest message considered (the caller's `after`
 when there is none), which the watcher stores once it has printed.
 
 ## `GET /v1/session`
