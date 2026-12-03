@@ -177,9 +177,15 @@ async fn metrics(State(state): State<AppState>) -> Response {
 
 impl AppState {
     /// Builds the services over `store`, with message and task changes published on one bus.
+    /// Every call to `store` is timed into `axl_store_query_seconds` (whether or not a
+    /// metrics listener is configured: the cost is a clock read and an atomic add).
     pub fn new(store: Arc<dyn Store>, clock: Arc<dyn Clock>, config: ServerConfig) -> Self {
-        let bus = EventBus::new(store.clone(), clock.clone());
         let metrics = Arc::new(crate::metrics::Metrics::new());
+        let store: Arc<dyn Store> = Arc::new(crate::store::metered::MeteredStore::new(
+            store,
+            metrics.clone(),
+        ));
+        let bus = EventBus::new(store.clone(), clock.clone());
         let wake = Arc::new(
             WakeService::new(store.clone(), clock.clone(), &config)
                 .with_events(bus.clone())

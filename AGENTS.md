@@ -58,8 +58,8 @@ per-test state next to the link (`$(dirname "$0")`), not in the body.
     mappers, column macros, `live_*` guards, event recording, locks); `mod.rs` connects, runs
     migrations and has an `impl Store` that only delegates. A new store method is: the
     trait method in `mod.rs`, the shared types in `store/<area>.rs`, the body in each
-    backend's `<area>.rs`, and a one-line delegate in each backend's `mod.rs` (plus
-    `tests/common/pausing_store.rs`).
+    backend's `<area>.rs`, a one-line delegate in each backend's `mod.rs`, and a one-line
+    timed delegate in `src/store/metered.rs` (plus `tests/common/pausing_store.rs`).
   - `tests/ui/main.rs` is one test binary (`cargo test --test ui`) with the test app and
     shared helpers; each area is a module (`tests/ui/board.rs`, `tests/ui/tasks.rs`, …) that
     starts with `use super::*`. Add UI tests to the area's module, not to `main.rs`.

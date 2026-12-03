@@ -1,6 +1,6 @@
 //! Prometheus metrics: the `AXL_METRICS_BIND` listener, `GET /metrics` as OpenMetrics text,
 //! and the metrics it reports: wakes, SSE streams, store gauges, autonomy passes, handoff
-//! transitions and the GitHub poller.
+//! transitions, the GitHub poller, store query latency and background tick durations.
 
 #[allow(unused_macros)]
 mod common;
@@ -174,6 +174,9 @@ fn parse_openmetrics(body: &str) -> Vec<(String, String)> {
         let declared = families.iter().any(|(family, ty)| match ty.as_str() {
             "counter" => name == format!("{family}_total") || name == format!("{family}_created"),
             "info" => name == format!("{family}_info"),
+            "histogram" => ["_bucket", "_sum", "_count", "_created"]
+                .iter()
+                .any(|suffix| name == format!("{family}{suffix}")),
             _ => name == family,
         });
         assert!(declared, "sample of an undeclared family: {line}");
@@ -648,4 +651,55 @@ async fn a_poller_cycle_counts_requests_and_304s() {
         Some(f64::from(second.requests))
     );
     assert_eq!(sample(&body, remaining), Some(4320.0));
+    assert_eq!(
+        sample(&body, "axl_tick_seconds_count{loop=\"github_poller\"}"),
+        Some(2.0)
+    );
+}
+
+#[tokio::test]
+async fn one_store_call_records_one_sample_for_its_method() {
+    let app = app(&[]).await;
+    let count = "axl_store_query_seconds_count{method=\"list_tokens\"}";
+    let body = app.body().await;
+    assert_eq!(sample(&body, count), None);
+    // The scrape's own store reads are timed too, under their own names.
+    assert_eq!(
+        sample(
+            &body,
+            "axl_store_query_seconds_count{method=\"metrics_counts\"}"
+        ),
+        Some(1.0)
+    );
+    app.state.store.list_tokens().await.unwrap();
+    let body = app.body().await;
+    assert_eq!(sample(&body, count), Some(1.0));
+    let buckets = body
+        .lines()
+        .filter(|l| {
+            l.starts_with("axl_store_query_seconds_bucket{") && l.contains("method=\"list_tokens\"")
+        })
+        .count();
+    assert_eq!(buckets, 9, "8 buckets and +Inf:\n{body}");
+    assert!(
+        parse_openmetrics(&body)
+            .iter()
+            .any(|(f, ty)| f == "axl_store_query_seconds" && ty == "histogram")
+    );
+}
+
+#[tokio::test]
+async fn each_background_tick_records_a_duration() {
+    let app = app(&[]).await;
+    let count = |l: &str| format!("axl_tick_seconds_count{{loop=\"{l}\"}}");
+    assert_eq!(sample(&app.body().await, &count("wake")), None);
+    app.state.wake.tick().await.unwrap();
+    app.state.handoff.tick().await.unwrap();
+    app.state.autonomy.tick().await.unwrap();
+    let body = app.body().await;
+    for l in ["wake", "handoff", "autonomy"] {
+        assert_eq!(sample(&body, &count(l)), Some(1.0), "{l}:\n{body}");
+    }
+    app.state.wake.tick().await.unwrap();
+    assert_eq!(sample(&app.body().await, &count("wake")), Some(2.0));
 }

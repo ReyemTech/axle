@@ -199,6 +199,8 @@ fails, the scrape still answers `200` with the last values it had, and
 | `axl_github_cycle_requests` | gauge | | Requests the poller's last cycle sent, `304`s included. |
 | `axl_github_cycle_deferred` | gauge | | Planned reads the poller's last cycle had no budget for; they go first in the next. |
 | `axl_github_rate_limit_remaining` | gauge | | GitHub's `x-ratelimit-remaining` on the poller's last response that carried it. Absent until the first one. |
+| `axl_store_query_seconds` | histogram, buckets 0.5 ms, 1 ms, 2.5 ms, 10 ms, 50 ms, 250 ms, 1 s, 2.5 s | `method` (a `Store` method name, such as `claim_task` or `metrics_counts`) | How long each database operation took, failed ones included. A method appears after its first call. With about 190 methods × 8 buckets (plus `+Inf`, `_sum` and `_count`), this is the largest family: up to about 2,100 series once every method has run. |
+| `axl_tick_seconds` | histogram, buckets 1 ms, 5 ms, 25 ms, 100 ms, 500 ms, 2.5 s, 10 s, 30 s | `loop` (`wake`, `autonomy`, `handoff`, `github_poller`) | How long each pass of a background loop took: the wake ticker (every 15 s), the autonomy pass (every 30 s; a pass skipped because one is still running is not timed), the handoff ticker (every 15 s) and a GitHub poller cycle. A loop appears after its first pass. |
 
 Counters start at zero when the server starts. Example queries:
 
@@ -211,6 +213,8 @@ axl_sse_subscribers{stream="v1"} == 0
 min_over_time(axl_wake_queue_depth[30m]) > 0
 # A harness login above 90% of a window
 axl_account_limit_used_percent > 90
+# Slowest store methods (95th percentile over 5 minutes)
+topk(5, histogram_quantile(0.95, sum by (method, le) (rate(axl_store_query_seconds_bucket[5m]))))
 # Tasks autonomy is holding, by reason
 sum by (reason) (axl_autonomy_held_tasks) > 0
 # GitHub budget running low

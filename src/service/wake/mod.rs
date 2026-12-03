@@ -1630,6 +1630,7 @@ impl WakeService {
     /// Expires lapsed reservations (an `expired` attempt and a `WakeResult` each), sends
     /// deferred wakes whose sessions are free now, then places queued work.
     pub async fn tick(&self) -> StoreResult<()> {
+        let _timer = self.metrics.tick_timer(crate::metrics::TickLoop::Wake);
         let now = self.clock.now();
         for (session, task) in self.store.expire_reservations(now).await? {
             self.follow_up(session, task, WakeOutcome::Expired, None, now)
