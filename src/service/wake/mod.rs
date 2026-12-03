@@ -1346,7 +1346,7 @@ impl WakeService {
                 .then_with(|| a.id.as_uuid().cmp(&b.id.as_uuid()))
         });
         let mut steer_cap_reason = None;
-        let mut steer_reserved = false;
+        let mut steer_reserved_sessions = Vec::new();
         for (_, session) in sessions {
             match self.steer_agent(session.id, trigger, now).await? {
                 SteerResult::Sent => return Ok(Some(session.id)),
@@ -1355,7 +1355,7 @@ impl WakeService {
                         steer_cap_reason = Some((session.id, why));
                     }
                 }
-                SteerResult::Reserved => steer_reserved = true,
+                SteerResult::Reserved => steer_reserved_sessions.push(session.id),
                 SteerResult::NotSteerable => {}
             }
         }
@@ -1401,7 +1401,8 @@ impl WakeService {
             } else {
                 match steer_cap_reason {
                     Some((capped_session, why))
-                        if !steer_reserved && capped_session == session.id =>
+                        if !steer_reserved_sessions.contains(&session.id)
+                            && capped_session == session.id =>
                     {
                         why
                     }
