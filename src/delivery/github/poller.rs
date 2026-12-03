@@ -420,6 +420,9 @@ impl Poller {
 
     /// One cycle (see the module comment), reported in `axl_github_cycle_*`.
     pub async fn cycle(&self) -> CycleReport {
+        let _timer = self
+            .metrics
+            .tick_timer(crate::metrics::TickLoop::GithubPoller);
         let report = self.run_cycle().await;
         self.metrics.github_cycle(report.requests, report.deferred);
         report

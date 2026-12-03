@@ -19,6 +19,7 @@ use prometheus_client::encoding::{EncodeLabelSet, EncodeLabelValue, LabelValueEn
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
+use prometheus_client::metrics::histogram::Histogram;
 use prometheus_client::metrics::info::Info;
 use prometheus_client::registry::Registry;
 
@@ -201,6 +202,72 @@ struct GithubLabels {
     result: GithubResult,
 }
 
+/// Labels of `axl_store_query_seconds`: the `Store` trait method's name.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct StoreLabels {
+    method: &'static str,
+}
+
+/// The buckets of `axl_store_query_seconds`, in seconds: 0.5 ms to 2.5 s. Eight, because
+/// every one of the ~190 store methods gets its own histogram.
+pub const STORE_QUERY_BUCKETS: [f64; 8] = [0.0005, 0.001, 0.0025, 0.01, 0.05, 0.25, 1.0, 2.5];
+
+fn store_query_histogram() -> Histogram {
+    Histogram::new(STORE_QUERY_BUCKETS)
+}
+
+/// The buckets of `axl_tick_seconds`, in seconds: 1 ms to 30 s (a GitHub poller cycle
+/// waits on the network).
+pub const TICK_BUCKETS: [f64; 8] = [0.001, 0.005, 0.025, 0.1, 0.5, 2.5, 10.0, 30.0];
+
+fn tick_histogram() -> Histogram {
+    Histogram::new(TICK_BUCKETS)
+}
+
+/// A background loop whose passes `axl_tick_seconds{loop}` times.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum TickLoop {
+    /// `WakeService::tick`: expired reservations, deferred wakes, the queue.
+    Wake,
+    /// `AutonomyService::tick`: one autonomy pass (a pass skipped because one is running
+    /// is not timed).
+    Autonomy,
+    /// `HandoffService::tick`: handoff expiry, dead sessions and continue prompts.
+    Handoff,
+    /// `Poller::cycle`: one GitHub poller cycle.
+    GithubPoller,
+}
+
+impl TickLoop {
+    pub const ALL: [Self; 4] = [
+        Self::Wake,
+        Self::Autonomy,
+        Self::Handoff,
+        Self::GithubPoller,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Wake => "wake",
+            Self::Autonomy => "autonomy",
+            Self::Handoff => "handoff",
+            Self::GithubPoller => "github_poller",
+        }
+    }
+}
+
+impl EncodeLabelValue for TickLoop {
+    fn encode(&self, encoder: &mut LabelValueEncoder) -> Result<(), std::fmt::Error> {
+        encoder.write_str(self.as_str())
+    }
+}
+
+/// Labels of `axl_tick_seconds`.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct TickLabels {
+    r#loop: TickLoop,
+}
+
 /// No labels: a family of one series, so a gauge can stay out of the output until its
 /// first reading (a plain `Gauge` would show a misleading `0`).
 type Unlabelled = [(&'static str, &'static str); 0];
@@ -227,6 +294,8 @@ pub struct Metrics {
     github_cycle_requests: Gauge,
     github_cycle_deferred: Gauge,
     github_rate_remaining: Family<Unlabelled, Gauge>,
+    store_queries: Family<StoreLabels, Histogram, fn() -> Histogram>,
+    ticks: Family<TickLabels, Histogram, fn() -> Histogram>,
     /// When the scrape-time gauges were last read from the store; held across the read and
     /// the encode, so concurrent scrapes wait for one read instead of each running their own.
     refreshed_at: tokio::sync::Mutex<Option<OffsetDateTime>>,
@@ -386,6 +455,23 @@ impl Metrics {
             "GitHub's x-ratelimit-remaining on the poller's last response that carried it",
             github_rate_remaining.clone(),
         );
+        let store_queries =
+            Family::<StoreLabels, Histogram, fn() -> Histogram>::new_with_constructor(
+                store_query_histogram,
+            );
+        registry.register(
+            "store_query_seconds",
+            "Time each Store method took, by the trait method's name",
+            store_queries.clone(),
+        );
+        let ticks = Family::<TickLabels, Histogram, fn() -> Histogram>::new_with_constructor(
+            tick_histogram,
+        );
+        registry.register(
+            "tick_seconds",
+            "Time each background loop's pass took, by loop",
+            ticks.clone(),
+        );
         Self {
             registry,
             wakes,
@@ -406,6 +492,8 @@ impl Metrics {
             github_cycle_requests,
             github_cycle_deferred,
             github_rate_remaining,
+            store_queries,
+            ticks,
             refreshed_at: tokio::sync::Mutex::new(None),
         }
     }
@@ -556,6 +644,30 @@ impl Metrics {
             .set(i64::from(remaining));
     }
 
+    /// Records one `Store` call: `method` is the trait method's name.
+    pub fn store_query(&self, method: &'static str, took: std::time::Duration) {
+        self.store_queries
+            .get_or_create(&StoreLabels { method })
+            .observe(took.as_secs_f64());
+    }
+
+    /// Records one pass of a background loop.
+    pub fn tick(&self, r#loop: TickLoop, took: std::time::Duration) {
+        self.ticks
+            .get_or_create(&TickLabels { r#loop })
+            .observe(took.as_secs_f64());
+    }
+
+    /// Times one pass of `r#loop` until the returned guard is dropped, so an early return
+    /// or an error is timed too.
+    pub fn tick_timer(&self, r#loop: TickLoop) -> TickTimer<'_> {
+        TickTimer {
+            metrics: self,
+            r#loop,
+            started: std::time::Instant::now(),
+        }
+    }
+
     /// Counts an open SSE stream until the returned guard is dropped.
     pub fn sse_subscriber(self: &Arc<Self>, stream: SseStream) -> SseGuard {
         self.sse_subscribers
@@ -596,6 +708,20 @@ impl Drop for SseGuard {
                 stream: self.stream,
             })
             .dec();
+    }
+}
+
+/// One timed background pass (see [`Metrics::tick_timer`]); recorded when dropped.
+#[must_use = "the pass is timed until the timer is dropped"]
+pub struct TickTimer<'a> {
+    metrics: &'a Metrics,
+    r#loop: TickLoop,
+    started: std::time::Instant,
+}
+
+impl Drop for TickTimer<'_> {
+    fn drop(&mut self) {
+        self.metrics.tick(self.r#loop, self.started.elapsed());
     }
 }
 
