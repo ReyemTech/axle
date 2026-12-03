@@ -19,7 +19,7 @@ use tokio::sync::oneshot;
 pub struct PausingStore {
     inner: Arc<dyn Store>,
     armed: Mutex<Option<Armed>>,
-    /// A method whose next call fails (see `fail_once`); only methods that check it.
+    /// A method whose next call fails (see `fail_once`); only selected methods check it.
     failing: Mutex<Option<&'static str>>,
 }
 
@@ -200,6 +200,16 @@ impl Store for PausingStore {
         now: OffsetDateTime,
     ) -> StoreResult<()> {
         self.before("insert_outbox").await;
+        {
+            let mut failing = self.failing.lock().unwrap();
+            if *failing == Some(kind) {
+                *failing = None;
+                return Err(StoreError::Corrupt(format!(
+                    "injected failure in outbox event {kind}"
+                )));
+            }
+        }
+        self.maybe_fail("insert_outbox")?;
         self.inner.insert_outbox(kind, project, payload, now).await
     }
 
@@ -648,6 +658,7 @@ impl Store for PausingStore {
 
     async fn append_task_event(&self, event: &TaskEvent) -> StoreResult<()> {
         self.before("append_task_event").await;
+        self.maybe_fail("append_task_event")?;
         self.inner.append_task_event(event).await
     }
 
@@ -727,6 +738,7 @@ impl Store for PausingStore {
         token: Option<TokenId>,
     ) -> StoreResult<Message> {
         self.before("insert_message").await;
+        self.maybe_fail("insert_message")?;
         self.inner.insert_message(message, token).await
     }
 
@@ -1245,6 +1257,7 @@ impl Store for PausingStore {
         now: OffsetDateTime,
     ) -> StoreResult<Option<TaskPr>> {
         self.before("update_pr_snapshot").await;
+        self.maybe_fail("update_pr_snapshot")?;
         self.inner.update_pr_snapshot(s, now).await
     }
 

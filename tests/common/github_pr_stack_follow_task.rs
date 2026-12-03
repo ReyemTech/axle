@@ -1,8 +1,9 @@
 //! Stacked PR discovery and lifecycle feedback through the GitHub poller.
 
+use crate::common;
 use std::sync::Arc;
 
-use axle::clock::TestClock;
+use axle::clock::{Clock, TestClock};
 use axle::config::ServerConfig;
 use axle::delivery::github::client::GithubClient;
 use axle::delivery::github::credentials::{PurposeTokens, SecretToken};
@@ -11,9 +12,12 @@ use axle::domain::{
     DeliveryStage, PrState, Project, SessionId, Task, TaskEventKind, WakeKind, WakeOutcome,
     WakeTrigger,
 };
+use axle::events::EventBus;
 use axle::http::AppState;
+use axle::service::delivery::DeliveryService;
 use axle::service::identity::{IdentityInput, IdentityService};
 use axle::service::tasks::{Caller, NewTask};
+use axle::service::wake::WakeService;
 use axle::settings::SettingScope;
 use axle::store::{AttemptQuery, Store};
 use common::github_stub::{GithubStub, StubResponse};
@@ -110,10 +114,7 @@ async fn fx_with_merge(merge_token: bool) -> Fx {
     let project = owner.project.clone().unwrap();
     state
         .delivery
-        .set_stages(
-            &project,
-            vec![DeliveryStage::InPr, DeliveryStage::Merged],
-        )
+        .set_stages(&project, vec![DeliveryStage::InPr, DeliveryStage::Merged])
         .await
         .unwrap();
     Fx {
@@ -129,6 +130,74 @@ async fn fx_with_merge(merge_token: bool) -> Fx {
 }
 
 impl Fx {
+    fn restart_poller(&mut self) {
+        let client = GithubClient::new(
+            self.stub.url.clone(),
+            Arc::new(PurposeTokens {
+                read: Some(SecretToken::new("read-token".into())),
+                merge: Some(SecretToken::new("write-token".into())),
+            }),
+            self.store.clone(),
+            self.clock.clone(),
+        );
+        self.poller = Poller::new(&self.state, client, Arc::new(|_| {}));
+    }
+
+    fn fail_poll_store_once(&mut self, method: &'static str) {
+        self.fail_poll_store_once_with_merge(method, true);
+    }
+
+    fn fail_poll_store_once_with_merge(&mut self, method: &'static str, merge_token: bool) {
+        let store = common::pausing_store::PausingStore::new(self.store.clone());
+        store.fail_once(method);
+        let store_trait: Arc<dyn Store> = store;
+        self.state.store = store_trait.clone();
+        self.state.delivery = Arc::new(
+            DeliveryService::new(store_trait.clone(), self.clock.clone())
+                .with_events(self.state.bus.clone())
+                .with_wake(self.state.wake.clone()),
+        );
+        let client = GithubClient::new(
+            self.stub.url.clone(),
+            Arc::new(PurposeTokens {
+                read: Some(SecretToken::new("read-token".into())),
+                merge: merge_token.then(|| SecretToken::new("write-token".into())),
+            }),
+            store_trait,
+            self.clock.clone(),
+        );
+        self.poller = Poller::new(&self.state, client, Arc::new(|_| {}));
+    }
+
+    fn pause_poll_store_on(
+        &mut self,
+        method: &'static str,
+    ) -> (
+        Arc<common::pausing_store::PausingStore>,
+        common::pausing_store::Paused,
+    ) {
+        let store = common::pausing_store::PausingStore::new(self.store.clone());
+        let paused = store.pause_at(method);
+        let store_trait: Arc<dyn Store> = store.clone();
+        self.state.store = store_trait.clone();
+        self.state.delivery = Arc::new(
+            DeliveryService::new(store_trait.clone(), self.clock.clone())
+                .with_events(self.state.bus.clone())
+                .with_wake(self.state.wake.clone()),
+        );
+        let client = GithubClient::new(
+            self.stub.url.clone(),
+            Arc::new(PurposeTokens {
+                read: Some(SecretToken::new("read-token".into())),
+                merge: Some(SecretToken::new("write-token".into())),
+            }),
+            store_trait,
+            self.clock.clone(),
+        );
+        self.poller = Poller::new(&self.state, client, Arc::new(|_| {}));
+        (store, paused)
+    }
+
     fn advance_poll_interval(&self) {
         self.clock.advance(time::Duration::seconds(120));
         self.state
@@ -186,7 +255,9 @@ impl Fx {
             );
             self.stub.get(
                 &format!("/repos/acme/web/commits/{sha}/status?per_page=100"),
-                vec![StubResponse::ok(json!({"state": "pending", "statuses": []}))],
+                vec![StubResponse::ok(
+                    json!({"state": "pending", "statuses": []}),
+                )],
             );
             self.stub.get(
                 &format!("/repos/acme/web/pulls/{number}/reviews?per_page=100"),
@@ -204,6 +275,10 @@ impl Fx {
     }
 
     async fn restack_wakes(&self, task: axle::domain::TaskId) -> usize {
+        self.wake_attempts_for(task, WakeTrigger::Restack).await
+    }
+
+    async fn wake_attempts_for(&self, task: axle::domain::TaskId, trigger: WakeTrigger) -> usize {
         let mut count = 0;
         for outcome in [
             WakeOutcome::Sent,
@@ -225,7 +300,7 @@ impl Fx {
                         session: None,
                         task: Some(task),
                         from_agent: None,
-                        triggers: Some(vec![WakeTrigger::Restack]),
+                        triggers: Some(vec![trigger]),
                         since: T0,
                         per_prompt: true,
                     },
@@ -279,6 +354,356 @@ async fn cross_task_base_records_parent_and_base_change_clears_it() {
 }
 
 #[tokio::test]
+async fn omitted_child_from_list_page_keeps_known_stack_parent() {
+    let f = fx().await;
+    let parent = f.claimed("Parent", 101).await;
+    let child = f.claimed("Child", 102).await;
+    let parent_ref = format!("feat/{}-parent", axle::domain::short_id(parent.id));
+    let child_ref = format!("feat/{}-child", axle::domain::short_id(child.id));
+    f.list(vec![
+        pull(101, &parent_ref, "aa1111", "main"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+    ]);
+    f.reads(vec![
+        pull(101, &parent_ref, "aa1111", "main"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+    ]);
+    f.quiet(&[(101, "aa1111"), (102, "bb2222")]);
+    f.poller.cycle().await;
+    assert_eq!(
+        f.store.task_prs(&[child.id]).await.unwrap()[0].stacked_on,
+        Some((parent.id, 101))
+    );
+
+    f.advance_poll_interval();
+    f.list(
+        (200..250)
+            .map(|number| pull(number, &format!("unlinked-{number}"), "cc3333", "main"))
+            .collect(),
+    );
+    f.reads(vec![
+        pull(101, &parent_ref, "aa1111", "main"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+    ]);
+    f.quiet(&[(101, "aa1111"), (102, "bb2222")]);
+    f.poller.cycle().await;
+
+    assert_eq!(
+        f.store.task_prs(&[child.id]).await.unwrap()[0].stacked_on,
+        Some((parent.id, 101)),
+        "an omitted PR on a partial list page must retain its known parent"
+    );
+}
+
+#[tokio::test]
+async fn parent_force_push_is_not_missed_when_pr_list_omits_parent() {
+    let f = fx().await;
+    let parent = f.claimed("Parent", 101).await;
+    let child = f.claimed("Child", 102).await;
+    let parent_ref = format!("feat/{}-parent", axle::domain::short_id(parent.id));
+    let child_ref = format!("feat/{}-child", axle::domain::short_id(child.id));
+    let initial = vec![
+        pull(101, &parent_ref, "aa1111", "main"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+    ];
+    f.list(initial.clone());
+    f.reads(initial);
+    f.quiet(&[(101, "aa1111"), (102, "bb2222")]);
+    f.poller.cycle().await;
+
+    f.advance_poll_interval();
+    f.list(
+        (200..250)
+            .map(|number| pull(number, &format!("unlinked-{number}"), "cc3333", "main"))
+            .collect(),
+    );
+    f.reads(vec![
+        pull(101, &parent_ref, "dd4444", "main"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+    ]);
+    f.quiet(&[(101, "dd4444"), (102, "bb2222")]);
+    f.stub.get(
+        "/repos/acme/web/compare/aa1111...dd4444",
+        vec![StubResponse::ok(json!({
+            "status": "diverged",
+            "ahead_by": 1,
+            "behind_by": 2
+        }))],
+    );
+    f.poller.cycle().await;
+
+    assert!(
+        f.store
+            .task_thread(child.id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|message| message
+                .subject
+                .as_deref()
+                .is_some_and(|s| s.contains("force-pushed")))
+    );
+    assert_eq!(f.restack_wakes(child.id).await, 1);
+
+    let parent_pr = f.store.task_pr(parent.id).await.unwrap().unwrap();
+    assert_eq!(parent_pr.head_sha.as_deref(), Some("dd4444"));
+
+    f.advance_poll_interval();
+    f.list(
+        (200..250)
+            .map(|number| pull(number, &format!("unlinked-{number}"), "cc3333", "main"))
+            .collect(),
+    );
+    f.reads(vec![
+        pull(101, &parent_ref, "ee5555", "main"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+    ]);
+    f.quiet(&[(101, "ee5555"), (102, "bb2222")]);
+    f.stub.get(
+        "/repos/acme/web/compare/dd4444...ee5555",
+        vec![StubResponse::ok(json!({
+            "status": "diverged",
+            "ahead_by": 1,
+            "behind_by": 3
+        }))],
+    );
+    f.poller.cycle().await;
+    assert_eq!(
+        f.store
+            .task_pr(parent.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .head_sha
+            .as_deref(),
+        Some("ee5555"),
+        "single-PR reads must advance the parent snapshot after the comparison is handled"
+    );
+    assert_eq!(
+        f.store
+            .task_events(child.id)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|event| event.kind == TaskEventKind::Restack)
+            .count(),
+        2,
+        "the next rewrite must compare from the immediately previous tip"
+    );
+}
+
+#[tokio::test]
+async fn restack_wake_outbox_failure_retries_with_same_event_id() {
+    let mut f = fx().await;
+    let parent = f.claimed("Parent", 101).await;
+    let child = f.claimed("Child", 102).await;
+    let parent_ref = format!("feat/{}-parent", axle::domain::short_id(parent.id));
+    let child_ref = format!("feat/{}-child", axle::domain::short_id(child.id));
+    let initial = vec![
+        pull(101, &parent_ref, "aa1111", "main"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+    ];
+    f.list(initial.clone());
+    f.reads(initial);
+    f.quiet(&[(101, "aa1111"), (102, "bb2222")]);
+    f.poller.cycle().await;
+
+    let wrapper = common::pausing_store::PausingStore::new(f.store.clone());
+    wrapper.fail_once("WakeRequested");
+    let store: Arc<dyn Store> = wrapper;
+    let bus = EventBus::new(store.clone(), f.clock.clone());
+    let mut events = bus.subscribe();
+    f.state.store = store.clone();
+    f.state.bus = bus.clone();
+    f.state.wake = Arc::new(
+        WakeService::new(store.clone(), f.clock.clone(), &f.state.config).with_events(bus),
+    );
+    f.state.delivery = Arc::new(
+        DeliveryService::new(store.clone(), f.clock.clone())
+            .with_events(f.state.bus.clone())
+            .with_wake(f.state.wake.clone()),
+    );
+    let client = GithubClient::new(
+        f.stub.url.clone(),
+        Arc::new(PurposeTokens {
+            read: Some(SecretToken::new("read-token".into())),
+            merge: Some(SecretToken::new("write-token".into())),
+        }),
+        store,
+        f.clock.clone(),
+    );
+    f.poller = Poller::new(&f.state, client, Arc::new(|_| {}));
+
+    let changed = vec![
+        pull(101, &parent_ref, "cc3333", "main"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+    ];
+    f.advance_poll_interval();
+    let now = f.clock.now();
+    f.store
+        .report_turn(
+            f.owner.session.id,
+            Some(axle::domain::TurnState::Idle),
+            Some(axle::domain::WakeChannel::ClaudeSocket),
+            now - time::Duration::seconds(10),
+        )
+        .await
+        .unwrap();
+    f.store
+        .touch_heartbeat(f.owner.session.id, now)
+        .await
+        .unwrap();
+    f.list(changed.clone());
+    f.reads(changed.clone());
+    f.quiet(&[(101, "cc3333"), (102, "bb2222")]);
+    f.stub.get(
+        "/repos/acme/web/compare/aa1111...cc3333",
+        vec![StubResponse::ok(json!({
+            "status": "diverged",
+            "ahead_by": 1,
+            "behind_by": 2
+        }))],
+    );
+    f.poller.cycle().await;
+    assert_eq!(f.restack_wakes(child.id).await, 1);
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(
+                event,
+                axle::events::Event::WakeRequested {
+                    trigger: WakeTrigger::Restack,
+                    ..
+                }
+            ),
+            "failed outbox insert must not broadcast a restack wake"
+        );
+    }
+
+    f.restart_poller();
+    f.advance_poll_interval();
+    let now = f.clock.now();
+    f.store
+        .report_turn(
+            f.owner.session.id,
+            Some(axle::domain::TurnState::Idle),
+            Some(axle::domain::WakeChannel::ClaudeSocket),
+            now - time::Duration::seconds(10),
+        )
+        .await
+        .unwrap();
+    f.store
+        .touch_heartbeat(f.owner.session.id, now)
+        .await
+        .unwrap();
+    f.list(changed.clone());
+    f.reads(changed.clone());
+    f.quiet(&[(101, "cc3333"), (102, "bb2222")]);
+    f.poller.cycle().await;
+    let expected_id = format!("restack-{}-cc3333", child.id);
+    let mut wake_id = None;
+    while let Ok(event) = events.try_recv() {
+        if let axle::events::Event::WakeRequested {
+            trigger: WakeTrigger::Restack,
+            id,
+            ..
+        } = event
+        {
+            wake_id = id;
+        }
+    }
+    assert_eq!(wake_id.as_deref(), Some(expected_id.as_str()));
+    assert_eq!(
+        f.restack_wakes(child.id).await,
+        1,
+        "retry must not log another sent wake"
+    );
+
+    f.restart_poller();
+    f.advance_poll_interval();
+    f.list(changed.clone());
+    f.reads(changed);
+    f.quiet(&[(101, "cc3333"), (102, "bb2222")]);
+    f.poller.cycle().await;
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(
+                event,
+                axle::events::Event::WakeRequested {
+                    trigger: WakeTrigger::Restack,
+                    ..
+                }
+            ),
+            "a completed wake must not be published twice"
+        );
+    }
+    assert_eq!(f.restack_wakes(child.id).await, 1);
+}
+
+#[tokio::test]
+async fn same_task_ancestor_force_push_is_followed() {
+    let f = fx().await;
+    let task = f.claimed("Same-task stack", 101).await;
+    f.state
+        .delivery
+        .link_pr(
+            Caller::Agent(&f.owner),
+            task.id,
+            "https://github.com/acme/web/pull/102",
+        )
+        .await
+        .unwrap();
+    let parent_ref = format!("feat/{}-parent", axle::domain::short_id(task.id));
+    let child_ref = format!("feat/{}-child", axle::domain::short_id(task.id));
+    f.list(vec![
+        pull(101, &parent_ref, "aa1111", "main"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+    ]);
+    f.reads(vec![
+        pull(101, &parent_ref, "aa1111", "main"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+    ]);
+    f.quiet(&[(101, "aa1111"), (102, "bb2222")]);
+    f.poller.cycle().await;
+
+    f.advance_poll_interval();
+    f.list(vec![
+        pull(101, &parent_ref, "cc3333", "main"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+    ]);
+    f.reads(vec![
+        pull(101, &parent_ref, "cc3333", "main"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+    ]);
+    f.quiet(&[(101, "cc3333"), (102, "bb2222")]);
+    f.stub.get(
+        "/repos/acme/web/compare/aa1111...cc3333",
+        vec![StubResponse::ok(json!({
+            "status": "diverged",
+            "ahead_by": 1,
+            "behind_by": 2
+        }))],
+    );
+    f.poller.cycle().await;
+    assert_eq!(
+        f.restack_wakes(task.id).await,
+        1,
+        "paths: {:?}",
+        f.stub.paths()
+    );
+    assert!(
+        f.store
+            .task_thread(task.id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|message| message
+                .subject
+                .as_deref()
+                .is_some_and(|s| s.contains("force-pushed")))
+    );
+}
+
+#[tokio::test]
 async fn stacked_child_conflict_gets_restack_instructions() {
     let f = fx().await;
     let parent = f.claimed("Parent", 101).await;
@@ -318,16 +743,25 @@ async fn stacked_child_conflict_gets_restack_instructions() {
     f.poller.cycle().await;
 
     let notes = f.store.task_thread(child.id).await.unwrap();
-    let note = notes.iter().find(|m| m.subject.as_deref().is_some_and(|s| s.contains("conflicts")));
-    let note = note.unwrap_or_else(|| panic!("a stacked conflict note; paths: {:?}", f.stub.paths()));
+    let note = notes.iter().find(|m| {
+        m.subject
+            .as_deref()
+            .is_some_and(|s| s.contains("conflicts"))
+    });
+    let note =
+        note.unwrap_or_else(|| panic!("a stacked conflict note; paths: {:?}", f.stub.paths()));
     assert!(note.body.contains("gh stack rebase"), "{}", note.body);
     assert!(note.body.contains("git rebase --onto"), "{}", note.body);
-    assert!(note.body.contains("parent PR is still open"), "{}", note.body);
+    assert!(
+        note.body.contains("parent PR is still open"),
+        "{}",
+        note.body
+    );
 }
 
 #[tokio::test]
 async fn parent_force_push_sends_one_restack_note_to_the_top_task() {
-    let f = fx().await;
+    let mut f = fx().await;
     let parent = f.claimed("Parent", 101).await;
     let child = f.claimed("Child", 102).await;
     let parent_ref = format!("feat/{}-parent", axle::domain::short_id(parent.id));
@@ -373,15 +807,27 @@ async fn parent_force_push_sends_one_restack_note_to_the_top_task() {
         "paths: {:?}",
         f.stub.paths()
     );
-    assert_eq!(f.restack_wakes(child.id).await, 1);
+    assert_eq!(
+        f.restack_wakes(child.id).await,
+        1,
+        "PR cursor: {:?}; messages: {:?}",
+        f.store.task_prs(&[child.id]).await.unwrap(),
+        f.store.task_thread(child.id).await.unwrap()
+    );
     let notes = f.store.task_thread(child.id).await.unwrap();
     let note = notes
         .iter()
-        .find(|message| message.subject.as_deref().is_some_and(|s| s.contains("Restack")))
+        .find(|message| {
+            message
+                .subject
+                .as_deref()
+                .is_some_and(|s| s.contains("Restack"))
+        })
         .expect("one restack note on the top child's task");
     assert!(note.body.contains("aa1111"), "{}", note.body);
     assert!(note.body.contains("cc3333"), "{}", note.body);
 
+    f.restart_poller();
     f.advance_poll_interval();
     f.list(vec![
         pull(101, &parent_ref, "cc3333", "main"),
@@ -402,6 +848,221 @@ async fn parent_force_push_sends_one_restack_note_to_the_top_task() {
         1
     );
     assert_eq!(f.restack_wakes(child.id).await, 1);
+}
+
+#[tokio::test]
+async fn competing_restack_claim_does_not_duplicate_successful_wake() {
+    let mut f = fx().await;
+    let parent = f.claimed("Parent", 101).await;
+    let child = f.claimed("Child", 102).await;
+    let parent_ref = format!("feat/{}-parent", axle::domain::short_id(parent.id));
+    let child_ref = format!("feat/{}-child", axle::domain::short_id(child.id));
+    let initial = vec![
+        pull(101, &parent_ref, "aa1111", "main"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+    ];
+    f.list(initial.clone());
+    f.reads(initial);
+    f.quiet(&[(101, "aa1111"), (102, "bb2222")]);
+    f.poller.cycle().await;
+
+    f.advance_poll_interval();
+    f.list(vec![
+        pull(101, &parent_ref, "cc3333", "main"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+    ]);
+    f.reads(vec![
+        pull(101, &parent_ref, "cc3333", "main"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+    ]);
+    f.quiet(&[(101, "cc3333"), (102, "bb2222")]);
+    f.stub.get(
+        "/repos/acme/web/compare/aa1111...cc3333",
+        vec![StubResponse::ok(json!({
+            "status": "diverged",
+            "ahead_by": 1,
+            "behind_by": 2
+        }))],
+    );
+
+    let (_wrapper, mut paused) = f.pause_poll_store_on("claim_restack");
+    let cycle = f.poller.cycle();
+    tokio::pin!(cycle);
+    tokio::select! {
+        _ = &mut cycle => panic!("poller should pause at the restack claim"),
+        _ = paused.reached() => {
+            assert!(f
+                .store
+                .claim_restack("https://github.com/acme/web/pull/102", "cc3333")
+                .await
+                .unwrap());
+            paused.resume();
+            cycle.await;
+        }
+    }
+
+    assert_eq!(f.restack_wakes(child.id).await, 1);
+    assert!(
+        f.store
+            .task_thread(child.id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|message| message
+                .subject
+                .as_deref()
+                .is_some_and(|s| s.contains("force-pushed")))
+    );
+}
+
+#[tokio::test]
+async fn failed_restack_note_is_retried_without_duplicate_markers() {
+    let mut f = fx().await;
+    let parent = f.claimed("Parent", 101).await;
+    let child = f.claimed("Child", 102).await;
+    let parent_ref = format!("feat/{}-parent", axle::domain::short_id(parent.id));
+    let child_ref = format!("feat/{}-child", axle::domain::short_id(child.id));
+    f.list(vec![
+        pull(101, &parent_ref, "aa1111", "main"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+    ]);
+    f.reads(vec![
+        pull(101, &parent_ref, "aa1111", "main"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+    ]);
+    f.quiet(&[(101, "aa1111"), (102, "bb2222")]);
+    f.poller.cycle().await;
+
+    f.fail_poll_store_once("insert_message");
+    for _ in 0..2 {
+        f.advance_poll_interval();
+        f.list(vec![
+            pull(101, &parent_ref, "cc3333", "main"),
+            pull(102, &child_ref, "bb2222", &parent_ref),
+        ]);
+        f.reads(vec![
+            pull(101, &parent_ref, "cc3333", "main"),
+            pull(102, &child_ref, "bb2222", &parent_ref),
+        ]);
+        f.quiet(&[(101, "cc3333"), (102, "bb2222")]);
+        f.stub.get(
+            "/repos/acme/web/compare/aa1111...cc3333",
+            vec![StubResponse::ok(json!({
+                "status": "diverged",
+                "ahead_by": 1,
+                "behind_by": 2
+            }))],
+        );
+        f.poller.cycle().await;
+        if f.restack_wakes(child.id).await == 1 {
+            break;
+        }
+        f.restart_poller();
+    }
+
+    let events = f.store.task_events(child.id).await.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == TaskEventKind::Restack)
+            .count(),
+        1
+    );
+    assert_eq!(
+        f.restack_wakes(child.id).await,
+        1,
+        "PR cursor: {:?}; messages: {:?}; paths: {:?}",
+        f.store.task_prs(&[child.id]).await.unwrap(),
+        f.store.task_thread(child.id).await.unwrap(),
+        f.stub.paths()
+    );
+    assert_eq!(
+        f.store
+            .task_thread(child.id)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|message| message
+                .subject
+                .as_deref()
+                .is_some_and(|s| s.contains("force-pushed")))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn rewritten_ancestor_marker_suppresses_lower_child_conflict_wake() {
+    let f = fx().await;
+    let parent = f.claimed("Parent", 101).await;
+    let child = f.claimed("Child", 102).await;
+    let top = f.claimed("Top", 103).await;
+    let parent_ref = format!("feat/{}-parent", axle::domain::short_id(parent.id));
+    let child_ref = format!("feat/{}-child", axle::domain::short_id(child.id));
+    let top_ref = format!("feat/{}-top", axle::domain::short_id(top.id));
+    let initial = vec![
+        pull(101, &parent_ref, "aa1111", "main"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+        pull(103, &top_ref, "dd4444", &child_ref),
+    ];
+    f.list(initial.clone());
+    f.reads(initial);
+    f.quiet(&[(101, "aa1111"), (102, "bb2222"), (103, "dd4444")]);
+    f.poller.cycle().await;
+
+    f.advance_poll_interval();
+    let rewritten = vec![
+        pull(101, &parent_ref, "cc3333", "main"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+        pull(103, &top_ref, "dd4444", &child_ref),
+    ];
+    f.list(rewritten.clone());
+    f.reads(rewritten);
+    f.quiet(&[(101, "cc3333"), (102, "bb2222"), (103, "dd4444")]);
+    f.stub.get(
+        "/repos/acme/web/compare/aa1111...cc3333",
+        vec![StubResponse::ok(json!({
+            "status": "diverged",
+            "ahead_by": 1,
+            "behind_by": 2
+        }))],
+    );
+    f.poller.cycle().await;
+    assert!(
+        f.store
+            .task_events(top.id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == TaskEventKind::Restack)
+    );
+
+    f.advance_poll_interval();
+    let conflicted = vec![
+        pull(101, &parent_ref, "cc3333", "main"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+        conflicting(pull(103, &top_ref, "dd4444", &child_ref)),
+    ];
+    f.list(conflicted.clone());
+    f.reads(conflicted);
+    f.quiet(&[(101, "cc3333"), (102, "bb2222"), (103, "dd4444")]);
+    f.poller.cycle().await;
+
+    assert_eq!(
+        f.wake_attempts_for(top.id, WakeTrigger::PrConflict).await,
+        0
+    );
+    assert!(
+        !f.store
+            .task_thread(top.id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|message| message
+                .subject
+                .as_deref()
+                .is_some_and(|s| s.contains("conflicts")))
+    );
 }
 
 #[tokio::test]
@@ -445,11 +1106,18 @@ async fn merged_parent_retargets_open_child_with_write_token() {
     );
     f.stub.get(
         "/repos/acme/web/pulls/102",
-        vec![StubResponse::ok(pull(102, &child_ref, "bb2222", &parent_ref))],
+        vec![StubResponse::ok(pull(
+            102,
+            &child_ref,
+            "bb2222",
+            &parent_ref,
+        ))],
     );
     f.stub.get(
         "/repos/acme/web/commits/deaf123",
-        vec![StubResponse::ok(json!({"parents": [{"sha": "aa"}, {"sha": "bb"}]}))],
+        vec![StubResponse::ok(
+            json!({"parents": [{"sha": "aa"}, {"sha": "bb"}]}),
+        )],
     );
     f.poller.cycle().await;
 
@@ -465,8 +1133,15 @@ async fn merged_parent_retargets_open_child_with_write_token() {
         serde_json::from_str::<Value>(&patches[0].body).unwrap()["base"],
         "main"
     );
-    assert_eq!(patches[0].authorization.as_deref(), Some("Bearer write-token"));
-    assert!(f.store.task_prs(&[child.id]).await.unwrap()[0].stacked_on.is_none());
+    assert_eq!(
+        patches[0].authorization.as_deref(),
+        Some("Bearer write-token")
+    );
+    assert!(
+        f.store.task_prs(&[child.id]).await.unwrap()[0]
+            .stacked_on
+            .is_none()
+    );
     let notes = f.store.task_thread(child.id).await.unwrap();
     assert!(
         notes
@@ -478,7 +1153,7 @@ async fn merged_parent_retargets_open_child_with_write_token() {
 
 #[tokio::test]
 async fn merged_parent_without_write_token_gets_manual_retarget_command() {
-    let f = fx_with_merge(false).await;
+    let mut f = fx_with_merge(false).await;
     let parent = f.claimed("Parent", 101).await;
     let child = f.claimed("Child", 102).await;
     let parent_ref = format!("feat/{}-parent", axle::domain::short_id(parent.id));
@@ -494,6 +1169,10 @@ async fn merged_parent_without_write_token_gets_manual_retarget_command() {
     f.quiet(&[(101, "aa1111"), (102, "bb2222")]);
     f.poller.cycle().await;
 
+    // A transient snapshot failure leaves the parent open in Axle for one more poll, so the
+    // same manual command path runs again while GitHub still reports the child on that base.
+    // The thread should keep one notice for this parent-child relationship.
+    f.fail_poll_store_once_with_merge("update_pr_snapshot", false);
     f.advance_poll_interval();
     f.list(vec![
         merged_pull(101, &parent_ref, "aa1111"),
@@ -506,7 +1185,54 @@ async fn merged_parent_without_write_token_gets_manual_retarget_command() {
     f.quiet(&[(101, "aa1111"), (102, "bb2222")]);
     f.stub.get(
         "/repos/acme/web/pulls/102",
-        vec![StubResponse::ok(pull(102, &child_ref, "bb2222", &parent_ref))],
+        vec![StubResponse::ok(pull(
+            102,
+            &child_ref,
+            "bb2222",
+            &parent_ref,
+        ))],
+    );
+    f.poller.cycle().await;
+
+    f.advance_poll_interval();
+    f.list(vec![
+        merged_pull(101, &parent_ref, "aa1111"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+    ]);
+    f.reads(vec![
+        merged_pull(101, &parent_ref, "aa1111"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+    ]);
+    f.quiet(&[(101, "aa1111"), (102, "bb2222")]);
+    f.stub.get(
+        "/repos/acme/web/pulls/102",
+        vec![StubResponse::ok(pull(
+            102,
+            &child_ref,
+            "bb2222",
+            &parent_ref,
+        ))],
+    );
+    f.poller.cycle().await;
+
+    f.advance_poll_interval();
+    f.list(vec![
+        merged_pull(101, &parent_ref, "aa1111"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+    ]);
+    f.reads(vec![
+        merged_pull(101, &parent_ref, "aa1111"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+    ]);
+    f.quiet(&[(101, "aa1111"), (102, "bb2222")]);
+    f.stub.get(
+        "/repos/acme/web/pulls/102",
+        vec![StubResponse::ok(pull(
+            102,
+            &child_ref,
+            "bb2222",
+            &parent_ref,
+        ))],
     );
     f.stub.get(
         "/repos/acme/web/commits/deaf123",
@@ -514,21 +1240,19 @@ async fn merged_parent_without_write_token_gets_manual_retarget_command() {
     );
     f.poller.cycle().await;
 
-    assert!(!f
-        .stub
-        .requests()
-        .iter()
-        .any(|request| request.method == "PATCH"));
-    let notes = f.store.task_thread(child.id).await.unwrap();
     assert!(
-        notes
+        !f.stub
+            .requests()
             .iter()
-            .any(|message| {
-                message.body.contains("gh pr edit 102 --base main")
-                    && message.body.contains("Restack onto `origin/main`")
-            }),
-        "{notes:?}"
+            .any(|request| request.method == "PATCH")
     );
+    let notes = f.store.task_thread(child.id).await.unwrap();
+    let manual: Vec<_> = notes
+        .iter()
+        .filter(|message| message.body.contains("gh pr edit 102 --base main"))
+        .collect();
+    assert_eq!(manual.len(), 1, "{notes:?}");
+    assert!(manual[0].body.contains("Restack onto `origin/main`"));
 }
 
 #[tokio::test]
@@ -570,15 +1294,21 @@ async fn retarget_setting_off_gets_manual_command_even_with_write_token() {
     f.quiet(&[(101, "aa1111"), (102, "bb2222")]);
     f.stub.get(
         "/repos/acme/web/pulls/102",
-        vec![StubResponse::ok(pull(102, &child_ref, "bb2222", &parent_ref))],
+        vec![StubResponse::ok(pull(
+            102,
+            &child_ref,
+            "bb2222",
+            &parent_ref,
+        ))],
     );
     f.poller.cycle().await;
 
-    assert!(!f
-        .stub
-        .requests()
-        .iter()
-        .any(|request| request.method == "PATCH"));
+    assert!(
+        !f.stub
+            .requests()
+            .iter()
+            .any(|request| request.method == "PATCH")
+    );
     let notes = f.store.task_thread(child.id).await.unwrap();
     assert!(
         notes

@@ -316,12 +316,7 @@ impl GithubClient {
 
     /// Change a PR's base with the write-capable credential. `base` is JSON data, never part
     /// of the URL; redirects are disabled on the shared client.
-    pub async fn retarget(
-        &self,
-        repo: &RepoRef,
-        number: i64,
-        base: &str,
-    ) -> Result<(), GhError> {
+    pub async fn retarget(&self, repo: &RepoRef, number: i64, base: &str) -> Result<(), GhError> {
         if !plain_segment(&repo.owner)
             || !plain_segment(&repo.name)
             || number <= 0

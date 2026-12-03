@@ -139,7 +139,9 @@ impl DeliveryService {
                 .find(|event| {
                     event.kind == TaskEventKind::Restack
                         && event.payload.as_ref().is_some_and(|payload| {
-                            payload["parent_ref"] == parent.head_ref.as_deref().unwrap_or_default()
+                            payload["child_number"] == number
+                                && payload["parent_ref"]
+                                    == parent.head_ref.as_deref().unwrap_or_default()
                         })
                 })
         } else {
@@ -147,10 +149,11 @@ impl DeliveryService {
         };
         if restack_event.as_ref().is_some_and(|event| {
             event.payload.as_ref().is_some_and(|payload| {
-                payload["new_parent_tip"] == stack_parent
-                    .as_ref()
-                    .and_then(|parent| parent.head_sha.as_deref())
-                    .unwrap_or_default()
+                payload["new_parent_tip"]
+                    == stack_parent
+                        .as_ref()
+                        .and_then(|parent| parent.head_sha.as_deref())
+                        .unwrap_or_default()
             })
         }) {
             self.notifier()

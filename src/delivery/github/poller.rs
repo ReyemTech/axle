@@ -474,7 +474,8 @@ impl Poller {
 
         // Both phases' work is planned together, so neither can starve the other: what a
         // cycle had no room for goes first in the next (see `WorkItem::rank`).
-        let in_flight = self.in_flight().await;
+        let stack_rows = self.in_flight().await;
+        let in_flight = stack_rows.clone();
         st.forget_unfilled(&in_flight);
         let mut active_pages = HashSet::new();
         let mut active_ci = HashSet::new();
@@ -579,6 +580,7 @@ impl Poller {
 
         // Phase 1: PR state. The lists go first: they link a task's unreported stack PRs
         // before any read of a linked PR applies a merge that would finish the task.
+        let mut listed_prs = HashSet::new();
         let lists = batch
             .iter()
             .filter(|i| matches!(i.kind, WorkKind::PullList));
@@ -614,14 +616,40 @@ impl Poller {
                         body, etag, key, ..
                     } = got
                     {
-                        let linked: HashSet<i64> = in_flight
+                        listed_prs
+                            .extend(body.iter().map(|pull| (item.repo.to_string(), pull.number)));
+                        let linked: HashSet<i64> = stack_rows
+                            .iter()
+                            .filter(|f| f.pr.repo == item.repo.to_string())
+                            .filter_map(|f| f.pr.number)
+                            .collect();
+                        let current: HashSet<i64> = in_flight
                             .iter()
                             .filter(|f| f.pr.repo == item.repo.to_string())
                             .filter_map(|f| f.pr.number)
                             .collect();
                         let mut ok = true;
-                        // Unreported PRs of a task's stack are linked first, so a merge read
-                        // below sees them open and does not finish the task without them.
+                        let restack_ok = match self
+                            .notify_rewritten_stacks(
+                                &mut st,
+                                &mut run,
+                                &item.repo,
+                                projects,
+                                &body,
+                                &stack_rows,
+                            )
+                            .await
+                        {
+                            Ok(complete) => complete,
+                            Err(e) => {
+                                ok = false;
+                                (self.log)(format!("stack restack notice failed: {e}"));
+                                false
+                            }
+                        };
+                        // Link previously unreported stack PRs before applying merge state
+                        // from an already linked parent; applying the parent can complete
+                        // its task and remove it from fallback candidates.
                         match self.delivery.link_fallback(&item.repo, &body).await {
                             Ok(found) => self.handle.set_candidates(&item.repo, found),
                             Err(e) => {
@@ -629,45 +657,55 @@ impl Poller {
                                 (self.log)(format!("fallback match failed: {e}"));
                             }
                         }
-                        for pr in body.iter().filter(|p| linked.contains(&p.number)) {
-                            let done =
-                                self.applied(self.delivery.apply_pr(&item.repo, pr, false).await);
-                            if done {
-                                st.head_seen(&item.repo, pr);
+                        if restack_ok {
+                            for pr in body.iter().filter(|p| {
+                                linked.contains(&p.number) && current.contains(&p.number)
+                            }) {
+                                let done = self
+                                    .applied(self.delivery.apply_pr(&item.repo, pr, false).await);
+                                if done {
+                                    st.head_seen(&item.repo, pr);
+                                }
+                                ok &= done;
                             }
-                            ok &= done;
+                            for pr in body.iter().filter(|p| {
+                                linked.contains(&p.number) && !current.contains(&p.number)
+                            }) {
+                                let snapshot = crate::service::delivery::github::snapshot(
+                                    &item.repo, pr, false,
+                                );
+                                if let Err(e) = self
+                                    .store
+                                    .update_pr_snapshot(&snapshot, self.clock.now())
+                                    .await
+                                {
+                                    ok = false;
+                                    (self.log)(format!(
+                                        "cannot refresh stacked ancestor PR #{}: {e}",
+                                        pr.number
+                                    ));
+                                }
+                            }
                         }
-                        if let Err(e) = self.sync_stack_parents(&item.repo, &body).await {
-                            ok = false;
-                            (self.log)(format!("stack parent sync failed: {e}"));
-                        }
-                        if let Err(e) = self
-                            .retarget_merged_children(
-                                &mut st,
-                                &mut run,
-                                &item.repo,
-                                projects,
-                                &body,
-                                &in_flight,
-                            )
-                            .await
-                        {
-                            ok = false;
-                            (self.log)(format!("stack retarget failed: {e}"));
-                        }
-                        if let Err(e) = self
-                            .notify_rewritten_stacks(
-                                &mut st,
-                                &mut run,
-                                &item.repo,
-                                projects,
-                                &body,
-                                &in_flight,
-                            )
-                            .await
-                        {
-                            ok = false;
-                            (self.log)(format!("stack restack notice failed: {e}"));
+                        if restack_ok {
+                            if let Err(e) = self.sync_stack_parents(&item.repo, &body).await {
+                                ok = false;
+                                (self.log)(format!("stack parent sync failed: {e}"));
+                            }
+                            if let Err(e) = self
+                                .retarget_merged_children(
+                                    &mut st,
+                                    &mut run,
+                                    &item.repo,
+                                    projects,
+                                    &body,
+                                    &stack_rows,
+                                )
+                                .await
+                            {
+                                ok = false;
+                                (self.log)(format!("stack retarget failed: {e}"));
+                            }
                         }
                         if ok {
                             st.lists_applied.insert(item.repo.to_string());
@@ -690,10 +728,64 @@ impl Poller {
                     }) = self
                         .request::<PullRequest>(&mut st, &mut run, &item.repo, projects, &path)
                         .await
-                        && self.applied(self.delivery.apply_pr(&item.repo, &body, true).await)
                     {
-                        st.head_seen(&item.repo, &body);
-                        self.commit(&key, etag).await;
+                        let rewritten_parent = stack_rows.iter().any(|parent| {
+                            parent.pr.repo == item.repo.to_string()
+                                && parent.pr.number == Some(n)
+                                && parent.pr.state == PrState::Open
+                                && parent.pr.head_sha.as_deref() != Some(body.head.sha.as_str())
+                                && parent.pr.head_ref.as_deref().is_some_and(|parent_ref| {
+                                    stack_rows.iter().any(|child| {
+                                        child.pr.repo == parent.pr.repo
+                                            && child.pr.state == PrState::Open
+                                            && child.pr.base_ref.as_deref() == Some(parent_ref)
+                                    })
+                                })
+                        });
+                        if rewritten_parent && listed_prs.contains(&(item.repo.to_string(), n)) {
+                            // The list path already compared this parent. If its notice failed,
+                            // keep the stored head stale so the next list read retries it.
+                            continue;
+                        }
+                        if rewritten_parent {
+                            match self
+                                .notify_rewritten_stacks(
+                                    &mut st,
+                                    &mut run,
+                                    &item.repo,
+                                    projects,
+                                    std::slice::from_ref(&body),
+                                    &stack_rows,
+                                )
+                                .await
+                            {
+                                Ok(true) => {
+                                    let snapshot = crate::service::delivery::github::snapshot(
+                                        &item.repo, &body, true,
+                                    );
+                                    if let Err(e) = self
+                                        .store
+                                        .update_pr_snapshot(&snapshot, self.clock.now())
+                                        .await
+                                    {
+                                        (self.log)(format!(
+                                            "cannot refresh rewritten parent PR #{n}: {e}"
+                                        ));
+                                    } else {
+                                        self.commit(&key, etag).await;
+                                    }
+                                }
+                                Ok(false) => {}
+                                Err(e) => {
+                                    (self.log)(format!("stack restack notice failed: {e}"));
+                                }
+                            }
+                        } else if self
+                            .applied(self.delivery.apply_pr(&item.repo, &body, true).await)
+                        {
+                            st.head_seen(&item.repo, &body);
+                            self.commit(&key, etag).await;
+                        }
                     }
                 }
                 _ => {}
@@ -1531,30 +1623,28 @@ impl Poller {
         repo: &RepoRef,
         pulls: &[PullRequest],
     ) -> Result<(), crate::store::StoreError> {
-        let rows = self.in_flight().await;
+        let rows = self.store.delivery_in_flight().await?;
         for child in rows.iter().filter(|f| f.pr.repo == repo.to_string()) {
             let child_number = child.pr.number;
-            let parent = pulls
-                .iter()
-                .find(|pull| Some(pull.number) == child_number)
-                .filter(|pull| pull.state == "open" && pull.merged_at.is_none())
-                .and_then(|pull| {
-                    rows.iter().find(|candidate| {
-                        candidate.pr.repo == child.pr.repo
-                            && candidate.task.id != child.task.id
-                            && candidate.pr.state == PrState::Open
-                            && !matches!(
-                                candidate.task.status,
-                                TaskStatus::Done | TaskStatus::Cancelled
-                            )
-                            && candidate.pr.head_ref.as_deref() == Some(pull.base.ref_.as_str())
-                            && pulls.iter().any(|listed| {
-                                Some(listed.number) == candidate.pr.number
-                                    && listed.state == "open"
-                                    && listed.merged_at.is_none()
-                            })
-                    })
-                });
+            let Some(pull) = pulls.iter().find(|pull| Some(pull.number) == child_number) else {
+                // A list page is only a partial view; absence says nothing about this PR.
+                continue;
+            };
+            let parent = if pull.state == "open" && pull.merged_at.is_none() {
+                rows.iter().find(|candidate| {
+                    candidate.pr.repo == child.pr.repo
+                        && candidate.task.id != child.task.id
+                        && candidate.pr.state == PrState::Open
+                        && !matches!(
+                            candidate.task.status,
+                            TaskStatus::Done | TaskStatus::Cancelled
+                        )
+                        && candidate.pr.head_ref.as_deref() == Some(pull.base.ref_.as_str())
+                        && candidate.pr.number != child_number
+                })
+            } else {
+                None
+            };
 
             if let (Some(_), Some(parent)) = (child_number, parent) {
                 let Some(parent_number) = parent.pr.number else {
@@ -1562,11 +1652,7 @@ impl Poller {
                     continue;
                 };
                 self.store
-                    .set_pr_stack_parent(
-                        &child.pr.url,
-                        parent.task.id,
-                        parent_number,
-                    )
+                    .set_pr_stack_parent(&child.pr.url, parent.task.id, parent_number)
                     .await?;
             } else {
                 self.store.clear_pr_stack_parent(&child.pr.url).await?;
@@ -1585,7 +1671,8 @@ impl Poller {
         projects: &[ProjectId],
         pulls: &[PullRequest],
         previous: &[InFlight],
-    ) -> Result<(), crate::service::delivery::DeliveryError> {
+    ) -> Result<bool, crate::service::delivery::DeliveryError> {
+        let mut complete = true;
         for parent in previous.iter().filter(|f| {
             f.pr.repo == repo.to_string()
                 && f.pr.state == PrState::Open
@@ -1605,14 +1692,7 @@ impl Poller {
             if updated.state != "open" || updated.head.sha == old_head {
                 continue;
             }
-            let children: Vec<&InFlight> = previous
-                .iter()
-                .filter(|f| {
-                    f.pr.repo == parent.pr.repo
-                        && f.pr.state == PrState::Open
-                        && f.pr.base_ref.as_deref() == Some(parent_ref)
-                })
-                .collect();
+            let children = stack_descendants(previous, parent, parent_ref);
             if children.is_empty() {
                 continue;
             }
@@ -1629,7 +1709,10 @@ impl Poller {
                 .await
             {
                 Some(Fetched::Fresh { body, .. }) => body,
-                Some(Fetched::NotModified) | None => continue,
+                Some(Fetched::NotModified) | None => {
+                    complete = false;
+                    continue;
+                }
             };
             if comparison.status == "ahead" && comparison.behind_by == 0 {
                 continue;
@@ -1639,14 +1722,44 @@ impl Poller {
                 .copied()
                 .max_by_key(|child| stack_depth(previous, child, parent_ref));
             let Some(top) = top else { continue };
-            let chain = stack_chain(previous, parent, parent_ref, top);
-            if !self
-                .store
-                .claim_restack(&top.pr.url, &updated.head.sha)
-                .await?
-            {
+            if top.pr.restack_sha.as_deref() == Some(updated.head.sha.as_str()) {
                 continue;
             }
+            let current_stack = self.store.task_prs(&[top.task.id]).await?;
+            if current_stack.iter().any(|pr| {
+                pr.url == top.pr.url && pr.restack_sha.as_deref() == Some(updated.head.sha.as_str())
+            }) {
+                continue;
+            }
+            let chain = stack_chain(previous, parent, parent_ref, top);
+            let markers = children
+                .iter()
+                .filter_map(|child| {
+                    let child_number = child.pr.number?;
+                    let immediate_parent = previous.iter().find(|candidate| {
+                        candidate.pr.repo == child.pr.repo
+                            && candidate.pr.state == PrState::Open
+                            && candidate.pr.head_ref.as_deref() == child.pr.base_ref.as_deref()
+                    })?;
+                    let parent_number = immediate_parent.pr.number?;
+                    let parent_ref = immediate_parent.pr.head_ref.as_deref()?;
+                    let old_parent_tip = immediate_parent.pr.head_sha.as_deref()?;
+                    let new_parent_tip = pulls
+                        .iter()
+                        .find(|pull| Some(pull.number) == Some(parent_number))
+                        .map_or(old_parent_tip, |pull| pull.head.sha.as_str());
+                    Some(crate::service::delivery::github::RestackMarker {
+                        task_id: child.task.id,
+                        child_number,
+                        parent_number,
+                        parent_ref: parent_ref.to_string(),
+                        old_parent_tip: old_parent_tip.to_string(),
+                        new_parent_tip: new_parent_tip.to_string(),
+                        rewrite_parent_number: number,
+                        rewrite_parent_tip: updated.head.sha.clone(),
+                    })
+                })
+                .collect::<Vec<_>>();
             let Some(parent_ref) = parent.pr.head_ref.as_deref() else {
                 continue;
             };
@@ -1658,10 +1771,24 @@ impl Poller {
                     old_head,
                     &updated.head.sha,
                     &chain,
+                    &markers,
                 )
                 .await?;
+            // The wake service durably reserves or queues the wake before this cursor is
+            // advanced. If the wake call fails, the next poll retries; after a sent wake,
+            // the reservation prevents a duplicate sent wake during that retry window.
+            self.delivery
+                .wake_restack_owner(&top.task, &updated.head.sha)
+                .await?;
+            let claimed = self
+                .store
+                .claim_restack(&top.pr.url, &updated.head.sha)
+                .await?;
+            if !claimed {
+                continue;
+            }
         }
-        Ok(())
+        Ok(complete)
     }
 
     /// A merged parent can leave children pointed at a branch GitHub is about to delete.
@@ -1675,9 +1802,10 @@ impl Poller {
         pulls: &[PullRequest],
         previous: &[InFlight],
     ) -> Result<(), crate::service::delivery::DeliveryError> {
-        for parent in previous.iter().filter(|f| {
-            f.pr.repo == repo.to_string() && f.pr.state == PrState::Open
-        }) {
+        for parent in previous
+            .iter()
+            .filter(|f| f.pr.repo == repo.to_string() && f.pr.state == PrState::Open)
+        {
             let (Some(parent_number), Some(parent_ref), Some(old_tip)) = (
                 parent.pr.number,
                 parent.pr.head_ref.as_deref(),
@@ -1692,9 +1820,7 @@ impl Poller {
             if base.is_empty() {
                 continue;
             }
-            if merged.merged_at.is_none()
-                || merged.head.ref_ != parent_ref
-            {
+            if merged.merged_at.is_none() || merged.head.ref_ != parent_ref {
                 continue;
             }
             let guidance = self
@@ -1710,7 +1836,9 @@ impl Poller {
                 };
                 let child_path = format!("/pulls/{child_number}");
                 st.fresh_next.insert(fresh_key(repo, &child_path));
-                let Some(Fetched::Fresh { body: child_pull, .. }) = self
+                let Some(Fetched::Fresh {
+                    body: child_pull, ..
+                }) = self
                     .request::<PullRequest>(st, run, repo, projects, &child_path)
                     .await
                 else {
@@ -1725,6 +1853,7 @@ impl Poller {
                             .notify_retarget(
                                 &child.task,
                                 child_number,
+                                parent_number,
                                 base,
                                 false,
                                 &guidance,
@@ -1733,11 +1862,9 @@ impl Poller {
                     }
                     continue;
                 }
-                let effective = crate::service::settings::effective(
-                    &*self.store,
-                    Some(child.task.project_id),
-                )
-                .await?;
+                let effective =
+                    crate::service::settings::effective(&*self.store, Some(child.task.project_id))
+                        .await?;
                 let writable = effective.retarget_stacked() && self.client.can_merge(repo).await;
                 let patched = if writable && run.left() > 0 {
                     run.report.requests += 1;
@@ -1758,6 +1885,7 @@ impl Poller {
                     .notify_retarget(
                         &child.task,
                         child_number,
+                        parent_number,
                         base,
                         !patched,
                         &guidance,
@@ -1776,7 +1904,9 @@ impl Poller {
         default: &str,
         old_tip: &str,
     ) -> String {
-        if let Some(sha) = merged.merge_commit_sha.as_deref() && run.left() > 0 {
+        if let Some(sha) = merged.merge_commit_sha.as_deref()
+            && run.left() > 0
+        {
             run.report.requests += 1;
             if self
                 .client
@@ -2102,6 +2232,39 @@ fn finding_key(repo: &RepoRef, id: i64) -> String {
     format!("finding {repo} {id}")
 }
 
+fn stack_descendants<'a>(
+    rows: &'a [InFlight],
+    parent: &InFlight,
+    parent_ref: &str,
+) -> Vec<&'a InFlight> {
+    let mut descendants = Vec::new();
+    let mut seen_refs = HashSet::from([parent_ref.to_string()]);
+    let mut seen_urls = HashSet::new();
+    let mut bases = vec![parent_ref.to_string()];
+    while let Some(base) = bases.pop() {
+        if !seen_refs.insert(base.clone()) && base != parent_ref {
+            continue;
+        }
+        for child in rows.iter().filter(|row| {
+            row.pr.url != parent.pr.url
+                && row.pr.repo == parent.pr.repo
+                && row.pr.state == PrState::Open
+                && row.pr.base_ref.as_deref() == Some(base.as_str())
+        }) {
+            if !seen_urls.insert(child.pr.url.clone()) {
+                continue;
+            }
+            descendants.push(child);
+            if let Some(head_ref) = child.pr.head_ref.as_deref()
+                && !seen_refs.contains(head_ref)
+            {
+                bases.push(head_ref.to_string());
+            }
+        }
+    }
+    descendants
+}
+
 /// Number of child links below `child`, following known PR bases without revisiting a branch.
 fn stack_depth(rows: &[InFlight], child: &InFlight, parent_ref: &str) -> usize {
     let mut depth = 1;
@@ -2124,12 +2287,7 @@ fn stack_depth(rows: &[InFlight], child: &InFlight, parent_ref: &str) -> usize {
     depth
 }
 
-fn stack_chain(
-    rows: &[InFlight],
-    parent: &InFlight,
-    parent_ref: &str,
-    top: &InFlight,
-) -> Vec<i64> {
+fn stack_chain(rows: &[InFlight], parent: &InFlight, parent_ref: &str, top: &InFlight) -> Vec<i64> {
     let mut chain = parent.pr.number.into_iter().collect::<Vec<_>>();
     let Some(top_number) = top.pr.number else {
         return chain;

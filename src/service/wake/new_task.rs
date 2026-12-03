@@ -262,7 +262,7 @@ impl WakeService {
                     .await
             }
             None => {
-                self.wake_agent_locked(recipient, WakeTrigger::PeerMessage, Some(poster), now)
+                self.wake_agent_locked(recipient, WakeTrigger::PeerMessage, Some(poster), now, None)
                     .await
             }
         }
