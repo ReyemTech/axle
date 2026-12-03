@@ -9,6 +9,11 @@ the completed output of each background watcher to the agent. `axl uninstall --h
 restores the prior value and leaves other `tools` settings intact. This setting defaults to
 `"silent"` in Gemini CLI ([configuration reference](https://geminicli.com/docs/reference/configuration/#tools)).
 
+Installation also sets `experimental.modelSteering` to `true`. Gemini requires model steering
+for an idle wake to start a new turn. Uninstall restores the previous value, or removes the
+setting if it did not exist before installation. `axl status` reports when model steering is
+off and suggests reinstalling the Gemini setup.
+
 Start a wakeable session with:
 
 ```sh

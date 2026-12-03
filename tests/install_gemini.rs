@@ -95,6 +95,7 @@ fn gemini_settings_inject_set() {
         settings["tools"]["shell"]["backgroundCompletionBehavior"],
         "inject"
     );
+    assert_eq!(settings["experimental"]["modelSteering"], true);
     assert_eq!(
         settings["mcpServers"]["axle"]["args"],
         serde_json::json!(["bridge", "--harness", "gemini"])
@@ -116,6 +117,67 @@ fn gemini_settings_inject_set() {
         .map(|group| group["matcher"].as_str().unwrap())
         .collect();
     assert_eq!(matchers, ["startup", "resume", "clear"]);
+}
+
+#[test]
+fn gemini_model_steering_is_enabled_and_restored() {
+    let home = Temp::new();
+    let original = serde_json::json!({
+        "theme": "dark",
+        "experimental": {"modelSteering": false, "other": true},
+        "tools": {"shell": {"backgroundCompletionBehavior": "notify"}}
+    });
+    home.write(
+        ".gemini/settings.json",
+        &serde_json::to_string_pretty(&original).unwrap(),
+    );
+
+    let mut manifest = Manifest::default();
+    let (plan, entries, _) =
+        installer::plan_install(home.path(), Path::new(AXL), &manifest).unwrap();
+    apply(&plan, datetime!(2026-12-03 12:00:00 UTC)).unwrap();
+    for entry in entries {
+        manifest.record(entry);
+    }
+    let installed: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(home.path().join(".gemini/settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(installed["experimental"]["modelSteering"], true);
+    assert_eq!(installed["experimental"]["other"], true);
+    assert!(installer::model_steering_enabled(home.path()));
+
+    let uninstall = installer::plan_uninstall(home.path(), &manifest).unwrap();
+    apply(&uninstall, datetime!(2026-12-03 12:30:00 UTC)).unwrap();
+    let restored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(home.path().join(".gemini/settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(restored, original);
+    assert!(!installer::model_steering_enabled(home.path()));
+}
+
+#[test]
+fn gemini_model_steering_is_removed_when_added() {
+    let home = Temp::new();
+    let original = serde_json::json!({"experimental": {"other": true}});
+    home.write(
+        ".gemini/settings.json",
+        &serde_json::to_string_pretty(&original).unwrap(),
+    );
+
+    let mut manifest = Manifest::default();
+    let (plan, entries, _) =
+        installer::plan_install(home.path(), Path::new(AXL), &manifest).unwrap();
+    apply(&plan, datetime!(2026-12-03 12:00:00 UTC)).unwrap();
+    for entry in entries {
+        manifest.record(entry);
+    }
+    let uninstall = installer::plan_uninstall(home.path(), &manifest).unwrap();
+    apply(&uninstall, datetime!(2026-12-03 12:30:00 UTC)).unwrap();
+    let restored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(home.path().join(".gemini/settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(restored, original);
+    assert!(!installer::model_steering_enabled(home.path()));
 }
 
 #[test]

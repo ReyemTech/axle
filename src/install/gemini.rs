@@ -13,6 +13,7 @@ use super::{EditError, EntryKind, FileEdit, Harness, Manifest, ManifestEntry, Pl
 
 const MCP_KEY: &str = "mcpServers.axle";
 const BACKGROUND_COMPLETION_KEY: &str = "tools.shell.backgroundCompletionBehavior";
+const MODEL_STEERING_KEY: &str = "experimental.modelSteering";
 const HOOKS: [(&str, &str, &str); 5] = [
     ("SessionStart", "startup", "session-start"),
     ("SessionStart", "resume", "session-start"),
@@ -23,6 +24,24 @@ const HOOKS: [(&str, &str, &str); 5] = [
 
 fn settings_path(home: &Path) -> PathBuf {
     home.join(".gemini/settings.json")
+}
+
+/// Whether Gemini's user settings enable model steering, which is required for idle wakes
+/// to start a turn.
+pub fn model_steering_enabled(home: &Path) -> bool {
+    let file = settings_path(home);
+    let Ok(Some(before)) = read(&file) else {
+        return false;
+    };
+    let Ok((_, settings)) = jsonc::parse_object(&file, &before, "") else {
+        return false;
+    };
+    settings
+        .get("experimental")
+        .and_then(|p| p.value().and_then(|v| v.as_object()))
+        .and_then(|experimental| experimental.get("modelSteering"))
+        .and_then(|p| p.value().and_then(|v| v.to_serde_value()))
+        == Some(Value::Bool(true))
 }
 
 fn server(axl: &str) -> CstInputValue {
@@ -102,6 +121,69 @@ fn install_background_completion(
             file,
             EntryKind::Added,
             "tools",
+            None,
+        ));
+    }
+    Ok(())
+}
+
+fn install_model_steering(
+    file: &Path,
+    settings: &CstObject,
+    manifest: &[ManifestEntry],
+    entries: &mut Vec<ManifestEntry>,
+    adopted: &mut Vec<String>,
+) -> Result<(), String> {
+    if settings
+        .get("experimental")
+        .is_some_and(|p| p.value().and_then(|v| v.as_object()).is_none())
+    {
+        return Err("`experimental` is not an object".into());
+    }
+    let created_experimental = settings.get("experimental").is_none();
+    let experimental = settings
+        .object_value_or_create("experimental")
+        .expect("validated object");
+    match experimental.get("modelSteering") {
+        Some(prop) => {
+            let current = prop
+                .value()
+                .and_then(|v| v.to_serde_value())
+                .unwrap_or(Value::Null);
+            if current != Value::Bool(true) {
+                prop.set_value(CstInputValue::Bool(true));
+            }
+            let known = manifest.iter().any(|e| {
+                e.harness == Harness::Gemini && e.file == file && e.key == MODEL_STEERING_KEY
+            });
+            if !known {
+                adopted.push(format!("{MODEL_STEERING_KEY} in {}", file.display()));
+            }
+            entries.push(entry(
+                Harness::Gemini,
+                file,
+                EntryKind::Adopted,
+                MODEL_STEERING_KEY,
+                Some(current),
+            ));
+        }
+        None => {
+            experimental.append("modelSteering", CstInputValue::Bool(true));
+            entries.push(entry(
+                Harness::Gemini,
+                file,
+                EntryKind::Added,
+                MODEL_STEERING_KEY,
+                None,
+            ));
+        }
+    }
+    if created_experimental {
+        entries.push(entry(
+            Harness::Gemini,
+            file,
+            EntryKind::Added,
+            "experimental",
             None,
         ));
     }
@@ -192,11 +274,19 @@ pub fn plan_install(
     {
         return Err(manual("`tools` is not an object"));
     }
+    if obj
+        .get("experimental")
+        .is_some_and(|p| p.value().and_then(|v| v.as_object()).is_none())
+    {
+        return Err(manual("`experimental` is not an object"));
+    }
 
     let mut plan = Plan::default();
     let mut entries = Vec::new();
     let mut adopted = Vec::new();
     install_background_completion(&file, &obj, &manifest.entries, &mut entries, &mut adopted)
+        .map_err(|reason| manual(&reason))?;
+    install_model_steering(&file, &obj, &manifest.entries, &mut entries, &mut adopted)
         .map_err(|reason| manual(&reason))?;
     let created_mcp_servers = obj.get("mcpServers").is_none();
     let created_hooks = obj.get("hooks").is_none();
@@ -406,6 +496,7 @@ pub fn plan_uninstall(_home: &Path, manifest: &Manifest) -> Result<Plan, EditErr
     {
         let (root, obj) = jsonc::parse_object(&file, &before, "")?;
         restore_background_completion(&file, &obj, &mine)?;
+        restore_model_steering(&file, &obj, &mine)?;
         let hooks_prop = obj.get("hooks");
         let hooks = hooks_prop
             .as_ref()
@@ -466,8 +557,55 @@ fn settings_path_from_manifest(mine: &[&ManifestEntry]) -> Option<PathBuf> {
             e.key.starts_with("mcpServers")
                 || e.key.starts_with("hooks.")
                 || e.key == BACKGROUND_COMPLETION_KEY
+                || e.key == MODEL_STEERING_KEY
         })
         .map(|e| e.file.clone())
+}
+
+fn restore_model_steering(
+    file: &Path,
+    settings: &CstObject,
+    mine: &[&ManifestEntry],
+) -> Result<(), EditError> {
+    let Some(entry) = mine
+        .iter()
+        .find(|e| e.file == file && e.key == MODEL_STEERING_KEY)
+    else {
+        return Ok(());
+    };
+    let Some(experimental_prop) = settings.get("experimental") else {
+        return Ok(());
+    };
+    let experimental = experimental_prop
+        .value()
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| EditError::NeedsManual {
+            file: file.to_path_buf(),
+            reason: "`experimental` is not an object".into(),
+            snippet: "restore `experimental.modelSteering` by hand".into(),
+        })?;
+    let Some(steering) = experimental.get("modelSteering") else {
+        return Ok(());
+    };
+    match entry.kind {
+        EntryKind::Adopted => {
+            if let Some(original) = &entry.original {
+                steering.set_value(from_value(original));
+            }
+        }
+        EntryKind::Added => {
+            steering.remove();
+            if mine
+                .iter()
+                .any(|e| e.file == file && e.key == "experimental" && e.kind == EntryKind::Added)
+                && experimental.properties().is_empty()
+            {
+                experimental_prop.remove();
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn restore_background_completion(

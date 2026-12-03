@@ -613,6 +613,14 @@ fn harness_lines(lines: &mut Vec<StatusLine>, env: &InstallEnv<'_>, dir: &AxlDir
         };
         let edits_differ = plan.edits.iter().any(|e| e.before != e.after);
         let links_differ = plan.links.iter().any(|l| l.target != l.before);
+        if h == Harness::Gemini && !gemini::model_steering_enabled(&env.home) {
+            lines.push(line(
+                label,
+                "model steering is off (idle wakes cannot start a turn)",
+                Some(install_one),
+            ));
+            continue;
+        }
         if !edits_differ && !links_differ {
             let value = if h.pull_only() {
                 "configured, pull only (read mail with fetch_inbox; never woken)"
