@@ -181,6 +181,8 @@ pub struct AutonomyService {
     pass: tokio::sync::Mutex<()>,
     /// When `account_limits` was last swept (once a day).
     swept: std::sync::Mutex<Option<OffsetDateTime>>,
+    /// Each pass's holds and actions (`axl_autonomy_*`).
+    metrics: Arc<crate::metrics::Metrics>,
 }
 
 impl AutonomyService {
@@ -193,7 +195,14 @@ impl AutonomyService {
             tasks: None,
             pass: tokio::sync::Mutex::new(()),
             swept: std::sync::Mutex::new(None),
+            metrics: Arc::new(crate::metrics::Metrics::new()),
         }
+    }
+
+    /// Reports each pass in `metrics` (a private registry otherwise).
+    pub fn with_metrics(mut self, metrics: Arc<crate::metrics::Metrics>) -> Self {
+        self.metrics = metrics;
+        self
     }
 
     /// Wakes go through `wake`.
@@ -233,6 +242,8 @@ impl AutonomyService {
     /// One autonomy pass: the daily sweep of old limit readings, then, for every project
     /// whose `work.autonomy` resumes and whose project gates (wake-ups paused, quiet hours)
     /// do not hold, the resume pass. A pass already running makes this one return at once.
+    /// A pass that runs replaces `axl_autonomy_held_tasks` with its holds and adds its
+    /// report to `axl_autonomy_actions_total`.
     pub async fn tick(&self) -> StoreResult<TickReport> {
         let Ok(_pass) = self.pass.try_lock() else {
             return Ok(TickReport::default());
@@ -240,33 +251,80 @@ impl AutonomyService {
         let (Some(wake), Some(tasks)) = (self.wake.clone(), self.tasks.clone()) else {
             return Ok(TickReport::default());
         };
+        let mut held = HashMap::new();
+        let report = self.run_pass(&wake, &tasks, &mut held).await?;
+        self.metrics.autonomy_held(&held);
+        for (action, n) in [
+            (crate::metrics::AutonomyAction::Nudged, report.nudged),
+            (crate::metrics::AutonomyAction::Blocked, report.blocked),
+            (crate::metrics::AutonomyAction::Routed, report.routed),
+        ] {
+            self.metrics.autonomy_actions(action, n);
+        }
+        Ok(report)
+    }
+
+    /// The body of [`Self::tick`], under its lock; `held` gathers the tasks each hold
+    /// stopped (a project gate counts every task its resume pass would read).
+    async fn run_pass(
+        &self,
+        wake: &WakeService,
+        tasks: &TaskService,
+        held: &mut HashMap<&'static str, u64>,
+    ) -> StoreResult<TickReport> {
         let now = self.clock.now();
         self.sweep(now).await?;
         let all = settings::all_effective(&*self.store).await?;
         let paused = self.store.server_settings().await?.wake_paused;
         let mut report = TickReport::default();
-        if paused {
-            return Ok(report);
-        }
         for p in self.store.list_projects().await? {
             let eff = all.get(Some(p.id));
             if !Mode::parse(eff.autonomy().mode).resumes() {
                 continue;
             }
+            if paused {
+                let n = self.resume_tasks(p.id).await?.len();
+                count_held(held, &Hold::WakePaused, n);
+                continue;
+            }
             let status = self.status_with(p.id, &all, paused).await?;
-            if !status.holds.is_empty() {
+            if let Some(hold) = status.holds.first() {
+                let n = self.resume_tasks(p.id).await?.len();
+                count_held(held, hold, n);
                 continue;
             }
             let (nudged, blocked) = self
-                .resume_pass(&p, eff, &status, &wake, &tasks, now)
+                .resume_pass(&p, eff, &status, wake, tasks, now, held)
                 .await?;
             report.nudged += nudged;
             report.blocked += blocked;
             if Mode::parse(eff.autonomy().mode).picks_up() {
-                report.routed += self.pickup_pass(&p, eff, &status, &wake, now).await?;
+                report.routed += self.pickup_pass(&p, eff, &status, wake, now).await?;
             }
         }
         Ok(report)
+    }
+
+    /// The tasks the resume pass of `project` reads: its own (not shared) `claimed` and
+    /// `planning` tasks.
+    async fn resume_tasks(&self, project: ProjectId) -> StoreResult<Vec<Task>> {
+        let mut out = Vec::new();
+        for status_kind in [TaskStatus::Claimed, TaskStatus::Planning] {
+            out.extend(
+                self.store
+                    .list_tasks(&TaskFilter {
+                        project: Some(project),
+                        status: Some(status_kind),
+                        ..TaskFilter::default()
+                    })
+                    .await?
+                    .into_iter()
+                    // A task shared with this project is its home project's: only that
+                    // project's autonomy setting, limits and thresholds apply to it.
+                    .filter(|t| t.project_id == project),
+            );
+        }
+        Ok(out)
     }
 
     /// The open tasks pick up may offer in `project`, highest priority first, then oldest,
@@ -584,7 +642,9 @@ impl AutonomyService {
     /// and passes its target check, and that no task gate holds (a pending wake failure, the
     /// review cap or CI pending on its PR, the daily cap), is nudged by the spec's table; at
     /// K nudges without progress a claimed task is blocked on the human (a planning task just
-    /// stops being nudged). Returns `(nudged, blocked)`.
+    /// stops being nudged). Returns `(nudged, blocked)`; each task a hold stopped is counted
+    /// in `held`.
+    #[allow(clippy::too_many_arguments)]
     async fn resume_pass(
         &self,
         project: &crate::domain::Project,
@@ -593,38 +653,26 @@ impl AutonomyService {
         wake: &WakeService,
         tasks: &TaskService,
         now: OffsetDateTime,
+        held: &mut HashMap<&'static str, u64>,
     ) -> StoreResult<(u32, u32)> {
         let a = eff.autonomy();
         let today = self.today_starts();
-        let mut candidates = Vec::new();
-        for status_kind in [TaskStatus::Claimed, TaskStatus::Planning] {
-            candidates.extend(
-                self.store
-                    .list_tasks(&TaskFilter {
-                        project: Some(project.id),
-                        status: Some(status_kind),
-                        ..TaskFilter::default()
-                    })
-                    .await?,
-            );
-        }
+        let candidates = self.resume_tasks(project.id).await?;
         let (mut nudged, mut blocked) = (0, 0);
         // The machines' load as the pass goes: each nudge starts a turn, so a later owner on
         // the same machine sees it (the target verdicts are a snapshot from before the pass).
         let mut load = self.busy_by_host(now).await?;
         let limit = eff.max_parallel_builds();
         for task in candidates {
-            // A task shared with this project is its home project's: only that project's
-            // autonomy setting, limits and thresholds apply to it.
-            if task.project_id != project.id {
-                continue;
-            }
             if task.status == TaskStatus::Planning
                 && !matches!(
                     task.plan_state,
                     crate::domain::PlanState::Drafting | crate::domain::PlanState::ChangesRequested
                 )
             {
+                if task.plan_state == crate::domain::PlanState::Submitted {
+                    count_held(held, &Hold::PlanSubmitted, 1);
+                }
                 continue;
             }
             let (Some(owner), Some(agent)) = (task.owner_session_id, task.owner_agent_id) else {
@@ -632,6 +680,7 @@ impl AutonomyService {
             };
             // Owner offline: not among the project's live sessions.
             let Some(gate) = status.sessions.iter().find(|g| g.session == owner) else {
+                count_held(held, &Hold::OwnerOffline, 1);
                 continue;
             };
             let Some(session) = self.store.get_session(owner).await? else {
@@ -644,9 +693,12 @@ impl AutonomyService {
                 continue;
             }
             let pr = self.store.task_pr(task.id).await?;
-            if rules::task_hold(pr.as_ref(), eff.review_max_rounds()).is_some()
-                || wake.gave_up(owner, task.id).await?
-            {
+            if let Some(hold) = rules::task_hold(pr.as_ref(), eff.review_max_rounds()) {
+                count_held(held, &hold, 1);
+                continue;
+            }
+            if wake.gave_up(owner, task.id).await? {
+                count_held(held, &Hold::WakeFailed, 1);
                 continue;
             }
             let autonomous = |since| AttemptQuery {
@@ -663,9 +715,9 @@ impl AutonomyService {
                 since,
                 per_prompt: false,
             };
-            if self.store.count_wake_attempts(&autonomous(today)).await?
-                >= rules::DAILY_NUDGE_FACTOR * a.max_nudges
-            {
+            let sent_today = self.store.count_wake_attempts(&autonomous(today)).await?;
+            if sent_today >= rules::DAILY_NUDGE_FACTOR * a.max_nudges {
+                count_held(held, &Hold::DailyCap { sent: sent_today }, 1);
                 continue;
             }
             let marks = self.store.autonomy_marks(task.id, agent).await?;
@@ -696,9 +748,18 @@ impl AutonomyService {
             match decision {
                 rules::ResumeAction::Wait => {}
                 rules::ResumeAction::Nudge(n) => {
-                    if gate.target != GateVerdict::Ok
-                        || load.get(&gate.host).copied().unwrap_or(0) >= limit
-                    {
+                    if let GateVerdict::Hold(hold) = &gate.target {
+                        count_held(held, hold, 1);
+                        continue;
+                    }
+                    let busy = load.get(&gate.host).copied().unwrap_or(0);
+                    if busy >= limit {
+                        let hold = Hold::HostBusy {
+                            host: gate.host.clone(),
+                            busy,
+                            limit,
+                        };
+                        count_held(held, &hold, 1);
                         continue;
                     }
                     let (key, from) = wake.labels(&task).await?;
@@ -750,6 +811,7 @@ impl AutonomyService {
                     // A subagent still working is delegated work, not an unanswered nudge:
                     // never block a task (and drop its lease) under a running worker.
                     if gate.target == GateVerdict::Hold(Hold::SubagentWorking) {
+                        count_held(held, &Hold::SubagentWorking, 1);
                         continue;
                     }
                     match tasks
@@ -1337,6 +1399,11 @@ pub fn project_gates(eff: &Effective, wake_paused: bool, local_now: OffsetDateTi
         });
     }
     holds
+}
+
+/// Adds `n` tasks stopped by `hold` to a pass's held counts.
+fn count_held(held: &mut HashMap<&'static str, u64>, hold: &Hold, n: usize) {
+    *held.entry(hold.code()).or_insert(0) += u64::try_from(n).unwrap_or(u64::MAX);
 }
 
 /// The one account seen for `agent`'s host and harness in the last [`limits::LIMIT_KEEP`]

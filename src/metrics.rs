@@ -25,6 +25,7 @@ use prometheus_client::registry::Registry;
 use time::{Duration, OffsetDateTime};
 
 use crate::domain::{HandoffState, TaskStatus, WakeOutcome, WakeTrigger};
+use crate::service::autonomy::rules::Hold;
 use crate::store::{DelegationStatus, MetricsCounts, Recipient, Store};
 
 /// How long scrape-time gauges are reused before the store is read again.
@@ -123,6 +124,87 @@ struct LimitLabels {
     window_minutes: i64,
 }
 
+/// Labels of `axl_autonomy_held_tasks`: a [`Hold::code`].
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct HeldLabels {
+    reason: &'static str,
+}
+
+/// What an autonomy pass did (`axl_autonomy_actions_total{action}`).
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum AutonomyAction {
+    /// A resume nudge went out.
+    Nudged,
+    /// A task was blocked on the human after its nudges went unanswered.
+    Blocked,
+    /// An open task was routed to a session (pick up, chain).
+    Routed,
+}
+
+impl AutonomyAction {
+    pub const ALL: [Self; 3] = [Self::Nudged, Self::Blocked, Self::Routed];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nudged => "nudged",
+            Self::Blocked => "blocked",
+            Self::Routed => "routed",
+        }
+    }
+}
+
+impl EncodeLabelValue for AutonomyAction {
+    fn encode(&self, encoder: &mut LabelValueEncoder) -> Result<(), std::fmt::Error> {
+        encoder.write_str(self.as_str())
+    }
+}
+
+/// Labels of `axl_autonomy_actions_total`.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct ActionLabels {
+    action: AutonomyAction,
+}
+
+/// Labels of `axl_handoff_transitions_total`: the state moved to.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct TransitionLabels {
+    to: &'static str,
+}
+
+/// How GitHub answered one request (`axl_github_requests_total{result}`).
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum GithubResult {
+    /// Any answer but a `304`: a body, or an error status.
+    Sent,
+    /// A `304`: nothing changed since the stored ETag.
+    NotModified,
+}
+
+impl GithubResult {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sent => "sent",
+            Self::NotModified => "not_modified",
+        }
+    }
+}
+
+impl EncodeLabelValue for GithubResult {
+    fn encode(&self, encoder: &mut LabelValueEncoder) -> Result<(), std::fmt::Error> {
+        encoder.write_str(self.as_str())
+    }
+}
+
+/// Labels of `axl_github_requests_total`.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct GithubLabels {
+    result: GithubResult,
+}
+
+/// No labels: a family of one series, so a gauge can stay out of the output until its
+/// first reading (a plain `Gauge` would show a misleading `0`).
+type Unlabelled = [(&'static str, &'static str); 0];
+
 /// The server's metrics and the registry that encodes them. Cheap to share as
 /// `Arc<Metrics>`; every update is an atomic operation.
 pub struct Metrics {
@@ -138,6 +220,13 @@ pub struct Metrics {
     account_limits: Family<LimitLabels, Gauge<f64, AtomicU64>>,
     human_unread: Gauge,
     scrape_errors: Counter,
+    autonomy_held: Family<HeldLabels, Gauge>,
+    autonomy_actions: Family<ActionLabels, Counter>,
+    handoff_transitions: Family<TransitionLabels, Counter>,
+    github_requests: Family<GithubLabels, Counter>,
+    github_cycle_requests: Gauge,
+    github_cycle_deferred: Gauge,
+    github_rate_remaining: Family<Unlabelled, Gauge>,
     /// When the scrape-time gauges were last read from the store; held across the read and
     /// the encode, so concurrent scrapes wait for one read instead of each running their own.
     refreshed_at: tokio::sync::Mutex<Option<OffsetDateTime>>,
@@ -246,6 +335,57 @@ impl Metrics {
             "Store reads for scrape-time gauges that failed (the scrape still answers)",
             scrape_errors.clone(),
         );
+        let autonomy_held = Family::<HeldLabels, Gauge>::default();
+        registry.register(
+            "autonomy_held_tasks",
+            "Tasks autonomy did not move in its last pass, by the hold that stopped it",
+            autonomy_held.clone(),
+        );
+        for reason in Hold::CODES {
+            let _ = autonomy_held.get_or_create(&HeldLabels { reason });
+        }
+        let autonomy_actions = Family::<ActionLabels, Counter>::default();
+        registry.register(
+            "autonomy_actions",
+            "What autonomy passes did: resume nudges sent, tasks blocked, tasks routed",
+            autonomy_actions.clone(),
+        );
+        for action in AutonomyAction::ALL {
+            let _ = autonomy_actions.get_or_create(&ActionLabels { action });
+        }
+        let handoff_transitions = Family::<TransitionLabels, Counter>::default();
+        registry.register(
+            "handoff_transitions",
+            "Session handoffs moved to a state, by the state moved to",
+            handoff_transitions.clone(),
+        );
+        let github_requests = Family::<GithubLabels, Counter>::default();
+        registry.register(
+            "github_requests",
+            "Requests the GitHub poller sent, by how GitHub answered",
+            github_requests.clone(),
+        );
+        for result in [GithubResult::Sent, GithubResult::NotModified] {
+            let _ = github_requests.get_or_create(&GithubLabels { result });
+        }
+        let github_cycle_requests = Gauge::default();
+        registry.register(
+            "github_cycle_requests",
+            "Requests the GitHub poller's last cycle sent (304s included)",
+            github_cycle_requests.clone(),
+        );
+        let github_cycle_deferred = Gauge::default();
+        registry.register(
+            "github_cycle_deferred",
+            "Planned GitHub reads the poller's last cycle left for the next one",
+            github_cycle_deferred.clone(),
+        );
+        let github_rate_remaining = Family::<Unlabelled, Gauge>::default();
+        registry.register(
+            "github_rate_limit_remaining",
+            "GitHub's x-ratelimit-remaining on the poller's last response that carried it",
+            github_rate_remaining.clone(),
+        );
         Self {
             registry,
             wakes,
@@ -259,6 +399,13 @@ impl Metrics {
             account_limits,
             human_unread,
             scrape_errors,
+            autonomy_held,
+            autonomy_actions,
+            handoff_transitions,
+            github_requests,
+            github_cycle_requests,
+            github_cycle_deferred,
+            github_rate_remaining,
             refreshed_at: tokio::sync::Mutex::new(None),
         }
     }
@@ -363,6 +510,50 @@ impl Metrics {
         self.wakes
             .get_or_create(&WakeLabels { trigger, outcome })
             .inc();
+    }
+
+    /// Replaces `axl_autonomy_held_tasks` with one pass's holds: `held` maps a
+    /// [`Hold::code`] to its task count; every other reason goes to 0.
+    pub fn autonomy_held(&self, held: &std::collections::HashMap<&'static str, u64>) {
+        for reason in Hold::CODES {
+            self.autonomy_held
+                .get_or_create(&HeldLabels { reason })
+                .set(gauge_value(held.get(reason).copied().unwrap_or(0)));
+        }
+    }
+
+    /// Counts `n` of one autonomy action.
+    pub fn autonomy_actions(&self, action: AutonomyAction, n: u32) {
+        self.autonomy_actions
+            .get_or_create(&ActionLabels { action })
+            .inc_by(u64::from(n));
+    }
+
+    /// Counts one handoff moved to `to`.
+    pub fn handoff_transition(&self, to: HandoffState) {
+        self.handoff_transitions
+            .get_or_create(&TransitionLabels { to: to.as_str() })
+            .inc();
+    }
+
+    /// Counts one GitHub request by how it was answered.
+    pub fn github_request(&self, result: GithubResult) {
+        self.github_requests
+            .get_or_create(&GithubLabels { result })
+            .inc();
+    }
+
+    /// The last poller cycle's requests and deferred work.
+    pub fn github_cycle(&self, requests: u32, deferred: u32) {
+        self.github_cycle_requests.set(i64::from(requests));
+        self.github_cycle_deferred.set(i64::from(deferred));
+    }
+
+    /// GitHub's last `x-ratelimit-remaining`.
+    pub fn github_rate_remaining(&self, remaining: u32) {
+        self.github_rate_remaining
+            .get_or_create(&[])
+            .set(i64::from(remaining));
     }
 
     /// Counts an open SSE stream until the returned guard is dropped.

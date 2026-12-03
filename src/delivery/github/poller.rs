@@ -346,6 +346,7 @@ pub struct Poller {
     log: LogSink,
     handle: PollerHandle,
     state: tokio::sync::Mutex<PollState>,
+    metrics: Arc<crate::metrics::Metrics>,
 }
 
 fn hex(s: &str) -> bool {
@@ -358,12 +359,13 @@ impl Poller {
             store: state.store.clone(),
             clock: state.clock.clone(),
             delivery: state.delivery.clone(),
-            client,
+            client: client.with_metrics(state.metrics.clone()),
             ceiling: state.config.github.max_requests,
             poll: state.config.github.poll,
             log,
             handle: state.poller.clone().unwrap_or_default(),
             state: tokio::sync::Mutex::new(PollState::default()),
+            metrics: state.metrics.clone(),
         }
     }
 
@@ -416,8 +418,14 @@ impl Poller {
         Ok(repos)
     }
 
-    /// One cycle (see the module comment).
+    /// One cycle (see the module comment), reported in `axl_github_cycle_*`.
     pub async fn cycle(&self) -> CycleReport {
+        let report = self.run_cycle().await;
+        self.metrics.github_cycle(report.requests, report.deferred);
+        report
+    }
+
+    async fn run_cycle(&self) -> CycleReport {
         let mut st = self.state.lock().await;
         let now = self.clock.now();
         if !st.backoff.ready(now) {

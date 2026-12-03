@@ -156,6 +156,8 @@ pub struct GithubClient {
     rate: Mutex<RateInfo>,
     /// Which base branches have a merge queue, as last read (`has_merge_queue`).
     queues: Mutex<QueueCache>,
+    /// Counts requests and keeps the rate reading (`axl_github_*`), when set.
+    metrics: Option<Arc<crate::metrics::Metrics>>,
 }
 
 /// Whether `s` is a plain repo path segment (GitHub owners and names use only these).
@@ -187,6 +189,19 @@ impl GithubClient {
             clock,
             rate: Mutex::new(RateInfo::default()),
             queues: Mutex::new(QueueCache::default()),
+            metrics: None,
+        }
+    }
+
+    /// Counts requests in `metrics` and reports the rate reading there.
+    pub fn with_metrics(mut self, metrics: Arc<crate::metrics::Metrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
+    fn count(&self, result: crate::metrics::GithubResult) {
+        if let Some(m) = &self.metrics {
+            m.github_request(result);
         }
     }
 
@@ -271,8 +286,10 @@ impl GithubClient {
         self.read_rate(resp.headers());
         let status = resp.status();
         if status == StatusCode::NOT_MODIFIED {
+            self.count(crate::metrics::GithubResult::NotModified);
             return Ok(Fetched::NotModified);
         }
+        self.count(crate::metrics::GithubResult::Sent);
         if !status.is_success() {
             return Err(classify(status, resp.headers(), now));
         }
@@ -435,6 +452,7 @@ impl GithubClient {
             .json(&serde_json::json!({ "query": query, "variables": variables }));
         drop(token);
         let resp = req.send().await.map_err(|_| GhError::Unreachable)?;
+        self.count(crate::metrics::GithubResult::Sent);
         let now = self.clock.now();
         let status = resp.status();
         if !status.is_success() {
@@ -485,6 +503,7 @@ impl GithubClient {
             .send()
             .await
             .map_err(|_| MergeRefused::Gh(GhError::Unreachable))?;
+        self.count(crate::metrics::GithubResult::Sent);
         let now = self.clock.now();
         self.read_rate(resp.headers());
         let status = resp.status();
@@ -543,6 +562,9 @@ impl GithubClient {
         let mut rate = self.rate.lock().expect("rate lock");
         if let Some(n) = text("x-ratelimit-remaining").and_then(|v| v.trim().parse().ok()) {
             rate.remaining = Some(n);
+            if let Some(m) = &self.metrics {
+                m.github_rate_remaining(n);
+            }
         }
         if let Some(t) = text("x-ratelimit-reset").and_then(unix_time) {
             rate.reset = Some(t);

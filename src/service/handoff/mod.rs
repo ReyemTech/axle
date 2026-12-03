@@ -138,6 +138,8 @@ pub struct HandoffService {
     events: Option<EventBus>,
     /// Sessions heartbeating within this are live.
     presence_stale: Duration,
+    /// Counts each move (`axl_handoff_transitions_total`).
+    metrics: Arc<crate::metrics::Metrics>,
 }
 
 impl HandoffService {
@@ -153,7 +155,14 @@ impl HandoffService {
             wake,
             events: None,
             presence_stale: cfg.presence_stale,
+            metrics: Arc::new(crate::metrics::Metrics::new()),
         }
+    }
+
+    /// Counts transitions in `metrics` (a private registry otherwise).
+    pub fn with_metrics(mut self, metrics: Arc<crate::metrics::Metrics>) -> Self {
+        self.metrics = metrics;
+        self
     }
 
     /// Publishes `HandoffChanged` on `bus`.
@@ -242,8 +251,7 @@ impl HandoffService {
     pub async fn cancel(&self, id: HandoffId, why: &str) -> StoreResult<Option<Handoff>> {
         let now = self.clock.now();
         let out = self
-            .store
-            .transition_handoff(
+            .transition(
                 id,
                 &HandoffState::LIVE,
                 &HandoffChange {
@@ -277,8 +285,7 @@ impl HandoffService {
         };
         let from = [HandoffState::Requested, HandoffState::Composing];
         let saved = self
-            .store
-            .transition_handoff(
+            .transition(
                 live.id,
                 &from,
                 &HandoffChange {
@@ -435,6 +442,7 @@ impl HandoffService {
         let Some(consumed) = self.store.consume_handoff(h.id, session, now).await? else {
             return Ok(None);
         };
+        self.metrics.handoff_transition(consumed.state);
         self.store
             .rekey_session(h.session_id, session, h.id, h.trigger, now)
             .await?;
@@ -555,8 +563,7 @@ impl HandoffService {
             ..HandoffChange::to(HandoffState::AwaitingClear, self.clock.now())
         };
         let moved = self
-            .store
-            .transition_handoff(h.id, &[HandoffState::Resetting], &change)
+            .transition(h.id, &[HandoffState::Resetting], &change)
             .await?;
         if let Some(m) = &moved {
             self.emit(m).await;
@@ -749,11 +756,7 @@ impl HandoffService {
                 },
                 _ => continue,
             };
-            if let Some(h) = self
-                .store
-                .transition_handoff(h.id, &[h.state], &change)
-                .await?
-            {
+            if let Some(h) = self.transition(h.id, &[h.state], &change).await? {
                 self.emit(&h).await;
             }
         }
@@ -850,8 +853,7 @@ impl HandoffService {
             },
         };
         let Some(moved) = self
-            .store
-            .transition_handoff(h.id, &[HandoffState::Saved], &change)
+            .transition(h.id, &[HandoffState::Saved], &change)
             .await?
         else {
             return Ok(());
@@ -933,8 +935,7 @@ impl HandoffService {
     /// `requested → composing`, counting one more compose request.
     async fn composing(&self, h: &Handoff, now: OffsetDateTime) -> StoreResult<Option<Handoff>> {
         let out = self
-            .store
-            .transition_handoff(
+            .transition(
                 h.id,
                 &[HandoffState::Requested],
                 &HandoffChange {
@@ -1107,6 +1108,20 @@ impl HandoffService {
             open_delegations: u32::try_from(open).unwrap_or(u32::MAX),
             reserved: s.wake_until.is_some_and(|u| u > now),
         })
+    }
+
+    /// `Store::transition_handoff`, counting a move that happened.
+    async fn transition(
+        &self,
+        id: HandoffId,
+        from: &[HandoffState],
+        c: &HandoffChange<'_>,
+    ) -> StoreResult<Option<Handoff>> {
+        let moved = self.store.transition_handoff(id, from, c).await?;
+        if let Some(h) = &moved {
+            self.metrics.handoff_transition(h.state);
+        }
+        Ok(moved)
     }
 
     async fn emit(&self, h: &Handoff) {
