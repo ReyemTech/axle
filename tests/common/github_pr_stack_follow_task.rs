@@ -2452,6 +2452,92 @@ async fn capped_merged_parent_child_reads_rotate_across_siblings() {
 }
 
 #[tokio::test]
+async fn budget_deferred_retarget_notices_checkpoint_children_and_advance_parent() {
+    let mut f = fx().await;
+    let parent = f.claimed("Parent", 101).await;
+    let first = f.claimed("First child", 102).await;
+    let second = f.claimed("Second child", 103).await;
+    let parent_ref = format!("feat/{}-parent", axle::domain::short_id(parent.id));
+    let first_ref = format!("feat/{}-first", axle::domain::short_id(first.id));
+    let second_ref = format!("feat/{}-second", axle::domain::short_id(second.id));
+    let initial = vec![
+        pull(101, &parent_ref, "aa1111", "main"),
+        pull(102, &first_ref, "bb2222", &parent_ref),
+        pull(103, &second_ref, "cc3333", &parent_ref),
+    ];
+    f.list(initial.clone());
+    f.reads(initial.clone());
+    f.quiet(&[(101, "aa1111"), (102, "bb2222"), (103, "cc3333")]);
+    f.poller.cycle().await;
+
+    let mut config = (*f.state.config).clone();
+    config.github.max_requests = 2;
+    f.state.config = Arc::new(config);
+    f.restart_poller();
+
+    let mut cycle_requests = Vec::new();
+    for _ in 0..30 {
+        f.advance_poll_interval();
+        f.stub.clear();
+        let mut merged = merged_pull(101, &parent_ref, "aa1111");
+        merged["merge_commit_sha"] = Value::Null;
+        let pulls = vec![
+            merged,
+            pull(102, &first_ref, "bb2222", &parent_ref),
+            pull(103, &second_ref, "cc3333", &parent_ref),
+        ];
+        f.list(pulls.clone());
+        f.reads(pulls);
+        f.poller.cycle().await;
+        cycle_requests.push(f.stub.paths());
+        assert!(f.stub.requests().len() <= 2);
+        if f.state
+            .tasks
+            .get(parent.id)
+            .await
+            .unwrap()
+            .task
+            .delivery_stage
+            == Some(DeliveryStage::Merged)
+        {
+            break;
+        }
+    }
+
+    assert_eq!(
+        f.state
+            .tasks
+            .get(parent.id)
+            .await
+            .unwrap()
+            .task
+            .delivery_stage,
+        Some(DeliveryStage::Merged),
+        "durable manual retarget notices must let the merged parent lifecycle finish; cycles: {cycle_requests:?}"
+    );
+    for (task, number) in [(&first, 102), (&second, 103)] {
+        let notes = f.store.task_thread(task.id).await.unwrap();
+        assert_eq!(
+            notes
+                .iter()
+                .filter(|message| message
+                    .subject
+                    .as_deref()
+                    .is_some_and(|subject| { subject.contains("retargeted after parent PR #101") }))
+                .count(),
+            1,
+            "PR #{number} must get exactly one durable notice"
+        );
+        let snapshot = f.store.task_pr(task.id).await.unwrap().unwrap();
+        assert_eq!(snapshot.base_ref.as_deref(), Some(parent_ref.as_str()));
+        assert_eq!(
+            snapshot.stacked_on, None,
+            "PR #{number} has a durable manual notice, so its parent link should be cleared"
+        );
+    }
+}
+
+#[tokio::test]
 async fn merging_multiple_stack_ancestors_retargets_and_guides_leaf_to_surviving_base() {
     let f = fx().await;
     let ancestor = f.claimed("Ancestor", 101).await;

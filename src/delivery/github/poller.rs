@@ -718,6 +718,7 @@ impl Poller {
                         // discover its children on a retry of this list pass.
                         let mut retarget_ok = rows_refreshed;
                         let mut list_retargeted_children = HashSet::new();
+                        let mut detached_children = HashSet::new();
                         let mut stack_pulls = body.clone();
                         if restack_ok && retarget_ok {
                             match self
@@ -731,8 +732,10 @@ impl Poller {
                                 )
                                 .await
                             {
-                                Ok((complete, refreshed_children)) => {
+                                Ok((complete, refreshed_children, detached)) => {
                                     retarget_ok = complete;
+                                    detached_children.extend(detached.iter().copied());
+                                    list_retargeted_children.extend(detached);
                                     if complete {
                                         retargeted_merged_parents.extend(
                                             body.iter()
@@ -809,12 +812,26 @@ impl Poller {
                                 }
                             }
                         }
-                        if restack_ok
-                            && retarget_ok
-                            && let Err(e) = self.sync_stack_parents(&item.repo, &stack_pulls).await
-                        {
-                            ok = false;
-                            (self.log)(format!("stack parent sync failed: {e}"));
+                        if restack_ok && retarget_ok {
+                            if let Err(e) = self.sync_stack_parents(&item.repo, &stack_pulls).await
+                            {
+                                ok = false;
+                                (self.log)(format!("stack parent sync failed: {e}"));
+                            }
+                            for row in retarget_rows.iter().filter(|row| {
+                                row.pr
+                                    .number
+                                    .is_some_and(|n| detached_children.contains(&n))
+                            }) {
+                                if let Err(e) = self.store.clear_pr_stack_parent(&row.pr.url).await
+                                {
+                                    ok = false;
+                                    (self.log)(format!(
+                                        "cannot clear handled stack parent for PR #{}: {e}",
+                                        row.pr.number.unwrap_or_default()
+                                    ));
+                                }
+                            }
                         }
                         if ok {
                             st.lists_applied.insert(item.repo.to_string());
@@ -866,7 +883,7 @@ impl Poller {
                         if body.merged_at.is_some()
                             && !retargeted_merged_parents.contains(&(item.repo.to_string(), n))
                         {
-                            let (complete, refreshed_children) = match self
+                            let (complete, refreshed_children, _detached_children) = match self
                                 .retarget_merged_children(
                                     &mut st,
                                     &mut run,
@@ -1979,9 +1996,13 @@ impl Poller {
         projects: &[ProjectId],
         pulls: &[PullRequest],
         previous: &[InFlight],
-    ) -> Result<(bool, HashMap<i64, PullRequest>), crate::service::delivery::DeliveryError> {
+    ) -> Result<
+        (bool, HashMap<i64, PullRequest>, HashSet<i64>),
+        crate::service::delivery::DeliveryError,
+    > {
         let mut complete = true;
         let mut refreshed_children = HashMap::new();
+        let mut detached_children = HashSet::new();
         let merged_parent_refs = previous
             .iter()
             .filter(|parent| parent.pr.repo == repo.to_string() && parent.pr.state == PrState::Open)
@@ -2059,6 +2080,20 @@ impl Poller {
                     continue;
                 };
                 child_reads_remaining = child_reads_remaining.saturating_sub(1);
+                let notice_subject = format!(
+                    "Stacked PR #{child_number} retargeted after parent PR #{parent_number} merged"
+                );
+                if self
+                    .store
+                    .task_thread(child.task.id)
+                    .await?
+                    .iter()
+                    .any(|message| message.subject.as_deref() == Some(notice_subject.as_str()))
+                {
+                    self.store.clear_pr_stack_parent(&child.pr.url).await?;
+                    detached_children.insert(child_number);
+                    continue;
+                }
                 if run.left() > 0 {
                     st.serviced
                         .insert(format!("pull {repo}#{child_number}"), self.clock.now());
@@ -2156,10 +2191,15 @@ impl Poller {
                         .clear_pr_stack_parent(&child_pull.html_url)
                         .await?;
                     refreshed_children.insert(child_number, child_pull.clone());
+                } else {
+                    self.store
+                        .clear_pr_stack_parent(&child_pull.html_url)
+                        .await?;
+                    detached_children.insert(child_number);
                 }
             }
         }
-        Ok((complete, refreshed_children))
+        Ok((complete, refreshed_children, detached_children))
     }
 
     /// Follow merged PR bases through the same list snapshot so a child of multiple merged
