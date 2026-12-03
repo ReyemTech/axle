@@ -347,9 +347,10 @@ once to start one (never when the harness is already continuing because of a Sto
 axl gemini [Gemini CLI arguments…]
 ```
 
-Starts Gemini CLI with an initial prompt to start `axl watch --session-from-hook` in the
-background and call `whoami`. Keep the watcher running to receive idle-session wakes.
-Install Gemini's MCP bridge and hooks first with `axl install`; see the
+Starts Gemini CLI with an initial prompt to start `axl watch --session-from-hook --once` in
+the background and call `whoami`. Gemini receives the completed background output, handles
+the wake, and re-arms the one-shot watcher. Install Gemini's MCP bridge and hooks first with
+`axl install`; see the
 [Gemini CLI guide](harnesses/gemini.md).
 
 ## `axl upgrade`

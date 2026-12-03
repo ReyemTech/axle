@@ -12,6 +12,7 @@ use super::mcp_only::{created, entry, mine, plan_instructions, plan_remove_instr
 use super::{EditError, EntryKind, FileEdit, Harness, Manifest, ManifestEntry, Plan};
 
 const MCP_KEY: &str = "mcpServers.axle";
+const BACKGROUND_COMPLETION_KEY: &str = "tools.shell.backgroundCompletionBehavior";
 const HOOKS: [(&str, &str, &str); 4] = [
     ("SessionStart", "startup", "session-start"),
     ("SessionStart", "resume", "session-start"),
@@ -28,6 +29,82 @@ fn server(axl: &str) -> CstInputValue {
         ("command", string(axl)),
         ("args", strings(&["bridge", "--harness", "gemini"])),
     ])
+}
+
+fn install_background_completion(
+    file: &Path,
+    settings: &CstObject,
+    manifest: &[ManifestEntry],
+    entries: &mut Vec<ManifestEntry>,
+    adopted: &mut Vec<String>,
+) -> Result<(), String> {
+    let created_tools = settings.get("tools").is_none();
+    let tools = settings
+        .object_value_or_create("tools")
+        .expect("validated object");
+    let created_shell = tools.get("shell").is_none();
+    if tools
+        .get("shell")
+        .is_some_and(|p| p.value().and_then(|v| v.as_object()).is_none())
+    {
+        return Err("`tools.shell` is not an object".into());
+    }
+    let shell = tools
+        .object_value_or_create("shell")
+        .expect("validated object");
+    match shell.get("backgroundCompletionBehavior") {
+        Some(prop) => {
+            let current = prop
+                .value()
+                .and_then(|v| v.to_serde_value())
+                .unwrap_or(Value::Null);
+            if current != Value::String("inject".into()) {
+                prop.set_value(string("inject"));
+            }
+            let known = manifest.iter().any(|e| {
+                e.harness == Harness::Gemini && e.file == file && e.key == BACKGROUND_COMPLETION_KEY
+            });
+            if !known {
+                adopted.push(format!("{BACKGROUND_COMPLETION_KEY} in {}", file.display()));
+            }
+            entries.push(entry(
+                Harness::Gemini,
+                file,
+                EntryKind::Adopted,
+                BACKGROUND_COMPLETION_KEY,
+                Some(current),
+            ));
+        }
+        None => {
+            shell.append("backgroundCompletionBehavior", string("inject"));
+            entries.push(entry(
+                Harness::Gemini,
+                file,
+                EntryKind::Added,
+                BACKGROUND_COMPLETION_KEY,
+                None,
+            ));
+        }
+    }
+    if created_shell {
+        entries.push(entry(
+            Harness::Gemini,
+            file,
+            EntryKind::Added,
+            "tools.shell",
+            None,
+        ));
+    }
+    if created_tools {
+        entries.push(entry(
+            Harness::Gemini,
+            file,
+            EntryKind::Added,
+            "tools",
+            None,
+        ));
+    }
+    Ok(())
 }
 
 fn hook_group(axl: &str, matcher: &str, event: &str) -> CstInputValue {
@@ -49,14 +126,33 @@ fn hook_group(axl: &str, matcher: &str, event: &str) -> CstInputValue {
 }
 
 fn snippet(axl: &str) -> String {
-    format!(
-        "{{\n  \"mcpServers\": {{\n    \"axle\": {{\n      \"command\": {},\n      \"args\": [\"bridge\", \"--harness\", \"gemini\"]\n    }}\n  }},\n  \"hooks\": {{\n    \"SessionStart\": [\n      {{\"matcher\": \"startup\", \"hooks\": [{{\"name\": \"axle-session-start\", \"type\": \"command\", \"command\": {} }}]}},\n      {{\"matcher\": \"resume\", \"hooks\": [{{\"name\": \"axle-session-start\", \"type\": \"command\", \"command\": {} }}]}},\n      {{\"matcher\": \"clear\", \"hooks\": [{{\"name\": \"axle-session-start\", \"type\": \"command\", \"command\": {} }}]}}\n    ],\n    \"AfterAgent\": [{{\"matcher\": \"*\", \"hooks\": [{{\"name\": \"axle-stop\", \"type\": \"command\", \"command\": {} }}]}}]\n  }}\n}}\n",
-        serde_json::to_string(axl).unwrap(),
-        serde_json::to_string(&format!("{axl} hook session-start --harness gemini")).unwrap(),
-        serde_json::to_string(&format!("{axl} hook session-start --harness gemini")).unwrap(),
-        serde_json::to_string(&format!("{axl} hook session-start --harness gemini")).unwrap(),
-        serde_json::to_string(&format!("{axl} hook stop --harness gemini")).unwrap(),
-    )
+    let session_start = HOOKS
+        .iter()
+        .filter(|(name, _, _)| *name == "SessionStart")
+        .map(|(_, matcher, event)| hook_group(axl, matcher, event))
+        .collect();
+    let after_agent = HOOKS
+        .iter()
+        .filter(|(name, _, _)| *name == "AfterAgent")
+        .map(|(_, matcher, event)| hook_group(axl, matcher, event))
+        .collect();
+    jsonc::render(object(vec![
+        ("mcpServers", object(vec![("axle", server(axl))])),
+        (
+            "tools",
+            object(vec![(
+                "shell",
+                object(vec![("backgroundCompletionBehavior", string("inject"))]),
+            )]),
+        ),
+        (
+            "hooks",
+            object(vec![
+                ("SessionStart", CstInputValue::Array(session_start)),
+                ("AfterAgent", CstInputValue::Array(after_agent)),
+            ]),
+        ),
+    ]))
 }
 
 pub fn plan_install(
@@ -82,10 +178,18 @@ pub fn plan_install(
             return Err(manual(&format!("`{key}` is not an object")));
         }
     }
+    if obj
+        .get("tools")
+        .is_some_and(|p| p.value().and_then(|v| v.as_object()).is_none())
+    {
+        return Err(manual("`tools` is not an object"));
+    }
 
     let mut plan = Plan::default();
     let mut entries = Vec::new();
     let mut adopted = Vec::new();
+    install_background_completion(&file, &obj, &manifest.entries, &mut entries, &mut adopted)
+        .map_err(|reason| manual(&reason))?;
     let created_mcp_servers = obj.get("mcpServers").is_none();
     let created_hooks = obj.get("hooks").is_none();
     let servers = obj
@@ -143,7 +247,7 @@ pub fn plan_install(
         let arr = hooks
             .array_value_or_create(name)
             .ok_or_else(|| manual(&format!("`{key}` is not an array")))?;
-        if !has_axle_hook(&arr, &axl, matcher, event) {
+        if !ensure_axle_hook(&arr, &axl, matcher, event) {
             arr.append(hook_group(&axl, matcher, event));
         }
         entries.push(entry(Harness::Gemini, &file, EntryKind::Added, &key, None));
@@ -189,33 +293,65 @@ pub fn plan_install(
     Ok((plan, entries, adopted))
 }
 
-fn has_axle_hook(groups: &CstArray, axl: &str, matcher: &str, event: &str) -> bool {
+fn ensure_axle_hook(groups: &CstArray, axl: &str, matcher: &str, event: &str) -> bool {
     let command = format!("{axl} hook {event} --harness gemini");
-    groups.elements().iter().any(|group| {
+    let name = format!("axle-{event}");
+    for group in groups.elements() {
+        let Some(group) = group.as_object() else {
+            continue;
+        };
         let matches = group
-            .as_object()
-            .and_then(|g| g.get("matcher"))
+            .get("matcher")
             .and_then(|p| p.value())
             .and_then(|v| v.as_string_lit())
             .and_then(|s| s.decoded_value().ok())
             .as_deref()
             == Some(matcher);
-        matches
-            && group
-                .as_object()
-                .and_then(|g| g.array_value("hooks"))
-                .is_some_and(|hooks| {
-                    hooks.elements().iter().any(|hook| {
-                        hook.as_object()
-                            .and_then(|h| h.get("command"))
-                            .and_then(|p| p.value())
-                            .and_then(|v| v.as_string_lit())
-                            .and_then(|s| s.decoded_value().ok())
-                            .as_deref()
-                            == Some(command.as_str())
-                    })
-                })
-    })
+        if !matches {
+            continue;
+        }
+        let Some(hooks) = group.array_value("hooks") else {
+            continue;
+        };
+        for hook in hooks.elements() {
+            let Some(hook) = hook.as_object() else {
+                continue;
+            };
+            let hook_name = hook
+                .get("name")
+                .and_then(|p| p.value())
+                .and_then(|v| v.as_string_lit())
+                .and_then(|s| s.decoded_value().ok());
+            let existing_command = hook
+                .get("command")
+                .and_then(|p| p.value())
+                .and_then(|v| v.as_string_lit())
+                .and_then(|s| s.decoded_value().ok());
+            if hook_name.as_deref() == Some(name.as_str())
+                && existing_command
+                    .as_deref()
+                    .is_some_and(|old| is_gemini_hook_command(old, event))
+            {
+                if existing_command.as_deref() != Some(command.as_str())
+                    && let Some(command_prop) = hook.get("command")
+                {
+                    command_prop.set_value(string(&command));
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_gemini_hook_command(command: &str, event: &str) -> bool {
+    let parts: Vec<_> = command.split_whitespace().collect();
+    parts.len() >= 5
+        && parts[0].rsplit('/').next() == Some("axl")
+        && parts[parts.len() - 4] == "hook"
+        && parts[parts.len() - 3] == event
+        && parts[parts.len() - 2] == "--harness"
+        && parts[parts.len() - 1] == "gemini"
 }
 
 pub fn plan_uninstall(_home: &Path, manifest: &Manifest) -> Result<Plan, EditError> {
@@ -226,6 +362,7 @@ pub fn plan_uninstall(_home: &Path, manifest: &Manifest) -> Result<Plan, EditErr
         && let Some(before) = read(&file)?
     {
         let (root, obj) = jsonc::parse_object(&file, &before, "")?;
+        restore_background_completion(&file, &obj, &mine)?;
         let hooks_prop = obj.get("hooks");
         let hooks = hooks_prop
             .as_ref()
@@ -284,8 +421,92 @@ pub fn plan_uninstall(_home: &Path, manifest: &Manifest) -> Result<Plan, EditErr
 
 fn settings_path_from_manifest(mine: &[&ManifestEntry]) -> Option<PathBuf> {
     mine.iter()
-        .find(|e| e.key.starts_with("mcpServers") || e.key.starts_with("hooks."))
+        .find(|e| {
+            e.key.starts_with("mcpServers")
+                || e.key.starts_with("hooks.")
+                || e.key == BACKGROUND_COMPLETION_KEY
+        })
         .map(|e| e.file.clone())
+}
+
+fn restore_background_completion(
+    file: &Path,
+    settings: &CstObject,
+    mine: &[&ManifestEntry],
+) -> Result<(), EditError> {
+    let Some(entry) = mine
+        .iter()
+        .find(|e| e.file == file && e.key == BACKGROUND_COMPLETION_KEY)
+    else {
+        return Ok(());
+    };
+    let Some(tools_prop) = settings.get("tools") else {
+        return Ok(());
+    };
+    let tools = tools_prop
+        .value()
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| EditError::NeedsManual {
+            file: file.to_path_buf(),
+            reason: "`tools` is not an object".into(),
+            snippet: "restore `tools.shell.backgroundCompletionBehavior` by hand".into(),
+        })?;
+    let Some(shell_prop) = tools.get("shell") else {
+        return Ok(());
+    };
+    let shell = shell_prop
+        .value()
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| EditError::NeedsManual {
+            file: file.to_path_buf(),
+            reason: "`tools.shell` is not an object".into(),
+            snippet: "restore `tools.shell.backgroundCompletionBehavior` by hand".into(),
+        })?;
+    let Some(behavior) = shell.get("backgroundCompletionBehavior") else {
+        return Ok(());
+    };
+    match entry.kind {
+        EntryKind::Adopted => {
+            if let Some(original) = &entry.original {
+                behavior.set_value(from_value(original));
+            }
+        }
+        EntryKind::Added => {
+            behavior.remove();
+            if mine
+                .iter()
+                .any(|e| e.file == file && e.key == "tools.shell" && e.kind == EntryKind::Added)
+                && shell.properties().is_empty()
+            {
+                shell_prop.remove();
+            }
+            if mine
+                .iter()
+                .any(|e| e.file == file && e.key == "tools" && e.kind == EntryKind::Added)
+                && tools.properties().is_empty()
+            {
+                tools_prop.remove();
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn from_value(value: &Value) -> CstInputValue {
+    match value {
+        Value::Null => CstInputValue::Null,
+        Value::Bool(value) => CstInputValue::Bool(*value),
+        Value::Number(value) => CstInputValue::Number(value.to_string()),
+        Value::String(value) => string(value),
+        Value::Array(values) => CstInputValue::Array(values.iter().map(from_value).collect()),
+        Value::Object(values) => CstInputValue::Object(
+            values
+                .iter()
+                .map(|(key, value)| (key.clone(), from_value(value)))
+                .collect(),
+        ),
+    }
 }
 
 fn remove_axle_hooks(hooks: &CstObject) {

@@ -929,7 +929,7 @@ async fn dry_run_writes_nothing() {
     assert!(redeemed.unwrap().is_some(), "dry run consumed the code");
 }
 
-/// Home with all three harnesses and existing files to back up, logged in to `srv`.
+/// Home with supported harnesses and existing files to back up, logged in to `srv`.
 async fn full_home(srv: &Server) -> TempHome {
     let home = TempHome::new();
     home.write(".claude/settings.json", "{\n  \"theme\": \"dark\"\n}\n")
@@ -943,7 +943,11 @@ async fn full_home(srv: &Server) -> TempHome {
         .write(".qwen/settings.json", "{\n  \"theme\": \"q\"\n}\n")
         .write(".config/goose/config.yaml", "# goose\nGOOSE_MODE: auto\n")
         .write(".dsh/cordis.patch.yml", "# dsh\n- remove: [x]\n")
-        .write(".copilot/mcp-config.json", "{\n  \"mcpServers\": {}\n}\n");
+        .write(".copilot/mcp-config.json", "{\n  \"mcpServers\": {}\n}\n")
+        .write(
+            ".gemini/settings.json",
+            "{\n  \"theme\": \"dark\",\n  \"tools\": {\n    \"shell\": {\n      \"pager\": \"less\"\n    }\n  }\n}\n",
+        );
     connect(&home, srv).await;
     home
 }

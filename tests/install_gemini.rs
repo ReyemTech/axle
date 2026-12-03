@@ -92,6 +92,10 @@ fn gemini_settings_inject_set() {
             .unwrap();
     assert_eq!(settings["mcpServers"]["axle"]["command"], AXL);
     assert_eq!(
+        settings["tools"]["shell"]["backgroundCompletionBehavior"],
+        "inject"
+    );
+    assert_eq!(
         settings["mcpServers"]["axle"]["args"],
         serde_json::json!(["bridge", "--harness", "gemini"])
     );
@@ -115,6 +119,78 @@ fn gemini_settings_inject_set() {
 }
 
 #[test]
+fn gemini_background_completion_behavior_is_restored() {
+    let home = Temp::new();
+    let original = serde_json::json!({
+        "theme": "dark",
+        "tools": {
+            "allowed": ["git"],
+            "shell": {
+                "pager": "less",
+                "backgroundCompletionBehavior": "notify"
+            }
+        }
+    });
+    home.write(
+        ".gemini/settings.json",
+        &serde_json::to_string_pretty(&original).unwrap(),
+    );
+
+    let mut manifest = Manifest::default();
+    let (plan, entries, _) =
+        installer::plan_install(home.path(), Path::new(AXL), &manifest).unwrap();
+    apply(&plan, datetime!(2026-12-03 12:00:00 UTC)).unwrap();
+    for entry in entries {
+        manifest.record(entry);
+    }
+    let installed: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(home.path().join(".gemini/settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        installed["tools"]["shell"]["backgroundCompletionBehavior"],
+        "inject"
+    );
+    assert_eq!(installed["tools"]["allowed"], serde_json::json!(["git"]));
+    assert_eq!(installed["tools"]["shell"]["pager"], "less");
+    assert_eq!(installed["theme"], "dark");
+
+    let uninstall = installer::plan_uninstall(home.path(), &manifest).unwrap();
+    apply(&uninstall, datetime!(2026-12-03 12:30:00 UTC)).unwrap();
+    let restored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(home.path().join(".gemini/settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(restored, original);
+}
+
+#[test]
+fn gemini_background_completion_behavior_is_removed_when_added() {
+    let home = Temp::new();
+    let original = serde_json::json!({
+        "tools": {"allowed": ["git"], "shell": {"pager": "less"}},
+        "theme": "dark"
+    });
+    home.write(
+        ".gemini/settings.json",
+        &serde_json::to_string_pretty(&original).unwrap(),
+    );
+
+    let mut manifest = Manifest::default();
+    let (plan, entries, _) =
+        installer::plan_install(home.path(), Path::new(AXL), &manifest).unwrap();
+    apply(&plan, datetime!(2026-12-03 12:00:00 UTC)).unwrap();
+    for entry in entries {
+        manifest.record(entry);
+    }
+    let uninstall = installer::plan_uninstall(home.path(), &manifest).unwrap();
+    apply(&uninstall, datetime!(2026-12-03 12:30:00 UTC)).unwrap();
+
+    let restored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(home.path().join(".gemini/settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(restored, original);
+}
+
+#[test]
 fn gemini_after_agent_denies_with_wake() {
     let output = gemini::format(
         Event::Stop,
@@ -130,6 +206,8 @@ fn gemini_launcher_gives_first_turn() {
     let args = axle::cli::gemini::launch_args(&["--model".into(), "gemini-2.5-pro".into()]);
     assert_eq!(args[0], "--prompt-interactive");
     assert!(args[1].contains("whoami"));
+    assert!(args[1].contains("axl watch --session-from-hook --once"));
+    assert!(args[1].contains("re-arm"));
     assert_eq!(&args[2..], ["--model", "gemini-2.5-pro"]);
     assert_eq!(
         HookHarness::from_args(&["--harness=gemini".into()]),
