@@ -1456,7 +1456,7 @@ async fn failed_restack_note_is_retried_without_duplicate_markers() {
 }
 
 #[tokio::test]
-async fn rewritten_ancestor_marker_suppresses_lower_child_conflict_wake() {
+async fn rewritten_ancestor_marker_suppresses_only_until_child_conflict_clears() {
     let f = fx().await;
     let parent = f.claimed("Parent", 101).await;
     let child = f.claimed("Child", 102).await;
@@ -1526,6 +1526,47 @@ async fn rewritten_ancestor_marker_suppresses_lower_child_conflict_wake() {
                 .subject
                 .as_deref()
                 .is_some_and(|s| s.contains("conflicts")))
+    );
+
+    f.advance_poll_interval();
+    let clean_after_restack = vec![
+        pull(101, &parent_ref, "cc3333", "main"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+        pull(103, &top_ref, "ee5555", &child_ref),
+    ];
+    f.list(clean_after_restack.clone());
+    f.reads(clean_after_restack);
+    f.quiet(&[(101, "cc3333"), (102, "bb2222"), (103, "ee5555")]);
+    f.poller.cycle().await;
+
+    f.advance_poll_interval();
+    let conflicting_again = vec![
+        pull(101, &parent_ref, "cc3333", "main"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+        conflicting(pull(103, &top_ref, "ff6666", &child_ref)),
+    ];
+    f.list(conflicting_again.clone());
+    f.reads(conflicting_again);
+    f.quiet(&[(101, "cc3333"), (102, "bb2222"), (103, "ff6666")]);
+    f.poller.cycle().await;
+
+    assert_eq!(
+        f.wake_attempts_for(top.id, WakeTrigger::PrConflict).await,
+        1,
+        "a new child head that conflicts after a confirmed clean state must wake even when its parent tip is unchanged"
+    );
+    assert_eq!(
+        f.store
+            .task_thread(top.id)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|message| message
+                .subject
+                .as_deref()
+                .is_some_and(|s| s.contains("conflicts")))
+            .count(),
+        1
     );
 }
 
@@ -1802,6 +1843,68 @@ async fn merged_parent_pull_without_list_retargets_child() {
                 .is_some_and(|subject| subject.contains("retarget")))
             .count(),
         1
+    );
+}
+
+#[tokio::test]
+async fn rewritten_parent_merged_on_pull_only_path_applies_merge_and_retargets_child() {
+    let (f, parent, child, _other, parent_ref, child_ref, other_ref) = three_task_stack().await;
+    f.advance_poll_interval();
+    let mut merged_parent = merged_pull(101, &parent_ref, "cc3333");
+    merged_parent["merge_commit_sha"] = Value::Null;
+    let pulls = vec![
+        merged_parent.clone(),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+        pull(103, &other_ref, "dd4444", "main"),
+    ];
+    f.reads(pulls);
+    f.stub.get(
+        "/repos/acme/web/pulls/101",
+        vec![
+            StubResponse::ok(merged_parent)
+                .etag("\"parent-v2\"")
+                .conditional(),
+        ],
+    );
+    f.stub.get(
+        "/repos/acme/web/pulls/102",
+        vec![StubResponse::ok(pull(
+            102,
+            &child_ref,
+            "bb2222",
+            &parent_ref,
+        ))],
+    );
+    f.stub.on(
+        "PATCH",
+        "/repos/acme/web/pulls/102",
+        vec![StubResponse::ok(json!({"base": "main"}))],
+    );
+    f.stub.clear();
+
+    let report = f.poller.cycle().await;
+    let requests = f.stub.requests();
+    assert_eq!(report.requests, 3, "requests: {requests:?}");
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.path_and_query == LIST),
+        "the regression must exercise the individual Pull-only path: {requests:?}"
+    );
+    assert!(requests.iter().any(|request| {
+        request.method == "PATCH" && request.path_and_query == "/repos/acme/web/pulls/102"
+    }));
+    let parent_after = f.state.tasks.get(parent.id).await.unwrap().task;
+    assert_eq!(parent_after.delivery_stage, Some(DeliveryStage::Merged));
+    assert_eq!(
+        f.store
+            .task_pr(child.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .base_ref
+            .as_deref(),
+        Some("main")
     );
 }
 

@@ -850,18 +850,28 @@ impl Poller {
                                 .await
                             {
                                 Ok(true) => {
-                                    let snapshot = crate::service::delivery::github::snapshot(
-                                        &item.repo, &body, true,
-                                    );
-                                    if let Err(e) = self
-                                        .store
-                                        .update_pr_snapshot(&snapshot, self.clock.now())
-                                        .await
-                                    {
-                                        (self.log)(format!(
-                                            "cannot refresh rewritten parent PR #{n}: {e}"
-                                        ));
+                                    let applied = if body.merged_at.is_some() {
+                                        self.applied(
+                                            self.delivery.apply_pr(&item.repo, &body, true).await,
+                                        )
                                     } else {
+                                        let snapshot = crate::service::delivery::github::snapshot(
+                                            &item.repo, &body, true,
+                                        );
+                                        if let Err(e) = self
+                                            .store
+                                            .update_pr_snapshot(&snapshot, self.clock.now())
+                                            .await
+                                        {
+                                            (self.log)(format!(
+                                                "cannot refresh rewritten parent PR #{n}: {e}"
+                                            ));
+                                            false
+                                        } else {
+                                            true
+                                        }
+                                    };
+                                    if applied {
                                         self.commit(&key, etag).await;
                                     }
                                 }

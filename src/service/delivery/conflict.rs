@@ -41,11 +41,9 @@ impl DeliveryService {
         let Some(conflicting) = conflict_word(s.mergeable.as_deref()) else {
             return Ok(false);
         };
-        let last = self
-            .store
-            .task_events(task.id)
-            .await?
-            .into_iter()
+        let events = self.store.task_events(task.id).await?;
+        let last = events
+            .iter()
             .rev()
             // This PR's episode only: in a stack, each open PR conflicts on its own.
             .find(|e| {
@@ -53,7 +51,8 @@ impl DeliveryService {
                     && e.payload
                         .as_ref()
                         .is_some_and(|p| p["number"].as_i64() == Some(s.number))
-            });
+            })
+            .cloned();
         let payload = last.as_ref().and_then(|e| e.payload.as_ref());
         let was = payload.is_some_and(|p| p["conflicting"] == true);
         let same_head = payload.is_some_and(|p| p["head_sha"] == s.head_sha.as_str());
@@ -131,10 +130,8 @@ impl DeliveryService {
             return Ok(false);
         }
         let restack_event = if let Some(parent) = stack_parent.as_ref() {
-            self.store
-                .task_events(task.id)
-                .await?
-                .into_iter()
+            events
+                .iter()
                 .rev()
                 .find(|event| {
                     event.kind == TaskEventKind::Restack
@@ -144,18 +141,26 @@ impl DeliveryService {
                                     == parent.head_ref.as_deref().unwrap_or_default()
                         })
                 })
+                .cloned()
         } else {
             None
         };
-        if restack_event.as_ref().is_some_and(|event| {
-            event.payload.as_ref().is_some_and(|payload| {
+        let restack_suppresses_episode = restack_event.as_ref().is_some_and(|restack| {
+            let same_parent_tip = restack.payload.as_ref().is_some_and(|payload| {
                 payload["new_parent_tip"]
                     == stack_parent
                         .as_ref()
                         .and_then(|parent| parent.head_sha.as_deref())
                         .unwrap_or_default()
-            })
-        }) {
+            });
+            let restack_after_last_conflict = last.as_ref().is_none_or(|conflict| {
+                let restack_position = events.iter().position(|event| event.id == restack.id);
+                let conflict_position = events.iter().position(|event| event.id == conflict.id);
+                matches!((restack_position, conflict_position), (Some(restack), Some(conflict)) if restack > conflict)
+            });
+            same_parent_tip && restack_after_last_conflict
+        });
+        if restack_suppresses_episode {
             self.notifier()
                 .changed(task, TaskEventKind::PrConflict)
                 .await;
