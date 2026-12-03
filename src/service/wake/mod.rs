@@ -1198,7 +1198,11 @@ impl WakeService {
             session: Some(session),
             from,
             outcome: WakeOutcome::Sent,
-            detail: Some("steer".into()),
+            detail: Some(if trigger == WakeTrigger::Restack {
+                restack_id.unwrap_or("restack").to_string()
+            } else {
+                "steer".into()
+            }),
             at: now,
         })
         .await?;

@@ -762,6 +762,84 @@ async fn restack_wake_outbox_failure_retries_with_same_event_id() {
 }
 
 #[tokio::test]
+async fn busy_steerable_restack_outbox_retry_reuses_the_sent_attempt() {
+    let mut f = fx().await;
+    let task = f.claimed("Steerable restack", 102).await;
+    let now = f.clock.now();
+    f.store
+        .report_turn(
+            f.owner.session.id,
+            Some(axle::domain::TurnState::Busy),
+            Some(axle::domain::WakeChannel::CodexAppServer),
+            now,
+        )
+        .await
+        .unwrap();
+    f.store
+        .touch_heartbeat(f.owner.session.id, now)
+        .await
+        .unwrap();
+
+    let wrapper = common::pausing_store::PausingStore::new(f.store.clone());
+    wrapper.fail_once("WakeRequested");
+    let store: Arc<dyn Store> = wrapper;
+    let bus = EventBus::new(store.clone(), f.clock.clone());
+    let mut events = bus.subscribe();
+    f.state.store = store.clone();
+    f.state.bus = bus.clone();
+    f.state.wake = Arc::new(
+        WakeService::new(store.clone(), f.clock.clone(), &f.state.config).with_events(bus),
+    );
+    f.state.delivery = Arc::new(
+        DeliveryService::new(store.clone(), f.clock.clone())
+            .with_events(f.state.bus.clone())
+            .with_wake(f.state.wake.clone()),
+    );
+
+    let expected_id = format!("restack-{}-cc3333", task.id);
+    assert!(
+        f.state
+            .wake
+            .wake_restack_owner(&task, &expected_id)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        f.store
+            .last_wake_sent(f.owner.session.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .detail
+            .as_deref(),
+        Some(expected_id.as_str()),
+        "the steer attempt must retain its stable restack id"
+    );
+    assert_eq!(f.restack_wakes(task.id).await, 1);
+    assert!(
+        f.state
+            .wake
+            .wake_restack_owner(&task, &expected_id)
+            .await
+            .unwrap()
+    );
+    let event = events.try_recv().expect("retry must publish the wake");
+    let axle::events::Event::WakeRequested { id, .. } = event else {
+        panic!("expected a restack wake")
+    };
+    assert_eq!(id.as_deref(), Some(expected_id.as_str()));
+    assert!(
+        events.try_recv().is_err(),
+        "only one stable-ID prompt is published"
+    );
+    assert_eq!(
+        f.restack_wakes(task.id).await,
+        1,
+        "retry must not add a Sent attempt"
+    );
+}
+
+#[tokio::test]
 async fn busy_owner_retries_restack_wake_without_advancing_cursor() {
     let f = fx().await;
     let parent = f.claimed("Parent", 101).await;
