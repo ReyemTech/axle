@@ -1,5 +1,6 @@
 //! Prometheus metrics: the `AXL_METRICS_BIND` listener, `GET /metrics` as OpenMetrics text,
-//! and the wake and SSE metrics it reports.
+//! and the metrics it reports: wakes, SSE streams, store gauges, autonomy passes, handoff
+//! transitions and the GitHub poller.
 
 #[allow(unused_macros)]
 mod common;
@@ -10,11 +11,19 @@ use std::time::Duration;
 
 use axle::clock::{Clock, TestClock};
 use axle::config::ServerConfig;
-use axle::domain::SessionId;
+use axle::delivery::github::client::GithubClient;
+use axle::delivery::github::credentials::{SecretToken, StaticToken};
+use axle::delivery::github::poller::Poller;
+use axle::domain::{DeliveryStage, HandoffBy, HandoffTrigger, SessionId};
 use axle::http::{AppState, router};
+use axle::service::identity::{IdentityInput, IdentityService};
+use axle::service::settings;
+use axle::service::tasks::{Caller, NewTask};
+use axle::settings::SettingScope;
 use axle::store::{AccountKey, LimitReport, LimitSource, LimitWindow, Store};
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
+use common::github_stub::{GithubStub, StubResponse};
 use http_body_util::BodyExt;
 use serde_json::json;
 use time::macros::datetime;
@@ -34,20 +43,17 @@ async fn app(extra: &[(&'static str, &'static str)]) -> App {
 }
 
 /// `app`, over `store` (which `db` holds the file of).
-fn app_over(
-    store: Arc<dyn Store>,
-    db: common::TempDb,
-    extra: &[(&'static str, &'static str)],
-) -> App {
+fn app_over(store: Arc<dyn Store>, db: common::TempDb, extra: &[(&'static str, &str)]) -> App {
     let clock = Arc::new(TestClock::new(datetime!(2026-12-02 9:00 UTC)));
-    let extra = extra.to_vec();
+    let extra: Vec<(&'static str, String)> =
+        extra.iter().map(|(k, v)| (*k, (*v).to_string())).collect();
     let config = ServerConfig::from_lookup(move |k| match k {
         "DATABASE_URL" => Some("sqlite::memory:".into()),
         "AXL_UI_AUTH" => Some("none".into()),
         _ => extra
             .iter()
             .find(|(name, _)| *name == k)
-            .map(|(_, v)| (*v).to_string()),
+            .map(|(_, v)| v.clone()),
     })
     .unwrap();
     App {
@@ -421,4 +427,225 @@ async fn a_failing_store_read_counts_a_scrape_error_and_still_answers() {
     app.clock.advance(time::Duration::seconds(15));
     let body = app.body().await;
     assert_eq!(sample(&body, "axl_scrape_errors_total"), Some(1.0));
+}
+
+#[tokio::test]
+async fn an_autonomy_pass_reports_its_holds_and_actions() {
+    let app = app(&[]).await;
+    let quiet = "axl_autonomy_held_tasks{reason=\"quiet_hours\"}";
+    let body = app.body().await;
+    // Every reason and action is listed from the start, at 0.
+    assert_eq!(sample(&body, quiet), Some(0.0));
+    assert_eq!(
+        sample(&body, "axl_autonomy_held_tasks{reason=\"owner_offline\"}"),
+        Some(0.0)
+    );
+    assert_eq!(
+        sample(&body, "axl_autonomy_actions_total{action=\"nudged\"}"),
+        Some(0.0)
+    );
+
+    let token = app.state.auth.create("test").await.unwrap().0;
+    let me = IdentityService::resolve(
+        &*app.state.store,
+        &*app.state.clock,
+        IdentityInput {
+            project_key: Some("github.com/acme/platform".into()),
+            host: "mac".into(),
+            harness: "claude-code".into(),
+            session: SessionId::new(),
+            token,
+            folder: None,
+        },
+    )
+    .await
+    .unwrap();
+    let project = me.agent.project_id.unwrap();
+    let task = app
+        .state
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: project,
+                title: "half done".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    app.state.tasks.claim(&me, task.id).await.unwrap();
+    let now = app.clock.now();
+    let store = &*app.state.store;
+    settings::set(
+        store,
+        now,
+        SettingScope::Project(project),
+        "work.autonomy",
+        &json!("resume"),
+    )
+    .await
+    .unwrap();
+    // 09:00 is inside 08:00–10:00.
+    settings::set(
+        store,
+        now,
+        SettingScope::User,
+        "work.quiet_hours",
+        &json!({"ranges": [{"start": "08:00", "end": "10:00"}], "human_mail_only": false}),
+    )
+    .await
+    .unwrap();
+
+    let report = app.state.autonomy.tick().await.unwrap();
+    assert_eq!(report.nudged, 0);
+    let body = app.body().await;
+    assert_eq!(sample(&body, quiet), Some(1.0));
+    assert_eq!(
+        sample(&body, "axl_autonomy_actions_total{action=\"nudged\"}"),
+        Some(0.0)
+    );
+
+    // The next pass replaces the gauge: out of quiet hours nothing holds the task (its
+    // session is mid-turn, which is not a hold).
+    settings::set(
+        store,
+        now,
+        SettingScope::User,
+        "work.quiet_hours",
+        &json!({"ranges": [], "human_mail_only": false}),
+    )
+    .await
+    .unwrap();
+    app.state.autonomy.tick().await.unwrap();
+    let body = app.body().await;
+    assert_eq!(sample(&body, quiet), Some(0.0));
+}
+
+#[tokio::test]
+async fn handoff_transitions_are_counted_by_target_state() {
+    let app = app(&[]).await;
+    let cancelled = "axl_handoff_transitions_total{to=\"cancelled\"}";
+    assert_eq!(sample(&app.body().await, cancelled), None);
+    let (_, session) = app.session().await;
+    let h = app
+        .state
+        .handoff
+        .request(session, HandoffTrigger::Human, HandoffBy::Human, None)
+        .await
+        .unwrap()
+        .expect("requested");
+    app.state
+        .handoff
+        .cancel(h.id, "changed my mind")
+        .await
+        .unwrap()
+        .expect("cancelled");
+    assert_eq!(sample(&app.body().await, cancelled), Some(1.0));
+    // A move that does not happen (already cancelled) is not counted.
+    assert!(
+        app.state
+            .handoff
+            .cancel(h.id, "again")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(sample(&app.body().await, cancelled), Some(1.0));
+}
+
+#[tokio::test]
+async fn a_poller_cycle_counts_requests_and_304s() {
+    let stub = GithubStub::start().await;
+    let (store, db) = common::sqlite_store().await;
+    let url = stub.url.clone();
+    let app = app_over(
+        store,
+        db,
+        &[
+            ("AXL_GITHUB_TOKEN", "t0k"),
+            ("AXL_GITHUB_API_URL", url.as_str()),
+        ],
+    );
+    let token = app.state.auth.create("test").await.unwrap().0;
+    let me = IdentityService::resolve(
+        &*app.state.store,
+        &*app.state.clock,
+        IdentityInput {
+            project_key: Some("github.com/acme/web".into()),
+            host: "mac".into(),
+            harness: "claude-code".into(),
+            session: SessionId::new(),
+            token,
+            folder: None,
+        },
+    )
+    .await
+    .unwrap();
+    app.state
+        .delivery
+        .set_stages(
+            me.project.as_ref().unwrap(),
+            vec![DeliveryStage::InPr, DeliveryStage::Merged],
+        )
+        .await
+        .unwrap();
+    stub.get(
+        "/repos/acme/web/pulls?state=all&sort=updated&direction=desc&per_page=50",
+        vec![
+            StubResponse::ok(json!([]))
+                .etag("\"l1\"")
+                .header("x-ratelimit-remaining", "4321"),
+            StubResponse::not_modified().header("x-ratelimit-remaining", "4320"),
+        ],
+    );
+    let client = GithubClient::new(
+        stub.url.clone(),
+        Arc::new(StaticToken(Some(SecretToken::new("t0k".into())))),
+        app.state.store.clone(),
+        app.state.clock.clone(),
+    );
+    let poller = Poller::new(&app.state, client, Arc::new(|_| {}));
+    let sent = "axl_github_requests_total{result=\"sent\"}";
+    let not_modified = "axl_github_requests_total{result=\"not_modified\"}";
+    let remaining = "axl_github_rate_limit_remaining";
+    let body = app.body().await;
+    assert_eq!(sample(&body, sent), Some(0.0));
+    assert_eq!(sample(&body, not_modified), Some(0.0));
+    assert_eq!(sample(&body, remaining), None, "no reading yet");
+
+    let first = poller.cycle().await;
+    assert!(first.requests >= 1);
+    let body = app.body().await;
+    assert_eq!(sample(&body, sent), Some(f64::from(first.requests)));
+    assert_eq!(sample(&body, not_modified), Some(0.0));
+    assert_eq!(
+        sample(&body, "axl_github_cycle_requests"),
+        Some(f64::from(first.requests))
+    );
+    assert_eq!(
+        sample(&body, "axl_github_cycle_deferred"),
+        Some(f64::from(first.deferred))
+    );
+    assert_eq!(sample(&body, remaining), Some(4321.0));
+
+    app.clock.advance(time::Duration::minutes(2));
+    let second = poller.cycle().await;
+    assert!(second.not_modified >= 1, "{second:?}");
+    let body = app.body().await;
+    assert_eq!(
+        sample(&body, not_modified),
+        Some(f64::from(second.not_modified))
+    );
+    assert_eq!(
+        sample(&body, sent),
+        Some(f64::from(
+            first.requests + second.requests - second.not_modified
+        ))
+    );
+    assert_eq!(
+        sample(&body, "axl_github_cycle_requests"),
+        Some(f64::from(second.requests))
+    );
+    assert_eq!(sample(&body, remaining), Some(4320.0));
 }

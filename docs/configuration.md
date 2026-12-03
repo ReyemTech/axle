@@ -192,6 +192,13 @@ fails, the scrape still answers `200` with the last values it had, and
 | `axl_account_limit_used_percent` | gauge | `host`, `harness`, `account`, `window_minutes` | The latest reported use of each harness login's rate-limit window, `0`–`100`. `account` is the stored hash of the harness's account id (or `default`), never the id itself. A window leaves the output when its reading is swept. |
 | `axl_human_unread` | gauge | | Unread messages in your inbox. |
 | `axl_scrape_errors_total` | counter | | Database reads for the gauges above that failed during a scrape. |
+| `axl_autonomy_held_tasks` | gauge | `reason` (`off`, `wake_paused`, `quiet_hours`, `api_budget`, `api_budget_all`, `api_unpriced`, `host_busy`, `caps`, `wake_failed`, `plan_submitted`, `review_cap`, `ci_pending`, `subagent_working`, `daily_cap`, `owner_offline`, `limit`, `no_reading`, `unknown_billing`, `ambiguous_account`) | Tasks the last autonomy pass (every 30 s) did not move, by the hold that stopped each: a project gate (wake-ups paused, quiet hours) counts every `claimed` and `planning` task of the project; otherwise the first task or session gate that held it. Each pass replaces the previous values. A task waiting on its idle time, or whose session is mid-turn, is not held. |
+| `axl_autonomy_actions_total` | counter | `action` (`nudged`, `blocked`, `routed`) | What autonomy passes did: resume nudges sent, tasks blocked on you after unanswered nudges, open tasks routed to a session. |
+| `axl_handoff_transitions_total` | counter | `to` (the `axl_handoffs` states) | Session handoffs moved to a state, by that state. A new request (`requested`) is not a move. |
+| `axl_github_requests_total` | counter | `result` (`sent`, `not_modified`) | Requests the GitHub poller sent: `not_modified` is a `304` (free against the rate limit), `sent` any other answer. |
+| `axl_github_cycle_requests` | gauge | | Requests the poller's last cycle sent, `304`s included. |
+| `axl_github_cycle_deferred` | gauge | | Planned reads the poller's last cycle had no budget for; they go first in the next. |
+| `axl_github_rate_limit_remaining` | gauge | | GitHub's `x-ratelimit-remaining` on the poller's last response that carried it. Absent until the first one. |
 
 Counters start at zero when the server starts. Example queries:
 
@@ -204,6 +211,10 @@ axl_sse_subscribers{stream="v1"} == 0
 min_over_time(axl_wake_queue_depth[30m]) > 0
 # A harness login above 90% of a window
 axl_account_limit_used_percent > 90
+# Tasks autonomy is holding, by reason
+sum by (reason) (axl_autonomy_held_tasks) > 0
+# GitHub budget running low
+axl_github_rate_limit_remaining < 500
 ```
 
 ## Bridge and hooks (`axl bridge`, `axl hook`)

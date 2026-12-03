@@ -190,6 +190,55 @@ pub enum Hold {
 }
 
 impl Hold {
+    /// Every [`Hold::code`], in declaration order: the closed set of
+    /// `axl_autonomy_held_tasks{reason}`.
+    pub const CODES: [&'static str; 19] = [
+        "off",
+        "wake_paused",
+        "quiet_hours",
+        "api_budget",
+        "api_budget_all",
+        "api_unpriced",
+        "host_busy",
+        "caps",
+        "wake_failed",
+        "plan_submitted",
+        "review_cap",
+        "ci_pending",
+        "subagent_working",
+        "daily_cap",
+        "owner_offline",
+        "limit",
+        "no_reading",
+        "unknown_billing",
+        "ambiguous_account",
+    ];
+
+    /// The hold's kind as a stable snake_case word (a metrics label), without its details.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Hold::Off => "off",
+            Hold::WakePaused => "wake_paused",
+            Hold::QuietHours { .. } => "quiet_hours",
+            Hold::ApiBudget { .. } => "api_budget",
+            Hold::ApiBudgetAll { .. } => "api_budget_all",
+            Hold::ApiUnpriced { .. } => "api_unpriced",
+            Hold::HostBusy { .. } => "host_busy",
+            Hold::Caps(_) => "caps",
+            Hold::WakeFailed => "wake_failed",
+            Hold::PlanSubmitted => "plan_submitted",
+            Hold::ReviewCap => "review_cap",
+            Hold::CiPending => "ci_pending",
+            Hold::SubagentWorking => "subagent_working",
+            Hold::DailyCap { .. } => "daily_cap",
+            Hold::OwnerOffline => "owner_offline",
+            Hold::Limit { .. } => "limit",
+            Hold::NoReading { .. } => "no_reading",
+            Hold::UnknownBilling { .. } => "unknown_billing",
+            Hold::AmbiguousAccount { .. } => "ambiguous_account",
+        }
+    }
+
     /// The sentence the UI shows.
     pub fn text(&self) -> String {
         match self {
@@ -314,6 +363,65 @@ pub fn local_midnight(
 mod tests {
     use super::*;
     use time::macros::{datetime, offset, time};
+
+    #[test]
+    fn every_hold_has_a_distinct_code() {
+        let all = [
+            Hold::Off,
+            Hold::WakePaused,
+            Hold::QuietHours { until: None },
+            Hold::ApiBudget {
+                spent: 1.0,
+                limit: 1.0,
+            },
+            Hold::ApiBudgetAll {
+                spent: 1.0,
+                limit: 1.0,
+            },
+            Hold::ApiUnpriced {
+                count: 1,
+                model: None,
+            },
+            Hold::HostBusy {
+                host: "mac".into(),
+                busy: 1,
+                limit: 1,
+            },
+            Hold::Caps("gap"),
+            Hold::WakeFailed,
+            Hold::PlanSubmitted,
+            Hold::ReviewCap,
+            Hold::CiPending,
+            Hold::SubagentWorking,
+            Hold::DailyCap { sent: 1 },
+            Hold::OwnerOffline,
+            Hold::Limit {
+                label: "Claude".into(),
+                line: "line".into(),
+                until: None,
+            },
+            Hold::NoReading {
+                label: "Claude".into(),
+                age: None,
+            },
+            Hold::UnknownBilling { agent: "a".into() },
+            Hold::AmbiguousAccount {
+                harness: "codex".into(),
+                host: "mac".into(),
+                count: 2,
+            },
+        ];
+        let codes: Vec<&str> = all.iter().map(Hold::code).collect();
+        assert_eq!(codes, Hold::CODES, "CODES lists every code, in order");
+        let unique: std::collections::HashSet<&str> = codes.iter().copied().collect();
+        assert_eq!(unique.len(), codes.len(), "codes are distinct: {codes:?}");
+        for c in codes {
+            assert!(
+                !c.is_empty() && c.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+                "snake_case: {c}"
+            );
+        }
+    }
 
     #[test]
     fn mode_order() {

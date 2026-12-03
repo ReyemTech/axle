@@ -192,7 +192,8 @@ impl AppState {
                 wake.clone(),
                 &config,
             )
-            .with_events(bus.clone()),
+            .with_events(bus.clone())
+            .with_metrics(metrics.clone()),
         );
         let tasks = Arc::new(
             TaskService::from_config(store.clone(), clock.clone(), &config)
@@ -202,7 +203,8 @@ impl AppState {
         let autonomy = Arc::new(
             crate::service::autonomy::AutonomyService::new(store.clone(), clock.clone(), &config)
                 .with_wake(wake.clone())
-                .with_tasks(tasks.clone()),
+                .with_tasks(tasks.clone())
+                .with_metrics(metrics.clone()),
         );
         Self {
             auth: Arc::new(AuthService::new(store.clone(), clock.clone())),
