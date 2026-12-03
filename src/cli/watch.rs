@@ -374,9 +374,14 @@ impl Watcher {
                         continue;
                     }
                     self.print(&text);
-                    // Advanced only after the print, while holding the lease: neither this
-                    // watcher after a reconnect nor the next one announces this mail again.
-                    if let Some(next) = next {
+                    // Advanced only after a print that announced mail (a reconcile notice or
+                    // a mail wake), while holding the lease: neither this watcher after a
+                    // reconnect nor the next one announces that mail again. A task wake
+                    // announces no mail, so it never moves the cursor: mail that arrived
+                    // meanwhile is still found by the next reconcile or mail wake.
+                    if mail
+                        && let Some(next) = next
+                    {
                         self.write_cursor(&next);
                     }
                     if let Some(id) = wake_id {

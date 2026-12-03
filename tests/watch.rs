@@ -661,9 +661,8 @@ async fn pending_skips_project_wide_mail() {
     srv.send(Address::Project(project), "everyone").await;
     let (_, body) = srv.pending(session, "w", None).await;
     assert_eq!(body["wake"], json!(false), "{body}");
-    // Mail to the session's agent does wake it.
-    let agent = srv.agent_of(session).await;
-    let id = srv.send(Address::Agent(agent), "you").await;
+    // Mail to the session itself does wake it.
+    let id = srv.send(Address::Session(session), "you").await;
     let (_, body) = srv.pending(session, "w", None).await;
     assert_eq!(
         body,
@@ -810,10 +809,10 @@ async fn until(what: &str, check: impl Fn() -> bool) {
     }
 }
 
-/// One `WakeRequested` SSE event for `session`, as the server writes it.
+/// One inbox (mail) `WakeRequested` SSE event for `session`, as the server writes it.
 fn wake_event(session: SessionId, id: &str, text: &str) -> String {
     let data = json!({
-        "session": session, "task": null, "trigger": "human_post",
+        "session": session, "task": null, "trigger": "direct_message",
         "text": text, "steer_ok": false, "id": id,
     });
     format!("event: WakeRequested\ndata: {data}\n\n")
@@ -1086,6 +1085,142 @@ async fn buffered_mail_wake_after_a_notice_does_not_print_again() {
     assert_eq!(
         out.stdout,
         format!("{ONE}[axle] review on your task\n"),
+        "{out:?}"
+    );
+}
+
+/// A message from `from` to `to`, written straight to the store (no routing), at the clock.
+async fn insert_mail(srv: &Server, from: Actor, to: Address, body: &str) -> MessageId {
+    use axle::domain::Message;
+    srv.state
+        .store
+        .insert_message(
+            &Message {
+                id: MessageId::new(),
+                project_id: None,
+                from,
+                to,
+                subject: None,
+                body: body.into(),
+                importance: Importance::Normal,
+                task_id: None,
+                reply_to: None,
+                created_at: srv.state.clock.now(),
+                kind: axle::domain::MessageKind::Message,
+                options: Vec::new(),
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .id
+}
+
+/// The `sent` row the router writes when it wakes `session` for `trigger`.
+async fn routed_to(srv: &Server, session: SessionId, trigger: WakeTrigger) {
+    use axle::domain::{WakeAttempt, WakeKind, WakeOutcome};
+    srv.state
+        .store
+        .insert_wake_attempt(&WakeAttempt {
+            id: uuid::Uuid::now_v7(),
+            kind: WakeKind::Wake,
+            trigger,
+            task_id: None,
+            session_id: Some(session),
+            from_agent_id: None,
+            runner_id: None,
+            run_id: None,
+            outcome: WakeOutcome::Sent,
+            detail: None,
+            pr_url: None,
+            at: srv.state.clock.now(),
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn agent_mail_is_recovered_only_by_the_session_it_was_routed_to() {
+    let srv = server().await;
+    let a = srv.register().await;
+    let b = srv.register().await;
+    let agent = srv.agent_of(a).await;
+    assert_eq!(srv.agent_of(b).await, agent, "two sessions of one agent");
+    srv.claim(a, "wa").await;
+    srv.claim(b, "wb").await;
+
+    // Agent mail the router gave to A: A recovers it, B does not.
+    let to_agent = insert_mail(&srv, Actor::Human, Address::Agent(agent), "for the agent").await;
+    routed_to(&srv, a, WakeTrigger::DirectMessage).await;
+    let (_, body) = srv.pending(a, "wa", None).await;
+    assert_eq!(body["wake"], json!(true), "{body}");
+    let (_, body) = srv.pending(b, "wb", None).await;
+    assert_eq!(
+        body,
+        json!({"wake": false, "count": 0, "newer": 1, "cursor": to_agent})
+    );
+
+    // Agent mail never routed to any session: no watcher recovers it.
+    srv.clock.advance(time::Duration::seconds(1));
+    let unrouted = insert_mail(&srv, Actor::Human, Address::Agent(agent), "later").await;
+    let (_, body) = srv.pending(a, "wa", Some(to_agent)).await;
+    assert_eq!(
+        body,
+        json!({"wake": false, "count": 0, "newer": 1, "cursor": unrouted})
+    );
+
+    // Mail to session B only B can read: recovered for B.
+    let to_b = insert_mail(&srv, Actor::Human, Address::Session(b), "for B").await;
+    let (_, body) = srv.pending(b, "wb", Some(unrouted)).await;
+    assert_eq!(
+        body,
+        json!({"wake": true, "count": 1, "newer": 1, "cursor": to_b})
+    );
+}
+
+#[tokio::test]
+async fn task_wake_never_moves_the_mail_cursor() {
+    let home = TempDir::new();
+    let fake = fake_server().await;
+    let session = SessionId::new();
+    let mut harness = harness(&home.0, session, &fake.url);
+    let calls = fake.calls();
+    let cursor = home
+        .0
+        .join(".axl/sessions")
+        .join(format!("{}.watch_cursor", harness.0.id()));
+
+    let mut watcher = watch(&home.0, "tok", session, &[]);
+    until("the first reconcile", || calls() >= 1).await;
+
+    // Mail arrives while a task wake is processed: the task prints, the cursor stays.
+    fake.mail("m1");
+    let data = json!({
+        "session": session, "task": axle::domain::TaskId::new(), "trigger": "ci_failing",
+        "text": "[axle] CI failing on your task", "steer_ok": false, "id": "w-task",
+    });
+    let _ = fake
+        .events
+        .send(Some(format!("event: WakeRequested\ndata: {data}\n\n")));
+    until("the task wake's check", || calls() >= 2).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!cursor.exists(), "a task wake moved the cursor");
+
+    // The next reconcile still announces the mail, and moves the cursor.
+    let _ = fake
+        .events
+        .send(Some("event: Lagged\ndata: 1\n\n".to_string()));
+    until("the reconcile's print", || calls() >= 4).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(cursor_file(&home.0, &harness)["message_id"], json!("m1"));
+
+    harness.0.kill().unwrap();
+    harness.0.wait().unwrap();
+    let out = finish(&mut watcher, Duration::from_secs(5)).await;
+    assert_eq!(out.code, 0, "{out:?}");
+    assert_eq!(
+        out.stdout,
+        format!("[axle] CI failing on your task\n{ONE}"),
         "{out:?}"
     );
 }

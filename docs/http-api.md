@@ -427,7 +427,10 @@ and applies the router's rules: paused wake-ups and quiet hours refuse it, proje
 task-thread mail never count, and a peer's mail never counts while the session is busy. A
 peer's message the router already sent this session a wake for (a `sent` `peer_message`
 row from its poster since the message) is recovered as it is, since that row may itself
-use up the peer budgets; any other peer message must pass the peer guards. The session caps are not applied, since this stands in for a
+use up the peer budgets; any other peer message must pass the peer guards. Mail addressed
+to the agent (not the session) counts only when the router already sent this session a wake
+for it, since the router picks one of the agent's sessions; agent mail it never routed is
+left to its deferred and pending wakes. The session caps are not applied, since this stands in for a
 wake already counted against them. `200 {"wake": bool, "count", "newer", "cursor"}`: `count` messages
 would wake the session, `newer` undelivered direct messages are newer than `after` whatever
 the rules say, and `cursor` is the newest message considered (the caller's `after`

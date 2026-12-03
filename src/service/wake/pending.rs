@@ -14,6 +14,9 @@ use crate::store::{AttemptQuery, Recipient, StoreError, StoreResult};
 
 use super::{WakeService, guards, held_origin, survivor};
 
+/// The triggers the router wakes a session with for the human's direct mail.
+const HUMAN_MAIL_TRIGGERS: [WakeTrigger; 2] = [WakeTrigger::DirectMessage, WakeTrigger::HumanReply];
+
 /// The answer to a watcher's reconcile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingMail {
@@ -102,16 +105,22 @@ impl WakeService {
     }
 
     /// The trigger `m` would have woken `session` with, or `None` when the router would not
-    /// wake for it (project or thread mail, the agent's own mail, a peer over its guards).
+    /// wake this session for it (project or thread mail, the agent's own mail, a peer over
+    /// its guards, agent mail the router gave another session).
     ///
-    /// Recovery is told apart from admission. A peer message the router already routed to
-    /// this session (a `sent` `PeerMessage` row from its poster at or after the message) is a
+    /// Recovery is told apart from admission. A message the router already routed to this
+    /// session (a `sent` row of its trigger, from its poster, at or after the message) is a
     /// wake whose event was lost: it is recovered without the peer guards, which that very
-    /// row may now exhaust. A peer message with no such row is a new admission and must pass
-    /// the guards (depth, pair and session budgets) as the router would. The row is matched
-    /// by session, poster, trigger and time, since the wake log names no message: a later
-    /// routed message from the same poster also counts, which can only add to a wake that
-    /// row already justifies.
+    /// row may now exhaust. The row is matched by session, poster, trigger and time, since
+    /// the wake log names no message: a later routed message from the same sender also
+    /// counts, which can only add to a wake that row already justifies.
+    ///
+    /// - Session mail only this session can read. Without a row, a human's is admitted as
+    ///   the router would, and a peer's must pass the guards (depth, pair and session
+    ///   budgets).
+    /// - Agent mail the router wakes one of the agent's sessions for, which this one is not
+    ///   to second-guess: it is recovered only with a row for this session. Agent mail never
+    ///   routed to any session is left to the router's deferred and pending wakes.
     async fn mail_trigger(
         &self,
         m: &crate::domain::Message,
@@ -119,22 +128,45 @@ impl WakeService {
         session: SessionId,
         now: OffsetDateTime,
     ) -> StoreResult<Option<WakeTrigger>> {
-        if !matches!(m.to, Address::Agent(_) | Address::Session(_)) {
-            return Ok(None);
-        }
+        let to_agent = match m.to {
+            Address::Agent(_) => true,
+            Address::Session(_) => false,
+            Address::Project(_) | Address::Task(_) | Address::Human => return Ok(None),
+        };
         match m.from {
-            Actor::Human => Ok(Some(if m.reply_to.is_some() {
-                WakeTrigger::HumanReply
-            } else {
-                WakeTrigger::DirectMessage
-            })),
+            Actor::Human => {
+                let trigger = if m.reply_to.is_some() {
+                    WakeTrigger::HumanReply
+                } else {
+                    WakeTrigger::DirectMessage
+                };
+                if to_agent
+                    && !self
+                        .routed(session, None, HUMAN_MAIL_TRIGGERS.to_vec(), m.created_at)
+                        .await?
+                {
+                    return Ok(None);
+                }
+                Ok(Some(trigger))
+            }
             Actor::Agent(poster, poster_session) => {
                 let poster = survivor(&*self.store, poster).await?;
                 if poster == recipient {
                     return Ok(None);
                 }
-                if self.routed(session, poster, m.created_at).await? {
+                if self
+                    .routed(
+                        session,
+                        Some(poster),
+                        vec![WakeTrigger::PeerMessage],
+                        m.created_at,
+                    )
+                    .await?
+                {
                     return Ok(Some(WakeTrigger::PeerMessage));
+                }
+                if to_agent {
+                    return Ok(None);
                 }
                 let origin = held_origin(&*self.store, poster, poster_session).await?;
                 if guards::lineage_of(origin.as_ref()).depth > self.max_depth
@@ -151,12 +183,13 @@ impl WakeService {
         }
     }
 
-    /// Whether the router sent `session` a `PeerMessage` wake from `poster` at or after
-    /// `since` (the message's creation).
+    /// Whether the router sent `session` a wake for one of `triggers` (from `poster` when
+    /// given) at or after `since` (the message's creation).
     async fn routed(
         &self,
         session: SessionId,
-        poster: crate::domain::AgentId,
+        poster: Option<crate::domain::AgentId>,
+        triggers: Vec<WakeTrigger>,
         since: OffsetDateTime,
     ) -> StoreResult<bool> {
         Ok(self
@@ -166,8 +199,8 @@ impl WakeService {
                 outcome: WakeOutcome::Sent,
                 session: Some(session),
                 task: None,
-                from_agent: Some(poster),
-                triggers: Some(vec![WakeTrigger::PeerMessage]),
+                from_agent: poster,
+                triggers: Some(triggers),
                 since,
                 per_prompt: false,
             })

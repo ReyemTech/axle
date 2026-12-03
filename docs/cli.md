@@ -307,7 +307,11 @@ holds the lease, so each wake is printed once.
   the cursor to the newest mail at that moment, so neither a reconnect nor the next watcher
   announces it again. An inbox wake from the stream (trigger `direct_message`,
   `human_reply` or `peer_message`, no task) whose mail a notice already announced prints
-  nothing; a task wake always prints. After a gap it recovers missed mail only: a missed review or CI wake
+  nothing; a task wake always prints, and only mail announcements move the cursor. Mail
+  to the session itself is recovered as the router would admit it. Mail to the agent is
+  recovered only by the session the router woke for it (a `sent` wake-log row for that
+  session): two sessions of one agent never both announce it, and agent mail the router
+  never routed is left to its deferred and pending wakes. After a gap it recovers missed mail only: a missed review or CI wake
   on a task is picked up by the next hook or nudge, not by the watcher.
 - **Fails open.** A server outage is retried quietly. With `--rewake`, every outcome but a
   wake exits 0, so the hook never blocks its harness.
