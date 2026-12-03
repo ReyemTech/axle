@@ -11,7 +11,8 @@ use super::login::logout;
 use crate::client::{AxlDir, ClientError};
 use crate::daemon::purge_db;
 use crate::install::{
-    Harness, Manifest, Plan, apply, claude_code, codex, copilot, deepseek, goose, opencode, qwen,
+    Harness, Manifest, Plan, apply, claude_code, codex, copilot, deepseek, gemini, goose, opencode,
+    qwen,
 };
 
 pub struct UninstallArgs {
@@ -113,6 +114,7 @@ fn uninstall_harness(
         Harness::Qwen => qwen::plan_uninstall(&env.home, manifest),
         Harness::Goose => goose::plan_uninstall(&env.home, manifest),
         Harness::Deepseek => deepseek::plan_uninstall(&env.home, manifest),
+        Harness::Gemini => gemini::plan_uninstall(&env.home, manifest),
     }
     .map_err(|e| e.to_string())?;
 

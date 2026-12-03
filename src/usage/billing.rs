@@ -43,6 +43,7 @@ pub fn detect(h: Harness, home: &Path, env: &dyn Fn(&str) -> Option<String>) -> 
         Harness::Codex => detect_codex(home),
         // Usage is not collected for Copilot (`hook::usage`).
         Harness::Copilot => Billing::Unknown,
+        Harness::Gemini => Billing::Unknown,
     }
 }
 

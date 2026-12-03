@@ -170,15 +170,13 @@ impl Event {
     }
 }
 
-/// Which harness runs the hook. Claude Code is the default; `axl install` writes
-/// `--harness codex` into Codex's hook commands.
+/// Which harness runs the hook. Claude Code is the default; `axl install` writes the
+/// harness flag into Codex, Copilot and Gemini's hook commands.
 ///
-/// Codex documents the same stdout shapes for the events Axle registers
-/// (https://learn.chatgpt.com/docs/hooks.md): `hookSpecificOutput.additionalContext` with
-/// `hookEventName` for SessionStart and PostToolUse (never a PostToolUse `decision: block`,
-/// which would replace the tool result), `{"decision":"block","reason":..}` for Stop (the
-/// reason becomes the continuation prompt), and `stop_hook_active` as the loop guard. What
-/// differs is only whose session file a hook may adopt.
+/// Codex documents the same stdout shapes for the events Axle registers:
+/// `hookSpecificOutput.additionalContext` with `hookEventName` for context injection and
+/// `{"decision":"block","reason":..}` for Stop. Gemini's `AfterAgent` uses the same input
+/// guard and reason, with its `decision` value translated from `block` to `deny`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Harness {
     #[default]
@@ -186,6 +184,7 @@ pub enum Harness {
     Codex,
     /// GitHub Copilot CLI: camelCase payloads and outputs, translated by `format::copilot`.
     Copilot,
+    Gemini,
 }
 
 impl Harness {
@@ -195,6 +194,7 @@ impl Harness {
             Harness::ClaudeCode => "claude-code",
             Harness::Codex => "codex",
             Harness::Copilot => "copilot",
+            Harness::Gemini => "gemini",
         }
     }
 
@@ -211,6 +211,7 @@ impl Harness {
             match value {
                 Some("codex") => return Harness::Codex,
                 Some("copilot") => return Harness::Copilot,
+                Some("gemini") => return Harness::Gemini,
                 _ => {}
             }
         }
@@ -222,7 +223,8 @@ impl Harness {
         match self {
             Harness::Codex => name == "codex",
             Harness::Copilot => name == "copilot",
-            Harness::ClaudeCode => name != "codex" && name != "copilot",
+            Harness::ClaudeCode => name != "codex" && name != "copilot" && name != "gemini",
+            Harness::Gemini => name == "gemini",
         }
     }
 }
@@ -531,6 +533,9 @@ pub async fn run(
     );
     if event == Event::SessionStart && binding == CodexBinding::Ambiguous {
         out.stdout = out.stdout.map(|s| add_context(&s, CODEX_WHOAMI_FIRST));
+    }
+    if harness == Harness::Gemini {
+        out.stdout = format::gemini::format(event, out.stdout.as_deref());
     }
     // The backstop: nothing over the budget ever reaches the harness (`budget`).
     if let Some(stdout) = out.stdout.take() {
@@ -942,8 +947,8 @@ async fn usage(
     session_end: bool,
     limit: Duration,
 ) -> Option<String> {
-    // Copilot's session log has no usage parser yet.
-    if harness == Harness::Copilot {
+    // Neither Copilot nor Gemini currently has a token usage parser.
+    if matches!(harness, Harness::Copilot | Harness::Gemini) {
         return None;
     }
     let home = home?;

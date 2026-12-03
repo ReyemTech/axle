@@ -23,7 +23,7 @@ use crate::clock::{Clock, SystemClock};
 use crate::daemon::{DEFAULT_PORT, NoServiceManager, ServiceControl, UnitSpec, install_unit};
 use crate::install::{
     EditError, Harness, Manifest, ManifestEntry, Plan, apply, axl_path, claude_code, codex,
-    copilot, deepseek, goose, opencode, qwen, render_diff,
+    copilot, deepseek, gemini, goose, opencode, qwen, render_diff,
 };
 use crate::service::auth::AuthService;
 use crate::store::Store;
@@ -176,6 +176,7 @@ pub(super) fn display_name(h: Harness) -> &'static str {
         Harness::Qwen => "Qwen Code",
         Harness::Goose => "Goose",
         Harness::Deepseek => "DeepSeek",
+        Harness::Gemini => "Gemini CLI",
     }
 }
 
@@ -188,6 +189,7 @@ fn next_step(h: Harness) -> &'static str {
         Harness::Qwen => "restart Qwen Code",
         Harness::Goose => "restart Goose",
         Harness::Deepseek => "restart dsh",
+        Harness::Gemini => "restart Gemini CLI",
     }
 }
 
@@ -522,6 +524,7 @@ fn plan_for(
         Harness::Qwen => qwen::plan_install(home, axl, manifest),
         Harness::Goose => goose::plan_install(home, axl, manifest),
         Harness::Deepseek => deepseek::plan_install(home, axl, manifest),
+        Harness::Gemini => gemini::plan_install(home, axl, manifest),
     }
 }
 

@@ -3,3 +3,4 @@
 //! harness's payload into them on the way in and the output back on the way out.
 
 pub mod copilot;
+pub mod gemini;

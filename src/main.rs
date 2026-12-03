@@ -41,13 +41,13 @@ enum Command {
     /// Stdio MCP bridge a harness spawns per session (reads AXL_TOKEN or ~/.axl/token,
     /// AXL_SERVER_URL, AXL_PROJECT)
     Bridge {
-        /// The harness this session runs in, e.g. claude-code, codex, copilot, opencode, qwen, goose, deepseek
+        /// The harness this session runs in, e.g. claude-code, codex, copilot, opencode, gemini, qwen, goose, deepseek
         #[arg(long)]
         harness: String,
     },
-    /// Claude Code, Codex or Copilot CLI hook: reads the hook JSON on stdin, prints hook JSON on stdout.
-    /// Always exits 0 (fail-open); problems are one line on stderr. Codex's and Copilot's
-    /// commands add `--harness codex` / `--harness copilot`. `rewake` (Claude Code's asyncRewake Stop handler) exits 2 when it
+    /// Claude Code, Codex, Copilot CLI or Gemini CLI hook: reads hook JSON on stdin and prints hook JSON on stdout.
+    /// Always exits 0 (fail-open); problems are one line on stderr. Codex, Copilot and Gemini commands
+    /// add `--harness codex`, `--harness copilot` or `--harness gemini`. `rewake` exits 2 when it
     /// wakes an idle Claude Agent SDK session.
     Hook {
         /// session-start | user-prompt-submit | pre-tool-use | post-tool-use | stop | session-end |
@@ -76,6 +76,12 @@ enum Command {
     /// Start OpenCode in an Axle-managed session so Axle can wake the chat (requires OpenCode 2.0.0+)
     Opencode {
         /// Arguments for the OpenCode TUI
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Start Gemini CLI with an initial Axle session setup prompt
+    Gemini {
+        /// Arguments for Gemini CLI
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -508,6 +514,9 @@ async fn main() -> ExitCode {
         }
         Command::Opencode { args } => {
             return axle::cli::opencode::run(args, std::env::var_os("PATH")).await;
+        }
+        Command::Gemini { args } => {
+            return axle::cli::gemini::run(args).await;
         }
         Command::Watch(args) => return axle::cli::watch::run(args).await,
         Command::Hook { .. } | Command::Guard { .. } | Command::Statusline => {

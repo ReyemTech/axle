@@ -112,6 +112,21 @@ pub trait Parser: Sync {
 
 static CLAUDE_CODE: claude_code::ClaudeCode = claude_code::ClaudeCode;
 static CODEX: codex::Codex = codex::Codex;
+static EMPTY: Empty = Empty;
+
+struct Empty;
+
+impl Parser for Empty {
+    fn id(&self) -> &'static str {
+        "gemini/unsupported"
+    }
+    fn files(&self, _transcript: &Path) -> Vec<PathBuf> {
+        Vec::new()
+    }
+    fn line(&self, _line: &[u8], _state: &mut ParserState) -> Line {
+        Line::Other
+    }
+}
 
 /// The current parser for a harness's logs.
 pub fn for_harness(h: Harness) -> &'static dyn Parser {
@@ -120,6 +135,7 @@ pub fn for_harness(h: Harness) -> &'static dyn Parser {
         Harness::Codex => &CODEX,
         // Never asked for: the hooks collect no usage for Copilot (`hook::usage`).
         Harness::Copilot => &CLAUDE_CODE,
+        Harness::Gemini => &EMPTY,
     }
 }
 
