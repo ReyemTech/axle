@@ -161,8 +161,8 @@ Each entry in `leases` has `id`, `title`, `status`, `project` and `lease_expires
 `project` is `null` for a session with no home project.
 
 `wake` says how Axle can reach this session when it is idle. `channel` is `none`,
-`claude-socket`, `claude-monitor`, `codex-app-server` or `opencode-api` (`none`: Axle
-cannot wake it). `turn_state` is `unknown`, `busy` or `idle`, as the harness last reported.
+`claude-socket`, `claude-monitor`, `codex-app-server`, `opencode-api`, `copilot-ui`,
+`monitor` or `gateway` (`none`: Axle cannot wake it). `turn_state` is `unknown`, `busy` or `idle`, as the harness last reported.
 
 `settings` is the same object [`settings_get`](#settings_get) returns for your home project
 (the owner's defaults when you have none).

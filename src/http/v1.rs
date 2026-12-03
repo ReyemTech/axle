@@ -837,9 +837,8 @@ pub struct ReceiverResponse {
 }
 
 /// Claims or renews the session's receiver lease for an `axl watch` process (harness
-/// adapters design, "Receiver lease"). In memory until the store holds it (step 1b). Only
-/// the session's own token may claim it. `409` when another receiver holds an unexpired
-/// lease.
+/// adapters design, "Receiver lease"), stored on the session row. Only the session's own
+/// token may claim it. `409` when another receiver holds an unexpired lease.
 async fn receiver(
     State(state): State<AppState>,
     Extension(AuthToken(token)): Extension<AuthToken>,
@@ -861,9 +860,15 @@ async fn receiver(
         receiver: id.to_string(),
         until: now + time::Duration::seconds(ttl as i64),
         replace: req.replace,
+        now,
     };
     let left = |until: time::OffsetDateTime| (until - now).whole_seconds();
-    Ok(match state.receivers.claim(claim, now) {
+    let claimed = state
+        .receivers
+        .claim(claim)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(match claimed {
         ReceiverClaim::Held { until } => Json(ReceiverResponse {
             held: true,
             ttl_s: left(until),

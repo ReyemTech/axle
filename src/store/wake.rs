@@ -47,3 +47,37 @@ pub struct AttemptQuery {
     /// tasks logs for every task after its first.
     pub per_prompt: bool,
 }
+
+/// One claim of a session's receiver lease (harness adapters design, "Receiver lease"):
+/// which `axl watch` process speaks for a session its harness wakes from the inside.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimReceiver {
+    pub session: SessionId,
+    /// The watcher's own id; the same id renews.
+    pub receiver: String,
+    /// The lease ends at this time unless renewed.
+    pub until: OffsetDateTime,
+    /// Take the lease over from another live holder (a re-armed waiter of the same harness).
+    pub replace: bool,
+    /// The current time: a lease that ends at or before it has expired.
+    pub now: OffsetDateTime,
+}
+
+/// What [`Store::claim_receiver`](crate::store::Store::claim_receiver) found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReceiverClaim {
+    /// This receiver holds the lease until the given time.
+    Held { until: OffsetDateTime },
+    /// Another receiver holds an unexpired lease.
+    Taken {
+        holder: String,
+        until: OffsetDateTime,
+    },
+}
+
+/// A session's stored receiver lease, expired or not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiverLease {
+    pub receiver: String,
+    pub until: OffsetDateTime,
+}

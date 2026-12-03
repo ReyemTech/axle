@@ -1043,3 +1043,161 @@ async fn pr_reservations_backfill_names_the_recorded_pr_postgres() {
     schema.drop().await;
     common::resume(outcome);
 }
+
+/// The `harness_channels` migration's version.
+const HARNESS_CHANNELS: i64 = 202612030541;
+
+/// `harness_channels` rebuilds SQLite's `sessions` to widen the `wake_channel` CHECK: every
+/// existing column keeps its value, other tables' references still bind to the rebuilt
+/// table, the new channels are accepted and an unknown one is still refused.
+#[tokio::test]
+async fn harness_channels_rebuild_keeps_sessions() {
+    let dir = migrations_below("sqlite", HARNESS_CHANNELS);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .expect("sqlite");
+    Migrator::new(dir.0.as_path())
+        .await
+        .expect("source")
+        .run(&pool)
+        .await
+        .expect("earlier migrations");
+
+    let at = "2026-11-20T00:00:00.000000Z";
+    let (project, token, agent, session, task) = (
+        uuid::Uuid::now_v7().to_string(),
+        uuid::Uuid::now_v7().to_string(),
+        uuid::Uuid::now_v7().to_string(),
+        uuid::Uuid::now_v7().to_string(),
+        uuid::Uuid::now_v7().to_string(),
+    );
+    for (sql, binds) in [
+        (
+            "INSERT INTO projects (id, key, display_name, created_at) VALUES (?, 'p', 'p', ?)",
+            vec![project.clone(), at.into()],
+        ),
+        (
+            "INSERT INTO tokens (id, label, hash, created_at) VALUES (?, 't', 'h', ?)",
+            vec![token.clone(), at.into()],
+        ),
+        (
+            "INSERT INTO agents (id, project_id, host, harness, created_at)
+             VALUES (?, ?, 'h', 'codex', ?)",
+            vec![agent.clone(), project.clone(), at.into()],
+        ),
+        (
+            "INSERT INTO sessions (id, agent_id, token_id, started_at, last_heartbeat_at,
+                                   last_tool_call_at, turn_state, turn_state_at, wake_channel,
+                                   turn_reported_at)
+             VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, 'codex-app-server', ?)",
+            vec![
+                session.clone(),
+                agent.clone(),
+                token.clone(),
+                at.into(),
+                at.into(),
+                at.into(),
+                at.into(),
+                at.into(),
+            ],
+        ),
+        (
+            "INSERT INTO tasks (id, project_id, title, status, owner_session_id, created_at,
+                                updated_at)
+             VALUES (?, ?, 't', 'claimed', ?, ?, ?)",
+            vec![
+                task.clone(),
+                project.clone(),
+                session.clone(),
+                at.into(),
+                at.into(),
+            ],
+        ),
+    ] {
+        let mut q = sqlx::query(sql);
+        for b in binds {
+            q = q.bind(b);
+        }
+        q.execute(&pool).await.expect(sql);
+    }
+
+    add_migration(&dir, "sqlite", HARNESS_CHANNELS);
+    Migrator::new(dir.0.as_path())
+        .await
+        .expect("source")
+        .run(&pool)
+        .await
+        .expect("harness_channels migration");
+
+    let row: (
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT agent_id, turn_state, wake_channel, turn_reported_at, receiver_id,
+                receiver_until
+           FROM sessions WHERE id = ?",
+    )
+    .bind(&session)
+    .fetch_one(&pool)
+    .await
+    .expect("session kept");
+    assert_eq!(
+        row,
+        (
+            agent.clone(),
+            "idle".into(),
+            "codex-app-server".into(),
+            at.into(),
+            None,
+            None
+        )
+    );
+    let owners: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM tasks t JOIN sessions s ON s.id = t.owner_session_id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("join");
+    assert_eq!(owners, 1);
+    let fk: Vec<(String, i64, String, i64)> = sqlx::query_as("PRAGMA foreign_key_check")
+        .fetch_all(&pool)
+        .await
+        .expect("fk check");
+    assert!(fk.is_empty(), "{fk:?}");
+    // References still bind to the rebuilt table, so foreign keys still hold.
+    let orphan = sqlx::query(
+        "INSERT INTO tasks (id, project_id, title, owner_session_id, created_at, updated_at)
+         VALUES (?, ?, 'o', ?, ?, ?)",
+    )
+    .bind(uuid::Uuid::now_v7().to_string())
+    .bind(&project)
+    .bind(uuid::Uuid::now_v7().to_string())
+    .bind(at)
+    .bind(at)
+    .execute(&pool)
+    .await;
+    assert!(
+        orphan.is_err(),
+        "owner_session_id still references sessions"
+    );
+
+    for channel in ["copilot-ui", "monitor", "gateway"] {
+        sqlx::query("UPDATE sessions SET wake_channel = ? WHERE id = ?")
+            .bind(channel)
+            .bind(&session)
+            .execute(&pool)
+            .await
+            .expect(channel);
+    }
+    let bogus = sqlx::query("UPDATE sessions SET wake_channel = 'bogus' WHERE id = ?")
+        .bind(&session)
+        .execute(&pool)
+        .await;
+    assert!(bogus.is_err(), "unknown channels are still refused");
+}

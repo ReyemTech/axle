@@ -75,7 +75,7 @@ pub struct AppState {
     pub merger: Option<Arc<crate::delivery::github::client::GithubClient>>,
     /// Owner grants for the `axl move` admin routes (in memory, like UI sessions).
     pub admin_grants: Arc<admin::AdminGrants>,
-    /// Receiver leases for `axl watch` (in memory until the store holds them, step 1b).
+    /// Receiver leases for `axl watch`, stored on the session row.
     pub receivers: Arc<dyn crate::service::receiver::ReceiverLeases>,
     /// Prometheus metrics, served by `metrics_router` on `AXL_METRICS_BIND`.
     pub metrics: Arc<crate::metrics::Metrics>,
@@ -274,7 +274,7 @@ impl AppState {
                 _ => None,
             },
             admin_grants: Arc::new(admin::AdminGrants::default()),
-            receivers: Arc::new(crate::service::receiver::MemoryLeases::new()),
+            receivers: Arc::new(crate::service::receiver::StoreLeases::new(store.clone())),
             metrics,
             config: Arc::new(config),
             store,

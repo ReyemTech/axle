@@ -238,7 +238,8 @@ cannot poke it.
   `(receiver_id, until)` behind the same guarded check. That is safe because the server
   runs as a single replica. A restart drops every lease, and live watchers re-claim on
   their next renewal within 10 s. Step 1b moves the lease to `sessions.receiver_id` and
-  `sessions.receiver_until` (below).
+  `sessions.receiver_until` (below). Since it landed, `StoreLeases`
+  (`src/service/receiver.rs`) holds the lease, and it survives a restart.
 
 ### Per-request identity
 
