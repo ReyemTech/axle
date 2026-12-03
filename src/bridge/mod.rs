@@ -10,6 +10,7 @@
 pub mod adapters;
 pub mod codex_binding;
 pub mod codex_rpc;
+pub mod copilot_rpc;
 pub mod drivers;
 pub mod embedding;
 pub mod natives;

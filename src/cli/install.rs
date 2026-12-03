@@ -23,7 +23,7 @@ use crate::clock::{Clock, SystemClock};
 use crate::daemon::{DEFAULT_PORT, NoServiceManager, ServiceControl, UnitSpec, install_unit};
 use crate::install::{
     EditError, Harness, Manifest, ManifestEntry, Plan, apply, axl_path, claude_code, codex,
-    deepseek, goose, opencode, qwen, render_diff,
+    copilot, deepseek, goose, opencode, qwen, render_diff,
 };
 use crate::service::auth::AuthService;
 use crate::store::Store;
@@ -171,6 +171,7 @@ pub(super) fn display_name(h: Harness) -> &'static str {
     match h {
         Harness::ClaudeCode => "Claude Code",
         Harness::Codex => "Codex",
+        Harness::Copilot => "Copilot CLI",
         Harness::Opencode => "OpenCode",
         Harness::Qwen => "Qwen Code",
         Harness::Goose => "Goose",
@@ -182,6 +183,7 @@ fn next_step(h: Harness) -> &'static str {
     match h {
         Harness::ClaudeCode => "restart Claude Code",
         Harness::Codex => "restart Codex and trust the new hooks",
+        Harness::Copilot => "restart Copilot (start it with `axl copilot` to make it wakeable)",
         Harness::Opencode => "restart OpenCode",
         Harness::Qwen => "restart Qwen Code",
         Harness::Goose => "restart Goose",
@@ -515,6 +517,7 @@ fn plan_for(
     match h {
         Harness::ClaudeCode => claude_code::plan_install(home, axl, manifest, claude_code::MODE),
         Harness::Codex => codex::plan_install(home, axl, manifest),
+        Harness::Copilot => copilot::plan_install(home, axl, manifest),
         Harness::Opencode => opencode::plan_install(home, axl, manifest),
         Harness::Qwen => qwen::plan_install(home, axl, manifest),
         Harness::Goose => goose::plan_install(home, axl, manifest),

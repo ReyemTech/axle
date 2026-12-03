@@ -49,6 +49,7 @@ use crate::domain::{SessionId, TurnState};
 
 pub mod budget;
 pub mod context;
+pub mod format;
 pub mod guard;
 pub mod rewake;
 
@@ -182,6 +183,8 @@ pub enum Harness {
     #[default]
     ClaudeCode,
     Codex,
+    /// GitHub Copilot CLI: camelCase payloads and outputs, translated by `format::copilot`.
+    Copilot,
 }
 
 impl Harness {
@@ -190,6 +193,7 @@ impl Harness {
         match self {
             Harness::ClaudeCode => "claude-code",
             Harness::Codex => "codex",
+            Harness::Copilot => "copilot",
         }
     }
 
@@ -203,8 +207,10 @@ impl Harness {
                 None if a == "--harness" => it.next().map(String::as_str),
                 None => None,
             };
-            if value == Some("codex") {
-                return Harness::Codex;
+            match value {
+                Some("codex") => return Harness::Codex,
+                Some("copilot") => return Harness::Copilot,
+                _ => {}
             }
         }
         Harness::ClaudeCode
@@ -212,7 +218,11 @@ impl Harness {
 
     /// Whether a session file written by a bridge of `name` belongs to this harness.
     fn owns(self, name: &str) -> bool {
-        (name == "codex") == (self == Harness::Codex)
+        match self {
+            Harness::Codex => name == "codex",
+            Harness::Copilot => name == "copilot",
+            Harness::ClaudeCode => name != "codex" && name != "copilot",
+        }
     }
 }
 
@@ -479,6 +489,19 @@ pub async fn run(
     home: Option<&Path>,
     env: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> Output {
+    // Copilot runs a project's `.claude/settings.json` hooks too: there the Claude Code hook
+    // stays silent, so the Copilot session is not registered twice.
+    if harness == Harness::ClaudeCode && format::copilot::inside_copilot(env) {
+        return Output::default();
+    }
+    let copilot_stdin;
+    let stdin = if harness == Harness::Copilot {
+        remember_copilot_server(stdin, home, env);
+        copilot_stdin = format::copilot::claude_stdin(stdin);
+        copilot_stdin.as_str()
+    } else {
+        stdin
+    };
     let env_token = env("AXL_TOKEN");
     let env_token = env_token.as_deref();
     if harness == Harness::ClaudeCode && event != Event::SessionEnd {
@@ -518,6 +541,9 @@ pub async fn run(
                 budget::BUDGET
             ));
         }
+    }
+    if harness == Harness::Copilot {
+        out.stdout = out.stdout.and_then(|s| format::copilot::output(&s));
     }
     out
 }
@@ -720,6 +746,35 @@ fn remember_wake_socket(home: Option<&Path>, env: &(dyn Fn(&str) -> Option<Strin
     put_wake_record(&session_file::wake_path(home, pid), info.session_id, record);
 }
 
+/// Records the Copilot server `axl copilot` started (`AXL_COPILOT_SERVER`, inherited from
+/// Copilot) and the payload's `sessionId` as a `copilot-ui` record in `<copilot-pid>.wake.json`
+/// for the bridge session this hook belongs to. Every Copilot hook runs it, so `/resume` and
+/// `/new` move the record to the session now shown, and a sessionStart that ran before the
+/// bridge wrote its session file is made good by the next hook. Silent: a missing record
+/// only means no wake.
+fn remember_copilot_server(
+    raw: &str,
+    home: Option<&Path>,
+    env: &(dyn Fn(&str) -> Option<String> + Sync),
+) {
+    use crate::bridge::adapters::copilot::{SERVER_ENV, loopback};
+    let Some(home) = home else { return };
+    let Some(address) = env(SERVER_ENV).and_then(|a| loopback(&a)) else {
+        return;
+    };
+    let Some(session_id) = format::copilot::session_id(raw) else {
+        return;
+    };
+    let Some((pid, info)) = find_session(home, Harness::Copilot) else {
+        return;
+    };
+    let record = session_file::ChannelRecord::CopilotUi {
+        address,
+        session_id,
+    };
+    put_wake_record(&session_file::wake_path(home, pid), info.session_id, record);
+}
+
 /// Adds `record` to the wake file at `path` for `session`, keeping the channels another hook
 /// wrote for the same session; a file for another session is replaced. Only rewrites when
 /// the content changed, and silently: a missing wake file only means no wake.
@@ -886,6 +941,10 @@ async fn usage(
     session_end: bool,
     limit: Duration,
 ) -> Option<String> {
+    // Copilot's session log has no usage parser yet.
+    if harness == Harness::Copilot {
+        return None;
+    }
     let home = home?;
     let session = find_session(home, harness).and_then(|(pid, info)| {
         let mtime = std::fs::metadata(session_file::path(home, pid))
@@ -2171,6 +2230,13 @@ mod tests {
             Harness::from_args(&args(&["--harness", "opencode"])),
             Harness::ClaudeCode
         );
+        assert_eq!(
+            Harness::from_args(&args(&["--harness", "copilot"])),
+            Harness::Copilot
+        );
+        // Each hook adopts only its own harness's bridge; Claude Code's never Copilot's.
+        assert!(Harness::Copilot.owns("copilot") && !Harness::Copilot.owns("claude-code"));
+        assert!(!Harness::ClaudeCode.owns("copilot") && Harness::ClaudeCode.owns("claude-code"));
         assert_eq!(
             Harness::from_args(&args(&["--harness"])),
             Harness::ClaudeCode

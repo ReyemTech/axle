@@ -2,10 +2,11 @@
 //! adapters design): one per harness that has a way to start a turn in an idle session from
 //! outside. A harness without one keeps `NoneAdapter` and is never reserved for a wake.
 //! Claude Code's adapter tries its inbox socket first, then (in Claude Agent SDK hosts) the
-//! `asyncRewake` Stop hook.
+//! `asyncRewake` Stop hook. Copilot CLI's attaches to the server `axl copilot` opened.
 
 pub mod claude;
 pub mod codex;
+pub mod copilot;
 pub mod opencode;
 
 use std::collections::HashMap;
@@ -23,6 +24,7 @@ use tokio::sync::watch;
 
 pub use claude::{ClaudeAdapter, ClaudeRewake, ClaudeSocketAdapter};
 pub use codex::CodexAdapter;
+pub use copilot::CopilotAdapter;
 pub use opencode::OpencodeSession;
 
 /// The environment variable naming the OpenCode server `opencode api` talks to.
@@ -49,6 +51,13 @@ pub fn select_adapter(config: &Config, env: &Env, harness_pid: u32) -> Box<dyn W
         )),
         ("codex", Some(home)) => Box::new(CodexAdapter::new(
             codex::find_codex(env.get("PATH")),
+            home.clone(),
+            harness_pid,
+            config.session_id,
+            env,
+        )),
+        ("copilot", Some(home)) => Box::new(CopilotAdapter::new(
+            copilot::find_copilot(env),
             home.clone(),
             harness_pid,
             config.session_id,

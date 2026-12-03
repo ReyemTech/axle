@@ -41,6 +41,8 @@ pub fn detect(h: Harness, home: &Path, env: &dyn Fn(&str) -> Option<String>) -> 
     match h {
         Harness::ClaudeCode => detect_claude(home, env),
         Harness::Codex => detect_codex(home),
+        // Usage is not collected for Copilot (`hook::usage`).
+        Harness::Copilot => Billing::Unknown,
     }
 }
 

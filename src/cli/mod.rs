@@ -2,6 +2,7 @@
 //! `axl service`).
 
 pub mod codex;
+pub mod copilot;
 pub mod git_guard;
 pub mod host;
 pub mod install;
