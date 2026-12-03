@@ -1175,6 +1175,26 @@ impl Store for PausingStore {
         self.inner.put_etag(key, etag, now).await
     }
 
+    async fn pending_pr_merge(&self, task: TaskId) -> StoreResult<Option<PendingPrMerge>> {
+        self.before("pending_pr_merge").await;
+        self.inner.pending_pr_merge(task).await
+    }
+
+    async fn start_pr_merge(&self, task: TaskId, pending: &PendingPrMerge) -> StoreResult<bool> {
+        self.before("start_pr_merge").await;
+        self.inner.start_pr_merge(task, pending).await
+    }
+
+    async fn finish_pr_merge(
+        &self,
+        event: &TaskEvent,
+        note: Option<&Message>,
+        pending_uuid: Option<&str>,
+    ) -> StoreResult<bool> {
+        self.before("finish_pr_merge").await;
+        self.inner.finish_pr_merge(event, note, pending_uuid).await
+    }
+
     async fn delivery_in_flight(&self) -> StoreResult<Vec<InFlight>> {
         self.before("delivery_in_flight").await;
         self.inner.delivery_in_flight().await

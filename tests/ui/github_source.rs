@@ -482,12 +482,30 @@ async fn merge_button_shows_only_with_the_setting_and_a_merge_token() {
     );
     assert!(!flat(&page).contains("Merged on GitHub."));
 
-    let page = app.get(&format!("{path}?pending=1"), Some(&cookie)).await;
+    let pr = app.state.store.task_pr(task.id).await.unwrap().unwrap();
     assert!(
-        flat(&page).contains("GitHub accepted the merge request; it is still processing."),
+        app.state
+            .store
+            .start_pr_merge(
+                task.id,
+                &axle::store::PendingPrMerge {
+                    pr_url: pr.url,
+                    uuid: "00000000-0000-4000-8000-000000000790".into(),
+                    head_sha: pr.head_sha.unwrap(),
+                    method: axle::domain::MergeMethod::Merge,
+                },
+            )
+            .await
+            .unwrap()
+    );
+    let page = app.get(&path, Some(&cookie)).await;
+    assert!(
+        flat(&page)
+            .contains("GitHub accepted the merge request. Press Merge PR to check its status."),
         "{}",
         page.body
     );
+    assert_eq!(merge_button(&page), Some((false, vec![])));
     assert!(!flat(&page).contains("Merged on GitHub."));
 
     // A read token alone can merge nothing, so there is no button.

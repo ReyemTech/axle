@@ -20,6 +20,7 @@ use super::api::{
 use super::credentials::{GithubCredentials, TokenPurpose};
 use crate::clock::Clock;
 use crate::delivery::links::RepoRef;
+pub use crate::domain::MergeMethod;
 use crate::store::Store;
 
 /// How long one request may take.
@@ -88,14 +89,6 @@ pub enum GhError {
     Store(String),
 }
 
-/// How a PR is merged, in GitHub's words (`merge_method`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MergeMethod {
-    Merge,
-    Squash,
-    Rebase,
-}
-
 /// The current status returned by GitHub's asynchronous merge API.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AsyncMergeResult {
@@ -115,14 +108,6 @@ pub enum AsyncMergeResult {
 }
 
 impl MergeMethod {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Merge => "merge",
-            Self::Squash => "squash",
-            Self::Rebase => "rebase",
-        }
-    }
-
     /// Candidate methods in preference order (merge commit, then squash, then rebase): those
     /// the repository allows, plus methods GitHub did not report, never one it says is off.
     pub fn candidates(repo: &super::api::Repository) -> Vec<Self> {
@@ -462,7 +447,8 @@ impl GithubClient {
     /// `PUT /repos/{o}/{r}/pulls/{number}/merge-async`. On GHES, whose REST API is served
     /// from `/api/v3` and whose current API docs do not expose the async route, use the
     /// synchronous REST endpoint. A 404/405 from an async request is never treated as proof
-    /// that the endpoint is unsupported.
+    /// that the endpoint is unsupported. Return the accepted UUID before polling so the caller
+    /// can save it even if the result check fails or the server restarts.
     pub async fn merge_async(
         &self,
         repo: &RepoRef,
@@ -519,7 +505,7 @@ impl GithubClient {
             if !valid_uuid(&uuid) {
                 return Err(MergeRefused::Gh(GhError::Decode));
             }
-            return self.async_merge_result(repo, number, &uuid).await;
+            return Ok(AsyncMergeResult::Pending { uuid });
         }
         let code = status.as_u16();
         let body = if matches!(code, 400 | 405 | 422) {
@@ -774,9 +760,10 @@ fn parse_async_merge(
             state: details.state,
             position: details.position,
         }),
-        Some("pending") => uuid
+        Some("pending") => pending_uuid
+            .map(str::to_owned)
+            .or(uuid)
             .or(details.uuid)
-            .or_else(|| pending_uuid.map(str::to_owned))
             .filter(|uuid| valid_uuid(uuid))
             .map(|uuid| AsyncMergeResult::Pending { uuid })
             .ok_or(MergeRefused::Gh(GhError::Decode)),

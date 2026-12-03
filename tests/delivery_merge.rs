@@ -637,6 +637,181 @@ async fn pending_async_merge_is_not_recorded_as_merged_or_queued() {
     );
 }
 
+#[tokio::test]
+async fn pending_merge_survives_restart_and_checks_the_same_request() {
+    let f = fx().await;
+    let task = f.linked("clean", CiState::Passing).await;
+    f.allow(true).await;
+    let uuid = "00000000-0000-4000-8000-000000000790";
+    let result = format!("{MERGE}/{uuid}");
+    f.github(
+        "aa1",
+        "clean",
+        StubResponse::json(202, json!({ "uuid": uuid })),
+    );
+    f.stub.get(
+        &result,
+        vec![
+            StubResponse::ok(json!({ "status": "pending" })),
+            StubResponse::ok(json!({ "status": "pending" })),
+            StubResponse::ok(json!({ "status": "failed" })),
+        ],
+    );
+    assert!(matches!(
+        f.submit(&task).await.unwrap(),
+        MergeOutcome::Pending { uuid: pending_uuid, .. } if pending_uuid == uuid
+    ));
+    assert_eq!(f.puts().len(), 1);
+
+    let Fx {
+        stub, _db, state, ..
+    } = f;
+    let config = state.config.as_ref().clone();
+    let clock = state.clock.clone();
+    drop(state);
+    let store = axle::store::open_store(&common::sqlite_backend(&_db))
+        .await
+        .unwrap();
+    let restarted = AppState::new(store, clock, config);
+    stub.clear();
+    assert!(matches!(
+        restarted
+            .delivery
+            .merge_from_ui(task.id, restarted.merger.as_deref())
+            .await
+            .unwrap(),
+        MergeOutcome::Pending { uuid: pending_uuid, .. } if pending_uuid == uuid
+    ));
+    assert!(matches!(
+        restarted
+            .delivery
+            .merge_from_ui(task.id, restarted.merger.as_deref())
+            .await
+            .unwrap(),
+        MergeOutcome::Failed { number: 12 }
+    ));
+    let requests = stub.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|request| { request.method == "GET" && request.path_and_query == result })
+    );
+    assert!(
+        restarted
+            .store
+            .pending_pr_merge(task.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        restarted
+            .store
+            .task_events(task.id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == TaskEventKind::MergeFailedFromUi)
+    );
+}
+
+#[tokio::test]
+async fn pending_request_survives_a_failed_status_check_and_can_enqueue() {
+    let f = fx().await;
+    let task = f.linked("clean", CiState::Passing).await;
+    f.allow(true).await;
+    let uuid = "00000000-0000-4000-8000-000000000791";
+    let result = format!("{MERGE}/{uuid}");
+    f.github(
+        "aa1",
+        "clean",
+        StubResponse::json(202, json!({ "uuid": uuid })),
+    );
+    f.stub.get(
+        &result,
+        vec![
+            StubResponse::status(503),
+            StubResponse::ok(json!({
+                "status": "enqueued",
+                "details": { "position": 2, "state": "QUEUED" }
+            })),
+        ],
+    );
+    assert!(matches!(
+        f.submit(&task).await,
+        Err(MergeError::PendingResult(_))
+    ));
+    assert_eq!(f.puts().len(), 1);
+    f.stub.clear();
+    assert!(matches!(
+        f.submit(&task).await.unwrap(),
+        MergeOutcome::Queued(queued) if queued.number == 12 && queued.position == Some(2)
+    ));
+    let requests = f.stub.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].path_and_query, result);
+    assert!(f.store.pending_pr_merge(task.id).await.unwrap().is_none());
+    assert!(
+        f.store
+            .task_events(task.id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == TaskEventKind::QueuedFromUi)
+    );
+}
+
+#[tokio::test]
+async fn pending_merge_records_success_for_the_original_request() {
+    let f = fx().await;
+    let task = f.linked("clean", CiState::Passing).await;
+    f.allow(true).await;
+    let uuid = "00000000-0000-4000-8000-000000000792";
+    f.github(
+        "aa1",
+        "clean",
+        StubResponse::json(202, json!({ "uuid": uuid })),
+    );
+    f.stub.get(
+        REPO,
+        vec![StubResponse::ok(json!({
+            "allow_merge_commit": false, "allow_squash_merge": true
+        }))],
+    );
+    f.stub.get(
+        PULL,
+        vec![
+            StubResponse::ok(live("aa1", "clean")),
+            StubResponse::ok(live_merged()),
+        ],
+    );
+    f.stub.get(
+        &format!("{MERGE}/{uuid}"),
+        vec![StubResponse::ok(json!({ "status": "pending" })), merged()],
+    );
+    assert!(matches!(
+        f.submit(&task).await.unwrap(),
+        MergeOutcome::Pending { .. }
+    ));
+
+    let merged = f.merge(&task).await.unwrap();
+    assert_eq!(merged.method, MergeMethod::Squash);
+    assert_eq!(f.puts().len(), 1);
+    assert!(f.store.pending_pr_merge(task.id).await.unwrap().is_none());
+    assert_eq!(
+        f.store.task_pr(task.id).await.unwrap().unwrap().state,
+        PrState::Merged
+    );
+    let events = f.store.task_events(task.id).await.unwrap();
+    let event = events
+        .iter()
+        .find(|event| event.kind == TaskEventKind::MergedFromUi)
+        .unwrap();
+    assert_eq!(event.payload.as_ref().unwrap()["head_sha"], "aa1");
+}
+
 /// GitHub's PR #12 merged, as a read after the merge returns it.
 fn live_merged() -> Value {
     let mut v = live("aa1", "unknown");

@@ -148,7 +148,7 @@
         <button type="submit"{% if !m.not_ready.is_empty() %} disabled aria-describedby="merge-why"{% endif %}>Merge PR</button>
       </form>
       {% endif %}
-      {% if m.not_ready.is_empty() %}{% if m.branch_rules_may_block %}<span class="muted">GitHub may queue or reject this request under branch rules.</span>{% else %}<span class="muted">Ready: GitHub will merge this PR directly or add it to the merge queue according to the branch rules.</span>{% endif %}{% else %}
+      {% if m.pending %}<span class="muted" role="status">GitHub accepted the merge request. Press Merge PR to check its status.</span>{% else if m.not_ready.is_empty() %}{% if m.branch_rules_may_block %}<span class="muted">GitHub may queue or reject this request under branch rules.</span>{% else %}<span class="muted">Ready: GitHub will merge this PR directly or add it to the merge queue according to the branch rules.</span>{% endif %}{% else %}
       <ul id="merge-why" class="merge-why">{% for w in m.not_ready %}<li>{{ w }}</li>{% endfor %}</ul>
       {% endif %}
     </div>

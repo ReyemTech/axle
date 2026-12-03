@@ -409,7 +409,7 @@ async fn merge_queue_state_graphql_failures_are_retried() {
 }
 
 #[tokio::test]
-async fn async_merge_polls_accepted_and_existing_requests() {
+async fn async_merge_returns_the_uuid_for_accepted_and_existing_requests() {
     let (store, _db) = common::sqlite_store().await;
     let stub = GithubStub::start().await;
     let start = "/repos/acme/web/pulls/12/merge-async";
@@ -438,9 +438,17 @@ async fn async_merge_polls_accepted_and_existing_requests() {
         AsyncMergeResult::Pending { uuid: uuid.into() }
     );
     assert_eq!(
+        c.async_merge_result(&repo(), 12, uuid).await.unwrap(),
+        AsyncMergeResult::Pending { uuid: uuid.into() }
+    );
+    assert_eq!(
         c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge)
             .await
             .unwrap(),
+        AsyncMergeResult::Pending { uuid: uuid.into() }
+    );
+    assert_eq!(
+        c.async_merge_result(&repo(), 12, uuid).await.unwrap(),
         AsyncMergeResult::Enqueued {
             state: None,
             position: None
@@ -507,6 +515,10 @@ async fn async_merge_decodes_failed_result_and_does_not_fallback_on_http_errors(
         c.merge_async(&repo(), 12, "head-123", MergeMethod::Merge)
             .await
             .unwrap(),
+        AsyncMergeResult::Pending { uuid: uuid.into() }
+    );
+    assert_eq!(
+        c.async_merge_result(&repo(), 12, uuid).await.unwrap(),
         AsyncMergeResult::Failed {
             message: "merge checks failed".into()
         }

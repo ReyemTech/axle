@@ -451,6 +451,27 @@ impl Store for SqliteStore {
         SqliteStore::put_etag(self, key, etag, now).await
     }
 
+    async fn pending_pr_merge(&self, task: TaskId) -> StoreResult<Option<super::PendingPrMerge>> {
+        SqliteStore::pending_pr_merge(self, task).await
+    }
+
+    async fn start_pr_merge(
+        &self,
+        task: TaskId,
+        pending: &super::PendingPrMerge,
+    ) -> StoreResult<bool> {
+        SqliteStore::start_pr_merge(self, task, pending).await
+    }
+
+    async fn finish_pr_merge(
+        &self,
+        event: &TaskEvent,
+        note: Option<&Message>,
+        pending_uuid: Option<&str>,
+    ) -> StoreResult<bool> {
+        SqliteStore::finish_pr_merge(self, event, note, pending_uuid).await
+    }
+
     async fn delivery_in_flight(&self) -> StoreResult<Vec<InFlight>> {
         SqliteStore::delivery_in_flight(self).await
     }

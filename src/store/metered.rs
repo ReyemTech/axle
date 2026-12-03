@@ -1235,6 +1235,29 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn pending_pr_merge(&self, task: TaskId) -> StoreResult<Option<PendingPrMerge>> {
+        self.timed("pending_pr_merge", self.inner.pending_pr_merge(task))
+            .await
+    }
+
+    async fn start_pr_merge(&self, task: TaskId, pending: &PendingPrMerge) -> StoreResult<bool> {
+        self.timed("start_pr_merge", self.inner.start_pr_merge(task, pending))
+            .await
+    }
+
+    async fn finish_pr_merge(
+        &self,
+        event: &TaskEvent,
+        note: Option<&Message>,
+        pending_uuid: Option<&str>,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "finish_pr_merge",
+            self.inner.finish_pr_merge(event, note, pending_uuid),
+        )
+        .await
+    }
+
     async fn delivery_in_flight(&self) -> StoreResult<Vec<InFlight>> {
         self.timed("delivery_in_flight", self.inner.delivery_in_flight())
             .await

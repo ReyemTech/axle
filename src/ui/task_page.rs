@@ -707,9 +707,6 @@ pub struct TaskQuery {
     /// Set after **Merge PR** added the PR to its base branch's merge queue.
     #[serde(default)]
     pub queued: Option<String>,
-    /// Set when GitHub accepted a background merge request that is still pending.
-    #[serde(default)]
-    pub pending: Option<String>,
     /// Set when GitHub finished the background merge without merging or enqueuing.
     #[serde(default)]
     pub merge_failed: Option<String>,
@@ -723,10 +720,6 @@ fn notice_of(q: &TaskQuery) -> Option<&'static str> {
         Some(
             "Added to the merge queue. GitHub merges the PR once the queue's checks pass; the \
              poller records the Merged stage then.",
-        )
-    } else if q.pending.is_some() {
-        Some(
-            "GitHub accepted the merge request; it is still processing. Press Merge PR again to check its status.",
         )
     } else if q.merge_failed.is_some() {
         Some("GitHub could not merge this PR. Open the pull request on GitHub to see why.")

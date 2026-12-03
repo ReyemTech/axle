@@ -284,6 +284,8 @@ pub const REFERENCES: &[(&str, &str, &[&str], RefKind)] = {
         ("task_prs", "task_id", &["tasks"], C),
         ("task_prs", "project_id", &["projects"], C),
         ("task_prs", "stacked_on_task", &["tasks"], C),
+        ("pending_pr_merges", "task_id", &["task_prs"], C),
+        ("pending_pr_merges", "pr_url", &["task_prs"], C),
         ("untracked_prs", "project_id", &["projects"], C),
         ("untracked_prs", "adopted_task", &["tasks"], C),
         ("review_findings", "task_id", &["tasks"], C),
@@ -553,6 +555,8 @@ pub struct Merger {
     max_setting_seq: i64,
     /// Target ids of the usage records source records folded into.
     folded_usage: HashSet<String>,
+    /// Source PR links the target already owns, keyed by source task and URL.
+    skipped_prs: HashSet<(String, String)>,
     /// Project id (either side's) → key, for readable notes.
     project_keys: HashMap<String, String>,
     matched: BTreeMap<String, u64>,
@@ -609,6 +613,7 @@ impl Merger {
             setting_offset,
             max_setting_seq: setting_offset,
             folded_usage: HashSet::new(),
+            skipped_prs: HashSet::new(),
             project_keys: HashMap::new(),
             matched: exported_tables().map(|(t, _)| (t.to_string(), 0)).collect(),
             notes: Vec::new(),
@@ -875,6 +880,16 @@ impl Merger {
                 }
             }
             "task_prs" => self.task_pr(db, row).await?,
+            "pending_pr_merges" => {
+                // The source PR link can be skipped when the target already owns it.
+                let skipped = s(row, "task_id")
+                    .zip(s(row, "pr_url"))
+                    .is_some_and(|(task, url)| {
+                        self.skipped_prs
+                            .contains(&(task.to_owned(), url.to_owned()))
+                    });
+                if skipped { Step::Skip } else { Step::Insert }
+            }
             _ => Step::Insert,
         };
         if step == Step::Skip {
@@ -1657,6 +1672,9 @@ impl Merger {
             return Ok(Step::Insert);
         };
         let key = s(row, "url").unwrap_or("").to_string();
+        if let Some(task) = s(row, "task_id") {
+            self.skipped_prs.insert((task.to_owned(), key.clone()));
+        }
         let detail = format!(
             "already linked to the target's task {}; the source task {} imports without it",
             s(&found, "task_id").unwrap_or(""),

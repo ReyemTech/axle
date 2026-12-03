@@ -515,14 +515,14 @@ task page of an open task with an open GitHub PR shows **Merge PR**. The merge t
 fine-grained token for the same repositories with the **Contents** repository permission set
 to **write**; Axle uses it for the merge request and nothing else.
 
-The button can be pressed only when the PR is ready, from what the poller last read: CI
+A new request requires the PR to be ready based on what the poller last read. It requires CI
 `passing`, GitHub's mergeable state `clean` (so not a draft, no conflicts, branch rules met,
 not behind), and no open [finding](#review-rounds-and-findings) on that PR at or above
 `review.blocking_severity`. A PR marked `blocked` can still be submitted when CI passes and
 no review asks for changes. The page says GitHub may still queue or reject the request
 under branch rules. If the button is disabled, the page lists the reasons.
 
-Pressing it checks everything again on the server: the setting, the token, the stored
+For a new merge request, Axle checks the setting, the token, the stored
 readiness, then GitHub's own view of the PR (still open, not a draft, `clean` or `blocked`,
 and its head still the commit whose CI Axle read). It reads the repository's merge settings
 with the merge token and selects the first allowed method (merge commit, then squash, then
@@ -531,11 +531,14 @@ candidate only if GitHub returns a structured validation error naming `merge_met
 The request sends the head commit in `sha` and sets
 `merge_action: default` to `PUT /pulls/{number}/merge-async`. GitHub decides whether to merge
 directly or enqueue according to branch rules. A 202 response, or a 409 naming an existing
-async request, is checked once through `GET /pulls/{number}/merge-async/{uuid}`; if it remains
-pending, the page says so and the request can be checked again by pressing **Merge PR**.
+async request, is saved against the submitted PR before Axle checks it through
+`GET /pulls/{number}/merge-async/{uuid}`. While it is pending, **Merge PR** checks that
+same request, including after a reload or server restart. Axle clears the pending request
+when GitHub reports a merge, an enqueue, or a failure.
 On a merge the task history records `merged_from_ui` and the thread gets a note. Axle
 refreshes the merged PR immediately, with the poller as a fallback if that refresh fails.
-An enqueue records `queued_from_ui`. The page also reports refusals.
+An enqueue records `queued_from_ui` and a failed result records `merge_failed_from_ui`.
+The page also reports refusals.
 
 | GitHub answers | What the page says |
 |---|---|

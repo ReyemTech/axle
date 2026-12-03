@@ -20,10 +20,11 @@ use crate::delivery::github::client::{
 };
 use crate::delivery::links::RepoRef;
 use crate::domain::{
-    Actor, CiState, FindingState, PrState, ReviewFinding, ReviewState, Severity, Task, TaskEvent,
-    TaskEventKind, TaskId, TaskPr, TaskStatus,
+    Actor, CiState, FindingState, Message, PrState, ReviewFinding, ReviewState, Severity, Task,
+    TaskEvent, TaskEventKind, TaskId, TaskPr, TaskStatus,
 };
 use crate::service::settings;
+use crate::store::PendingPrMerge;
 
 /// Why a PR is not ready to merge from the UI, one sentence each (empty: ready). A queue
 /// protected branch may read `blocked`; async merge lets GitHub decide whether to enqueue or
@@ -92,6 +93,8 @@ pub struct MergeOffer {
     /// The PR may still be blocked by approvals or other branch rules; GitHub decides
     /// whether the async request can merge or enter the queue.
     pub branch_rules_may_block: bool,
+    /// The next click checks the accepted request's status.
+    pub pending: bool,
 }
 
 /// Why a merge from the UI did not happen.
@@ -123,6 +126,10 @@ pub enum MergeError {
     Refused(MergeRefused),
     #[error("Could not read the PR from GitHub ({0}); nothing was merged. Try again shortly.")]
     Read(GhError),
+    #[error("Could not check GitHub's merge request ({0}). Press Merge PR to check again.")]
+    PendingResult(MergeRefused),
+    #[error("A merge request is already pending for this task. Press Merge PR to check it.")]
+    AlreadyPending,
     #[error(transparent)]
     Delivery(#[from] DeliveryError),
 }
@@ -186,10 +193,14 @@ pub enum MergeOutcome {
 }
 
 impl DeliveryService {
-    /// The task's first open GitHub PR in stack order (the bottom of the stack merges
-    /// first), when the task is open.
-    async fn mergeable_pr(&self, task: &Task) -> Result<Option<TaskPr>, MergeError> {
-        if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
+    /// A pending request is checked for its original PR even if the poller has since moved the
+    /// task or its stack ahead. A new merge uses the first open GitHub PR in stack order.
+    async fn mergeable_pr(
+        &self,
+        task: &Task,
+        pending: Option<&PendingPrMerge>,
+    ) -> Result<Option<TaskPr>, MergeError> {
+        if pending.is_none() && matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
             return Ok(None);
         }
         Ok(self
@@ -197,12 +208,15 @@ impl DeliveryService {
             .task_prs(&[task.id])
             .await?
             .into_iter()
-            .find(|p| p.number.is_some() && p.state == PrState::Open))
+            .find(|pr| match pending {
+                Some(request) => pr.url == request.pr_url,
+                None => pr.number.is_some() && pr.state == PrState::Open,
+            }))
     }
 
     /// Whether the task page shows **Merge PR** for `task`: the project allows it, a merge
-    /// credential exists (`merger`), and the task is open with an open GitHub PR. `None`
-    /// hides it; otherwise the offer says why it is disabled, if it is.
+    /// credential exists (`merger`), and the task has a pending request or can submit a new
+    /// one. `None` hides it. The offer says why it is disabled, if it is.
     pub async fn merge_offer(
         &self,
         task: &Task,
@@ -212,7 +226,8 @@ impl DeliveryService {
         if !effective.allow_ui_merge() {
             return Ok(None);
         }
-        let Some(pr) = self.mergeable_pr(task).await? else {
+        let pending = self.store.pending_pr_merge(task.id).await?;
+        let Some(pr) = self.mergeable_pr(task, pending.as_ref()).await? else {
             return Ok(None);
         };
         let Some(merger) = merger else {
@@ -224,11 +239,19 @@ impl DeliveryService {
         if !merger.can_merge(&repo).await {
             return Ok(None);
         }
+        if pending.is_some() {
+            return Ok(Some(MergeOffer {
+                not_ready: Vec::new(),
+                branch_rules_may_block: false,
+                pending: true,
+            }));
+        }
         let findings = self.store.review_findings(task.id).await?;
         Ok(Some(MergeOffer {
             not_ready: not_ready(&pr, &findings, effective.blocking_severity()),
             branch_rules_may_block: pr.mergeable.as_deref() == Some("blocked")
                 && pr.ci_state == CiState::Passing,
+            pending: false,
         }))
     }
 
@@ -240,17 +263,23 @@ impl DeliveryService {
         id: TaskId,
         merger: Option<&GithubClient>,
     ) -> Result<MergeOutcome, MergeError> {
+        let lock = id.as_uuid().as_u128() as usize % self.merge_locks.len();
+        let _guard = self.merge_locks[lock].lock().await;
         let task = self.store.get_task(id).await?.ok_or(DeliveryError::from(
             crate::service::tasks::TaskError::NotFound,
         ))?;
-        if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
+        let pending = self.store.pending_pr_merge(id).await?;
+        if pending.is_none() && matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
             return Err(MergeError::Finished);
         }
         let effective = settings::effective(&*self.store, Some(task.project_id)).await?;
         if !effective.allow_ui_merge() {
             return Err(MergeError::Off);
         }
-        let pr = self.mergeable_pr(&task).await?.ok_or(MergeError::NoPr)?;
+        let pr = self
+            .mergeable_pr(&task, pending.as_ref())
+            .await?
+            .ok_or(MergeError::NoPr)?;
         let (Some(number), Some(repo)) = (pr.number, RepoRef::parse(&pr.repo)) else {
             return Err(MergeError::NoPr);
         };
@@ -258,8 +287,95 @@ impl DeliveryService {
         if !merger.can_merge(&repo).await {
             return Err(MergeError::NoCredential);
         }
-        let findings = self.store.review_findings(task.id).await?;
-        let why = not_ready(&pr, &findings, effective.blocking_severity());
+        let (head, method, initial_result) = if let Some(pending) = pending {
+            (
+                pending.head_sha,
+                pending.method,
+                AsyncMergeResult::Pending { uuid: pending.uuid },
+            )
+        } else {
+            let (head, method, result) = self
+                .submit_merge_request(merger, &repo, &pr, number, effective.blocking_severity())
+                .await?;
+            if let AsyncMergeResult::Pending { uuid } = &result {
+                let pending = PendingPrMerge {
+                    pr_url: pr.url.clone(),
+                    uuid: uuid.clone(),
+                    head_sha: head.clone(),
+                    method,
+                };
+                if !self.store.start_pr_merge(id, &pending).await? {
+                    return Err(MergeError::AlreadyPending);
+                }
+            }
+            (head, method, result)
+        };
+        let (result, pending_uuid) = match initial_result {
+            AsyncMergeResult::Pending { uuid } => {
+                let result = merger
+                    .async_merge_result(&repo, number, &uuid)
+                    .await
+                    .map_err(MergeError::PendingResult)?;
+                (result, Some(uuid))
+            }
+            result => (result, None),
+        };
+        match result {
+            AsyncMergeResult::Merged { sha } => {
+                let merged = Merged {
+                    number,
+                    method,
+                    sha: sha.filter(|s| {
+                        !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+                    }),
+                };
+                self.record_ui_merge(&task, &pr, &head, &merged, pending_uuid.as_deref())
+                    .await?;
+                self.refresh_merged(merger, &repo, number).await;
+                Ok(MergeOutcome::Merged(merged))
+            }
+            AsyncMergeResult::Enqueued { state, position } => {
+                let queued = Queued {
+                    number,
+                    position: position.filter(|p| *p > 0),
+                    state: state.filter(|s| {
+                        !s.is_empty()
+                            && s.len() <= 32
+                            && s.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+                    }),
+                };
+                self.record_ui_enqueue(&task, &pr, &head, &queued, pending_uuid.as_deref())
+                    .await?;
+                Ok(MergeOutcome::Queued(queued))
+            }
+            AsyncMergeResult::Pending { uuid } => Ok(MergeOutcome::Pending { number, uuid }),
+            AsyncMergeResult::Failed { .. } => {
+                let event = TaskEvent {
+                    id: Uuid::now_v7(),
+                    task_id: task.id,
+                    at: self.clock.now(),
+                    actor: Actor::Human,
+                    kind: TaskEventKind::MergeFailedFromUi,
+                    note: Some(format!("GitHub could not merge PR #{number}")),
+                    payload: Some(serde_json::json!({ "number": number, "head_sha": head })),
+                };
+                self.record_merge_outcome(&task, &event, None, pending_uuid.as_deref())
+                    .await?;
+                Ok(MergeOutcome::Failed { number })
+            }
+        }
+    }
+
+    async fn submit_merge_request(
+        &self,
+        merger: &GithubClient,
+        repo: &RepoRef,
+        pr: &TaskPr,
+        number: i64,
+        cutoff: Severity,
+    ) -> Result<(String, MergeMethod, AsyncMergeResult), MergeError> {
+        let findings = self.store.review_findings(pr.task_id).await?;
+        let why = not_ready(pr, &findings, cutoff);
         if !why.is_empty() {
             return Err(MergeError::NotReady(why));
         }
@@ -267,7 +383,7 @@ impl DeliveryService {
 
         // GitHub's view now, not the last poll's.
         let live: PullRequest = match merger
-            .get_fresh(&repo, &format!("/pulls/{number}"))
+            .get_fresh(repo, &format!("/pulls/{number}"))
             .await
             .map_err(MergeError::Read)?
         {
@@ -277,7 +393,7 @@ impl DeliveryService {
         if live.state != "open" || live.merged_at.is_some() {
             // Record what GitHub says, so the next attempt selects the stack's next open PR:
             // the poller may follow only the stack's current PR, not this one.
-            self.apply_pr(&repo, &live, true).await?;
+            self.apply_pr(repo, &live, true).await?;
             return Err(MergeError::GithubNotReady("it is no longer open".into()));
         }
         if live.head.sha != head {
@@ -298,7 +414,7 @@ impl DeliveryService {
         // The merge settings are read with the merge token: GitHub may leave them out for a
         // read-only token.
         let allowed: Repository = match merger
-            .get_fresh_for_merge(&repo, "")
+            .get_fresh_for_merge(repo, "")
             .await
             .map_err(MergeError::Read)?
         {
@@ -307,51 +423,14 @@ impl DeliveryService {
         };
         // Prefer merge commit, then squash, then rebase among the methods GitHub permits.
         let candidates = MergeMethod::candidates(&allowed);
-        if candidates.is_empty() {
-            return Err(MergeError::NoMethod);
-        }
-        let mut method = candidates[0];
-        let mut result = None;
         for (index, candidate) in candidates.iter().copied().enumerate() {
-            match merger.merge_async(&repo, number, &head, candidate).await {
-                Ok(accepted) => {
-                    method = candidate;
-                    result = Some(accepted);
-                    break;
-                }
+            match merger.merge_async(repo, number, &head, candidate).await {
+                Ok(accepted) => return Ok((head, candidate, accepted)),
                 Err(MergeRefused::MethodNotAllowed) if index + 1 < candidates.len() => continue,
                 Err(error) => return Err(MergeError::Refused(error)),
             }
         }
-        match result.expect("at least one merge method candidate was attempted") {
-            AsyncMergeResult::Merged { sha } => {
-                let merged = Merged {
-                    number,
-                    method,
-                    sha: sha.filter(|s| {
-                        !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
-                    }),
-                };
-                self.record_ui_merge(&task, &pr, &head, &merged).await?;
-                self.refresh_merged(merger, &repo, number).await;
-                Ok(MergeOutcome::Merged(merged))
-            }
-            AsyncMergeResult::Enqueued { state, position } => {
-                let queued = Queued {
-                    number,
-                    position: position.filter(|p| *p > 0),
-                    state: state.filter(|s| {
-                        !s.is_empty()
-                            && s.len() <= 32
-                            && s.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
-                    }),
-                };
-                self.record_ui_enqueue(&task, &pr, &head, &queued).await?;
-                Ok(MergeOutcome::Queued(queued))
-            }
-            AsyncMergeResult::Pending { uuid } => Ok(MergeOutcome::Pending { number, uuid }),
-            AsyncMergeResult::Failed { .. } => Ok(MergeOutcome::Failed { number }),
-        }
+        Err(MergeError::NoMethod)
     }
 
     /// The history event and the thread note of an enqueue from the UI.
@@ -361,31 +440,30 @@ impl DeliveryService {
         pr: &TaskPr,
         head: &str,
         q: &Queued,
+        pending_uuid: Option<&str>,
     ) -> Result<(), MergeError> {
         let now: OffsetDateTime = self.clock.now();
         let place = q
             .position
             .map(|p| format!(" at position {p}"))
             .unwrap_or_default();
-        self.store
-            .append_task_event(&TaskEvent {
-                id: Uuid::now_v7(),
-                task_id: task.id,
-                at: now,
-                actor: Actor::Human,
-                kind: TaskEventKind::QueuedFromUi,
-                note: Some(format!(
-                    "Added PR #{} to the merge queue from the task page{place}",
-                    q.number
-                )),
-                payload: Some(serde_json::json!({
-                    "number": q.number,
-                    "head_sha": head,
-                    "position": q.position,
-                    "state": q.state,
-                })),
-            })
-            .await?;
+        let event = TaskEvent {
+            id: Uuid::now_v7(),
+            task_id: task.id,
+            at: now,
+            actor: Actor::Human,
+            kind: TaskEventKind::QueuedFromUi,
+            note: Some(format!(
+                "Added PR #{} to the merge queue from the task page{place}",
+                q.number
+            )),
+            payload: Some(serde_json::json!({
+                "number": q.number,
+                "head_sha": head,
+                "position": q.position,
+                "state": q.state,
+            })),
+        };
         let note = self.system_note(
             task,
             format!(
@@ -401,12 +479,8 @@ impl DeliveryService {
             ),
             false,
         );
-        self.store.insert_message(&note, None).await?;
-        self.notifier().message_created(&note).await;
-        self.notifier()
-            .changed(task, TaskEventKind::QueuedFromUi)
-            .await;
-        Ok(())
+        self.record_merge_outcome(task, &event, Some(&note), pending_uuid)
+            .await
     }
 
     /// Reads the PR just merged and records its snapshot (state, merge commit, Merged stage)
@@ -429,6 +503,7 @@ impl DeliveryService {
         pr: &TaskPr,
         head: &str,
         m: &Merged,
+        pending_uuid: Option<&str>,
     ) -> Result<(), MergeError> {
         let now: OffsetDateTime = self.clock.now();
         let how = match m.method {
@@ -436,25 +511,23 @@ impl DeliveryService {
             MergeMethod::Squash => "squash",
             MergeMethod::Rebase => "rebase",
         };
-        self.store
-            .append_task_event(&TaskEvent {
-                id: Uuid::now_v7(),
-                task_id: task.id,
-                at: now,
-                actor: Actor::Human,
-                kind: TaskEventKind::MergedFromUi,
-                note: Some(format!(
-                    "Merged PR #{} from the task page ({how})",
-                    m.number
-                )),
-                payload: Some(serde_json::json!({
-                    "number": m.number,
-                    "head_sha": head,
-                    "method": m.method.as_str(),
-                    "sha": m.sha,
-                })),
-            })
-            .await?;
+        let event = TaskEvent {
+            id: Uuid::now_v7(),
+            task_id: task.id,
+            at: now,
+            actor: Actor::Human,
+            kind: TaskEventKind::MergedFromUi,
+            note: Some(format!(
+                "Merged PR #{} from the task page ({how})",
+                m.number
+            )),
+            payload: Some(serde_json::json!({
+                "number": m.number,
+                "head_sha": head,
+                "method": m.method.as_str(),
+                "sha": m.sha,
+            })),
+        };
         let note = self.system_note(
             task,
             format!("PR #{} merged from the task page", m.number),
@@ -470,11 +543,27 @@ impl DeliveryService {
             ),
             false,
         );
-        self.store.insert_message(&note, None).await?;
-        self.notifier().message_created(&note).await;
-        self.notifier()
-            .changed(task, TaskEventKind::MergedFromUi)
-            .await;
+        self.record_merge_outcome(task, &event, Some(&note), pending_uuid)
+            .await
+    }
+
+    async fn record_merge_outcome(
+        &self,
+        task: &Task,
+        event: &TaskEvent,
+        note: Option<&Message>,
+        pending_uuid: Option<&str>,
+    ) -> Result<(), MergeError> {
+        if self
+            .store
+            .finish_pr_merge(event, note, pending_uuid)
+            .await?
+        {
+            if let Some(note) = note {
+                self.notifier().message_created(note).await;
+            }
+            self.notifier().changed(task, event.kind).await;
+        }
         Ok(())
     }
 }

@@ -394,7 +394,8 @@ The task page shows, top to bottom:
   head commit ([merging from the task page](delivery.md#merging-from-the-task-page)); a
   refusal is shown above the panel. GitHub applies its branch rules and may add the PR to
   the merge queue. The panel reports a queued or pending request and shows any known
-  queue state. **Recheck now** asks the poller to read the repository immediately. When
+  queue state. While a request is pending, **Merge PR** checks that request, including
+  after a reload. **Recheck now** asks the poller to read the repository immediately. When
   several PRs mention the task's short id, each is listed with a **Link** button.
   [Merge queue state](delivery.md#merge-queue-state)
 - **Subtasks**: children with their status and progress; a subtask a release reached

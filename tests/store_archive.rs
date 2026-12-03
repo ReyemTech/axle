@@ -449,6 +449,11 @@ async fn seed(raw: &RawDb) {
             ts(23)
         ),
         format!(
+            "INSERT INTO pending_pr_merges (task_id, pr_url, uuid, head_sha, method) \
+             VALUES ('{K3}', 'https://github.com/acme/web/pull/12', \
+             '00000000-0000-4000-8000-000000000789', 'abc', 'squash')"
+        ),
+        format!(
             "INSERT INTO untracked_prs (project_id, repo, number, url, title, author, is_bot, \
              head_ref, base_ref, head_sha, trouble, first_seen_at, last_seen_at, dismissed_at, \
              adopted_task) VALUES ('{P1}', 'acme/web', 13, \
@@ -726,6 +731,10 @@ async fn round_trip(src: Arc<dyn Store>, src_raw: RawDb, dst: Arc<dyn Store>, ds
     assert_eq!(
         format!("{:?}", src.task_prs(&[K3.parse().unwrap()]).await.unwrap()),
         format!("{:?}", dst.task_prs(&[K3.parse().unwrap()]).await.unwrap())
+    );
+    assert_eq!(
+        src.pending_pr_merge(K3.parse().unwrap()).await.unwrap(),
+        dst.pending_pr_merge(K3.parse().unwrap()).await.unwrap(),
     );
     // Search still finds imported messages (SQLite's FTS index is rebuilt by its triggers).
     assert_eq!(
