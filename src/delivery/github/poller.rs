@@ -1982,6 +1982,39 @@ impl Poller {
     ) -> Result<(bool, HashMap<i64, PullRequest>), crate::service::delivery::DeliveryError> {
         let mut complete = true;
         let mut refreshed_children = HashMap::new();
+        let merged_parent_refs = previous
+            .iter()
+            .filter(|parent| parent.pr.repo == repo.to_string() && parent.pr.state == PrState::Open)
+            .filter_map(|parent| {
+                let (Some(number), Some(parent_ref)) =
+                    (parent.pr.number, parent.pr.head_ref.as_deref())
+                else {
+                    return None;
+                };
+                pulls
+                    .iter()
+                    .any(|pull| {
+                        pull.number == number
+                            && pull.merged_at.is_some()
+                            && pull.head.ref_ == parent_ref
+                    })
+                    .then(|| parent_ref.to_owned())
+            })
+            .collect::<Vec<_>>();
+        let mut child_reads_remaining = merged_parent_refs
+            .iter()
+            .map(|parent_ref| {
+                previous
+                    .iter()
+                    .filter(|child| {
+                        child.pr.repo == repo.to_string()
+                            && child.pr.state == PrState::Open
+                            && child.pr.number.is_some()
+                            && child.pr.base_ref.as_deref() == Some(parent_ref.as_str())
+                    })
+                    .count()
+            })
+            .sum();
         for parent in previous
             .iter()
             .filter(|f| f.pr.repo == repo.to_string() && f.pr.state == PrState::Open)
@@ -2002,17 +2035,34 @@ impl Poller {
             if merged.merged_at.is_none() || merged.head.ref_ != parent_ref {
                 continue;
             }
+            let mut children = previous
+                .iter()
+                .filter(|child| {
+                    child.pr.repo == parent.pr.repo
+                        && child.pr.state == PrState::Open
+                        && child.pr.number.is_some()
+                        && child.pr.base_ref.as_deref() == Some(parent_ref)
+                })
+                .collect::<Vec<_>>();
+            children.sort_by_key(|child| {
+                child
+                    .pr
+                    .number
+                    .and_then(|number| st.serviced.get(&format!("pull {repo}#{number}")).copied())
+                    .unwrap_or(OffsetDateTime::UNIX_EPOCH)
+            });
             let guidance = self
-                .merge_restack_guidance(run, repo, &merge_chain, base)
+                .merge_restack_guidance(run, repo, &merge_chain, base, child_reads_remaining)
                 .await;
-            for child in previous.iter().filter(|f| {
-                f.pr.repo == parent.pr.repo
-                    && f.pr.state == PrState::Open
-                    && f.pr.base_ref.as_deref() == Some(parent_ref)
-            }) {
+            for child in children {
                 let Some(child_number) = child.pr.number else {
                     continue;
                 };
+                child_reads_remaining = child_reads_remaining.saturating_sub(1);
+                if run.left() > 0 {
+                    st.serviced
+                        .insert(format!("pull {repo}#{child_number}"), self.clock.now());
+                }
                 let child_path = format!("/pulls/{child_number}");
                 st.fresh_next.insert(fresh_key(repo, &child_path));
                 let child_fetch = self
@@ -2140,6 +2190,7 @@ impl Poller {
         repo: &RepoRef,
         merge_chain: &[PullRequest],
         default: &str,
+        reserved_child_reads: usize,
     ) -> String {
         let Some(immediate) = merge_chain.first() else {
             return format!("Restack onto `origin/{default}` with `gh stack rebase`.");
@@ -2153,7 +2204,7 @@ impl Poller {
                 chain_verified = false;
                 continue;
             };
-            if run.left() == 0 {
+            if run.left() <= reserved_child_reads as u32 {
                 all_merge_commits = false;
                 chain_verified = false;
                 break;

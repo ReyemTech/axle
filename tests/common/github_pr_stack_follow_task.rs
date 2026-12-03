@@ -2320,6 +2320,138 @@ async fn merged_parent_list_preserves_child_base_before_github_retarget_read() {
 }
 
 #[tokio::test]
+async fn merged_parent_with_two_request_cap_reads_child_before_optional_merge_guidance() {
+    let mut f = fx().await;
+    let parent = f.claimed("Parent", 101).await;
+    let child = f.claimed("Child", 102).await;
+    let parent_ref = format!("feat/{}-parent", axle::domain::short_id(parent.id));
+    let child_ref = format!("feat/{}-child", axle::domain::short_id(child.id));
+    let initial = vec![
+        pull(101, &parent_ref, "aa1111", "main"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+    ];
+    f.list(initial.clone());
+    f.reads(initial.clone());
+    f.quiet(&[(101, "aa1111"), (102, "bb2222")]);
+    f.poller.cycle().await;
+
+    let mut config = (*f.state.config).clone();
+    config.github.max_requests = 2;
+    f.state.config = Arc::new(config);
+    f.restart_poller();
+
+    f.advance_poll_interval();
+    f.stub.clear();
+    let mut merged = merged_pull(101, &parent_ref, "aa1111");
+    merged["merge_commit_sha"] = json!("merge-sha");
+    let pulls = vec![merged, pull(102, &child_ref, "bb2222", &parent_ref)];
+    f.list(pulls.clone());
+    f.reads(pulls);
+    f.stub.get(
+        "/repos/acme/web/commits/merge-sha",
+        vec![StubResponse::ok(json!({"parents": [{"sha": "mainline"}]}))],
+    );
+
+    let report = f.poller.cycle().await;
+
+    let requests = f.stub.requests();
+    assert_eq!(report.requests, 2, "requests: {requests:?}");
+    assert!(
+        requests.iter().any(|request| {
+            request.method == "GET" && request.path_and_query == "/repos/acme/web/pulls/102"
+        }),
+        "the required child read must make progress in the first capped cycle: {requests:?}"
+    );
+    assert_eq!(
+        f.store
+            .task_thread(child.id)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|message| message
+                .subject
+                .as_deref()
+                .is_some_and(|subject| subject.contains("retargeted after parent")))
+            .count(),
+        1,
+        "the first-cycle child read should deliver retarget guidance"
+    );
+}
+
+#[tokio::test]
+async fn capped_merged_parent_child_reads_rotate_across_siblings() {
+    let mut f = fx().await;
+    let parent = f.claimed("Parent", 101).await;
+    let first = f.claimed("First child", 102).await;
+    let second = f.claimed("Second child", 103).await;
+    let parent_ref = format!("feat/{}-parent", axle::domain::short_id(parent.id));
+    let first_ref = format!("feat/{}-first", axle::domain::short_id(first.id));
+    let second_ref = format!("feat/{}-second", axle::domain::short_id(second.id));
+    let initial = vec![
+        pull(101, &parent_ref, "aa1111", "main"),
+        pull(102, &first_ref, "bb2222", &parent_ref),
+        pull(103, &second_ref, "cc3333", &parent_ref),
+    ];
+    f.list(initial.clone());
+    f.reads(initial.clone());
+    f.quiet(&[(101, "aa1111"), (102, "bb2222"), (103, "cc3333")]);
+    f.poller.cycle().await;
+
+    let mut config = (*f.state.config).clone();
+    config.github.max_requests = 2;
+    f.state.config = Arc::new(config);
+    f.restart_poller();
+    f.advance_poll_interval();
+    f.stub.clear();
+
+    let mut merged = merged_pull(101, &parent_ref, "aa1111");
+    merged["merge_commit_sha"] = json!("merge-sha");
+    let pulls = vec![
+        merged,
+        pull(102, &first_ref, "bb2222", &parent_ref),
+        pull(103, &second_ref, "cc3333", &parent_ref),
+    ];
+    f.list(pulls.clone());
+    f.reads(pulls.clone());
+    f.stub.get(
+        "/repos/acme/web/commits/merge-sha",
+        vec![StubResponse::ok(json!({"parents": [{"sha": "mainline"}]}))],
+    );
+    f.poller.cycle().await;
+    let first_cycle_children = f
+        .stub
+        .requests()
+        .into_iter()
+        .filter(|request| {
+            request.method == "GET"
+                && ["/repos/acme/web/pulls/102", "/repos/acme/web/pulls/103"]
+                    .contains(&request.path_and_query.as_str())
+        })
+        .map(|request| request.path_and_query)
+        .collect::<Vec<_>>();
+    assert_eq!(first_cycle_children.len(), 1, "{first_cycle_children:?}");
+
+    f.advance_poll_interval();
+    f.stub.clear();
+    f.list(pulls.clone());
+    f.reads(pulls);
+    f.poller.cycle().await;
+    let second_cycle_children = f
+        .stub
+        .requests()
+        .into_iter()
+        .filter(|request| {
+            request.method == "GET"
+                && ["/repos/acme/web/pulls/102", "/repos/acme/web/pulls/103"]
+                    .contains(&request.path_and_query.as_str())
+        })
+        .map(|request| request.path_and_query)
+        .collect::<Vec<_>>();
+    assert_eq!(second_cycle_children.len(), 1, "{second_cycle_children:?}");
+    assert_ne!(first_cycle_children, second_cycle_children);
+}
+
+#[tokio::test]
 async fn merging_multiple_stack_ancestors_retargets_and_guides_leaf_to_surviving_base() {
     let f = fx().await;
     let ancestor = f.claimed("Ancestor", 101).await;
