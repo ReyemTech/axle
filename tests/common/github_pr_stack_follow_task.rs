@@ -1949,6 +1949,82 @@ async fn failed_notice_for_already_retargeted_child_keeps_linked_child_for_retry
 }
 
 #[tokio::test]
+async fn automatic_retarget_notice_repairs_snapshot_after_write_failure() {
+    let mut f = fx().await;
+    let parent = f.claimed("Parent", 101).await;
+    let child = f.claimed("Child", 102).await;
+    let parent_ref = format!("feat/{}-parent", axle::domain::short_id(parent.id));
+    let child_ref = format!("feat/{}-child", axle::domain::short_id(child.id));
+    let initial = vec![
+        pull(101, &parent_ref, "aa1111", "main"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+    ];
+    f.list(initial.clone());
+    f.reads(initial.clone());
+    f.quiet(&[(101, "aa1111"), (102, "bb2222")]);
+    f.poller.cycle().await;
+    f.fail_poll_store_once("update_pr_snapshot");
+
+    f.advance_poll_interval();
+    f.stub.clear();
+    let mut merged = merged_pull(101, &parent_ref, "aa1111");
+    merged["merge_commit_sha"] = Value::Null;
+    let pulls = vec![merged, pull(102, &child_ref, "bb2222", &parent_ref)];
+    f.list(pulls.clone());
+    f.reads(pulls.clone());
+    f.stub.on(
+        "PATCH",
+        "/repos/acme/web/pulls/102",
+        vec![StubResponse::ok(json!({"base": "main"}))],
+    );
+    f.poller.cycle().await;
+
+    let note_count = || async {
+        f.store
+            .task_thread(child.id)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|message| {
+                message
+                    .subject
+                    .as_deref()
+                    .is_some_and(|subject| subject.contains("retargeted after parent PR #101"))
+            })
+            .count()
+    };
+    assert_eq!(note_count().await, 1);
+    assert_eq!(
+        f.store
+            .task_pr(child.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .base_ref
+            .as_deref(),
+        Some(parent_ref.as_str()),
+        "the injected snapshot failure must leave the persisted base stale"
+    );
+
+    f.advance_poll_interval();
+    f.stub.clear();
+    f.list(pulls.clone());
+    // The merged list still carries the stale child base; the durable automatic notice must
+    // supply the target needed to repair the local snapshot.
+    f.reads(vec![pull(101, &parent_ref, "aa1111", "main")]);
+    f.poller.cycle().await;
+
+    let requests = f.stub.requests();
+    assert!(!requests.iter().any(|request| {
+        request.method == "PATCH" && request.path_and_query == "/repos/acme/web/pulls/102"
+    }));
+    assert_eq!(note_count().await, 1, "retry must not duplicate the notice");
+    let repaired = f.store.task_pr(child.id).await.unwrap().unwrap();
+    assert_eq!(repaired.base_ref.as_deref(), Some("main"));
+    assert_eq!(repaired.stacked_on, None);
+}
+
+#[tokio::test]
 async fn merged_parent_retargets_open_child_with_write_token() {
     let f = fx().await;
     assert!(

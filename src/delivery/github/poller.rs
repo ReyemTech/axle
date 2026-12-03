@@ -45,7 +45,7 @@ use crate::http::{AppState, Shutdown};
 use crate::service::delivery::DeliveryService;
 use crate::service::delivery::auto_complete::{AutoOutcome, Verdict, verdict};
 use crate::service::delivery::github::{CandidatePr, ci_state};
-use crate::store::{InFlight, MAX_PR_FILES, Store};
+use crate::store::{InFlight, MAX_PR_FILES, PrSnapshot, Store};
 
 /// Where the poller's log lines go (stderr in `axl serve`; tests capture them). Lines never
 /// hold the token: they are built from `GhError`'s own words.
@@ -2083,13 +2083,47 @@ impl Poller {
                 let notice_subject = format!(
                     "Stacked PR #{child_number} retargeted after parent PR #{parent_number} merged"
                 );
-                if self
+                let existing_notice = self
                     .store
                     .task_thread(child.task.id)
                     .await?
-                    .iter()
-                    .any(|message| message.subject.as_deref() == Some(notice_subject.as_str()))
-                {
+                    .into_iter()
+                    .find(|message| message.subject.as_deref() == Some(notice_subject.as_str()));
+                if let Some(notice) = existing_notice {
+                    let automatic_prefix =
+                        format!("Parent PR merged; PR #{child_number} now targets `");
+                    if let Some(target) = notice
+                        .body
+                        .strip_prefix(&automatic_prefix)
+                        .and_then(|suffix| suffix.split_once('`').map(|(target, _)| target))
+                        .filter(|target| !target.is_empty())
+                        && child.pr.base_ref.as_deref() != Some(target)
+                    {
+                        let snapshot = PrSnapshot {
+                            repo: child.pr.repo.clone(),
+                            number: child_number,
+                            state: child.pr.state,
+                            title: child.pr.title.clone().unwrap_or_default(),
+                            head_ref: child.pr.head_ref.clone().unwrap_or_default(),
+                            head_sha: child.pr.head_sha.clone().unwrap_or_default(),
+                            base_ref: target.to_owned(),
+                            default_branch: None,
+                            merged_at: child.pr.merged_at,
+                            merge_commit_sha: child.pr.merge_commit_sha.clone(),
+                            mergeable: child.pr.mergeable.clone(),
+                        };
+                        self.store
+                            .update_pr_snapshot(&snapshot, self.clock.now())
+                            .await?;
+                        if let Some(mut pull) = pulls
+                            .iter()
+                            .find(|pull| pull.number == child_number)
+                            .cloned()
+                        {
+                            pull.base.ref_ = target.to_owned();
+                            refreshed_children.insert(child_number, pull);
+                        }
+                    }
                     self.store.clear_pr_stack_parent(&child.pr.url).await?;
                     detached_children.insert(child_number);
                     continue;
