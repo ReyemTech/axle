@@ -97,6 +97,13 @@ const PEER_WINDOW: Duration = Duration::HOUR;
 /// The triggers the peer-wake budgets count: a peer's task post and its direct message.
 const PEER_TRIGGERS: [WakeTrigger; 2] = [WakeTrigger::PeerPost, WakeTrigger::PeerMessage];
 
+enum SteerResult {
+    Sent,
+    Capped(&'static str),
+    Reserved,
+    NotSteerable,
+}
+
 /// The wake-log detail of a peer wake over the per-session budget.
 fn peer_session_budget() -> String {
     format!("peer wake budget: {PEER_WAKES_PER_SESSION_HOUR} per session per hour")
@@ -1282,10 +1289,13 @@ impl WakeService {
             .wake_candidates(now - self.presence_stale, now - IDLE_SETTLE, now)
             .await?;
         for (a, session) in candidates {
-            if a.id != agent || self.session_cap(session.id, now).await?.is_some() {
+            if a.id != agent {
                 continue;
             }
             if from.is_some() && self.peer_session_spent(session.id, now).await?.is_some() {
+                continue;
+            }
+            if self.session_cap(session.id, now).await?.is_some() {
                 continue;
             }
             let reservation = self.reservation(session.id, None, now, false);
@@ -1335,9 +1345,18 @@ impl WakeService {
                 .cmp(&a.last_heartbeat_at)
                 .then_with(|| a.id.as_uuid().cmp(&b.id.as_uuid()))
         });
+        let mut steer_cap_reason = None;
+        let mut steer_reserved = false;
         for (_, session) in sessions {
-            if self.steer_agent(session.id, trigger, now).await?.is_some() {
-                return Ok(Some(session.id));
+            match self.steer_agent(session.id, trigger, now).await? {
+                SteerResult::Sent => return Ok(Some(session.id)),
+                SteerResult::Capped(why) => {
+                    if steer_cap_reason.is_none() {
+                        steer_cap_reason = Some(why);
+                    }
+                }
+                SteerResult::Reserved => steer_reserved = true,
+                SteerResult::NotSteerable => {}
             }
         }
 
@@ -1373,7 +1392,20 @@ impl WakeService {
                 .await?;
                 return Ok(None);
             }
-            self.defer_inbox(session.id, trigger, from, DEFERRED_BUSY, now)
+            let why = if session.turn_state == TurnState::Idle
+                && session.wake_channel != WakeChannel::None
+            {
+                self.session_cap(session.id, now)
+                    .await?
+                    .unwrap_or(DEFERRED_BUSY)
+            } else {
+                if steer_reserved {
+                    DEFERRED_BUSY
+                } else {
+                    steer_cap_reason.unwrap_or(DEFERRED_BUSY)
+                }
+            };
+            self.defer_inbox(session.id, trigger, from, why, now)
                 .await?;
         }
         Ok(None)
@@ -1401,26 +1433,36 @@ impl WakeService {
         session: SessionId,
         trigger: WakeTrigger,
         now: OffsetDateTime,
-    ) -> StoreResult<Option<SessionId>> {
+    ) -> StoreResult<SteerResult> {
         if !steer_ok(trigger, false) {
-            return Ok(None);
+            return Ok(SteerResult::NotSteerable);
         }
         let Some(s) = self.store.get_session(session).await? else {
-            return Ok(None);
+            return Ok(SteerResult::NotSteerable);
         };
         let steerable = matches!(
             s.wake_channel,
             WakeChannel::CodexAppServer | WakeChannel::OpencodeApi
         ) && s.turn_state == TurnState::Busy
             && s.last_heartbeat_at >= now - self.presence_stale;
-        if !steerable || self.session_cap(session, now).await?.is_some() {
-            return Ok(None);
+        if !steerable {
+            return Ok(SteerResult::NotSteerable);
         }
         {
             let mut steers = self.steers.lock().expect("steer lock");
             steers.retain(|_, until| *until > now);
             if steers.contains_key(&session) {
-                return Ok(None);
+                return Ok(SteerResult::Reserved);
+            }
+        }
+        if let Some(why) = self.session_cap(session, now).await? {
+            return Ok(SteerResult::Capped(why));
+        }
+        {
+            let mut steers = self.steers.lock().expect("steer lock");
+            steers.retain(|_, until| *until > now);
+            if steers.contains_key(&session) {
+                return Ok(SteerResult::Reserved);
             }
             steers.insert(session, now + RESERVATION);
         }
@@ -1436,7 +1478,7 @@ impl WakeService {
         .await?;
         self.store.drop_pending_wake(session, None).await?;
         self.request_wake(session, None, trigger, false).await;
-        Ok(Some(session))
+        Ok(SteerResult::Sent)
     }
 
     /// Records a deferred, taskless wake asking `session` to check its inbox (keeping a
