@@ -218,6 +218,33 @@ pull request that changes `tests/harness/` or the workflow runs the checks (neve
 report), and there a finding fails the run: a snapshot update must match today's releases.
 Other pull requests do not, since the result depends on what was released that day.
 
+## Dependency updates
+
+[Renovate](https://docs.renovatebot.com/) opens the dependency PRs; its config is
+[`renovate.json5`](renovate.json5). Nothing merges itself: every Renovate PR goes through CI
+and the merge queue like any other, and the owner merges it.
+
+- **Schedule:** Monday before 6am (America/Toronto), at most 5 open Renovate PRs and 2 new
+  ones an hour.
+- **Groups:** one PR each for Cargo minor and patch updates, GitHub Actions minor and patch
+  updates (plus the CI Postgres image, held below 18), and Docker base image updates, plus a
+  weekly `Cargo.lock` refresh for transitive crates. Cargo bumps also raise the floor in
+  `Cargo.toml`.
+- **Majors**, including a 0.x minor such as `rmcp` 0.9 to 0.10, open nothing until someone
+  ticks them on the **Dependency Dashboard** issue; each then gets its own PR, labelled
+  `major`.
+- **Commit types:** Cargo bumps are `chore(deps):`, Actions bumps `ci(deps):`, Docker bumps
+  `chore(docker):`. None of these start a release (see `release_commits` in
+  `release-plz.toml`); they appear in the next release's changelog.
+- **Security fixes** (from GitHub's vulnerability alerts) skip the schedule and the groups,
+  are labelled `security`, and are `fix(deps):`, so merging one starts a release PR.
+- Not tracked: the Helm chart's image tag (the release sets it), `dtolnay/rust-toolchain@stable`
+  (a channel), and the cargo-dist version in `dist-workspace.toml` (bumping it means
+  re-running `dist init`; do it by hand).
+
+When a grouped PR breaks on one crate, exclude that crate with a temporary `packageRules`
+entry, or ask Renovate to retry from the Dashboard once it is fixed.
+
 ## Where things are
 
 [docs/architecture.md](docs/architecture.md) maps the source tree. Design records for larger

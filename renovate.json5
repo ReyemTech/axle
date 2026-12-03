@@ -1,0 +1,87 @@
+// Renovate (https://docs.renovatebot.com/) opens the dependency update PRs for this repo.
+// Policy and commit types: CONTRIBUTING.md, "Dependency updates". Nothing merges itself.
+{
+  $schema: 'https://docs.renovatebot.com/renovate-schema.json',
+  extends: ['config:recommended', ':semanticCommits'],
+  timezone: 'America/Toronto',
+  schedule: ['before 6am on monday'],
+  labels: ['dependencies'],
+  automerge: false,
+  prConcurrentLimit: 5,
+  prHourlyLimit: 2,
+  // Cargo.lock refresh for transitive crates, one PR a week.
+  lockFileMaintenance: {
+    enabled: true,
+    schedule: ['before 6am on monday'],
+  },
+  // The chart's image tag is written by the release, not by Renovate. Setting this also
+  // replaces config:recommended's default ignorePaths, which would skip `tests/**`.
+  ignorePaths: ['deploy/helm/**'],
+  // Security fixes go out at once, ungrouped, as `fix(deps):` so release-plz opens a
+  // release PR for them. Scheduled bumps below use chore/ci types and start no release.
+  vulnerabilityAlerts: {
+    enabled: true,
+    labels: ['security'],
+    semanticCommitType: 'fix',
+    semanticCommitScope: 'deps',
+    schedule: ['at any time'],
+  },
+  packageRules: [
+    // Commit types: see release-plz.toml `release_commits`.
+    {
+      matchManagers: ['cargo'],
+      semanticCommitType: 'chore',
+      semanticCommitScope: 'deps',
+      // Raise the Cargo.toml floor to what CI tested; `cargo install` without --locked
+      // resolves from the floors.
+      rangeStrategy: 'bump',
+    },
+    {
+      // Workflow actions and the CI Postgres service image.
+      matchManagers: ['github-actions'],
+      semanticCommitType: 'ci',
+      semanticCommitScope: 'deps',
+    },
+    {
+      matchManagers: ['dockerfile'],
+      semanticCommitType: 'chore',
+      semanticCommitScope: 'docker',
+    },
+    // Groups: one PR per ecosystem for minor and patch updates.
+    {
+      matchManagers: ['cargo'],
+      matchUpdateTypes: ['minor', 'patch'],
+      groupName: 'cargo minor and patch',
+    },
+    {
+      matchManagers: ['github-actions'],
+      matchUpdateTypes: ['minor', 'patch'],
+      groupName: 'actions minor and patch',
+    },
+    {
+      matchManagers: ['dockerfile'],
+      matchUpdateTypes: ['minor', 'patch', 'digest'],
+      groupName: 'docker minor and patch',
+    },
+    // Breaking updates wait for a tick on the Dependency Dashboard and then open one PR
+    // each. Renovate calls a 0.x minor (sqlx 0.9 -> 0.10) a `minor` update but flags it
+    // `isBreaking`, so the second rule takes it back out of the minor and patch groups.
+    {
+      matchUpdateTypes: ['major'],
+      dependencyDashboardApproval: true,
+      addLabels: ['major'],
+    },
+    {
+      matchIsBreaking: true,
+      groupName: null,
+      dependencyDashboardApproval: true,
+      addLabels: ['major'],
+    },
+    // CI tests against Postgres 17; lift this to test 18.
+    {
+      matchDatasources: ['docker'],
+      matchPackageNames: ['postgres'],
+      allowedVersions: '<18',
+    },
+  ],
+}
