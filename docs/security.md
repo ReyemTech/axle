@@ -276,7 +276,8 @@ Metrics](configuration.md#metrics)). It is off unless you set it.
 - **Keep it off the ingress.** Point your ingress or reverse proxy at the main port only.
   Bind the metrics port to loopback, a private network, or a cluster-internal Service port
   that only your Prometheus scrapes; in Kubernetes a NetworkPolicy can limit it to the
-  monitoring namespace.
+  monitoring namespace. The Helm chart puts it on its own `ClusterIP` Service, never on the
+  main Service, so a `LoadBalancer` or `NodePort` `service.type` does not expose it.
 
 ## Out of scope
 

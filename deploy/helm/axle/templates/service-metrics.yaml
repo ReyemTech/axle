@@ -1,0 +1,20 @@
+{{- if .Values.metrics.enabled }}
+{{- /* Its own Service, always ClusterIP: the metrics listener has no sign-in, so it must
+never ride on a LoadBalancer or NodePort `service.type`. */}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "axle.metricsServiceName" . }}
+  labels:
+    {{- include "axle.labels" . | nindent 4 }}
+    app.kubernetes.io/component: metrics
+spec:
+  type: ClusterIP
+  ports:
+    - name: metrics
+      port: {{ .Values.metrics.port }}
+      targetPort: metrics
+      protocol: TCP
+  selector:
+    {{- include "axle.selectorLabels" . | nindent 4 }}
+{{- end }}

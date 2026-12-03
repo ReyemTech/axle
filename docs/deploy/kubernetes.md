@@ -42,7 +42,9 @@ kubectl exec -n axle deploy/axle -- axl token create --label laptop
 | `publicUrl` | `""` | The address clients use (`AXL_PUBLIC_URL`), served in `/install.sh` and by **Connect a machine**. Empty: derived from the first ingress host (`https` when `ingress.tls` is set, else `http`). With no ingress host it stays unset and a non-loopback server answers 503. |
 | `trustedProxyHeader` | `null` | Header the enrollment rate limit reads the client address from (`AXL_TRUSTED_PROXY_HEADER`). `null` means `X-Forwarded-For` when `ingress.enabled` is true and unset otherwise; `""` never sets it. Use it only when your ingress overwrites the header. |
 | `service.type` / `service.port` | `ClusterIP` / `7420` | The service. |
-| `ingress.*` | disabled | Class, annotations, hosts, TLS. |
+| `ingress.*` | disabled | Class, annotations, hosts, TLS. Always routes to the `http` port only. |
+| `metrics.enabled` / `metrics.port` | `false` / `9420` | The Prometheus listener (`AXL_METRICS_BIND=0.0.0.0:<port>`), a `metrics` container port and a separate `<fullname>-metrics` Service, always `ClusterIP`. See [Metrics](#metrics). |
+| `metrics.serviceMonitor.enabled` / `.interval` / `.scrapeTimeout` / `.labels` | `false` / `30s` / `""` / `{}` | A prometheus-operator ServiceMonitor for the metrics Service. Needs `metrics.enabled`. |
 | `github.tokenSecret.name` / `.key` | `""` / `token` | An existing Secret holding a read-only GitHub token, mounted as `AXL_GITHUB_TOKEN` for the [GitHub delivery source](../delivery.md#github). Empty name: the source is off. |
 | `github.mergeTokenSecret.name` / `.key` | `""` / `token` | An existing Secret holding a second, write-capable GitHub token (contents and pull requests read and write), mounted as `AXL_GITHUB_MERGE_TOKEN` for [merging from the task page](../delivery.md#merging-from-the-task-page). Needs `github.tokenSecret` too. Empty name: nothing merges from the UI. In the read token's Secret, give it its own key. |
 | `secretKeySecret.name` / `.key` | `""` / `secret-key` | An existing Secret holding 32 random bytes in standard base64 (`openssl rand -base64 32`), mounted as `AXL_SECRET_KEY` to seal [delivery webhook](../delivery.md#signed-webhook) secrets. Empty name: webhooks are off. Keep the same key across upgrades. |
@@ -176,6 +178,89 @@ ingress:
 With `ingress.tls` set, `ui.cookieSecure` turns on automatically. Harnesses then use
 `AXL_SERVER_URL=https://axle.example.com`.
 
+## Metrics
+
+`metrics.enabled` turns on the server's Prometheus listener: the chart sets
+`AXL_METRICS_BIND=0.0.0.0:<metrics.port>`, adds a `metrics` port to the pod, and creates a
+separate `<release>-axle-metrics` Service (the base name cut to 55 characters), always `ClusterIP`. The listener answers only
+`GET /metrics` and has **no sign-in**, so the main Service never carries the metrics port
+(a `LoadBalancer` or `NodePort` `service.type` does not expose it) and the ingress always
+routes to `http`; scrape it from inside the cluster.
+The metric names and what they mean are in [Configuration: Metrics](../configuration.md#metrics),
+and the exposure in [Security: metrics](../security.md#metrics).
+
+```yaml
+metrics:
+  enabled: true
+  port: 9420
+  # With the prometheus-operator (e.g. kube-prometheus-stack) installed:
+  serviceMonitor:
+    enabled: true
+    interval: 30s
+    scrapeTimeout: 10s        # optional; empty uses Prometheus's default
+    labels:
+      release: kube-prometheus-stack   # whatever your Prometheus selects ServiceMonitors by
+```
+
+`serviceMonitor.enabled` without `metrics.enabled` fails the render, since there would be no
+port to scrape. Without the operator, leave `serviceMonitor` off and point a scrape job at
+the metrics Service (`<release>-axle-metrics.<namespace>.svc:9420`). To limit who can reach
+the port, add a NetworkPolicy that admits only your Prometheus pods to it.
+
+Example queries:
+
+```promql
+# Wakes failing, by trigger, over the last hour
+sum by (trigger) (increase(axl_wakes_total{outcome="failed"}[1h]))
+# Tasks autonomy is holding, by reason
+sum by (reason) (axl_autonomy_held_tasks)
+# GitHub poller budget left
+axl_github_rate_limit_remaining
+```
+
+Example alerts, as a prometheus-operator `PrometheusRule` (the same `rules` work in a plain
+Prometheus rules file):
+
+```yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: axle
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: axle
+      rules:
+        - alert: AxleWakesFailing
+          expr: sum by (trigger) (increase(axl_wakes_total{outcome="failed"}[30m])) > 0
+          for: 15m
+          annotations:
+            summary: "Axle wakes for {{ $labels.trigger }} are failing"
+        - alert: AxleTasksHeld
+          expr: sum by (reason) (axl_autonomy_held_tasks) > 0
+          for: 1h
+          annotations:
+            summary: "Autonomy has held tasks for an hour ({{ $labels.reason }})"
+        - alert: AxleGitHubRateLimitLow
+          expr: axl_github_rate_limit_remaining < 500
+          for: 10m
+          annotations:
+            summary: "GitHub poller has {{ $value }} requests left this hour"
+        - alert: AxleNoBridges
+          expr: axl_sse_subscribers{stream="v1"} == 0
+          for: 30m
+          annotations:
+            summary: "No agent bridge is connected to Axle"
+        - alert: AxleScrapeErrors
+          expr: increase(axl_scrape_errors_total[15m]) > 0
+          annotations:
+            summary: "Axle could not read the database for its gauges"
+```
+
+`AxleScrapeErrors` is the closest signal to database trouble: the server does not yet export
+store latency, so there is no p95 query to alert on.
+
 ## Check the chart
 
 ```sh
@@ -183,4 +268,5 @@ bash tests/helm.sh
 ```
 
 It lints and renders every mode and asserts the variables, the Secret, the schema
-rejections and the merged allowed hosts.
+rejections, the merged allowed hosts, and the metrics Service, ServiceMonitor and ingress
+backend.

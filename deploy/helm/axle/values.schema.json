@@ -207,6 +207,33 @@
         "key": { "type": "string", "minLength": 1 }
       }
     },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "not": { "const": 7420 },
+          "description": "Must differ from the main port (7420)"
+        },
+        "serviceMonitor": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "interval": { "type": "string", "pattern": "^([0-9]+(ms|s|m|h))+$" },
+            "scrapeTimeout": { "type": "string", "pattern": "^(([0-9]+(ms|s|m|h))+)?$" },
+            "labels": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
     "ingress": {
       "type": "object",
       "properties": {

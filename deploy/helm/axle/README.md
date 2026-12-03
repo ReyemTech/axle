@@ -22,6 +22,21 @@ none. The header is trusted as sent, so use it only when your ingress overwrites
 
 An `extraEnv` entry named `AXL_PUBLIC_URL` or `AXL_TRUSTED_PROXY_HEADER` overrides the chart's own value (no duplicate env entry is rendered).
 
+## Metrics (`metrics`)
+
+| Value | Default | Meaning |
+|---|---|---|
+| `metrics.enabled` | `false` | Sets `AXL_METRICS_BIND=0.0.0.0:<port>` and adds a `metrics` container port and a separate `<fullname>-metrics` Service, always `ClusterIP` whatever `service.type` is, labelled `app.kubernetes.io/component: metrics`. The listener serves only `GET /metrics`, without sign-in. |
+| `metrics.port` | `9420` | The metrics port, in the container and on the metrics Service. Must differ from `7420`. |
+| `metrics.serviceMonitor.enabled` | `false` | Render a prometheus-operator `ServiceMonitor` (`monitoring.coreos.com/v1`) that selects only the metrics Service (by its `component: metrics` label) and scrapes `port: metrics`, `path: /metrics`. Needs `metrics.enabled`; the render fails otherwise. |
+| `metrics.serviceMonitor.interval` | `30s` | Scrape interval. |
+| `metrics.serviceMonitor.scrapeTimeout` | `""` | Scrape timeout; empty leaves Prometheus's default. |
+| `metrics.serviceMonitor.labels` | `{}` | Extra labels on the ServiceMonitor, such as the `release` label your Prometheus selects by. |
+
+The main Service (whatever its `service.type`) and the ingress never carry the metrics port, so a `LoadBalancer` or `NodePort` Service does not expose it. An `extraEnv` entry named
+`AXL_METRICS_BIND` overrides the chart's value. Example values and alerts are in the
+[Kubernetes guide](../../../docs/deploy/kubernetes.md#metrics).
+
 ## UI sign-in (`ui`)
 
 `ui` controls how a human signs in to the web UI. Agents are not affected: MCP and `/v1`
@@ -119,4 +134,4 @@ ui:
 ```
 
 `bash tests/helm.sh` renders every mode and checks the variables, the Secret, the schema
-rejections and the merged allowed hosts.
+rejections, the merged allowed hosts and the metrics wiring.

@@ -15,6 +15,11 @@
 {{- end }}
 {{- end }}
 
+{{/* The metrics Service: the fullname cut to 55 characters so the name stays within 63. */}}
+{{- define "axle.metricsServiceName" -}}
+{{- printf "%s-metrics" (include "axle.fullname" . | trunc 55 | trimSuffix "-") }}
+{{- end }}
+
 {{- define "axle.labels" -}}
 helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
 {{ include "axle.selectorLabels" . }}

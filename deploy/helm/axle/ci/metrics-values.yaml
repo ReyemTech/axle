@@ -1,0 +1,13 @@
+database:
+  mode: sqlite
+persistence:
+  size: 1Gi
+metrics:
+  enabled: true
+  port: 9420
+  serviceMonitor:
+    enabled: true
+    interval: 15s
+    scrapeTimeout: 10s
+    labels:
+      release: kube-prometheus-stack
