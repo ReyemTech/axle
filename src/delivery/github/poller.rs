@@ -696,10 +696,10 @@ impl Poller {
                                 ));
                             }
                         }
-                        // The list is also the freshest base relationship for PRs that are
-                        // already linked but have not yet had an individual snapshot read.
-                        // Overlay open children only; the parent row must retain its previous
-                        // head snapshot for merged-parent detection and retry guidance.
+                        // The list can fill in a base relationship for newly linked PRs, but
+                        // preserve stored bases on existing rows: a child may already have
+                        // been retargeted by GitHub, and its old base identifies the merged
+                        // parent that still needs to be reported to its owner.
                         for row in &mut retarget_rows {
                             let Some(number) = row.pr.number else {
                                 continue;
@@ -708,6 +708,7 @@ impl Poller {
                                 && pull.state == "open"
                                 && pull.merged_at.is_none()
                                 && !pull.base.ref_.is_empty()
+                                && row.pr.base_ref.is_none()
                             {
                                 row.pr.base_ref = Some(pull.base.ref_.clone());
                             }
@@ -924,28 +925,10 @@ impl Poller {
                                 .await
                             {
                                 Ok(true) => {
-                                    let applied = if body.merged_at.is_some() {
-                                        self.applied(
-                                            self.delivery.apply_pr(&item.repo, &body, true).await,
-                                        )
-                                    } else {
-                                        let snapshot = crate::service::delivery::github::snapshot(
-                                            &item.repo, &body, true,
-                                        );
-                                        if let Err(e) = self
-                                            .store
-                                            .update_pr_snapshot(&snapshot, self.clock.now())
-                                            .await
-                                        {
-                                            (self.log)(format!(
-                                                "cannot refresh rewritten parent PR #{n}: {e}"
-                                            ));
-                                            false
-                                        } else {
-                                            true
-                                        }
-                                    };
-                                    if applied {
+                                    if self.applied(
+                                        self.delivery.apply_pr(&item.repo, &body, true).await,
+                                    ) {
+                                        st.head_seen(&item.repo, &body);
                                         self.commit(&key, etag).await;
                                     }
                                 }

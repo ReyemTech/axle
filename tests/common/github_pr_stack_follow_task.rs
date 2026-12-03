@@ -2096,6 +2096,128 @@ async fn rewritten_parent_merged_on_pull_only_path_applies_merge_and_retargets_c
 }
 
 #[tokio::test]
+async fn merged_parent_list_preserves_child_base_before_github_retarget_read() {
+    let f = fx().await;
+    let parent = f.claimed("Parent", 101).await;
+    let child = f.claimed("Child", 102).await;
+    let parent_ref = format!("feat/{}-parent", axle::domain::short_id(parent.id));
+    let child_ref = format!("feat/{}-child", axle::domain::short_id(child.id));
+    let initial = vec![
+        pull(101, &parent_ref, "aa1111", "main"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+    ];
+    f.stub.get(
+        LIST,
+        vec![StubResponse::ok(json!(initial.clone())).header("x-ratelimit-remaining", "40")],
+    );
+    f.reads(initial.clone());
+    f.quiet(&[(101, "aa1111"), (102, "bb2222")]);
+    f.poller.cycle().await;
+
+    f.advance_poll_interval();
+    f.stub.clear();
+    let mut merged_parent = merged_pull(101, &parent_ref, "aa1111");
+    merged_parent["merge_commit_sha"] = Value::Null;
+    // GitHub can retarget the child before this list snapshot is read. The linked row still
+    // carries the old base relationship needed to discover that the merged parent owns it.
+    let pulls = vec![
+        merged_parent.clone(),
+        pull(102, &child_ref, "bb2222", "main"),
+    ];
+    f.list(pulls.clone());
+    f.reads(pulls);
+    f.stub.get(
+        "/repos/acme/web/pulls/101",
+        vec![StubResponse::ok(merged_parent)],
+    );
+    let report = f.poller.cycle().await;
+    let requests = f.stub.requests();
+    assert_eq!(report.requests, 4, "requests: {requests:?}");
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.path_and_query == LIST),
+        "requests: {requests:?}"
+    );
+
+    let child_snapshot = f.store.task_pr(child.id).await.unwrap().unwrap();
+    assert_eq!(child_snapshot.base_ref.as_deref(), Some("main"));
+    assert_eq!(child_snapshot.stacked_on, None);
+    assert_eq!(
+        f.store
+            .task_thread(child.id)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|message| message
+                .subject
+                .as_deref()
+                .is_some_and(|subject| subject.contains("retarget")))
+            .count(),
+        1,
+        "the child owner must still receive post-merge retarget guidance"
+    );
+}
+
+#[tokio::test]
+async fn rewritten_parent_fast_forward_still_applies_dirty_conflict_state() {
+    let (f, parent, _child, _other, parent_ref, child_ref, other_ref) = three_task_stack().await;
+    f.advance_poll_interval();
+    let mut updated_parent = conflicting(pull(101, &parent_ref, "cc3333", "main"));
+    updated_parent["mergeable"] = Value::Null;
+    let pulls = vec![
+        updated_parent.clone(),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+        pull(103, &other_ref, "dd4444", "main"),
+    ];
+    f.reads(pulls);
+    f.stub.get(
+        "/repos/acme/web/pulls/101",
+        vec![
+            StubResponse::ok(updated_parent)
+                .etag("\"parent-v2\"")
+                .conditional(),
+        ],
+    );
+    f.stub.get(
+        "/repos/acme/web/compare/aa1111...cc3333",
+        vec![StubResponse::ok(json!({
+            "status": "ahead",
+            "ahead_by": 1,
+            "behind_by": 0
+        }))],
+    );
+    idle_owner(&f).await;
+
+    f.poller.cycle().await;
+
+    assert_eq!(
+        f.wake_attempts_for(parent.id, WakeTrigger::PrConflict)
+            .await,
+        1,
+        "the normal delivery path must wake the owner when a rewritten parent is dirty"
+    );
+    assert!(
+        f.store
+            .task_thread(parent.id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|message| message
+                .subject
+                .as_deref()
+                .is_some_and(|subject| subject.contains("conflicts")))
+    );
+
+    assert_eq!(
+        f.wake_attempts_for(parent.id, WakeTrigger::PrConflict)
+            .await,
+        1,
+        "processing the rewritten PR must not duplicate the conflict wake"
+    );
+}
+
+#[tokio::test]
 async fn merged_parent_pull_child_read_failure_preserves_parent_for_retry() {
     let (f, parent, child, _other, parent_ref, child_ref, other_ref) = three_task_stack().await;
     f.advance_poll_interval();
