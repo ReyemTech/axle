@@ -2298,6 +2298,25 @@ async fn merged_parent_list_preserves_child_base_before_github_retarget_read() {
         1,
         "the child owner must still receive post-merge retarget guidance"
     );
+    let retarget_note = f
+        .store
+        .task_thread(child.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|message| {
+            message
+                .subject
+                .as_deref()
+                .is_some_and(|subject| subject.contains("retarget"))
+        })
+        .expect("retarget guidance");
+    assert!(retarget_note.body.contains("Restack onto `origin/main`"));
+    assert!(
+        !retarget_note.body.contains("squash- or rebase-merged"),
+        "an unverified merge method must get neutral guidance: {}",
+        retarget_note.body
+    );
 }
 
 #[tokio::test]
@@ -2328,7 +2347,8 @@ async fn merging_multiple_stack_ancestors_retargets_and_guides_leaf_to_surviving
     let merged = vec![
         merged_ancestor,
         merged_middle,
-        pull(103, &leaf_ref, "cc3333", &middle_ref),
+        // GitHub has already moved the leaf to the now-merged intermediate ancestor.
+        pull(103, &leaf_ref, "cc3333", &ancestor_ref),
     ];
     f.list(merged.clone());
     f.reads(merged);

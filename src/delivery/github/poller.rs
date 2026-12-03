@@ -2054,8 +2054,15 @@ impl Poller {
                             .clear_pr_stack_parent(&child_pull.html_url)
                             .await?;
                         refreshed_children.insert(child_number, child_pull.clone());
+                        continue;
                     }
-                    continue;
+                    let points_at_merged_intermediate = merge_chain
+                        .iter()
+                        .skip(1)
+                        .any(|ancestor| ancestor.head.ref_ == child_pull.base.ref_);
+                    if !points_at_merged_intermediate {
+                        continue;
+                    }
                 }
                 let effective =
                     crate::service::settings::effective(&*self.store, Some(child.task.project_id))
@@ -2138,32 +2145,42 @@ impl Poller {
             return format!("Restack onto `origin/{default}` with `gh stack rebase`.");
         };
         let mut all_merge_commits = !merge_chain.is_empty();
+        let mut confirmed_non_merge = false;
+        let mut chain_verified = !merge_chain.is_empty();
         for merged in merge_chain {
             let Some(sha) = merged.merge_commit_sha.as_deref() else {
                 all_merge_commits = false;
-                break;
+                chain_verified = false;
+                continue;
             };
             if run.left() == 0 {
                 all_merge_commits = false;
+                chain_verified = false;
                 break;
             }
             run.report.requests += 1;
-            if !self
-                .client
-                .merge_parent_count(repo, sha)
-                .await
-                .is_ok_and(|parents| parents > 1)
-            {
-                all_merge_commits = false;
-                break;
+            match self.client.merge_parent_count(repo, sha).await {
+                Ok(parents) if parents > 1 => {}
+                Ok(1) => {
+                    all_merge_commits = false;
+                    confirmed_non_merge = true;
+                }
+                Ok(_) | Err(_) => {
+                    all_merge_commits = false;
+                    chain_verified = false;
+                }
             }
         }
-        if all_merge_commits {
+        if chain_verified && all_merge_commits {
             return "The parent chain was merged with merge commits; no rebase is needed.".into();
         }
+        let strategy = if chain_verified && confirmed_non_merge {
+            "At least one parent in the merged chain was squash- or rebase-merged. "
+        } else {
+            "Restack "
+        };
         format!(
-            "At least one parent in the merged chain was squash- or rebase-merged. Restack onto `origin/{default}` with \
-             `gh stack rebase`, or `git rebase --onto origin/{default} {}`.",
+            "{strategy}onto `origin/{default}` with `gh stack rebase`, or `git rebase --onto origin/{default} {}.",
             immediate.head.sha
         )
     }
