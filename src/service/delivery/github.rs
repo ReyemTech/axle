@@ -237,7 +237,7 @@ impl DeliveryService {
     }
 
     /// Records idempotent per-PR restack markers and one note for the top task. The poller
-    /// writes its completion cursor only after this succeeds, then calls `wake_restack_owner`.
+    /// advances the restack cursor only after the stable-ID wake is published.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn notify_restack(
         &self,
@@ -331,25 +331,28 @@ impl DeliveryService {
         &self,
         task: &Task,
         rewritten_tip: &str,
-    ) -> Result<(), DeliveryError> {
+    ) -> Result<bool, DeliveryError> {
         let Some(wake) = &self.wake else {
-            return Ok(());
+            return Ok(true);
         };
         let Some(current) = self.store.get_task(task.id).await? else {
-            return Ok(());
+            return Ok(true);
         };
         match (current.owner_session_id, current.owner_agent_id) {
             (Some(_), _) => {
                 let id = format!("restack-{}-{rewritten_tip}", current.id);
-                wake.wake_restack_owner(&current, &id).await?;
+                wake.wake_restack_owner(&current, &id)
+                    .await
+                    .map_err(Into::into)
             }
             (None, Some(agent)) => {
                 let id = format!("restack-{}-{rewritten_tip}", current.id);
-                wake.wake_restack_agent(agent, &id).await?;
+                wake.wake_restack_agent(agent, &id)
+                    .await
+                    .map_err(Into::into)
             }
-            (None, None) => {}
+            (None, None) => Ok(true),
         }
-        Ok(())
     }
 
     pub(super) fn system_note(

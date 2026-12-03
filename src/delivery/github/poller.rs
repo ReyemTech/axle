@@ -1774,12 +1774,16 @@ impl Poller {
                     &markers,
                 )
                 .await?;
-            // The wake service durably reserves or queues the wake before this cursor is
-            // advanced. If the wake call fails, the next poll retries; after a sent wake,
-            // the reservation prevents a duplicate sent wake during that retry window.
-            self.delivery
+            // A busy or unwakeable owner leaves this head eligible for a later poll; only a
+            // durable stable-ID event publication completes the wake side of the cursor.
+            let woke = self
+                .delivery
                 .wake_restack_owner(&top.task, &updated.head.sha)
                 .await?;
+            if !woke {
+                complete = false;
+                continue;
+            }
             let claimed = self
                 .store
                 .claim_restack(&top.pr.url, &updated.head.sha)

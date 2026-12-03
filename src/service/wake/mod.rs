@@ -414,22 +414,24 @@ impl WakeService {
     /// Sends the owner a restack prompt with an id stable for this task and rewritten head.
     /// If a prior attempt reserved the session but failed to publish its outbox event, retry
     /// that same id so bridges can deduplicate a previously delivered copy.
-    pub async fn wake_restack_owner(&self, task: &Task, id: &str) -> StoreResult<()> {
+    pub async fn wake_restack_owner(&self, task: &Task, id: &str) -> StoreResult<bool> {
         let Some(session) = task.owner_session_id else {
-            return Ok(());
+            return Ok(false);
         };
         let _routing = self.routing.lock().await;
         let now = self.clock.now();
         let existing = self.store.last_wake_sent(session).await?;
         if existing.is_some_and(|attempt| {
-            attempt.trigger == WakeTrigger::Restack && attempt.task_id == Some(task.id)
+            attempt.trigger == WakeTrigger::Restack
+                && attempt.task_id == Some(task.id)
+                && attempt.detail.as_deref() == Some(id)
         }) {
             self.publish_restack_wake(session, task, id).await?;
-            return Ok(());
+            return Ok(true);
         }
         self.wake_owner_locked(task, session, WakeTrigger::Restack, None, now, Some(id))
             .await
-            .map(|_| ())
+            .map(|sent| sent.is_some())
     }
 
     /// Logs a wake of `task`'s owner about `trigger` as `skipped` ([`CAUSED_BY_OWNER`])
@@ -715,6 +717,11 @@ impl WakeService {
         // Busy first: a steer-eligible wake may steer the running turn; anything else is
         // deferred (the caps are checked again when a deferred wake is sent).
         if self.busy(session, now).await? {
+            if trigger == WakeTrigger::Restack {
+                return self
+                    .steer_owner(task, session, trigger, from, now, restack_id)
+                    .await;
+            }
             return self
                 .steer_or_defer(task, session, trigger, from, now, restack_id)
                 .await;
@@ -724,9 +731,12 @@ impl WakeService {
                 .await?;
             return Ok(None);
         }
-        // A cap defers the wake rather than dropping it: the ticker sends it once the cap
-        // allows (`fire_pending`).
+        // Other wake triggers are deferred until the cap allows. A restack wake stays
+        // retryable so its stable event ID remains attached to its notification.
         if let Some(why) = self.cap_hold(session, Some(task.id), trigger, now).await? {
+            if trigger == WakeTrigger::Restack {
+                return Ok(None);
+            }
             self.defer(task, session, trigger, from, why, now).await?;
             return Ok(None);
         }
@@ -734,6 +744,11 @@ impl WakeService {
         if !self.store.reserve_session(&reservation).await? {
             // It went busy (or was reserved) since it was read.
             if self.busy(session, now).await? {
+                if trigger == WakeTrigger::Restack {
+                    return self
+                        .steer_owner(task, session, trigger, from, now, restack_id)
+                        .await;
+                }
                 return self
                     .steer_or_defer(task, session, trigger, from, now, restack_id)
                     .await;
@@ -752,7 +767,8 @@ impl WakeService {
             session: Some(session),
             from,
             outcome: WakeOutcome::Sent,
-            detail: None,
+            detail: (trigger == WakeTrigger::Restack)
+                .then(|| restack_id.unwrap_or("restack").to_string()),
             at: now,
         })
         .await?;
@@ -1210,7 +1226,7 @@ impl WakeService {
 
     /// Agent-only restack owners use the same stable event id and retry behavior as session
     /// owners, with a taskless inbox prompt.
-    pub async fn wake_restack_agent(&self, agent: AgentId, id: &str) -> StoreResult<()> {
+    pub async fn wake_restack_agent(&self, agent: AgentId, id: &str) -> StoreResult<bool> {
         let agent = survivor(&*self.store, agent).await?;
         let _routing = self.routing.lock().await;
         let now = self.clock.now();
@@ -1221,17 +1237,19 @@ impl WakeService {
                     .last_wake_sent(session.id)
                     .await?
                     .is_some_and(|attempt| {
-                        attempt.trigger == WakeTrigger::Restack && attempt.task_id.is_none()
+                        attempt.trigger == WakeTrigger::Restack
+                            && attempt.task_id.is_none()
+                            && attempt.detail.as_deref() == Some(id)
                     })
             {
                 continue;
             }
             self.publish_restack_agent_wake(session.id, id).await?;
-            return Ok(());
+            return Ok(true);
         }
         self.wake_agent_locked(agent, WakeTrigger::Restack, None, now, Some(id))
-            .await?;
-        Ok(())
+            .await
+            .map(|sent| sent.is_some())
     }
 
     /// `wake_agent` once the routing lock is held, for a wake `from` a peer (a direct
@@ -1276,7 +1294,8 @@ impl WakeService {
                 session: Some(session.id),
                 from,
                 outcome: WakeOutcome::Sent,
-                detail: None,
+                detail: (trigger == WakeTrigger::Restack)
+                    .then(|| restack_id.unwrap_or("restack").to_string()),
                 at: now,
             })
             .await?;
@@ -1288,6 +1307,12 @@ impl WakeService {
                 self.request_wake(session.id, None, trigger, false).await;
             }
             return Ok(Some(session.id));
+        }
+
+        if trigger == WakeTrigger::Restack {
+            // A restack notice stays retryable until the stable-ID prompt can be published.
+            // Do not enqueue or steer through the generic pending-wake path.
+            return Ok(None);
         }
 
         let mut sessions: Vec<_> = self

@@ -314,6 +314,23 @@ impl Fx {
     }
 }
 
+async fn idle_owner(f: &Fx) {
+    let now = f.clock.now();
+    f.store
+        .report_turn(
+            f.owner.session.id,
+            Some(axle::domain::TurnState::Idle),
+            Some(axle::domain::WakeChannel::ClaudeSocket),
+            now - time::Duration::seconds(10),
+        )
+        .await
+        .unwrap();
+    f.store
+        .touch_heartbeat(f.owner.session.id, now)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn cross_task_base_records_parent_and_base_change_clears_it() {
     let f = fx().await;
@@ -430,6 +447,7 @@ async fn parent_force_push_is_not_missed_when_pr_list_omits_parent() {
             "behind_by": 2
         }))],
     );
+    idle_owner(&f).await;
     f.poller.cycle().await;
 
     assert!(
@@ -449,6 +467,53 @@ async fn parent_force_push_is_not_missed_when_pr_list_omits_parent() {
     assert_eq!(parent_pr.head_sha.as_deref(), Some("dd4444"));
 
     f.advance_poll_interval();
+    f.clock.advance(time::Duration::seconds(1));
+    f.list(
+        (200..250)
+            .map(|number| pull(number, &format!("unlinked-{number}"), "cc3333", "main"))
+            .collect(),
+    );
+    f.reads(vec![
+        pull(101, &parent_ref, "ee5555", "main"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+    ]);
+    f.quiet(&[(101, "ee5555"), (102, "bb2222")]);
+    f.stub.get(
+        "/repos/acme/web/compare/dd4444...ee5555",
+        vec![StubResponse::ok(json!({
+            "status": "diverged",
+            "ahead_by": 1,
+            "behind_by": 3
+        }))],
+    );
+    idle_owner(&f).await;
+    f.poller.cycle().await;
+    assert_eq!(
+        f.store
+            .task_pr(parent.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .head_sha
+            .as_deref(),
+        Some("dd4444"),
+        "a capped second wake must leave the parent snapshot retryable"
+    );
+    assert_eq!(
+        f.store
+            .task_pr(child.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .restack_sha
+            .as_deref(),
+        Some("dd4444"),
+        "a capped second wake must leave the restack cursor on the prior tip"
+    );
+
+    f.clock.advance(time::Duration::hours(1));
+    f.advance_poll_interval();
+    idle_owner(&f).await;
     f.list(
         (200..250)
             .map(|number| pull(number, &format!("unlinked-{number}"), "cc3333", "main"))
@@ -477,7 +542,10 @@ async fn parent_force_push_is_not_missed_when_pr_list_omits_parent() {
             .head_sha
             .as_deref(),
         Some("ee5555"),
-        "single-PR reads must advance the parent snapshot after the comparison is handled"
+        "single-PR read must advance after notice; paths: {:?}; wake: {:?}; session: {:?}",
+        f.stub.paths(),
+        f.store.last_wake_sent(f.owner.session.id).await.unwrap(),
+        f.store.get_session(f.owner.session.id).await.unwrap()
     );
     assert_eq!(
         f.store
@@ -619,7 +687,6 @@ async fn restack_wake_outbox_failure_retries_with_same_event_id() {
     );
 
     f.restart_poller();
-    f.advance_poll_interval();
     f.list(changed.clone());
     f.reads(changed);
     f.quiet(&[(101, "cc3333"), (102, "bb2222")]);
@@ -637,6 +704,227 @@ async fn restack_wake_outbox_failure_retries_with_same_event_id() {
         );
     }
     assert_eq!(f.restack_wakes(child.id).await, 1);
+
+    f.advance_poll_interval();
+    f.clock.advance(time::Duration::seconds(1));
+    f.clock.advance(time::Duration::hours(1));
+    let now = f.clock.now();
+    f.store
+        .report_turn(
+            f.owner.session.id,
+            Some(axle::domain::TurnState::Idle),
+            Some(axle::domain::WakeChannel::ClaudeSocket),
+            now - time::Duration::seconds(10),
+        )
+        .await
+        .unwrap();
+    f.store
+        .touch_heartbeat(f.owner.session.id, now)
+        .await
+        .unwrap();
+    let next = vec![
+        pull(101, &parent_ref, "dd4444", "main"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+    ];
+    f.list(next.clone());
+    f.reads(next.clone());
+    f.quiet(&[(101, "dd4444"), (102, "bb2222")]);
+    f.stub.get(
+        "/repos/acme/web/compare/cc3333...dd4444",
+        vec![StubResponse::ok(json!({
+            "status": "diverged",
+            "ahead_by": 1,
+            "behind_by": 3
+        }))],
+    );
+    f.poller.cycle().await;
+    let next_id = format!("restack-{}-dd4444", child.id);
+    let mut next_wake_id = None;
+    while let Ok(event) = events.try_recv() {
+        if let axle::events::Event::WakeRequested {
+            trigger: WakeTrigger::Restack,
+            id,
+            ..
+        } = event
+        {
+            next_wake_id = id;
+        }
+    }
+    assert_eq!(
+        next_wake_id.as_deref(),
+        Some(next_id.as_str()),
+        "paths: {:?}; parent: {:?}; child: {:?}",
+        f.stub.paths(),
+        f.store.task_pr(parent.id).await.unwrap(),
+        f.store.task_pr(child.id).await.unwrap()
+    );
+    assert_eq!(f.restack_wakes(child.id).await, 2);
+}
+
+#[tokio::test]
+async fn busy_owner_retries_restack_wake_without_advancing_cursor() {
+    let f = fx().await;
+    let parent = f.claimed("Parent", 101).await;
+    let child = f.claimed("Child", 102).await;
+    let parent_ref = format!("feat/{}-parent", axle::domain::short_id(parent.id));
+    let child_ref = format!("feat/{}-child", axle::domain::short_id(child.id));
+    let initial = vec![
+        pull(101, &parent_ref, "aa1111", "main"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+    ];
+    f.list(initial.clone());
+    f.reads(initial.clone());
+    f.quiet(&[(101, "aa1111"), (102, "bb2222")]);
+    f.poller.cycle().await;
+
+    f.advance_poll_interval();
+    let now = f.clock.now();
+    f.store
+        .report_turn(
+            f.owner.session.id,
+            Some(axle::domain::TurnState::Busy),
+            Some(axle::domain::WakeChannel::ClaudeSocket),
+            now,
+        )
+        .await
+        .unwrap();
+    f.store
+        .touch_heartbeat(f.owner.session.id, now)
+        .await
+        .unwrap();
+    let changed = vec![
+        pull(101, &parent_ref, "cc3333", "main"),
+        pull(102, &child_ref, "bb2222", &parent_ref),
+    ];
+    f.list(changed.clone());
+    f.reads(changed.clone());
+    f.quiet(&[(101, "cc3333"), (102, "bb2222")]);
+    f.stub.get(
+        "/repos/acme/web/compare/aa1111...cc3333",
+        vec![StubResponse::ok(json!({
+            "status": "diverged",
+            "ahead_by": 1,
+            "behind_by": 2
+        }))],
+    );
+    f.poller.cycle().await;
+    assert_eq!(
+        f.store
+            .task_pr(child.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .restack_sha,
+        None,
+        "busy owner deferral must leave the restack cursor retryable"
+    );
+    assert_eq!(f.restack_wakes(child.id).await, 0);
+
+    f.advance_poll_interval();
+    let now = f.clock.now();
+    f.store
+        .report_turn(
+            f.owner.session.id,
+            Some(axle::domain::TurnState::Idle),
+            Some(axle::domain::WakeChannel::ClaudeSocket),
+            now - time::Duration::seconds(10),
+        )
+        .await
+        .unwrap();
+    f.store
+        .touch_heartbeat(f.owner.session.id, now)
+        .await
+        .unwrap();
+    f.list(changed.clone());
+    f.reads(changed.clone());
+    f.quiet(&[(101, "cc3333"), (102, "bb2222")]);
+    f.stub.get(
+        "/repos/acme/web/compare/aa1111...cc3333",
+        vec![StubResponse::ok(json!({
+            "status": "diverged",
+            "ahead_by": 1,
+            "behind_by": 2
+        }))],
+    );
+    idle_owner(&f).await;
+    f.poller.cycle().await;
+    assert_eq!(
+        f.store
+            .task_pr(child.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .restack_sha
+            .as_deref(),
+        Some("cc3333")
+    );
+    assert_eq!(f.restack_wakes(child.id).await, 1);
+}
+
+#[tokio::test]
+async fn agent_only_restack_wake_defers_retry_until_an_idle_session() {
+    let f = fx().await;
+    let mut events = f.state.bus.subscribe();
+    let now = f.clock.now();
+    f.store
+        .report_turn(
+            f.owner.session.id,
+            Some(axle::domain::TurnState::Busy),
+            Some(axle::domain::WakeChannel::CodexAppServer),
+            now,
+        )
+        .await
+        .unwrap();
+    assert!(
+        events.try_recv().is_err(),
+        "busy owner must not get a generic wake"
+    );
+    f.store
+        .touch_heartbeat(f.owner.session.id, now)
+        .await
+        .unwrap();
+    let id = "restack-task-cc3333";
+    assert!(
+        !f.state
+            .wake
+            .wake_restack_agent(f.owner.agent.id, id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        f.store
+            .pending_wakes(Some(f.owner.session.id))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let now = f.clock.now();
+    f.store
+        .report_turn(
+            f.owner.session.id,
+            Some(axle::domain::TurnState::Idle),
+            Some(axle::domain::WakeChannel::ClaudeSocket),
+            now - time::Duration::seconds(10),
+        )
+        .await
+        .unwrap();
+    f.store
+        .touch_heartbeat(f.owner.session.id, now)
+        .await
+        .unwrap();
+    assert!(
+        f.state
+            .wake
+            .wake_restack_agent(f.owner.agent.id, id)
+            .await
+            .unwrap()
+    );
+    let event = events.try_recv().unwrap();
+    let axle::events::Event::WakeRequested { id: wake_id, .. } = event else {
+        panic!("expected an agent restack wake")
+    };
+    assert_eq!(wake_id.as_deref(), Some(id));
 }
 
 #[tokio::test]
@@ -795,6 +1083,7 @@ async fn parent_force_push_sends_one_restack_note_to_the_top_task() {
             "behind_by": 2
         }))],
     );
+    idle_owner(&f).await;
     f.poller.cycle().await;
 
     let events = f.store.task_events(child.id).await.unwrap();
@@ -884,6 +1173,7 @@ async fn competing_restack_claim_does_not_duplicate_successful_wake() {
             "behind_by": 2
         }))],
     );
+    idle_owner(&f).await;
 
     let (_wrapper, mut paused) = f.pause_poll_store_on("claim_restack");
     let cycle = f.poller.cycle();
