@@ -35,7 +35,7 @@ adds the bridge, hooks and a short instructions block to each harness it finds.
 |---|---|
 | `--server URL` | Connect to this server, logging in first if the machine has no token for it. |
 | `--code CODE` | A one-time code from the web UI (`XXXXX-XXXXX`), used with `--server`. Skips the browser. |
-| `--harness NAME` | Only configure this harness: `claude-code`, `codex`, `opencode`, `qwen`, `goose` or `deepseek`. Repeat for several. |
+| `--harness NAME` | Only configure this harness: `claude-code`, `codex`, `copilot`, `opencode`, `qwen`, `goose` or `deepseek`. Repeat for several. |
 | `--local` | Run the server on this machine as a [background service](#axl-service). |
 | `--port PORT` | Port for the local service (implies `--local`; default 7420). |
 | `--force` | With `--server`: switch even if this machine is connected to another server. A `--code` counts as consent already. Without a code, a saved token the new server already accepts is kept (see [`axl login`](#axl-login)). |
@@ -58,6 +58,7 @@ What it changes, per harness:
 |---|---|---|---|
 | Claude Code | yes | yes: SessionStart, UserPromptSubmit, PreToolUse (Agent/Task only), PostToolUse, Stop, Notification, SessionEnd, PreCompact, SubagentStart, SubagentStop | An Axle-owned plugin under `~/.axl/integrations/claude-code/`, linked into `~/.claude/skills/axle` (user-scope entries in `~/.claude.json` and `~/.claude/settings.json` as the fallback), and the rules block in `~/.claude/CLAUDE.md` |
 | Codex | yes | yes: SessionStart, PostToolUse, Stop | `~/.codex/config.toml` |
+| GitHub Copilot CLI | yes | yes: sessionStart, postToolUse, agentStop | `$COPILOT_HOME/mcp-config.json`, `$COPILOT_HOME/hooks/axle.json` and `$COPILOT_HOME/copilot-instructions.md` (default `~/.copilot/`) |
 | OpenCode | yes | none: OpenCode has no shell hooks | `~/.config/opencode/` |
 | Qwen Code | yes | none; pull only | `~/.qwen/settings.json` and `~/.qwen/QWEN.md` |
 | Goose | yes | none; pull only | `~/.config/goose/config.yaml` and `~/.config/goose/.goosehints` |
@@ -65,9 +66,11 @@ What it changes, per harness:
 
 Each harness also gets a short block of instructions telling the agent how to use the Axle
 tools, between `# >>> axle >>>` and `# <<< axle <<<` markers: `~/.claude/CLAUDE.md` for
-Claude Code (created if missing) and `AGENTS.md` for Codex and OpenCode, `QWEN.md` for Qwen Code, `.goosehints` for Goose and
+Claude Code (created if missing), `AGENTS.md` for Codex and OpenCode, `copilot-instructions.md` for Copilot CLI, `QWEN.md` for Qwen Code, `.goosehints` for Goose and
 `AGENTS.md` in `$DSH_HOME` for DeepSeek. `axl uninstall`
-removes exactly that block. Codex hooks run `axl hook <event> --harness codex`.
+removes exactly that block. Codex hooks run `axl hook <event> --harness codex`, Copilot
+CLI hooks `axl hook <event> --harness copilot`; `hooks/axle.json` is Axle's own file, and
+uninstall deletes it.
 Codex asks you to trust new hooks the next time it starts; review them with `/hooks`.
 Existing hand-made `axle` entries are adopted rather than duplicated. An install made
 before the PreCompact hook gets it the next time you run `axl install`; until then a
@@ -251,6 +254,22 @@ is not available: it runs `codex app-server --listen ws://127.0.0.1:<free port>`
 Code, whose own app-server owns the thread. Exits with the TUI's exit code. See
 [Codex: waking an idle session](harnesses/codex.md#waking-an-idle-session).
 
+## `axl copilot`
+
+```sh
+axl copilot [copilot args…]
+```
+
+Starts the GitHub Copilot CLI so Axle can wake it: on Copilot 1.0.100 or newer it runs
+`copilot --ui-server --port <free port> [copilot args…]` with
+`AXL_COPILOT_SERVER=127.0.0.1:<port>` set, so the hooks and the bridge find the server.
+On an older Copilot, or one whose version cannot be read, it starts plain `copilot [copilot
+args…]` (mail through the hooks, no idle wake) and says why. `--ui-server` and `--port` are
+refused, since the launcher owns them. The server listens on loopback **without
+authentication** while Copilot runs; on a shared machine use plain `copilot`. Exits with
+Copilot's exit code. See
+[GitHub Copilot CLI: waking an idle session](harnesses/copilot-cli.md#waking-an-idle-session).
+
 ## `axl opencode`
 
 ```text
@@ -423,6 +442,9 @@ Claude Agent SDK host such as Conductor or T3 Code, Claude Code 2.1.105 or later
 When the rewake is off there, the line says why, for example
 `wake: none (asyncRewake off in T3 Code: Claude Code 2.1.104 is older than 2.1.105)`. Qwen
 Code, Goose and DeepSeek sessions show `none` (`axl status` lists them as "pull only").
+Copilot CLI sessions also show `none` for now, even when started with `axl copilot`: the
+`copilot-ui` channel is reported once the server can store it (see
+[GitHub Copilot CLI](harnesses/copilot-cli.md#waking-an-idle-session)).
 When Codex is found or installed, a `Codex multi_agent_v2` line shows Codex's multi-agent v2
 flag: `on (set by axl)`, `on (yours)`, `off (yours)` or `not set` (see
 [Codex: set up](harnesses/codex.md#set-up)). When a `codex` is on the `PATH`, a `Codex wake` line says whether this machine can wake

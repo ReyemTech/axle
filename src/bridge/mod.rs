@@ -10,6 +10,7 @@
 pub mod adapters;
 pub mod codex_binding;
 pub mod codex_rpc;
+pub mod copilot_rpc;
 pub mod drivers;
 pub mod embedding;
 pub mod natives;
@@ -431,12 +432,15 @@ impl Bridge {
         *self.inner.adapter.lock().expect("adapter lock") = Some(adapter);
     }
 
-    /// The adapter's exact turn state, while its channel is up.
+    /// The adapter's exact turn state, while its channel is up, or (for an adapter whose
+    /// channel the store cannot hold yet) while it says it is attached.
     async fn adapter_turn(&self) -> Option<TurnState> {
-        if self.wake_channel(self.inner.config.session_id) == WakeChannel::None {
+        let adapter = self.inner.adapter.lock().expect("adapter lock").clone()?;
+        if self.wake_channel(self.inner.config.session_id) == WakeChannel::None
+            && !adapter.turns_without_channel()
+        {
             return None;
         }
-        let adapter = self.inner.adapter.lock().expect("adapter lock").clone()?;
         adapter
             .turn_state()
             .await
@@ -1390,5 +1394,57 @@ mod tests {
         want.sort();
         assert_eq!(active_chats(&chats, &seen, now, NATIVE_IDLE), want);
         assert_eq!(chats.len(), 3, "nothing is unmapped");
+    }
+    /// A stub adapter: a fixed turn, and whether it may report it without a channel.
+    struct Stub {
+        turn: Option<TurnState>,
+        without_channel: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl wake::WakeAdapter for Stub {
+        fn channel(&self) -> WakeChannel {
+            WakeChannel::None
+        }
+        async fn check(&self) -> bool {
+            true
+        }
+        fn turns_without_channel(&self) -> bool {
+            self.without_channel
+        }
+        async fn turn_state(&self) -> Option<TurnState> {
+            self.turn
+        }
+        async fn poke(&self, _text: &str) -> wake::PokeOutcome {
+            wake::PokeOutcome::Failed("stub".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn adapter_turn_needs_a_channel_unless_the_adapter_says_otherwise() {
+        let home = TempHome::new();
+        let env = Env::from_pairs([("HOME", home.0.to_str().unwrap())]);
+        let bridge = Bridge::new(Config::resolve("copilot", &home.0, &env));
+        let session = bridge.inner.config.session_id;
+        let set = |turn, without_channel| {
+            bridge.set_adapter(Arc::new(Stub {
+                turn,
+                without_channel,
+            }))
+        };
+        // Codex, OpenCode, Claude: nothing from the adapter while the channel is none.
+        set(Some(TurnState::Busy), false);
+        assert_eq!(bridge.adapter_turn().await, None);
+        bridge.set_wake_channel(session, WakeChannel::CodexAppServer);
+        assert_eq!(bridge.adapter_turn().await, Some(TurnState::Busy));
+        bridge.set_wake_channel(session, WakeChannel::None);
+        // Copilot attached: its turn goes through with the channel still none.
+        set(Some(TurnState::Busy), true);
+        assert_eq!(bridge.adapter_turn().await, Some(TurnState::Busy));
+        // Copilot not attached (or gated off): nothing.
+        set(None, true);
+        assert_eq!(bridge.adapter_turn().await, None);
+        set(Some(TurnState::Unknown), true);
+        assert_eq!(bridge.adapter_turn().await, None);
     }
 }

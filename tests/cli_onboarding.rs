@@ -942,7 +942,8 @@ async fn full_home(srv: &Server) -> TempHome {
         )
         .write(".qwen/settings.json", "{\n  \"theme\": \"q\"\n}\n")
         .write(".config/goose/config.yaml", "# goose\nGOOSE_MODE: auto\n")
-        .write(".dsh/cordis.patch.yml", "# dsh\n- remove: [x]\n");
+        .write(".dsh/cordis.patch.yml", "# dsh\n- remove: [x]\n")
+        .write(".copilot/mcp-config.json", "{\n  \"mcpServers\": {}\n}\n");
     connect(&home, srv).await;
     home
 }

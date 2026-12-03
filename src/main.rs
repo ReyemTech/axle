@@ -41,13 +41,13 @@ enum Command {
     /// Stdio MCP bridge a harness spawns per session (reads AXL_TOKEN or ~/.axl/token,
     /// AXL_SERVER_URL, AXL_PROJECT)
     Bridge {
-        /// The harness this session runs in, e.g. claude-code, codex, opencode, qwen, goose, deepseek
+        /// The harness this session runs in, e.g. claude-code, codex, copilot, opencode, qwen, goose, deepseek
         #[arg(long)]
         harness: String,
     },
-    /// Claude Code or Codex hook: reads the hook JSON on stdin, prints hook JSON on stdout.
-    /// Always exits 0 (fail-open); problems are one line on stderr. Codex's commands add
-    /// `--harness codex`. `rewake` (Claude Code's asyncRewake Stop handler) exits 2 when it
+    /// Claude Code, Codex or Copilot CLI hook: reads the hook JSON on stdin, prints hook JSON on stdout.
+    /// Always exits 0 (fail-open); problems are one line on stderr. Codex's and Copilot's
+    /// commands add `--harness codex` / `--harness copilot`. `rewake` (Claude Code's asyncRewake Stop handler) exits 2 when it
     /// wakes an idle Claude Agent SDK session.
     Hook {
         /// session-start | user-prompt-submit | pre-tool-use | post-tool-use | stop | session-end |
@@ -62,6 +62,14 @@ enum Command {
     /// and T3 Code
     Codex {
         /// Arguments for the Codex TUI
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Start the GitHub Copilot CLI so Axle can wake it: runs `copilot --ui-server --port
+    /// <free> [args…]` and exports AXL_COPILOT_SERVER (Copilot 1.0.100+; older versions start
+    /// plain, with hooks only). The server is unauthenticated loopback while it runs
+    Copilot {
+        /// Arguments for the Copilot CLI
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -491,6 +499,9 @@ async fn main() -> ExitCode {
         }
         Command::Codex { args } => {
             return axle::cli::codex::run(args, std::env::var_os("PATH")).await;
+        }
+        Command::Copilot { args } => {
+            return axle::cli::copilot::run(args, std::env::var_os("PATH")).await;
         }
         Command::Opencode { args } => {
             return axle::cli::opencode::run(args, std::env::var_os("PATH")).await;

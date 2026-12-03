@@ -17,8 +17,8 @@ use crate::client::{
 use crate::daemon::ServiceState;
 use crate::domain::WakeChannel;
 use crate::install::{
-    EditError, Harness, Manifest, Plan, axl_path, claude_code, codex, deepseek, goose, opencode,
-    qwen,
+    EditError, Harness, Manifest, Plan, axl_path, claude_code, codex, copilot, deepseek, goose,
+    opencode, qwen,
 };
 use crate::usage::cursor;
 
@@ -710,6 +710,7 @@ fn plan_for(h: Harness, home: &Path, axl: &Path, manifest: &Manifest) -> Result<
             claude_code::plan_install(home, axl, manifest, claude_code::MODE).map(|r| r.0)
         }
         Harness::Codex => codex::plan_install(home, axl, manifest).map(|r| r.0),
+        Harness::Copilot => copilot::plan_install(home, axl, manifest).map(|r| r.0),
         Harness::Opencode => opencode::plan_install(home, axl, manifest).map(|r| r.0),
         Harness::Qwen => qwen::plan_install(home, axl, manifest).map(|r| r.0),
         Harness::Goose => goose::plan_install(home, axl, manifest).map(|r| r.0),

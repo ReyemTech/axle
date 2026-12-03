@@ -179,6 +179,12 @@ pub trait WakeAdapter: Send + Sync {
     /// The harness's own view of the turn, when it has one. An adapter's exact state beats
     /// the hooks' `<pid>.turn` report.
     async fn turn_state(&self) -> Option<TurnState>;
+    /// Whether `turn_state` may be reported while `channel()` is `none`. A channel the
+    /// store cannot hold yet (Copilot's `copilot-ui`, axl-280c2329) still has an exact turn
+    /// once attached; every other adapter reports turns only while its channel is up.
+    fn turns_without_channel(&self) -> bool {
+        false
+    }
     /// Delivers `text` to the session.
     async fn poke(&self, text: &str) -> PokeOutcome;
     /// Delivers one wake. An adapter with a controller picks start or steer here; the

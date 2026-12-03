@@ -3,6 +3,7 @@
 
 pub mod claude_code;
 pub mod codex;
+pub mod copilot;
 pub mod deepseek;
 pub mod fsutil;
 pub mod git_guard;
@@ -38,6 +39,7 @@ pub const INSTRUCTIONS: &str = include_str!("instructions.md");
 pub enum Harness {
     ClaudeCode,
     Codex,
+    Copilot,
     Opencode,
     Qwen,
     Goose,
@@ -45,9 +47,10 @@ pub enum Harness {
 }
 
 impl Harness {
-    pub const ALL: [Harness; 6] = [
+    pub const ALL: [Harness; 7] = [
         Harness::ClaudeCode,
         Harness::Codex,
+        Harness::Copilot,
         Harness::Opencode,
         Harness::Qwen,
         Harness::Goose,
@@ -58,6 +61,7 @@ impl Harness {
         match self {
             Harness::ClaudeCode => "claude-code",
             Harness::Codex => "codex",
+            Harness::Copilot => "copilot",
             Harness::Opencode => "opencode",
             Harness::Qwen => "qwen",
             Harness::Goose => "goose",
@@ -88,6 +92,7 @@ impl Harness {
         let (dir, bin) = match self {
             Harness::ClaudeCode => (home.join(".claude"), "claude"),
             Harness::Codex => (home.join(".codex"), "codex"),
+            Harness::Copilot => (copilot::home_dir(home), "copilot"),
             Harness::Opencode => (home.join(".config").join("opencode"), "opencode"),
             Harness::Qwen => (home.join(".qwen"), "qwen"),
             Harness::Goose => (home.join(".config").join("goose"), "goose"),

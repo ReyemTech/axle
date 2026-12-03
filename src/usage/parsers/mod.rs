@@ -118,6 +118,8 @@ pub fn for_harness(h: Harness) -> &'static dyn Parser {
     match h {
         Harness::ClaudeCode => &CLAUDE_CODE,
         Harness::Codex => &CODEX,
+        // Never asked for: the hooks collect no usage for Copilot (`hook::usage`).
+        Harness::Copilot => &CLAUDE_CODE,
     }
 }
 

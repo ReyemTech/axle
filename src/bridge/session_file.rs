@@ -160,6 +160,14 @@ pub enum ChannelRecord {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<String>,
     },
+    /// A GitHub Copilot CLI session on the server `axl copilot` started beside the TUI
+    /// (`copilot --ui-server --port <p>`).
+    CopilotUi {
+        /// `127.0.0.1:<port>`, from `AXL_COPILOT_SERVER`.
+        address: String,
+        /// Copilot's own session id (the hook payload's `sessionId`).
+        session_id: String,
+    },
 }
 
 impl std::fmt::Debug for ChannelRecord {
@@ -180,6 +188,14 @@ impl std::fmt::Debug for ChannelRecord {
                 .field("thread_id", thread_id)
                 .field("via", via)
                 .field("host", host)
+                .finish(),
+            ChannelRecord::CopilotUi {
+                address,
+                session_id,
+            } => f
+                .debug_struct("CopilotUi")
+                .field("address", address)
+                .field("session_id", session_id)
                 .finish(),
         }
     }
@@ -209,7 +225,7 @@ impl WakeFile {
             ChannelRecord::ClaudeSocket { socket, token } => {
                 Some((socket.as_path(), token.as_deref()))
             }
-            ChannelRecord::CodexAppServer { .. } => None,
+            _ => None,
         })
     }
 
@@ -221,7 +237,18 @@ impl WakeFile {
                 via,
                 host,
             } => Some((thread_id.as_str(), via, host.as_deref())),
-            ChannelRecord::ClaudeSocket { .. } => None,
+            _ => None,
+        })
+    }
+
+    /// The Copilot server record, if any: `(address, copilot session id)`.
+    pub fn copilot(&self) -> Option<(&str, &str)> {
+        self.channels.iter().find_map(|c| match c {
+            ChannelRecord::CopilotUi {
+                address,
+                session_id,
+            } => Some((address.as_str(), session_id.as_str())),
+            _ => None,
         })
     }
 
