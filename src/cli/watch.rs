@@ -349,8 +349,14 @@ impl Watcher {
                                 Ok(Some(p)) if p.wake => {
                                     (mail_notice(p.count as usize), None, None, true, true)
                                 }
-                                // Nothing that would wake it, the lease is gone (the next
-                                // renewal says so), or the server cannot say now.
+                                // The server cannot say now: read durable state again once a
+                                // renewal succeeds.
+                                Err(_) => {
+                                    reconcile_owed = true;
+                                    continue;
+                                }
+                                // Nothing that would wake it, or the lease is gone (the next
+                                // renewal says so).
                                 _ => continue,
                             }
                         }
