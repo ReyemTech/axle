@@ -2025,6 +2025,59 @@ async fn automatic_retarget_notice_repairs_snapshot_after_write_failure() {
 }
 
 #[tokio::test]
+async fn automatic_retarget_retry_keeps_surviving_open_ancestor_link() {
+    let mut f = fx().await;
+    let ancestor = f.claimed("Ancestor", 101).await;
+    let parent = f.claimed("Parent", 102).await;
+    let child = f.claimed("Child", 103).await;
+    let ancestor_ref = format!("feat/{}-ancestor", axle::domain::short_id(ancestor.id));
+    let parent_ref = format!("feat/{}-parent", axle::domain::short_id(parent.id));
+    let child_ref = format!("feat/{}-child", axle::domain::short_id(child.id));
+    let initial = vec![
+        pull(101, &ancestor_ref, "aa1111", "main"),
+        pull(102, &parent_ref, "bb2222", &ancestor_ref),
+        pull(103, &child_ref, "cc3333", &parent_ref),
+    ];
+    f.list(initial.clone());
+    f.reads(initial.clone());
+    f.quiet(&[(101, "aa1111"), (102, "bb2222"), (103, "cc3333")]);
+    f.poller.cycle().await;
+    f.fail_poll_store_once("update_pr_snapshot");
+
+    f.advance_poll_interval();
+    f.stub.clear();
+    let mut merged = merged_pull(102, &parent_ref, "bb2222");
+    merged["base"] = json!({"ref": ancestor_ref});
+    merged["merge_commit_sha"] = Value::Null;
+    let pulls = vec![
+        pull(101, &ancestor_ref, "aa1111", "main"),
+        merged,
+        pull(103, &child_ref, "cc3333", &parent_ref),
+    ];
+    f.list(pulls.clone());
+    f.reads(pulls.clone());
+    f.stub.on(
+        "PATCH",
+        "/repos/acme/web/pulls/103",
+        vec![StubResponse::ok(json!({"base": ancestor_ref}))],
+    );
+    f.poller.cycle().await;
+
+    f.advance_poll_interval();
+    f.stub.clear();
+    f.list(pulls.clone());
+    f.reads(vec![
+        pull(101, &ancestor_ref, "aa1111", "main"),
+        merged_pull(102, &parent_ref, "bb2222"),
+    ]);
+    f.poller.cycle().await;
+
+    let repaired = f.store.task_pr(child.id).await.unwrap().unwrap();
+    assert_eq!(repaired.base_ref.as_deref(), Some(ancestor_ref.as_str()));
+    assert_eq!(repaired.stacked_on, Some((ancestor.id, 101)));
+}
+
+#[tokio::test]
 async fn merged_parent_retargets_open_child_with_write_token() {
     let f = fx().await;
     assert!(

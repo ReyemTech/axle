@@ -2092,29 +2092,30 @@ impl Poller {
                 if let Some(notice) = existing_notice {
                     let automatic_prefix =
                         format!("Parent PR merged; PR #{child_number} now targets `");
-                    if let Some(target) = notice
+                    let target = notice
                         .body
                         .strip_prefix(&automatic_prefix)
                         .and_then(|suffix| suffix.split_once('`').map(|(target, _)| target))
-                        .filter(|target| !target.is_empty())
-                        && child.pr.base_ref.as_deref() != Some(target)
-                    {
-                        let snapshot = PrSnapshot {
-                            repo: child.pr.repo.clone(),
-                            number: child_number,
-                            state: child.pr.state,
-                            title: child.pr.title.clone().unwrap_or_default(),
-                            head_ref: child.pr.head_ref.clone().unwrap_or_default(),
-                            head_sha: child.pr.head_sha.clone().unwrap_or_default(),
-                            base_ref: target.to_owned(),
-                            default_branch: None,
-                            merged_at: child.pr.merged_at,
-                            merge_commit_sha: child.pr.merge_commit_sha.clone(),
-                            mergeable: child.pr.mergeable.clone(),
-                        };
-                        self.store
-                            .update_pr_snapshot(&snapshot, self.clock.now())
-                            .await?;
+                        .filter(|target| !target.is_empty());
+                    if let Some(target) = target {
+                        if child.pr.base_ref.as_deref() != Some(target) {
+                            let snapshot = PrSnapshot {
+                                repo: child.pr.repo.clone(),
+                                number: child_number,
+                                state: child.pr.state,
+                                title: child.pr.title.clone().unwrap_or_default(),
+                                head_ref: child.pr.head_ref.clone().unwrap_or_default(),
+                                head_sha: child.pr.head_sha.clone().unwrap_or_default(),
+                                base_ref: target.to_owned(),
+                                default_branch: None,
+                                merged_at: child.pr.merged_at,
+                                merge_commit_sha: child.pr.merge_commit_sha.clone(),
+                                mergeable: child.pr.mergeable.clone(),
+                            };
+                            self.store
+                                .update_pr_snapshot(&snapshot, self.clock.now())
+                                .await?;
+                        }
                         if let Some(mut pull) = pulls
                             .iter()
                             .find(|pull| pull.number == child_number)
@@ -2123,9 +2124,10 @@ impl Poller {
                             pull.base.ref_ = target.to_owned();
                             refreshed_children.insert(child_number, pull);
                         }
+                    } else {
+                        self.store.clear_pr_stack_parent(&child.pr.url).await?;
+                        detached_children.insert(child_number);
                     }
-                    self.store.clear_pr_stack_parent(&child.pr.url).await?;
-                    detached_children.insert(child_number);
                     continue;
                 }
                 if run.left() > 0 {
