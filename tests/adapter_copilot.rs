@@ -5,7 +5,7 @@
 
 mod common;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -404,4 +404,109 @@ async fn claude_hook_silent_inside_copilot() {
     let v: Value = serde_json::from_str(out.stdout.as_deref().unwrap()).unwrap();
     assert!(v["additionalContext"].as_str().unwrap().contains("axle"));
     assert!(v.get("hookSpecificOutput").is_none());
+}
+
+/// A fake `/v1` that answers every request 200 and keeps each heartbeat body.
+async fn fake_v1(beats: Arc<std::sync::Mutex<Vec<Value>>>) -> String {
+    use axum::routing::post;
+    let app = axum::Router::new()
+        .route("/v1/register", post(|| async { "{}" }))
+        .route(
+            "/v1/heartbeat",
+            post(move |body: axum::Json<Value>| async move {
+                beats.lock().unwrap().push(body.0);
+                "{}"
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    url
+}
+
+/// `axl bridge --harness copilot` as Copilot starts it from `axl copilot`.
+fn spawn_copilot_bridge(
+    home: &Scratch,
+    server: &str,
+    copilot: &str,
+    bin: &Path,
+) -> tokio::process::Child {
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_axl"))
+        .args(["bridge", "--harness", "copilot"])
+        .current_dir(&home.0)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", &home.0)
+        .env("AXL_SERVER_URL", server)
+        .env("AXL_TOKEN", "tok-cp")
+        .env("AXL_PROJECT", "github.com/reyemtech/copilot-turns")
+        .env("AXL_HEARTBEAT_MS", "50")
+        .env("AXL_COPILOT_BIN", bin)
+        .env("AXL_COPILOT_SERVER", copilot)
+        .env("COPILOT_AGENT_SESSION_ID", NATIVE)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+}
+
+/// Until the store accepts `copilot-ui`, an attached Copilot session still reports its turn
+/// from `session.event` on the heartbeat, with no wake channel; a gated-off one reports
+/// nothing from the adapter.
+#[tokio::test]
+async fn copilot_turn_reaches_the_heartbeat_without_a_channel() {
+    let beats: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+    let v1 = fake_v1(beats.clone()).await;
+    let home = Scratch::new();
+    let mut copilot = fake_server().await;
+    let bin = fake_copilot(&home, "1.0.119");
+    let _bridge = spawn_copilot_bridge(&home, &v1, &copilot.address, &bin);
+    assert_eq!(next(&mut copilot.requests).await["method"], "connect");
+    assert_eq!(
+        next(&mut copilot.requests).await["method"],
+        "session.resume"
+    );
+    copilot
+        .notify
+        .send(event(NATIVE, "assistant.turn_start"))
+        .unwrap();
+    let mut busy = None;
+    for _ in 0..200 {
+        busy = beats
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|b| b["turn_state"] == "busy")
+            .cloned();
+        if busy.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let busy = busy.unwrap_or_else(|| panic!("{:?}", beats.lock().unwrap()));
+    assert!(busy.get("wake_channel").is_none(), "{busy}");
+
+    // Gated off (below 1.0.100): never attaches, so no turn from the adapter.
+    let beats: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+    let v1 = fake_v1(beats.clone()).await;
+    let home = Scratch::new();
+    let mut copilot = fake_server().await;
+    let bin = fake_copilot(&home, "1.0.99");
+    let _bridge = spawn_copilot_bridge(&home, &v1, &copilot.address, &bin);
+    for _ in 0..200 {
+        if beats.lock().unwrap().len() >= 5 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let seen = beats.lock().unwrap().clone();
+    assert!(seen.len() >= 5, "{seen:?}");
+    assert!(
+        seen.iter()
+            .all(|b| b.get("turn_state").is_none() && b.get("wake_channel").is_none()),
+        "{seen:?}"
+    );
+    assert!(copilot.requests.try_recv().is_err(), "connected anyway");
 }

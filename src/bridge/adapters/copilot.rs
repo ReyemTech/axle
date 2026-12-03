@@ -437,6 +437,13 @@ impl WakeAdapter for CopilotAdapter {
         }
     }
 
+    /// Attached, the turn from `session.event` is exact even though the channel reports
+    /// `none` until the store accepts `copilot-ui` (axl-280c2329); unattached, disabled or
+    /// gated off, `turn_state` is `None`.
+    fn turns_without_channel(&self) -> bool {
+        true
+    }
+
     async fn turn_state(&self) -> Option<TurnState> {
         let conn = self.current().await?;
         let state = *conn.turn.borrow();
