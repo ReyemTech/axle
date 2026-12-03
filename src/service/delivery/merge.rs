@@ -614,7 +614,7 @@ mod tests {
             repo: "acme/api".into(),
             ..finding(Severity::P1, FindingState::Open)
         };
-        assert!(not_ready(&pr(), &[other_number, other_repo], Severity::P2, false).is_empty());
+        assert!(not_ready(&pr(), &[other_number, other_repo], Severity::P2).is_empty());
     }
 
     #[test]

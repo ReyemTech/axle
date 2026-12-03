@@ -166,6 +166,8 @@ pub fn hhmm(t: OffsetDateTime) -> String {
     format!("{:02}:{:02}", t.hour(), t.minute())
 }
 
+type MergeQueueCache = HashMap<(String, i64), (OffsetDateTime, Option<String>)>;
+
 pub struct GithubClient {
     http: reqwest::Client,
     api_url: String,
@@ -173,13 +175,13 @@ pub struct GithubClient {
     store: Arc<dyn Store>,
     clock: Arc<dyn Clock>,
     rate: Mutex<RateInfo>,
-    merge_queue_cache: Mutex<HashMap<(String, i64), (OffsetDateTime, Option<String>)>>,
+    merge_queue_cache: Mutex<MergeQueueCache>,
     /// Counts requests and keeps the rate reading (`axl_github_*`), when set.
     metrics: Option<Arc<crate::metrics::Metrics>>,
 }
 
 fn cache_merge_queue_state(
-    cache: &mut HashMap<(String, i64), (OffsetDateTime, Option<String>)>,
+    cache: &mut MergeQueueCache,
     key: (String, i64),
     checked_at: OffsetDateTime,
     state: Option<String>,
@@ -188,20 +190,20 @@ fn cache_merge_queue_state(
     cache.retain(|_, (cached_at, _)| {
         *cached_at <= checked_at && checked_at - *cached_at < MERGE_QUEUE_CACHE_TTL
     });
-    if !cache.contains_key(&key) && cache.len() >= max_entries {
-        if let Some(oldest_key) = cache
+    if !cache.contains_key(&key)
+        && cache.len() >= max_entries
+        && let Some(oldest_key) = cache
             .iter()
             .min_by_key(|(_, (cached_at, _))| *cached_at)
             .map(|(cached_key, _)| (*cached_key).clone())
-        {
-            cache.remove(&oldest_key);
-        }
+    {
+        cache.remove(&oldest_key);
     }
     cache.insert(key, (checked_at, state));
 }
 
 fn cached_merge_queue_state(
-    cache: &HashMap<(String, i64), (OffsetDateTime, Option<String>)>,
+    cache: &MergeQueueCache,
     key: &(String, i64),
     now: OffsetDateTime,
 ) -> Option<Option<String>> {
