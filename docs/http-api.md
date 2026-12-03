@@ -431,9 +431,10 @@ use up the peer budgets; any other peer message must pass the peer guards. Mail 
 to the agent (not the session) counts only when the router already sent this session a wake
 for it, since the router picks one of the agent's sessions; agent mail it never routed is
 left to its deferred and pending wakes. The session caps are not applied, since this stands in for a
-wake already counted against them. `200 {"wake": bool, "count", "newer", "cursor"}`: `count` messages
+wake already counted against them. `200 {"wake": bool, "count", "newer", "held", "cursor"}`: `count` messages
 would wake the session, `newer` undelivered direct messages are newer than `after` whatever
-the rules say, and `cursor` is the newest message considered (the caller's `after`
+the rules say, `held` would wake it but are held for now (wake-ups paused, quiet hours, peer
+mail while the session is busy; the watcher asks again after its next renewal), and `cursor` is the newest message considered (the caller's `after`
 when there is none), which the watcher stores once it has printed.
 
 ## `GET /v1/session`

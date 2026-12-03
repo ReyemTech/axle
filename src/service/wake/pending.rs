@@ -27,6 +27,10 @@ pub struct PendingMail {
     /// How many undelivered direct messages are newer than the cursor, whatever the rules
     /// say: 0 means a mail wake from the stream has nothing left to announce.
     pub newer: u32,
+    /// How many of those would wake it but are held for now (wake-ups paused, quiet hours,
+    /// peer mail while the session is busy): the watcher reconciles again later, since the
+    /// router will not resend a wake it already routed.
+    pub held: u32,
     /// The newest message considered, whether or not it wakes: the watcher's next cursor
     /// once it has printed. The caller's own cursor when nothing newer was found.
     pub cursor: Option<MessageId>,
@@ -64,13 +68,20 @@ impl WakeService {
             wake: false,
             count: 0,
             newer,
+            held: 0,
             cursor,
         };
         // The session caps are not applied: this replaces a wake the router already counted
         // against them (the one lost in the gap), so they would refuse exactly the case it
         // exists for. Mail the caps deferred comes back as the deferred wake, at least once.
-        if mail.is_empty() || self.store.server_settings().await?.wake_paused {
+        if mail.is_empty() {
             return Ok(none);
+        }
+        if self.store.server_settings().await?.wake_paused {
+            return Ok(PendingMail {
+                held: newer,
+                ..none
+            });
         }
         let busy = s.turn_state == TurnState::Busy;
         let home = self
@@ -79,26 +90,30 @@ impl WakeService {
             .await?
             .and_then(|a| a.project_id);
         let mut count = 0;
+        let mut held = 0;
         for m in &mail {
             let Some(trigger) = self.mail_trigger(m, recipient, session, now).await? else {
                 continue;
             };
             // Peer mail waits for the turn to end; it never steers.
             if busy && !super::human_trigger(trigger) {
+                held += 1;
                 continue;
             }
             if self.quiet_hours_hold(home, trigger).await? {
+                held += 1;
                 continue;
             }
             count += 1;
         }
         Ok(if count == 0 {
-            none
+            PendingMail { held, ..none }
         } else {
             PendingMail {
                 wake: true,
                 count,
                 newer,
+                held,
                 cursor,
             }
         })

@@ -355,6 +355,12 @@ impl Watcher {
                                     reconcile_owed = true;
                                     continue;
                                 }
+                                // Mail held for now (paused, quiet hours, busy with peer mail):
+                                // the router will not resend its wake, so ask again later.
+                                Ok(Some(p)) if p.held > 0 => {
+                                    reconcile_owed = true;
+                                    continue;
+                                }
                                 // Nothing that would wake it, or the lease is gone (the next
                                 // renewal says so).
                                 _ => continue,

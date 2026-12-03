@@ -577,7 +577,7 @@ async fn pending_respects_quiet_hours_and_pause() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(
         body,
-        json!({"wake": true, "count": 1, "newer": 1, "cursor": id})
+        json!({"wake": true, "count": 1, "newer": 1, "held": 0, "cursor": id})
     );
 
     // Paused wake-ups wake nobody; the cursor still names what was considered.
@@ -596,7 +596,7 @@ async fn pending_respects_quiet_hours_and_pause() {
     let (_, body) = srv.pending(session, "w", None).await;
     assert_eq!(
         body,
-        json!({"wake": false, "count": 0, "newer": 1, "cursor": id})
+        json!({"wake": false, "count": 0, "newer": 1, "held": 1, "cursor": id})
     );
     srv.state
         .store
@@ -625,6 +625,8 @@ async fn pending_respects_quiet_hours_and_pause() {
     .unwrap();
     let (_, body) = srv.pending(session, "w", None).await;
     assert_eq!(body["wake"], json!(false), "{body}");
+    // Held, not dropped: the watcher asks again after its next renewal.
+    assert_eq!(body["held"], json!(1), "{body}");
     // ...except the human's own mail, with human_mail_only.
     axle::service::settings::set(
         &*srv.state.store,
@@ -641,7 +643,7 @@ async fn pending_respects_quiet_hours_and_pause() {
     let (_, body) = srv.pending(session, "w", Some(id)).await;
     assert_eq!(
         body,
-        json!({"wake": false, "count": 0, "newer": 0, "cursor": id})
+        json!({"wake": false, "count": 0, "newer": 0, "held": 0, "cursor": id})
     );
 }
 
@@ -666,7 +668,7 @@ async fn pending_skips_project_wide_mail() {
     let (_, body) = srv.pending(session, "w", None).await;
     assert_eq!(
         body,
-        json!({"wake": true, "count": 1, "newer": 1, "cursor": id})
+        json!({"wake": true, "count": 1, "newer": 1, "held": 0, "cursor": id})
     );
 }
 
@@ -716,6 +718,7 @@ fn fake_pending(mail: &[String], after: Option<&str>) -> Value {
         "wake": !newer.is_empty(),
         "count": newer.len(),
         "newer": newer.len(),
+        "held": 0,
         "cursor": mail.last().map(String::as_str).or(after),
     })
 }
@@ -1041,7 +1044,7 @@ async fn pending_recovers_a_routed_peer_wake_over_budget() {
     let (_, body) = srv.pending(me, "w", Some(routed)).await;
     assert_eq!(
         body,
-        json!({"wake": false, "count": 0, "newer": 1, "cursor": fresh})
+        json!({"wake": false, "count": 0, "newer": 1, "held": 0, "cursor": fresh})
     );
 }
 
@@ -1157,7 +1160,7 @@ async fn agent_mail_is_recovered_only_by_the_session_it_was_routed_to() {
     let (_, body) = srv.pending(b, "wb", None).await;
     assert_eq!(
         body,
-        json!({"wake": false, "count": 0, "newer": 1, "cursor": to_agent})
+        json!({"wake": false, "count": 0, "newer": 1, "held": 0, "cursor": to_agent})
     );
 
     // Agent mail never routed to any session: no watcher recovers it.
@@ -1166,7 +1169,7 @@ async fn agent_mail_is_recovered_only_by_the_session_it_was_routed_to() {
     let (_, body) = srv.pending(a, "wa", Some(to_agent)).await;
     assert_eq!(
         body,
-        json!({"wake": false, "count": 0, "newer": 1, "cursor": unrouted})
+        json!({"wake": false, "count": 0, "newer": 1, "held": 0, "cursor": unrouted})
     );
 
     // Mail to session B only B can read: recovered for B.
@@ -1174,7 +1177,7 @@ async fn agent_mail_is_recovered_only_by_the_session_it_was_routed_to() {
     let (_, body) = srv.pending(b, "wb", Some(unrouted)).await;
     assert_eq!(
         body,
-        json!({"wake": true, "count": 1, "newer": 1, "cursor": to_b})
+        json!({"wake": true, "count": 1, "newer": 1, "held": 0, "cursor": to_b})
     );
 }
 

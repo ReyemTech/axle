@@ -67,6 +67,10 @@ pub struct Pending {
     /// say (`None` from a server that does not send it).
     #[serde(default)]
     pub newer: Option<u32>,
+    /// How many would wake it but are held for now (paused, quiet hours, busy): reconcile
+    /// again later. 0 from a server that does not send it.
+    #[serde(default)]
+    pub held: u32,
     /// The newest message the server considered: the next cursor once printed.
     #[serde(default)]
     pub cursor: Option<String>,
