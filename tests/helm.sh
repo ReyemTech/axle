@@ -9,6 +9,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 expect() { [ "$1" = "$2" ] || fail "$3: expected '$2', got '$1'"; }
 
 helm lint "$CHART"
+helm lint "$CHART" -f "$CHART/ci/metrics-values.yaml"
 
 # kind of every document, and one document selected by kind
 render() { helm template t "$CHART" "$@"; }
@@ -187,6 +188,45 @@ expect "$(env_of --set secretKeySecret.name=axle-keys --set secretKeySecret.key=
   delivery "secret key secret key"
 rejects "an empty secret key key" --set secretKeySecret.name=k --set secretKeySecret.key=
 rejects "an inline secret key" --set secretKeySecret.value=x
+
+# metrics: off by default; enabled adds the env, the container and Service ports; the
+# ServiceMonitor needs both flags; the ingress never routes to the metrics port
+M="$CHART/ci/metrics-values.yaml"
+expect "$(count ServiceMonitor -f "$S")" 0 "no ServiceMonitor by default"
+expect "$(has_env AXL_METRICS_BIND)" 0 "no AXL_METRICS_BIND by default"
+expect "$(doc Service -f "$S" | yq '[.spec.ports[] | select(.name == "metrics")] | length')" 0 "no metrics Service port by default"
+expect "$(doc Deployment -f "$S" | yq '[.spec.template.spec.containers[0].ports[] | select(.name == "metrics")] | length')" 0 \
+  "no metrics container port by default"
+expect "$(env_val AXL_METRICS_BIND --set metrics.enabled=true)" 0.0.0.0:9420 "AXL_METRICS_BIND when enabled"
+expect "$(env_val AXL_METRICS_BIND --set metrics.enabled=true --set metrics.port=9500)" 0.0.0.0:9500 "AXL_METRICS_BIND custom port"
+expect "$(doc Deployment -f "$S" --set metrics.enabled=true | yq '.spec.template.spec.containers[0].ports[] | select(.name == "metrics") | .containerPort')" \
+  9420 "metrics container port"
+expect "$(doc Service -f "$S" --set metrics.enabled=true | yq '.spec.ports[] | select(.name == "metrics") | .port + "/" + .targetPort')" \
+  9420/metrics "metrics Service port"
+expect "$(count ServiceMonitor -f "$S" --set metrics.enabled=true)" 0 "no ServiceMonitor without serviceMonitor.enabled"
+expect "$(has_env AXL_METRICS_BIND --set metrics.enabled=true \
+  --set 'extraEnv[0].name=AXL_METRICS_BIND' --set 'extraEnv[0].value=0.0.0.0:9999')" 1 \
+  "extraEnv AXL_METRICS_BIND: exactly one entry"
+sm="$(doc ServiceMonitor -f "$M")"
+expect "$(echo "$sm" | yq '.apiVersion')" monitoring.coreos.com/v1 "ServiceMonitor apiVersion"
+expect "$(echo "$sm" | yq '.spec.endpoints[0].port')" metrics "ServiceMonitor port"
+expect "$(echo "$sm" | yq '.spec.endpoints[0].path')" /metrics "ServiceMonitor path"
+expect "$(echo "$sm" | yq '.spec.endpoints[0].interval')" 15s "ServiceMonitor interval"
+expect "$(echo "$sm" | yq '.spec.endpoints[0].scrapeTimeout')" 10s "ServiceMonitor scrapeTimeout"
+expect "$(echo "$sm" | yq '.metadata.labels.release')" kube-prometheus-stack "ServiceMonitor extra label"
+expect "$(echo "$sm" | yq '.spec.selector.matchLabels."app.kubernetes.io/name"')" axle "ServiceMonitor selector"
+expect "$(doc ServiceMonitor -f "$M" --set metrics.serviceMonitor.scrapeTimeout= | yq '.spec.endpoints[0] | has("scrapeTimeout")')" \
+  false "no scrapeTimeout when unset"
+expect "$(doc ServiceMonitor -f "$S" --set metrics.enabled=true --set metrics.serviceMonitor.enabled=true | yq '.spec.endpoints[0].interval')" \
+  30s "ServiceMonitor default interval"
+ing="$(doc Ingress -f "$M" --set ingress.enabled=true --set 'ingress.hosts[0].host=axle.example.com')"
+expect "$(echo "$ing" | yq '[.spec.rules[].http.paths[].backend.service.port.name] | unique | join(",")')" http \
+  "ingress routes only to http with metrics on"
+rejects "serviceMonitor without metrics" --set metrics.serviceMonitor.enabled=true
+has "$(helm template t "$CHART" -f "$S" --set metrics.serviceMonitor.enabled=true 2>&1 || true)" \
+  "metrics.serviceMonitor.enabled needs metrics.enabled=true" || fail "serviceMonitor error message"
+rejects "metrics on the main port" --set metrics.enabled=true --set metrics.port=7420
+rejects "an unknown metrics key" --set metrics.bind=x
 
 # ingress is off by default and renders when enabled
 expect "$(count Ingress -f "$CHART/ci/sqlite-values.yaml")" 0 "ingress off by default"

@@ -102,6 +102,21 @@ Behind a reverse proxy also set `AXL_TRUSTED_PROXY_HEADER` (for example `X-Forwa
 so the enrollment limit counts clients, not the proxy; see
 [security](../security.md#enrollment).
 
+## Metrics
+
+Set `AXL_METRICS_BIND` to open the Prometheus listener on a second port, and publish that
+port only where your scraper can reach it. It answers only `GET /metrics` and has no
+sign-in, so never route it through the reverse proxy. Add to the `docker run`:
+
+```sh
+  -e AXL_METRICS_BIND=0.0.0.0:9420 \
+  -p 127.0.0.1:9420:9420 \
+```
+
+`127.0.0.1:` keeps it on the host's loopback; with Prometheus in another container on the
+same Docker network, skip `-p` and scrape `axle:9420`. See
+[Configuration: Metrics](../configuration.md#metrics) for the metric names and example queries.
+
 ## Behind a reverse proxy
 
 Terminate TLS in the proxy and set `AXL_COOKIE_SECURE=true`. The UI and `/v1/events` use

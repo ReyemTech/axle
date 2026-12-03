@@ -96,6 +96,22 @@ service:
   type: ClusterIP
   port: 7420
 
+# Prometheus metrics (docs/configuration.md#metrics). Enabled: the server opens a second
+# listener on metrics.port (AXL_METRICS_BIND=0.0.0.0:<port>) that serves only GET /metrics,
+# with no sign-in, and the Service gets a `metrics` port. The ingress never routes to it.
+metrics:
+  enabled: false
+  port: 9420
+  # A prometheus-operator ServiceMonitor (monitoring.coreos.com/v1). Needs metrics.enabled
+  # and the operator's CRDs in the cluster.
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    # Empty: Prometheus's default. Must not exceed interval.
+    scrapeTimeout: ""
+    # Extra labels, e.g. the `release` label your Prometheus selects ServiceMonitors by.
+    labels: {}
+
 ingress:
   enabled: false
   className: ""
