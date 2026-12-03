@@ -26,14 +26,14 @@ An `extraEnv` entry named `AXL_PUBLIC_URL` or `AXL_TRUSTED_PROXY_HEADER` overrid
 
 | Value | Default | Meaning |
 |---|---|---|
-| `metrics.enabled` | `false` | Sets `AXL_METRICS_BIND=0.0.0.0:<port>` and adds a `metrics` port to the container and the Service. The listener serves only `GET /metrics`, without sign-in. |
-| `metrics.port` | `9420` | The metrics port, in the container and on the Service. Must differ from `7420`. |
-| `metrics.serviceMonitor.enabled` | `false` | Render a prometheus-operator `ServiceMonitor` (`monitoring.coreos.com/v1`) scraping `port: metrics`, `path: /metrics`. Needs `metrics.enabled`; the render fails otherwise. |
+| `metrics.enabled` | `false` | Sets `AXL_METRICS_BIND=0.0.0.0:<port>` and adds a `metrics` container port and a separate `<fullname>-metrics` Service, always `ClusterIP` whatever `service.type` is, labelled `app.kubernetes.io/component: metrics`. The listener serves only `GET /metrics`, without sign-in. |
+| `metrics.port` | `9420` | The metrics port, in the container and on the metrics Service. Must differ from `7420`. |
+| `metrics.serviceMonitor.enabled` | `false` | Render a prometheus-operator `ServiceMonitor` (`monitoring.coreos.com/v1`) that selects only the metrics Service (by its `component: metrics` label) and scrapes `port: metrics`, `path: /metrics`. Needs `metrics.enabled`; the render fails otherwise. |
 | `metrics.serviceMonitor.interval` | `30s` | Scrape interval. |
 | `metrics.serviceMonitor.scrapeTimeout` | `""` | Scrape timeout; empty leaves Prometheus's default. |
 | `metrics.serviceMonitor.labels` | `{}` | Extra labels on the ServiceMonitor, such as the `release` label your Prometheus selects by. |
 
-The ingress always routes to the `http` port, never to `metrics`. An `extraEnv` entry named
+The main Service (whatever its `service.type`) and the ingress never carry the metrics port, so a `LoadBalancer` or `NodePort` Service does not expose it. An `extraEnv` entry named
 `AXL_METRICS_BIND` overrides the chart's value. Example values and alerts are in the
 [Kubernetes guide](../../../docs/deploy/kubernetes.md#metrics).
 

@@ -98,7 +98,8 @@ service:
 
 # Prometheus metrics (docs/configuration.md#metrics). Enabled: the server opens a second
 # listener on metrics.port (AXL_METRICS_BIND=0.0.0.0:<port>) that serves only GET /metrics,
-# with no sign-in, and the Service gets a `metrics` port. The ingress never routes to it.
+# with no sign-in, behind its own <fullname>-metrics Service, always ClusterIP whatever
+# service.type is. The main Service and the ingress never carry it.
 metrics:
   enabled: false
   port: 9420
