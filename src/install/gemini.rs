@@ -520,30 +520,25 @@ fn remove_axle_hooks(hooks: &CstObject) {
                 continue;
             };
             for handler in handlers.elements() {
-                let is_axle = handler
+                let name = handler
                     .as_object()
                     .and_then(|h| h.get("name"))
                     .and_then(|p| p.value())
                     .and_then(|n| n.as_string_lit())
                     .and_then(|s| s.decoded_value().ok())
-                    .is_some_and(|name| name.starts_with("axle-"))
-                    && handler
+                    .and_then(|name| name.strip_prefix("axle-").map(str::to_owned));
+                let event = name
+                    .as_deref()
+                    .filter(|event| matches!(*event, "session-start" | "stop"));
+                let is_axle = event.is_some_and(|event| {
+                    handler
                         .as_object()
                         .and_then(|h| h.get("command"))
                         .and_then(|p| p.value())
                         .and_then(|n| n.as_string_lit())
                         .and_then(|s| s.decoded_value().ok())
-                        .is_some_and(|command| {
-                            let parts: Vec<_> = command.split_whitespace().collect();
-                            parts
-                                .first()
-                                .is_some_and(|program| program.rsplit('/').next() == Some("axl"))
-                                && parts.len() >= 5
-                                && parts[parts.len() - 4] == "hook"
-                                && matches!(parts[parts.len() - 3], "session-start" | "stop")
-                                && parts[parts.len() - 2] == "--harness"
-                                && parts[parts.len() - 1] == "gemini"
-                        });
+                        .is_some_and(|command| is_gemini_hook_command(&command, event))
+                });
                 if is_axle {
                     handler.remove();
                 }

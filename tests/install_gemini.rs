@@ -262,6 +262,61 @@ fn gemini_hook_paths_with_spaces_are_quoted_and_rewritten_once() {
 }
 
 #[test]
+fn gemini_uninstall_removes_quoted_hooks_and_restores_other_settings() {
+    let home = Temp::new();
+    let original = serde_json::json!({
+        "theme": "dark",
+        "tools": {
+            "allowed": ["git"],
+            "shell": {
+                "pager": "less",
+                "backgroundCompletionBehavior": "notify"
+            }
+        },
+        "hooks": {
+            "BeforeAgent": [{
+                "matcher": "*",
+                "hooks": [{"name": "local", "type": "command", "command": "local-hook"}]
+            }],
+            "AfterAgent": [{
+                "matcher": "other",
+                "hooks": [{"name": "other", "type": "command", "command": "other-hook"}]
+            }]
+        }
+    });
+    home.write(
+        ".gemini/settings.json",
+        &serde_json::to_string_pretty(&original).unwrap(),
+    );
+    let axl = Path::new("/Users/a b/bin/axl");
+    let mut manifest = Manifest::default();
+    let (plan, entries, _) = installer::plan_install(home.path(), axl, &manifest).unwrap();
+    apply(&plan, datetime!(2026-12-03 12:00:00 UTC)).unwrap();
+    for entry in entries {
+        manifest.record(entry);
+    }
+
+    let uninstall = installer::plan_uninstall(home.path(), &manifest).unwrap();
+    apply(&uninstall, datetime!(2026-12-03 12:30:00 UTC)).unwrap();
+
+    let restored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(home.path().join(".gemini/settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(restored["theme"], original["theme"]);
+    assert_eq!(restored["tools"], original["tools"]);
+    assert_eq!(
+        restored["hooks"]["BeforeAgent"],
+        original["hooks"]["BeforeAgent"]
+    );
+    assert_eq!(
+        restored["hooks"]["AfterAgent"],
+        original["hooks"]["AfterAgent"]
+    );
+    assert!(restored.get("mcpServers").is_none());
+    assert!(restored["hooks"].get("SessionStart").is_none());
+}
+
+#[test]
 fn gemini_after_agent_denies_with_wake() {
     let output = gemini::format(
         Event::Stop,
