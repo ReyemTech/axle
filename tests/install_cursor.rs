@@ -110,6 +110,52 @@ fn install_cursor_round_trip() {
 }
 
 #[test]
+fn cursor_uninstall_preserves_version_when_user_hooks_remain() {
+    let home = Temp::new();
+    let mut manifest = Manifest::default();
+    let (plan, entries, _) =
+        installer::plan_install(home.path(), Path::new(AXL), &manifest).unwrap();
+    apply(&plan, datetime!(2026-12-03 12:00:00 UTC)).unwrap();
+    for entry in entries {
+        manifest.record(entry);
+    }
+
+    let hooks_path = home.path().join(".cursor/hooks.json");
+    let mut hooks: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&hooks_path).unwrap()).unwrap();
+    hooks["hooks"]["afterFileEdit"] = serde_json::json!([{"command":"format"}]);
+    std::fs::write(&hooks_path, serde_json::to_vec(&hooks).unwrap()).unwrap();
+
+    let uninstall = installer::plan_uninstall(home.path(), &manifest).unwrap();
+    apply(&uninstall, datetime!(2026-12-03 12:30:00 UTC)).unwrap();
+
+    let hooks: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&hooks_path).unwrap()).unwrap();
+    assert_eq!(hooks["version"], 1);
+    assert_eq!(hooks["hooks"]["afterFileEdit"][0]["command"], "format");
+    assert!(hooks["hooks"]["sessionStart"].is_null());
+    assert!(hooks["hooks"]["stop"].is_null());
+    assert!(hooks["hooks"]["sessionEnd"].is_null());
+}
+
+#[test]
+fn cursor_uninstall_removes_empty_created_hooks_file() {
+    let home = Temp::new();
+    let mut manifest = Manifest::default();
+    let (plan, entries, _) =
+        installer::plan_install(home.path(), Path::new(AXL), &manifest).unwrap();
+    apply(&plan, datetime!(2026-12-03 12:00:00 UTC)).unwrap();
+    for entry in entries {
+        manifest.record(entry);
+    }
+
+    let uninstall = installer::plan_uninstall(home.path(), &manifest).unwrap();
+    apply(&uninstall, datetime!(2026-12-03 12:30:00 UTC)).unwrap();
+
+    assert!(!home.path().join(".cursor/hooks.json").exists());
+}
+
+#[test]
 fn cursor_stop_returns_followup_message() {
     let output = cursor::output(
         Event::Stop,
