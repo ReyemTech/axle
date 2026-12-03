@@ -137,8 +137,9 @@ fn entry(i: &Item) -> String {
 }
 
 /// The backstop: `stdout` as it is when it fits the budget; else the same answer with its
-/// text (`additionalContext`, `permissionDecisionReason` or a stop's `reason`) replaced by
-/// [`OVERFLOW`]; `None` (print nothing) when that is not possible.
+/// text (`additionalContext`, `permissionDecisionReason`, `reason` or Cursor's
+/// `followup_message`) replaced by [`OVERFLOW`]; `None` (print nothing) when that is not
+/// possible.
 pub fn enforce(stdout: String) -> Option<String> {
     if stdout.len() <= BUDGET {
         return Some(stdout);
@@ -149,6 +150,7 @@ pub fn enforce(stdout: String) -> Option<String> {
         "/hookSpecificOutput/additionalContext",
         "/hookSpecificOutput/permissionDecisionReason",
         "/reason",
+        "/followup_message",
     ] {
         if let Some(text) = v.pointer_mut(path).filter(|t| t.is_string()) {
             *text = json!(OVERFLOW);
@@ -250,6 +252,7 @@ mod tests {
             json!({"hookSpecificOutput": {"hookEventName": "PreToolUse",
                    "permissionDecision": "deny", "permissionDecisionReason": big}}),
             json!({"decision": "block", "reason": big}),
+            json!({"followup_message": big}),
         ] {
             let out = enforce(v.to_string()).unwrap();
             assert!(out.len() <= BUDGET);
