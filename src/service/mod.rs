@@ -10,6 +10,7 @@ pub mod handoff;
 pub mod hosts;
 pub mod identity;
 pub mod messages;
+pub(crate) mod overlap;
 pub mod receiver;
 pub mod settings;
 pub mod stalls;

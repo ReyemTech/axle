@@ -44,6 +44,22 @@ impl Notifier {
     }
 
     pub(crate) async fn changed(&self, task: &Task, kind: TaskEventKind) {
+        // A task that closes with a PR still open ends that PR's overlaps (its `pr`
+        // reservations are live only while the task is open), recorded once here.
+        if matches!(
+            kind,
+            TaskEventKind::Done
+                | TaskEventKind::Cancelled
+                | TaskEventKind::RequestDeclined
+                | TaskEventKind::Delivered
+        ) && let Err(e) =
+            super::overlap::close_overlaps(&*self.store, self.clock.now(), task).await
+        {
+            eprintln!(
+                "axl: failed to end the PR overlaps of task {}: {e}",
+                task.id
+            );
+        }
         if let Some(bus) = &self.events {
             bus.emit(Event::TaskChanged {
                 id: task.id,

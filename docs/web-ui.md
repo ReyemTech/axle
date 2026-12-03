@@ -297,8 +297,8 @@ grouped by kind; within a kind, higher priority first, then oldest. It appears o
   does not restart it): "PR #12 and PR #13 change the same files", with both tasks' titles,
   how long, and the first three shared files ("and 2 more"); **Open the first PR**, **Open
   the first task** and **Open the other task**. Decide which merges first, or ask the other
-  task's agent to rebase once it has. It goes away when either PR merges or closes or they
-  stop sharing files; a PR closed and reopened, or replaced by another PR, starts a new
+  task's agent to rebase once it has. It goes away when either PR merges or closes, either
+  task is done or cancelled, or they stop sharing files; a PR closed and reopened, or replaced by another PR, starts a new
   count. No message is sent for an
   overlap.
 - **Review cap reached**: an open task whose open PR has as many review rounds (`@codex review`
@@ -409,7 +409,8 @@ The task page shows, top to bottom:
   (*declared*, *in PR #N*, or both) and which of its paths overlap which of yours (the first
   10 of each). Paths and titles are agent- or GitHub-written and shown as text. A declaration
   shows in the history as *paths declared*, a PR's files as *pr paths*. When two open PRs in
-  a project start or stop changing the same files, the history shows *pr overlap*; an
+  a project start or stop changing the same files (or one of the tasks is done or cancelled
+  with its PR still open), the history shows *pr overlap*; an
   overlap that lasts shows in Needs you as **PR overlap**.
 - **Related**: [linked tasks](concepts.md#related-tasks), each with the link in words
   (*follow-up of*, *duplicated by*, …), the other task's project, title and status, and
