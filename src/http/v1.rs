@@ -621,7 +621,7 @@ async fn heartbeat(
         .on_turn_report(
             r.session.id,
             req.turn_state,
-            req.wake_channel,
+            with_receiver(&state, r.session.id, req.wake_channel).await,
             report_time(req.turn_state_at.as_deref()),
         )
         .await
@@ -868,6 +868,17 @@ async fn receiver(
         .claim(claim)
         .await
         .map_err(ApiError::internal)?;
+    // The bridge cannot see a watcher, so its session may still say `none`: the lease is
+    // what makes it wakeable now (a channel the bridge found itself is kept).
+    if matches!(claimed, ReceiverClaim::Held { .. })
+        && r.session.wake_channel == WakeChannel::None
+        && let Err(e) = state
+            .wake
+            .on_turn_report(r.session.id, None, Some(WakeChannel::Monitor), None)
+            .await
+    {
+        eprintln!("axl: recording the monitor channel failed: {e}");
+    }
     Ok(match claimed {
         ReceiverClaim::Held { until } => Json(ReceiverResponse {
             held: true,
@@ -883,6 +894,23 @@ async fn receiver(
         )
             .into_response(),
     })
+}
+
+/// The wake channel a heartbeat records: a live receiver lease (an `axl watch`) makes a
+/// session the bridge reports as `none` wakeable as `monitor`, since the bridge cannot see
+/// the watcher. Once the lease lapses, the bridge's own report stands again.
+async fn with_receiver(
+    state: &AppState,
+    session: SessionId,
+    reported: Option<WakeChannel>,
+) -> Option<WakeChannel> {
+    if reported != Some(WakeChannel::None) {
+        return reported;
+    }
+    match state.receivers.live(session, state.clock.now()).await {
+        Ok(true) => Some(WakeChannel::Monitor),
+        _ => reported,
+    }
 }
 
 #[derive(Debug, Serialize)]

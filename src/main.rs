@@ -71,6 +71,9 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Wait for this session's next wake and print it: the receiver an agent (or an
+    /// asyncRewake hook) runs in harnesses Axle cannot wake from outside
+    Watch(axle::cli::watch::WatchArgs),
     /// The git pre-commit guard `axl install --git-guard` installs: warns when staged files
     /// are reserved by other live work in the project. Always exits 0 (never blocks a commit)
     Guard {
@@ -495,6 +498,7 @@ async fn main() -> ExitCode {
         Command::Opencode { args } => {
             return axle::cli::opencode::run(args, std::env::var_os("PATH")).await;
         }
+        Command::Watch(args) => return axle::cli::watch::run(args).await,
         Command::Hook { .. } | Command::Guard { .. } | Command::Statusline => {
             unreachable!("handled before argument parsing")
         }

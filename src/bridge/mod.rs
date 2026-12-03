@@ -15,6 +15,7 @@ pub mod embedding;
 pub mod natives;
 pub mod opencode_api;
 pub mod project;
+pub mod receiver;
 pub mod session_file;
 pub mod sse;
 pub mod wake;

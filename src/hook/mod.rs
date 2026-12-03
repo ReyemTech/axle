@@ -50,6 +50,7 @@ use crate::domain::{SessionId, TurnState};
 pub mod budget;
 pub mod context;
 pub mod guard;
+pub mod nudge;
 pub mod rewake;
 
 /// The whole HTTP exchange (connect included) gives up after this.

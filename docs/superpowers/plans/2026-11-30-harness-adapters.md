@@ -324,7 +324,7 @@ axl copilot [args]…      // --ui-server --port <free>, exports AXL_COPILOT_SER
 axl watch [--once | --rewake] [--session-from-hook]
 pub struct ReceiverClient; impl ReceiverClient { async fn claim(&self, replace: bool) -> Result<ReceiverClaim, Rejected>;
     async fn renew(&self) -> Result<bool, Rejected>; }
-fn monitor_nudge(payload: &Value, receiver_live: bool) -> Option<HookOutput>;
+fn monitor_nudge(payload: &Value, receiver_live: bool, command: &str) -> Option<HookOutput>;  // command: watch_command(session, mode)
 ```
 
 - [ ] `watch_once_prints_and_exits`, `watch_second_watcher_refused`,

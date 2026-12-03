@@ -18,6 +18,7 @@ set up a machine. This page covers the setup commands and the server and token c
 | [`axl server`](#axl-server) | List, add and switch between the servers this machine talks to |
 | [`axl scope`](#axl-scope) | List and choose the scopes a server grants this machine's token |
 | [`axl report`](#axl-report) | Tell Axle a version was released or deployed |
+| [`axl watch`](#axl-watch) | Wait for this session's next wake and print it (monitor harnesses) |
 | [`axl move`](#moving-to-another-server) | Move all Axle data to another server |
 | [`axl serve`](#server-and-tokens) | Run the server in the foreground |
 | [`axl token`](#server-and-tokens) | Create, list and revoke tokens by hand |
@@ -263,6 +264,43 @@ because the launcher owns session selection and prepares the session on the shar
 The optional project directory is resolved before session creation, and the launcher starts
 the TUI in that same directory. Other options are forwarded. See
 [OpenCode: start a wakeable chat](harnesses/opencode.md#start-a-wakeable-chat).
+
+## `axl watch`
+
+```text
+axl watch [--once | --rewake] (--session <id> | --session-from-hook)
+```
+
+The receiver for a harness Axle cannot wake from outside (Gemini CLI, Cursor, Grok,
+Antigravity, and Claude Agent SDK hosts): the agent starts it as a background task, or a
+hook runs it, and the harness wakes the idle session when it prints. See the harness
+adapters design, ["Receiver lease"](superpowers/specs/2026-11-30-harness-adapters-design.md#receiver-lease-monitor-adapters).
+
+It finds the session's file under `~/.axl/sessions/`, subscribes to the session's wake
+stream and claims the session's receiver lease (`POST /v1/receiver`). Exactly one watcher
+holds the lease, so each wake is printed once.
+
+| Flag | What it does |
+|---|---|
+| (none) | A persistent monitor: prints each wake on stdout as it comes and keeps running. |
+| `--once` | Prints the first wake on stdout and exits 0 (a one-shot background task). |
+| `--rewake` | An `asyncRewake` hook: takes the lease over from an older waiter, prints the first wake on stderr and exits 2. |
+| `--session <id>` | The session to watch. The Stop hook's reminder prints the command with it filled in, since a background task may not inherit the session's environment. |
+| `--session-from-hook` | Find the session as a hook does: read the hook payload on stdin, then use the session file of the nearest ancestor process. |
+
+- **One watcher per session.** Without `--rewake`, a watcher that finds another live one
+  holding the lease refuses to start: one line on stderr, exit 1.
+- **Takeover.** The watcher renews every 10 s and checks the lease again before printing a
+  wake. When another watcher has taken the lease over, it exits 0 without printing.
+- **Harness gone.** It exits 0 when the harness process (the pid in the session file's
+  name) exits.
+- **Fails open.** A server outage is retried quietly. With `--rewake`, every outcome but a
+  wake exits 0, so the hook never blocks its harness.
+- **What it prints** is the server's framed wake text, as the bridge would type it. Only the
+  server decides what wakes a session; peer mail never steers a running turn.
+
+When a monitor harness ends a turn with no watcher running, its Stop hook reminds the agent
+once to start one (never when the harness is already continuing because of a Stop hook).
 
 ## `axl upgrade`
 

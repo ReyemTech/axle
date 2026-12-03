@@ -240,6 +240,9 @@ cannot poke it.
   their next renewal within 10 s. Step 1b moves the lease to `sessions.receiver_id` and
   `sessions.receiver_until` (below). Since it landed, `StoreLeases`
   (`src/service/receiver.rs`) holds the lease, and it survives a restart.
+  The watcher is `src/cli/watch.rs` with its client `src/bridge/receiver.rs`; while a
+  lease is live, `/v1/heartbeat` records a bridge's `none` as `monitor`
+  (see [`axl watch`](../../cli.md#axl-watch)).
 
 ### Per-request identity
 
