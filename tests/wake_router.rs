@@ -758,24 +758,23 @@ async fn wake_agent_later_steer_clears_covered_taskless_pending_wake() {
             .is_some()
     );
 
-    // The just-sent wake puts the session over its one-per-minute cap, so this reply is
-    // deferred while the session is busy.
+    // A peer wake waits while the session is busy; the next human reply can steer and
+    // clears that covered pending inbox wake even when the session was recently woken.
     busy_on(&env, &session, WakeChannel::CodexAppServer).await;
     assert_eq!(
         env.wake
-            .wake_agent(session.agent.id, WakeTrigger::HumanReply)
+            .wake_agent(session.agent.id, WakeTrigger::PeerMessage)
             .await
             .unwrap(),
         None
     );
-    assert_eq!(
-        env.store
-            .pending_wakes(Some(session.session.id))
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
+    let pending = env
+        .store
+        .pending_wakes(Some(session.session.id))
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].trigger, WakeTrigger::PeerMessage);
 
     env.advance(Duration::seconds(61));
     assert_eq!(
@@ -821,19 +820,18 @@ async fn wake_agent_idle_delivery_clears_covered_taskless_pending_wake() {
     busy_on(&env, &session, WakeChannel::CodexAppServer).await;
     assert!(
         env.wake
-            .wake_agent(session.agent.id, WakeTrigger::HumanReply)
+            .wake_agent(session.agent.id, WakeTrigger::PeerMessage)
             .await
             .unwrap()
             .is_none()
     );
-    assert_eq!(
-        env.store
-            .pending_wakes(Some(session.session.id))
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
+    let pending = env
+        .store
+        .pending_wakes(Some(session.session.id))
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].trigger, WakeTrigger::PeerMessage);
 
     env.advance(Duration::seconds(61));
     env.store
@@ -963,7 +961,7 @@ async fn session_caps_hold() {
     env.idle(&s).await;
     assert!(
         env.wake
-            .wake_agent(agent, WakeTrigger::HumanReply)
+            .wake_agent(agent, WakeTrigger::PeerMessage)
             .await
             .unwrap()
             .is_some()
@@ -982,7 +980,7 @@ async fn session_caps_hold() {
     env.idle(&s).await;
     assert!(
         env.wake
-            .wake_agent(agent, WakeTrigger::HumanReply)
+            .wake_agent(agent, WakeTrigger::PeerMessage)
             .await
             .unwrap()
             .is_none(),
@@ -995,7 +993,7 @@ async fn session_caps_hold() {
         env.idle(&s).await;
         assert!(
             env.wake
-                .wake_agent(agent, WakeTrigger::HumanReply)
+                .wake_agent(agent, WakeTrigger::PeerMessage)
                 .await
                 .unwrap()
                 .is_some(),
@@ -1010,7 +1008,7 @@ async fn session_caps_hold() {
     env.idle(&s).await;
     assert!(
         env.wake
-            .wake_agent(agent, WakeTrigger::HumanReply)
+            .wake_agent(agent, WakeTrigger::PeerMessage)
             .await
             .unwrap()
             .is_none(),
