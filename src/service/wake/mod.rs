@@ -1352,7 +1352,7 @@ impl WakeService {
                 SteerResult::Sent => return Ok(Some(session.id)),
                 SteerResult::Capped(why) => {
                     if steer_cap_reason.is_none() {
-                        steer_cap_reason = Some(why);
+                        steer_cap_reason = Some((session.id, why));
                     }
                 }
                 SteerResult::Reserved => steer_reserved = true,
@@ -1399,10 +1399,13 @@ impl WakeService {
                     .await?
                     .unwrap_or(DEFERRED_BUSY)
             } else {
-                if steer_reserved {
-                    DEFERRED_BUSY
-                } else {
-                    steer_cap_reason.unwrap_or(DEFERRED_BUSY)
+                match steer_cap_reason {
+                    Some((capped_session, why))
+                        if !steer_reserved && capped_session == session.id =>
+                    {
+                        why
+                    }
+                    _ => DEFERRED_BUSY,
                 }
             };
             self.defer_inbox(session.id, trigger, from, why, now)

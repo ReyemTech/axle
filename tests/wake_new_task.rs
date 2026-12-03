@@ -774,6 +774,64 @@ store_matrix!(
     }
 );
 
+store_matrix!(
+    a_capped_steerable_session_does_not_change_another_sessions_busy_reason,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let capped = env.session_of(PA, "same-agent").await;
+        let busy = env.session_of(PA, "same-agent").await;
+        env.store
+            .report_turn(
+                capped.session.id,
+                Some(TurnState::Idle),
+                Some(WakeChannel::OpencodeApi),
+                env.now() - Duration::seconds(10),
+            )
+            .await
+            .unwrap();
+        env.beat(&capped).await;
+        env.busy(&busy).await;
+
+        env.messages
+            .send_as_human(message(Address::Agent(capped.agent.id), "first thought"))
+            .await
+            .unwrap();
+        env.wakes(capped.session.id);
+        env.wake
+            .on_turn(capped.session.id, TurnState::Busy)
+            .await
+            .unwrap();
+
+        env.advance(Duration::seconds(20));
+        env.beat(&busy).await;
+        env.messages
+            .send_as_human(message(Address::Agent(capped.agent.id), "second thought"))
+            .await
+            .unwrap();
+
+        assert_eq!(env.pending(&busy).await.len(), 1);
+        let attempts = env
+            .store
+            .wake_attempts(
+                &AttemptQuery {
+                    kind: WakeKind::Wake,
+                    outcome: WakeOutcome::Deferred,
+                    session: Some(busy.session.id),
+                    task: None,
+                    from_agent: None,
+                    triggers: Some(vec![WakeTrigger::DirectMessage]),
+                    since: T0,
+                    per_prompt: false,
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].detail.as_deref(), Some("busy"));
+    }
+);
+
 store_matrix!(an_agent_direct_message_wakes_the_recipient, |store: Arc<
     dyn Store,
 >| async move {
