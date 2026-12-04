@@ -1538,6 +1538,56 @@ async fn second_pr_on_the_same_commit_reads_its_own_ci() {
 }
 
 #[tokio::test]
+async fn ci_failing_since_runs_from_the_first_red_until_green() {
+    let f = fx(&[DeliveryStage::InPr, DeliveryStage::Merged]).await;
+    let t = f.delivering(12).await;
+    let head = |sha: &str| {
+        f.stub.get(
+            LIST,
+            vec![StubResponse::ok(json!([pull(12, "feat/x", sha, None)]))],
+        );
+        f.stub.get(
+            &pull_path(12),
+            vec![StubResponse::ok(pull(12, "feat/x", sha, None))],
+        );
+    };
+    let since = || async {
+        let pr = f.store.task_pr(t.id).await.unwrap().unwrap();
+        (pr.ci_state, pr.ci_failing_since)
+    };
+    f.quiet(12, "aa1");
+    failing_ci(&f, "aa1");
+    f.poller.cycle().await;
+    let red = f.clock.now();
+    assert_eq!(since().await, (CiState::Failing, Some(red)));
+
+    // A push that still fails keeps the start.
+    head("bb2");
+    failing_ci(&f, "bb2");
+    f.clock.advance(time::Duration::minutes(2));
+    f.poller.cycle().await;
+    let pr = f.store.task_pr(t.id).await.unwrap().unwrap();
+    assert_eq!(pr.head_sha.as_deref(), Some("bb2"));
+    assert_eq!(since().await, (CiState::Failing, Some(red)));
+
+    // Green clears it.
+    head("cc3");
+    f.stub.get(
+        &checks_path("cc3"),
+        vec![StubResponse::ok(checks(&[(
+            "lint",
+            "completed",
+            Some("success"),
+        )]))],
+    );
+    f.stub
+        .get(&status_path("cc3"), vec![StubResponse::ok(no_status())]);
+    f.clock.advance(time::Duration::minutes(2));
+    f.poller.cycle().await;
+    assert_eq!(since().await, (CiState::Passing, None));
+}
+
+#[tokio::test]
 async fn force_push_back_to_an_earlier_commit_reads_its_ci_again() {
     let f = fx(&[DeliveryStage::InPr, DeliveryStage::Merged]).await;
     let t = f.delivering(12).await;

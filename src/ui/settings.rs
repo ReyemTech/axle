@@ -294,8 +294,9 @@ fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
             ("work.stall_minutes" | "work.autonomy_idle_minutes", Some(n)) => {
                 format!("{n} minutes")
             }
+            ("needs_you.escalate_after_hours", Some(0)) => "At once".into(),
             ("needs_you.conflict_after_hours", Some(0)) => "Off (never shown)".into(),
-            ("needs_you.conflict_after_hours", Some(n)) => {
+            ("needs_you.conflict_after_hours" | "needs_you.escalate_after_hours", Some(n)) => {
                 format!("{n} hour{}", if n == 1 { "" } else { "s" })
             }
             ("review.local_rounds", Some(n)) => {

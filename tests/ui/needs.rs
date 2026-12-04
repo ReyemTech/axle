@@ -1,5 +1,6 @@
-//! The "Needs you" strip: Axle's own notes to a task's agent stay out of it, and a PR that
-//! has conflicted with its base for `needs_you.conflict_after_hours` gets a card.
+//! The "Needs you" strip: Axle's own notes to a task's agent stay out of it, a PR that has
+//! conflicted with its base for `needs_you.conflict_after_hours` gets a card, and agent-side
+//! problems wait `needs_you.escalate_after_hours` before they show.
 
 use super::*;
 use axle::clock::Clock;
@@ -869,7 +870,8 @@ async fn stacked_and_default_branch_merges_show_no_card() {
     pr_read(&app, 21, "feat/c", "feat/p", Some(1)).await;
     pr_read(&app, 22, "feat/m", "main", Some(1)).await;
     pr_read(&app, 23, "fix/r", "release/1.4", Some(1)).await;
-    // Only the merge into an unrelated branch is a card.
+    // Past the grace period, only the merge into an unrelated branch is a card.
+    app.clock.advance(time::Duration::hours(7));
     assert_eq!(
         delivery_cards(&app, &cookie).await,
         [("merged-elsewhere".to_string(), "Release fix".to_string())]
@@ -904,7 +906,189 @@ async fn stacked_and_default_branch_merges_show_no_card() {
         )
         .await
         .unwrap();
+    // The card's start is the parent's close, so it waits a grace period of its own.
+    assert!(
+        delivery_cards(&app, &cookie)
+            .await
+            .iter()
+            .all(|(_, t)| t != "Stacked child")
+    );
+    app.clock.advance(time::Duration::hours(7));
+    // A fresh login: the first one's session has lapsed by now.
+    let cookie = app.login().await;
     let cards = delivery_cards(&app, &cookie).await;
-    assert!(cards.contains(&("pr-closed".to_string(), "Stacked child".to_string())));
+    assert!(
+        cards.contains(&("pr-closed".to_string(), "Stacked child".to_string())),
+        "{cards:?}"
+    );
     assert!(!cards.iter().any(|(_, t)| t == "Merged to main"));
+}
+
+/// Sets `key` to `value` for `scope`.
+async fn setting(app: &App, scope: SettingScope, key: &str, value: serde_json::Value) {
+    axle::service::settings::set(&*app.state.store, app.clock.now(), scope, key, &value)
+        .await
+        .unwrap();
+}
+
+/// The top bar's "N need you" count on the board, `0` when it is not shown.
+async fn top_count(app: &App, cookie: &str) -> usize {
+    let board = app.get("/ui/board", Some(cookie)).await;
+    select_texts(&board, "#needs-you .needs-head .count")
+        .first()
+        .and_then(|c| c.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// A delivering task whose PR #12 the GitHub source read with CI failing.
+async fn failing_ci(app: &App, a: &Resolved, title: &str) -> Task {
+    let project = app
+        .state
+        .store
+        .get_project(a.agent.project_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    app.state
+        .delivery
+        .set_stages(
+            &project,
+            vec![
+                axle::domain::DeliveryStage::InPr,
+                axle::domain::DeliveryStage::Merged,
+            ],
+        )
+        .await
+        .unwrap();
+    let t = claimed_with_pr(app, a, title).await;
+    app.state
+        .tasks
+        .complete(
+            a,
+            t.id,
+            Completion {
+                summary: "done".into(),
+                ..Completion::default()
+            },
+        )
+        .await
+        .unwrap();
+    pr_read(app, 12, "feat/x", "main", None).await;
+    app.state
+        .store
+        .set_ci(&axle::store::CiWrite {
+            task: t.id,
+            repo: "acme/web-app".into(),
+            number: 12,
+            head_sha: "12aa".into(),
+            state: axle::domain::CiState::Failing,
+            failing: vec!["lint".into()],
+            note: None,
+            now: app.clock.now(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    t
+}
+
+#[tokio::test]
+async fn ci_failing_waits_the_grace_period_and_counts_from_its_start() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    failing_ci(&app, &a, "Red build").await;
+    // Inside the grace period: no card and not counted, while the poller keeps reading.
+    app.clock.advance(time::Duration::hours(5));
+    pr_read(&app, 12, "feat/x", "main", None).await;
+    assert!(delivery_cards(&app, &cookie).await.is_empty());
+    assert_eq!(top_count(&app, &cookie).await, 0);
+    // Past it: shown, waiting since CI went red (not since the last poll).
+    app.clock.advance(time::Duration::hours(2));
+    pr_read(&app, 12, "feat/x", "main", None).await;
+    assert_eq!(
+        delivery_cards(&app, &cookie).await,
+        [("ci-failing".to_string(), "Red build".to_string())]
+    );
+    assert_eq!(top_count(&app, &cookie).await, 1);
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&board, "#needs-you [data-need=ci-failing] .need-wait time"),
+        ["7h"]
+    );
+}
+
+#[tokio::test]
+async fn a_zero_grace_period_shows_problems_at_once() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    setting(
+        &app,
+        SettingScope::Project(a.agent.project_id.unwrap()),
+        "needs_you.escalate_after_hours",
+        serde_json::json!(0),
+    )
+    .await;
+    failing_ci(&app, &a, "Red build").await;
+    assert_eq!(
+        delivery_cards(&app, &cookie).await,
+        [("ci-failing".to_string(), "Red build".to_string())]
+    );
+    assert_eq!(top_count(&app, &cookie).await, 1);
+}
+
+#[tokio::test]
+async fn a_review_the_human_asked_for_shows_at_once() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    // The human created this one: a Decision.
+    let mine = claimed_with_pr(&app, &a, "Human's review").await;
+    app.state.tasks.to_review(&a, mine.id, None).await.unwrap();
+    // An agent created this one: a Problem, its agent's to finish first.
+    let theirs = app.task(&a, "Agent's review", None).await;
+    app.claim(&a, theirs.id).await;
+    app.state
+        .tasks
+        .to_review(&a, theirs.id, None)
+        .await
+        .unwrap();
+    let reviews = || async {
+        let board = app.get("/ui/board", Some(&cookie)).await;
+        select_texts(&board, "#needs-you [data-need=review] .card-title")
+    };
+    assert_eq!(reviews().await, ["Human's review"]);
+    app.clock.advance(time::Duration::hours(6));
+    assert_eq!(reviews().await, ["Human's review", "Agent's review"]);
+}
+
+#[tokio::test]
+async fn a_task_waiting_on_a_plan_folds_into_the_plan_card() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let plan = submitted_plan(&app, &a, "Monitors").await;
+    let waiting = app.task(&a, "Migration", None).await;
+    app.claim(&a, waiting.id).await;
+    app.state
+        .tasks
+        .block_with(
+            &a,
+            waiting.id,
+            axle::service::tasks::BlockInput {
+                reason: Some("needs the monitors".into()),
+                waiting_on: Some(axle::domain::WaitingOn::Task(plan.id)),
+                unblock: None,
+            },
+        )
+        .await
+        .unwrap();
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(select_texts(&board, "#needs-you .card-title"), ["Monitors"]);
+    assert_eq!(
+        select_texts(&board, "#needs-you [data-need=plan] .need-unblocks"),
+        ["Also unblocks: Migration"]
+    );
+    assert_eq!(top_count(&app, &cookie).await, 1);
 }

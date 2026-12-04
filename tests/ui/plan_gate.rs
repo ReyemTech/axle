@@ -437,6 +437,8 @@ async fn needs_you_shows_every_review_and_peeks_without_delivering() {
         )
         .await
         .unwrap();
+    // A review of an agent's task waits its grace period (`needs_you.escalate_after_hours`).
+    app.clock.advance(time::Duration::hours(6));
     let board = app.get("/ui/board", Some(&cookie)).await;
     assert_eq!(
         select_texts(&board, "#needs-you .card-title"),

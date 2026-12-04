@@ -7,10 +7,10 @@
 //!   Request changes inline;
 //! - a task blocked waiting on the human ("Blocked on you"), with what would unblock it and a
 //!   reply box that posts into the task's thread;
-//! - a task in `review` (awaiting the coordinator or the human), whoever created it;
+//! - a task in `review` (awaiting the coordinator or the human);
 //! - a delivering task whose PR fails CI, closed unmerged or merged elsewhere;
 //! - a claimed or delivering task whose open PR has conflicted with its base for its
-//!   project's `needs_you.conflict_after_hours` ("PR conflict"; its agent was told at once);
+//!   project's grace period ("PR conflict"; its agent was told at once);
 //! - two open PRs in a project that have changed the same files for that long ("PR
 //!   overlap", naming both PRs and the shared files);
 //! - an open task whose open PR reached its project's `review.max_rounds` ("Review cap
@@ -21,22 +21,32 @@
 //!   (high by default; the owner's setting for mail with no project), or one asking a
 //!   question with quick replies whatever its importance (plans excluded: they have their own
 //!   card), read with a peek that marks nothing delivered.
+//!
+//! Each kind has a class (`Need::class`). A Decision shows at once. A Problem (CI failing,
+//! PR closed unmerged, merged elsewhere, PR conflict, PR overlap, stalled, review) is its
+//! agent's to fix first and shows only once it has lasted `escalate_after(kind)`, counted
+//! from when the problem started; "waiting" counts from that start too. A review of a task
+//! the human created is a Decision. Cards still inside their grace period are not built, so
+//! no count includes them. A blocked task that waits on a task with a Decision card folds
+//! into that card ("Also unblocks").
 
 use askama::Template;
 use axum::Extension;
 use axum::extract::State;
 use axum::response::Response;
-use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use time::{Duration, OffsetDateTime};
 
 use super::SessionCtx;
 use super::inbox::{ReplyTarget, reply_target};
 use super::views::{Labels, ProjectLabel, UiResult, html};
+use crate::domain::ProjectId;
 use crate::domain::{
     Actor, Message, MessageKind, PlanState, Priority, Task, TaskId, TaskStatus, WaitingOn,
 };
 use crate::http::AppState;
 use crate::service::settings;
+use crate::settings::Effective;
 use crate::store::{StoreResult, TaskFilter};
 
 /// Most messages of each importance the strip looks at.
@@ -58,9 +68,9 @@ pub enum Need {
     PrClosedUnmerged,
     /// A delivering task's PR was merged into a branch other than the default.
     MergedElsewhere,
-    /// A PR has conflicted with its base for `needs_you.conflict_after_hours`.
+    /// A PR has conflicted with its base for its grace period (`escalate_after`).
     PrConflict,
-    /// Two open PRs have changed the same files for `needs_you.conflict_after_hours`.
+    /// Two open PRs have changed the same files for their grace period (`escalate_after`).
     PrOverlap,
     /// An open PR reached its project's `review.max_rounds`.
     ReviewCap,
@@ -76,6 +86,27 @@ pub enum Need {
 }
 
 impl Need {
+    /// Its class: what the human decides, or an agent-side problem (see `escalate_after`).
+    pub fn class(&self) -> Class {
+        match self {
+            Need::ApprovePlan
+            | Need::WorkRequest
+            | Need::BlockedOnYou
+            | Need::NoProgress
+            | Need::Reply
+            | Need::HandoffReady
+            | Need::HandoffLoaded
+            | Need::ReviewCap => Class::Decision,
+            Need::CiFailing
+            | Need::PrClosedUnmerged
+            | Need::MergedElsewhere
+            | Need::PrConflict
+            | Need::PrOverlap
+            | Need::Stalled
+            | Need::Review => Class::Problem,
+        }
+    }
+
     pub fn key(&self) -> &'static str {
         match self {
             Need::ApprovePlan => "plan",
@@ -162,6 +193,11 @@ pub struct NeedCard {
     pub priority: Option<Priority>,
     /// For No progress cards: the project whose autonomy the card can turn off.
     pub autonomy_project: Option<String>,
+    /// For Decision cards about a task: the titles of blocked tasks that wait on it (folded
+    /// into this card, see `fold_waiting`).
+    pub also_unblocks: Vec<String>,
+    /// For Decision cards: the task the decision is about.
+    pub subject: Option<TaskId>,
 }
 
 impl NeedCard {
@@ -287,6 +323,8 @@ pub(super) async fn needs_you(
             autonomy_project: None,
             stall: None,
             handoff_id: None,
+            also_unblocks: Vec::new(),
+            subject: Some(t.id),
             priority: Some(t.priority),
         });
     }
@@ -343,6 +381,8 @@ pub(super) async fn needs_you(
             autonomy_project: None,
             stall: None,
             handoff_id: None,
+            also_unblocks: Vec::new(),
+            subject: Some(t.id),
             priority: Some(t.priority),
         });
     }
@@ -350,15 +390,32 @@ pub(super) async fn needs_you(
     cards.extend(blocked_on_you(state, labels, now).await?);
     cards.extend(planning_stops(state, labels, now).await?);
 
-    let mut reviews: Vec<Task> = state
+    let all = settings::all_effective(&*state.store).await?;
+    // A review is a Problem (its agent finishes its own reviewed work first), shown once it
+    // has lasted the grace period from when the task entered `review`; one the human asked
+    // for (a task the human created) is a Decision, shown at once.
+    let mut reviews = Vec::new();
+    for t in state
         .store
         .list_tasks(&TaskFilter {
             status: Some(TaskStatus::Review),
             ..TaskFilter::default()
         })
-        .await?;
-    reviews.sort_by_key(|t| t.updated_at);
-    for t in reviews {
+        .await?
+    {
+        let at = state
+            .store
+            .task_events_page(t.id, Some(crate::domain::TaskEventKind::Review), None, 1)
+            .await?
+            .first()
+            .map_or(t.updated_at, |e| e.at);
+        let human = t.created_by == Actor::Human;
+        if human || escalated(&all, t.project_id, Need::Review, at, now) {
+            reviews.push((t, at, human));
+        }
+    }
+    reviews.sort_by_key(|(_, at, _)| *at);
+    for (t, at, human) in reviews {
         let agent = match t.owner_agent_id {
             Some(a) => Some(labels.agent_label(a).await?),
             None => None,
@@ -373,8 +430,8 @@ pub(super) async fn needs_you(
             task_title: None,
             preview: None,
             plan_html: None,
-            waited: waited(now, t.updated_at),
-            since: since(t.updated_at),
+            waited: waited(now, at),
+            since: since(at),
             task_id: None,
             plan_id: None,
             message_id: None,
@@ -388,12 +445,13 @@ pub(super) async fn needs_you(
             autonomy_project: None,
             stall: None,
             handoff_id: None,
+            also_unblocks: Vec::new(),
+            subject: human.then_some(t.id),
             priority: Some(t.priority),
         });
     }
 
-    cards.extend(delivery_needs(state, labels, now).await?);
-    let all = settings::all_effective(&*state.store).await?;
+    cards.extend(delivery_needs(state, labels, &all, now).await?);
     cards.extend(conflict_needs(state, labels, &all, now).await?);
     cards.extend(overlap_needs(state, labels, &all, now).await?);
     cards.extend(review_cap_needs(state, labels, &all, now).await?);
@@ -451,14 +509,100 @@ pub(super) async fn needs_you(
             autonomy_project: None,
             stall: None,
             handoff_id: None,
+            also_unblocks: Vec::new(),
+            subject: None,
             priority: None,
         });
     }
+    fold_waiting(state, &mut cards).await?;
     // Within each run of one kind, higher priority first; ties keep the kind's own order.
     for run in cards.chunk_by_mut(|a, b| a.need == b.need) {
         run.sort_by_key(|c| std::cmp::Reverse(c.priority.unwrap_or_default().rank()));
     }
     Ok(cards)
+}
+
+/// Fold duplicates: a blocked task that waits on another task (`waiting_on.task`) whose
+/// Decision card is in the strip is not a card of its own; that card gets "Also unblocks:
+/// <title>" instead, longest-blocked first. The card's decision is what unblocks both.
+async fn fold_waiting(state: &AppState, cards: &mut [NeedCard]) -> StoreResult<()> {
+    let decisions: std::collections::HashSet<TaskId> = cards
+        .iter()
+        .filter(|c| c.need.class() == Class::Decision)
+        .filter_map(|c| c.subject)
+        .collect();
+    if decisions.is_empty() {
+        return Ok(());
+    }
+    let mut waiting: Vec<(TaskId, OffsetDateTime, String)> = state
+        .store
+        .list_tasks(&TaskFilter {
+            status: Some(TaskStatus::Blocked),
+            ..TaskFilter::default()
+        })
+        .await?
+        .into_iter()
+        .filter_map(|t| {
+            let b = t.block.as_ref()?;
+            let on = b.waiting_on.as_ref()?.task()?;
+            decisions
+                .contains(&on)
+                .then(|| (on, b.since.unwrap_or(t.updated_at), t.title.clone()))
+        })
+        .collect();
+    waiting.sort_by_key(|(_, at, _)| *at);
+    for (on, _, title) in waiting {
+        for c in cards.iter_mut().filter(|c| c.subject == Some(on)) {
+            c.also_unblocks.push(peer_line(&title, TITLE_CUT));
+        }
+    }
+    Ok(())
+}
+
+/// Whether a card is for something only the human can decide, or an agent-side problem its
+/// agent gets a chance to fix first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    /// Shown at once, never deferred.
+    Decision,
+    /// Shown once it has lasted its project's grace period (`escalate_after`).
+    Problem,
+}
+
+/// How long a card of `kind` must have lasted before Needs you shows it, under one project's
+/// settings; `None` never shows it.
+///
+/// - Decisions: at once.
+/// - PR conflict and overlap: `needs_you.conflict_after_hours` when it is set for the project
+///   or the owner (0: never), else `needs_you.escalate_after_hours`.
+/// - Stalled: at once. Its own trigger, `work.stall_minutes` of no activity, is its grace
+///   period; waiting the escalation hours on top would hide a dead session for most of a day.
+/// - Every other problem: `needs_you.escalate_after_hours` (0: at once).
+///
+/// A review of a task the human created is a Decision; its builder does not ask.
+pub fn escalate_after(settings: &Effective, kind: Need) -> Option<Duration> {
+    let escalate = || Some(Duration::hours(settings.escalate_after_hours()));
+    match kind {
+        _ if kind.class() == Class::Decision => Some(Duration::ZERO),
+        Need::Stalled => Some(Duration::ZERO),
+        Need::PrConflict | Need::PrOverlap => match settings.conflict_after_hours() {
+            Some(set) => set.map(Duration::hours),
+            None => escalate(),
+        },
+        _ => escalate(),
+    }
+}
+
+/// Whether a card of `kind` in `project` whose situation started at `start` has lasted long
+/// enough to show (`escalate_after`).
+fn escalated(
+    all: &settings::AllEffective,
+    project: ProjectId,
+    kind: Need,
+    start: OffsetDateTime,
+    now: OffsetDateTime,
+) -> bool {
+    escalate_after(all.get(Some(project)), kind).is_some_and(|after| now - start >= after)
 }
 
 /// Delivery cards, only for `delivering` tasks: CI failing, PR closed unmerged, merged into
@@ -467,6 +611,7 @@ pub(super) async fn needs_you(
 async fn delivery_needs(
     state: &AppState,
     labels: &mut Labels<'_>,
+    all: &settings::AllEffective,
     now: OffsetDateTime,
 ) -> StoreResult<Vec<NeedCard>> {
     use crate::domain::{CiState, PrState};
@@ -496,23 +641,40 @@ async fn delivery_needs(
         let Some(pr) = prs.get(&t.id).filter(|p| p.number.is_some()) else {
             continue;
         };
-        let (need, preview) = match stall(pr, t.delivery_stage, &known) {
-            Some(Stall::ClosedUnmerged) => (Need::PrClosedUnmerged, None),
+        // When the problem started: what "waiting" counts from and the grace period runs
+        // from (`checked_at` moves every poll, so it is only a fallback).
+        let fallback = pr.checked_at.unwrap_or(t.updated_at);
+        let ended = |p: &crate::domain::TaskPr| p.closed_at.or(p.merged_at).unwrap_or(fallback);
+        let (need, preview, at) = match stall(pr, t.delivery_stage, &known) {
+            Some(Stall::ClosedUnmerged) => (Need::PrClosedUnmerged, None, ended(pr)),
             Some(Stall::ParentClosed { parent, closed }) => (
                 Need::PrClosedUnmerged,
                 Some(format!(
                     "Merged into #{parent}'s branch; #{closed} was closed unmerged"
                 )),
+                // The later of this PR's merge and the stack PR's close.
+                known
+                    .iter()
+                    .filter(|p| p.repo == pr.repo && p.number == Some(closed))
+                    .map(ended)
+                    .fold(ended(pr), OffsetDateTime::max),
             ),
-            Some(Stall::MergedInto(b)) => (Need::MergedElsewhere, Some(format!("Merged into {b}"))),
+            Some(Stall::MergedInto(b)) => (
+                Need::MergedElsewhere,
+                Some(format!("Merged into {b}")),
+                ended(pr),
+            ),
             None if pr.state == PrState::Open && pr.ci_state == CiState::Failing => (
                 Need::CiFailing,
                 (!pr.ci_failing.is_empty())
                     .then(|| format!("Failing: {}", pr.ci_failing.join(", "))),
+                pr.ci_failing_since.unwrap_or(fallback),
             ),
             None => continue,
         };
-        let at = pr.checked_at.unwrap_or(t.updated_at);
+        if !escalated(all, t.project_id, need, at, now) {
+            continue;
+        }
         cards.push(NeedCard {
             need,
             aspect: if need == Need::CiFailing {
@@ -545,6 +707,8 @@ async fn delivery_needs(
             autonomy_project: None,
             stall: None,
             handoff_id: None,
+            also_unblocks: Vec::new(),
+            subject: None,
             priority: Some(t.priority),
         });
     }
@@ -552,9 +716,9 @@ async fn delivery_needs(
 }
 
 /// "PR conflict" cards: claimed and delivering tasks whose open PR's latest `pr_conflict`
-/// event says it conflicts, recorded at least its project's `needs_you.conflict_after_hours`
-/// ago (0: never). The agent is woken when the conflict starts; the card is for one that
-/// outlasts it. Derived on each read, so it goes away once the conflict clears. Oldest first.
+/// event says it conflicts, recorded at least `escalate_after(PrConflict)` ago. The agent is
+/// woken when the conflict starts; the card is for one that outlasts it. Derived on each
+/// read, so it goes away once the conflict clears. Oldest first.
 async fn conflict_needs(
     state: &AppState,
     labels: &mut Labels<'_>,
@@ -574,7 +738,9 @@ async fn conflict_needs(
                 })
                 .await?
                 .into_iter()
-                .filter(|t| all.get(Some(t.project_id)).conflict_after_hours().is_some()),
+                .filter(|t| {
+                    escalate_after(all.get(Some(t.project_id)), Need::PrConflict).is_some()
+                }),
         );
     }
     let ids: Vec<TaskId> = tasks.iter().map(|t| t.id).collect();
@@ -595,9 +761,6 @@ async fn conflict_needs(
         let Some(pr) = prs.get(&t.id) else {
             continue;
         };
-        let Some(hours) = all.get(Some(t.project_id)).conflict_after_hours() else {
-            continue;
-        };
         // The episode: the run of `conflicting: true` events for this PR up to the latest
         // one. A push that still conflicts records another start, which must not reset it.
         let events = state.store.task_events(t.id).await?;
@@ -616,7 +779,7 @@ async fn conflict_needs(
             continue;
         };
         let base = latest["base"].as_str().unwrap_or_default().to_string();
-        if now - at >= time::Duration::hours(hours) {
+        if escalated(all, t.project_id, Need::PrConflict, at, now) {
             long.push((t, pr.clone(), base, at));
         }
     }
@@ -660,6 +823,8 @@ async fn conflict_needs(
             autonomy_project: None,
             stall: None,
             handoff_id: None,
+            also_unblocks: Vec::new(),
+            subject: None,
             priority: Some(t.priority),
         });
     }
@@ -671,7 +836,7 @@ const OVERLAP_FILES: usize = 3;
 
 /// "PR overlap" cards: pairs of tasks whose open PRs change the same files now (their live
 /// `pr` reservations overlap) and have since a `pr_overlap` start recorded at least the
-/// project's `needs_you.conflict_after_hours` ago (0: never). The episode starts at the
+/// project's `escalate_after(PrOverlap)` ago. The episode starts at the
 /// first start after the pair's latest stop, from either task's history. Derived on each
 /// read, so the card goes away once a PR merges or closes or the files stop overlapping.
 /// Oldest first.
@@ -695,9 +860,9 @@ async fn overlap_needs(
     // task with the lower id.
     let mut pairs = Vec::new();
     for r in &prs {
-        let Some(hours) = all.get(Some(r.task.project_id)).conflict_after_hours() else {
+        if escalate_after(all.get(Some(r.task.project_id)), Need::PrOverlap).is_none() {
             continue;
-        };
+        }
         for theirs in &prs {
             for o in overlaps_with(
                 r.task.id,
@@ -706,7 +871,7 @@ async fn overlap_needs(
                 std::slice::from_ref(theirs),
             ) {
                 if r.task.id < o.task.id {
-                    pairs.push((r.task.clone(), r.pr, o, hours));
+                    pairs.push((r.task.clone(), r.pr, o));
                 }
             }
         }
@@ -742,7 +907,7 @@ async fn overlap_needs(
         })
     };
     let mut long = Vec::new();
-    for (a, number, o, hours) in pairs {
+    for (a, number, o) in pairs {
         let mut all_flips: Vec<(OffsetDateTime, bool)> = flips(
             state.store.task_events(a.id).await?,
             o.task.id,
@@ -774,7 +939,7 @@ async fn overlap_needs(
                     .0
             }
         };
-        if now - since >= time::Duration::hours(hours) {
+        if escalated(all, a.project_id, Need::PrOverlap, since, now) {
             long.push((a, number, o, since));
         }
     }
@@ -825,6 +990,8 @@ async fn overlap_needs(
             autonomy_project: None,
             stall: None,
             handoff_id: None,
+            also_unblocks: Vec::new(),
+            subject: None,
             priority: Some(if o.task.priority.rank() > a.priority.rank() {
                 o.task.priority
             } else {
@@ -894,6 +1061,8 @@ async fn review_cap_needs(
             autonomy_project: None,
             stall: None,
             handoff_id: None,
+            also_unblocks: Vec::new(),
+            subject: None,
             priority: Some(t.priority),
         });
     }
@@ -985,6 +1154,8 @@ async fn stalled_needs(
                 can_redispatch: st.kind == StallKind::Delegation,
             }),
             handoff_id: None,
+            also_unblocks: Vec::new(),
+            subject: None,
             priority: st
                 .task
                 .as_ref()
@@ -1057,6 +1228,8 @@ async fn handoff_needs(
             pr_url: None,
             stall: None,
             handoff_id: Some(h.id.to_string()),
+            also_unblocks: Vec::new(),
+            subject: None,
             priority: None,
             autonomy_project: None,
         });
@@ -1108,6 +1281,8 @@ async fn handoff_needs(
             autonomy_project: None,
             stall: None,
             handoff_id: Some(h.id.to_string()),
+            also_unblocks: Vec::new(),
+            subject: None,
             priority: None,
         });
     }
@@ -1182,6 +1357,8 @@ async fn blocked_on_you(
             autonomy_project: stopped.as_ref().map(|_| t.project_id.to_string()),
             stall: None,
             handoff_id: None,
+            also_unblocks: Vec::new(),
+            subject: Some(t.id),
             priority: Some(t.priority),
         });
     }
@@ -1233,6 +1410,8 @@ async fn planning_stops(
             autonomy_project: Some(t.project_id.to_string()),
             stall: None,
             handoff_id: None,
+            also_unblocks: Vec::new(),
+            subject: Some(t.id),
             priority: Some(t.priority),
         });
     }
@@ -1319,6 +1498,140 @@ mod tests {
     use super::*;
     use time::Duration;
     use time::macros::datetime;
+
+    fn with(rows: &[(&str, serde_json::Value)], project: bool) -> Effective {
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|(k, v)| crate::settings::StoredSetting {
+                key: (*k).into(),
+                value: v.clone(),
+                updated_at: datetime!(2026-12-04 9:00 UTC),
+                updated_by: "human".into(),
+            })
+            .collect();
+        if project {
+            Effective::resolve(&[], Some(&rows))
+        } else {
+            Effective::resolve(&rows, None)
+        }
+    }
+
+    const DECISIONS: [Need; 8] = [
+        Need::ApprovePlan,
+        Need::WorkRequest,
+        Need::BlockedOnYou,
+        Need::NoProgress,
+        Need::Reply,
+        Need::HandoffReady,
+        Need::HandoffLoaded,
+        Need::ReviewCap,
+    ];
+    const PROBLEMS: [Need; 7] = [
+        Need::CiFailing,
+        Need::PrClosedUnmerged,
+        Need::MergedElsewhere,
+        Need::PrConflict,
+        Need::PrOverlap,
+        Need::Stalled,
+        Need::Review,
+    ];
+
+    #[test]
+    fn kinds_split_into_decisions_and_problems() {
+        for n in DECISIONS {
+            assert_eq!(n.class(), Class::Decision, "{}", n.key());
+        }
+        for n in PROBLEMS {
+            assert_eq!(n.class(), Class::Problem, "{}", n.key());
+        }
+    }
+
+    #[test]
+    fn decisions_show_at_once_and_problems_wait_the_grace_period() {
+        let d = Effective::defaults();
+        for n in DECISIONS {
+            assert_eq!(escalate_after(&d, n), Some(Duration::ZERO), "{}", n.key());
+        }
+        for n in [
+            Need::CiFailing,
+            Need::PrClosedUnmerged,
+            Need::MergedElsewhere,
+            Need::PrConflict,
+            Need::PrOverlap,
+            Need::Review,
+        ] {
+            assert_eq!(
+                escalate_after(&d, n),
+                Some(Duration::hours(6)),
+                "{}",
+                n.key()
+            );
+        }
+        // Stalled: its stall trigger is its grace period.
+        assert_eq!(escalate_after(&d, Need::Stalled), Some(Duration::ZERO));
+        let two = with(
+            &[("needs_you.escalate_after_hours", serde_json::json!(2))],
+            true,
+        );
+        assert_eq!(
+            escalate_after(&two, Need::CiFailing),
+            Some(Duration::hours(2))
+        );
+        assert_eq!(
+            escalate_after(&two, Need::PrConflict),
+            Some(Duration::hours(2))
+        );
+        let zero = with(
+            &[("needs_you.escalate_after_hours", serde_json::json!(0))],
+            false,
+        );
+        for n in PROBLEMS {
+            assert_eq!(
+                escalate_after(&zero, n),
+                Some(Duration::ZERO),
+                "{}",
+                n.key()
+            );
+        }
+    }
+
+    #[test]
+    fn conflicts_use_their_own_setting_only_when_it_is_set() {
+        let rows = [
+            ("needs_you.escalate_after_hours", serde_json::json!(2)),
+            ("needs_you.conflict_after_hours", serde_json::json!(9)),
+        ];
+        for project in [true, false] {
+            let s = with(&rows, project);
+            assert_eq!(
+                escalate_after(&s, Need::PrConflict),
+                Some(Duration::hours(9))
+            );
+            assert_eq!(
+                escalate_after(&s, Need::PrOverlap),
+                Some(Duration::hours(9))
+            );
+            assert_eq!(
+                escalate_after(&s, Need::CiFailing),
+                Some(Duration::hours(2))
+            );
+        }
+        // 0 keeps its meaning for conflicts: never; and the escalate setting at 0 does not
+        // bring them back.
+        let never = with(
+            &[
+                ("needs_you.escalate_after_hours", serde_json::json!(0)),
+                ("needs_you.conflict_after_hours", serde_json::json!(0)),
+            ],
+            true,
+        );
+        assert_eq!(escalate_after(&never, Need::PrConflict), None);
+        assert_eq!(escalate_after(&never, Need::PrOverlap), None);
+        assert_eq!(
+            escalate_after(&never, Need::CiFailing),
+            Some(Duration::ZERO)
+        );
+    }
 
     #[test]
     fn waits_read_in_the_largest_unit() {

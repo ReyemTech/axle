@@ -275,7 +275,10 @@ grouped by kind; within a kind, higher priority first, then oldest. It appears o
   to block) gets the same card. It replaces that task's Blocked on you card, with a reply box for the thread
   (a reply sends the agent on, and autonomy starts counting again), **Release task**, and
   **Turn autonomy off** for the project.
-- **Review**: a task in `review`, with a link to review the work.
+- **Review**: a task in `review`, with a link to review the work. A review of a task you
+  created shows at once; one an agent created is its agent's to finish first, so it waits the
+  grace period, counted from when the task entered review (see
+  [Decisions and problems](#decisions-and-problems)).
 - **Work request**: another agent asked for work in a project, headed
   `Work request · <project> ← <agent> · <age>`. The title and the first line of the body are
   shown as agent-written text (framed, on one line, cut) and the title links to the task.
@@ -292,7 +295,8 @@ grouped by kind; within a kind, higher priority first, then oldest. It appears o
   branch, or into its stack parent's branch ([it follows the parent](delivery.md#what-it-does)),
   is never a card.
 - **PR conflict**: a claimed or delivering task whose open PR has conflicted with its base
-  for its project's [`needs_you.conflict_after_hours`](#settings) (6 hours by default):
+  for its project's [`needs_you.conflict_after_hours`](#settings) when that is set, else
+  `needs_you.escalate_after_hours` (6 hours by default):
   "PR #12 has conflicted with main for 7h", with **Open the PR** and a link to the task. Its
   agent was told to rebase, in the thread, when the conflict started; the card is for a
   conflict that outlasts that, counted from when it started (a push that still conflicts
@@ -345,6 +349,34 @@ grouped by kind; within a kind, higher priority first, then oldest. It appears o
 Each card names the task or subject, the project, the agent and how long it has waited. A
 card about a task that is not normal priority also shows its priority chip (`high
 priority`).
+
+
+### Decisions and problems
+
+Each card kind is one of two classes:
+
+- **Decisions** show at once and are never held back: Approve plan, Work request, Blocked on
+  you, No progress, Reply, Handoff ready, Handoff loaded, Review cap reached, and a Review of
+  a task you created.
+- **Problems** are an agent's to fix first (its agent is told at once, in the thread): CI
+  failing, PR closed unmerged, Merged elsewhere, PR conflict, PR overlap, Stalled, and a
+  Review of a task an agent created. A problem shows only once it has lasted its project's
+  [`needs_you.escalate_after_hours`](#settings) (6 hours by default; 0 shows problems at
+  once). PR conflict and overlap use `needs_you.conflict_after_hours` instead when it is set
+  for the project or as your default (there 0 means never). Stalled waits only its own
+  trigger, `work.stall_minutes` of no activity, not the hours on top.
+
+A problem's "waiting" time counts from when the problem started, not from Axle's last check:
+CI failing from when CI went red (a push that is still red keeps the start; it resets once
+CI passes), PR closed unmerged and Merged elsewhere from when the PR closed or merged, a
+review from when the task entered review, a conflict or overlap from when it started, and a
+stall from the last activity. A problem still inside its grace period has no card and is
+not in any count. Problems that already existed when this arrived start from the upgrade,
+so they wait one grace period.
+
+A blocked task that waits on another task (`waiting_on.task`) that has a Decision card (a
+plan to approve, a work request, a task blocked on you) has no card of its own: the other
+card says "Also unblocks: &lt;title&gt;", since your decision there unblocks both.
 
 ## Task page
 
@@ -693,7 +725,8 @@ that project's row on **Projects**, where they are set.
 | `work.max_parallel_builds` | 1 to 16, default 3 | Builds an agent should run at once on one machine (advisory). |
 | `done.auto_ack_days` | 0 to 90, default 7 (0 is off) | Days before finished work leaves the Done column on its own, by each task's own project. Replaces `AXL_DONE_AUTO_ACK_DAYS`. |
 | `needs_you.min_importance` | high, normal, urgent | The least important mail that makes a Needs you card, by the sending project (your default for mail with no project). A question with quick replies shows whatever its importance. Axle's own notes to a task's agent (PR conflict, CI failing, back to claimed, review findings) never make a card: they stay in the thread and wake the agent. |
-| `needs_you.conflict_after_hours` | 0 to 168, default 6 (0 is never) | PR conflicts and overlaps: hours a claimed or delivering task's open PR may conflict with its base, or two open PRs may change the same files, before Needs you shows **PR conflict** or **PR overlap**. |
+| `needs_you.escalate_after_hours` | 0 to 168, default 6 (0 is at once) | Hours an agent-side problem (CI failing, PR closed unmerged, Merged elsewhere, PR conflict, PR overlap, a review of an agent's task) lasts before Needs you shows it. Decisions always show at once. See [Decisions and problems](#decisions-and-problems). |
+| `needs_you.conflict_after_hours` | 0 to 168, default 6 (0 is never) | PR conflicts and overlaps: hours a claimed or delivering task's open PR may conflict with its base, or two open PRs may change the same files, before Needs you shows **PR conflict** or **PR overlap**. Only when set for the project or as your default; otherwise they follow `needs_you.escalate_after_hours`. |
 | `handoff.enabled` | off, on | [Session handoff](concepts.md#session-handoff): Axle asks a session to write a handoff and continues in a fresh one when its context fills or it finishes a task. The **Hand off** button works either way. |
 | `handoff.context_percent` | 40 to 90, default 70 | How full a session's context is, in percent, before Axle asks for a handoff; below the harness's own auto-compaction. |
 | `handoff.on_context` | on, off | Ask for a handoff when the context reaches `handoff.context_percent`. |
@@ -704,7 +737,8 @@ The `ui.*`, `review.*`, `delivery.auto_complete`, `delivery.allow_ui_merge`,
 `delivery.retarget_stacked`,
 `work.auto_start_peer_requests`,
 `work.quiet_hours`, `work.require_plan_default`, `work.wake_on_new_task`, `work.stall_minutes`, the `work.autonomy*`
-keys, `done.auto_ack_days`, `needs_you.min_importance`, `needs_you.conflict_after_hours` and
+keys, `done.auto_ack_days`, `needs_you.min_importance`, `needs_you.escalate_after_hours`,
+`needs_you.conflict_after_hours` and
 `handoff.*` keys work now
 (the review keys partly through the agents' rules: the server counts rounds and sorts findings,
 agents stop at the cap and fix or file findings). The others are stored and shown, marked

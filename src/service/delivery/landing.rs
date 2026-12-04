@@ -220,6 +220,8 @@ pub(crate) mod tests {
             stacked_on: None,
             restack_sha: None,
             default_branch: Some("main".into()),
+            ci_failing_since: None,
+            closed_at: None,
         }
     }
 
