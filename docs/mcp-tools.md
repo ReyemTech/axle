@@ -866,7 +866,7 @@ Extend your lease on a claimed or planning task to 15 minutes from now. Renewing
 plan waits for the human succeeds and changes nothing, because that lease is not running.
 
 If the task is still owned by an older session of the same agent and that session has been
-stale for at least 90 seconds, this call first recovers it through the normal guarded claim
+stale for more than 90 seconds, this call first recovers it through the normal guarded claim
 path, then renews it. This applies to `claimed` and `planning` tasks. A live sibling session
 or another agent cannot take over this way.
 
@@ -882,7 +882,7 @@ Returns the task object. Errors: `not the owner of this task`,
 Give up a task you own. It goes back to `open` with no owner and no lease; a planning task's
 plan state resets.
 
-If an older session of the same agent still owns the task but has been stale for at least 90
+If an older session of the same agent still owns the task but has been stale for more than 90
 seconds, this call first recovers it through the normal guarded claim path, then releases it.
 This applies to `planning`, `claimed`, `blocked` and `review` tasks. A live sibling session
 or another agent cannot take over this way.
@@ -900,7 +900,7 @@ Mark a task you own done, with a summary and evidence. The owner is kept as the 
 who did it.
 
 If an older session of the same agent still owns a `claimed`, `blocked` or `review` task but
-has been stale for at least 90 seconds, this call first recovers it through the normal
+has been stale for more than 90 seconds, this call first recovers it through the normal
 guarded claim path, then completes it. Recovering a blocked task records the claim and moves
 it to `claimed` (clearing its block) before completion. A live sibling session or another
 agent cannot take over this way.
