@@ -136,6 +136,7 @@ pub fn for_harness(h: Harness) -> &'static dyn Parser {
         // Never asked for: the hooks collect no usage for Copilot (`hook::usage`).
         Harness::Copilot => &CLAUDE_CODE,
         Harness::Gemini => &EMPTY,
+        Harness::Cursor => &EMPTY,
     }
 }
 

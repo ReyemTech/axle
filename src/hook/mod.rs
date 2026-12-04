@@ -185,6 +185,8 @@ pub enum Harness {
     /// GitHub Copilot CLI: camelCase payloads and outputs, translated by `format::copilot`.
     Copilot,
     Gemini,
+    /// Cursor: conversation ids and hook responses are translated by `format::cursor`.
+    Cursor,
 }
 
 impl Harness {
@@ -195,6 +197,7 @@ impl Harness {
             Harness::Codex => "codex",
             Harness::Copilot => "copilot",
             Harness::Gemini => "gemini",
+            Harness::Cursor => "cursor",
         }
     }
 
@@ -212,6 +215,7 @@ impl Harness {
                 Some("codex") => return Harness::Codex,
                 Some("copilot") => return Harness::Copilot,
                 Some("gemini") => return Harness::Gemini,
+                Some("cursor") => return Harness::Cursor,
                 _ => {}
             }
         }
@@ -223,8 +227,11 @@ impl Harness {
         match self {
             Harness::Codex => name == "codex",
             Harness::Copilot => name == "copilot",
-            Harness::ClaudeCode => name != "codex" && name != "copilot" && name != "gemini",
+            Harness::ClaudeCode => {
+                name != "codex" && name != "copilot" && name != "gemini" && name != "cursor"
+            }
             Harness::Gemini => name == "gemini",
+            Harness::Cursor => name == "cursor",
         }
     }
 }
@@ -497,13 +504,18 @@ pub async fn run(
     if harness == Harness::ClaudeCode && format::copilot::inside_copilot(env) {
         return Output::default();
     }
-    let copilot_stdin;
-    let stdin = if harness == Harness::Copilot {
-        remember_copilot_server(stdin, home, env);
-        copilot_stdin = format::copilot::claude_stdin(stdin);
-        copilot_stdin.as_str()
-    } else {
-        stdin
+    let adapted_stdin;
+    let stdin = match harness {
+        Harness::Copilot => {
+            remember_copilot_server(stdin, home, env);
+            adapted_stdin = format::copilot::claude_stdin(stdin);
+            adapted_stdin.as_str()
+        }
+        Harness::Cursor => {
+            adapted_stdin = format::cursor::stdin(stdin);
+            adapted_stdin.as_str()
+        }
+        _ => stdin,
     };
     let env_token = env("AXL_TOKEN");
     let env_token = env_token.as_deref();
@@ -536,6 +548,9 @@ pub async fn run(
     }
     if harness == Harness::Gemini {
         out.stdout = format::gemini::format(event, out.stdout.as_deref());
+    }
+    if harness == Harness::Cursor {
+        out.stdout = format::cursor::output(event, out.stdout.as_deref());
     }
     // The backstop: nothing over the budget ever reaches the harness (`budget`).
     if let Some(stdout) = out.stdout.take() {
