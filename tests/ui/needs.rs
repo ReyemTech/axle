@@ -1092,3 +1092,37 @@ async fn a_task_waiting_on_a_plan_folds_into_the_plan_card() {
     );
     assert_eq!(top_count(&app, &cookie).await, 1);
 }
+
+#[tokio::test]
+async fn a_task_waiting_on_a_human_review_folds_into_the_review_card() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    // The human created this task, so its review is a Decision shown at once.
+    let review = claimed_with_pr(&app, &a, "Human's review").await;
+    app.state
+        .tasks
+        .to_review(&a, review.id, None)
+        .await
+        .unwrap();
+    let waiting = app.task(&a, "Follow-up", None).await;
+    app.claim(&a, waiting.id).await;
+    app.state
+        .tasks
+        .block_with(
+            &a,
+            waiting.id,
+            axle::service::tasks::BlockInput {
+                reason: Some("needs the review".into()),
+                waiting_on: Some(axle::domain::WaitingOn::Task(review.id)),
+                unblock: None,
+            },
+        )
+        .await
+        .unwrap();
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&board, "#needs-you [data-need=review] .need-unblocks"),
+        ["Also unblocks: Follow-up"]
+    );
+}

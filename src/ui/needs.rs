@@ -150,6 +150,9 @@ impl Need {
 
 pub struct NeedCard {
     pub need: Need,
+    /// This card's class: its kind's (`Need::class`), except a review of a task the human
+    /// created, which is a Decision.
+    pub class: Class,
     /// The signal aspect drawn beside the label.
     pub aspect: &'static str,
     /// The thing it is about: the task's title, else the message's subject.
@@ -300,6 +303,7 @@ pub(super) async fn needs_you(
         );
         cards.push(NeedCard {
             need: Need::WorkRequest,
+            class: Need::WorkRequest.class(),
             aspect: "plan-submitted",
             title: peer_line(&t.title, TITLE_CUT),
             href: format!("/ui/tasks/{}", t.id),
@@ -356,6 +360,7 @@ pub(super) async fn needs_you(
         };
         cards.push(NeedCard {
             need: Need::ApprovePlan,
+            class: Need::ApprovePlan.class(),
             aspect: "plan-submitted",
             title: t.title.clone(),
             href: format!("/ui/tasks/{}#plan", t.id),
@@ -422,6 +427,12 @@ pub(super) async fn needs_you(
         };
         cards.push(NeedCard {
             need: Need::Review,
+            // A review the human asked for is a Decision; an agent's is a Problem.
+            class: if human {
+                Class::Decision
+            } else {
+                Class::Problem
+            },
             aspect: "review",
             title: t.title.clone(),
             href: format!("/ui/tasks/{}", t.id),
@@ -482,6 +493,7 @@ pub(super) async fn needs_you(
             .unwrap_or_else(|| clip(&m.body).chars().take(80).collect());
         cards.push(NeedCard {
             need: Need::Reply,
+            class: Need::Reply.class(),
             aspect: m.importance.as_str(),
             title,
             href: format!("/ui/inbox?m={}", m.id),
@@ -528,7 +540,7 @@ pub(super) async fn needs_you(
 async fn fold_waiting(state: &AppState, cards: &mut [NeedCard]) -> StoreResult<()> {
     let decisions: std::collections::HashSet<TaskId> = cards
         .iter()
-        .filter(|c| c.need.class() == Class::Decision)
+        .filter(|c| c.class == Class::Decision)
         .filter_map(|c| c.subject)
         .collect();
     if decisions.is_empty() {
@@ -677,6 +689,7 @@ async fn delivery_needs(
         }
         cards.push(NeedCard {
             need,
+            class: need.class(),
             aspect: if need == Need::CiFailing {
                 "blocked"
             } else {
@@ -794,6 +807,7 @@ async fn conflict_needs(
         };
         cards.push(NeedCard {
             need: Need::PrConflict,
+            class: Need::PrConflict.class(),
             aspect: "blocked",
             title: t.title.clone(),
             href: format!("/ui/tasks/{}", t.id),
@@ -961,6 +975,7 @@ async fn overlap_needs(
         let url = state.store.task_pr(a.id).await?.map(|p| p.url);
         cards.push(NeedCard {
             need: Need::PrOverlap,
+            class: Need::PrOverlap.class(),
             aspect: "blocked",
             title: format!("{mine} and {theirs} change the same files"),
             href: format!("/ui/tasks/{}", a.id),
@@ -1032,6 +1047,7 @@ async fn review_cap_needs(
         let number = pr.number.unwrap_or_default();
         cards.push(NeedCard {
             need: Need::ReviewCap,
+            class: Need::ReviewCap.class(),
             aspect: "review",
             title: t.title.clone(),
             href: format!("/ui/tasks/{}", t.id),
@@ -1127,6 +1143,7 @@ async fn stalled_needs(
         };
         cards.push(NeedCard {
             need: Need::Stalled,
+            class: Need::Stalled.class(),
             aspect: "stale",
             title,
             href,
@@ -1204,6 +1221,7 @@ async fn handoff_needs(
         let since_at = h.reset_at.unwrap_or(h.updated_at);
         cards.push(NeedCard {
             need: Need::HandoffReady,
+            class: Need::HandoffReady.class(),
             aspect: "plan-submitted",
             title: needs_you_ready(&harness, &host, pane),
             href: "/ui/".to_string(),
@@ -1256,6 +1274,7 @@ async fn handoff_needs(
         let since_at = h.consumed_at.unwrap_or(h.updated_at);
         cards.push(NeedCard {
             need: Need::HandoffLoaded,
+            class: Need::HandoffLoaded.class(),
             aspect: "plan-submitted",
             title: needs_you_loaded(&harness, &host),
             href: format!("/ui/handoffs/{}", h.id),
@@ -1334,6 +1353,7 @@ async fn blocked_on_you(
             } else {
                 Need::BlockedOnYou
             },
+            class: Class::Decision,
             aspect: "blocked",
             title: t.title.clone(),
             href: format!("/ui/tasks/{}#blocked", t.id),
@@ -1382,6 +1402,7 @@ async fn planning_stops(
         let at = n.next_at.unwrap_or(t.updated_at);
         cards.push(NeedCard {
             need: Need::NoProgress,
+            class: Need::NoProgress.class(),
             aspect: "planning",
             title: t.title.clone(),
             href: format!("/ui/tasks/{}", t.id),
