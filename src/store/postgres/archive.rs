@@ -672,21 +672,29 @@ impl PostgresStore {
         };
         // Identity and serial counters move past the imported maximum, so new rows never
         // collide: `messages.seq`, `setting_events.seq`, and the outbox past the source's.
+        // The sequences are database-wide but row-level security shows only this scope's
+        // rows, so a counter never moves back: it keeps the higher of its own last value
+        // (other scopes' rows) and this scope's maximum.
         // `setval` is not transactional, so a dry run (which rolls back) leaves them alone.
         if !plan.merge.is_some_and(|m| m.dry_run) {
             for (table, spec) in exported_tables() {
                 if let Some(col) = spec.identity {
                     sqlx::query(AssertSqlSafe(format!(
-                        "SELECT setval(pg_get_serial_sequence('{table}', '{col}'), MAX(\"{col}\"))
-                           FROM \"{table}\" HAVING MAX(\"{col}\") IS NOT NULL"
+                        "SELECT setval(s.seq, GREATEST(m.max, COALESCE(pg_sequence_last_value(s.seq), 0)))
+                           FROM (SELECT pg_get_serial_sequence('{table}', '{col}')::regclass AS seq) s,
+                                (SELECT MAX(\"{col}\") AS max FROM \"{table}\") m
+                          WHERE m.max IS NOT NULL"
                     )))
                     .execute(&mut *tx)
                     .await?;
                 }
             }
             sqlx::query(
-                "SELECT setval(pg_get_serial_sequence('outbox', 'seq'), m)
-                   FROM (SELECT GREATEST($1::int8, COALESCE(MAX(seq), 0)) AS m FROM outbox) x
+                "SELECT setval(s.seq, m)
+                   FROM (SELECT pg_get_serial_sequence('outbox', 'seq')::regclass AS seq) s,
+                        LATERAL (SELECT GREATEST($1::int8, COALESCE(MAX(seq), 0),
+                                                 COALESCE(pg_sequence_last_value(s.seq), 0)) AS m
+                                   FROM outbox) x
                   WHERE m > 0",
             )
             .bind(plan.outbox_seq)

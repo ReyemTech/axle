@@ -195,7 +195,7 @@ policy, `axl_scope`, whose `USING` and `WITH CHECK` are `scope_id = axl_current_
 Postgres statements carry no scope filter of their own. `scopes`, `scope_keys`,
 `token_grants` and `tokens` have none. `Storage::isolation` reports a runtime role the
 policies do not apply to (superuser, `BYPASSRLS`, or owner of an unforced table) as
-`Bypassed`; `open_storage` then refuses more than one active scope and `create_scope`
+`Bypassed`; `open_storage` then refuses more than one scope (disabled ones too) and `create_scope`
 refuses a second. With `AXL_MIGRATE_DATABASE_URL` the owner migrates and
 `postgres/roles.rs` grants the runtime role (`tests/pg_rls.rs`, `tests/store_isolation/`). On SQLite every statement binds the scope as `?1` (the
 `ScopedPool` gives it as `scope()`; helpers take it as `in_scope`): inserts write it, and

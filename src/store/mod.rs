@@ -1491,8 +1491,8 @@ pub trait Storage: Send + Sync {
 /// Connects to `backend`, runs migrations and returns its storage.
 ///
 /// `StoreError::IsolationBypassed` when the PostgreSQL runtime role bypasses row-level
-/// security and the database holds more than one active scope (with one, it is served; the
-/// caller warns, see `Storage::isolation`).
+/// security and the database holds more than one scope, disabled ones included (with one,
+/// it is served; the caller warns, see `Storage::isolation`).
 pub async fn open_storage(backend: &Backend) -> StoreResult<Arc<dyn Storage>> {
     let storage: Arc<dyn Storage> = match backend {
         Backend::Sqlite(url) => Arc::new(scopes::TableScopes::new(
@@ -1502,23 +1502,12 @@ pub async fn open_storage(backend: &Backend) -> StoreResult<Arc<dyn Storage>> {
             postgres::PostgresStore::connect(urls).await?,
         )),
     };
-    if let Isolation::Bypassed { role } = storage.isolation().await? {
-        let mut active = 0;
-        let mut after = None;
-        loop {
-            let page = storage.list_scopes(after, 100).await?;
-            active += page
-                .iter()
-                .filter(|s| s.state == crate::domain::ScopeState::Active)
-                .count();
-            if active > 1 {
-                return Err(StoreError::IsolationBypassed { role });
-            }
-            match page.last() {
-                Some(last) if page.len() == 100 => after = Some(last.id),
-                _ => break,
-            }
-        }
+    // Every scope counts, disabled ones too: a disabled scope keeps its rows, and a role
+    // that bypasses row-level security would see them from the active one.
+    if let Isolation::Bypassed { role } = storage.isolation().await?
+        && storage.list_scopes(None, 2).await?.len() > 1
+    {
+        return Err(StoreError::IsolationBypassed { role });
     }
     Ok(storage)
 }

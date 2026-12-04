@@ -296,12 +296,16 @@ async fn bypass_role_refused_with_two_scopes() {
             Err(e) => panic!("{e}"),
             Ok(_) => panic!("opened two scopes under a bypassing role"),
         }
-        // A disabled second scope is not served, so it does not count.
+        // A disabled second scope still counts: its rows remain, and the bypassing role
+        // would see them from the active scope.
         sqlx::query("UPDATE scopes SET state = 'disabled' WHERE name = 'b'")
             .execute(&admin)
             .await
             .unwrap();
-        open_storage(&backend).await.expect("one active scope");
+        assert!(matches!(
+            open_storage(&backend).await,
+            Err(StoreError::IsolationBypassed { .. })
+        ));
         sqlx::query("UPDATE scopes SET state = 'active' WHERE name = 'b'")
             .execute(&admin)
             .await
@@ -506,6 +510,155 @@ async fn create_scope_enabled_when_enforced() {
             .await
             .unwrap();
         assert!(storage.scope(b.id).await.unwrap().is_none());
+        admin.close().await;
+    })
+    .await;
+    schema.drop().await;
+    common::resume(outcome);
+}
+
+/// Writes rows with a serial `seq` in `store`'s scope: a message, a setting event and an
+/// outbox row.
+async fn seed_seqs(store: std::sync::Arc<dyn axle::store::Store>) {
+    use axle::service::identity::{IdentityInput, IdentityService};
+    use axle::service::messages::{MessageService, NewMessage};
+    let now = datetime!(2026-12-04 9:00 UTC);
+    let clock = std::sync::Arc::new(axle::clock::TestClock::new(now));
+    let token = axle::domain::TokenId::new();
+    store
+        .insert_token(token, "seed", &format!("hash-{token}"), now)
+        .await
+        .unwrap();
+    let me = IdentityService::resolve(
+        &*store,
+        &*clock,
+        IdentityInput {
+            project_key: Some("github.com/acme/seqs".into()),
+            folder: None,
+            host: "mac".into(),
+            harness: "claude-code".into(),
+            session: axle::domain::SessionId::new(),
+            token,
+        },
+    )
+    .await
+    .unwrap();
+    MessageService::new(store.clone(), clock)
+        .send(
+            &axle::domain::Actor::Agent(me.agent.id, me.session.id),
+            NewMessage {
+                to: axle::domain::Address::Agent(me.agent.id),
+                subject: None,
+                body: "seq".into(),
+                importance: axle::domain::Importance::Normal,
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+    let value = serde_json::json!(2);
+    store
+        .put_setting(
+            axle::settings::SettingScope::User,
+            "work.max_parallel_builds",
+            Some(&value),
+            "seed",
+            now,
+        )
+        .await
+        .unwrap();
+    store
+        .insert_outbox("TaskChanged", None, &serde_json::json!({}), now)
+        .await
+        .unwrap();
+}
+
+/// The `messages`, `setting_events` and `outbox` sequences are database-wide, but an archive
+/// import sees only its own scope's rows: it must never move a sequence below another
+/// scope's rows, or that scope's next row collides on `seq`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn archive_import_never_lowers_sequences() {
+    use axle::store::archive::{ArchiveRow, ArchiveSink, ArchiveSnapshot, ArchiveSource};
+
+    #[derive(Default)]
+    struct VecSink(Vec<(String, ArchiveRow)>);
+    #[async_trait::async_trait]
+    impl ArchiveSink for VecSink {
+        async fn begin(&mut self, _: &ArchiveSnapshot) -> axle::store::StoreResult<()> {
+            Ok(())
+        }
+        async fn row(&mut self, t: &'static str, r: ArchiveRow) -> axle::store::StoreResult<()> {
+            self.0.push((t.to_string(), r));
+            Ok(())
+        }
+    }
+    struct VecSource(std::vec::IntoIter<(String, ArchiveRow)>);
+    #[async_trait::async_trait]
+    impl ArchiveSource for VecSource {
+        async fn next_row(&mut self) -> axle::store::StoreResult<Option<(String, ArchiveRow)>> {
+            Ok(self.0.next())
+        }
+    }
+
+    let schema = pg_bare_schema().await;
+    let backend = schema.backend_as(APP_ROLE);
+    let admin = schema.admin_pool().await;
+    ensure_role(&admin, APP_ROLE).await;
+    let outcome = common::catch_body(async move {
+        let now = datetime!(2026-12-04 9:00 UTC);
+        let storage = open_storage(&backend).await.unwrap();
+        let a = storage
+            .scope_by_name(DEFAULT_SCOPE_NAME)
+            .await
+            .unwrap()
+            .unwrap();
+        let a = storage.scope(a.id).await.unwrap().unwrap();
+        let b = storage.create_scope("b", now).await.unwrap();
+        let b = storage.scope(b.id).await.unwrap().unwrap();
+
+        // B's rows sit above the range the archive brings, so the import itself is clean.
+        let seqs = [
+            ("messages", "seq"),
+            ("setting_events", "seq"),
+            ("outbox", "seq"),
+        ];
+        for (table, col) in seqs {
+            sqlx::query(AssertSqlSafe(format!(
+                "SELECT setval(pg_get_serial_sequence('{table}', '{col}'), 50)"
+            )))
+            .execute(&admin)
+            .await
+            .unwrap();
+        }
+        seed_seqs(b.clone()).await;
+
+        // An archive of low seqs from a database of its own, imported into the empty A.
+        let (source, _file) = common::sqlite_store().await;
+        seed_seqs(source.clone()).await;
+        let mut sink = VecSink::default();
+        source.archive_export(&mut sink).await.unwrap();
+        let plan = axle::store::archive::ImportPlan {
+            outbox_seq: 1,
+            require_empty: true,
+            merge: None,
+        };
+        a.archive_import(&plan, &mut VecSource(sink.0.into_iter()))
+            .await
+            .expect("import into A");
+
+        // Every sequence is still at or above the highest seq of any scope.
+        for (table, col) in seqs {
+            let (last, max): (i64, i64) = sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT pg_sequence_last_value(pg_get_serial_sequence('{table}', '{col}')::regclass),
+                        (SELECT MAX({col}) FROM {table})::int8"
+            )))
+            .fetch_one(&admin)
+            .await
+            .unwrap();
+            assert!(last >= max, "{table}: sequence at {last}, rows up to {max}");
+        }
+        // And B keeps writing.
+        seed_seqs(b).await;
         admin.close().await;
     })
     .await;

@@ -10,7 +10,7 @@
 //! PostgreSQL holds several, each enforced by forced row-level security, but only while the
 //! runtime role is subject to it: under a role that bypasses it (`Isolation::Bypassed`),
 //! `create_scope` is refused and `open_storage` refuses a database that already holds more
-//! than one active scope.
+//! than one scope, disabled ones included (their rows remain).
 
 use std::sync::Arc;
 

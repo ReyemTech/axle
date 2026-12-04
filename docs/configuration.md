@@ -353,7 +353,7 @@ kinds of role are never filtered, so the server checks the `DATABASE_URL` role a
 - the owner of a table whose row-level security is not forced (for example after someone ran
   `ALTER TABLE … NO FORCE ROW LEVEL SECURITY`).
 
-With such a role the server still serves a database that holds **one** active scope, and
+With such a role the server still serves a database that holds **one** scope (a disabled scope counts, as its rows remain), and
 logs `axl: warning: the PostgreSQL role … bypasses row-level security`; it refuses to create a
 second scope, and refuses to start on a database that already holds several. A deployment
 that has always connected as one owner role keeps working: the owner is filtered by forced
