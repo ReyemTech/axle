@@ -19,14 +19,15 @@ use tokio::sync::broadcast::error::RecvError;
 
 use super::{ApiError, AppState, AuthToken};
 use crate::domain::{
-    Actor, Address, AgentId, Importance, MessageId, Priority, ProjectId, SessionId, TaskId,
-    TaskStatus, TurnState, WakeChannel, WakeOutcome,
+    Actor, Address, AgentId, Importance, MessageId, Priority, Project, ProjectId, SessionId,
+    TaskId, TaskStatus, TurnState, WakeChannel, WakeOutcome,
 };
 use crate::events::Event;
 use crate::service::identity::{IdentityError, IdentityInput, IdentityService, Resolved};
 use crate::service::messages::InboxFilter;
+use crate::service::settings;
 use crate::service::usage::UsageError;
-use crate::store::{Store, TaskFilter};
+use crate::store::{DoneFilter, Store, TaskFilter};
 use crate::usage::report::{IngestOutcome, MAX_BODY_BYTES, MAX_RECORDS, UsageReport};
 
 /// Longest inbox-summary preview, in characters.
@@ -34,6 +35,8 @@ pub const PREVIEW_CHARS: usize = 120;
 /// Inbox-summary page size when the caller does not ask for one, and the most it may ask.
 const SUMMARY_LIMIT: u32 = 20;
 const SUMMARY_MAX: u32 = 100;
+const TASKS_LIMIT: u32 = 20;
+const TASKS_MAX: u32 = 100;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -49,6 +52,7 @@ pub fn routes() -> Router<AppState> {
         .route("/events", get(events))
         .route("/inbox/summary", get(inbox_summary))
         .route("/leases", get(leases))
+        .route("/tasks", get(tasks_list))
         .route("/workspace", post(workspace))
         .route("/resume", post(resume))
         .route("/project", get(session_project))
@@ -63,6 +67,230 @@ pub fn routes() -> Router<AppState> {
         .route("/delivery/report", post(super::delivery::report))
         .route("/handoff/check", post(handoff_check))
         .route("/handoff/reset", post(handoff_reset))
+}
+
+// ---------------------------------------------------------------- tasks
+
+#[derive(Debug, Deserialize)]
+pub struct TasksQuery {
+    /// The bearer token's registered session; its home project scopes this list.
+    pub session: SessionId,
+    /// Project key or display name. If present, it must be the session's home project.
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub status: Option<TaskStatus>,
+    /// Owning agent within the session's project, as `<project>/<host>/<harness>` or `<host>/<harness>`.
+    #[serde(default)]
+    pub owner: Option<String>,
+    /// Default 20, at most 100.
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// Page cursor: the `next` value from the prior response.
+    #[serde(default)]
+    pub after: Option<TaskId>,
+    /// Also return done tasks the human acked or that auto-acked (default false).
+    #[serde(default)]
+    pub include_acked: Option<bool>,
+    /// Only tasks of exactly this priority.
+    #[serde(default)]
+    pub priority: Option<Priority>,
+    /// Only tasks at or above this priority.
+    #[serde(default)]
+    pub min_priority: Option<Priority>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TaskListResponse {
+    pub tasks: Vec<serde_json::Value>,
+    pub next: Option<TaskId>,
+}
+
+/// Lists tasks for REST clients with the same stable `(created_at, id)` cursor order as
+/// `task_list`. This route is inside the bearer-authenticated `/v1` router.
+async fn tasks_list(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    Query(q): Query<TasksQuery>,
+) -> Result<Json<TaskListResponse>, ApiError> {
+    let caller = session_for(&state, token, q.session).await?;
+    let scoped_project = caller
+        .project
+        .as_ref()
+        .map(|project| project.id)
+        .ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, "session has no project"))?;
+    if let Some(name) = q.project.as_deref() {
+        let requested_project = resolve_task_project(&state, name).await?;
+        if requested_project != scoped_project {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "project is outside the session's scope",
+            ));
+        }
+    }
+    let owner = match q.owner.as_deref() {
+        Some(label) => Some(resolve_task_owner(&state, label, scoped_project).await?),
+        None => None,
+    };
+    if let Some(cursor_id) = q.after {
+        let cursor = state
+            .store
+            .get_task(cursor_id)
+            .await
+            .map_err(ApiError::internal)?;
+        let in_scope = match cursor {
+            Some(task) if task.project_id == scoped_project => true,
+            Some(_) => state
+                .store
+                .task_projects(cursor_id)
+                .await
+                .map_err(ApiError::internal)?
+                .contains(&scoped_project),
+            None => false,
+        };
+        if !in_scope {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "unknown cursor task",
+            ));
+        }
+    }
+    let limit = q.limit.unwrap_or(TASKS_LIMIT).clamp(1, TASKS_MAX);
+    let mut filter = TaskFilter {
+        project: Some(scoped_project),
+        status: q.status,
+        owner,
+        after: q.after,
+        limit: Some(limit + 1),
+        priority: q.priority,
+        min_priority: q.min_priority,
+        ..TaskFilter::default()
+    };
+    if !q.include_acked.unwrap_or(false) {
+        settings::all_effective(&*state.store)
+            .await
+            .map_err(ApiError::internal)?
+            .done_filter(&mut filter, false, state.clock.now());
+    } else {
+        filter.done = DoneFilter::Any;
+    }
+
+    let mut tasks = state.tasks.list(filter).await.map_err(ApiError::internal)?;
+    let next = if tasks.len() > limit as usize {
+        tasks.truncate(limit as usize);
+        tasks.last().map(|task| task.id)
+    } else {
+        None
+    };
+    let mut labels = crate::mcp::Labels::new(&*state.store);
+    let mut summaries = Vec::with_capacity(tasks.len());
+    for task in &tasks {
+        summaries.push(
+            labels
+                .task_summary(task)
+                .await
+                .map_err(|error| ApiError::internal(format!("{error:?}")))?,
+        );
+    }
+    Ok(Json(TaskListResponse {
+        tasks: summaries,
+        next,
+    }))
+}
+
+async fn resolve_task_project(state: &AppState, name: &str) -> Result<ProjectId, ApiError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "project cannot be empty",
+        ));
+    }
+    if let Some(project) = state
+        .store
+        .get_project_by_key(name)
+        .await
+        .map_err(ApiError::internal)?
+    {
+        return Ok(project.id);
+    }
+    let projects = state
+        .store
+        .list_projects()
+        .await
+        .map_err(ApiError::internal)?;
+    let exact: Vec<&Project> = projects
+        .iter()
+        .filter(|project| project.display_name == name)
+        .collect();
+    let matches: Vec<&Project> = if exact.is_empty() {
+        projects
+            .iter()
+            .filter(|project| project.display_name.eq_ignore_ascii_case(name))
+            .collect()
+    } else {
+        exact
+    };
+    match matches.as_slice() {
+        [one] => Ok(one.id),
+        [] => Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("unknown project {name:?}"),
+        )),
+        many => Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "project name {name:?} is ambiguous; use a key: {}",
+                many.iter()
+                    .map(|project| project.key.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )),
+    }
+}
+
+async fn resolve_task_owner(
+    state: &AppState,
+    label: &str,
+    scoped_project: ProjectId,
+) -> Result<AgentId, ApiError> {
+    let mut parts = label.trim().rsplitn(3, '/');
+    let (Some(harness), Some(host)) = (parts.next(), parts.next()) else {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("owner {label:?} must look like <project>/<host>/<harness>"),
+        ));
+    };
+    if let Some(name) = parts.next() {
+        let scoped = state
+            .store
+            .get_project(scoped_project)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(|| ApiError::internal("session project not found"))?;
+        let name = name.trim();
+        if name != scoped.key
+            && name != scoped.display_name
+            && !name.eq_ignore_ascii_case(&scoped.display_name)
+        {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, "unknown owner"));
+        }
+    }
+    state
+        .store
+        .list_sessions(Some(scoped_project))
+        .await
+        .map_err(ApiError::internal)?
+        .into_iter()
+        .map(|(agent, _)| agent)
+        .find(|agent| {
+            agent.project_id == Some(scoped_project)
+                && agent.host == host
+                && agent.harness == harness
+        })
+        .map(|agent| agent.id)
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "unknown owner"))
 }
 
 // ---------------------------------------------------------------- whoami

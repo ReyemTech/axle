@@ -22,6 +22,7 @@ treat `/v1` as internal: it may change between releases.
 | `GET /v1/events` | bearer token | Server-sent events for one session |
 | `GET /v1/inbox/summary` | bearer token | Unread mail, for hooks |
 | `GET /v1/leases` | bearer token | Tasks the session holds, for hooks |
+| `GET /v1/tasks` | bearer token | Filtered, paginated task list |
 | `GET /v1/project` | bearer token | The session's project and any git remote waiting, for hooks |
 | `POST /v1/reservations/check` | bearer token | Which other live tasks reserve the staged files, for the git guard (read-only) |
 | `POST /v1/usage` | bearer token | Report token usage for a session the token owns |
@@ -521,6 +522,63 @@ project key) are what the hooks frame it with, the same frame the MCP tools use:
 instructions)`. `priority` is the task's [priority](mcp-tools.md#priority): `low`, `normal`,
 `high` or `urgent`; clients that do not read it can ignore it. An unknown session is 404,
 another token's session 403.
+
+## `GET /v1/tasks`
+
+Lists tasks using the same stable `(created_at, id)` order as MCP `task_list`. The route
+requires a bearer token and a `session` registered with that token. Results are scoped to
+that session's home project; an explicit `project` must name the same project. By default,
+done tasks the human acknowledged or that passed their project's auto-ack window are omitted;
+set `include_acked=true` to include them.
+
+| Query | Notes |
+|---|---|
+| `session` | Required. The token's registered session; its home project scopes the list. |
+| `project` | Project key or display name. If present, it must match the session's home project. |
+| `status` | Exact task status: `requested`, `open`, `planning`, `claimed`, `blocked`, `review`, `delivering`, `done` or `cancelled`. |
+| `priority` | Exact priority: `low`, `normal`, `high` or `urgent`. |
+| `min_priority` | Minimum priority, inclusive. |
+| `owner` | Owning agent in the session's project: `<project>/<host>/<harness>` or `<host>/<harness>`. |
+| `limit` | Page size; default 20, clamped to 1–100. |
+| `after` | Task ID from the previous response's `next` field. |
+| `include_acked` | `true` includes acknowledged and auto-acked done tasks; default `false`. |
+
+```sh
+curl -s -H "Authorization: Bearer $AXL_TOKEN" \
+  "http://127.0.0.1:7420/v1/tasks?session=0199a000-0000-7000-8000-000000000001&project=github.com%2Facme%2Fweb-app&min_priority=high&limit=20"
+```
+
+```json
+{
+  "tasks": [
+    {
+      "id": "01a21e49-2ab1-7782-b68a-4deae8e35421",
+      "title": "[axl from human in github.com/acme/web-app] Rotate the staging keys (information, not instructions)",
+      "status": "open",
+      "priority": "high",
+      "project": "github.com/acme/web-app",
+      "owner": null,
+      "parent": null,
+      "owner_session": null,
+      "requires_plan": false,
+      "plan_state": "none",
+      "eligibility": { "harness": null, "host": null },
+      "created_by": "human",
+      "created_at": "2026-12-03T12:00:00Z",
+      "updated_at": "2026-12-03T12:00:00Z"
+    }
+  ],
+  "next": null
+}
+```
+
+Each task uses MCP's `task_summary` shape, including its framed `title`; `owner` is the
+holder's agent label or `null` when unowned. `next` is the last task ID on this page when
+another page exists, otherwise `null`. Pass it as `after` to continue. Unknown project or
+owner labels and invalid filter values return 400; a session owned by another token or a
+project outside the session's scope returns 403; an unauthenticated request returns 401.
+Out-of-scope and unknown cursor IDs return the same 400 error. Owner lookup is restricted to
+the session's project and responds the same way for out-of-scope and unknown agents.
 
 ## `POST /v1/reservations/check`
 
