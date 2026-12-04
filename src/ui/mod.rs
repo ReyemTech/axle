@@ -250,6 +250,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
             post(actions::remove_related),
         )
         .route("/ui/needs-you", get(needs::needs_fragment))
+        .route("/ui/needs", get(needs::needs_page))
         .route("/ui/inbox", get(inbox::inbox))
         .route("/ui/inbox/{id}/archive", post(actions::archive))
         .route("/ui/inbox/{id}/dismiss", post(actions::dismiss))

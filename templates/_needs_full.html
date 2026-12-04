@@ -1,0 +1,20 @@
+<section id="needs-you" class="needs-page" aria-label="Needs you, by kind" data-keep-drafts
+         hx-get="/ui/needs-you?back={{ back }}" hx-trigger="sse:overview delay:300ms, every 30s, axl:refresh" hx-swap="outerHTML">
+{% if needs.is_empty() %}
+  <p class="needs-empty">Nothing needs you right now. Plans to approve, work requests, questions and problems an agent could not fix show here.</p>
+{% else %}
+{% for g in needs.groups %}
+  <section class="need-group" data-need-group="{{ g.need.key() }}" aria-labelledby="need-group-{{ g.need.key() }}">
+    <header class="needs-head">
+      <h2 id="need-group-{{ g.need.key() }}">{{ g.need.label() }}</h2>
+      <span class="count">{{ g.len }}</span>
+    </header>
+    <div class="need-cards">
+    {% for n in needs.group_cards(g) %}{% let idx = g.first + loop.index %}
+    {% include "_need_card.html" %}
+    {% endfor %}
+    </div>
+  </section>
+{% endfor %}
+{% endif %}
+</section>

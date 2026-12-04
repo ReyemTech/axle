@@ -635,7 +635,7 @@ async fn a_normal_question_needs_you_until_answered() {
         )
         .await
         .unwrap();
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = app.get("/ui/needs", Some(&cookie)).await;
     assert_eq!(
         select_texts(&board, "#needs-you .card-title"),
         ["Rebase first?"]

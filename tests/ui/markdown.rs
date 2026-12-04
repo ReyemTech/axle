@@ -124,7 +124,7 @@ async fn markdown_renders_in_plan_thread_inbox_and_needs_you() {
     );
 
     // Needs-you plan card: rendered and framed.
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = app.get("/ui/needs", Some(&cookie)).await;
     assert_inert(&board, "board");
     assert_eq!(select_texts(&board, ".need-plan h3"), ["Steps"]);
     assert!(
@@ -158,7 +158,7 @@ async fn quick_replies_render_as_escaped_labelled_buttons() {
     let q = question(&app, &infra, "Deploy?", &["Yes", HOSTILE]).await;
     let plain = urgent_to_human(&app, &infra, "No options").await;
 
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = app.get("/ui/needs", Some(&cookie)).await;
     assert!(!board.body.contains(HOSTILE), "option text is escaped");
     assert!(board.body.contains("&#60;script&#62;"), "{}", board.body);
     let card = format!(".need-card:has(input[name=reply_to][value='{}'])", q.id);

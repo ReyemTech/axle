@@ -52,7 +52,7 @@ fn post(task: &Task, action: &str, csrf: &str, extra: &[(&str, &str)]) -> (Strin
 }
 
 async fn card_page(app: &App, cookie: &str) -> Page {
-    app.get("/ui/board", Some(cookie)).await
+    app.get("/ui/needs", Some(cookie)).await
 }
 
 #[tokio::test]

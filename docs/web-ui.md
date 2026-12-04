@@ -23,9 +23,10 @@ your current session is still refused with "Missing or invalid CSRF token."
 
 ## The top bar
 
-Every page shares a bar with the sections (**Overview**, **Board**, **History**, **Usage**, **Inbox**,
-**Projects**, **Tokens**, **Settings**), a **Filter this page** box, and live counts: sessions **live**, tasks
-**blocked**, and items that **need you**. The last links to the Needs you strip.
+Every page shares a bar with the sections (**Overview**, **Board**, **Needs you** with its
+count, **History**, **Usage**, **Inbox**, **Projects**, **Tokens**, **Settings**), a **Filter
+this page** box, and live counts: sessions **live**, tasks **blocked**, and items that **need
+you**. The last links to the [Needs you page](#the-needs-you-page).
 
 The bar also has **Pause wake-ups**, a kill switch: while it is on the bar shows **wake-ups
 paused**, no agent is woken, and work that would have been routed waits in the queue (each
@@ -250,9 +251,44 @@ The page does not refresh live; reload or press **Show** for new numbers.
 
 ## Needs you
 
-Everything waiting on the human sits in one strip at the top of the board and the overview,
-grouped by kind; within a kind, higher priority first, then oldest. It appears only when it has items, and its length is the top bar's
-"need you" count. A card is one of:
+Everything waiting on the human is counted in one line at the top of the board and the
+overview, and shown in full on the [Needs you page](#the-needs-you-page). Cards are grouped
+by kind; within a kind, higher priority first, then oldest. The line appears only when
+something waits, and its total is the top bar's "need you" count.
+
+### The strip
+
+On the board and the overview, Needs you is one line: the total, then each kind counted in
+words, in card order, for example **Needs you 4 · 1 plan · 1 work request · 2 CI failing**,
+and **Open ▸**. **Open** expands it in place into a compact list, one row per card: the kind,
+the title (a link), the project, the agent, how long it has waited and one primary action:
+
+| Row | Primary action |
+|---|---|
+| Approve plan | **Approve plan** (a plan that offers paths: **Choose a path**, to its task page) |
+| Work request | **Approve request** |
+| Blocked on you, No progress | **Reply**: opens a small reply box that posts into the task's thread |
+| Reply | **Reply**: opens the quick replies, if any, and a reply box |
+| Review | **Review the work** |
+| CI failing, PR conflict, PR overlap, Review cap reached | **Open the PR** |
+| Stalled | **Re-dispatch** for a subagent, else **Open the task** |
+| Handoff loaded | **View handoff** |
+| Anything else | **Open the task** |
+
+The list shows no plan text and no reply boxes until you open a row's **Reply**. For the rest
+(Request changes, Decline, Release, Dismiss, the plan itself), use **Open the Needs you page**
+under the list. Your browser remembers whether the strip is open; a live refresh keeps it open
+and does not wipe a reply you are typing.
+
+### The Needs you page
+
+`/ui/needs` (**Needs you** in the top bar) shows every card in full, grouped by kind, each
+group headed by its kind and count: plan text, reply boxes and every action. Actions taken
+here bring you back here. With nothing waiting it says **Nothing needs you right now.**
+
+### The cards
+
+A card is one of:
 
 - **Approve plan**: a planning task whose plan was submitted, with **Approve plan** and
   **Request changes** inline and a link to the full plan. When the plan offers paths (the
@@ -765,6 +801,6 @@ that you are still signed in.
 
 ## On a phone
 
-At phone width the Needs you cards stack on top and the board's columns scroll sideways.
+At phone width the Needs you rows wrap onto two lines and the board's columns scroll sideways.
 
 <img src="images/board-mobile.webp" width="390" alt="The board on a 390 pixel wide phone screen: the top bar, the Needs you cards stacked, then the first board column with the next ones scrolling sideways.">

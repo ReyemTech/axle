@@ -59,7 +59,7 @@ async fn stalled_work_shows_in_needs_you_with_its_actions() {
     assert!(stalled(&page).is_empty(), "under the 30 minutes");
 
     app.clock.advance(time::Duration::minutes(1));
-    let page = app.get("/ui/board", Some(&cookie)).await;
+    let page = app.get("/ui/needs", Some(&cookie)).await;
     // Equally quiet: the older id (the task) first.
     assert_eq!(stalled(&page), ["rotate keys", "<i>review</i> the store"]);
     assert!(

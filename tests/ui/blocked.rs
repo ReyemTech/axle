@@ -99,14 +99,14 @@ async fn blocked_on_you_is_a_needs_you_card_with_a_reply_box() {
     )
     .await;
 
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = app.get("/ui/needs", Some(&cookie)).await;
     let card = select_texts(&board, "#needs-you .need-card[data-need=blocked]");
     let card = card.first().expect("a Blocked on you card");
     assert!(card.contains("Blocked on you"), "{card}");
     assert!(card.contains("Rotate the key"), "{card}");
     assert!(card.contains("Needs: say which key to rotate"), "{card}");
     assert_eq!(
-        select_texts(&board, "a.pulse-item[href='/ui/board#needs-you'] .num"),
+        select_texts(&board, "a.pulse-item[href='/ui/needs'] .num"),
         ["1"],
         "the top bar counts it"
     );
@@ -117,8 +117,9 @@ async fn blocked_on_you_is_a_needs_you_card_with_a_reply_box() {
         form_el.value().attr("action"),
         Some(format!("/ui/tasks/{}/post", task.id).as_str())
     );
+    let columns = app.get("/ui/board", Some(&cookie)).await;
     assert_eq!(
-        select_texts(&board, &format!("#task-{} .card-blocked-label", task.id)),
+        select_texts(&columns, &format!("#task-{} .card-blocked-label", task.id)),
         ["Blocked on you:"]
     );
     let page = app

@@ -485,7 +485,7 @@ async fn no_progress_card_replaces_blocked_card() {
         "{:?}",
         t.block
     );
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = app.get("/ui/needs", Some(&cookie)).await;
     let kinds: Vec<String> = board
         .html()
         .select(&Selector::parse("#needs-you .need-card").unwrap())
@@ -786,7 +786,7 @@ async fn planning_stop_shows_card() {
     let stop = pass(&app, &a).await;
     assert_eq!((stop.nudged, stop.blocked), (0, 0));
     let cookie = app.login().await;
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = app.get("/ui/needs", Some(&cookie)).await;
     let kinds: Vec<String> = board
         .html()
         .select(&Selector::parse("#needs-you .need-card").unwrap())
@@ -886,12 +886,12 @@ async fn planning_stop_waits_for_an_idle_owner() {
         .unwrap();
     app.clock.advance(time::Duration::minutes(1));
     keep_alive(&app, &a).await;
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = app.get("/ui/needs", Some(&cookie)).await;
     assert!(need_kinds(&board).is_empty(), "just idle: no card");
     // Idle the full interval: the card.
     app.clock.advance(time::Duration::minutes(15));
     keep_alive(&app, &a).await;
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = app.get("/ui/needs", Some(&cookie)).await;
     assert_eq!(need_kinds(&board), vec!["no-progress"]);
 }
 
