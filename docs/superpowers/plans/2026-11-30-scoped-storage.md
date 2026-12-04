@@ -504,25 +504,165 @@ suite ~1.8k). One PR; if review stalls, the isolation suite can move to a 4b on 
 
 ### Task 5 (PR 5): `feat(store): composite scope foreign keys on PostgreSQL`
 
-> Note (2026-12-04): tables added since the spec bring about 15 more FKs (`host_releases`,
-> `pending_wakes`, `session_handoffs`, `account_limits`, `session_limit_accounts`,
-> `untracked_prs`, `task_prs.stacked_on_task`) and a ninth parent, `task_prs (task_id, url)`
-> for `pending_pr_merges`; three already have `ON DELETE` actions (`account_limits.session_id
-> SET NULL`, `session_limit_accounts` and `pending_pr_merges` `CASCADE`), so `SET NULL` must
-> name its column; recount before building. Each `CREATE INDEX CONCURRENTLY` needs its own
-> one-statement migration file (see Task 3, "Lock safety"). Open question 1 may remove
-> `tokens` from the parents.
+> Refreshed 2026-12-04 against main `35f46ce8` (PR 3a #170, 3b #171, RLS #172 merged). The
+> inventory below was read from `pg_constraint` after applying every `migrations/postgres`
+> file to a throwaway schema on PG 16.15; the lock levels, the `SET NULL (col)` behaviour, the
+> FK-to-unique-index target and the `lock_timeout` failure were checked there too (rolled
+> back, schema dropped). Owner decision: **tokens are server-level**, so `tokens` is not a
+> parent here. This section supersedes the spec's FK count (67) and four-file sequence
+> (spec lines 336-350).
 
-**Files:** `migrations/{sqlite,postgres}/<stamp>_scope_fk_index.sql`, `_scope_fk_add.sql`,
-`_scope_fk_validate.sql`, `_scope_fk_drop.sql` (SQLite files are comments),
-`tests/pg_rls.rs`, `tests/store_isolation/*` (FK assertions).
+**Why.** Foreign-key checks ignore row-level security (Postgres runs RI queries with RLS off).
+Under #172, scope B can still insert a row naming A's id: `start_pr_merge(A's task)` lands a
+`pending_pr_merges` row keyed by A's `task_id`, which A cannot see and which makes A's own
+`ON CONFLICT (task_id) DO NOTHING` a silent no-op (`tests/store_isolation/github.rs` documents
+this gap). With `(scope_id, x) → (scope_id, id)`, B's insert is checked against
+`(B, A's id)`, which does not exist, and fails with 23503. Verified: a B task with
+`waiting_task_id` = A's task and a B `review_findings` row on A's task both fail with
+`Key (scope_id, …)=(B, …) is not present`; the same insert against a still single-column FK
+(`tasks.project_id` = A's project) is accepted.
 
-- [ ] `catalogue_fks_are_composite`: all 67 scoped FKs are `(scope_id, x)`, validated; no
-  single-column FK to a scoped parent remains.
-- [ ] `cross_scope_reference_refused` (pg_scope_matrix): B writing A's task id as
-  `waiting_task_id`, a link target or a message `task_id` fails with a foreign-key error.
-- [ ] `fk_add_times_out_not_blocks`: with a long-running transaction holding a parent, the
-  add step fails within `lock_timeout` and a retry succeeds.
+#### FK inventory (86 in all)
+
+`a` = NO ACTION (default), `n` = SET NULL, `c` = CASCADE. No FK is deferrable, none has an
+`ON UPDATE` action, all are `MATCH SIMPLE`.
+
+**Become composite: 74**, `(scope_id, col) → parent (scope_id, id)` unless noted:
+
+| Parent (new unique index) | # | Children (`table.col`) |
+|---|---|---|
+| `tasks` | 20 | `delegations.task_id`, `file_reservations.task_id`, `messages.task_id`, `pending_wakes.task_id`, `review_findings.task_id`, `session_handoffs.task_id`, `task_events.task_id`, `task_links.task_id`, `task_links.target_id`, `task_projects.task_id`, `task_prs.task_id`, `task_prs.stacked_on_task`, `tasks.parent_id`, `tasks.origin_task_id`, `tasks.waiting_task_id`, `task_stages.task_id`, `task_workspaces.task_id`, `untracked_prs.adopted_task`, `usage_allocations.task_id`, `wake_attempts.task_id` |
+| `projects` | 18 | `agent_cursors`, `agents`, `delegations`, `delivery_hooks`, `delivery_signals`, `delivery_versions`, `messages`, `outbox`, `project_aliases`, `project_delivery`, `project_wake_settings`, `session_handoffs`, `task_projects`, `task_prs`, `tasks`, `untracked_prs`, `usage_records` (all `.project_id`), `projects.merged_into` |
+| `sessions` | 17 | `account_limits.session_id` **(n)**, `delegations.session_id`, `message_recipients.acked_by_session_id`, `message_recipients.recipient_session_id`, `messages.from_session_id`, `pending_wakes.session_id`, `session_handoffs.session_id`, `session_handoffs.to_session_id`, `session_limit_accounts.session_id` **(c)**, `session_runtime.session_id`, `session_tools.session_id`, `task_events.actor_session_id`, `tasks.created_by_session_id`, `tasks.owner_session_id`, `task_workspaces.pin_session`, `usage_records.session_id`, `wake_attempts.session_id` |
+| `agents` | 14 | `agent_cursors.agent_id`, `agents.merged_into`, `delegations.agent_id`, `file_reservations.agent_id`, `message_recipients.recipient_agent_id`, `messages.from_agent_id`, `pending_wakes.from_agent_id`, `session_handoffs.agent_id`, `sessions.agent_id`, `task_events.actor_agent_id`, `tasks.created_by_agent_id`, `tasks.owner_agent_id`, `usage_records.agent_id`, `wake_attempts.from_agent_id` |
+| `messages` | 2 | `message_recipients.message_id`, `messages.reply_to` |
+| `runners` | 1 | `wake_attempts.runner_id` |
+| `usage_records` | 1 | `usage_allocations.usage_id` |
+| `task_prs` `(scope_id, task_id, url)` | 1 | `pending_pr_merges (scope_id, task_id, pr_url)` **(c)** |
+
+**Stay single-column: 12**, parent unscoped: 10 to `tokens` (`enrollments`, `host_aliases`,
+`host_releases`, `messages`, `sessions`, `task_events`, `tasks`, `token_grants`,
+`usage_records` `.token_id`, and `tokens.replaced_by`) and 2 to `scopes` (`scope_keys`,
+`token_grants` `.scope_id`).
+
+**Special:**
+- `account_limits.session_id ON DELETE SET NULL` becomes `ON DELETE SET NULL (session_id)`:
+  a bare `SET NULL` on a composite FK would null `scope_id` too (NOT NULL → the delete fails).
+  Column lists need PG 15; the floor is already PG 15 because `0001_init.sql` uses
+  `UNIQUE NULLS NOT DISTINCT` (CI runs 17, local tests 16). Verified: deleting the session
+  nulls `session_id` and keeps `scope_id`. Document "PostgreSQL 15 or later" in
+  `docs/configuration.md` in this PR (it is not stated anywhere today).
+- `pending_pr_merges → task_prs` is already two-column; it gains `scope_id` as a third
+  column and keeps `ON DELETE CASCADE`.
+- Self-references (`agents.merged_into`, `projects.merged_into`, `messages.reply_to`,
+  `tasks.parent_id/origin_task_id/waiting_task_id`) need nothing extra: same table, same scope.
+- Nullable FK columns stay unchecked when null (`MATCH SIMPLE`), as today; `scope_id` is
+  `NOT NULL` everywhere.
+
+**Parents: 8 new unique indexes, no PK change.** A foreign key may reference a plain unique
+index (no constraint needed; verified). `tasks_scope_id_key`, `projects_scope_id_key`,
+`sessions_scope_id_key`, `agents_scope_id_key`, `messages_scope_id_key`,
+`runners_scope_id_key`, `usage_records_scope_id_key` on `(scope_id, id)`, and
+`task_prs_scope_key` on `(scope_id, task_id, url)`. Keep the `id` PKs: lookups by id and the
+archive merge rely on them, and swapping a PK means dropping every FK that depends on it
+first. No child-side indexes: the RI check on a parent delete is `scope_id = $1 AND col = $2`,
+which the existing `(col)` indexes serve.
+
+#### Migrations (3 file pairs)
+
+The SQLite twins are comment-only files (same names, `tests/migrations.rs` requires parity):
+a SQLite database holds one scope (`create_scope` returns `SingleScope`), so a cross-scope
+reference cannot exist, and making its FKs composite would mean rebuilding ~35 tables.
+
+Stamps (UTC, written 2026-12-04 22:08; they only depend on `202612042025_scope_rls`, already
+on main): `202612042210_scope_fk_parents.sql`, `202612042211_scope_fk_swap.sql`,
+`202612042212_scope_fk_validate.sql`. Each starts `SET LOCAL lock_timeout = '5s';`; a
+contended start fails with 55P03 and the server/pod restarts and retries (PR 3 model:
+migrate before serving, Helm `maxSurge: 0`).
+
+1. **`_scope_fk_parents`**: the 8 `CREATE UNIQUE INDEX`, built plainly in the transaction
+   (PR 3 decision). Lock: `SHARE` on each parent for the build (reads go on, writes wait).
+   Largest: `usage_records`, `messages`.
+2. **`_scope_fk_swap`**: one `DO` block over a literal array of the 74
+   `(child, cols, parent, parent cols, on delete)` tuples (a later FK is not silently
+   included). For each: `DROP CONSTRAINT <name>` then `ADD CONSTRAINT <same name> FOREIGN KEY
+   (scope_id, col) REFERENCES parent (scope_id, id) [ON DELETE …] NOT VALID`. Locks (checked
+   in `pg_locks`): the drop takes `ACCESS EXCLUSIVE` on child and parent; the add takes
+   `SHARE ROW EXCLUSIVE` on both. All metadata-only, milliseconds, but held to commit across
+   ~40 tables, hence `lock_timeout`. Dropping and adding in one transaction keeps the names
+   (no code matches FK names; error text stays stable) and leaves no window without a check:
+   a `NOT VALID` FK is enforced for every new or updated row at once. This replaces the old
+   plan's separate add and drop files: they would need temporary names, two RI triggers per
+   write in between, and the files run back to back at one start anyway.
+3. **`_scope_fk_validate`**: `ALTER TABLE … VALIDATE CONSTRAINT` for the 74 (same literal).
+   Locks: `SHARE UPDATE EXCLUSIVE` on the child (reads and writes continue) and `ROW SHARE`
+   on the parent; it scans each child. In its own file so step 2's exclusive locks are
+   released before the scans. If an embedder already wrote a cross-scope row (only possible
+   on unreleased main since #172; v0.1.11 has no scope migrations), validation fails naming
+   the constraint and key, and the server does not start; that is the intended outcome.
+
+#### Store and test-harness changes
+
+- **No insert changes.** Every insert takes `scope_id` from the column default
+  (`axl_current_scope()`), so the composite FK compares against the transaction's scope.
+- **Archive import unchanged:** rows carry no `scope_id` and all land in the importing scope;
+  the parent-first order and `relink` UPDATEs already satisfy immediate FKs.
+- **No error mapping.** A cross-scope id surfaces as `StoreError::Database` (23503) only on
+  store paths with no RLS-filtered pre-check (`start_pr_merge`, `insert_message`, a
+  `waiting_task_id` transition, `insert_task` parent/project); services resolve ids first and
+  answer not-found. The DETAIL shows the caller's own scope and the id it sent, nothing of A.
+- `tests/store_archive_merge.rs` `foreign_keys()`: `key_column_usage` now yields a
+  `scope_id` row per FK; skip `scope_id` (else `every_reference_is_inventoried` panics on
+  `tasks.scope_id`).
+- `tests/store_isolation/github.rs`: replace the gap comment; assert B's `start_pr_merge` on
+  A's task errs and A's own `start_pr_merge` then returns `true`.
+- AGENTS.md "Migration versions": a new FK to a scoped table is `(scope_id, col) → (scope_id,
+  id)` with a parent unique index, and a `SET NULL` names its column.
+- `docs/architecture.md` (scoping section): one paragraph on composite FKs;
+  `docs/configuration.md`: PG 15 floor.
+
+**Files:** `migrations/{sqlite,postgres}/202612042210_scope_fk_parents.sql`,
+`202612042211_scope_fk_swap.sql`, `202612042212_scope_fk_validate.sql`, `tests/pg_rls.rs`,
+`tests/store_isolation/{github,links,messages,tasks}.rs`, `tests/store_archive_merge.rs`,
+`AGENTS.md`, `docs/architecture.md`, `docs/configuration.md`.
+
+- [ ] `catalogue_fks_are_composite` (pg-tests, `pg_rls.rs`): every FK whose parent has
+  `scope_id` leads with `scope_id` on both sides and is `convalidated`; exactly 74 of them
+  (a literal, so a new FK is a conscious change); the only single-column FKs are the 12 to
+  `tokens`/`scopes`; `account_limits_session_id_fkey` is `SET NULL (session_id)`.
+- [ ] `cross_scope_reference_refused` (pg_scope_matrix): with A holding a project, task, PR
+  and session, B gets a 23503 `StoreError::Database` for `start_pr_merge(A's task)` (then
+  A's `start_pr_merge` returns `true`), a transition blocking B's task with
+  `waiting_task_id` = A's task, `insert_message` with `task_id` = A's task, and
+  `insert_task` with `parent_id` = A's task; `relate_tasks` with A's task as link target
+  still answers `UnknownTarget` (pre-check, unchanged). A's rows are unchanged throughout.
+- [ ] `set_null_keeps_scope` (store_matrix): deleting a session (via the store path that
+  prunes sessions, or raw SQL in the PG arm) nulls `account_limits.session_id` and keeps
+  the row in its scope.
+- [ ] `fk_add_times_out_not_blocks` (pg-tests): a second connection holds `ROW EXCLUSIVE` on
+  `tasks` (an open write transaction); running the swap file's SQL fails with 55P03 within
+  `lock_timeout` (verified: ~1.0 s at `1s`), not queued; after release a retry succeeds.
+- [ ] `validate_reports_cross_scope_row` (pg-tests): on a schema migrated to
+  `202612042025`, plant a B row naming A's task (owner role, scope bound per insert), run
+  the remaining migrations: the validate step fails naming the constraint; nothing after it
+  is applied.
+- [ ] `every_reference_is_inventoried` and the existing isolation suite pass unchanged apart
+  from the `github.rs` assertion above.
+
+**Size.** ~10 files, ~700 lines: SQL ~250 (the 74-tuple literal twice), tests ~400, docs and
+AGENTS ~50. One PR, no split; it touches no store code.
+
+#### Open questions (owner)
+
+1. **Three files (index → swap → validate) instead of four (index → add → validate →
+   drop)?** *Recommendation:* three; dropping and re-adding under the same name in one
+   transaction leaves no unchecked window and avoids temporary names.
+2. **Plain or `CONCURRENTLY` for the 8 parent indexes?** *Recommendation:* plain, as PR 3
+   decided; `CONCURRENTLY` costs 8 more one-statement file pairs for a build that runs before
+   the server serves.
+3. **Map 23503 to `NotFound` on the unguarded store paths?** *Recommendation:* no; services
+   already pre-check under RLS, the FK is a backstop, and a raw database error makes a
+   missing guard visible in tests rather than hiding it.
 
 ### Task 6 (PR 6): `feat(store): extension points for scoped embedders`
 
