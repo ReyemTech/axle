@@ -2,8 +2,9 @@
 //!
 //! `ScopedPool` owns the pool and does not expose it: every statement runs on a connection
 //! or in a transaction that `read()`, `snapshot()` or `write()` handed out. A SQLite database
-//! holds one scope, so nothing is bound yet; the statements filter on it explicitly once
-//! rows carry a scope.
+//! holds one scope, and SQLite has no session settings, so statements bind it themselves:
+//! by convention the scope is `?1` (`scope()` is its text), and an insert that leaves
+//! `scope_id` empty is aborted by the table's trigger.
 
 use sqlx::pool::PoolConnection;
 use sqlx::{Sqlite, SqlitePool, Transaction};
@@ -18,14 +19,25 @@ const BEGIN_WRITE: &str = "BEGIN IMMEDIATE";
 
 pub(super) struct ScopedPool {
     pool: SqlitePool,
-    /// The one scope a SQLite database holds; no statement reads it yet.
-    #[allow(dead_code)]
+    /// The one scope a SQLite database holds.
     scope: ScopeId,
+    /// `scope` as the hyphenated text the tables store.
+    text: String,
 }
 
 impl ScopedPool {
     pub(super) fn new(pool: SqlitePool, scope: ScopeId) -> Self {
-        Self { pool, scope }
+        let text = scope.to_string();
+        Self { pool, scope, text }
+    }
+
+    pub(super) fn scope_id(&self) -> ScopeId {
+        self.scope
+    }
+
+    /// The scope's text, bound as `?1`.
+    pub(super) fn scope(&self) -> &str {
+        &self.text
     }
 
     /// A connection for reads, in autocommit mode.

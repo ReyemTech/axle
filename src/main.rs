@@ -431,6 +431,12 @@ enum TokenCommand {
     List,
     /// Revoke a token by id
     Revoke { id: TokenId },
+    /// List the scopes a token is granted: id and name
+    Scopes { id: TokenId },
+    /// Grant a token a scope (by name or id), so it may act there
+    Grant { id: TokenId, scope: String },
+    /// Take a scope (by name or id) from a token; its last scope is refused
+    Ungrant { id: TokenId, scope: String },
 }
 
 type CliResult = Result<(), Box<dyn std::error::Error>>;
@@ -1377,7 +1383,8 @@ async fn usage(command: UsageCommand) -> CliResult {
 }
 
 async fn token(command: TokenCommand) -> CliResult {
-    let store: Arc<dyn Store> = open_store(&backend_from_env()?).await?;
+    let backend = backend_from_env()?;
+    let store: Arc<dyn Store> = open_store(&backend).await?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let auth = AuthService::new(store, clock);
     match command {
@@ -1407,8 +1414,50 @@ async fn token(command: TokenCommand) -> CliResult {
             auth.revoke(id).await?;
             eprintln!("axl: revoked token {id}");
         }
+        TokenCommand::Scopes { id } => {
+            for s in auth.scopes(id).await? {
+                println!("{}\t{}", s.id, s.name);
+            }
+        }
+        TokenCommand::Grant { id, scope } => {
+            let scope = scope_named(&backend, &scope).await?;
+            if auth.grant(id, scope.id).await? {
+                eprintln!("axl: granted token {id} the scope {}", scope.name);
+            } else {
+                eprintln!("axl: token {id} already has the scope {}", scope.name);
+            }
+        }
+        TokenCommand::Ungrant { id, scope } => {
+            let scope = scope_named(&backend, &scope).await?;
+            if auth.ungrant(id, scope.id).await? {
+                eprintln!("axl: took the scope {} from token {id}", scope.name);
+            } else {
+                eprintln!("axl: token {id} does not have the scope {}", scope.name);
+            }
+        }
     }
     Ok(())
+}
+
+/// The scope `name_or_id` names on `backend`, or an error listing the scopes there are.
+async fn scope_named(
+    backend: &axle::config::Backend,
+    name_or_id: &str,
+) -> Result<axle::domain::ScopeInfo, Box<dyn std::error::Error>> {
+    let storage = axle::store::open_storage(backend).await?;
+    if let Some(s) = storage.scope_by_name(name_or_id).await? {
+        return Ok(s);
+    }
+    let all = storage.list_scopes(None, 1000).await?;
+    if let Some(s) = all.iter().find(|s| s.id.to_string() == name_or_id) {
+        return Ok(s.clone());
+    }
+    let names: Vec<&str> = all.iter().map(|s| s.name.as_str()).collect();
+    Err(format!(
+        "no scope {name_or_id:?} on this server; it has: {}",
+        names.join(", ")
+    )
+    .into())
 }
 
 #[cfg(test)]

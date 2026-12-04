@@ -12,7 +12,7 @@ use time::OffsetDateTime;
 
 use super::PostgresStore;
 use crate::store::archive::{
-    AgentMove, ArchiveFault, ArchiveRow, ArchiveSchema, ArchiveSink, ArchiveSnapshot,
+    AgentMove, ArchiveFault, ArchiveRow, ArchiveSchema, ArchiveScope, ArchiveSink, ArchiveSnapshot,
     ArchiveSource, Col, Deferred, Exported, HostTask, ImportOutcome, ImportPlan, MergeDb, Merger,
     Step, adjust_on_import, blocking_rows, check_order, count_delta, exported_tables, field_bool,
     field_f64, field_i64, field_json, field_str, field_ts, field_uuid, insert_fault, is_null,
@@ -440,6 +440,17 @@ async fn insert_row(
     if let Err(e) = q.execute(&mut *c).await {
         return Err(insert_fault(name, spec, row, &e).into());
     }
+    // Rows carry no `scope_id`: scoped tables take the transaction's (the column default).
+    // `tokens` is server-level: an imported token gets its key and a grant of this scope.
+    if name == "tokens" {
+        let id = field_uuid(row, name, "id")?
+            .ok_or_else(|| ArchiveFault::Invalid("tokens: a row without id".into()))?;
+        let hash = field_str(row, name, "hash")?
+            .ok_or_else(|| ArchiveFault::Invalid("tokens: a row without hash".into()))?;
+        let created = field_ts(row, name, "created_at")?
+            .ok_or_else(|| ArchiveFault::Invalid("tokens: a row without created_at".into()))?;
+        super::common::write_token_scope(c, id, hash, is_null(row, "revoked_at"), created).await?;
+    }
     Ok(())
 }
 
@@ -538,6 +549,12 @@ impl PostgresStore {
             outbox_seq: sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0)::int8 FROM outbox")
                 .fetch_one(&mut *tx)
                 .await?,
+            scope: sqlx::query_as::<_, (String, String)>(
+                "SELECT id::text, name FROM scopes WHERE id = axl_current_scope()",
+            )
+            .fetch_optional(&mut *tx)
+            .await?
+            .map(|(id, name)| ArchiveScope { id, name }),
         };
         sink.begin(&snapshot).await?;
         for (table, spec) in exported_tables() {

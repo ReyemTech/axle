@@ -52,12 +52,14 @@ impl SqliteStore {
         etag: &str,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         sqlx::query(
-            "INSERT INTO github_cache (key, etag, fetched_at) VALUES (?, ?, ?)
-             ON CONFLICT (key) DO UPDATE SET etag = excluded.etag,
+            "INSERT INTO github_cache (scope_id, key, etag, fetched_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (scope_id, key) DO UPDATE SET etag = excluded.etag,
                                              fetched_at = excluded.fetched_at",
         )
+        .bind(in_scope)
         .bind(key)
         .bind(etag)
         .bind(ts::enc(now))
@@ -93,12 +95,14 @@ impl SqliteStore {
         task: TaskId,
         pending: &PendingPrMerge,
     ) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let inserted = sqlx::query(
-            "INSERT INTO pending_pr_merges (task_id, pr_url, uuid, head_sha, method)
-             VALUES (?, ?, ?, ?, ?)
+            "INSERT INTO pending_pr_merges (scope_id, task_id, pr_url, uuid, head_sha, method)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (task_id) DO NOTHING",
         )
+        .bind(in_scope)
         .bind(task.to_string())
         .bind(&pending.pr_url)
         .bind(&pending.uuid)
@@ -117,6 +121,7 @@ impl SqliteStore {
         note: Option<&Message>,
         pending_uuid: Option<&str>,
     ) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         if let Some(uuid) = pending_uuid {
             let removed =
@@ -130,9 +135,9 @@ impl SqliteStore {
                 return Ok(false);
             }
         }
-        insert_event(&mut tx, event, None).await?;
+        insert_event(&mut tx, in_scope, event, None).await?;
         if let Some(note) = note {
-            insert_message(&mut tx, note, None).await?;
+            insert_message(&mut tx, in_scope, note, None).await?;
         }
         tx.commit().await?;
         Ok(true)
@@ -261,6 +266,7 @@ impl SqliteStore {
     }
 
     pub(super) async fn set_ci(&self, w: &CiWrite) -> StoreResult<Option<CiWritten>> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         // The task's PR, named by repo and number, still at this head (CI is read per head
         // SHA; two PRs of one task can share a head).
@@ -316,11 +322,11 @@ impl SqliteStore {
                 .fetch_one(&mut *tx)
                 .await?;
                 if sent == 0 {
-                    insert_message(&mut tx, note, None).await?;
+                    insert_message(&mut tx, in_scope, note, None).await?;
                     noted = true;
                 }
             }
-            insert_event(&mut tx, &ci_changed_event(w, pr.number), None).await?;
+            insert_event(&mut tx, in_scope, &ci_changed_event(w, pr.number), None).await?;
         }
         tx.commit().await?;
         Ok(Some(CiWritten {
@@ -331,6 +337,7 @@ impl SqliteStore {
     }
 
     pub(super) async fn record_review(&self, w: &ReviewWrite) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         if task_locked(&mut tx, w.task).await?.is_none() {
             tx.rollback().await?;
@@ -374,11 +381,12 @@ impl SqliteStore {
         for f in &w.findings {
             moved += sqlx::query(
                 "INSERT INTO review_findings
-                    (task_id, repo, number, comment_id, severity, author, title, path, line,
-                     url, created_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (scope_id, task_id, repo, number, comment_id, severity, author, title, path,
+                     line, url, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                  ON CONFLICT (task_id, comment_id) DO NOTHING",
             )
+            .bind(in_scope)
             .bind(w.task.to_string())
             .bind(&repo)
             .bind(w.number)
@@ -414,7 +422,7 @@ impl SqliteStore {
             return Ok(false);
         }
         if let Some(note) = &w.note {
-            insert_message(&mut tx, note, None).await?;
+            insert_message(&mut tx, in_scope, note, None).await?;
         }
         tx.commit().await?;
         Ok(true)
@@ -478,6 +486,7 @@ impl SqliteStore {
         until: Option<OffsetDateTime>,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let current: Option<String> =
             sqlx::query_scalar("SELECT state FROM github_health WHERE scope = ?")
@@ -490,15 +499,16 @@ impl SqliteStore {
             None => !ok,
         };
         sqlx::query(
-            "INSERT INTO github_health (scope, state, since, until, last_ok_at)
-             VALUES (?, ?, ?, ?, ?)
-             ON CONFLICT (scope) DO UPDATE
+            "INSERT INTO github_health (scope_id, scope, state, since, until, last_ok_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (scope_id, scope) DO UPDATE
                 SET since = CASE WHEN github_health.state = excluded.state
                                  THEN github_health.since ELSE excluded.since END,
                     state = excluded.state,
                     until = excluded.until,
                     last_ok_at = COALESCE(excluded.last_ok_at, github_health.last_ok_at)",
         )
+        .bind(in_scope)
         .bind(scope)
         .bind(state.as_str())
         .bind(ts::enc(now))

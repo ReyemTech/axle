@@ -9,7 +9,7 @@ use sqlx::postgres::PgPoolOptions;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use super::scopes::single_scope_id;
+use super::scopes::DEFAULT_SCOPE_NAME;
 use super::{
     AddProjectsRequest, AttemptQuery, CiWrite, CiWritten, ClaimAttempt, ClaimRequest, Claimable,
     Claimant, CompleteRequest, Completed, DeliveryHook, EditRequest, InFlight, InboxFilter,
@@ -26,9 +26,9 @@ use super::{LiveReservation, PathsDeclaration, PathsDeclared};
 use crate::domain::{
     Actor, Adoption, Agent, AgentId, DeliverySignal, DeliveryVersion, Enrollment, EnrollmentId,
     GithubHealth, HealthState, Importance, InboxItem, Message, MessageId, Project, ProjectDelivery,
-    ProjectId, ProjectWakeSettings, ServerSettings, Session, SessionId, Task, TaskEvent,
-    TaskEventKind, TaskId, TaskLink, TaskPr, TaskStageRow, TokenId, TokenInfo, TurnState, UsageId,
-    WakeAttempt, WakeChannel, Workspace,
+    ProjectId, ProjectWakeSettings, ScopeId, ScopeInfo, ServerSettings, Session, SessionId, Task,
+    TaskEvent, TaskEventKind, TaskId, TaskLink, TaskPr, TaskStageRow, TokenId, TokenInfo,
+    TurnState, UsageId, WakeAttempt, WakeChannel, Workspace,
 };
 use crate::settings::{SettingEvent, SettingScope, StoredSetting};
 use scoped_pool::ScopedPool;
@@ -71,7 +71,7 @@ pub struct PostgresStore {
 }
 
 impl PostgresStore {
-    /// Connects to `url`, runs migrations and binds the database's one scope.
+    /// Connects to `url`, runs migrations and binds the database's `default` scope.
     pub async fn connect(url: &str) -> StoreResult<Self> {
         Self::from_pool(PgPoolOptions::new().connect(url).await?).await
     }
@@ -80,8 +80,15 @@ impl PostgresStore {
     /// the database's one scope.
     pub async fn from_pool(pool: PgPool) -> StoreResult<Self> {
         sqlx::migrate!("migrations/postgres").run(&pool).await?;
+        // The scope this store binds: the database's `default` scope (`scopes` has no
+        // row-level security, so this runs before any scope is set).
+        let scope: Option<Uuid> = sqlx::query_scalar("SELECT id FROM scopes WHERE name = $1")
+            .bind(DEFAULT_SCOPE_NAME)
+            .fetch_optional(&pool)
+            .await?;
+        let scope = scope.ok_or(super::StoreError::NotFound("scope"))?;
         Ok(Self {
-            db: ScopedPool::new(pool, single_scope_id()),
+            db: ScopedPool::new(pool, scope.into()),
         })
     }
 }
@@ -112,6 +119,23 @@ impl Store for PostgresStore {
 
     async fn list_tokens(&self) -> StoreResult<Vec<TokenInfo>> {
         PostgresStore::list_tokens(self).await
+    }
+
+    async fn token_scopes(&self, token: TokenId) -> StoreResult<Vec<ScopeInfo>> {
+        PostgresStore::token_scopes(self, token).await
+    }
+
+    async fn grant_token_scope(
+        &self,
+        token: TokenId,
+        scope: ScopeId,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        PostgresStore::grant_token_scope(self, token, scope, now).await
+    }
+
+    async fn revoke_token_scope(&self, token: TokenId, scope: ScopeId) -> StoreResult<bool> {
+        PostgresStore::revoke_token_scope(self, token, scope).await
     }
 
     async fn insert_enrollment(&self, e: &NewEnrollment<'_>) -> StoreResult<()> {

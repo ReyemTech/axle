@@ -71,6 +71,32 @@ impl Store for MeteredStore {
         self.timed("list_tokens", self.inner.list_tokens()).await
     }
 
+    async fn token_scopes(&self, token: TokenId) -> StoreResult<Vec<ScopeInfo>> {
+        self.timed("token_scopes", self.inner.token_scopes(token))
+            .await
+    }
+
+    async fn grant_token_scope(
+        &self,
+        token: TokenId,
+        scope: ScopeId,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "grant_token_scope",
+            self.inner.grant_token_scope(token, scope, now),
+        )
+        .await
+    }
+
+    async fn revoke_token_scope(&self, token: TokenId, scope: ScopeId) -> StoreResult<bool> {
+        self.timed(
+            "revoke_token_scope",
+            self.inner.revoke_token_scope(token, scope),
+        )
+        .await
+    }
+
     async fn insert_enrollment(&self, e: &NewEnrollment<'_>) -> StoreResult<()> {
         self.timed("insert_enrollment", self.inner.insert_enrollment(e))
             .await

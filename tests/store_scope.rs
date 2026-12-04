@@ -1,11 +1,13 @@
 #[macro_use]
 mod common;
 
+use std::sync::Arc;
+
 use axle::config::Backend;
 use axle::domain::{EnrollmentId, EnrollmentKind, ScopeId, ScopeState, TokenId};
 use axle::store::{
-    DEFAULT_SCOPE_NAME, Isolation, NewEnrollment, ScopeKeyKind, StoreError, open_storage,
-    open_store,
+    DEFAULT_SCOPE_NAME, DeliveryHook, Isolation, NewEnrollment, NewToken, PollOutcome,
+    ScopeKeyKind, Store, StoreError, open_storage, open_store,
 };
 use time::Duration;
 use time::macros::datetime;
@@ -108,3 +110,415 @@ backend_matrix!(
         }
     }
 );
+
+// ---------------------------------------------------------------- the scopes table
+
+/// The scoped tables (every data table) and the unscoped ones, as the migrations leave them.
+const UNSCOPED: [&str; 11] = [
+    "scopes",
+    "scope_keys",
+    "token_grants",
+    "tokens",
+    "_sqlx_migrations",
+    "sqlite_sequence",
+    "messages_fts",
+    "messages_fts_config",
+    "messages_fts_data",
+    "messages_fts_docsize",
+    "messages_fts_idx",
+];
+
+/// The default scope's id, as text.
+async fn default_scope(raw: &common::RawDb) -> String {
+    raw.text("SELECT CAST(id AS TEXT) FROM scopes WHERE name = 'default'")
+        .await
+}
+
+store_matrix_raw!(
+    migrate_creates_default_scope,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let now = datetime!(2026-12-04 9:00 UTC);
+        assert_eq!(raw.count("SELECT COUNT(*) FROM scopes").await, 1);
+        let id = default_scope(&raw).await;
+        let uuid = uuid::Uuid::parse_str(&id).expect("a uuid");
+        assert_eq!(uuid.get_version_num(), 7, "{id}");
+        // Its timestamp is the migration's clock: recent, not the epoch.
+        let (secs, _) = uuid.get_timestamp().expect("a v7 timestamp").to_unix();
+        assert!(secs > 1_700_000_000, "{id}");
+        assert_eq!(
+            raw.text("SELECT state FROM scopes WHERE name = 'default'")
+                .await,
+            "active"
+        );
+
+        // The store's handle is bound to it: what it writes carries its id.
+        store
+            .upsert_project("github.com/acme/scoped", "scoped", now)
+            .await
+            .unwrap();
+        assert_eq!(
+            raw.count(&format!(
+                "SELECT COUNT(*) FROM projects WHERE CAST(scope_id AS TEXT) = '{id}'"
+            ))
+            .await,
+            1
+        );
+    }
+);
+
+backend_matrix!(second_scope_refused, |backend: Backend| async move {
+    let storage = open_storage(&backend).await.unwrap();
+    let now = datetime!(2026-12-04 9:00 UTC);
+    assert!(matches!(
+        storage.create_scope("second", now).await,
+        Err(StoreError::SingleScope)
+    ));
+    assert_eq!(storage.list_scopes(None, 10).await.unwrap().len(), 1);
+});
+
+backend_matrix!(scope_keys_follow_tokens, |backend: Backend| async move {
+    let now = datetime!(2026-12-04 9:00 UTC);
+    let storage = open_storage(&backend).await.unwrap();
+    let store = open_store(&backend).await.unwrap();
+    let scope = storage
+        .scope_by_name(DEFAULT_SCOPE_NAME)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let of = |kind, hash: &'static str| {
+        let storage = storage.clone();
+        async move { storage.scope_of_key(kind, hash).await.unwrap() }
+    };
+
+    // A token's key comes with it and goes when it is revoked.
+    let token = TokenId::new();
+    store
+        .insert_token(token, "ci", "hash-ci", now)
+        .await
+        .unwrap();
+    assert_eq!(of(ScopeKeyKind::Token, "hash-ci").await, Some(scope));
+    store.revoke_token(token, now).await.unwrap();
+    assert_eq!(of(ScopeKeyKind::Token, "hash-ci").await, None);
+
+    // A device enrollment's secret and user code; the token it mints.
+    let enrollment = EnrollmentId::new();
+    store
+        .insert_enrollment(&NewEnrollment {
+            id: enrollment,
+            kind: EnrollmentKind::Device,
+            secret_hash: "hash-device",
+            user_code_hash: Some("hash-code"),
+            label: "laptop",
+            host: "laptop",
+            requester_ip: None,
+            now,
+            expires_at: now + Duration::minutes(10),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        of(ScopeKeyKind::EnrollSecret, "hash-device").await,
+        Some(scope)
+    );
+    assert_eq!(
+        of(ScopeKeyKind::EnrollUserCode, "hash-code").await,
+        Some(scope)
+    );
+    store
+        .decide_device(enrollment, true, now)
+        .await
+        .unwrap()
+        .expect("approved");
+    let minted = TokenId::new();
+    let polled = store
+        .poll_device(
+            "hash-device",
+            now,
+            &NewToken {
+                id: minted,
+                hash: "hash-minted",
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(polled, PollOutcome::Consumed(_)), "{polled:?}");
+    assert_eq!(of(ScopeKeyKind::Token, "hash-minted").await, Some(scope));
+    assert_eq!(
+        store
+            .token_scopes(minted)
+            .await
+            .unwrap()
+            .iter()
+            .map(|s| s.id)
+            .collect::<Vec<_>>(),
+        vec![scope]
+    );
+
+    // An expired enrollment's keys go when it is swept (a day after it expired).
+    let later = now + Duration::days(2);
+    store
+        .insert_enrollment(&NewEnrollment {
+            id: EnrollmentId::new(),
+            kind: EnrollmentKind::Code,
+            secret_hash: "hash-later",
+            user_code_hash: None,
+            label: "x",
+            host: "x",
+            requester_ip: None,
+            now: later,
+            expires_at: later + Duration::minutes(10),
+        })
+        .await
+        .unwrap();
+    assert_eq!(of(ScopeKeyKind::EnrollSecret, "hash-device").await, None);
+    assert_eq!(of(ScopeKeyKind::EnrollUserCode, "hash-code").await, None);
+    assert_eq!(
+        of(ScopeKeyKind::EnrollSecret, "hash-later").await,
+        Some(scope)
+    );
+
+    // A hook's id: put, rotated (the old id resolves to nothing), deleted.
+    let project = store
+        .upsert_project("github.com/acme/hooked", "hooked", now)
+        .await
+        .unwrap();
+    let hook = |id: &str| DeliveryHook {
+        project_id: project.id,
+        hook_id: id.to_string(),
+        secret_sealed: vec![1, 2, 3],
+        secret_fingerprint: "abcd1234".into(),
+        created_at: now,
+        rotated_at: None,
+    };
+    store.put_hook(&hook("hook-one")).await.unwrap();
+    assert_eq!(of(ScopeKeyKind::Hook, "hook-one").await, Some(scope));
+    store.put_hook(&hook("hook-two")).await.unwrap();
+    assert_eq!(of(ScopeKeyKind::Hook, "hook-one").await, None);
+    assert_eq!(of(ScopeKeyKind::Hook, "hook-two").await, Some(scope));
+    assert!(store.delete_hook(project.id).await.unwrap());
+    assert_eq!(of(ScopeKeyKind::Hook, "hook-two").await, None);
+});
+
+store_matrix_raw!(
+    token_grants_follow_tokens,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let now = datetime!(2026-12-04 9:00 UTC);
+        let default: ScopeId = uuid::Uuid::parse_str(&default_scope(&raw).await)
+            .unwrap()
+            .into();
+        let token = TokenId::new();
+        store
+            .insert_token(token, "ci", "hash-ci", now)
+            .await
+            .unwrap();
+        let names = |scopes: Vec<axle::domain::ScopeInfo>| {
+            scopes.into_iter().map(|s| s.name).collect::<Vec<_>>()
+        };
+        assert_eq!(names(store.token_scopes(token).await.unwrap()), ["default"]);
+        assert_eq!(store.list_tokens().await.unwrap().len(), 1);
+
+        // A second scope (written directly: a database serves one today).
+        let second = ScopeId::new();
+        raw.execute(&format!(
+            "INSERT INTO scopes (id, name, state, created_at)
+             VALUES ('{second}', 'second', 'active', '2026-12-04T09:00:00.000000Z')"
+        ))
+        .await;
+        assert!(store.grant_token_scope(token, second, now).await.unwrap());
+        assert!(!store.grant_token_scope(token, second, now).await.unwrap());
+        assert_eq!(
+            names(store.token_scopes(token).await.unwrap()),
+            ["default", "second"]
+        );
+
+        // Unknown token or scope.
+        assert!(matches!(
+            store.grant_token_scope(TokenId::new(), second, now).await,
+            Err(StoreError::NotFound("token"))
+        ));
+        assert!(matches!(
+            store.grant_token_scope(token, ScopeId::new(), now).await,
+            Err(StoreError::NotFound("scope"))
+        ));
+
+        // A disabled scope is not offered.
+        raw.execute("UPDATE scopes SET state = 'disabled' WHERE name = 'second'")
+            .await;
+        assert_eq!(names(store.token_scopes(token).await.unwrap()), ["default"]);
+        raw.execute("UPDATE scopes SET state = 'active' WHERE name = 'second'")
+            .await;
+
+        // Taking a scope; the last one is refused.
+        assert!(store.revoke_token_scope(token, default).await.unwrap());
+        assert!(!store.revoke_token_scope(token, default).await.unwrap());
+        assert_eq!(names(store.token_scopes(token).await.unwrap()), ["second"]);
+        // Listed per scope: this handle's scope no longer grants it.
+        assert!(store.list_tokens().await.unwrap().is_empty());
+        assert!(matches!(
+            store.revoke_token_scope(token, second).await,
+            Err(StoreError::LastGrant)
+        ));
+        assert_eq!(names(store.token_scopes(token).await.unwrap()), ["second"]);
+        assert!(store.grant_token_scope(token, default, now).await.unwrap());
+        assert_eq!(store.list_tokens().await.unwrap().len(), 1);
+    }
+);
+
+store_matrix_raw!(
+    every_table_scoped_or_listed,
+    |_store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let tables = if raw.is_sqlite() {
+            raw.texts("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+                .await
+        } else {
+            raw.texts(
+                "SELECT table_name::text FROM information_schema.tables
+                  WHERE table_schema = current_schema() ORDER BY 1",
+            )
+            .await
+        };
+        let mut scoped = 0;
+        for t in &tables {
+            if UNSCOPED.contains(&t.as_str()) {
+                continue;
+            }
+            scoped += 1;
+            if raw.is_sqlite() {
+                let column = raw
+                    .count(&format!(
+                        "SELECT COUNT(*) FROM pragma_table_info('{t}')
+                          WHERE name = 'scope_id' AND \"notnull\" = 1"
+                    ))
+                    .await;
+                assert_eq!(column, 1, "{t} has no scope_id NOT NULL");
+                let triggers = raw
+                    .count(&format!(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'
+                          AND tbl_name = '{t}'
+                          AND name IN ('{t}_scope_required', '{t}_scope_fixed')"
+                    ))
+                    .await;
+                assert_eq!(triggers, 2, "{t} lacks its scope triggers");
+            } else {
+                let column = raw
+                    .count(&format!(
+                        "SELECT COUNT(*) FROM information_schema.columns
+                          WHERE table_schema = current_schema() AND table_name = '{t}'
+                            AND column_name = 'scope_id' AND is_nullable = 'NO'
+                            AND data_type = 'uuid'
+                            AND column_default LIKE '%axl_current_scope()%'"
+                    ))
+                    .await;
+                assert_eq!(column, 1, "{t} has no scope_id defaulting to the scope");
+            }
+        }
+        assert_eq!(scoped, 44, "{tables:?}");
+    }
+);
+
+/// The tables whose natural keys now lead with `scope_id`, and the leading column every
+/// unique index on them may have instead: a scoped row's own UUID.
+const PER_SCOPE_KEYS: [(&str, &[&str]); 12] = [
+    ("projects", &["id"]),
+    ("agents", &["id"]),
+    ("task_prs", &["task_id"]),
+    ("usage_records", &["id"]),
+    ("settings", &[]),
+    ("github_cache", &[]),
+    ("github_health", &[]),
+    ("server_settings", &[]),
+    ("account_limits", &[]),
+    ("untracked_prs", &[]),
+    ("needs_you_hides", &[]),
+    ("host_aliases", &[]),
+];
+
+store_matrix_raw!(
+    keys_are_per_scope,
+    |_store: Arc<dyn Store>, raw: common::RawDb| async move {
+        for (table, uuid_led) in PER_SCOPE_KEYS {
+            let leading = if raw.is_sqlite() {
+                raw.texts(&format!(
+                    "SELECT (SELECT name FROM pragma_index_info(l.name) WHERE seqno = 0)
+                       FROM pragma_index_list('{table}') l WHERE l.\"unique\" = 1"
+                ))
+                .await
+            } else {
+                raw.texts(&format!(
+                    "SELECT a.attname::text FROM pg_index x
+                       JOIN pg_class t ON t.oid = x.indrelid
+                       JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = x.indkey[0]
+                      WHERE x.indisunique AND t.relname = '{table}'
+                        AND t.relnamespace = current_schema()::regnamespace"
+                ))
+                .await
+            };
+            assert!(
+                leading.iter().any(|c| c == "scope_id"),
+                "{table}: no unique key leads with scope_id ({leading:?})"
+            );
+            for col in &leading {
+                assert!(
+                    col == "scope_id" || uuid_led.contains(&col.as_str()),
+                    "{table}: a unique key leads with {col} ({leading:?})"
+                );
+            }
+        }
+    }
+);
+
+/// SQLite has no session settings: an insert that does not bind its scope is aborted by the
+/// table's trigger, on a table rebuilt by the scope migration and on one that gained the
+/// column.
+#[tokio::test]
+async fn sqlite_insert_without_scope_aborts() {
+    let (_store, file) = common::sqlite_store().await;
+    let raw = common::RawDb::sqlite(&file).await;
+    for sql in [
+        "INSERT INTO github_cache (key, etag, fetched_at)
+         VALUES ('GET /x', 'W/1', '2026-12-04T09:00:00.000000Z')",
+        "INSERT INTO outbox (kind, payload, created_at)
+         VALUES ('TaskChanged', '{}', '2026-12-04T09:00:00.000000Z')",
+        "INSERT INTO projects (id, key, display_name, created_at)
+         VALUES ('01900000-0000-7000-8000-000000000001', 'k', 'k',
+                 '2026-12-04T09:00:00.000000Z')",
+    ] {
+        let err = raw.execute_raw(sql).await.expect_err(sql);
+        assert!(err.to_string().contains("scope_id is required"), "{err}");
+    }
+    // Through the helper, the same rows go in.
+    raw.execute(
+        "INSERT INTO github_cache (key, etag, fetched_at)
+         VALUES ('GET /x', 'W/1', '2026-12-04T09:00:00.000000Z')",
+    )
+    .await;
+    raw.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_scope_id_never_changes() {
+    let (store, file) = common::sqlite_store().await;
+    let raw = common::RawDb::sqlite(&file).await;
+    store
+        .upsert_project("github.com/acme/one", "one", datetime!(2026-12-04 9:00 UTC))
+        .await
+        .unwrap();
+    raw.execute(
+        "INSERT INTO github_cache (key, etag, fetched_at)
+         VALUES ('GET /x', 'W/1', '2026-12-04T09:00:00.000000Z')",
+    )
+    .await;
+    for table in ["projects", "github_cache"] {
+        let err = raw
+            .execute_raw(&format!("UPDATE {table} SET scope_id = 'elsewhere'"))
+            .await
+            .expect_err(table);
+        assert!(err.to_string().contains("scope_id never changes"), "{err}");
+    }
+    // Writing the same scope is not a change.
+    raw.execute_raw("UPDATE projects SET scope_id = scope_id")
+        .await
+        .unwrap();
+    raw.close().await;
+}

@@ -145,14 +145,15 @@ impl SqliteStore {
         s: &ProjectWakeSettings,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         sqlx::query(
             "INSERT INTO project_wake_settings
-                 (project_id, headless_enabled, headless_harness,
+                 (scope_id, project_id, headless_enabled, headless_harness,
                   max_concurrent_runs, daily_run_cap, max_run_minutes, max_budget_usd,
                   updated_at)
-             VALUES (COALESCE((SELECT merged_into FROM projects WHERE id = ?1), ?1),
-                     ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             VALUES (?1, COALESCE((SELECT merged_into FROM projects WHERE id = ?2), ?2),
+                     ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT (project_id) DO UPDATE SET
                  headless_enabled = excluded.headless_enabled,
                  headless_harness = excluded.headless_harness,
@@ -162,6 +163,7 @@ impl SqliteStore {
                  max_budget_usd = excluded.max_budget_usd,
                  updated_at = excluded.updated_at",
         )
+        .bind(in_scope)
         .bind(s.project_id.to_string())
         .bind(s.headless_enabled)
         .bind(&s.headless_harness)
@@ -195,15 +197,17 @@ impl SqliteStore {
         s: &ServerSettings,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         sqlx::query(
-            "INSERT INTO server_settings (id, wake_paused, headless_paused, updated_at)
-             VALUES (1, ?, ?, ?)
-             ON CONFLICT (id) DO UPDATE SET
+            "INSERT INTO server_settings (scope_id, id, wake_paused, headless_paused, updated_at)
+             VALUES (?1, 1, ?2, ?3, ?4)
+             ON CONFLICT (scope_id, id) DO UPDATE SET
                  wake_paused = excluded.wake_paused,
                  headless_paused = excluded.headless_paused,
                  updated_at = excluded.updated_at",
         )
+        .bind(in_scope)
         .bind(s.wake_paused)
         .bind(s.headless_paused)
         .bind(ts::enc(now))
@@ -214,15 +218,18 @@ impl SqliteStore {
     }
 
     pub(super) async fn insert_wake_attempt(&self, a: &WakeAttempt) -> StoreResult<()> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         sqlx::query(
             "INSERT INTO wake_attempts
-                 (id, kind, trigger, task_id, session_id, from_agent_id, runner_id, run_id,
+                 (scope_id, id, kind, trigger, task_id, session_id, from_agent_id, runner_id,
+                  run_id,
                   outcome, detail, pr_url, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5,
-                     COALESCE((SELECT merged_into FROM agents WHERE id = ?6), ?6),
-                     ?7, ?8, ?9, ?10, ?11, ?12)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6,
+                     COALESCE((SELECT merged_into FROM agents WHERE id = ?7), ?7),
+                     ?8, ?9, ?10, ?11, ?12, ?13)",
         )
+        .bind(in_scope)
         .bind(a.id.to_string())
         .bind(a.kind.as_str())
         .bind(a.trigger.as_str())
@@ -435,6 +442,7 @@ impl SqliteStore {
         first_message: &Message,
         admit: &RequestAdmission,
     ) -> StoreResult<RequestInsert> {
+        let in_scope = self.db.scope();
         let key = task
             .request_dedupe_key
             .as_deref()
@@ -476,7 +484,7 @@ impl SqliteStore {
                 return Ok(RequestInsert::ParentPlanning);
             }
         }
-        write_task_rows(&mut tx, task, &[], token, event, first_message).await?;
+        write_task_rows(&mut tx, in_scope, task, &[], token, event, first_message).await?;
         tx.commit().await?;
         Ok(RequestInsert::Inserted)
     }

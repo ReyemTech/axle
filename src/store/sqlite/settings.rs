@@ -87,6 +87,7 @@ impl SqliteStore {
         by: &str,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let scope = setting_scope(&mut tx, scope)
             .await?
@@ -105,13 +106,14 @@ impl SqliteStore {
         match &text {
             Some(v) => {
                 sqlx::query(
-                    "INSERT INTO settings (scope, key, value, updated_at, updated_by)
-                     VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT (scope, key) DO UPDATE SET
+                    "INSERT INTO settings (scope_id, scope, key, value, updated_at, updated_by)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT (scope_id, scope, key) DO UPDATE SET
                          value = excluded.value,
                          updated_at = excluded.updated_at,
                          updated_by = excluded.updated_by",
                 )
+                .bind(in_scope)
                 .bind(&scope)
                 .bind(key)
                 .bind(v)
@@ -129,9 +131,10 @@ impl SqliteStore {
             }
         }
         sqlx::query(
-            "INSERT INTO setting_events (scope, key, value, previous, at, actor)
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO setting_events (scope_id, scope, key, value, previous, at, actor)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )
+        .bind(in_scope)
         .bind(&scope)
         .bind(key)
         .bind(&text)

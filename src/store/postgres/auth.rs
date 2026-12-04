@@ -5,13 +5,17 @@ use sqlx::{PgConnection, Row};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use crate::domain::{Enrollment, EnrollmentId, EnrollmentStatus, TokenId, TokenInfo};
+use crate::domain::{
+    Enrollment, EnrollmentId, EnrollmentStatus, ScopeId, ScopeInfo, TokenId, TokenInfo,
+};
 use crate::store::{
-    NewEnrollment, NewToken, PollOutcome, StoreError, StoreResult, enrollment_token_label,
+    NewEnrollment, NewToken, PollOutcome, ScopeKeyKind, StoreError, StoreResult,
+    enrollment_token_label,
 };
 
 use super::PostgresStore;
-use super::common::{begin, opt_id, parse_text};
+use super::common::{begin, drop_scope_key, insert_token_row, opt_id, parse_text, put_scope_key};
+use super::scopes::scope_from;
 
 fn token_from(row: &PgRow) -> StoreResult<TokenInfo> {
     Ok(TokenInfo {
@@ -88,13 +92,7 @@ async fn consume_row(
         return Ok(None);
     };
     let mut e = enrollment_from(&row)?;
-    sqlx::query("INSERT INTO tokens (id, label, hash, created_at) VALUES ($1, $2, $3, $4)")
-        .bind(token.id.as_uuid())
-        .bind(enrollment_token_label(&e))
-        .bind(token.hash)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
+    insert_token_row(tx, token.id, &enrollment_token_label(&e), token.hash, now).await?;
     sqlx::query("UPDATE enrollments SET token_id = $1 WHERE id = $2")
         .bind(token.id.as_uuid())
         .bind(e.id.as_uuid())
@@ -113,13 +111,7 @@ impl PostgresStore {
         now: OffsetDateTime,
     ) -> StoreResult<()> {
         let mut tx = self.db.write().await?;
-        sqlx::query("INSERT INTO tokens (id, label, hash, created_at) VALUES ($1, $2, $3, $4)")
-            .bind(id.as_uuid())
-            .bind(label)
-            .bind(hash)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
+        insert_token_row(&mut tx, id, label, hash, now).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -144,20 +136,27 @@ impl PostgresStore {
 
     pub(super) async fn revoke_token(&self, id: TokenId, now: OffsetDateTime) -> StoreResult<()> {
         let mut tx = self.db.write().await?;
-        let found: Option<Uuid> = sqlx::query_scalar(
-            "UPDATE tokens SET revoked_at = COALESCE(revoked_at, $1) WHERE id = $2 RETURNING id",
+        let hash: Option<String> = sqlx::query_scalar(
+            "UPDATE tokens SET revoked_at = COALESCE(revoked_at, $1) WHERE id = $2 RETURNING hash",
         )
         .bind(now)
         .bind(id.as_uuid())
         .fetch_optional(&mut *tx)
         .await?;
+        let Some(hash) = hash else {
+            return Err(StoreError::NotFound("token"));
+        };
+        // A revoked token resolves to no scope; its grants stay, so it is still listed.
+        drop_scope_key(&mut tx, ScopeKeyKind::Token, &hash).await?;
         tx.commit().await?;
-        found.map(|_| ()).ok_or(StoreError::NotFound("token"))
+        Ok(())
     }
 
     pub(super) async fn list_tokens(&self) -> StoreResult<Vec<TokenInfo>> {
         sqlx::query(
-            "SELECT id, label, created_at, last_used_at, revoked_at, replaced_by FROM tokens
+            "SELECT id, label, created_at, last_used_at, revoked_at, replaced_by FROM tokens t
+              WHERE EXISTS (SELECT 1 FROM token_grants g
+                             WHERE g.token_id = t.id AND g.scope_id = axl_current_scope())
              ORDER BY created_at, id",
         )
         .fetch_all(&mut *self.db.read().await?)
@@ -176,8 +175,20 @@ impl PostgresStore {
         .bind(e.now)
         .execute(&mut *tx)
         .await?;
+        let cutoff = e.now - Duration::days(1);
+        sqlx::query(
+            "DELETE FROM scope_keys
+              WHERE (kind = 'enroll_secret' AND hash IN
+                        (SELECT secret_hash FROM enrollments WHERE expires_at < $1))
+                 OR (kind = 'enroll_user_code' AND hash IN
+                        (SELECT user_code_hash FROM enrollments
+                          WHERE expires_at < $1 AND user_code_hash IS NOT NULL))",
+        )
+        .bind(cutoff)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query("DELETE FROM enrollments WHERE expires_at < $1")
-            .bind(e.now - Duration::days(1))
+            .bind(cutoff)
             .execute(&mut *tx)
             .await?;
         sqlx::query(
@@ -196,6 +207,10 @@ impl PostgresStore {
         .bind(e.requester_ip)
         .execute(&mut *tx)
         .await?;
+        put_scope_key(&mut tx, ScopeKeyKind::EnrollSecret, e.secret_hash).await?;
+        if let Some(user_code) = e.user_code_hash {
+            put_scope_key(&mut tx, ScopeKeyKind::EnrollUserCode, user_code).await?;
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -336,5 +351,91 @@ impl PostgresStore {
         .iter()
         .map(enrollment_from)
         .collect()
+    }
+
+    pub(super) async fn token_scopes(&self, token: TokenId) -> StoreResult<Vec<ScopeInfo>> {
+        sqlx::query(
+            "SELECT s.id, s.name, s.state, s.created_at
+               FROM token_grants g JOIN scopes s ON s.id = g.scope_id
+              WHERE g.token_id = $1 AND s.state = 'active'
+              ORDER BY s.name",
+        )
+        .bind(token.as_uuid())
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(scope_from)
+        .collect()
+    }
+
+    pub(super) async fn grant_token_scope(
+        &self,
+        token: TokenId,
+        scope: ScopeId,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let mut tx = self.db.write().await?;
+        // The token's row lock serialises grant changes of one token.
+        let token_known: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM tokens WHERE id = $1 FOR UPDATE")
+                .bind(token.as_uuid())
+                .fetch_optional(&mut *tx)
+                .await?;
+        if token_known.is_none() {
+            return Err(StoreError::NotFound("token"));
+        }
+        let scope_known: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM scopes WHERE id = $1)")
+                .bind(scope.as_uuid())
+                .fetch_one(&mut *tx)
+                .await?;
+        if !scope_known {
+            return Err(StoreError::NotFound("scope"));
+        }
+        let added = sqlx::query(
+            "INSERT INTO token_grants (token_id, scope_id, granted_at) VALUES ($1, $2, $3)
+             ON CONFLICT (token_id, scope_id) DO NOTHING",
+        )
+        .bind(token.as_uuid())
+        .bind(scope.as_uuid())
+        .bind(now)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        tx.commit().await?;
+        Ok(added)
+    }
+
+    pub(super) async fn revoke_token_scope(
+        &self,
+        token: TokenId,
+        scope: ScopeId,
+    ) -> StoreResult<bool> {
+        let mut tx = self.db.write().await?;
+        // The token's row lock serialises grant changes of one token, so two revokes cannot
+        // each see the other's grant and leave none.
+        sqlx::query("SELECT id FROM tokens WHERE id = $1 FOR UPDATE")
+            .bind(token.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await?;
+        let grants: Vec<Uuid> =
+            sqlx::query_scalar("SELECT scope_id FROM token_grants WHERE token_id = $1")
+                .bind(token.as_uuid())
+                .fetch_all(&mut *tx)
+                .await?;
+        if !grants.contains(&scope.as_uuid()) {
+            return Ok(false);
+        }
+        if grants.len() == 1 {
+            return Err(StoreError::LastGrant);
+        }
+        sqlx::query("DELETE FROM token_grants WHERE token_id = $1 AND scope_id = $2")
+            .bind(token.as_uuid())
+            .bind(scope.as_uuid())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 }

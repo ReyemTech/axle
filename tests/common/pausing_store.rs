@@ -137,6 +137,26 @@ impl Store for PausingStore {
         self.inner.list_tokens().await
     }
 
+    async fn token_scopes(&self, token: TokenId) -> StoreResult<Vec<ScopeInfo>> {
+        self.before("token_scopes").await;
+        self.inner.token_scopes(token).await
+    }
+
+    async fn grant_token_scope(
+        &self,
+        token: TokenId,
+        scope: ScopeId,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.before("grant_token_scope").await;
+        self.inner.grant_token_scope(token, scope, now).await
+    }
+
+    async fn revoke_token_scope(&self, token: TokenId, scope: ScopeId) -> StoreResult<bool> {
+        self.before("revoke_token_scope").await;
+        self.inner.revoke_token_scope(token, scope).await
+    }
+
     async fn insert_enrollment(&self, e: &NewEnrollment<'_>) -> StoreResult<()> {
         self.before("insert_enrollment").await;
         self.inner.insert_enrollment(e).await

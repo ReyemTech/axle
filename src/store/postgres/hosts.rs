@@ -842,7 +842,7 @@ async fn record_aliases(
         sqlx::query(
             "INSERT INTO host_aliases (token_id, host, to_host, created_at)
              VALUES ($1, $2, $3, $4)
-             ON CONFLICT (token_id, host) DO UPDATE SET to_host = excluded.to_host",
+             ON CONFLICT (scope_id, token_id, host) DO UPDATE SET to_host = excluded.to_host",
         )
         .bind(token)
         .bind(host)

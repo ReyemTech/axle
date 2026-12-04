@@ -17,11 +17,11 @@ use crate::domain::{
     WaitingOn,
 };
 use crate::store::{
-    AutoFinish, LeaseUpdate, ParentMove, ParentState, ParentStep, StoreError, StoreResult,
-    TransitionRequest, Transitioned, UnblockRule, Unblocked, auto_finish, auto_finish_event,
-    block_previous_payload, child_event, children_complete_event, closes_child, options_to,
-    parent_move_event, push_moved, recompute_parent, send_time_recipient, stages_from_json,
-    stages_to_json, unblocked_records,
+    AutoFinish, LeaseUpdate, ParentMove, ParentState, ParentStep, ScopeKeyKind, StoreError,
+    StoreResult, TransitionRequest, Transitioned, UnblockRule, Unblocked, auto_finish,
+    auto_finish_event, block_previous_payload, child_event, children_complete_event, closes_child,
+    options_to, parent_move_event, push_moved, recompute_parent, send_time_recipient,
+    stages_from_json, stages_to_json, unblocked_records,
 };
 
 /// Reads agent columns, optionally prefixed (`a_id`, ...) for joined rows.
@@ -1276,5 +1276,76 @@ pub(super) async fn write_task_rows(
     }
     insert_event(&mut *tx, event, token).await?;
     insert_message(&mut *tx, first_message, token).await?;
+    Ok(())
+}
+
+/// Inserts a token (server-level) with its key and a grant of the transaction's scope.
+pub(super) async fn insert_token_row(
+    c: &mut PgConnection,
+    id: TokenId,
+    label: &str,
+    hash: &str,
+    now: OffsetDateTime,
+) -> StoreResult<()> {
+    sqlx::query("INSERT INTO tokens (id, label, hash, created_at) VALUES ($1, $2, $3, $4)")
+        .bind(id.as_uuid())
+        .bind(label)
+        .bind(hash)
+        .bind(now)
+        .execute(&mut *c)
+        .await?;
+    write_token_scope(c, id.as_uuid(), hash, true, now).await
+}
+
+/// Writes token `id`'s key (when `keyed`: it is not revoked) and its grant of the
+/// transaction's scope.
+pub(super) async fn write_token_scope(
+    c: &mut PgConnection,
+    id: Uuid,
+    hash: &str,
+    keyed: bool,
+    granted_at: OffsetDateTime,
+) -> StoreResult<()> {
+    if keyed {
+        put_scope_key(c, ScopeKeyKind::Token, hash).await?;
+    }
+    sqlx::query(
+        "INSERT INTO token_grants (token_id, scope_id, granted_at)
+         VALUES ($1, axl_current_scope(), $2) ON CONFLICT (token_id, scope_id) DO NOTHING",
+    )
+    .bind(id)
+    .bind(granted_at)
+    .execute(&mut *c)
+    .await?;
+    Ok(())
+}
+
+/// Maps `hash` of `kind` to the transaction's scope in `scope_keys`.
+pub(super) async fn put_scope_key(
+    c: &mut PgConnection,
+    kind: ScopeKeyKind,
+    hash: &str,
+) -> StoreResult<()> {
+    sqlx::query(
+        "INSERT INTO scope_keys (kind, hash, scope_id) VALUES ($1, $2, axl_current_scope())",
+    )
+    .bind(kind.as_str())
+    .bind(hash)
+    .execute(&mut *c)
+    .await?;
+    Ok(())
+}
+
+/// Removes the key `hash` of `kind` from `scope_keys`.
+pub(super) async fn drop_scope_key(
+    c: &mut PgConnection,
+    kind: ScopeKeyKind,
+    hash: &str,
+) -> StoreResult<()> {
+    sqlx::query("DELETE FROM scope_keys WHERE kind = $1 AND hash = $2")
+        .bind(kind.as_str())
+        .bind(hash)
+        .execute(&mut *c)
+        .await?;
     Ok(())
 }

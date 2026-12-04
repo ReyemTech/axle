@@ -76,7 +76,7 @@ impl PostgresStore {
                  (project_id, repo, number, url, title, author, is_bot, head_ref, base_ref,
                   head_sha, trouble, first_seen_at, last_seen_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $12)
-             ON CONFLICT (repo, number) DO UPDATE SET
+             ON CONFLICT (scope_id, repo, number) DO UPDATE SET
                  project_id = excluded.project_id, url = excluded.url, title = excluded.title,
                  author = excluded.author, is_bot = excluded.is_bot,
                  head_ref = excluded.head_ref, base_ref = excluded.base_ref,

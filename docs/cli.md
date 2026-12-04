@@ -22,7 +22,7 @@ set up a machine. This page covers the setup commands and the server and token c
 | [`axl gemini`](#axl-gemini) | Start a Gemini CLI session with Axle setup |
 | [`axl move`](#moving-to-another-server) | Move all Axle data to another server |
 | [`axl serve`](#server-and-tokens) | Run the server in the foreground |
-| [`axl token`](#server-and-tokens) | Create, list and revoke tokens by hand |
+| [`axl token`](#server-and-tokens) | Create, list and revoke tokens, and grant them scopes, by hand |
 
 ## `axl install`
 
@@ -577,7 +577,8 @@ axl --scope <name> <command>
 
 A token is granted one or more scopes on its server, and each request names the scope it
 runs in (`X-Axl-Scope`, see the [HTTP API](http-api.md#scopes)). With a single grant no
-scope needs choosing. Today every token is granted the server's one scope, `default`.
+scope needs choosing. A token starts with the scope it was created in (the server's
+`default`); an admin grants it others with [`axl token grant`](#server-and-tokens).
 
 `list` asks the selected server which scopes this machine's token is granted; `*` marks the
 one its requests name. `use` makes `<name>` the scope of the selected server's requests from
@@ -786,6 +787,7 @@ An older target that cannot merge is refused before anything is sent; upgrade it
 ```sh
 axl serve [--bind ADDR] [--trusted-header NAME]
 axl token create --label NAME | list | revoke ID
+axl token scopes ID | grant ID SCOPE | ungrant ID SCOPE
 axl usage reprice [--since DATE] [--unpriced]
 ```
 
@@ -795,6 +797,16 @@ also needs `DATABASE_URL`. It is the manual and admin path: `create` prints a to
 (redirect it into `~/.axl/token` with mode 0600), `list` shows id, label, creation, last use
 and revocation, and `revoke` cuts one off by id. For normal onboarding use `axl install` or
 **Tokens → Connect a machine** instead. `axl migrate` has its own `--help`.
+
+Tokens belong to the server, not to a scope. Each one carries a set of **granted scopes**:
+the scopes its requests may name in `X-Axl-Scope` (see [`axl scope`](#axl-scope)). A new
+token is granted the scope it was created in, and every token that existed before scopes is
+granted `default`. `list` shows the tokens granted the server's scope. `scopes ID` prints the
+token's granted scopes (id and name), `grant ID SCOPE` adds one (by name or id), and
+`ungrant ID SCOPE` takes one away. A token's last scope cannot be taken: `ungrant` refuses
+with `this is the token's last scope; revoke the token instead`, so a live token can always
+act somewhere and stays listed. Today a server holds one scope, `default`; the commands
+matter once it holds several.
 
 `axl usage reprice` recomputes the stored cost of token usage records with the current price
 table: the built-in one plus `AXL_PRICES_FILE` if set (see

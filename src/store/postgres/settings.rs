@@ -116,7 +116,7 @@ impl PostgresStore {
                 sqlx::query(
                     "INSERT INTO settings (scope, key, value, updated_at, updated_by)
                      VALUES ($1, $2, $3::jsonb, $4, $5)
-                     ON CONFLICT (scope, key) DO UPDATE SET
+                     ON CONFLICT (scope_id, scope, key) DO UPDATE SET
                          value = excluded.value,
                          updated_at = excluded.updated_at,
                          updated_by = excluded.updated_by",

@@ -2874,3 +2874,84 @@ async fn autonomy_status_requires_token() {
     let (status, _) = get_json(&app, "/v1/autonomy", None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
+
+/// A token granted two scopes (grant rows written directly: a server holds one scope today)
+/// is accepted in each when `X-Axl-Scope` names it, refused with 403 in a third, and refused
+/// without the header, which would be ambiguous.
+#[tokio::test]
+async fn one_token_many_granted_scopes() {
+    let app = app().await;
+    let (id, token) = app.state.auth.create("two scopes").await.unwrap();
+    let second = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO scopes (id, name, state, created_at)
+         VALUES (?1, 'second', 'active', '2026-11-27T09:00:00.000000Z')",
+    )
+    .bind(second.to_string())
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO token_grants (token_id, scope_id, granted_at)
+         VALUES (?1, ?2, '2026-11-27T09:00:00.000000Z')",
+    )
+    .bind(id.to_string())
+    .bind(second.to_string())
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let whoami = |scope: Option<String>| {
+        let mut req =
+            Request::get("/v1/whoami").header(header::AUTHORIZATION, format!("Bearer {token}"));
+        if let Some(s) = scope {
+            req = req.header("X-Axl-Scope", s);
+        }
+        app.call(req.body(Body::empty()).unwrap())
+    };
+    for scope in [
+        "default".to_string(),
+        "second".to_string(),
+        second.to_string(),
+    ] {
+        let res = whoami(Some(scope.clone())).await;
+        assert_eq!(res.status(), StatusCode::OK, "{scope}");
+    }
+    let res = whoami(Some("third".into())).await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"], "scope_not_granted", "{body}");
+    let res = whoami(None).await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"], "scope_required", "{body}");
+
+    // `GET /v1/scopes` lists both grants, with their ids.
+    let (status, body) = app.get(&token, "/v1/scopes").await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "ambiguous without a header: {body}"
+    );
+    let res = app
+        .call(
+            Request::get("/v1/scopes")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("X-Axl-Scope", "second")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    let names: Vec<&str> = body["scopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["default", "second"]);
+    assert_eq!(body["scopes"][1]["id"], second.to_string());
+}

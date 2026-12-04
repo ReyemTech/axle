@@ -23,6 +23,10 @@ impl ScopedPool {
         Self { pool, scope }
     }
 
+    pub(super) fn scope_id(&self) -> ScopeId {
+        self.scope
+    }
+
     /// A read-only transaction bound to the scope. A read needs no commit: dropping it
     /// rolls back, and sqlx sends that `ROLLBACK` with the check it runs when the
     /// connection goes back to the pool, so a read costs one round trip more than a bare

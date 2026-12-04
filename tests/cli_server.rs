@@ -395,10 +395,15 @@ async fn scopes_route_lists_grants() {
     let token = srv.token().await;
     let (status, body) = srv.get(&token, "/v1/scopes", None).await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(
-        body,
-        json!({ "scopes": [{ "id": "default", "name": "default" }] })
-    );
+    // The server's one scope, by name and its UUID.
+    let scopes = body["scopes"].as_array().unwrap();
+    assert_eq!(scopes.len(), 1, "{body}");
+    assert_eq!(scopes[0]["name"], "default");
+    let id = scopes[0]["id"].as_str().unwrap();
+    assert!(uuid::Uuid::parse_str(id).is_ok(), "{body}");
+    // The id names it in `X-Axl-Scope` as well as the name.
+    let (status, _) = srv.get(&token, "/v1/whoami", Some(id)).await;
+    assert_eq!(status, 200);
     let (status, _) = srv.get("axl_nope", "/v1/scopes", None).await;
     assert_eq!(status, 401);
 

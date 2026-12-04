@@ -7,11 +7,12 @@ use uuid::Uuid;
 
 use crate::domain::{DeliverySignal, DeliveryVersion, ProjectId, TaskId};
 use crate::store::{
-    DeliveryHook, SignalClaim, StoreResult, merge_task_ids, task_ids_from_json, task_ids_to_json,
+    DeliveryHook, ScopeKeyKind, SignalClaim, StoreResult, merge_task_ids, task_ids_from_json,
+    task_ids_to_json,
 };
 
 use super::PostgresStore;
-use super::common::{begin, live_project, parse_text};
+use super::common::{begin, live_project, parse_text, put_scope_key};
 
 /// The project id a read uses: a project folded by a merge reads the one it moved into.
 macro_rules! live {
@@ -263,6 +264,15 @@ impl PostgresStore {
     pub(super) async fn put_hook(&self, h: &DeliveryHook) -> StoreResult<()> {
         let mut tx = begin(&self.db).await?;
         let project = live_project(&mut tx, h.project_id).await?;
+        // A rotation replaces the hook id: the old one resolves to nothing.
+        sqlx::query(
+            "DELETE FROM scope_keys
+              WHERE kind = 'hook'
+                AND hash IN (SELECT hook_id FROM delivery_hooks WHERE project_id = $1)",
+        )
+        .bind(project.as_uuid())
+        .execute(&mut *tx)
+        .await?;
         sqlx::query(
             "INSERT INTO delivery_hooks
                  (project_id, hook_id, secret_sealed, secret_fingerprint, created_at, rotated_at)
@@ -280,6 +290,7 @@ impl PostgresStore {
         .bind(h.rotated_at)
         .execute(&mut *tx)
         .await?;
+        put_scope_key(&mut tx, ScopeKeyKind::Hook, &h.hook_id).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -287,6 +298,14 @@ impl PostgresStore {
     pub(super) async fn delete_hook(&self, project: ProjectId) -> StoreResult<bool> {
         let mut tx = begin(&self.db).await?;
         let project = live_project(&mut tx, project).await?;
+        sqlx::query(
+            "DELETE FROM scope_keys
+              WHERE kind = 'hook'
+                AND hash IN (SELECT hook_id FROM delivery_hooks WHERE project_id = $1)",
+        )
+        .bind(project.as_uuid())
+        .execute(&mut *tx)
+        .await?;
         let done = sqlx::query("DELETE FROM delivery_hooks WHERE project_id = $1")
             .bind(project.as_uuid())
             .execute(&mut *tx)

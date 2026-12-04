@@ -37,22 +37,24 @@ fn limit_from(row: &SqliteRow) -> StoreResult<AccountLimit> {
 
 impl SqliteStore {
     pub(super) async fn record_account_limits(&self, r: &LimitReport) -> StoreResult<u32> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let account = reconcile_account(&mut tx, r).await?;
         let mut written = 0;
         for w in &r.windows {
             // The guard is the rule: a reading no newer than the stored one changes nothing.
             written += sqlx::query(
-                "INSERT INTO account_limits (host, harness, account_ref, window_minutes,
+                "INSERT INTO account_limits (scope_id, host, harness, account_ref, window_minutes,
                      used_percent, resets_at, plan, source, session_id, observed_at, received_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT (host, harness, account_ref, window_minutes) DO UPDATE SET
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT (scope_id, host, harness, account_ref, window_minutes) DO UPDATE SET
                      used_percent = excluded.used_percent, resets_at = excluded.resets_at,
                      plan = excluded.plan, source = excluded.source,
                      session_id = excluded.session_id, observed_at = excluded.observed_at,
                      received_at = excluded.received_at
                  WHERE excluded.observed_at > account_limits.observed_at",
             )
+            .bind(in_scope)
             .bind(&r.key.host)
             .bind(&r.key.harness)
             .bind(&account)
@@ -70,14 +72,15 @@ impl SqliteStore {
         }
         // The session's own binding, whether or not a window moved.
         sqlx::query(
-            "INSERT INTO session_limit_accounts (session_id, host, harness, account_ref,
+            "INSERT INTO session_limit_accounts (scope_id, session_id, host, harness, account_ref,
                  observed_at)
-             VALUES (?, ?, ?, ?, ?)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (session_id) DO UPDATE SET
                  host = excluded.host, harness = excluded.harness,
                  account_ref = excluded.account_ref, observed_at = excluded.observed_at
              WHERE excluded.observed_at >= session_limit_accounts.observed_at",
         )
+        .bind(in_scope)
         .bind(r.session.to_string())
         .bind(&r.key.host)
         .bind(&r.key.harness)
@@ -191,14 +194,14 @@ async fn reconcile_account(
             .join(",")
     );
     sqlx::query(
-        "INSERT INTO account_limits (host, harness, account_ref, window_minutes, used_percent,
-             resets_at, plan, source, session_id, observed_at, received_at)
-         SELECT host, harness, ?3, window_minutes, used_percent, resets_at, plan, source,
+        "INSERT INTO account_limits (scope_id, host, harness, account_ref, window_minutes,
+             used_percent, resets_at, plan, source, session_id, observed_at, received_at)
+         SELECT scope_id, host, harness, ?3, window_minutes, used_percent, resets_at, plan, source,
                 session_id, observed_at, received_at
            FROM account_limits
           WHERE host = ?1 AND harness = ?2 AND account_ref = 'default'
             AND NOT (instr(?4, ',' || window_minutes || ',') > 0 AND observed_at <= ?5)
-         ON CONFLICT (host, harness, account_ref, window_minutes) DO UPDATE SET
+         ON CONFLICT (scope_id, host, harness, account_ref, window_minutes) DO UPDATE SET
              used_percent = excluded.used_percent, resets_at = excluded.resets_at,
              plan = excluded.plan, source = excluded.source,
              session_id = excluded.session_id, observed_at = excluded.observed_at,

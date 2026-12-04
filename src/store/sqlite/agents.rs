@@ -16,6 +16,7 @@ impl SqliteStore {
         harness: &str,
         now: OffsetDateTime,
     ) -> StoreResult<Agent> {
+        let in_scope = self.db.scope();
         let id = AgentId::new().to_string();
         let mut tx = self.db.write().await?;
         // A home project retired by a merge resolves to the project it moved into.
@@ -24,9 +25,11 @@ impl SqliteStore {
             None => None,
         };
         let inserted = sqlx::query(
-            "INSERT INTO agents (id, project_id, host, harness, created_at) VALUES (?, ?, ?, ?, ?)
+            "INSERT INTO agents (scope_id, id, project_id, host, harness, created_at) VALUES (?1,
+                                 ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT DO NOTHING",
         )
+        .bind(in_scope)
         .bind(&id)
         .bind(&project)
         .bind(host)
@@ -38,9 +41,10 @@ impl SqliteStore {
             == 1;
         if inserted && project.is_some() {
             sqlx::query(
-                "INSERT INTO agent_cursors (agent_id, project_id, acked_seq, updated_at)
-                 VALUES (?, ?, (SELECT COALESCE(MAX(seq), 0) FROM messages), ?)",
+                "INSERT INTO agent_cursors (scope_id, agent_id, project_id, acked_seq, updated_at)
+                 VALUES (?1, ?2, ?3, (SELECT COALESCE(MAX(seq), 0) FROM messages), ?4)",
             )
+            .bind(in_scope)
             .bind(&id)
             .bind(&project)
             .bind(ts::enc(now))
@@ -95,17 +99,20 @@ impl SqliteStore {
         token: TokenId,
         now: OffsetDateTime,
     ) -> StoreResult<Session> {
+        let in_scope = self.db.scope();
         let now = ts::enc(now);
         // An agent folded away by a merge (between the caller's lookup and this insert)
         // never gets a new session: it goes to the agent it was folded into, in the insert.
         let mut tx = self.db.write().await?;
         sqlx::query(
             "INSERT INTO sessions
-                 (id, agent_id, token_id, started_at, last_heartbeat_at, last_tool_call_at)
-             VALUES (?1, COALESCE((SELECT merged_into FROM agents WHERE id = ?2), ?2),
-                     ?3, ?4, ?5, ?6)
+                 (scope_id, id, agent_id, token_id, started_at, last_heartbeat_at,
+                  last_tool_call_at)
+             VALUES (?1, ?2, COALESCE((SELECT merged_into FROM agents WHERE id = ?3), ?3),
+                     ?4, ?5, ?6, ?7)
              ON CONFLICT (id) DO NOTHING",
         )
+        .bind(in_scope)
         .bind(id.to_string())
         .bind(agent.to_string())
         .bind(token.to_string())

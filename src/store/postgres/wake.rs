@@ -199,7 +199,7 @@ impl PostgresStore {
         sqlx::query(
             "INSERT INTO server_settings (id, wake_paused, headless_paused, updated_at)
              VALUES (1, $1, $2, $3)
-             ON CONFLICT (id) DO UPDATE SET
+             ON CONFLICT (scope_id, id) DO UPDATE SET
                  wake_paused = excluded.wake_paused,
                  headless_paused = excluded.headless_paused,
                  updated_at = excluded.updated_at",

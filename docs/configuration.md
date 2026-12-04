@@ -330,7 +330,14 @@ client below it is told to run [`axl upgrade`](cli.md#axl-upgrade). See
 | Postgres | `postgres://axle:password@db.example.com:5432/axle` | `postgresql://` works too. Standard libpq-style query parameters such as `?sslmode=require` are accepted. |
 
 The schema is migrated on every start, so `axl migrate` is only needed to migrate without
-starting the server. Any other scheme is refused: `unsupported database scheme: mysql`.
+starting the server.
+
+Every row belongs to a **scope**. A database starts with one, `default` (its id is a random
+UUIDv7 the first migration writes), and today holds only that one; `axl` serves it. Tokens
+are server-wide and are granted scopes (`axl token scopes|grant|ungrant`, see the
+[CLI reference](cli.md#server-and-tokens)). On Postgres the store sets the scope for each
+transaction (`axl.scope_id`), and an insert made outside the store without it fails with
+`axl.scope_id is not set`. Any other scheme is refused: `unsupported database scheme: mysql`.
 
 SQLite suits one machine or a single pod with a volume. Use Postgres when you already run
 one, or want managed backups.
@@ -375,7 +382,7 @@ AXL_UI_AUTH=none AXL_ALLOWED_HOSTS=axle.internal.example.com axl serve --bind 0.
 | Command | Purpose |
 |---|---|
 | `axl serve` | Run the server (needs `DATABASE_URL`). `--bind` and `--trusted-header` override the variables above. |
-| `axl token create\|list\|revoke` | Manage tokens by hand (needs `DATABASE_URL`). |
+| `axl token create\|list\|revoke\|scopes\|grant\|ungrant` | Manage tokens and the scopes they are granted by hand (needs `DATABASE_URL`). |
 | `axl install`, `login`, `logout`, `uninstall`, `status`, `service` | Set up a machine; see the [CLI reference](cli.md). |
 | `axl bridge`, `axl hook` | Spawned by harnesses. |
 | `axl migrate`, `axl project` | Migrate the database; manage projects. |

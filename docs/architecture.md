@@ -182,6 +182,18 @@ setting ends with the transaction. The advisory locks (`TASK_LOCK`, `MERGE_LOCK`
 settings lock) take the two-key form keyed by that scope. See
 `docs/superpowers/specs/2026-11-29-scoped-storage-design.md`.
 
+Scopes are rows of the unscoped `scopes` table; a database starts with one, `default`, and
+both backends serve one today (`create_scope` is refused with `SingleScope`). Every data
+table has `scope_id NOT NULL`, and natural unique keys lead with it. `tokens` is
+server-level: `token_grants` lists the scopes each token may act in, and `scope_keys` maps
+token, enrollment and hook hashes to a scope for lookups that run before a request has one;
+both are written in the same transaction as the row. On Postgres the `scope_id` column
+defaults to `axl_current_scope()`, which reads the transaction's `axl.scope_id` and raises
+42501 when it is unset. On SQLite every insert binds the scope as `?1` (the `ScopedPool`
+gives it as `scope()`), and two triggers per table abort an insert that leaves `scope_id`
+empty and any change of it. An archive leaves `scope_id` out: import takes the target
+handle's scope, and the header records the source scope.
+
 Migrations are embedded and run at every start. `0001`–`0015` are sequential; later ones
 are named `YYYYMMDDHHMM_name.sql` so parallel branches never collide, and sqlx applies a
 pending lower version even after a higher one ran (see `AGENTS.md`, "Migration versions").

@@ -217,10 +217,12 @@ async fn overlapping(src: &Server, dst: &Server) -> String {
     let at = datetime!(2026-11-27 9:00 UTC);
     let project = src.state.store.list_projects().await.unwrap()[0].id;
     let raw = sqlx::SqlitePool::connect(&src.db_url).await.unwrap();
+    // Raw rows name their scope: the source database's one.
     sqlx::query(
-        "INSERT INTO tasks (id, project_id, title, status, created_at, updated_at, \
-         request_depth, request_chain) VALUES (?, ?, 'From the source', 'open', \
-         '2026-11-27T09:00:00.000000Z', '2026-11-27T09:00:00.000000Z', 0, '[]')",
+        "INSERT INTO tasks (scope_id, id, project_id, title, status, created_at, updated_at, \
+         request_depth, request_chain) VALUES ((SELECT id FROM scopes), ?, ?, \
+         'From the source', 'open', '2026-11-27T09:00:00.000000Z', \
+         '2026-11-27T09:00:00.000000Z', 0, '[]')",
     )
     .bind(uuid::Uuid::now_v7().to_string())
     .bind(project.to_string())

@@ -66,12 +66,13 @@ every `/mcp` and `/v1` request, after the token check:
 | 403 | `{"error":"scope_not_granted","detail":"this token is not granted scope \"x\"; it is granted: default"}` | `X-Axl-Scope` names a scope the token is not granted. |
 | 403 | `{"error":"scope_required","detail":"…"}` | No header, and the token is granted several scopes. |
 
-Today every token is granted one scope, the server's `default`, so requests without the
+A token is granted the scope it was created in (every token from before scopes is granted
+the server's `default`); `axl token grant` adds more. With one grant, requests without the
 header, and requests that name `default`, behave exactly as before. The bridge, the hooks,
 usage reports and `axl` commands send the header when a scope is chosen ([`axl scope`](cli.md#axl-scope)).
 
 `GET /v1/scopes` returns the scopes the calling token is granted, as
-`{"scopes": [{"id": "default", "name": "default"}]}`. `axl scope list` reads it.
+`{"scopes": [{"id": "01a2…", "name": "default"}]}` (the id is the scope's UUID). `axl scope list` reads it.
 
 ## Health probes
 
