@@ -133,7 +133,7 @@ see [HTTP API](http-api.md#identity-headers).
 ## Presence versus claims
 
 **Presence** says whether a session is alive. The bridge sends a heartbeat every 30 seconds,
-and any tool call counts as one too. A session with no heartbeat for 90 seconds is
+and any tool call counts as one too. A session with no heartbeat for more than 90 seconds is
 **stale**. Presence is advisory: the UI shows it as **live** or **stale** next to each
 holder.
 
@@ -143,7 +143,7 @@ different session of that agent can take over once the owner is stale, even if i
 not expired.
 
 **Same-agent recovery.** `task_renew`, `task_release` and `task_complete` can recover a task
-whose previous owning session has gone stale (no heartbeat for 90 seconds). Recovery is
+whose previous owning session has gone stale (no heartbeat for more than 90 seconds). Recovery is
 implicit: the caller must be a different session of the same agent, and Axle first performs
 the same guarded claim used by `task_claim`, recording a `claimed` event before continuing the
 requested operation. A live sibling session keeps ownership, and another agent cannot use
@@ -260,7 +260,7 @@ A task can be taken over when:
 |---|---|
 | Status `open` | Any eligible agent. |
 | `claimed` or `planning` with an expired lease | Any eligible agent. The history records a takeover with the previous owner. |
-| Held by the same agent, but the holding session is stale (no heartbeat for 90 s) | A new session of the same agent, at once, even if `blocked` or in `review`. This is how a restarted harness picks its work back up. |
+| Held by the same agent, but the holding session is stale (no heartbeat for more than 90 s) | A new session of the same agent, at once, even if `blocked` or in `review`. This is how a restarted harness picks its work back up. |
 | Held by the same session | That session (the claim renews the lease). |
 
 `task_claim` with `next: true` picks the open (or abandoned) task in the caller's home
