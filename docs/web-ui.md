@@ -729,6 +729,12 @@ machine's own `~/.axl/config.toml` still says the old name until you run
 `axl host rename <name>` there (which then has nothing left to move, and saves the name);
 meanwhile its sessions land on the renamed agents anyway.
 
+Active tokens with more than one scope grant list their scopes in the row. To add a grant,
+enter a scope ID and select **Grant scope**. Run `axl scope list` with a token that has the
+scope to find its ID. Select **Revoke scope** beside a scope to remove that grant. If you
+remove the scope for this Tokens page, the token leaves the list. To remove all access,
+use **Revoke** on the token itself.
+
 ### Connect a machine
 
 Give the machine a label and press the button: the page shows, once, a one-time code with

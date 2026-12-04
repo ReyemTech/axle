@@ -55,6 +55,25 @@
       <button type="submit" class="danger">Revoke</button>
     </form>
     {% endif %}{% endif %}
+    {% if t.revoked.is_none() && t.scopes.len() > 1 %}{% if let Some(token) = csrf %}
+    <div class="row-main button-row" role="group" aria-label="Scopes for {{ t.label }}">
+      <span class="muted">Scopes</span>
+      {% for scope in t.scopes %}
+      <form class="button-row" method="post" action="/ui/tokens/{{ t.id }}/scopes/revoke" data-confirm="Revoke {{ t.label }}'s access to {{ scope.name }}?">
+        <input type="hidden" name="csrf" value="{{ token }}">
+        <input type="hidden" name="scope_id" value="{{ scope.id }}">
+        <span>{{ scope.name }}</span>
+        <button type="submit" class="danger" aria-label="Revoke scope {{ scope.name }} from {{ t.label }}">Revoke scope</button>
+      </form>
+      {% endfor %}
+      <form class="button-row" method="post" action="/ui/tokens/{{ t.id }}/scopes/grant">
+        <input type="hidden" name="csrf" value="{{ token }}">
+        <label for="grant-scope-{{ t.id }}">Scope ID</label>
+        <input id="grant-scope-{{ t.id }}" name="scope_id" type="text" autocomplete="off" spellcheck="false" required>
+        <button type="submit">Grant scope</button>
+      </form>
+    </div>
+    {% endif %}{% endif %}
   </li>
 {% endfor %}
 </ul>
