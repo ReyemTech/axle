@@ -245,6 +245,91 @@ store_matrix!(same_agent_takeover_after_stale_session, |store: Arc<
     env.svc.renew(&a2, task.id).await.unwrap();
 });
 
+store_matrix!(
+    same_agent_can_recover_lapsed_task_without_claim,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let old = env.session("mac", "claude-code").await;
+        let renew_task = env.task(&old, Eligibility::default()).await;
+        claimed(env.svc.claim(&old, renew_task.id).await.unwrap());
+        let release_task = env.task(&old, Eligibility::default()).await;
+        claimed(env.svc.claim(&old, release_task.id).await.unwrap());
+        env.svc
+            .block(&old, release_task.id, "waiting")
+            .await
+            .unwrap();
+        let complete_task = env.task(&old, Eligibility::default()).await;
+        claimed(env.svc.claim(&old, complete_task.id).await.unwrap());
+        env.svc
+            .block(&old, complete_task.id, "waiting")
+            .await
+            .unwrap();
+
+        // A live sibling session may not recover the task.
+        let sibling = env.session("mac", "claude-code").await;
+        assert_eq!(sibling.agent.id, old.agent.id);
+        assert!(matches!(
+            env.svc.renew(&sibling, renew_task.id).await,
+            Err(TaskError::NotOwner)
+        ));
+        assert!(matches!(
+            env.svc.release(&sibling, release_task.id, None).await,
+            Err(TaskError::NotOwner)
+        ));
+        assert!(
+            env.svc
+                .complete(&sibling, complete_task.id, Completion::default())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            env.store
+                .get_task(complete_task.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .owner_session_id,
+            Some(old.session.id)
+        );
+
+        // A fresh session for the same agent may act directly after the old session is stale.
+        env.set_time(Duration::minutes(2));
+        let resumed = env.session("mac", "claude-code").await;
+        assert_eq!(resumed.agent.id, old.agent.id);
+        assert_ne!(resumed.session.id, old.session.id);
+
+        let renewed = env.svc.renew(&resumed, renew_task.id).await.unwrap();
+        assert_eq!(renewed.owner_session_id, Some(resumed.session.id));
+        assert_eq!(
+            renewed.lease_expires_at,
+            Some(env.clock.now() + Duration::minutes(15))
+        );
+
+        let released = env
+            .svc
+            .release(&resumed, release_task.id, None)
+            .await
+            .unwrap();
+        assert_eq!(released.status, TaskStatus::Open);
+        assert_eq!(released.owner_session_id, None);
+
+        let completed = env
+            .svc
+            .complete(
+                &resumed,
+                complete_task.id,
+                Completion {
+                    summary: "finished after resume".into(),
+                    ..Completion::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(completed.status, TaskStatus::Done);
+        assert_eq!(completed.owner_session_id, Some(resumed.session.id));
+    }
+);
+
 store_matrix!(same_agent_live_sibling_is_refused, |store: Arc<
     dyn Store,
 >| async move {

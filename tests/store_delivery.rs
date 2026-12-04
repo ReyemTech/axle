@@ -680,6 +680,64 @@ store_matrix_raw!(
 );
 
 store_matrix_raw!(
+    reapplying_delivery_settings_finishes_already_final_tasks,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        use DeliveryStage::*;
+        let project = store
+            .upsert_project("github.com/reyemtech/axle", "axle", T0)
+            .await
+            .unwrap();
+        let stages = [InPr, Merged, Released];
+        settings(&*store, &project, &stages, T0).await;
+
+        // This is the persisted shape left by a task that reached Released before the
+        // completion side effect was applied.
+        let task = delivering_task(&*store, &raw, project.id, Released, Some(122)).await;
+        let mut delivery = store
+            .get_project_delivery(project.id)
+            .await
+            .unwrap()
+            .unwrap();
+        delivery.updated_at = T1;
+        let first = store
+            .set_project_delivery(&delivery, None, None)
+            .await
+            .unwrap();
+        assert_eq!(first.moved.iter().map(|t| t.id).collect::<Vec<_>>(), [task]);
+        let done = store.get_task(task).await.unwrap().unwrap();
+        assert_eq!(done.status, TaskStatus::Done);
+        assert_eq!(done.delivery_stage, Some(Released));
+        assert_eq!(done.done_at, Some(T1));
+        let events = store.task_events(task).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.kind == TaskEventKind::Delivered)
+                .count(),
+            1
+        );
+
+        // Repeating the reconciliation is a no-op with no duplicate completion event.
+        delivery.updated_at = T2;
+        let second = store
+            .set_project_delivery(&delivery, None, None)
+            .await
+            .unwrap();
+        assert!(second.moved.is_empty());
+        assert_eq!(
+            store
+                .task_events(task)
+                .await
+                .unwrap()
+                .iter()
+                .filter(|e| e.kind == TaskEventKind::Delivered)
+                .count(),
+            1
+        );
+    }
+);
+
+store_matrix_raw!(
     enabling_stages_reopens_nothing,
     |store: Arc<dyn Store>, raw: common::RawDb| async move {
         use DeliveryStage::*;
