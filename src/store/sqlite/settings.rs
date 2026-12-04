@@ -13,13 +13,15 @@ use super::common::ts;
 /// unknown project.
 async fn setting_scope(
     c: &mut SqliteConnection,
+    in_scope: &str,
     scope: SettingScope,
 ) -> StoreResult<Option<String>> {
     match scope {
         SettingScope::User => Ok(Some(scope.db_key())),
         SettingScope::Project(p) => Ok(sqlx::query_scalar(
-            "SELECT COALESCE(merged_into, id) FROM projects WHERE id = ?",
+            "SELECT COALESCE(merged_into, id) FROM projects WHERE scope_id = ?1 AND id = ?2",
         )
+        .bind(in_scope)
         .bind(p.to_string())
         .fetch_optional(&mut *c)
         .await?),
@@ -35,14 +37,16 @@ impl SqliteStore {
         &self,
         scope: SettingScope,
     ) -> StoreResult<Vec<StoredSetting>> {
+        let in_scope = self.db.scope();
         let mut c = self.db.read().await?;
-        let Some(scope) = setting_scope(&mut c, scope).await? else {
+        let Some(scope) = setting_scope(&mut c, in_scope, scope).await? else {
             return Ok(vec![]);
         };
         let rows = sqlx::query(
             "SELECT key, value, updated_at, updated_by FROM settings
-              WHERE scope = ? ORDER BY key",
+              WHERE scope_id = ?1 AND scope = ?2 ORDER BY key",
         )
+        .bind(in_scope)
         .bind(scope)
         .fetch_all(&mut *c)
         .await?;
@@ -59,9 +63,12 @@ impl SqliteStore {
     }
 
     pub(super) async fn all_settings(&self) -> StoreResult<Vec<(SettingScope, StoredSetting)>> {
+        let in_scope = self.db.scope();
         let rows = sqlx::query(
-            "SELECT scope, key, value, updated_at, updated_by FROM settings ORDER BY scope, key",
+            "SELECT scope, key, value, updated_at, updated_by FROM settings
+             WHERE scope_id = ?1 ORDER BY scope, key",
         )
+        .bind(in_scope)
         .fetch_all(&mut *self.db.read().await?)
         .await?;
         rows.iter()
@@ -89,15 +96,17 @@ impl SqliteStore {
     ) -> StoreResult<bool> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        let scope = setting_scope(&mut tx, scope)
+        let scope = setting_scope(&mut tx, in_scope, scope)
             .await?
             .ok_or(StoreError::NotFound("project"))?;
-        let previous: Option<String> =
-            sqlx::query_scalar("SELECT value FROM settings WHERE scope = ? AND key = ?")
-                .bind(&scope)
-                .bind(key)
-                .fetch_optional(&mut *tx)
-                .await?;
+        let previous: Option<String> = sqlx::query_scalar(
+            "SELECT value FROM settings WHERE scope_id = ?1 AND scope = ?2 AND key = ?3",
+        )
+        .bind(in_scope)
+        .bind(&scope)
+        .bind(key)
+        .fetch_optional(&mut *tx)
+        .await?;
         let before = previous.as_deref().map(json_of).transpose()?;
         if before.as_ref() == value {
             return Ok(false);
@@ -123,7 +132,8 @@ impl SqliteStore {
                 .await?;
             }
             None => {
-                sqlx::query("DELETE FROM settings WHERE scope = ? AND key = ?")
+                sqlx::query("DELETE FROM settings WHERE scope_id = ?1 AND scope = ?2 AND key = ?3")
+                    .bind(in_scope)
                     .bind(&scope)
                     .bind(key)
                     .execute(&mut *tx)
@@ -152,14 +162,16 @@ impl SqliteStore {
         scope: SettingScope,
         limit: u32,
     ) -> StoreResult<Vec<SettingEvent>> {
+        let in_scope = self.db.scope();
         let mut c = self.db.read().await?;
-        let Some(scope) = setting_scope(&mut c, scope).await? else {
+        let Some(scope) = setting_scope(&mut c, in_scope, scope).await? else {
             return Ok(vec![]);
         };
         let rows = sqlx::query(
             "SELECT seq, scope, key, value, previous, at, actor FROM setting_events
-              WHERE scope = ? ORDER BY seq DESC LIMIT ?",
+              WHERE scope_id = ?1 AND scope = ?2 ORDER BY seq DESC LIMIT ?3",
         )
+        .bind(in_scope)
         .bind(scope)
         .bind(i64::from(limit))
         .fetch_all(&mut *c)

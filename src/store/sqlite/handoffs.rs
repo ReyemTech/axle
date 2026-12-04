@@ -109,23 +109,27 @@ fn states_json(states: &[HandoffState]) -> String {
 /// A session's agent, resolved through `merged_into`.
 async fn session_agent(
     c: &mut SqliteConnection,
+    in_scope: &str,
     session: SessionId,
 ) -> StoreResult<Option<AgentId>> {
-    let agent: Option<String> = sqlx::query_scalar("SELECT agent_id FROM sessions WHERE id = ?")
-        .bind(session.to_string())
-        .fetch_optional(&mut *c)
-        .await?;
+    let agent: Option<String> =
+        sqlx::query_scalar("SELECT agent_id FROM sessions WHERE scope_id = ?1 AND id = ?2")
+            .bind(in_scope)
+            .bind(session.to_string())
+            .fetch_optional(&mut *c)
+            .await?;
     match agent {
-        Some(a) => Ok(Some(live_agent(c, uuid_of(&a)?).await?)),
+        Some(a) => Ok(Some(live_agent(c, in_scope, uuid_of(&a)?).await?)),
         None => Ok(None),
     }
 }
 
 impl SqliteStore {
     pub(super) async fn create_handoff(&self, h: &NewHandoff) -> StoreResult<Option<Handoff>> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        let project = live_project(&mut tx, h.project).await?;
-        let agent = live_agent(&mut tx, h.agent).await?;
+        let project = live_project(&mut tx, in_scope, h.project).await?;
+        let agent = live_agent(&mut tx, in_scope, h.agent).await?;
         let now = ts::enc(h.now);
         let row = sqlx::query(concat!(
             "INSERT INTO session_handoffs
@@ -155,13 +159,15 @@ impl SqliteStore {
     }
 
     pub(super) async fn live_handoff(&self, session: SessionId) -> StoreResult<Option<Handoff>> {
+        let in_scope = self.db.scope();
         let mut c = self.db.read().await?;
         let row = sqlx::query(concat!(
             "SELECT ",
             cols!(),
             " FROM session_handoffs
-             WHERE session_id = ?1 AND state IN (SELECT value FROM json_each(?2))"
+             WHERE scope_id = ?1 AND session_id = ?2 AND state IN (SELECT value FROM json_each(?3))"
         ))
+        .bind(in_scope)
         .bind(session.to_string())
         .bind(states_json(&HandoffState::LIVE))
         .fetch_optional(&mut *c)
@@ -170,12 +176,14 @@ impl SqliteStore {
     }
 
     pub(super) async fn get_handoff(&self, id: HandoffId) -> StoreResult<Option<Handoff>> {
+        let in_scope = self.db.scope();
         let mut c = self.db.read().await?;
         let row = sqlx::query(concat!(
             "SELECT ",
             cols!(),
-            " FROM session_handoffs WHERE id = ?"
+            " FROM session_handoffs WHERE scope_id = ?1 AND id = ?2"
         ))
+        .bind(in_scope)
         .bind(id.to_string())
         .fetch_optional(&mut *c)
         .await?;
@@ -188,6 +196,7 @@ impl SqliteStore {
         from: &[HandoffState],
         c: &HandoffChange<'_>,
     ) -> StoreResult<Option<Handoff>> {
+        let in_scope = self.db.scope();
         let from: Vec<HandoffState> = from
             .iter()
             .copied()
@@ -199,22 +208,23 @@ impl SqliteStore {
         let mut tx = self.db.write().await?;
         let row = sqlx::query(concat!(
             "UPDATE session_handoffs
-                SET state = ?3,
-                    body = COALESCE(?4, body),
-                    reset_mode = COALESCE(?5, reset_mode),
-                    driver = COALESCE(?6, driver),
-                    detail = COALESCE(?7, detail),
-                    compose_count = compose_count + CASE WHEN ?8 THEN 1 ELSE 0 END,
-                    composed_at = CASE WHEN ?3 = 'composing' THEN ?9 ELSE composed_at END,
-                    saved_at = CASE WHEN ?3 = 'saved' THEN ?9 ELSE saved_at END,
-                    reset_at = CASE WHEN ?3 = 'resetting' THEN ?9
-                                    WHEN ?3 = 'awaiting_clear' THEN COALESCE(reset_at, ?9)
+                SET state = ?4,
+                    body = COALESCE(?5, body),
+                    reset_mode = COALESCE(?6, reset_mode),
+                    driver = COALESCE(?7, driver),
+                    detail = COALESCE(?8, detail),
+                    compose_count = compose_count + CASE WHEN ?9 THEN 1 ELSE 0 END,
+                    composed_at = CASE WHEN ?4 = 'composing' THEN ?10 ELSE composed_at END,
+                    saved_at = CASE WHEN ?4 = 'saved' THEN ?10 ELSE saved_at END,
+                    reset_at = CASE WHEN ?4 = 'resetting' THEN ?10
+                                    WHEN ?4 = 'awaiting_clear' THEN COALESCE(reset_at, ?10)
                                     ELSE reset_at END,
-                    updated_at = ?9
-              WHERE id = ?1 AND state IN (SELECT value FROM json_each(?2))
+                    updated_at = ?10
+              WHERE scope_id = ?1 AND id = ?2 AND state IN (SELECT value FROM json_each(?3))
               RETURNING ",
             cols!()
         ))
+        .bind(in_scope)
         .bind(id.to_string())
         .bind(states_json(&from))
         .bind(c.to.as_str())
@@ -232,26 +242,28 @@ impl SqliteStore {
     }
 
     pub(super) async fn list_handoffs(&self, q: &HandoffQuery) -> StoreResult<Vec<Handoff>> {
+        let in_scope = self.db.scope();
         let mut c = self.db.read().await?;
         let project = match q.project {
-            Some(p) => Some(live_project(&mut c, p).await?.to_string()),
+            Some(p) => Some(live_project(&mut c, in_scope, p).await?.to_string()),
             None => None,
         };
         let agent = match q.agent {
-            Some(a) => Some(live_agent(&mut c, a).await?.to_string()),
+            Some(a) => Some(live_agent(&mut c, in_scope, a).await?.to_string()),
             None => None,
         };
         let rows = sqlx::query(concat!(
             "SELECT ",
             cols!(),
             " FROM session_handoffs
-             WHERE (?1 IS NULL OR agent_id = ?1)
-               AND (?2 IS NULL OR session_id = ?2)
-               AND (?3 IS NULL OR project_id = ?3)
-               AND (?4 = '[]' OR state IN (SELECT value FROM json_each(?4)))
+             WHERE scope_id = ?1 AND (?2 IS NULL OR agent_id = ?2)
+               AND (?3 IS NULL OR session_id = ?3)
+               AND (?4 IS NULL OR project_id = ?4)
+               AND (?5 = '[]' OR state IN (SELECT value FROM json_each(?5)))
              ORDER BY created_at DESC, id DESC
-             LIMIT ?5"
+             LIMIT ?6"
         ))
+        .bind(in_scope)
         .bind(agent)
         .bind(q.session.map(|s| s.to_string()))
         .bind(project)
@@ -267,15 +279,17 @@ impl SqliteStore {
         composing_before: OffsetDateTime,
         resetting_before: OffsetDateTime,
     ) -> StoreResult<Vec<Handoff>> {
+        let in_scope = self.db.scope();
         let mut c = self.db.read().await?;
         let rows = sqlx::query(concat!(
             "SELECT ",
             cols!(),
             " FROM session_handoffs
-             WHERE (state = 'composing' AND composed_at < ?1)
-                OR (state = 'resetting' AND reset_at < ?2)
+             WHERE scope_id = ?1 AND ((state = 'composing' AND composed_at < ?2)
+                OR (state = 'resetting' AND reset_at < ?3))
              ORDER BY created_at, id"
         ))
+        .bind(in_scope)
         .bind(ts::enc(composing_before))
         .bind(ts::enc(resetting_before))
         .fetch_all(&mut *c)
@@ -302,22 +316,28 @@ impl SqliteStore {
         // no older than the stored one) holds or fails for all five columns together.
         sqlx::query(
             "UPDATE session_runtime
-                SET harness_session = CASE WHEN ?2 THEN ?3 ELSE harness_session END,
-                    harness_pid = CASE WHEN ?4 THEN ?5 ELSE harness_pid END,
-                    driver = CASE WHEN ?6 THEN ?7 ELSE driver END,
-                    driver_usable = CASE WHEN ?8 THEN ?9 ELSE driver_usable END,
-                    pane_id = CASE WHEN ?10 THEN ?11 ELSE pane_id END,
-                    context_percent = CASE WHEN ?12 AND (context_at IS NULL OR context_at <= ?17) THEN ?13 ELSE context_percent END,
-                    context_tokens = CASE WHEN ?12 AND (context_at IS NULL OR context_at <= ?17) THEN ?14 ELSE context_tokens END,
-                    context_window = CASE WHEN ?12 AND (context_at IS NULL OR context_at <= ?17) THEN ?15 ELSE context_window END,
-                    context_source = CASE WHEN ?12 AND (context_at IS NULL OR context_at <= ?17) THEN ?16 ELSE context_source END,
-                    context_at = CASE WHEN ?12 AND (context_at IS NULL OR context_at <= ?17) THEN ?17 ELSE context_at END,
-                    context_low_at = CASE WHEN ?19 IS NOT NULL
-                                           AND (context_low_at IS NULL OR context_low_at < ?19)
-                                          THEN ?19 ELSE context_low_at END,
-                    updated_at = MAX(updated_at, ?18)
-              WHERE session_id = ?1",
+                SET harness_session = CASE WHEN ?3 THEN ?4 ELSE harness_session END,
+                    harness_pid = CASE WHEN ?5 THEN ?6 ELSE harness_pid END,
+                    driver = CASE WHEN ?7 THEN ?8 ELSE driver END,
+                    driver_usable = CASE WHEN ?9 THEN ?10 ELSE driver_usable END,
+                    pane_id = CASE WHEN ?11 THEN ?12 ELSE pane_id END,
+                    context_percent = CASE WHEN ?13 AND (context_at IS NULL
+                      OR context_at <= ?18) THEN ?14 ELSE context_percent END,
+                    context_tokens = CASE WHEN ?13 AND (context_at IS NULL
+                      OR context_at <= ?18) THEN ?15 ELSE context_tokens END,
+                    context_window = CASE WHEN ?13 AND (context_at IS NULL
+                      OR context_at <= ?18) THEN ?16 ELSE context_window END,
+                    context_source = CASE WHEN ?13 AND (context_at IS NULL
+                      OR context_at <= ?18) THEN ?17 ELSE context_source END,
+                    context_at = CASE WHEN ?13 AND (context_at IS NULL OR context_at <= ?18) THEN
+                      ?18 ELSE context_at END,
+                    context_low_at = CASE WHEN ?20 IS NOT NULL
+                                           AND (context_low_at IS NULL OR context_low_at < ?20)
+                                          THEN ?20 ELSE context_low_at END,
+                    updated_at = MAX(updated_at, ?19)
+              WHERE scope_id = ?1 AND session_id = ?2",
         )
+        .bind(in_scope)
         .bind(&session)
         .bind(r.harness_session.is_some())
         .bind(r.harness_session)
@@ -347,15 +367,17 @@ impl SqliteStore {
         &self,
         sessions: &[SessionId],
     ) -> StoreResult<Vec<SessionRuntime>> {
+        let in_scope = self.db.scope();
         let mut c = self.db.read().await?;
         let ids: Vec<String> = sessions.iter().map(|s| s.to_string()).collect();
         let rows = sqlx::query(concat!(
             "SELECT ",
             runtime_cols!(),
             " FROM session_runtime
-             WHERE session_id IN (SELECT value FROM json_each(?))
+             WHERE scope_id = ?1 AND session_id IN (SELECT value FROM json_each(?2))
              ORDER BY session_id"
         ))
+        .bind(in_scope)
         .bind(serde_json::to_string(&ids).expect("strings serialise"))
         .fetch_all(&mut *c)
         .await?;
@@ -363,27 +385,30 @@ impl SqliteStore {
     }
 
     pub(super) async fn rekey_match(&self, m: &RekeyMatch<'_>) -> StoreResult<Option<Handoff>> {
+        let in_scope = self.db.scope();
         if m.harness_pid.is_none() && m.pane_id.is_none() {
             return Ok(None);
         }
         let mut c = self.db.read().await?;
-        let agent = live_agent(&mut c, m.agent).await?;
+        let agent = live_agent(&mut c, in_scope, m.agent).await?;
         let row = sqlx::query(concat!(
             "SELECT ",
             cols!(),
             " FROM session_handoffs
-             WHERE agent_id = ?1
+             WHERE scope_id = ?1 AND agent_id = ?2
                AND state IN ('resetting', 'awaiting_clear')
-               AND saved_at >= ?2
-               AND session_id <> ?3
-               AND EXISTS (SELECT 1 FROM agents a WHERE a.id = ?1 AND a.host = ?4)
+               AND saved_at >= ?3
+               AND session_id <> ?4
+               AND EXISTS (SELECT 1 FROM agents a WHERE a.scope_id = ?1 AND a.id = ?2
+                 AND a.host = ?5)
                AND EXISTS (SELECT 1 FROM session_runtime r
-                            WHERE r.session_id = session_handoffs.session_id
-                              AND CASE WHEN ?5 IS NOT NULL THEN r.harness_pid = ?5
-                                       ELSE r.pane_id = ?6 END)
+                            WHERE r.scope_id = ?1 AND r.session_id = session_handoffs.session_id
+                              AND CASE WHEN ?6 IS NOT NULL THEN r.harness_pid = ?6
+                                       ELSE r.pane_id = ?7 END)
              ORDER BY saved_at DESC, id DESC
              LIMIT 1"
         ))
+        .bind(in_scope)
         .bind(agent.to_string())
         .bind(ts::enc(m.since))
         .bind(m.to.to_string())
@@ -406,8 +431,8 @@ impl SqliteStore {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let (Some(a), Some(b)) = (
-            session_agent(&mut tx, from).await?,
-            session_agent(&mut tx, to).await?,
+            session_agent(&mut tx, in_scope, from).await?,
+            session_agent(&mut tx, in_scope, to).await?,
         ) else {
             tx.rollback().await?;
             return Ok(None);
@@ -420,9 +445,11 @@ impl SqliteStore {
         let at = ts::enc(now);
         let held: Vec<String> = sqlx::query_scalar(
             "SELECT id FROM tasks
-              WHERE owner_session_id = ? AND status IN ('planning', 'claimed', 'blocked', 'review')
+              WHERE scope_id = ?1 AND owner_session_id = ?2 AND status IN ('planning',
+                'claimed', 'blocked', 'review')
               ORDER BY id",
         )
+        .bind(in_scope)
         .bind(&f)
         .fetch_all(&mut *tx)
         .await?;
@@ -437,58 +464,68 @@ impl SqliteStore {
         if from != to {
             // Same holder on a new connection: the lease and its epoch stay.
             sqlx::query(
-                "UPDATE tasks SET owner_session_id = ?2, version = version + 1, updated_at = ?3
-                  WHERE owner_session_id = ?1
+                "UPDATE tasks SET owner_session_id = ?3, version = version + 1, updated_at = ?4
+                  WHERE scope_id = ?1 AND owner_session_id = ?2
                     AND status IN ('planning', 'claimed', 'blocked', 'review')",
             )
+            .bind(in_scope)
             .bind(&f)
             .bind(&t)
             .bind(&at)
             .execute(&mut *tx)
             .await?;
-            sqlx::query("UPDATE task_workspaces SET pin_session = ?2 WHERE pin_session = ?1")
-                .bind(&f)
-                .bind(&t)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "UPDATE task_workspaces SET pin_session = ?3 WHERE scope_id = ?1
+                         AND pin_session = ?2",
+            )
+            .bind(in_scope)
+            .bind(&f)
+            .bind(&t)
+            .execute(&mut *tx)
+            .await?;
             out.delegations = sqlx::query(
-                "UPDATE delegations SET session_id = ?2
-                  WHERE session_id = ?1 AND status = 'active'
+                "UPDATE delegations SET session_id = ?3
+                  WHERE scope_id = ?1 AND session_id = ?2 AND status = 'active'
                     AND NOT EXISTS (SELECT 1 FROM delegations o
-                                     WHERE o.session_id = ?2
+                                     WHERE o.scope_id = ?1 AND o.session_id = ?3
                                        AND (o.call_id = delegations.call_id
                                             OR o.harness_agent_id
                                                = delegations.harness_agent_id))",
             )
+            .bind(in_scope)
             .bind(&f)
             .bind(&t)
             .execute(&mut *tx)
             .await?
             .rows_affected();
             out.wakes = sqlx::query(
-                "UPDATE pending_wakes SET session_id = ?2
-                  WHERE session_id = ?1
+                "UPDATE pending_wakes SET session_id = ?3
+                  WHERE scope_id = ?1 AND session_id = ?2
                     AND NOT EXISTS (SELECT 1 FROM pending_wakes o
-                                     WHERE o.session_id = ?2
+                                     WHERE o.scope_id = ?1 AND o.session_id = ?3
                                        AND o.task_id IS pending_wakes.task_id)",
             )
+            .bind(in_scope)
             .bind(&f)
             .bind(&t)
             .execute(&mut *tx)
             .await?
             .rows_affected();
-            sqlx::query("DELETE FROM pending_wakes WHERE session_id = ?")
+            sqlx::query("DELETE FROM pending_wakes WHERE scope_id = ?1 AND session_id = ?2")
+                .bind(in_scope)
                 .bind(&f)
                 .execute(&mut *tx)
                 .await?;
             out.mail = sqlx::query(
-                "UPDATE message_recipients SET recipient_session_id = ?2
-                  WHERE recipient_session_id = ?1 AND recipient_agent_id IS NULL
+                "UPDATE message_recipients SET recipient_session_id = ?3
+                  WHERE scope_id = ?1 AND recipient_session_id = ?2 AND recipient_agent_id IS NULL
                     AND acked_at IS NULL
                     AND NOT EXISTS (SELECT 1 FROM message_recipients o
-                                     WHERE o.message_id = message_recipients.message_id
-                                       AND o.recipient_session_id = ?2)",
+                                     WHERE o.scope_id = ?1
+                                       AND o.message_id = message_recipients.message_id
+                                       AND o.recipient_session_id = ?3)",
             )
+            .bind(in_scope)
             .bind(&f)
             .bind(&t)
             .execute(&mut *tx)
@@ -496,8 +533,9 @@ impl SqliteStore {
             .rows_affected();
             let reserved = sqlx::query(
                 "SELECT wake_task_id, wake_until FROM sessions
-                  WHERE id = ? AND wake_task_id IS NOT NULL",
+                  WHERE scope_id = ?1 AND id = ?2 AND wake_task_id IS NOT NULL",
             )
+            .bind(in_scope)
             .bind(&f)
             .fetch_optional(&mut *tx)
             .await?;
@@ -505,9 +543,10 @@ impl SqliteStore {
                 let task: Option<String> = r.try_get("wake_task_id")?;
                 let until: Option<String> = r.try_get("wake_until")?;
                 out.reservation = sqlx::query(
-                    "UPDATE sessions SET wake_task_id = ?2, wake_until = ?3
-                      WHERE id = ?1 AND wake_task_id IS NULL",
+                    "UPDATE sessions SET wake_task_id = ?3, wake_until = ?4
+                      WHERE scope_id = ?1 AND id = ?2 AND wake_task_id IS NULL",
                 )
+                .bind(in_scope)
                 .bind(&t)
                 .bind(task)
                 .bind(until)
@@ -516,8 +555,10 @@ impl SqliteStore {
                 .rows_affected()
                     == 1;
                 sqlx::query(
-                    "UPDATE sessions SET wake_task_id = NULL, wake_until = NULL WHERE id = ?",
+                    "UPDATE sessions SET wake_task_id = NULL, wake_until = NULL
+                     WHERE scope_id = ?1 AND id = ?2",
                 )
+                .bind(in_scope)
                 .bind(&f)
                 .execute(&mut *tx)
                 .await?;
@@ -546,13 +587,15 @@ impl SqliteStore {
         to: SessionId,
         now: OffsetDateTime,
     ) -> StoreResult<Option<Handoff>> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let row = sqlx::query(concat!(
-            "UPDATE session_handoffs SET to_session_id = ?3, updated_at = ?4
-              WHERE id = ?1 AND state = 'consumed' AND to_session_id = ?2
+            "UPDATE session_handoffs SET to_session_id = ?4, updated_at = ?5
+              WHERE scope_id = ?1 AND id = ?2 AND state = 'consumed' AND to_session_id = ?3
               RETURNING ",
             cols!()
         ))
+        .bind(in_scope)
         .bind(id.to_string())
         .bind(from.to_string())
         .bind(to.to_string())
@@ -570,16 +613,18 @@ impl SqliteStore {
         to: SessionId,
         now: OffsetDateTime,
     ) -> StoreResult<Option<Handoff>> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let now = ts::enc(now);
         let row = sqlx::query(concat!(
             "UPDATE session_handoffs
-                SET state = 'consumed', to_session_id = ?2, consumed_at = ?3, updated_at = ?3
-              WHERE id = ?1 AND consumed_at IS NULL
-                AND state IN (SELECT value FROM json_each(?4))
+                SET state = 'consumed', to_session_id = ?3, consumed_at = ?4, updated_at = ?4
+              WHERE scope_id = ?1 AND id = ?2 AND consumed_at IS NULL
+                AND state IN (SELECT value FROM json_each(?5))
               RETURNING ",
             cols!()
         ))
+        .bind(in_scope)
         .bind(id.to_string())
         .bind(to.to_string())
         .bind(&now)

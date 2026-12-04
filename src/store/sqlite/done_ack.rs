@@ -14,6 +14,7 @@ impl SqliteStore {
         ids: &[TaskId],
         now: OffsetDateTime,
     ) -> StoreResult<Vec<TaskId>> {
+        let in_scope = self.db.scope();
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -23,13 +24,16 @@ impl SqliteStore {
         let rows: Vec<String> = sqlx::query_scalar(
             "WITH RECURSIVE sub(id) AS (
                  SELECT id FROM tasks
-                  WHERE id IN (SELECT value FROM json_each(?1)) AND status = 'done'
+                  WHERE scope_id = ?1 AND id IN (SELECT value FROM json_each(?2))
+                    AND status = 'done'
                  UNION
-                 SELECT t.id FROM tasks t JOIN sub ON t.parent_id = sub.id)
-             UPDATE tasks SET acked_at = ?2
-              WHERE id IN (SELECT id FROM sub) AND status = 'done' AND acked_at IS NULL
+                 SELECT t.id FROM tasks t JOIN sub ON t.parent_id = sub.id WHERE t.scope_id = ?1)
+             UPDATE tasks SET acked_at = ?3
+              WHERE scope_id = ?1 AND id IN (SELECT id FROM sub) AND status = 'done'
+                AND acked_at IS NULL
               RETURNING id",
         )
+        .bind(in_scope)
         .bind(listed)
         .bind(ts::enc(now))
         .fetch_all(&mut *tx)

@@ -46,13 +46,16 @@ fn untracked_from(row: &SqliteRow) -> StoreResult<UntrackedPr> {
 /// Whether a task holds the PR (by URL, or by repo and number).
 async fn held(
     conn: &mut SqliteConnection,
+    in_scope: &str,
     repo: &str,
     number: i64,
     url: &str,
 ) -> StoreResult<bool> {
     let n: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM task_prs WHERE url = ? OR (repo = ? AND number = ?)",
+        "SELECT COUNT(*) FROM task_prs WHERE scope_id = ?1 AND (url = ?2 OR (repo = ?3
+         AND number = ?4))",
     )
+    .bind(in_scope)
     .bind(url)
     .bind(repo)
     .bind(number)
@@ -66,8 +69,9 @@ impl SqliteStore {
         &self,
         s: &UntrackedSeen,
     ) -> StoreResult<Option<UntrackedPr>> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        if held(&mut tx, &s.repo, s.number, &s.url).await? {
+        if held(&mut tx, in_scope, &s.repo, s.number, &s.url).await? {
             tx.rollback().await?;
             return Ok(None);
         }
@@ -108,13 +112,16 @@ impl SqliteStore {
     }
 
     pub(super) async fn untracked_prs(&self, project: ProjectId) -> StoreResult<Vec<UntrackedPr>> {
+        let in_scope = self.db.scope();
         sqlx::query(concat!(
             "SELECT ",
             untracked_cols!(),
             " FROM untracked_prs
-              WHERE project_id = ? AND dismissed_at IS NULL AND adopted_task IS NULL
+              WHERE scope_id = ?1 AND project_id = ?2 AND dismissed_at IS NULL
+                AND adopted_task IS NULL
               ORDER BY repo, number"
         ))
+        .bind(in_scope)
         .bind(project.to_string())
         .fetch_all(&mut *self.db.read().await?)
         .await?
@@ -129,12 +136,14 @@ impl SqliteStore {
         number: i64,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let done = sqlx::query(
-            "UPDATE untracked_prs SET dismissed_at = ?3
-              WHERE repo = ?1 AND number = ?2 AND dismissed_at IS NULL
+            "UPDATE untracked_prs SET dismissed_at = ?4
+              WHERE scope_id = ?1 AND repo = ?2 AND number = ?3 AND dismissed_at IS NULL
                 AND adopted_task IS NULL",
         )
+        .bind(in_scope)
         .bind(repo)
         .bind(number)
         .bind(ts::enc(now))
@@ -152,8 +161,9 @@ impl SqliteStore {
             "SELECT ",
             untracked_cols!(),
             " FROM untracked_prs
-              WHERE repo = ? AND number = ? AND adopted_task IS NULL"
+              WHERE scope_id = ?1 AND repo = ?2 AND number = ?3 AND adopted_task IS NULL"
         ))
+        .bind(in_scope)
         .bind(&req.repo)
         .bind(req.number)
         .fetch_optional(&mut *tx)
@@ -165,14 +175,14 @@ impl SqliteStore {
             tx.rollback().await?;
             return Ok(None);
         };
-        if held(&mut tx, &pr.repo, pr.number, &pr.url).await? {
+        if held(&mut tx, in_scope, &pr.repo, pr.number, &pr.url).await? {
             tx.rollback().await?;
             return Ok(None);
         }
         // Project and creator ids resolve through merges, as for `insert_task`.
         let task = Task {
             delivery_stage: Some(DeliveryStage::InPr),
-            ..live_task(&mut tx, &req.task).await?
+            ..live_task(&mut tx, in_scope, &req.task).await?
         };
         write_task_rows(
             &mut tx,
@@ -216,16 +226,25 @@ impl SqliteStore {
         .await?;
         let linked = pr_linked_event(task.id, &pr.url, req.event.actor, req.now);
         insert_event(&mut tx, in_scope, &linked, req.token).await?;
-        sqlx::query("UPDATE untracked_prs SET adopted_task = ? WHERE repo = ? AND number = ?")
-            .bind(task.id.to_string())
-            .bind(&pr.repo)
-            .bind(pr.number)
-            .execute(&mut *tx)
-            .await?;
-        let row = sqlx::query(concat!("SELECT ", task_cols!(), " FROM tasks WHERE id = ?"))
-            .bind(task.id.to_string())
-            .fetch_one(&mut *tx)
-            .await?;
+        sqlx::query(
+            "UPDATE untracked_prs SET adopted_task = ?2 WHERE scope_id = ?1 AND repo = ?3
+                     AND number = ?4",
+        )
+        .bind(in_scope)
+        .bind(task.id.to_string())
+        .bind(&pr.repo)
+        .bind(pr.number)
+        .execute(&mut *tx)
+        .await?;
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            task_cols!(),
+            " FROM tasks WHERE scope_id = ?1 AND id = ?2"
+        ))
+        .bind(in_scope)
+        .bind(task.id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
         let adopted = task_from(&row)?;
         tx.commit().await?;
         Ok(Some(adopted))

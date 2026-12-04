@@ -43,7 +43,8 @@ impl SqliteStore {
     ) -> StoreResult<bool> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        let gone = sqlx::query("DELETE FROM needs_you_hides WHERE card_key = ?1")
+        let gone = sqlx::query("DELETE FROM needs_you_hides WHERE scope_id = ?1 AND card_key = ?2")
+            .bind(in_scope)
             .bind(card_key)
             .execute(&mut *tx)
             .await?
@@ -57,10 +58,13 @@ impl SqliteStore {
     }
 
     pub(super) async fn needs_you_hides(&self) -> StoreResult<Vec<NeedsYouHide>> {
+        let in_scope = self.db.scope();
         let rows = sqlx::query(
             "SELECT card_key, fingerprint, until, created_at FROM needs_you_hides
+             WHERE scope_id = ?1
               ORDER BY card_key",
         )
+        .bind(in_scope)
         .fetch_all(&mut *self.db.read().await?)
         .await?;
         rows.iter()
@@ -77,18 +81,23 @@ impl SqliteStore {
     }
 
     pub(super) async fn prune_needs_you_hides(&self, stale: &[NeedsYouHide]) -> StoreResult<u64> {
+        let in_scope = self.db.scope();
         if stale.is_empty() {
             return Ok(0);
         }
         let mut tx = self.db.write().await?;
         let mut n = 0;
         for h in stale {
-            n += sqlx::query("DELETE FROM needs_you_hides WHERE card_key = ?1 AND created_at = ?2")
-                .bind(&h.card_key)
-                .bind(ts::enc(h.created_at))
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
+            n += sqlx::query(
+                "DELETE FROM needs_you_hides WHERE scope_id = ?1 AND card_key = ?2
+                              AND created_at = ?3",
+            )
+            .bind(in_scope)
+            .bind(&h.card_key)
+            .bind(ts::enc(h.created_at))
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
         }
         tx.commit().await?;
         Ok(n)

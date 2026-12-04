@@ -22,11 +22,12 @@ impl SqliteStore {
             "SELECT ",
             task_cols!(),
             " FROM tasks
-             WHERE id = ?1
-               AND (?2 IS NULL OR created_by_agent_id = ?2
-                    OR (owner_session_id = ?3
+             WHERE scope_id = ?1 AND id = ?2
+               AND (?3 IS NULL OR created_by_agent_id = ?3
+                    OR (owner_session_id = ?4
                         AND status IN ('planning', 'claimed', 'blocked', 'review')))"
         ))
+        .bind(in_scope)
         .bind(&id)
         .bind(&agent)
         .bind(&session)
@@ -43,10 +44,12 @@ impl SqliteStore {
             return Ok(Related::DuplicateOfDone);
         }
         const UNLINK: &str = "DELETE FROM task_links
-             WHERE (task_id = ?1 AND target_id = ?2) OR (task_id = ?2 AND target_id = ?1)";
+             WHERE scope_id = ?1
+               AND ((task_id = ?2 AND target_id = ?3) OR (task_id = ?3 AND target_id = ?2))";
         let mut removed = Vec::new();
         for other in req.remove {
             let gone = sqlx::query(UNLINK)
+                .bind(in_scope)
                 .bind(&id)
                 .bind(other.to_string())
                 .execute(&mut *tx)
@@ -59,16 +62,20 @@ impl SqliteStore {
         let mut added = Vec::new();
         for (target, kind) in req.add {
             let target_s = target.to_string();
-            let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM tasks WHERE id = ?")
-                .bind(&target_s)
-                .fetch_optional(&mut *tx)
-                .await?;
+            let exists: Option<i64> =
+                sqlx::query_scalar("SELECT 1 FROM tasks WHERE scope_id = ?1 AND id = ?2")
+                    .bind(in_scope)
+                    .bind(&target_s)
+                    .fetch_optional(&mut *tx)
+                    .await?;
             if exists.is_none() {
                 return Ok(Related::UnknownTarget(*target));
             }
             let same: Option<i64> = sqlx::query_scalar(
-                "SELECT 1 FROM task_links WHERE task_id = ? AND target_id = ? AND kind = ?",
+                "SELECT 1 FROM task_links WHERE scope_id = ?1 AND task_id = ?2 AND target_id = ?3
+                 AND kind = ?4",
             )
+            .bind(in_scope)
             .bind(&id)
             .bind(&target_s)
             .bind(kind.as_str())
@@ -78,6 +85,7 @@ impl SqliteStore {
                 continue;
             }
             sqlx::query(UNLINK)
+                .bind(in_scope)
                 .bind(&id)
                 .bind(&target_s)
                 .execute(&mut *tx)
@@ -112,8 +120,10 @@ impl SqliteStore {
         let touched = std::iter::once(req.task).chain(added.iter().map(|l| l.target_id));
         for t in touched {
             let n: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM task_links WHERE task_id = ?1 OR target_id = ?1",
+                "SELECT COUNT(*) FROM task_links WHERE scope_id = ?1 AND (task_id = ?2
+                 OR target_id = ?2)",
             )
+            .bind(in_scope)
             .bind(t.to_string())
             .fetch_one(&mut *tx)
             .await?;
@@ -124,9 +134,11 @@ impl SqliteStore {
         // A re-added duplicate link changes no link, only the cancellation below.
         if !added.is_empty() || !removed.is_empty() {
             task = sqlx::query(concat!(
-                "UPDATE tasks SET version = version + 1, updated_at = ? WHERE id = ? RETURNING ",
+                "UPDATE tasks SET version = version + 1, updated_at = ?2 WHERE scope_id = ?1
+                 AND id = ?3 RETURNING ",
                 task_cols!()
             ))
+            .bind(in_scope)
             .bind(ts::enc(req.event.at))
             .bind(&id)
             .fetch_one(&mut *tx)
@@ -162,10 +174,13 @@ impl SqliteStore {
     }
 
     pub(super) async fn task_links(&self, task: TaskId) -> StoreResult<Vec<TaskLink>> {
+        let in_scope = self.db.scope();
         sqlx::query(
             "SELECT task_id, target_id, kind, created_at FROM task_links
-             WHERE task_id = ?1 OR target_id = ?1 ORDER BY created_at, task_id, target_id",
+             WHERE scope_id = ?1 AND (task_id = ?2 OR target_id = ?2) ORDER BY
+               created_at, task_id, target_id",
         )
+        .bind(in_scope)
         .bind(task.to_string())
         .fetch_all(&mut *self.db.read().await?)
         .await?

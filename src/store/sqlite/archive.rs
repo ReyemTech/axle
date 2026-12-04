@@ -28,10 +28,22 @@ fn quoted(cols: Cols<'_>) -> String {
         .join(", ")
 }
 
+/// The filter that keeps a statement on `table` in the handle's scope, bound as `?1`. A
+/// scope-free table (`tokens`) leaves `?1` unreferenced: its other binds are numbered from
+/// `?2` all the same, so every statement here binds the scope first.
+fn scope_pred(table: &str) -> &'static str {
+    if is_scoped(table) {
+        "scope_id = ?1"
+    } else {
+        "1 /* unscoped: server-level */"
+    }
+}
+
 fn select_sql(table: &str, spec: &Exported) -> String {
     format!(
-        "SELECT {} FROM \"{table}\" ORDER BY {}",
+        "SELECT {} FROM \"{table}\" WHERE {} ORDER BY {}",
         quoted(spec.columns),
+        scope_pred(table),
         spec.order_by
     )
 }
@@ -125,18 +137,23 @@ impl MergeDb for MergeConn<'_> {
             return Ok(None);
         }
         let op = if nulls_match { "IS" } else { "=" };
-        let filter: Vec<String> = by.iter().map(|(c, _)| format!("\"{c}\" {op} ?")).collect();
+        let filter: Vec<String> = by
+            .iter()
+            .enumerate()
+            .map(|(i, (c, _))| format!("\"{c}\" {op} ?{}", i + 2))
+            .collect();
         let order = if order_by.is_empty() {
             String::new()
         } else {
             format!(" ORDER BY {order_by}")
         };
         let sql = format!(
-            "SELECT {} FROM \"{table}\" WHERE {}{order} LIMIT 1",
+            "SELECT {} FROM \"{table}\" WHERE {} AND {}{order} LIMIT 1",
             quoted(cols),
+            scope_pred(table),
             filter.join(" AND ")
         );
-        let mut q = sqlx::query(AssertSqlSafe(sql));
+        let mut q = sqlx::query(AssertSqlSafe(sql)).bind(self.1);
         for (c, ty) in by {
             q = bind(q, values, table, c, *ty)?;
         }
@@ -153,14 +170,23 @@ impl MergeDb for MergeConn<'_> {
         by: &[(&'static str, Col)],
         values: &ArchiveRow,
     ) -> StoreResult<()> {
-        let sets: Vec<String> = set.iter().map(|(c, _)| format!("\"{c}\" = ?")).collect();
-        let filter: Vec<String> = by.iter().map(|(c, _)| format!("\"{c}\" IS ?")).collect();
+        let sets: Vec<String> = set
+            .iter()
+            .enumerate()
+            .map(|(i, (c, _))| format!("\"{c}\" = ?{}", i + 2))
+            .collect();
+        let filter: Vec<String> = by
+            .iter()
+            .enumerate()
+            .map(|(i, (c, _))| format!("\"{c}\" IS ?{}", set.len() + i + 2))
+            .collect();
         let sql = format!(
-            "UPDATE \"{table}\" SET {} WHERE {}",
+            "UPDATE \"{table}\" SET {} WHERE {} AND {}",
             sets.join(", "),
+            scope_pred(table),
             filter.join(" AND ")
         );
-        let mut q = sqlx::query(AssertSqlSafe(sql));
+        let mut q = sqlx::query(AssertSqlSafe(sql)).bind(self.1);
         for (c, ty) in set.iter().chain(by) {
             q = bind(q, values, table, c, *ty)?;
         }
@@ -171,10 +197,16 @@ impl MergeDb for MergeConn<'_> {
     }
 
     async fn materialize_receipts(&mut self, agent: &str) -> StoreResult<u64> {
-        let count = "SELECT COUNT(*) FROM message_recipients";
-        let before: i64 = sqlx::query_scalar(count).fetch_one(&mut *self.0).await?;
-        super::common::materialize_for(&mut *self.0, Some(agent)).await?;
-        let after: i64 = sqlx::query_scalar(count).fetch_one(&mut *self.0).await?;
+        let count = "SELECT COUNT(*) FROM message_recipients WHERE scope_id = ?1";
+        let before: i64 = sqlx::query_scalar(count)
+            .bind(self.1)
+            .fetch_one(&mut *self.0)
+            .await?;
+        super::common::materialize_for(&mut *self.0, self.1, Some(agent)).await?;
+        let after: i64 = sqlx::query_scalar(count)
+            .bind(self.1)
+            .fetch_one(&mut *self.0)
+            .await?;
         Ok((after - before).max(0) as u64)
     }
 
@@ -187,10 +219,11 @@ impl MergeDb for MergeConn<'_> {
         ];
         let rows = sqlx::query(
             "SELECT DISTINCT a.id, a.project_id, a.host, a.harness
-               FROM agents a JOIN sessions s ON s.agent_id = a.id
-              WHERE s.token_id = ? AND a.host = ? AND a.merged_into IS NULL
+               FROM agents a JOIN sessions s ON s.scope_id = ?1 AND s.agent_id = a.id
+              WHERE a.scope_id = ?1 AND s.token_id = ?2 AND a.host = ?3 AND a.merged_into IS NULL
               ORDER BY a.id",
         )
+        .bind(self.1)
         .bind(token)
         .bind(host)
         .fetch_all(&mut *self.0)
@@ -207,7 +240,7 @@ impl MergeDb for MergeConn<'_> {
     ) -> StoreResult<(String, BTreeMap<String, i64>)> {
         let tokens = serde_json::to_string(&a.tokens)
             .map_err(|e| StoreError::Corrupt(format!("token list: {e}")))?;
-        let before = counts(&mut *self.0).await?;
+        let before = counts(&mut *self.0, self.1).await?;
         let into = super::hosts::rename_agent(
             &mut *self.0,
             self.1,
@@ -225,12 +258,12 @@ impl MergeDb for MergeConn<'_> {
             now,
         )
         .await?;
-        let after = counts(&mut *self.0).await?;
+        let after = counts(&mut *self.0, self.1).await?;
         Ok((into, count_delta(&before, &after)))
     }
 
     async fn tasks_asking_for(&mut self, host: &str) -> StoreResult<Vec<HostTask>> {
-        let tasks = super::hosts::tasks_asking_for(&mut *self.0, host).await?;
+        let tasks = super::hosts::tasks_asking_for(&mut *self.0, self.1, host).await?;
         Ok(tasks
             .into_iter()
             .map(|(id, harness, projects)| HostTask {
@@ -243,8 +276,10 @@ impl MergeDb for MergeConn<'_> {
 
     async fn token_aliases(&mut self, token: &str) -> StoreResult<Vec<(String, String)>> {
         Ok(sqlx::query_as(
-            "SELECT host, to_host FROM host_aliases WHERE token_id = ? ORDER BY host",
+            "SELECT host, to_host FROM host_aliases WHERE scope_id = ?1
+             AND token_id = ?2 ORDER BY host",
         )
+        .bind(self.1)
         .bind(token)
         .fetch_all(&mut *self.0)
         .await?)
@@ -258,19 +293,26 @@ impl MergeDb for MergeConn<'_> {
     ) -> StoreResult<()> {
         match to {
             Some(to) => {
-                sqlx::query("UPDATE host_aliases SET to_host = ? WHERE token_id = ? AND host = ?")
-                    .bind(to)
-                    .bind(token)
-                    .bind(host)
-                    .execute(&mut *self.0)
-                    .await?;
+                sqlx::query(
+                    "UPDATE host_aliases SET to_host = ?2 WHERE scope_id = ?1
+                             AND token_id = ?3 AND host = ?4",
+                )
+                .bind(self.1)
+                .bind(to)
+                .bind(token)
+                .bind(host)
+                .execute(&mut *self.0)
+                .await?;
             }
             None => {
-                sqlx::query("DELETE FROM host_aliases WHERE token_id = ? AND host = ?")
-                    .bind(token)
-                    .bind(host)
-                    .execute(&mut *self.0)
-                    .await?;
+                sqlx::query(
+                    "DELETE FROM host_aliases WHERE scope_id = ?1 AND token_id = ?2 AND host = ?3",
+                )
+                .bind(self.1)
+                .bind(token)
+                .bind(host)
+                .execute(&mut *self.0)
+                .await?;
             }
         }
         Ok(())
@@ -278,13 +320,15 @@ impl MergeDb for MergeConn<'_> {
 
     async fn retarget_task_host(&mut self, task: &str, from: &str, to: &str) -> StoreResult<()> {
         let scope = super::hosts::EligibleScope::Task(task);
-        super::hosts::retarget_eligible_host(&mut *self.0, from, to, scope).await
+        super::hosts::retarget_eligible_host(&mut *self.0, self.1, from, to, scope).await
     }
 
     async fn agent_tokens(&mut self, agent: &str) -> StoreResult<Vec<String>> {
         Ok(sqlx::query_scalar(
-            "SELECT DISTINCT token_id FROM sessions WHERE agent_id = ? ORDER BY token_id",
+            "SELECT DISTINCT token_id FROM sessions WHERE scope_id = ?1
+             AND agent_id = ?2 ORDER BY token_id",
         )
+        .bind(self.1)
         .bind(agent)
         .fetch_all(&mut *self.0)
         .await?)
@@ -296,23 +340,26 @@ impl MergeDb for MergeConn<'_> {
         into: &str,
         now: time::OffsetDateTime,
     ) -> StoreResult<(u64, u64)> {
-        let count = |t: &'static str| format!("SELECT COUNT(*) FROM \"{t}\"");
-        let receipts = count("message_recipients");
-        let cursors = count("agent_cursors");
-        let r0: i64 = sqlx::query_scalar(AssertSqlSafe(receipts.clone()))
+        let receipts = "SELECT COUNT(*) FROM message_recipients WHERE scope_id = ?1";
+        let cursors = "SELECT COUNT(*) FROM agent_cursors WHERE scope_id = ?1";
+        let r0: i64 = sqlx::query_scalar(receipts)
+            .bind(self.1)
             .fetch_one(&mut *self.0)
             .await?;
-        let c0: i64 = sqlx::query_scalar(AssertSqlSafe(cursors.clone()))
+        let c0: i64 = sqlx::query_scalar(cursors)
+            .bind(self.1)
             .fetch_one(&mut *self.0)
             .await?;
         // As a host rename: both agents' due mail becomes receipts, then the fold.
-        super::common::materialize_for(&mut *self.0, Some(from)).await?;
-        super::common::materialize_for(&mut *self.0, Some(into)).await?;
-        super::hosts::fold_agent(&mut *self.0, from, into, now).await?;
-        let r1: i64 = sqlx::query_scalar(AssertSqlSafe(receipts))
+        super::common::materialize_for(&mut *self.0, self.1, Some(from)).await?;
+        super::common::materialize_for(&mut *self.0, self.1, Some(into)).await?;
+        super::hosts::fold_agent(&mut *self.0, self.1, from, into, now).await?;
+        let r1: i64 = sqlx::query_scalar(receipts)
+            .bind(self.1)
             .fetch_one(&mut *self.0)
             .await?;
-        let c1: i64 = sqlx::query_scalar(AssertSqlSafe(cursors))
+        let c1: i64 = sqlx::query_scalar(cursors)
+            .bind(self.1)
             .fetch_one(&mut *self.0)
             .await?;
         Ok(((r1 - r0).max(0) as u64, (c0 - c1).max(0) as u64))
@@ -328,8 +375,10 @@ impl MergeDb for MergeConn<'_> {
     ) -> StoreResult<()> {
         let values = replace_values(from, to);
         let q = sqlx::query(AssertSqlSafe(format!(
-            "UPDATE \"{table}\" SET \"{col}\" = ? WHERE \"{col}\" = ?"
-        )));
+            "UPDATE \"{table}\" SET \"{col}\" = ?2 WHERE {} AND \"{col}\" = ?3",
+            scope_pred(table)
+        )))
+        .bind(self.1);
         let q = bind(q, &values, table, "to", ty)?;
         let q = bind(q, &values, table, "from", ty)?;
         if let Err(e) = q.execute(&mut *self.0).await {
@@ -340,8 +389,10 @@ impl MergeDb for MergeConn<'_> {
 
     async fn max_of(&mut self, table: &'static str, col: &'static str) -> StoreResult<i64> {
         Ok(sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT COALESCE(MAX(\"{col}\"), 0) FROM \"{table}\""
+            "SELECT COALESCE(MAX(\"{col}\"), 0) FROM \"{table}\" WHERE {}",
+            scope_pred(table)
         )))
+        .bind(self.1)
         .fetch_one(&mut *self.0)
         .await?)
     }
@@ -400,12 +451,16 @@ async fn insert_row(
     Ok(())
 }
 
-async fn counts(c: &mut SqliteConnection) -> StoreResult<BTreeMap<String, u64>> {
+async fn counts(c: &mut SqliteConnection, in_scope: &str) -> StoreResult<BTreeMap<String, u64>> {
     let mut out = BTreeMap::new();
     for (table, _) in exported_tables() {
-        let n: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM \"{table}\"")))
-            .fetch_one(&mut *c)
-            .await?;
+        let n: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM \"{table}\" WHERE {}",
+            scope_pred(table)
+        )))
+        .bind(in_scope)
+        .fetch_one(&mut *c)
+        .await?;
         out.insert(table.to_string(), n.max(0) as u64);
     }
     Ok(out)
@@ -442,19 +497,23 @@ impl SqliteStore {
 
     pub(super) async fn archive_counts(&self) -> StoreResult<BTreeMap<String, u64>> {
         let mut c = self.db.read().await?;
-        counts(&mut c).await
+        counts(&mut c, self.db.scope()).await
     }
 
     pub(super) async fn archive_export(&self, sink: &mut dyn ArchiveSink) -> StoreResult<()> {
         // A deferred transaction: its first read fixes the snapshot (WAL), so the counts and
         // every row come from one point in time.
+        let in_scope = self.db.scope();
         let mut tx = self.db.snapshot().await?;
         let snapshot = ArchiveSnapshot {
-            counts: counts(&mut tx).await?,
+            counts: counts(&mut tx, in_scope).await?,
             migrations: migrations(&mut tx).await?,
-            outbox_seq: sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM outbox")
-                .fetch_one(&mut *tx)
-                .await?,
+            outbox_seq: sqlx::query_scalar(
+                "SELECT COALESCE(MAX(seq), 0) FROM outbox WHERE scope_id = ?1",
+            )
+            .bind(in_scope)
+            .fetch_one(&mut *tx)
+            .await?,
             scope: sqlx::query_as::<_, (String, String)>(
                 "SELECT id, name FROM scopes /* unscoped: the scopes */ WHERE id = ?1",
             )
@@ -465,7 +524,9 @@ impl SqliteStore {
         };
         sink.begin(&snapshot).await?;
         for (table, spec) in exported_tables() {
-            let mut rows = sqlx::query(AssertSqlSafe(select_sql(table, spec))).fetch(&mut *tx);
+            let mut rows = sqlx::query(AssertSqlSafe(select_sql(table, spec)))
+                .bind(in_scope)
+                .fetch(&mut *tx);
             while let Some(row) = rows.try_next().await? {
                 sink.row(table, row_to_record(table, spec.columns, &row)?)
                     .await?;
@@ -486,7 +547,7 @@ impl SqliteStore {
         // (and its dry run) holds it too, so what it reads of the target cannot change under it.
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        let before = counts(&mut tx).await?;
+        let before = counts(&mut tx, in_scope).await?;
         if plan.require_empty && plan.merge.is_none() {
             let blocking = blocking_rows(&before);
             if !blocking.is_empty() {
@@ -529,8 +590,10 @@ impl SqliteStore {
             // A reference to a row that folded points at the target's row.
             let target = merger.as_ref().map_or(*target, |m| m.resolve(*target));
             let res = sqlx::query(AssertSqlSafe(format!(
-                "UPDATE \"{table}\" SET \"{col}\" = ? WHERE \"{key}\" = ?"
+                "UPDATE \"{table}\" SET \"{col}\" = ?2 WHERE {} AND \"{key}\" = ?3",
+                scope_pred(table)
             )))
+            .bind(in_scope)
             .bind(target.to_string())
             .bind(id.to_string())
             .execute(&mut *tx)
@@ -596,7 +659,7 @@ impl SqliteStore {
                 )
             })
             .collect();
-        verify_counts(&before, &written, &counts(&mut tx).await?)?;
+        verify_counts(&before, &written, &counts(&mut tx, in_scope).await?)?;
         let Some(mut report) = report else {
             tx.commit().await.map_err(StoreError::from)?;
             return Ok(ImportOutcome::Imported(inserted));

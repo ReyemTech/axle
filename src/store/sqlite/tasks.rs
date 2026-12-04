@@ -23,11 +23,15 @@ use super::common::{
 };
 
 /// `req` with its claimant's agent and home project resolved.
-async fn live_claim(c: &mut SqliteConnection, req: &ClaimRequest) -> StoreResult<ClaimRequest> {
+async fn live_claim(
+    c: &mut SqliteConnection,
+    in_scope: &str,
+    req: &ClaimRequest,
+) -> StoreResult<ClaimRequest> {
     let mut req = req.clone();
-    req.claimant.agent = live_agent(c, req.claimant.agent).await?;
+    req.claimant.agent = live_agent(c, in_scope, req.claimant.agent).await?;
     if let Some(p) = req.claimant.project {
-        req.claimant.project = Some(live_project(c, p).await?);
+        req.claimant.project = Some(live_project(c, in_scope, p).await?);
     }
     Ok(req)
 }
@@ -52,32 +56,34 @@ fn event_from(row: &SqliteRow) -> StoreResult<TaskEvent> {
 }
 
 /// The `WHERE` shared by `list_tasks` and `count_tasks` (everything but the `after` cursor).
-/// `?5` is top_level, `?6` the done mode (`any`/`unseen`/`auto`), `?7` its cutoffs as JSON
-/// (`{"*": since, "<project id>": since}`, see `TaskFilter::done_parts`), `?8` the title LIKE
-/// pattern (backslash escapes), `?9` the exact priority, `?10` the minimum priority's rank.
+/// `?1` is the scope, `?6` top_level, `?7` the done mode (`any`/`unseen`/`auto`), `?8` its
+/// cutoffs as JSON (`{"*": since, "<project id>": since}`, see `TaskFilter::done_parts`), `?9`
+/// the title LIKE pattern (backslash escapes), `?10` the exact priority, `?11` the minimum
+/// priority's rank.
 macro_rules! task_where {
     () => {
         concat!(
-            "(?1 IS NULL OR project_id = ?1
+            "(?2 IS NULL OR project_id = ?2
                     OR EXISTS (SELECT 1 FROM task_projects tp
-                               WHERE tp.task_id = tasks.id AND tp.project_id = ?1))
-               AND (?2 IS NULL OR status = ?2)
-               AND (?3 IS NULL OR owner_agent_id = ?3)
-               AND (?4 IS NULL OR parent_id = ?4)
-               AND (?5 = 0 OR parent_id IS NULL)
-               AND (status <> 'done' OR ?6 = 'any'
+                               WHERE tp.scope_id = ?1 AND tp.task_id = tasks.id
+                                 AND tp.project_id = ?2))
+               AND (?3 IS NULL OR status = ?3)
+               AND (?4 IS NULL OR owner_agent_id = ?4)
+               AND (?5 IS NULL OR parent_id = ?5)
+               AND (?6 = 0 OR parent_id IS NULL)
+               AND (status <> 'done' OR ?7 = 'any'
                     OR (acked_at IS NULL
-                        AND ((?6 = 'unseen' AND done_at >= COALESCE(
-                                  json_extract(?7, '$.\"' || project_id || '\"'),
-                                  json_extract(?7, '$.\"*\"')))
-                             OR (?6 = 'auto' AND done_at < COALESCE(
-                                  json_extract(?7, '$.\"' || project_id || '\"'),
-                                  json_extract(?7, '$.\"*\"'))))))
-               AND (?8 IS NULL OR title LIKE ?8 ESCAPE '\\')
-               AND (?9 IS NULL OR priority = ?9)
-               AND (?10 IS NULL OR ",
+                        AND ((?7 = 'unseen' AND done_at >= COALESCE(
+                                  json_extract(?8, '$.\"' || project_id || '\"'),
+                                  json_extract(?8, '$.\"*\"')))
+                             OR (?7 = 'auto' AND done_at < COALESCE(
+                                  json_extract(?8, '$.\"' || project_id || '\"'),
+                                  json_extract(?8, '$.\"*\"'))))))
+               AND (?9 IS NULL OR title LIKE ?9 ESCAPE '\\')
+               AND (?10 IS NULL OR priority = ?10)
+               AND (?11 IS NULL OR ",
             priority_rank!(),
-            " >= ?10)"
+            " >= ?11)"
         )
     };
 }
@@ -87,25 +93,28 @@ macro_rules! task_where {
 /// subtasks, never moved under a new parent, and work of its own (a `message` post by its
 /// owning agent after that agent first claimed it, or a linked pull request).
 /// Message and event authors may be folded agents, so they resolve through `merged_into`.
+/// `?1` is the scope.
 macro_rules! parent_above_rule {
     () => {
         "t.owner_session_id IS NOT NULL
-         AND NOT EXISTS (SELECT 1 FROM tasks c WHERE c.parent_id = t.id)
+         AND NOT EXISTS (SELECT 1 FROM tasks c WHERE c.scope_id = ?1 AND c.parent_id = t.id)
          AND NOT EXISTS (SELECT 1 FROM task_events e
-                          WHERE e.task_id = t.id AND e.kind = 'moved_under_new_parent')
-         AND (EXISTS (SELECT 1 FROM messages m LEFT JOIN agents ma ON ma.id = m.from_agent_id
-                       WHERE m.task_id = t.id AND m.kind = 'message'
+                          WHERE e.scope_id = ?1 AND e.task_id = t.id
+                            AND e.kind = 'moved_under_new_parent')
+         AND (EXISTS (SELECT 1 FROM messages m
+                        LEFT JOIN agents ma ON ma.scope_id = ?1 AND ma.id = m.from_agent_id
+                       WHERE m.scope_id = ?1 AND m.task_id = t.id AND m.kind = 'message'
                          AND COALESCE(ma.merged_into, m.from_agent_id) = t.owner_agent_id
                          AND m.created_at > (
                              SELECT MIN(e.created_at) FROM task_events e
-                               LEFT JOIN agents ea ON ea.id = e.actor_agent_id
-                              WHERE e.task_id = t.id
+                               LEFT JOIN agents ea ON ea.scope_id = ?1 AND ea.id = e.actor_agent_id
+                              WHERE e.scope_id = ?1 AND e.task_id = t.id
                                 AND e.kind IN ('claimed', 'lease_expired_takeover')
                                 AND COALESCE(ea.merged_into, e.actor_agent_id)
                                     = t.owner_agent_id))
-              OR EXISTS (SELECT 1 FROM task_prs p WHERE p.task_id = t.id)
+              OR EXISTS (SELECT 1 FROM task_prs p WHERE p.scope_id = ?1 AND p.task_id = t.id)
               OR EXISTS (SELECT 1 FROM task_workspaces w
-                          WHERE w.task_id = t.id AND w.explicit = 1
+                          WHERE w.scope_id = ?1 AND w.task_id = t.id AND w.explicit = 1
                             AND w.pin_session = t.owner_session_id))"
     };
 }
@@ -120,7 +129,7 @@ pub fn list_tasks_sql(filter: &TaskFilter) -> &'static str {
             concat!(
                 "SELECT ",
                 task_cols!(),
-                " FROM tasks WHERE ",
+                " FROM tasks WHERE scope_id = ?1 AND ",
                 $done_only,
                 task_where!(),
                 $tail
@@ -129,10 +138,11 @@ pub fn list_tasks_sql(filter: &TaskFilter) -> &'static str {
     }
     macro_rules! created {
         () => {
-            " AND (?11 IS NULL
-                    OR (created_at, id) > (SELECT created_at, id FROM tasks WHERE id = ?11))
+            " AND (?12 IS NULL
+                    OR (created_at, id) > (SELECT created_at, id FROM tasks
+                                            WHERE scope_id = ?1 AND id = ?12))
                  ORDER BY created_at, id
-                 LIMIT ?12"
+                 LIMIT ?13"
         };
     }
     match (filter.order, filter.status == Some(TaskStatus::Done)) {
@@ -140,10 +150,11 @@ pub fn list_tasks_sql(filter: &TaskFilter) -> &'static str {
         (TaskOrder::Created, true) => list_sql!("status = 'done' AND ", created!()),
         (TaskOrder::DoneNewest, _) => list_sql!(
             "status = 'done' AND ",
-            " AND (?11 IS NULL
-                    OR (done_at, id) < (SELECT done_at, id FROM tasks WHERE id = ?11))
+            " AND (?12 IS NULL
+                    OR (done_at, id) < (SELECT done_at, id FROM tasks
+                                         WHERE scope_id = ?1 AND id = ?12))
                  ORDER BY done_at DESC, id DESC
-                 LIMIT ?12"
+                 LIMIT ?13"
         ),
     }
 }
@@ -153,36 +164,44 @@ pub fn list_tasks_sql(filter: &TaskFilter) -> &'static str {
 pub fn count_tasks_sql(filter: &TaskFilter) -> &'static str {
     if filter.status == Some(TaskStatus::Done) {
         concat!(
-            "SELECT COUNT(*) FROM tasks WHERE status = 'done' AND ",
+            // Named: every `tasks` index now leads with `scope_id`, and with no statistics
+            // the planner may take another one that matches the scope alone.
+            "SELECT COUNT(*) FROM tasks INDEXED BY tasks_done
+              WHERE scope_id = ?1 AND status = 'done' AND ",
             task_where!()
         )
     } else {
-        concat!("SELECT COUNT(*) FROM tasks WHERE ", task_where!())
+        concat!(
+            "SELECT COUNT(*) FROM tasks WHERE scope_id = ?1 AND ",
+            task_where!()
+        )
     }
 }
 
 /// `store::eligible` as SQL over the `tasks` row in scope, for picking a candidate in
-/// `claim_next_task` (the claim itself decides with `store::eligible`). Binds, in order:
-/// harness, host, home project, home project.
+/// `claim_next_task` (the claim itself decides with `store::eligible`). Binds `?4` harness,
+/// `?5` host, `?6` and `?7` home project (`?1` is the scope).
 macro_rules! eligible {
     () => {
-        "COALESCE((eligible_harness IS NULL OR eligible_harness = ?)
-                  AND (eligible_host IS NULL OR eligible_host = ?)
-                  AND (project_id = ? OR EXISTS (SELECT 1 FROM task_projects tp
-                                                 WHERE tp.task_id = tasks.id
-                                                   AND tp.project_id = ?)), 0)"
+        "COALESCE((eligible_harness IS NULL OR eligible_harness = ?4)
+                  AND (eligible_host IS NULL OR eligible_host = ?5)
+                  AND (project_id = ?6 OR EXISTS (SELECT 1 FROM task_projects tp
+                                                  WHERE tp.scope_id = ?1
+                                                    AND tp.task_id = tasks.id
+                                                    AND tp.project_id = ?7)), 0)"
     };
 }
 
 /// The tasks `claim_next_task` picks from: the project's open work and abandoned (expired)
-/// claims the claimant is eligible for. Binds, in order: project, now, then `eligible!`'s
-/// harness, host, home project, home project. `claimable_tasks` lists the same set.
+/// claims the claimant is eligible for, on `tasks` already filtered on the scope `?1`. Binds,
+/// in order: scope, project, now, then `eligible!`'s harness, host, home project, home
+/// project. `claimable_tasks` lists the same set.
 macro_rules! claimable {
     () => {
         concat!(
-            "project_id = ?
+            "project_id = ?2
              AND (status = 'open'
-                  OR (status IN ('claimed', 'planning') AND lease_expires_at < ?))
+                  OR (status IN ('claimed', 'planning') AND lease_expires_at < ?3))
              AND ",
             eligible!()
         )
@@ -201,10 +220,15 @@ async fn claim_locked(
     let agent = c.agent.to_string();
     let now = ts::enc(req.now);
 
-    let Some(row) = sqlx::query(concat!("SELECT ", task_cols!(), " FROM tasks WHERE id = ?"))
-        .bind(&id)
-        .fetch_optional(&mut *conn)
-        .await?
+    let Some(row) = sqlx::query(concat!(
+        "SELECT ",
+        task_cols!(),
+        " FROM tasks WHERE scope_id = ?1 AND id = ?2"
+    ))
+    .bind(in_scope)
+    .bind(&id)
+    .fetch_optional(&mut *conn)
+    .await?
     else {
         return Ok(ClaimAttempt {
             previous: None,
@@ -213,14 +237,16 @@ async fn claim_locked(
         });
     };
     let previous = task_from(&row)?;
-    let extra: Vec<ProjectId> =
-        sqlx::query_scalar::<_, String>("SELECT project_id FROM task_projects WHERE task_id = ?")
-            .bind(&id)
-            .fetch_all(&mut *conn)
-            .await?
-            .iter()
-            .map(|p| uuid_of(p))
-            .collect::<StoreResult<_>>()?;
+    let extra: Vec<ProjectId> = sqlx::query_scalar::<_, String>(
+        "SELECT project_id FROM task_projects WHERE scope_id = ?1 AND task_id = ?2",
+    )
+    .bind(in_scope)
+    .bind(&id)
+    .fetch_all(&mut *conn)
+    .await?
+    .iter()
+    .map(|p| uuid_of(p))
+    .collect::<StoreResult<_>>()?;
     if !eligible(&previous, &extra, c) {
         return Ok(ClaimAttempt {
             previous: Some(previous),
@@ -233,28 +259,29 @@ async fn claim_locked(
     // takeover, and a submitted plan (waiting on the human) keeps having no lease.
     let claimed = sqlx::query(concat!(
         "UPDATE tasks
-            SET owner_session_id = ?, owner_agent_id = ?,
+            SET owner_session_id = ?2, owner_agent_id = ?3,
                 status = CASE WHEN status = 'open' AND requires_plan THEN 'planning'
                               WHEN status = 'planning' THEN 'planning'
                               ELSE 'claimed' END,
                 plan_state = CASE WHEN status = 'open' AND requires_plan THEN 'drafting'
                                   ELSE plan_state END,
                 lease_expires_at = CASE WHEN status = 'planning' AND plan_state = 'submitted'
-                                        THEN NULL ELSE ? END,
-                lease_epoch = lease_epoch + 1, version = version + 1, updated_at = ?, ",
+                                        THEN NULL ELSE ?4 END,
+                lease_epoch = lease_epoch + 1, version = version + 1, updated_at = ?5, ",
         clear_block!(),
         "
-          WHERE id = ?
+          WHERE scope_id = ?1 AND id = ?6
             AND (status = 'open'
-                 OR (status IN ('claimed', 'planning') AND lease_expires_at < ?)
-                 OR (status IN ('claimed', 'planning', 'blocked', 'review') AND owner_agent_id = ?
-                     AND (owner_session_id = ?
+                 OR (status IN ('claimed', 'planning') AND lease_expires_at < ?7)
+                 OR (status IN ('claimed', 'planning', 'blocked', 'review') AND owner_agent_id = ?8
+                     AND (owner_session_id = ?9
                           OR NOT EXISTS (SELECT 1 FROM sessions s
-                                          WHERE s.id = tasks.owner_session_id
-                                            AND s.last_heartbeat_at >= ?))))
+                                          WHERE s.scope_id = ?1 AND s.id = tasks.owner_session_id
+                                            AND s.last_heartbeat_at >= ?10))))
           RETURNING ",
         task_cols!()
     ))
+    .bind(in_scope)
     .bind(c.session.to_string())
     .bind(&agent)
     .bind(ts::enc(req.lease_until(&previous)))
@@ -288,11 +315,16 @@ async fn claim_locked(
 }
 
 /// The task `id` as read inside a transaction.
-async fn task_in(conn: &mut SqliteConnection, id: TaskId) -> StoreResult<Task> {
-    let row = sqlx::query(concat!("SELECT ", task_cols!(), " FROM tasks WHERE id = ?"))
-        .bind(id.to_string())
-        .fetch_one(&mut *conn)
-        .await?;
+async fn task_in(conn: &mut SqliteConnection, in_scope: &str, id: TaskId) -> StoreResult<Task> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        task_cols!(),
+        " FROM tasks WHERE scope_id = ?1 AND id = ?2"
+    ))
+    .bind(in_scope)
+    .bind(id.to_string())
+    .fetch_one(&mut *conn)
+    .await?;
     task_from(&row)
 }
 
@@ -309,11 +341,11 @@ impl SqliteStore {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         // Project, creator and chain ids resolve through merges here, under the write lock.
-        let live = live_task(&mut tx, task).await?;
+        let live = live_task(&mut tx, in_scope, task).await?;
         let task = &live;
         let mut extras = Vec::with_capacity(extra_projects.len());
         for p in extra_projects {
-            extras.push(live_project(&mut tx, *p).await?);
+            extras.push(live_project(&mut tx, in_scope, *p).await?);
         }
         let extra_projects = extras.as_slice();
         let mut sanctioned = task.sanctioned;
@@ -322,10 +354,11 @@ impl SqliteStore {
             let row: Option<(String, Option<bool>)> = sqlx::query_as(
                 "SELECT status,
                         sanctioned = 1 AND (requires_plan = 0 OR plan_state = 'approved')
-                          AND owner_session_id = ?2
+                          AND owner_session_id = ?3
                           AND status IN ('planning', 'claimed', 'blocked', 'review')
-                   FROM tasks WHERE id = ?1",
+                   FROM tasks WHERE scope_id = ?1 AND id = ?2",
             )
+            .bind(in_scope)
             .bind(parent.to_string())
             .bind(cover.map(|s| s.to_string()))
             .fetch_optional(&mut *tx)
@@ -338,13 +371,15 @@ impl SqliteStore {
             // work (or already had a parent put above it) takes the subtask beside it instead.
             let running: Option<i64> = sqlx::query_scalar(concat!(
                 "SELECT 1 FROM tasks t
-                  WHERE t.id = ?1 AND t.status IN ('claimed', 'blocked')
+                  WHERE t.scope_id = ?1 AND t.id = ?2 AND t.status IN ('claimed', 'blocked')
                     AND (EXISTS (SELECT 1 FROM task_events e
-                                  WHERE e.task_id = t.id AND e.kind = 'moved_under_new_parent')
+                                  WHERE e.scope_id = ?1 AND e.task_id = t.id
+                                    AND e.kind = 'moved_under_new_parent')
                          OR (",
                 parent_above_rule!(),
                 "))"
             ))
+            .bind(in_scope)
             .bind(parent.to_string())
             .fetch_optional(&mut *tx)
             .await?;
@@ -356,11 +391,13 @@ impl SqliteStore {
             // it spans (both resolved through merges, under the write lock).
             let in_project: Option<i64> = sqlx::query_scalar(
                 "SELECT 1 FROM tasks t
-                  WHERE t.id = ?1
-                    AND (t.project_id = ?2
+                  WHERE t.scope_id = ?1 AND t.id = ?2
+                    AND (t.project_id = ?3
                          OR EXISTS (SELECT 1 FROM task_projects p
-                                     WHERE p.task_id = t.id AND p.project_id = ?2))",
+                                     WHERE p.scope_id = ?1 AND p.task_id = t.id
+                                       AND p.project_id = ?3))",
             )
+            .bind(in_scope)
             .bind(parent.to_string())
             .bind(task.project_id.to_string())
             .fetch_optional(&mut *tx)
@@ -405,10 +442,12 @@ impl SqliteStore {
             "SELECT ",
             task_cols!(),
             " FROM tasks t
-              WHERE t.id = ?1 AND t.parent_id IS ?2 AND t.status IN ('claimed', 'blocked')
+              WHERE t.scope_id = ?1 AND t.id = ?2 AND t.parent_id IS ?3
+                AND t.status IN ('claimed', 'blocked')
                 AND ",
             parent_above_rule!()
         ))
+        .bind(in_scope)
         .bind(&id)
         .bind(req.previous_parent.map(|p| p.to_string()))
         .fetch_optional(&mut *tx)
@@ -423,11 +462,12 @@ impl SqliteStore {
         // The new parent is held by the running task's holder, as read here; project, creator
         // and chain ids resolve through merges, under the write lock.
         let (parent, child, claimed) = parent_above_rows(req, &running);
-        let parent = live_task(&mut tx, &parent).await?;
-        let child = live_task(&mut tx, &child).await?;
+        let parent = live_task(&mut tx, in_scope, &parent).await?;
+        let child = live_task(&mut tx, in_scope, &child).await?;
         insert_task_row(&mut tx, in_scope, &parent, req.token).await?;
         // Axle made this parent: it finishes on its own when its last child closes.
-        sqlx::query("UPDATE tasks SET auto_parent = 1 WHERE id = ?")
+        sqlx::query("UPDATE tasks SET auto_parent = 1 WHERE scope_id = ?1 AND id = ?2")
+            .bind(in_scope)
             .bind(parent.id.to_string())
             .execute(&mut *tx)
             .await?;
@@ -435,22 +475,27 @@ impl SqliteStore {
         // belongs to one project); the new subtask is in one of them or the parent's own.
         sqlx::query(
             "INSERT INTO task_projects (scope_id, task_id, project_id)
-             SELECT scope_id, ?1,
-                 project_id FROM task_projects WHERE task_id = ?2 AND project_id <> ?3
+             SELECT scope_id, ?2,
+                 project_id FROM task_projects WHERE scope_id = ?1 AND task_id = ?3
+                   AND project_id <> ?4
              ON CONFLICT DO NOTHING",
         )
+        .bind(in_scope)
         .bind(parent.id.to_string())
         .bind(&id)
         .bind(parent.project_id.to_string())
         .execute(&mut *tx)
         .await?;
-        sqlx::query("DELETE FROM task_projects WHERE task_id = ?")
+        sqlx::query("DELETE FROM task_projects WHERE scope_id = ?1 AND task_id = ?2")
+            .bind(in_scope)
             .bind(&id)
             .execute(&mut *tx)
             .await?;
         sqlx::query(
-            "UPDATE tasks SET parent_id = ?, version = version + 1, updated_at = ? WHERE id = ?",
+            "UPDATE tasks SET parent_id = ?2, version = version + 1, updated_at = ?3
+             WHERE scope_id = ?1 AND id = ?4",
         )
+        .bind(in_scope)
         .bind(parent.id.to_string())
         .bind(ts::enc(req.moved_event.at))
         .bind(&id)
@@ -465,9 +510,9 @@ impl SqliteStore {
         insert_message(&mut tx, in_scope, req.child_first, req.token).await?;
         let note = insert_message(&mut tx, in_scope, req.note, req.token).await?;
         let inserted = ParentInserted {
-            parent: task_in(&mut tx, parent.id).await?,
-            moved: task_in(&mut tx, req.task).await?,
-            child: task_in(&mut tx, child.id).await?,
+            parent: task_in(&mut tx, in_scope, parent.id).await?,
+            moved: task_in(&mut tx, in_scope, req.task).await?,
+            child: task_in(&mut tx, in_scope, child.id).await?,
             note,
         };
         tx.commit().await?;
@@ -490,11 +535,13 @@ impl SqliteStore {
             "SELECT ",
             task_cols!(),
             " FROM tasks
-             WHERE id = ?1 AND parent_id IS NULL AND status NOT IN ('done', 'cancelled')
-               AND (?2 IS NULL OR created_by_agent_id = ?2
-                    OR (owner_session_id = ?3
+             WHERE scope_id = ?1 AND id = ?2 AND parent_id IS NULL AND status NOT IN ('done',
+               'cancelled')
+               AND (?3 IS NULL OR created_by_agent_id = ?3
+                    OR (owner_session_id = ?4
                         AND status IN ('planning', 'claimed', 'blocked', 'review')))"
         ))
+        .bind(in_scope)
         .bind(&id)
         .bind(&agent)
         .bind(&session)
@@ -511,7 +558,7 @@ impl SqliteStore {
         let mut names = Vec::new();
         let mut live = Vec::with_capacity(req.projects.len());
         for p in req.projects {
-            live.push(live_project(&mut tx, *p).await?);
+            live.push(live_project(&mut tx, in_scope, *p).await?);
         }
         for project in &live {
             if *project == task.project_id || added.contains(project) {
@@ -530,19 +577,23 @@ impl SqliteStore {
                 == 1;
             if inserted {
                 added.push(*project);
-                let name: String =
-                    sqlx::query_scalar("SELECT display_name FROM projects WHERE id = ?")
-                        .bind(project.to_string())
-                        .fetch_one(&mut *tx)
-                        .await?;
+                let name: String = sqlx::query_scalar(
+                    "SELECT display_name FROM projects WHERE scope_id = ?1 AND id = ?2",
+                )
+                .bind(in_scope)
+                .bind(project.to_string())
+                .fetch_one(&mut *tx)
+                .await?;
                 names.push(name);
             }
         }
         if !added.is_empty() {
             task = sqlx::query(concat!(
-                "UPDATE tasks SET version = version + 1, updated_at = ? WHERE id = ? RETURNING ",
+                "UPDATE tasks SET version = version + 1, updated_at = ?2 WHERE scope_id = ?1
+                 AND id = ?3 RETURNING ",
                 task_cols!()
             ))
+            .bind(in_scope)
             .bind(ts::enc(req.event.at))
             .bind(&id)
             .fetch_one(&mut *tx)
@@ -573,22 +624,26 @@ impl SqliteStore {
         // cycles (the task is top-level, so it can only be the parent or an ancestor of it).
         let allowed: Option<i64> = sqlx::query(
             "WITH RECURSIVE ancestors(id, parent_id) AS (
-                 SELECT id, parent_id FROM tasks WHERE id = ?4
+                 SELECT id, parent_id FROM tasks WHERE scope_id = ?1 AND id = ?5
                  UNION
                  SELECT t.id, t.parent_id FROM tasks t JOIN ancestors a ON t.id = a.parent_id
+                   WHERE t.scope_id = ?1
              )
              SELECT 1 AS ok FROM tasks t, tasks p
-             WHERE t.id = ?1 AND p.id = ?4 AND t.parent_id IS NULL
-               AND NOT EXISTS (SELECT 1 FROM task_projects x WHERE x.task_id = t.id)
-               AND (?2 IS NULL OR t.created_by_agent_id = ?2
-                    OR (t.owner_session_id = ?3
+             WHERE t.scope_id = ?1 AND t.id = ?2 AND p.id = ?5 AND t.parent_id IS NULL
+               AND NOT EXISTS (SELECT 1 FROM task_projects x WHERE x.scope_id = ?1
+                 AND x.task_id = t.id)
+               AND (?3 IS NULL OR t.created_by_agent_id = ?3
+                    OR (t.owner_session_id = ?4
                         AND t.status IN ('planning', 'claimed', 'blocked', 'review')))
                AND p.status NOT IN ('planning', 'done', 'cancelled')
                AND (p.project_id = t.project_id
                     OR EXISTS (SELECT 1 FROM task_projects x
-                               WHERE x.task_id = p.id AND x.project_id = t.project_id))
+                               WHERE x.scope_id = ?1 AND x.task_id = p.id
+                                 AND x.project_id = t.project_id))
                AND NOT EXISTS (SELECT 1 FROM ancestors a WHERE a.id = t.id)",
         )
+        .bind(in_scope)
         .bind(&id)
         .bind(&agent)
         .bind(&session)
@@ -606,18 +661,21 @@ impl SqliteStore {
         let waiting: Option<String> = sqlx::query_scalar(
             "WITH RECURSIVE
                  up(id, parent_id) AS (
-                     SELECT id, parent_id FROM tasks WHERE id = ?2
+                     SELECT id, parent_id FROM tasks WHERE scope_id = ?1 AND id = ?3
                      UNION
-                     SELECT t.id, t.parent_id FROM tasks t JOIN up ON t.id = up.parent_id),
+                     SELECT t.id, t.parent_id FROM tasks t JOIN up ON t.id = up.parent_id
+                       WHERE t.scope_id = ?1),
                  down(id) AS (
-                     SELECT id FROM tasks WHERE id = ?1
+                     SELECT id FROM tasks WHERE scope_id = ?1 AND id = ?2
                      UNION
-                     SELECT t.id FROM tasks t JOIN down ON t.parent_id = down.id)
-             SELECT CAST(w.id AS TEXT) FROM down d JOIN tasks w ON w.id = d.id
+                     SELECT t.id FROM tasks t JOIN down ON t.parent_id = down.id
+                       WHERE t.scope_id = ?1)
+             SELECT CAST(w.id AS TEXT) FROM down d JOIN tasks w ON w.scope_id = ?1 AND w.id = d.id
               WHERE w.status = 'blocked' AND w.waiting_kind = 'task'
                 AND w.waiting_task_id IN (SELECT id FROM up)
               ORDER BY w.created_at, w.id LIMIT 1",
         )
+        .bind(in_scope)
         .bind(req.task.to_string())
         .bind(&parent)
         .fetch_optional(&mut *tx)
@@ -630,10 +688,12 @@ impl SqliteStore {
             return Ok(Moved::WaitOnAncestor(w.into()));
         }
         let task = sqlx::query(concat!(
-            "UPDATE tasks SET parent_id = ?, version = version + 1, updated_at = ? WHERE id = ?
+            "UPDATE tasks SET parent_id = ?2, version = version + 1, updated_at = ?3
+             WHERE scope_id = ?1 AND id = ?4
              RETURNING ",
             task_cols!()
         ))
+        .bind(in_scope)
         .bind(&parent)
         .bind(ts::enc(req.event.at))
         .bind(&id)
@@ -647,19 +707,28 @@ impl SqliteStore {
     }
 
     pub(super) async fn get_task(&self, id: TaskId) -> StoreResult<Option<Task>> {
-        sqlx::query(concat!("SELECT ", task_cols!(), " FROM tasks WHERE id = ?"))
-            .bind(id.to_string())
-            .fetch_optional(&mut *self.db.read().await?)
-            .await?
-            .as_ref()
-            .map(task_from)
-            .transpose()
+        let in_scope = self.db.scope();
+        sqlx::query(concat!(
+            "SELECT ",
+            task_cols!(),
+            " FROM tasks WHERE scope_id = ?1 AND id = ?2"
+        ))
+        .bind(in_scope)
+        .bind(id.to_string())
+        .fetch_optional(&mut *self.db.read().await?)
+        .await?
+        .as_ref()
+        .map(task_from)
+        .transpose()
     }
 
     pub(super) async fn task_projects(&self, id: TaskId) -> StoreResult<Vec<ProjectId>> {
+        let in_scope = self.db.scope();
         sqlx::query_scalar::<_, String>(
-            "SELECT project_id FROM task_projects WHERE task_id = ? ORDER BY project_id",
+            "SELECT project_id FROM task_projects WHERE scope_id = ?1 AND task_id = ?2 ORDER BY
+             project_id",
         )
+        .bind(in_scope)
         .bind(id.to_string())
         .fetch_all(&mut *self.db.read().await?)
         .await?
@@ -672,6 +741,7 @@ impl SqliteStore {
         let (mode, cutoffs) = filter.done_parts(ts::enc);
         let sql = list_tasks_sql(filter);
         sqlx::query(sql)
+            .bind(self.db.scope())
             .bind(filter.project.map(|p| p.to_string()))
             .bind(filter.status.map(|s| s.as_str()))
             .bind(filter.owner.map(|a| a.to_string()))
@@ -695,6 +765,7 @@ impl SqliteStore {
         let (mode, cutoffs) = filter.done_parts(ts::enc);
         let sql = count_tasks_sql(filter);
         let n: i64 = sqlx::query_scalar(sql)
+            .bind(self.db.scope())
             .bind(filter.project.map(|p| p.to_string()))
             .bind(filter.status.map(|s| s.as_str()))
             .bind(filter.owner.map(|a| a.to_string()))
@@ -719,10 +790,12 @@ impl SqliteStore {
     }
 
     pub(super) async fn task_events(&self, id: TaskId) -> StoreResult<Vec<TaskEvent>> {
+        let in_scope = self.db.scope();
         sqlx::query(
             "SELECT id, task_id, kind, actor_agent_id, actor_session_id, note, payload, created_at
-             FROM task_events WHERE task_id = ? ORDER BY created_at, id",
+             FROM task_events WHERE scope_id = ?1 AND task_id = ?2 ORDER BY created_at, id",
         )
+        .bind(in_scope)
         .bind(id.to_string())
         .fetch_all(&mut *self.db.read().await?)
         .await?
@@ -738,15 +811,17 @@ impl SqliteStore {
         before: Option<uuid::Uuid>,
         limit: u32,
     ) -> StoreResult<Vec<TaskEvent>> {
+        let in_scope = self.db.scope();
         sqlx::query(
             "SELECT id, task_id, kind, actor_agent_id, actor_session_id, note, payload, created_at
              FROM task_events
-             WHERE task_id = ?1 AND (?2 IS NULL OR kind = ?2)
-               AND (?3 IS NULL
+             WHERE scope_id = ?1 AND task_id = ?2 AND (?3 IS NULL OR kind = ?3)
+               AND (?4 IS NULL
                     OR (created_at, id) < (SELECT b.created_at, b.id FROM task_events b
-                                           WHERE b.id = ?3))
-             ORDER BY created_at DESC, id DESC LIMIT ?4",
+                                           WHERE b.scope_id = ?1 AND b.id = ?4))
+             ORDER BY created_at DESC, id DESC LIMIT ?5",
         )
+        .bind(in_scope)
         .bind(id.to_string())
         .bind(kind.map(|k| k.as_str()))
         .bind(before.map(|b| b.to_string()))
@@ -765,7 +840,7 @@ impl SqliteStore {
     ) -> StoreResult<ClaimAttempt> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        let req = &live_claim(&mut tx, req).await?;
+        let req = &live_claim(&mut tx, in_scope, req).await?;
         let attempt = claim_locked(&mut tx, in_scope, task, req).await?;
         tx.commit().await?;
         Ok(attempt)
@@ -780,19 +855,20 @@ impl SqliteStore {
         // The write lock taken by BEGIN IMMEDIATE is SQLite's equivalent of SKIP LOCKED:
         // no other writer can pick the same row between this SELECT and the UPDATE.
         let mut tx = self.db.write().await?;
-        let req = &live_claim(&mut tx, req).await?;
-        let project = live_project(&mut tx, project).await?;
+        let req = &live_claim(&mut tx, in_scope, req).await?;
+        let project = live_project(&mut tx, in_scope, project).await?;
         let c = &req.claimant;
         let home = c.project.map(|p| p.to_string());
         // Same reclaimable set as the claim guard minus same-agent takeover: open work and
         // abandoned (expired) claims. `claim_locked` then applies the full guard.
         let picked: Option<String> = sqlx::query_scalar(concat!(
-            "SELECT id FROM tasks WHERE ",
+            "SELECT id FROM tasks WHERE scope_id = ?1 AND ",
             claimable!(),
             " ORDER BY ",
             priority_rank!(),
             " DESC, created_at, id LIMIT 1"
         ))
+        .bind(in_scope)
         .bind(project.to_string())
         .bind(ts::enc(req.now))
         .bind(&c.harness)
@@ -820,22 +896,24 @@ impl SqliteStore {
         now: OffsetDateTime,
         limit: u32,
     ) -> StoreResult<Claimable> {
+        let in_scope = self.db.scope();
         let mut conn = self.db.read().await?;
-        let project = live_project(&mut conn, project).await?;
+        let project = live_project(&mut conn, in_scope, project).await?;
         let home = match claimant.project {
-            Some(p) => Some(live_project(&mut conn, p).await?.to_string()),
+            Some(p) => Some(live_project(&mut conn, in_scope, p).await?.to_string()),
             None => None,
         };
         // One statement, so the total and the page agree.
         let rows = sqlx::query(concat!(
             "SELECT ",
             task_cols!(),
-            ", COUNT(*) OVER () AS claimable_total FROM tasks WHERE ",
+            ", COUNT(*) OVER () AS claimable_total FROM tasks WHERE scope_id = ?1 AND ",
             claimable!(),
             " ORDER BY ",
             priority_rank!(),
-            " DESC, created_at, id LIMIT ?"
+            " DESC, created_at, id LIMIT ?8"
         ))
+        .bind(in_scope)
         .bind(project.to_string())
         .bind(ts::enc(now))
         .bind(&claimant.harness)
@@ -870,7 +948,8 @@ impl SqliteStore {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let previous: Option<(String, String)> =
-            sqlx::query_as("SELECT title, body FROM tasks WHERE id = ?")
+            sqlx::query_as("SELECT title, body FROM tasks WHERE scope_id = ?1 AND id = ?2")
+                .bind(in_scope)
                 .bind(req.task.to_string())
                 .fetch_optional(&mut *tx)
                 .await?;
@@ -879,16 +958,17 @@ impl SqliteStore {
         };
         let updated = sqlx::query(concat!(
             "UPDATE tasks
-                SET title = COALESCE(?1, title), body = COALESCE(?2, body),
-                    version = version + 1, updated_at = ?3
-              WHERE id = ?4
+                SET title = COALESCE(?2, title), body = COALESCE(?3, body),
+                    version = version + 1, updated_at = ?4
+              WHERE scope_id = ?1 AND id = ?5
                 AND status NOT IN ('done', 'cancelled')
-                AND (created_by_agent_id = ?5
-                     OR (owner_session_id = ?6
+                AND (created_by_agent_id = ?6
+                     OR (owner_session_id = ?7
                          AND status IN ('planning', 'claimed', 'blocked', 'review')))
               RETURNING ",
             task_cols!()
         ))
+        .bind(in_scope)
         .bind(req.title)
         .bind(req.body)
         .bind(ts::enc(req.event.at))
@@ -916,7 +996,8 @@ impl SqliteStore {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let previous: Option<String> =
-            sqlx::query_scalar("SELECT priority FROM tasks WHERE id = ?")
+            sqlx::query_scalar("SELECT priority FROM tasks WHERE scope_id = ?1 AND id = ?2")
+                .bind(in_scope)
                 .bind(req.task.to_string())
                 .fetch_optional(&mut *tx)
                 .await?;
@@ -925,10 +1006,15 @@ impl SqliteStore {
         };
         let old: crate::domain::Priority = parse_text(&previous)?;
         if old == req.priority {
-            let row = sqlx::query(concat!("SELECT ", task_cols!(), " FROM tasks WHERE id = ?"))
-                .bind(req.task.to_string())
-                .fetch_one(&mut *tx)
-                .await?;
+            let row = sqlx::query(concat!(
+                "SELECT ",
+                task_cols!(),
+                " FROM tasks WHERE scope_id = ?1 AND id = ?2"
+            ))
+            .bind(in_scope)
+            .bind(req.task.to_string())
+            .fetch_one(&mut *tx)
+            .await?;
             return Ok(PriorityOutcome::Unchanged(task_from(&row)?));
         }
         let (agent, session) = req.editor.unzip();
@@ -936,18 +1022,19 @@ impl SqliteStore {
         // `urgent` nor change an `urgent` task; `?4 IS NULL` is the human.
         let updated = sqlx::query(concat!(
             "UPDATE tasks
-                SET priority = ?1, version = version + 1, updated_at = ?2
-              WHERE id = ?3
+                SET priority = ?2, version = version + 1, updated_at = ?3
+              WHERE scope_id = ?1 AND id = ?4
                 AND status NOT IN ('done', 'cancelled')
-                AND priority = ?6
-                AND (?4 IS NULL
-                     OR ((created_by_agent_id = ?4
-                          OR (owner_session_id = ?5
+                AND priority = ?7
+                AND (?5 IS NULL
+                     OR ((created_by_agent_id = ?5
+                          OR (owner_session_id = ?6
                               AND status IN ('planning', 'claimed', 'blocked', 'review')))
-                         AND priority <> 'urgent' AND ?1 <> 'urgent'))
+                         AND priority <> 'urgent' AND ?2 <> 'urgent'))
               RETURNING ",
             task_cols!()
         ))
+        .bind(in_scope)
         .bind(req.priority.as_str())
         .bind(ts::enc(req.event.at))
         .bind(req.task.to_string())
@@ -975,11 +1062,13 @@ impl SqliteStore {
         task: TaskId,
         session: SessionId,
     ) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
         Ok(sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM task_events
-                            WHERE task_id = ? AND actor_session_id = ?
+                            WHERE scope_id = ?1 AND task_id = ?2 AND actor_session_id = ?3
                               AND kind IN ('claimed', 'lease_expired_takeover'))",
         )
+        .bind(in_scope)
         .bind(task.to_string())
         .bind(session.to_string())
         .fetch_one(&mut *self.db.read().await?)
@@ -992,21 +1081,24 @@ impl SqliteStore {
         now: OffsetDateTime,
         default_ttl: TimeDuration,
     ) -> StoreResult<u64> {
+        let in_scope = self.db.scope();
         // Timestamps are fixed-width text, so the per-task expiry is computed in Rust; the
         // write transaction keeps the select and the updates consistent.
         let mut tx = self.db.write().await?;
         let live: Vec<(String, Option<i64>)> = sqlx::query_as(
             "SELECT id, lease_ttl_secs FROM tasks
-             WHERE owner_session_id = ? AND status IN ('claimed', 'planning')
-               AND lease_expires_at >= ?",
+             WHERE scope_id = ?1 AND owner_session_id = ?2 AND status IN ('claimed', 'planning')
+               AND lease_expires_at >= ?3",
         )
+        .bind(in_scope)
         .bind(session.to_string())
         .bind(ts::enc(now))
         .fetch_all(&mut *tx)
         .await?;
         for (id, ttl) in &live {
             let ttl = ttl.map_or(default_ttl, TimeDuration::seconds);
-            sqlx::query("UPDATE tasks SET lease_expires_at = ? WHERE id = ?")
+            sqlx::query("UPDATE tasks SET lease_expires_at = ?2 WHERE scope_id = ?1 AND id = ?3")
+                .bind(in_scope)
                 .bind(ts::enc(now + ttl))
                 .bind(id)
                 .execute(&mut *tx)

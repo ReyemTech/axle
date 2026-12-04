@@ -39,7 +39,7 @@ impl SqliteStore {
     pub(super) async fn record_account_limits(&self, r: &LimitReport) -> StoreResult<u32> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        let account = reconcile_account(&mut tx, r).await?;
+        let account = reconcile_account(&mut tx, in_scope, r).await?;
         let mut written = 0;
         for w in &r.windows {
             // The guard is the rule: a reading no newer than the stored one changes nothing.
@@ -96,13 +96,15 @@ impl SqliteStore {
         &self,
         host: Option<&str>,
     ) -> StoreResult<Vec<AccountLimit>> {
+        let in_scope = self.db.scope();
         sqlx::query(
             "SELECT host, harness, account_ref, window_minutes, used_percent, resets_at, plan,
                     source, session_id, observed_at, received_at
                FROM account_limits
-              WHERE ?1 IS NULL OR host = ?1
+              WHERE scope_id = ?1 AND (?2 IS NULL OR host = ?2)
               ORDER BY host, harness, account_ref, window_minutes",
         )
+        .bind(in_scope)
         .bind(host)
         .fetch_all(&mut *self.db.read().await?)
         .await?
@@ -115,13 +117,15 @@ impl SqliteStore {
         &self,
         sessions: &[SessionId],
     ) -> StoreResult<Vec<(SessionId, AccountKey)>> {
+        let in_scope = self.db.scope();
         let mut c = self.db.read().await?;
         let mut out = Vec::with_capacity(sessions.len());
         for s in sessions {
             let row = sqlx::query(
                 "SELECT host, harness, account_ref FROM session_limit_accounts
-                  WHERE session_id = ?",
+                  WHERE scope_id = ?1 AND session_id = ?2",
             )
+            .bind(in_scope)
             .bind(s.to_string())
             .fetch_optional(&mut *c)
             .await?;
@@ -140,13 +144,16 @@ impl SqliteStore {
     }
 
     pub(super) async fn sweep_account_limits(&self, before: OffsetDateTime) -> StoreResult<u64> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        let n = sqlx::query("DELETE FROM account_limits WHERE observed_at < ?")
+        let n = sqlx::query("DELETE FROM account_limits WHERE scope_id = ?1 AND observed_at < ?2")
+            .bind(in_scope)
             .bind(ts::enc(before))
             .execute(&mut *tx)
             .await?
             .rows_affected();
-        sqlx::query("DELETE FROM session_limit_accounts WHERE observed_at < ?")
+        sqlx::query("DELETE FROM session_limit_accounts WHERE scope_id = ?1 AND observed_at < ?2")
+            .bind(in_scope)
             .bind(ts::enc(before))
             .execute(&mut *tx)
             .await?;
@@ -162,12 +169,14 @@ impl SqliteStore {
 /// `default` readings (the newest per window wins) and the sessions bound to them.
 async fn reconcile_account(
     tx: &mut sqlx::SqliteConnection,
+    in_scope: &str,
     r: &LimitReport,
 ) -> StoreResult<String> {
     let named: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT account_ref FROM account_limits
-          WHERE host = ? AND harness = ? AND account_ref <> 'default'",
+          WHERE scope_id = ?1 AND host = ?2 AND harness = ?3 AND account_ref <> 'default'",
     )
+    .bind(in_scope)
     .bind(&r.key.host)
     .bind(&r.key.harness)
     .fetch_all(&mut *tx)
@@ -196,11 +205,11 @@ async fn reconcile_account(
     sqlx::query(
         "INSERT INTO account_limits (scope_id, host, harness, account_ref, window_minutes,
              used_percent, resets_at, plan, source, session_id, observed_at, received_at)
-         SELECT scope_id, host, harness, ?3, window_minutes, used_percent, resets_at, plan, source,
+         SELECT scope_id, host, harness, ?4, window_minutes, used_percent, resets_at, plan, source,
                 session_id, observed_at, received_at
            FROM account_limits
-          WHERE host = ?1 AND harness = ?2 AND account_ref = 'default'
-            AND NOT (instr(?4, ',' || window_minutes || ',') > 0 AND observed_at <= ?5)
+          WHERE scope_id = ?1 AND host = ?2 AND harness = ?3 AND account_ref = 'default'
+            AND NOT (instr(?5, ',' || window_minutes || ',') > 0 AND observed_at <= ?6)
          ON CONFLICT (scope_id, host, harness, account_ref, window_minutes) DO UPDATE SET
              used_percent = excluded.used_percent, resets_at = excluded.resets_at,
              plan = excluded.plan, source = excluded.source,
@@ -208,6 +217,7 @@ async fn reconcile_account(
              received_at = excluded.received_at
          WHERE excluded.observed_at > account_limits.observed_at",
     )
+    .bind(in_scope)
     .bind(&r.key.host)
     .bind(&r.key.harness)
     .bind(&r.key.account_ref)
@@ -217,16 +227,18 @@ async fn reconcile_account(
     .await?;
     sqlx::query(
         "DELETE FROM account_limits
-          WHERE host = ? AND harness = ? AND account_ref = 'default'",
+          WHERE scope_id = ?1 AND host = ?2 AND harness = ?3 AND account_ref = 'default'",
     )
+    .bind(in_scope)
     .bind(&r.key.host)
     .bind(&r.key.harness)
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "UPDATE session_limit_accounts SET account_ref = ?
-          WHERE host = ? AND harness = ? AND account_ref = 'default'",
+        "UPDATE session_limit_accounts SET account_ref = ?2
+          WHERE scope_id = ?1 AND host = ?3 AND harness = ?4 AND account_ref = 'default'",
     )
+    .bind(in_scope)
     .bind(&r.key.account_ref)
     .bind(&r.key.host)
     .bind(&r.key.harness)
