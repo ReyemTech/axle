@@ -7,6 +7,104 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.1.11](https://github.com/ReyemTech/axle/compare/v0.1.10...v0.1.11) - 2026-12-04
+
+### Added
+
+- snooze and dismiss Needs you cards
+- compact Needs you strip and a full Needs you page
+- Needs you shows agent-side problems only after a grace period
+- store each PR's default branch and find PRs by branch
+- add authenticated task list API
+- add Cursor harness support
+- *(review)* local review before push, gated on subscription headroom
+- add Gemini CLI harness support
+- *(watch)* axl watch receiver, lease client and monitor nudge
+- *(store)* export the receiver lease in archives
+- *(store)* harness wake channels and receiver leases
+- *(copilot)* GitHub Copilot CLI install, hooks, launcher and wake adapter
+- use GitHub async merge API
+- *(metrics)* store query latency and tick durations
+- *(metrics)* autonomy, handoff and GitHub poller metrics
+
+### Fixed
+
+- keep Needs you hides safe from a racing read and snoozed replies out of the limit
+- keep the Needs you tab's count live with the top bar
+- j/k skip the rows of a closed Needs you strip
+- count a review from the event that moved the task to review
+- fold blocked tasks into a human-created review's card
+- archive the new task_prs columns
+- record the latest default-branch landing as the delivery merge
+- check release containment against a follower's landing commit
+- wait for every stacked PR before a direct merge moves the task to Merged
+- complete a follower whose completion failed after its Merged stage
+- bound the stack lineage lookup per chain, not per batch
+- export task_prs.default_branch in the archive
+- stacked PRs follow their parent's merge; no Needs you card for merges into the default branch
+- reconcile delivery stages against current settings
+- reconcile stuck task delivery state
+- enable Gemini model steering for idle wakes
+- *(cursor)* preserve hook version on uninstall
+- *(wake)* pass the trigger to session_cap in watcher recovery
+- *(wake)* exempt human mail from session caps
+- *(wake)* scope steer reservations per session
+- *(wake)* scope cap reason to deferred session
+- *(wake)* report session cap deferrals
+- preserve surviving stack link on retarget retry
+- repair retarget snapshot from durable notice
+- checkpoint completed retarget notices
+- reserve budget for merged PR children
+- retarget children past merged intermediates
+- retain merged stack notices and resolve bases
+- preserve stacked PR lifecycle after retarget
+- notify every forked stack owner
+- preserve fresh PR state after retarget
+- retarget newly linked stacked children
+- apply merged rewritten parent lifecycle
+- handle deep and unlisted stacked PR merges
+- retry merged PR child retarget reads
+- retain stable IDs for busy restack retries
+- retry restack wakes after busy or capped attempts
+- retry stacked PR restack notices and wakes
+- *(delivery)* handle stacked PR followups (axl-bcacfd24)
+- mark Gemini turns busy before agent work
+- preserve custom Gemini stop hooks
+- remove quoted Gemini hooks on uninstall
+- quote Gemini hook commands
+- deliver Gemini background wake completions
+- *(watch)* apply the session caps to never-routed peer mail on recovery
+- *(watch)* reconcile again while recovered mail is only held
+- *(watch)* retry reconciliation after a failed pending-mail read
+- *(watch)* reconcile after a renewal recovers from a failed pre-print renewal
+- *(watch)* keep task wakes off the mail cursor and agent mail to its session
+- *(watch)* recover routed peer wakes and skip announced mail wakes
+- *(watch)* reconcile stream gaps on the server, by the router's rules
+- *(watch)* record the mail a stream wake covers
+- *(watch)* release the lease on exit and reconcile after stream gaps
+- *(copilot)* reattach when /new or /resume records another session
+- *(copilot)* report an attached Copilot session's turn while its channel is none
+- restore GHES merge queue enqueue
+- preserve accepted async merge options
+- reconcile expired async merge results
+- resume pending GitHub merge requests
+- reject future merge queue cache entries
+- bound merge queue state cache
+- avoid caching GraphQL queue errors
+- handle async merge review edge cases
+- align async merge handling with GitHub docs
+- *(delivery)* record the PR overlap stop when a task closes with its PR open
+
+### Other
+
+- look up stack parents by head and children by base only
+- Merge pull request #149 from ReyemTech/feat/axl-292e185e-watch
+- Merge pull request #148 from ReyemTech/feat/axl-280c2329-receiver-leases
+- *(copilot)* GitHub Copilot CLI setup, axl copilot and wake status
+- clear async merge lint and test compilation errors
+- format and document the async merge rebase
+- pin vendored htmx assets
+
 ## [0.1.10](https://github.com/ReyemTech/axle/compare/v0.1.9...v0.1.10) - 2026-12-02
 
 ### Added
