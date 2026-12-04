@@ -313,6 +313,8 @@ kbd {
 .tabs a:hover { color: var(--bar-text); }
 .tabs a[aria-current="page"] { color: var(--bar-text); border-bottom-color: var(--bar-text); font-weight: 600; }
 .tabs a:focus-visible { outline-offset: -2px; }
+/* The Needs you tab's count: what waits on the human, in the amber of the pulse item. */
+.tab-count { margin-left: 5px; font-weight: 700; color: var(--sig-amber); font-variant-numeric: tabular-nums; }
 .topbar .search {
   flex: 1 1 160px;
   min-width: 0;
@@ -337,7 +339,7 @@ a.pulse-item:hover { color: var(--bar-text); }
 .topbar .aspect[data-aspect="live"] { border-color: var(--sig-green); }
 .topbar .aspect[data-aspect="blocked"] { border-color: var(--sig-red); }
 .topbar .aspect[data-aspect="plan-submitted"] { border-color: var(--sig-amber); }
-.pulse-item[href*="needs-you"].is-alert { color: var(--sig-amber); font-weight: 600; }
+.pulse-item[href="/ui/needs"].is-alert { color: var(--sig-amber); font-weight: 600; }
 .logout, .wake-pause { margin: 0; }
 .topbar button.link { color: var(--bar-muted); }
 .topbar button.link:hover { color: var(--bar-text); }
@@ -915,7 +917,6 @@ p.peer-frame { margin: 0; }
 .needs-head .aspect { width: 14px; height: 14px; }
 .needs-head h2 { font-size: 12.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; }
 .needs-head .count { font-size: 18px; font-weight: 700; color: var(--warn); }
-.needs-note { font-size: 12.5px; }
 .need-cards {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr));
@@ -969,6 +970,57 @@ p.peer-frame { margin: 0; }
 .quick-label { color: var(--muted); font-size: 12px; font-weight: 600; }
 button.quick-reply { white-space: normal; height: auto; min-height: 30px; padding: 4px 12px; text-align: left; max-width: 100%; overflow-wrap: anywhere; }
 .need-actions .quick-form { flex-basis: 100%; }
+
+/* The strip on the board and the overview: one summary line (a summary element) that opens,
+   in place, into one row per card with its primary action. Nothing else is shown until a
+   row's Reply is opened; the full cards are on the Needs you page. */
+.needs-you:has(> .needs-strip:not([open])) { padding-bottom: 0; }
+.needs-strip > summary { cursor: pointer; list-style: none; }
+.needs-strip > summary::-webkit-details-marker { display: none; }
+.needs-strip:not([open]) > .needs-head { border-bottom: 0; }
+.needs-strip > summary:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; border-radius: 6px; }
+.needs-kinds { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; font-size: 13px; font-weight: 600; }
+.needs-sep { color: var(--muted); }
+.needs-toggle { margin-left: auto; height: 26px; }
+.needs-strip[open] .when-closed, .needs-strip:not([open]) .when-open { display: none; }
+.need-rows {
+  list-style: none;
+  margin: 10px 10px 0;
+  padding: 0 10px;
+  background: var(--card);
+  border: 1px solid var(--card-border);
+  border-radius: 6px;
+}
+.need-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  min-width: 0;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--rule);
+}
+.need-row:last-child { border-bottom: 0; }
+.need-row .need-what { flex: 0 0 auto; min-width: 10em; }
+.need-row[data-importance="urgent"] .need-what { color: var(--danger); }
+.need-row .card-title { flex: 1 1 14em; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.need-row .card-meta { flex: 0 1 auto; gap: 2px 10px; }
+.need-row .need-actions { margin: 0 0 0 auto; }
+.need-row .need-actions:has(> details[open]) { flex-basis: 100%; margin-left: 0; }
+.need-row .need-actions form { display: contents; }
+.need-row .need-actions .need-changes form { display: grid; }
+.need-rows-foot { margin: 8px 12px 0; font-size: 12.5px; }
+.need-rows-foot a { color: var(--text); font-weight: 600; }
+
+/* The Needs you page: one amber band per kind, its full cards inside. */
+.needs-page { display: grid; gap: 16px; }
+.need-group {
+  padding: 0 0 10px;
+  background: var(--warn-soft);
+  border: 1px solid var(--sig-amber);
+  border-radius: 6px;
+}
+.needs-empty { padding: 12px; color: var(--muted); background: var(--card); border: 1px solid var(--card-border); border-radius: 6px; }
 
 /* ---------------------------------------------------------------- task page */
 .task-page { display: grid; grid-template-columns: minmax(0, 1fr) minmax(260px, 340px); gap: 32px; align-items: start; }

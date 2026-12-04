@@ -359,11 +359,11 @@ async fn review_cap_shows_in_needs_you_until_the_cap_is_raised() {
     let needs = |page: &Page| texts(page, "article[data-need=review-cap]");
 
     reviewed(&app, &task, 4, &[], vec![]).await;
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = app.get("/ui/needs", Some(&cookie)).await;
     assert!(needs(&board).is_empty(), "4 of 5 is under the cap");
 
     reviewed(&app, &task, 5, &[], vec![]).await;
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = app.get("/ui/needs", Some(&cookie)).await;
     let cards = needs(&board);
     assert_eq!(cards.len(), 1, "{}", board.body);
     assert!(cards[0].contains("Review cap reached"));
@@ -377,7 +377,7 @@ async fn review_cap_shows_in_needs_you_until_the_cap_is_raised() {
         Some(PR)
     );
     // Shown once, however often it is read.
-    let again = app.get("/ui/needs-you", Some(&cookie)).await;
+    let again = app.get("/ui/needs-you?back=/ui/needs", Some(&cookie)).await;
     assert_eq!(needs(&again).len(), 1);
     let page = app
         .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
@@ -386,10 +386,10 @@ async fn review_cap_shows_in_needs_you_until_the_cap_is_raised() {
 
     // Raising the cap above the count clears it; lowering it again brings it back.
     set_setting(&app, &agent, "review.max_rounds", serde_json::json!(6)).await;
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = app.get("/ui/needs", Some(&cookie)).await;
     assert!(needs(&board).is_empty(), "{}", board.body);
     set_setting(&app, &agent, "review.max_rounds", serde_json::json!(3)).await;
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = app.get("/ui/needs", Some(&cookie)).await;
     assert_eq!(needs(&board).len(), 1);
     assert!(needs(&board)[0].contains("5 of 3 review rounds"));
 }

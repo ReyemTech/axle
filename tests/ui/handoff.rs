@@ -168,8 +168,10 @@ async fn needs_you_handoff_ready_card() {
         select_texts(&page, "[data-need=\"handoff-ready\"] .card-title"),
         ["Handoff ready — type /clear in claude-code on mac"]
     );
+    // The full card, with its Cancel, is on the Needs you page.
+    let full = app.get("/ui/needs", Some(&cookie)).await;
     assert_eq!(
-        actions(&page, "[data-need=\"handoff-ready\"]"),
+        actions(&full, "[data-need=\"handoff-ready\"]"),
         [format!("/ui/handoffs/{}/cancel", h.id)]
     );
     assert_eq!(
@@ -365,9 +367,10 @@ async fn loaded_chip_and_card() {
         select_texts(&page, "[data-need=\"handoff-loaded\"] .card-title"),
         ["Handoff loaded — say anything to continue in claude-code on mac"]
     );
+    let full = app.get("/ui/needs", Some(&cookie)).await;
     assert_eq!(
         attr_of(
-            &page,
+            &full,
             "[data-need=\"handoff-loaded\"] a.handoff-view",
             "href"
         ),

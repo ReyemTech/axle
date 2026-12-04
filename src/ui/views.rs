@@ -15,7 +15,7 @@ use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 
 use super::SessionCtx;
-use super::needs::{NeedCard, needs_you};
+use super::needs::{Needs, needs_you};
 use crate::delivery::stages::column as stage_column;
 use crate::domain::{
     Actor, Address, Agent, AgentId, DeliveryStage, Importance, PlanState, PrState, Priority,
@@ -1049,7 +1049,7 @@ struct BoardPage {
     /// The columns re-fetch URL, with the board's filters.
     columns_href: String,
     columns: Vec<ColumnView>,
-    needs: Vec<NeedCard>,
+    needs: Needs,
     back: &'static str,
     /// Where the Done column's Ack forms return to: the board, with its project filter.
     ack_back: String,
@@ -1839,7 +1839,7 @@ pub async fn board(
         format!("{base}{sep}set={set}")
     };
     let projects = project_options(&labels, filter_id);
-    let needs = needs_you(&state, &mut labels).await?;
+    let needs = Needs::new(needs_you(&state, &mut labels).await?);
     html(&BoardPage {
         logout: session.logout,
         notice: session.notice,
@@ -1983,7 +1983,7 @@ struct OverviewPage {
     nav: &'static str,
     counters: Counters,
     agents: Vec<AgentCard>,
-    needs: Vec<NeedCard>,
+    needs: Needs,
     back: &'static str,
 }
 
@@ -2143,7 +2143,7 @@ pub async fn overview(
 ) -> UiResult<Response> {
     let (counters, agents) = overview_data(&state).await?;
     let mut labels = Labels::load(&*state.store).await?;
-    let needs = needs_you(&state, &mut labels).await?;
+    let needs = Needs::new(needs_you(&state, &mut labels).await?);
     html(&OverviewPage {
         logout: session.logout,
         notice: session.notice,
@@ -2223,15 +2223,19 @@ pub async fn pulse_counts(state: &AppState) -> StoreResult<Pulse> {
     })
 }
 
+/// The top bar's counts for its live re-fetch, with the Needs you tab's count swapped in out
+/// of band (`oob`), so the tab follows the same refresh.
 #[derive(Template)]
-#[template(path = "_pulse.html")]
+#[template(path = "_pulse_live.html")]
 struct PulseFragment {
     p: Pulse,
+    oob: bool,
 }
 
 pub async fn pulse(State(state): State<AppState>) -> UiResult<Response> {
     html(&PulseFragment {
         p: pulse_counts(&state).await?,
+        oob: true,
     })
 }
 

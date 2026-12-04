@@ -1,5 +1,7 @@
-//! "Needs you": everything waiting on the human, as one strip of attention cards at the top of
-//! the board and the overview. Its length is the top bar's "N need you" count.
+//! "Needs you": everything waiting on the human. On the board and the overview it is one
+//! line counting each kind that opens into one compact row per card (`_needs_you.html`);
+//! `/ui/needs` shows the full cards grouped by kind (`needs.html`). Its length is the top
+//! bar's "N need you" count.
 //!
 //! A card is one of:
 //! - a work request from another agent (a `requested` task), with Approve, Decline and Reply;
@@ -39,7 +41,7 @@ use time::{Duration, OffsetDateTime};
 
 use super::SessionCtx;
 use super::inbox::{ReplyTarget, reply_target};
-use super::views::{Labels, ProjectLabel, UiResult, html};
+use super::views::{Labels, ProjectLabel, Pulse, UiResult, html, pulse_counts};
 use crate::domain::ProjectId;
 use crate::domain::{
     Actor, Message, MessageKind, PlanState, Priority, Task, TaskId, TaskStatus, WaitingOn,
@@ -145,6 +147,86 @@ impl Need {
             Need::HandoffReady => "Handoff ready",
             Need::HandoffLoaded => "Handoff loaded",
         }
+    }
+
+    /// `n` cards of this kind, in words, for the strip's summary line: `1 plan`,
+    /// `2 work requests`, `2 CI failing`.
+    pub fn count_label(&self, n: usize) -> String {
+        let (one, many) = match self {
+            Need::ApprovePlan => ("plan", "plans"),
+            Need::BlockedOnYou => ("blocked on you", "blocked on you"),
+            Need::Review => ("review", "reviews"),
+            Need::Reply => ("reply", "replies"),
+            Need::WorkRequest => ("work request", "work requests"),
+            Need::CiFailing => ("CI failing", "CI failing"),
+            Need::PrClosedUnmerged => ("PR closed unmerged", "PRs closed unmerged"),
+            Need::MergedElsewhere => ("merged elsewhere", "merged elsewhere"),
+            Need::PrConflict => ("PR conflict", "PR conflicts"),
+            Need::PrOverlap => ("PR overlap", "PR overlaps"),
+            Need::ReviewCap => ("review cap reached", "review caps reached"),
+            Need::NoProgress => ("no progress", "no progress"),
+            Need::Stalled => ("stalled", "stalled"),
+            Need::HandoffReady => ("handoff ready", "handoffs ready"),
+            Need::HandoffLoaded => ("handoff loaded", "handoffs loaded"),
+        };
+        format!("{n} {}", if n == 1 { one } else { many })
+    }
+}
+
+/// The cards in the order the strip and the page show them: kind by kind, each kind where
+/// its first card was, the cards of a kind in their own order.
+pub struct Needs {
+    pub cards: Vec<NeedCard>,
+    pub groups: Vec<NeedGroup>,
+}
+
+/// One kind's run of cards in `Needs::cards`.
+pub struct NeedGroup {
+    pub need: Need,
+    /// How many cards come before this group (its first card is `need-{first + 1}`).
+    pub first: usize,
+    pub len: usize,
+}
+
+impl Needs {
+    pub fn new(mut cards: Vec<NeedCard>) -> Self {
+        let mut kinds: Vec<Need> = Vec::new();
+        for c in &cards {
+            if !kinds.contains(&c.need) {
+                kinds.push(c.need);
+            }
+        }
+        // A stable sort keeps each kind's cards in their order.
+        cards.sort_by_key(|c| kinds.iter().position(|k| *k == c.need));
+        let mut groups = Vec::with_capacity(kinds.len());
+        let mut first = 0;
+        for need in kinds {
+            let len = cards.iter().filter(|c| c.need == need).count();
+            groups.push(NeedGroup { need, first, len });
+            first += len;
+        }
+        Needs { cards, groups }
+    }
+
+    pub fn len(&self) -> usize {
+        self.cards.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cards.is_empty()
+    }
+
+    /// The strip's counts by kind, in card order: `["1 plan", "2 CI failing"]`.
+    pub fn summary(&self) -> Vec<String> {
+        self.groups
+            .iter()
+            .map(|g| g.need.count_label(g.len))
+            .collect()
+    }
+
+    /// The cards of one group.
+    pub fn group_cards(&self, g: &NeedGroup) -> &[NeedCard] {
+        &self.cards[g.first..g.first + g.len]
     }
 }
 
@@ -731,7 +813,7 @@ async fn delivery_needs(
             reply_task: None,
             request_head: None,
             request_version: None,
-            pr_url: None,
+            pr_url: Some(pr.url.clone()),
             autonomy_project: None,
             stall: None,
             handoff_id: None,
@@ -1499,10 +1581,36 @@ async fn autonomy_stop(state: &AppState, task: &Task) -> StoreResult<Option<Stri
 #[template(path = "_needs_you.html")]
 pub(super) struct NeedsFragment {
     pub(super) csrf: Option<String>,
-    pub(super) needs: Vec<NeedCard>,
+    pub(super) needs: Needs,
     /// Where the decision forms send the human back to.
     pub(super) back: &'static str,
 }
+
+/// The full page's cards, grouped by kind: `/ui/needs`, and its live re-fetch.
+#[derive(Template)]
+#[template(path = "_needs_full.html")]
+struct NeedsFullFragment {
+    csrf: Option<String>,
+    needs: Needs,
+    back: &'static str,
+}
+
+#[derive(Template)]
+#[template(path = "needs.html")]
+struct NeedsPage {
+    csrf: Option<String>,
+    logout: bool,
+    /// A one-line notice above the page (after a session refresh).
+    notice: Option<&'static str>,
+    /// The top bar's counts (`None` when signed out).
+    pulse: Option<Pulse>,
+    nav: &'static str,
+    needs: Needs,
+    back: &'static str,
+}
+
+/// The full page's own path, which its forms send as `back`.
+pub(super) const NEEDS_PAGE: &str = "/ui/needs";
 
 #[derive(serde::Deserialize, Default)]
 pub struct NeedsQuery {
@@ -1510,22 +1618,52 @@ pub struct NeedsQuery {
     pub back: Option<String>,
 }
 
-/// The strip on its own, for the live re-fetch.
+/// The region on its own, for the live re-fetch: the strip for the board (`back=/ui/board`,
+/// the default) and the overview (`back=/ui/`), the grouped cards for the full page
+/// (`back=/ui/needs`).
 pub async fn needs_fragment(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
     axum::extract::Query(q): axum::extract::Query<NeedsQuery>,
 ) -> UiResult<Response> {
     let mut labels = Labels::load(&*state.store).await?;
-    let needs = needs_you(&state, &mut labels).await?;
-    html(&NeedsFragment {
+    let needs = Needs::new(needs_you(&state, &mut labels).await?);
+    let csrf = Some(session.csrf);
+    match q.back.as_deref() {
+        Some(NEEDS_PAGE) => html(&NeedsFullFragment {
+            csrf,
+            needs,
+            back: NEEDS_PAGE,
+        }),
+        Some("/ui/") => html(&NeedsFragment {
+            csrf,
+            needs,
+            back: "/ui/",
+        }),
+        _ => html(&NeedsFragment {
+            csrf,
+            needs,
+            back: "/ui/board",
+        }),
+    }
+}
+
+/// `GET /ui/needs`: everything waiting on the human as full cards (plan text, reply boxes,
+/// every action), grouped by kind.
+pub async fn needs_page(
+    State(state): State<AppState>,
+    Extension(session): Extension<SessionCtx>,
+) -> UiResult<Response> {
+    let mut labels = Labels::load(&*state.store).await?;
+    let needs = Needs::new(needs_you(&state, &mut labels).await?);
+    html(&NeedsPage {
+        logout: session.logout,
+        notice: session.notice,
         csrf: Some(session.csrf),
+        pulse: Some(pulse_counts(&state).await?),
+        nav: "needs",
         needs,
-        back: if q.back.as_deref() == Some("/ui/") {
-            "/ui/"
-        } else {
-            "/ui/board"
-        },
+        back: NEEDS_PAGE,
     })
 }
 
@@ -1667,6 +1805,15 @@ mod tests {
             escalate_after(&never, Need::CiFailing),
             Some(Duration::ZERO)
         );
+    }
+
+    #[test]
+    fn kinds_are_counted_in_words() {
+        assert_eq!(Need::ApprovePlan.count_label(1), "1 plan");
+        assert_eq!(Need::ApprovePlan.count_label(2), "2 plans");
+        assert_eq!(Need::WorkRequest.count_label(3), "3 work requests");
+        assert_eq!(Need::CiFailing.count_label(2), "2 CI failing");
+        assert_eq!(Need::Reply.count_label(2), "2 replies");
     }
 
     #[test]

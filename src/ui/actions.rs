@@ -234,17 +234,29 @@ pub struct DecisionForm {
     /// Set by the quick-reply form: it approves only with one of the options chosen.
     #[serde(default)]
     choose: String,
-    /// The page to return to: the board or the overview (anything else: the task page).
+    /// The page to return to: the board, the overview or the Needs you page (anything else:
+    /// the task page).
     #[serde(default)]
     back: String,
 }
 
+/// Where an action taken on a Needs-you card returns, by the page that showed it (`back`):
+/// the board's or the overview's strip, or the full Needs you page; `None` for any other
+/// page.
+fn needs_return(back: &str) -> Option<&'static str> {
+    match back {
+        "/ui/board" => Some("/ui/board#needs-you"),
+        "/ui/" => Some("/ui/#needs-you"),
+        super::needs::NEEDS_PAGE => Some(super::needs::NEEDS_PAGE),
+        _ => None,
+    }
+}
+
 /// Where a decision returns to: one of the pages that show "Needs you", else the task.
 fn back_to(back: &str, id: TaskId) -> String {
-    match back {
-        "/ui/board" => "/ui/board#needs-you".into(),
-        "/ui/" => "/ui/#needs-you".into(),
-        _ => format!("/ui/tasks/{id}"),
+    match needs_return(back) {
+        Some(page) => page.into(),
+        None => format!("/ui/tasks/{id}"),
     }
 }
 
@@ -572,7 +584,8 @@ pub struct PostForm {
     subject: String,
     #[serde(default)]
     importance: String,
-    /// The page to return to: the board or the overview (a "Blocked on you" reply), else the
+    /// The page to return to: the board, the overview or the Needs you page (a "Blocked on
+    /// you" reply), else the
     /// task page.
     #[serde(default)]
     back: String,
@@ -867,7 +880,7 @@ pub struct MessageForm {
     /// The quick reply clicked, if any: it leads the body, before any typed text.
     #[serde(default)]
     option: String,
-    /// A Needs-you card's page (`/ui/` or `/ui/board`) to return to.
+    /// A Needs-you card's page (`/ui/`, `/ui/board` or `/ui/needs`) to return to.
     #[serde(default)]
     back: String,
 }
@@ -919,10 +932,9 @@ pub async fn send_message(
         })
         .await
         .map_err(message_error)?;
-    Ok(see_other(&match (form.back.as_str(), reply_to) {
-        ("/ui/", Some(_)) => "/ui/#needs-you".to_string(),
-        ("/ui/board", Some(_)) => "/ui/board#needs-you".to_string(),
-        (_, Some(original)) => format!("/ui/inbox?m={original}"),
+    Ok(see_other(&match (needs_return(&form.back), reply_to) {
+        (Some(page), Some(_)) => page.to_string(),
+        (None, Some(original)) => format!("/ui/inbox?m={original}"),
         (_, None) => format!("/ui/inbox?view=all&m={}", sent.id),
     }))
 }
@@ -952,9 +964,8 @@ pub async fn dismiss(
         .await
         .map_err(message_error)?;
     Ok(see_other(match form.back.as_str() {
-        "/ui/" => "/ui/#needs-you",
         "/ui/inbox" => "/ui/inbox",
-        _ => "/ui/board#needs-you",
+        back => needs_return(back).unwrap_or("/ui/board#needs-you"),
     }))
 }
 
@@ -1021,7 +1032,7 @@ pub async fn autonomy_off(
         .await
         .map_err(|e| UiError::Internal(e.to_string()))?;
     Ok(match form.back.as_str() {
-        "/ui/" | "/ui/board" => back_to_needs(&form.back),
+        back if needs_return(back).is_some() => back_to_needs(back),
         _ => see_other(&format!("/ui/projects#project-{id}")),
     })
 }
@@ -1326,10 +1337,7 @@ fn stall_error(e: crate::service::stalls::StallError) -> UiError {
 }
 
 fn back_to_needs(back: &str) -> Response {
-    see_other(match back {
-        "/ui/" => "/ui/#needs-you",
-        _ => "/ui/board#needs-you",
-    })
+    see_other(needs_return(back).unwrap_or("/ui/board#needs-you"))
 }
 
 /// "Re-dispatch from the saved brief" on a stalled delegation: a high-importance note to its

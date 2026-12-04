@@ -19,6 +19,7 @@
   <nav class="tabs" aria-label="Sections">
     <a href="/ui/"{% if nav == "overview" %} aria-current="page"{% endif %}>Overview</a>
     <a href="/ui/board"{% if nav == "board" %} aria-current="page"{% endif %}>Board</a>
+    <a href="/ui/needs"{% if nav == "needs" %} aria-current="page"{% endif %}>Needs you{% if let Some(p) = pulse %} {% let oob = false %}{% include "_tab_count.html" %}{% endif %}</a>
     <a href="/ui/history"{% if nav == "history" %} aria-current="page"{% endif %}>History</a>
     <a href="/ui/usage"{% if nav == "usage" %} aria-current="page"{% endif %}>Usage</a>
     <a href="/ui/inbox"{% if nav == "inbox" %} aria-current="page"{% endif %}>Inbox</a>

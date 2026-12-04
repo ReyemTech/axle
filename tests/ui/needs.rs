@@ -93,7 +93,7 @@ async fn axle_note(app: &App, task: &Task, subject: &str) {
 }
 
 async fn conflict_previews(app: &App, cookie: &str) -> Vec<String> {
-    let board = app.get("/ui/board", Some(cookie)).await;
+    let board = app.get("/ui/needs", Some(cookie)).await;
     select_texts(
         &board,
         "#needs-you .need-card[data-need=pr-conflict] .need-preview",
@@ -157,7 +157,7 @@ async fn a_long_conflict_shows_after_six_hours_until_it_clears() {
         conflict_previews(&app, &cookie).await,
         ["PR #12 has conflicted with main for 6h"]
     );
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = app.get("/ui/needs", Some(&cookie)).await;
     assert_eq!(
         select_texts(
             &board,
@@ -271,7 +271,7 @@ async fn pr_files(app: &App, task: &Task, n: i64, sha: &str, files: &[&str]) {
 }
 
 async fn overlap_cards(app: &App, cookie: &str) -> Vec<(String, String)> {
-    let board = app.get("/ui/board", Some(cookie)).await;
+    let board = app.get("/ui/needs", Some(cookie)).await;
     let titles = select_texts(
         &board,
         "#needs-you .need-card[data-need=pr-overlap] .card-title",
@@ -341,7 +341,7 @@ async fn a_lasting_overlap_shows_and_sends_the_human_nothing() {
                 .to_string()
         )]
     );
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = app.get("/ui/needs", Some(&cookie)).await;
     assert_eq!(
         href_of(
             &board,
@@ -804,7 +804,7 @@ async fn pr_read(app: &App, n: i64, head: &str, base: &str, merged: Option<i64>)
 
 /// The delivery cards on the board: `(kind, title)`.
 async fn delivery_cards(app: &App, cookie: &str) -> Vec<(String, String)> {
-    let board = app.get("/ui/board", Some(cookie)).await.html();
+    let board = app.get("/ui/needs", Some(cookie)).await.html();
     let card = Selector::parse("#needs-you .need-card").unwrap();
     let title = Selector::parse(".card-title").unwrap();
     board
@@ -942,6 +942,11 @@ async fn top_count(app: &App, cookie: &str) -> usize {
 
 /// A delivering task whose PR #12 the GitHub source read with CI failing.
 async fn failing_ci(app: &App, a: &Resolved, title: &str) -> Task {
+    failing_ci_on(app, a, title, 12).await
+}
+
+/// `failing_ci`, for PR `n`.
+async fn failing_ci_on(app: &App, a: &Resolved, title: &str, n: i64) -> Task {
     let project = app
         .state
         .store
@@ -960,7 +965,7 @@ async fn failing_ci(app: &App, a: &Resolved, title: &str) -> Task {
         )
         .await
         .unwrap();
-    let t = claimed_with_pr(app, a, title).await;
+    let t = claimed_with(app, a, title, n).await;
     app.state
         .tasks
         .complete(
@@ -973,14 +978,14 @@ async fn failing_ci(app: &App, a: &Resolved, title: &str) -> Task {
         )
         .await
         .unwrap();
-    pr_read(app, 12, "feat/x", "main", None).await;
+    pr_read(app, n, &format!("feat/x{n}"), "main", None).await;
     app.state
         .store
         .set_ci(&axle::store::CiWrite {
             task: t.id,
             repo: "acme/web-app".into(),
-            number: 12,
-            head_sha: "12aa".into(),
+            number: n,
+            head_sha: format!("{n}aa"),
             state: axle::domain::CiState::Failing,
             failing: vec!["lint".into()],
             note: None,
@@ -1000,12 +1005,12 @@ async fn ci_failing_waits_the_grace_period_and_counts_from_its_start() {
     failing_ci(&app, &a, "Red build").await;
     // Inside the grace period: no card and not counted, while the poller keeps reading.
     app.clock.advance(time::Duration::hours(5));
-    pr_read(&app, 12, "feat/x", "main", None).await;
+    pr_read(&app, 12, "feat/x12", "main", None).await;
     assert!(delivery_cards(&app, &cookie).await.is_empty());
     assert_eq!(top_count(&app, &cookie).await, 0);
     // Past it: shown, waiting since CI went red (not since the last poll).
     app.clock.advance(time::Duration::hours(2));
-    pr_read(&app, 12, "feat/x", "main", None).await;
+    pr_read(&app, 12, "feat/x12", "main", None).await;
     assert_eq!(
         delivery_cards(&app, &cookie).await,
         [("ci-failing".to_string(), "Red build".to_string())]
@@ -1084,7 +1089,7 @@ async fn a_task_waiting_on_a_plan_folds_into_the_plan_card() {
         )
         .await
         .unwrap();
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = app.get("/ui/needs", Some(&cookie)).await;
     assert_eq!(select_texts(&board, "#needs-you .card-title"), ["Monitors"]);
     assert_eq!(
         select_texts(&board, "#needs-you [data-need=plan] .need-unblocks"),
@@ -1120,9 +1125,18 @@ async fn a_task_waiting_on_a_human_review_folds_into_the_review_card() {
         )
         .await
         .unwrap();
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, "#needs-you [data-need=review] .need-unblocks"),
+        ["Also unblocks: Follow-up"]
+    );
+    // The compact row on the board says so too.
     let board = app.get("/ui/board", Some(&cookie)).await;
     assert_eq!(
-        select_texts(&board, "#needs-you [data-need=review] .need-unblocks"),
+        select_texts(
+            &board,
+            "#needs-you .need-row[data-need=review] .need-unblocks"
+        ),
         ["Also unblocks: Follow-up"]
     );
 }
@@ -1154,4 +1168,423 @@ async fn a_parent_moved_to_review_by_its_last_subtask_keeps_its_review_start() {
         .await
         .unwrap();
     assert_eq!(reviews().await, ["Agent's parent"]);
+}
+
+// ---------------------------------------------------------------- the strip and the page
+
+/// The `name` attribute of every element matching `css`.
+fn attrs(page: &Page, css: &str, name: &str) -> Vec<String> {
+    let sel = Selector::parse(css).unwrap();
+    page.html()
+        .select(&sel)
+        .filter_map(|e| e.value().attr(name).map(str::to_string))
+        .collect()
+}
+
+/// Text with runs of whitespace folded to one space.
+fn folded(texts: Vec<String>) -> Vec<String> {
+    texts
+        .iter()
+        .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+/// A plan, a work request, two CI failures (shown at once) and a task blocked on the human.
+/// Returns the plan's task and the blocked task.
+async fn five_needs(app: &App) -> (Task, Task) {
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    setting(
+        app,
+        SettingScope::Project(a.agent.project_id.unwrap()),
+        "needs_you.escalate_after_hours",
+        serde_json::json!(0),
+    )
+    .await;
+    let plan = submitted_plan(app, &a, "Gated work").await;
+    app.state
+        .tasks
+        .request(
+            &infra,
+            axle::service::tasks::NewRequest {
+                project_id: a.agent.project_id.unwrap(),
+                title: "Add the bucket".into(),
+                body: "Need a bucket for uploads".into(),
+                eligibility: Default::default(),
+                importance: Importance::Normal,
+                parent_id: None,
+                priority: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+    failing_ci_on(app, &a, "Red build", 12).await;
+    failing_ci_on(app, &a, "Redder build", 13).await;
+    let blocked = app.task(&a, "Rotate the key", None).await;
+    app.claim(&a, blocked.id).await;
+    block(
+        app,
+        &a,
+        blocked.id,
+        "which key?",
+        WaitingOn::Human,
+        "say which key to rotate",
+    )
+    .await;
+    (plan, blocked)
+}
+
+#[tokio::test]
+async fn the_strip_is_one_line_that_counts_each_kind() {
+    let app = app().await;
+    let cookie = app.login().await;
+    five_needs(&app).await;
+    for path in ["/ui/board", "/ui/"] {
+        let page = app.get(path, Some(&cookie)).await;
+        // One summary line: the total, then each kind counted in words, in card order.
+        assert_eq!(
+            select_texts(&page, "#needs-you details[data-needs-strip] > summary h2"),
+            ["Needs you"],
+            "{path}"
+        );
+        assert_eq!(
+            select_texts(&page, "#needs-you summary .count"),
+            ["5"],
+            "{path}"
+        );
+        let kinds = select_texts(&page, "#needs-you summary .needs-kind");
+        assert_eq!(
+            kinds,
+            [
+                "1 work request",
+                "1 plan",
+                "1 blocked on you",
+                "2 CI failing"
+            ],
+            "{path}"
+        );
+        // The rows follow the same order, one per card.
+        let rows = attrs(&page, "#needs-you .need-row", "data-need");
+        assert_eq!(
+            rows,
+            ["request", "plan", "blocked", "ci-failing", "ci-failing"],
+            "{path}"
+        );
+        // Closed until opened (the browser remembers it), and no full cards: no plan text,
+        // no preview, no reply box outside a row's Reply disclosure.
+        assert_eq!(
+            attrs(&page, "details[data-needs-strip][open]", "open").len(),
+            0
+        );
+        assert!(select_texts(&page, "#needs-you .need-card").is_empty());
+        assert!(select_texts(&page, "#needs-you .need-plan").is_empty());
+        assert!(select_texts(&page, "#needs-you .need-preview").is_empty());
+        let boxes = Selector::parse("#needs-you textarea").unwrap();
+        let in_rows = Selector::parse("#needs-you .need-row details textarea").unwrap();
+        assert_eq!(
+            page.html().select(&boxes).count(),
+            page.html().select(&in_rows).count(),
+            "{path}"
+        );
+        // It still refreshes itself live and keeps drafts.
+        assert_eq!(
+            attrs(&page, "#needs-you[data-keep-drafts]", "hx-get"),
+            [format!("/ui/needs-you?back={path}")]
+        );
+        assert_eq!(
+            href_of(&page, "#needs-you .need-rows-foot a"),
+            "/ui/needs",
+            "{path}"
+        );
+    }
+    // The live re-fetch is the same strip.
+    let fragment = app.get("/ui/needs-you?back=/ui/", Some(&cookie)).await;
+    assert_eq!(select_texts(&fragment, ".need-row").len(), 5);
+    assert!(select_texts(&fragment, ".need-card").is_empty());
+}
+
+#[tokio::test]
+async fn compact_rows_carry_the_primary_action() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let (plan, blocked) = five_needs(&app).await;
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    let row = |need: &str, rest: &str| format!("#needs-you .need-row[data-need={need}] {rest}");
+
+    // Each row names its kind, links its title and says how long it has waited.
+    assert_eq!(
+        folded(select_texts(&board, &row("plan", ".need-what"))),
+        ["Approve plan"]
+    );
+    assert_eq!(
+        attrs(&board, &row("plan", ".card-title a"), "href"),
+        [format!("/ui/tasks/{}#plan", plan.id)]
+    );
+    assert_eq!(
+        select_texts(&board, &row("plan", ".project")),
+        ["acme/web-app"]
+    );
+    assert_eq!(select_texts(&board, ".need-row .need-wait").len(), 5);
+
+    // Approve on plans and requests, with CSRF and a way back to the board.
+    assert_eq!(
+        select_texts(&board, &row("plan", "button")),
+        ["Approve plan"]
+    );
+    assert_eq!(
+        attrs(&board, &row("plan", "form"), "action"),
+        [format!("/ui/tasks/{}/plan/approve", plan.id)]
+    );
+    assert_eq!(
+        select_texts(&board, &row("request", "button")),
+        ["Approve request"]
+    );
+    for need in ["plan", "request"] {
+        assert_eq!(
+            attrs(&board, &row(need, "input[name=back]"), "value"),
+            ["/ui/board"]
+        );
+        assert_eq!(
+            attrs(&board, &row(need, "input[name=csrf]"), "value").len(),
+            1
+        );
+    }
+    // Reply on a blocked row: a disclosure whose form posts into the task's thread.
+    assert_eq!(
+        select_texts(&board, &row("blocked", "details > summary")),
+        ["Reply"]
+    );
+    assert_eq!(
+        attrs(&board, &row("blocked", "details form"), "action"),
+        [format!("/ui/tasks/{}/post", blocked.id)]
+    );
+    assert_eq!(
+        attrs(&board, &row("blocked", "details textarea"), "name"),
+        ["body"]
+    );
+    // Open the PR on CI failing.
+    assert_eq!(
+        select_texts(&board, &row("ci-failing", "a.button-like")),
+        ["Open the PR", "Open the PR"]
+    );
+    assert_eq!(
+        attrs(&board, &row("ci-failing", "a.button-like"), "href"),
+        [
+            "https://github.com/acme/web-app/pull/12",
+            "https://github.com/acme/web-app/pull/13"
+        ]
+    );
+
+    // A reply from the row goes back to the strip.
+    let csrf = csrf_of(&board);
+    let sent = app
+        .post_form(
+            &format!("/ui/tasks/{}/post", blocked.id),
+            Some(&cookie),
+            &form(
+                &csrf,
+                &[
+                    ("body", "The old one"),
+                    ("importance", "high"),
+                    ("back", "/ui/board"),
+                ],
+            ),
+        )
+        .await;
+    assert_eq!(sent.location.as_deref(), Some("/ui/board#needs-you"));
+}
+
+#[tokio::test]
+async fn the_needs_page_shows_full_cards_by_kind_and_returns_to_itself() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let (plan, blocked) = five_needs(&app).await;
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert_eq!(select_texts(&page, "h1.page-title"), ["Needs you"]);
+    // Grouped by kind, each group headed by the kind and its count.
+    assert_eq!(
+        select_texts(&page, "#needs-you .need-group .needs-head h2"),
+        [
+            "Work request",
+            "Approve plan",
+            "Blocked on you",
+            "CI failing"
+        ]
+    );
+    assert_eq!(
+        select_texts(&page, "#needs-you .need-group .needs-head .count"),
+        ["1", "1", "1", "2"]
+    );
+    assert_eq!(
+        attrs(
+            &page,
+            "#needs-you .need-group[data-need-group=ci-failing] .need-card",
+            "data-need"
+        ),
+        ["ci-failing", "ci-failing"]
+    );
+    // Today's full cards: plan text, reply boxes and every action.
+    assert_eq!(select_texts(&page, "#needs-you .need-card").len(), 5);
+    assert_eq!(select_texts(&page, "#needs-you .need-plan").len(), 1);
+    assert_eq!(select_texts(&page, "#needs-you .need-reply").len(), 1);
+    let buttons = select_texts(&page, "#needs-you .need-card button");
+    for b in [
+        "Approve plan",
+        "Request changes",
+        "Approve request",
+        "Decline request",
+    ] {
+        assert!(
+            buttons.iter().any(|x| x == b)
+                || select_texts(&page, "#needs-you summary")
+                    .iter()
+                    .any(|x| x == b),
+            "{b}: {buttons:?}"
+        );
+    }
+    // Every form returns here, and the region re-fetches itself as the page.
+    let backs = attrs(&page, "#needs-you input[name=back]", "value");
+    assert!(!backs.is_empty());
+    assert!(backs.iter().all(|b| b == "/ui/needs"), "{backs:?}");
+    assert_eq!(
+        attrs(&page, "#needs-you[data-keep-drafts]", "hx-get"),
+        ["/ui/needs-you?back=/ui/needs"]
+    );
+    let fragment = app.get("/ui/needs-you?back=/ui/needs", Some(&cookie)).await;
+    assert_eq!(select_texts(&fragment, ".need-group").len(), 4);
+    assert_eq!(select_texts(&fragment, ".need-card").len(), 5);
+
+    // Actions posted from the page come back to it.
+    let csrf = csrf_of(&page);
+    let plan_id = input_value(&page, ".need-card[data-need=plan] input[name=plan]");
+    let approved = app
+        .post_form(
+            &format!("/ui/tasks/{}/plan/approve", plan.id),
+            Some(&cookie),
+            &form(&csrf, &[("back", "/ui/needs"), ("plan", &plan_id)]),
+        )
+        .await;
+    assert_eq!(approved.status, StatusCode::SEE_OTHER, "{}", approved.body);
+    assert_eq!(approved.location.as_deref(), Some("/ui/needs"));
+    let sent = app
+        .post_form(
+            &format!("/ui/tasks/{}/post", blocked.id),
+            Some(&cookie),
+            &form(
+                &csrf,
+                &[
+                    ("body", "The old one"),
+                    ("importance", "high"),
+                    ("back", "/ui/needs"),
+                ],
+            ),
+        )
+        .await;
+    assert_eq!(sent.location.as_deref(), Some("/ui/needs"));
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert!(select_texts(&page, "#needs-you .need-card[data-need=plan]").is_empty());
+}
+
+#[tokio::test]
+async fn the_nav_and_the_top_bar_lead_to_the_needs_page() {
+    let app = app().await;
+    let cookie = app.login().await;
+    five_needs(&app).await;
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(
+        folded(select_texts(&board, ".tabs a[href='/ui/needs']")),
+        ["Needs you 5"]
+    );
+    assert_eq!(
+        select_texts(&board, ".tabs a[href='/ui/needs'] .tab-count"),
+        ["5"]
+    );
+    assert!(attrs(&board, ".tabs a[href='/ui/needs']", "aria-current").is_empty());
+    assert_eq!(
+        select_texts(&board, "#pulse a.pulse-item[href='/ui/needs'] .num"),
+        ["5"]
+    );
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(
+        attrs(&page, ".tabs a[href='/ui/needs']", "aria-current"),
+        ["page"]
+    );
+    let pulse = app.get("/ui/pulse", Some(&cookie)).await;
+    assert_eq!(
+        href_of(&pulse, "a.pulse-item[title^='Plans to approve']"),
+        "/ui/needs"
+    );
+    // The tab's count follows the top bar's live refresh: the pulse fragment swaps it in out
+    // of band (the page renders it in place, not out of band).
+    assert!(attrs(&board, "#tab-need-count", "hx-swap-oob").is_empty());
+    assert_eq!(attrs(&pulse, "#tab-need-count", "hx-swap-oob"), ["true"]);
+    assert_eq!(select_texts(&pulse, "#tab-need-count"), ["5"]);
+    let csrf = csrf_of(&board);
+    let plan_id = input_value(&board, ".need-row[data-need=plan] input[name=plan]");
+    let plan_task = attrs(&board, ".need-row[data-need=plan] form", "action")[0].clone();
+    app.post_form(
+        &plan_task,
+        Some(&cookie),
+        &form(&csrf, &[("back", "/ui/board"), ("plan", &plan_id)]),
+    )
+    .await;
+    let pulse = app.get("/ui/pulse", Some(&cookie)).await;
+    assert_eq!(select_texts(&pulse, "#tab-need-count"), ["4"]);
+}
+
+#[tokio::test]
+async fn keyboard_selection_skips_the_closed_strips_rows() {
+    let app = app().await;
+    let cookie = app.login().await;
+    five_needs(&app).await;
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    // Every selectable row sits in the strip's details, outside its summary, so a closed
+    // strip hides it.
+    let rows = select_texts(&board, "#needs-you [data-nav]").len();
+    assert_eq!(rows, 5);
+    assert_eq!(
+        select_texts(
+            &board,
+            "#needs-you details[data-needs-strip] > ul [data-nav]"
+        )
+        .len(),
+        rows
+    );
+    assert!(select_texts(&board, "#needs-you summary [data-nav]").is_empty());
+    // And j/k only walk items on screen: not inside a closed details.
+    let js = app.get("/ui/static/app.js", Some(&cookie)).await;
+    let nav = &js.body[js.body.find("function navItems()").unwrap()..];
+    let nav = &nav[..nav.find("\n  }").unwrap()];
+    assert!(nav.contains("inClosedDetails(el)"), "{nav}");
+    assert!(js.body.contains("closest(\"details:not([open])\")"));
+}
+
+#[tokio::test]
+async fn nothing_waiting_hides_the_strip_and_says_so_on_the_page() {
+    let app = app().await;
+    let cookie = app.login().await;
+    for path in ["/ui/board", "/ui/"] {
+        let page = app.get(path, Some(&cookie)).await;
+        assert_eq!(select_texts(&page, "#needs-you[hidden]").len(), 1, "{path}");
+        assert!(
+            select_texts(&page, "#needs-you details").is_empty(),
+            "{path}"
+        );
+        assert_eq!(
+            folded(select_texts(&page, ".tabs a[href='/ui/needs']")),
+            ["Needs you"],
+            "{path}"
+        );
+    }
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(select_texts(&board, "#tab-need-count[hidden]"), [""]);
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(select_texts(&page, "#needs-you[hidden]").len(), 0);
+    let empty = select_texts(&page, "#needs-you .needs-empty");
+    assert_eq!(empty.len(), 1);
+    assert!(
+        empty[0].starts_with("Nothing needs you right now."),
+        "{empty:?}"
+    );
 }

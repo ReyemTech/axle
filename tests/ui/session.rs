@@ -245,7 +245,7 @@ async fn plan_options_are_quick_replies_that_approve() {
         ["Approve as written", "Request changes"]
     );
     assert!(!page.text().contains("Approve plan"));
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = app.get("/ui/needs", Some(&cookie)).await;
     assert_eq!(
         select_texts(
             &board,

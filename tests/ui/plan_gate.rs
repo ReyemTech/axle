@@ -330,7 +330,7 @@ async fn needs_you_cards_match_the_count() {
                 .join(" ")
                 .contains("3 need you")
         );
-        let link = Selector::parse("#pulse a[href='/ui/board#needs-you']").unwrap();
+        let link = Selector::parse("#pulse a[href='/ui/needs']").unwrap();
         assert_eq!(page.html().select(&link).count(), 1);
     }
     // The board's Claimed column shows the planning task with its plan state in words.
@@ -341,9 +341,9 @@ async fn needs_you_cards_match_the_count() {
     );
     // The fragment (live re-fetch) is the same strip; approving inline returns to the board.
     let fragment = app.get("/ui/needs-you?back=/ui/board", Some(&cookie)).await;
-    assert_eq!(select_texts(&fragment, ".need-card").len(), 3);
+    assert_eq!(select_texts(&fragment, ".need-row").len(), 3);
     let csrf = csrf_of(&board);
-    let plan_id = input_value(&board, ".need-card input[name=plan]");
+    let plan_id = input_value(&board, ".need-row input[name=plan]");
     let page = app
         .post_form(
             &format!("/ui/tasks/{}/plan/approve", plan.id),
@@ -353,7 +353,7 @@ async fn needs_you_cards_match_the_count() {
         .await;
     assert_eq!(page.location.as_deref(), Some("/ui/board#needs-you"));
     let fragment = app.get("/ui/needs-you", Some(&cookie)).await;
-    assert_eq!(select_texts(&fragment, ".need-card").len(), 2);
+    assert_eq!(select_texts(&fragment, ".need-row").len(), 2);
     let pulse = app.get("/ui/pulse", Some(&cookie)).await;
     assert_eq!(select_texts(&pulse, ".pulse-item")[2], "2 need you");
 }
@@ -368,7 +368,7 @@ async fn a_stale_plan_decision_shows_the_new_plan() {
     let page = app.get(&path, Some(&cookie)).await;
     let csrf = csrf_of(&page);
     let seen = input_value(&page, "#plan input[name=plan]");
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = app.get("/ui/needs", Some(&cookie)).await;
     assert_eq!(input_value(&board, ".need-card input[name=plan]"), seen);
 
     // The agent replaces the plan while the human is reading the old one.
@@ -473,7 +473,7 @@ async fn replying_or_dismissing_clears_a_reply_card() {
             "2 need you".to_string()
         )
     );
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = app.get("/ui/needs", Some(&cookie)).await;
     let csrf = csrf_of(&board);
     assert_eq!(
         select_texts(&board, ".need-card[data-need=reply] button"),
@@ -972,7 +972,7 @@ mod priority {
             .set_priority(Caller::Human, high.id, Priority::High)
             .await
             .unwrap();
-        let board = app.get("/ui/board", Some(&cookie)).await;
+        let board = app.get("/ui/needs", Some(&cookie)).await;
         assert_eq!(
             select_texts(&board, "#needs-you .need-card [data-chip^=priority-]"),
             ["high priority"]

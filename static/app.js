@@ -1,5 +1,6 @@
 // axle web UI: CSRF header for htmx requests, j/k selection, "/" search, filter autosubmit,
-// confirmations on destructive forms, and lease bars that count down between renders.
+// confirmations on destructive forms, lease bars that count down between renders, and the
+// Needs you strip's remembered open state.
 (function () {
   "use strict";
 
@@ -62,10 +63,22 @@
 
   var selectedId = null;
 
+  // j/k move over the items on screen: not ones the filter hid, nor ones inside a collapsed
+  // container, such as the rows of the closed Needs you strip (a closed <details>).
+  function inClosedDetails(el) {
+    for (var d = el.parentElement && el.parentElement.closest("details:not([open])"); d;
+         d = d.parentElement && d.parentElement.closest("details:not([open])")) {
+      var summary = d.querySelector(":scope > summary");
+      if (!summary || !summary.contains(el)) return true;
+    }
+    return false;
+  }
   function navItems() {
     return Array.prototype.filter.call(
       document.querySelectorAll("[data-nav]"),
-      function (el) { return !el.hidden; }
+      function (el) {
+        return !el.hidden && !inClosedDetails(el) && el.getClientRects().length > 0;
+      }
     );
   }
 
@@ -329,10 +342,41 @@
     }
   });
 
-  // Live swaps replace elements: keep the filter, the selection and open subtask lists.
+  // The Needs you strip (`details[data-needs-strip]`) stays open or closed per browser. A live
+  // refresh renders it closed, so the saved state is put back after every swap. Storage may
+  // be unavailable (private windows, blocked site data): this page's own memory still holds.
+  var STRIP_KEY = "axl.needs-strip";
+  var stripOpen = null;
+  function savedStripOpen() {
+    if (stripOpen !== null) return stripOpen;
+    try {
+      return window.localStorage.getItem(STRIP_KEY) === "open";
+    } catch (err) {
+      return false;
+    }
+  }
+  function restoreStrip() {
+    var strip = document.querySelector("details[data-needs-strip]");
+    if (strip && savedStripOpen() && !strip.open) strip.open = true;
+  }
+  document.addEventListener("toggle", function (e) {
+    var d = e.target;
+    if (!(d instanceof HTMLDetailsElement) || !d.hasAttribute("data-needs-strip")) return;
+    stripOpen = d.open;
+    try {
+      window.localStorage.setItem(STRIP_KEY, d.open ? "open" : "closed");
+    } catch (err) {
+      // Not stored: it stays as it is on this page until it reloads.
+    }
+  }, true);
+  restoreStrip();
+
+  // Live swaps replace elements: keep the filter, the selection, open subtask lists and the
+  // Needs you strip's open state.
   function afterSwap() {
     applySearch();
     restoreOpen();
+    restoreStrip();
     tickLeases();
     if (selectedId) {
       var el = document.getElementById(selectedId);
@@ -352,11 +396,15 @@
     var sel = region.getAttribute("data-drafts-also");
     return sel ? Array.prototype.slice.call(document.querySelectorAll(sel)) : [];
   }
+  // The Needs you strip's own open state and its summary's focus are not drafts: the strip
+  // keeps refreshing while it is open. An open row's Reply is one.
   function regionHasDraft(region) {
-    if (region.contains(document.activeElement) && document.activeElement !== region) {
+    var active = document.activeElement;
+    if (region.contains(active) && active !== region &&
+        !active.matches("details[data-needs-strip] > summary")) {
       return true;
     }
-    if (region.querySelector("details[open]")) return true;
+    if (region.querySelector("details[open]:not([data-needs-strip])")) return true;
     return Array.prototype.some.call(
       region.querySelectorAll("textarea, input[type=text], input:not([type])"),
       function (f) { return f.value.trim() !== ""; }
