@@ -1848,7 +1848,12 @@ impl Poller {
                 // A list page is only a partial view; absence says nothing about this PR.
                 continue;
             };
-            let parent = if pull.state == "open" && pull.merged_at.is_none() {
+            if pull.merged_at.is_some() {
+                // A merged child keeps its stack record: merged into its parent's branch, it
+                // follows that parent to the default branch (`landing`).
+                continue;
+            }
+            let parent = if pull.state == "open" {
                 rows.iter().find(|candidate| {
                     candidate.pr.repo == child.pr.repo
                         && candidate.task.id != child.task.id
@@ -3017,6 +3022,7 @@ mod tests {
             of: 2,
             stacked_on: None,
             restack_sha: None,
+            default_branch: None,
         };
         let v = Verdict {
             head_sha: "aa1".into(),

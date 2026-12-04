@@ -652,6 +652,7 @@ mod tests {
             of: 1,
             stacked_on: None,
             restack_sha: None,
+            default_branch: None,
         };
         assert_eq!(task_hold(None, 5), None);
         assert_eq!(

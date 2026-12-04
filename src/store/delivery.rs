@@ -691,6 +691,7 @@ mod stack_tests {
             of: 0,
             stacked_on: None,
             restack_sha: None,
+            default_branch: None,
         }
     }
 

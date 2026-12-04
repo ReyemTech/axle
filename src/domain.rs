@@ -1109,6 +1109,9 @@ pub struct TaskPr {
     pub stacked_on: Option<(TaskId, i64)>,
     /// The parent head SHA this PR was last told to restack onto (one wake per force-push).
     pub restack_sha: Option<String>,
+    /// The repository's default branch, as GitHub last reported it with this PR (`None`
+    /// until read).
+    pub default_branch: Option<String>,
 }
 
 /// A review comment on a linked PR that carries a severity badge (see `Severity`).

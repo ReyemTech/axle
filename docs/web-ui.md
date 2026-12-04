@@ -62,7 +62,9 @@ project with the chips above the columns. Every card also shows its short id (`a
 once a pull request is linked, a `PR #123` link. With the [GitHub source](delivery.md#github)
 on, the card adds, as labelled chips: `CI passing`, `CI failing`, `CI pending` or `no CI`
 (while the task is in PR or earlier, each linking to the PR's checks), `merged 2h ago`
-(linking to the merge commit), `PR closed unmerged` or `merged into <branch>`, and
+(linking to the merge commit), `PR closed unmerged`, `merged into <branch>` or
+`stack closed at #12`, `follows #12` (merged into a stack parent's branch, waiting for that
+parent to merge), and
 `stalled · GitHub token rejected` when the project's GitHub source is unhealthy. A task a
 [generic signal](delivery.md#released-and-deployed-generic-signals) moved shows its version
 (`v1.4.2`, linking to the release) and `deployed production 20m ago` (linking to the
@@ -283,9 +285,12 @@ grouped by kind; within a kind, higher priority first, then oldest. It appears o
   decision on a request that changed since you loaded the page is refused with "this request
   changed — review it again".
 - **CI failing**, **PR closed unmerged**, **Merged elsewhere**: a `delivering` task whose PR
-  fails CI, was closed without merging, or was merged into a branch other than the default
-  (from the [GitHub source](delivery.md#github)), with the PR and a link to the task page,
-  where you can link another PR, mark it done or force release it.
+  fails CI, was closed without merging (or merged into a stack whose parent PR was then
+  closed unmerged), or was merged into an unrelated branch (from the
+  [GitHub source](delivery.md#github)), with the PR and a link to the task page, where you
+  can link another PR, mark it done or force release it. A PR merged into the default
+  branch, or into its stack parent's branch ([it follows the parent](delivery.md#what-it-does)),
+  is never a card.
 - **PR conflict**: a claimed or delivering task whose open PR has conflicted with its base
   for its project's [`needs_you.conflict_after_hours`](#settings) (6 hours by default):
   "PR #12 has conflicted with main for 7h", with **Open the PR** and a link to the task. Its

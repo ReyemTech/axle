@@ -14,8 +14,8 @@ use axle::domain::{
 };
 use axle::service::tasks::{Caller, NewTask, TaskService};
 use axle::store::{
-    AdoptRequest, CiWrite, LinkOutcome, LinkPrRequest, NewTaskPr, PendingPrMerge, PrSnapshot,
-    Store, UntrackedSeen,
+    AdoptRequest, BranchSide, CiWrite, LinkOutcome, LinkPrRequest, NewTaskPr, PendingPrMerge,
+    PrSnapshot, Store, UntrackedSeen,
 };
 use time::OffsetDateTime;
 use time::macros::datetime;
@@ -695,4 +695,102 @@ store_matrix!(ci_write_names_its_pr_when_heads_match, |store: Arc<
     );
     // A PR the task does not hold is refused.
     assert!(sx.store.set_ci(&write(3)).await.unwrap().is_none());
+});
+
+store_matrix!(
+    snapshot_keeps_the_default_branch_and_prs_by_branch_finds_parents_and_children,
+    |store: Arc<dyn Store>| async move {
+        let sx = Sx::new(store).await;
+        let parent = sx.task("parent").await;
+        let child = sx.task("child").await;
+        let other = sx.task("other").await;
+        sx.link_at(parent.id, 1, 0).await;
+        sx.link_at(child.id, 2, 1).await;
+        sx.link_at(other.id, 3, 2).await;
+        sx.snapshot(1, "feat/a", "main", PrState::Open).await;
+        sx.snapshot(2, "feat/b", "feat/a", PrState::Merged).await;
+        sx.snapshot(3, "feat/c", "main", PrState::Open).await;
+        let pr = |rows: Vec<axle::domain::TaskPr>, n: i64| {
+            rows.into_iter().find(|p| p.number == Some(n)).unwrap()
+        };
+        let row = pr(sx.store.task_prs(&[child.id]).await.unwrap(), 2);
+        assert_eq!(row.default_branch.as_deref(), Some("main"));
+        // A later snapshot without the repo keeps the stored default branch.
+        sx.store
+            .update_pr_snapshot(
+                &PrSnapshot {
+                    repo: REPO.into(),
+                    number: 2,
+                    state: PrState::Merged,
+                    title: "PR 2".into(),
+                    head_ref: "feat/b".into(),
+                    head_sha: "feat/b-sha".into(),
+                    base_ref: "feat/a".into(),
+                    default_branch: None,
+                    merged_at: Some(T0),
+                    merge_commit_sha: None,
+                    mergeable: None,
+                },
+                T0,
+            )
+            .await
+            .unwrap();
+        let row = pr(sx.store.task_prs(&[child.id]).await.unwrap(), 2);
+        assert_eq!(row.default_branch.as_deref(), Some("main"));
+
+        // The parent by its head `feat/a`, the child by its base `feat/a`, across tasks.
+        let numbers = |rows: Vec<axle::domain::TaskPr>| {
+            rows.into_iter()
+                .filter_map(|p| p.number)
+                .collect::<Vec<_>>()
+        };
+        let by = |branch: &'static str, side| {
+            let store = sx.store.clone();
+            async move { store.prs_by_branch(REPO, branch, side).await.unwrap() }
+        };
+        assert_eq!(numbers(by("feat/a", BranchSide::Head).await), vec![1]);
+        assert_eq!(numbers(by("feat/a", BranchSide::Base).await), vec![2]);
+        assert_eq!(numbers(by("main", BranchSide::Base).await), vec![1, 3]);
+        assert!(by("main", BranchSide::Head).await.is_empty());
+        assert!(
+            sx.store
+                .prs_by_branch("acme/other", "feat/a", BranchSide::Head)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+);
+
+store_matrix!(lineage_finds_every_parent_of_many_chains, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::service::delivery::landing::{Landing, MAX_DEPTH, landing, lineage};
+    let sx = Sx::new(store).await;
+    // More independent chains than one chain's lookup budget (`MAX_DEPTH * 4`).
+    let pairs = (MAX_DEPTH * 4 + 6) as i64;
+    let mut children = Vec::new();
+    for i in 0..pairs {
+        let (p, c) = (1000 + 2 * i, 1001 + 2 * i);
+        let parent = sx.task(&format!("parent {i}")).await;
+        let child = sx.task(&format!("child {i}")).await;
+        sx.link_at(parent.id, p, 0).await;
+        sx.link_at(child.id, c, 0).await;
+        let head = format!("feat/p{i}");
+        sx.snapshot(p, &head, "main", PrState::Open).await;
+        sx.snapshot(c, &format!("feat/c{i}"), &head, PrState::Merged)
+            .await;
+        children.push(sx.store.task_pr(child.id).await.unwrap().unwrap());
+    }
+    let known = lineage(&*sx.store, &children).await.unwrap();
+    for (i, child) in children.iter().enumerate() {
+        assert_eq!(
+            landing(child, &known),
+            Landing::Follows {
+                parent: 1000 + 2 * i as i64,
+                waiting_on: 1000 + 2 * i as i64
+            },
+            "child {i}"
+        );
+    }
 });

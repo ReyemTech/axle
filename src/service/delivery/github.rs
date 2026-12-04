@@ -6,6 +6,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::auto_complete::place;
+use super::landing::{Landing, landing};
 use super::{DeliveryError, DeliveryService, signal_kind};
 use crate::delivery::github::api::{
     CheckRuns, CombinedStatus, IssueComment, PullRequest, Review, ReviewComment,
@@ -57,22 +58,50 @@ pub struct CandidatePr {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stall {
     ClosedUnmerged,
-    /// Merged into this branch, which is not the repo's default.
+    /// Merged into the branch of stack parent `parent`, whose chain was closed unmerged at
+    /// PR `closed`: the work never reached the default branch.
+    ParentClosed {
+        parent: i64,
+        closed: i64,
+    },
+    /// Merged into this branch, which is neither the repo's default nor a stack parent's.
     MergedInto(String),
 }
 
 /// Whether `pr` stalls its task: closed without merge, or merged while the task's stage is
-/// still before Merged (so not into the default branch).
-pub fn stall(pr: &TaskPr, stage: Option<DeliveryStage>) -> Option<Stall> {
+/// still before Merged into a branch that does not lead to the default branch. A merge into
+/// the default branch is Axle's own lag, not a stall, and a merge into a stack parent's
+/// branch follows that parent (see `landing`). `known` holds the rows of `pr`'s stack
+/// (`landing::lineage`).
+pub fn stall(pr: &TaskPr, stage: Option<DeliveryStage>, known: &[TaskPr]) -> Option<Stall> {
     match pr.state {
         PrState::Closed => Some(Stall::ClosedUnmerged),
         PrState::Merged if stage.is_none_or(|s| s < DeliveryStage::Merged) => {
-            Some(Stall::MergedInto(
-                pr.base_ref
-                    .clone()
-                    .unwrap_or_else(|| "another branch".into()),
-            ))
+            match landing(pr, known) {
+                Landing::NotMerged | Landing::Default { .. } | Landing::Follows { .. } => None,
+                Landing::ParentClosed { parent, closed } => {
+                    Some(Stall::ParentClosed { parent, closed })
+                }
+                Landing::Elsewhere(branch) => Some(Stall::MergedInto(branch)),
+            }
         }
+        _ => None,
+    }
+}
+
+/// The note for a task whose merged PR follows its stack parent: "Merged into #N's branch;
+/// follows #N", naming the open PR the chain waits on when that is another one.
+pub fn follows_note(pr: &TaskPr, stage: Option<DeliveryStage>, known: &[TaskPr]) -> Option<String> {
+    if stage.is_some_and(|s| s >= DeliveryStage::Merged) {
+        return None;
+    }
+    match landing(pr, known) {
+        Landing::Follows { parent, waiting_on } if parent == waiting_on => {
+            Some(format!("Merged into #{parent}'s branch; follows #{parent}"))
+        }
+        Landing::Follows { parent, waiting_on } => Some(format!(
+            "Merged into #{parent}'s branch; follows #{parent} (waiting for #{waiting_on})"
+        )),
         _ => None,
     }
 }
@@ -413,52 +442,24 @@ impl DeliveryService {
             self.clear_pr_files(&task, &s.repo, s.number, &open_prs)
                 .await?;
         }
-        // The last merge into the default branch, once no PR of the stack is open (the
-        // others merged, or closed and superseded).
-        let mut merge: Option<TaskPr> = None;
-        if s.state != PrState::Open
-            && let Some(default) = s.default_branch.as_deref()
-        {
-            let stack = self.store.task_prs(&[task.id]).await?;
-            if stack.iter().all(|p| p.state != PrState::Open) {
-                merge = stack
-                    .into_iter()
-                    .filter(|p| {
-                        p.state == PrState::Merged && p.base_ref.as_deref() == Some(default)
-                    })
-                    .max_by_key(|p| p.merged_at);
-            }
+        // The last merge into the default branch (directly, or through stack parents that
+        // merged there), once no PR of the stack is open (the others merged, or closed and
+        // superseded).
+        let merge = if s.state == PrState::Open {
+            None
+        } else {
+            self.stack_merge(&task, s.default_branch.as_deref()).await?
+        };
+        let settled = match merge {
+            Some(m) => self.settle_merge(&task, &m, s.number).await?,
+            None => None,
+        };
+        // Stacked PRs merged into this PR's branch follow it to the default branch.
+        if s.state == PrState::Merged {
+            self.settle_followers(&s.repo, &s.head_ref).await?;
         }
-        let from = self
-            .store
-            .task_stages(task.id)
-            .await?
-            .iter()
-            .map(|r| r.stage)
-            .max()
-            .max(task.delivery_stage);
-        let open = !matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled);
-        if let Some(m) = merge.filter(|_| open) {
-            let mut current = None;
-            if from.is_none_or(|f| f < DeliveryStage::Merged) {
-                current = self.github_merge(&task, from, &m).await?;
-            }
-            // A task its agent left claimed (or blocked) is finished by the merge
-            // (`delivery.auto_complete`), also one whose Merged stage an earlier read recorded.
-            if let Some(done) = self
-                .complete_on_merge(
-                    current.as_ref().unwrap_or(&task),
-                    m.number.unwrap_or(s.number),
-                    &m.url,
-                    m.merge_commit_sha.as_deref(),
-                )
-                .await?
-            {
-                return Ok(Some(done));
-            }
-            if current.is_some() {
-                return Ok(current);
-            }
+        if settled.is_some() {
+            return Ok(settled);
         }
         // A conflict with the base wakes the owner once per head and episode.
         self.track_conflict(&task, &s).await?;
@@ -473,6 +474,135 @@ impl DeliveryService {
                 .await;
         }
         Ok(Some(task))
+    }
+
+    /// The merge that moves `task` to Merged, once no PR of its stack is open and none of its
+    /// merged PRs still follows an open parent or sits in a stack closed unmerged: the PR
+    /// whose work reached the default branch last, directly (`default` is the repo's default
+    /// branch, when the caller read it) or through its stack parents (see `landing`), with
+    /// the merge commit and time of that landing.
+    async fn stack_merge(
+        &self,
+        task: &Task,
+        default: Option<&str>,
+    ) -> Result<Option<TaskPr>, DeliveryError> {
+        let stack = self.store.task_prs(&[task.id]).await?;
+        if stack.iter().any(|p| p.state == PrState::Open) {
+            return Ok(None);
+        }
+        if !stack.iter().any(|p| p.state == PrState::Merged) {
+            return Ok(None);
+        }
+        let known = super::landing::lineage(&*self.store, &stack).await?;
+        let landings: Vec<(&TaskPr, Landing)> = stack
+            .iter()
+            .filter(|p| p.state == PrState::Merged)
+            .map(|p| (p, landing(p, &known)))
+            .collect();
+        // A PR still following an open parent, or merged into a stack a PR closed unmerged,
+        // has not reached the default branch: the task waits (or stalls) until that is
+        // settled, whatever its other PRs did.
+        if landings
+            .iter()
+            .any(|(_, l)| matches!(l, Landing::Follows { .. } | Landing::ParentClosed { .. }))
+        {
+            return Ok(None);
+        }
+        // Each merge that reached the default branch, at the commit and time it landed
+        // there (its own, or its stack root's); the latest landing is the delivery.
+        Ok(landings
+            .into_iter()
+            .filter_map(|(p, l)| match l {
+                _ if default.is_some() && p.base_ref.as_deref() == default => Some(p.clone()),
+                Landing::Default { sha, at, .. } => Some(TaskPr {
+                    merge_commit_sha: sha,
+                    merged_at: at.or(p.merged_at),
+                    ..p.clone()
+                }),
+                _ => None,
+            })
+            .max_by_key(|p| p.merged_at))
+    }
+
+    /// Moves `task` to Merged by its merge `m` (see `stack_merge`) and, with
+    /// `delivery.auto_complete`, completes a task its agent left claimed or blocked. The
+    /// task when either changed it; `None` for a finished task or when nothing changed.
+    async fn settle_merge(
+        &self,
+        task: &Task,
+        m: &TaskPr,
+        number: i64,
+    ) -> Result<Option<Task>, DeliveryError> {
+        if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
+            return Ok(None);
+        }
+        let from = self
+            .store
+            .task_stages(task.id)
+            .await?
+            .iter()
+            .map(|r| r.stage)
+            .max()
+            .max(task.delivery_stage);
+        let mut current = None;
+        if from.is_none_or(|f| f < DeliveryStage::Merged) {
+            current = self.github_merge(task, from, m).await?;
+        }
+        // A task its agent left claimed (or blocked) is finished by the merge
+        // (`delivery.auto_complete`), also one whose Merged stage an earlier read recorded.
+        if let Some(done) = self
+            .complete_on_merge(
+                current.as_ref().unwrap_or(task),
+                m.number.unwrap_or(number),
+                &m.url,
+                m.merge_commit_sha.as_deref(),
+            )
+            .await?
+        {
+            return Ok(Some(done));
+        }
+        Ok(current)
+    }
+
+    /// After a PR with head `branch` merged: each task whose merged PR was merged into that
+    /// branch is settled again (`stack_merge`), so it follows its parent to Merged once the
+    /// chain reaches the default branch; then the same for their own children, down the
+    /// stack.
+    async fn settle_followers(&self, repo: &str, branch: &str) -> Result<(), DeliveryError> {
+        let mut branches = vec![branch.to_string()];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(branch) = branches.pop() {
+            if seen.len() >= super::landing::MAX_DEPTH * 4 || !seen.insert(branch.clone()) {
+                continue;
+            }
+            for child in self
+                .store
+                .prs_by_branch(repo, &branch, crate::store::BranchSide::Base)
+                .await?
+            {
+                if child.state != PrState::Merged || child.base_ref.as_deref() != Some(&branch) {
+                    continue;
+                }
+                if let Some(head) = &child.head_ref {
+                    branches.push(head.clone());
+                }
+                let Some(task) = self.store.get_task(child.task_id).await? else {
+                    continue;
+                };
+                // Past Merged, only a task the merge may still complete (claimed or blocked,
+                // whose completion failed after its stage was written) is settled again.
+                let settled = task.delivery_stage >= Some(DeliveryStage::Merged)
+                    && !matches!(task.status, TaskStatus::Claimed | TaskStatus::Blocked);
+                if settled || matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
+                    continue;
+                }
+                if let Some(m) = self.stack_merge(&task, None).await? {
+                    self.settle_merge(&task, &m, child.number.unwrap_or_default())
+                        .await?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The Merged move of `task` by its PR `m`, merged into the default branch.

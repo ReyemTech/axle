@@ -19,6 +19,7 @@ use crate::domain::{
 };
 use crate::http::AppState;
 use crate::service::delivery::github::{Stall, stall};
+use crate::service::delivery::landing::{Landing, landing};
 use crate::store::{Store, StoreResult};
 
 /// The GitHub source's health as the UI words it.
@@ -165,6 +166,7 @@ pub fn pr_chip(
     stage: Option<DeliveryStage>,
     now: OffsetDateTime,
     problem: Option<String>,
+    known: &[TaskPr],
 ) -> Option<PrChip> {
     let number = pr.number?;
     let before_merge = stage.is_none_or(|s| s <= DeliveryStage::InPr);
@@ -194,18 +196,43 @@ pub fn pr_chip(
                 .map(|sha| format!("https://github.com/{}/commit/{sha}", pr.repo));
             (format!("merged {}", ago(now, at)), href)
         });
-    let stalled = stall(pr, stage).map(|s| match s {
+    let stalled = stall(pr, stage, known).map(|s| match s {
         Stall::ClosedUnmerged => "PR closed unmerged".to_string(),
+        Stall::ParentClosed { closed, .. } => format!("stack closed at #{closed}"),
         Stall::MergedInto(b) => format!("merged into {b}"),
     });
+    let follows = match landing(pr, known) {
+        Landing::Follows { parent, .. } if stage.is_none_or(|s| s < DeliveryStage::Merged) => {
+            Some(format!("follows #{parent}"))
+        }
+        _ => None,
+    };
     Some(PrChip {
         number,
         url: pr.url.clone(),
         ci,
         merged,
         stalled,
+        follows,
         source: problem.filter(|_| stage.is_none_or(|s| s < DeliveryStage::Deployed)),
     })
+}
+
+/// The merged PRs among `prs` with the rows of their stack parents (`landing::lineage`); empty
+/// when none of them is merged.
+pub async fn merged_lineage(
+    store: &dyn crate::store::Store,
+    prs: &[TaskPr],
+) -> crate::store::StoreResult<Vec<TaskPr>> {
+    let merged: Vec<TaskPr> = prs
+        .iter()
+        .filter(|p| p.state == crate::domain::PrState::Merged)
+        .cloned()
+        .collect();
+    if merged.is_empty() {
+        return Ok(Vec::new());
+    }
+    crate::service::delivery::landing::lineage(store, &merged).await
 }
 
 /// The review work on the task page: where the open PR stands before merging.

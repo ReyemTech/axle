@@ -483,13 +483,27 @@ async fn delivery_needs(
     // A stall reads the task's current PR (`current_pr`).
     let prs: std::collections::HashMap<TaskId, crate::domain::TaskPr> =
         crate::store::current_by_task(&state.store.task_prs(&ids).await?);
+    // Merged PRs' stack parents: a merge into the default branch, or into a parent's branch
+    // that follows it, is not a card (`stall`).
+    let merged: Vec<crate::domain::TaskPr> = prs
+        .values()
+        .filter(|p| p.state == PrState::Merged)
+        .cloned()
+        .collect();
+    let known = crate::service::delivery::landing::lineage(&*state.store, &merged).await?;
     let mut cards = Vec::new();
     for t in delivering {
         let Some(pr) = prs.get(&t.id).filter(|p| p.number.is_some()) else {
             continue;
         };
-        let (need, preview) = match stall(pr, t.delivery_stage) {
+        let (need, preview) = match stall(pr, t.delivery_stage, &known) {
             Some(Stall::ClosedUnmerged) => (Need::PrClosedUnmerged, None),
+            Some(Stall::ParentClosed { parent, closed }) => (
+                Need::PrClosedUnmerged,
+                Some(format!(
+                    "Merged into #{parent}'s branch; #{closed} was closed unmerged"
+                )),
+            ),
             Some(Stall::MergedInto(b)) => (Need::MergedElsewhere, Some(format!("Merged into {b}"))),
             None if pr.state == PrState::Open && pr.ci_state == CiState::Failing => (
                 Need::CiFailing,

@@ -449,7 +449,13 @@ async fn merge_into_other_branch_stalls() {
     assert_eq!(now.status, TaskStatus::Delivering);
     let pr = f.store.task_pr(t.id).await.unwrap().unwrap();
     assert_eq!(
-        stall(&pr, now.delivery_stage),
+        stall(
+            &pr,
+            now.delivery_stage,
+            &axle::service::delivery::landing::lineage(&*f.store, std::slice::from_ref(&pr))
+                .await
+                .unwrap()
+        ),
         Some(Stall::MergedInto("release/1.4".into()))
     );
 }
@@ -466,7 +472,10 @@ async fn closed_unmerged_stalls() {
     f.poller.cycle().await;
     let now = f.task(&t).await;
     let pr = f.store.task_pr(t.id).await.unwrap().unwrap();
-    assert_eq!(stall(&pr, now.delivery_stage), Some(Stall::ClosedUnmerged));
+    assert_eq!(
+        stall(&pr, now.delivery_stage, &[]),
+        Some(Stall::ClosedUnmerged)
+    );
     assert_eq!(now.status, TaskStatus::Delivering);
 }
 

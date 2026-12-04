@@ -521,6 +521,15 @@ impl Store for SqliteStore {
         SqliteStore::set_pr_stack_parent(self, url, task, number).await
     }
 
+    async fn prs_by_branch(
+        &self,
+        repo: &str,
+        branch: &str,
+        side: super::BranchSide,
+    ) -> StoreResult<Vec<TaskPr>> {
+        SqliteStore::prs_by_branch(self, repo, branch, side).await
+    }
+
     async fn clear_pr_stack_parent(&self, url: &str) -> StoreResult<bool> {
         SqliteStore::clear_pr_stack_parent(self, url).await
     }
