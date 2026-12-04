@@ -30,6 +30,9 @@
         "urlKey": {
           "type": "string",
           "minLength": 1
+        },
+        "migrateUrlKey": {
+          "type": "string"
         }
       },
       "if": {

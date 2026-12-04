@@ -46,6 +46,13 @@ expect "$(doc Deployment -f "$f" | yq '.spec.strategy.rollingUpdate.maxSurge')" 
 url="$(doc Deployment -f "$f" | yq '.spec.template.spec.containers[0].env[] | select(.name == "DATABASE_URL") | .valueFrom.secretKeyRef')"
 expect "$(echo "$url" | yq '.name')" axle-db "postgres secret name"
 expect "$(echo "$url" | yq '.key')" DATABASE_URL "postgres secret key"
+migrate_env='.spec.template.spec.containers[0].env[] | select(.name == "AXL_MIGRATE_DATABASE_URL")'
+expect "$(doc Deployment -f "$f" | yq "$migrate_env")" "" "single-url postgres has no migration env var"
+expect "$(doc Deployment -f "$CHART/ci/sqlite-values.yaml" --set database.migrateUrlKey=owner-url | yq "$migrate_env")" \
+  "" "sqlite has no migration env var"
+migrate_url="$(doc Deployment -f "$f" --set database.migrateUrlKey=owner-url | yq "$migrate_env | .valueFrom.secretKeyRef")"
+expect "$(echo "$migrate_url" | yq '.name')" axle-db "postgres migration secret name"
+expect "$(echo "$migrate_url" | yq '.key')" owner-url "postgres migration secret key"
 
 # UI sign-in modes: env vars only for the active mode, the Secret only for a generated one
 S="$CHART/ci/sqlite-values.yaml"
