@@ -378,6 +378,12 @@ access to `_sqlx_migrations`; it serves as `axle_app` and never migrates with it
 must reach the same database and schema (`search_path`). Do not make `axle_app` a member of
 `axle_owner`: a member can act as the owner and disable the policies.
 
+For Helm deployments, store both Postgres URLs in the Kubernetes Secret named by
+`database.existingSecret`. Set `database.urlKey` to the key for the serving role's URL and
+`database.migrateUrlKey` to the key for the schema owner's URL. The Deployment sets
+`AXL_MIGRATE_DATABASE_URL` from that key. When `database.migrateUrlKey` is empty or omitted,
+Axle uses `DATABASE_URL` for migrations and serving.
+
 SQLite suits one machine or a single pod with a volume. Use Postgres when you already run
 one, or want managed backups.
 
