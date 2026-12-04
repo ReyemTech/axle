@@ -647,7 +647,8 @@ macro_rules! pr_cols {
         "task_id, project_id, repo, number, url, linked_by, head_ref, base_ref, head_sha, title,
          state, merged_at, merge_commit_sha, ci_state, ci_failing, checked_at, mergeable,
          review_state, review_comment_cursor, review_cursor, review_rounds,
-         linked_at, stacked_on_task, stacked_on_number, restack_sha, default_branch"
+         linked_at, stacked_on_task, stacked_on_number, restack_sha, default_branch,
+         ci_failing_since, closed_at"
     };
 }
 
@@ -692,6 +693,8 @@ pub(super) fn pr_from(row: &SqliteRow) -> StoreResult<TaskPr> {
         },
         restack_sha: row.try_get("restack_sha")?,
         default_branch: row.try_get("default_branch")?,
+        ci_failing_since: opt_ts("ci_failing_since")?,
+        closed_at: opt_ts("closed_at")?,
     })
 }
 

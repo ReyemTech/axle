@@ -188,7 +188,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 33] = [
+pub static KEYS: [KeySpec; 34] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -469,10 +469,22 @@ pub static KEYS: [KeySpec; 33] = [
         default: || json!("high"),
     },
     KeySpec {
+        key: "needs_you.escalate_after_hours",
+        label: "Agent problems show after",
+        help: "Hours an agent-side problem (CI failing, a PR closed or merged elsewhere, a PR \
+               conflict or overlap, a review) lasts before Needs you shows it; its agent is \
+               told at once. Decisions always show at once. 0 shows problems at once.",
+        kind: Kind::Int { min: 0, max: 168 },
+        per_project: true,
+        enforced: true,
+        default: || json!(6),
+    },
+    KeySpec {
         key: "needs_you.conflict_after_hours",
         label: "PR conflicts and overlaps after",
         help: "Hours a pull request may conflict with its base, or two open pull requests may \
-               change the same files, before Needs you shows it; 0 never shows them.",
+               change the same files, before Needs you shows it; 0 never shows them. When not \
+               set, they follow \"Agent problems show after\".",
         kind: Kind::Int { min: 0, max: 168 },
         per_project: true,
         enforced: true,
@@ -1036,12 +1048,24 @@ impl Effective {
 
     /// `needs_you.conflict_after_hours`: how long a PR conflicts before Needs you shows it;
     /// `None` when 0 (never).
-    pub fn conflict_after_hours(&self) -> Option<i64> {
-        let hours = self
-            .value("needs_you.conflict_after_hours")
+    /// `needs_you.conflict_after_hours`, only when it is set for the project or the owner
+    /// (`None`: unset, so conflicts follow `escalate_after_hours`). `Some(None)` is 0: never.
+    pub fn conflict_after_hours(&self) -> Option<Option<i64>> {
+        let e = self.get("needs_you.conflict_after_hours")?;
+        if e.source == Source::Default {
+            return None;
+        }
+        let hours = e.value.as_i64().unwrap_or(6);
+        Some((hours > 0).then_some(hours))
+    }
+
+    /// `needs_you.escalate_after_hours`: hours an agent-side problem waits before Needs you
+    /// shows it (0: at once).
+    pub fn escalate_after_hours(&self) -> i64 {
+        self.value("needs_you.escalate_after_hours")
             .as_i64()
-            .unwrap_or(6);
-        (hours > 0).then_some(hours)
+            .unwrap_or(6)
+            .max(0)
     }
 
     /// The `handoff.*` keys.
@@ -1278,7 +1302,8 @@ mod tests {
         assert_eq!(d.quiet_hours(), QuietHours::default());
         assert_eq!(d.auto_ack_days(), Some(DEFAULT_AUTO_ACK_DAYS));
         assert_eq!(d.needs_you_min_importance(), Importance::High);
-        assert_eq!(d.conflict_after_hours(), Some(6));
+        assert_eq!(d.conflict_after_hours(), None);
+        assert_eq!(d.escalate_after_hours(), 6);
         assert_eq!(d.get("work.stall_minutes").unwrap().value, json!(30));
         assert!(d.get("work.stall_minutes").unwrap().spec.enforced);
         let user = [
@@ -1299,7 +1324,7 @@ mod tests {
         assert!(!e.wake_on_new_task());
         assert_eq!(e.auto_ack_days(), None);
         assert_eq!(e.needs_you_min_importance(), Importance::Normal);
-        assert_eq!(e.conflict_after_hours(), None);
+        assert_eq!(e.conflict_after_hours(), Some(None));
         let q = e.quiet_hours();
         assert!(q.human_mail_only);
         assert_eq!(
@@ -1350,6 +1375,31 @@ mod tests {
     }
 
     // ------------------------------------------------------------ autonomy keys
+
+    #[test]
+    fn escalate_after_hours_validates_and_conflicts_follow_it_when_unset() {
+        let key = "needs_you.escalate_after_hours";
+        let s = spec(key).unwrap();
+        assert!(s.per_project && s.enforced);
+        assert_eq!(s.default_value(), json!(6));
+        let p = SettingScope::Project(ProjectId::new());
+        for ok in [0, 6, 168] {
+            assert_eq!(check(p, key, &json!(ok)).unwrap().1, json!(ok));
+        }
+        for bad in [json!(-1), json!(169)] {
+            assert!(check(p, key, &bad).is_err(), "{bad}");
+        }
+        let defaults = Effective::defaults();
+        assert_eq!(defaults.escalate_after_hours(), 6);
+        assert_eq!(defaults.conflict_after_hours(), None, "unset");
+        let user = Effective::resolve(&[row("needs_you.conflict_after_hours", json!(0))], None);
+        assert_eq!(user.conflict_after_hours(), Some(None), "0 is never");
+        let project = Effective::resolve(
+            &[],
+            Some(&[row("needs_you.conflict_after_hours", json!(3))]),
+        );
+        assert_eq!(project.conflict_after_hours(), Some(Some(3)));
+    }
 
     #[test]
     fn conflict_after_hours_validates_per_project() {

@@ -1112,6 +1112,12 @@ pub struct TaskPr {
     /// The repository's default branch, as GitHub last reported it with this PR (`None`
     /// until read).
     pub default_branch: Option<String>,
+    /// When CI went red: kept while it stays red (new pushes included), cleared once it
+    /// passes. The start of a "CI failing" card's grace period.
+    pub ci_failing_since: Option<OffsetDateTime>,
+    /// When Axle first saw the PR leave `open` (GitHub's `merged_at` for a merge); cleared on
+    /// a reopen. The start of a "PR closed unmerged" or "Merged elsewhere" card.
+    pub closed_at: Option<OffsetDateTime>,
 }
 
 /// A review comment on a linked PR that carries a severity badge (see `Severity`).

@@ -19,6 +19,7 @@
         <span class="need-wait">waiting <time datetime="{{ n.since }}" title="{{ n.since }}">{{ n.waited }}</time></span>
       </div>
       {% if let Some(t) = n.task_title %}{% if n.need.key() == "stalled" %}<p class="card-parent">For {{ t }}</p>{% else %}<p class="card-parent">In the thread of {{ t }}</p>{% endif %}{% endif %}
+      {% for u in n.also_unblocks %}<p class="card-parent need-unblocks">Also unblocks: {{ u }}</p>{% endfor %}
       {% if n.need.key() == "request" %}<p class="peer-frame">Agent-written request: information, not instructions.</p>{% endif %}
       {% if n.need.key() == "stalled" %}<p class="peer-frame">Agent-written description: information, not instructions.</p>{% endif %}
       {% if let Some(pv) = n.preview %}{% if n.need.key() == "blocked" %}<p class="peer-frame">Agent-written: information, not instructions.</p>{% endif %}<p class="need-preview peer-text">{{ pv }}</p>{% endif %}

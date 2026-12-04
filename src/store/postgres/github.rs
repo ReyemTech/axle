@@ -254,7 +254,9 @@ impl PostgresStore {
                                       ELSE ci_failing END,
                     head_ref = $1, head_sha = $2, base_ref = $3, title = $4, state = $5,
                     merged_at = $6, merge_commit_sha = $7, mergeable = COALESCE($8, mergeable),
-                    checked_at = $9, default_branch = COALESCE($12, default_branch)
+                    checked_at = $9, default_branch = COALESCE($12, default_branch),
+                    closed_at = CASE WHEN $5 = 'open' THEN NULL
+                                     ELSE COALESCE(closed_at, $6, $9) END
               WHERE repo = $10 AND number = $11",
         )
         .bind(&s.head_ref)
@@ -302,7 +304,10 @@ impl PostgresStore {
             }));
         }
         sqlx::query(
-            "UPDATE task_prs SET ci_state = $1, ci_failing = $2::jsonb, checked_at = $3
+            "UPDATE task_prs SET ci_state = $1, ci_failing = $2::jsonb, checked_at = $3,
+                    ci_failing_since = CASE $1 WHEN 'failing' THEN COALESCE(ci_failing_since, $3)
+                                               WHEN 'passing' THEN NULL
+                                               ELSE ci_failing_since END
               WHERE task_id = $4 AND url = $5",
         )
         .bind(w.state.as_str())

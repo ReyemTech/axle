@@ -3023,6 +3023,8 @@ mod tests {
             stacked_on: None,
             restack_sha: None,
             default_branch: None,
+            ci_failing_since: None,
+            closed_at: None,
         };
         let v = Verdict {
             head_sha: "aa1".into(),

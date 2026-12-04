@@ -410,6 +410,91 @@ store_matrix!(
     }
 );
 
+store_matrix!(ci_failing_since_spans_the_red_run, |store: Arc<
+    dyn Store,
+>| async move {
+    let g = Gx::new(store.clone(), "github.com/acme/web").await;
+    let t = g.linked(12).await;
+    store
+        .update_pr_snapshot(&g.snap(12, "aa1"), T0)
+        .await
+        .unwrap();
+    let ci = |state, sha: &'static str, now| {
+        let store = store.clone();
+        async move {
+            store
+                .set_ci(&CiWrite {
+                    task: t.id,
+                    repo: "acme/web".into(),
+                    number: 12,
+                    head_sha: sha.into(),
+                    state,
+                    failing: vec!["lint".into()],
+                    note: None,
+                    now,
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            store.task_pr(t.id).await.unwrap().unwrap().ci_failing_since
+        }
+    };
+    assert_eq!(ci(CiState::Pending, "aa1", T0).await, None);
+    assert_eq!(ci(CiState::Failing, "aa1", T1).await, Some(T1), "went red");
+    // A push that is still red keeps the start: the new head reads none, then pending,
+    // then failing again.
+    store
+        .update_pr_snapshot(&g.snap(12, "bb2"), T2)
+        .await
+        .unwrap();
+    let pr = store.task_pr(t.id).await.unwrap().unwrap();
+    assert_eq!(
+        (pr.ci_state, pr.ci_failing_since),
+        (CiState::None, Some(T1))
+    );
+    assert_eq!(ci(CiState::Pending, "bb2", T2).await, Some(T1));
+    let later = T2 + time::Duration::hours(1);
+    assert_eq!(ci(CiState::Failing, "bb2", later).await, Some(T1));
+    // Green clears it; red again starts a new run.
+    assert_eq!(ci(CiState::Passing, "bb2", later).await, None);
+    let again = later + time::Duration::minutes(5);
+    assert_eq!(ci(CiState::Failing, "bb2", again).await, Some(again));
+});
+
+store_matrix!(closed_at_marks_when_the_pr_ended, |store: Arc<
+    dyn Store,
+>| async move {
+    let g = Gx::new(store.clone(), "github.com/acme/web").await;
+    let t = g.linked(12).await;
+    let closed_at = || async { store.task_pr(t.id).await.unwrap().unwrap().closed_at };
+    store
+        .update_pr_snapshot(&g.snap(12, "aa1"), T0)
+        .await
+        .unwrap();
+    assert_eq!(closed_at().await, None);
+    let mut closed = g.snap(12, "aa1");
+    closed.state = PrState::Closed;
+    store.update_pr_snapshot(&closed, T1).await.unwrap();
+    assert_eq!(closed_at().await, Some(T1), "first seen closed");
+    store.update_pr_snapshot(&closed, T2).await.unwrap();
+    assert_eq!(closed_at().await, Some(T1), "kept while closed");
+    // Reopened, then merged: GitHub's merge time.
+    store
+        .update_pr_snapshot(&g.snap(12, "aa1"), T2)
+        .await
+        .unwrap();
+    assert_eq!(closed_at().await, None, "a reopen clears it");
+    let mut merged = g.snap(12, "aa1");
+    merged.state = PrState::Merged;
+    merged.merged_at = Some(T0);
+    merged.merge_commit_sha = Some("mm1".into());
+    store
+        .update_pr_snapshot(&merged, T2 + time::Duration::minutes(1))
+        .await
+        .unwrap();
+    assert_eq!(closed_at().await, Some(T0));
+});
+
 store_matrix!(
     review_cursors_move_forward,
     |store: Arc<dyn Store>| async move {

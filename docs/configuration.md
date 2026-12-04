@@ -88,12 +88,23 @@ conflicts with the base, CI fails, a review sends it back to claimed) stay in th
 and wake the agent; they never make a Needs you card, whatever
 `needs_you.min_importance` says. Two open PRs that change the same files no longer send you a
 message either. PR conflicts and overlaps that last get a card instead:
-`needs_you.conflict_after_hours` (per project, 0 to 168, default 6; 0 never) is how long a
+`needs_you.conflict_after_hours` (per project, 0 to 168; 0 never) is how long a
 claimed or delivering task's open PR may conflict with its base ("PR #12 has conflicted with
 main for 7h"), or two open PRs may change the same files ("PR #12 and PR #13 change the same
-files"), before Needs you shows it. The card goes away when the conflict clears, or when one
+files"), before Needs you shows it. When it is not set for the project or as your default,
+conflicts and overlaps follow `needs_you.escalate_after_hours` instead. The card goes away when the conflict clears, or when one
 of the PRs merges or closes or they stop sharing files. Overlap messages already in your
 inbox stay there.
+
+**Agent problems wait a grace period; decisions do not.** `needs_you.escalate_after_hours`
+(per project, 0 to 168, default 6; 0 shows them at once) is how long an agent-side problem
+lasts before Needs you shows it: CI failing, a PR closed unmerged or merged elsewhere, a PR
+conflict or overlap (unless `needs_you.conflict_after_hours` is set), and a review of a task
+an agent created. The agent is told at once either way. Decisions (plans, work requests,
+tasks blocked on you, no progress, replies, handoffs, the review cap, a review of a task you
+created) always show at once, and a stalled agent shows after `work.stall_minutes` with no
+extra wait. The time counts from when the problem started, so a card that shows reads how
+long it has really waited; see [Needs you](web-ui.md#decisions-and-problems).
 
 ### Fixed in this release
 
