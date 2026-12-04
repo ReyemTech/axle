@@ -477,10 +477,10 @@ impl DeliveryService {
     }
 
     /// The merge that moves `task` to Merged, once no PR of its stack is open and none of its
-    /// merged PRs still follows an open parent or sits in a stack closed unmerged: the last PR
-    /// merged into `default` (the repo's default branch, when the caller read it), else the
-    /// last merged PR whose stack parents carried it into the default branch (see
-    /// `landing`), with the merge commit that reached the default branch.
+    /// merged PRs still follows an open parent or sits in a stack closed unmerged: the PR
+    /// whose work reached the default branch last, directly (`default` is the repo's default
+    /// branch, when the caller read it) or through its stack parents (see `landing`), with
+    /// the merge commit and time of that landing.
     async fn stack_merge(
         &self,
         task: &Task,
@@ -508,19 +508,15 @@ impl DeliveryService {
         {
             return Ok(None);
         }
-        if let Some(default) = default
-            && let Some(m) = stack
-                .iter()
-                .filter(|p| p.state == PrState::Merged && p.base_ref.as_deref() == Some(default))
-                .max_by_key(|p| p.merged_at)
-        {
-            return Ok(Some(m.clone()));
-        }
+        // Each merge that reached the default branch, at the commit and time it landed
+        // there (its own, or its stack root's); the latest landing is the delivery.
         Ok(landings
             .into_iter()
             .filter_map(|(p, l)| match l {
-                Landing::Default { sha, .. } => Some(TaskPr {
+                _ if default.is_some() && p.base_ref.as_deref() == default => Some(p.clone()),
+                Landing::Default { sha, at, .. } => Some(TaskPr {
                     merge_commit_sha: sha,
+                    merged_at: at.or(p.merged_at),
                     ..p.clone()
                 }),
                 _ => None,

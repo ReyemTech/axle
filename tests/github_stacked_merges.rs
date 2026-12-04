@@ -484,3 +484,52 @@ async fn a_direct_merge_does_not_hide_a_closed_stack() {
     .await;
     assert_eq!(f.task(t.id).await.delivery_stage, Some(DeliveryStage::InPr));
 }
+
+/// A task with one PR merged into another task's parent (B, 10:03) and one merged straight
+/// into main (A, 10:05) records the parent's landing (10:09) as its delivery, not A.
+#[tokio::test]
+async fn the_latest_landing_is_the_delivery_merge() {
+    let f = fx().await;
+    let _parent = f.claimed("Parent", 101).await;
+    let t = f.claimed("Two PRs", 110).await;
+    f.state
+        .delivery
+        .link_pr(
+            Caller::Agent(&f.owner),
+            t.id,
+            "https://github.com/acme/web/pull/111",
+        )
+        .await
+        .unwrap();
+    f.cycle(&[
+        pull(101, "feat/p", "main"),
+        pull(110, "feat/a", "main"),
+        pull(111, "feat/b", "feat/p"),
+    ])
+    .await;
+    f.cycle(&[
+        pull(101, "feat/p", "main"),
+        pull(110, "feat/a", "main"),
+        merged(111, "feat/b", "feat/p", 3),
+    ])
+    .await;
+    f.cycle(&[
+        pull(101, "feat/p", "main"),
+        merged(110, "feat/a", "main", 5),
+        merged(111, "feat/b", "feat/p", 3),
+    ])
+    .await;
+    // B still follows its open parent: the task waits.
+    assert_eq!(f.task(t.id).await.delivery_stage, Some(DeliveryStage::InPr));
+    f.cycle(&[
+        merged(101, "feat/p", "main", 9),
+        merged(110, "feat/a", "main", 5),
+        merged(111, "feat/b", "feat/p", 3),
+    ])
+    .await;
+    assert_eq!(
+        f.task(t.id).await.delivery_stage,
+        Some(DeliveryStage::Merged)
+    );
+    assert_eq!(f.merged_sha(t.id).await.as_deref(), Some("m101"));
+}
