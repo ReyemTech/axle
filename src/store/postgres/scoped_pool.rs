@@ -23,6 +23,11 @@ impl ScopedPool {
         Self { pool, scope }
     }
 
+    /// The same pool, bound to `scope`.
+    pub(super) fn rebound(&self, scope: ScopeId) -> Self {
+        Self::new(self.pool.clone(), scope)
+    }
+
     pub(super) fn scope_id(&self) -> ScopeId {
         self.scope
     }

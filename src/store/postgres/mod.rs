@@ -53,6 +53,7 @@ mod metrics;
 mod needs_you;
 mod projects;
 mod reservations;
+pub mod roles;
 mod scoped_pool;
 mod scopes;
 mod settings;
@@ -71,15 +72,44 @@ pub struct PostgresStore {
 }
 
 impl PostgresStore {
-    /// Connects to `url`, runs migrations and binds the database's `default` scope.
-    pub async fn connect(url: &str) -> StoreResult<Self> {
-        Self::from_pool(PgPoolOptions::new().connect(url).await?).await
+    /// Connects to `urls.url`, runs migrations and binds the database's `default` scope.
+    /// With `urls.migrate_url`, the migrations run on a short-lived pool of that (owner)
+    /// role, which then grants the runtime role what it needs (`roles::grant_runtime`);
+    /// otherwise the runtime role migrates.
+    pub async fn connect(urls: &crate::config::PgUrls) -> StoreResult<Self> {
+        let runtime = PgPoolOptions::new().connect(&urls.url).await?;
+        let Some(migrate_url) = &urls.migrate_url else {
+            return Self::from_pool(runtime).await;
+        };
+        let migrate = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(migrate_url)
+            .await?;
+        let migrated = Self::from_pools(&migrate, runtime).await;
+        migrate.close().await;
+        migrated
     }
 
-    /// Wraps an existing pool (e.g. one with a test `search_path`), runs migrations and binds
-    /// the database's one scope.
+    /// Wraps an existing pool (e.g. one with a test `search_path`), runs migrations on it and
+    /// binds the database's `default` scope.
     pub async fn from_pool(pool: PgPool) -> StoreResult<Self> {
         sqlx::migrate!("migrations/postgres").run(&pool).await?;
+        Self::bind_default(pool).await
+    }
+
+    /// Runs migrations on `migrate` (the schema owner), grants the role `runtime` connects as
+    /// (`roles::grant_runtime`), and binds the `default` scope on `runtime`, which never
+    /// migrates.
+    pub async fn from_pools(migrate: &PgPool, runtime: PgPool) -> StoreResult<Self> {
+        sqlx::migrate!("migrations/postgres").run(migrate).await?;
+        let role: String = sqlx::query_scalar("SELECT current_user::text")
+            .fetch_one(&runtime)
+            .await?;
+        roles::grant_runtime(migrate, &role).await?;
+        Self::bind_default(runtime).await
+    }
+
+    async fn bind_default(pool: PgPool) -> StoreResult<Self> {
         // The scope this store binds: the database's `default` scope (`scopes` has no
         // row-level security, so this runs before any scope is set).
         let scope: Option<Uuid> = sqlx::query_scalar("SELECT id FROM scopes WHERE name = $1")
@@ -90,6 +120,13 @@ impl PostgresStore {
         Ok(Self {
             db: ScopedPool::new(pool, scope.into()),
         })
+    }
+
+    /// A handle on the same pool, bound to `scope`.
+    pub(super) fn rebound(&self, scope: ScopeId) -> Self {
+        Self {
+            db: self.db.rebound(scope),
+        }
     }
 }
 

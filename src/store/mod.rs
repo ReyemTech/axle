@@ -96,6 +96,15 @@ pub enum StoreError {
     /// `Store::revoke_token_scope` on a token's only grant.
     #[error("this is the token's last scope; revoke the token instead")]
     LastGrant,
+    /// Several scopes under a PostgreSQL role that bypasses row-level security: refused by
+    /// `create_scope`, and by `open_storage` when the database already holds them.
+    #[error(
+        "the PostgreSQL role {role} bypasses row-level security (a superuser, BYPASSRLS, or \
+         the owner of a table whose security is not forced), so it cannot serve several \
+         scopes; connect DATABASE_URL as a NOSUPERUSER NOBYPASSRLS role that owns nothing, \
+         and run migrations as the owner with AXL_MIGRATE_DATABASE_URL"
+    )]
+    IsolationBypassed { role: String },
     /// `open_store` on a database that holds several scopes.
     #[error("the database holds several scopes; open it with open_storage")]
     SeveralScopes,
@@ -123,9 +132,11 @@ pub trait Store: Send + Sync {
         hash: &str,
         now: OffsetDateTime,
     ) -> StoreResult<()>;
-    /// The unrevoked token whose hash is `hash`, stamping its `last_used_at = now`.
+    /// The unrevoked token whose hash is `hash` and which is granted this handle's scope,
+    /// stamping its `last_used_at = now`.
     async fn use_token(&self, hash: &str, now: OffsetDateTime) -> StoreResult<Option<TokenId>>;
-    /// Sets `revoked_at` (once; revoking again is a no-op). `NotFound` for an unknown token.
+    /// Sets `revoked_at` (once; revoking again is a no-op). `NotFound` for an unknown token
+    /// or one not granted this handle's scope.
     async fn revoke_token(&self, id: TokenId, now: OffsetDateTime) -> StoreResult<()>;
     /// Every token granted this handle's scope (revoked ones too), oldest first. Tokens are
     /// server-level; `token_grants` says which scopes each may act in.
@@ -1464,7 +1475,9 @@ pub trait Storage: Send + Sync {
     /// not active.
     async fn scope(&self, scope: ScopeId) -> StoreResult<Option<Arc<dyn Store>>>;
     async fn scope_by_name(&self, name: &str) -> StoreResult<Option<ScopeInfo>>;
-    /// Refused with `StoreError::SingleScope` while the database holds one scope.
+    /// Adds an active scope. Refused with `StoreError::SingleScope` on SQLite and with
+    /// `StoreError::IsolationBypassed` under a PostgreSQL role that bypasses row-level
+    /// security.
     async fn create_scope(&self, name: &str, now: OffsetDateTime) -> StoreResult<ScopeInfo>;
     /// Keyset-paged, ordered by id: at most `limit` scopes whose id is after `after`.
     async fn list_scopes(&self, after: Option<ScopeId>, limit: u32) -> StoreResult<Vec<ScopeInfo>>;
@@ -1476,20 +1489,36 @@ pub trait Storage: Send + Sync {
 }
 
 /// Connects to `backend`, runs migrations and returns its storage.
+///
+/// `StoreError::IsolationBypassed` when the PostgreSQL runtime role bypasses row-level
+/// security and the database holds more than one scope, disabled ones included (with one,
+/// it is served; the caller warns, see `Storage::isolation`).
 pub async fn open_storage(backend: &Backend) -> StoreResult<Arc<dyn Storage>> {
-    Ok(match backend {
+    let storage: Arc<dyn Storage> = match backend {
         Backend::Sqlite(url) => Arc::new(scopes::TableScopes::new(
             sqlite::SqliteStore::connect(url).await?,
         )),
-        Backend::Postgres(url) => Arc::new(scopes::TableScopes::new(
-            postgres::PostgresStore::connect(url).await?,
+        Backend::Postgres(urls) => Arc::new(scopes::TableScopes::new(
+            postgres::PostgresStore::connect(urls).await?,
         )),
-    })
+    };
+    // Every scope counts, disabled ones too: a disabled scope keeps its rows, and a role
+    // that bypasses row-level security would see them from the active one.
+    if let Isolation::Bypassed { role } = storage.isolation().await?
+        && storage.list_scopes(None, 2).await?.len() > 1
+    {
+        return Err(StoreError::IsolationBypassed { role });
+    }
+    Ok(storage)
 }
 
 /// The store of the database's only scope. `StoreError::SeveralScopes` when it holds more.
 pub async fn open_store(backend: &Backend) -> StoreResult<Arc<dyn Store>> {
-    let storage = open_storage(backend).await?;
+    only_store(open_storage(backend).await?.as_ref()).await
+}
+
+/// The store of `storage`'s only scope. `StoreError::SeveralScopes` when it holds more.
+pub async fn only_store(storage: &dyn Storage) -> StoreResult<Arc<dyn Store>> {
     let scopes = storage.list_scopes(None, 2).await?;
     match scopes.as_slice() {
         [only] => storage

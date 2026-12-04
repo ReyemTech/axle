@@ -67,6 +67,13 @@ spec:
                   name: {{ .Values.database.existingSecret }}
                   key: {{ .Values.database.urlKey }}
               {{- end }}
+            {{- if and (not $sqlite) .Values.database.migrateUrlKey }}
+            - name: AXL_MIGRATE_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.existingSecret | quote }}
+                  key: {{ .Values.database.migrateUrlKey | quote }}
+            {{- end }}
             - name: AXL_UI_AUTH
               value: {{ include "axle.uiAuth" . | quote }}
             {{- if eq $auth.mode "secret" }}

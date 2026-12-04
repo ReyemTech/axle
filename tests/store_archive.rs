@@ -1554,3 +1554,65 @@ async fn migrate_backfills_scope_id_postgres() {
     schema.drop().await;
     common::resume(outcome);
 }
+
+/// A token whose grant of the exported scope was taken away still travels with the rows that
+/// reference it (a session's `token_id`), so the archive restores; it arrives revoked, so the
+/// restore does not give back the access that was taken.
+async fn referenced_token_travels(
+    src: Arc<dyn Store>,
+    src_raw: RawDb,
+    dst: Arc<dyn Store>,
+    _: RawDb,
+) {
+    let now = datetime!(2026-11-27 9:00 UTC);
+    let token = axle::domain::TokenId::new();
+    src.insert_token(token, "moved", "hash-moved", now)
+        .await
+        .unwrap();
+    let agent = src.upsert_agent(None, "mac", "codex", now).await.unwrap();
+    src.create_session(axle::domain::SessionId::new(), agent.id, token, now)
+        .await
+        .unwrap();
+    // The token keeps another scope, and loses this one.
+    let other = axle::domain::ScopeId::new();
+    src_raw
+        .execute(&format!(
+            "INSERT INTO scopes (id, name, state, created_at)
+             VALUES ('{other}', 'other', 'active', '2026-11-27T09:00:00.000000Z')"
+        ))
+        .await;
+    assert!(src.grant_token_scope(token, other, now).await.unwrap());
+    let default = src.token_scopes(token).await.unwrap();
+    let default = default.iter().find(|s| s.name == "default").unwrap().id;
+    assert!(src.revoke_token_scope(token, default).await.unwrap());
+    assert!(src.list_tokens().await.unwrap().is_empty());
+
+    let archive = export(&*src).await;
+    let tokens: Vec<&ArchiveRow> = archive
+        .rows
+        .iter()
+        .filter(|(t, _)| t == "tokens")
+        .map(|(_, r)| r)
+        .collect();
+    assert_eq!(tokens.len(), 1, "the referenced token is exported");
+    assert!(
+        !matches!(
+            tokens[0].get("revoked_at"),
+            None | Some(serde_json::Value::Null)
+        ),
+        "it is exported revoked: {:?}",
+        tokens[0]
+    );
+    let snap = archive.snapshot.clone().unwrap();
+    assert_eq!(snap.counts.get("tokens").copied(), Some(1));
+    let outcome = import(&*dst, &archive, &plan(snap.outbox_seq))
+        .await
+        .expect("the archive restores");
+    assert!(matches!(outcome, ImportOutcome::Imported(_)), "{outcome:?}");
+    assert_eq!(dst.use_token("hash-moved", now).await.unwrap(), None);
+    let listed = dst.list_tokens().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].revoked_at.is_some());
+}
+
+pair_matrix!(referenced_token_travels_pairs, referenced_token_travels);

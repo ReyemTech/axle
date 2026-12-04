@@ -94,11 +94,9 @@ backend_matrix!(
             None
         );
 
-        // A second scope is refused.
-        assert!(matches!(
-            storage.create_scope("second", now).await,
-            Err(StoreError::SingleScope)
-        ));
+        // A second scope is refused: SQLite holds one; these tests connect to Postgres as a
+        // superuser, which bypasses row-level security.
+        assert_second_refused(&backend, storage.create_scope("second", now).await);
         assert_eq!(storage.list_scopes(None, 10).await.unwrap().len(), 1);
 
         match (&backend, storage.isolation().await.unwrap()) {
@@ -169,12 +167,23 @@ store_matrix_raw!(
 backend_matrix!(second_scope_refused, |backend: Backend| async move {
     let storage = open_storage(&backend).await.unwrap();
     let now = datetime!(2026-12-04 9:00 UTC);
-    assert!(matches!(
-        storage.create_scope("second", now).await,
-        Err(StoreError::SingleScope)
-    ));
+    assert_second_refused(&backend, storage.create_scope("second", now).await);
     assert_eq!(storage.list_scopes(None, 10).await.unwrap().len(), 1);
 });
+
+/// SQLite refuses a second scope; so does Postgres under the tests' superuser.
+fn assert_second_refused(backend: &Backend, created: Result<axle::domain::ScopeInfo, StoreError>) {
+    match backend {
+        Backend::Sqlite(_) => assert!(
+            matches!(created, Err(StoreError::SingleScope)),
+            "{created:?}"
+        ),
+        Backend::Postgres(_) => assert!(
+            matches!(created, Err(StoreError::IsolationBypassed { .. })),
+            "{created:?}"
+        ),
+    }
+}
 
 backend_matrix!(scope_keys_follow_tokens, |backend: Backend| async move {
     let now = datetime!(2026-12-04 9:00 UTC);

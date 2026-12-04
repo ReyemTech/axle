@@ -182,14 +182,22 @@ setting ends with the transaction. The advisory locks (`TASK_LOCK`, `MERGE_LOCK`
 settings lock) take the two-key form keyed by that scope. See
 `docs/superpowers/specs/2026-11-29-scoped-storage-design.md`.
 
-Scopes are rows of the unscoped `scopes` table; a database starts with one, `default`, and
-both backends serve one today (`create_scope` is refused with `SingleScope`). Every data
+Scopes are rows of the unscoped `scopes` table; a database starts with one, `default`.
+SQLite holds one (`create_scope` is refused with `SingleScope`); Postgres holds several, and
+`Storage::scope` rebinds the same pool to each. Every data
 table has `scope_id NOT NULL`, and natural unique keys lead with it. `tokens` is
 server-level: `token_grants` lists the scopes each token may act in, and `scope_keys` maps
 token, enrollment and hook hashes to a scope for lookups that run before a request has one;
 both are written in the same transaction as the row. On Postgres the `scope_id` column
 defaults to `axl_current_scope()`, which reads the transaction's `axl.scope_id` and raises
-42501 when it is unset. On SQLite every statement binds the scope as `?1` (the
+42501 when it is unset, and every scoped table has forced row-level security with one
+policy, `axl_scope`, whose `USING` and `WITH CHECK` are `scope_id = axl_current_scope()`:
+Postgres statements carry no scope filter of their own. `scopes`, `scope_keys`,
+`token_grants` and `tokens` have none. `Storage::isolation` reports a runtime role the
+policies do not apply to (superuser, `BYPASSRLS`, or owner of an unforced table) as
+`Bypassed`; `open_storage` then refuses more than one scope (disabled ones too) and `create_scope`
+refuses a second. With `AXL_MIGRATE_DATABASE_URL` the owner migrates and
+`postgres/roles.rs` grants the runtime role (`tests/pg_rls.rs`, `tests/store_isolation/`). On SQLite every statement binds the scope as `?1` (the
 `ScopedPool` gives it as `scope()`; helpers take it as `in_scope`): inserts write it, and
 every other table reference (each `FROM`, `JOIN` and subquery) filters on
 `scope_id = ?1`, so no statement reads or changes another scope's rows. The other binds are

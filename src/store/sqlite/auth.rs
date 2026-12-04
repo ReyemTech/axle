@@ -138,11 +138,16 @@ impl SqliteStore {
         hash: &str,
         now: OffsetDateTime,
     ) -> StoreResult<Option<TokenId>> {
+        let scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let id: Option<String> = sqlx::query_scalar(
-            "UPDATE tokens SET last_used_at = ? WHERE hash = ? AND revoked_at IS NULL
+            "UPDATE tokens /* unscoped: server-level, used where granted */
+                SET last_used_at = ?2 WHERE hash = ?3 AND revoked_at IS NULL
+                AND EXISTS (SELECT 1 FROM token_grants g
+                             WHERE g.token_id = tokens.id AND g.scope_id = ?1)
              RETURNING id",
         )
+        .bind(scope)
         .bind(ts::enc(now))
         .bind(hash)
         .fetch_optional(&mut *tx)
@@ -152,11 +157,16 @@ impl SqliteStore {
     }
 
     pub(super) async fn revoke_token(&self, id: TokenId, now: OffsetDateTime) -> StoreResult<()> {
+        let scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let hash: Option<String> = sqlx::query_scalar(
-            "UPDATE tokens /* unscoped: server-level */
-                SET revoked_at = COALESCE(revoked_at, ?1) WHERE id = ?2 RETURNING hash",
+            "UPDATE tokens /* unscoped: server-level, revoked where granted */
+                SET revoked_at = COALESCE(revoked_at, ?2) WHERE id = ?3
+                AND EXISTS (SELECT 1 FROM token_grants g
+                             WHERE g.token_id = tokens.id AND g.scope_id = ?1)
+             RETURNING hash",
         )
+        .bind(scope)
         .bind(ts::enc(now))
         .bind(id.to_string())
         .fetch_optional(&mut *tx)

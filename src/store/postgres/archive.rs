@@ -16,7 +16,8 @@ use crate::store::archive::{
     ArchiveSource, Col, Deferred, Exported, HostTask, ImportOutcome, ImportPlan, MergeDb, Merger,
     Step, adjust_on_import, blocking_rows, check_order, count_delta, exported_tables, field_bool,
     field_f64, field_i64, field_json, field_str, field_ts, field_uuid, insert_fault, is_null,
-    json_value, replace_values, setting_events_spec, ts_text, verify_counts,
+    is_scoped, json_value, replace_values, setting_events_spec, token_in_export, token_select_list,
+    ts_text, verify_counts,
 };
 use crate::store::{StoreError, StoreResult};
 
@@ -35,10 +36,44 @@ fn select_list(cols: Cols<'_>) -> String {
         .join(", ")
 }
 
-fn select_sql(table: &str, spec: &Exported) -> String {
+/// The rows of `table` that belong to the transaction's scope, for an export and its counts:
+/// row-level security keeps a scoped table's to its own; `tokens` is server-level, so the
+/// ones granted the scope or referenced by its rows (`token_in_export`).
+fn export_pred(table: &str) -> String {
+    if is_scoped(table) {
+        "true".into()
+    } else {
+        token_in_export("\"tokens\".id", token_granted, token_referenced)
+    }
+}
+
+/// The token whose id is `id` is granted the transaction's scope.
+fn token_granted(id: &str) -> String {
     format!(
-        "SELECT {} FROM \"{table}\" ORDER BY {}",
-        select_list(spec.columns),
+        "EXISTS (SELECT 1 FROM token_grants g
+                  WHERE g.token_id = {id} AND g.scope_id = axl_current_scope())"
+    )
+}
+
+/// A row of `table` in the transaction's scope (row-level security) references `id`.
+fn token_referenced(table: &str, id: &str) -> String {
+    format!("EXISTS (SELECT 1 FROM \"{table}\" r WHERE r.token_id = {id})")
+}
+
+fn select_sql(table: &str, spec: &Exported) -> String {
+    let list = select_list(spec.columns);
+    let list = if is_scoped(table) {
+        list
+    } else {
+        token_select_list(
+            &list,
+            &token_granted("\"tokens\".id"),
+            &token_in_export("\"tokens\".replaced_by", token_granted, token_referenced),
+        )
+    };
+    format!(
+        "SELECT {list} FROM \"{table}\" WHERE {} ORDER BY {}",
+        export_pred(table),
         spec.order_by
     )
 }
@@ -458,7 +493,8 @@ async fn counts(c: &mut PgConnection) -> StoreResult<BTreeMap<String, u64>> {
     let mut out = BTreeMap::new();
     for (table, _) in exported_tables() {
         let n: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT COUNT(*)::int8 FROM \"{table}\""
+            "SELECT COUNT(*)::int8 FROM \"{table}\" WHERE {}",
+            export_pred(table)
         )))
         .fetch_one(&mut *c)
         .await?;
@@ -658,21 +694,29 @@ impl PostgresStore {
         };
         // Identity and serial counters move past the imported maximum, so new rows never
         // collide: `messages.seq`, `setting_events.seq`, and the outbox past the source's.
+        // The sequences are database-wide but row-level security shows only this scope's
+        // rows, so a counter never moves back: it keeps the higher of its own last value
+        // (other scopes' rows) and this scope's maximum.
         // `setval` is not transactional, so a dry run (which rolls back) leaves them alone.
         if !plan.merge.is_some_and(|m| m.dry_run) {
             for (table, spec) in exported_tables() {
                 if let Some(col) = spec.identity {
                     sqlx::query(AssertSqlSafe(format!(
-                        "SELECT setval(pg_get_serial_sequence('{table}', '{col}'), MAX(\"{col}\"))
-                           FROM \"{table}\" HAVING MAX(\"{col}\") IS NOT NULL"
+                        "SELECT setval(s.seq, GREATEST(m.max, COALESCE(pg_sequence_last_value(s.seq), 0)))
+                           FROM (SELECT pg_get_serial_sequence('{table}', '{col}')::regclass AS seq) s,
+                                (SELECT MAX(\"{col}\") AS max FROM \"{table}\") m
+                          WHERE m.max IS NOT NULL"
                     )))
                     .execute(&mut *tx)
                     .await?;
                 }
             }
             sqlx::query(
-                "SELECT setval(pg_get_serial_sequence('outbox', 'seq'), m)
-                   FROM (SELECT GREATEST($1::int8, COALESCE(MAX(seq), 0)) AS m FROM outbox) x
+                "SELECT setval(s.seq, m)
+                   FROM (SELECT pg_get_serial_sequence('outbox', 'seq')::regclass AS seq) s,
+                        LATERAL (SELECT GREATEST($1::int8, COALESCE(MAX(seq), 0),
+                                                 COALESCE(pg_sequence_last_value(s.seq), 0)) AS m
+                                   FROM outbox) x
                   WHERE m > 0",
             )
             .bind(plan.outbox_seq)
