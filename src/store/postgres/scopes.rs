@@ -108,7 +108,7 @@ impl ScopeBackend for PostgresStore {
                        AND c.relname NOT IN ('scope_keys', 'token_grants')
                        AND (NOT c.relrowsecurity
                             OR (NOT c.relforcerowsecurity
-                                AND pg_has_role(c.relowner, 'USAGE'))))
+                                AND pg_has_role(current_user, c.relowner, 'USAGE'))))
                FROM pg_roles WHERE rolname = current_user",
         )
         .fetch_one(&mut *self.db.read().await?)
