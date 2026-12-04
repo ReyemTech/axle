@@ -408,12 +408,7 @@ pub(super) async fn needs_you(
         })
         .await?
     {
-        let at = state
-            .store
-            .task_events_page(t.id, Some(crate::domain::TaskEventKind::Review), None, 1)
-            .await?
-            .first()
-            .map_or(t.updated_at, |e| e.at);
+        let at = review_start(state, &t).await?;
         let human = t.created_by == Actor::Human;
         if human || escalated(&all, t.project_id, Need::Review, at, now) {
             reviews.push((t, at, human));
@@ -532,6 +527,26 @@ pub(super) async fn needs_you(
         run.sort_by_key(|c| std::cmp::Reverse(c.priority.unwrap_or_default().rank()));
     }
     Ok(cards)
+}
+
+/// When `task` (now in `review`) entered review: the latest event that moves a task there,
+/// `review` (its owner sent it) or `children_complete` (its last subtask finished and the
+/// parent rule moved it). Never `updated_at`, which an edit or a priority change moves; a
+/// task with neither event counts from its creation.
+async fn review_start(state: &AppState, task: &Task) -> StoreResult<OffsetDateTime> {
+    use crate::domain::TaskEventKind;
+    let mut at = None;
+    for kind in [TaskEventKind::Review, TaskEventKind::ChildrenComplete] {
+        if let Some(e) = state
+            .store
+            .task_events_page(task.id, Some(kind), None, 1)
+            .await?
+            .first()
+        {
+            at = at.max(Some(e.at));
+        }
+    }
+    Ok(at.unwrap_or(task.created_at))
 }
 
 /// Fold duplicates: a blocked task that waits on another task (`waiting_on.task`) whose

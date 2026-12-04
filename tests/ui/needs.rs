@@ -1126,3 +1126,32 @@ async fn a_task_waiting_on_a_human_review_folds_into_the_review_card() {
         ["Also unblocks: Follow-up"]
     );
 }
+
+#[tokio::test]
+async fn a_parent_moved_to_review_by_its_last_subtask_keeps_its_review_start() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    // An agent's parent task: its last subtask finishing moves it to review
+    // (`children_complete`, no `review` event).
+    let parent = app.task(&a, "Agent's parent", None).await;
+    app.claim(&a, parent.id).await;
+    let child = app.task(&a, "Only child", Some(parent.id)).await;
+    app.complete(&a, child.id).await;
+    let p = app.state.store.get_task(parent.id).await.unwrap().unwrap();
+    assert_eq!(p.status, axle::domain::TaskStatus::Review);
+    let reviews = || async {
+        let board = app.get("/ui/board", Some(&cookie)).await;
+        select_texts(&board, "#needs-you [data-need=review] .card-title")
+    };
+    assert!(reviews().await.is_empty(), "inside the grace period");
+    app.clock.advance(time::Duration::hours(6));
+    assert_eq!(reviews().await, ["Agent's parent"]);
+    // A priority change moves `updated_at`, not the review's start: the card stays.
+    app.state
+        .tasks
+        .set_priority(Caller::Human, parent.id, axle::domain::Priority::High)
+        .await
+        .unwrap();
+    assert_eq!(reviews().await, ["Agent's parent"]);
+}
