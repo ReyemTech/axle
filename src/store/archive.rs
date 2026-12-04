@@ -329,7 +329,8 @@ pub const TABLES: &[TableSpec] = &[
         "checked_at" => Ts, "mergeable" => Text, "review_state" => Text,
         "review_comment_cursor" => Int, "review_cursor" => Int, "review_rounds" => Int,
         "linked_at" => Ts, "stacked_on_task" => Uuid, "stacked_on_number" => Int,
-        "restack_sha" => Text, "default_branch" => Text,
+        "restack_sha" => Text, "default_branch" => Text, "ci_failing_since" => Ts,
+        "closed_at" => Ts,
     ]),
     export!("pending_pr_merges", key: ["task_id"], order: "task_id", deferred: [],
         identity: None, columns: [
