@@ -526,9 +526,15 @@ pub trait Store: Send + Sync {
     /// its base is another task's PR head. Whether the row changed; `false` when no task
     /// holds `url`.
     async fn set_pr_stack_parent(&self, url: &str, task: TaskId, number: i64) -> StoreResult<bool>;
-    /// The PRs of `repo` (`owner/name`), of any task and state, whose head or base branch is
-    /// `branch`: a stacked PR's parents and children. Each row's `position` / `of` is 1 of 1.
-    async fn prs_by_branch(&self, repo: &str, branch: &str) -> StoreResult<Vec<TaskPr>>;
+    /// The PRs of `repo` (`owner/name`), of any task and state, whose head (`side` Head: a
+    /// stacked PR's parents) or base (`side` Base: its children) branch is `branch`. Each
+    /// row's `position` / `of` is 1 of 1.
+    async fn prs_by_branch(
+        &self,
+        repo: &str,
+        branch: &str,
+        side: BranchSide,
+    ) -> StoreResult<Vec<TaskPr>>;
     /// Clears the PR `url`'s cross-task stack parent. Whether the row changed.
     async fn clear_pr_stack_parent(&self, url: &str) -> StoreResult<bool>;
     /// The one-wake rule for a parent force-push: a guarded write of `restack_sha =

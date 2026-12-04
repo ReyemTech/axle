@@ -147,11 +147,14 @@ pub async fn lineage(store: &dyn Store, prs: &[TaskPr]) -> StoreResult<Vec<TaskP
         if asked.len() >= MAX_DEPTH * 4 || !asked.insert((cur.repo.clone(), base.clone())) {
             continue;
         }
-        for row in store.prs_by_branch(&cur.repo, &base).await? {
+        for row in store
+            .prs_by_branch(&cur.repo, &base, crate::store::BranchSide::Head)
+            .await?
+        {
             if known.iter().any(|k| k.url == row.url) {
                 continue;
             }
-            if row.state == PrState::Merged && row.head_ref.as_deref() == Some(base.as_str()) {
+            if row.state == PrState::Merged {
                 frontier.push(row.clone());
             }
             known.push(row);

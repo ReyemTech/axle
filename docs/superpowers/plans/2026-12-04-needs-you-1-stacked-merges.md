@@ -25,7 +25,8 @@ to step 2; nothing here.
 
 - Test (`store_matrix!`, `tests/store_pr_stacks.rs`): a snapshot with `default_branch`
   stores it on the row, and a later snapshot without one keeps it; `prs_by_branch(repo,
-  branch)` returns the repo's PRs whose head or base is that branch, across tasks.
+  branch, side)` returns the repo's PRs whose head (parents) or base (children) is that
+  branch, across tasks.
 - Migration `YYYYMMDDHHMM_pr_default_branch.sql` (SQLite and Postgres): `task_prs.default_branch`.
 - `TaskPr::default_branch`; `update_pr_snapshot` writes it with `COALESCE`; new
   `Store::prs_by_branch` in both backends, metered store and pausing store.

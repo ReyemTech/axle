@@ -550,20 +550,32 @@ impl SqliteStore {
         Ok(done == 1)
     }
 
-    pub(super) async fn prs_by_branch(&self, repo: &str, branch: &str) -> StoreResult<Vec<TaskPr>> {
-        sqlx::query(concat!(
-            "SELECT ",
-            pr_cols!(),
-            " FROM task_prs WHERE repo = ?1 AND (head_ref = ?2 OR base_ref = ?2)
-               ORDER BY linked_at, url"
-        ))
-        .bind(repo)
-        .bind(branch)
-        .fetch_all(&mut *self.db.read().await?)
-        .await?
-        .iter()
-        .map(pr_from)
-        .collect()
+    pub(super) async fn prs_by_branch(
+        &self,
+        repo: &str,
+        branch: &str,
+        side: crate::store::BranchSide,
+    ) -> StoreResult<Vec<TaskPr>> {
+        let sql = match side {
+            crate::store::BranchSide::Head => concat!(
+                "SELECT ",
+                pr_cols!(),
+                " FROM task_prs WHERE repo = ?1 AND head_ref = ?2 ORDER BY linked_at, url"
+            ),
+            crate::store::BranchSide::Base => concat!(
+                "SELECT ",
+                pr_cols!(),
+                " FROM task_prs WHERE repo = ?1 AND base_ref = ?2 ORDER BY linked_at, url"
+            ),
+        };
+        sqlx::query(sql)
+            .bind(repo)
+            .bind(branch)
+            .fetch_all(&mut *self.db.read().await?)
+            .await?
+            .iter()
+            .map(pr_from)
+            .collect()
     }
 
     pub(super) async fn clear_pr_stack_parent(&self, url: &str) -> StoreResult<bool> {

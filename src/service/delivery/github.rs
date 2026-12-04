@@ -565,7 +565,11 @@ impl DeliveryService {
             if seen.len() >= super::landing::MAX_DEPTH * 4 || !seen.insert(branch.clone()) {
                 continue;
             }
-            for child in self.store.prs_by_branch(repo, &branch).await? {
+            for child in self
+                .store
+                .prs_by_branch(repo, &branch, crate::store::BranchSide::Base)
+                .await?
+            {
                 if child.state != PrState::Merged || child.base_ref.as_deref() != Some(&branch) {
                     continue;
                 }
@@ -575,7 +579,9 @@ impl DeliveryService {
                 let Some(task) = self.store.get_task(child.task_id).await? else {
                     continue;
                 };
-                if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
+                if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled)
+                    || task.delivery_stage >= Some(DeliveryStage::Merged)
+                {
                     continue;
                 }
                 if let Some(m) = self.stack_merge(&task, None).await? {

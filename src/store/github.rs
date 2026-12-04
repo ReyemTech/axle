@@ -28,6 +28,15 @@ pub struct InFlight {
     pub merged_sha: Option<String>,
 }
 
+/// Which end of a PR `Store::prs_by_branch` matches a branch on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchSide {
+    /// The PR's head branch: a stacked PR's parents.
+    Head,
+    /// The PR's base branch: a PR's stacked children.
+    Base,
+}
+
 /// The longest PR title stored.
 pub const PR_TITLE_MAX: usize = 200;
 

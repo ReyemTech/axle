@@ -14,8 +14,8 @@ use axle::domain::{
 };
 use axle::service::tasks::{Caller, NewTask, TaskService};
 use axle::store::{
-    AdoptRequest, CiWrite, LinkOutcome, LinkPrRequest, NewTaskPr, PendingPrMerge, PrSnapshot,
-    Store, UntrackedSeen,
+    AdoptRequest, BranchSide, CiWrite, LinkOutcome, LinkPrRequest, NewTaskPr, PendingPrMerge,
+    PrSnapshot, Store, UntrackedSeen,
 };
 use time::OffsetDateTime;
 use time::macros::datetime;
@@ -738,20 +738,23 @@ store_matrix!(
         let row = pr(sx.store.task_prs(&[child.id]).await.unwrap(), 2);
         assert_eq!(row.default_branch.as_deref(), Some("main"));
 
-        // The parent (head `feat/a`) and the child (base `feat/a`), across tasks; not #3.
-        let mut found: Vec<i64> = sx
-            .store
-            .prs_by_branch(REPO, "feat/a")
-            .await
-            .unwrap()
-            .into_iter()
-            .filter_map(|p| p.number)
-            .collect();
-        found.sort_unstable();
-        assert_eq!(found, vec![1, 2]);
+        // The parent by its head `feat/a`, the child by its base `feat/a`, across tasks.
+        let numbers = |rows: Vec<axle::domain::TaskPr>| {
+            rows.into_iter()
+                .filter_map(|p| p.number)
+                .collect::<Vec<_>>()
+        };
+        let by = |branch: &'static str, side| {
+            let store = sx.store.clone();
+            async move { store.prs_by_branch(REPO, branch, side).await.unwrap() }
+        };
+        assert_eq!(numbers(by("feat/a", BranchSide::Head).await), vec![1]);
+        assert_eq!(numbers(by("feat/a", BranchSide::Base).await), vec![2]);
+        assert_eq!(numbers(by("main", BranchSide::Base).await), vec![1, 3]);
+        assert!(by("main", BranchSide::Head).await.is_empty());
         assert!(
             sx.store
-                .prs_by_branch("acme/other", "feat/a")
+                .prs_by_branch("acme/other", "feat/a", BranchSide::Head)
                 .await
                 .unwrap()
                 .is_empty()
