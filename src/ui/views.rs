@@ -457,6 +457,8 @@ pub struct PrChip {
     pub merged: Option<(String, Option<String>)>,
     /// "PR closed unmerged" or "merged into release/1.4".
     pub stalled: Option<String>,
+    /// "follows #12": merged into a stack parent's branch, waiting for that parent.
+    pub follows: Option<String>,
     /// What stalls the project's GitHub source ("GitHub token rejected").
     pub source: Option<String>,
 }
@@ -1478,11 +1480,14 @@ struct ShippingCtx<'a> {
 async fn decorate_one(state: &AppState, card: &mut CardView, task: &Task) -> StoreResult<()> {
     if let Some(pr) = state.store.task_pr(task.id).await? {
         let health = super::delivery::SourceHealth::of(state).await?;
+        let known =
+            super::delivery::merged_lineage(&*state.store, std::slice::from_ref(&pr)).await?;
         card.pr = super::delivery::pr_chip(
             &pr,
             task.delivery_stage,
             state.clock.now(),
             health.problem(task.project_id),
+            &known,
         );
     }
     card.ship_chips = super::signals::ShipChips::of(
@@ -1788,6 +1793,8 @@ impl StageBoard {
         // A card shows its task's current PR (`current_pr`).
         let prs: HashMap<TaskId, _> =
             crate::store::current_by_task(&self.store.task_prs(&ids).await?);
+        let current: Vec<_> = prs.values().cloned().collect();
+        let known = super::delivery::merged_lineage(&*self.store, &current).await?;
         let subtasks = super::signals::SubtaskVersions::of(&*self.store, &ids).await?;
         for c in cards {
             let Ok(id) = c.id.parse::<TaskId>() else {
@@ -1802,6 +1809,7 @@ impl StageBoard {
                     c.delivery_stage,
                     self.now,
                     self.health.problem(c.project_id),
+                    &known,
                 );
             }
         }

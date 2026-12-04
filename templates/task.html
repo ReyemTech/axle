@@ -176,6 +176,7 @@
     </div>
     {% endif %}
     {% if let Some(st) = delivery.stalled %}<p class="error" role="status"><span class="chip" data-chip="stalled">stalled</span> {{ st }}</p>{% endif %}
+    {% if let Some(f) = delivery.follows %}<p class="muted" role="status" data-follows><span class="chip" data-chip="follows">follows its stack</span> {{ f }}. It moves to Merged when that PR merges into the default branch.</p>{% endif %}
     {% if delivery.candidates.len() > 1 %}
     <p>{{ delivery.candidates.len() }} PRs mention {{ delivery.short_id }} — link one</p>
     <ul class="candidates">

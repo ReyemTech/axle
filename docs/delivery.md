@@ -402,10 +402,18 @@ request.
   its PR merges is completed by the merge ([auto-complete](#auto-complete)); with that
   setting off, or for a task in another status, the stage is recorded and the status is
   unchanged.
-- **Stalls.** A PR closed without merging, or merged into another branch (`release/1.4`),
-  leaves the task in In PR with a chip "PR closed unmerged" or "merged into release/1.4"
-  and a **Needs you** card. Link another PR, **Mark done** or **Force release** on the task
-  page.
+- **Merged into its stack.** A PR merged into the head branch of its stack parent (another
+  task's PR, or an earlier PR of the same task) follows that parent: its task waits in In PR
+  with the chip `follows #12` and the task-page note "Merged into #12's branch; follows #12",
+  and is not a stall. When the parent merges into the default branch, the child moves to
+  Merged too, with the parent's merge commit, and on through Released and Deployed like any
+  other merge. A longer chain is followed to its root. A child merged into a parent's branch
+  after that parent already merged is "merged into" that branch (the commits stayed there).
+- **Stalls.** A PR closed without merging, merged into an unrelated branch (`release/1.4`),
+  or merged into a stack whose parent PR was then closed unmerged, leaves the task in In PR
+  with a chip "PR closed unmerged", "merged into release/1.4" or "stack closed at #12" and a
+  **Needs you** card. Link another PR, **Mark done** or **Force release** on the task page. A
+  PR merged into the default branch is never a stall, even before Axle has recorded Merged.
 - **CI.** `failing` when any check run concluded `failure`, `timed_out`, `cancelled` or
   `action_required`, or the combined status is `failure` or `error`; else `pending` while a
   run is not completed or a status is pending; else `passing` when there is any run or
@@ -624,7 +632,8 @@ repository at once.
 
 Axle recognizes a stack when an open PR targets the head branch of another open PR linked to
 a live task in the same repository. It records cross-task parents on the child PR and clears
-that relation when the base changes. PRs within one task are ordered by their base branches.
+that relation when an open child's base changes; a child merged into its parent's branch keeps
+it, and follows the parent to Merged (see [What it does](#what-it-does)). PRs within one task are ordered by their base branches.
 
 When a stacked PR conflicts, its task thread gives restack commands (`gh stack rebase` or
 `git rebase --onto`) and tells the agent to keep the branch based on its open parent. If a

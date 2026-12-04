@@ -770,3 +770,141 @@ async fn an_overlap_ends_when_a_task_is_cancelled_with_its_pr_open() {
     );
     assert!(overlap_flips(&app, &one).await.is_empty());
 }
+
+/// What the GitHub source records for `task`'s PR `n`: head `head` onto `base`, merged at
+/// `merged` minutes past the hour when `Some`, else open. The task's stage is not moved (as
+/// when Axle has not caught up with the merge yet).
+async fn pr_read(app: &App, n: i64, head: &str, base: &str, merged: Option<i64>) {
+    app.state
+        .store
+        .update_pr_snapshot(
+            &axle::store::PrSnapshot {
+                repo: "acme/web-app".into(),
+                number: n,
+                state: if merged.is_some() {
+                    axle::domain::PrState::Merged
+                } else {
+                    axle::domain::PrState::Open
+                },
+                title: format!("PR {n}"),
+                head_ref: head.into(),
+                head_sha: format!("{n}aa"),
+                base_ref: base.into(),
+                default_branch: Some("main".into()),
+                merged_at: merged.map(|m| app.clock.now() + time::Duration::minutes(m)),
+                merge_commit_sha: merged.map(|_| format!("m{n}")),
+                mergeable: None,
+            },
+            app.clock.now(),
+        )
+        .await
+        .unwrap();
+}
+
+/// The delivery cards on the board: `(kind, title)`.
+async fn delivery_cards(app: &App, cookie: &str) -> Vec<(String, String)> {
+    let board = app.get("/ui/board", Some(cookie)).await.html();
+    let card = Selector::parse("#needs-you .need-card").unwrap();
+    let title = Selector::parse(".card-title").unwrap();
+    board
+        .select(&card)
+        .filter_map(|c| {
+            let kind = c.value().attr("data-need")?.to_string();
+            ["merged-elsewhere", "pr-closed", "ci-failing"]
+                .contains(&kind.as_str())
+                .then(|| {
+                    let t = c
+                        .select(&title)
+                        .next()
+                        .map(|t| t.text().collect::<String>().trim().to_string())
+                        .unwrap_or_default();
+                    (kind, t)
+                })
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn stacked_and_default_branch_merges_show_no_card() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let project = app
+        .state
+        .store
+        .get_project(a.agent.project_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    app.state
+        .delivery
+        .set_stages(
+            &project,
+            vec![
+                axle::domain::DeliveryStage::InPr,
+                axle::domain::DeliveryStage::Merged,
+            ],
+        )
+        .await
+        .unwrap();
+    let _parent = claimed_with(&app, &a, "Parent", 20).await;
+    let child = claimed_with(&app, &a, "Stacked child", 21).await;
+    let main = claimed_with(&app, &a, "Merged to main", 22).await;
+    let release = claimed_with(&app, &a, "Release fix", 23).await;
+    for t in [&child, &main, &release] {
+        app.state
+            .tasks
+            .complete(
+                &a,
+                t.id,
+                Completion {
+                    summary: "done".into(),
+                    ..Completion::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    pr_read(&app, 20, "feat/p", "main", None).await;
+    pr_read(&app, 21, "feat/c", "feat/p", Some(1)).await;
+    pr_read(&app, 22, "feat/m", "main", Some(1)).await;
+    pr_read(&app, 23, "fix/r", "release/1.4", Some(1)).await;
+    // Only the merge into an unrelated branch is a card.
+    assert_eq!(
+        delivery_cards(&app, &cookie).await,
+        [("merged-elsewhere".to_string(), "Release fix".to_string())]
+    );
+    // The child's task page says what it waits for.
+    let page = app
+        .get(&format!("/ui/tasks/{}", child.id), Some(&cookie))
+        .await;
+    let text = page.text();
+    assert!(
+        text.contains("Merged into #20's branch; follows #20"),
+        "{text}"
+    );
+    // The parent closes unmerged: the child becomes a closed stall.
+    app.state
+        .store
+        .update_pr_snapshot(
+            &axle::store::PrSnapshot {
+                repo: "acme/web-app".into(),
+                number: 20,
+                state: axle::domain::PrState::Closed,
+                title: "PR 20".into(),
+                head_ref: "feat/p".into(),
+                head_sha: "20aa".into(),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: None,
+                merge_commit_sha: None,
+                mergeable: None,
+            },
+            app.clock.now(),
+        )
+        .await
+        .unwrap();
+    let cards = delivery_cards(&app, &cookie).await;
+    assert!(cards.contains(&("pr-closed".to_string(), "Stacked child".to_string())));
+    assert!(!cards.iter().any(|(_, t)| t == "Merged to main"));
+}

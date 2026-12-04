@@ -429,6 +429,9 @@ pub struct DeliveryPanel {
     pub merge_url: Option<String>,
     /// What stalls the task in In PR ("PR closed unmerged").
     pub stalled: Option<String>,
+    /// A merge into a stack parent's branch that waits for the parent: "Merged into #12's
+    /// branch; follows #12".
+    pub follows: Option<String>,
 }
 
 fn pr_link(pr: &crate::domain::TaskPr) -> PrLink {
@@ -516,6 +519,14 @@ async fn delivery_panel(
     );
     let merged = acting >= Some(DeliveryStage::Merged);
     let github = pr.as_ref().filter(|p| p.number.is_some());
+    // The rows of the PR's stack parents, for where a merge went (`landing`).
+    let known = match github.filter(|p| p.state == crate::domain::PrState::Merged) {
+        Some(p) => {
+            crate::service::delivery::landing::lineage(&*state.store, std::slice::from_ref(p))
+                .await?
+        }
+        None => Vec::new(),
+    };
     let candidates = match (&state.poller, &pr) {
         (Some(poller), None) => poller.candidates(task.id),
         _ => Vec::new(),
@@ -573,17 +584,27 @@ async fn delivery_panel(
                 .map(|sha| format!("https://github.com/{}/commit/{sha}", p.repo))
         }),
         stalled: github
-            .and_then(|p| crate::service::delivery::github::stall(p, task.delivery_stage))
+            .and_then(|p| crate::service::delivery::github::stall(p, task.delivery_stage, &known))
             .map(|s| match s {
                 crate::service::delivery::github::Stall::ClosedUnmerged => {
                     "PR closed unmerged: link another PR, mark the task done or force release it."
                         .to_string()
+                }
+                crate::service::delivery::github::Stall::ParentClosed { parent, closed } => {
+                    format!(
+                        "Merged into #{parent}'s branch, but #{closed} was closed unmerged, so \
+                         the work never reached the default branch: link another PR, mark the \
+                         task done or force release it."
+                    )
                 }
                 crate::service::delivery::github::Stall::MergedInto(b) => format!(
                     "Merged into {b}, not the default branch: link another PR, mark the task \
                      done or force release it."
                 ),
             }),
+        follows: github.and_then(|p| {
+            crate::service::delivery::github::follows_note(p, task.delivery_stage, &known)
+        }),
         short_id: short_id(task.id),
         rows,
         can_unlink: pr.is_some() && open && !delivering && !merged,

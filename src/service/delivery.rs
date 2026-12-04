@@ -7,6 +7,7 @@ pub mod auto_complete;
 pub mod conflict;
 pub mod github;
 pub mod hooks;
+pub mod landing;
 pub mod merge;
 pub mod signals;
 
