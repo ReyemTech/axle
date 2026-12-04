@@ -761,3 +761,36 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(lineage_finds_every_parent_of_many_chains, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::service::delivery::landing::{Landing, MAX_DEPTH, landing, lineage};
+    let sx = Sx::new(store).await;
+    // More independent chains than one chain's lookup budget (`MAX_DEPTH * 4`).
+    let pairs = (MAX_DEPTH * 4 + 6) as i64;
+    let mut children = Vec::new();
+    for i in 0..pairs {
+        let (p, c) = (1000 + 2 * i, 1001 + 2 * i);
+        let parent = sx.task(&format!("parent {i}")).await;
+        let child = sx.task(&format!("child {i}")).await;
+        sx.link_at(parent.id, p, 0).await;
+        sx.link_at(child.id, c, 0).await;
+        let head = format!("feat/p{i}");
+        sx.snapshot(p, &head, "main", PrState::Open).await;
+        sx.snapshot(c, &format!("feat/c{i}"), &head, PrState::Merged)
+            .await;
+        children.push(sx.store.task_pr(child.id).await.unwrap().unwrap());
+    }
+    let known = lineage(&*sx.store, &children).await.unwrap();
+    for (i, child) in children.iter().enumerate() {
+        assert_eq!(
+            landing(child, &known),
+            Landing::Follows {
+                parent: 1000 + 2 * i as i64,
+                waiting_on: 1000 + 2 * i as i64
+            },
+            "child {i}"
+        );
+    }
+});

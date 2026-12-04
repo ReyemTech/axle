@@ -128,36 +128,47 @@ pub fn landing(pr: &TaskPr, known: &[TaskPr]) -> Landing {
 }
 
 /// `prs` and the rows of their stack parents, up the chain: what `landing` needs for each
-/// merged PR of `prs`. One store read per branch looked up.
+/// merged PR of `prs`. Each chain is followed for at most `MAX_DEPTH` parents, however many
+/// chains there are; a branch already looked up (by another chain) is not read again.
 pub async fn lineage(store: &dyn Store, prs: &[TaskPr]) -> StoreResult<Vec<TaskPr>> {
     let mut known: Vec<TaskPr> = prs.to_vec();
-    let mut frontier: Vec<TaskPr> = prs
+    let mut asked: HashSet<(String, String)> = HashSet::new();
+    let starts: Vec<TaskPr> = prs
         .iter()
         .filter(|p| p.state == PrState::Merged)
         .cloned()
         .collect();
-    let mut asked: HashSet<(String, String)> = HashSet::new();
-    while let Some(cur) = frontier.pop() {
-        let Some(base) = cur.base_ref.clone() else {
-            continue;
-        };
-        if default_of(&cur, &known) == Some(base.as_str()) {
-            continue;
-        }
-        if asked.len() >= MAX_DEPTH * 4 || !asked.insert((cur.repo.clone(), base.clone())) {
-            continue;
-        }
-        for row in store
-            .prs_by_branch(&cur.repo, &base, crate::store::BranchSide::Head)
-            .await?
-        {
-            if known.iter().any(|k| k.url == row.url) {
-                continue;
+    for start in starts {
+        let mut cur = start;
+        let mut seen: HashSet<String> = HashSet::from([cur.url.clone()]);
+        for _ in 0..MAX_DEPTH {
+            let Some(base) = cur.base_ref.clone() else {
+                break;
+            };
+            if default_of(&cur, &known) == Some(base.as_str()) {
+                break;
             }
-            if row.state == PrState::Merged {
-                frontier.push(row.clone());
+            if asked.insert((cur.repo.clone(), base.clone())) {
+                for row in store
+                    .prs_by_branch(&cur.repo, &base, crate::store::BranchSide::Head)
+                    .await?
+                {
+                    if !known.iter().any(|k| k.url == row.url) {
+                        known.push(row);
+                    }
+                }
             }
-            known.push(row);
+            // Up through a merged parent only, as `landing` reads the chain.
+            let Some(parent) = parent_of(&cur, &known)
+                .filter(|p| p.state == PrState::Merged)
+                .cloned()
+            else {
+                break;
+            };
+            if !seen.insert(parent.url.clone()) {
+                break;
+            }
+            cur = parent;
         }
     }
     Ok(known)
