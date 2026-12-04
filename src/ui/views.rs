@@ -2223,15 +2223,19 @@ pub async fn pulse_counts(state: &AppState) -> StoreResult<Pulse> {
     })
 }
 
+/// The top bar's counts for its live re-fetch, with the Needs you tab's count swapped in out
+/// of band (`oob`), so the tab follows the same refresh.
 #[derive(Template)]
-#[template(path = "_pulse.html")]
+#[template(path = "_pulse_live.html")]
 struct PulseFragment {
     p: Pulse,
+    oob: bool,
 }
 
 pub async fn pulse(State(state): State<AppState>) -> UiResult<Response> {
     html(&PulseFragment {
         p: pulse_counts(&state).await?,
+        oob: true,
     })
 }
 

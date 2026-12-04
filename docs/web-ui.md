@@ -282,7 +282,7 @@ and does not wipe a reply you are typing.
 
 ### The Needs you page
 
-`/ui/needs` (**Needs you** in the top bar) shows every card in full, grouped by kind, each
+`/ui/needs` (**Needs you** in the top bar, with its count kept live like the top bar's) shows every card in full, grouped by kind, each
 group headed by its kind and count: plan text, reply boxes and every action. Actions taken
 here bring you back here. With nothing waiting it says **Nothing needs you right now.**
 

@@ -1515,6 +1515,49 @@ async fn the_nav_and_the_top_bar_lead_to_the_needs_page() {
         href_of(&pulse, "a.pulse-item[title^='Plans to approve']"),
         "/ui/needs"
     );
+    // The tab's count follows the top bar's live refresh: the pulse fragment swaps it in out
+    // of band (the page renders it in place, not out of band).
+    assert!(attrs(&board, "#tab-need-count", "hx-swap-oob").is_empty());
+    assert_eq!(attrs(&pulse, "#tab-need-count", "hx-swap-oob"), ["true"]);
+    assert_eq!(select_texts(&pulse, "#tab-need-count"), ["5"]);
+    let csrf = csrf_of(&board);
+    let plan_id = input_value(&board, ".need-row[data-need=plan] input[name=plan]");
+    let plan_task = attrs(&board, ".need-row[data-need=plan] form", "action")[0].clone();
+    app.post_form(
+        &plan_task,
+        Some(&cookie),
+        &form(&csrf, &[("back", "/ui/board"), ("plan", &plan_id)]),
+    )
+    .await;
+    let pulse = app.get("/ui/pulse", Some(&cookie)).await;
+    assert_eq!(select_texts(&pulse, "#tab-need-count"), ["4"]);
+}
+
+#[tokio::test]
+async fn keyboard_selection_skips_the_closed_strips_rows() {
+    let app = app().await;
+    let cookie = app.login().await;
+    five_needs(&app).await;
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    // Every selectable row sits in the strip's details, outside its summary, so a closed
+    // strip hides it.
+    let rows = select_texts(&board, "#needs-you [data-nav]").len();
+    assert_eq!(rows, 5);
+    assert_eq!(
+        select_texts(
+            &board,
+            "#needs-you details[data-needs-strip] > ul [data-nav]"
+        )
+        .len(),
+        rows
+    );
+    assert!(select_texts(&board, "#needs-you summary [data-nav]").is_empty());
+    // And j/k only walk items on screen: not inside a closed details.
+    let js = app.get("/ui/static/app.js", Some(&cookie)).await;
+    let nav = &js.body[js.body.find("function navItems()").unwrap()..];
+    let nav = &nav[..nav.find("\n  }").unwrap()];
+    assert!(nav.contains("inClosedDetails(el)"), "{nav}");
+    assert!(js.body.contains("closest(\"details:not([open])\")"));
 }
 
 #[tokio::test]
@@ -1534,6 +1577,8 @@ async fn nothing_waiting_hides_the_strip_and_says_so_on_the_page() {
             "{path}"
         );
     }
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(select_texts(&board, "#tab-need-count[hidden]"), [""]);
     let page = app.get("/ui/needs", Some(&cookie)).await;
     assert_eq!(select_texts(&page, "#needs-you[hidden]").len(), 0);
     let empty = select_texts(&page, "#needs-you .needs-empty");
