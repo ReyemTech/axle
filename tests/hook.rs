@@ -1931,6 +1931,106 @@ async fn prompt_and_tool_report_busy() {
     assert_eq!(states(&reports, session), ["busy", "idle"]);
 }
 
+/// `payload` as fired inside a Claude Code subagent (`agent_id` and `agent_type` set).
+fn in_subagent(payload: &str) -> String {
+    let mut v: Value = serde_json::from_str(payload).unwrap();
+    v["agent_id"] = json!("a1b2c3");
+    v["agent_type"] = json!("general-purpose");
+    v.to_string()
+}
+
+#[tokio::test]
+async fn subagent_events_never_move_the_parent_turn() {
+    use axle::bridge::session_file::read_turn;
+    use axle::domain::TurnState;
+    let (server, reports) = turn_server(json!([]), TurnAnswer::Ok).await;
+    let home = TempDir::new();
+    let session = SessionId::new();
+    write_session(&home.0, session, &server, "p");
+
+    // The parent's turn ends while a background subagent goes on working.
+    let o = hook_async(&home.0, &["stop"], "{}").await;
+    assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (0, "", ""));
+    assert_eq!(states(&reports, session), ["idle"]);
+
+    // The subagent's tool calls and its own stops are not the parent working: nothing is
+    // reported and the turn file (which the bridge sends with each heartbeat) stays idle.
+    let o = hook_async(&home.0, &["post-tool-use"], &in_subagent(EDIT)).await;
+    assert_eq!((o.code, o.stderr.as_str()), (0, ""));
+    let o = hook_async(&home.0, &["stop"], &in_subagent("{}")).await;
+    assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (0, "", ""));
+    let o = hook_async(
+        &home.0,
+        &["stop"],
+        &in_subagent(r#"{"stop_hook_active":true}"#),
+    )
+    .await;
+    assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (0, "", ""));
+    assert_eq!(states(&reports, session), ["idle"]);
+    assert_eq!(read_turn(&turn_file(&home.0)), Some(TurnState::Idle));
+
+    // The parent's own next prompt is busy again.
+    let o = hook_async(&home.0, &["user-prompt-submit"], "{}").await;
+    assert_eq!((o.code, o.stderr.as_str()), (0, ""));
+    assert_eq!(states(&reports, session), ["idle", "busy"]);
+    assert_eq!(read_turn(&turn_file(&home.0)), Some(TurnState::Busy));
+}
+
+#[tokio::test]
+async fn codex_other_thread_events_never_move_the_session_turn() {
+    use axle::bridge::codex_binding::mark_bridge;
+    let (server, reports) = turn_server(json!([]), TurnAnswer::Ok).await;
+    let home = TempDir::new();
+    let pid = std::process::id();
+    let (own, other) = (SessionId::new(), SessionId::new());
+    // `other`'s thread is bound while it is the only bridge under the daemon pid.
+    mark_bridge(&home.0, pid, other).unwrap();
+    write_session_for(&home.0, other, &server, "p", "codex");
+    let o = hook_async(
+        &home.0,
+        &["session-start", "--harness", "codex"],
+        r#"{"session_id":"thread-other","source":"startup"}"#,
+    )
+    .await;
+    assert_eq!(o.code, 0);
+    // Then this session's bridge starts and its session file is the pid's.
+    mark_bridge(&home.0, pid, own).unwrap();
+    write_session_for(&home.0, own, &server, "p", "codex");
+    reports.lock().unwrap().clear();
+
+    let tool = |thread: &str| {
+        let mut v: Value = serde_json::from_str(EDIT).unwrap();
+        v["session_id"] = json!(thread);
+        v.to_string()
+    };
+    // Another session's thread: neither busy nor idle for this one.
+    let o = hook_async(
+        &home.0,
+        &["post-tool-use", "--harness", "codex"],
+        &tool("thread-other"),
+    )
+    .await;
+    assert_eq!(o.code, 0);
+    let o = hook_async(
+        &home.0,
+        &["stop", "--harness", "codex"],
+        r#"{"session_id":"thread-other"}"#,
+    )
+    .await;
+    assert_eq!(o.code, 0);
+    assert!(states(&reports, own).is_empty());
+
+    // A thread bound to no session yet is no evidence either way: still this session's.
+    let o = hook_async(
+        &home.0,
+        &["post-tool-use", "--harness", "codex"],
+        &tool("thread-new"),
+    )
+    .await;
+    assert_eq!(o.code, 0);
+    assert_eq!(states(&reports, own), ["busy"]);
+}
+
 #[tokio::test]
 async fn gemini_before_agent_reports_busy_and_uses_gemini_payload() {
     let (server, reports) = turn_server(urgent_item(), TurnAnswer::Ok).await;

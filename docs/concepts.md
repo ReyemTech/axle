@@ -345,7 +345,10 @@ table below that wakes "the owner session") is not dropped when that session is 
 mid-turn, idle for under 5 seconds, or already reserved for another wake. Axle records it as
 pending, one per session and task (a later trigger replaces the earlier one), logs it
 `deferred` ("busy"), and the task's history shows **wake deferred** once. When the session
-reports `idle` again (or at the next tick, every 15 seconds), Axle sends **one** wake that
+reports `idle` again, Axle sends **one** wake as soon as the 5-second settle has passed (else
+at the next tick, every 15 seconds). Only the session's own turn counts: its Stop reports it
+idle even while background subagents are still running, and a subagent's tool calls never
+report it busy. The wake
 names every pending task and why it woke the session; each task's history then shows
 **wake sent**. That one prompt counts once against the session's caps (the wake log keeps a
 `sent` row per task, the extra ones marked `coalesced`), and once per task against that
@@ -379,7 +382,7 @@ of these (below).
 | The human approves a plan or requests changes | The owner session. Approving also sanctions the task. |
 | The human creates a task with **Start now** | Routed to a free session. Unticked, it sits `open` for a pull. |
 | The agent holding a sanctioned task creates a child of it | Routed to a free session (never the creator's agent), with no Needs-you card. |
-| An agent posts in a task another agent owns | The owner session, within the peer-wake guards below. |
+| An agent posts in a task another session holds (another agent's, or another session of its own agent) | The owner session, within the peer-wake guards below. The holding session's own posts, edits and status changes are not peer activity and wake nobody. |
 | A child is blocked, done or cancelled (Axle's note in the parent) | The parent's owner session, unless that session closed (or blocked) the child itself. |
 | A change request or new review comments on the task's PR ([GitHub source](delivery.md#github)) | The owner session (or one idle session of the owner's agent), outside the peer-wake budget. Not when every new comment is the PR author's reply in an existing review thread. |
 | CI turns failing on the task's PR, once per head commit ([GitHub source](delivery.md#github)) | The owner session (or one idle session of the owner's agent), outside the peer-wake budget. |
@@ -442,7 +445,7 @@ A refused peer wake is logged `skipped` with its reason; one over budget is neve
 A peer wake held back only because the owner session is busy is deferred like any other
 owner wake and counts toward these budgets when it is sent; if the budget ran out in the
 meantime it is logged `skipped` and dropped. Wakes by the human and Axle's
-child notes do not count toward these budgets. No agent is ever woken by its own posts.
+child notes do not count toward these budgets. No session is ever woken by its own posts.
 
 ### Harness limits and autonomy's gate
 

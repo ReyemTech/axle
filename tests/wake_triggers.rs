@@ -671,6 +671,51 @@ async fn peer_post_wakes_owner_within_guards() {
 }
 
 #[tokio::test]
+async fn holder_activity_is_not_peer_activity_but_a_sibling_session_post_is() {
+    let env = Env::new().await;
+    let holder = env.session_of(PA, "a").await;
+    let sibling = env.session_of(PA, "a").await;
+    assert_eq!(
+        holder.agent.id, sibling.agent.id,
+        "two sessions of one agent"
+    );
+    assert_ne!(holder.session.id, sibling.session.id);
+    let task = env.human_task(PA, "fix the build", false).await;
+    env.claim(&holder, task.id).await;
+    env.idle(&holder).await;
+
+    // The holding session's own post, edit and status change wake nobody.
+    env.post(&holder, task.id, "milestone: started").await;
+    env.tasks
+        .edit(&holder, task.id, Some("fix the build now".into()), None)
+        .await
+        .unwrap();
+    env.tasks
+        .block(&holder, task.id, "waiting on CI")
+        .await
+        .unwrap();
+    assert_eq!(env.sent().await, 0);
+    assert_eq!(
+        env.count(Count {
+            outcome: Some(WakeOutcome::Deferred),
+            ..Count::default()
+        })
+        .await,
+        0
+    );
+    assert!(
+        env.store.pending_wakes(None).await.unwrap().is_empty(),
+        "nothing pending either"
+    );
+
+    // Another session of the same agent is a different conversation: its post is a peer's.
+    env.post(&sibling, task.id, "I pushed a fix to your branch")
+        .await;
+    assert_eq!(env.woken(&holder, WakeTrigger::PeerPost).await, 1);
+    assert_eq!(env.sent().await, 1);
+}
+
+#[tokio::test]
 async fn peer_post_over_depth_or_in_chain_delivers_without_wake() {
     let env = Env::new().await;
     env.auto_start(PB).await;

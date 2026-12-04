@@ -377,6 +377,54 @@ store_matrix!(
     }
 );
 
+store_matrix!(
+    turn_end_sends_deferred_wakes_once_settled_not_at_the_next_tick,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let owner = env.session_of(PA, "a").await;
+        let task = env.task(PA, "fix the build", false).await;
+        env.claim(&owner, task.id).await;
+        env.busy(&owner).await;
+        env.human_post(task.id, "plan approved").await;
+        assert_eq!(env.pending(&owner).await.len(), 1);
+        let s = Some(owner.session.id);
+
+        let shutdown = axle::http::Shutdown::new();
+        let ticker = env.wake.clone().spawn_ticker(shutdown.clone());
+        // The ticker's first tick runs at once and finds the session busy.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(env.count(WakeOutcome::Sent, s, None).await, 0);
+
+        // The parent's Stop reports idle (background subagents may still be running; their
+        // hooks no longer report the parent busy). The settle passes by the server's clock.
+        let stopped = std::time::Instant::now();
+        env.wake
+            .on_turn(owner.session.id, TurnState::Idle)
+            .await
+            .unwrap();
+        env.clock.advance(Duration::seconds(6));
+        env.beat(&owner).await;
+
+        // Sent once the settle has passed, well before the next regular tick.
+        let limit = axle::service::wake::TICK - std::time::Duration::from_secs(3);
+        // (The ticker logs the row, then drops the pending wake: wait for both.)
+        while (env.count(WakeOutcome::Sent, s, None).await == 0
+            || !env.pending(&owner).await.is_empty())
+            && stopped.elapsed() < limit
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            env.count(WakeOutcome::Sent, s, Some(task.id)).await,
+            1,
+            "not sent within {limit:?} of the turn ending"
+        );
+        assert!(env.pending(&owner).await.is_empty());
+        shutdown.trigger();
+        ticker.await.unwrap();
+    }
+);
+
 store_matrix!(a_single_pending_task_reads_as_a_plain_wake, |store: Arc<
     dyn Store,
 >| async move {
