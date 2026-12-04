@@ -9,6 +9,7 @@ variables.
 | Variable | Default | Meaning |
 |---|---|---|
 | `DATABASE_URL` | required | Database to use: `sqlite://…` or `postgres://…` (see [below](#database_url)). Also read by `axl migrate` and `axl token`. |
+| `AXL_MIGRATE_DATABASE_URL` | unset | Postgres only: the schema owner's URL. When set, migrations run as this role, which then grants the `DATABASE_URL` role what serving needs; the server runs as that role. See [Postgres roles](#postgres-roles). |
 | `AXL_BIND` | `127.0.0.1:7420` | Listen address: a socket address such as `0.0.0.0:7420` or `[::1]:7420`, or `localhost:<port>`. `--bind` overrides it. |
 | `AXL_UI_AUTH` | `auto` | How the human signs in to the web UI: `auto`, `none`, `secret` or `trusted-header`. See [UI sign-in](#ui-sign-in). |
 | `AXL_ADMIN_SECRET` | unset | The UI sign-in secret (also accepted as `X-Axl-Admin-Secret` by the owner-only `/v1/admin/*` routes `axl move` uses), at least 16 characters (surrounding spaces do not count). Ignored when `AXL_UI_AUTH=none`. |
@@ -333,11 +334,49 @@ The schema is migrated on every start, so `axl migrate` is only needed to migrat
 starting the server.
 
 Every row belongs to a **scope**. A database starts with one, `default` (its id is a random
-UUIDv7 the first migration writes), and today holds only that one; `axl` serves it. Tokens
+UUIDv7 the first migration writes); `axl` serves that one. SQLite holds only it; Postgres
+can hold several (each isolated by row-level security, see [Postgres roles](#postgres-roles)),
+for programs that embed the store. Tokens
 are server-wide and are granted scopes (`axl token scopes|grant|ungrant`, see the
 [CLI reference](cli.md#server-and-tokens)). On Postgres the store sets the scope for each
 transaction (`axl.scope_id`), and an insert made outside the store without it fails with
 `axl.scope_id is not set`. Any other scheme is refused: `unsupported database scheme: mysql`.
+
+### Postgres roles
+
+On Postgres every scoped table has **forced row-level security**: a statement sees and writes
+only the rows of the scope its transaction set, and one that sets none fails with
+`axl.scope_id is not set` (SQLSTATE 42501). Forced means the table owner is subject too. Two
+kinds of role are never filtered, so the server checks the `DATABASE_URL` role at start:
+
+- a superuser or a role with `BYPASSRLS`;
+- the owner of a table whose row-level security is not forced (for example after someone ran
+  `ALTER TABLE … NO FORCE ROW LEVEL SECURITY`).
+
+With such a role the server still serves a database that holds **one** active scope, and
+logs `axl: warning: the PostgreSQL role … bypasses row-level security`; it refuses to create a
+second scope, and refuses to start on a database that already holds several. A deployment
+that has always connected as one owner role keeps working: the owner is filtered by forced
+security, so it is not reported unless it is a superuser.
+
+The recommended setup splits the roles, so the serving role cannot lift the policies:
+
+```sql
+CREATE ROLE axle_owner LOGIN PASSWORD '…';                  -- owns the schema, migrates
+CREATE ROLE axle_app LOGIN PASSWORD '…' NOSUPERUSER NOBYPASSRLS;  -- serves
+CREATE DATABASE axle OWNER axle_owner;
+```
+
+```sh
+AXL_MIGRATE_DATABASE_URL=postgres://axle_owner:…@db.example.com/axle
+DATABASE_URL=postgres://axle_app:…@db.example.com/axle
+```
+
+At every start the server migrates as `axle_owner`, then grants `axle_app` usage of the
+schema, `SELECT, INSERT, UPDATE, DELETE` on its tables, use of its sequences and read-only
+access to `_sqlx_migrations`; it serves as `axle_app` and never migrates with it. Both URLs
+must reach the same database and schema (`search_path`). Do not make `axle_app` a member of
+`axle_owner`: a member can act as the owner and disable the policies.
 
 SQLite suits one machine or a single pod with a volume. Use Postgres when you already run
 one, or want managed backups.

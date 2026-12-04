@@ -6,7 +6,12 @@
 //!   concurrent tests race for real), always run; the files are removed even on panic;
 //! - `name::postgres` — only with `--features pg-tests`; uses `AXL_TEST_PG_URL` and a
 //!   freshly created schema per test, dropped afterwards even when the body panics, so
-//!   tests run in parallel.
+//!   tests run in parallel. The schema is migrated by the admin (superuser) role and the
+//!   store connects as `axl_test_app`, a role subject to row-level security.
+//!
+//! `pg_scope_matrix!(name, |a: Arc<dyn Store>, b: Arc<dyn Store>| async move { ... })` is one
+//! Postgres-only test with two scopes of one fresh schema: `a` the default scope, `b` a
+//! second one, both as `axl_test_app`.
 //!
 //! Bodies run on a multi-threaded runtime inside a spawned task (so they must be `Send`).
 #![allow(dead_code)]
@@ -75,6 +80,21 @@ macro_rules! backend_matrix {
                 schema.drop().await;
                 crate::common::resume(outcome);
             }
+        }
+    };
+}
+
+/// Postgres only: two scopes of one fresh schema (see the module docs).
+#[allow(unused_macros)]
+macro_rules! pg_scope_matrix {
+    ($name:ident, $body:expr) => {
+        #[cfg(feature = "pg-tests")]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn $name() {
+            let (a, b, schema) = crate::common::pg_two_scopes().await;
+            let outcome = crate::common::catch_body(($body)(a, b)).await;
+            schema.drop().await;
+            crate::common::resume(outcome);
         }
     };
 }
@@ -454,17 +474,36 @@ pub fn sqlite_backend(file: &TempDb) -> axle::config::Backend {
 
 #[cfg(feature = "pg-tests")]
 #[allow(unused_imports)]
-pub use pg::{pg_bare_schema, pg_store};
+pub use pg::{APP_ROLE, ensure_role, pg_bare_schema, pg_store, pg_two_scopes};
 
 #[cfg(feature = "pg-tests")]
-mod pg {
+pub mod pg {
     use std::str::FromStr;
     use std::sync::Arc;
 
-    use axle::store::Store;
+    use axle::config::{Backend, PgUrls};
     use axle::store::postgres::PostgresStore;
+    use axle::store::{DEFAULT_SCOPE_NAME, Store, open_storage};
     use sqlx::AssertSqlSafe;
     use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+
+    /// The role the test stores run as: no superuser, no `BYPASSRLS`, owns nothing, so
+    /// row-level security applies to it. Created once per server, never dropped.
+    pub const APP_ROLE: &str = "axl_test_app";
+
+    /// Creates `role` (`NOSUPERUSER NOBYPASSRLS NOLOGIN`) unless it exists. Tests run in
+    /// parallel and race on `pg_authid`, so a duplicate is not an error.
+    pub async fn ensure_role(admin: &sqlx::PgPool, role: &str) {
+        sqlx::query(AssertSqlSafe(format!(
+            "DO $$ BEGIN
+                 CREATE ROLE {role} NOSUPERUSER NOBYPASSRLS NOLOGIN;
+             EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL;
+             END $$"
+        )))
+        .execute(admin)
+        .await
+        .expect("create test role");
+    }
 
     /// A per-test Postgres schema; `drop` removes it (the macro calls it whether or not the
     /// test body panicked).
@@ -508,14 +547,45 @@ mod pg {
                 .options([("search_path", self.name.as_str())])
         }
 
-        /// The `Backend` of this test's schema: `AXL_TEST_PG_URL` with its `search_path`.
-        pub fn backend(&self) -> axle::config::Backend {
+        /// Connect options on this test's schema as `role` (`SET ROLE` at connect).
+        pub fn options_as(&self, role: &str) -> PgConnectOptions {
+            self.admin
+                .clone()
+                .options([("search_path", self.name.as_str()), ("role", role)])
+        }
+
+        /// A pool of the admin role on this test's schema, with no scope set.
+        pub async fn admin_pool(&self) -> sqlx::PgPool {
+            PgPoolOptions::new()
+                .max_connections(2)
+                .connect_with(self.options())
+                .await
+                .expect("connect admin test pool")
+        }
+
+        /// `AXL_TEST_PG_URL` on this test's schema, plus `-c` options.
+        pub fn url_with(&self, extra: &str) -> String {
             let url = std::env::var("AXL_TEST_PG_URL").expect("AXL_TEST_PG_URL");
             let sep = if url.contains('?') { '&' } else { '?' };
-            axle::config::Backend::Postgres(format!(
-                "{url}{sep}options=-c%20search_path%3D{}",
-                self.name
-            ))
+            format!("{url}{sep}options=-c%20search_path%3D{}{extra}", self.name)
+        }
+
+        /// The `Backend` of this test's schema: `AXL_TEST_PG_URL` with its `search_path`.
+        pub fn backend(&self) -> Backend {
+            Backend::Postgres(PgUrls::new(self.url_with("")))
+        }
+
+        /// The `Backend` of this test's schema as a deployment with a role split runs it:
+        /// `role` serves, the admin role migrates (`AXL_MIGRATE_DATABASE_URL`).
+        pub fn backend_as(&self, role: &str) -> Backend {
+            Backend::Postgres(PgUrls {
+                url: self.url_with(&format!("%20-c%20role%3D{role}")),
+                migrate_url: Some(self.url_with("")),
+            })
+        }
+
+        pub fn name(&self) -> &str {
+            &self.name
         }
 
         pub async fn drop(self) {
@@ -555,20 +625,42 @@ mod pg {
         TestSchema { admin, name }
     }
 
+    /// A fresh, migrated schema whose store runs as `APP_ROLE`: migrated by the admin role,
+    /// which grants `APP_ROLE` what the server's runtime role gets.
     pub async fn pg_store() -> (Arc<dyn Store>, TestSchema) {
         let schema = pg_bare_schema().await;
-        let scoped = schema
-            .admin
-            .clone()
-            .options([("search_path", schema.name.as_str())]);
-        let pool = PgPoolOptions::new()
+        let admin = schema.admin_pool().await;
+        ensure_role(&admin, APP_ROLE).await;
+        let runtime = PgPoolOptions::new()
             .max_connections(8)
-            .connect_with(scoped)
+            .connect_with(schema.options_as(APP_ROLE))
             .await
-            .expect("connect with test search_path");
-        let store = PostgresStore::from_pool(pool)
+            .expect("connect as the test app role");
+        let store = PostgresStore::from_pools(&admin, runtime)
             .await
             .expect("migrate test schema");
+        admin.close().await;
         (Arc::new(store), schema)
+    }
+
+    /// Two scopes of a fresh schema, both served as `APP_ROLE`: the default one and `b`.
+    pub async fn pg_two_scopes() -> (Arc<dyn Store>, Arc<dyn Store>, TestSchema) {
+        let schema = pg_bare_schema().await;
+        let admin = schema.admin_pool().await;
+        ensure_role(&admin, APP_ROLE).await;
+        admin.close().await;
+        let storage = open_storage(&schema.backend_as(APP_ROLE))
+            .await
+            .expect("open test storage");
+        let now = time::macros::datetime!(2026-01-01 0:00 UTC);
+        let a = storage
+            .scope_by_name(DEFAULT_SCOPE_NAME)
+            .await
+            .unwrap()
+            .expect("the default scope");
+        let b = storage.create_scope("b", now).await.expect("scope b");
+        let a = storage.scope(a.id).await.unwrap().expect("scope a's store");
+        let b = storage.scope(b.id).await.unwrap().expect("scope b's store");
+        (a, b, schema)
     }
 }

@@ -6,6 +6,11 @@ use time::Duration;
 pub enum ConfigError {
     #[error("unsupported database scheme: {0}")]
     UnknownScheme(String),
+    #[error(
+        "AXL_MIGRATE_DATABASE_URL needs a PostgreSQL DATABASE_URL and must be a PostgreSQL URL \
+         itself"
+    )]
+    MigrateUrl,
     #[error("missing required environment variable {0}")]
     Missing(&'static str),
     #[error("environment variable {0} must not be empty")]
@@ -219,7 +224,27 @@ pub fn trusted_header_name(raw: &str) -> Result<Option<String>, ConfigError> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Backend {
     Sqlite(String),
-    Postgres(String),
+    Postgres(PgUrls),
+}
+
+/// Where a PostgreSQL server connects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgUrls {
+    /// `DATABASE_URL`: the runtime role, which serves every request.
+    pub url: String,
+    /// `AXL_MIGRATE_DATABASE_URL`: the role that owns the schema and runs the migrations,
+    /// then grants the runtime role what it needs. `None`: the runtime role migrates.
+    pub migrate_url: Option<String>,
+}
+
+impl PgUrls {
+    /// The runtime URL alone: it migrates too.
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            migrate_url: None,
+        }
+    }
 }
 
 impl Backend {
@@ -227,9 +252,25 @@ impl Backend {
         let scheme = url.split_once(':').map_or(url, |(s, _)| s);
         match scheme {
             "sqlite" => Ok(Backend::Sqlite(url.to_string())),
-            "postgres" | "postgresql" => Ok(Backend::Postgres(url.to_string())),
+            "postgres" | "postgresql" => Ok(Backend::Postgres(PgUrls::new(url))),
             other => Err(ConfigError::UnknownScheme(other.to_string())),
         }
+    }
+
+    /// `from_url`, with the PostgreSQL migration URL when one is set. A migration URL is
+    /// refused for SQLite, which has one role, and must itself be a PostgreSQL URL.
+    pub fn from_urls(url: &str, migrate_url: Option<&str>) -> Result<Backend, ConfigError> {
+        let mut backend = Self::from_url(url)?;
+        let Some(migrate) = migrate_url.map(str::trim).filter(|m| !m.is_empty()) else {
+            return Ok(backend);
+        };
+        match (&mut backend, Self::from_url(migrate)?) {
+            (Backend::Postgres(urls), Backend::Postgres(_)) => {
+                urls.migrate_url = Some(migrate.to_string());
+            }
+            _ => return Err(ConfigError::MigrateUrl),
+        }
+        Ok(backend)
     }
 }
 
@@ -353,7 +394,10 @@ fn boolean(
 /// The backend named by `DATABASE_URL` (what the admin commands need, without the server's
 /// other settings).
 pub fn backend_from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Backend, ConfigError> {
-    Backend::from_url(&required(&get, "DATABASE_URL")?)
+    Backend::from_urls(
+        &required(&get, "DATABASE_URL")?,
+        get("AXL_MIGRATE_DATABASE_URL").as_deref(),
+    )
 }
 
 pub fn backend_from_env() -> Result<Backend, ConfigError> {
@@ -417,7 +461,7 @@ impl ServerConfig {
             None => None,
         };
         Ok(Self {
-            backend: Backend::from_url(&url)?,
+            backend: Backend::from_urls(&url, get("AXL_MIGRATE_DATABASE_URL").as_deref())?,
             bind,
             ui_auth: resolve_ui_auth(mode, bind, admin_secret, trusted_header)?,
             allowed_hosts: allowed_hosts(bind, get("AXL_ALLOWED_HOSTS").as_deref()),
@@ -538,6 +582,51 @@ mod tests {
         assert!(matches!(
             Backend::from_url("postgres://u@h/db").unwrap(),
             Backend::Postgres(_)
+        ));
+    }
+    #[test]
+    fn migrate_url_is_postgres_only() {
+        let lookup = |db: &'static str, migrate: Option<&'static str>| {
+            move |k: &str| match k {
+                "DATABASE_URL" => Some(db.to_string()),
+                "AXL_MIGRATE_DATABASE_URL" => migrate.map(str::to_string),
+                _ => None,
+            }
+        };
+        assert_eq!(
+            backend_from_lookup(lookup("postgres://app@h/db", Some("postgres://owner@h/db")))
+                .unwrap(),
+            Backend::Postgres(PgUrls {
+                url: "postgres://app@h/db".into(),
+                migrate_url: Some("postgres://owner@h/db".into()),
+            })
+        );
+        // Blank is unset.
+        assert_eq!(
+            backend_from_lookup(lookup("postgres://app@h/db", Some(" "))).unwrap(),
+            Backend::Postgres(PgUrls::new("postgres://app@h/db"))
+        );
+        for (db, migrate) in [
+            ("sqlite://./axl.db", "postgres://owner@h/db"),
+            ("postgres://app@h/db", "sqlite://./other.db"),
+        ] {
+            assert!(matches!(
+                backend_from_lookup(lookup(db, Some(migrate))),
+                Err(ConfigError::MigrateUrl)
+            ));
+        }
+        let config = ServerConfig::from_lookup(|k| match k {
+            "DATABASE_URL" => Some("postgres://app@h/db".into()),
+            "AXL_MIGRATE_DATABASE_URL" => Some("postgres://owner@h/db".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(matches!(
+            config.backend,
+            Backend::Postgres(PgUrls {
+                migrate_url: Some(_),
+                ..
+            })
         ));
     }
     #[test]

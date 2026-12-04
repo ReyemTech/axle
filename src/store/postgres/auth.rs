@@ -123,7 +123,9 @@ impl PostgresStore {
     ) -> StoreResult<Option<TokenId>> {
         let mut tx = self.db.write().await?;
         let id: Option<Uuid> = sqlx::query_scalar(
-            "UPDATE tokens SET last_used_at = $1 WHERE hash = $2 AND revoked_at IS NULL
+            "UPDATE tokens t SET last_used_at = $1 WHERE hash = $2 AND revoked_at IS NULL
+                AND EXISTS (SELECT 1 FROM token_grants g
+                             WHERE g.token_id = t.id AND g.scope_id = axl_current_scope())
              RETURNING id",
         )
         .bind(now)
@@ -137,7 +139,10 @@ impl PostgresStore {
     pub(super) async fn revoke_token(&self, id: TokenId, now: OffsetDateTime) -> StoreResult<()> {
         let mut tx = self.db.write().await?;
         let hash: Option<String> = sqlx::query_scalar(
-            "UPDATE tokens SET revoked_at = COALESCE(revoked_at, $1) WHERE id = $2 RETURNING hash",
+            "UPDATE tokens t SET revoked_at = COALESCE(revoked_at, $1) WHERE id = $2
+                AND EXISTS (SELECT 1 FROM token_grants g
+                             WHERE g.token_id = t.id AND g.scope_id = axl_current_scope())
+             RETURNING hash",
         )
         .bind(now)
         .bind(id.as_uuid())

@@ -1,14 +1,15 @@
-//! What `Storage` asks of the backend: reads of the unscoped `scopes` and `scope_keys`
-//! tables (no row-level security), and the role check.
+//! What `Storage` asks of the backend: the unscoped `scopes` and `scope_keys` tables (no
+//! row-level security), handles bound to other scopes, and the role check.
 
 use async_trait::async_trait;
 use sqlx::Row;
 use sqlx::postgres::PgRow;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::PostgresStore;
 use super::common::parse_text;
-use crate::domain::{ScopeId, ScopeInfo};
+use crate::domain::{ScopeId, ScopeInfo, ScopeState};
 use crate::store::scopes::ScopeBackend;
 use crate::store::{Isolation, ScopeKeyKind, StoreResult};
 
@@ -71,11 +72,44 @@ impl ScopeBackend for PostgresStore {
         Ok(id.map(Into::into))
     }
 
-    /// Superusers and `BYPASSRLS` roles ignore row-level security, even when it is forced.
+    fn rebound(&self, scope: ScopeId) -> Option<Self> {
+        Some(PostgresStore::rebound(self, scope))
+    }
+
+    async fn insert_scope(&self, name: &str, now: OffsetDateTime) -> StoreResult<ScopeInfo> {
+        let mut tx = self.db.write().await?;
+        let row = sqlx::query(
+            "INSERT INTO scopes (id, name, state, created_at) VALUES ($1, $2, $3, $4)
+             RETURNING id, name, state, created_at",
+        )
+        .bind(ScopeId::new().as_uuid())
+        .bind(name)
+        .bind(ScopeState::Active.as_str())
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await?;
+        let info = scope_from(&row)?;
+        tx.commit().await?;
+        Ok(info)
+    }
+
+    /// Superusers and `BYPASSRLS` roles ignore row-level security, even when it is forced;
+    /// a table's owner (or a member of its owning role) ignores it unless it is forced, and
+    /// nobody is filtered on a table where it is not enabled. The scoped tables are the
+    /// current schema's tables with a `scope_id` column, but for the two key tables.
     async fn isolation(&self) -> StoreResult<Isolation> {
         let (role, bypass): (String, bool) = sqlx::query_as(
-            "SELECT rolname::text, rolsuper OR rolbypassrls FROM pg_roles
-              WHERE rolname = current_user",
+            "SELECT rolname::text, rolsuper OR rolbypassrls OR EXISTS (
+                    SELECT 1 FROM pg_class c
+                      JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = 'scope_id'
+                                         AND NOT a.attisdropped
+                     WHERE c.relnamespace = current_schema()::regnamespace
+                       AND c.relkind = 'r'
+                       AND c.relname NOT IN ('scope_keys', 'token_grants')
+                       AND (NOT c.relrowsecurity
+                            OR (NOT c.relforcerowsecurity
+                                AND pg_has_role(c.relowner, 'USAGE'))))
+               FROM pg_roles WHERE rolname = current_user",
         )
         .fetch_one(&mut *self.db.read().await?)
         .await?;

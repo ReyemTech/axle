@@ -785,7 +785,16 @@ async fn serve(bind: Option<SocketAddr>, trusted_header: Option<String>) -> CliR
             .map(|f| format!(" (+ {})", f.display()))
             .unwrap_or_default()
     );
-    let store = open_store(&config.backend).await?;
+    let storage = axle::store::open_storage(&config.backend).await?;
+    if let axle::store::Isolation::Bypassed { role } = storage.isolation().await? {
+        eprintln!(
+            "axl: warning: the PostgreSQL role {role} bypasses row-level security (a superuser, BYPASSRLS, or \
+             a table owner without forced security); it is served because the database holds \
+             one scope, but a second scope is refused. Connect DATABASE_URL as a NOSUPERUSER \
+             NOBYPASSRLS role and migrate with AXL_MIGRATE_DATABASE_URL (docs/configuration.md)"
+        );
+    }
+    let store = axle::store::only_store(storage.as_ref()).await?;
     let addr = config.bind;
     let state = AppState::new(store, Arc::new(SystemClock), config).with_prices(prices);
     state.wake.clone().spawn_ticker(state.shutdown.clone());

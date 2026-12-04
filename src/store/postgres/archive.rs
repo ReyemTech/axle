@@ -16,7 +16,7 @@ use crate::store::archive::{
     ArchiveSource, Col, Deferred, Exported, HostTask, ImportOutcome, ImportPlan, MergeDb, Merger,
     Step, adjust_on_import, blocking_rows, check_order, count_delta, exported_tables, field_bool,
     field_f64, field_i64, field_json, field_str, field_ts, field_uuid, insert_fault, is_null,
-    json_value, replace_values, setting_events_spec, ts_text, verify_counts,
+    is_scoped, json_value, replace_values, setting_events_spec, ts_text, verify_counts,
 };
 use crate::store::{StoreError, StoreResult};
 
@@ -35,10 +35,23 @@ fn select_list(cols: Cols<'_>) -> String {
         .join(", ")
 }
 
+/// The rows of `table` that belong to the transaction's scope, for an export and its counts:
+/// row-level security keeps a scoped table's to its own; `tokens` is server-level, so only
+/// the ones granted the scope.
+fn export_pred(table: &str) -> &'static str {
+    if is_scoped(table) {
+        "true"
+    } else {
+        "EXISTS (SELECT 1 FROM token_grants g
+                  WHERE g.token_id = \"tokens\".id AND g.scope_id = axl_current_scope())"
+    }
+}
+
 fn select_sql(table: &str, spec: &Exported) -> String {
     format!(
-        "SELECT {} FROM \"{table}\" ORDER BY {}",
+        "SELECT {} FROM \"{table}\" WHERE {} ORDER BY {}",
         select_list(spec.columns),
+        export_pred(table),
         spec.order_by
     )
 }
@@ -458,7 +471,8 @@ async fn counts(c: &mut PgConnection) -> StoreResult<BTreeMap<String, u64>> {
     let mut out = BTreeMap::new();
     for (table, _) in exported_tables() {
         let n: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT COUNT(*)::int8 FROM \"{table}\""
+            "SELECT COUNT(*)::int8 FROM \"{table}\" WHERE {}",
+            export_pred(table)
         )))
         .fetch_one(&mut *c)
         .await?;

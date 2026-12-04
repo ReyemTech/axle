@@ -39,11 +39,22 @@ fn scope_pred(table: &str) -> &'static str {
     }
 }
 
+/// The rows of `table` that belong to the handle's scope (bound as `?1`), for an export and
+/// its counts: a scoped table's own, and the tokens granted the scope.
+fn export_pred(table: &str) -> &'static str {
+    if is_scoped(table) {
+        "scope_id = ?1"
+    } else {
+        "EXISTS (SELECT 1 FROM token_grants g /* unscoped: the grants */
+                  WHERE g.token_id = \"tokens\".id AND g.scope_id = ?1)"
+    }
+}
+
 fn select_sql(table: &str, spec: &Exported) -> String {
     format!(
         "SELECT {} FROM \"{table}\" WHERE {} ORDER BY {}",
         quoted(spec.columns),
-        scope_pred(table),
+        export_pred(table),
         spec.order_by
     )
 }
@@ -456,7 +467,7 @@ async fn counts(c: &mut SqliteConnection, in_scope: &str) -> StoreResult<BTreeMa
     for (table, _) in exported_tables() {
         let n: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM \"{table}\" WHERE {}",
-            scope_pred(table)
+            export_pred(table)
         )))
         .bind(in_scope)
         .fetch_one(&mut *c)
