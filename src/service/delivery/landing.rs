@@ -396,4 +396,33 @@ pub(crate) mod tests {
         let shut = pr(4, "d", "main", PrState::Closed, None);
         assert_eq!(stall(&shut, in_pr, &[]), Some(Stall::ClosedUnmerged));
     }
+
+    #[test]
+    fn a_stack_stalls_on_any_pr_in_a_closed_stack() {
+        use crate::domain::DeliveryStage;
+        use crate::service::delivery::github::{Stall, stack_stall};
+        let in_pr = Some(DeliveryStage::InPr);
+        let closed_parent = pr(1, "p", "main", PrState::Closed, None);
+        // #2 merged into the closed #1's branch; #3, the current PR, merged into main.
+        let stuck = merged(2, "t1", "p", 0);
+        let direct = merged(3, "t2", "main", 1);
+        let stack = [stuck.clone(), direct.clone()];
+        let known = [closed_parent, stuck, direct.clone()];
+        let (p, s) = stack_stall(&stack, in_pr, &known).unwrap();
+        assert_eq!(p.number, Some(2));
+        assert_eq!(
+            s,
+            Stall::ParentClosed {
+                parent: 1,
+                closed: 1
+            }
+        );
+        // Past Merged nothing stalls.
+        assert!(stack_stall(&stack, Some(DeliveryStage::Merged), &known).is_none());
+        // A superseded closed PR, or another merge into an unrelated branch, does not.
+        let superseded = pr(4, "old", "main", PrState::Closed, None);
+        let release = merged(5, "r", "release/1.4", 0);
+        let stack = [release, direct, superseded];
+        assert!(stack_stall(&stack, in_pr, &stack).is_none());
+    }
 }

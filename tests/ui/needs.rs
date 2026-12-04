@@ -924,6 +924,130 @@ async fn stacked_and_default_branch_merges_show_no_card() {
     assert!(!cards.iter().any(|(_, t)| t == "Merged to main"));
 }
 
+/// A task with one PR merged into main and another merged into a stack whose parent closed
+/// unmerged stays at In PR; the card names the stuck PR, not the task's current one.
+#[tokio::test]
+async fn a_stuck_stacked_pr_beside_a_direct_merge_is_a_card() {
+    let app = app().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let project = app
+        .state
+        .store
+        .get_project(a.agent.project_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    app.state
+        .delivery
+        .set_stages(
+            &project,
+            vec![
+                axle::domain::DeliveryStage::InPr,
+                axle::domain::DeliveryStage::Merged,
+            ],
+        )
+        .await
+        .unwrap();
+    let _parent = claimed_with(&app, &a, "Parent", 20).await;
+    // #30 stacks on the parent's branch; #31, linked after it, merges straight into main and
+    // so is the task's current PR.
+    let two = claimed_with(&app, &a, "Two PRs", 30).await;
+    app.state
+        .delivery
+        .link_pr(
+            Caller::Agent(&a),
+            two.id,
+            "https://github.com/acme/web-app/pull/31",
+        )
+        .await
+        .unwrap();
+    app.state
+        .tasks
+        .complete(
+            &a,
+            two.id,
+            Completion {
+                summary: "done".into(),
+                ..Completion::default()
+            },
+        )
+        .await
+        .unwrap();
+    pr_read(&app, 30, "feat/t1", "feat/p", Some(1)).await;
+    pr_read(&app, 31, "feat/t2", "main", Some(2)).await;
+    app.state
+        .store
+        .update_pr_snapshot(
+            &axle::store::PrSnapshot {
+                repo: "acme/web-app".into(),
+                number: 20,
+                state: axle::domain::PrState::Closed,
+                title: "PR 20".into(),
+                head_ref: "feat/p".into(),
+                head_sha: "20aa".into(),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: None,
+                merge_commit_sha: None,
+                mergeable: None,
+            },
+            app.clock.now(),
+        )
+        .await
+        .unwrap();
+    app.clock.advance(time::Duration::hours(7));
+    let cookie = app.login().await;
+    assert_eq!(
+        delivery_cards(&app, &cookie).await,
+        [("pr-closed".to_string(), "Two PRs".to_string())]
+    );
+    let board = app.get("/ui/needs", Some(&cookie)).await;
+    let text = board.text();
+    assert!(text.contains("PR #30"), "{text}");
+    assert!(
+        text.contains("Merged into #20's branch; #20 was closed unmerged"),
+        "{text}"
+    );
+    // The task page names the stuck PR too.
+    let page = app
+        .get(&format!("/ui/tasks/{}", two.id), Some(&cookie))
+        .await;
+    let text = page.text();
+    assert!(
+        text.contains("PR #30 merged into #20's branch, but #20 was closed unmerged"),
+        "{text}"
+    );
+    // Dismissed, it stays hidden while the stuck PR is unchanged; a new head brings it back.
+    let card = hide_fields(&app, &cookie, "pr-closed").await;
+    hide(&app, &cookie, &card, "dismiss").await;
+    pr_read(&app, 31, "feat/t2", "main", Some(2)).await;
+    assert!(delivery_cards(&app, &cookie).await.is_empty());
+    app.state
+        .store
+        .update_pr_snapshot(
+            &axle::store::PrSnapshot {
+                repo: "acme/web-app".into(),
+                number: 30,
+                state: axle::domain::PrState::Merged,
+                title: "PR 30".into(),
+                head_ref: "feat/t1".into(),
+                head_sha: "30bb".into(),
+                base_ref: "feat/p".into(),
+                default_branch: Some("main".into()),
+                merged_at: Some(app.clock.now()),
+                merge_commit_sha: Some("m30".into()),
+                mergeable: None,
+            },
+            app.clock.now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        delivery_cards(&app, &cookie).await,
+        [("pr-closed".to_string(), "Two PRs".to_string())]
+    );
+}
+
 /// Sets `key` to `value` for `scope`.
 async fn setting(app: &App, scope: SettingScope, key: &str, value: serde_json::Value) {
     axle::service::settings::set(&*app.state.store, app.clock.now(), scope, key, &value)

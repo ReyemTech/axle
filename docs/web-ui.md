@@ -353,7 +353,10 @@ A card is one of:
   [GitHub source](delivery.md#github)), with the PR and a link to the task page, where you
   can link another PR, mark it done or force release it. A PR merged into the default
   branch, or into its stack parent's branch ([it follows the parent](delivery.md#what-it-does)),
-  is never a card.
+  is never a card. Every PR of a task's stack is checked, not only its current one: when one
+  PR merged into main but another sits in a stack closed unmerged, the PR closed unmerged
+  card (and the task page) names that stuck PR. An older PR closed unmerged that another PR
+  replaced is not a card.
 - **PR conflict**: a claimed or delivering task whose open PR has conflicted with its base
   for its project's [`needs_you.conflict_after_hours`](#settings) when that is set, else
   `needs_you.escalate_after_hours` (6 hours by default):

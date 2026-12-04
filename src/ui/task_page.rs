@@ -527,6 +527,17 @@ async fn delivery_panel(
         }
         None => Vec::new(),
     };
+    // A stall reads every PR of the stack (`stack_stall`), naming a stuck PR other than
+    // the one shown.
+    let stalled = match github {
+        Some(shown) => {
+            let stack = state.store.task_prs(&[task.id]).await?;
+            let known = super::delivery::merged_lineage(&*state.store, &stack).await?;
+            crate::service::delivery::github::stack_stall(&stack, task.delivery_stage, &known)
+                .map(|(p, s)| ((p.url != shown.url).then_some(p.number).flatten(), s))
+        }
+        None => None,
+    };
     let candidates = match (&state.poller, &pr) {
         (Some(poller), None) => poller.candidates(task.id),
         _ => Vec::new(),
@@ -583,25 +594,25 @@ async fn delivery_panel(
                 })
                 .map(|sha| format!("https://github.com/{}/commit/{sha}", p.repo))
         }),
-        stalled: github
-            .and_then(|p| crate::service::delivery::github::stall(p, task.delivery_stage, &known))
-            .map(|s| match s {
-                crate::service::delivery::github::Stall::ClosedUnmerged => {
-                    "PR closed unmerged: link another PR, mark the task done or force release it."
-                        .to_string()
-                }
-                crate::service::delivery::github::Stall::ParentClosed { parent, closed } => {
-                    format!(
-                        "Merged into #{parent}'s branch, but #{closed} was closed unmerged, so \
-                         the work never reached the default branch: link another PR, mark the \
-                         task done or force release it."
-                    )
-                }
-                crate::service::delivery::github::Stall::MergedInto(b) => format!(
-                    "Merged into {b}, not the default branch: link another PR, mark the task \
+        stalled: stalled.map(|(n, s)| match s {
+            crate::service::delivery::github::Stall::ClosedUnmerged => {
+                "PR closed unmerged: link another PR, mark the task done or force release it."
+                    .to_string()
+            }
+            crate::service::delivery::github::Stall::ParentClosed { parent, closed } => {
+                // Another PR of the stack than the one shown is named.
+                let lead = n.map_or_else(|| "Merged".into(), |n| format!("PR #{n} merged"));
+                format!(
+                    "{lead} into #{parent}'s branch, but #{closed} was closed \
+                         unmerged, so the work never reached the default branch: link another \
+                         PR, mark the task done or force release it."
+                )
+            }
+            crate::service::delivery::github::Stall::MergedInto(b) => format!(
+                "Merged into {b}, not the default branch: link another PR, mark the task \
                      done or force release it."
-                ),
-            }),
+            ),
+        }),
         follows: github.and_then(|p| {
             crate::service::delivery::github::follows_note(p, task.delivery_stage, &known)
         }),

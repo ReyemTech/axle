@@ -900,7 +900,7 @@ async fn delivery_needs(
     now: OffsetDateTime,
 ) -> StoreResult<Vec<NeedCard>> {
     use crate::domain::{CiState, PrState};
-    use crate::service::delivery::github::{Stall, stall};
+    use crate::service::delivery::github::{Stall, stack_stall};
     let mut delivering = state
         .store
         .list_tasks(&TaskFilter {
@@ -910,27 +910,42 @@ async fn delivery_needs(
         .await?;
     delivering.sort_by_key(|t| t.updated_at);
     let ids: Vec<TaskId> = delivering.iter().map(|t| t.id).collect();
-    // A stall reads the task's current PR (`current_pr`).
-    let prs: std::collections::HashMap<TaskId, crate::domain::TaskPr> =
-        crate::store::current_by_task(&state.store.task_prs(&ids).await?);
+    // A stall reads every PR of the task's stack (`stack_stall`): its current PR
+    // (`current_pr`), and any other merged PR that sits in a stack closed unmerged.
+    let mut stacks: std::collections::HashMap<TaskId, Vec<crate::domain::TaskPr>> =
+        std::collections::HashMap::new();
+    for p in state.store.task_prs(&ids).await? {
+        stacks.entry(p.task_id).or_default().push(p);
+    }
     // Merged PRs' stack parents: a merge into the default branch, or into a parent's branch
     // that follows it, is not a card (`stall`).
-    let merged: Vec<crate::domain::TaskPr> = prs
+    let merged: Vec<crate::domain::TaskPr> = stacks
         .values()
+        .flatten()
         .filter(|p| p.state == PrState::Merged)
         .cloned()
         .collect();
     let known = crate::service::delivery::landing::lineage(&*state.store, &merged).await?;
     let mut cards = Vec::new();
     for t in delivering {
-        let Some(pr) = prs.get(&t.id).filter(|p| p.number.is_some()) else {
+        let Some(stack) = stacks.get(&t.id) else {
+            continue;
+        };
+        let stalled = stack_stall(stack, t.delivery_stage, &known);
+        // The card is about the stuck PR when one is, else the current one.
+        let Some(pr) = stalled
+            .as_ref()
+            .map(|(p, _)| *p)
+            .or_else(|| crate::store::current_pr(stack))
+            .filter(|p| p.number.is_some())
+        else {
             continue;
         };
         // When the problem started: what "waiting" counts from and the grace period runs
         // from (`checked_at` moves every poll, so it is only a fallback).
         let fallback = pr.checked_at.unwrap_or(t.updated_at);
         let ended = |p: &crate::domain::TaskPr| p.closed_at.or(p.merged_at).unwrap_or(fallback);
-        let (need, preview, at) = match stall(pr, t.delivery_stage, &known) {
+        let (need, preview, at) = match stalled.map(|(_, s)| s) {
             Some(Stall::ClosedUnmerged) => (Need::PrClosedUnmerged, None, ended(pr)),
             Some(Stall::ParentClosed { parent, closed }) => (
                 Need::PrClosedUnmerged,
