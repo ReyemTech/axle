@@ -144,9 +144,11 @@ pub fn waiting_for(
     out
 }
 
-/// `waiting_for`, one entry per merged PR.
+/// `waiting_for`, one entry per merged PR, plus the merge commit a task's Merged stage
+/// recorded when none of its own PRs carries it: a stacked PR that followed another task's
+/// PR into the default branch landed with that PR's (squash or rebase) commit.
 fn waiting_rows(in_flight: &[InFlight], d: &ProjectDelivery, stage: DeliveryStage) -> Vec<Waiting> {
-    in_flight
+    let waiting: Vec<&InFlight> = in_flight
         .iter()
         .filter(|f| f.task.project_id == d.project_id)
         .filter(|f| {
@@ -154,6 +156,9 @@ fn waiting_rows(in_flight: &[InFlight], d: &ProjectDelivery, stage: DeliveryStag
                 .delivery_stage
                 .is_some_and(|s| s >= DeliveryStage::Merged && s < stage)
         })
+        .collect();
+    let mut rows: Vec<Waiting> = waiting
+        .iter()
         .filter_map(|f| {
             let sha = f.pr.merge_commit_sha.as_deref().filter(|s| hex(s))?;
             Some(Waiting {
@@ -163,7 +168,25 @@ fn waiting_rows(in_flight: &[InFlight], d: &ProjectDelivery, stage: DeliveryStag
                 recorded_at: f.waiting_since,
             })
         })
-        .collect()
+        .collect();
+    for f in &waiting {
+        let Some(sha) = f.merged_sha.as_deref().filter(|s| hex(s)) else {
+            continue;
+        };
+        if rows
+            .iter()
+            .any(|w| w.task == f.task.id && w.merge_sha.eq_ignore_ascii_case(sha))
+        {
+            continue;
+        }
+        rows.push(Waiting {
+            task: f.task.id,
+            merge_sha: sha.to_ascii_lowercase(),
+            merged_at: f.waiting_since,
+            recorded_at: f.waiting_since,
+        });
+    }
+    rows
 }
 
 /// Whether `d` reads releases (`Releases`), tags (`Tags`) or deployments (`Deployments`).
@@ -1025,5 +1048,44 @@ mod tests {
         assert!(tag_matches(Some("*"), "x"));
         assert!(tag_matches(Some("stable"), "stable"));
         assert!(!tag_matches(Some("stable"), "stable-2"));
+    }
+
+    #[test]
+    fn a_follower_waits_with_the_commit_its_parent_landed() {
+        use crate::domain::{DeliveryStage, PrState, ProjectDelivery};
+        use crate::service::delivery::landing::tests::{T0, pr};
+        use crate::store::InFlight;
+        let mut task = crate::service::autonomy::text::tests::task("child");
+        task.delivery_stage = Some(DeliveryStage::Merged);
+        let mut delivery = ProjectDelivery {
+            project_id: task.project_id,
+            stages: Vec::new(),
+            repo: Some("acme/web".into()),
+            github_enabled: true,
+            release_source: crate::domain::ReleaseSource::GithubReleases,
+            tag_pattern: None,
+            deploy_source: crate::domain::DeploySource::GithubDeployments,
+            required_environment: "production".into(),
+            updated_at: T0,
+        };
+        delivery.stages = vec![
+            DeliveryStage::InPr,
+            DeliveryStage::Merged,
+            DeliveryStage::Released,
+        ];
+        // The child's own merge commit is `sha2` (into its parent's branch); the parent was
+        // squash-merged as `abc123`, which the child's Merged stage recorded.
+        let mut child = pr(2, "b", "a", PrState::Merged, Some(0));
+        child.merge_commit_sha = Some("0002".into());
+        let f = InFlight {
+            task,
+            pr: child,
+            delivery: delivery.clone(),
+            waiting_since: T0,
+            merged_sha: Some("abc123".into()),
+        };
+        let waiting = waiting_for(&[f], &delivery, DeliveryStage::Released);
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].merge_sha, "abc123");
     }
 }

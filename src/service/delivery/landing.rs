@@ -21,10 +21,11 @@ pub enum Landing {
     /// Open or closed: nothing landed.
     NotMerged,
     /// In the default branch: `by` is the PR whose merge reached it (the PR itself, or the
-    /// root of its stack), with that merge's commit.
+    /// root of its stack), with that merge's commit and time (when the work landed).
     Default {
         by: Option<i64>,
         sha: Option<String>,
+        at: Option<time::OffsetDateTime>,
     },
     /// Merged into the branch of `parent`, whose chain waits on the open PR `waiting_on`
     /// (the parent itself, or one of its own parents).
@@ -85,6 +86,7 @@ pub fn landing(pr: &TaskPr, known: &[TaskPr]) -> Landing {
             return Landing::Default {
                 by: cur.number,
                 sha: cur.merge_commit_sha.clone(),
+                at: cur.merged_at,
             };
         }
         let Some(parent) = parent_of(cur, known) else {
@@ -175,15 +177,21 @@ pub async fn lineage(store: &dyn Store, prs: &[TaskPr]) -> StoreResult<Vec<TaskP
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::domain::{CiState, PrLinkedBy, ProjectId, ReviewState, TaskId};
     use time::OffsetDateTime;
     use time::macros::datetime;
 
-    const T0: OffsetDateTime = datetime!(2026-12-04 09:00 UTC);
+    pub(crate) const T0: OffsetDateTime = datetime!(2026-12-04 09:00 UTC);
 
-    fn pr(n: i64, head: &str, base: &str, state: PrState, merged_min: Option<i64>) -> TaskPr {
+    pub(crate) fn pr(
+        n: i64,
+        head: &str,
+        base: &str,
+        state: PrState,
+        merged_min: Option<i64>,
+    ) -> TaskPr {
         TaskPr {
             task_id: TaskId::new(),
             project_id: ProjectId::new(),
@@ -234,7 +242,8 @@ mod tests {
             landing(&p, &[]),
             Landing::Default {
                 by: Some(1),
-                sha: Some("sha1".into())
+                sha: Some("sha1".into()),
+                at: Some(T0)
             }
         );
     }
@@ -258,9 +267,11 @@ mod tests {
         let mid = merged(2, "b", "a", 5);
         let leaf = merged(3, "c", "b", 1);
         let known = vec![root.clone(), mid.clone(), leaf.clone()];
+        // Landed with the root, at the root's merge time.
         let at_root = Landing::Default {
             by: Some(1),
             sha: Some("sha1".into()),
+            at: Some(T0 + time::Duration::minutes(10)),
         };
         assert_eq!(landing(&leaf, &known), at_root);
         assert_eq!(landing(&mid, &known), at_root);
