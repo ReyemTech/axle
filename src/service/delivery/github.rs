@@ -89,6 +89,30 @@ pub fn stall(pr: &TaskPr, stage: Option<DeliveryStage>, known: &[TaskPr]) -> Opt
     }
 }
 
+/// The PR that stalls a task, and why, across its whole stack (`stack`: its `task_prs` rows,
+/// `known`: their `landing::lineage`): its current PR (`current_pr`) by `stall`, else another
+/// merged PR of the stack that sits in a stack closed unmerged. That one keeps the task from
+/// reaching Merged (`stack_merge`) whatever its current PR did. Another PR closed unmerged was
+/// superseded, and another merge into an unrelated branch does not hold the task back, so
+/// neither stalls it.
+pub fn stack_stall<'a>(
+    stack: &'a [TaskPr],
+    stage: Option<DeliveryStage>,
+    known: &[TaskPr],
+) -> Option<(&'a TaskPr, Stall)> {
+    let current = crate::store::current_pr(stack)?;
+    if let Some(s) = stall(current, stage, known) {
+        return Some((current, s));
+    }
+    stack
+        .iter()
+        .filter(|p| p.url != current.url && p.number.is_some())
+        .find_map(|p| match stall(p, stage, known) {
+            Some(s @ Stall::ParentClosed { .. }) => Some((p, s)),
+            _ => None,
+        })
+}
+
 /// The note for a task whose merged PR follows its stack parent: "Merged into #N's branch;
 /// follows #N", naming the open PR the chain waits on when that is another one.
 pub fn follows_note(pr: &TaskPr, stage: Option<DeliveryStage>, known: &[TaskPr]) -> Option<String> {
