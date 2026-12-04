@@ -12,7 +12,7 @@ use axle::clock::{Clock, TestClock};
 use axle::config::ServerConfig;
 use axle::domain::{
     Actor, Address, AgentId, Eligibility, Importance, SessionId, Task, TaskId, TurnState,
-    WakeChannel, WakeKind, WakeOutcome, WakeTrigger,
+    WakeAttempt, WakeChannel, WakeKind, WakeOutcome, WakeTrigger,
 };
 use axle::events::{Event, EventBus};
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
@@ -571,6 +571,510 @@ store_matrix!(a_human_direct_message_wakes_the_agent, |store: Arc<
     assert_eq!(env.woken(&other, WakeTrigger::DirectMessage).await, 1);
 });
 
+store_matrix!(
+    a_second_human_direct_message_to_an_idle_session_bypasses_the_session_cap,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let session = env.session_of(PA, "a").await;
+        env.idle(&session).await;
+
+        env.messages
+            .send_as_human(message(Address::Agent(session.agent.id), "first thought"))
+            .await
+            .unwrap();
+        env.wakes(session.session.id);
+        env.wake
+            .on_turn(session.session.id, TurnState::Busy)
+            .await
+            .unwrap();
+        env.advance(Duration::seconds(20));
+        env.go_idle_and_tick(&session).await;
+        env.messages
+            .send_as_human(message(Address::Agent(session.agent.id), "second thought"))
+            .await
+            .unwrap();
+
+        assert_eq!(env.woken(&session, WakeTrigger::DirectMessage).await, 2);
+        assert!(env.pending(&session).await.is_empty());
+        let attempts = env
+            .store
+            .wake_attempts(
+                &AttemptQuery {
+                    kind: WakeKind::Wake,
+                    outcome: WakeOutcome::Deferred,
+                    session: Some(session.session.id),
+                    task: None,
+                    from_agent: None,
+                    triggers: Some(vec![WakeTrigger::DirectMessage]),
+                    since: T0,
+                    per_prompt: false,
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        assert!(attempts.is_empty());
+    }
+);
+
+store_matrix!(
+    human_direct_messages_bypass_the_hourly_session_cap,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let session = env.session_of(PA, "a").await;
+        env.idle(&session).await;
+        for minutes_ago in 2..=31 {
+            env.store
+                .insert_wake_attempt(&WakeAttempt {
+                    id: uuid::Uuid::now_v7(),
+                    kind: WakeKind::Wake,
+                    trigger: WakeTrigger::NewTask,
+                    task_id: None,
+                    session_id: Some(session.session.id),
+                    from_agent_id: None,
+                    runner_id: None,
+                    run_id: None,
+                    outcome: WakeOutcome::Sent,
+                    detail: None,
+                    pr_url: None,
+                    at: T0 - Duration::minutes(minutes_ago),
+                })
+                .await
+                .unwrap();
+        }
+
+        env.messages
+            .send_as_human(message(
+                Address::Session(session.session.id),
+                "please take a look",
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(env.woken(&session, WakeTrigger::DirectMessage).await, 1);
+        assert!(env.pending(&session).await.is_empty());
+    }
+);
+
+store_matrix!(
+    new_task_wakes_remain_subject_to_the_hourly_session_cap,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let session = env.session_of(PA, "a").await;
+        env.idle(&session).await;
+        for minutes_ago in 2..=31 {
+            env.store
+                .insert_wake_attempt(&WakeAttempt {
+                    id: uuid::Uuid::now_v7(),
+                    kind: WakeKind::Wake,
+                    trigger: WakeTrigger::NewTask,
+                    task_id: None,
+                    session_id: Some(session.session.id),
+                    from_agent_id: None,
+                    runner_id: None,
+                    run_id: None,
+                    outcome: WakeOutcome::Sent,
+                    detail: None,
+                    pr_url: None,
+                    at: T0 - Duration::minutes(minutes_ago),
+                })
+                .await
+                .unwrap();
+        }
+
+        let task = env.human_task(PA, "hourly capped task").await;
+
+        let sent = env
+            .store
+            .wake_attempts(
+                &AttemptQuery {
+                    kind: WakeKind::Wake,
+                    outcome: WakeOutcome::Sent,
+                    session: Some(session.session.id),
+                    task: Some(task.id),
+                    from_agent: None,
+                    triggers: Some(vec![WakeTrigger::NewTask]),
+                    since: T0,
+                    per_prompt: false,
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        assert!(sent.is_empty());
+        let attempts = env
+            .store
+            .wake_attempts(
+                &AttemptQuery {
+                    kind: WakeKind::Wake,
+                    outcome: WakeOutcome::Deferred,
+                    session: Some(session.session.id),
+                    task: Some(task.id),
+                    from_agent: None,
+                    triggers: Some(vec![WakeTrigger::NewTask]),
+                    since: T0,
+                    per_prompt: false,
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(
+            attempts[0].detail.as_deref(),
+            Some("session cap: 30 wakes per hour")
+        );
+    }
+);
+
+store_matrix!(
+    a_peer_direct_message_to_an_idle_session_remains_subject_to_the_session_cap,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let recipient = env.session_of(PA, "a").await;
+        let peer = env.session_of(PB, "b").await;
+        env.idle(&recipient).await;
+
+        env.messages
+            .send_as_human(message(
+                Address::Session(recipient.session.id),
+                "first thought",
+            ))
+            .await
+            .unwrap();
+        env.wakes(recipient.session.id);
+        env.wake
+            .on_turn(recipient.session.id, TurnState::Busy)
+            .await
+            .unwrap();
+        env.advance(Duration::seconds(20));
+        env.go_idle_and_tick(&recipient).await;
+        env.send(
+            &peer,
+            Address::Session(recipient.session.id),
+            "a peer follow-up",
+        )
+        .await;
+
+        assert_eq!(env.woken(&recipient, WakeTrigger::PeerMessage).await, 0);
+        assert_eq!(env.pending(&recipient).await.len(), 1);
+        let attempts = env
+            .store
+            .wake_attempts(
+                &AttemptQuery {
+                    kind: WakeKind::Wake,
+                    outcome: WakeOutcome::Deferred,
+                    session: Some(recipient.session.id),
+                    task: None,
+                    from_agent: Some(peer.agent.id),
+                    triggers: Some(vec![WakeTrigger::PeerMessage]),
+                    since: T0,
+                    per_prompt: false,
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(
+            attempts[0].detail.as_deref(),
+            Some("session cap: 1 wake per minute")
+        );
+    }
+);
+
+store_matrix!(
+    a_busy_non_steerable_session_keeps_the_busy_defer_reason_when_capped,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let session = env.session_of(PA, "a").await;
+        env.idle(&session).await;
+
+        env.messages
+            .send_as_human(message(Address::Agent(session.agent.id), "first thought"))
+            .await
+            .unwrap();
+        env.wakes(session.session.id);
+        env.wake
+            .on_turn(session.session.id, TurnState::Busy)
+            .await
+            .unwrap();
+
+        env.advance(Duration::seconds(20));
+        env.messages
+            .send_as_human(message(Address::Agent(session.agent.id), "second thought"))
+            .await
+            .unwrap();
+
+        let attempts = env
+            .store
+            .wake_attempts(
+                &AttemptQuery {
+                    kind: WakeKind::Wake,
+                    outcome: WakeOutcome::Deferred,
+                    session: Some(session.session.id),
+                    task: None,
+                    from_agent: None,
+                    triggers: Some(vec![WakeTrigger::DirectMessage]),
+                    since: T0,
+                    per_prompt: false,
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].detail.as_deref(), Some("busy"));
+    }
+);
+
+store_matrix!(
+    a_busy_steerable_session_steers_human_mail_over_the_session_cap,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let session = env.session_of(PA, "a").await;
+        env.store
+            .report_turn(
+                session.session.id,
+                Some(TurnState::Idle),
+                Some(WakeChannel::OpencodeApi),
+                env.now() - Duration::seconds(10),
+            )
+            .await
+            .unwrap();
+        env.beat(&session).await;
+
+        env.messages
+            .send_as_human(message(Address::Agent(session.agent.id), "first thought"))
+            .await
+            .unwrap();
+        env.wakes(session.session.id);
+        env.wake
+            .on_turn(session.session.id, TurnState::Busy)
+            .await
+            .unwrap();
+
+        env.advance(Duration::seconds(20));
+        env.messages
+            .send_as_human(message(Address::Agent(session.agent.id), "second thought"))
+            .await
+            .unwrap();
+
+        let sent = env
+            .store
+            .wake_attempts(
+                &AttemptQuery {
+                    kind: WakeKind::Wake,
+                    outcome: WakeOutcome::Sent,
+                    session: Some(session.session.id),
+                    task: None,
+                    from_agent: None,
+                    triggers: Some(vec![WakeTrigger::DirectMessage]),
+                    since: T0,
+                    per_prompt: false,
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(
+            sent.iter()
+                .any(|attempt| attempt.detail.as_deref() == Some("steer"))
+        );
+    }
+);
+
+store_matrix!(
+    a_reserved_busy_steer_keeps_the_busy_defer_reason_when_capped,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let session = env.session_of(PA, "a").await;
+        env.store
+            .report_turn(
+                session.session.id,
+                Some(TurnState::Idle),
+                Some(WakeChannel::OpencodeApi),
+                env.now() - Duration::seconds(10),
+            )
+            .await
+            .unwrap();
+        env.beat(&session).await;
+        env.wake
+            .on_turn(session.session.id, TurnState::Busy)
+            .await
+            .unwrap();
+
+        env.messages
+            .send_as_human(message(Address::Agent(session.agent.id), "first thought"))
+            .await
+            .unwrap();
+        assert_eq!(env.woken(&session, WakeTrigger::DirectMessage).await, 1);
+        env.wakes(session.session.id);
+
+        env.advance(Duration::seconds(20));
+        env.messages
+            .send_as_human(message(Address::Agent(session.agent.id), "second thought"))
+            .await
+            .unwrap();
+
+        let attempts = env
+            .store
+            .wake_attempts(
+                &AttemptQuery {
+                    kind: WakeKind::Wake,
+                    outcome: WakeOutcome::Deferred,
+                    session: Some(session.session.id),
+                    task: None,
+                    from_agent: None,
+                    triggers: Some(vec![WakeTrigger::DirectMessage]),
+                    since: T0,
+                    per_prompt: false,
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].detail.as_deref(), Some("busy"));
+    }
+);
+
+store_matrix!(
+    human_wakes_are_not_deferred_with_a_cap_reason_for_another_session,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let capped = env.session_of(PA, "same-agent").await;
+        let busy = env.session_of(PA, "same-agent").await;
+        env.store
+            .report_turn(
+                capped.session.id,
+                Some(TurnState::Idle),
+                Some(WakeChannel::OpencodeApi),
+                env.now() - Duration::seconds(10),
+            )
+            .await
+            .unwrap();
+        env.beat(&capped).await;
+        env.busy(&busy).await;
+
+        env.messages
+            .send_as_human(message(Address::Agent(capped.agent.id), "first thought"))
+            .await
+            .unwrap();
+        env.wakes(capped.session.id);
+        env.wake
+            .on_turn(capped.session.id, TurnState::Busy)
+            .await
+            .unwrap();
+
+        env.advance(Duration::seconds(20));
+        env.beat(&busy).await;
+        env.messages
+            .send_as_human(message(Address::Agent(capped.agent.id), "second thought"))
+            .await
+            .unwrap();
+
+        let attempts = env
+            .store
+            .wake_attempts(
+                &AttemptQuery {
+                    kind: WakeKind::Wake,
+                    outcome: WakeOutcome::Deferred,
+                    session: None,
+                    task: None,
+                    from_agent: None,
+                    triggers: Some(vec![WakeTrigger::DirectMessage]),
+                    since: T0,
+                    per_prompt: false,
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        assert!(attempts.iter().all(|attempt| {
+            attempt.detail.as_deref() != Some("session cap: 1 wake per minute")
+                && attempt.detail.as_deref() != Some("session cap: 30 wakes per hour")
+        }));
+    }
+);
+
+store_matrix!(
+    human_mail_steers_an_available_busy_session_when_another_is_reserved,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let capped = env.session_of(PA, "same-agent").await;
+        let reserved = env.session_of(PA, "same-agent").await;
+        for session in [&capped, &reserved] {
+            env.store
+                .report_turn(
+                    session.session.id,
+                    Some(TurnState::Idle),
+                    Some(WakeChannel::OpencodeApi),
+                    env.now() - Duration::seconds(10),
+                )
+                .await
+                .unwrap();
+            env.beat(session).await;
+        }
+
+        env.messages
+            .send_as_human(message(Address::Agent(capped.agent.id), "first thought"))
+            .await
+            .unwrap();
+        env.wakes(capped.session.id);
+        env.wake
+            .on_turn(capped.session.id, TurnState::Busy)
+            .await
+            .unwrap();
+        env.wake
+            .on_turn(reserved.session.id, TurnState::Busy)
+            .await
+            .unwrap();
+
+        // The next agent wake is steered to Reserved, leaving its steer reservation active.
+        env.messages
+            .send_as_human(message(Address::Agent(capped.agent.id), "second thought"))
+            .await
+            .unwrap();
+        assert_eq!(env.woken(&capped, WakeTrigger::DirectMessage).await, 2);
+        assert_eq!(env.woken(&reserved, WakeTrigger::DirectMessage).await, 0);
+        env.wakes(capped.session.id);
+
+        env.advance(Duration::seconds(20));
+        env.beat(&capped).await;
+        env.messages
+            .send_as_human(message(Address::Agent(capped.agent.id), "third thought"))
+            .await
+            .unwrap();
+
+        assert_eq!(env.woken(&reserved, WakeTrigger::DirectMessage).await, 1);
+        let attempts = env
+            .store
+            .wake_attempts(
+                &AttemptQuery {
+                    kind: WakeKind::Wake,
+                    outcome: WakeOutcome::Deferred,
+                    session: None,
+                    task: None,
+                    from_agent: None,
+                    triggers: Some(vec![WakeTrigger::DirectMessage]),
+                    since: T0,
+                    per_prompt: false,
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        assert!(attempts.iter().all(|attempt| {
+            !attempt
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.starts_with("session cap:"))
+        }));
+    }
+);
+
 store_matrix!(an_agent_direct_message_wakes_the_recipient, |store: Arc<
     dyn Store,
 >| async move {
@@ -877,6 +1381,50 @@ store_matrix!(new_task_skips_sessions_held_by_their_limit, |store: Arc<
     assert_eq!(env.woken(&fine, WakeTrigger::NewTask).await, 1);
     assert_eq!(env.woken(&unread, WakeTrigger::NewTask).await, 1);
 });
+
+store_matrix!(
+    new_task_wakes_remain_subject_to_the_session_cap,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let session = env.session_of(PA, "a").await;
+        env.idle(&session).await;
+
+        env.human_task(PA, "first task").await;
+        env.wakes(session.session.id);
+        env.wake
+            .on_turn(session.session.id, TurnState::Busy)
+            .await
+            .unwrap();
+        env.advance(Duration::seconds(20));
+        env.go_idle_and_tick(&session).await;
+        let second = env.human_task(PA, "second task").await;
+
+        assert_eq!(env.woken(&session, WakeTrigger::NewTask).await, 1);
+        assert_eq!(env.pending(&session).await.len(), 1);
+        let attempts = env
+            .store
+            .wake_attempts(
+                &AttemptQuery {
+                    kind: WakeKind::Wake,
+                    outcome: WakeOutcome::Deferred,
+                    session: Some(session.session.id),
+                    task: Some(second.id),
+                    from_agent: None,
+                    triggers: Some(vec![WakeTrigger::NewTask]),
+                    since: T0,
+                    per_prompt: false,
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(
+            attempts[0].detail.as_deref(),
+            Some("session cap: 1 wake per minute")
+        );
+    }
+);
 
 store_matrix!(deferred_new_task_rechecks_the_limit, |store: Arc<
     dyn Store,

@@ -363,8 +363,9 @@ unfinished task is released to `open`, not retried the same day after `timeout` 
   is refused.
 - **Dedupe:** same requester, target project and normalised title within 10 minutes returns
   the existing request.
-- **Limits:** 10 requests per agent per hour, 20 pending per target project; one wake per
-  session per minute and 30 per hour; one per task per 5 minutes.
+- **Limits:** 10 requests per agent per hour, 20 pending per target project; one peer/task
+  wake per session per minute and 30 per hour; one peer/task wake per task per 5 minutes.
+  Human-triggered wakes bypass the per-session caps and task gap.
 - **Peer-triggered wakes** (Controller's call): a peer post in an owned thread counts toward
   the depth and cycle guards. Its depth is the poster's own task depth + 1; above 2, or when
   the poster's project is already in the owned task's chain, the post is delivered but wakes

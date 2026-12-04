@@ -99,8 +99,8 @@ These are not configurable yet:
 | Enrollment and device-login requests | 10 per minute per client IP |
 | One-time code lifetime | 15 minutes, single use |
 | Device login lifetime | 10 minutes, polled every 7 seconds |
-| Wakes per session | 1 per minute and 30 per hour |
-| Wakes of one session about the same task | 1 per 5 minutes (wakes the human caused skip this gap; a held wake is deferred, not dropped) |
+| Peer and task wakes per session | 1 per minute and 30 per hour; human mail is exempt |
+| Peer and task wakes of one session about the same task | 1 per 5 minutes (human mail skips this gap and the session caps; a held wake is deferred, not dropped) |
 | A woken session's reservation (time to claim) | 2 minutes |
 | A session counts as idle after reporting idle for | 5 seconds |
 | Wake ticker (expire reservations, place queued work) | every 15 seconds |

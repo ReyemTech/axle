@@ -11,7 +11,9 @@ use crate::domain::{
 use crate::store::{Claimant, PendingWake, StoreResult, eligible};
 
 use super::guards::{self, GuardError};
-use super::{Attempt, DEFERRED_BUSY, WakeService, held_origin, session_busy, survivor};
+use super::{
+    Attempt, DEFERRED_BUSY, SteerResult, WakeService, held_origin, session_busy, survivor,
+};
 
 /// Whether `t` can still be claimed by whoever a new-task wake reached: open and unheld.
 pub(super) fn claimable(t: &Task) -> bool {
@@ -93,7 +95,7 @@ impl WakeService {
             if session.turn_state != TurnState::Idle {
                 continue;
             }
-            if let Some(why) = self.session_cap(session.id, now).await? {
+            if let Some(why) = self.session_cap(session.id, trigger, now).await? {
                 self.defer_new_task(task, session.id, why, now).await?;
                 continue;
             }
@@ -326,11 +328,12 @@ impl WakeService {
         }
         let live_since = now - self.presence_stale;
         if session_busy(&s, now, live_since) {
-            if self.steer_agent(session, trigger, now).await?.is_some() {
-                return Ok(Some(session));
-            }
-            self.defer_inbox(session, trigger, from, DEFERRED_BUSY, now)
-                .await?;
+            let why = match self.steer_agent(session, trigger, now).await? {
+                SteerResult::Sent => return Ok(Some(session)),
+                SteerResult::Capped(why) => why,
+                SteerResult::Reserved | SteerResult::NotSteerable => DEFERRED_BUSY,
+            };
+            self.defer_inbox(session, trigger, from, why, now).await?;
             return Ok(None);
         }
         if let Some(why) = self.unwakeable(session, now).await? {
@@ -338,7 +341,7 @@ impl WakeService {
             self.defer_inbox(session, trigger, from, why, now).await?;
             return Ok(None);
         }
-        if let Some(why) = self.session_cap(session, now).await? {
+        if let Some(why) = self.session_cap(session, trigger, now).await? {
             self.defer_inbox(session, trigger, from, why, now).await?;
             return Ok(None);
         }

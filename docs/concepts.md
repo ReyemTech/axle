@@ -320,15 +320,14 @@ held wake is logged `skipped` ("quiet hours"). With "still wake agents for your 
 the human's own posts, messages, replies, plan decisions, **Start now** and approved requests
 still wake.
 
-Each session gets at most 1 wake a minute and 30 an hour, and at most 1 about the same task
-every 5 minutes. That task gap does not hold a wake the human caused (a post, a reply, a plan
-decision, **Start now** or an approved request), so approving a plan two minutes after
-asking for changes still wakes the agent; the session caps still apply to it. A wake for the
-owner session that a cap holds back is not dropped: it is deferred like a busy session's
-wake (below), logged `deferred` with the cap that held it (for example "task gap: 1 wake per
-task per 5 minutes"), and sent at the next tick once the cap allows. Every attempt is kept in
-the wake log. The wake prompt is a pointer (the
-task id and its framed, shortened title), never the task's body.
+Each session gets at most 1 peer or task wake a minute and 30 an hour, and at most 1 peer or
+task wake about the same task every 5 minutes. Human-caused wakes (a post, reply, plan
+decision, **Start now**, approved request, or direct message) bypass both limits, so human
+mail can reach the agent immediately. A peer or task wake held back by a limit is not dropped:
+it is deferred like a busy session's wake (below), logged `deferred` with the limit that held
+it (for example "task gap: 1 wake per task per 5 minutes"), and sent at the next tick once the
+limit allows. Every attempt is kept in the wake log. The wake prompt is a pointer (the task id
+and its framed, shortened title), never the task's body.
 
 **Busy sessions get the wake later.** A wake for the session holding a task (every row of the
 table below that wakes "the owner session") is not dropped when that session is busy:
