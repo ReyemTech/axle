@@ -139,8 +139,9 @@ impl SqliteStore {
         message: &Message,
         token: Option<TokenId>,
     ) -> StoreResult<Message> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        let stored = insert_message(&mut tx, message, token).await?;
+        let stored = insert_message(&mut tx, in_scope, message, token).await?;
         tx.commit().await?;
         Ok(stored)
     }
@@ -150,8 +151,9 @@ impl SqliteStore {
         message: &Message,
         now: OffsetDateTime,
     ) -> StoreResult<Message> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        let stored = insert_message(&mut tx, message, None).await?;
+        let stored = insert_message(&mut tx, in_scope, message, None).await?;
         if let Some(original) = message.reply_to {
             sqlx::query(
                 "UPDATE message_recipients

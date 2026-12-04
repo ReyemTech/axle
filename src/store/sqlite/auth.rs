@@ -4,13 +4,19 @@ use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqliteConnection};
 use time::{Duration as TimeDuration, OffsetDateTime};
 
-use crate::domain::{Enrollment, EnrollmentId, EnrollmentStatus, TokenId, TokenInfo};
+use crate::domain::{
+    Enrollment, EnrollmentId, EnrollmentStatus, ScopeId, ScopeInfo, TokenId, TokenInfo,
+};
 use crate::store::{
-    NewEnrollment, NewToken, PollOutcome, StoreError, StoreResult, enrollment_token_label,
+    NewEnrollment, NewToken, PollOutcome, ScopeKeyKind, StoreError, StoreResult,
+    enrollment_token_label,
 };
 
 use super::SqliteStore;
-use super::common::{opt_uuid, parse_text, ts, uuid_of};
+use super::common::{
+    drop_scope_key, insert_token_row, opt_uuid, parse_text, put_scope_key, ts, uuid_of,
+};
+use super::scopes::scope_from;
 
 /// The columns `enrollment_from` reads (a macro so queries can `concat!` it statically).
 macro_rules! enrollment_cols {
@@ -45,8 +51,12 @@ fn poll_state(e: &Enrollment, now: OffsetDateTime) -> PollOutcome {
 /// The guarded `from_status -> consumed` move shared by codes and device polls, inside the
 /// caller's write transaction. Only when it returns a row is the token inserted and linked
 /// (the label comes from that row), so a lost race creates nothing.
+// The scope is one more argument than the Postgres twin, which reads it from the
+// transaction.
+#[allow(clippy::too_many_arguments)]
 async fn consume_row(
     tx: &mut SqliteConnection,
+    in_scope: &str,
     kind: &str,
     from_status: &str,
     secret_hash: &str,
@@ -72,13 +82,15 @@ async fn consume_row(
         return Ok(None);
     };
     let mut e = enrollment_from(&row)?;
-    sqlx::query("INSERT INTO tokens (id, label, hash, created_at) VALUES (?, ?, ?, ?)")
-        .bind(token.id.to_string())
-        .bind(enrollment_token_label(&e))
-        .bind(token.hash)
-        .bind(&now)
-        .execute(&mut *tx)
-        .await?;
+    insert_token_row(
+        tx,
+        in_scope,
+        token.id,
+        &enrollment_token_label(&e),
+        token.hash,
+        &now,
+    )
+    .await?;
     sqlx::query("UPDATE enrollments SET token_id = ? WHERE id = ?")
         .bind(token.id.to_string())
         .bind(e.id.to_string())
@@ -113,13 +125,7 @@ impl SqliteStore {
         now: OffsetDateTime,
     ) -> StoreResult<()> {
         let mut tx = self.db.write().await?;
-        sqlx::query("INSERT INTO tokens (id, label, hash, created_at) VALUES (?, ?, ?, ?)")
-            .bind(id.to_string())
-            .bind(label)
-            .bind(hash)
-            .bind(ts::enc(now))
-            .execute(&mut *tx)
-            .await?;
+        insert_token_row(&mut tx, self.db.scope(), id, label, hash, &ts::enc(now)).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -144,22 +150,31 @@ impl SqliteStore {
 
     pub(super) async fn revoke_token(&self, id: TokenId, now: OffsetDateTime) -> StoreResult<()> {
         let mut tx = self.db.write().await?;
-        let found: Option<String> = sqlx::query_scalar(
-            "UPDATE tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ? RETURNING id",
+        let hash: Option<String> = sqlx::query_scalar(
+            "UPDATE tokens /* unscoped: server-level */
+                SET revoked_at = COALESCE(revoked_at, ?1) WHERE id = ?2 RETURNING hash",
         )
         .bind(ts::enc(now))
         .bind(id.to_string())
         .fetch_optional(&mut *tx)
         .await?;
+        let Some(hash) = hash else {
+            return Err(StoreError::NotFound("token"));
+        };
+        // A revoked token resolves to no scope; its grants stay, so it is still listed.
+        drop_scope_key(&mut tx, ScopeKeyKind::Token, &hash).await?;
         tx.commit().await?;
-        found.map(|_| ()).ok_or(StoreError::NotFound("token"))
+        Ok(())
     }
 
     pub(super) async fn list_tokens(&self) -> StoreResult<Vec<TokenInfo>> {
         sqlx::query(
-            "SELECT id, label, created_at, last_used_at, revoked_at, replaced_by FROM tokens
+            "SELECT id, label, created_at, last_used_at, revoked_at, replaced_by FROM tokens t
+              WHERE EXISTS (SELECT 1 FROM token_grants g
+                             WHERE g.token_id = t.id AND g.scope_id = ?1)
              ORDER BY created_at, id",
         )
+        .bind(self.db.scope())
         .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
@@ -168,6 +183,7 @@ impl SqliteStore {
     }
 
     pub(super) async fn insert_enrollment(&self, e: &NewEnrollment<'_>) -> StoreResult<()> {
+        let in_scope = self.db.scope();
         let now = ts::enc(e.now);
         let mut tx = self.db.write().await?;
         sqlx::query(
@@ -177,15 +193,29 @@ impl SqliteStore {
         .bind(&now)
         .execute(&mut *tx)
         .await?;
+        let cutoff = ts::enc(e.now - TimeDuration::days(1));
+        sqlx::query(
+            "DELETE FROM scope_keys /* unscoped: pre-scope lookup */
+              WHERE (kind = 'enroll_secret' AND hash IN
+                        (SELECT secret_hash FROM enrollments WHERE expires_at < ?1))
+                 OR (kind = 'enroll_user_code' AND hash IN
+                        (SELECT user_code_hash FROM enrollments
+                          WHERE expires_at < ?1 AND user_code_hash IS NOT NULL))",
+        )
+        .bind(&cutoff)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query("DELETE FROM enrollments WHERE expires_at < ?")
-            .bind(ts::enc(e.now - TimeDuration::days(1)))
+            .bind(&cutoff)
             .execute(&mut *tx)
             .await?;
         sqlx::query(
-            "INSERT INTO enrollments (id, kind, secret_hash, user_code_hash, label, host, status,
+            "INSERT INTO enrollments (scope_id, id, kind, secret_hash, user_code_hash, label,
+                                      host, status,
                                       created_at, expires_at, requester_ip)
-             VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?10)",
         )
+        .bind(in_scope)
         .bind(e.id.to_string())
         .bind(e.kind.as_str())
         .bind(e.secret_hash)
@@ -197,6 +227,10 @@ impl SqliteStore {
         .bind(e.requester_ip)
         .execute(&mut *tx)
         .await?;
+        put_scope_key(&mut tx, in_scope, ScopeKeyKind::EnrollSecret, e.secret_hash).await?;
+        if let Some(user_code) = e.user_code_hash {
+            put_scope_key(&mut tx, in_scope, ScopeKeyKind::EnrollUserCode, user_code).await?;
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -211,6 +245,7 @@ impl SqliteStore {
         let mut tx = self.db.write().await?;
         let enrollment = consume_row(
             &mut tx,
+            self.db.scope(),
             "code",
             "pending",
             secret_hash,
@@ -280,8 +315,17 @@ impl SqliteStore {
         token: &NewToken<'_>,
     ) -> StoreResult<PollOutcome> {
         let mut tx = self.db.write().await?;
-        if let Some(e) =
-            consume_row(&mut tx, "device", "approved", secret_hash, None, now, token).await?
+        if let Some(e) = consume_row(
+            &mut tx,
+            self.db.scope(),
+            "device",
+            "approved",
+            secret_hash,
+            None,
+            now,
+            token,
+        )
+        .await?
         {
             tx.commit().await?;
             return Ok(PollOutcome::Consumed(e));
@@ -338,5 +382,90 @@ impl SqliteStore {
         .iter()
         .map(enrollment_from)
         .collect()
+    }
+
+    pub(super) async fn token_scopes(&self, token: TokenId) -> StoreResult<Vec<ScopeInfo>> {
+        sqlx::query(
+            "SELECT s.id, s.name, s.state, s.created_at
+               FROM token_grants g /* unscoped: grants */ JOIN scopes s ON s.id = g.scope_id
+              WHERE g.token_id = ?1 AND s.state = 'active'
+              ORDER BY s.name",
+        )
+        .bind(token.to_string())
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(scope_from)
+        .collect()
+    }
+
+    pub(super) async fn grant_token_scope(
+        &self,
+        token: TokenId,
+        scope: ScopeId,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let mut tx = self.db.write().await?;
+        let token_known: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM tokens /* unscoped: server-level */ WHERE id = ?1)",
+        )
+        .bind(token.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        if !token_known {
+            return Err(StoreError::NotFound("token"));
+        }
+        let scope_known: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM scopes /* unscoped: the scopes */ WHERE id = ?1)",
+        )
+        .bind(scope.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        if !scope_known {
+            return Err(StoreError::NotFound("scope"));
+        }
+        let added = sqlx::query(
+            "INSERT INTO token_grants (token_id, scope_id, granted_at) /* unscoped: grants */
+             VALUES (?2, ?1, ?3) ON CONFLICT (token_id, scope_id) DO NOTHING",
+        )
+        .bind(scope.to_string())
+        .bind(token.to_string())
+        .bind(ts::enc(now))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        tx.commit().await?;
+        Ok(added)
+    }
+
+    pub(super) async fn revoke_token_scope(
+        &self,
+        token: TokenId,
+        scope: ScopeId,
+    ) -> StoreResult<bool> {
+        let mut tx = self.db.write().await?;
+        let grants: Vec<String> = sqlx::query_scalar(
+            "SELECT scope_id FROM token_grants /* unscoped: grants */ WHERE token_id = ?1",
+        )
+        .bind(token.to_string())
+        .fetch_all(&mut *tx)
+        .await?;
+        let scope = scope.to_string();
+        if !grants.contains(&scope) {
+            return Ok(false);
+        }
+        if grants.len() == 1 {
+            return Err(StoreError::LastGrant);
+        }
+        sqlx::query(
+            "DELETE FROM token_grants /* unscoped: grants */ WHERE token_id = ?1 AND scope_id = ?2",
+        )
+        .bind(token.to_string())
+        .bind(&scope)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 }

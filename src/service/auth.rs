@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
 use crate::clock::Clock;
-use crate::domain::{TokenId, TokenInfo};
+use crate::domain::{ScopeId, ScopeInfo, TokenId, TokenInfo};
 use crate::store::{Store, StoreError};
 
 /// Every token's plaintext starts with this, so leaked tokens are recognisable.
@@ -72,6 +72,25 @@ impl AuthService {
 
     pub async fn list(&self) -> Result<Vec<TokenInfo>, AuthError> {
         Ok(self.store.list_tokens().await?)
+    }
+
+    /// The active scopes the token is granted.
+    pub async fn scopes(&self, id: TokenId) -> Result<Vec<ScopeInfo>, AuthError> {
+        Ok(self.store.token_scopes(id).await?)
+    }
+
+    /// Grants the token `scope`; `false` when it already had it.
+    pub async fn grant(&self, id: TokenId, scope: ScopeId) -> Result<bool, AuthError> {
+        Ok(self
+            .store
+            .grant_token_scope(id, scope, self.clock.now())
+            .await?)
+    }
+
+    /// Takes `scope` from the token; `false` when it did not have it. Its last scope is
+    /// refused (`StoreError::LastGrant`): revoke the token instead.
+    pub async fn ungrant(&self, id: TokenId, scope: ScopeId) -> Result<bool, AuthError> {
+        Ok(self.store.revoke_token_scope(id, scope).await?)
     }
 }
 

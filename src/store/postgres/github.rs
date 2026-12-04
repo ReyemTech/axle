@@ -56,7 +56,7 @@ impl PostgresStore {
         let mut tx = begin(&self.db).await?;
         sqlx::query(
             "INSERT INTO github_cache (key, etag, fetched_at) VALUES ($1, $2, $3)
-             ON CONFLICT (key) DO UPDATE SET etag = excluded.etag,
+             ON CONFLICT (scope_id, key) DO UPDATE SET etag = excluded.etag,
                                              fetched_at = excluded.fetched_at",
         )
         .bind(key)
@@ -502,7 +502,7 @@ impl PostgresStore {
         sqlx::query(
             "INSERT INTO github_health (scope, state, since, until, last_ok_at)
              VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT (scope) DO UPDATE
+             ON CONFLICT (scope_id, scope) DO UPDATE
                 SET since = CASE WHEN github_health.state = excluded.state
                                  THEN github_health.since ELSE excluded.since END,
                     state = excluded.state,

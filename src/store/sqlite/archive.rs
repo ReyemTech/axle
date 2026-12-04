@@ -11,11 +11,11 @@ use sqlx::{AssertSqlSafe, Row, Sqlite, SqliteConnection};
 
 use super::SqliteStore;
 use crate::store::archive::{
-    AgentMove, ArchiveFault, ArchiveRow, ArchiveSchema, ArchiveSink, ArchiveSnapshot,
+    AgentMove, ArchiveFault, ArchiveRow, ArchiveSchema, ArchiveScope, ArchiveSink, ArchiveSnapshot,
     ArchiveSource, Col, Deferred, Exported, HostTask, ImportOutcome, ImportPlan, MergeDb, Merger,
     Step, adjust_on_import, blocking_rows, check_order, count_delta, exported_tables, field_bool,
     field_f64, field_i64, field_json, field_str, field_ts, field_uuid, insert_fault, is_null,
-    json_value, replace_values, setting_events_spec, ts_text, verify_counts,
+    is_scoped, json_value, replace_values, setting_events_spec, ts_text, verify_counts,
 };
 use crate::store::{StoreError, StoreResult};
 
@@ -36,12 +36,25 @@ fn select_sql(table: &str, spec: &Exported) -> String {
     )
 }
 
+/// The insert of one exported row. Rows carry no `scope_id`: a scoped table's takes the
+/// target handle's scope, bound as `?1`; `tokens` is server-level.
 fn insert_sql(table: &str, spec: &Exported) -> String {
-    let marks = vec!["?"; spec.columns.len()].join(", ");
-    format!(
-        "INSERT INTO \"{table}\" ({}) VALUES ({marks})",
-        quoted(spec.columns)
-    )
+    let first = if is_scoped(table) { 2 } else { 1 };
+    let marks = (first..first + spec.columns.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if is_scoped(table) {
+        format!(
+            "INSERT INTO \"{table}\" (scope_id, {}) VALUES (?1, {marks})",
+            quoted(spec.columns)
+        )
+    } else {
+        format!(
+            "INSERT INTO \"{table}\" ({}) VALUES ({marks})",
+            quoted(spec.columns)
+        )
+    }
 }
 
 fn row_to_record(table: &str, cols: Cols<'_>, row: &SqliteRow) -> StoreResult<ArchiveRow> {
@@ -95,7 +108,7 @@ fn bind<'q>(
 }
 
 /// A merge's queries, on the import's transaction.
-struct MergeConn<'a>(&'a mut SqliteConnection);
+struct MergeConn<'a>(&'a mut SqliteConnection, &'a str);
 
 #[async_trait]
 impl MergeDb for MergeConn<'_> {
@@ -197,6 +210,7 @@ impl MergeDb for MergeConn<'_> {
         let before = counts(&mut *self.0).await?;
         let into = super::hosts::rename_agent(
             &mut *self.0,
+            self.1,
             super::hosts::RenameAgent {
                 from: &a.from,
                 project: a.project.as_deref(),
@@ -334,8 +348,10 @@ impl MergeDb for MergeConn<'_> {
 }
 
 /// Inserts one row as it stands; deferred self-references go in as NULL and are collected.
+/// An imported token gets its key and a grant of the target scope.
 async fn insert_row(
     c: &mut SqliteConnection,
+    in_scope: &str,
     sql: &mut HashMap<&'static str, String>,
     deferred: &mut Deferred,
     name: &'static str,
@@ -344,6 +360,9 @@ async fn insert_row(
 ) -> StoreResult<()> {
     let text = sql.entry(name).or_insert_with(|| insert_sql(name, spec));
     let mut q = sqlx::query(AssertSqlSafe(text.clone()));
+    if is_scoped(name) {
+        q = q.bind(in_scope.to_string());
+    }
     for (col, ty) in spec.columns {
         if spec.deferred.contains(col) {
             if let Some(target) = field_uuid(row, name, col)? {
@@ -359,6 +378,24 @@ async fn insert_row(
     }
     if let Err(e) = q.execute(&mut *c).await {
         return Err(insert_fault(name, spec, row, &e).into());
+    }
+    if name == "tokens" {
+        let id = field_uuid(row, name, "id")?
+            .ok_or_else(|| ArchiveFault::Invalid("tokens: a row without id".into()))?;
+        let hash = field_str(row, name, "hash")?
+            .ok_or_else(|| ArchiveFault::Invalid("tokens: a row without hash".into()))?;
+        let revoked = !is_null(row, "revoked_at");
+        let created = field_ts(row, name, "created_at")?
+            .ok_or_else(|| ArchiveFault::Invalid("tokens: a row without created_at".into()))?;
+        super::common::write_token_scope(
+            c,
+            in_scope,
+            &id.to_string(),
+            hash,
+            !revoked,
+            &ts_text(created),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -418,6 +455,13 @@ impl SqliteStore {
             outbox_seq: sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM outbox")
                 .fetch_one(&mut *tx)
                 .await?,
+            scope: sqlx::query_as::<_, (String, String)>(
+                "SELECT id, name FROM scopes /* unscoped: the scopes */ WHERE id = ?1",
+            )
+            .bind(self.db.scope())
+            .fetch_optional(&mut *tx)
+            .await?
+            .map(|(id, name)| ArchiveScope { id, name }),
         };
         sink.begin(&snapshot).await?;
         for (table, spec) in exported_tables() {
@@ -440,6 +484,7 @@ impl SqliteStore {
         // the check and every insert run with no other writer (or import) in between: a
         // racing write lands before the import (which is then refused) or after it. A merge
         // (and its dry run) holds it too, so what it reads of the target cannot change under it.
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let before = counts(&mut tx).await?;
         if plan.require_empty && plan.merge.is_none() {
@@ -450,7 +495,7 @@ impl SqliteStore {
             }
         }
         let mut merger = match plan.merge {
-            Some(opts) => Some(Merger::start(&mut MergeConn(&mut tx), opts).await?),
+            Some(opts) => Some(Merger::start(&mut MergeConn(&mut tx, in_scope), opts).await?),
             None => None,
         };
         let mut inserted: BTreeMap<String, u64> =
@@ -471,11 +516,13 @@ impl SqliteStore {
             }
             adjust_on_import(name, &mut row);
             if let Some(m) = merger.as_mut()
-                && m.row(&mut MergeConn(&mut tx), name, spec, &mut row).await? == Step::Skip
+                && m.row(&mut MergeConn(&mut tx, in_scope), name, spec, &mut row)
+                    .await?
+                    == Step::Skip
             {
                 continue;
             }
-            insert_row(&mut tx, &mut sql, &mut deferred, name, spec, &row).await?;
+            insert_row(&mut tx, in_scope, &mut sql, &mut deferred, name, spec, &row).await?;
             *inserted.entry(name.to_string()).or_default() += 1;
         }
         for (table, key, id, col, target) in &deferred.updates {
@@ -496,11 +543,11 @@ impl SqliteStore {
         }
         // Remaps decided after a referencing row went in (`task_stages.signal_id`) reach it.
         if let Some(m) = merger.as_mut() {
-            m.relink(&mut MergeConn(&mut tx)).await?;
+            m.relink(&mut MergeConn(&mut tx, in_scope)).await?;
             // Collapsed cursors deliver every contributor's pending mail, now that it is all in.
-            m.settle_cursors(&mut MergeConn(&mut tx)).await?;
+            m.settle_cursors(&mut MergeConn(&mut tx, in_scope)).await?;
             // Imported agents the target knows under its machine's current name take that name.
-            m.settle_hosts(&mut MergeConn(&mut tx)).await?;
+            m.settle_hosts(&mut MergeConn(&mut tx, in_scope)).await?;
         }
         // A merge's own rows (its settings decisions) go in last, numbered after every event.
         let mut added: BTreeMap<String, u64> =
@@ -515,7 +562,7 @@ impl SqliteStore {
                 removed = report.removed.clone();
                 let (name, spec) = setting_events_spec();
                 for e in &events {
-                    insert_row(&mut tx, &mut sql, &mut deferred, name, spec, e).await?;
+                    insert_row(&mut tx, in_scope, &mut sql, &mut deferred, name, spec, e).await?;
                     *added.entry(name.to_string()).or_default() += 1;
                 }
                 Some(report)

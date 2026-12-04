@@ -23,12 +23,14 @@ impl SqliteStore {
         payload: &serde_json::Value,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
+        let in_scope = self.db.scope();
         let now = ts::enc(now);
         let mut tx = self.db.write().await?;
         sqlx::query(
-            "INSERT INTO outbox (kind, project_id, payload, created_at, published_at)
-             VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO outbox (scope_id, kind, project_id, payload, created_at, published_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )
+        .bind(in_scope)
         .bind(kind)
         .bind(project.map(|p| p.to_string()))
         .bind(payload.to_string())

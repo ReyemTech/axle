@@ -14,13 +14,15 @@ impl SqliteStore {
         hide: &NeedsYouHide,
         event: Option<&TaskEvent>,
     ) -> StoreResult<()> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         sqlx::query(
-            "INSERT INTO needs_you_hides (card_key, fingerprint, until, created_at)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (card_key) DO UPDATE SET fingerprint = excluded.fingerprint,
+            "INSERT INTO needs_you_hides (scope_id, card_key, fingerprint, until, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (scope_id, card_key) DO UPDATE SET fingerprint = excluded.fingerprint,
                  until = excluded.until, created_at = excluded.created_at",
         )
+        .bind(in_scope)
         .bind(&hide.card_key)
         .bind(&hide.fingerprint)
         .bind(hide.until.map(ts::enc))
@@ -28,7 +30,7 @@ impl SqliteStore {
         .execute(&mut *tx)
         .await?;
         if let Some(e) = event {
-            insert_event(&mut tx, e, None).await?;
+            insert_event(&mut tx, in_scope, e, None).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -39,6 +41,7 @@ impl SqliteStore {
         card_key: &str,
         event: Option<&TaskEvent>,
     ) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let gone = sqlx::query("DELETE FROM needs_you_hides WHERE card_key = ?1")
             .bind(card_key)
@@ -47,7 +50,7 @@ impl SqliteStore {
             .rows_affected()
             > 0;
         if gone && let Some(e) = event {
-            insert_event(&mut tx, e, None).await?;
+            insert_event(&mut tx, in_scope, e, None).await?;
         }
         tx.commit().await?;
         Ok(gone)

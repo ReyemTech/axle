@@ -10,6 +10,7 @@ use super::common::{insert_event, task_from, transition_in, ts, uuid_of};
 
 impl SqliteStore {
     pub(super) async fn relate_tasks(&self, req: &RelateRequest<'_>) -> StoreResult<Related> {
+        let in_scope = self.db.scope();
         let (agent, session) = match req.editor {
             Some((a, s)) => (Some(a.to_string()), Some(s.to_string())),
             None => (None, None),
@@ -82,8 +83,10 @@ impl SqliteStore {
                 .execute(&mut *tx)
                 .await?;
             sqlx::query(
-                "INSERT INTO task_links (task_id, target_id, kind, created_at) VALUES (?, ?, ?, ?)",
+                "INSERT INTO task_links (scope_id, task_id, target_id, kind,
+                                         created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
             )
+            .bind(in_scope)
             .bind(&id)
             .bind(&target_s)
             .bind(kind.as_str())
@@ -132,13 +135,18 @@ impl SqliteStore {
             .and_then(|row| task_from(&row))?;
             let mut event = req.event.clone();
             event.payload = Some(related_payload(&added, &removed));
-            insert_event(&mut tx, &event, req.token).await?;
+            insert_event(&mut tx, in_scope, &event, req.token).await?;
         }
         let cancelled = match &req.cancel {
             Some(cancel) if task.status != TaskStatus::Cancelled => {
-                let done = transition_in(&mut tx, cancel, None).await?.ok_or_else(|| {
-                    StoreError::Corrupt(format!("task {} did not cancel under its lock", req.task))
-                })?;
+                let done = transition_in(&mut tx, in_scope, cancel, None)
+                    .await?
+                    .ok_or_else(|| {
+                        StoreError::Corrupt(format!(
+                            "task {} did not cancel under its lock",
+                            req.task
+                        ))
+                    })?;
                 task = done.task.clone();
                 Some(done)
             }

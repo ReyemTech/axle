@@ -129,13 +129,14 @@ impl SqliteStore {
         let now = ts::enc(h.now);
         let row = sqlx::query(concat!(
             "INSERT INTO session_handoffs
-                 (id, project_id, agent_id, session_id, trigger, requested_by, task_id, state,
-                  context_percent, compose_count, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, 'requested', ?, 0, ?, ?)
+                 (scope_id, id, project_id, agent_id, session_id, trigger, requested_by,
+                  task_id, state, context_percent, compose_count, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'requested', ?9, 0, ?10, ?11)
              ON CONFLICT DO NOTHING
              RETURNING ",
             cols!()
         ))
+        .bind(self.db.scope())
         .bind(HandoffId::new().to_string())
         .bind(project.to_string())
         .bind(agent.to_string())
@@ -283,13 +284,15 @@ impl SqliteStore {
     }
 
     pub(super) async fn record_runtime(&self, r: &RuntimeReport<'_>) -> StoreResult<()> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let session = r.session.to_string();
         let now = ts::enc(r.now);
         sqlx::query(
-            "INSERT INTO session_runtime (session_id, updated_at) VALUES (?, ?)
+            "INSERT INTO session_runtime (scope_id, session_id, updated_at) VALUES (?1, ?2, ?3)
              ON CONFLICT (session_id) DO NOTHING",
         )
+        .bind(in_scope)
         .bind(&session)
         .bind(&now)
         .execute(&mut *tx)
@@ -400,6 +403,7 @@ impl SqliteStore {
         trigger: HandoffTrigger,
         now: OffsetDateTime,
     ) -> StoreResult<Option<RekeyOutcome>> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let (Some(a), Some(b)) = (
             session_agent(&mut tx, from).await?,
@@ -529,7 +533,7 @@ impl SqliteStore {
                 note: Some(handed_off_note(from == to)),
                 payload: Some(handed_off_payload(from, to, handoff, trigger)),
             };
-            insert_event(&mut tx, &event, None).await?;
+            insert_event(&mut tx, in_scope, &event, None).await?;
         }
         tx.commit().await?;
         Ok(Some(out))

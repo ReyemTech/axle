@@ -2,9 +2,10 @@
 //! one in `X-Axl-Scope`, and the server accepts it only when the token grants that scope.
 //! With a single grant the header may be left out.
 //!
-//! Until the scopes table and token grants exist, every token is granted one implicit scope,
-//! the server's `default`. [`granted_scopes`] is the one place that answers "what does this
-//! token grant", so the grants table replaces only its body.
+//! Tokens are server-level; the `token_grants` table says which scopes each may act in (every
+//! token starts with the scope it was created in, the server's `default`, and `axl token
+//! grant` adds more). [`granted_scopes`] is the one place that answers "what does this token
+//! grant".
 
 use axum::Json;
 use axum::extract::State;
@@ -20,7 +21,8 @@ use crate::domain::TokenId;
 /// The request header that names the scope.
 pub const SCOPE_HEADER: &str = "x-axl-scope";
 
-/// The name (and, until scopes have ids, the id) of the server's single scope.
+/// The name of the scope every server starts with (and, for a server from before scopes, its
+/// id too).
 pub const DEFAULT_SCOPE: &str = "default";
 
 /// A scope a token is granted: `{id, name}`.
@@ -34,15 +36,22 @@ pub struct GrantedScope {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestScope(pub GrantedScope);
 
-/// The scopes `token` is granted. Today: the server's one scope, for every token.
+/// The active scopes `token` is granted (`token_grants`), by name.
 pub async fn granted_scopes(
-    _state: &AppState,
-    _token: TokenId,
+    state: &AppState,
+    token: TokenId,
 ) -> Result<Vec<GrantedScope>, ApiError> {
-    Ok(vec![GrantedScope {
-        id: DEFAULT_SCOPE.to_string(),
-        name: DEFAULT_SCOPE.to_string(),
-    }])
+    Ok(state
+        .store
+        .token_scopes(token)
+        .await
+        .map_err(ApiError::internal)?
+        .into_iter()
+        .map(|s| GrantedScope {
+            id: s.id.to_string(),
+            name: s.name,
+        })
+        .collect())
 }
 
 /// Why a request's scope was refused.

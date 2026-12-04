@@ -18,7 +18,7 @@ impl PostgresStore {
         sqlx::query(
             "INSERT INTO needs_you_hides (card_key, fingerprint, until, created_at)
              VALUES ($1, $2, $3, $4)
-             ON CONFLICT (card_key) DO UPDATE SET fingerprint = excluded.fingerprint,
+             ON CONFLICT (scope_id, card_key) DO UPDATE SET fingerprint = excluded.fingerprint,
                  until = excluded.until, created_at = excluded.created_at",
         )
         .bind(&hide.card_key)

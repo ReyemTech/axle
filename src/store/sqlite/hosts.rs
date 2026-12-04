@@ -142,8 +142,12 @@ async fn machines(
 /// to a retired name (`retired_host`), and a new live agent named `to` is created
 /// (`axl move --merge`: the destination a token's alias names must be a live agent of that
 /// name, and the other machine's old id must keep resolving to its own survivor).
+// The scope is one more argument than the Postgres twin, which reads it from the
+// transaction.
+#[allow(clippy::too_many_arguments)]
 async fn rename_target(
     c: &mut SqliteConnection,
+    in_scope: &str,
     from: &str,
     project: Option<&str>,
     to: &str,
@@ -159,8 +163,8 @@ async fn rename_target(
     .bind(harness)
     .fetch_optional(&mut *c)
     .await?;
-    let cursor = "INSERT INTO agent_cursors (agent_id, project_id, acked_seq, updated_at)
-                  VALUES (?1, ?2, (SELECT COALESCE(MAX(seq), 0) FROM messages), ?3)
+    let cursor = "INSERT INTO agent_cursors (scope_id, agent_id, project_id, acked_seq, updated_at)
+                  VALUES (?1, ?2, ?3, (SELECT COALESCE(MAX(seq), 0) FROM messages), ?4)
                   ON CONFLICT DO NOTHING";
     if let Some(row) = row {
         let id: String = row.try_get("id")?;
@@ -176,6 +180,7 @@ async fn rename_target(
                     .await?;
                 if project.is_some() {
                     sqlx::query(cursor)
+                        .bind(in_scope)
                         .bind(&id)
                         .bind(project)
                         .bind(ts::enc(now))
@@ -197,9 +202,10 @@ async fn rename_target(
     {
         let id = AgentId::new().to_string();
         sqlx::query(
-            "INSERT INTO agents (id, project_id, host, harness, created_at)
-             VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO agents (scope_id, id, project_id, host, harness, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )
+        .bind(in_scope)
         .bind(&id)
         .bind(project)
         .bind(to)
@@ -209,6 +215,7 @@ async fn rename_target(
         .await?;
         if project.is_some() {
             sqlx::query(cursor)
+                .bind(in_scope)
                 .bind(&id)
                 .bind(project)
                 .bind(ts::enc(now))
@@ -299,10 +306,21 @@ pub(super) async fn tasks_asking_for(
 /// Returns the agent it now is. Used by `rename_host` and by `axl move --merge`.
 pub(super) async fn rename_agent(
     c: &mut SqliteConnection,
+    in_scope: &str,
     a: RenameAgent<'_>,
     now: OffsetDateTime,
 ) -> StoreResult<String> {
-    let target = rename_target(c, a.from, a.project, a.to, a.harness, a.free_slot, now).await?;
+    let target = rename_target(
+        c,
+        in_scope,
+        a.from,
+        a.project,
+        a.to,
+        a.harness,
+        a.free_slot,
+        now,
+    )
+    .await?;
     // Due mail becomes receipts while each agent is still a separate recipient (see
     // `merge_project`): the fold moves cursors and ownership.
     materialize_for(c, Some(a.from)).await?;
@@ -462,8 +480,8 @@ async fn ack_own_mail(
     for sender in own {
         sqlx::query(concat!(
             "INSERT INTO message_recipients
-                 (message_id, recipient_agent_id, delivered_at, read_at, acked_at)
-             SELECT m.id, ?1, ?3, ?3, ?3 FROM messages m
+                 (scope_id, message_id, recipient_agent_id, delivered_at, read_at, acked_at)
+             SELECT m.scope_id, m.id, ?1, ?3, ?3, ?3 FROM messages m
               WHERE m.from_agent_id = ?2 AND ",
             pending_messages!(),
             " ON CONFLICT DO NOTHING"
@@ -519,6 +537,7 @@ impl SqliteStore {
         to: &str,
         now: OffsetDateTime,
     ) -> StoreResult<HostRename> {
+        let in_scope = self.db.scope();
         // One write transaction: SQLite's single write lock is taken up front, so no other
         // write lands between reading the sources and folding them.
         let mut tx = self.db.write().await?;
@@ -544,6 +563,7 @@ impl SqliteStore {
             }
             let target = rename_agent(
                 &mut tx,
+                in_scope,
                 RenameAgent {
                     from: &from,
                     project: project.as_deref(),
@@ -572,7 +592,7 @@ impl SqliteStore {
             out.local_projects += follow_local_project(&mut tx, &project, to, now).await?;
         }
         for t in &family {
-            record_aliases(&mut tx, t, &old_hosts, to, now).await?;
+            record_aliases(&mut tx, in_scope, t, &old_hosts, to, now).await?;
         }
         tx.commit().await?;
         Ok(out)
@@ -584,6 +604,7 @@ impl SqliteStore {
         host: &str,
         now: OffsetDateTime,
     ) -> StoreResult<HostRelease> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let family = machine_family(&mut tx, token).await?;
         let fam = serde_json::to_string(&family).map_err(|e| StoreError::Corrupt(e.to_string()))?;
@@ -650,12 +671,13 @@ impl SqliteStore {
             for to in &out.renamed_to {
                 sqlx::query(
                     "INSERT INTO project_aliases
-                         (id, key, project_id, local_host, local_folder, created_at)
-                     SELECT ?1, ?2, ?3, ?4, ?5, ?6
+                         (scope_id, id, key, project_id, local_host, local_folder, created_at)
+                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
                       WHERE NOT EXISTS (SELECT 1 FROM project_aliases x
-                                         WHERE x.local_host = ?4 AND x.local_folder = ?5
-                                           AND x.project_id = ?3)",
+                                         WHERE x.local_host = ?5 AND x.local_folder = ?6
+                                           AND x.project_id = ?4)",
                 )
+                .bind(self.db.scope())
                 .bind(ProjectId::new().to_string())
                 .bind(key)
                 .bind(project)
@@ -774,9 +796,10 @@ impl SqliteStore {
         if !out.agents.is_empty() || !out.projects.is_empty() {
             sqlx::query(
                 "INSERT INTO host_releases
-                     (id, host, token_id, renamed_to, agents, projects, released_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+                     (scope_id, id, host, token_id, renamed_to, agents, projects, released_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )
+            .bind(in_scope)
             .bind(uuid::Uuid::now_v7().to_string())
             .bind(host)
             .bind(token.to_string())
@@ -857,6 +880,7 @@ impl SqliteStore {
 /// `to` itself is no alias (renaming back).
 async fn record_aliases(
     c: &mut SqliteConnection,
+    in_scope: &str,
     token: &str,
     old_hosts: &[String],
     to: &str,
@@ -869,9 +893,11 @@ async fn record_aliases(
         .await?;
     for host in old_hosts {
         sqlx::query(
-            "INSERT INTO host_aliases (token_id, host, to_host, created_at) VALUES (?, ?, ?, ?)
-             ON CONFLICT (token_id, host) DO UPDATE SET to_host = excluded.to_host",
+            "INSERT INTO host_aliases (scope_id, token_id, host, to_host, created_at) VALUES (?1,
+                                       ?2, ?3, ?4, ?5)
+             ON CONFLICT (scope_id, token_id, host) DO UPDATE SET to_host = excluded.to_host",
         )
+        .bind(in_scope)
         .bind(token)
         .bind(host)
         .bind(to)
@@ -899,8 +925,9 @@ async fn follow_local_project(
     now: OffsetDateTime,
 ) -> StoreResult<u32> {
     let added = sqlx::query(
-        "INSERT INTO project_aliases (id, key, project_id, local_host, local_folder, created_at)
-         SELECT ?3, key, id, ?2, local_folder, ?4 FROM projects p
+        "INSERT INTO project_aliases
+             (scope_id, id, key, project_id, local_host, local_folder, created_at)
+         SELECT p.scope_id, ?3, key, id, ?2, local_folder, ?4 FROM projects p
           WHERE p.id = ?1 AND p.merged_into IS NULL AND p.local_folder IS NOT NULL
             AND p.local_host <> ?2
             AND NOT EXISTS (SELECT 1 FROM projects q

@@ -15,11 +15,11 @@ use crate::domain::{
     WaitingOn,
 };
 use crate::store::{
-    AutoFinish, LeaseUpdate, ParentMove, ParentState, ParentStep, StoreError, StoreResult,
-    TransitionRequest, Transitioned, UnblockRule, Unblocked, auto_finish, auto_finish_event,
-    block_previous_payload, child_event, children_complete_event, closes_child, options_to,
-    parent_move_event, push_moved, recompute_parent, send_time_recipient, stages_from_json,
-    stages_to_json, unblocked_records,
+    AutoFinish, LeaseUpdate, ParentMove, ParentState, ParentStep, ScopeKeyKind, StoreError,
+    StoreResult, TransitionRequest, Transitioned, UnblockRule, Unblocked, auto_finish,
+    auto_finish_event, block_previous_payload, child_event, children_complete_event, closes_child,
+    options_to, parent_move_event, push_moved, recompute_parent, send_time_recipient,
+    stages_from_json, stages_to_json, unblocked_records,
 };
 
 /// Fixed-width timestamp text: `2026-11-27T09:00:00.000000Z`.
@@ -252,13 +252,14 @@ pub(super) fn delivery_from(row: &SqliteRow) -> StoreResult<ProjectDelivery> {
 /// Writes the project's delivery settings row (insert or replace).
 pub(super) async fn upsert_delivery(
     c: &mut SqliteConnection,
+    in_scope: &str,
     d: &ProjectDelivery,
 ) -> StoreResult<()> {
     sqlx::query(
         "INSERT INTO project_delivery
-             (project_id, stages, repo, github_enabled, release_source, tag_pattern,
+             (scope_id, project_id, stages, repo, github_enabled, release_source, tag_pattern,
               deploy_source, required_environment, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT (project_id) DO UPDATE
             SET stages = excluded.stages, repo = excluded.repo,
                 github_enabled = excluded.github_enabled,
@@ -268,6 +269,7 @@ pub(super) async fn upsert_delivery(
                 required_environment = excluded.required_environment,
                 updated_at = excluded.updated_at",
     )
+    .bind(in_scope)
     .bind(d.project_id.to_string())
     .bind(stages_to_json(&d.stages))
     .bind(&d.repo)
@@ -319,16 +321,18 @@ macro_rules! clear_block {
 
 pub(super) async fn insert_event(
     conn: &mut SqliteConnection,
+    in_scope: &str,
     event: &TaskEvent,
     token: Option<TokenId>,
 ) -> StoreResult<()> {
     let (agent, session) = live_actor(&mut *conn, event.actor).await?.ids();
     sqlx::query(
         "INSERT INTO task_events
-             (id, task_id, kind, actor_agent_id, actor_session_id, token_id, note, payload,
-              created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             (scope_id, id, task_id, kind, actor_agent_id, actor_session_id, token_id, note,
+              payload, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
     )
+    .bind(in_scope)
     .bind(event.id.to_string())
     .bind(event.task_id.to_string())
     .bind(event.kind.as_str())
@@ -371,27 +375,29 @@ async fn close_task_delegations(
 /// child), lowest first (see `Transitioned::children_complete`).
 pub(super) async fn record_event(
     conn: &mut SqliteConnection,
+    in_scope: &str,
     task: &Task,
     event: &TaskEvent,
     token: Option<TokenId>,
 ) -> StoreResult<Vec<TaskId>> {
-    record_event_into(conn, task, event, token, &mut Vec::new()).await
+    record_event_into(conn, in_scope, task, event, token, &mut Vec::new()).await
 }
 
 /// `record_event`, adding to `moved` every ancestor the parent rule changed. A parent the
 /// rule moved records its own event, which runs the rule for the grandparent in turn.
 pub(super) async fn record_event_into(
     conn: &mut SqliteConnection,
+    in_scope: &str,
     task: &Task,
     event: &TaskEvent,
     token: Option<TokenId>,
     moved: &mut Vec<Task>,
 ) -> StoreResult<Vec<TaskId>> {
-    insert_event(conn, event, token).await?;
+    insert_event(conn, in_scope, event, token).await?;
     let mut closed = Vec::new();
     let (mut child, mut source) = (task.clone(), event.clone());
     while let Some(parent) = child.parent_id {
-        match parent_step(conn, &child, parent, &source, token).await? {
+        match parent_step(conn, in_scope, &child, parent, &source, token).await? {
             ParentStep::Unchanged => break,
             ParentStep::ChildrenComplete(updated) => {
                 if let Some(p) = updated {
@@ -402,12 +408,12 @@ pub(super) async fn record_event_into(
             }
             ParentStep::Finished(p, ev) => {
                 closed.push(parent);
-                insert_event(conn, &ev, token).await?;
+                insert_event(conn, in_scope, &ev, token).await?;
                 push_moved(moved, p.clone());
                 (child, source) = (p, ev);
             }
             ParentStep::Moved(p, ev) => {
-                insert_event(conn, &ev, token).await?;
+                insert_event(conn, in_scope, &ev, token).await?;
                 push_moved(moved, p.clone());
                 (child, source) = (p, ev);
             }
@@ -423,6 +429,7 @@ pub(super) async fn record_event_into(
 /// parent Axle created (`auto_parent`, see `auto_finish`). Under the write lock.
 pub(super) async fn parent_step(
     conn: &mut SqliteConnection,
+    in_scope: &str,
     child: &Task,
     parent: TaskId,
     source: &TaskEvent,
@@ -438,7 +445,7 @@ pub(super) async fn parent_step(
         return Ok(ParentStep::Unchanged);
     };
     if let Some(bubbled) = child_event(child, parent, source) {
-        insert_event(conn, &bubbled, token).await?;
+        insert_event(conn, in_scope, &bubbled, token).await?;
     }
     let status: TaskStatus = parse_text(row.try_get("status")?)?;
     if status == TaskStatus::Delivering {
@@ -470,7 +477,13 @@ pub(super) async fn parent_step(
             &child_states(conn, parent).await?,
         );
         if let Some(p) = auto_finish_row(conn, parent, finish, source).await? {
-            insert_event(conn, &children_complete_event(parent, source), token).await?;
+            insert_event(
+                conn,
+                in_scope,
+                &children_complete_event(parent, source),
+                token,
+            )
+            .await?;
             return Ok(ParentStep::Finished(
                 p,
                 auto_finish_event(parent, finish, source),
@@ -497,7 +510,13 @@ pub(super) async fn parent_step(
         TaskStatus::Open | TaskStatus::Planning | TaskStatus::Blocked | TaskStatus::Review => None,
         _ => return Ok(ParentStep::Unchanged),
     };
-    insert_event(conn, &children_complete_event(parent, source), token).await?;
+    insert_event(
+        conn,
+        in_scope,
+        &children_complete_event(parent, source),
+        token,
+    )
+    .await?;
     Ok(ParentStep::ChildrenComplete(updated))
 }
 
@@ -762,6 +781,7 @@ macro_rules! pending_messages {
 
 pub(super) async fn insert_message(
     conn: &mut SqliteConnection,
+    in_scope: &str,
     m: &Message,
     token: Option<TokenId>,
 ) -> StoreResult<Message> {
@@ -771,10 +791,12 @@ pub(super) async fn insert_message(
     let (to_kind, to_id) = m.to.columns();
     sqlx::query(
         "INSERT INTO messages
-             (id, project_id, from_agent_id, from_session_id, token_id, to_kind, to_id, task_id,
+             (scope_id, id, project_id, from_agent_id, from_session_id, token_id, to_kind, to_id,
+              task_id,
               subject, body, importance, reply_to, created_at, kind, options)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
     )
+    .bind(in_scope)
     .bind(m.id.to_string())
     .bind(m.project_id.map(|p| p.to_string()))
     .bind(from_agent.map(|a| a.to_string()))
@@ -794,9 +816,11 @@ pub(super) async fn insert_message(
     .await?;
     if let Some((agent, session)) = send_time_recipient(&m.to) {
         sqlx::query(
-            "INSERT INTO message_recipients (message_id, recipient_agent_id, recipient_session_id)
-             VALUES (?, ?, ?)",
+            "INSERT INTO message_recipients (scope_id, message_id, recipient_agent_id,
+                                             recipient_session_id)
+             VALUES (?1, ?2, ?3, ?4)",
         )
+        .bind(in_scope)
         .bind(m.id.to_string())
         .bind(agent.map(|a| a.to_string()))
         .bind(session.map(|s| s.to_string()))
@@ -811,8 +835,8 @@ pub(super) async fn materialize_for(
     agent: Option<&str>,
 ) -> StoreResult<()> {
     sqlx::query(concat!(
-        "INSERT INTO message_recipients (message_id, recipient_agent_id)
-         SELECT m.id, ?1 FROM messages m WHERE ",
+        "INSERT INTO message_recipients (scope_id, message_id, recipient_agent_id)
+         SELECT m.scope_id, m.id, ?1 FROM messages m WHERE ",
         pending_messages!(),
         " ON CONFLICT DO NOTHING"
     ))
@@ -857,6 +881,7 @@ pub(super) async fn wait_allowed(
 /// `done` just became done: applies `rule` to every blocked task waiting on it.
 pub(super) async fn unblock_waiting(
     conn: &mut SqliteConnection,
+    in_scope: &str,
     done: &Task,
     now: OffsetDateTime,
     actor: Actor,
@@ -922,8 +947,8 @@ pub(super) async fn unblock_waiting(
         let Some(row) = row else { continue };
         let task = task_from(&row)?;
         let (event, note) = unblocked_records(&task, done, !live, actor, now);
-        record_event(conn, &task, &event, token).await?;
-        insert_message(conn, &note, token).await?;
+        record_event(conn, in_scope, &task, &event, token).await?;
+        insert_message(conn, in_scope, &note, token).await?;
         out.push(Unblocked { task, note });
     }
     Ok(out)
@@ -933,6 +958,7 @@ pub(super) async fn unblock_waiting(
 /// the tasks one write made `done` (the task itself, the `delivering` parents it finished).
 pub(super) async fn unblock_done(
     conn: &mut SqliteConnection,
+    in_scope: &str,
     tasks: &[Task],
     now: OffsetDateTime,
     actor: Actor,
@@ -944,7 +970,7 @@ pub(super) async fn unblock_done(
     };
     let mut out = Vec::new();
     for done in tasks.iter().filter(|t| t.status == TaskStatus::Done) {
-        out.extend(unblock_waiting(&mut *conn, done, now, actor, token, rule).await?);
+        out.extend(unblock_waiting(&mut *conn, in_scope, done, now, actor, token, rule).await?);
     }
     Ok(out)
 }
@@ -962,6 +988,7 @@ macro_rules! session_cols {
 /// transaction (which commits it, also when the guard did not match).
 pub(super) async fn transition_in(
     conn: &mut SqliteConnection,
+    in_scope: &str,
     req: &TransitionRequest,
     stage: Option<DeliveryStage>,
 ) -> StoreResult<Option<Transitioned>> {
@@ -1101,7 +1128,8 @@ pub(super) async fn transition_in(
         return Ok(None);
     };
     let mut moved = Vec::new();
-    let children_complete = record_event_into(conn, &task, &event, req.token, &mut moved).await?;
+    let children_complete =
+        record_event_into(conn, in_scope, &task, &event, req.token, &mut moved).await?;
     if req.archive_plans {
         sqlx::query(
             "UPDATE message_recipients
@@ -1117,7 +1145,7 @@ pub(super) async fn transition_in(
         .await?;
     }
     if let Some(message) = &req.message {
-        insert_message(conn, message, req.token).await?;
+        insert_message(conn, in_scope, message, req.token).await?;
     }
     // The task itself only when this transition finished it; then any `delivering` ancestor
     // the parent rule finished.
@@ -1128,6 +1156,7 @@ pub(super) async fn transition_in(
     finished.extend(moved.iter().cloned());
     let unblocked = unblock_done(
         conn,
+        in_scope,
         &finished,
         req.now,
         req.event.actor,
@@ -1146,21 +1175,24 @@ pub(super) async fn transition_in(
 /// Inserts the `tasks` row of `task` as given (ids already resolved through merges).
 pub(super) async fn insert_task_row(
     tx: &mut SqliteConnection,
+    in_scope: &str,
     task: &Task,
     token: Option<TokenId>,
 ) -> StoreResult<()> {
     let (by_agent, by_session) = task.created_by.ids();
     sqlx::query(
         "INSERT INTO tasks
-             (id, project_id, parent_id, title, body, status, owner_session_id,
+             (scope_id, id, project_id, parent_id, title, body, status, owner_session_id,
               owner_agent_id, lease_expires_at, lease_epoch, lease_ttl_secs,
               eligible_harness, eligible_host, created_by_agent_id, created_by_session_id,
               token_id, created_at, updated_at, version, requires_plan, plan_state,
               sanctioned, request_depth, origin_task_id, request_chain,
               request_dedupe_key, delivery_stage, priority)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                 ?, ?, ?)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
+                 ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26,
+                 ?27, ?28, ?29)",
     )
+    .bind(in_scope)
     .bind(task.id.to_string())
     .bind(task.project_id.to_string())
     .bind(task.parent_id.map(|p| p.to_string()))
@@ -1198,24 +1230,108 @@ pub(super) async fn insert_task_row(
 /// inside the caller's transaction.
 pub(super) async fn write_task_rows(
     tx: &mut SqliteConnection,
+    in_scope: &str,
     task: &Task,
     extra_projects: &[ProjectId],
     token: Option<TokenId>,
     event: &TaskEvent,
     first_message: &Message,
 ) -> StoreResult<()> {
-    insert_task_row(&mut *tx, task, token).await?;
+    insert_task_row(&mut *tx, in_scope, task, token).await?;
     for project in extra_projects {
         sqlx::query(
-            "INSERT INTO task_projects (task_id, project_id) VALUES (?, ?)
+            "INSERT INTO task_projects (scope_id, task_id, project_id) VALUES (?1, ?2, ?3)
              ON CONFLICT DO NOTHING",
         )
+        .bind(in_scope)
         .bind(task.id.to_string())
         .bind(project.to_string())
         .execute(&mut *tx)
         .await?;
     }
-    insert_event(&mut *tx, event, token).await?;
-    insert_message(&mut *tx, first_message, token).await?;
+    insert_event(&mut *tx, in_scope, event, token).await?;
+    insert_message(&mut *tx, in_scope, first_message, token).await?;
+    Ok(())
+}
+
+/// Inserts a token (server-level) with its key and a grant of `in_scope`, in the caller's
+/// transaction.
+pub(super) async fn insert_token_row(
+    c: &mut SqliteConnection,
+    in_scope: &str,
+    id: TokenId,
+    label: &str,
+    hash: &str,
+    now: &str,
+) -> StoreResult<()> {
+    sqlx::query(
+        "INSERT INTO tokens (id, label, hash, created_at) /* unscoped: server-level */
+         VALUES (?1, ?2, ?3, ?4)",
+    )
+    .bind(id.to_string())
+    .bind(label)
+    .bind(hash)
+    .bind(now)
+    .execute(&mut *c)
+    .await?;
+    write_token_scope(c, in_scope, &id.to_string(), hash, true, now).await
+}
+
+/// Writes token `id`'s key (when `keyed`: it is not revoked) and its grant of `in_scope`.
+pub(super) async fn write_token_scope(
+    c: &mut SqliteConnection,
+    in_scope: &str,
+    id: &str,
+    hash: &str,
+    keyed: bool,
+    granted_at: &str,
+) -> StoreResult<()> {
+    if keyed {
+        put_scope_key(c, in_scope, ScopeKeyKind::Token, hash).await?;
+    }
+    sqlx::query(
+        "INSERT INTO token_grants (token_id, scope_id, granted_at) /* unscoped: grants */
+         VALUES (?2, ?1, ?3) ON CONFLICT (token_id, scope_id) DO NOTHING",
+    )
+    .bind(in_scope)
+    .bind(id)
+    .bind(granted_at)
+    .execute(&mut *c)
+    .await?;
+    Ok(())
+}
+
+/// Maps `hash` of `kind` to `in_scope` in `scope_keys`, in the caller's transaction.
+pub(super) async fn put_scope_key(
+    c: &mut SqliteConnection,
+    in_scope: &str,
+    kind: ScopeKeyKind,
+    hash: &str,
+) -> StoreResult<()> {
+    sqlx::query(
+        "INSERT INTO scope_keys (kind, hash, scope_id) /* unscoped: pre-scope lookup */
+         VALUES (?2, ?3, ?1)",
+    )
+    .bind(in_scope)
+    .bind(kind.as_str())
+    .bind(hash)
+    .execute(&mut *c)
+    .await?;
+    Ok(())
+}
+
+/// Removes the key `hash` of `kind` from `scope_keys`, in the caller's transaction.
+pub(super) async fn drop_scope_key(
+    c: &mut SqliteConnection,
+    kind: ScopeKeyKind,
+    hash: &str,
+) -> StoreResult<()> {
+    sqlx::query(
+        "DELETE FROM scope_keys /* unscoped: pre-scope lookup */ WHERE kind = ?1 AND hash = ?2",
+    )
+    .bind(kind.as_str())
+    .bind(hash)
+    .execute(&mut *c)
+    .await?;
     Ok(())
 }

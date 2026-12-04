@@ -927,9 +927,9 @@ async fn migrates_populated_tasks_table_sqlite() {
         );
     }
     sqlx::query(
-        "INSERT INTO tasks (id, project_id, title, status, created_at, updated_at)
-         VALUES (?, ?, 't', 'requested', '2026-11-01T00:00:00.000000Z',
-                 '2026-11-01T00:00:00.000000Z')",
+        "INSERT INTO tasks (scope_id, id, project_id, title, status, created_at, updated_at)
+         VALUES ((SELECT id FROM scopes), ?, ?, 't', 'requested',
+                 '2026-11-01T00:00:00.000000Z', '2026-11-01T00:00:00.000000Z')",
     )
     .bind(uuid::Uuid::now_v7().to_string())
     .bind(&project)
@@ -1030,9 +1030,10 @@ async fn migrates_populated_tasks_table_postgres() {
             assert_eq!(kept.request_depth, 0);
             assert_eq!(kept.request_chain, Vec::<ProjectId>::new());
             sqlx::query(
-                "INSERT INTO tasks (id, project_id, title, status, created_at, updated_at)
-                 VALUES ($1, $2, 't', 'requested', '2026-11-01T00:00:00Z',
-                         '2026-11-01T00:00:00Z')",
+                "INSERT INTO tasks (scope_id, id, project_id, title, status, created_at,
+                                    updated_at)
+                 VALUES ((SELECT id FROM scopes), $1, $2, 't', 'requested',
+                         '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z')",
             )
             .bind(uuid::Uuid::now_v7())
             .bind(project)

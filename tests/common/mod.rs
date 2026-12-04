@@ -114,6 +114,10 @@ macro_rules! store_matrix_raw {
 
 /// A raw pool on a test's database. `execute` takes SQL with inline literals only, which
 /// both backends accept unchanged (a quoted uuid is text on SQLite and casts on Postgres).
+///
+/// Rows a test inserts land in the database's default scope without naming it: on SQLite,
+/// `execute` adds `scope_id` to an `INSERT` into a scoped table ([`scoped_insert`]); on
+/// Postgres, the raw pool's connections set `axl.scope_id` (the column default reads it).
 #[derive(Clone)]
 pub enum RawDb {
     Sqlite(sqlx::SqlitePool),
@@ -132,9 +136,14 @@ impl RawDb {
     }
 
     pub async fn execute(&self, sql: &str) {
-        let sql = sqlx::AssertSqlSafe(sql.to_string());
+        self.execute_scoped(sql).await;
+        self.grant_new_tokens(sql).await;
+    }
+
+    async fn execute_scoped(&self, sql: &str) {
         match self {
             RawDb::Sqlite(pool) => {
+                let sql = sqlx::AssertSqlSafe(scoped_insert(pool, sql).await);
                 sqlx::query(sql)
                     .execute(pool)
                     .await
@@ -142,7 +151,7 @@ impl RawDb {
             }
             #[cfg(feature = "pg-tests")]
             RawDb::Postgres(pool) => {
-                sqlx::query(sql)
+                sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
                     .execute(pool)
                     .await
                     .expect("raw postgres sql");
@@ -150,14 +159,96 @@ impl RawDb {
         }
     }
 
+    /// After a raw `INSERT INTO tokens`, grants every token without a grant the default
+    /// scope, as the store does for a token it creates (once `token_grants` exists).
+    async fn grant_new_tokens(&self, sql: &str) {
+        let s = sql.trim_start().to_ascii_uppercase();
+        if !s.starts_with("INSERT INTO TOKENS") {
+            return;
+        }
+        let grant = "INSERT INTO token_grants (token_id, scope_id, granted_at)
+                     SELECT t.id, s.id, t.created_at FROM tokens t, scopes s
+                      WHERE s.name = 'default'
+                        AND NOT EXISTS (SELECT 1 FROM token_grants g WHERE g.token_id = t.id)";
+        let exists = match self {
+            RawDb::Sqlite(pool) => sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'token_grants')",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+            #[cfg(feature = "pg-tests")]
+            RawDb::Postgres(pool) => {
+                sqlx::query_scalar::<_, bool>("SELECT to_regclass('token_grants') IS NOT NULL")
+                    .fetch_one(pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        if exists {
+            self.execute_raw(grant).await.expect("grant raw tokens");
+        }
+    }
+
     /// `execute`, but returns the error (a constraint refusing a row) instead of panicking.
     #[allow(dead_code)]
     pub async fn try_execute(&self, sql: &str) -> Result<(), sqlx::Error> {
+        match self {
+            RawDb::Sqlite(pool) => {
+                let sql = sqlx::AssertSqlSafe(scoped_insert(pool, sql).await);
+                sqlx::query(sql).execute(pool).await.map(|_| ())
+            }
+            #[cfg(feature = "pg-tests")]
+            RawDb::Postgres(pool) => sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
+                .execute(pool)
+                .await
+                .map(|_| ()),
+        }
+    }
+
+    /// `execute` exactly as written: no scope is added (to test the scope triggers).
+    pub async fn execute_raw(&self, sql: &str) -> Result<(), sqlx::Error> {
         let sql = sqlx::AssertSqlSafe(sql.to_string());
         match self {
             RawDb::Sqlite(pool) => sqlx::query(sql).execute(pool).await.map(|_| ()),
             #[cfg(feature = "pg-tests")]
             RawDb::Postgres(pool) => sqlx::query(sql).execute(pool).await.map(|_| ()),
+        }
+    }
+
+    /// Every text value of `sql`'s first column (inline literals only).
+    pub async fn texts(&self, sql: &str) -> Vec<String> {
+        let sql = sqlx::AssertSqlSafe(sql.to_string());
+        match self {
+            RawDb::Sqlite(pool) => sqlx::query_scalar::<_, String>(sql)
+                .fetch_all(pool)
+                .await
+                .expect("raw sqlite texts"),
+            #[cfg(feature = "pg-tests")]
+            RawDb::Postgres(pool) => sqlx::query_scalar::<_, String>(sql)
+                .fetch_all(pool)
+                .await
+                .expect("raw postgres texts"),
+        }
+    }
+
+    pub fn is_sqlite(&self) -> bool {
+        matches!(self, RawDb::Sqlite(_))
+    }
+
+    /// The single text value of `sql` (inline literals only), e.g. the default scope's id.
+    pub async fn text(&self, sql: &str) -> String {
+        let sql = sqlx::AssertSqlSafe(sql.to_string());
+        match self {
+            RawDb::Sqlite(pool) => sqlx::query_scalar::<_, String>(sql)
+                .fetch_one(pool)
+                .await
+                .expect("raw sqlite text"),
+            #[cfg(feature = "pg-tests")]
+            RawDb::Postgres(pool) => sqlx::query_scalar::<_, String>(sql)
+                .fetch_one(pool)
+                .await
+                .expect("raw postgres text"),
         }
     }
 
@@ -185,6 +276,108 @@ impl RawDb {
             RawDb::Postgres(pool) => pool.close().await,
         }
     }
+}
+
+/// `sql` with the default scope added when it is an `INSERT` into a table of the SQLite
+/// database `pool` that has `scope_id` and the statement does not name it: the column goes
+/// first, and its value first in each `VALUES` tuple (or first in the `SELECT` list). The
+/// table's trigger aborts an insert that leaves the scope empty, so a test seeding rows with
+/// raw SQL goes through here (`RawDb::execute`, or this directly on a pool of its own).
+pub async fn scoped_insert(pool: &sqlx::SqlitePool, sql: &str) -> String {
+    let trimmed = sql.trim_start();
+    let upper = trimmed.to_ascii_uppercase();
+    if !upper.starts_with("INSERT INTO") || sql.contains("scope_id") {
+        return sql.to_string();
+    }
+    let rest = trimmed["INSERT INTO".len()..].trim_start();
+    let table: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '"')
+        .filter(|c| *c != '"')
+        .collect();
+    let scoped: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = 'scope_id')",
+    )
+    .bind(&table)
+    .fetch_one(pool)
+    .await
+    .expect("table info");
+    if !scoped {
+        return sql.to_string();
+    }
+    let scope: String = sqlx::query_scalar("SELECT id FROM scopes WHERE name = 'default'")
+        .fetch_one(pool)
+        .await
+        .expect("the default scope");
+    let literal = format!("'{scope}', ");
+    // The column list: `INSERT INTO t (` gains `scope_id, `.
+    let open = trimmed.find('(').expect("an INSERT with a column list");
+    let mut out = String::new();
+    out.push_str(&trimmed[..=open]);
+    out.push_str("scope_id, ");
+    let after_cols = close_of(trimmed, open) + 1;
+    out.push_str(&trimmed[open + 1..after_cols]);
+    let tail = &trimmed[after_cols..];
+    let tail_upper = tail.to_ascii_uppercase();
+    let values_at = tail_upper.trim_start().starts_with("VALUES");
+    if values_at {
+        // Each top-level tuple after VALUES gains the scope first.
+        // The list ends at the first top-level text after a tuple that is not a comma (an
+        // `ON CONFLICT (…)` or `RETURNING` keeps its parentheses).
+        let mut depth = 0usize;
+        let mut quoted = false;
+        let mut after_tuple = false;
+        for (i, c) in tail.char_indices() {
+            if after_tuple && !quoted && depth == 0 && !c.is_whitespace() && c != ',' && c != '(' {
+                out.push_str(&tail[i..]);
+                break;
+            }
+            out.push(c);
+            match c {
+                '\'' => quoted = !quoted,
+                '(' if !quoted => {
+                    if depth == 0 {
+                        out.push_str(&literal);
+                    }
+                    depth += 1;
+                }
+                ')' if !quoted => {
+                    depth -= 1;
+                    after_tuple = depth == 0;
+                }
+                _ => {}
+            }
+        }
+    } else {
+        let at = tail_upper
+            .find("SELECT")
+            .expect("INSERT … VALUES or INSERT … SELECT");
+        out.push_str(&tail[..at + "SELECT".len()]);
+        out.push(' ');
+        out.push_str(&literal);
+        out.push_str(&tail[at + "SELECT".len()..]);
+    }
+    out
+}
+
+/// The index of the `)` that closes the `(` at `open` (quotes respected).
+fn close_of(s: &str, open: usize) -> usize {
+    let mut depth = 0usize;
+    let mut quoted = false;
+    for (i, c) in s.char_indices().skip_while(|(i, _)| *i < open) {
+        match c {
+            '\'' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => {
+                depth -= 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unbalanced parentheses in {s}");
 }
 
 /// Runs a test body in its own task so a panic is caught rather than unwinding past cleanup.
@@ -281,10 +474,24 @@ mod pg {
     }
 
     impl TestSchema {
-        /// A pool of its own on this test's schema, for driving raw interleavings.
+        /// A pool of its own on this test's schema, for driving raw interleavings. Its
+        /// connections set `axl.scope_id` to the default scope for their whole session (when
+        /// the schema is migrated that far), so raw inserts land there.
         pub async fn pool(&self) -> sqlx::PgPool {
             PgPoolOptions::new()
                 .max_connections(2)
+                .after_connect(|conn, _| {
+                    Box::pin(async move {
+                        // Before the scopes migration there is no `scopes` table: no scope.
+                        let _ = sqlx::query(
+                            "SELECT set_config('axl.scope_id',
+                                (SELECT id::text FROM scopes WHERE name = 'default'), false)",
+                        )
+                        .execute(&mut *conn)
+                        .await;
+                        Ok(())
+                    })
+                })
                 .connect_with(
                     self.admin
                         .clone()

@@ -93,6 +93,9 @@ pub enum StoreError {
     /// `Storage::create_scope` on a database that holds one scope.
     #[error("SQLite holds one scope; use PostgreSQL for several")]
     SingleScope,
+    /// `Store::revoke_token_scope` on a token's only grant.
+    #[error("this is the token's last scope; revoke the token instead")]
+    LastGrant,
     /// `open_store` on a database that holds several scopes.
     #[error("the database holds several scopes; open it with open_storage")]
     SeveralScopes,
@@ -124,8 +127,24 @@ pub trait Store: Send + Sync {
     async fn use_token(&self, hash: &str, now: OffsetDateTime) -> StoreResult<Option<TokenId>>;
     /// Sets `revoked_at` (once; revoking again is a no-op). `NotFound` for an unknown token.
     async fn revoke_token(&self, id: TokenId, now: OffsetDateTime) -> StoreResult<()>;
-    /// Every token, oldest first.
+    /// Every token granted this handle's scope (revoked ones too), oldest first. Tokens are
+    /// server-level; `token_grants` says which scopes each may act in.
     async fn list_tokens(&self) -> StoreResult<Vec<TokenInfo>>;
+    /// The active scopes `token` is granted, by name. A request runs in one of them
+    /// (`X-Axl-Scope`, or the only one).
+    async fn token_scopes(&self, token: TokenId) -> StoreResult<Vec<ScopeInfo>>;
+    /// Grants `token` the scope `scope`: `true` when newly granted, `false` when it already
+    /// was. `NotFound` for an unknown token or scope.
+    async fn grant_token_scope(
+        &self,
+        token: TokenId,
+        scope: ScopeId,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// Takes `scope` from `token`: `true` when it was granted. Taking a token's last grant is
+    /// refused with `StoreError::LastGrant` (revoke the token instead), so a live token can
+    /// always act somewhere and is still listed.
+    async fn revoke_token_scope(&self, token: TokenId, scope: ScopeId) -> StoreResult<bool>;
 
     // ---- enrollments ----
 
@@ -1459,10 +1478,10 @@ pub trait Storage: Send + Sync {
 /// Connects to `backend`, runs migrations and returns its storage.
 pub async fn open_storage(backend: &Backend) -> StoreResult<Arc<dyn Storage>> {
     Ok(match backend {
-        Backend::Sqlite(url) => Arc::new(scopes::SingleScope::new(
+        Backend::Sqlite(url) => Arc::new(scopes::TableScopes::new(
             sqlite::SqliteStore::connect(url).await?,
         )),
-        Backend::Postgres(url) => Arc::new(scopes::SingleScope::new(
+        Backend::Postgres(url) => Arc::new(scopes::TableScopes::new(
             postgres::PostgresStore::connect(url).await?,
         )),
     })

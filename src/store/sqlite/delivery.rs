@@ -75,15 +75,18 @@ async fn pr_owner(
 /// it was inserted.
 async fn insert_pr(
     conn: &mut SqliteConnection,
+    in_scope: &str,
     task: &Task,
     pr: &NewTaskPr,
     now: OffsetDateTime,
 ) -> StoreResult<bool> {
     let done = sqlx::query(
-        "INSERT INTO task_prs (task_id, project_id, repo, number, url, linked_by, linked_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
+        "INSERT INTO task_prs (scope_id, task_id, project_id, repo, number, url, linked_by,
+                               linked_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT DO NOTHING",
     )
+    .bind(in_scope)
     .bind(task.id.to_string())
     .bind(task.project_id.to_string())
     .bind(&pr.repo)
@@ -99,14 +102,16 @@ async fn insert_pr(
 /// Records that the task reached `stage` at `at`, once.
 async fn insert_stage(
     conn: &mut SqliteConnection,
+    in_scope: &str,
     task: TaskId,
     stage: DeliveryStage,
     at: OffsetDateTime,
 ) -> StoreResult<()> {
     sqlx::query(
-        "INSERT INTO task_stages (task_id, stage, reached_at) VALUES (?, ?, ?)
+        "INSERT INTO task_stages (scope_id, task_id, stage, reached_at) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT (task_id, stage) DO NOTHING",
     )
+    .bind(in_scope)
     .bind(task.to_string())
     .bind(stage.as_str())
     .bind(ts::enc(at))
@@ -138,7 +143,11 @@ async fn drop_pr_reservations(
 }
 
 /// `link_pr` inside its write transaction; the caller commits only `Linked`.
-async fn link_locked(conn: &mut SqliteConnection, req: &LinkPrRequest) -> StoreResult<LinkOutcome> {
+async fn link_locked(
+    conn: &mut SqliteConnection,
+    in_scope: &str,
+    req: &LinkPrRequest,
+) -> StoreResult<LinkOutcome> {
     let Some(task) = task_locked(conn, req.task).await? else {
         return Ok(LinkOutcome::NotFound);
     };
@@ -150,7 +159,7 @@ async fn link_locked(conn: &mut SqliteConnection, req: &LinkPrRequest) -> StoreR
     if let Some(owner) = pr_owner(conn, &req.pr, task.id).await? {
         return Ok(LinkOutcome::TakenBy(owner));
     }
-    if !insert_pr(conn, &task, &req.pr, req.now).await? {
+    if !insert_pr(conn, in_scope, &task, &req.pr, req.now).await? {
         return Err(StoreError::Corrupt(format!("PR {} conflicts", req.pr.url)));
     }
     let after = prs_of(conn, task.id).await?;
@@ -166,9 +175,9 @@ async fn link_locked(conn: &mut SqliteConnection, req: &LinkPrRequest) -> StoreR
     .fetch_one(&mut *conn)
     .await?;
     let mut updated = task_from(&updated)?;
-    insert_stage(conn, task.id, DeliveryStage::InPr, req.now).await?;
+    insert_stage(conn, in_scope, task.id, DeliveryStage::InPr, req.now).await?;
     let event = pr_linked_event(task.id, &req.pr.url, req.actor, req.now);
-    record_event(conn, &updated, &event, req.token).await?;
+    record_event(conn, in_scope, &updated, &event, req.token).await?;
     if updated.status == TaskStatus::Delivering {
         // A delivering parent now also follows its own PR (forward only).
         let moved = follow_children(
@@ -180,7 +189,7 @@ async fn link_locked(conn: &mut SqliteConnection, req: &LinkPrRequest) -> StoreR
         )
         .await?;
         if let Some((p, ev)) = moved {
-            record_event(conn, &p, &ev, req.token).await?;
+            record_event(conn, in_scope, &p, &ev, req.token).await?;
             updated = p;
         }
     }
@@ -212,15 +221,17 @@ static ADVANCE_SQL: LazyLock<String> = LazyLock::new(|| {
 /// stage (signal only).
 async fn insert_moved_stage(
     conn: &mut SqliteConnection,
+    in_scope: &str,
     m: &StageMove,
     stage: DeliveryStage,
 ) -> StoreResult<()> {
     let implied = stage != m.to;
     sqlx::query(
-        "INSERT INTO task_stages (task_id, stage, reached_at, implied, signal_id, detail)
-         VALUES (?, ?, ?, ?, ?, ?)
+        "INSERT INTO task_stages (scope_id, task_id, stage, reached_at, implied, signal_id, detail)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT (task_id, stage) DO NOTHING",
     )
+    .bind(in_scope)
     .bind(m.task.to_string())
     .bind(stage.as_str())
     .bind(ts::enc(m.now))
@@ -239,6 +250,7 @@ async fn insert_moved_stage(
 /// `advance_stage` inside its write transaction; the caller commits only `Some`.
 async fn advance_locked(
     conn: &mut SqliteConnection,
+    in_scope: &str,
     m: &StageMove,
 ) -> StoreResult<Option<StageMoved>> {
     let Some(task) = task_locked(conn, m.task).await? else {
@@ -279,16 +291,17 @@ async fn advance_locked(
         return Ok(None);
     };
     for &stage in &m.implied {
-        insert_moved_stage(conn, m, stage).await?;
+        insert_moved_stage(conn, in_scope, m, stage).await?;
     }
-    insert_moved_stage(conn, m, m.to).await?;
+    insert_moved_stage(conn, in_scope, m, m.to).await?;
     let reached = stage_reached_event(m);
     let delivered = updated.status == TaskStatus::Done;
     let mut moved = Vec::new();
     let mut children_complete = if delivered {
-        insert_event(conn, &reached, m.token).await?;
+        insert_event(conn, in_scope, &reached, m.token).await?;
         record_event_into(
             conn,
+            in_scope,
             &updated,
             &stage_delivered_event(m),
             m.token,
@@ -296,7 +309,7 @@ async fn advance_locked(
         )
         .await?
     } else {
-        record_event_into(conn, &updated, &reached, m.token, &mut moved).await?
+        record_event_into(conn, in_scope, &updated, &reached, m.token, &mut moved).await?
     };
     if parent_rule {
         let own = follow_children(
@@ -308,7 +321,7 @@ async fn advance_locked(
         )
         .await?;
         if let Some((p, ev)) = own {
-            let closed = record_event_into(conn, &p, &ev, m.token, &mut moved).await?;
+            let closed = record_event_into(conn, in_scope, &p, &ev, m.token, &mut moved).await?;
             children_complete.extend(closed);
             updated = p;
         }
@@ -316,7 +329,10 @@ async fn advance_locked(
     let ancestors: Vec<Task> = moved.into_iter().filter(|t| t.id != updated.id).collect();
     let mut finished = vec![updated.clone()];
     finished.extend(ancestors.iter().cloned());
-    let unblocked = unblock_done(conn, &finished, m.now, m.actor, m.token, m.unblock).await?;
+    let unblocked = unblock_done(
+        conn, in_scope, &finished, m.now, m.actor, m.token, m.unblock,
+    )
+    .await?;
     Ok(Some(StageMoved {
         delivered: updated.status == TaskStatus::Done,
         children_complete,
@@ -343,6 +359,7 @@ fn stage_row_from(row: &SqliteRow) -> StoreResult<TaskStageRow> {
 
 async fn apply_project_delivery(
     conn: &mut SqliteConnection,
+    in_scope: &str,
     d: &ProjectDelivery,
     token: Option<TokenId>,
     unblock: Option<UnblockRule>,
@@ -382,7 +399,8 @@ async fn apply_project_delivery(
             let event = stages_delivered_event(task.id, d);
             push_moved(&mut moved, task.clone());
             let mut ancestors = Vec::new();
-            let closed = record_event_into(conn, &task, &event, token, &mut ancestors).await?;
+            let closed =
+                record_event_into(conn, in_scope, &task, &event, token, &mut ancestors).await?;
             for a in &ancestors {
                 push_moved(&mut moved, a.clone());
             }
@@ -393,7 +411,16 @@ async fn apply_project_delivery(
             });
         }
     }
-    let unblocked = unblock_done(conn, &moved, d.updated_at, Actor::Human, token, unblock).await?;
+    let unblocked = unblock_done(
+        conn,
+        in_scope,
+        &moved,
+        d.updated_at,
+        Actor::Human,
+        token,
+        unblock,
+    )
+    .await?;
     Ok(StagesApplied {
         stages: d.stages.clone(),
         moved,
@@ -440,14 +467,15 @@ impl SqliteStore {
         token: Option<TokenId>,
         unblock: Option<UnblockRule>,
     ) -> StoreResult<StagesApplied> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         // A project folded by a merge stores its settings on the project it moved into.
         let d = &ProjectDelivery {
             project_id: live_project(&mut tx, d.project_id).await?,
             ..d.clone()
         };
-        upsert_delivery(&mut tx, d).await?;
-        let applied = apply_project_delivery(&mut tx, d, token, unblock).await?;
+        upsert_delivery(&mut tx, in_scope, d).await?;
+        let applied = apply_project_delivery(&mut tx, in_scope, d, token, unblock).await?;
         tx.commit().await?;
         Ok(applied)
     }
@@ -458,6 +486,7 @@ impl SqliteStore {
         now: OffsetDateTime,
         unblock: Option<UnblockRule>,
     ) -> StoreResult<StagesApplied> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let project = live_project(&mut tx, project).await?;
         let Some(mut delivery) = sqlx::query(concat!(
@@ -476,14 +505,15 @@ impl SqliteStore {
             return Ok(StagesApplied::default());
         };
         delivery.updated_at = now;
-        let applied = apply_project_delivery(&mut tx, &delivery, None, unblock).await?;
+        let applied = apply_project_delivery(&mut tx, in_scope, &delivery, None, unblock).await?;
         tx.commit().await?;
         Ok(applied)
     }
 
     pub(super) async fn link_pr(&self, req: &LinkPrRequest) -> StoreResult<LinkOutcome> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        let outcome = link_locked(&mut tx, req).await?;
+        let outcome = link_locked(&mut tx, in_scope, req).await?;
         if matches!(outcome, LinkOutcome::Linked { .. }) {
             tx.commit().await?;
         } else {
@@ -497,13 +527,14 @@ impl SqliteStore {
         link: &LinkPrRequest,
         req: &TransitionRequest,
     ) -> StoreResult<LinkedTransition> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        let outcome = link_locked(&mut tx, link).await?;
+        let outcome = link_locked(&mut tx, in_scope, link).await?;
         if !link_applies(&outcome) {
             tx.rollback().await?;
             return Ok(LinkedTransition::LinkRefused(outcome));
         }
-        let Some(transitioned) = transition_in(&mut tx, req, None).await? else {
+        let Some(transitioned) = transition_in(&mut tx, in_scope, req, None).await? else {
             // The link is rolled back with the transition that did not apply.
             tx.rollback().await?;
             return Ok(LinkedTransition::Missed);
@@ -523,6 +554,7 @@ impl SqliteStore {
         token: Option<TokenId>,
         now: OffsetDateTime,
     ) -> StoreResult<Option<TaskPr>> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let stack = prs_of(&mut tx, task).await?;
         let Some(previous) = stack.iter().find(|p| p.url == url).cloned() else {
@@ -549,7 +581,7 @@ impl SqliteStore {
             .await?;
         drop_pr_reservations(&mut tx, task, &previous).await?;
         let event = pr_unlinked_event(task, &previous, actor, now);
-        record_event(&mut tx, &updated, &event, token).await?;
+        record_event(&mut tx, in_scope, &updated, &event, token).await?;
         tx.commit().await?;
         Ok(Some(previous))
     }
@@ -622,6 +654,7 @@ impl SqliteStore {
         &self,
         req: &CompleteRequest,
     ) -> StoreResult<Option<Completed>> {
+        let in_scope = self.db.scope();
         let t = &req.transition;
         let mut tx = self.db.write().await?;
         let Some(task) = task_locked(&mut tx, t.task).await? else {
@@ -636,7 +669,7 @@ impl SqliteStore {
             && !stages.is_empty()
             && let Some(link) = &req.link
         {
-            has_pr = insert_pr(&mut tx, &task, link, req.transition.now).await?;
+            has_pr = insert_pr(&mut tx, in_scope, &task, link, req.transition.now).await?;
             linked = has_pr.then_some(link);
         }
         // The task's own stage is its `task_stages` (see `ParentState`); a link made here
@@ -656,15 +689,15 @@ impl SqliteStore {
         let mut finish = t.clone();
         finish.to = Some(to);
         finish.event = completion_event(&t.event, target);
-        let Some(transitioned) = transition_in(&mut tx, &finish, stage).await? else {
+        let Some(transitioned) = transition_in(&mut tx, in_scope, &finish, stage).await? else {
             // Nothing applies, the link included.
             tx.rollback().await?;
             return Ok(None);
         };
         if let Some(link) = linked {
-            insert_stage(&mut tx, task.id, DeliveryStage::InPr, t.now).await?;
+            insert_stage(&mut tx, in_scope, task.id, DeliveryStage::InPr, t.now).await?;
             let event = pr_linked_event(task.id, &link.url, t.event.actor, t.now);
-            insert_event(&mut tx, &event, t.token).await?;
+            insert_event(&mut tx, in_scope, &event, t.token).await?;
         }
         tx.commit().await?;
         Ok(Some(Completed {
@@ -674,8 +707,9 @@ impl SqliteStore {
     }
 
     pub(super) async fn advance_stage(&self, m: &StageMove) -> StoreResult<Option<StageMoved>> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        let moved = advance_locked(&mut tx, m).await?;
+        let moved = advance_locked(&mut tx, in_scope, m).await?;
         if moved.is_some() {
             tx.commit().await?;
         } else {
@@ -692,6 +726,7 @@ impl SqliteStore {
         now: OffsetDateTime,
         unblock: Option<UnblockRule>,
     ) -> StoreResult<Option<Transitioned>> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let done = sqlx::query(concat!(
             "UPDATE tasks
@@ -714,10 +749,11 @@ impl SqliteStore {
         let event = marked_done_event(task, actor, now);
         let mut moved = Vec::new();
         let children_complete =
-            record_event_into(&mut tx, &done, &event, token, &mut moved).await?;
+            record_event_into(&mut tx, in_scope, &done, &event, token, &mut moved).await?;
         let mut finished = vec![done.clone()];
         finished.extend(moved.iter().cloned());
-        let unblocked = unblock_done(&mut tx, &finished, now, actor, token, unblock).await?;
+        let unblocked =
+            unblock_done(&mut tx, in_scope, &finished, now, actor, token, unblock).await?;
         tx.commit().await?;
         Ok(Some(Transitioned {
             task: done,
@@ -728,15 +764,18 @@ impl SqliteStore {
     }
 
     pub(super) async fn insert_signal(&self, s: &DeliverySignal) -> StoreResult<SignalInsert> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let done = sqlx::query(
             "INSERT INTO delivery_signals
-                 (id, project_id, kind, source, version, sha, environment, url, delivery_id,
+                 (scope_id, id, project_id, kind, source, version, sha, environment, url,
+                  delivery_id,
                   outcome, matched, received_at)
-             VALUES (?1, COALESCE((SELECT merged_into FROM projects WHERE id = ?2), ?2), ?3, ?4,
-                     ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             VALUES (?1, ?2, COALESCE((SELECT merged_into FROM projects WHERE id = ?3), ?3), ?4, ?5,
+                     ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT (project_id, delivery_id) WHERE delivery_id IS NOT NULL DO NOTHING",
         )
+        .bind(in_scope)
         .bind(s.id.to_string())
         .bind(s.project_id.to_string())
         .bind(s.kind.as_str())

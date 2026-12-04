@@ -40,6 +40,7 @@ impl SqliteStore {
         &self,
         d: &PathsDeclaration<'_>,
     ) -> StoreResult<Option<PathsDeclared>> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let now = ts::enc(d.now);
         let row = sqlx::query(concat!(
@@ -96,9 +97,11 @@ impl SqliteStore {
         }
         for glob in &added {
             sqlx::query(
-                "INSERT INTO file_reservations (task_id, source, glob, agent_id, declared_at)
-                 VALUES (?, 'declared', ?, ?, ?)",
+                "INSERT INTO file_reservations (scope_id, task_id, source, glob, agent_id,
+                                                declared_at)
+                 VALUES (?1, ?2, 'declared', ?3, ?4, ?5)",
             )
+            .bind(in_scope)
             .bind(&id)
             .bind(glob)
             .bind(&holder)
@@ -117,7 +120,7 @@ impl SqliteStore {
                 note: Some(paths_note(&paths)),
                 payload: Some(paths_payload(&paths, &added, &removed)),
             };
-            insert_event(&mut tx, &event, d.token).await?;
+            insert_event(&mut tx, in_scope, &event, d.token).await?;
         }
         tx.commit().await?;
         Ok(Some(PathsDeclared {
@@ -194,6 +197,7 @@ impl SqliteStore {
         &self,
         w: &PrPathsWrite,
     ) -> StoreResult<Option<PrPathsRecorded>> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let Some(task) = task_locked(&mut tx, w.task).await? else {
             tx.rollback().await?;
@@ -264,9 +268,10 @@ impl SqliteStore {
         for glob in next.difference(&current) {
             sqlx::query(
                 "INSERT INTO file_reservations
-                        (task_id, source, glob, agent_id, declared_at, pr_repo, pr_number)
-                 VALUES (?, 'pr', ?, NULL, ?, ?, ?)",
+                        (scope_id, task_id, source, glob, agent_id, declared_at, pr_repo, pr_number)
+                 VALUES (?1, ?2, 'pr', ?3, NULL, ?4, ?5, ?6)",
             )
+            .bind(in_scope)
             .bind(&id)
             .bind(glob)
             .bind(ts::enc(w.now))
@@ -284,9 +289,9 @@ impl SqliteStore {
             note: Some(pr_paths_note(w)),
             payload: Some(pr_paths_payload(w)),
         };
-        insert_event(&mut tx, &event, None).await?;
+        insert_event(&mut tx, in_scope, &event, None).await?;
         for note in &w.notes {
-            insert_message(&mut tx, note, None).await?;
+            insert_message(&mut tx, in_scope, note, None).await?;
         }
         tx.commit().await?;
         Ok(Some(PrPathsRecorded {

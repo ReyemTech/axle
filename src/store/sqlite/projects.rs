@@ -42,6 +42,7 @@ macro_rules! project_cols {
 /// retired row.
 async fn merge_project(
     c: &mut SqliteConnection,
+    in_scope: &str,
     src: &str,
     dst: &str,
     now: OffsetDateTime,
@@ -156,7 +157,7 @@ async fn merge_project(
     run("UPDATE project_aliases SET project_id = ?2 WHERE project_id = ?1")
         .execute(&mut *c)
         .await?;
-    merge_delivery(&mut *c, src, dst).await?;
+    merge_delivery(&mut *c, in_scope, src, dst).await?;
     run("UPDATE projects SET merged_into = ?2 WHERE merged_into = ?1")
         .execute(&mut *c)
         .await?;
@@ -181,10 +182,11 @@ async fn carry_settings(
     now: OffsetDateTime,
 ) -> StoreResult<()> {
     for sql in [
-        "INSERT INTO setting_events (scope, key, value, previous, at, actor)
-         SELECT ?1, key, NULL, value, ?3, 'merge' FROM settings WHERE scope = ?1 ORDER BY key",
-        "INSERT INTO setting_events (scope, key, value, previous, at, actor)
-         SELECT ?2, s.key, s.value, NULL, ?3, 'merge' FROM settings s
+        "INSERT INTO setting_events (scope_id, scope, key, value, previous, at, actor)
+         SELECT scope_id, ?1, key, NULL, value, ?3, 'merge' FROM settings WHERE scope = ?1
+          ORDER BY key",
+        "INSERT INTO setting_events (scope_id, scope, key, value, previous, at, actor)
+         SELECT s.scope_id, ?2, s.key, s.value, NULL, ?3, 'merge' FROM settings s
           WHERE s.scope = ?1
             AND NOT EXISTS (SELECT 1 FROM settings d WHERE d.scope = ?2 AND d.key = s.key)
           ORDER BY s.key",
@@ -209,7 +211,12 @@ async fn carry_settings(
 /// the survivor already has the same delivery id, version or a webhook, its own wins (the
 /// folded signal keeps its row without the delivery id). The caller recomputes the
 /// survivor's `delivering` tasks against its stages after the commit.
-async fn merge_delivery(c: &mut SqliteConnection, src: &str, dst: &str) -> StoreResult<()> {
+async fn merge_delivery(
+    c: &mut SqliteConnection,
+    in_scope: &str,
+    src: &str,
+    dst: &str,
+) -> StoreResult<()> {
     let folded = sqlx::query(concat!(
         "SELECT ",
         delivery_cols!(),
@@ -242,7 +249,7 @@ async fn merge_delivery(c: &mut SqliteConnection, src: &str, dst: &str) -> Store
             stages: from.stages,
             ..ProjectDelivery::defaults(&project, from.updated_at)
         };
-        upsert_delivery(&mut *c, &d).await?;
+        upsert_delivery(&mut *c, in_scope, &d).await?;
     }
     for sql in [
         "DELETE FROM project_delivery WHERE project_id = ?1",
@@ -258,6 +265,10 @@ async fn merge_delivery(c: &mut SqliteConnection, src: &str, dst: &str) -> Store
         "DELETE FROM delivery_versions WHERE project_id = ?1
            AND version IN (SELECT version FROM delivery_versions WHERE project_id = ?2)",
         "UPDATE delivery_versions SET project_id = ?2 WHERE project_id = ?1",
+        "DELETE FROM scope_keys /* unscoped: pre-scope lookup */
+          WHERE kind = 'hook'
+            AND hash IN (SELECT hook_id FROM delivery_hooks WHERE project_id = ?1
+                            AND EXISTS (SELECT 1 FROM delivery_hooks WHERE project_id = ?2))",
         "DELETE FROM delivery_hooks WHERE project_id = ?1
            AND EXISTS (SELECT 1 FROM delivery_hooks WHERE project_id = ?2)",
         "UPDATE delivery_hooks SET project_id = ?2 WHERE project_id = ?1",
@@ -284,14 +295,17 @@ impl SqliteStore {
         display_name: &str,
         now: OffsetDateTime,
     ) -> StoreResult<Project> {
+        let in_scope = self.db.scope();
         if let Some(p) = self.get_project_by_key(key).await? {
             return Ok(p);
         }
         let mut tx = self.db.write().await?;
         sqlx::query(
-            "INSERT INTO projects (id, key, display_name, created_at) VALUES (?, ?, ?, ?)
-             ON CONFLICT (key) DO NOTHING",
+            "INSERT INTO projects (scope_id, id, key, display_name, created_at) VALUES (?1, ?2,
+                                   ?3, ?4, ?5)
+             ON CONFLICT (scope_id, key) DO NOTHING",
         )
+        .bind(in_scope)
         .bind(ProjectId::new().to_string())
         .bind(key)
         .bind(display_name)
@@ -360,6 +374,7 @@ impl SqliteStore {
         display_name: &str,
         now: OffsetDateTime,
     ) -> StoreResult<Project> {
+        let in_scope = self.db.scope();
         if let Some(p) = self.find_local_project(host, folder).await? {
             return Ok(p);
         }
@@ -383,9 +398,11 @@ impl SqliteStore {
         for candidate in crate::store::local_key_candidates(key, folder) {
             let mut tx = self.db.write().await?;
             sqlx::query(
-                "INSERT INTO projects (id, key, display_name, created_at, local_host, local_folder)
-                 VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                "INSERT INTO projects (scope_id, id, key, display_name, created_at, local_host,
+                                       local_folder)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT DO NOTHING",
             )
+            .bind(in_scope)
             .bind(ProjectId::new().to_string())
             .bind(&candidate)
             .bind(display_name)
@@ -490,6 +507,7 @@ impl SqliteStore {
         display_name: &str,
         now: OffsetDateTime,
     ) -> StoreResult<Adoption> {
+        let in_scope = self.db.scope();
         let src = id.to_string();
         let mut tx = self.db.write().await?;
         let row = sqlx::query(
@@ -514,9 +532,11 @@ impl SqliteStore {
         .await?;
         let dst = target.clone().unwrap_or_else(|| src.clone());
         sqlx::query(
-            "INSERT INTO project_aliases (id, key, project_id, local_host, local_folder, created_at)
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO project_aliases (scope_id, id, key, project_id, local_host,
+                                          local_folder, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )
+        .bind(in_scope)
         .bind(ProjectId::new().to_string())
         .bind(&old_key)
         .bind(&dst)
@@ -543,7 +563,7 @@ impl SqliteStore {
                 .ok_or(StoreError::NotFound("project"))?;
             return Ok(Adoption::Renamed(p));
         };
-        merge_project(&mut tx, &src, &dst, now).await?;
+        merge_project(&mut tx, in_scope, &src, &dst, now).await?;
         tx.commit().await?;
         let p = self
             .get_project(uuid_of(&dst)?)

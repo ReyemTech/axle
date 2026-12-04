@@ -485,19 +485,28 @@ async fn priority_check_refuses_other_values() {
         .await
         .expect("migrations");
     let project = uuid::Uuid::now_v7().to_string();
-    sqlx::query(
-        "INSERT INTO projects (id, key, display_name, created_at)
-         VALUES (?, 'p', 'p', '2026-11-01T00:00:00.000000Z')",
-    )
+    sqlx::query(sqlx::AssertSqlSafe(
+        common::scoped_insert(
+            &pool,
+            "INSERT INTO projects (id, key, display_name, created_at)
+             VALUES (?, 'p', 'p', '2026-11-01T00:00:00.000000Z')",
+        )
+        .await,
+    ))
     .bind(&project)
     .execute(&pool)
     .await
     .expect("project");
     let id = uuid::Uuid::now_v7().to_string();
-    sqlx::query(
-        "INSERT INTO tasks (id, project_id, title, status, created_at, updated_at)
-         VALUES (?, ?, 't', 'open', '2026-11-20T00:00:00.000000Z', '2026-11-20T00:00:00.000000Z')",
-    )
+    sqlx::query(sqlx::AssertSqlSafe(
+        common::scoped_insert(
+            &pool,
+            "INSERT INTO tasks (id, project_id, title, status, created_at, updated_at)
+             VALUES (?, ?, 't', 'open', '2026-11-20T00:00:00.000000Z',
+                     '2026-11-20T00:00:00.000000Z')",
+        )
+        .await,
+    ))
     .bind(&id)
     .bind(&project)
     .execute(&pool)

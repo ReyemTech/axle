@@ -218,6 +218,7 @@ impl SqliteStore {
         &self,
         d: &DelegationDispatch<'_>,
     ) -> StoreResult<Delegation> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let session = d.session.to_string();
         // The row this report is about: the call's, else the one already carrying the
@@ -283,11 +284,14 @@ impl SqliteStore {
                 let now = ts::enc(d.now);
                 sqlx::query(
                     "INSERT INTO delegations
-                         (id, session_id, agent_id, project_id, task_id, call_id,
+                         (scope_id, id, session_id, agent_id, project_id, task_id, call_id,
                           harness_agent_id, description, brief, model, subagent_type, isolation,
-                          output_path, status, created_at, last_activity_at, finished_at, finished_by)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                          output_path, status, created_at, last_activity_at, finished_at,
+                          finished_by)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                             ?16, ?17, ?18, ?19)",
                 )
+                .bind(in_scope)
                 .bind(&id)
                 .bind(d.session.to_string())
                 .bind(&agent)
@@ -472,12 +476,14 @@ impl SqliteStore {
         tool: &str,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         sqlx::query(
-            "INSERT INTO session_tools (session_id, tool, at) VALUES (?1, ?2, ?3)
+            "INSERT INTO session_tools (scope_id, session_id, tool, at) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (session_id) DO UPDATE SET tool = excluded.tool, at = excluded.at
               WHERE excluded.at >= session_tools.at",
         )
+        .bind(in_scope)
         .bind(session.to_string())
         .bind(tool)
         .bind(ts::enc(now))

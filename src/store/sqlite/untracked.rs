@@ -73,10 +73,10 @@ impl SqliteStore {
         }
         let row = sqlx::query(concat!(
             "INSERT INTO untracked_prs
-                 (project_id, repo, number, url, title, author, is_bot, head_ref, base_ref,
-                  head_sha, trouble, first_seen_at, last_seen_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)
-             ON CONFLICT (repo, number) DO UPDATE SET
+                 (scope_id, project_id, repo, number, url, title, author, is_bot, head_ref,
+                  base_ref, head_sha, trouble, first_seen_at, last_seen_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)
+             ON CONFLICT (scope_id, repo, number) DO UPDATE SET
                  project_id = excluded.project_id, url = excluded.url, title = excluded.title,
                  author = excluded.author, is_bot = excluded.is_bot,
                  head_ref = excluded.head_ref, base_ref = excluded.base_ref,
@@ -87,6 +87,7 @@ impl SqliteStore {
              RETURNING ",
             untracked_cols!()
         ))
+        .bind(self.db.scope())
         .bind(s.project_id.to_string())
         .bind(&s.repo)
         .bind(s.number)
@@ -145,6 +146,7 @@ impl SqliteStore {
     }
 
     pub(super) async fn adopt_untracked_pr(&self, req: &AdoptRequest) -> StoreResult<Option<Task>> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let row = sqlx::query(concat!(
             "SELECT ",
@@ -174,6 +176,7 @@ impl SqliteStore {
         };
         write_task_rows(
             &mut tx,
+            in_scope,
             &task,
             &[],
             req.token,
@@ -182,10 +185,12 @@ impl SqliteStore {
         )
         .await?;
         sqlx::query(
-            "INSERT INTO task_prs (task_id, project_id, repo, number, url, linked_by, linked_at,
+            "INSERT INTO task_prs (scope_id, task_id, project_id, repo, number, url, linked_by,
+                                   linked_at,
                                    head_ref, base_ref, head_sha, title, state)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'open')",
         )
+        .bind(in_scope)
         .bind(task.id.to_string())
         .bind(task.project_id.to_string())
         .bind(&pr.repo)
@@ -199,14 +204,18 @@ impl SqliteStore {
         .bind(&pr.title)
         .execute(&mut *tx)
         .await?;
-        sqlx::query("INSERT INTO task_stages (task_id, stage, reached_at) VALUES (?, ?, ?)")
-            .bind(task.id.to_string())
-            .bind(DeliveryStage::InPr.as_str())
-            .bind(ts::enc(req.now))
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "INSERT INTO task_stages (scope_id, task_id, stage, reached_at) VALUES (?1,
+                    ?2, ?3, ?4)",
+        )
+        .bind(in_scope)
+        .bind(task.id.to_string())
+        .bind(DeliveryStage::InPr.as_str())
+        .bind(ts::enc(req.now))
+        .execute(&mut *tx)
+        .await?;
         let linked = pr_linked_event(task.id, &pr.url, req.event.actor, req.now);
-        insert_event(&mut tx, &linked, req.token).await?;
+        insert_event(&mut tx, in_scope, &linked, req.token).await?;
         sqlx::query("UPDATE untracked_prs SET adopted_task = ? WHERE repo = ? AND number = ?")
             .bind(task.id.to_string())
             .bind(&pr.repo)

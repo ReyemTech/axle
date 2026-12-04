@@ -6,11 +6,12 @@ use sqlx::sqlite::SqliteRow;
 
 use crate::domain::{DeliverySignal, DeliveryVersion, ProjectId, TaskId};
 use crate::store::{
-    DeliveryHook, SignalClaim, StoreResult, merge_task_ids, task_ids_from_json, task_ids_to_json,
+    DeliveryHook, ScopeKeyKind, SignalClaim, StoreResult, merge_task_ids, task_ids_from_json,
+    task_ids_to_json,
 };
 
 use super::SqliteStore;
-use super::common::{live_project, parse_text, ts, uuid_of};
+use super::common::{live_project, parse_text, put_scope_key, ts, uuid_of};
 
 /// The project id a read uses: a project folded by a merge reads the one it moved into.
 macro_rules! live {
@@ -63,6 +64,7 @@ fn signal_from(row: &SqliteRow) -> StoreResult<DeliverySignal> {
 
 impl SqliteStore {
     pub(super) async fn record_version(&self, v: &DeliveryVersion) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let project = live_project(&mut tx, v.project_id).await?;
         let existing: Option<String> = sqlx::query_scalar(
@@ -76,9 +78,10 @@ impl SqliteStore {
             None => {
                 sqlx::query(
                     "INSERT INTO delivery_versions
-                         (project_id, version, commit_sha, url, released_at, task_ids)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                         (scope_id, project_id, version, commit_sha, url, released_at, task_ids)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 )
+                .bind(in_scope)
                 .bind(project.to_string())
                 .bind(&v.version)
                 .bind(&v.commit_sha)
@@ -267,17 +270,29 @@ macro_rules! hook_cols {
 
 impl SqliteStore {
     pub(super) async fn put_hook(&self, h: &DeliveryHook) -> StoreResult<()> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let project = live_project(&mut tx, h.project_id).await?;
+        // A rotation replaces the hook id: the old one resolves to nothing.
+        sqlx::query(
+            "DELETE FROM scope_keys /* unscoped: pre-scope lookup */
+              WHERE kind = 'hook'
+                AND hash IN (SELECT hook_id FROM delivery_hooks WHERE project_id = ?1)",
+        )
+        .bind(project.to_string())
+        .execute(&mut *tx)
+        .await?;
         sqlx::query(
             "INSERT INTO delivery_hooks
-                 (project_id, hook_id, secret_sealed, secret_fingerprint, created_at, rotated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 (scope_id, project_id, hook_id, secret_sealed, secret_fingerprint, created_at,
+                  rotated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT (project_id) DO UPDATE
                 SET hook_id = excluded.hook_id, secret_sealed = excluded.secret_sealed,
                     secret_fingerprint = excluded.secret_fingerprint,
                     rotated_at = excluded.rotated_at",
         )
+        .bind(in_scope)
         .bind(project.to_string())
         .bind(&h.hook_id)
         .bind(&h.secret_sealed)
@@ -286,6 +301,7 @@ impl SqliteStore {
         .bind(h.rotated_at.map(ts::enc))
         .execute(&mut *tx)
         .await?;
+        put_scope_key(&mut tx, in_scope, ScopeKeyKind::Hook, &h.hook_id).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -293,6 +309,14 @@ impl SqliteStore {
     pub(super) async fn delete_hook(&self, project: ProjectId) -> StoreResult<bool> {
         let mut tx = self.db.write().await?;
         let project = live_project(&mut tx, project).await?;
+        sqlx::query(
+            "DELETE FROM scope_keys /* unscoped: pre-scope lookup */
+              WHERE kind = 'hook'
+                AND hash IN (SELECT hook_id FROM delivery_hooks WHERE project_id = ?1)",
+        )
+        .bind(project.to_string())
+        .execute(&mut *tx)
+        .await?;
         let done = sqlx::query("DELETE FROM delivery_hooks WHERE project_id = ?1")
             .bind(project.to_string())
             .execute(&mut *tx)
@@ -368,15 +392,18 @@ impl SqliteStore {
         lease_until: time::OffsetDateTime,
         now: time::OffsetDateTime,
     ) -> StoreResult<SignalClaim> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let project = live_project(&mut tx, s.project_id).await?;
         let inserted = sqlx::query(
             "INSERT INTO delivery_signals
-                 (id, project_id, kind, source, version, sha, environment, url, delivery_id,
+                 (scope_id, id, project_id, kind, source, version, sha, environment, url,
+                  delivery_id,
                   outcome, matched, received_at, claim_expires_at, claim_token)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT (project_id, delivery_id) WHERE delivery_id IS NOT NULL DO NOTHING",
         )
+        .bind(in_scope)
         .bind(s.id.to_string())
         .bind(project.to_string())
         .bind(s.kind.as_str())
@@ -477,6 +504,7 @@ impl SqliteStore {
         signal: uuid::Uuid,
         token: uuid::Uuid,
     ) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
         // The write lock is held from the start, so no take-over or settle slips between the
         // check and the insert.
         let mut tx = self.db.write().await?;
@@ -503,7 +531,7 @@ impl SqliteStore {
         .fetch_one(&mut *tx)
         .await?;
         if !noted {
-            super::common::insert_event(&mut tx, event, None).await?;
+            super::common::insert_event(&mut tx, in_scope, event, None).await?;
         }
         tx.commit().await?;
         Ok(true)

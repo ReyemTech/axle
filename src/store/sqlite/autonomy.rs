@@ -23,6 +23,7 @@ impl SqliteStore {
         guard: &AutonomyBlock,
         req: &TransitionRequest,
     ) -> StoreResult<Option<Transitioned>> {
+        let in_scope = self.db.scope();
         // One write transaction: SQLite runs no other write until it ends, so the marks read
         // here are the ones the transition commits over.
         let mut tx = self.db.write().await?;
@@ -59,7 +60,7 @@ impl SqliteStore {
         {
             return Ok(None);
         }
-        let done = transition_in(&mut tx, req, None).await?;
+        let done = transition_in(&mut tx, in_scope, req, None).await?;
         tx.commit().await?;
         Ok(done)
     }

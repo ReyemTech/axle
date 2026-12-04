@@ -107,6 +107,14 @@ applied is missing from the source, or when an applied file's checksum changed.
   re-stamp it (rename the file) before it merges, never after.
 - `cargo test --test migrations` fails if the two directories hold different versions or
   names, or if a migration after `0015` uses a short sequential number.
+- Every data table has `scope_id NOT NULL` (see `docs/architecture.md`). A Postgres migration
+  that writes rows into a scoped table must set the scope for each scope it writes, e.g. a
+  loop over `scopes` running `set_config('axl.scope_id', id::text, true)`: the column
+  default raises without it (and row-level security will need it for reads too). A SQLite
+  migration names `scope_id` in every insert (the table's trigger aborts an empty one). A
+  new scoped table, or a SQLite rebuild of one, carries `scope_id` and recreates both
+  triggers (`<table>_scope_required`, `<table>_scope_fixed`); `tests/store_scope.rs` fails
+  otherwise.
 
 ## Rules
 

@@ -602,7 +602,8 @@ async fn coverage(store: Arc<dyn Store>) {
             .unwrap_or_else(|| panic!("exported table {} is not in the schema", spec.name))
             .iter()
             .map(String::as_str)
-            .filter(|c| !e.generated.contains(c))
+            // `scope_id` is implicit: export leaves it out, import takes the target's.
+            .filter(|c| !e.generated.contains(c) && *c != "scope_id")
             .collect();
         let mut want: Vec<&str> = e.columns.iter().map(|(c, _)| *c).collect();
         have.sort_unstable();
@@ -1358,4 +1359,198 @@ async fn without_priority_imports_normal(
             .await,
         tasks
     );
+}
+
+// ---------------------------------------------------------------- scope backfill
+
+/// The last migration before scopes: the backfill test seeds a database migrated this far.
+const BEFORE_SCOPES: i64 = 202612040432;
+
+/// A temp copy of `migrations/<backend>/` up to and including `last`, removed on drop.
+struct MigrationsUpTo(std::path::PathBuf);
+
+impl MigrationsUpTo {
+    fn new(backend: &str, last: i64) -> Self {
+        let dir = std::env::temp_dir().join(format!("axl-mig-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("migrations")
+            .join(backend);
+        for entry in std::fs::read_dir(&src).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            let version: i64 = name.split('_').next().unwrap().parse().unwrap();
+            if version <= last {
+                std::fs::copy(src.join(&name), dir.join(&name)).unwrap();
+            }
+        }
+        Self(dir)
+    }
+}
+
+impl Drop for MigrationsUpTo {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Rows in the five tables `seed` leaves empty, so every scoped table holds one.
+async fn seed_rest(raw: &RawDb) {
+    let blob = if raw.is_sqlite() {
+        "X'0102'"
+    } else {
+        "'\\x0102'::bytea"
+    };
+    for s in [
+        format!(
+            "INSERT INTO outbox (kind, payload, created_at) VALUES ('TaskChanged', '{{}}', {})",
+            ts(30)
+        ),
+        format!(
+            "INSERT INTO account_limits (host, harness, account_ref, window_minutes, \
+             used_percent, source, observed_at, received_at) VALUES ('mac', 'codex', \
+             'default', 300, 12.5, 'codex_rollout', {}, {})",
+            ts(30),
+            ts(30)
+        ),
+        format!(
+            "INSERT INTO session_limit_accounts (session_id, host, harness, account_ref, \
+             observed_at) VALUES ('{S1}', 'mac', 'codex', 'default', {})",
+            ts(30)
+        ),
+        format!(
+            "INSERT INTO github_health (scope, state, since) VALUES ('token', 'ok', {})",
+            ts(30)
+        ),
+        format!(
+            "INSERT INTO delivery_hooks (project_id, hook_id, secret_sealed, \
+             secret_fingerprint, created_at) VALUES ('{P1}', 'hook-1', {blob}, 'abcd1234', {})",
+            ts(30)
+        ),
+    ] {
+        raw.execute(&s).await;
+    }
+}
+
+/// After the scope migrations, every row the older database held is in the default scope,
+/// every token, enrollment and hook key maps to it, and every token is granted it.
+async fn check_backfill(raw: &RawDb) {
+    let scope = raw
+        .text("SELECT CAST(id AS TEXT) FROM scopes WHERE name = 'default'")
+        .await;
+    let tables = if raw.is_sqlite() {
+        raw.texts(
+            "SELECT m.name FROM sqlite_master m WHERE m.type = 'table'
+               AND EXISTS (SELECT 1 FROM pragma_table_info(m.name) WHERE name = 'scope_id')
+               AND m.name NOT IN ('scope_keys', 'token_grants')",
+        )
+        .await
+    } else {
+        raw.texts(
+            "SELECT table_name::text FROM information_schema.columns
+              WHERE table_schema = current_schema() AND column_name = 'scope_id'
+                AND table_name NOT IN ('scope_keys', 'token_grants')",
+        )
+        .await
+    };
+    assert_eq!(tables.len(), 44, "{tables:?}");
+    for t in &tables {
+        let all = raw.count(&format!("SELECT COUNT(*) FROM {t}")).await;
+        assert!(all > 0, "{t}: seed a row");
+        let elsewhere = raw
+            .count(&format!(
+                "SELECT COUNT(*) FROM {t} WHERE CAST(scope_id AS TEXT) <> '{scope}'"
+            ))
+            .await;
+        assert_eq!(elsewhere, 0, "{t}: rows outside the default scope");
+    }
+    let keys = raw
+        .texts(&format!(
+            "SELECT kind || ':' || hash FROM scope_keys
+              WHERE CAST(scope_id AS TEXT) = '{scope}' ORDER BY 1"
+        ))
+        .await;
+    // The revoked token has no key; the live one, the enrollment and the hook do.
+    assert_eq!(keys, ["enroll_secret:sh", "hook:hook-1", "token:hash-0"]);
+    let granted = raw
+        .texts(&format!(
+            "SELECT CAST(token_id AS TEXT) FROM token_grants
+              WHERE CAST(scope_id AS TEXT) = '{scope}' ORDER BY 1"
+        ))
+        .await;
+    assert_eq!(granted, [TK0, TK1]);
+}
+
+#[tokio::test]
+async fn migrate_backfills_scope_id() {
+    let dir = MigrationsUpTo::new("sqlite", BEFORE_SCOPES);
+    let file = common::sqlite_file();
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(file.path())
+                .create_if_missing(true)
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap();
+    sqlx::migrate::Migrator::new(dir.0.as_path())
+        .await
+        .unwrap()
+        .run(&pool)
+        .await
+        .unwrap();
+    let raw = RawDb::Sqlite(pool.clone());
+    seed(&raw).await;
+    seed_rest(&raw).await;
+    // The store migrates the rest, rebuilds included, with foreign keys clean.
+    let store = axle::store::sqlite::SqliteStore::from_pool(pool.clone())
+        .await
+        .unwrap();
+    let broken: Vec<(String,)> = sqlx::query_as("SELECT \"table\" FROM pragma_foreign_key_check")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert!(broken.is_empty(), "{broken:?}");
+    check_backfill(&raw).await;
+    // And the store reads what was there.
+    assert!(!store.list_tokens().await.unwrap().is_empty());
+    raw.close().await;
+}
+
+#[cfg(feature = "pg-tests")]
+#[tokio::test]
+async fn migrate_backfills_scope_id_postgres() {
+    let schema = common::pg_bare_schema().await;
+    let dir = MigrationsUpTo::new("postgres", BEFORE_SCOPES);
+    let path = dir.0.clone();
+    let outcome = common::catch_body({
+        let options = schema.options();
+        async move {
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .connect_with(options.clone())
+                .await
+                .unwrap();
+            sqlx::migrate::Migrator::new(path.as_path())
+                .await
+                .unwrap()
+                .run(&pool)
+                .await
+                .unwrap();
+            let raw = RawDb::Postgres(pool.clone());
+            seed(&raw).await;
+            seed_rest(&raw).await;
+            let store = axle::store::postgres::PostgresStore::from_pool(pool.clone())
+                .await
+                .unwrap();
+            check_backfill(&raw).await;
+            assert!(!store.list_tokens().await.unwrap().is_empty());
+            pool.close().await;
+        }
+    })
+    .await;
+    drop(dir);
+    schema.drop().await;
+    common::resume(outcome);
 }

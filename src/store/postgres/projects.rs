@@ -267,6 +267,10 @@ async fn merge_delivery(c: &mut PgConnection, src: Uuid, dst: Uuid) -> StoreResu
         "DELETE FROM delivery_versions WHERE project_id = $1
            AND version IN (SELECT version FROM delivery_versions WHERE project_id = $2)",
         "UPDATE delivery_versions SET project_id = $2 WHERE project_id = $1",
+        "DELETE FROM scope_keys
+          WHERE kind = 'hook'
+            AND hash IN (SELECT hook_id FROM delivery_hooks WHERE project_id = $1
+                            AND EXISTS (SELECT 1 FROM delivery_hooks WHERE project_id = $2))",
         "DELETE FROM delivery_hooks WHERE project_id = $1
            AND EXISTS (SELECT 1 FROM delivery_hooks WHERE project_id = $2)",
         "UPDATE delivery_hooks SET project_id = $2 WHERE project_id = $1",
@@ -294,7 +298,7 @@ impl PostgresStore {
         let mut tx = self.db.write().await?;
         sqlx::query(
             "INSERT INTO projects (id, key, display_name, created_at) VALUES ($1, $2, $3, $4)
-             ON CONFLICT (key) DO NOTHING",
+             ON CONFLICT (scope_id, key) DO NOTHING",
         )
         .bind(ProjectId::new().as_uuid())
         .bind(key)

@@ -117,6 +117,7 @@ impl SqliteStore {
         batch: &UsageBatch<'_>,
         pricer: &dyn Pricer,
     ) -> StoreResult<UsageWritten> {
+        let in_scope = self.db.scope();
         let mut written = UsageWritten::default();
         let mut tx = self.db.write().await?;
         let agent = live_agent(&mut tx, batch.agent.id).await?;
@@ -128,13 +129,14 @@ impl SqliteStore {
             let id = UsageId::new();
             let priced = pricer.price(&r.model, r.speed.as_deref(), &r.counts);
             let row = sqlx::query(
-                "INSERT INTO usage_records (id, harness, dedupe_key, session_id, agent_id,
+                "INSERT INTO usage_records (scope_id, id, harness, dedupe_key, session_id, agent_id,
                      project_id, token_id, model, input_tokens, output_tokens,
                      cache_write_5m_tokens, cache_write_1h_tokens, cache_read_tokens,
                      reasoning_tokens, speed, billing, cost_micros, price_ref, parser,
                      harness_session_id, occurred_at, received_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT (harness, dedupe_key) DO UPDATE SET
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                         ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+                 ON CONFLICT (scope_id, harness, dedupe_key) DO UPDATE SET
                      input_tokens = MAX(usage_records.input_tokens, excluded.input_tokens),
                      output_tokens = MAX(usage_records.output_tokens, excluded.output_tokens),
                      cache_write_5m_tokens = MAX(usage_records.cache_write_5m_tokens,
@@ -149,6 +151,7 @@ impl SqliteStore {
                  RETURNING id, model, speed, input_tokens, output_tokens, cache_write_5m_tokens,
                            cache_write_1h_tokens, cache_read_tokens, reasoning_tokens",
             )
+            .bind(in_scope)
             .bind(id.to_string())
             .bind(&batch.agent.harness)
             .bind(&r.key)
@@ -190,8 +193,10 @@ impl SqliteStore {
                 };
                 for task in tasks {
                     sqlx::query(
-                        "INSERT INTO usage_allocations (usage_id, task_id, parts) VALUES (?, ?, ?)",
+                        "INSERT INTO usage_allocations (scope_id, usage_id, task_id,
+                                                        parts) VALUES (?1, ?2, ?3, ?4)",
                     )
+                    .bind(in_scope)
                     .bind(id.to_string())
                     .bind(task)
                     .bind(parts)

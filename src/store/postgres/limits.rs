@@ -46,7 +46,7 @@ impl PostgresStore {
                 "INSERT INTO account_limits (host, harness, account_ref, window_minutes,
                      used_percent, resets_at, plan, source, session_id, observed_at, received_at)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-                 ON CONFLICT (host, harness, account_ref, window_minutes) DO UPDATE SET
+                 ON CONFLICT (scope_id, host, harness, account_ref, window_minutes) DO UPDATE SET
                      used_percent = excluded.used_percent, resets_at = excluded.resets_at,
                      plan = excluded.plan, source = excluded.source,
                      session_id = excluded.session_id, observed_at = excluded.observed_at,
@@ -192,7 +192,7 @@ async fn reconcile_account(tx: &mut sqlx::PgConnection, r: &LimitReport) -> Stor
            FROM account_limits
           WHERE host = $1 AND harness = $2 AND account_ref = 'default'
             AND NOT (window_minutes = ANY($4) AND observed_at <= $5)
-         ON CONFLICT (host, harness, account_ref, window_minutes) DO UPDATE SET
+         ON CONFLICT (scope_id, host, harness, account_ref, window_minutes) DO UPDATE SET
              used_percent = excluded.used_percent, resets_at = excluded.resets_at,
              plan = excluded.plan, source = excluded.source,
              session_id = excluded.session_id, observed_at = excluded.observed_at,

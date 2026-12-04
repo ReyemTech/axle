@@ -35,6 +35,7 @@ async fn stored_workspace(
 
 impl SqliteStore {
     pub(super) async fn record_workspace(&self, w: &WorkspaceWrite<'_>) -> StoreResult<Vec<Task>> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         // The tasks the write may touch, read under the write lock: the one task an explicit
         // write names (when its creator or holder asks), else every task the session holds.
@@ -79,13 +80,14 @@ impl SqliteStore {
             };
             sqlx::query(
                 "INSERT INTO task_workspaces
-                     (task_id, host, path, branch, explicit, pin_session, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)
+                     (scope_id, task_id, host, path, branch, explicit, pin_session, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT (task_id) DO UPDATE
                     SET host = excluded.host, path = excluded.path, branch = excluded.branch,
                         explicit = excluded.explicit, pin_session = excluded.pin_session,
                         updated_at = excluded.updated_at",
             )
+            .bind(in_scope)
             .bind(task.id.to_string())
             .bind(&next.host)
             .bind(&next.path)
@@ -108,7 +110,7 @@ impl SqliteStore {
                     w.explicit.is_some(),
                 )),
             };
-            insert_event(&mut tx, &event, w.token).await?;
+            insert_event(&mut tx, in_scope, &event, w.token).await?;
             changed.push(task);
         }
         tx.commit().await?;

@@ -237,13 +237,15 @@ impl SqliteStore {
     }
 
     pub(super) async fn defer_wake(&self, w: &PendingWake) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let from = w.from.map(|a| a.to_string());
         let task = w.task.map(|t| t.to_string());
         let inserted = sqlx::query(
-            "INSERT INTO pending_wakes (session_id, task_id, trigger, from_agent_id, at)
-             VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+            "INSERT INTO pending_wakes (scope_id, session_id, task_id, trigger, from_agent_id, at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING",
         )
+        .bind(in_scope)
         .bind(w.session.to_string())
         .bind(&task)
         .bind(w.trigger.as_str())

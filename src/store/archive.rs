@@ -441,7 +441,31 @@ pub const TABLES: &[TableSpec] = &[
         name: "_sqlx_migrations",
         decision: Decision::Skipped("the target's own migration record; versions must match"),
     },
+    TableSpec {
+        name: "scopes",
+        decision: Decision::Skipped(
+            "the target's own scopes; every row is imported into the target handle's scope",
+        ),
+    },
+    TableSpec {
+        name: "scope_keys",
+        decision: Decision::Skipped(
+            "the target's own key index; import writes the keys of imported tokens",
+        ),
+    },
+    TableSpec {
+        name: "token_grants",
+        decision: Decision::Skipped(
+            "the target's own grants; import grants imported tokens the target scope",
+        ),
+    },
 ];
+
+/// Whether exported table `name` carries `scope_id`. Every one does but `tokens`, which is
+/// server-level (`token_grants` says where a token may act).
+pub fn is_scoped(name: &str) -> bool {
+    name != "tokens"
+}
 
 /// The spec for `name`, if it has one.
 pub fn table_spec(name: &str) -> Option<&'static TableSpec> {
@@ -514,6 +538,17 @@ pub struct ArchiveSnapshot {
     pub migrations: Vec<i64>,
     /// The highest outbox seq (0 when empty).
     pub outbox_seq: i64,
+    /// The scope the rows were exported from. Rows carry no `scope_id`: an import takes the
+    /// target handle's scope. Absent in archives written before scopes existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<ArchiveScope>,
+}
+
+/// The scope an archive was exported from.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArchiveScope {
+    pub id: String,
+    pub name: String,
 }
 
 /// The migrated schema as the database reports it.

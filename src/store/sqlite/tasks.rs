@@ -192,6 +192,7 @@ macro_rules! claimable {
 /// The guarded claim on an already-open write transaction.
 async fn claim_locked(
     conn: &mut SqliteConnection,
+    in_scope: &str,
     task: TaskId,
     req: &ClaimRequest,
 ) -> StoreResult<ClaimAttempt> {
@@ -270,7 +271,14 @@ async fn claim_locked(
     .transpose()?;
 
     if let Some(task) = &claimed {
-        record_event(conn, task, &claim_event(&previous, req), Some(c.token)).await?;
+        record_event(
+            conn,
+            in_scope,
+            task,
+            &claim_event(&previous, req),
+            Some(c.token),
+        )
+        .await?;
     }
     Ok(ClaimAttempt {
         previous: Some(previous),
@@ -298,6 +306,7 @@ impl SqliteStore {
         event: &TaskEvent,
         first_message: &Message,
     ) -> StoreResult<TaskInsert> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         // Project, creator and chain ids resolve through merges here, under the write lock.
         let live = live_task(&mut tx, task).await?;
@@ -370,7 +379,16 @@ impl SqliteStore {
             sanctioned,
             ..task.clone()
         };
-        write_task_rows(&mut tx, &task, extra_projects, token, event, first_message).await?;
+        write_task_rows(
+            &mut tx,
+            in_scope,
+            &task,
+            extra_projects,
+            token,
+            event,
+            first_message,
+        )
+        .await?;
         tx.commit().await?;
         Ok(TaskInsert::Inserted { sanctioned })
     }
@@ -379,6 +397,7 @@ impl SqliteStore {
         &self,
         req: &InsertParentRequest<'_>,
     ) -> StoreResult<Option<ParentInserted>> {
+        let in_scope = self.db.scope();
         let id = req.task.to_string();
         let mut tx = self.db.write().await?;
         // The guard, as a read under the write lock.
@@ -406,7 +425,7 @@ impl SqliteStore {
         let (parent, child, claimed) = parent_above_rows(req, &running);
         let parent = live_task(&mut tx, &parent).await?;
         let child = live_task(&mut tx, &child).await?;
-        insert_task_row(&mut tx, &parent, req.token).await?;
+        insert_task_row(&mut tx, in_scope, &parent, req.token).await?;
         // Axle made this parent: it finishes on its own when its last child closes.
         sqlx::query("UPDATE tasks SET auto_parent = 1 WHERE id = ?")
             .bind(parent.id.to_string())
@@ -415,8 +434,9 @@ impl SqliteStore {
         // The running task's participating projects move up to the new parent (a subtask
         // belongs to one project); the new subtask is in one of them or the parent's own.
         sqlx::query(
-            "INSERT INTO task_projects (task_id, project_id)
-             SELECT ?1, project_id FROM task_projects WHERE task_id = ?2 AND project_id <> ?3
+            "INSERT INTO task_projects (scope_id, task_id, project_id)
+             SELECT scope_id, ?1,
+                 project_id FROM task_projects WHERE task_id = ?2 AND project_id <> ?3
              ON CONFLICT DO NOTHING",
         )
         .bind(parent.id.to_string())
@@ -436,14 +456,14 @@ impl SqliteStore {
         .bind(&id)
         .execute(&mut *tx)
         .await?;
-        insert_task_row(&mut tx, &child, req.token).await?;
-        insert_event(&mut tx, req.parent_event, req.token).await?;
-        insert_message(&mut tx, req.parent_first, req.token).await?;
-        insert_event(&mut tx, &claimed, req.token).await?;
-        insert_event(&mut tx, req.moved_event, req.token).await?;
-        insert_event(&mut tx, req.child_event, req.token).await?;
-        insert_message(&mut tx, req.child_first, req.token).await?;
-        let note = insert_message(&mut tx, req.note, req.token).await?;
+        insert_task_row(&mut tx, in_scope, &child, req.token).await?;
+        insert_event(&mut tx, in_scope, req.parent_event, req.token).await?;
+        insert_message(&mut tx, in_scope, req.parent_first, req.token).await?;
+        insert_event(&mut tx, in_scope, &claimed, req.token).await?;
+        insert_event(&mut tx, in_scope, req.moved_event, req.token).await?;
+        insert_event(&mut tx, in_scope, req.child_event, req.token).await?;
+        insert_message(&mut tx, in_scope, req.child_first, req.token).await?;
+        let note = insert_message(&mut tx, in_scope, req.note, req.token).await?;
         let inserted = ParentInserted {
             parent: task_in(&mut tx, parent.id).await?,
             moved: task_in(&mut tx, req.task).await?,
@@ -458,6 +478,7 @@ impl SqliteStore {
         &self,
         req: &AddProjectsRequest<'_>,
     ) -> StoreResult<Option<ProjectsAdded>> {
+        let in_scope = self.db.scope();
         let (agent, session) = match req.editor {
             Some((a, s)) => (Some(a.to_string()), Some(s.to_string())),
             None => (None, None),
@@ -497,9 +518,10 @@ impl SqliteStore {
                 continue;
             }
             let inserted = sqlx::query(
-                "INSERT INTO task_projects (task_id, project_id) VALUES (?, ?)
+                "INSERT INTO task_projects (scope_id, task_id, project_id) VALUES (?1, ?2, ?3)
                  ON CONFLICT DO NOTHING",
             )
+            .bind(in_scope)
             .bind(&id)
             .bind(project.to_string())
             .execute(&mut *tx)
@@ -529,16 +551,17 @@ impl SqliteStore {
             .and_then(|row| task_from(&row))?;
             let mut event = req.event.clone();
             event.payload = Some(projects_added_payload(&added));
-            insert_event(&mut tx, &event, req.token).await?;
+            insert_event(&mut tx, in_scope, &event, req.token).await?;
             let mut note = req.note.clone();
             note.body = projects_added_note(&names);
-            insert_message(&mut tx, &note, req.token).await?;
+            insert_message(&mut tx, in_scope, &note, req.token).await?;
         }
         tx.commit().await?;
         Ok(Some(ProjectsAdded { task, added }))
     }
 
     pub(super) async fn move_task(&self, req: &MoveRequest) -> StoreResult<Moved> {
+        let in_scope = self.db.scope();
         let (agent, session) = match req.editor {
             Some((a, s)) => (Some(a.to_string()), Some(s.to_string())),
             None => (None, None),
@@ -618,7 +641,7 @@ impl SqliteStore {
         .await
         .map_err(StoreError::from)
         .and_then(|row| task_from(&row))?;
-        insert_event(&mut tx, &req.event, req.token).await?;
+        insert_event(&mut tx, in_scope, &req.event, req.token).await?;
         tx.commit().await?;
         Ok(Moved::Moved(task))
     }
@@ -688,8 +711,9 @@ impl SqliteStore {
     }
 
     pub(super) async fn append_task_event(&self, event: &TaskEvent) -> StoreResult<()> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        insert_event(&mut tx, event, None).await?;
+        insert_event(&mut tx, in_scope, event, None).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -739,9 +763,10 @@ impl SqliteStore {
         task: TaskId,
         req: &ClaimRequest,
     ) -> StoreResult<ClaimAttempt> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let req = &live_claim(&mut tx, req).await?;
-        let attempt = claim_locked(&mut tx, task, req).await?;
+        let attempt = claim_locked(&mut tx, in_scope, task, req).await?;
         tx.commit().await?;
         Ok(attempt)
     }
@@ -751,6 +776,7 @@ impl SqliteStore {
         project: ProjectId,
         req: &ClaimRequest,
     ) -> StoreResult<Option<Task>> {
+        let in_scope = self.db.scope();
         // The write lock taken by BEGIN IMMEDIATE is SQLite's equivalent of SKIP LOCKED:
         // no other writer can pick the same row between this SELECT and the UPDATE.
         let mut tx = self.db.write().await?;
@@ -776,7 +802,11 @@ impl SqliteStore {
         .fetch_optional(&mut *tx)
         .await?;
         let claimed = match picked {
-            Some(id) => claim_locked(&mut tx, uuid_of(&id)?, req).await?.claimed,
+            Some(id) => {
+                claim_locked(&mut tx, in_scope, uuid_of(&id)?, req)
+                    .await?
+                    .claimed
+            }
             None => None,
         };
         tx.commit().await?;
@@ -829,13 +859,15 @@ impl SqliteStore {
         &self,
         req: &TransitionRequest,
     ) -> StoreResult<Option<Transitioned>> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        let done = transition_in(&mut tx, req, None).await?;
+        let done = transition_in(&mut tx, in_scope, req, None).await?;
         tx.commit().await?;
         Ok(done)
     }
 
     pub(super) async fn edit_task(&self, req: &EditRequest<'_>) -> StoreResult<Option<Task>> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let previous: Option<(String, String)> =
             sqlx::query_as("SELECT title, body FROM tasks WHERE id = ?")
@@ -871,7 +903,7 @@ impl SqliteStore {
         if updated.is_some() {
             let mut event = req.event.clone();
             event.payload = Some(edit_payload(req, title, body));
-            insert_event(&mut tx, &event, req.token).await?;
+            insert_event(&mut tx, in_scope, &event, req.token).await?;
         }
         tx.commit().await?;
         Ok(updated)
@@ -881,6 +913,7 @@ impl SqliteStore {
         &self,
         req: &PriorityRequest,
     ) -> StoreResult<PriorityOutcome> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let previous: Option<String> =
             sqlx::query_scalar("SELECT priority FROM tasks WHERE id = ?")
@@ -932,7 +965,7 @@ impl SqliteStore {
         let mut event = req.event.clone();
         event.payload = Some(priority_payload(req.priority, old));
         event.note = Some(priority_note(req.priority, old));
-        insert_event(&mut tx, &event, req.token).await?;
+        insert_event(&mut tx, in_scope, &event, req.token).await?;
         tx.commit().await?;
         Ok(PriorityOutcome::Changed(task))
     }
