@@ -237,7 +237,7 @@ impl SqliteStore {
                     ci_failing = CASE WHEN head_sha IS ?2 THEN ci_failing ELSE '[]' END,
                     head_ref = ?1, head_sha = ?2, base_ref = ?3, title = ?4, state = ?5,
                     merged_at = ?6, merge_commit_sha = ?7, mergeable = COALESCE(?8, mergeable),
-                    checked_at = ?9
+                    checked_at = ?9, default_branch = COALESCE(?12, default_branch)
               WHERE repo = ?10 AND number = ?11",
         )
         .bind(&s.head_ref)
@@ -251,6 +251,7 @@ impl SqliteStore {
         .bind(ts::enc(now))
         .bind(&s.repo)
         .bind(s.number)
+        .bind(s.default_branch.as_deref().map(|b| cap_chars(b, 255)))
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -547,6 +548,22 @@ impl SqliteStore {
         .rows_affected();
         tx.commit().await?;
         Ok(done == 1)
+    }
+
+    pub(super) async fn prs_by_branch(&self, repo: &str, branch: &str) -> StoreResult<Vec<TaskPr>> {
+        sqlx::query(concat!(
+            "SELECT ",
+            pr_cols!(),
+            " FROM task_prs WHERE repo = ?1 AND (head_ref = ?2 OR base_ref = ?2)
+               ORDER BY linked_at, url"
+        ))
+        .bind(repo)
+        .bind(branch)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(pr_from)
+        .collect()
     }
 
     pub(super) async fn clear_pr_stack_parent(&self, url: &str) -> StoreResult<bool> {

@@ -696,3 +696,65 @@ store_matrix!(ci_write_names_its_pr_when_heads_match, |store: Arc<
     // A PR the task does not hold is refused.
     assert!(sx.store.set_ci(&write(3)).await.unwrap().is_none());
 });
+
+store_matrix!(
+    snapshot_keeps_the_default_branch_and_prs_by_branch_finds_parents_and_children,
+    |store: Arc<dyn Store>| async move {
+        let sx = Sx::new(store).await;
+        let parent = sx.task("parent").await;
+        let child = sx.task("child").await;
+        let other = sx.task("other").await;
+        sx.link_at(parent.id, 1, 0).await;
+        sx.link_at(child.id, 2, 1).await;
+        sx.link_at(other.id, 3, 2).await;
+        sx.snapshot(1, "feat/a", "main", PrState::Open).await;
+        sx.snapshot(2, "feat/b", "feat/a", PrState::Merged).await;
+        sx.snapshot(3, "feat/c", "main", PrState::Open).await;
+        let pr = |rows: Vec<axle::domain::TaskPr>, n: i64| {
+            rows.into_iter().find(|p| p.number == Some(n)).unwrap()
+        };
+        let row = pr(sx.store.task_prs(&[child.id]).await.unwrap(), 2);
+        assert_eq!(row.default_branch.as_deref(), Some("main"));
+        // A later snapshot without the repo keeps the stored default branch.
+        sx.store
+            .update_pr_snapshot(
+                &PrSnapshot {
+                    repo: REPO.into(),
+                    number: 2,
+                    state: PrState::Merged,
+                    title: "PR 2".into(),
+                    head_ref: "feat/b".into(),
+                    head_sha: "feat/b-sha".into(),
+                    base_ref: "feat/a".into(),
+                    default_branch: None,
+                    merged_at: Some(T0),
+                    merge_commit_sha: None,
+                    mergeable: None,
+                },
+                T0,
+            )
+            .await
+            .unwrap();
+        let row = pr(sx.store.task_prs(&[child.id]).await.unwrap(), 2);
+        assert_eq!(row.default_branch.as_deref(), Some("main"));
+
+        // The parent (head `feat/a`) and the child (base `feat/a`), across tasks; not #3.
+        let mut found: Vec<i64> = sx
+            .store
+            .prs_by_branch(REPO, "feat/a")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|p| p.number)
+            .collect();
+        found.sort_unstable();
+        assert_eq!(found, vec![1, 2]);
+        assert!(
+            sx.store
+                .prs_by_branch("acme/other", "feat/a")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+);

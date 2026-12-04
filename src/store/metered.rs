@@ -1360,6 +1360,11 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn prs_by_branch(&self, repo: &str, branch: &str) -> StoreResult<Vec<TaskPr>> {
+        self.timed("prs_by_branch", self.inner.prs_by_branch(repo, branch))
+            .await
+    }
+
     async fn clear_pr_stack_parent(&self, url: &str) -> StoreResult<bool> {
         self.timed(
             "clear_pr_stack_parent",

@@ -798,6 +798,7 @@ mod tests {
             of: 1,
             stacked_on: None,
             restack_sha: None,
+            default_branch: None,
         }
     }
 

@@ -1298,6 +1298,11 @@ impl Store for PausingStore {
         self.inner.set_pr_stack_parent(url, task, number).await
     }
 
+    async fn prs_by_branch(&self, repo: &str, branch: &str) -> StoreResult<Vec<TaskPr>> {
+        self.before("prs_by_branch").await;
+        self.inner.prs_by_branch(repo, branch).await
+    }
+
     async fn clear_pr_stack_parent(&self, url: &str) -> StoreResult<bool> {
         self.before("clear_pr_stack_parent").await;
         self.inner.clear_pr_stack_parent(url).await

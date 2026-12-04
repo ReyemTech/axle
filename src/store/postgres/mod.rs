@@ -501,6 +501,10 @@ impl Store for PostgresStore {
         PostgresStore::set_pr_stack_parent(self, url, task, number).await
     }
 
+    async fn prs_by_branch(&self, repo: &str, branch: &str) -> StoreResult<Vec<TaskPr>> {
+        PostgresStore::prs_by_branch(self, repo, branch).await
+    }
+
     async fn clear_pr_stack_parent(&self, url: &str) -> StoreResult<bool> {
         PostgresStore::clear_pr_stack_parent(self, url).await
     }
