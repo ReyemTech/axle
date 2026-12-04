@@ -63,10 +63,22 @@
 
   var selectedId = null;
 
+  // j/k move over the items on screen: not ones the filter hid, nor ones inside a collapsed
+  // container, such as the rows of the closed Needs you strip (a closed <details>).
+  function inClosedDetails(el) {
+    for (var d = el.parentElement && el.parentElement.closest("details:not([open])"); d;
+         d = d.parentElement && d.parentElement.closest("details:not([open])")) {
+      var summary = d.querySelector(":scope > summary");
+      if (!summary || !summary.contains(el)) return true;
+    }
+    return false;
+  }
   function navItems() {
     return Array.prototype.filter.call(
       document.querySelectorAll("[data-nav]"),
-      function (el) { return !el.hidden; }
+      function (el) {
+        return !el.hidden && !inClosedDetails(el) && el.getClientRects().length > 0;
+      }
     );
   }
 
