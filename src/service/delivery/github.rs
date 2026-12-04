@@ -579,9 +579,11 @@ impl DeliveryService {
                 let Some(task) = self.store.get_task(child.task_id).await? else {
                     continue;
                 };
-                if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled)
-                    || task.delivery_stage >= Some(DeliveryStage::Merged)
-                {
+                // Past Merged, only a task the merge may still complete (claimed or blocked,
+                // whose completion failed after its stage was written) is settled again.
+                let settled = task.delivery_stage >= Some(DeliveryStage::Merged)
+                    && !matches!(task.status, TaskStatus::Claimed | TaskStatus::Blocked);
+                if settled || matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
                     continue;
                 }
                 if let Some(m) = self.stack_merge(&task, None).await? {

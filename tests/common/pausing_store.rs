@@ -1393,6 +1393,7 @@ impl Store for PausingStore {
 
     async fn complete_task(&self, req: &CompleteRequest) -> StoreResult<Option<Completed>> {
         self.before("complete_task").await;
+        self.maybe_fail("complete_task")?;
         self.inner.complete_task(req).await
     }
 

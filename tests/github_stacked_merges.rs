@@ -378,3 +378,72 @@ async fn merged_into_an_unrelated_branch_stays_merged_elsewhere() {
         (Some(Stall::MergedInto("release/1.4".into())), None)
     );
 }
+
+/// A follower whose Merged stage was written but whose completion failed is completed when
+/// its parent's merge is applied again.
+#[tokio::test]
+async fn a_follower_whose_completion_failed_is_completed_on_the_next_read() {
+    let mut f = fx().await;
+    f.state
+        .delivery
+        .set_stages(&f.project, vec![DeliveryStage::InPr, DeliveryStage::Merged])
+        .await
+        .unwrap();
+    let parent = f.claimed("Parent", 101).await;
+    let child = f.claimed("Child", 102).await;
+    // The parent's agent completed it; the child's is still claimed.
+    f.state
+        .tasks
+        .complete(
+            &f.owner,
+            parent.id,
+            axle::service::tasks::Completion {
+                summary: "shipped".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    f.cycle(&[pull(101, "feat/p", "main"), pull(102, "feat/c", "feat/p")])
+        .await;
+    f.cycle(&[
+        pull(101, "feat/p", "main"),
+        merged(102, "feat/c", "feat/p", 5),
+    ])
+    .await;
+    assert_eq!(
+        f.task(child.id).await.delivery_stage,
+        Some(DeliveryStage::InPr)
+    );
+    let claimed = f.task(child.id).await.status;
+    assert!(
+        matches!(
+            claimed,
+            axle::domain::TaskStatus::Claimed | axle::domain::TaskStatus::Blocked
+        ),
+        "{claimed:?}"
+    );
+
+    // The parent's merge is applied while completing the child fails once.
+    let pausing = common::pausing_store::PausingStore::new(f.store.clone());
+    pausing.fail_once("complete_task");
+    let store: Arc<dyn Store> = pausing;
+    f.state.delivery = Arc::new(
+        axle::service::delivery::DeliveryService::new(store, f.clock.clone())
+            .with_events(f.state.bus.clone()),
+    );
+    let repo = axle::delivery::links::RepoRef::parse("acme/web").unwrap();
+    let pull: axle::delivery::github::api::PullRequest =
+        serde_json::from_value(merged(101, "feat/p", "main", 10)).unwrap();
+    assert!(f.state.delivery.apply_pr(&repo, &pull, true).await.is_err());
+    let now = f.task(child.id).await;
+    assert_eq!(now.delivery_stage, Some(DeliveryStage::Merged));
+    assert_eq!(now.status, claimed);
+
+    // Read again: the child is completed, not skipped for being at Merged already.
+    f.state.delivery.apply_pr(&repo, &pull, true).await.unwrap();
+    assert_eq!(
+        f.task(child.id).await.status,
+        axle::domain::TaskStatus::Done
+    );
+}
