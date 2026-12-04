@@ -461,6 +461,53 @@ pub const TABLES: &[TableSpec] = &[
     },
 ];
 
+/// The scoped tables whose `token_id` references `tokens`. A scope's archive carries every
+/// token its rows reference, granted the scope or not, so the archive restores on its own.
+pub const TOKEN_REFERENCES: &[&str] = &[
+    "sessions",
+    "tasks",
+    "task_events",
+    "messages",
+    "usage_records",
+    "host_releases",
+    "host_aliases",
+    "enrollments",
+];
+
+/// Which tokens a scope's archive carries, and how: the SQL condition that the token whose id
+/// is `id` is granted the scope (`granted`, built by the backend) or referenced by one of the
+/// scope's rows (`referenced(table)` is the backend's `EXISTS` over `table`'s `token_id`).
+pub fn token_in_export(
+    id: &str,
+    granted: impl Fn(&str) -> String,
+    referenced: impl Fn(&str, &str) -> String,
+) -> String {
+    let mut terms = vec![granted(id)];
+    terms.extend(TOKEN_REFERENCES.iter().map(|t| referenced(t, id)));
+    format!("({})", terms.join(" OR "))
+}
+
+/// The select list of the `tokens` export from `list` (each column as `"name"`). A token the
+/// scope references but does not grant is exported revoked (at its last use, or creation), so
+/// a restore keeps the reference without restoring access; `replaced_by` is kept only when
+/// that token is exported too, so the archive never names a token it does not carry.
+pub fn token_select_list(list: &str, granted: &str, exported_replacement: &str) -> String {
+    list.replacen(
+        "\"revoked_at\"",
+        &format!(
+            "CASE WHEN {granted} THEN \"revoked_at\"
+                  ELSE COALESCE(\"revoked_at\", \"last_used_at\", \"created_at\") END
+                 AS \"revoked_at\""
+        ),
+        1,
+    )
+    .replacen(
+        "\"replaced_by\"",
+        &format!("CASE WHEN {exported_replacement} THEN \"replaced_by\" END AS \"replaced_by\""),
+        1,
+    )
+}
+
 /// Whether exported table `name` carries `scope_id`. Every one does but `tokens`, which is
 /// server-level (`token_grants` says where a token may act).
 pub fn is_scoped(name: &str) -> bool {

@@ -15,7 +15,8 @@ use crate::store::archive::{
     ArchiveSource, Col, Deferred, Exported, HostTask, ImportOutcome, ImportPlan, MergeDb, Merger,
     Step, adjust_on_import, blocking_rows, check_order, count_delta, exported_tables, field_bool,
     field_f64, field_i64, field_json, field_str, field_ts, field_uuid, insert_fault, is_null,
-    is_scoped, json_value, replace_values, setting_events_spec, ts_text, verify_counts,
+    is_scoped, json_value, replace_values, setting_events_spec, token_in_export, token_select_list,
+    ts_text, verify_counts,
 };
 use crate::store::{StoreError, StoreResult};
 
@@ -40,20 +41,42 @@ fn scope_pred(table: &str) -> &'static str {
 }
 
 /// The rows of `table` that belong to the handle's scope (bound as `?1`), for an export and
-/// its counts: a scoped table's own, and the tokens granted the scope.
-fn export_pred(table: &str) -> &'static str {
+/// its counts: a scoped table's own, and the tokens granted the scope or referenced by its
+/// rows (`token_in_export`).
+fn export_pred(table: &str) -> String {
     if is_scoped(table) {
-        "scope_id = ?1"
+        "scope_id = ?1".into()
     } else {
-        "EXISTS (SELECT 1 FROM token_grants g /* unscoped: the grants */
-                  WHERE g.token_id = \"tokens\".id AND g.scope_id = ?1)"
+        token_in_export("\"tokens\".id", token_granted, token_referenced)
     }
 }
 
-fn select_sql(table: &str, spec: &Exported) -> String {
+/// The token whose id is `id` is granted the scope `?1`.
+fn token_granted(id: &str) -> String {
     format!(
-        "SELECT {} FROM \"{table}\" WHERE {} ORDER BY {}",
-        quoted(spec.columns),
+        "EXISTS (SELECT 1 FROM token_grants g /* unscoped: the grants */
+                  WHERE g.token_id = {id} AND g.scope_id = ?1)"
+    )
+}
+
+/// A row of `table` in the scope `?1` references `id`.
+fn token_referenced(table: &str, id: &str) -> String {
+    format!("EXISTS (SELECT 1 FROM \"{table}\" r WHERE r.scope_id = ?1 AND r.token_id = {id})")
+}
+
+fn select_sql(table: &str, spec: &Exported) -> String {
+    let list = quoted(spec.columns);
+    let list = if is_scoped(table) {
+        list
+    } else {
+        token_select_list(
+            &list,
+            &token_granted("\"tokens\".id"),
+            &token_in_export("\"tokens\".replaced_by", token_granted, token_referenced),
+        )
+    };
+    format!(
+        "SELECT {list} FROM \"{table}\" WHERE {} ORDER BY {}",
         export_pred(table),
         spec.order_by
     )
