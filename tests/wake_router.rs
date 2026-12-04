@@ -953,6 +953,175 @@ async fn wake_agent_defers_to_the_newest_session_with_a_wake_channel() {
     assert_eq!(env.wakes().len(), 1);
 }
 
+/// The `deferred` wake-log details recorded for `session`, oldest first.
+async fn deferred_details(env: &Env, session: SessionId) -> Vec<String> {
+    let mut rows = env
+        .store
+        .wake_attempts(
+            &AttemptQuery {
+                kind: WakeKind::Wake,
+                outcome: WakeOutcome::Deferred,
+                session: Some(session),
+                task: None,
+                from_agent: None,
+                triggers: None,
+                since: T0 - Duration::days(1),
+                per_prompt: false,
+            },
+            50,
+        )
+        .await
+        .unwrap();
+    rows.sort_by_key(|a| a.at);
+    rows.into_iter().filter_map(|a| a.detail).collect()
+}
+
+/// Gives `s` the `monitor` channel with a watcher's receiver lease for `secs` from now.
+async fn monitor_for(env: &Env, s: &Resolved, receiver: &str, secs: i64) {
+    env.store
+        .claim_receiver(axle::store::ClaimReceiver {
+            session: s.session.id,
+            receiver: receiver.into(),
+            until: env.now() + Duration::seconds(secs),
+            replace: true,
+            now: env.now(),
+        })
+        .await
+        .unwrap();
+    env.store
+        .report_turn(s.session.id, None, Some(WakeChannel::Monitor), env.now())
+        .await
+        .unwrap();
+}
+
+// Gemini live check: a dead session kept `monitor` after its watcher's lease lapsed, so the
+// inbox wake was parked on it and the live session was never woken.
+#[tokio::test]
+async fn wake_agent_never_defers_to_a_dead_session_with_a_stale_monitor_channel() {
+    let mut env = Env::new().await;
+    let dead = env.session_of(PROJECT, "shared-agent", "gemini").await;
+    busy_on(&env, &dead, WakeChannel::None).await;
+    monitor_for(&env, &dead, "dead-watcher", 30).await;
+    // Its terminal is killed: no heartbeat, no release, the lease runs out.
+    env.advance(Duration::minutes(5));
+    let live = env.session_of(PROJECT, "shared-agent", "gemini").await;
+    busy_on(&env, &live, WakeChannel::None).await;
+
+    assert_eq!(
+        env.wake
+            .wake_agent(live.agent.id, WakeTrigger::HumanReply)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        env.store
+            .pending_wakes(Some(dead.session.id))
+            .await
+            .unwrap()
+            .is_empty(),
+        "never parked on the dead session"
+    );
+    assert_eq!(
+        env.store
+            .pending_wakes(Some(live.session.id))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    // The live session is not busy: it has no watcher yet. The log says so.
+    assert_eq!(
+        deferred_details(&env, live.session.id).await,
+        ["session has no wake channel"]
+    );
+
+    // Its watcher arms and it goes idle: the parked wake reaches it.
+    monitor_for(&env, &live, "live-watcher", 300).await;
+    env.advance(Duration::seconds(6));
+    env.store
+        .report_turn(
+            live.session.id,
+            Some(TurnState::Idle),
+            None,
+            env.now() - Duration::seconds(6),
+        )
+        .await
+        .unwrap();
+    env.store
+        .touch_heartbeat(live.session.id, env.now())
+        .await
+        .unwrap();
+    assert_eq!(
+        env.wake.fire_pending(live.session.id).await.unwrap(),
+        Some(live.session.id)
+    );
+    assert_eq!(env.wakes().len(), 1);
+}
+
+// The bridge still heartbeats but the watcher was killed (tmux kill-server): its lapsed
+// lease must not make `monitor` count over a session whose watcher is live.
+#[tokio::test]
+async fn wake_agent_skips_a_monitor_channel_whose_lease_lapsed() {
+    let env = Env::new().await;
+    let live = env.session_of(PROJECT, "shared-agent", "gemini").await;
+    busy_on(&env, &live, WakeChannel::None).await;
+    monitor_for(&env, &live, "live-watcher", 600).await;
+    let orphan = env.session_of(PROJECT, "shared-agent", "gemini").await;
+    busy_on(&env, &orphan, WakeChannel::None).await;
+    monitor_for(&env, &orphan, "killed-watcher", 30).await;
+    env.advance(Duration::seconds(60));
+    // Both bridges still heartbeat; the orphan's is newest, so it sorts first.
+    env.store
+        .touch_heartbeat(live.session.id, env.now())
+        .await
+        .unwrap();
+    env.store
+        .touch_heartbeat(orphan.session.id, env.now() + Duration::seconds(1))
+        .await
+        .unwrap();
+
+    env.wake
+        .wake_agent(live.agent.id, WakeTrigger::HumanReply)
+        .await
+        .unwrap();
+    assert!(
+        env.store
+            .pending_wakes(Some(orphan.session.id))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        env.store
+            .pending_wakes(Some(live.session.id))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(deferred_details(&env, live.session.id).await, ["busy"]);
+
+    // The ticker sweeps the lapsed lease, and `monitor` with it.
+    env.wake.tick().await.unwrap();
+    let orphan_now = env
+        .store
+        .get_session(orphan.session.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(orphan_now.wake_channel, WakeChannel::None);
+    assert_eq!(
+        env.store
+            .get_session(live.session.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .wake_channel,
+        WakeChannel::Monitor
+    );
+}
+
 #[tokio::test]
 async fn session_caps_hold() {
     let env = Env::new().await;

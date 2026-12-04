@@ -182,3 +182,84 @@ fn codex_refuses_under_conductor_and_t3() {
     assert!(axle::cli::codex::refusal(Some(EmbeddingHost::Conductor)).is_some());
     assert!(axle::cli::codex::refusal(Some(EmbeddingHost::T3)).is_some());
 }
+
+/// A fresh temp dir standing in for `$HOME` (never the real `~/.axl`).
+struct TempHome(std::path::PathBuf);
+
+impl TempHome {
+    fn new() -> Self {
+        let p = std::env::temp_dir().join(format!("axl-sweep-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(p.join(".axl").join("sessions").join("usage")).unwrap();
+        Self(p)
+    }
+
+    fn sessions(&self) -> std::path::PathBuf {
+        self.0.join(".axl").join("sessions")
+    }
+
+    fn touch(&self, name: &str) {
+        std::fs::write(self.sessions().join(name), "x").unwrap();
+    }
+
+    fn names(&self) -> Vec<String> {
+        let mut out: Vec<String> = std::fs::read_dir(self.sessions())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        out.sort();
+        out
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+// `<pid>.*` files outlived their harness: a sweep removes those of dead pids only.
+#[test]
+fn sweep_removes_only_dead_pids_files() {
+    let home = TempHome::new();
+    for name in [
+        "100.json",
+        "100.turn",
+        "100.pane.json",
+        "100.0190-a.wake.json",
+        "200.json",
+        "200.seen",
+        "300.limits",
+        ".200.json.1.tmp",
+        "notes.txt",
+        "12x.json",
+    ] {
+        home.touch(name);
+    }
+    // A directory named like a pid is never removed.
+    std::fs::create_dir(home.sessions().join("100.d")).unwrap();
+    let removed = session_file::sweep_dead_with(&home.0, |pid| pid == 200);
+    assert_eq!(removed, 5);
+    assert_eq!(
+        home.names(),
+        [
+            ".200.json.1.tmp",
+            "100.d",
+            "12x.json",
+            "200.json",
+            "200.seen",
+            "notes.txt",
+            "usage",
+        ]
+    );
+}
+
+#[test]
+fn sweep_keeps_this_process_and_tolerates_no_dir() {
+    let home = TempHome::new();
+    let me = std::process::id();
+    home.touch(&format!("{me}.json"));
+    assert_eq!(session_file::sweep_dead(&home.0), 0);
+    assert_eq!(home.names(), [format!("{me}.json"), "usage".into()]);
+    let empty = std::env::temp_dir().join(format!("axl-sweep-none-{}", uuid::Uuid::now_v7()));
+    assert_eq!(session_file::sweep_dead(&empty), 0);
+}

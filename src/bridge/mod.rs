@@ -1240,6 +1240,8 @@ pub async fn run(harness: &str, stop: impl Future<Output = ()>) {
             None
         }
         Some(home) => {
+            // Files of harnesses killed before their bridge could clean up; never a live pid.
+            session_file::sweep_dead(home);
             let path = session_file::path(home, std::os::unix::process::parent_id());
             match SessionFile::write(path, &config.session_info()) {
                 Ok(f) => Some(f),

@@ -39,6 +39,14 @@ pg_scope_matrix!(
             })
             .await;
         assert_eq!(w.a.receiver_lease(w.me.session.id).await.unwrap(), lease);
+        // Another scope's expiry sweep never reaches this scope's lease.
+        assert!(
+            w.b.expire_receivers(until + Duration::minutes(1))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(w.a.receiver_lease(w.me.session.id).await.unwrap(), lease);
 
         let attempts = AttemptQuery {
             kind: WakeKind::Wake,

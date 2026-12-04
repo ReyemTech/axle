@@ -47,6 +47,61 @@ pub fn path(home: &Path, harness_pid: u32) -> PathBuf {
         .join(format!("{harness_pid}.json"))
 }
 
+/// Removes the files in `<home>/.axl/sessions` named for a harness process (`<pid>.…`)
+/// that is gone: they outlive a harness that was killed before its bridge could clean up.
+/// Files of live processes, hidden temp files, other names and directories are never
+/// touched. Best effort; how many files were removed.
+pub fn sweep_dead(home: &Path) -> usize {
+    sweep_dead_with(home, pid_alive)
+}
+
+/// [`sweep_dead`] with `alive` deciding whether a pid still runs.
+pub fn sweep_dead_with(home: &Path, alive: impl Fn(u32) -> bool) -> usize {
+    let dir = home.join(".axl").join("sessions");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut verdicts = std::collections::HashMap::new();
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some((digits, _)) = name.split_once('.') else {
+            continue;
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = digits.parse::<u32>() else {
+            continue;
+        };
+        if pid <= 1 || !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        if *verdicts.entry(pid).or_insert_with(|| alive(pid)) {
+            continue;
+        }
+        if std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Whether process `pid` exists (one owned by another user counts).
+pub fn pid_alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid <= 1 {
+        return false;
+    }
+    // SAFETY: signal 0 only checks that the process exists; nothing is sent.
+    let found = unsafe { libc::kill(pid, 0) } == 0;
+    found || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
 /// `<pid>.seen`: message ids the hooks already surfaced for whatever session this pid runs.
 pub fn seen_path(session_file: &Path) -> PathBuf {
     session_file.with_extension("seen")

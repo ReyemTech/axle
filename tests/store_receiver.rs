@@ -254,6 +254,85 @@ store_matrix!(receiver_expires, |store: Arc<dyn Store>| async move {
     assert_eq!(store.receiver_lease(SessionId::new()).await.unwrap(), None);
 });
 
+// A watcher killed without releasing (tmux kill-server) must not leave its session
+// looking wakeable: the sweep clears the lapsed lease and the `monitor` channel with it.
+store_matrix!(
+    expire_receivers_clears_lapsed_leases_and_monitor,
+    |store: Arc<dyn Store>| async move {
+        let channel = |store: Arc<dyn Store>, s: SessionId| async move {
+            store.get_session(s).await.unwrap().unwrap().wake_channel
+        };
+        let dead = session(&store).await;
+        let live = session(&store).await;
+        let socket = session(&store).await;
+        for s in [dead, live] {
+            store
+                .report_turn_at(s, None, Some(WakeChannel::Monitor), None, T0)
+                .await
+                .unwrap();
+        }
+        store
+            .report_turn_at(socket, None, Some(WakeChannel::ClaudeSocket), None, T0)
+            .await
+            .unwrap();
+        store
+            .claim_receiver(claim(dead, "dead", 30, false))
+            .await
+            .unwrap();
+        store
+            .claim_receiver(claim(live, "live", 90, false))
+            .await
+            .unwrap();
+        store
+            .claim_receiver(claim(socket, "sock", 30, false))
+            .await
+            .unwrap();
+
+        // Before any lease ends, nothing changes.
+        assert!(
+            store
+                .expire_receivers(T0 + Duration::seconds(29))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(channel(store.clone(), dead).await, WakeChannel::Monitor);
+
+        // At the end time exactly the lease has ended.
+        let mut want = vec![dead, socket];
+        want.sort_by_key(|s| s.as_uuid());
+        assert_eq!(
+            store
+                .expire_receivers(T0 + Duration::seconds(30))
+                .await
+                .unwrap(),
+            want
+        );
+        assert_eq!(store.receiver_lease(dead).await.unwrap(), None);
+        assert_eq!(channel(store.clone(), dead).await, WakeChannel::None);
+        // A channel the bridge found itself survives.
+        assert_eq!(store.receiver_lease(socket).await.unwrap(), None);
+        assert_eq!(
+            channel(store.clone(), socket).await,
+            WakeChannel::ClaudeSocket
+        );
+        // A live lease is untouched.
+        assert_eq!(
+            store.receiver_lease(live).await.unwrap().unwrap().receiver,
+            "live"
+        );
+        assert_eq!(channel(store.clone(), live).await, WakeChannel::Monitor);
+        // Swept once: nothing left to clear.
+        assert!(
+            store
+                .expire_receivers(T0 + Duration::seconds(30))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+);
+
 store_matrix!(copilot_ui_and_monitor_channels_stored, |store: Arc<
     dyn Store,
 >| async move {

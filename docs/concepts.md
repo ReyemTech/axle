@@ -356,6 +356,13 @@ that cannot be woken at all (no wake channel, never reported its turn, or no hea
 nothing pending: the wake is logged `skipped` with why (for example "session offline" or
 "session has no wake channel").
 
+Mail for an agent (an inbox wake) that no idle session can take is parked on the newest of
+the agent's sessions that can still be reached (it has a wake channel and heartbeats; a
+`monitor` channel counts only while its `axl watch` holds an unexpired receiver lease), else
+on its newest session, and logged `deferred` with the real reason: "busy", or "session has
+no wake channel" / "session offline" for a session that is waiting for a watcher or its
+harness. A dead session's leftover channel never draws the wake away from a live one.
+
 ### What wakes a session
 
 A task is **sanctioned** when the human said go: created with **Start now**, an approved or
@@ -565,7 +572,9 @@ types "continue". The flow, one record per handoff, visible in the UI:
      of the clear confirms it.
    - **In a tmux pane**, only with `handoff.driver = tmux` (opt-in, unverified): the pane's
      process must be the harness or one of its ancestors and the hooks must report the turn
-     idle; then `tmux send-keys` types `/clear`.
+     idle; then `tmux send-keys` types `/clear`, on the tmux server `$TMUX` names (so a
+     `tmux -L <name>` or `-S <path>` server works). tmux started inside a herdr pane counts
+     as tmux: the innermost multiplexer is the one the harness runs in.
    - **Otherwise, or whenever anything is in doubt** (the pane holds another session, it is
      blocked on a question, the driver fails, or no new session appears within 2 minutes),
      it is you: Needs you shows **Handoff ready — type /clear in claude-code on mac**; type

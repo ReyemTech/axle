@@ -839,6 +839,10 @@ impl Store for PostgresStore {
         PostgresStore::receiver_lease(self, session).await
     }
 
+    async fn expire_receivers(&self, now: OffsetDateTime) -> StoreResult<Vec<SessionId>> {
+        PostgresStore::expire_receivers(self, now).await
+    }
+
     async fn find_request(
         &self,
         from: AgentId,

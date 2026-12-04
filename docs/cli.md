@@ -315,8 +315,11 @@ holds the lease, so each wake is printed once.
 - **Harness gone.** It exits 0 when the harness process (the pid in the session file's
   name) exits.
 - **Release.** On a clean exit (a wake printed with `--once` or `--rewake`, the harness
-  gone, Ctrl-C or SIGTERM) it gives the lease up, so the next watcher is accepted at once and
-  the session stops counting as wakeable. A watcher that was taken over releases nothing.
+  gone, Ctrl-C, SIGTERM, or SIGHUP when its terminal goes away, as with `tmux kill-server`)
+  it gives the lease up, so the next watcher is accepted at once and the session stops
+  counting as wakeable. A watcher that was taken over releases nothing. A watcher killed
+  outright (SIGKILL) cannot release: its lease lapses within 30 s, and the server then
+  clears it and drops the session's `monitor` channel, so mail is never parked on it.
 - **Gaps in the stream.** Each time the stream (re)connects, and whenever the server reports
   it lagged, the watcher asks the server (`POST /v1/receiver/pending`) whether direct mail
   newer than its cursor (`<pid>.watch_cursor`) would wake the session now. The server
@@ -826,7 +829,7 @@ or the prices file; the server does not need to stop.
 | `~/.axl/tokens/<name>` | This machine's token for the named server `<name>` (`axl server add`), mode 0600. |
 | `~/.axl/projects.toml` | Repositories bound to a server and scope (`axl scope bind`). |
 | `~/.axl/install-manifest.json` | What `axl install` changed, for `axl uninstall`. |
-| `~/.axl/sessions/<pid>.json` | The bridge's session, for the hooks to find. `<pid>.seen` lists messages the hooks already surfaced; `<pid>.<session>.nudged` marks the one-time "working without an axle task" reminder as given, and `<pid>.<session>.leases` caches "holds a task" for 5 minutes. In a Claude Agent SDK host, `<pid>.rewake.json` records the asyncRewake gate, `<pid>.rewake.waiter` the newest waiter, `<pid>.rewake.wake` a wake handed to it, `<pid>.rewoken` the messages it woke the session for, and `<pid>.<session>.asked` the last pre-question deny. `<pid>.watch_cursor` is the newest mail an `axl watch` accounted for. The bridge removes them with the session file. |
+| `~/.axl/sessions/<pid>.json` | The bridge's session, for the hooks to find. `<pid>.seen` lists messages the hooks already surfaced; `<pid>.<session>.nudged` marks the one-time "working without an axle task" reminder as given, and `<pid>.<session>.leases` caches "holds a task" for 5 minutes. In a Claude Agent SDK host, `<pid>.rewake.json` records the asyncRewake gate, `<pid>.rewake.waiter` the newest waiter, `<pid>.rewake.wake` a wake handed to it, `<pid>.rewoken` the messages it woke the session for, and `<pid>.<session>.asked` the last pre-question deny. `<pid>.watch_cursor` is the newest mail an `axl watch` accounted for. The bridge removes them with the session file; each bridge also removes, at start, the `<pid>.*` files of harness processes that are no longer running (a harness killed before its bridge could clean up). Files of a live pid are never touched. |
 | `<file>.axl-backup-<UTC timestamp>` | A copy of a harness file from before it was edited. |
 | `~/.axl/logs/axl.log` | The local service's log. |
 

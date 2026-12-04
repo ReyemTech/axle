@@ -823,6 +823,10 @@ impl Store for SqliteStore {
         SqliteStore::receiver_lease(self, session).await
     }
 
+    async fn expire_receivers(&self, now: OffsetDateTime) -> StoreResult<Vec<SessionId>> {
+        SqliteStore::expire_receivers(self, now).await
+    }
+
     async fn find_request(
         &self,
         from: AgentId,

@@ -229,6 +229,56 @@ fn locator_from_env() {
     assert!(Locator::from_env(&env(&[])).is_none());
 }
 
+// tmux started inside a herdr pane inherits `HERDR_PANE_ID`; the harness runs in the tmux
+// pane, so the innermost multiplexer (tmux) wins, on the server `$TMUX` names.
+#[test]
+fn locator_prefers_tmux_nested_in_herdr() {
+    let env = |pairs: &'static [(&'static str, &'static str)]| {
+        move |k: &str| {
+            pairs
+                .iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.to_string())
+        }
+    };
+    let nested = Locator::from_env(&env(&[
+        ("HERDR_PANE_ID", "w1:p3"),
+        ("HERDR_SOCKET_PATH", "/run/herdr.sock"),
+        ("TMUX", "/private/tmp/tmux-501/work,4242,0"),
+        ("TMUX_PANE", "%9"),
+    ]))
+    .unwrap();
+    assert_eq!(nested.driver, PaneDriver::Tmux);
+    assert_eq!(nested.pane_id, "%9");
+    assert_eq!(nested.socket.as_deref(), Some("/private/tmp/tmux-501/work"));
+    assert_eq!(nested.bin, None);
+    // A plain tmux client keeps its socket too.
+    let plain = Locator::from_env(&env(&[
+        ("TMUX", "/tmp/tmux-501/default,77,1"),
+        ("TMUX_PANE", "%2"),
+    ]))
+    .unwrap();
+    assert_eq!(plain.driver, PaneDriver::Tmux);
+    assert_eq!(plain.socket.as_deref(), Some("/tmp/tmux-501/default"));
+}
+
+#[test]
+fn tmux_socket_from_env_value() {
+    use axle::bridge::drivers::tmux_socket;
+    assert_eq!(
+        tmux_socket("/tmp/tmux-501/default,1234,0").as_deref(),
+        Some("/tmp/tmux-501/default")
+    );
+    // Commas inside the path survive: only the last two fields are split off.
+    assert_eq!(
+        tmux_socket("/tmp/a,b/sock,1234,3").as_deref(),
+        Some("/tmp/a,b/sock")
+    );
+    assert_eq!(tmux_socket("garbage"), None);
+    assert_eq!(tmux_socket(",1,2"), None);
+    assert_eq!(tmux_socket(""), None);
+}
+
 #[test]
 fn detect_prefers_the_hooks_pane_file() {
     let dir = Dir::new();

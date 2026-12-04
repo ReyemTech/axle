@@ -405,7 +405,10 @@ holds an unexpired lease, when the caller already holds it, or with `replace`. `
 holder's lease) when another receiver holds it. Errors as for `/v1/turn`. The lease is
 stored on the session (`receiver_id`, `receiver_until`), so it survives a server restart.
 A successful claim on a session whose wake channel is `none` records it as `monitor`, so
-the router can wake the session through the watcher at once.
+the router can wake the session through the watcher at once. A `monitor` channel counts only
+while the lease is unexpired: the server's wake ticker (every 15 s) clears lapsed leases and
+turns their `monitor` back to `none`, so a watcher killed without releasing never keeps a
+dead session looking wakeable.
 
 ## `DELETE /v1/receiver`
 
@@ -718,7 +721,8 @@ delegations `lost`, as the activity report does. An unknown session is 404, anot
 
 Session handoff adds optional request fields: `harness_session_id` (the harness's own session
 id, hashed: the first 16 hex digits of its SHA-256), `harness_pid`, and `locator`
-(`{"driver": "herdr" | "tmux", "pane_id": "w1:p3"}`, from `HERDR_PANE_ID` or `TMUX_PANE`). The
+(`{"driver": "herdr" | "tmux", "pane_id": "w1:p3"}`, from `HERDR_PANE_ID` or `TMUX_PANE`; a
+tmux client inside a herdr pane reports tmux, the innermost). The
 hook also calls this route at a fresh `startup` when it runs in a pane. When the session
 continues a [session handoff](concepts.md#session-handoff) (its own, or one saved in the last
 30 minutes by a session of the same agent under the same harness pid, or for `startup` in the
