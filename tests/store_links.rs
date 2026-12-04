@@ -670,8 +670,10 @@ store_matrix!(
     |store: Arc<dyn Store>| async move {
         let env = Env::new(store);
         let worker = env.session("linux").await;
-        let original = env.task(Caller::Human, "original").await;
         for round in 0..RACES {
+            // Each round needs a fresh target so incoming duplicate links do not exhaust
+            // its link limit across otherwise independent races.
+            let original = env.task(Caller::Human, &format!("original {round}")).await;
             let t = env.task(Caller::Human, &format!("racing {round}")).await;
             env.svc.claim(&worker, t.id).await.unwrap();
             let dup = [(original.id, LinkKind::Duplicate)];
