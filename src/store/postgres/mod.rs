@@ -253,6 +253,15 @@ impl Store for PostgresStore {
         PostgresStore::set_project_delivery(self, d, token, unblock).await
     }
 
+    async fn reconcile_project_delivery(
+        &self,
+        project: ProjectId,
+        now: OffsetDateTime,
+        unblock: Option<UnblockRule>,
+    ) -> StoreResult<StagesApplied> {
+        PostgresStore::reconcile_project_delivery(self, project, now, unblock).await
+    }
+
     async fn link_pr(&self, req: &LinkPrRequest) -> StoreResult<LinkOutcome> {
         PostgresStore::link_pr(self, req).await
     }

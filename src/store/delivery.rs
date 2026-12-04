@@ -117,6 +117,8 @@ pub struct StageMove {
 /// What `set_project_delivery` changed.
 #[derive(Debug, Clone, Default)]
 pub struct StagesApplied {
+    /// The stage configuration used for this recomputation.
+    pub stages: Vec<DeliveryStage>,
     /// The tasks moved to `done`, as updated, parents included.
     pub moved: Vec<Task>,
     /// The tasks the stages finished themselves (not through the parent rule), in the order

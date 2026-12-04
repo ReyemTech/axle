@@ -273,6 +273,15 @@ impl Store for SqliteStore {
         SqliteStore::set_project_delivery(self, d, token, unblock).await
     }
 
+    async fn reconcile_project_delivery(
+        &self,
+        project: ProjectId,
+        now: OffsetDateTime,
+        unblock: Option<UnblockRule>,
+    ) -> StoreResult<StagesApplied> {
+        SqliteStore::reconcile_project_delivery(self, project, now, unblock).await
+    }
+
     async fn link_pr(&self, req: &LinkPrRequest) -> StoreResult<LinkOutcome> {
         SqliteStore::link_pr(self, req).await
     }

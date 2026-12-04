@@ -21,17 +21,17 @@ use crate::config::ServerConfig;
 use crate::delivery::links::{PrUrl, parse_pr_url};
 use crate::delivery::stages::{acting_stage, column, implied_between, next_enabled_after};
 use crate::domain::{
-    Actor, DeliverySignal, DeliveryStage, PrLinkedBy, Project, ProjectDelivery, SignalKind,
-    SignalOutcome, SignalSource, Task, TaskEventKind, TaskId, TaskPr, TaskStageRow, TaskStatus,
-    TokenId,
+    Actor, DeliverySignal, DeliveryStage, PrLinkedBy, Project, ProjectDelivery, ProjectId,
+    SignalKind, SignalOutcome, SignalSource, Task, TaskEventKind, TaskId, TaskPr, TaskStageRow,
+    TaskStatus, TokenId,
 };
 use crate::events::EventBus;
 use crate::service::announce::Notifier;
 use crate::service::tasks::{Caller, TaskError};
 use crate::service::wake::WakeService;
 use crate::store::{
-    LinkOutcome, LinkPrRequest, NewTaskPr, StageMove, Store, StoreError, UnblockRule, Unblocked,
-    delivered_note,
+    LinkOutcome, LinkPrRequest, NewTaskPr, StageMove, StagesApplied, Store, StoreError,
+    UnblockRule, Unblocked, delivered_note,
 };
 
 /// The error for a link the store refused (`number` is the refused PR's).
@@ -220,13 +220,32 @@ impl DeliveryService {
             .store
             .set_project_delivery(&d, None, Some(self.unblock_rule()))
             .await?;
+        self.notify_stages_applied(&applied).await;
+        Ok(applied.moved)
+    }
+
+    /// Recomputes delivery completion using the current stages read inside the store write.
+    /// Used by the GitHub poller to repair tasks left at their final stage across restarts.
+    pub(crate) async fn reconcile_final_stages(
+        &self,
+        project: ProjectId,
+    ) -> Result<Vec<Task>, DeliveryError> {
+        let applied = self
+            .store
+            .reconcile_project_delivery(project, self.clock.now(), Some(self.unblock_rule()))
+            .await?;
+        self.notify_stages_applied(&applied).await;
+        Ok(applied.moved)
+    }
+
+    async fn notify_stages_applied(&self, applied: &StagesApplied) {
         self.publish_unblocked(&applied.unblocked).await;
         // Each task the stages finished is announced as `advance` and `mark_done` announce
         // theirs: its coordinator hears, and so does every ancestor the parent rule moved
         // (whose moves `announce` publishes; those are the rest of `moved`). An ancestor that
         // several finishes moved is announced once, with the last of them (its final state).
         let notifier = self.notifier();
-        let note = delivered_note(&d.stages);
+        let note = delivered_note(&applied.stages);
         for (i, f) in applied.finished.iter().enumerate() {
             let later = &applied.finished[i + 1..];
             let ancestors: Vec<Task> = f
@@ -251,7 +270,6 @@ impl DeliveryService {
                 )
                 .await;
         }
-        Ok(applied.moved)
     }
 
     /// After a merge folded another project into `project`: recomputes its `delivering`

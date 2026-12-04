@@ -738,6 +738,62 @@ store_matrix_raw!(
 );
 
 store_matrix_raw!(
+    reconcile_uses_settings_updated_after_poller_enumeration,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        use DeliveryStage::*;
+        let project = store
+            .upsert_project("github.com/reyemtech/axle", "axle", T0)
+            .await
+            .unwrap();
+        let mut initial = ProjectDelivery::defaults(&project, T0);
+        initial.stages = vec![InPr, Merged];
+        store
+            .set_project_delivery(&initial, None, None)
+            .await
+            .unwrap();
+        let task = delivering_task(&*store, &raw, project.id, Merged, Some(123)).await;
+
+        // The poller's initial enumeration sees Merged as the last stage.
+        let pausing = common::pausing_store::PausingStore::new(store.clone());
+        let enumerated = pausing.list_project_delivery().await.unwrap();
+        assert_eq!(enumerated[0].stages, [InPr, Merged]);
+
+        let paused = pausing.pause_at("reconcile_project_delivery");
+        let reconciliation = {
+            let pausing = pausing.clone();
+            tokio::spawn(async move {
+                pausing
+                    .reconcile_project_delivery(project.id, T2, None)
+                    .await
+            })
+        };
+        let mut paused = paused;
+        paused.reached().await;
+
+        // The human changes the final stage to Released after enumeration but before the
+        // reconciliation enters its store transaction.
+        let mut current = initial;
+        current.stages = vec![InPr, Merged, Released];
+        current.updated_at = T1;
+        store
+            .set_project_delivery(&current, None, None)
+            .await
+            .unwrap();
+        paused.resume();
+        reconciliation.await.unwrap().unwrap();
+
+        assert_eq!(
+            store.get_project_delivery(project.id).await.unwrap(),
+            Some(current)
+        );
+        let still_delivering = store.get_task(task).await.unwrap().unwrap();
+        assert_eq!(still_delivering.status, TaskStatus::Delivering);
+        assert_eq!(still_delivering.delivery_stage, Some(Merged));
+        assert_eq!(still_delivering.done_at, None);
+    }
+);
+
+store_matrix_raw!(
     enabling_stages_reopens_nothing,
     |store: Arc<dyn Store>, raw: common::RawDb| async move {
         use DeliveryStage::*;

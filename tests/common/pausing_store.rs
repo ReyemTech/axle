@@ -1038,6 +1038,18 @@ impl Store for PausingStore {
         self.inner.set_project_delivery(d, token, unblock).await
     }
 
+    async fn reconcile_project_delivery(
+        &self,
+        project: ProjectId,
+        now: OffsetDateTime,
+        unblock: Option<UnblockRule>,
+    ) -> StoreResult<StagesApplied> {
+        self.before("reconcile_project_delivery").await;
+        self.inner
+            .reconcile_project_delivery(project, now, unblock)
+            .await
+    }
+
     async fn link_pr(&self, req: &LinkPrRequest) -> StoreResult<LinkOutcome> {
         self.before("link_pr").await;
         self.inner.link_pr(req).await

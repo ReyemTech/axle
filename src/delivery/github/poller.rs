@@ -461,25 +461,16 @@ impl Poller {
             }
         };
         for delivery in deliveries {
-            match self.store.get_project(delivery.project_id).await {
-                Ok(Some(project)) => match self
-                    .delivery
-                    .set_stages(&project, delivery.stages.clone())
-                    .await
-                {
-                    Ok(_) => {
-                        st.reconciled_stages.insert(delivery.project_id);
-                    }
-                    Err(e) => (self.log)(format!(
-                        "cannot reconcile final delivery stage for {}: {e}",
-                        delivery.project_id
-                    )),
-                },
-                Ok(None) => {
+            match self
+                .delivery
+                .reconcile_final_stages(delivery.project_id)
+                .await
+            {
+                Ok(_) => {
                     st.reconciled_stages.insert(delivery.project_id);
                 }
                 Err(e) => (self.log)(format!(
-                    "cannot read project {} for delivery reconciliation: {e}",
+                    "cannot reconcile final delivery stage for {}: {e}",
                     delivery.project_id
                 )),
             }
