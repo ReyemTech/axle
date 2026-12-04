@@ -146,11 +146,6 @@
       <input type="hidden" name="back" value="{{ back }}">
       <button type="submit" class="secondary">{% if st.kind == "task" %}Release the task{% else %}Release: mark lost{% endif %}</button>
     </form>
-    <form method="post" action="/ui/stalls/{{ st.kind }}/{{ st.id }}/dismiss">
-      <input type="hidden" name="csrf" value="{{ token }}">
-      <input type="hidden" name="back" value="{{ back }}">
-      <button type="submit" class="link" title="Hide it until it shows new activity">Dismiss</button>
-    </form>
     <a class="need-open" href="{{ n.href }}">Open the task</a>
   {% endif %}
   {% else if n.need.key() == "handoff-ready" %}{% if let Some(hid) = n.handoff_id %}
@@ -188,10 +183,11 @@
     <form method="post" action="/ui/inbox/{{ mid }}/dismiss">
       <input type="hidden" name="csrf" value="{{ token }}">
       <input type="hidden" name="back" value="{{ back }}">
-      <button type="submit" class="link" title="Mark handled: archive it for you without replying">Dismiss</button>
+      <button type="submit" class="link" title="Mark handled: archive it for you without replying">Archive</button>
     </form>
     {% endif %}
   {% endif %}
+  {% include "_need_hide.html" %}
   </div>
   {% endif %}
 </article>

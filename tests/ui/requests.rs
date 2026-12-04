@@ -80,7 +80,9 @@ async fn request_card_shows_and_counts() {
         Some(format!("/ui/tasks/{}", task.id).as_str())
     );
     assert_eq!(select_texts(&page, "#pulse .pulse-item")[2], "1 need you");
-    let forms = Selector::parse("#needs-you [data-need=request] form").unwrap();
+    let forms =
+        Selector::parse("#needs-you [data-need=request] form:not([action=\"/ui/needs/hide\"])")
+            .unwrap();
     let forms: Vec<_> = doc.select(&forms).collect();
     assert_eq!(forms.len(), 3, "approve, decline, reply");
     for f in forms {

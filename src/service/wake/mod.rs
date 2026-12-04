@@ -2473,6 +2473,8 @@ fn ignored_for_routing(kind: TaskEventKind) -> bool {
             | TaskEventKind::ChildrenComplete
             | TaskEventKind::Acked
             | TaskEventKind::AutonomyNudged
+            | TaskEventKind::NeedsYouHidden
+            | TaskEventKind::NeedsYouRestored
     )
 }
 

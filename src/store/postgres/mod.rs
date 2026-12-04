@@ -50,6 +50,7 @@ mod limits;
 mod links;
 mod messages;
 mod metrics;
+mod needs_you;
 mod projects;
 mod reservations;
 mod scoped_pool;
@@ -908,6 +909,30 @@ impl Store for PostgresStore {
         PostgresStore::count_tasks(self, filter).await
     }
 
+    async fn set_needs_you_hide(
+        &self,
+        hide: &super::NeedsYouHide,
+        event: Option<&TaskEvent>,
+    ) -> StoreResult<()> {
+        PostgresStore::set_needs_you_hide(self, hide, event).await
+    }
+
+    async fn clear_needs_you_hide(
+        &self,
+        card_key: &str,
+        event: Option<&TaskEvent>,
+    ) -> StoreResult<bool> {
+        PostgresStore::clear_needs_you_hide(self, card_key, event).await
+    }
+
+    async fn needs_you_hides(&self) -> StoreResult<Vec<super::NeedsYouHide>> {
+        PostgresStore::needs_you_hides(self).await
+    }
+
+    async fn prune_needs_you_hides(&self, stale: &[super::NeedsYouHide]) -> StoreResult<u64> {
+        PostgresStore::prune_needs_you_hides(self, stale).await
+    }
+
     async fn append_task_event(&self, event: &TaskEvent) -> StoreResult<()> {
         PostgresStore::append_task_event(self, event).await
     }
@@ -1057,19 +1082,6 @@ impl Store for PostgresStore {
         now: OffsetDateTime,
     ) -> StoreResult<Option<super::Delegation>> {
         PostgresStore::release_delegation(self, id, now).await
-    }
-
-    async fn dismiss_stall(
-        &self,
-        kind: super::StallKind,
-        target: uuid::Uuid,
-        now: OffsetDateTime,
-    ) -> StoreResult<()> {
-        PostgresStore::dismiss_stall(self, kind, target, now).await
-    }
-
-    async fn stall_dismissals(&self) -> StoreResult<Vec<super::StallDismissal>> {
-        PostgresStore::stall_dismissals(self).await
     }
 
     async fn insert_message(

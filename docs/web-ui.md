@@ -275,8 +275,12 @@ the title (a link), the project, the agent, how long it has waited and one prima
 | Handoff loaded | **View handoff** |
 | Anything else | **Open the task** |
 
+Every row also has **Snooze** and, except a Reply, **Dismiss** (see
+[Snooze and dismiss](#snooze-and-dismiss)). When cards are snoozed or dismissed, the line ends
+with **(N snoozed)**, a link to their list on the Needs you page.
+
 The list shows no plan text and no reply boxes until you open a row's **Reply**. For the rest
-(Request changes, Decline, Release, Dismiss, the plan itself), use **Open the Needs you page**
+(Request changes, Decline, Release, Archive, the plan itself), use **Open the Needs you page**
 under the list. Your browser remembers whether the strip is open; a live refresh keeps it open
 and does not wipe a reply you are typing.
 
@@ -285,6 +289,25 @@ and does not wipe a reply you are typing.
 `/ui/needs` (**Needs you** in the top bar, with its count kept live like the top bar's) shows every card in full, grouped by kind, each
 group headed by its kind and count: plan text, reply boxes and every action. Actions taken
 here bring you back here. With nothing waiting it says **Nothing needs you right now.**
+Below the cards, collapsed, **Snoozed** and **Dismissed** list the cards you hid, each with
+**Unsnooze** or **Restore**.
+
+### Snooze and dismiss
+
+Every card, in the strip and on the page, has:
+
+- **Snooze**, a small menu: **1 hour**, **4 hours**, **Tomorrow 09:00** (in the server's time
+  zone, UTC when it has none) or **1 week**. The card is hidden until then.
+- **Dismiss** (every kind except Reply): hidden until its situation changes. A Reply card
+  keeps **Archive** instead, which archives the message for you; it can still be snoozed.
+
+Either way a hidden card comes back as soon as its situation changes, whatever the time: a new
+plan, a new block reason, a new push that still fails CI, a new head on a conflicting or
+closed PR, another review round, new activity on stalled work, a new work request version.
+Hidden cards are left out of every count (the strip, the top bar's "need you" and the Needs
+you tab). Hiding and unhiding a card about a task is recorded in that task's history
+("needs you hidden", "needs you restored"). Hides are global (Axle has one owner); one whose
+card has gone, changed or ended is dropped the next time Needs you is read.
 
 ### The cards
 
@@ -372,14 +395,15 @@ A card is one of:
     itself.
   - **Release**: releases the task so another agent can claim it, or marks the subagent
     `lost` (its brief stays saved).
-  - **Dismiss**: hides the card until the subagent or task shows new activity.
-  Stalls are worked out each time the strip is read, never stored; only a dismissal is.
+  - **Dismiss** (and **Snooze**), like every card: a dismissed stall stays hidden until the
+  subagent or task shows new activity.
+  Stalls are worked out each time the strip is read, never stored.
 - **Reply**: a message addressed to you at or above the [`needs_you.min_importance`](#settings)
-  setting (high or urgent by default), with **Open and reply** and
-  **Dismiss**. Reading a preview here marks nothing as delivered. If the agent offered
+  setting (high or urgent by default), with **Open and reply**, **Archive** (archive it for
+  you without replying) and **Snooze**. Reading a preview here marks nothing as delivered. If the agent offered
   [quick replies](#quick-replies), the card shows them too, with an optional note box.
   A question with quick replies is here whatever its importance, until you answer or
-  dismiss it. Axle's own notes to a task's agent (its PR conflicts, CI fails, a review sends
+  archive it. Axle's own notes to a task's agent (its PR conflicts, CI fails, a review sends
   it back to claimed) are not: they stay in the task's thread, and the agent is woken.
 
 Each card names the task or subject, the project, the agent and how long it has waited. A

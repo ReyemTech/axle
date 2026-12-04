@@ -1377,16 +1377,144 @@ pub async fn stall_release(
     Ok(back_to_needs(&form.back))
 }
 
-/// "Dismiss" on stalled work: hidden until it shows new activity.
-pub async fn stall_dismiss(
+// ---------------------------------------------------------------- needs you: snooze, dismiss
+
+#[derive(Deserialize)]
+pub struct HideForm {
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    fingerprint: String,
+    /// A snooze preset (`needs::SNOOZES`) or `dismiss`.
+    #[serde(default, rename = "for")]
+    hide_for: String,
+    #[serde(default)]
+    back: String,
+}
+
+/// **Snooze** (1 hour, 4 hours, tomorrow 09:00, 1 week) or **Dismiss** on a Needs you card:
+/// hidden until then, or until its situation changes. Reply has no Dismiss (its Archive is
+/// the inbox's). A card that changed since the page showed it is refused, so the human never
+/// hides a situation they did not see.
+pub async fn needs_hide(
     State(state): State<AppState>,
-    Path((kind, id)): Path<(String, String)>,
-    Form(form): Form<StallForm>,
+    Form(form): Form<HideForm>,
 ) -> UiResult<Response> {
-    let (kind, id) = stall_target(&kind, &id)?;
+    use super::needs::{Need, local_minute, needs_you, snooze_until};
+    let until = match form.hide_for.as_str() {
+        "dismiss" => None,
+        preset => Some(
+            snooze_until(&*state.clock, preset)
+                .ok_or_else(|| UiError::Invalid("Snooze for 1h, 4h, tomorrow or 1w.".into()))?,
+        ),
+    };
+    let mut labels = super::views::Labels::load(&*state.store).await?;
+    let cards = needs_you(&state, &mut labels).await?;
+    let card = cards
+        .iter()
+        .find(|c| c.key == form.key)
+        .ok_or_else(|| UiError::Conflict("That card no longer needs you.".into()))?;
+    if card.fingerprint != form.fingerprint {
+        return Err(UiError::Conflict(
+            "That card changed since the page showed it; look at it again.".into(),
+        ));
+    }
+    if until.is_none() && card.need == Need::Reply {
+        return Err(UiError::Invalid(
+            "A reply is archived, not dismissed: use Archive, or snooze it.".into(),
+        ));
+    }
+    let now = state.clock.now();
+    let note = match until {
+        Some(u) => format!(
+            "Snoozed in Needs you ({}) until {}",
+            card.need.label(),
+            local_minute(&*state.clock, u)
+        ),
+        None => format!(
+            "Dismissed from Needs you ({}) until its situation changes",
+            card.need.label()
+        ),
+    };
+    let event = card.about.map(|task| crate::domain::TaskEvent {
+        id: uuid::Uuid::now_v7(),
+        task_id: task,
+        at: now,
+        actor: Actor::Human,
+        kind: crate::domain::TaskEventKind::NeedsYouHidden,
+        note: Some(note),
+        payload: Some(serde_json::json!({
+            "card": card.key,
+            "need": card.need.key(),
+            "until": until.and_then(|u| u.format(&time::format_description::well_known::Rfc3339).ok()),
+        })),
+    });
     state
         .store
-        .dismiss_stall(kind, id, state.clock.now())
+        .set_needs_you_hide(
+            &crate::store::NeedsYouHide {
+                card_key: card.key.clone(),
+                fingerprint: card.fingerprint.clone(),
+                until,
+                created_at: now,
+            },
+            event.as_ref(),
+        )
+        .await?;
+    Ok(back_to_needs(&form.back))
+}
+
+#[derive(Deserialize)]
+pub struct UnhideForm {
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    back: String,
+}
+
+/// **Unsnooze** or **Restore** on the Needs you page: the card shows again now. Nothing to
+/// undo (already back) is not an error.
+pub async fn needs_unhide(
+    State(state): State<AppState>,
+    Form(form): Form<UnhideForm>,
+) -> UiResult<Response> {
+    let Some(hide) = state
+        .store
+        .needs_you_hides()
+        .await?
+        .into_iter()
+        .find(|h| h.card_key == form.key)
+    else {
+        return Ok(back_to_needs(&form.back));
+    };
+    let mut labels = super::views::Labels::load(&*state.store).await?;
+    let card = super::needs::needs_you(&state, &mut labels)
+        .await?
+        .into_iter()
+        .find(|c| c.key == hide.card_key);
+    let event = card.as_ref().and_then(|c| {
+        let task = c.about?;
+        Some(crate::domain::TaskEvent {
+            id: uuid::Uuid::now_v7(),
+            task_id: task,
+            at: state.clock.now(),
+            actor: Actor::Human,
+            kind: crate::domain::TaskEventKind::NeedsYouRestored,
+            note: Some(format!(
+                "{} in Needs you ({})",
+                if hide.until.is_some() {
+                    "Unsnoozed"
+                } else {
+                    "Restored"
+                },
+                c.need.label()
+            )),
+            payload: Some(serde_json::json!({ "card": c.key, "need": c.need.key() })),
+        })
+    });
+    state
+        .store
+        .clear_needs_you_hide(&hide.card_key, event.as_ref())
         .await?;
     Ok(back_to_needs(&form.back))
 }

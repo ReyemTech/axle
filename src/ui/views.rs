@@ -15,7 +15,7 @@ use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 
 use super::SessionCtx;
-use super::needs::{Needs, needs_you};
+use super::needs::Needs;
 use crate::delivery::stages::column as stage_column;
 use crate::domain::{
     Actor, Address, Agent, AgentId, DeliveryStage, Importance, PlanState, PrState, Priority,
@@ -1839,7 +1839,7 @@ pub async fn board(
         format!("{base}{sep}set={set}")
     };
     let projects = project_options(&labels, filter_id);
-    let needs = Needs::new(needs_you(&state, &mut labels).await?);
+    let needs = Needs::load(&state, &mut labels).await?;
     html(&BoardPage {
         logout: session.logout,
         notice: session.notice,
@@ -2143,7 +2143,7 @@ pub async fn overview(
 ) -> UiResult<Response> {
     let (counters, agents) = overview_data(&state).await?;
     let mut labels = Labels::load(&*state.store).await?;
-    let needs = Needs::new(needs_you(&state, &mut labels).await?);
+    let needs = Needs::load(&state, &mut labels).await?;
     html(&OverviewPage {
         logout: session.logout,
         notice: session.notice,
@@ -2205,7 +2205,7 @@ pub async fn pulse_counts(state: &AppState) -> StoreResult<Pulse> {
         .await?
         .len();
     let mut labels = Labels::load(&*state.store).await?;
-    let need = needs_you(state, &mut labels).await?.len();
+    let need = Needs::load(state, &mut labels).await?.len();
     Ok(Pulse {
         live: live.len(),
         blocked,

@@ -661,6 +661,43 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn set_needs_you_hide(
+        &self,
+        hide: &NeedsYouHide,
+        event: Option<&TaskEvent>,
+    ) -> StoreResult<()> {
+        self.timed(
+            "set_needs_you_hide",
+            self.inner.set_needs_you_hide(hide, event),
+        )
+        .await
+    }
+
+    async fn clear_needs_you_hide(
+        &self,
+        card_key: &str,
+        event: Option<&TaskEvent>,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "clear_needs_you_hide",
+            self.inner.clear_needs_you_hide(card_key, event),
+        )
+        .await
+    }
+
+    async fn needs_you_hides(&self) -> StoreResult<Vec<NeedsYouHide>> {
+        self.timed("needs_you_hides", self.inner.needs_you_hides())
+            .await
+    }
+
+    async fn prune_needs_you_hides(&self, stale: &[NeedsYouHide]) -> StoreResult<u64> {
+        self.timed(
+            "prune_needs_you_hides",
+            self.inner.prune_needs_you_hides(stale),
+        )
+        .await
+    }
+
     async fn append_task_event(&self, event: &TaskEvent) -> StoreResult<()> {
         self.timed("append_task_event", self.inner.append_task_event(event))
             .await
@@ -1231,21 +1268,6 @@ impl Store for MeteredStore {
         now: OffsetDateTime,
     ) -> StoreResult<Option<Delegation>> {
         self.timed("release_delegation", self.inner.release_delegation(id, now))
-            .await
-    }
-
-    async fn dismiss_stall(
-        &self,
-        kind: StallKind,
-        target: uuid::Uuid,
-        now: OffsetDateTime,
-    ) -> StoreResult<()> {
-        self.timed("dismiss_stall", self.inner.dismiss_stall(kind, target, now))
-            .await
-    }
-
-    async fn stall_dismissals(&self) -> StoreResult<Vec<StallDismissal>> {
-        self.timed("stall_dismissals", self.inner.stall_dismissals())
             .await
     }
 

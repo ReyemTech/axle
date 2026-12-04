@@ -1310,6 +1310,20 @@ pub enum TaskEventKind {
     /// `to_session`, `handoff`, `trigger`); the task moved to the new session, or stayed
     /// when the session survived the clear.
     HandedOff,
+    /// The human snoozed or dismissed a Needs you card about this task (payload: `card`,
+    /// `need`, `until` (`null` for a dismissal); the note says which).
+    NeedsYouHidden,
+    /// The human brought back a snoozed or dismissed Needs you card about this task
+    /// (payload: `card`, `need`).
+    NeedsYouRestored,
+}
+
+impl TaskEventKind {
+    /// Needs you's own bookkeeping (a card hidden or restored): not work on the task, so not
+    /// activity for a stall nor a reason to route it.
+    pub fn is_needs_you(self) -> bool {
+        matches!(self, Self::NeedsYouHidden | Self::NeedsYouRestored)
+    }
 }
 
 text_enum!(TaskEventKind {
@@ -1367,6 +1381,8 @@ text_enum!(TaskEventKind {
     EnvironmentDeployed => "environment_deployed",
     AutonomyNudged => "autonomy_nudged",
     HandedOff => "handed_off",
+    NeedsYouHidden => "needs_you_hidden",
+    NeedsYouRestored => "needs_you_restored",
 });
 
 /// Where a task's work lives: the host, the absolute path (repo checkout or worktree root)
@@ -1992,6 +2008,11 @@ mod handoff_tests {
         assert_eq!(HandoffTrigger::TaskDone.as_str(), "task_done");
         assert!("screen".parse::<PaneDriver>().is_err());
         assert_eq!(TaskEventKind::HandedOff.as_str(), "handed_off");
+        assert_eq!(TaskEventKind::NeedsYouHidden.as_str(), "needs_you_hidden");
+        assert_eq!(
+            TaskEventKind::NeedsYouRestored.as_str(),
+            "needs_you_restored"
+        );
         assert_eq!(WakeTrigger::HandoffCompose.as_str(), "handoff_compose");
         assert_eq!(WakeTrigger::HandoffContinue.as_str(), "handoff_continue");
         assert_eq!(

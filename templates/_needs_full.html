@@ -17,4 +17,55 @@
   </section>
 {% endfor %}
 {% endif %}
+{% if needs.hidden_len() > 0 %}
+<section id="snoozed" class="needs-hidden" aria-label="Snoozed and dismissed">
+{% if !needs.snoozed.is_empty() %}
+  <details class="needs-hidden-list" data-hidden="snoozed">
+    <summary class="needs-head"><h2>Snoozed</h2> <span class="count">{{ needs.snoozed.len() }}</span> <span class="muted">back when the snooze ends or the situation changes</span></summary>
+    <ul class="need-rows">
+    {% for h in needs.snoozed %}
+      <li class="need-row" data-hidden-need="{{ h.card.need.key() }}">
+        <span class="need-what"><span class="aspect" data-aspect="{{ h.card.aspect }}" aria-hidden="true"></span>{{ h.card.need.label() }}</span>
+        <span class="card-title"><a class="card-link" href="{{ h.card.href }}" title="{{ h.card.title }}">{{ h.card.title }}</a></span>
+        <span class="card-meta">{% if let Some((l, iso)) = h.until %}<span class="need-until">until <time datetime="{{ iso }}">{{ l }}</time></span>{% endif %}</span>
+        {% if let Some(token) = csrf %}
+        <span class="need-actions">
+          <form method="post" action="/ui/needs/unhide">
+            <input type="hidden" name="csrf" value="{{ token }}">
+            <input type="hidden" name="back" value="{{ back }}">
+            <input type="hidden" name="key" value="{{ h.card.key }}">
+            <button type="submit" class="secondary">Unsnooze</button>
+          </form>
+        </span>
+        {% endif %}
+      </li>
+    {% endfor %}
+    </ul>
+  </details>
+{% endif %}
+{% if !needs.dismissed.is_empty() %}
+  <details class="needs-hidden-list" data-hidden="dismissed">
+    <summary class="needs-head"><h2>Dismissed</h2> <span class="count">{{ needs.dismissed.len() }}</span> <span class="muted">back when the situation changes</span></summary>
+    <ul class="need-rows">
+    {% for h in needs.dismissed %}
+      <li class="need-row" data-hidden-need="{{ h.card.need.key() }}">
+        <span class="need-what"><span class="aspect" data-aspect="{{ h.card.aspect }}" aria-hidden="true"></span>{{ h.card.need.label() }}</span>
+        <span class="card-title"><a class="card-link" href="{{ h.card.href }}" title="{{ h.card.title }}">{{ h.card.title }}</a></span>
+        {% if let Some(token) = csrf %}
+        <span class="need-actions">
+          <form method="post" action="/ui/needs/unhide">
+            <input type="hidden" name="csrf" value="{{ token }}">
+            <input type="hidden" name="back" value="{{ back }}">
+            <input type="hidden" name="key" value="{{ h.card.key }}">
+            <button type="submit" class="secondary">Restore</button>
+          </form>
+        </span>
+        {% endif %}
+      </li>
+    {% endfor %}
+    </ul>
+  </details>
+{% endif %}
+</section>
+{% endif %}
 </section>

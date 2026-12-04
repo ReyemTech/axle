@@ -26,6 +26,7 @@ mod limits;
 mod links;
 mod messages;
 mod metrics;
+mod needs_you;
 mod projects;
 mod reservations;
 mod scopes;
@@ -48,6 +49,7 @@ pub use limits::*;
 pub use links::*;
 pub use messages::*;
 pub use metrics::*;
+pub use needs_you::*;
 pub use projects::*;
 pub use reservations::*;
 pub use scopes::{DEFAULT_SCOPE_NAME, Isolation, ScopeKeyKind};
@@ -1111,16 +1113,30 @@ pub trait Store: Send + Sync {
         now: OffsetDateTime,
     ) -> StoreResult<Option<Delegation>>;
 
-    /// Records that the human dismissed a stall (a later dismissal replaces it).
-    async fn dismiss_stall(
+    // ---- needs you: snoozed and dismissed cards (`store::needs_you`) ----
+
+    /// Hides a Needs you card (replacing any hide of the same key) and, when given, appends
+    /// `event` to its task's history in the same transaction.
+    async fn set_needs_you_hide(
         &self,
-        kind: StallKind,
-        target: uuid::Uuid,
-        now: OffsetDateTime,
+        hide: &NeedsYouHide,
+        event: Option<&TaskEvent>,
     ) -> StoreResult<()>;
 
-    /// Every dismissed stall.
-    async fn stall_dismissals(&self) -> StoreResult<Vec<StallDismissal>>;
+    /// Removes the hide of `card_key` (Unsnooze, Restore). Appends `event` only when there
+    /// was one. Whether there was one.
+    async fn clear_needs_you_hide(
+        &self,
+        card_key: &str,
+        event: Option<&TaskEvent>,
+    ) -> StoreResult<bool>;
+
+    /// Every hide, by key.
+    async fn needs_you_hides(&self) -> StoreResult<Vec<NeedsYouHide>>;
+
+    /// Deletes each of `stale` that is unchanged since it was read (same key and
+    /// `created_at`), so a hide set meanwhile survives. How many went.
+    async fn prune_needs_you_hides(&self, stale: &[NeedsYouHide]) -> StoreResult<u64>;
 
     // ---- messages ----
 

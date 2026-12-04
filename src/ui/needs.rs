@@ -176,8 +176,73 @@ impl Need {
 /// The cards in the order the strip and the page show them: kind by kind, each kind where
 /// its first card was, the cards of a kind in their own order.
 pub struct Needs {
+    /// The cards shown: neither snoozed nor dismissed. Every count is theirs.
     pub cards: Vec<NeedCard>,
     pub groups: Vec<NeedGroup>,
+    /// Snoozed cards, the soonest back first.
+    pub snoozed: Vec<Hidden>,
+    /// Dismissed cards, the latest dismissed first.
+    pub dismissed: Vec<Hidden>,
+}
+
+/// A snoozed or dismissed card, listed on the Needs you page.
+pub struct Hidden {
+    pub card: NeedCard,
+    /// When a snooze ends, in the server's local time (`2026-12-05 09:00`), and as RFC 3339.
+    pub until: Option<(String, String)>,
+    at: OffsetDateTime,
+}
+
+/// The snooze presets: the form value and its words.
+pub const SNOOZES: [(&str, &str); 4] = [
+    ("1h", "1 hour"),
+    ("4h", "4 hours"),
+    ("tomorrow", "Tomorrow 09:00"),
+    ("1w", "1 week"),
+];
+
+/// When a snooze preset ends, from `now`; `None` for an unknown one. "tomorrow" is 09:00 on
+/// the next day in the server's local time zone (UTC when it has none).
+pub fn snooze_until(clock: &dyn crate::clock::Clock, preset: &str) -> Option<OffsetDateTime> {
+    let now = clock.now();
+    match preset {
+        "1h" => Some(now + Duration::hours(1)),
+        "4h" => Some(now + Duration::hours(4)),
+        "1w" => Some(now + Duration::weeks(1)),
+        "tomorrow" => {
+            let local = now.to_offset(clock.local_offset(now));
+            let day = local.date().next_day()?;
+            let nine = time::PrimitiveDateTime::new(day, time::Time::from_hms(9, 0, 0).ok()?);
+            // The offset that applies at 09:00 that day (daylight saving may differ from now).
+            let guess = nine.assume_offset(local.offset());
+            Some(
+                nine.assume_offset(clock.local_offset(guess))
+                    .to_offset(time::UtcOffset::UTC),
+            )
+        }
+        _ => None,
+    }
+}
+
+/// `at` in the server's local time, to the minute: `2026-12-05 09:00`.
+pub fn local_minute(clock: &dyn crate::clock::Clock, at: OffsetDateTime) -> String {
+    let t = at.to_offset(clock.local_offset(at));
+    format!("{} {:02}:{:02}", t.date(), t.hour(), t.minute())
+}
+
+/// Whether `hide` (still live) applies to `card`: its fingerprint is the card's, or, for a
+/// stall dismissed before Needs you had hides (`before:<time>`), the work has had no activity
+/// since.
+fn hides(hide: &crate::store::NeedsYouHide, card: &NeedCard) -> bool {
+    if hide.fingerprint == card.fingerprint {
+        return true;
+    }
+    let before = hide
+        .fingerprint
+        .strip_prefix("before:")
+        .and_then(|t| OffsetDateTime::parse(t, &Rfc3339).ok());
+    let since = OffsetDateTime::parse(&card.since, &Rfc3339).ok();
+    card.need == Need::Stalled && matches!((before, since), (Some(b), Some(s)) if s <= b)
 }
 
 /// One kind's run of cards in `Needs::cards`.
@@ -189,6 +254,59 @@ pub struct NeedGroup {
 }
 
 impl Needs {
+    /// Every card, split into shown, snoozed and dismissed by the human's hides. A hide that
+    /// no longer hides anything (its card is gone, its situation changed or its snooze ended)
+    /// is pruned here, on read; a hide set meanwhile is kept (`prune_needs_you_hides`).
+    pub(super) async fn load(state: &AppState, labels: &mut Labels<'_>) -> StoreResult<Self> {
+        let cards = needs_you(state, labels).await?;
+        let now = state.clock.now();
+        let rows = state.store.needs_you_hides().await?;
+        let by_key: std::collections::HashMap<&str, &crate::store::NeedsYouHide> =
+            rows.iter().map(|h| (h.card_key.as_str(), h)).collect();
+        let mut used = std::collections::HashSet::new();
+        let (mut shown, mut snoozed, mut dismissed) = (Vec::new(), Vec::new(), Vec::new());
+        for card in cards {
+            match by_key.get(card.key.as_str()) {
+                Some(h) if h.live_at(now) && hides(h, &card) => {
+                    used.insert(h.card_key.clone());
+                    let hidden = Hidden {
+                        until: h.until.map(|u| {
+                            (
+                                local_minute(&*state.clock, u),
+                                u.format(&Rfc3339).unwrap_or_default(),
+                            )
+                        }),
+                        at: h.until.unwrap_or(h.created_at),
+                        card,
+                    };
+                    if h.until.is_some() {
+                        snoozed.push(hidden);
+                    } else {
+                        dismissed.push(hidden);
+                    }
+                }
+                _ => shown.push(card),
+            }
+        }
+        let stale: Vec<_> = rows
+            .iter()
+            .filter(|h| !used.contains(&h.card_key))
+            .cloned()
+            .collect();
+        state.store.prune_needs_you_hides(&stale).await?;
+        snoozed.sort_by_key(|h| h.at);
+        dismissed.sort_by_key(|h| std::cmp::Reverse(h.at));
+        let mut needs = Self::new(shown);
+        needs.snoozed = snoozed;
+        needs.dismissed = dismissed;
+        Ok(needs)
+    }
+
+    /// Snoozed and dismissed cards: the strip's "(N snoozed)".
+    pub fn hidden_len(&self) -> usize {
+        self.snoozed.len() + self.dismissed.len()
+    }
+
     pub fn new(mut cards: Vec<NeedCard>) -> Self {
         let mut kinds: Vec<Need> = Vec::new();
         for c in &cards {
@@ -205,7 +323,12 @@ impl Needs {
             groups.push(NeedGroup { need, first, len });
             first += len;
         }
-        Needs { cards, groups }
+        Needs {
+            cards,
+            groups,
+            snoozed: Vec::new(),
+            dismissed: Vec::new(),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -283,6 +406,13 @@ pub struct NeedCard {
     pub also_unblocks: Vec<String>,
     /// For Decision cards: the task the decision is about.
     pub subject: Option<TaskId>,
+    /// `kind:subject`: what a snooze or dismissal is stored under (`needs_you_hides`).
+    pub key: String,
+    /// A short hash of what defines the card's situation (see `fingerprint`): a hide applies
+    /// only while it is unchanged.
+    pub fingerprint: String,
+    /// The task the card is about, whose history records a hide and its undoing.
+    pub about: Option<TaskId>,
 }
 
 impl NeedCard {
@@ -321,6 +451,35 @@ pub(super) fn peer_line(text: &str, max: usize) -> String {
         Some((cut, _)) => format!("{}…", &flat[..cut]),
         None => flat,
     }
+}
+
+/// A card's fingerprint: a short hash of the fields that define its situation, per kind:
+///
+/// - Approve plan: the plan message; Reply: the message; Work request: the task version;
+/// - Blocked on you / No progress: the reason (nudges) and since;
+/// - CI failing: the head SHA and the failing checks;
+/// - PR closed, merged elsewhere, conflict: the PR number and head SHA (overlap: both PRs');
+/// - Stalled: the last activity; Review: when it entered review;
+/// - Review cap: the PR number and rounds; handoffs: the handoff.
+pub fn fingerprint(parts: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update(p.as_bytes());
+        h.update([0u8]);
+    }
+    h.finalize()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// A PR's fingerprint: its number and head.
+fn pr_fp(pr: &crate::domain::TaskPr) -> String {
+    fingerprint(&[
+        &pr.number.unwrap_or_default().to_string(),
+        pr.head_sha.as_deref().unwrap_or_default(),
+    ])
 }
 
 /// "42s", "12m", "3h", "2d".
@@ -409,6 +568,9 @@ pub(super) async fn needs_you(
             autonomy_project: None,
             stall: None,
             handoff_id: None,
+            key: format!("request:{}", t.id),
+            fingerprint: fingerprint(&[&t.version.to_string()]),
+            about: Some(t.id),
             also_unblocks: Vec::new(),
             subject: Some(t.id),
             priority: Some(t.priority),
@@ -440,6 +602,7 @@ pub(super) async fn needs_you(
             Some(a) => Some(labels.agent_label(a).await?),
             None => None,
         };
+        let plan_fp = fingerprint(&[&plan.as_ref().map(|p| p.id.to_string()).unwrap_or_default()]);
         cards.push(NeedCard {
             need: Need::ApprovePlan,
             class: Need::ApprovePlan.class(),
@@ -468,6 +631,9 @@ pub(super) async fn needs_you(
             autonomy_project: None,
             stall: None,
             handoff_id: None,
+            key: format!("plan:{}", t.id),
+            fingerprint: plan_fp,
+            about: Some(t.id),
             also_unblocks: Vec::new(),
             subject: Some(t.id),
             priority: Some(t.priority),
@@ -533,6 +699,9 @@ pub(super) async fn needs_you(
             autonomy_project: None,
             stall: None,
             handoff_id: None,
+            key: format!("review:{}", t.id),
+            fingerprint: fingerprint(&[&since(at)]),
+            about: Some(t.id),
             also_unblocks: Vec::new(),
             subject: human.then_some(t.id),
             priority: Some(t.priority),
@@ -598,6 +767,9 @@ pub(super) async fn needs_you(
             autonomy_project: None,
             stall: None,
             handoff_id: None,
+            key: format!("reply:{}", m.id),
+            fingerprint: fingerprint(&[&m.id.to_string()]),
+            about: None,
             also_unblocks: Vec::new(),
             subject: None,
             priority: None,
@@ -784,6 +956,18 @@ async fn delivery_needs(
         if !escalated(all, t.project_id, need, at, now) {
             continue;
         }
+        // CI failing: the head and the failing checks (a new push that still fails brings a
+        // hidden card back); the other kinds: the PR and its head.
+        let delivery_fp = if need == Need::CiFailing {
+            let mut failing = pr.ci_failing.clone();
+            failing.sort();
+            fingerprint(&[
+                pr.head_sha.as_deref().unwrap_or_default(),
+                &failing.join(","),
+            ])
+        } else {
+            pr_fp(pr)
+        };
         cards.push(NeedCard {
             need,
             class: need.class(),
@@ -817,6 +1001,9 @@ async fn delivery_needs(
             autonomy_project: None,
             stall: None,
             handoff_id: None,
+            key: format!("{}:{}", need.key(), t.id),
+            fingerprint: delivery_fp,
+            about: Some(t.id),
             also_unblocks: Vec::new(),
             subject: None,
             priority: Some(t.priority),
@@ -934,6 +1121,9 @@ async fn conflict_needs(
             autonomy_project: None,
             stall: None,
             handoff_id: None,
+            key: format!("pr-conflict:{}", t.id),
+            fingerprint: pr_fp(&pr),
+            about: Some(t.id),
             also_unblocks: Vec::new(),
             subject: None,
             priority: Some(t.priority),
@@ -1069,7 +1259,21 @@ async fn overlap_needs(
         if o.mine.len() > OVERLAP_FILES {
             files.push(format!("and {} more", o.mine.len() - OVERLAP_FILES));
         }
-        let url = state.store.task_pr(a.id).await?.map(|p| p.url);
+        let mine_pr = state.store.task_pr(a.id).await?;
+        let theirs_pr = state.store.task_pr(o.task.id).await?;
+        let overlap_fp = fingerprint(&[
+            &number.unwrap_or_default().to_string(),
+            mine_pr
+                .as_ref()
+                .and_then(|p| p.head_sha.as_deref())
+                .unwrap_or_default(),
+            &o.pr.unwrap_or_default().to_string(),
+            theirs_pr
+                .as_ref()
+                .and_then(|p| p.head_sha.as_deref())
+                .unwrap_or_default(),
+        ]);
+        let url = mine_pr.map(|p| p.url);
         cards.push(NeedCard {
             need: Need::PrOverlap,
             class: Need::PrOverlap.class(),
@@ -1102,6 +1306,9 @@ async fn overlap_needs(
             autonomy_project: None,
             stall: None,
             handoff_id: None,
+            key: format!("pr-overlap:{}:{}", a.id, o.task.id),
+            fingerprint: overlap_fp,
+            about: Some(a.id),
             also_unblocks: Vec::new(),
             subject: None,
             priority: Some(if o.task.priority.rank() > a.priority.rank() {
@@ -1174,6 +1381,9 @@ async fn review_cap_needs(
             autonomy_project: None,
             stall: None,
             handoff_id: None,
+            key: format!("review-cap:{}", t.id),
+            fingerprint: fingerprint(&[&number.to_string(), &pr.review_rounds.to_string()]),
+            about: Some(t.id),
             also_unblocks: Vec::new(),
             subject: None,
             priority: Some(t.priority),
@@ -1268,6 +1478,9 @@ async fn stalled_needs(
                 can_redispatch: st.kind == StallKind::Delegation,
             }),
             handoff_id: None,
+            key: format!("stalled:{}:{}", st.kind.as_str(), st.id),
+            fingerprint: fingerprint(&[&st.since.format(&Rfc3339).unwrap_or_default()]),
+            about: st.task.as_ref().map(|t| t.id),
             also_unblocks: Vec::new(),
             subject: None,
             priority: st
@@ -1343,6 +1556,9 @@ async fn handoff_needs(
             pr_url: None,
             stall: None,
             handoff_id: Some(h.id.to_string()),
+            key: format!("handoff-ready:{}", h.id),
+            fingerprint: fingerprint(&[&h.id.to_string()]),
+            about: None,
             also_unblocks: Vec::new(),
             subject: None,
             priority: None,
@@ -1397,6 +1613,9 @@ async fn handoff_needs(
             autonomy_project: None,
             stall: None,
             handoff_id: Some(h.id.to_string()),
+            key: format!("handoff-loaded:{}", h.id),
+            fingerprint: fingerprint(&[&h.id.to_string()]),
+            about: None,
             also_unblocks: Vec::new(),
             subject: None,
             priority: None,
@@ -1444,12 +1663,13 @@ async fn blocked_on_you(
             (None, Some(u)) => format!("Needs: {}", clip(u)),
             (None, None) => clip(&block.reason),
         };
+        let need = if stopped.is_some() {
+            Need::NoProgress
+        } else {
+            Need::BlockedOnYou
+        };
         cards.push(NeedCard {
-            need: if stopped.is_some() {
-                Need::NoProgress
-            } else {
-                Need::BlockedOnYou
-            },
+            need,
             class: Class::Decision,
             aspect: "blocked",
             title: t.title.clone(),
@@ -1474,6 +1694,9 @@ async fn blocked_on_you(
             autonomy_project: stopped.as_ref().map(|_| t.project_id.to_string()),
             stall: None,
             handoff_id: None,
+            key: format!("{}:{}", need.key(), t.id),
+            fingerprint: fingerprint(&[&block.reason, &at.format(&Rfc3339).unwrap_or_default()]),
+            about: Some(t.id),
             also_unblocks: Vec::new(),
             subject: Some(t.id),
             priority: Some(t.priority),
@@ -1528,6 +1751,12 @@ async fn planning_stops(
             autonomy_project: Some(t.project_id.to_string()),
             stall: None,
             handoff_id: None,
+            key: format!("no-progress:{}", t.id),
+            fingerprint: fingerprint(&[
+                &n.nudge.to_string(),
+                &at.format(&Rfc3339).unwrap_or_default(),
+            ]),
+            about: Some(t.id),
             also_unblocks: Vec::new(),
             subject: Some(t.id),
             priority: Some(t.priority),
@@ -1627,7 +1856,7 @@ pub async fn needs_fragment(
     axum::extract::Query(q): axum::extract::Query<NeedsQuery>,
 ) -> UiResult<Response> {
     let mut labels = Labels::load(&*state.store).await?;
-    let needs = Needs::new(needs_you(&state, &mut labels).await?);
+    let needs = Needs::load(&state, &mut labels).await?;
     let csrf = Some(session.csrf);
     match q.back.as_deref() {
         Some(NEEDS_PAGE) => html(&NeedsFullFragment {
@@ -1655,7 +1884,7 @@ pub async fn needs_page(
     Extension(session): Extension<SessionCtx>,
 ) -> UiResult<Response> {
     let mut labels = Labels::load(&*state.store).await?;
-    let needs = Needs::new(needs_you(&state, &mut labels).await?);
+    let needs = Needs::load(&state, &mut labels).await?;
     html(&NeedsPage {
         logout: session.logout,
         notice: session.notice,

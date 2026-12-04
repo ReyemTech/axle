@@ -1012,6 +1012,22 @@ button.quick-reply { white-space: normal; height: auto; min-height: 30px; paddin
 .need-rows-foot { margin: 8px 12px 0; font-size: 12.5px; }
 .need-rows-foot a { color: var(--text); font-weight: 600; }
 
+/* Snooze and Dismiss on every Needs you row and card: Snooze opens a small menu of presets
+   in place; Dismiss is a quiet link. "(N snoozed)" on the strip links to the page's list. */
+.need-snooze > summary { list-style: none; }
+.need-snooze > summary::-webkit-details-marker { display: none; }
+.need-snooze[open] > summary { background: var(--band); border-color: var(--text); }
+.need-snooze[open] { display: inline-flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; }
+.need-snooze-menu { display: inline-flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; }
+.need-row .need-actions .need-snooze-menu { display: inline-flex; }
+.need-snooze-label { color: var(--muted); font-size: 12px; font-weight: 600; }
+.needs-snoozed { font-size: 12.5px; font-weight: 400; color: var(--muted); }
+.needs-snoozed:hover { color: var(--text); }
+.needs-hidden { display: grid; gap: 8px; }
+.needs-hidden-list > summary { cursor: pointer; }
+.needs-hidden-list > summary h2 { display: inline; }
+.need-until { color: var(--muted); font-size: 12px; }
+
 /* The Needs you page: one amber band per kind, its full cards inside. */
 .needs-page { display: grid; gap: 16px; }
 .need-group {

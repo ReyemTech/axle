@@ -476,8 +476,11 @@ async fn replying_or_dismissing_clears_a_reply_card() {
     let board = app.get("/ui/needs", Some(&cookie)).await;
     let csrf = csrf_of(&board);
     assert_eq!(
-        select_texts(&board, ".need-card[data-need=reply] button"),
-        ["Dismiss", "Dismiss"]
+        select_texts(
+            &board,
+            ".need-card[data-need=reply] form[action$=\"/dismiss\"] button"
+        ),
+        ["Archive", "Archive"]
     );
 
     // A reply to someone other than the sender is refused and clears nothing.

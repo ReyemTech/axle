@@ -210,10 +210,6 @@ pub fn routes(state: AppState) -> Router<AppState> {
             "/ui/stalls/{kind}/{id}/release",
             post(actions::stall_release),
         )
-        .route(
-            "/ui/stalls/{kind}/{id}/dismiss",
-            post(actions::stall_dismiss),
-        )
         .route("/ui/tasks/{id}/cancel", post(actions::cancel))
         .route("/ui/sessions/{id}/handoff", post(actions::hand_off))
         .route("/ui/handoffs/{id}", get(handoff::handoff_page))
@@ -251,6 +247,8 @@ pub fn routes(state: AppState) -> Router<AppState> {
         )
         .route("/ui/needs-you", get(needs::needs_fragment))
         .route("/ui/needs", get(needs::needs_page))
+        .route("/ui/needs/hide", post(actions::needs_hide))
+        .route("/ui/needs/unhide", post(actions::needs_unhide))
         .route("/ui/inbox", get(inbox::inbox))
         .route("/ui/inbox/{id}/archive", post(actions::archive))
         .route("/ui/inbox/{id}/dismiss", post(actions::dismiss))

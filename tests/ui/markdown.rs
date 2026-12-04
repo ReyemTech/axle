@@ -180,9 +180,9 @@ async fn quick_replies_render_as_escaped_labelled_buttons() {
     assert_eq!(
         select_texts(
             &board,
-            ".need-card[data-need=reply] button:not(.quick-reply)"
+            ".need-card[data-need=reply] button:not(.quick-reply):not(.snooze-for)"
         ),
-        ["Dismiss", "Dismiss"]
+        ["Archive", "Archive"]
     );
 
     let reader = app

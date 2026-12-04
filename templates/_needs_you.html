@@ -7,6 +7,7 @@
     <h2>Needs you</h2>
     <span class="count">{{ needs.len() }}</span>
     <span class="needs-kinds">{% for s in needs.summary() %}<span class="needs-sep" aria-hidden="true">·</span> <span class="needs-kind">{{ s }}</span> {% endfor %}</span>
+    {% if needs.hidden_len() > 0 %}<a class="needs-snoozed" href="/ui/needs#snoozed">({{ needs.hidden_len() }} snoozed)</a>{% endif %}
     <span class="button-like needs-toggle"><span class="when-closed">Open ▸</span><span class="when-open">Close ▴</span></span>
   </summary>
   <ul class="need-rows">
@@ -105,6 +106,7 @@
       {% else %}
         <a class="button-like" href="{{ n.href }}">Open the task</a>
       {% endif %}
+      {% include "_need_hide.html" %}
       </span>
       {% endif %}
     </li>

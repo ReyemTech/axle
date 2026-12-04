@@ -1,5 +1,6 @@
 //! "Stalled" cards in Needs you: a quiet delegation and a quiet claimed task, each with its
-//! actions (Re-dispatch for a delegation only, Release, Dismiss), all behind CSRF.
+//! actions (Re-dispatch for a delegation only, Release, and Needs you's Snooze and
+//! Dismiss), all behind CSRF.
 
 use super::*;
 use axle::clock::Clock;
@@ -94,24 +95,48 @@ async fn stalled_work_shows_in_needs_you_with_its_actions() {
     };
     assert_eq!(
         actions("delegation", d.id.to_string()),
-        ["redispatch", "release", "dismiss"]
+        ["redispatch", "release"]
     );
-    assert_eq!(actions("task", t.id.to_string()), ["release", "dismiss"]);
+    assert_eq!(actions("task", t.id.to_string()), ["release"]);
+    // One Dismiss per card: Needs you's own.
+    assert_eq!(
+        select_texts(&page, "[data-need=\"stalled\"] button.need-dismiss"),
+        ["Dismiss", "Dismiss"]
+    );
+    let key = format!("stalled:delegation:{}", d.id);
+    let fp = input_value(
+        &page,
+        &format!(
+            "form[action=\"/ui/needs/hide\"]:has(input[value=\"{key}\"]) input[name=fingerprint]"
+        ),
+    );
 
     // Without the CSRF token, nothing happens.
-    let path = format!("/ui/stalls/delegation/{}/dismiss", d.id);
-    let refused = app.post_form(&path, Some(&cookie), "back=/ui/board").await;
+    let path = "/ui/needs/hide";
+    let fields = [
+        ("key", key.as_str()),
+        ("fingerprint", fp.as_str()),
+        ("for", "dismiss"),
+        ("back", "/ui/board"),
+    ];
+    let refused = app
+        .post_form(path, Some(&cookie), &form("nope", &fields))
+        .await;
     assert_ne!(refused.status, StatusCode::SEE_OTHER);
     let csrf = csrf_for(&app, &cookie).await;
 
     // Dismiss hides it until new activity.
     let done = app
-        .post_form(&path, Some(&cookie), &form(&csrf, &[("back", "/ui/board")]))
+        .post_form(path, Some(&cookie), &form(&csrf, &fields))
         .await;
-    assert_eq!(done.status, StatusCode::SEE_OTHER);
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
     assert_eq!(done.location.as_deref(), Some("/ui/board#needs-you"));
-    let page = app.get("/ui/board", Some(&cookie)).await;
+    let page = app.get("/ui/needs", Some(&cookie)).await;
     assert_eq!(stalled(&page), ["rotate keys"]);
+    assert_eq!(
+        select_texts(&page, "[data-hidden=dismissed] .card-title"),
+        ["<i>review</i> the store"]
+    );
 
     // Re-dispatch posts the human's note in the task thread.
     let p = app
@@ -177,4 +202,56 @@ async fn stalled_work_shows_in_needs_you_with_its_actions() {
     assert_eq!(task.status, TaskStatus::Open);
     let page = app.get("/ui/board", Some(&cookie)).await;
     assert!(stalled(&page).is_empty());
+}
+
+/// A stall dismissed before Needs you had hides (moved by the migration as `before:<time>`)
+/// stays hidden while the work is quiet, and comes back after new activity.
+#[tokio::test]
+async fn a_migrated_stall_dismissal_holds_until_new_activity() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(INFRA, "mac", "claude-code").await;
+    let d = dispatch(&app, &a).await;
+    app.clock.advance(time::Duration::minutes(31));
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(stalled(&page), ["<i>review</i> the store"]);
+    let at = app.clock.now();
+    app.state
+        .store
+        .set_needs_you_hide(
+            &axle::store::NeedsYouHide {
+                card_key: format!("stalled:delegation:{}", d.id),
+                fingerprint: format!(
+                    "before:{}",
+                    at.format(&time::format_description::well_known::Rfc3339)
+                        .unwrap()
+                ),
+                until: None,
+                created_at: at,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    app.clock.advance(time::Duration::hours(3));
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert!(stalled(&page).is_empty(), "still quiet: dismissed");
+    // New activity, then quiet again: back, and the old row is pruned.
+    app.state
+        .store
+        .delegation_activity(&DelegationActivity {
+            session: a.session.id,
+            harness_agent_id: "ag-1",
+            agent_type: None,
+            tool: Some("Grep"),
+            start: false,
+            finish: false,
+            now: app.clock.now(),
+        })
+        .await
+        .unwrap();
+    app.clock.advance(time::Duration::minutes(31));
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(stalled(&page), ["<i>review</i> the store"]);
+    assert!(app.state.store.needs_you_hides().await.unwrap().is_empty());
 }

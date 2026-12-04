@@ -1328,34 +1328,63 @@ async fn compact_rows_carry_the_primary_action() {
 
     // Approve on plans and requests, with CSRF and a way back to the board.
     assert_eq!(
-        select_texts(&board, &row("plan", "button")),
+        select_texts(
+            &board,
+            &row("plan", "form:not([action=\"/ui/needs/hide\"]) button")
+        ),
         ["Approve plan"]
     );
     assert_eq!(
-        attrs(&board, &row("plan", "form"), "action"),
+        attrs(
+            &board,
+            &row("plan", "form:not([action=\"/ui/needs/hide\"])"),
+            "action"
+        ),
         [format!("/ui/tasks/{}/plan/approve", plan.id)]
     );
     assert_eq!(
-        select_texts(&board, &row("request", "button")),
+        select_texts(
+            &board,
+            &row("request", "form:not([action=\"/ui/needs/hide\"]) button")
+        ),
         ["Approve request"]
     );
     for need in ["plan", "request"] {
         assert_eq!(
-            attrs(&board, &row(need, "input[name=back]"), "value"),
+            attrs(
+                &board,
+                &row(
+                    need,
+                    "form:not([action=\"/ui/needs/hide\"]) input[name=back]"
+                ),
+                "value"
+            ),
             ["/ui/board"]
         );
         assert_eq!(
-            attrs(&board, &row(need, "input[name=csrf]"), "value").len(),
+            attrs(
+                &board,
+                &row(
+                    need,
+                    "form:not([action=\"/ui/needs/hide\"]) input[name=csrf]"
+                ),
+                "value"
+            )
+            .len(),
             1
         );
     }
     // Reply on a blocked row: a disclosure whose form posts into the task's thread.
     assert_eq!(
-        select_texts(&board, &row("blocked", "details > summary")),
+        select_texts(&board, &row("blocked", "details.need-changes > summary")),
         ["Reply"]
     );
     assert_eq!(
-        attrs(&board, &row("blocked", "details form"), "action"),
+        attrs(
+            &board,
+            &row("blocked", "details.need-changes form"),
+            "action"
+        ),
         [format!("/ui/tasks/{}/post", blocked.id)]
     );
     assert_eq!(
@@ -1587,4 +1616,353 @@ async fn nothing_waiting_hides_the_strip_and_says_so_on_the_page() {
         empty[0].starts_with("Nothing needs you right now."),
         "{empty:?}"
     );
+}
+
+// ---------------------------------------------------------------- snooze and dismiss
+
+/// The Snooze/Dismiss form fields of the first full card of kind `need` on `/ui/needs`.
+async fn hide_fields(app: &App, cookie: &str, need: &str) -> (String, String) {
+    let page = app.get("/ui/needs", Some(cookie)).await;
+    let base = format!(".need-card[data-need=\"{need}\"] .need-snooze-menu");
+    (
+        input_value(&page, &format!("{base} input[name=key]")),
+        input_value(&page, &format!("{base} input[name=fingerprint]")),
+    )
+}
+
+/// Posts a hide (`for`: a snooze preset or `dismiss`) of `(key, fingerprint)`.
+async fn hide(app: &App, cookie: &str, card: &(String, String), hide_for: &str) -> Page {
+    let csrf = csrf_for(app, cookie).await;
+    app.post_form(
+        "/ui/needs/hide",
+        Some(cookie),
+        &form(
+            &csrf,
+            &[
+                ("key", &card.0),
+                ("fingerprint", &card.1),
+                ("for", hide_for),
+                ("back", "/ui/needs"),
+            ],
+        ),
+    )
+    .await
+}
+
+async fn unhide(app: &App, cookie: &str, key: &str) -> Page {
+    let csrf = csrf_for(app, cookie).await;
+    app.post_form(
+        "/ui/needs/unhide",
+        Some(cookie),
+        &form(&csrf, &[("key", key), ("back", "/ui/board")]),
+    )
+    .await
+}
+
+/// The kinds of the needs-you history events on `task`, oldest first.
+async fn hide_events(app: &App, task: &Task) -> Vec<TaskEventKind> {
+    app.state
+        .store
+        .task_events(task.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.kind)
+        .filter(|k| k.is_needs_you())
+        .collect()
+}
+
+#[tokio::test]
+async fn every_row_and_card_offers_snooze_and_dismiss() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    submitted_plan(&app, &a, "Split the bucket").await;
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(
+            &board,
+            "#needs-you .need-row[data-need=plan] .need-snooze button"
+        ),
+        ["1 hour", "4 hours", "Tomorrow 09:00", "1 week"]
+    );
+    assert_eq!(
+        select_texts(&board, "#needs-you .need-row[data-need=plan] .need-dismiss"),
+        ["Dismiss"]
+    );
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, ".need-card[data-need=plan] .need-snooze summary"),
+        ["Snooze"]
+    );
+    assert_eq!(
+        select_texts(&page, ".need-card[data-need=plan] .need-dismiss"),
+        ["Dismiss"]
+    );
+}
+
+#[tokio::test]
+async fn a_snoozed_card_hides_until_the_snooze_ends() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let plan = submitted_plan(&app, &a, "Split the bucket").await;
+    urgent_to_human(&app, &a, "Prod is down").await;
+    assert_eq!(top_count(&app, &cookie).await, 2);
+    let card = hide_fields(&app, &cookie, "plan").await;
+    assert_eq!(card.0, format!("plan:{}", plan.id));
+
+    // Without the CSRF token nothing happens.
+    let refused = app
+        .post_form(
+            "/ui/needs/hide",
+            Some(&cookie),
+            &format!("key={}&fingerprint={}&for=1h", card.0, card.1),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    // An unknown preset is refused.
+    let bad = hide(&app, &cookie, &card, "forever").await;
+    assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let done = hide(&app, &cookie, &card, "1h").await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    assert_eq!(done.location.as_deref(), Some("/ui/needs"));
+    // Not counted, not in the strip; the strip says one is snoozed and links to the list.
+    assert_eq!(top_count(&app, &cookie).await, 1);
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&board, "#needs-you .card-title"),
+        ["Prod is down"]
+    );
+    assert_eq!(
+        select_texts(&board, "#needs-you .needs-snoozed"),
+        ["(1 snoozed)"]
+    );
+    assert_eq!(
+        href_of(&board, "#needs-you .needs-snoozed"),
+        "/ui/needs#snoozed"
+    );
+    assert_eq!(select_texts(&board, "#pulse .pulse-item")[2], "1 need you");
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, "#snoozed [data-hidden=snoozed] .card-title"),
+        ["Split the bucket"]
+    );
+    assert_eq!(
+        select_texts(&page, "#snoozed [data-hidden=snoozed] .need-until"),
+        [format!("until {} 10:00", app.clock.now().date())]
+    );
+    assert_eq!(
+        hide_events(&app, &plan).await,
+        [TaskEventKind::NeedsYouHidden]
+    );
+
+    // Back once the snooze ends; the spent row is pruned.
+    app.clock.advance(time::Duration::minutes(61));
+    assert_eq!(top_count(&app, &cookie).await, 2);
+    assert!(app.state.store.needs_you_hides().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn tomorrow_is_nine_in_the_servers_zone() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    submitted_plan(&app, &a, "Split the bucket").await;
+    app.clock
+        .set_local_offset(time::UtcOffset::from_hms(2, 0, 0).unwrap());
+    let card = hide_fields(&app, &cookie, "plan").await;
+    hide(&app, &cookie, &card, "tomorrow").await;
+    let until = app.state.store.needs_you_hides().await.unwrap()[0].until;
+    // The test clock reads 09:00 UTC (11:00 local): tomorrow 09:00 local is 07:00 UTC.
+    let now = app.clock.now();
+    assert_eq!(
+        until,
+        Some(
+            now.date()
+                .next_day()
+                .unwrap()
+                .with_hms(7, 0, 0)
+                .unwrap()
+                .assume_utc()
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_dismissed_card_comes_back_when_its_situation_changes() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    setting(
+        &app,
+        SettingScope::Project(a.agent.project_id.unwrap()),
+        "needs_you.escalate_after_hours",
+        serde_json::json!(0),
+    )
+    .await;
+    let t = failing_ci(&app, &a, "Red build").await;
+    let card = hide_fields(&app, &cookie, "ci-failing").await;
+    assert_eq!(card.0, format!("ci-failing:{}", t.id));
+    let done = hide(&app, &cookie, &card, "dismiss").await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    assert_eq!(top_count(&app, &cookie).await, 0);
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, "#snoozed [data-hidden=dismissed] .card-title"),
+        ["Red build"]
+    );
+    // Time alone never brings a dismissed card back.
+    app.clock.advance(time::Duration::weeks(2));
+    let cookie = app.login().await;
+    assert!(delivery_cards(&app, &cookie).await.is_empty());
+    // A new push that still fails does.
+    app.state
+        .store
+        .update_pr_snapshot(
+            &axle::store::PrSnapshot {
+                repo: "acme/web-app".into(),
+                number: 12,
+                state: axle::domain::PrState::Open,
+                title: "PR 12".into(),
+                head_ref: "feat/x12".into(),
+                head_sha: "12bb".into(),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: None,
+                merge_commit_sha: None,
+                mergeable: None,
+            },
+            app.clock.now(),
+        )
+        .await
+        .unwrap();
+    app.state
+        .store
+        .set_ci(&axle::store::CiWrite {
+            task: t.id,
+            repo: "acme/web-app".into(),
+            number: 12,
+            head_sha: "12bb".into(),
+            state: axle::domain::CiState::Failing,
+            failing: vec!["lint".into()],
+            note: None,
+            now: app.clock.now(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        delivery_cards(&app, &cookie).await,
+        [("ci-failing".to_string(), "Red build".to_string())]
+    );
+    assert_eq!(top_count(&app, &cookie).await, 1);
+    // A hide posted for a fingerprint the card no longer has is refused.
+    let stale = hide(&app, &cookie, &card, "dismiss").await;
+    assert_eq!(stale.status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn a_new_plan_brings_a_dismissed_plan_back() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let t = submitted_plan(&app, &a, "Split the bucket").await;
+    let card = hide_fields(&app, &cookie, "plan").await;
+    hide(&app, &cookie, &card, "dismiss").await;
+    assert_eq!(top_count(&app, &cookie).await, 0);
+    app.state
+        .tasks
+        .propose_plan(&a, t.id, "1. a better plan".into(), None)
+        .await
+        .unwrap();
+    assert_eq!(top_count(&app, &cookie).await, 1);
+}
+
+#[tokio::test]
+async fn a_reply_card_snoozes_but_is_archived_not_dismissed() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let m = urgent_to_human(&app, &a, "Prod is down").await;
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert!(select_texts(&page, ".need-card[data-need=reply] .need-dismiss").is_empty());
+    assert_eq!(
+        select_texts(&page, ".need-card[data-need=reply] .need-snooze summary"),
+        ["Snooze"]
+    );
+    assert_eq!(
+        select_texts(
+            &page,
+            ".need-card[data-need=reply] form[action$=\"/dismiss\"] button"
+        ),
+        ["Archive"]
+    );
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert!(select_texts(&board, ".need-row[data-need=reply] .need-dismiss").is_empty());
+    let card = hide_fields(&app, &cookie, "reply").await;
+    assert_eq!(card.0, format!("reply:{}", m.id));
+    let refused = hide(&app, &cookie, &card, "dismiss").await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let done = hide(&app, &cookie, &card, "4h").await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER);
+    assert_eq!(top_count(&app, &cookie).await, 0);
+}
+
+#[tokio::test]
+async fn unsnooze_and_restore_bring_cards_back_now() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let plan = submitted_plan(&app, &a, "Split the bucket").await;
+    let card = hide_fields(&app, &cookie, "plan").await;
+    hide(&app, &cookie, &card, "1w").await;
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, "#snoozed [data-hidden=snoozed] button"),
+        ["Unsnooze"]
+    );
+    let back = unhide(&app, &cookie, &card.0).await;
+    assert_eq!(back.status, StatusCode::SEE_OTHER);
+    assert_eq!(back.location.as_deref(), Some("/ui/board#needs-you"));
+    assert_eq!(top_count(&app, &cookie).await, 1);
+
+    let card = hide_fields(&app, &cookie, "plan").await;
+    hide(&app, &cookie, &card, "dismiss").await;
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, "#snoozed [data-hidden=dismissed] button"),
+        ["Restore"]
+    );
+    unhide(&app, &cookie, &card.0).await;
+    assert_eq!(top_count(&app, &cookie).await, 1);
+    // Nothing left to undo: not an error, and no history.
+    let again = unhide(&app, &cookie, &card.0).await;
+    assert_eq!(again.status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        hide_events(&app, &plan).await,
+        [
+            TaskEventKind::NeedsYouHidden,
+            TaskEventKind::NeedsYouRestored,
+            TaskEventKind::NeedsYouHidden,
+            TaskEventKind::NeedsYouRestored,
+        ]
+    );
+    let notes: Vec<String> = app
+        .state
+        .store
+        .task_events(plan.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind.is_needs_you())
+        .filter_map(|e| e.note)
+        .collect();
+    assert!(notes[0].starts_with("Snoozed in Needs you (Approve plan) until "));
+    assert_eq!(notes[1], "Unsnoozed in Needs you (Approve plan)");
+    assert_eq!(
+        notes[2],
+        "Dismissed from Needs you (Approve plan) until its situation changes"
+    );
+    assert_eq!(notes[3], "Restored in Needs you (Approve plan)");
 }

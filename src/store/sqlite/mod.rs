@@ -53,6 +53,7 @@ mod limits;
 mod links;
 mod messages;
 mod metrics;
+mod needs_you;
 mod projects;
 mod reservations;
 mod scoped_pool;
@@ -928,6 +929,30 @@ impl Store for SqliteStore {
         SqliteStore::count_tasks(self, filter).await
     }
 
+    async fn set_needs_you_hide(
+        &self,
+        hide: &super::NeedsYouHide,
+        event: Option<&TaskEvent>,
+    ) -> StoreResult<()> {
+        SqliteStore::set_needs_you_hide(self, hide, event).await
+    }
+
+    async fn clear_needs_you_hide(
+        &self,
+        card_key: &str,
+        event: Option<&TaskEvent>,
+    ) -> StoreResult<bool> {
+        SqliteStore::clear_needs_you_hide(self, card_key, event).await
+    }
+
+    async fn needs_you_hides(&self) -> StoreResult<Vec<super::NeedsYouHide>> {
+        SqliteStore::needs_you_hides(self).await
+    }
+
+    async fn prune_needs_you_hides(&self, stale: &[super::NeedsYouHide]) -> StoreResult<u64> {
+        SqliteStore::prune_needs_you_hides(self, stale).await
+    }
+
     async fn append_task_event(&self, event: &TaskEvent) -> StoreResult<()> {
         SqliteStore::append_task_event(self, event).await
     }
@@ -1077,19 +1102,6 @@ impl Store for SqliteStore {
         now: OffsetDateTime,
     ) -> StoreResult<Option<super::Delegation>> {
         SqliteStore::release_delegation(self, id, now).await
-    }
-
-    async fn dismiss_stall(
-        &self,
-        kind: super::StallKind,
-        target: uuid::Uuid,
-        now: OffsetDateTime,
-    ) -> StoreResult<()> {
-        SqliteStore::dismiss_stall(self, kind, target, now).await
-    }
-
-    async fn stall_dismissals(&self) -> StoreResult<Vec<super::StallDismissal>> {
-        SqliteStore::stall_dismissals(self).await
     }
 
     async fn insert_message(
