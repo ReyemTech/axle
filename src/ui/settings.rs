@@ -217,6 +217,8 @@ fn label_of(value: &str) -> String {
         "herdr" => "herdr".into(),
         "tmux" => "tmux (unverified)".into(),
         "none" => "Nothing: I type /clear".into(),
+        // review.local_reviewer
+        "auto" => "Auto: the other vendor first".into(),
         v => {
             let mut c = v.chars();
             c.next()
@@ -295,6 +297,9 @@ fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
             ("needs_you.conflict_after_hours", Some(0)) => "Off (never shown)".into(),
             ("needs_you.conflict_after_hours", Some(n)) => {
                 format!("{n} hour{}", if n == 1 { "" } else { "s" })
+            }
+            ("review.local_rounds", Some(n)) => {
+                format!("{n} round{}", if n == 1 { "" } else { "s" })
             }
             ("handoff.context_percent", Some(n)) => format!("{n}% context"),
             ("work.autonomy_max_nudges", Some(n)) => {

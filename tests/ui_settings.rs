@@ -208,7 +208,7 @@ async fn the_page_lists_every_key_with_its_source() {
         page.texts("nav.tabs a[aria-current=page]"),
         vec!["Settings"]
     );
-    assert_eq!(page.texts("li.setting").len(), 30);
+    assert_eq!(page.texts("li.setting").len(), 33);
     let tabs = page.texts("nav.settings-tabs a");
     assert_eq!(tabs, vec!["Your defaults", "acme/platform-infra"]);
     assert_eq!(
@@ -237,6 +237,9 @@ async fn the_page_lists_every_key_with_its_source() {
         "delivery.allow_ui_merge",
         "review.max_rounds",
         "review.blocking_severity",
+        "review.local",
+        "review.local_rounds",
+        "review.local_reviewer",
         "work.auto_start_peer_requests",
         "work.quiet_hours",
         "work.require_plan_default",
@@ -255,6 +258,14 @@ async fn the_page_lists_every_key_with_its_source() {
     assert_eq!(
         page.texts(&format!("{} .setting-value", row("work.stall_minutes"))),
         vec!["30 minutes"]
+    );
+    assert_eq!(
+        page.texts(&format!("{} .setting-value", row("review.local_rounds"))),
+        vec!["2 rounds"]
+    );
+    assert_eq!(
+        page.texts(&format!("{} .setting-value", row("review.local_reviewer"))),
+        vec!["Auto: the other vendor first"]
     );
     assert_eq!(
         page.texts(&format!(

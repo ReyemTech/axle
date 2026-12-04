@@ -807,6 +807,19 @@ impl AxleMcp {
                 "lease_expires_at": t.lease_expires_at.map(timestamp),
             }));
         }
+        let effective =
+            settings::effective(&*self.state.store, me.project.as_ref().map(|p| p.id)).await?;
+        let now = self.state.clock.now();
+        let review_local = crate::service::review_local::review_local(
+            &*self.state.store,
+            &effective,
+            &me.agent.harness,
+            &me.agent.host,
+            me.session.id,
+            now,
+            self.state.clock.local_offset(now),
+        )
+        .await?;
         Ok(json!({
             "project": me.project.as_ref().map(project_view),
             "agent": labels.agent(me.agent.id).await?,
@@ -819,9 +832,8 @@ impl AxleMcp {
                 "channel": me.session.wake_channel,
                 "turn_state": me.session.turn_state,
             },
-            "settings": settings::effective(&*self.state.store, me.project.as_ref().map(|p| p.id))
-                .await?
-                .to_json(),
+            "settings": effective.to_json(),
+            "review_local": review_local,
         }))
     }
 
