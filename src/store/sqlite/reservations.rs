@@ -17,20 +17,20 @@ use super::common::{
     uuid_of,
 };
 
-/// The rule that makes a reservation live (`t` is the task, `r` the reservation, `?1` now): a
-/// declared one while its declarer holds the task with a live lease; a PR one while its own PR
-/// (`pr_repo`, `pr_number`) is linked to the task and open, and the task is not closed,
-/// whatever its lease.
+/// The rule that makes a reservation live (`t` is the task, `r` the reservation, `?1` the
+/// scope, `?2` now): a declared one while its declarer holds the task with a live lease; a PR
+/// one while its own PR (`pr_repo`, `pr_number`) is linked to the task and open, and the task
+/// is not closed, whatever its lease.
 macro_rules! live {
     () => {
         "((r.source = 'declared'
            AND t.status IN ('planning', 'claimed', 'blocked', 'review')
-           AND (t.lease_expires_at IS NULL OR t.lease_expires_at > ?1)
+           AND (t.lease_expires_at IS NULL OR t.lease_expires_at > ?2)
            AND r.agent_id = t.owner_agent_id)
           OR (r.source = 'pr'
            AND t.status NOT IN ('done', 'cancelled')
            AND EXISTS (SELECT 1 FROM task_prs p
-                       WHERE p.task_id = t.id AND p.repo = r.pr_repo
+                       WHERE p.scope_id = ?1 AND p.task_id = t.id AND p.repo = r.pr_repo
                          AND p.number = r.pr_number AND p.state = 'open')))"
     };
 }
@@ -47,10 +47,11 @@ impl SqliteStore {
             "SELECT ",
             task_cols!(),
             " FROM tasks
-             WHERE id = ? AND owner_session_id = ?
+             WHERE scope_id = ?1 AND id = ?2 AND owner_session_id = ?3
                AND status IN ('planning', 'claimed', 'blocked', 'review')
-               AND (lease_expires_at IS NULL OR lease_expires_at > ?)"
+               AND (lease_expires_at IS NULL OR lease_expires_at > ?4)"
         ))
+        .bind(in_scope)
         .bind(d.task.to_string())
         .bind(d.session.to_string())
         .bind(&now)
@@ -68,15 +69,19 @@ impl SqliteStore {
         // An earlier holder's declared rows are not this holder's: drop them.
         sqlx::query(
             "DELETE FROM file_reservations
-              WHERE task_id = ? AND source = 'declared' AND (agent_id IS NULL OR agent_id <> ?)",
+              WHERE scope_id = ?1 AND task_id = ?2 AND source = 'declared' AND (agent_id IS NULL
+                OR agent_id <> ?3)",
         )
+        .bind(in_scope)
         .bind(&id)
         .bind(&holder)
         .execute(&mut *tx)
         .await?;
         let current: BTreeSet<String> = sqlx::query_scalar(
-            "SELECT glob FROM file_reservations WHERE task_id = ? AND source = 'declared'",
+            "SELECT glob FROM file_reservations WHERE scope_id = ?1 AND task_id = ?2
+             AND source = 'declared'",
         )
+        .bind(in_scope)
         .bind(&id)
         .fetch_all(&mut *tx)
         .await?
@@ -88,8 +93,9 @@ impl SqliteStore {
         for glob in &removed {
             sqlx::query(
                 "DELETE FROM file_reservations
-                  WHERE task_id = ? AND source = 'declared' AND glob = ?",
+                  WHERE scope_id = ?1 AND task_id = ?2 AND source = 'declared' AND glob = ?3",
             )
+            .bind(in_scope)
             .bind(&id)
             .bind(glob)
             .execute(&mut *tx)
@@ -136,10 +142,11 @@ impl SqliteStore {
         project: Option<ProjectId>,
         now: OffsetDateTime,
     ) -> StoreResult<Vec<LiveReservation>> {
+        let in_scope = self.db.scope();
         let mut c = self.db.read().await?;
         // A folded project's id reads as its survivor's.
         let project = match project {
-            Some(p) => Some(live_project(&mut c, p).await?.to_string()),
+            Some(p) => Some(live_project(&mut c, in_scope, p).await?.to_string()),
             None => None,
         };
         // No `file_reservations` column shares a name with a `tasks` one, so the task's
@@ -149,11 +156,12 @@ impl SqliteStore {
             task_cols!(),
             ", r.source AS r_source, r.glob AS r_glob, r.pr_repo AS r_repo,
                     r.pr_number AS r_pr
-               FROM file_reservations r JOIN tasks t ON t.id = r.task_id
-              WHERE (?2 IS NULL OR t.project_id = ?2) AND ",
+               FROM file_reservations r JOIN tasks t ON t.scope_id = ?1 AND t.id = r.task_id
+              WHERE r.scope_id = ?1 AND (?3 IS NULL OR t.project_id = ?3) AND ",
             live!(),
             " ORDER BY t.id, r.source, r.pr_repo, r.pr_number, r.glob"
         ))
+        .bind(in_scope)
         .bind(ts::enc(now))
         .bind(&project)
         .fetch_all(&mut *c)
@@ -199,18 +207,21 @@ impl SqliteStore {
     ) -> StoreResult<Option<PrPathsRecorded>> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        let Some(task) = task_locked(&mut tx, w.task).await? else {
+        let Some(task) = task_locked(&mut tx, in_scope, w.task).await? else {
             tx.rollback().await?;
             return Ok(None);
         };
         if let Some(sha) = &w.head_sha {
             // Any open PR of the task's stack reserves its own files, at the head read.
-            let open = prs_of(&mut tx, w.task).await?.into_iter().any(|p| {
-                p.repo == w.repo
-                    && p.number == Some(w.number)
-                    && p.state == PrState::Open
-                    && p.head_sha.as_deref() == Some(sha.as_str())
-            });
+            let open = prs_of(&mut tx, in_scope, w.task)
+                .await?
+                .into_iter()
+                .any(|p| {
+                    p.repo == w.repo
+                        && p.number == Some(w.number)
+                        && p.state == PrState::Open
+                        && p.head_sha.as_deref() == Some(sha.as_str())
+                });
             if !open {
                 tx.rollback().await?;
                 return Ok(None);
@@ -221,11 +232,12 @@ impl SqliteStore {
         // since). An event from before stacks names no repo: it was the task's one PR's.
         let last: Option<Option<String>> = sqlx::query_scalar(
             "SELECT json_extract(payload, '$.head_sha') FROM task_events
-              WHERE task_id = ?1 AND kind = 'pr_paths'
-                AND json_extract(payload, '$.number') = ?2
-                AND COALESCE(json_extract(payload, '$.repo'), ?3) = ?3
+              WHERE scope_id = ?1 AND task_id = ?2 AND kind = 'pr_paths'
+                AND json_extract(payload, '$.number') = ?3
+                AND COALESCE(json_extract(payload, '$.repo'), ?4) = ?4
               ORDER BY created_at DESC, id DESC LIMIT 1",
         )
+        .bind(in_scope)
         .bind(&id)
         .bind(w.number)
         .bind(&w.repo)
@@ -233,8 +245,10 @@ impl SqliteStore {
         .await?;
         let current: BTreeSet<String> = sqlx::query_scalar(
             "SELECT glob FROM file_reservations
-              WHERE task_id = ? AND source = 'pr' AND pr_repo = ? AND pr_number = ?",
+              WHERE scope_id = ?1 AND task_id = ?2 AND source = 'pr' AND pr_repo = ?3
+                AND pr_number = ?4",
         )
+        .bind(in_scope)
         .bind(&id)
         .bind(&w.repo)
         .bind(w.number)
@@ -255,9 +269,10 @@ impl SqliteStore {
         for glob in current.difference(&next) {
             sqlx::query(
                 "DELETE FROM file_reservations
-                  WHERE task_id = ? AND source = 'pr' AND glob = ?
-                    AND pr_repo = ? AND pr_number = ?",
+                  WHERE scope_id = ?1 AND task_id = ?2 AND source = 'pr' AND glob = ?3
+                    AND pr_repo = ?4 AND pr_number = ?5",
             )
+            .bind(in_scope)
             .bind(&id)
             .bind(glob)
             .bind(&w.repo)

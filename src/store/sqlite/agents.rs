@@ -21,7 +21,7 @@ impl SqliteStore {
         let mut tx = self.db.write().await?;
         // A home project retired by a merge resolves to the project it moved into.
         let project = match project {
-            Some(p) => Some(live_project(&mut tx, p).await?.to_string()),
+            Some(p) => Some(live_project(&mut tx, in_scope, p).await?.to_string()),
             None => None,
         };
         let inserted = sqlx::query(
@@ -42,8 +42,10 @@ impl SqliteStore {
         if inserted && project.is_some() {
             sqlx::query(
                 "INSERT INTO agent_cursors (scope_id, agent_id, project_id, acked_seq, updated_at)
-                 VALUES (?1, ?2, ?3, (SELECT COALESCE(MAX(seq), 0) FROM messages), ?4)",
+                 VALUES (?2, ?3, ?4, (SELECT COALESCE(MAX(seq), 0) FROM messages
+                   WHERE scope_id = ?1), ?5)",
             )
+            .bind(in_scope)
             .bind(in_scope)
             .bind(&id)
             .bind(&project)
@@ -53,8 +55,9 @@ impl SqliteStore {
         }
         let row = sqlx::query(
             "SELECT id, project_id, host, harness, created_at FROM agents
-             WHERE project_id IS ? AND host = ? AND harness = ?",
+             WHERE scope_id = ?1 AND project_id IS ?2 AND host = ?3 AND harness = ?4",
         )
+        .bind(in_scope)
         .bind(&project)
         .bind(host)
         .bind(harness)
@@ -65,11 +68,14 @@ impl SqliteStore {
     }
 
     pub(super) async fn get_agent(&self, id: AgentId) -> StoreResult<Option<Agent>> {
+        let in_scope = self.db.scope();
         // An agent folded away by a project merge resolves to the one it was folded into.
         sqlx::query(
             "SELECT id, project_id, host, harness, created_at FROM agents
-             WHERE id = COALESCE((SELECT merged_into FROM agents WHERE id = ?1), ?1)",
+             WHERE scope_id = ?1 AND id = COALESCE((SELECT merged_into FROM agents
+               WHERE scope_id = ?1 AND id = ?2), ?2)",
         )
+        .bind(in_scope)
         .bind(id.to_string())
         .fetch_optional(&mut *self.db.read().await?)
         .await?
@@ -79,11 +85,13 @@ impl SqliteStore {
     }
 
     pub(super) async fn list_agents(&self, limit: u32) -> StoreResult<Vec<Agent>> {
+        let in_scope = self.db.scope();
         sqlx::query(
             "SELECT id, project_id, host, harness, created_at FROM agents
-             WHERE merged_into IS NULL
-             ORDER BY created_at DESC, id DESC LIMIT ?",
+             WHERE scope_id = ?1 AND merged_into IS NULL
+             ORDER BY created_at DESC, id DESC LIMIT ?2",
         )
+        .bind(in_scope)
         .bind(i64::from(limit))
         .fetch_all(&mut *self.db.read().await?)
         .await?
@@ -108,10 +116,12 @@ impl SqliteStore {
             "INSERT INTO sessions
                  (scope_id, id, agent_id, token_id, started_at, last_heartbeat_at,
                   last_tool_call_at)
-             VALUES (?1, ?2, COALESCE((SELECT merged_into FROM agents WHERE id = ?3), ?3),
-                     ?4, ?5, ?6, ?7)
+             VALUES (?2, ?3, COALESCE((SELECT merged_into FROM agents WHERE scope_id = ?1
+               AND id = ?4), ?4),
+                     ?5, ?6, ?7, ?8)
              ON CONFLICT (id) DO NOTHING",
         )
+        .bind(in_scope)
         .bind(in_scope)
         .bind(id.to_string())
         .bind(agent.to_string())
@@ -132,12 +142,16 @@ impl SqliteStore {
         id: SessionId,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        let done = sqlx::query("UPDATE sessions SET last_heartbeat_at = ? WHERE id = ?")
-            .bind(ts::enc(now))
-            .bind(id.to_string())
-            .execute(&mut *tx)
-            .await?;
+        let done = sqlx::query(
+            "UPDATE sessions SET last_heartbeat_at = ?2 WHERE scope_id = ?1 AND id = ?3",
+        )
+        .bind(in_scope)
+        .bind(ts::enc(now))
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         if done.rows_affected() == 0 {
             return Err(StoreError::NotFound("session"));
@@ -150,11 +164,14 @@ impl SqliteStore {
         id: SessionId,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
+        let in_scope = self.db.scope();
         let now = ts::enc(now);
         let mut tx = self.db.write().await?;
         let done = sqlx::query(
-            "UPDATE sessions SET last_tool_call_at = ?, last_heartbeat_at = ? WHERE id = ?",
+            "UPDATE sessions SET last_tool_call_at = ?2, last_heartbeat_at = ?3
+             WHERE scope_id = ?1 AND id = ?4",
         )
+        .bind(in_scope)
         .bind(&now)
         .bind(&now)
         .bind(id.to_string())
@@ -171,8 +188,9 @@ impl SqliteStore {
         sqlx::query(concat!(
             "SELECT ",
             session_cols!(),
-            " FROM sessions s WHERE s.id = ?"
+            " FROM sessions s WHERE s.scope_id = ?1 AND s.id = ?2"
         ))
+        .bind(self.db.scope())
         .bind(id.to_string())
         .fetch_optional(&mut *self.db.read().await?)
         .await?
@@ -190,13 +208,14 @@ impl SqliteStore {
             session_cols!(),
             ", a.id AS a_id, a.project_id AS a_project_id, a.host AS a_host,
                     a.harness AS a_harness, a.created_at AS a_created_at
-             FROM sessions s JOIN agents a ON a.id = s.agent_id
-             WHERE (? IS NULL OR a.project_id = ?) AND a.merged_into IS NULL
+             FROM sessions s JOIN agents a ON a.scope_id = ?1 AND a.id = s.agent_id
+             WHERE s.scope_id = ?1 AND (?2 IS NULL OR a.project_id = ?2)
+               AND a.merged_into IS NULL
              ORDER BY s.started_at, s.id"
         );
         let project = project.map(|p| p.to_string());
         sqlx::query(sql)
-            .bind(&project)
+            .bind(self.db.scope())
             .bind(&project)
             .fetch_all(&mut *self.db.read().await?)
             .await?

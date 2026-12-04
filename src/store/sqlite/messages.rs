@@ -24,15 +24,16 @@ macro_rules! message_cols {
     };
 }
 
-/// Recipient rows (alias-free, so usable in `UPDATE`) belonging to `?1` agent / `?2` session:
+/// Recipient rows (alias-free, so usable in `UPDATE`) belonging to `?2` agent / `?3` session:
 /// the agent's own rows, or the session's. For the human both are NULL, which matches only
-/// the human's rows.
+/// the human's rows. `?1` is the scope; the caller filters the rows themselves on it.
 macro_rules! owned_rows {
     () => {
         "((recipient_session_id IS NULL
-           AND (recipient_agent_id IS ?1
-                OR recipient_agent_id IN (SELECT f.id FROM agents f WHERE f.merged_into = ?1)))
-          OR (recipient_agent_id IS NULL AND recipient_session_id = ?2))"
+           AND (recipient_agent_id IS ?2
+                OR recipient_agent_id IN (SELECT f.id FROM agents f
+                                           WHERE f.scope_id = ?1 AND f.merged_into = ?2)))
+          OR (recipient_agent_id IS NULL AND recipient_session_id = ?3))"
     };
 }
 
@@ -45,17 +46,19 @@ macro_rules! inbox_rows {
     () => {
         concat!(
             owned_rows!(),
-            " AND (r.recipient_session_id IS NOT NULL OR m.from_agent_id IS NOT r.recipient_agent_id)
+            " AND (r.recipient_session_id IS NOT NULL OR m.from_agent_id IS NOT
+             r.recipient_agent_id)
               AND NOT (r.recipient_session_id IS NULL AND EXISTS (
                   SELECT 1 FROM message_recipients r2
-                   WHERE r2.message_id = r.message_id AND r2.acked_at IS NULL
+                   WHERE r2.scope_id = ?1 AND r2.message_id = r.message_id AND r2.acked_at IS NULL
                      AND r2.recipient_session_id IS NULL
                      AND r2.recipient_agent_id IS NOT r.recipient_agent_id
-                     AND (r2.recipient_agent_id = ?1
-                          OR (r.recipient_agent_id IS NOT ?1
+                     AND (r2.recipient_agent_id = ?2
+                          OR (r.recipient_agent_id IS NOT ?2
                               AND r2.recipient_agent_id < r.recipient_agent_id
                               AND r2.recipient_agent_id IN
-                                  (SELECT f.id FROM agents f WHERE f.merged_into = ?1)))))"
+                                  (SELECT f.id FROM agents f
+                                    WHERE f.scope_id = ?1 AND f.merged_into = ?2)))))"
         )
     };
 }
@@ -90,13 +93,17 @@ fn recipient_binds(to: Recipient) -> (Option<String>, Option<String>) {
 }
 
 /// Gives the recipient a row for every project / task message now due to it.
-async fn materialize(conn: &mut SqliteConnection, to: Recipient) -> StoreResult<()> {
+async fn materialize(
+    conn: &mut SqliteConnection,
+    in_scope: &str,
+    to: Recipient,
+) -> StoreResult<()> {
     let (agent, _) = recipient_binds(to);
-    materialize_for(conn, agent.as_deref()).await
+    materialize_for(conn, in_scope, agent.as_deref()).await
 }
 
-/// Runs a per-id `UPDATE` (binds `?1` agent, `?2` session, `?3` now, `?4` message id) on the
-/// recipient's rows after materialising them; returns the rows changed.
+/// Runs a per-id `UPDATE` (binds `?1` scope, `?2` agent, `?3` session, `?4` now, `?5` message
+/// id) on the recipient's rows after materialising them; returns the rows changed.
 async fn update_owned(
     db: &ScopedPool,
     to: Recipient,
@@ -107,10 +114,11 @@ async fn update_owned(
     let (agent, session) = recipient_binds(to);
     let now = ts::enc(now);
     let mut tx = db.write().await?;
-    materialize(&mut tx, to).await?;
+    materialize(&mut tx, db.scope(), to).await?;
     let mut changed = 0;
     for id in ids {
         changed += sqlx::query(sql)
+            .bind(db.scope())
             .bind(&agent)
             .bind(&session)
             .bind(&now)
@@ -157,11 +165,12 @@ impl SqliteStore {
         if let Some(original) = message.reply_to {
             sqlx::query(
                 "UPDATE message_recipients
-                    SET acked_at = ?1, delivered_at = COALESCE(delivered_at, ?1),
-                        read_at = COALESCE(read_at, ?1)
-                  WHERE message_id = ?2 AND recipient_agent_id IS NULL
+                    SET acked_at = ?2, delivered_at = COALESCE(delivered_at, ?2),
+                        read_at = COALESCE(read_at, ?2)
+                  WHERE scope_id = ?1 AND message_id = ?3 AND recipient_agent_id IS NULL
                     AND recipient_session_id IS NULL AND acked_at IS NULL",
             )
+            .bind(in_scope)
             .bind(ts::enc(now))
             .bind(original.to_string())
             .execute(&mut *tx)
@@ -172,11 +181,13 @@ impl SqliteStore {
     }
 
     pub(super) async fn get_message(&self, id: MessageId) -> StoreResult<Option<Message>> {
+        let in_scope = self.db.scope();
         sqlx::query(concat!(
             "SELECT ",
             message_cols!(),
-            " FROM messages m WHERE m.id = ?"
+            " FROM messages m WHERE m.scope_id = ?1 AND m.id = ?2"
         ))
+        .bind(in_scope)
         .bind(id.to_string())
         .fetch_optional(&mut *self.db.read().await?)
         .await?
@@ -191,25 +202,27 @@ impl SqliteStore {
         filter: &InboxFilter,
         now: OffsetDateTime,
     ) -> StoreResult<Vec<InboxItem>> {
+        let in_scope = self.db.scope();
         let (agent, session) = recipient_binds(to);
         let now = ts::enc(now);
         let mut tx = self.db.write().await?;
-        materialize(&mut tx, to).await?;
+        materialize(&mut tx, in_scope, to).await?;
         let rows = sqlx::query(concat!(
             "SELECT ",
             message_cols!(),
             ", r.rowid AS r_rowid, r.delivered_at AS r_delivered_at, r.read_at AS r_read_at
-             FROM message_recipients r JOIN messages m ON m.id = r.message_id
-             WHERE r.acked_at IS NULL AND ",
+             FROM message_recipients r JOIN messages m ON m.scope_id = ?1 AND m.id = r.message_id
+             WHERE r.scope_id = ?1 AND r.acked_at IS NULL AND ",
             inbox_rows!(),
-            " AND (?3 IS NULL OR m.project_id = ?3)
-              AND (?4 IS NULL OR m.task_id = ?4)
-              AND (?5 IS NULL OR m.importance = ?5)
-              AND (?7 IS NULL
+            " AND (?4 IS NULL OR m.project_id = ?4)
+              AND (?5 IS NULL OR m.task_id = ?5)
+              AND (?6 IS NULL OR m.importance = ?6)
+              AND (?8 IS NULL
                    OR (CASE m.importance WHEN 'urgent' THEN 2 WHEN 'high' THEN 1 ELSE 0 END)
-                      >= ?7)
-             ORDER BY m.seq LIMIT ?6"
+                      >= ?8)
+             ORDER BY m.seq LIMIT ?7"
         ))
+        .bind(in_scope)
         .bind(&agent)
         .bind(&session)
         .bind(filter.project.map(|p| p.to_string()))
@@ -225,11 +238,15 @@ impl SqliteStore {
             let delivered_at = match delivered {
                 Some(t) => ts::dec(t)?,
                 None => {
-                    sqlx::query("UPDATE message_recipients SET delivered_at = ? WHERE rowid = ?")
-                        .bind(&now)
-                        .bind(row.try_get::<i64, _>("r_rowid")?)
-                        .execute(&mut *tx)
-                        .await?;
+                    sqlx::query(
+                        "UPDATE message_recipients SET delivered_at = ?2
+                                 WHERE scope_id = ?1 AND rowid = ?3",
+                    )
+                    .bind(in_scope)
+                    .bind(&now)
+                    .bind(row.try_get::<i64, _>("r_rowid")?)
+                    .execute(&mut *tx)
+                    .await?;
                     ts::dec(&now)?
                 }
             };
@@ -257,9 +274,9 @@ impl SqliteStore {
             now,
             concat!(
                 "UPDATE message_recipients
-                    SET acked_at = ?3, acked_by_session_id = ?2,
-                        delivered_at = COALESCE(delivered_at, ?3)
-                  WHERE message_id = ?4 AND acked_at IS NULL AND ",
+                    SET acked_at = ?4, acked_by_session_id = ?3,
+                        delivered_at = COALESCE(delivered_at, ?4)
+                  WHERE scope_id = ?1 AND message_id = ?5 AND acked_at IS NULL AND ",
                 owned_rows!()
             ),
         )
@@ -279,8 +296,8 @@ impl SqliteStore {
             now,
             concat!(
                 "UPDATE message_recipients
-                    SET read_at = ?3, delivered_at = COALESCE(delivered_at, ?3)
-                  WHERE message_id = ?4 AND read_at IS NULL AND ",
+                    SET read_at = ?4, delivered_at = COALESCE(delivered_at, ?4)
+                  WHERE scope_id = ?1 AND message_id = ?5 AND read_at IS NULL AND ",
                 owned_rows!()
             ),
         )
@@ -295,13 +312,15 @@ impl SqliteStore {
         let (agent, session) = recipient_binds(to);
         let n: i64 = sqlx::query_scalar(concat!(
             "SELECT (SELECT COUNT(*) FROM message_recipients r
-                     JOIN messages m ON m.id = r.message_id
-                     WHERE r.acked_at IS NULL AND ",
+                     JOIN messages m ON m.scope_id = ?1 AND m.id = r.message_id
+                     WHERE r.scope_id = ?1 AND r.acked_at IS NULL AND ",
             inbox_rows!(),
-            " AND (?3 IS NULL OR m.importance = ?3)) + (SELECT COUNT(*) FROM messages m WHERE ",
+            " AND (?4 IS NULL OR m.importance = ?4))
+              + (SELECT COUNT(*) FROM messages m WHERE m.scope_id = ?1 AND ",
             pending_messages!(),
-            " AND (?3 IS NULL OR m.importance = ?3))"
+            " AND (?4 IS NULL OR m.importance = ?4))"
         ))
+        .bind(self.db.scope())
         .bind(&agent)
         .bind(&session)
         .bind(importance.map(|i| i.as_str()))
@@ -319,13 +338,15 @@ impl SqliteStore {
         sqlx::query(concat!(
             "SELECT ",
             message_cols!(),
-            " FROM message_recipients r JOIN messages m ON m.id = r.message_id
-             WHERE r.acked_at IS NULL AND r.delivered_at IS NULL AND ",
+            " FROM message_recipients r JOIN messages m ON m.scope_id = ?1 AND m.id = r.message_id
+             WHERE r.scope_id = ?1 AND r.acked_at IS NULL AND r.delivered_at IS NULL AND ",
             inbox_rows!(),
             " AND m.to_kind IN ('agent', 'session')
-              AND m.seq > COALESCE((SELECT c.seq FROM messages c WHERE c.id = ?3), 0)
+              AND m.seq > COALESCE((SELECT c.seq FROM messages c
+                                     WHERE c.scope_id = ?1 AND c.id = ?4), 0)
              ORDER BY m.seq"
         ))
+        .bind(self.db.scope())
         .bind(&agent)
         .bind(&session)
         .bind(after.map(|a| a.to_string()))
@@ -342,13 +363,15 @@ impl SqliteStore {
         project: Option<ProjectId>,
         limit: u32,
     ) -> StoreResult<Vec<Message>> {
+        let in_scope = self.db.scope();
         sqlx::query(concat!(
             "SELECT ",
             message_cols!(),
-            " FROM messages_fts JOIN messages m ON m.seq = messages_fts.rowid
-             WHERE messages_fts MATCH ?1 AND (?2 IS NULL OR m.project_id = ?2)
-             ORDER BY m.seq DESC LIMIT ?3"
+            " FROM messages_fts JOIN messages m ON m.scope_id = ?1 AND m.seq = messages_fts.rowid
+             WHERE messages_fts MATCH ?2 AND (?3 IS NULL OR m.project_id = ?3)
+             ORDER BY m.seq DESC LIMIT ?4"
         ))
+        .bind(in_scope)
         .bind(fts_query(query))
         .bind(project.map(|p| p.to_string()))
         .bind(i64::from(limit))
@@ -360,11 +383,13 @@ impl SqliteStore {
     }
 
     pub(super) async fn task_thread(&self, task: TaskId) -> StoreResult<Vec<Message>> {
+        let in_scope = self.db.scope();
         sqlx::query(concat!(
             "SELECT ",
             message_cols!(),
-            " FROM messages m WHERE m.task_id = ? ORDER BY m.seq"
+            " FROM messages m WHERE m.scope_id = ?1 AND m.task_id = ?2 ORDER BY m.seq"
         ))
+        .bind(in_scope)
         .bind(task.to_string())
         .fetch_all(&mut *self.db.read().await?)
         .await?
@@ -379,14 +404,17 @@ impl SqliteStore {
         before: Option<MessageId>,
         limit: u32,
     ) -> StoreResult<Vec<Message>> {
+        let in_scope = self.db.scope();
         sqlx::query(concat!(
             "SELECT ",
             message_cols!(),
             " FROM messages m
-             WHERE m.task_id = ?1
-               AND (?2 IS NULL OR m.seq < (SELECT b.seq FROM messages b WHERE b.id = ?2))
-             ORDER BY m.seq DESC LIMIT ?3"
+             WHERE m.scope_id = ?1 AND m.task_id = ?2
+               AND (?3 IS NULL OR m.seq < (SELECT b.seq FROM messages b WHERE b.scope_id = ?1
+                 AND b.id = ?3))
+             ORDER BY m.seq DESC LIMIT ?4"
         ))
+        .bind(in_scope)
         .bind(task.to_string())
         .bind(before.map(|b| b.to_string()))
         .bind(i64::from(limit))
@@ -403,14 +431,17 @@ impl SqliteStore {
         before: Option<MessageId>,
         limit: u32,
     ) -> StoreResult<Vec<Message>> {
+        let in_scope = self.db.scope();
         sqlx::query(concat!(
             "SELECT ",
             message_cols!(),
             " FROM messages m
-             WHERE (?1 IS NULL OR m.project_id = ?1)
-               AND (?2 IS NULL OR m.seq < (SELECT b.seq FROM messages b WHERE b.id = ?2))
-             ORDER BY m.seq DESC LIMIT ?3"
+             WHERE m.scope_id = ?1 AND (?2 IS NULL OR m.project_id = ?2)
+               AND (?3 IS NULL OR m.seq < (SELECT b.seq FROM messages b WHERE b.scope_id = ?1
+                 AND b.id = ?3))
+             ORDER BY m.seq DESC LIMIT ?4"
         ))
+        .bind(in_scope)
         .bind(project.map(|p| p.to_string()))
         .bind(before.map(|b| b.to_string()))
         .bind(i64::from(limit))
@@ -450,31 +481,35 @@ impl SqliteStore {
         snoozed: i64,
         now: Option<OffsetDateTime>,
     ) -> StoreResult<Vec<Message>> {
-        // `?3` is `AttentionThresholds::to_json`: the message's (live) project's rank, else `*`.
+        // `?4` is `AttentionThresholds::to_json`: the message's (live) project's rank, else `*`.
         sqlx::query(concat!(
             "SELECT ",
             message_cols!(),
             " FROM messages m
-             WHERE ((CASE m.importance WHEN 'urgent' THEN 2 WHEN 'high' THEN 1 ELSE 0 END)
+             WHERE m.scope_id = ?1
+               AND ((CASE m.importance WHEN 'urgent' THEN 2 WHEN 'high' THEN 1 ELSE 0 END)
                       >= COALESCE(
-                          json_extract(?3, '$.\"' || (SELECT COALESCE(p.merged_into, p.id)
+                          json_extract(?4, '$.\"' || (SELECT COALESCE(p.merged_into, p.id)
                                                          FROM projects p
-                                                        WHERE p.id = m.project_id) || '\"'),
-                          json_extract(?3, '$.\"*\"'))
+                                                        WHERE p.scope_id = ?1
+                                                          AND p.id = m.project_id) || '\"'),
+                          json_extract(?4, '$.\"*\"'))
                     OR m.options IS NOT NULL)
                AND m.kind <> 'plan'
                AND (EXISTS (SELECT 1 FROM message_recipients r
-                            WHERE r.message_id = m.id AND r.recipient_agent_id IS NULL
+                            WHERE r.scope_id = ?1 AND r.message_id = m.id
+                              AND r.recipient_agent_id IS NULL
                               AND r.recipient_session_id IS NULL AND r.acked_at IS NULL)
                     OR (",
             pending_messages!(),
             "))
-               AND (?4 = 0 OR (?4 = 2) = EXISTS (
+               AND (?5 = 0 OR (?5 = 2) = EXISTS (
                         SELECT 1 FROM needs_you_hides h
-                         WHERE h.card_key = 'reply:' || m.id
-                           AND (h.until IS NULL OR h.until > ?5)))
-             ORDER BY m.seq LIMIT ?2"
+                         WHERE h.scope_id = ?1 AND h.card_key = 'reply:' || m.id
+                           AND (h.until IS NULL OR h.until > ?6)))
+             ORDER BY m.seq LIMIT ?3"
         ))
+        .bind(self.db.scope())
         .bind(Option::<String>::None)
         .bind(i64::from(limit))
         .bind(min.to_json())
@@ -490,15 +525,18 @@ impl SqliteStore {
     pub(super) async fn urgent_attention_tasks(&self) -> StoreResult<Vec<TaskId>> {
         sqlx::query(concat!(
             "SELECT DISTINCT m.task_id FROM messages m
-             WHERE m.importance = 'urgent' AND m.kind <> 'plan' AND m.task_id IS NOT NULL
+             WHERE m.scope_id = ?1 AND m.importance = 'urgent' AND m.kind <> 'plan'
+               AND m.task_id IS NOT NULL
                AND (EXISTS (SELECT 1 FROM message_recipients r
-                            WHERE r.message_id = m.id AND r.recipient_agent_id IS NULL
+                            WHERE r.scope_id = ?1 AND r.message_id = m.id
+                              AND r.recipient_agent_id IS NULL
                               AND r.recipient_session_id IS NULL AND r.acked_at IS NULL)
                     OR (",
             pending_messages!(),
             "))
              ORDER BY m.task_id"
         ))
+        .bind(self.db.scope())
         .bind(Option::<String>::None)
         .fetch_all(&mut *self.db.read().await?)
         .await?
@@ -511,14 +549,17 @@ impl SqliteStore {
         &self,
         ids: &[MessageId],
     ) -> StoreResult<Vec<MessageReceipt>> {
+        let in_scope = self.db.scope();
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
             let row = sqlx::query(
                 "SELECT COUNT(*) AS n_rows, COUNT(delivered_at) AS n_delivered,
                         COUNT(read_at) AS n_read,
-                        EXISTS (SELECT 1 FROM messages r WHERE r.reply_to = ?1) AS replied
-                 FROM message_recipients WHERE message_id = ?1",
+                        EXISTS (SELECT 1 FROM messages r WHERE r.scope_id = ?1
+                          AND r.reply_to = ?2) AS replied
+                 FROM message_recipients WHERE scope_id = ?1 AND message_id = ?2",
             )
+            .bind(in_scope)
             .bind(id.to_string())
             .fetch_one(&mut *self.db.read().await?)
             .await?;

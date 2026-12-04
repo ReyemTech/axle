@@ -66,11 +66,13 @@ async fn consume_row(
 ) -> StoreResult<Option<Enrollment>> {
     let now = ts::enc(now);
     let Some(row) = sqlx::query(concat!(
-        "UPDATE enrollments SET status = 'consumed', host = COALESCE(?, host)
-         WHERE secret_hash = ? AND kind = ? AND status = ? AND expires_at > ?
+        "UPDATE enrollments SET status = 'consumed', host = COALESCE(?2, host)
+         WHERE scope_id = ?1 AND secret_hash = ?3 AND kind = ?4 AND status = ?5
+           AND expires_at > ?6
          RETURNING ",
         enrollment_cols!()
     ))
+    .bind(in_scope)
     .bind(host)
     .bind(secret_hash)
     .bind(kind)
@@ -91,7 +93,8 @@ async fn consume_row(
         &now,
     )
     .await?;
-    sqlx::query("UPDATE enrollments SET token_id = ? WHERE id = ?")
+    sqlx::query("UPDATE enrollments SET token_id = ?2 WHERE scope_id = ?1 AND id = ?3")
+        .bind(in_scope)
         .bind(token.id.to_string())
         .bind(e.id.to_string())
         .execute(&mut *tx)
@@ -188,8 +191,9 @@ impl SqliteStore {
         let mut tx = self.db.write().await?;
         sqlx::query(
             "UPDATE enrollments SET status = 'expired'
-             WHERE status IN ('pending', 'approved') AND expires_at <= ?",
+             WHERE scope_id = ?1 AND status IN ('pending', 'approved') AND expires_at <= ?2",
         )
+        .bind(in_scope)
         .bind(&now)
         .execute(&mut *tx)
         .await?;
@@ -205,7 +209,8 @@ impl SqliteStore {
         .bind(&cutoff)
         .execute(&mut *tx)
         .await?;
-        sqlx::query("DELETE FROM enrollments WHERE expires_at < ?")
+        sqlx::query("DELETE FROM enrollments WHERE scope_id = ?1 AND expires_at < ?2")
+            .bind(in_scope)
             .bind(&cutoff)
             .execute(&mut *tx)
             .await?;
@@ -267,9 +272,10 @@ impl SqliteStore {
             "SELECT ",
             enrollment_cols!(),
             " FROM enrollments
-             WHERE user_code_hash = ? AND kind = 'device' AND status = 'pending'
-               AND expires_at > ?"
+             WHERE scope_id = ?1 AND user_code_hash = ?2 AND kind = 'device'
+               AND status = 'pending' AND expires_at > ?3"
         ))
+        .bind(self.db.scope())
         .bind(user_code_hash)
         .bind(ts::enc(now))
         .fetch_optional(&mut *self.db.read().await?)
@@ -293,11 +299,13 @@ impl SqliteStore {
         };
         let mut tx = self.db.write().await?;
         let row = sqlx::query(concat!(
-            "UPDATE enrollments SET status = ?, approved_at = ?
-             WHERE id = ? AND kind = 'device' AND status = 'pending' AND expires_at > ?
+            "UPDATE enrollments SET status = ?2, approved_at = ?3
+             WHERE scope_id = ?1 AND id = ?4 AND kind = 'device' AND status = 'pending'
+               AND expires_at > ?5
              RETURNING ",
             enrollment_cols!()
         ))
+        .bind(self.db.scope())
         .bind(status)
         .bind(approved_at)
         .bind(id.to_string())
@@ -333,8 +341,9 @@ impl SqliteStore {
         let row = sqlx::query(concat!(
             "SELECT ",
             enrollment_cols!(),
-            " FROM enrollments WHERE secret_hash = ? AND kind = 'device'"
+            " FROM enrollments WHERE scope_id = ?1 AND secret_hash = ?2 AND kind = 'device'"
         ))
+        .bind(self.db.scope())
         .bind(secret_hash)
         .fetch_optional(&mut *tx)
         .await?;
@@ -351,12 +360,14 @@ impl SqliteStore {
         id: EnrollmentId,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let found: Option<String> = sqlx::query_scalar(
             "UPDATE enrollments SET status = 'denied'
-             WHERE id = ? AND status = 'pending' AND expires_at > ?
+             WHERE scope_id = ?1 AND id = ?2 AND status = 'pending' AND expires_at > ?3
              RETURNING id",
         )
+        .bind(in_scope)
         .bind(id.to_string())
         .bind(ts::enc(now))
         .fetch_optional(&mut *tx)
@@ -373,9 +384,10 @@ impl SqliteStore {
             "SELECT ",
             enrollment_cols!(),
             " FROM enrollments
-             WHERE status = 'pending' AND expires_at > ?
+             WHERE scope_id = ?1 AND status = 'pending' AND expires_at > ?2
              ORDER BY created_at DESC, id DESC"
         ))
+        .bind(self.db.scope())
         .bind(ts::enc(now))
         .fetch_all(&mut *self.db.read().await?)
         .await?

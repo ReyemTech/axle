@@ -21,13 +21,15 @@ use super::common::{
 /// The project's stored delivery settings.
 async fn delivery_of(
     conn: &mut SqliteConnection,
+    in_scope: &str,
     project: ProjectId,
 ) -> StoreResult<Option<ProjectDelivery>> {
     sqlx::query(concat!(
         "SELECT ",
         delivery_cols!(),
-        " FROM project_delivery WHERE project_id = ?"
+        " FROM project_delivery WHERE scope_id = ?1 AND project_id = ?2"
     ))
+    .bind(in_scope)
     .bind(project.to_string())
     .fetch_optional(&mut *conn)
     .await?
@@ -38,8 +40,10 @@ async fn delivery_of(
 
 impl SqliteStore {
     pub(super) async fn get_etag(&self, key: &str) -> StoreResult<Option<String>> {
+        let in_scope = self.db.scope();
         Ok(
-            sqlx::query_scalar("SELECT etag FROM github_cache WHERE key = ?")
+            sqlx::query_scalar("SELECT etag FROM github_cache WHERE scope_id = ?1 AND key = ?2")
+                .bind(in_scope)
                 .bind(key)
                 .fetch_optional(&mut *self.db.read().await?)
                 .await?,
@@ -73,9 +77,12 @@ impl SqliteStore {
         &self,
         task: TaskId,
     ) -> StoreResult<Option<PendingPrMerge>> {
+        let in_scope = self.db.scope();
         let row = sqlx::query(
-            "SELECT pr_url, uuid, head_sha, method FROM pending_pr_merges WHERE task_id = ?",
+            "SELECT pr_url, uuid, head_sha, method FROM pending_pr_merges WHERE scope_id = ?1
+             AND task_id = ?2",
         )
+        .bind(in_scope)
         .bind(task.to_string())
         .fetch_optional(&mut *self.db.read().await?)
         .await?;
@@ -124,13 +131,15 @@ impl SqliteStore {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         if let Some(uuid) = pending_uuid {
-            let removed =
-                sqlx::query("DELETE FROM pending_pr_merges WHERE task_id = ? AND uuid = ?")
-                    .bind(event.task_id.to_string())
-                    .bind(uuid)
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected();
+            let removed = sqlx::query(
+                "DELETE FROM pending_pr_merges WHERE scope_id = ?1 AND task_id = ?2 AND uuid = ?3",
+            )
+            .bind(in_scope)
+            .bind(event.task_id.to_string())
+            .bind(uuid)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
             if removed == 0 {
                 return Ok(false);
             }
@@ -144,20 +153,24 @@ impl SqliteStore {
     }
 
     pub(super) async fn delivery_in_flight(&self) -> StoreResult<Vec<InFlight>> {
+        let in_scope = self.db.scope();
         let mut conn = self.db.read().await?;
         let rows = sqlx::query(
             "SELECT t.id AS id, p.url AS url,
-                    (SELECT MAX(s.reached_at) FROM task_stages s WHERE s.task_id = t.id)
+                    (SELECT MAX(s.reached_at) FROM task_stages s WHERE s.scope_id = ?1
+                      AND s.task_id = t.id)
                         AS waiting_since,
                     (SELECT json_extract(s.detail, '$.sha') FROM task_stages s
-                      WHERE s.task_id = t.id AND s.stage = 'merged') AS merged_sha
+                      WHERE s.scope_id = ?1 AND s.task_id = t.id AND s.stage = 'merged') AS
+                        merged_sha
                FROM tasks t
-               JOIN task_prs p ON p.task_id = t.id
-               JOIN project_delivery d ON d.project_id = t.project_id
-              WHERE t.status NOT IN ('done', 'cancelled')
+               JOIN task_prs p ON p.scope_id = ?1 AND p.task_id = t.id
+               JOIN project_delivery d ON d.scope_id = ?1 AND d.project_id = t.project_id
+              WHERE t.scope_id = ?1 AND t.status NOT IN ('done', 'cancelled')
                 AND p.number IS NOT NULL
                 AND d.stages <> '[]' AND d.github_enabled = 1 AND d.repo IS NOT NULL",
         )
+        .bind(in_scope)
         .fetch_all(&mut *conn)
         .await?;
         let mut out = Vec::new();
@@ -166,14 +179,14 @@ impl SqliteStore {
             let url: &str = row.try_get("url")?;
             let waiting: Option<&str> = row.try_get("waiting_since")?;
             let merged_sha: Option<String> = row.try_get("merged_sha")?;
-            let pr = prs_of(&mut conn, id)
+            let pr = prs_of(&mut conn, in_scope, id)
                 .await?
                 .into_iter()
                 .find(|p| p.url == url);
-            let (Some(task), Some(pr)) = (task_locked(&mut conn, id).await?, pr) else {
+            let (Some(task), Some(pr)) = (task_locked(&mut conn, in_scope, id).await?, pr) else {
                 continue;
             };
-            let Some(delivery) = delivery_of(&mut conn, task.project_id).await? else {
+            let Some(delivery) = delivery_of(&mut conn, in_scope, task.project_id).await? else {
                 continue;
             };
             let Some(last) = delivery.last_stage() else {
@@ -196,16 +209,19 @@ impl SqliteStore {
     }
 
     pub(super) async fn fallback_candidates(&self, repo: &str) -> StoreResult<Vec<Task>> {
+        let in_scope = self.db.scope();
         sqlx::query(concat!(
             "SELECT ",
             task_cols!(),
             " FROM tasks
-             WHERE status NOT IN ('done', 'cancelled')
+             WHERE scope_id = ?1 AND status NOT IN ('done', 'cancelled')
                AND EXISTS (SELECT 1 FROM project_delivery d
-                            WHERE d.project_id = tasks.project_id AND d.stages <> '[]'
-                              AND d.github_enabled = 1 AND d.repo = ?)
+                            WHERE d.scope_id = ?1 AND d.project_id = tasks.project_id
+                              AND d.stages <> '[]'
+                              AND d.github_enabled = 1 AND d.repo = ?2)
              ORDER BY created_at, id"
         ))
+        .bind(in_scope)
         .bind(repo)
         .fetch_all(&mut *self.db.read().await?)
         .await?
@@ -219,12 +235,14 @@ impl SqliteStore {
         s: &PrSnapshot,
         now: OffsetDateTime,
     ) -> StoreResult<Option<TaskPr>> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let previous = sqlx::query(concat!(
             "SELECT ",
             pr_cols!(),
-            " FROM task_prs WHERE repo = ? AND number = ?"
+            " FROM task_prs WHERE scope_id = ?1 AND repo = ?2 AND number = ?3"
         ))
+        .bind(in_scope)
         .bind(&s.repo)
         .bind(s.number)
         .fetch_optional(&mut *tx)
@@ -238,15 +256,16 @@ impl SqliteStore {
         };
         sqlx::query(
             "UPDATE task_prs
-                SET ci_state = CASE WHEN head_sha IS ?2 THEN ci_state ELSE 'none' END,
-                    ci_failing = CASE WHEN head_sha IS ?2 THEN ci_failing ELSE '[]' END,
-                    head_ref = ?1, head_sha = ?2, base_ref = ?3, title = ?4, state = ?5,
-                    merged_at = ?6, merge_commit_sha = ?7, mergeable = COALESCE(?8, mergeable),
-                    checked_at = ?9, default_branch = COALESCE(?12, default_branch),
-                    closed_at = CASE WHEN ?5 = 'open' THEN NULL
-                                     ELSE COALESCE(closed_at, ?6, ?9) END
-              WHERE repo = ?10 AND number = ?11",
+                SET ci_state = CASE WHEN head_sha IS ?3 THEN ci_state ELSE 'none' END,
+                    ci_failing = CASE WHEN head_sha IS ?3 THEN ci_failing ELSE '[]' END,
+                    head_ref = ?2, head_sha = ?3, base_ref = ?4, title = ?5, state = ?6,
+                    merged_at = ?7, merge_commit_sha = ?8, mergeable = COALESCE(?9, mergeable),
+                    checked_at = ?10, default_branch = COALESCE(?13, default_branch),
+                    closed_at = CASE WHEN ?6 = 'open' THEN NULL
+                                     ELSE COALESCE(closed_at, ?7, ?10) END
+              WHERE scope_id = ?1 AND repo = ?11 AND number = ?12",
         )
+        .bind(in_scope)
         .bind(&s.head_ref)
         .bind(&s.head_sha)
         .bind(&s.base_ref)
@@ -270,12 +289,15 @@ impl SqliteStore {
         let mut tx = self.db.write().await?;
         // The task's PR, named by repo and number, still at this head (CI is read per head
         // SHA; two PRs of one task can share a head).
-        let pr = match task_locked(&mut tx, w.task).await? {
-            Some(_) => prs_of(&mut tx, w.task).await?.into_iter().find(|p| {
-                p.repo == w.repo
-                    && p.number == Some(w.number)
-                    && p.head_sha.as_deref() == Some(w.head_sha.as_str())
-            }),
+        let pr = match task_locked(&mut tx, in_scope, w.task).await? {
+            Some(_) => prs_of(&mut tx, in_scope, w.task)
+                .await?
+                .into_iter()
+                .find(|p| {
+                    p.repo == w.repo
+                        && p.number == Some(w.number)
+                        && p.head_sha.as_deref() == Some(w.head_sha.as_str())
+                }),
             None => None,
         };
         let Some(pr) = pr else {
@@ -292,12 +314,13 @@ impl SqliteStore {
             }));
         }
         sqlx::query(
-            "UPDATE task_prs SET ci_state = ?1, ci_failing = ?2, checked_at = ?3,
-                    ci_failing_since = CASE ?1 WHEN 'failing' THEN COALESCE(ci_failing_since, ?3)
+            "UPDATE task_prs SET ci_state = ?2, ci_failing = ?3, checked_at = ?4,
+                    ci_failing_since = CASE ?2 WHEN 'failing' THEN COALESCE(ci_failing_since, ?4)
                                                WHEN 'passing' THEN NULL
                                                ELSE ci_failing_since END
-              WHERE task_id = ?4 AND url = ?5",
+              WHERE scope_id = ?1 AND task_id = ?5 AND url = ?6",
         )
+        .bind(in_scope)
         .bind(w.state.as_str())
         .bind(serde_json::to_string(&w.failing).expect("strings serialize"))
         .bind(ts::enc(w.now))
@@ -313,10 +336,11 @@ impl SqliteStore {
             {
                 let sent: i64 = sqlx::query_scalar(
                     "SELECT COUNT(*) FROM task_events
-                      WHERE task_id = ? AND kind = 'ci_changed'
+                      WHERE scope_id = ?1 AND task_id = ?2 AND kind = 'ci_changed'
                         AND json_extract(payload, '$.state') = 'failing'
-                        AND json_extract(payload, '$.head_sha') = ?",
+                        AND json_extract(payload, '$.head_sha') = ?3",
                 )
+                .bind(in_scope)
                 .bind(w.task.to_string())
                 .bind(&w.head_sha)
                 .fetch_one(&mut *tx)
@@ -339,16 +363,18 @@ impl SqliteStore {
     pub(super) async fn record_review(&self, w: &ReviewWrite) -> StoreResult<bool> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        if task_locked(&mut tx, w.task).await?.is_none() {
+        if task_locked(&mut tx, in_scope, w.task).await?.is_none() {
             tx.rollback().await?;
             return Ok(false);
         }
-        let linked: Option<String> =
-            sqlx::query_scalar("SELECT repo FROM task_prs WHERE task_id = ? AND number = ?")
-                .bind(w.task.to_string())
-                .bind(w.number)
-                .fetch_optional(&mut *tx)
-                .await?;
+        let linked: Option<String> = sqlx::query_scalar(
+            "SELECT repo FROM task_prs WHERE scope_id = ?1 AND task_id = ?2 AND number = ?3",
+        )
+        .bind(in_scope)
+        .bind(w.task.to_string())
+        .bind(w.number)
+        .fetch_optional(&mut *tx)
+        .await?;
         let Some(repo) = linked.filter(|r| *r == w.repo) else {
             tx.rollback().await?;
             return Ok(false);
@@ -356,14 +382,15 @@ impl SqliteStore {
         let rounds = w.rounds.unwrap_or(0);
         let mut moved = sqlx::query(
             "UPDATE task_prs
-                SET review_state = ?,
-                    review_comment_cursor = MAX(review_comment_cursor, ?),
-                    review_cursor = MAX(review_cursor, ?),
-                    review_rounds = MAX(review_rounds, ?)
-              WHERE task_id = ? AND number = ?
-                AND (review_state <> ? OR review_comment_cursor < ? OR review_cursor < ?
-                     OR review_rounds < ?)",
+                SET review_state = ?2,
+                    review_comment_cursor = MAX(review_comment_cursor, ?3),
+                    review_cursor = MAX(review_cursor, ?4),
+                    review_rounds = MAX(review_rounds, ?5)
+              WHERE scope_id = ?1 AND task_id = ?6 AND number = ?7
+                AND (review_state <> ?8 OR review_comment_cursor < ?9 OR review_cursor < ?10
+                     OR review_rounds < ?11)",
         )
+        .bind(in_scope)
         .bind(w.review_state.as_str())
         .bind(w.comment_cursor)
         .bind(w.review_cursor)
@@ -405,9 +432,11 @@ impl SqliteStore {
         }
         for (comment, state) in &w.settled {
             moved += sqlx::query(
-                "UPDATE review_findings SET state = ?, updated_at = ?
-                  WHERE task_id = ? AND comment_id = ? AND state = 'open' AND state <> ?",
+                "UPDATE review_findings SET state = ?2, updated_at = ?3
+                  WHERE scope_id = ?1 AND task_id = ?4 AND comment_id = ?5 AND state = 'open'
+                    AND state <> ?6",
             )
+            .bind(in_scope)
             .bind(state.as_str())
             .bind(&now)
             .bind(w.task.to_string())
@@ -429,15 +458,17 @@ impl SqliteStore {
     }
 
     pub(super) async fn review_findings(&self, task: TaskId) -> StoreResult<Vec<ReviewFinding>> {
+        let in_scope = self.db.scope();
         sqlx::query(
             "SELECT f.task_id, f.repo, f.number, f.comment_id, f.severity, f.state, f.author,
                     f.title, f.path, f.line, f.url, f.created_at, f.updated_at
                FROM review_findings f
-               JOIN task_prs p ON p.task_id = f.task_id AND p.repo = f.repo
+               JOIN task_prs p ON p.scope_id = ?1 AND p.task_id = f.task_id AND p.repo = f.repo
                               AND p.number = f.number
-              WHERE f.task_id = ?
+              WHERE f.scope_id = ?1 AND f.task_id = ?2
               ORDER BY f.comment_id",
         )
+        .bind(in_scope)
         .bind(task.to_string())
         .fetch_all(&mut *self.db.read().await?)
         .await?
@@ -463,15 +494,17 @@ impl SqliteStore {
     }
 
     pub(super) async fn reviewed_open_prs(&self) -> StoreResult<Vec<TaskPr>> {
+        let in_scope = self.db.scope();
         sqlx::query(concat!(
             "SELECT ",
             pr_cols!(),
             " FROM task_prs
-             WHERE number IS NOT NULL AND state = 'open' AND review_rounds > 0
-               AND EXISTS (SELECT 1 FROM tasks t WHERE t.id = task_prs.task_id
+             WHERE scope_id = ?1 AND number IS NOT NULL AND state = 'open' AND review_rounds > 0
+               AND EXISTS (SELECT 1 FROM tasks t WHERE t.scope_id = ?1 AND t.id = task_prs.task_id
                              AND t.status NOT IN ('done', 'cancelled'))
              ORDER BY task_id"
         ))
+        .bind(in_scope)
         .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
@@ -488,11 +521,13 @@ impl SqliteStore {
     ) -> StoreResult<bool> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        let current: Option<String> =
-            sqlx::query_scalar("SELECT state FROM github_health WHERE scope = ?")
-                .bind(scope)
-                .fetch_optional(&mut *tx)
-                .await?;
+        let current: Option<String> = sqlx::query_scalar(
+            "SELECT state FROM github_health WHERE scope_id = ?1 AND scope = ?2",
+        )
+        .bind(in_scope)
+        .bind(scope)
+        .fetch_optional(&mut *tx)
+        .await?;
         let ok = state == HealthState::Ok;
         let changed = match current.as_deref() {
             Some(c) => c != state.as_str(),
@@ -521,9 +556,12 @@ impl SqliteStore {
     }
 
     pub(super) async fn github_health(&self) -> StoreResult<Vec<GithubHealth>> {
+        let in_scope = self.db.scope();
         sqlx::query(
-            "SELECT scope, state, since, until, last_ok_at FROM github_health ORDER BY scope",
+            "SELECT scope, state, since, until, last_ok_at FROM github_health
+             WHERE scope_id = ?1 ORDER BY scope",
         )
+        .bind(in_scope)
         .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
@@ -550,11 +588,14 @@ impl SqliteStore {
         task: TaskId,
         number: i64,
     ) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let done = sqlx::query(
-            "UPDATE task_prs SET stacked_on_task = ?2, stacked_on_number = ?3
-              WHERE url = ?1 AND (stacked_on_task IS NOT ?2 OR stacked_on_number IS NOT ?3)",
+            "UPDATE task_prs SET stacked_on_task = ?3, stacked_on_number = ?4
+              WHERE scope_id = ?1 AND url = ?2 AND (stacked_on_task IS NOT ?3
+                OR stacked_on_number IS NOT ?4)",
         )
+        .bind(in_scope)
         .bind(url)
         .bind(task.to_string())
         .bind(number)
@@ -575,15 +616,18 @@ impl SqliteStore {
             crate::store::BranchSide::Head => concat!(
                 "SELECT ",
                 pr_cols!(),
-                " FROM task_prs WHERE repo = ?1 AND head_ref = ?2 ORDER BY linked_at, url"
+                " FROM task_prs WHERE scope_id = ?1 AND repo = ?2 AND head_ref = ?3 ORDER BY
+                 linked_at, url"
             ),
             crate::store::BranchSide::Base => concat!(
                 "SELECT ",
                 pr_cols!(),
-                " FROM task_prs WHERE repo = ?1 AND base_ref = ?2 ORDER BY linked_at, url"
+                " FROM task_prs WHERE scope_id = ?1 AND repo = ?2 AND base_ref = ?3 ORDER BY
+                 linked_at, url"
             ),
         };
         sqlx::query(sql)
+            .bind(self.db.scope())
             .bind(repo)
             .bind(branch)
             .fetch_all(&mut *self.db.read().await?)
@@ -594,11 +638,14 @@ impl SqliteStore {
     }
 
     pub(super) async fn clear_pr_stack_parent(&self, url: &str) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let done = sqlx::query(
             "UPDATE task_prs SET stacked_on_task = NULL, stacked_on_number = NULL
-              WHERE url = ? AND (stacked_on_task IS NOT NULL OR stacked_on_number IS NOT NULL)",
+              WHERE scope_id = ?1 AND url = ?2 AND (stacked_on_task IS NOT NULL
+                OR stacked_on_number IS NOT NULL)",
         )
+        .bind(in_scope)
         .bind(url)
         .execute(&mut *tx)
         .await?
@@ -608,10 +655,13 @@ impl SqliteStore {
     }
 
     pub(super) async fn claim_restack(&self, url: &str, parent_sha: &str) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let done = sqlx::query(
-            "UPDATE task_prs SET restack_sha = ?2 WHERE url = ?1 AND restack_sha IS NOT ?2",
+            "UPDATE task_prs SET restack_sha = ?3 WHERE scope_id = ?1 AND url = ?2
+             AND restack_sha IS NOT ?3",
         )
+        .bind(in_scope)
         .bind(url)
         .bind(parent_sha)
         .execute(&mut *tx)

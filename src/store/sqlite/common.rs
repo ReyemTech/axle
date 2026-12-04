@@ -61,57 +61,78 @@ pub(super) fn parse_text<T: FromStr<Err = String>>(s: &str) -> StoreResult<T> {
 /// The project `id` now is: itself, or the project a merge folded it into.
 pub(super) async fn live_project(
     c: &mut SqliteConnection,
+    in_scope: &str,
     id: ProjectId,
 ) -> StoreResult<ProjectId> {
-    let live: String =
-        sqlx::query_scalar("SELECT COALESCE((SELECT merged_into FROM projects WHERE id = ?1), ?1)")
-            .bind(id.to_string())
-            .fetch_one(&mut *c)
-            .await?;
+    let live: String = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT merged_into FROM projects WHERE scope_id = ?1 AND id = ?2), ?2)",
+    )
+    .bind(in_scope)
+    .bind(id.to_string())
+    .fetch_one(&mut *c)
+    .await?;
     uuid_of(&live)
 }
 
 /// The agent `id` now is: itself, or the agent a merge folded it into.
-pub(super) async fn live_agent(c: &mut SqliteConnection, id: AgentId) -> StoreResult<AgentId> {
-    let live: String =
-        sqlx::query_scalar("SELECT COALESCE((SELECT merged_into FROM agents WHERE id = ?1), ?1)")
-            .bind(id.to_string())
-            .fetch_one(&mut *c)
-            .await?;
+pub(super) async fn live_agent(
+    c: &mut SqliteConnection,
+    in_scope: &str,
+    id: AgentId,
+) -> StoreResult<AgentId> {
+    let live: String = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT merged_into FROM agents WHERE scope_id = ?1 AND id = ?2), ?2)",
+    )
+    .bind(in_scope)
+    .bind(id.to_string())
+    .fetch_one(&mut *c)
+    .await?;
     uuid_of(&live)
 }
 
-pub(super) async fn live_actor(c: &mut SqliteConnection, actor: Actor) -> StoreResult<Actor> {
+pub(super) async fn live_actor(
+    c: &mut SqliteConnection,
+    in_scope: &str,
+    actor: Actor,
+) -> StoreResult<Actor> {
     Ok(match actor {
-        Actor::Agent(a, s) => Actor::Agent(live_agent(c, a).await?, s),
+        Actor::Agent(a, s) => Actor::Agent(live_agent(c, in_scope, a).await?, s),
         Actor::Human => Actor::Human,
     })
 }
 
 /// `task` with every project and agent id it stores resolved (see `merge_project`'s rule):
 /// its project, its creator, and the projects of its request chain.
-pub(super) async fn live_task(c: &mut SqliteConnection, task: &Task) -> StoreResult<Task> {
+pub(super) async fn live_task(
+    c: &mut SqliteConnection,
+    in_scope: &str,
+    task: &Task,
+) -> StoreResult<Task> {
     let mut live = task.clone();
-    live.project_id = live_project(c, task.project_id).await?;
-    live.created_by = live_actor(c, task.created_by).await?;
+    live.project_id = live_project(c, in_scope, task.project_id).await?;
+    live.created_by = live_actor(c, in_scope, task.created_by).await?;
     for p in &mut live.request_chain {
-        *p = live_project(c, *p).await?;
+        *p = live_project(c, in_scope, *p).await?;
     }
     Ok(live)
 }
 
 /// `m` with every project and agent id it stores resolved (see `merge_project`'s rule).
-pub(super) async fn live_message(c: &mut SqliteConnection, m: &Message) -> StoreResult<Message> {
+pub(super) async fn live_message(
+    c: &mut SqliteConnection,
+    in_scope: &str,
+    m: &Message,
+) -> StoreResult<Message> {
     let mut m = m.clone();
     if let Some(p) = m.project_id {
-        m.project_id = Some(live_project(c, p).await?);
+        m.project_id = Some(live_project(c, in_scope, p).await?);
     }
     m.to = match m.to {
-        Address::Project(p) => Address::Project(live_project(c, p).await?),
-        Address::Agent(a) => Address::Agent(live_agent(c, a).await?),
+        Address::Project(p) => Address::Project(live_project(c, in_scope, p).await?),
+        Address::Agent(a) => Address::Agent(live_agent(c, in_scope, a).await?),
         other => other,
     };
-    m.from = live_actor(c, m.from).await?;
+    m.from = live_actor(c, in_scope, m.from).await?;
     Ok(m)
 }
 
@@ -325,7 +346,7 @@ pub(super) async fn insert_event(
     event: &TaskEvent,
     token: Option<TokenId>,
 ) -> StoreResult<()> {
-    let (agent, session) = live_actor(&mut *conn, event.actor).await?.ids();
+    let (agent, session) = live_actor(&mut *conn, in_scope, event.actor).await?.ids();
     sqlx::query(
         "INSERT INTO task_events
              (scope_id, id, task_id, kind, actor_agent_id, actor_session_id, token_id, note,
@@ -344,7 +365,7 @@ pub(super) async fn insert_event(
     .bind(ts::enc(event.at))
     .execute(&mut *conn)
     .await?;
-    close_task_delegations(conn, event.task_id, event.at).await
+    close_task_delegations(conn, in_scope, event.task_id, event.at).await
 }
 
 /// The task's outcome closes its delegations: when `task` is `done` or `cancelled`, every
@@ -352,16 +373,18 @@ pub(super) async fn insert_event(
 /// records an event, so `insert_event` runs this inside the change's transaction.
 async fn close_task_delegations(
     conn: &mut SqliteConnection,
+    in_scope: &str,
     task: TaskId,
     at: OffsetDateTime,
 ) -> StoreResult<()> {
     sqlx::query(
         "UPDATE delegations
-            SET status = 'done', finished_at = COALESCE(finished_at, ?1), finished_by = 'task'
-          WHERE task_id = ?2 AND status = 'active'
+            SET status = 'done', finished_at = COALESCE(finished_at, ?2), finished_by = 'task'
+          WHERE scope_id = ?1 AND task_id = ?3 AND status = 'active'
             AND EXISTS (SELECT 1 FROM tasks
-                         WHERE id = ?2 AND status IN ('done', 'cancelled'))",
+                         WHERE scope_id = ?1 AND id = ?3 AND status IN ('done', 'cancelled'))",
     )
+    .bind(in_scope)
     .bind(ts::enc(at))
     .bind(task.to_string())
     .execute(&mut *conn)
@@ -436,8 +459,10 @@ pub(super) async fn parent_step(
     token: Option<TokenId>,
 ) -> StoreResult<ParentStep> {
     let Some(row) = sqlx::query(
-        "SELECT status, delivery_stage, project_id, auto_parent FROM tasks WHERE id = ?",
+        "SELECT status, delivery_stage, project_id, auto_parent FROM tasks WHERE scope_id = ?1
+         AND id = ?2",
     )
+    .bind(in_scope)
     .bind(parent.to_string())
     .fetch_optional(&mut *conn)
     .await?
@@ -450,7 +475,8 @@ pub(super) async fn parent_step(
     let status: TaskStatus = parse_text(row.try_get("status")?)?;
     if status == TaskStatus::Delivering {
         let project = uuid_of(row.try_get("project_id")?)?;
-        let moved = follow_children(conn, parent, project, opt_stage(&row)?, source).await?;
+        let moved =
+            follow_children(conn, in_scope, parent, project, opt_stage(&row)?, source).await?;
         return Ok(match moved {
             Some((p, ev)) => ParentStep::Moved(p, ev),
             None => ParentStep::Unchanged,
@@ -460,8 +486,10 @@ pub(super) async fn parent_step(
         return Ok(ParentStep::Unchanged);
     }
     let open: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM tasks WHERE parent_id = ? AND status NOT IN ('done', 'cancelled')",
+        "SELECT COUNT(*) FROM tasks WHERE scope_id = ?1 AND parent_id = ?2
+         AND status NOT IN ('done', 'cancelled')",
     )
+    .bind(in_scope)
     .bind(parent.to_string())
     .fetch_one(&mut *conn)
     .await?;
@@ -471,12 +499,12 @@ pub(super) async fn parent_step(
     if status == TaskStatus::Claimed && row.try_get::<bool, _>("auto_parent")? {
         let project = uuid_of(row.try_get("project_id")?)?;
         let finish = auto_finish(
-            &project_stages(conn, project).await?,
-            own_stage(conn, parent).await?,
-            pr_of(conn, parent).await?.is_some(),
-            &child_states(conn, parent).await?,
+            &project_stages(conn, in_scope, project).await?,
+            own_stage(conn, in_scope, parent).await?,
+            pr_of(conn, in_scope, parent).await?.is_some(),
+            &child_states(conn, in_scope, parent).await?,
         );
-        if let Some(p) = auto_finish_row(conn, parent, finish, source).await? {
+        if let Some(p) = auto_finish_row(conn, in_scope, parent, finish, source).await? {
             insert_event(
                 conn,
                 in_scope,
@@ -495,11 +523,12 @@ pub(super) async fn parent_step(
         // Never a `done` row, so `done_at` / `acked_at` need no handling here.
         TaskStatus::Claimed => sqlx::query(concat!(
             "UPDATE tasks SET status = 'review', lease_expires_at = NULL,
-                    version = version + 1, updated_at = ?
-              WHERE id = ?
+                    version = version + 1, updated_at = ?2
+              WHERE scope_id = ?1 AND id = ?3
               RETURNING ",
             task_cols!()
         ))
+        .bind(in_scope)
         .bind(ts::enc(source.at))
         .bind(parent.to_string())
         .fetch_optional(&mut *conn)
@@ -525,20 +554,22 @@ pub(super) async fn parent_step(
 /// ends; a `done` one gets `done_at`, a `delivering` one its stage.
 async fn auto_finish_row(
     conn: &mut SqliteConnection,
+    in_scope: &str,
     parent: TaskId,
     finish: AutoFinish,
     source: &TaskEvent,
 ) -> StoreResult<Option<Task>> {
     sqlx::query(concat!(
         "UPDATE tasks
-            SET status = ?3, lease_expires_at = NULL,
-                done_at = CASE WHEN ?3 = 'done' THEN ?1 ELSE NULL END,
-                delivery_stage = COALESCE(?4, delivery_stage),
-                version = version + 1, updated_at = ?1
-          WHERE id = ?2 AND status = 'claimed'
+            SET status = ?4, lease_expires_at = NULL,
+                done_at = CASE WHEN ?4 = 'done' THEN ?2 ELSE NULL END,
+                delivery_stage = COALESCE(?5, delivery_stage),
+                version = version + 1, updated_at = ?2
+          WHERE scope_id = ?1 AND id = ?3 AND status = 'claimed'
           RETURNING ",
         task_cols!()
     ))
+    .bind(in_scope)
     .bind(ts::enc(source.at))
     .bind(parent.to_string())
     .bind(finish.status().as_str())
@@ -555,19 +586,20 @@ async fn auto_finish_row(
 /// or `None` when it stays. The own stage is read from `task_stages` (see `ParentState`).
 pub(super) async fn follow_children(
     conn: &mut SqliteConnection,
+    in_scope: &str,
     parent: TaskId,
     project: ProjectId,
     stage: Option<DeliveryStage>,
     source: &TaskEvent,
 ) -> StoreResult<Option<(Task, TaskEvent)>> {
-    let has_pr = pr_of(conn, parent).await?.is_some();
+    let has_pr = pr_of(conn, in_scope, parent).await?.is_some();
     let state = ParentState {
         stage,
         has_pr,
-        own: own_stage(conn, parent).await?,
+        own: own_stage(conn, in_scope, parent).await?,
     };
-    let stages = project_stages(conn, project).await?;
-    let children = child_states(conn, parent).await?;
+    let stages = project_stages(conn, in_scope, project).await?;
+    let children = child_states(conn, in_scope, parent).await?;
     let Some(change) = recompute_parent(&stages, &state, &children) else {
         return Ok(None);
     };
@@ -576,17 +608,19 @@ pub(super) async fn follow_children(
         // release that closes it is not hidden behind the derived `merged`.
         ParentMove::Done => sqlx::query(concat!(
             "UPDATE tasks
-                SET status = 'done', done_at = ?1,
-                    delivery_stage = COALESCE(?3, delivery_stage),
-                    version = version + 1, updated_at = ?1
-              WHERE id = ?2 AND status = 'delivering'
+                SET status = 'done', done_at = ?2,
+                    delivery_stage = COALESCE(?4, delivery_stage),
+                    version = version + 1, updated_at = ?2
+              WHERE scope_id = ?1 AND id = ?3 AND status = 'delivering'
               RETURNING ",
             task_cols!()
         ))
+        .bind(in_scope)
         .bind(ts::enc(source.at))
         .bind(parent.to_string())
         .bind(state.stage.max(state.own).map(|s| s.as_str())),
         ParentMove::Stage(stage) => sqlx::query(PARENT_STAGE_SQL.as_str())
+            .bind(in_scope)
             .bind(ts::enc(source.at))
             .bind(parent.to_string())
             .bind(stage.as_str())
@@ -601,11 +635,12 @@ pub(super) async fn follow_children(
     Ok(updated.map(|p| (p, parent_move_event(parent, change, source))))
 }
 
-/// The parent rule's forward-only stage move. Binds: at, id, stage, stage rank.
+/// The parent rule's forward-only stage move. Binds: scope, at, id, stage, stage rank.
 pub(super) static PARENT_STAGE_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "UPDATE tasks SET delivery_stage = ?3, version = version + 1, updated_at = ?1
-          WHERE id = ?2 AND status = 'delivering' AND {STAGE_RANK_SQL} < ?4
+        "UPDATE tasks SET delivery_stage = ?4, version = version + 1, updated_at = ?2
+          WHERE scope_id = ?1 AND id = ?3 AND status = 'delivering'
+            AND {STAGE_RANK_SQL} < ?5
           RETURNING {}",
         task_cols!()
     )
@@ -614,12 +649,15 @@ pub(super) static PARENT_STAGE_SQL: LazyLock<String> = LazyLock::new(|| {
 /// The furthest stage the task's own PR reached (its `task_stages` rows).
 pub(super) async fn own_stage(
     conn: &mut SqliteConnection,
+    in_scope: &str,
     task: TaskId,
 ) -> StoreResult<Option<DeliveryStage>> {
-    let rows: Vec<String> = sqlx::query_scalar("SELECT stage FROM task_stages WHERE task_id = ?")
-        .bind(task.to_string())
-        .fetch_all(&mut *conn)
-        .await?;
+    let rows: Vec<String> =
+        sqlx::query_scalar("SELECT stage FROM task_stages WHERE scope_id = ?1 AND task_id = ?2")
+            .bind(in_scope)
+            .bind(task.to_string())
+            .fetch_all(&mut *conn)
+            .await?;
     Ok(rows
         .iter()
         .map(|s| parse_text::<DeliveryStage>(s))
@@ -631,22 +669,27 @@ pub(super) async fn own_stage(
 /// The project's enabled stages (none without a settings row).
 pub(super) async fn project_stages(
     conn: &mut SqliteConnection,
+    in_scope: &str,
     project: ProjectId,
 ) -> StoreResult<Vec<DeliveryStage>> {
-    let stages: Option<String> =
-        sqlx::query_scalar("SELECT stages FROM project_delivery WHERE project_id = ?")
-            .bind(project.to_string())
-            .fetch_optional(&mut *conn)
-            .await?;
+    let stages: Option<String> = sqlx::query_scalar(
+        "SELECT stages FROM project_delivery WHERE scope_id = ?1 AND project_id = ?2",
+    )
+    .bind(in_scope)
+    .bind(project.to_string())
+    .fetch_optional(&mut *conn)
+    .await?;
     stages.map_or(Ok(Vec::new()), |s| stages_from_json(&s))
 }
 
 /// What the parent rule needs of each child of `parent`.
 pub(super) async fn child_states(
     conn: &mut SqliteConnection,
+    in_scope: &str,
     parent: TaskId,
 ) -> StoreResult<Vec<ChildState>> {
-    sqlx::query("SELECT status, delivery_stage FROM tasks WHERE parent_id = ?")
+    sqlx::query("SELECT status, delivery_stage FROM tasks WHERE scope_id = ?1 AND parent_id = ?2")
+        .bind(in_scope)
         .bind(parent.to_string())
         .fetch_all(&mut *conn)
         .await?
@@ -718,12 +761,17 @@ pub(super) fn pr_from(row: &SqliteRow) -> StoreResult<TaskPr> {
 }
 
 /// The task's PRs in stack order (see `stack_order`).
-pub(super) async fn prs_of(conn: &mut SqliteConnection, task: TaskId) -> StoreResult<Vec<TaskPr>> {
+pub(super) async fn prs_of(
+    conn: &mut SqliteConnection,
+    in_scope: &str,
+    task: TaskId,
+) -> StoreResult<Vec<TaskPr>> {
     let rows = sqlx::query(concat!(
         "SELECT ",
         pr_cols!(),
-        " FROM task_prs WHERE task_id = ?"
+        " FROM task_prs WHERE scope_id = ?1 AND task_id = ?2"
     ))
+    .bind(in_scope)
     .bind(task.to_string())
     .fetch_all(&mut *conn)
     .await?
@@ -736,46 +784,57 @@ pub(super) async fn prs_of(conn: &mut SqliteConnection, task: TaskId) -> StoreRe
 /// The task's PR as one: the last open of its stack, else the last merged (`current_pr`).
 pub(super) async fn pr_of(
     conn: &mut SqliteConnection,
+    in_scope: &str,
     task: TaskId,
 ) -> StoreResult<Option<TaskPr>> {
-    Ok(crate::store::current_pr(&prs_of(conn, task).await?).cloned())
+    Ok(crate::store::current_pr(&prs_of(conn, in_scope, task).await?).cloned())
 }
 
 pub(super) async fn task_locked(
     conn: &mut SqliteConnection,
+    in_scope: &str,
     id: TaskId,
 ) -> StoreResult<Option<Task>> {
-    sqlx::query(concat!("SELECT ", task_cols!(), " FROM tasks WHERE id = ?"))
-        .bind(id.to_string())
-        .fetch_optional(&mut *conn)
-        .await?
-        .as_ref()
-        .map(task_from)
-        .transpose()
+    sqlx::query(concat!(
+        "SELECT ",
+        task_cols!(),
+        " FROM tasks WHERE scope_id = ?1 AND id = ?2"
+    ))
+    .bind(in_scope)
+    .bind(id.to_string())
+    .fetch_optional(&mut *conn)
+    .await?
+    .as_ref()
+    .map(task_from)
+    .transpose()
 }
 
-/// Project / task messages (alias `m`) due to `?1` (agent, or NULL for the human) that it has
-/// no row for yet: broadcasts to its home project after its cursor, and posts in threads of
-/// tasks it owns or created. Never its own mail. A row of an agent folded into `?1` counts as
+/// Project / task messages (alias `m`) due to `?2` (agent, or NULL for the human) that it has
+/// no row for yet, in scope `?1`: broadcasts to its home project after its cursor, and posts
+/// in threads of tasks it owns or created. Never its own mail. The caller filters `m` itself.
+/// A row of an agent folded into `?2` counts as
 /// its row: a fold moves task ownership and creation to the survivor, and a post the folded
 /// agent already acked must not come back unread. A delivery that was separately due to the
 /// survivor is not hidden: the merge gives it its own row before the fold.
 macro_rules! pending_messages {
     () => {
-        "m.from_agent_id IS NOT ?1
+        "m.from_agent_id IS NOT ?2
          AND ((m.to_kind = 'project'
                AND EXISTS (SELECT 1 FROM agent_cursors c
-                           WHERE c.agent_id = ?1 AND c.project_id = m.to_id
+                           WHERE c.scope_id = ?1 AND c.agent_id = ?2
+                             AND c.project_id = m.to_id
                              AND m.seq > c.acked_seq))
               OR (m.to_kind = 'task'
                   AND EXISTS (SELECT 1 FROM tasks t
-                              WHERE t.id = m.task_id
-                                AND (t.owner_agent_id = ?1 OR t.created_by_agent_id IS ?1))))
+                              WHERE t.scope_id = ?1 AND t.id = m.task_id
+                                AND (t.owner_agent_id = ?2 OR t.created_by_agent_id IS ?2))))
          AND NOT EXISTS (SELECT 1 FROM message_recipients r
-                         WHERE r.message_id = m.id AND r.recipient_session_id IS NULL
-                           AND (r.recipient_agent_id IS ?1
+                         WHERE r.scope_id = ?1 AND r.message_id = m.id
+                           AND r.recipient_session_id IS NULL
+                           AND (r.recipient_agent_id IS ?2
                                 OR r.recipient_agent_id IN
-                                   (SELECT f.id FROM agents f WHERE f.merged_into = ?1)))"
+                                   (SELECT f.id FROM agents f
+                                     WHERE f.scope_id = ?1 AND f.merged_into = ?2)))"
     };
 }
 
@@ -785,7 +844,7 @@ pub(super) async fn insert_message(
     m: &Message,
     token: Option<TokenId>,
 ) -> StoreResult<Message> {
-    let live = live_message(&mut *conn, m).await?;
+    let live = live_message(&mut *conn, in_scope, m).await?;
     let m = &live;
     let (from_agent, from_session) = m.from.ids();
     let (to_kind, to_id) = m.to.columns();
@@ -832,14 +891,16 @@ pub(super) async fn insert_message(
 
 pub(super) async fn materialize_for(
     conn: &mut SqliteConnection,
+    in_scope: &str,
     agent: Option<&str>,
 ) -> StoreResult<()> {
     sqlx::query(concat!(
         "INSERT INTO message_recipients (scope_id, message_id, recipient_agent_id)
-         SELECT m.scope_id, m.id, ?1 FROM messages m WHERE ",
+         SELECT m.scope_id, m.id, ?2 FROM messages m WHERE m.scope_id = ?1 AND ",
         pending_messages!(),
         " ON CONFLICT DO NOTHING"
     ))
+    .bind(in_scope)
     .bind(agent)
     .execute(&mut *conn)
     .await?;
@@ -851,27 +912,31 @@ pub(super) async fn materialize_for(
 /// waits on never reaches `task`.
 pub(super) async fn wait_allowed(
     conn: &mut SqliteConnection,
+    in_scope: &str,
     task: TaskId,
     target: TaskId,
 ) -> StoreResult<bool> {
     Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM tasks WHERE id = ?1
+        "SELECT EXISTS (SELECT 1 FROM tasks WHERE scope_id = ?1 AND id = ?2
                                               AND status NOT IN ('done', 'cancelled'))
-            AND ?1 <> ?2
-            AND ?1 NOT IN (WITH RECURSIVE anc(id) AS (
-                               SELECT parent_id FROM tasks WHERE id = ?2 AND parent_id IS NOT NULL
+            AND ?2 <> ?3
+            AND ?2 NOT IN (WITH RECURSIVE anc(id) AS (
+                               SELECT parent_id FROM tasks WHERE scope_id = ?1 AND id = ?3
+                                 AND parent_id IS NOT NULL
                                UNION
                                SELECT t.parent_id FROM tasks t JOIN anc ON t.id = anc.id
-                                WHERE t.parent_id IS NOT NULL)
+                                WHERE t.scope_id = ?1 AND t.parent_id IS NOT NULL)
                            SELECT id FROM anc)
-            AND ?2 NOT IN (WITH RECURSIVE chain(id) AS (
-                               SELECT ?1
+            AND ?3 NOT IN (WITH RECURSIVE chain(id) AS (
+                               SELECT ?2
                                UNION
                                SELECT t.waiting_task_id FROM tasks t JOIN chain ON t.id = chain.id
-                                WHERE t.status = 'blocked' AND t.waiting_kind = 'task'
+                                WHERE t.scope_id = ?1 AND t.status = 'blocked'
+                                  AND t.waiting_kind = 'task'
                                   AND t.waiting_task_id IS NOT NULL)
                            SELECT id FROM chain)",
     )
+    .bind(in_scope)
     .bind(target.to_string())
     .bind(task.to_string())
     .fetch_one(&mut *conn)
@@ -892,9 +957,11 @@ pub(super) async fn unblock_waiting(
         "SELECT ",
         task_cols!(),
         " FROM tasks
-         WHERE status = 'blocked' AND waiting_kind = 'task' AND waiting_task_id = ?
+         WHERE scope_id = ?1 AND status = 'blocked' AND waiting_kind = 'task'
+           AND waiting_task_id = ?2
          ORDER BY created_at, id"
     ))
+    .bind(in_scope)
     .bind(done.id.to_string())
     .fetch_all(&mut *conn)
     .await?
@@ -908,8 +975,9 @@ pub(super) async fn unblock_waiting(
             Some(s) => {
                 sqlx::query_scalar(
                     "SELECT EXISTS (SELECT 1 FROM sessions
-                                     WHERE id = ? AND last_heartbeat_at >= ?)",
+                                     WHERE scope_id = ?1 AND id = ?2 AND last_heartbeat_at >= ?3)",
                 )
+                .bind(in_scope)
                 .bind(s.to_string())
                 .bind(ts::enc(rule.live_since))
                 .fetch_one(&mut *conn)
@@ -919,12 +987,13 @@ pub(super) async fn unblock_waiting(
         };
         let row = if live {
             sqlx::query(concat!(
-                "UPDATE tasks SET status = 'claimed', lease_expires_at = ?, ",
+                "UPDATE tasks SET status = 'claimed', lease_expires_at = ?2, ",
                 clear_block!(),
-                ", version = version + 1, updated_at = ?
-                 WHERE id = ? AND status = 'blocked' RETURNING ",
+                ", version = version + 1, updated_at = ?3
+                 WHERE scope_id = ?1 AND id = ?4 AND status = 'blocked' RETURNING ",
                 task_cols!()
             ))
+            .bind(in_scope)
             .bind(ts::enc(now + dep.lease_ttl.unwrap_or(rule.default_ttl)))
             .bind(&at)
             .bind(dep.id.to_string())
@@ -935,10 +1004,11 @@ pub(super) async fn unblock_waiting(
                 "UPDATE tasks SET status = 'open', owner_session_id = NULL, owner_agent_id = NULL,
                         lease_expires_at = NULL, plan_state = 'none', ",
                 clear_block!(),
-                ", version = version + 1, updated_at = ?
-                 WHERE id = ? AND status = 'blocked' RETURNING ",
+                ", version = version + 1, updated_at = ?2
+                 WHERE scope_id = ?1 AND id = ?3 AND status = 'blocked' RETURNING ",
                 task_cols!()
             ))
+            .bind(in_scope)
             .bind(&at)
             .bind(dep.id.to_string())
             .fetch_optional(&mut *conn)
@@ -1020,21 +1090,26 @@ pub(super) async fn transition_in(
     let set_waiting = block.waiting_on.is_some();
     let waiting = block.waiting_on.as_ref();
     if let Some(target) = waiting.and_then(|w| w.task())
-        && !wait_allowed(conn, req.task, target).await?
+        && !wait_allowed(conn, in_scope, req.task, target).await?
     {
         return Ok(None);
     }
     // The values an update replaces, read under the write lock.
     let mut event = req.event.clone();
     if block.record_previous {
-        let previous = sqlx::query(concat!("SELECT ", task_cols!(), " FROM tasks WHERE id = ?"))
-            .bind(req.task.to_string())
-            .fetch_optional(&mut *conn)
-            .await?
-            .as_ref()
-            .map(task_from)
-            .transpose()?
-            .and_then(|t| t.block);
+        let previous = sqlx::query(concat!(
+            "SELECT ",
+            task_cols!(),
+            " FROM tasks WHERE scope_id = ?1 AND id = ?2"
+        ))
+        .bind(in_scope)
+        .bind(req.task.to_string())
+        .fetch_optional(&mut *conn)
+        .await?
+        .as_ref()
+        .map(task_from)
+        .transpose()?
+        .and_then(|t| t.block);
         event.payload = Some(block_previous_payload(
             event.payload.as_ref(),
             previous.as_ref(),
@@ -1043,44 +1118,45 @@ pub(super) async fn transition_in(
     let to = req.to.map(|s| s.as_str());
     let updated = sqlx::query(concat!(
         "UPDATE tasks
-            SET status = COALESCE(?, status),
-                plan_state = COALESCE(?, plan_state),
-                sanctioned = COALESCE(?, sanctioned),
-                lease_expires_at = CASE WHEN ? THEN lease_expires_at ELSE ? END,
-                owner_session_id = CASE WHEN ? THEN NULL ELSE owner_session_id END,
-                owner_agent_id = CASE WHEN ? THEN NULL ELSE owner_agent_id END,
-                done_at = CASE WHEN COALESCE(?, status) = 'done' AND status <> 'done' THEN ?
-                               WHEN COALESCE(?, status) = 'done' THEN done_at
+            SET status = COALESCE(?2, status),
+                plan_state = COALESCE(?3, plan_state),
+                sanctioned = COALESCE(?4, sanctioned),
+                lease_expires_at = CASE WHEN ?5 THEN lease_expires_at ELSE ?6 END,
+                owner_session_id = CASE WHEN ?7 THEN NULL ELSE owner_session_id END,
+                owner_agent_id = CASE WHEN ?8 THEN NULL ELSE owner_agent_id END,
+                done_at = CASE WHEN COALESCE(?9, status) = 'done' AND status <> 'done' THEN ?10
+                               WHEN COALESCE(?11, status) = 'done' THEN done_at
                                ELSE NULL END,
-                acked_at = CASE WHEN COALESCE(?, status) = 'done' THEN acked_at
+                acked_at = CASE WHEN COALESCE(?12, status) = 'done' THEN acked_at
                                 ELSE NULL END,
-                block_reason = CASE WHEN COALESCE(?, status) <> 'blocked' THEN NULL
-                                    ELSE COALESCE(?, block_reason) END,
-                blocked_at = CASE WHEN COALESCE(?, status) <> 'blocked' THEN NULL
-                                  WHEN status <> 'blocked' THEN ?
+                block_reason = CASE WHEN COALESCE(?13, status) <> 'blocked' THEN NULL
+                                    ELSE COALESCE(?14, block_reason) END,
+                blocked_at = CASE WHEN COALESCE(?15, status) <> 'blocked' THEN NULL
+                                  WHEN status <> 'blocked' THEN ?16
                                   ELSE blocked_at END,
-                waiting_kind = CASE WHEN COALESCE(?, status) <> 'blocked' THEN NULL
-                                    WHEN ? THEN ? ELSE waiting_kind END,
-                waiting_task_id = CASE WHEN COALESCE(?, status) <> 'blocked' THEN NULL
-                                       WHEN ? THEN ? ELSE waiting_task_id END,
-                waiting_text = CASE WHEN COALESCE(?, status) <> 'blocked' THEN NULL
-                                    WHEN ? THEN ? ELSE waiting_text END,
-                unblock_text = CASE WHEN COALESCE(?, status) <> 'blocked' THEN NULL
-                                    ELSE COALESCE(?, unblock_text) END,
-                delivery_stage = COALESCE(?, delivery_stage),
-                version = version + 1, updated_at = ?
-          WHERE id = ?
-            AND instr(?, ',' || status || ',') > 0
-            AND (? IS NULL OR instr(?, ',' || plan_state || ',') > 0)
-            AND (? IS NULL OR owner_session_id = ?)
-            AND (? IS NULL
-                 OR ? = (SELECT p.id FROM messages p
-                          WHERE p.task_id = tasks.id AND p.kind = 'plan'
+                waiting_kind = CASE WHEN COALESCE(?17, status) <> 'blocked' THEN NULL
+                                    WHEN ?18 THEN ?19 ELSE waiting_kind END,
+                waiting_task_id = CASE WHEN COALESCE(?20, status) <> 'blocked' THEN NULL
+                                       WHEN ?21 THEN ?22 ELSE waiting_task_id END,
+                waiting_text = CASE WHEN COALESCE(?23, status) <> 'blocked' THEN NULL
+                                    WHEN ?24 THEN ?25 ELSE waiting_text END,
+                unblock_text = CASE WHEN COALESCE(?26, status) <> 'blocked' THEN NULL
+                                    ELSE COALESCE(?27, unblock_text) END,
+                delivery_stage = COALESCE(?28, delivery_stage),
+                version = version + 1, updated_at = ?29
+          WHERE scope_id = ?1 AND id = ?30
+            AND instr(?31, ',' || status || ',') > 0
+            AND (?32 IS NULL OR instr(?33, ',' || plan_state || ',') > 0)
+            AND (?34 IS NULL OR owner_session_id = ?35)
+            AND (?36 IS NULL
+                 OR ?37 = (SELECT p.id FROM messages p
+                          WHERE p.scope_id = ?1 AND p.task_id = tasks.id AND p.kind = 'plan'
                           ORDER BY p.seq DESC LIMIT 1))
-            AND (? IS NULL OR version = ?)
+            AND (?38 IS NULL OR version = ?39)
           RETURNING ",
         task_cols!()
     ))
+    .bind(in_scope)
     .bind(req.to.map(|s| s.as_str()))
     .bind(req.plan_to.map(|s| s.as_str()))
     .bind(req.sanctioned)
@@ -1133,12 +1209,13 @@ pub(super) async fn transition_in(
     if req.archive_plans {
         sqlx::query(
             "UPDATE message_recipients
-                SET acked_at = ?1, delivered_at = COALESCE(delivered_at, ?1)
-              WHERE recipient_agent_id IS NULL AND recipient_session_id IS NULL
+                SET acked_at = ?2, delivered_at = COALESCE(delivered_at, ?2)
+              WHERE scope_id = ?1 AND recipient_agent_id IS NULL AND recipient_session_id IS NULL
                 AND acked_at IS NULL
                 AND message_id IN (SELECT id FROM messages
-                                    WHERE task_id = ?2 AND kind = 'plan')",
+                                    WHERE scope_id = ?1 AND task_id = ?3 AND kind = 'plan')",
         )
+        .bind(in_scope)
         .bind(ts::enc(req.now))
         .bind(req.task.to_string())
         .execute(&mut *conn)

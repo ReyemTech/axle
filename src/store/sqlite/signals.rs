@@ -13,10 +13,11 @@ use crate::store::{
 use super::SqliteStore;
 use super::common::{live_project, parse_text, put_scope_key, ts, uuid_of};
 
-/// The project id a read uses: a project folded by a merge reads the one it moved into.
+/// The project id (`?2`, in scope `?1`) a read uses: a project folded by a merge reads the one
+/// it moved into.
 macro_rules! live {
     () => {
-        "COALESCE((SELECT merged_into FROM projects WHERE id = ?1), ?1)"
+        "COALESCE((SELECT merged_into FROM projects WHERE scope_id = ?1 AND id = ?2), ?2)"
     };
 }
 
@@ -66,10 +67,12 @@ impl SqliteStore {
     pub(super) async fn record_version(&self, v: &DeliveryVersion) -> StoreResult<bool> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        let project = live_project(&mut tx, v.project_id).await?;
+        let project = live_project(&mut tx, in_scope, v.project_id).await?;
         let existing: Option<String> = sqlx::query_scalar(
-            "SELECT task_ids FROM delivery_versions WHERE project_id = ?1 AND version = ?2",
+            "SELECT task_ids FROM delivery_versions WHERE scope_id = ?1 AND project_id = ?2
+             AND version = ?3",
         )
+        .bind(in_scope)
         .bind(project.to_string())
         .bind(&v.version)
         .fetch_optional(&mut *tx)
@@ -97,9 +100,10 @@ impl SqliteStore {
                 let merged = merge_task_ids(&had, &v.task_ids);
                 if merged.len() != had.len() {
                     sqlx::query(
-                        "UPDATE delivery_versions SET task_ids = ?3
-                          WHERE project_id = ?1 AND version = ?2",
+                        "UPDATE delivery_versions SET task_ids = ?4
+                          WHERE scope_id = ?1 AND project_id = ?2 AND version = ?3",
                     )
+                    .bind(in_scope)
                     .bind(project.to_string())
                     .bind(&v.version)
                     .bind(task_ids_to_json(&merged))
@@ -122,10 +126,11 @@ impl SqliteStore {
             "SELECT ",
             version_cols!(),
             " FROM delivery_versions
-              WHERE project_id = ",
+              WHERE scope_id = ?1 AND project_id = ",
             live!(),
-            " AND version = ?2"
+            " AND version = ?3"
         ))
+        .bind(self.db.scope())
         .bind(project.to_string())
         .bind(version)
         .fetch_optional(&mut *self.db.read().await?)
@@ -143,11 +148,12 @@ impl SqliteStore {
         sqlx::query(concat!(
             "SELECT ",
             version_cols!(),
-            " FROM delivery_versions WHERE project_id = ",
+            " FROM delivery_versions WHERE scope_id = ?1 AND project_id = ",
             live!(),
             "
-              ORDER BY released_at DESC, version DESC LIMIT ?2"
+              ORDER BY released_at DESC, version DESC LIMIT ?3"
         ))
+        .bind(self.db.scope())
         .bind(project.to_string())
         .bind(i64::from(limit))
         .fetch_all(&mut *self.db.read().await?)
@@ -164,14 +170,16 @@ impl SqliteStore {
     ) -> StoreResult<Vec<TaskId>> {
         let prefix = sha_prefix.to_ascii_lowercase();
         let ids: Vec<String> = sqlx::query_scalar(concat!(
-            "SELECT DISTINCT t.id FROM tasks t JOIN task_prs p ON p.task_id = t.id
-              WHERE t.project_id = ",
+            "SELECT DISTINCT t.id FROM tasks t JOIN task_prs p ON p.scope_id = ?1
+             AND p.task_id = t.id
+              WHERE t.scope_id = ?1 AND t.project_id = ",
             live!(),
             " AND t.status NOT IN ('done', 'cancelled')
                 AND p.merge_commit_sha IS NOT NULL
-                AND substr(lower(p.merge_commit_sha), 1, length(?2)) = ?2
+                AND substr(lower(p.merge_commit_sha), 1, length(?3)) = ?3
               ORDER BY t.id"
         ))
+        .bind(self.db.scope())
         .bind(project.to_string())
         .bind(&prefix)
         .fetch_all(&mut *self.db.read().await?)
@@ -188,11 +196,12 @@ impl SqliteStore {
             return Ok(None);
         };
         let ids: Vec<String> = sqlx::query_scalar(concat!(
-            "SELECT id FROM tasks WHERE project_id = ",
+            "SELECT id FROM tasks WHERE scope_id = ?1 AND project_id = ",
             live!(),
-            " AND lower(substr(id, -8)) = ?2
+            " AND lower(substr(id, -8)) = ?3
               LIMIT 2"
         ))
+        .bind(self.db.scope())
         .bind(project.to_string())
         .bind(tail)
         .fetch_all(&mut *self.db.read().await?)
@@ -211,11 +220,12 @@ impl SqliteStore {
         sqlx::query(concat!(
             "SELECT ",
             signal_cols!(),
-            " FROM delivery_signals WHERE project_id = ",
+            " FROM delivery_signals WHERE scope_id = ?1 AND project_id = ",
             live!(),
             "
-              ORDER BY received_at DESC, id DESC LIMIT ?2"
+              ORDER BY received_at DESC, id DESC LIMIT ?3"
         ))
+        .bind(self.db.scope())
         .bind(project.to_string())
         .bind(i64::from(limit))
         .fetch_all(&mut *self.db.read().await?)
@@ -232,10 +242,11 @@ impl SqliteStore {
     ) -> StoreResult<bool> {
         Ok(sqlx::query_scalar(concat!(
             "SELECT EXISTS (SELECT 1 FROM delivery_signals
-                             WHERE project_id = ",
+                             WHERE scope_id = ?1 AND project_id = ",
             live!(),
-            " AND delivery_id = ?2 AND claim_expires_at IS NULL)"
+            " AND delivery_id = ?3 AND claim_expires_at IS NULL)"
         ))
+        .bind(self.db.scope())
         .bind(project.to_string())
         .bind(delivery_id)
         .fetch_one(&mut *self.db.read().await?)
@@ -272,7 +283,7 @@ impl SqliteStore {
     pub(super) async fn put_hook(&self, h: &DeliveryHook) -> StoreResult<()> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        let project = live_project(&mut tx, h.project_id).await?;
+        let project = live_project(&mut tx, in_scope, h.project_id).await?;
         // A rotation replaces the hook id: the old one resolves to nothing.
         sqlx::query(
             "DELETE FROM scope_keys /* unscoped: pre-scope lookup */
@@ -307,8 +318,9 @@ impl SqliteStore {
     }
 
     pub(super) async fn delete_hook(&self, project: ProjectId) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        let project = live_project(&mut tx, project).await?;
+        let project = live_project(&mut tx, in_scope, project).await?;
         sqlx::query(
             "DELETE FROM scope_keys /* unscoped: pre-scope lookup */
               WHERE kind = 'hook'
@@ -317,20 +329,24 @@ impl SqliteStore {
         .bind(project.to_string())
         .execute(&mut *tx)
         .await?;
-        let done = sqlx::query("DELETE FROM delivery_hooks WHERE project_id = ?1")
-            .bind(project.to_string())
-            .execute(&mut *tx)
-            .await?;
+        let done =
+            sqlx::query("DELETE FROM delivery_hooks WHERE scope_id = ?1 AND project_id = ?2")
+                .bind(in_scope)
+                .bind(project.to_string())
+                .execute(&mut *tx)
+                .await?;
         tx.commit().await?;
         Ok(done.rows_affected() == 1)
     }
 
     pub(super) async fn hook_by_id(&self, hook_id: &str) -> StoreResult<Option<DeliveryHook>> {
+        let in_scope = self.db.scope();
         sqlx::query(concat!(
             "SELECT ",
             hook_cols!(),
-            " FROM delivery_hooks WHERE hook_id = ?1"
+            " FROM delivery_hooks WHERE scope_id = ?1 AND hook_id = ?2"
         ))
+        .bind(in_scope)
         .bind(hook_id)
         .fetch_optional(&mut *self.db.read().await?)
         .await?
@@ -346,9 +362,10 @@ impl SqliteStore {
         sqlx::query(concat!(
             "SELECT ",
             hook_cols!(),
-            " FROM delivery_hooks WHERE project_id = ",
+            " FROM delivery_hooks WHERE scope_id = ?1 AND project_id = ",
             live!()
         ))
+        .bind(self.db.scope())
         .bind(project.to_string())
         .fetch_optional(&mut *self.db.read().await?)
         .await?
@@ -366,12 +383,15 @@ impl SqliteStore {
         outcome: crate::domain::SignalOutcome,
         matched: u32,
     ) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let done = sqlx::query(
             "UPDATE delivery_signals
-                SET outcome = ?2, matched = ?3, claim_expires_at = NULL, claim_token = NULL
-              WHERE id = ?1 AND claim_token = ?4 AND claim_expires_at IS NOT NULL",
+                SET outcome = ?3, matched = ?4, claim_expires_at = NULL, claim_token = NULL
+              WHERE scope_id = ?1 AND id = ?2 AND claim_token = ?5 AND claim_expires_at IS NOT
+                NULL",
         )
+        .bind(in_scope)
         .bind(id.to_string())
         .bind(outcome.as_str())
         .bind(i64::from(matched))
@@ -394,7 +414,7 @@ impl SqliteStore {
     ) -> StoreResult<SignalClaim> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        let project = live_project(&mut tx, s.project_id).await?;
+        let project = live_project(&mut tx, in_scope, s.project_id).await?;
         let inserted = sqlx::query(
             "INSERT INTO delivery_signals
                  (scope_id, id, project_id, kind, source, version, sha, environment, url,
@@ -427,8 +447,9 @@ impl SqliteStore {
         } else {
             let row = sqlx::query(
                 "SELECT id, claim_expires_at FROM delivery_signals
-                  WHERE project_id = ?1 AND delivery_id = ?2",
+                  WHERE scope_id = ?1 AND project_id = ?2 AND delivery_id = ?3",
             )
+            .bind(in_scope)
             .bind(project.to_string())
             .bind(&s.delivery_id)
             .fetch_one(&mut *tx)
@@ -440,10 +461,11 @@ impl SqliteStore {
                 Some(at) if at <= now => {
                     // The write lock is held, so the guarded take-over has one winner.
                     let taken = sqlx::query(
-                        "UPDATE delivery_signals SET claim_expires_at = ?2, claim_token = ?4
-                          WHERE id = ?1 AND claim_expires_at IS NOT NULL
-                            AND claim_expires_at <= ?3",
+                        "UPDATE delivery_signals SET claim_expires_at = ?3, claim_token = ?5
+                          WHERE scope_id = ?1 AND id = ?2 AND claim_expires_at IS NOT NULL
+                            AND claim_expires_at <= ?4",
                     )
+                    .bind(in_scope)
                     .bind(id.to_string())
                     .bind(ts::enc(lease_until))
                     .bind(ts::enc(now))
@@ -470,11 +492,14 @@ impl SqliteStore {
         token: uuid::Uuid,
         now: time::OffsetDateTime,
     ) -> StoreResult<()> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         sqlx::query(
-            "UPDATE delivery_signals SET claim_expires_at = ?2
-              WHERE id = ?1 AND claim_token = ?3 AND claim_expires_at IS NOT NULL",
+            "UPDATE delivery_signals SET claim_expires_at = ?3
+              WHERE scope_id = ?1 AND id = ?2 AND claim_token = ?4 AND claim_expires_at IS NOT
+                NULL",
         )
+        .bind(in_scope)
         .bind(id.to_string())
         .bind(ts::enc(now))
         .bind(token.to_string())
@@ -487,9 +512,12 @@ impl SqliteStore {
 
 impl SqliteStore {
     pub(super) async fn tasks_moved_by(&self, signal: uuid::Uuid) -> StoreResult<Vec<TaskId>> {
+        let in_scope = self.db.scope();
         let ids: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT task_id FROM task_stages WHERE signal_id = ?1 ORDER BY task_id",
+            "SELECT DISTINCT task_id FROM task_stages WHERE scope_id = ?1
+             AND signal_id = ?2 ORDER BY task_id",
         )
+        .bind(in_scope)
         .bind(signal.to_string())
         .fetch_all(&mut *self.db.read().await?)
         .await?;
@@ -510,8 +538,10 @@ impl SqliteStore {
         let mut tx = self.db.write().await?;
         let holds: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM delivery_signals
-                             WHERE id = ?1 AND claim_token = ?2 AND claim_expires_at IS NOT NULL)",
+                             WHERE scope_id = ?1 AND id = ?2 AND claim_token = ?3
+                               AND claim_expires_at IS NOT NULL)",
         )
+        .bind(in_scope)
         .bind(signal.to_string())
         .bind(token.to_string())
         .fetch_one(&mut *tx)
@@ -522,9 +552,10 @@ impl SqliteStore {
         }
         let noted: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM task_events
-                             WHERE task_id = ?1 AND kind = ?2
-                               AND json_extract(payload, '$.signal') = ?3)",
+                             WHERE scope_id = ?1 AND task_id = ?2 AND kind = ?3
+                               AND json_extract(payload, '$.signal') = ?4)",
         )
+        .bind(in_scope)
         .bind(event.task_id.to_string())
         .bind(event.kind.as_str())
         .bind(signal.to_string())

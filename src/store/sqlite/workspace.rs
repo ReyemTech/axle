@@ -13,11 +13,14 @@ use super::common::{insert_event, live_agent, opt_uuid, task_from, ts};
 /// The task's stored workspace, as `workspace_change` reads it.
 async fn stored_workspace(
     c: &mut SqliteConnection,
+    in_scope: &str,
     task: TaskId,
 ) -> StoreResult<Option<StoredWorkspace>> {
     let row = sqlx::query(
-        "SELECT host, path, branch, explicit, pin_session FROM task_workspaces WHERE task_id = ?",
+        "SELECT host, path, branch, explicit, pin_session FROM task_workspaces
+         WHERE scope_id = ?1 AND task_id = ?2",
     )
+    .bind(in_scope)
     .bind(task.to_string())
     .fetch_optional(&mut *c)
     .await?;
@@ -41,16 +44,17 @@ impl SqliteStore {
         // write names (when its creator or holder asks), else every task the session holds.
         let rows = match w.explicit {
             Some((task, agent)) => {
-                let agent = live_agent(&mut tx, agent).await?;
+                let agent = live_agent(&mut tx, in_scope, agent).await?;
                 sqlx::query(concat!(
                     "SELECT ",
                     task_cols!(),
                     " FROM tasks
-                     WHERE id = ? AND status NOT IN ('done', 'cancelled')
-                       AND (created_by_agent_id = ?
-                            OR (owner_session_id = ?
+                     WHERE scope_id = ?1 AND id = ?2 AND status NOT IN ('done', 'cancelled')
+                       AND (created_by_agent_id = ?3
+                            OR (owner_session_id = ?4
                                 AND status IN ('planning', 'claimed', 'blocked', 'review')))"
                 ))
+                .bind(in_scope)
                 .bind(task.to_string())
                 .bind(agent.to_string())
                 .bind(w.session.to_string())
@@ -62,10 +66,11 @@ impl SqliteStore {
                     "SELECT ",
                     task_cols!(),
                     " FROM tasks
-                     WHERE owner_session_id = ?
+                     WHERE scope_id = ?1 AND owner_session_id = ?2
                        AND status IN ('planning', 'claimed', 'blocked', 'review')
                      ORDER BY id"
                 ))
+                .bind(in_scope)
                 .bind(w.session.to_string())
                 .fetch_all(&mut *tx)
                 .await?
@@ -74,7 +79,7 @@ impl SqliteStore {
         let tasks: Vec<Task> = rows.iter().map(task_from).collect::<StoreResult<_>>()?;
         let mut changed = Vec::new();
         for task in tasks {
-            let stored = stored_workspace(&mut tx, task.id).await?;
+            let stored = stored_workspace(&mut tx, in_scope, task.id).await?;
             let Some(next) = workspace_change(stored.as_ref(), w, task.owner_session_id) else {
                 continue;
             };
@@ -118,10 +123,12 @@ impl SqliteStore {
     }
 
     pub(super) async fn task_workspace(&self, task: TaskId) -> StoreResult<Option<Workspace>> {
+        let in_scope = self.db.scope();
         let row = sqlx::query(
             "SELECT host, path, branch, explicit, updated_at FROM task_workspaces
-              WHERE task_id = ?",
+              WHERE scope_id = ?1 AND task_id = ?2",
         )
+        .bind(in_scope)
         .bind(task.to_string())
         .fetch_optional(&mut *self.db.read().await?)
         .await?;

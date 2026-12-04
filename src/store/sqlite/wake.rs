@@ -35,6 +35,7 @@ fn attempt_from(row: &SqliteRow) -> StoreResult<WakeAttempt> {
 
 async fn find_request_in<'e>(
     ex: impl sqlx::SqliteExecutor<'e>,
+    in_scope: &str,
     from: AgentId,
     project: ProjectId,
     dedupe_key: &str,
@@ -44,12 +45,15 @@ async fn find_request_in<'e>(
         "SELECT ",
         task_cols!(),
         " FROM tasks
-           WHERE created_by_agent_id = COALESCE((SELECT merged_into FROM agents WHERE id = ?1), ?1)
-             AND project_id = COALESCE((SELECT merged_into FROM projects WHERE id = ?2), ?2)
-             AND request_dedupe_key = ?3
-             AND created_at >= ?4
+           WHERE scope_id = ?1 AND created_by_agent_id = COALESCE((SELECT merged_into FROM agents
+             WHERE scope_id = ?1 AND id = ?2), ?2)
+             AND project_id = COALESCE((SELECT merged_into FROM projects WHERE scope_id = ?1
+               AND id = ?3), ?3)
+             AND request_dedupe_key = ?4
+             AND created_at >= ?5
            ORDER BY created_at DESC, id DESC LIMIT 1"
     ))
+    .bind(in_scope)
     .bind(from.to_string())
     .bind(project.to_string())
     .bind(dedupe_key)
@@ -63,15 +67,18 @@ async fn find_request_in<'e>(
 
 async fn count_requests_in<'e>(
     ex: impl sqlx::SqliteExecutor<'e>,
+    in_scope: &str,
     from: AgentId,
     since: OffsetDateTime,
 ) -> StoreResult<u32> {
     let n: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM tasks
-          WHERE created_by_agent_id = COALESCE((SELECT merged_into FROM agents WHERE id = ?1), ?1)
+          WHERE scope_id = ?1 AND created_by_agent_id = COALESCE((SELECT merged_into FROM agents
+            WHERE scope_id = ?1 AND id = ?2), ?2)
             AND request_dedupe_key IS NOT NULL
-            AND created_at >= ?2",
+            AND created_at >= ?3",
     )
+    .bind(in_scope)
     .bind(from.to_string())
     .bind(ts::enc(since))
     .fetch_one(ex)
@@ -81,15 +88,18 @@ async fn count_requests_in<'e>(
 
 async fn oldest_request_in<'e>(
     ex: impl sqlx::SqliteExecutor<'e>,
+    in_scope: &str,
     from: AgentId,
     since: OffsetDateTime,
 ) -> StoreResult<Option<OffsetDateTime>> {
     let oldest: Option<String> = sqlx::query_scalar(
         "SELECT MIN(created_at) FROM tasks
-          WHERE created_by_agent_id = COALESCE((SELECT merged_into FROM agents WHERE id = ?1), ?1)
+          WHERE scope_id = ?1 AND created_by_agent_id = COALESCE((SELECT merged_into FROM agents
+            WHERE scope_id = ?1 AND id = ?2), ?2)
             AND request_dedupe_key IS NOT NULL
-            AND created_at >= ?2",
+            AND created_at >= ?3",
     )
+    .bind(in_scope)
     .bind(from.to_string())
     .bind(ts::enc(since))
     .fetch_one(ex)
@@ -99,13 +109,16 @@ async fn oldest_request_in<'e>(
 
 async fn count_pending_in<'e>(
     ex: impl sqlx::SqliteExecutor<'e>,
+    in_scope: &str,
     project: ProjectId,
 ) -> StoreResult<u32> {
     let n: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM tasks
-          WHERE project_id = COALESCE((SELECT merged_into FROM projects WHERE id = ?1), ?1)
+          WHERE scope_id = ?1 AND project_id = COALESCE((SELECT merged_into FROM projects
+            WHERE scope_id = ?1 AND id = ?2), ?2)
             AND status = 'requested'",
     )
+    .bind(in_scope)
     .bind(project.to_string())
     .fetch_one(ex)
     .await?;
@@ -117,12 +130,15 @@ impl SqliteStore {
         &self,
         project: ProjectId,
     ) -> StoreResult<ProjectWakeSettings> {
+        let in_scope = self.db.scope();
         let row = sqlx::query(
             "SELECT headless_enabled, headless_harness, max_concurrent_runs,
                     daily_run_cap, max_run_minutes, max_budget_usd
                FROM project_wake_settings
-              WHERE project_id = COALESCE((SELECT merged_into FROM projects WHERE id = ?1), ?1)",
+              WHERE scope_id = ?1 AND project_id = COALESCE((SELECT merged_into FROM projects
+                WHERE scope_id = ?1 AND id = ?2), ?2)",
         )
+        .bind(in_scope)
         .bind(project.to_string())
         .fetch_optional(&mut *self.db.read().await?)
         .await?;
@@ -152,8 +168,9 @@ impl SqliteStore {
                  (scope_id, project_id, headless_enabled, headless_harness,
                   max_concurrent_runs, daily_run_cap, max_run_minutes, max_budget_usd,
                   updated_at)
-             VALUES (?1, COALESCE((SELECT merged_into FROM projects WHERE id = ?2), ?2),
-                     ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             VALUES (?2, COALESCE((SELECT merged_into FROM projects WHERE scope_id = ?1
+               AND id = ?3), ?3),
+                     ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT (project_id) DO UPDATE SET
                  headless_enabled = excluded.headless_enabled,
                  headless_harness = excluded.headless_harness,
@@ -163,6 +180,7 @@ impl SqliteStore {
                  max_budget_usd = excluded.max_budget_usd,
                  updated_at = excluded.updated_at",
         )
+        .bind(in_scope)
         .bind(in_scope)
         .bind(s.project_id.to_string())
         .bind(s.headless_enabled)
@@ -179,10 +197,14 @@ impl SqliteStore {
     }
 
     pub(super) async fn server_settings(&self) -> StoreResult<ServerSettings> {
-        let row =
-            sqlx::query("SELECT wake_paused, headless_paused FROM server_settings WHERE id = 1")
-                .fetch_optional(&mut *self.db.read().await?)
-                .await?;
+        let in_scope = self.db.scope();
+        let row = sqlx::query(
+            "SELECT wake_paused, headless_paused FROM server_settings
+                         WHERE scope_id = ?1 AND id = 1",
+        )
+        .bind(in_scope)
+        .fetch_optional(&mut *self.db.read().await?)
+        .await?;
         let Some(row) = row else {
             return Ok(ServerSettings::default());
         };
@@ -225,10 +247,11 @@ impl SqliteStore {
                  (scope_id, id, kind, trigger, task_id, session_id, from_agent_id, runner_id,
                   run_id,
                   outcome, detail, pr_url, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6,
-                     COALESCE((SELECT merged_into FROM agents WHERE id = ?7), ?7),
-                     ?8, ?9, ?10, ?11, ?12, ?13)",
+             VALUES (?2, ?3, ?4, ?5, ?6, ?7,
+                     COALESCE((SELECT merged_into FROM agents WHERE scope_id = ?1 AND id = ?8), ?8),
+                     ?9, ?10, ?11, ?12, ?13, ?14)",
         )
+        .bind(in_scope)
         .bind(in_scope)
         .bind(a.id.to_string())
         .bind(a.kind.as_str())
@@ -252,13 +275,15 @@ impl SqliteStore {
         &self,
         session: SessionId,
     ) -> StoreResult<Option<WakeAttempt>> {
+        let in_scope = self.db.scope();
         sqlx::query(
             "SELECT id, kind, trigger, task_id, session_id, from_agent_id, runner_id, run_id,
                     outcome, detail, pr_url, created_at
                FROM wake_attempts
-              WHERE session_id = ? AND kind = 'wake' AND outcome = 'sent'
+              WHERE scope_id = ?1 AND session_id = ?2 AND kind = 'wake' AND outcome = 'sent'
               ORDER BY created_at DESC, id DESC LIMIT 1",
         )
+        .bind(in_scope)
         .bind(session.to_string())
         .fetch_optional(&mut *self.db.read().await?)
         .await?
@@ -268,6 +293,7 @@ impl SqliteStore {
     }
 
     pub(super) async fn count_wake_attempts(&self, q: &AttemptQuery) -> StoreResult<u32> {
+        let in_scope = self.db.scope();
         let triggers = q.triggers.as_ref().map(|list| {
             format!(
                 ",{},",
@@ -282,16 +308,19 @@ impl SqliteStore {
         let from_agent = q.from_agent.map(|a| a.to_string());
         let n: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM wake_attempts
-              WHERE kind = ? AND outcome = ? AND created_at >= ?
-                AND (? IS NULL OR session_id = ?)
-                AND (? IS NULL OR task_id = ?)
-                AND (? IS NULL
-                     OR COALESCE((SELECT merged_into FROM agents WHERE id = from_agent_id),
+              WHERE scope_id = ?1 AND kind = ?2 AND outcome = ?3 AND created_at >= ?4
+                AND (?5 IS NULL OR session_id = ?6)
+                AND (?7 IS NULL OR task_id = ?8)
+                AND (?9 IS NULL
+                     OR COALESCE((SELECT merged_into FROM agents WHERE scope_id = ?1
+                       AND id = from_agent_id),
                                  from_agent_id)
-                        = COALESCE((SELECT merged_into FROM agents WHERE id = ?), ?))
-                AND (? IS NULL OR instr(?, ',' || trigger || ',') > 0)
-                AND (NOT ? OR detail IS NULL OR detail <> 'coalesced')",
+                        = COALESCE((SELECT merged_into FROM agents WHERE scope_id = ?1
+                          AND id = ?10), ?11))
+                AND (?12 IS NULL OR instr(?13, ',' || trigger || ',') > 0)
+                AND (NOT ?14 OR detail IS NULL OR detail <> 'coalesced')",
         )
+        .bind(in_scope)
         .bind(q.kind.as_str())
         .bind(q.outcome.as_str())
         .bind(ts::enc(q.since))
@@ -315,6 +344,7 @@ impl SqliteStore {
         q: &AttemptQuery,
         limit: u32,
     ) -> StoreResult<Vec<WakeAttempt>> {
+        let in_scope = self.db.scope();
         let triggers = q.triggers.as_ref().map(|list| {
             format!(
                 ",{},",
@@ -332,18 +362,21 @@ impl SqliteStore {
             "SELECT id, kind, trigger, task_id, session_id, from_agent_id, runner_id, run_id,
                     outcome, detail, pr_url, created_at
                FROM wake_attempts
-              WHERE kind = ? AND outcome = ? AND created_at >= ?
-                AND (? IS NULL OR session_id = ?)
-                AND (? IS NULL OR task_id = ?)
-                AND (? IS NULL
-                     OR COALESCE((SELECT merged_into FROM agents WHERE id = from_agent_id),
+              WHERE scope_id = ?1 AND kind = ?2 AND outcome = ?3 AND created_at >= ?4
+                AND (?5 IS NULL OR session_id = ?6)
+                AND (?7 IS NULL OR task_id = ?8)
+                AND (?9 IS NULL
+                     OR COALESCE((SELECT merged_into FROM agents WHERE scope_id = ?1
+                       AND id = from_agent_id),
                                  from_agent_id)
-                        = COALESCE((SELECT merged_into FROM agents WHERE id = ?), ?))
-                AND (? IS NULL OR instr(?, ',' || trigger || ',') > 0)
-                AND (NOT ? OR detail IS NULL OR detail <> 'coalesced')
+                        = COALESCE((SELECT merged_into FROM agents WHERE scope_id = ?1
+                          AND id = ?10), ?11))
+                AND (?12 IS NULL OR instr(?13, ',' || trigger || ',') > 0)
+                AND (NOT ?14 OR detail IS NULL OR detail <> 'coalesced')
               ORDER BY created_at DESC, id DESC
-              LIMIT ?",
+              LIMIT ?15",
         )
+        .bind(in_scope)
         .bind(q.kind.as_str())
         .bind(q.outcome.as_str())
         .bind(ts::enc(q.since))
@@ -369,6 +402,7 @@ impl SqliteStore {
         triggers: &[crate::domain::WakeTrigger],
         limit: u32,
     ) -> StoreResult<Vec<WakeAttempt>> {
+        let in_scope = self.db.scope();
         let list = format!(
             ",{},",
             triggers
@@ -381,12 +415,13 @@ impl SqliteStore {
             "SELECT w.id, w.kind, w.trigger, w.task_id, w.session_id, w.from_agent_id,
                     w.runner_id, w.run_id, w.outcome, w.detail, w.pr_url, w.created_at
                FROM wake_attempts w
-               JOIN tasks t ON t.id = w.task_id
-              WHERE w.kind = ? AND w.outcome = ? AND t.project_id = ?
-                AND instr(?, ',' || w.trigger || ',') > 0
+               JOIN tasks t ON t.scope_id = ?1 AND t.id = w.task_id
+              WHERE w.scope_id = ?1 AND w.kind = ?2 AND w.outcome = ?3 AND t.project_id = ?4
+                AND instr(?5, ',' || w.trigger || ',') > 0
               ORDER BY w.created_at DESC, w.id DESC
-              LIMIT ?",
+              LIMIT ?6",
         )
+        .bind(in_scope)
         .bind(crate::domain::WakeKind::Wake.as_str())
         .bind(crate::domain::WakeOutcome::Sent.as_str())
         .bind(project.to_string())
@@ -406,6 +441,7 @@ impl SqliteStore {
     ) -> StoreResult<Option<Task>> {
         find_request_in(
             &mut *self.db.read().await?,
+            self.db.scope(),
             from,
             project,
             dedupe_key,
@@ -419,7 +455,7 @@ impl SqliteStore {
         from: AgentId,
         since: OffsetDateTime,
     ) -> StoreResult<u32> {
-        count_requests_in(&mut *self.db.read().await?, from, since).await
+        count_requests_in(&mut *self.db.read().await?, self.db.scope(), from, since).await
     }
 
     pub(super) async fn oldest_request_by(
@@ -427,11 +463,11 @@ impl SqliteStore {
         from: AgentId,
         since: OffsetDateTime,
     ) -> StoreResult<Option<OffsetDateTime>> {
-        oldest_request_in(&mut *self.db.read().await?, from, since).await
+        oldest_request_in(&mut *self.db.read().await?, self.db.scope(), from, since).await
     }
 
     pub(super) async fn count_pending_requests(&self, project: ProjectId) -> StoreResult<u32> {
-        count_pending_in(&mut *self.db.read().await?, project).await
+        count_pending_in(&mut *self.db.read().await?, self.db.scope(), project).await
     }
 
     pub(super) async fn insert_request(
@@ -451,31 +487,39 @@ impl SqliteStore {
         // BEGIN IMMEDIATE takes the write lock first, so concurrent requests see one another.
         // Project, sender and chain ids resolve through merges under it, so the caps count
         // the surviving agent's and project's requests.
-        let live = live_task(&mut tx, task).await?;
+        let live = live_task(&mut tx, in_scope, task).await?;
         let task = &live;
         let from = task.created_by.ids().0.ok_or_else(|| {
             StoreError::Corrupt(format!("request {} has no creating agent", task.id))
         })?;
-        if let Some(existing) =
-            find_request_in(&mut *tx, from, task.project_id, key, admit.dedupe_since).await?
+        if let Some(existing) = find_request_in(
+            &mut *tx,
+            in_scope,
+            from,
+            task.project_id,
+            key,
+            admit.dedupe_since,
+        )
+        .await?
         {
             tx.commit().await?;
             return Ok(RequestInsert::Existing(Box::new(existing)));
         }
-        if count_requests_in(&mut *tx, from, admit.rate_since).await? >= admit.per_hour {
-            let oldest = oldest_request_in(&mut *tx, from, admit.rate_since)
+        if count_requests_in(&mut *tx, in_scope, from, admit.rate_since).await? >= admit.per_hour {
+            let oldest = oldest_request_in(&mut *tx, in_scope, from, admit.rate_since)
                 .await?
                 .unwrap_or(task.created_at);
             tx.commit().await?;
             return Ok(RequestInsert::TooMany { oldest });
         }
-        if count_pending_in(&mut *tx, task.project_id).await? >= admit.pending_cap {
+        if count_pending_in(&mut *tx, in_scope, task.project_id).await? >= admit.pending_cap {
             tx.commit().await?;
             return Ok(RequestInsert::ProjectFull);
         }
         if let Some(parent) = task.parent_id {
             let status: Option<String> =
-                sqlx::query_scalar("SELECT status FROM tasks WHERE id = ?")
+                sqlx::query_scalar("SELECT status FROM tasks WHERE scope_id = ?1 AND id = ?2")
+                    .bind(in_scope)
                     .bind(parent.to_string())
                     .fetch_optional(&mut *tx)
                     .await?;
@@ -492,15 +536,17 @@ impl SqliteStore {
     // ---- receiver leases (harness adapters, step 1b) ----
 
     pub(super) async fn claim_receiver(&self, c: ClaimReceiver) -> StoreResult<ReceiverClaim> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         // The WHERE clause is the rule: no lease, an expired one, our own, or a takeover.
         let won = sqlx::query_scalar::<_, String>(
-            "UPDATE sessions SET receiver_id = ?1, receiver_until = ?2
-              WHERE id = ?3
-                AND (receiver_id IS NULL OR receiver_until IS NULL OR receiver_until <= ?4
-                     OR receiver_id = ?1 OR ?5)
+            "UPDATE sessions SET receiver_id = ?2, receiver_until = ?3
+              WHERE scope_id = ?1 AND id = ?4
+                AND (receiver_id IS NULL OR receiver_until IS NULL OR receiver_until <= ?5
+                     OR receiver_id = ?2 OR ?6)
              RETURNING receiver_until",
         )
+        .bind(in_scope)
         .bind(&c.receiver)
         .bind(ts::enc(c.until))
         .bind(c.session.to_string())
@@ -513,12 +559,15 @@ impl SqliteStore {
                 until: ts::dec(&until)?,
             },
             None => {
-                let row =
-                    sqlx::query("SELECT receiver_id, receiver_until FROM sessions WHERE id = ?")
-                        .bind(c.session.to_string())
-                        .fetch_optional(&mut *tx)
-                        .await?
-                        .ok_or(StoreError::NotFound("session"))?;
+                let row = sqlx::query(
+                    "SELECT receiver_id, receiver_until FROM sessions
+                                 WHERE scope_id = ?1 AND id = ?2",
+                )
+                .bind(in_scope)
+                .bind(c.session.to_string())
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(StoreError::NotFound("session"))?;
                 let holder: Option<String> = row.try_get("receiver_id")?;
                 let until: Option<String> = row.try_get("receiver_until")?;
                 match (holder, until) {
@@ -540,14 +589,18 @@ impl SqliteStore {
         receiver: &str,
         until: OffsetDateTime,
     ) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        let done =
-            sqlx::query("UPDATE sessions SET receiver_until = ? WHERE id = ? AND receiver_id = ?")
-                .bind(ts::enc(until))
-                .bind(session.to_string())
-                .bind(receiver)
-                .execute(&mut *tx)
-                .await?;
+        let done = sqlx::query(
+            "UPDATE sessions SET receiver_until = ?2 WHERE scope_id = ?1 AND id = ?3
+                         AND receiver_id = ?4",
+        )
+        .bind(in_scope)
+        .bind(ts::enc(until))
+        .bind(session.to_string())
+        .bind(receiver)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(done.rows_affected() == 1)
     }
@@ -557,13 +610,15 @@ impl SqliteStore {
         session: SessionId,
         receiver: &str,
     ) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let done = sqlx::query(
             "UPDATE sessions SET receiver_id = NULL, receiver_until = NULL,
                     wake_channel = CASE WHEN wake_channel = 'monitor' THEN 'none'
                                         ELSE wake_channel END
-              WHERE id = ? AND receiver_id = ?",
+              WHERE scope_id = ?1 AND id = ?2 AND receiver_id = ?3",
         )
+        .bind(in_scope)
         .bind(session.to_string())
         .bind(receiver)
         .execute(&mut *tx)
@@ -576,10 +631,13 @@ impl SqliteStore {
         &self,
         session: SessionId,
     ) -> StoreResult<Option<ReceiverLease>> {
+        let in_scope = self.db.scope();
         let row = sqlx::query(
             "SELECT receiver_id, receiver_until FROM sessions
-              WHERE id = ? AND receiver_id IS NOT NULL AND receiver_until IS NOT NULL",
+              WHERE scope_id = ?1 AND id = ?2 AND receiver_id IS NOT NULL
+                AND receiver_until IS NOT NULL",
         )
+        .bind(in_scope)
         .bind(session.to_string())
         .fetch_optional(&mut *self.db.read().await?)
         .await?;

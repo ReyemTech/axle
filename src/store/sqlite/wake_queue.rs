@@ -18,16 +18,21 @@ impl SqliteStore {
         reported_at: Option<OffsetDateTime>,
         now: OffsetDateTime,
     ) -> StoreResult<Option<SessionId>> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        let row = sqlx::query("SELECT wake_task_id, wake_until FROM sessions WHERE id = ?")
-            .bind(session.to_string())
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or(StoreError::NotFound("session"))?;
+        let row = sqlx::query(
+            "SELECT wake_task_id, wake_until FROM sessions WHERE scope_id = ?1 AND id = ?2",
+        )
+        .bind(in_scope)
+        .bind(session.to_string())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::NotFound("session"))?;
         let task: Option<&str> = row.try_get("wake_task_id")?;
         let until: Option<&str> = row.try_get("wake_until")?;
         if let Some(channel) = channel {
-            sqlx::query("UPDATE sessions SET wake_channel = ? WHERE id = ?")
+            sqlx::query("UPDATE sessions SET wake_channel = ?2 WHERE scope_id = ?1 AND id = ?3")
+                .bind(in_scope)
                 .bind(channel.as_str())
                 .bind(session.to_string())
                 .execute(&mut *tx)
@@ -40,13 +45,14 @@ impl SqliteStore {
             // The guard is the rule: a report older than the stored one changes nothing.
             let applied = sqlx::query(
                 "UPDATE sessions
-                    SET turn_state_at = CASE WHEN ? <> turn_state THEN ? ELSE turn_state_at END,
-                        turn_state = ?,
-                        turn_reported_at = COALESCE(?, turn_reported_at),
-                        wake_until = CASE WHEN ? THEN NULL ELSE wake_until END
-                  WHERE id = ?
-                    AND (? IS NULL OR turn_reported_at IS NULL OR turn_reported_at <= ?)",
+                    SET turn_state_at = CASE WHEN ?2 <> turn_state THEN ?3 ELSE turn_state_at END,
+                        turn_state = ?4,
+                        turn_reported_at = COALESCE(?5, turn_reported_at),
+                        wake_until = CASE WHEN ?6 THEN NULL ELSE wake_until END
+                  WHERE scope_id = ?1 AND id = ?7
+                    AND (?8 IS NULL OR turn_reported_at IS NULL OR turn_reported_at <= ?9)",
             )
+            .bind(in_scope)
             .bind(state.as_str())
             .bind(ts::enc(now))
             .bind(state.as_str())
@@ -66,6 +72,7 @@ impl SqliteStore {
     }
 
     pub(super) async fn reserve_session(&self, r: &Reservation) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
         // One statement: SQLite takes the write lock before it evaluates the guard, so
         // concurrent reservers are serialised and exactly one sees the session free. The
         // same write lock orders it against claims and cancels: a new job's task must still
@@ -75,27 +82,29 @@ impl SqliteStore {
         let mut tx = self.db.write().await?;
         let done = sqlx::query(
             "UPDATE sessions
-                SET wake_task_id = ?, wake_until = ?, last_woken_at = ?
-              WHERE id = ?
+                SET wake_task_id = ?2, wake_until = ?3, last_woken_at = ?4
+              WHERE scope_id = ?1 AND id = ?5
                 AND wake_channel <> 'none'
-                AND turn_state = 'idle' AND turn_state_at <= ?
-                AND last_heartbeat_at >= ?
-                AND (wake_until IS NULL OR wake_until <= ?)
-                AND (NOT ? OR NOT EXISTS (
+                AND turn_state = 'idle' AND turn_state_at <= ?6
+                AND last_heartbeat_at >= ?7
+                AND (wake_until IS NULL OR wake_until <= ?8)
+                AND (NOT ?9 OR NOT EXISTS (
                         SELECT 1 FROM tasks t
-                         WHERE t.owner_session_id = sessions.id
+                         WHERE t.scope_id = ?1 AND t.owner_session_id = sessions.id
                            AND t.status IN ('planning', 'claimed', 'blocked', 'review')))
-                AND (NOT ? OR ? IS NULL OR EXISTS (
+                AND (NOT ?10 OR ?11 IS NULL OR EXISTS (
                         SELECT 1 FROM tasks t
-                         WHERE t.id = ?
-                           AND (t.sanctioned = 1 OR ?)
+                         WHERE t.scope_id = ?1 AND t.id = ?12
+                           AND (t.sanctioned = 1 OR ?13)
                            AND (t.status = 'open'
                                 OR (t.status IN ('claimed', 'planning')
-                                    AND t.lease_expires_at <= ?))
+                                    AND t.lease_expires_at <= ?14))
                            AND NOT EXISTS (SELECT 1 FROM sessions o
-                                            WHERE o.wake_task_id = t.id AND o.wake_until > ?
+                                            WHERE o.scope_id = ?1 AND o.wake_task_id = t.id
+                                              AND o.wake_until > ?15
                                               AND o.id <> sessions.id)))",
         )
+        .bind(in_scope)
         .bind(&task)
         .bind(ts::enc(r.until))
         .bind(ts::enc(r.now))
@@ -121,12 +130,14 @@ impl SqliteStore {
         session: SessionId,
         task: Option<TaskId>,
     ) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let done = sqlx::query(
             "UPDATE sessions SET wake_task_id = NULL, wake_until = NULL
-              WHERE id = ? AND wake_until IS NOT NULL
-                AND (wake_task_id IS NULL OR wake_task_id = ?)",
+              WHERE scope_id = ?1 AND id = ?2 AND wake_until IS NOT NULL
+                AND (wake_task_id IS NULL OR wake_task_id = ?3)",
         )
+        .bind(in_scope)
         .bind(session.to_string())
         .bind(task.map(|t| t.to_string()))
         .execute(&mut *tx)
@@ -139,11 +150,13 @@ impl SqliteStore {
         &self,
         task: TaskId,
     ) -> StoreResult<Vec<SessionId>> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let mut ids = sqlx::query_scalar::<_, String>(
             "UPDATE sessions SET wake_task_id = NULL, wake_until = NULL
-              WHERE wake_task_id = ? RETURNING id",
+              WHERE scope_id = ?1 AND wake_task_id = ?2 RETURNING id",
         )
+        .bind(in_scope)
         .bind(task.to_string())
         .fetch_all(&mut *tx)
         .await?
@@ -159,19 +172,25 @@ impl SqliteStore {
         &self,
         now: OffsetDateTime,
     ) -> StoreResult<Vec<(SessionId, Option<TaskId>)>> {
+        let in_scope = self.db.scope();
         let now = ts::enc(now);
         let mut tx = self.db.write().await?;
-        let expired =
-            sqlx::query("SELECT id, wake_task_id FROM sessions WHERE wake_until <= ? ORDER BY id")
-                .bind(&now)
-                .fetch_all(&mut *tx)
-                .await?
-                .iter()
-                .map(|row| Ok((uuid_of(row.try_get("id")?)?, opt_uuid(row, "wake_task_id")?)))
-                .collect::<StoreResult<Vec<_>>>()?;
-        sqlx::query(
-            "UPDATE sessions SET wake_task_id = NULL, wake_until = NULL WHERE wake_until <= ?",
+        let expired = sqlx::query(
+            "SELECT id, wake_task_id FROM sessions WHERE scope_id = ?1
+                         AND wake_until <= ?2 ORDER BY id",
         )
+        .bind(in_scope)
+        .bind(&now)
+        .fetch_all(&mut *tx)
+        .await?
+        .iter()
+        .map(|row| Ok((uuid_of(row.try_get("id")?)?, opt_uuid(row, "wake_task_id")?)))
+        .collect::<StoreResult<Vec<_>>>()?;
+        sqlx::query(
+            "UPDATE sessions SET wake_task_id = NULL, wake_until = NULL WHERE scope_id = ?1
+             AND wake_until <= ?2",
+        )
+        .bind(in_scope)
         .bind(&now)
         .execute(&mut *tx)
         .await?;
@@ -190,14 +209,15 @@ impl SqliteStore {
             session_cols!(),
             ", a.id AS a_id, a.project_id AS a_project_id, a.host AS a_host,
                     a.harness AS a_harness, a.created_at AS a_created_at
-             FROM sessions s JOIN agents a ON a.id = s.agent_id
-             WHERE s.last_heartbeat_at >= ?
-               AND s.turn_state = 'idle' AND s.turn_state_at <= ?
+             FROM sessions s JOIN agents a ON a.scope_id = ?1 AND a.id = s.agent_id
+             WHERE s.scope_id = ?1 AND s.last_heartbeat_at >= ?2
+               AND s.turn_state = 'idle' AND s.turn_state_at <= ?3
                AND s.wake_channel <> 'none'
-               AND (s.wake_until IS NULL OR s.wake_until <= ?)
+               AND (s.wake_until IS NULL OR s.wake_until <= ?4)
              ORDER BY s.last_woken_at NULLS FIRST, s.turn_state_at, s.id"
         );
         sqlx::query(sql)
+            .bind(self.db.scope())
             .bind(ts::enc(live_since))
             .bind(ts::enc(idle_before))
             .bind(ts::enc(now))
@@ -209,24 +229,28 @@ impl SqliteStore {
     }
 
     pub(super) async fn list_queued(&self, now: OffsetDateTime) -> StoreResult<Vec<Task>> {
+        let in_scope = self.db.scope();
         let now = ts::enc(now);
         sqlx::query(concat!(
             "SELECT ",
             task_cols!(),
             " FROM tasks
-               WHERE sanctioned = 1
+               WHERE scope_id = ?1 AND sanctioned = 1
                  AND (status = 'open'
-                      OR (status IN ('claimed', 'planning') AND lease_expires_at <= ?))
+                      OR (status IN ('claimed', 'planning') AND lease_expires_at <= ?2))
                  AND NOT EXISTS (SELECT 1 FROM sessions s
-                                  WHERE s.wake_task_id = tasks.id AND s.wake_until > ?)
+                                  WHERE s.scope_id = ?1 AND s.wake_task_id = tasks.id
+                                    AND s.wake_until > ?3)
                ORDER BY ",
             priority_rank!(),
             " DESC,
                         COALESCE((SELECT MAX(e.created_at) FROM task_events e
-                                   WHERE e.task_id = tasks.id AND e.kind = 'queued'),
+                                   WHERE e.scope_id = ?1 AND e.task_id = tasks.id
+                                     AND e.kind = 'queued'),
                                  tasks.lease_expires_at, tasks.created_at),
                         tasks.id"
         ))
+        .bind(in_scope)
         .bind(&now)
         .bind(&now)
         .fetch_all(&mut *self.db.read().await?)
@@ -257,9 +281,10 @@ impl SqliteStore {
             == 1;
         if !inserted {
             sqlx::query(
-                "UPDATE pending_wakes SET trigger = ?, from_agent_id = ?, at = ?
-                  WHERE session_id = ? AND task_id IS ?",
+                "UPDATE pending_wakes SET trigger = ?2, from_agent_id = ?3, at = ?4
+                  WHERE scope_id = ?1 AND session_id = ?5 AND task_id IS ?6",
             )
+            .bind(in_scope)
             .bind(w.trigger.as_str())
             .bind(&from)
             .bind(ts::enc(w.at))
@@ -276,11 +301,13 @@ impl SqliteStore {
         &self,
         session: Option<SessionId>,
     ) -> StoreResult<Vec<PendingWake>> {
+        let in_scope = self.db.scope();
         sqlx::query(
             "SELECT session_id, task_id, trigger, from_agent_id, at FROM pending_wakes
-              WHERE ? IS NULL OR session_id = ?
+              WHERE scope_id = ?1 AND (?2 IS NULL OR session_id = ?3)
               ORDER BY at, session_id, task_id",
         )
+        .bind(in_scope)
         .bind(session.map(|s| s.to_string()))
         .bind(session.map(|s| s.to_string()))
         .fetch_all(&mut *self.db.read().await?)
@@ -303,12 +330,16 @@ impl SqliteStore {
         session: SessionId,
         task: Option<TaskId>,
     ) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        let done = sqlx::query("DELETE FROM pending_wakes WHERE session_id = ? AND task_id IS ?")
-            .bind(session.to_string())
-            .bind(task.map(|t| t.to_string()))
-            .execute(&mut *tx)
-            .await?;
+        let done = sqlx::query(
+            "DELETE FROM pending_wakes WHERE scope_id = ?1 AND session_id = ?2 AND task_id IS ?3",
+        )
+        .bind(in_scope)
+        .bind(session.to_string())
+        .bind(task.map(|t| t.to_string()))
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(done.rows_affected() == 1)
     }
@@ -318,12 +349,16 @@ impl SqliteStore {
         task: TaskId,
         trigger: WakeTrigger,
     ) -> StoreResult<u64> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        let done = sqlx::query("DELETE FROM pending_wakes WHERE task_id = ? AND trigger = ?")
-            .bind(task.to_string())
-            .bind(trigger.as_str())
-            .execute(&mut *tx)
-            .await?;
+        let done = sqlx::query(
+            "DELETE FROM pending_wakes WHERE scope_id = ?1 AND task_id = ?2 AND trigger = ?3",
+        )
+        .bind(in_scope)
+        .bind(task.to_string())
+        .bind(trigger.as_str())
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(done.rows_affected())
     }

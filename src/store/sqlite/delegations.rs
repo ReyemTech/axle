@@ -55,14 +55,16 @@ fn delegation_from(r: &SqliteRow, now: OffsetDateTime) -> StoreResult<Delegation
 
 async fn get(
     c: &mut SqliteConnection,
+    in_scope: &str,
     id: DelegationId,
     now: OffsetDateTime,
 ) -> StoreResult<Delegation> {
     let row = sqlx::query(concat!(
         "SELECT ",
         cols!(),
-        " FROM delegations WHERE id = ?"
+        " FROM delegations WHERE scope_id = ?1 AND id = ?2"
     ))
+    .bind(in_scope)
     .bind(id.to_string())
     .fetch_optional(&mut *c)
     .await?
@@ -73,21 +75,25 @@ async fn get(
 /// The task a new dispatch links to (see `DelegationDispatch::task_hints`).
 async fn linked_task(
     c: &mut SqliteConnection,
+    in_scope: &str,
     d: &DelegationDispatch<'_>,
     agent: &str,
 ) -> StoreResult<Option<TaskId>> {
     for hint in d.task_hints {
         let query = match hint {
             TaskHint::Full(id) => sqlx::query_scalar(
-                "SELECT id FROM tasks WHERE id = ? AND owner_agent_id = ?
+                "SELECT id FROM tasks WHERE scope_id = ?1 AND id = ?2 AND owner_agent_id = ?3
                     AND status NOT IN ('done', 'cancelled')",
             )
+            .bind(in_scope)
             .bind(id.to_string()),
             TaskHint::Short(short) => sqlx::query_scalar(
-                "SELECT id FROM tasks WHERE substr(id, -8) = ? AND owner_agent_id = ?
+                "SELECT id FROM tasks WHERE scope_id = ?1 AND substr(id, -8) = ?2
+                 AND owner_agent_id = ?3
                     AND status NOT IN ('done', 'cancelled')
                   ORDER BY id DESC LIMIT 1",
             )
+            .bind(in_scope)
             .bind(short.clone()),
         };
         let found: Option<String> = query.bind(agent).fetch_optional(&mut *c).await?;
@@ -96,9 +102,11 @@ async fn linked_task(
         }
     }
     let held: Vec<String> = sqlx::query_scalar(
-        "SELECT id FROM tasks WHERE owner_session_id = ? AND status IN ('claimed', 'planning')
+        "SELECT id FROM tasks WHERE scope_id = ?1 AND owner_session_id = ?2
+         AND status IN ('claimed', 'planning')
           LIMIT 2",
     )
+    .bind(in_scope)
     .bind(d.session.to_string())
     .fetch_all(&mut *c)
     .await?;
@@ -122,6 +130,7 @@ fn is_unique(e: &sqlx::Error) -> bool {
 /// subagent may still run. Its call id stays.
 async fn apply_launch(
     c: &mut SqliteConnection,
+    in_scope: &str,
     session: SessionId,
     id: &str,
     l: &DelegationLaunch<'_>,
@@ -130,8 +139,9 @@ async fn apply_launch(
     if let Some(agent) = l.harness_agent_id {
         let guessed = sqlx::query(
             "SELECT id, status, finished_at, finished_by FROM delegations
-              WHERE session_id = ? AND harness_agent_id = ? AND id <> ?",
+              WHERE scope_id = ?1 AND session_id = ?2 AND harness_agent_id = ?3 AND id <> ?4",
         )
+        .bind(in_scope)
         .bind(session.to_string())
         .bind(agent)
         .bind(id)
@@ -146,12 +156,13 @@ async fn apply_launch(
             sqlx::query(
                 "UPDATE delegations
                     SET harness_agent_id = NULL,
-                        finished_at = CASE WHEN ?1 THEN NULL ELSE finished_at END,
-                        finished_by = CASE WHEN ?1 THEN NULL ELSE finished_by END,
-                        status = CASE WHEN ?1 THEN 'active' ELSE status END,
-                        last_tool = CASE WHEN ?1 THEN NULL ELSE last_tool END
-                  WHERE id = ?2",
+                        finished_at = CASE WHEN ?2 THEN NULL ELSE finished_at END,
+                        finished_by = CASE WHEN ?2 THEN NULL ELSE finished_by END,
+                        status = CASE WHEN ?2 THEN 'active' ELSE status END,
+                        last_tool = CASE WHEN ?2 THEN NULL ELSE last_tool END
+                  WHERE scope_id = ?1 AND id = ?3",
             )
+            .bind(in_scope)
             .bind(moves)
             .bind(&other)
             .execute(&mut *c)
@@ -159,10 +170,11 @@ async fn apply_launch(
             if moves {
                 sqlx::query(
                     "UPDATE delegations
-                        SET status = 'done', finished_at = COALESCE(finished_at, ?),
+                        SET status = 'done', finished_at = COALESCE(finished_at, ?2),
                             finished_by = 'subagent'
-                      WHERE id = ?",
+                      WHERE scope_id = ?1 AND id = ?3",
                 )
+                .bind(in_scope)
                 .bind(finished)
                 .bind(id)
                 .execute(&mut *c)
@@ -173,14 +185,15 @@ async fn apply_launch(
     let now = ts::enc(now);
     sqlx::query(
         "UPDATE delegations
-            SET harness_agent_id = COALESCE(?1, harness_agent_id),
-                output_path = COALESCE(?2, output_path),
-                status = CASE WHEN status = 'done' OR ?3 THEN 'done' ELSE 'active' END,
-                finished_at = CASE WHEN ?3 AND finished_at IS NULL THEN ?4 ELSE finished_at END,
-                finished_by = CASE WHEN ?3 THEN 'subagent' ELSE finished_by END,
-                last_activity_at = MAX(last_activity_at, ?4)
-          WHERE id = ?5",
+            SET harness_agent_id = COALESCE(?2, harness_agent_id),
+                output_path = COALESCE(?3, output_path),
+                status = CASE WHEN status = 'done' OR ?4 THEN 'done' ELSE 'active' END,
+                finished_at = CASE WHEN ?4 AND finished_at IS NULL THEN ?5 ELSE finished_at END,
+                finished_by = CASE WHEN ?4 THEN 'subagent' ELSE finished_by END,
+                last_activity_at = MAX(last_activity_at, ?5)
+          WHERE scope_id = ?1 AND id = ?6",
     )
+    .bind(in_scope)
     .bind(l.harness_agent_id)
     .bind(l.output_path)
     .bind(l.completed)
@@ -195,17 +208,17 @@ macro_rules! bump {
     ($where:literal) => {
         concat!(
             "UPDATE delegations
-                SET last_activity_at = MAX(last_activity_at, ?1),
-                    last_tool = CASE WHEN ?6 THEN ?2 ELSE COALESCE(?2, last_tool) END,
-                    status = CASE WHEN ?3 THEN 'done' WHEN ?6 THEN 'active'
+                SET last_activity_at = MAX(last_activity_at, ?2),
+                    last_tool = CASE WHEN ?7 THEN ?3 ELSE COALESCE(?3, last_tool) END,
+                    status = CASE WHEN ?4 THEN 'done' WHEN ?7 THEN 'active'
                                   WHEN status = 'done' THEN 'done' ELSE 'active' END,
-                    finished_at = CASE WHEN ?3 AND (finished_at IS NULL OR finished_by = 'task')
-                                       THEN ?1
-                                       WHEN ?3 OR NOT ?6 THEN finished_at ELSE NULL END,
-                    finished_by = CASE WHEN ?3 THEN 'subagent' WHEN ?6 THEN NULL
+                    finished_at = CASE WHEN ?4 AND (finished_at IS NULL OR finished_by = 'task')
+                                       THEN ?2
+                                       WHEN ?4 OR NOT ?7 THEN finished_at ELSE NULL END,
+                    finished_by = CASE WHEN ?4 THEN 'subagent' WHEN ?7 THEN NULL
                                        ELSE finished_by END,
-                    harness_agent_id = ?4
-              WHERE ",
+                    harness_agent_id = ?5
+              WHERE scope_id = ?1 AND ",
             $where,
             " RETURNING ",
             cols!()
@@ -227,8 +240,10 @@ impl SqliteStore {
         let mut existing: Option<String> = match d.call_id {
             Some(call) => {
                 sqlx::query_scalar(
-                    "SELECT id FROM delegations WHERE session_id = ? AND call_id = ?",
+                    "SELECT id FROM delegations WHERE scope_id = ?1 AND session_id = ?2
+                     AND call_id = ?3",
                 )
+                .bind(in_scope)
                 .bind(&session)
                 .bind(call)
                 .fetch_optional(&mut *tx)
@@ -241,9 +256,10 @@ impl SqliteStore {
             && let Some(agent) = launch_agent
         {
             existing = sqlx::query_scalar(
-                "UPDATE delegations SET call_id = COALESCE(call_id, ?3)
-                  WHERE session_id = ?1 AND harness_agent_id = ?2 RETURNING id",
+                "UPDATE delegations SET call_id = COALESCE(call_id, ?4)
+                  WHERE scope_id = ?1 AND session_id = ?2 AND harness_agent_id = ?3 RETURNING id",
             )
+            .bind(in_scope)
             .bind(&session)
             .bind(agent)
             .bind(d.call_id)
@@ -253,10 +269,12 @@ impl SqliteStore {
         if existing.is_none() && d.call_id.is_none() && d.launch.is_some() {
             existing = sqlx::query_scalar(
                 "SELECT id FROM delegations
-                  WHERE session_id = ? AND call_id IS NULL AND harness_agent_id IS NULL
-                    AND status = 'active' AND description = ?
+                  WHERE scope_id = ?1 AND session_id = ?2 AND call_id IS NULL
+                    AND harness_agent_id IS NULL
+                    AND status = 'active' AND description = ?3
                   ORDER BY created_at DESC, id DESC LIMIT 1",
             )
+            .bind(in_scope)
             .bind(&session)
             .bind(d.description)
             .fetch_optional(&mut *tx)
@@ -265,17 +283,17 @@ impl SqliteStore {
         let id = match existing {
             Some(id) => {
                 if let Some(l) = &d.launch {
-                    apply_launch(&mut tx, d.session, &id, l, d.now).await?;
+                    apply_launch(&mut tx, in_scope, d.session, &id, l, d.now).await?;
                 }
                 id
             }
             None => {
-                let agent = live_agent(&mut tx, d.agent).await?.to_string();
+                let agent = live_agent(&mut tx, in_scope, d.agent).await?.to_string();
                 let project = match d.project {
-                    Some(p) => Some(live_project(&mut tx, p).await?.to_string()),
+                    Some(p) => Some(live_project(&mut tx, in_scope, p).await?.to_string()),
                     None => None,
                 };
-                let task = linked_task(&mut tx, d, &agent).await?;
+                let task = linked_task(&mut tx, in_scope, d, &agent).await?;
                 let (harness_agent, output, completed) = match &d.launch {
                     Some(l) => (l.harness_agent_id, l.output_path, l.completed),
                     None => (None, None, false),
@@ -315,7 +333,7 @@ impl SqliteStore {
                 id
             }
         };
-        let row = get(&mut tx, uuid_of(&id)?, d.now).await?;
+        let row = get(&mut tx, in_scope, uuid_of(&id)?, d.now).await?;
         tx.commit().await?;
         Ok(row)
     }
@@ -324,15 +342,17 @@ impl SqliteStore {
         &self,
         a: &DelegationActivity<'_>,
     ) -> StoreResult<Option<Delegation>> {
+        let in_scope = self.db.scope();
         // The handback is the subagent's last call: recording it finishes the delegation,
         // whether or not its stop arrives.
         let finish = a.finish || handed_back(a.tool);
         // The common case, one statement: the subagent's delegation is already known. A done
         // one only records the activity, unless this is a SubagentStart (a resume).
         let now = ts::enc(a.now);
-        let known = bump!("session_id = ?5 AND harness_agent_id = ?4");
+        let known = bump!("session_id = ?6 AND harness_agent_id = ?5");
         let mut tx = self.db.write().await?;
         let row = sqlx::query(known)
+            .bind(in_scope)
             .bind(&now)
             .bind(a.tool)
             .bind(finish)
@@ -351,6 +371,7 @@ impl SqliteStore {
         // (and this one bumps it) or waits; the unique index backs that up.
         let mut tx = self.db.write().await?;
         let row = sqlx::query(known)
+            .bind(in_scope)
             .bind(&now)
             .bind(a.tool)
             .bind(finish)
@@ -366,12 +387,13 @@ impl SqliteStore {
         }
         let attach = bump!(
             "id = (SELECT id FROM delegations
-                    WHERE session_id = ?5 AND harness_agent_id IS NULL
+                    WHERE scope_id = ?1 AND session_id = ?6 AND harness_agent_id IS NULL
                       AND status IN ('active', 'lost')
-                      AND (?7 IS NULL OR COALESCE(subagent_type, ?8) = ?7)
+                      AND (?8 IS NULL OR COALESCE(subagent_type, ?9) = ?8)
                     ORDER BY created_at, id LIMIT 1)"
         );
         let attached = sqlx::query(attach)
+            .bind(in_scope)
             .bind(&now)
             .bind(a.tool)
             .bind(finish)
@@ -389,6 +411,7 @@ impl SqliteStore {
                 drop(tx);
                 let mut tx = self.db.write().await?;
                 let row = sqlx::query(known)
+                    .bind(in_scope)
                     .bind(&now)
                     .bind(a.tool)
                     .bind(finish)
@@ -412,10 +435,13 @@ impl SqliteStore {
         session: SessionId,
         _now: OffsetDateTime,
     ) -> StoreResult<u64> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let done = sqlx::query(
-            "UPDATE delegations SET status = 'lost' WHERE session_id = ? AND status = 'active'",
+            "UPDATE delegations SET status = 'lost' WHERE scope_id = ?1 AND session_id = ?2
+             AND status = 'active'",
         )
+        .bind(in_scope)
         .bind(session.to_string())
         .execute(&mut *tx)
         .await?;
@@ -436,10 +462,11 @@ impl SqliteStore {
             "SELECT ",
             cols!(),
             " FROM delegations
-              WHERE (?1 IS NULL OR task_id = ?1) AND (?2 IS NULL OR session_id = ?2)
-                AND (?3 IS NULL OR agent_id = ?3)
-              ORDER BY created_at DESC, id DESC LIMIT ?4"
+              WHERE scope_id = ?1 AND (?2 IS NULL OR task_id = ?2)
+                AND (?3 IS NULL OR session_id = ?3) AND (?4 IS NULL OR agent_id = ?4)
+              ORDER BY created_at DESC, id DESC LIMIT ?5"
         ))
+        .bind(self.db.scope())
         .bind(q.task.map(|t| t.to_string()))
         .bind(q.session.map(|s| s.to_string()))
         .bind(q.agent.map(|a| a.to_string()))
@@ -462,8 +489,9 @@ impl SqliteStore {
         let row = sqlx::query(concat!(
             "SELECT ",
             cols!(),
-            " FROM delegations WHERE id = ?"
+            " FROM delegations WHERE scope_id = ?1 AND id = ?2"
         ))
+        .bind(self.db.scope())
         .bind(id.to_string())
         .fetch_optional(&mut *self.db.read().await?)
         .await?;
@@ -497,12 +525,16 @@ impl SqliteStore {
         &self,
         sessions: &[SessionId],
     ) -> StoreResult<Vec<SessionTool>> {
+        let in_scope = self.db.scope();
         let mut out = Vec::new();
         for s in sessions {
-            let row = sqlx::query("SELECT tool, at FROM session_tools WHERE session_id = ?")
-                .bind(s.to_string())
-                .fetch_optional(&mut *self.db.read().await?)
-                .await?;
+            let row = sqlx::query(
+                "SELECT tool, at FROM session_tools WHERE scope_id = ?1 AND session_id = ?2",
+            )
+            .bind(in_scope)
+            .bind(s.to_string())
+            .fetch_optional(&mut *self.db.read().await?)
+            .await?;
             if let Some(r) = row {
                 let at: String = r.try_get("at")?;
                 out.push(SessionTool {
@@ -522,8 +554,10 @@ impl SqliteStore {
         let rows = sqlx::query(concat!(
             "SELECT ",
             cols!(),
-            " FROM delegations WHERE status = 'active' ORDER BY created_at, id"
+            " FROM delegations WHERE scope_id = ?1 AND status = 'active'
+              ORDER BY created_at, id"
         ))
+        .bind(self.db.scope())
         .fetch_all(&mut *self.db.read().await?)
         .await?;
         rows.iter().map(|r| delegation_from(r, now)).collect()
@@ -536,9 +570,11 @@ impl SqliteStore {
     ) -> StoreResult<Option<Delegation>> {
         let mut tx = self.db.write().await?;
         let row = sqlx::query(concat!(
-            "UPDATE delegations SET status = 'lost' WHERE id = ? AND status = 'active' RETURNING ",
+            "UPDATE delegations SET status = 'lost'
+              WHERE scope_id = ?1 AND id = ?2 AND status = 'active' RETURNING ",
             cols!()
         ))
+        .bind(self.db.scope())
         .bind(id.to_string())
         .fetch_optional(&mut *tx)
         .await?;

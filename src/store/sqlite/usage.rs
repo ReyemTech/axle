@@ -13,13 +13,14 @@ use crate::store::{
 use super::SqliteStore;
 use super::common::{live_agent, live_project, opt_uuid, parse_text, ts, uuid_of};
 
-/// The aggregate statement for `group` (binds: from, to, project, agent, harness, host,
+/// The aggregate statement for `group` (binds: scope, from, to, project, agent, harness, host,
 /// model, billing, task mode 0 none / 1 no task / 2 task / 3 task and subtasks, task id).
 macro_rules! usage_sql {
     ($key:literal, $group_by:literal) => {
         concat!(
             "WITH RECURSIVE tree(id) AS (
-                 SELECT ?10 UNION ALL SELECT t.id FROM tasks t JOIN tree ON t.parent_id = tree.id)
+                 SELECT ?11 UNION ALL SELECT t.id FROM tasks t JOIN tree ON t.parent_id = tree.id
+                   WHERE t.scope_id = ?1)
              SELECT ", $key, " AS key,
                     COUNT(DISTINCT r.id) AS requests,
                     COUNT(DISTINCT r.session_id) AS sessions,
@@ -35,20 +36,22 @@ macro_rules! usage_sql {
                                       THEN r.cost_micros * 1.0 / a.parts END), 0.0)
                         AS estimated_cost_micros
              FROM usage_records r
-             JOIN usage_allocations a ON a.usage_id = r.id
-             JOIN agents g ON g.id = r.agent_id
-             WHERE (?1 IS NULL OR r.occurred_at >= ?1)
-               AND (?2 IS NULL OR r.occurred_at < ?2)
-               AND (?3 IS NULL OR COALESCE((SELECT merged_into FROM projects WHERE id = r.project_id), r.project_id) = ?3)
-               AND (?4 IS NULL OR COALESCE((SELECT merged_into FROM agents WHERE id = r.agent_id), r.agent_id) = ?4)
-               AND (?5 IS NULL OR r.harness = ?5)
-               AND (?6 IS NULL OR g.host = ?6)
-               AND (?7 IS NULL OR r.model = ?7)
-               AND (?8 IS NULL OR r.billing = ?8)
-               AND (?9 = 0
-                    OR (?9 = 1 AND a.task_id IS NULL)
-                    OR (?9 = 2 AND a.task_id = ?10)
-                    OR (?9 = 3 AND a.task_id IN (SELECT id FROM tree)))",
+             JOIN usage_allocations a ON a.scope_id = ?1 AND a.usage_id = r.id
+             JOIN agents g ON g.scope_id = ?1 AND g.id = r.agent_id
+             WHERE r.scope_id = ?1 AND (?2 IS NULL OR r.occurred_at >= ?2)
+               AND (?3 IS NULL OR r.occurred_at < ?3)
+               AND (?4 IS NULL OR COALESCE((SELECT merged_into FROM projects WHERE scope_id = ?1
+                 AND id = r.project_id), r.project_id) = ?4)
+               AND (?5 IS NULL OR COALESCE((SELECT merged_into FROM agents WHERE scope_id = ?1
+                 AND id = r.agent_id), r.agent_id) = ?5)
+               AND (?6 IS NULL OR r.harness = ?6)
+               AND (?7 IS NULL OR g.host = ?7)
+               AND (?8 IS NULL OR r.model = ?8)
+               AND (?9 IS NULL OR r.billing = ?9)
+               AND (?10 = 0
+                    OR (?10 = 1 AND a.task_id IS NULL)
+                    OR (?10 = 2 AND a.task_id = ?11)
+                    OR (?10 = 3 AND a.task_id IN (SELECT id FROM tree)))",
             $group_by
         )
     };
@@ -58,12 +61,14 @@ fn usage_summary_sql(group: UsageGroup) -> &'static str {
     match group {
         UsageGroup::Total => usage_sql!("NULL", ""),
         UsageGroup::Project => usage_sql!(
-            "COALESCE((SELECT merged_into FROM projects WHERE id = r.project_id), r.project_id)",
+            "COALESCE((SELECT merged_into FROM projects WHERE scope_id = ?1 AND id = r.project_id),
+                      r.project_id)",
             " GROUP BY 1"
         ),
         UsageGroup::Task => usage_sql!("a.task_id", " GROUP BY 1"),
         UsageGroup::Agent => usage_sql!(
-            "COALESCE((SELECT merged_into FROM agents WHERE id = r.agent_id), r.agent_id)",
+            "COALESCE((SELECT merged_into FROM agents WHERE scope_id = ?1 AND id = r.agent_id),
+                      r.agent_id)",
             " GROUP BY 1"
         ),
         UsageGroup::Harness => usage_sql!("r.harness", " GROUP BY 1"),
@@ -91,20 +96,22 @@ fn counts_from(row: &SqliteRow) -> StoreResult<UsageCounts> {
 /// session that re-claimed a task it still held has two qualifying claims, hence `DISTINCT`.
 async fn held_tasks(
     conn: &mut SqliteConnection,
+    in_scope: &str,
     session: SessionId,
     at: OffsetDateTime,
 ) -> StoreResult<Vec<String>> {
     Ok(sqlx::query_scalar(
         "SELECT DISTINCT e.task_id FROM task_events e
-         WHERE e.kind IN ('claimed', 'lease_expired_takeover')
-           AND e.actor_session_id = ?1 AND e.created_at <= ?2
+         WHERE e.scope_id = ?1 AND e.kind IN ('claimed', 'lease_expired_takeover')
+           AND e.actor_session_id = ?2 AND e.created_at <= ?3
            AND NOT EXISTS (SELECT 1 FROM task_events x
-             WHERE x.task_id = e.task_id AND x.created_at > e.created_at
-               AND x.created_at <= ?2
+             WHERE x.scope_id = ?1 AND x.task_id = e.task_id AND x.created_at > e.created_at
+               AND x.created_at <= ?3
                AND (x.kind IN ('released', 'done', 'cancelled', 'force_released')
                     OR (x.kind IN ('claimed', 'lease_expired_takeover')
-                        AND x.actor_session_id IS NOT ?1)))",
+                        AND x.actor_session_id IS NOT ?2)))",
     )
+    .bind(in_scope)
     .bind(session.to_string())
     .bind(ts::enc(at))
     .fetch_all(conn)
@@ -120,9 +127,9 @@ impl SqliteStore {
         let in_scope = self.db.scope();
         let mut written = UsageWritten::default();
         let mut tx = self.db.write().await?;
-        let agent = live_agent(&mut tx, batch.agent.id).await?;
+        let agent = live_agent(&mut tx, in_scope, batch.agent.id).await?;
         let project = match batch.agent.project_id {
-            Some(p) => Some(live_project(&mut tx, p).await?),
+            Some(p) => Some(live_project(&mut tx, in_scope, p).await?),
             None => None,
         };
         for r in batch.records {
@@ -184,7 +191,7 @@ impl SqliteStore {
             let stored: UsageId = uuid_of(row.try_get("id")?)?;
             if stored == id {
                 written.inserted += 1;
-                let tasks = held_tasks(&mut tx, batch.session, r.occurred_at).await?;
+                let tasks = held_tasks(&mut tx, in_scope, batch.session, r.occurred_at).await?;
                 let parts = tasks.len().max(1) as i64;
                 let tasks: Vec<Option<String>> = if tasks.is_empty() {
                     vec![None]
@@ -208,12 +215,16 @@ impl SqliteStore {
                 let model: String = row.try_get("model")?;
                 let speed: Option<String> = row.try_get("speed")?;
                 let priced = pricer.price(&model, speed.as_deref(), &counts_from(&row)?);
-                sqlx::query("UPDATE usage_records SET cost_micros = ?, price_ref = ? WHERE id = ?")
-                    .bind(priced.as_ref().map(|p| p.cost_micros))
-                    .bind(priced.as_ref().map(|p| p.price_ref.as_str()))
-                    .bind(stored.to_string())
-                    .execute(&mut *tx)
-                    .await?;
+                sqlx::query(
+                    "UPDATE usage_records SET cost_micros = ?2, price_ref = ?3
+                             WHERE scope_id = ?1 AND id = ?4",
+                )
+                .bind(in_scope)
+                .bind(priced.as_ref().map(|p| p.cost_micros))
+                .bind(priced.as_ref().map(|p| p.price_ref.as_str()))
+                .bind(stored.to_string())
+                .execute(&mut *tx)
+                .await?;
             }
         }
         tx.commit().await?;
@@ -225,13 +236,15 @@ impl SqliteStore {
         harness: &str,
         key: &str,
     ) -> StoreResult<Option<StoredUsage>> {
+        let in_scope = self.db.scope();
         let Some(row) = sqlx::query(
             "SELECT id, harness, session_id, agent_id, project_id, model, input_tokens,
                     output_tokens, cache_write_5m_tokens, cache_write_1h_tokens,
                     cache_read_tokens, reasoning_tokens, speed, billing, cost_micros, price_ref,
                     parser, harness_session_id, occurred_at, received_at
-             FROM usage_records WHERE harness = ? AND dedupe_key = ?",
+             FROM usage_records WHERE scope_id = ?1 AND harness = ?2 AND dedupe_key = ?3",
         )
+        .bind(in_scope)
         .bind(harness)
         .bind(key)
         .fetch_optional(&mut *self.db.read().await?)
@@ -242,8 +255,9 @@ impl SqliteStore {
         let id: &str = row.try_get("id")?;
         let allocations = sqlx::query(
             "SELECT task_id, parts FROM usage_allocations
-             WHERE usage_id = ? ORDER BY COALESCE(task_id, '')",
+             WHERE scope_id = ?1 AND usage_id = ?2 ORDER BY COALESCE(task_id, '')",
         )
+        .bind(in_scope)
         .bind(id)
         .fetch_all(&mut *self.db.read().await?)
         .await?
@@ -281,6 +295,7 @@ impl SqliteStore {
             Some(TaskScope::Task { id, subtasks }) => (if subtasks { 3 } else { 2 }, Some(id)),
         };
         sqlx::query(usage_summary_sql(group))
+            .bind(self.db.scope())
             .bind(filter.from.map(ts::enc))
             .bind(filter.to.map(ts::enc))
             .bind(filter.project.map(|p| p.to_string()))
@@ -319,15 +334,17 @@ impl SqliteStore {
         after: Option<UsageId>,
         limit: u32,
     ) -> StoreResult<Vec<RepriceRow>> {
+        let in_scope = self.db.scope();
         sqlx::query(
             "SELECT id, model, speed, input_tokens, output_tokens, cache_write_5m_tokens,
                     cache_write_1h_tokens, cache_read_tokens, reasoning_tokens
              FROM usage_records
-             WHERE (?1 IS NULL OR occurred_at >= ?1)
-               AND (?2 = 0 OR cost_micros IS NULL)
-               AND (?3 IS NULL OR id > ?3)
-             ORDER BY id LIMIT ?4",
+             WHERE scope_id = ?1 AND (?2 IS NULL OR occurred_at >= ?2)
+               AND (?3 = 0 OR cost_micros IS NULL)
+               AND (?4 IS NULL OR id > ?4)
+             ORDER BY id LIMIT ?5",
         )
+        .bind(in_scope)
         .bind(since.map(ts::enc))
         .bind(unpriced_only)
         .bind(after.map(|a| a.to_string()))
@@ -350,14 +367,19 @@ impl SqliteStore {
         &self,
         costs: &[(UsageId, Option<Priced>)],
     ) -> StoreResult<()> {
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         for (id, priced) in costs {
-            sqlx::query("UPDATE usage_records SET cost_micros = ?, price_ref = ? WHERE id = ?")
-                .bind(priced.as_ref().map(|p| p.cost_micros))
-                .bind(priced.as_ref().map(|p| p.price_ref.as_str()))
-                .bind(id.to_string())
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "UPDATE usage_records SET cost_micros = ?2, price_ref = ?3
+                         WHERE scope_id = ?1 AND id = ?4",
+            )
+            .bind(in_scope)
+            .bind(priced.as_ref().map(|p| p.cost_micros))
+            .bind(priced.as_ref().map(|p| p.price_ref.as_str()))
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await?;
         Ok(())
@@ -369,13 +391,15 @@ impl SqliteStore {
         &self,
         sessions: &[SessionId],
     ) -> StoreResult<Vec<(SessionId, crate::domain::Billing)>> {
+        let in_scope = self.db.scope();
         let mut c = self.db.read().await?;
         let mut out = Vec::with_capacity(sessions.len());
         for s in sessions {
             let billing: Option<String> = sqlx::query_scalar(
-                "SELECT billing FROM usage_records WHERE session_id = ?
+                "SELECT billing FROM usage_records WHERE scope_id = ?1 AND session_id = ?2
                   ORDER BY occurred_at DESC, id DESC LIMIT 1",
             )
+            .bind(in_scope)
             .bind(s.to_string())
             .fetch_optional(&mut *c)
             .await?;

@@ -189,9 +189,15 @@ server-level: `token_grants` lists the scopes each token may act in, and `scope_
 token, enrollment and hook hashes to a scope for lookups that run before a request has one;
 both are written in the same transaction as the row. On Postgres the `scope_id` column
 defaults to `axl_current_scope()`, which reads the transaction's `axl.scope_id` and raises
-42501 when it is unset. On SQLite every insert binds the scope as `?1` (the `ScopedPool`
-gives it as `scope()`), and two triggers per table abort an insert that leaves `scope_id`
-empty and any change of it. An archive leaves `scope_id` out: import takes the target
+42501 when it is unset. On SQLite every statement binds the scope as `?1` (the
+`ScopedPool` gives it as `scope()`; helpers take it as `in_scope`): inserts write it, and
+every other table reference (each `FROM`, `JOIN` and subquery) filters on
+`scope_id = ?1`, so no statement reads or changes another scope's rows. The other binds are
+numbered `?2…`, never anonymous. `tests/sqlite_scope_lint.rs` reads the SQLite store's SQL
+and fails on an unfiltered table reference, an anonymous `?` beside `?1`, a bind count that
+misses a placeholder, or a scoped call that does not bind the scope first; statements built
+with `format!` (the archive) are reviewed by hand. Two triggers per table abort an insert
+that leaves `scope_id` empty and any change of it. An archive leaves `scope_id` out: import takes the target
 handle's scope, and the header records the source scope.
 
 Migrations are embedded and run at every start. `0001`–`0015` are sequential; later ones

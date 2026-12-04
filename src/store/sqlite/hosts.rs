@@ -14,21 +14,21 @@ use super::common::{materialize_for, ts, uuid_of};
 
 /// The project `local_project` finds for (host `$h`, folder `$f`), as an SQL expression: the
 /// live local project, else the newest folder alias to a still-local project, else the newest
-/// folder alias of any kind (an adoption's). As `Store::local_route_is_mine`.
+/// folder alias of any kind (an adoption's), in scope `?1`. As `Store::local_route_is_mine`.
 macro_rules! local_route {
     ($h:literal, $f:literal) => {
         concat!(
             "COALESCE(
                 (SELECT p.id FROM projects p
-                  WHERE p.local_host = ",
+                  WHERE p.scope_id = ?1 AND p.local_host = ",
             $h,
             " AND p.local_folder = ",
             $f,
             "
                     AND p.merged_into IS NULL),
                 (SELECT x.project_id FROM project_aliases x
-                   JOIN projects p ON p.id = x.project_id
-                  WHERE x.local_host = ",
+                   JOIN projects p ON p.scope_id = ?1 AND p.id = x.project_id
+                  WHERE x.scope_id = ?1 AND x.local_host = ",
             $h,
             " AND x.local_folder = ",
             $f,
@@ -36,7 +36,7 @@ macro_rules! local_route {
                     AND p.merged_into IS NULL AND p.local_folder IS NOT NULL
                   ORDER BY x.created_at DESC, x.id DESC LIMIT 1),
                 (SELECT x.project_id FROM project_aliases x
-                  WHERE x.local_host = ",
+                  WHERE x.scope_id = ?1 AND x.local_host = ",
             $h,
             " AND x.local_folder = ",
             $f,
@@ -53,42 +53,44 @@ macro_rules! local_route {
 /// family, which `rename_host` revives when renaming back) or another machine's (some `s` is
 /// of a token outside that family, which `release_host` releases). `host_uses` reports it per
 /// `(f.host, s.token_id)`, and `HostService::clash` drops the asking machine's tokens.
+/// `?1` is the scope.
 macro_rules! reservation {
     () => {
         "agents f
-           JOIN agents a ON a.id = f.merged_into
-           JOIN sessions s ON s.agent_id = a.id
-          WHERE f.host <> a.host"
+           JOIN agents a ON a.scope_id = ?1 AND a.id = f.merged_into
+           JOIN sessions s ON s.scope_id = ?1 AND s.agent_id = a.id
+          WHERE f.scope_id = ?1 AND f.host <> a.host"
     };
 }
 
-/// The machine's tokens (`?1`, a JSON array: the token and every token it replaced, see
+/// The machine's tokens (`?2`, a JSON array: the token and every token it replaced, see
 /// `machine_family`), as a subquery.
 macro_rules! family {
     () => {
-        "(SELECT value FROM json_each(?1))"
+        "(SELECT value FROM json_each(?2))"
     };
 }
 
-/// The agent rows a rename starts from: live agents with a session of the machine (`?1`)
-/// whose host is not already `to` (`?2`), each with whether another live token's sessions
-/// on it overlap the machine's (`shared`). The machine's own tokens (a re-login's) never
-/// count as another machine, and another token whose last heartbeat is before the machine's
-/// first session there does not overlap.
+/// The agent rows a rename starts from, in scope `?1`: live agents with a session of the
+/// machine (`?2`) whose host is not already `to` (`?3`), each with whether another live
+/// token's sessions on it overlap the machine's (`shared`). The machine's own tokens (a
+/// re-login's) never count as another machine, and another token whose last heartbeat is
+/// before the machine's first session there does not overlap.
 const RENAME_SOURCES: &str = concat!(
     "SELECT a.id, a.project_id, a.host, a.harness,
             EXISTS (SELECT 1 FROM sessions o JOIN tokens t ON t.id = o.token_id
-                     WHERE o.agent_id = a.id AND t.revoked_at IS NULL
+                     WHERE o.scope_id = ?1 AND o.agent_id = a.id AND t.revoked_at IS NULL
                        AND o.token_id NOT IN ",
     family!(),
     "                  AND o.last_heartbeat_at >= (SELECT MIN(m.started_at) FROM sessions m
-                                                    WHERE m.agent_id = a.id
+                                                    WHERE m.scope_id = ?1 AND m.agent_id = a.id
                                                       AND m.token_id IN ",
     family!(),
     ")) AS shared
        FROM agents a
-      WHERE a.merged_into IS NULL AND a.host <> ?2
-        AND EXISTS (SELECT 1 FROM sessions s WHERE s.agent_id = a.id AND s.token_id IN ",
+      WHERE a.scope_id = ?1 AND a.merged_into IS NULL AND a.host <> ?3
+        AND EXISTS (SELECT 1 FROM sessions s
+                     WHERE s.scope_id = ?1 AND s.agent_id = a.id AND s.token_id IN ",
     family!(),
     ")
       ORDER BY a.created_at, a.id"
@@ -156,15 +158,18 @@ async fn rename_target(
     now: OffsetDateTime,
 ) -> StoreResult<String> {
     let row = sqlx::query(
-        "SELECT id, merged_into FROM agents WHERE project_id IS ?1 AND host = ?2 AND harness = ?3",
+        "SELECT id, merged_into FROM agents WHERE scope_id = ?1 AND project_id IS ?2
+         AND host = ?3 AND harness = ?4",
     )
+    .bind(in_scope)
     .bind(project)
     .bind(to)
     .bind(harness)
     .fetch_optional(&mut *c)
     .await?;
     let cursor = "INSERT INTO agent_cursors (scope_id, agent_id, project_id, acked_seq, updated_at)
-                  VALUES (?1, ?2, ?3, (SELECT COALESCE(MAX(seq), 0) FROM messages), ?4)
+                  VALUES (?1, ?2, ?3,
+                          (SELECT COALESCE(MAX(seq), 0) FROM messages WHERE scope_id = ?1), ?4)
                   ON CONFLICT DO NOTHING";
     if let Some(row) = row {
         let id: String = row.try_get("id")?;
@@ -174,7 +179,8 @@ async fn rename_target(
             Some(m) if m == from => {
                 // Renaming back: the old row comes back to life (its folded id was `from`'s
                 // survivor), starting after the newest message like a new agent.
-                sqlx::query("UPDATE agents SET merged_into = NULL WHERE id = ?")
+                sqlx::query("UPDATE agents SET merged_into = NULL WHERE scope_id = ?1 AND id = ?2")
+                    .bind(in_scope)
                     .bind(&id)
                     .execute(&mut *c)
                     .await?;
@@ -190,7 +196,8 @@ async fn rename_target(
                 return Ok(id);
             }
             Some(_) if free_slot => {
-                sqlx::query("UPDATE agents SET host = ?2 WHERE id = ?1")
+                sqlx::query("UPDATE agents SET host = ?3 WHERE scope_id = ?1 AND id = ?2")
+                    .bind(in_scope)
                     .bind(&id)
                     .bind(retired_host(to, &id))
                     .execute(&mut *c)
@@ -273,14 +280,16 @@ pub(super) enum EligibleScope<'a> {
 /// then those of `task_projects`).
 pub(super) async fn tasks_asking_for(
     c: &mut SqliteConnection,
+    in_scope: &str,
     host: &str,
 ) -> StoreResult<Vec<(String, Option<String>, Vec<String>)>> {
     let rows: Vec<(String, Option<String>, String, Option<String>)> = sqlx::query_as(
         "SELECT t.id, t.eligible_harness, t.project_id, p.project_id
-           FROM tasks t LEFT JOIN task_projects p ON p.task_id = t.id
-          WHERE t.eligible_host = ? AND t.status NOT IN ('done', 'cancelled')
+           FROM tasks t LEFT JOIN task_projects p ON p.scope_id = ?1 AND p.task_id = t.id
+          WHERE t.scope_id = ?1 AND t.eligible_host = ?2 AND t.status NOT IN ('done', 'cancelled')
           ORDER BY t.id, p.project_id",
     )
+    .bind(in_scope)
     .bind(host)
     .fetch_all(&mut *c)
     .await?;
@@ -323,39 +332,41 @@ pub(super) async fn rename_agent(
     .await?;
     // Due mail becomes receipts while each agent is still a separate recipient (see
     // `merge_project`): the fold moves cursors and ownership.
-    materialize_for(c, Some(a.from)).await?;
-    materialize_for(c, Some(&target)).await?;
+    materialize_for(c, in_scope, Some(a.from)).await?;
+    materialize_for(c, in_scope, Some(&target)).await?;
     if a.shared {
         // Only this machine's live state moves: the claims and delegations of its sessions,
-        // then the sessions (`?3`: the machine's tokens).
+        // then the sessions (`?4`: the machine's tokens).
         for sql in [
             // Before the tasks move: the reservations of the tasks that move.
-            "UPDATE file_reservations SET agent_id = ?2
-              WHERE agent_id = ?1
+            "UPDATE file_reservations SET agent_id = ?3
+              WHERE scope_id = ?1 AND agent_id = ?2
                 AND task_id IN (SELECT t.id FROM tasks t
-                                 WHERE t.owner_agent_id = ?1
+                                 WHERE t.scope_id = ?1 AND t.owner_agent_id = ?2
                                    AND t.owner_session_id IN (SELECT id FROM sessions
-                                          WHERE agent_id = ?1
-                                            AND token_id IN (SELECT value FROM json_each(?3))))",
-            "UPDATE tasks SET owner_agent_id = ?2
-              WHERE owner_agent_id = ?1
+                                          WHERE scope_id = ?1 AND agent_id = ?2
+                                            AND token_id IN (SELECT value FROM json_each(?4))))",
+            "UPDATE tasks SET owner_agent_id = ?3
+              WHERE scope_id = ?1 AND owner_agent_id = ?2
                 AND owner_session_id IN (SELECT id FROM sessions
-                                          WHERE agent_id = ?1
-                                            AND token_id IN (SELECT value FROM json_each(?3)))",
-            "UPDATE delegations SET agent_id = ?2
-              WHERE agent_id = ?1
+                                          WHERE scope_id = ?1 AND agent_id = ?2
+                                            AND token_id IN (SELECT value FROM json_each(?4)))",
+            "UPDATE delegations SET agent_id = ?3
+              WHERE scope_id = ?1 AND agent_id = ?2
                 AND session_id IN (SELECT id FROM sessions
-                                    WHERE agent_id = ?1
-                                      AND token_id IN (SELECT value FROM json_each(?3)))",
-            "UPDATE session_handoffs SET agent_id = ?2
-              WHERE agent_id = ?1
+                                    WHERE scope_id = ?1 AND agent_id = ?2
+                                      AND token_id IN (SELECT value FROM json_each(?4)))",
+            "UPDATE session_handoffs SET agent_id = ?3
+              WHERE scope_id = ?1 AND agent_id = ?2
                 AND session_id IN (SELECT id FROM sessions
-                                    WHERE agent_id = ?1
-                                      AND token_id IN (SELECT value FROM json_each(?3)))",
-            "UPDATE sessions SET agent_id = ?2
-              WHERE agent_id = ?1 AND token_id IN (SELECT value FROM json_each(?3))",
+                                    WHERE scope_id = ?1 AND agent_id = ?2
+                                      AND token_id IN (SELECT value FROM json_each(?4)))",
+            "UPDATE sessions SET agent_id = ?3
+              WHERE scope_id = ?1 AND agent_id = ?2
+                AND token_id IN (SELECT value FROM json_each(?4))",
         ] {
             sqlx::query(sql)
+                .bind(in_scope)
                 .bind(a.from)
                 .bind(&target)
                 .bind(a.tokens)
@@ -363,16 +374,18 @@ pub(super) async fn rename_agent(
                 .await?;
         }
     } else {
-        fold_agent(c, a.from, &target, now).await?;
+        fold_agent(c, in_scope, a.from, &target, now).await?;
         if a.retarget {
-            retarget_eligible_host(c, a.host, a.to, EligibleScope::Everywhere).await?;
+            retarget_eligible_host(c, in_scope, a.host, a.to, EligibleScope::Everywhere).await?;
         }
     }
     // Where this machine's (now the target's) tasks are worked on.
     sqlx::query(
-        "UPDATE task_workspaces SET host = ?2
-          WHERE host = ?1 AND task_id IN (SELECT id FROM tasks WHERE owner_agent_id = ?3)",
+        "UPDATE task_workspaces SET host = ?3
+          WHERE scope_id = ?1 AND host = ?2 AND task_id IN (SELECT id FROM tasks
+            WHERE scope_id = ?1 AND owner_agent_id = ?4)",
     )
+    .bind(in_scope)
     .bind(a.host)
     .bind(a.to)
     .bind(&target)
@@ -385,6 +398,7 @@ pub(super) async fn rename_agent(
 /// answers to it: open tasks in `scope` that asked for host `from` ask for `to`.
 pub(super) async fn retarget_eligible_host(
     c: &mut SqliteConnection,
+    in_scope: &str,
     from: &str,
     to: &str,
     scope: EligibleScope<'_>,
@@ -392,11 +406,13 @@ pub(super) async fn retarget_eligible_host(
     match scope {
         EligibleScope::Everywhere => {
             sqlx::query(
-                "UPDATE tasks SET eligible_host = ?2
-                  WHERE eligible_host = ?1 AND status NOT IN ('done', 'cancelled')
+                "UPDATE tasks SET eligible_host = ?3
+                  WHERE scope_id = ?1 AND eligible_host = ?2 AND status NOT IN ('done', 'cancelled')
                     AND NOT EXISTS (SELECT 1 FROM agents g
-                                     WHERE g.host = ?1 AND g.merged_into IS NULL)",
+                                     WHERE g.scope_id = ?1 AND g.host = ?2
+                                       AND g.merged_into IS NULL)",
             )
+            .bind(in_scope)
             .bind(from)
             .bind(to)
             .execute(&mut *c)
@@ -407,18 +423,20 @@ pub(super) async fn retarget_eligible_host(
             // of its project or a project it also runs in, and of its harness when it asks
             // for one.
             sqlx::query(
-                "UPDATE tasks SET eligible_host = ?2
-                  WHERE eligible_host = ?1 AND status NOT IN ('done', 'cancelled')
-                    AND id = ?3
+                "UPDATE tasks SET eligible_host = ?3
+                  WHERE scope_id = ?1 AND eligible_host = ?2 AND status NOT IN ('done', 'cancelled')
+                    AND id = ?4
                     AND NOT EXISTS (SELECT 1 FROM agents g
-                                     WHERE g.host = ?1 AND g.merged_into IS NULL
+                                     WHERE g.scope_id = ?1 AND g.host = ?2 AND g.merged_into IS NULL
                                        AND (tasks.eligible_harness IS NULL
                                             OR g.harness = tasks.eligible_harness)
                                        AND (g.project_id = tasks.project_id
                                             OR g.project_id IN (SELECT p.project_id
                                                                   FROM task_projects p
-                                                                 WHERE p.task_id = tasks.id)))",
+                                                                 WHERE p.scope_id = ?1
+                                                                   AND p.task_id = tasks.id)))",
             )
+            .bind(in_scope)
             .bind(from)
             .bind(to)
             .bind(task)
@@ -436,35 +454,40 @@ pub(super) async fn retarget_eligible_host(
 /// `axl move --merge` for an imported agent the target knows under another host name.
 pub(super) async fn fold_agent(
     c: &mut SqliteConnection,
+    in_scope: &str,
     from: &str,
     target: &str,
     now: OffsetDateTime,
 ) -> StoreResult<()> {
-    let mut own: Vec<String> = sqlx::query_scalar("SELECT id FROM agents WHERE merged_into = ?")
-        .bind(from)
-        .fetch_all(&mut *c)
-        .await?;
+    let mut own: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM agents WHERE scope_id = ?1 AND merged_into = ?2")
+            .bind(in_scope)
+            .bind(from)
+            .fetch_all(&mut *c)
+            .await?;
     own.push(from.to_string());
     for sql in [
         // The old id (and ids folded into it) resolve to the new agent, so the old label
         // keeps working; history keeps the old id.
-        "UPDATE agents SET merged_into = ?2
-          WHERE (id = ?1 OR merged_into = ?1) AND id <> ?2",
-        "UPDATE sessions SET agent_id = ?2 WHERE agent_id = ?1",
-        "UPDATE delegations SET agent_id = ?2 WHERE agent_id = ?1",
-        "UPDATE session_handoffs SET agent_id = ?2 WHERE agent_id = ?1",
-        "UPDATE file_reservations SET agent_id = ?2 WHERE agent_id = ?1",
-        "UPDATE tasks SET owner_agent_id = ?2 WHERE owner_agent_id = ?1",
-        "UPDATE tasks SET created_by_agent_id = ?2 WHERE created_by_agent_id = ?1",
-        "DELETE FROM agent_cursors WHERE agent_id = ?1",
+        "UPDATE agents SET merged_into = ?3
+          WHERE scope_id = ?1 AND (id = ?2 OR merged_into = ?2) AND id <> ?3",
+        "UPDATE sessions SET agent_id = ?3 WHERE scope_id = ?1 AND agent_id = ?2",
+        "UPDATE delegations SET agent_id = ?3 WHERE scope_id = ?1 AND agent_id = ?2",
+        "UPDATE session_handoffs SET agent_id = ?3 WHERE scope_id = ?1 AND agent_id = ?2",
+        "UPDATE file_reservations SET agent_id = ?3 WHERE scope_id = ?1 AND agent_id = ?2",
+        "UPDATE tasks SET owner_agent_id = ?3 WHERE scope_id = ?1 AND owner_agent_id = ?2",
+        "UPDATE tasks SET created_by_agent_id = ?3
+          WHERE scope_id = ?1 AND created_by_agent_id = ?2",
+        "DELETE FROM agent_cursors WHERE scope_id = ?1 AND agent_id = ?2",
     ] {
         sqlx::query(sql)
+            .bind(in_scope)
             .bind(from)
             .bind(target)
             .execute(&mut *c)
             .await?;
     }
-    ack_own_mail(c, target, &own, now).await
+    ack_own_mail(c, in_scope, target, &own, now).await
 }
 
 /// After a fold, the renamed agent's own mail (sent by `from`, or by agents folded into it
@@ -473,6 +496,7 @@ pub(super) async fn fold_agent(
 /// receipt for `target`, so its inbox stays what it was.
 async fn ack_own_mail(
     c: &mut SqliteConnection,
+    in_scope: &str,
     target: &str,
     own: &[String],
     now: OffsetDateTime,
@@ -481,11 +505,12 @@ async fn ack_own_mail(
         sqlx::query(concat!(
             "INSERT INTO message_recipients
                  (scope_id, message_id, recipient_agent_id, delivered_at, read_at, acked_at)
-             SELECT m.scope_id, m.id, ?1, ?3, ?3, ?3 FROM messages m
-              WHERE m.from_agent_id = ?2 AND ",
+             SELECT m.scope_id, m.id, ?2, ?4, ?4, ?4 FROM messages m
+              WHERE m.scope_id = ?1 AND m.from_agent_id = ?3 AND ",
             pending_messages!(),
             " ON CONFLICT DO NOTHING"
         ))
+        .bind(in_scope)
         .bind(target)
         .bind(sender)
         .bind(ts::enc(now))
@@ -501,10 +526,10 @@ impl SqliteStore {
             "SELECT a.host AS host, s.token_id AS token_id,
                     MAX(s.last_heartbeat_at) AS last_seen, 0 AS renamed, NULL AS renamed_to
                FROM sessions s
-               JOIN agents a ON a.id = s.agent_id
+               JOIN agents a ON a.scope_id = ?1 AND a.id = s.agent_id
                JOIN tokens t ON t.id = s.token_id
-              WHERE a.merged_into IS NULL AND t.revoked_at IS NULL
-                AND s.last_heartbeat_at >= ?1
+              WHERE s.scope_id = ?1 AND a.merged_into IS NULL AND t.revoked_at IS NULL
+                AND s.last_heartbeat_at >= ?2
               GROUP BY a.host, s.token_id
              UNION ALL
              SELECT f.host AS host, s.token_id AS token_id,
@@ -515,6 +540,7 @@ impl SqliteStore {
               GROUP BY f.host, s.token_id, a.host
              ORDER BY host, last_seen DESC, token_id"
         ))
+        .bind(self.db.scope())
         .bind(ts::enc(since))
         .fetch_all(&mut *self.db.read().await?)
         .await?
@@ -544,6 +570,7 @@ impl SqliteStore {
         let family = machine_family(&mut tx, token).await?;
         let fam = serde_json::to_string(&family).map_err(|e| StoreError::Corrupt(e.to_string()))?;
         let sources = sqlx::query(RENAME_SOURCES)
+            .bind(in_scope)
             .bind(&fam)
             .bind(to)
             .fetch_all(&mut *tx)
@@ -589,7 +616,8 @@ impl SqliteStore {
         projects.sort();
         projects.dedup();
         for (project, _) in projects {
-            out.local_projects += follow_local_project(&mut tx, &project, to, now).await?;
+            out.local_projects +=
+                follow_local_project(&mut tx, in_scope, &project, to, now).await?;
         }
         for t in &family {
             record_aliases(&mut tx, in_scope, t, &old_hosts, to, now).await?;
@@ -615,14 +643,15 @@ impl SqliteStore {
         // its route. This machine's own renamed-away names stay, so renaming back revives them.
         let rows = sqlx::query(concat!(
             "SELECT f.id AS id, a.host AS to_host
-               FROM agents f JOIN agents a ON a.id = f.merged_into
-              WHERE f.id IN (SELECT f.id FROM ",
+               FROM agents f JOIN agents a ON a.scope_id = ?1 AND a.id = f.merged_into
+              WHERE f.scope_id = ?1 AND f.id IN (SELECT f.id FROM ",
             reservation!(),
-            "                 AND f.host = ?2 AND s.token_id NOT IN ",
+            "                 AND f.host = ?3 AND s.token_id NOT IN ",
             family!(),
             ")
               ORDER BY f.created_at, f.id"
         ))
+        .bind(in_scope)
         .bind(&fam)
         .bind(host)
         .fetch_all(&mut *tx)
@@ -645,24 +674,29 @@ impl SqliteStore {
         // sending the old name, find the same project there (see `IdentityService::resolve`).
         let aliases: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT a.key, a.project_id, a.local_folder FROM project_aliases a
-              WHERE a.local_host = ?2 AND a.local_folder IS NOT NULL
-                AND NOT EXISTS (SELECT 1 FROM sessions s JOIN agents g ON g.id = s.agent_id
-                                 WHERE g.project_id = a.project_id
-                                   AND s.token_id IN (SELECT value FROM json_each(?1)))
+              WHERE a.scope_id = ?1 AND a.local_host = ?3 AND a.local_folder IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM sessions s JOIN agents g ON g.scope_id = ?1
+                  AND g.id = s.agent_id
+                                 WHERE s.scope_id = ?1 AND g.project_id = a.project_id
+                                   AND s.token_id IN (SELECT value FROM json_each(?2)))
               ORDER BY a.created_at, a.id",
         )
+        .bind(in_scope)
         .bind(&fam)
         .bind(host)
         .fetch_all(&mut *tx)
         .await?;
         let projects: Vec<(String, String)> = sqlx::query_as(
             "SELECT p.id, p.local_folder FROM projects p
-              WHERE p.local_host = ?2 AND p.local_folder IS NOT NULL AND p.merged_into IS NULL
-                AND NOT EXISTS (SELECT 1 FROM sessions s JOIN agents g ON g.id = s.agent_id
-                                 WHERE g.project_id = p.id
-                                   AND s.token_id IN (SELECT value FROM json_each(?1)))
+              WHERE p.scope_id = ?1 AND p.local_host = ?3 AND p.local_folder IS NOT NULL
+                AND p.merged_into IS NULL
+                AND NOT EXISTS (SELECT 1 FROM sessions s JOIN agents g ON g.scope_id = ?1
+                  AND g.id = s.agent_id
+                                 WHERE s.scope_id = ?1 AND g.project_id = p.id
+                                   AND s.token_id IN (SELECT value FROM json_each(?2)))
               ORDER BY p.created_at, p.id",
         )
+        .bind(in_scope)
         .bind(&fam)
         .bind(host)
         .fetch_all(&mut *tx)
@@ -672,11 +706,13 @@ impl SqliteStore {
                 sqlx::query(
                     "INSERT INTO project_aliases
                          (scope_id, id, key, project_id, local_host, local_folder, created_at)
-                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
+                     SELECT ?2, ?3, ?4, ?5, ?6, ?7, ?8
                       WHERE NOT EXISTS (SELECT 1 FROM project_aliases x
-                                         WHERE x.local_host = ?5 AND x.local_folder = ?6
-                                           AND x.project_id = ?4)",
+                                         WHERE x.scope_id = ?1 AND x.local_host = ?6
+                                           AND x.local_folder = ?7
+                                           AND x.project_id = ?5)",
                 )
+                .bind(in_scope)
                 .bind(self.db.scope())
                 .bind(ProjectId::new().to_string())
                 .bind(key)
@@ -690,7 +726,7 @@ impl SqliteStore {
         }
         for (project, _) in &projects {
             for to in &out.renamed_to {
-                follow_local_project(&mut tx, project, to, now).await?;
+                follow_local_project(&mut tx, in_scope, project, to, now).await?;
             }
         }
         // Before anything retires: every live machine with a session in a project whose route
@@ -705,8 +741,10 @@ impl SqliteStore {
         let machine_of = machines(&mut tx).await?;
         let mut leads: std::collections::HashMap<TokenId, Vec<String>> = Default::default();
         let aliased: Vec<(String, String)> = sqlx::query_as(
-            "SELECT token_id, to_host FROM host_aliases WHERE host = ?1 ORDER BY to_host",
+            "SELECT token_id, to_host FROM host_aliases WHERE scope_id = ?1
+             AND host = ?2 ORDER BY to_host",
         )
+        .bind(in_scope)
         .bind(host)
         .fetch_all(&mut *tx)
         .await?;
@@ -722,12 +760,13 @@ impl SqliteStore {
         for (project, folder) in routes {
             let users: Vec<(String, String)> = sqlx::query_as(
                 "SELECT DISTINCT t.id, t.label
-                   FROM sessions s JOIN agents g ON g.id = s.agent_id
+                   FROM sessions s JOIN agents g ON g.scope_id = ?1 AND g.id = s.agent_id
                    JOIN tokens t ON t.id = s.token_id
-                  WHERE g.project_id = ?2 AND t.revoked_at IS NULL
-                    AND t.id NOT IN (SELECT value FROM json_each(?1))
+                  WHERE s.scope_id = ?1 AND g.project_id = ?3 AND t.revoked_at IS NULL
+                    AND t.id NOT IN (SELECT value FROM json_each(?2))
                   ORDER BY t.label, t.id",
             )
+            .bind(in_scope)
             .bind(&fam)
             .bind(project)
             .fetch_all(&mut *tx)
@@ -744,16 +783,20 @@ impl SqliteStore {
             }
             for (machine, to) in machines {
                 let reached: Option<String> =
-                    sqlx::query_scalar(concat!("SELECT ", local_route!("?1", "?2")))
+                    sqlx::query_scalar(concat!("SELECT ", local_route!("?2", "?3")))
+                        .bind(in_scope)
                         .bind(&to)
                         .bind(folder)
                         .fetch_one(&mut *tx)
                         .await?;
                 if reached.as_deref() != Some(project.as_str()) {
-                    let key: String = sqlx::query_scalar("SELECT key FROM projects WHERE id = ?")
-                        .bind(project)
-                        .fetch_one(&mut *tx)
-                        .await?;
+                    let key: String = sqlx::query_scalar(
+                        "SELECT key FROM projects WHERE scope_id = ?1 AND id = ?2",
+                    )
+                    .bind(in_scope)
+                    .bind(project)
+                    .fetch_one(&mut *tx)
+                    .await?;
                     // Dropping the transaction rolls the aliases above back: nothing changed.
                     return Ok(HostRelease {
                         blocked: Some(ReleaseBlock {
@@ -767,7 +810,8 @@ impl SqliteStore {
             }
         }
         for id in &agents {
-            sqlx::query("UPDATE agents SET host = ?2 WHERE id = ?1")
+            sqlx::query("UPDATE agents SET host = ?3 WHERE scope_id = ?1 AND id = ?2")
+                .bind(in_scope)
                 .bind(id)
                 .bind(retired_host(host, id))
                 .execute(&mut *tx)
@@ -776,17 +820,20 @@ impl SqliteStore {
         }
         sqlx::query(
             "UPDATE project_aliases SET local_host = local_host || '~retired-' || id
-              WHERE local_host = ?2
-                AND NOT EXISTS (SELECT 1 FROM sessions s JOIN agents g ON g.id = s.agent_id
-                                 WHERE g.project_id = project_aliases.project_id
-                                   AND s.token_id IN (SELECT value FROM json_each(?1)))",
+              WHERE scope_id = ?1 AND local_host = ?3
+                AND NOT EXISTS (SELECT 1 FROM sessions s JOIN agents g ON g.scope_id = ?1
+                  AND g.id = s.agent_id
+                                 WHERE s.scope_id = ?1 AND g.project_id = project_aliases.project_id
+                                   AND s.token_id IN (SELECT value FROM json_each(?2)))",
         )
+        .bind(in_scope)
         .bind(&fam)
         .bind(host)
         .execute(&mut *tx)
         .await?;
         for (project, _) in &projects {
-            sqlx::query("UPDATE projects SET local_host = ?2 WHERE id = ?1")
+            sqlx::query("UPDATE projects SET local_host = ?3 WHERE scope_id = ?1 AND id = ?2")
+                .bind(in_scope)
                 .bind(project)
                 .bind(retired_host(host, project))
                 .execute(&mut *tx)
@@ -819,22 +866,26 @@ impl SqliteStore {
         token: TokenId,
         host: &str,
     ) -> StoreResult<Option<String>> {
+        let in_scope = self.db.scope();
         let mut c = self.db.read().await?;
-        let exact: Option<String> =
-            sqlx::query_scalar("SELECT to_host FROM host_aliases WHERE token_id = ? AND host = ?")
-                .bind(token.to_string())
-                .bind(host)
-                .fetch_optional(&mut *c)
-                .await?;
+        let exact: Option<String> = sqlx::query_scalar(
+            "SELECT to_host FROM host_aliases WHERE scope_id = ?1 AND token_id = ?2 AND host = ?3",
+        )
+        .bind(in_scope)
+        .bind(token.to_string())
+        .bind(host)
+        .fetch_optional(&mut *c)
+        .await?;
         if exact.is_some() {
             return Ok(exact);
         }
         // Another token of the machine (a re-login before or after the rename) may hold the
         // alias. Newest row first; the family's newest token wins over its older ones.
         let rows = sqlx::query(
-            "SELECT token_id, to_host FROM host_aliases WHERE host = ?
+            "SELECT token_id, to_host FROM host_aliases WHERE scope_id = ?1 AND host = ?2
               ORDER BY created_at DESC, to_host DESC",
         )
+        .bind(in_scope)
         .bind(host)
         .fetch_all(&mut *c)
         .await?;
@@ -886,7 +937,8 @@ async fn record_aliases(
     to: &str,
     now: OffsetDateTime,
 ) -> StoreResult<()> {
-    sqlx::query("UPDATE host_aliases SET to_host = ?2 WHERE token_id = ?1")
+    sqlx::query("UPDATE host_aliases SET to_host = ?3 WHERE scope_id = ?1 AND token_id = ?2")
+        .bind(in_scope)
         .bind(token)
         .bind(to)
         .execute(&mut *c)
@@ -905,7 +957,8 @@ async fn record_aliases(
         .execute(&mut *c)
         .await?;
     }
-    sqlx::query("DELETE FROM host_aliases WHERE token_id = ? AND host = ?")
+    sqlx::query("DELETE FROM host_aliases WHERE scope_id = ?1 AND token_id = ?2 AND host = ?3")
+        .bind(in_scope)
         .bind(token)
         .bind(to)
         .execute(&mut *c)
@@ -920,6 +973,7 @@ async fn record_aliases(
 /// (physically, or through any alias recorded under it). Returns 1 when an alias was added.
 async fn follow_local_project(
     c: &mut SqliteConnection,
+    in_scope: &str,
     project: &str,
     to: &str,
     now: OffsetDateTime,
@@ -927,15 +981,18 @@ async fn follow_local_project(
     let added = sqlx::query(
         "INSERT INTO project_aliases
              (scope_id, id, key, project_id, local_host, local_folder, created_at)
-         SELECT p.scope_id, ?3, key, id, ?2, local_folder, ?4 FROM projects p
-          WHERE p.id = ?1 AND p.merged_into IS NULL AND p.local_folder IS NOT NULL
-            AND p.local_host <> ?2
+         SELECT p.scope_id, ?4, key, id, ?3, local_folder, ?5 FROM projects p
+          WHERE p.scope_id = ?1 AND p.id = ?2 AND p.merged_into IS NULL AND p.local_folder IS NOT
+            NULL
+            AND p.local_host <> ?3
             AND NOT EXISTS (SELECT 1 FROM projects q
-                             WHERE q.local_host = ?2 AND q.local_folder = p.local_folder)
+                             WHERE q.scope_id = ?1 AND q.local_host = ?3
+                               AND q.local_folder = p.local_folder)
             AND NOT EXISTS (SELECT 1 FROM project_aliases x
-                             WHERE x.project_id = p.id AND x.local_host = ?2
+                             WHERE x.scope_id = ?1 AND x.project_id = p.id AND x.local_host = ?3
                                AND x.local_folder = p.local_folder)",
     )
+    .bind(in_scope)
     .bind(project)
     .bind(to)
     .bind(ProjectId::new().to_string())
