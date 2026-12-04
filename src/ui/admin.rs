@@ -10,7 +10,7 @@ use super::SessionCtx;
 use super::connect::{self, ConnectPanel, PendingRow};
 use super::task_page::Stamp;
 use super::views::{Pulse, UiError, UiResult, html, line_colours, pulse_counts};
-use crate::domain::{DISPLAY_NAME_MAX, DeliveryStage};
+use crate::domain::{DISPLAY_NAME_MAX, DeliveryStage, ScopeInfo};
 use crate::http::AppState;
 
 /// `https://host/path` for a project key shaped `host[:port]/seg/seg…`, else `None`.
@@ -359,6 +359,7 @@ pub struct TokenRow {
     pub hosts: Vec<HostCell>,
     /// One sentence per host another token reports too.
     pub clashes: Vec<String>,
+    pub scopes: Vec<ScopeInfo>,
 }
 
 pub struct HostCell {
@@ -404,52 +405,61 @@ pub(super) async fn tokens_page(
         .machines()
         .await
         .map_err(|e| UiError::Internal(e.to_string()))?;
-    let mut tokens: Vec<TokenRow> = state
+    let listed_tokens = state
         .auth
         .list()
         .await
-        .map_err(|e| UiError::Internal(e.to_string()))?
-        .into_iter()
-        .map(|t| {
-            let m = machines.remove(&t.id);
-            let hosts = m
-                .as_ref()
-                .map(|m| {
-                    m.hosts
-                        .iter()
-                        .map(|(name, seen)| HostCell {
-                            name: name.clone(),
-                            seen: Stamp::new(now, *seen),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let clashes = m
-                .map(|m| {
-                    m.clashes
-                        .into_iter()
-                        .map(|(host, others)| {
-                            format!(
-                                "Another token ({}) also reports the host {host}. Both machines \
-                                 are one agent there, sharing its inbox and claims: rename one \
-                                 of them.",
-                                others.join(", ")
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            TokenRow {
-                id: t.id.to_string(),
-                label: t.label,
-                created: Stamp::new(now, t.created_at),
-                last_used: t.last_used_at.map(|u| Stamp::new(now, u)),
-                revoked: t.revoked_at.map(|r| Stamp::new(now, r)),
-                hosts,
-                clashes,
-            }
-        })
-        .collect();
+        .map_err(|e| UiError::Internal(e.to_string()))?;
+    let mut tokens = Vec::with_capacity(listed_tokens.len());
+    for t in listed_tokens {
+        let scopes = if t.revoked_at.is_none() {
+            state
+                .auth
+                .scopes(t.id)
+                .await
+                .map_err(|e| UiError::Internal(e.to_string()))?
+        } else {
+            Vec::new()
+        };
+        let m = machines.remove(&t.id);
+        let hosts = m
+            .as_ref()
+            .map(|m| {
+                m.hosts
+                    .iter()
+                    .map(|(name, seen)| HostCell {
+                        name: name.clone(),
+                        seen: Stamp::new(now, *seen),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let clashes = m
+            .map(|m| {
+                m.clashes
+                    .into_iter()
+                    .map(|(host, others)| {
+                        format!(
+                            "Another token ({}) also reports the host {host}. Both machines \
+                             are one agent there, sharing its inbox and claims: rename one \
+                             of them.",
+                            others.join(", ")
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        tokens.push(TokenRow {
+            id: t.id.to_string(),
+            label: t.label,
+            created: Stamp::new(now, t.created_at),
+            last_used: t.last_used_at.map(|u| Stamp::new(now, u)),
+            revoked: t.revoked_at.map(|r| Stamp::new(now, r)),
+            hosts,
+            clashes,
+            scopes,
+        });
+    }
     // Live tokens first, newest first within each group.
     tokens.reverse();
     tokens.sort_by_key(|t| t.revoked.is_some());

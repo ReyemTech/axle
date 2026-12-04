@@ -274,6 +274,14 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/projects/{id}/adopt", post(actions::adopt_project))
         .route("/ui/tokens", get(admin::tokens))
         .route("/ui/tokens/{id}/revoke", post(actions::revoke_token))
+        .route(
+            "/ui/tokens/{id}/scopes/grant",
+            post(actions::grant_token_scope),
+        )
+        .route(
+            "/ui/tokens/{id}/scopes/revoke",
+            post(actions::revoke_token_scope),
+        )
         .route("/ui/tokens/{id}/rename-host", post(actions::rename_host))
         .route("/ui/tokens/connect", post(connect::connect_machine))
         .route("/ui/enrollments/pending", get(connect::pending_fragment))

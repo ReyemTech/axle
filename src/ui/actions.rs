@@ -15,7 +15,7 @@ use super::views::{UiError, UiResult};
 use crate::domain::Adoption;
 use crate::domain::{
     Actor, Address, DeliveryStage, Importance, LinkKind, Message, MessageId, MessageKind, Priority,
-    ProjectId, Task, TaskId, TokenId, WakeTrigger, clean_display_name,
+    ProjectId, ScopeId, Task, TaskId, TokenId, WakeTrigger, clean_display_name,
 };
 use crate::events::Event;
 use crate::http::AppState;
@@ -1249,6 +1249,18 @@ pub async fn rename_host(
     Form(form): Form<RenameHostForm>,
 ) -> UiResult<Response> {
     use crate::service::hosts::HostError;
+    let id = live_token_id(&state, &id).await?;
+    match state.hosts.rename(id, &form.host).await {
+        Ok(_) => Ok(see_other(&format!("/ui/tokens#token-{id}"))),
+        Err(HostError::Taken(why)) => Err(UiError::Conflict(capitalise(&why))),
+        Err(HostError::Invalid(why)) => Err(UiError::Invalid(capitalise(&why))),
+        Err(HostError::Unreachable(why)) => Err(UiError::Conflict(capitalise(&why))),
+        Err(HostError::Store(e)) => Err(e.into()),
+    }
+}
+
+/// Resolve an active token listed by this UI's scope.
+async fn live_token_id(state: &AppState, id: &str) -> UiResult<TokenId> {
     let id: TokenId = id
         .parse()
         .map_err(|_| UiError::NotFound("No such token."))?;
@@ -1262,12 +1274,57 @@ pub async fn rename_host(
     if !live {
         return Err(UiError::NotFound("No such token."));
     }
-    match state.hosts.rename(id, &form.host).await {
+    Ok(id)
+}
+
+#[derive(Deserialize)]
+pub struct TokenScopeForm {
+    #[serde(default)]
+    scope_id: String,
+}
+
+impl TokenScopeForm {
+    fn scope_id(&self) -> UiResult<ScopeId> {
+        self.scope_id
+            .trim()
+            .parse()
+            .map_err(|_| UiError::Invalid("Enter a valid scope ID.".into()))
+    }
+}
+
+pub async fn grant_token_scope(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Form(form): Form<TokenScopeForm>,
+) -> UiResult<Response> {
+    let id = live_token_id(&state, &id).await?;
+    let scope = form.scope_id()?;
+    token_scope_response(id, state.auth.grant(id, scope).await)
+}
+
+pub async fn revoke_token_scope(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Form(form): Form<TokenScopeForm>,
+) -> UiResult<Response> {
+    let id = live_token_id(&state, &id).await?;
+    let scope = form.scope_id()?;
+    token_scope_response(id, state.auth.ungrant(id, scope).await)
+}
+
+fn token_scope_response(id: TokenId, result: Result<bool, AuthError>) -> UiResult<Response> {
+    match result {
         Ok(_) => Ok(see_other(&format!("/ui/tokens#token-{id}"))),
-        Err(HostError::Taken(why)) => Err(UiError::Conflict(capitalise(&why))),
-        Err(HostError::Invalid(why)) => Err(UiError::Invalid(capitalise(&why))),
-        Err(HostError::Unreachable(why)) => Err(UiError::Conflict(capitalise(&why))),
-        Err(HostError::Store(e)) => Err(e.into()),
+        Err(AuthError::Store(StoreError::NotFound("token"))) => {
+            Err(UiError::NotFound("No such token."))
+        }
+        Err(AuthError::Store(StoreError::NotFound("scope"))) => {
+            Err(UiError::NotFound("No such scope."))
+        }
+        Err(AuthError::Store(StoreError::LastGrant)) => Err(UiError::Conflict(
+            "This is the token's last scope. Revoke the token to remove its access.".into(),
+        )),
+        Err(e) => Err(UiError::Internal(e.to_string())),
     }
 }
 
