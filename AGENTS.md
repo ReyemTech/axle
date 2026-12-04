@@ -115,6 +115,12 @@ applied is missing from the source, or when an applied file's checksum changed.
 - Conventional commits drive releases (release-plz, `release-plz.toml`): `feat`, `fix`,
   `perf`, `refactor`, `revert` or any `type!:` start a release; `docs`, `chore`, `ci`, `test`,
   `style` do not. The release PR writes `CHANGELOG.md`; don't hand-edit released sections.
+- Report every PR opened for a task with `task_update { id, pr }`; each reported PR joins the
+  task's stack. Close a superseded PR instead of relinking it. A PR based on another linked
+  PR's head branch is stacked: while its parent is open, restack it with `gh stack rebase` or
+  `git rebase --onto origin/<parent> <old-parent-tip>` and never rebase it onto `main`. After
+  the parent merges, follow Axle's retarget and rebase note; squash or rebase merges may need a
+  restack onto `main`, while a merge commit preserves the parent's commits.
 - Update the user docs under `docs/` (`mcp-tools.md`, `configuration.md`, `cli.md`,
   `web-ui.md`, …) in the same change as anything a user would notice.
 - Larger changes get a design doc in `docs/superpowers/specs/` and a plan in

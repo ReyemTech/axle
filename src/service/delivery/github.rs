@@ -32,6 +32,19 @@ const MAX_REVIEW_ITEMS: usize = 10;
 /// Characters of one review or comment body quoted in a note.
 const MAX_QUOTE: usize = 500;
 
+/// Per-child marker recorded on its task so conflict notifications can suppress a duplicate
+/// wake for the same rewritten ancestor.
+pub(crate) struct RestackMarker {
+    pub task_id: TaskId,
+    pub child_number: i64,
+    pub parent_number: i64,
+    pub parent_ref: String,
+    pub old_parent_tip: String,
+    pub new_parent_tip: String,
+    pub rewrite_parent_number: i64,
+    pub rewrite_parent_tip: String,
+}
+
 /// A PR that mentions a task's short id, offered on the task page when several do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CandidatePr {
@@ -183,6 +196,165 @@ fn login(user: &Option<crate::delivery::github::api::User>) -> String {
 }
 
 impl DeliveryService {
+    /// Tell the child owner that GitHub retargeted its stacked PR, or give the exact manual
+    /// command when Axle could not write the change.
+    pub(crate) async fn notify_retarget(
+        &self,
+        task: &Task,
+        number: i64,
+        parent_number: i64,
+        base: &str,
+        command: bool,
+        merge_guidance: &str,
+    ) -> Result<(), DeliveryError> {
+        let base = defuse(&base.replace('`', ""));
+        let body = if command {
+            format!(
+                "Parent PR merged. Retarget this child with `gh pr edit {number} --base {base}`. \
+                 {merge_guidance}"
+            )
+        } else {
+            format!("Parent PR merged; PR #{number} now targets `{base}`. {merge_guidance}")
+        };
+        let subject =
+            format!("Stacked PR #{number} retargeted after parent PR #{parent_number} merged");
+        if self
+            .store
+            .task_thread(task.id)
+            .await?
+            .iter()
+            .any(|message| message.subject.as_deref() == Some(subject.as_str()))
+        {
+            return Ok(());
+        }
+        let note = self.system_note(task, subject, body, false);
+        let note = self.store.insert_message(&note, None).await?;
+        self.notifier().message_created(&note).await;
+        self.notifier()
+            .changed(task, TaskEventKind::CiChanged)
+            .await;
+        Ok(())
+    }
+
+    /// Records idempotent per-PR restack markers and one note for the top task. The poller
+    /// advances the restack cursor only after the stable-ID wake is published.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn notify_restack(
+        &self,
+        task: &Task,
+        parent_number: i64,
+        parent_ref: &str,
+        old_parent_tip: &str,
+        new_parent_tip: &str,
+        chain: &[i64],
+        markers: &[RestackMarker],
+    ) -> Result<(), DeliveryError> {
+        let parent_ref = defuse(&parent_ref.replace('`', ""));
+        let old_tip = cap_chars(old_parent_tip, 64);
+        let new_tip = cap_chars(new_parent_tip, 64);
+        let chain_label = chain
+            .iter()
+            .map(|number| format!("#{number}"))
+            .collect::<Vec<_>>()
+            .join(" → ");
+        let now = self.clock.now();
+        for marker in markers {
+            let exists = self
+                .store
+                .task_events(marker.task_id)
+                .await?
+                .iter()
+                .any(|event| {
+                    event.kind == TaskEventKind::Restack
+                        && event.payload.as_ref().is_some_and(|payload| {
+                            payload["child_number"] == marker.child_number
+                                && payload["rewrite_parent_number"] == marker.rewrite_parent_number
+                                && payload["rewrite_parent_tip"] == marker.rewrite_parent_tip
+                        })
+                });
+            if !exists {
+                self.store
+                    .append_task_event(&crate::domain::TaskEvent {
+                        id: Uuid::now_v7(),
+                        task_id: marker.task_id,
+                        at: now,
+                        actor: Actor::Human,
+                        kind: TaskEventKind::Restack,
+                        note: Some(format!(
+                            "parent PR #{} was force-pushed",
+                            marker.rewrite_parent_number
+                        )),
+                        payload: Some(serde_json::json!({
+                            "parent_number": marker.parent_number,
+                            "parent_ref": marker.parent_ref,
+                            "old_parent_tip": marker.old_parent_tip,
+                            "new_parent_tip": marker.new_parent_tip,
+                            "child_number": marker.child_number,
+                            "rewrite_parent_number": marker.rewrite_parent_number,
+                            "rewrite_parent_tip": marker.rewrite_parent_tip,
+                            "chain": chain,
+                        })),
+                    })
+                    .await?;
+            }
+        }
+        let subject =
+            format!("Restack after parent PR #{parent_number} was force-pushed to {new_tip}");
+        let exists = self
+            .store
+            .task_thread(task.id)
+            .await?
+            .iter()
+            .any(|message| message.subject.as_deref() == Some(subject.as_str()));
+        if !exists {
+            let note = self.system_note(
+                task,
+                subject,
+                format!(
+                    "The stack {chain_label} has a rewritten parent. PR #{parent_number} \
+                     (`{parent_ref}`) moved \
+                     from `{old_tip}` to `{new_tip}`. \
+                     Restack the open child PRs onto the new parent tip with `gh stack rebase`, or \
+                     `git rebase --onto origin/{parent_ref} {old_tip}`, then push with \
+                     `git push --force-with-lease`. Keep the stack based on its parent branch."
+                ),
+                true,
+            );
+            let note = self.store.insert_message(&note, None).await?;
+            self.notifier().message_created(&note).await;
+            self.notifier().changed(task, TaskEventKind::Restack).await;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn wake_restack_owner(
+        &self,
+        task: &Task,
+        rewritten_tip: &str,
+    ) -> Result<bool, DeliveryError> {
+        let Some(wake) = &self.wake else {
+            return Ok(true);
+        };
+        let Some(current) = self.store.get_task(task.id).await? else {
+            return Ok(true);
+        };
+        match (current.owner_session_id, current.owner_agent_id) {
+            (Some(_), _) => {
+                let id = format!("restack-{}-{rewritten_tip}", current.id);
+                wake.wake_restack_owner(&current, &id)
+                    .await
+                    .map_err(Into::into)
+            }
+            (None, Some(agent)) => {
+                let id = format!("restack-{}-{rewritten_tip}", current.id);
+                wake.wake_restack_agent(agent, &id)
+                    .await
+                    .map_err(Into::into)
+            }
+            (None, None) => Ok(true),
+        }
+    }
+
     pub(super) fn system_note(
         &self,
         task: &Task,

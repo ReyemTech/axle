@@ -14,7 +14,7 @@ use axle::delivery::github::client::GithubClient;
 use axle::delivery::github::credentials::{SecretToken, StaticToken};
 use axle::delivery::github::poller::{LogSink, Poller};
 use axle::domain::{
-    CiState, DeliveryStage, MessageKind, PrLinkedBy, Project, SessionId, Task, TaskStatus,
+    CiState, DeliveryStage, MessageKind, PrLinkedBy, PrState, Project, SessionId, Task, TaskStatus,
     WakeTrigger, short_id,
 };
 use axle::http::AppState;
@@ -807,3 +807,220 @@ async fn an_unreported_stack_pr_is_linked_before_the_bottom_merge_applies() {
     assert_ne!(now.delivery_stage, Some(DeliveryStage::Merged));
     assert_eq!(now.status, TaskStatus::Delivering);
 }
+
+/// A same-list fallback link is visible to merged-parent retargeting before the parent
+/// lifecycle is applied. The child must be fetched and moved to the parent's base first.
+#[tokio::test]
+async fn newly_fallback_linked_child_is_retargeted_before_parent_merge_applies() {
+    let f = fx().await;
+    let mut prs = chain(&[97]);
+    let parent_task = f.delivering(&prs).await;
+    let existing_child_pr = chain(&[98]).remove(0);
+    let child_task = f.delivering(std::slice::from_ref(&existing_child_pr)).await;
+    let mut initial = prs.clone();
+    initial.push(existing_child_pr.clone());
+    f.github(&initial, &|p| vec![clean(&p.sha)]);
+    f.cycles(2).await;
+
+    prs[0].merged = Some(true);
+    let mut child = chain(&[99]).remove(0);
+    child.base = prs[0].head.clone();
+    child.head = format!("feat/{}-part-2", short_id(child_task.id));
+    let pulls = vec![prs[0].clone(), existing_child_pr.clone(), child.clone()];
+    f.github(&pulls, &|p| vec![clean(&p.sha)]);
+    f.stub.on(
+        "PATCH",
+        "/repos/acme/web/pulls/99",
+        vec![StubResponse::ok(json!({ "base": "main" }))],
+    );
+    f.stub.clear();
+    f.cycle().await;
+
+    let child_snapshot = f
+        .store
+        .task_prs(&[child_task.id])
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|pr| pr.number == Some(99))
+        .expect("fallback linking must discover the child in this list response");
+    let requests = f.stub.requests();
+    assert!(
+        requests.iter().any(|request| {
+            request.method == "GET" && request.path_and_query == "/repos/acme/web/pulls/99"
+        }),
+        "same-list child must be fetched before applying the merged parent: {requests:?}"
+    );
+    assert!(
+        requests.iter().any(|request| {
+            request.method == "PATCH" && request.path_and_query == "/repos/acme/web/pulls/99"
+        }),
+        "same-list child must be retargeted before applying the merged parent: {requests:?}"
+    );
+    assert_eq!(child_snapshot.number, Some(99));
+    assert_eq!(child_snapshot.base_ref.as_deref(), Some("main"));
+    assert_eq!(child_snapshot.stacked_on, None);
+    let parent_snapshot = f
+        .store
+        .task_prs(&[parent_task.id])
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|pr| pr.number == Some(97))
+        .unwrap();
+    assert_eq!(parent_snapshot.state, PrState::Merged);
+    let parent = f.task(&parent_task).await;
+    assert_eq!(parent.delivery_stage, Some(DeliveryStage::Merged));
+    let child = f.task(&child_task).await;
+    assert_eq!(child.delivery_stage, Some(DeliveryStage::InPr));
+    assert_eq!(child.status, TaskStatus::Delivering);
+    assert!(
+        f.subjects(&child_task)
+            .await
+            .iter()
+            .any(|subject| subject.contains("retarget")),
+        "retarget notice must be durable with the linked child"
+    );
+}
+
+/// An already-linked child can have no stored base ref yet. Use its current list base to
+/// discover that it is stacked on the merged parent and retarget it in the same pass.
+#[tokio::test]
+async fn merged_parent_uses_list_base_for_child_with_empty_snapshot_base() {
+    let f = fx().await;
+    let mut parent_prs = chain(&[97]);
+    let parent_task = f.delivering(&parent_prs).await;
+    f.github(&parent_prs, &|p| vec![clean(&p.sha)]);
+    f.cycle().await;
+
+    parent_prs[0].merged = Some(true);
+    let mut child_pr = chain(&[99]).remove(0);
+    child_pr.base = parent_prs[0].head.clone();
+    let child_task = f.delivering(std::slice::from_ref(&child_pr)).await;
+    let before = f
+        .store
+        .task_prs(&[child_task.id])
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|pr| pr.number == Some(99))
+        .unwrap();
+    assert_eq!(before.base_ref, None);
+
+    let pulls = vec![parent_prs[0].clone(), child_pr.clone()];
+    f.github(&pulls, &|p| vec![clean(&p.sha)]);
+    f.stub.on(
+        "PATCH",
+        "/repos/acme/web/pulls/99",
+        vec![StubResponse::ok(json!({ "base": "main" }))],
+    );
+    f.stub.clear();
+    f.cycle().await;
+
+    let requests = f.stub.requests();
+    assert!(
+        requests.iter().any(|request| {
+            request.method == "GET" && request.path_and_query == "/repos/acme/web/pulls/99"
+        }),
+        "the linked child must be fetched from its current stack relationship: {requests:?}"
+    );
+    assert!(
+        requests.iter().any(|request| {
+            request.method == "PATCH" && request.path_and_query == "/repos/acme/web/pulls/99"
+        }),
+        "the linked child must be retargeted from its current stack relationship: {requests:?}"
+    );
+    let child_snapshot = f
+        .store
+        .task_prs(&[child_task.id])
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|pr| pr.number == Some(99))
+        .unwrap();
+    assert_eq!(child_snapshot.base_ref.as_deref(), Some("main"));
+    assert_eq!(child_snapshot.stacked_on, None);
+    assert_eq!(
+        f.task(&parent_task).await.delivery_stage,
+        Some(DeliveryStage::Merged)
+    );
+    assert_eq!(
+        f.task(&child_task).await.delivery_stage,
+        Some(DeliveryStage::InPr)
+    );
+    assert!(
+        f.subjects(&child_task)
+            .await
+            .iter()
+            .any(|subject| subject.contains("retarget")),
+        "retarget notice must be durable"
+    );
+}
+
+/// A later Pull read can have newer PR state than the retarget read. Preserve its snapshot
+/// fields while carrying forward only the base updated by the earlier retarget.
+#[tokio::test]
+async fn later_pull_snapshot_keeps_newer_child_head_and_state_after_retarget() {
+    let f = fx().await;
+    let mut parent_prs = chain(&[97]);
+    let parent_task = f.delivering(&parent_prs).await;
+    f.github(&parent_prs, &|p| vec![clean(&p.sha)]);
+    f.cycle().await;
+
+    parent_prs[0].merged = Some(true);
+    let mut child_pr = chain(&[99]).remove(0);
+    child_pr.base = parent_prs[0].head.clone();
+    let child_task = f.delivering(std::slice::from_ref(&child_pr)).await;
+    let pulls = vec![parent_prs[0].clone(), child_pr.clone()];
+    f.github(&pulls, &|p| vec![clean(&p.sha)]);
+
+    let mut later_child = child_pr.clone();
+    later_child.sha = sha(99, 2);
+    later_child.merged = Some(false);
+    f.stub.get(
+        "/repos/acme/web/pulls/99",
+        vec![
+            StubResponse::ok(child_pr.json()),
+            StubResponse::ok(later_child.json())
+                .etag("\"child-v2\"")
+                .conditional(),
+        ],
+    );
+    f.stub.on(
+        "PATCH",
+        "/repos/acme/web/pulls/99",
+        vec![StubResponse::ok(json!({ "base": "main" }))],
+    );
+    f.stub.clear();
+    f.cycle().await;
+
+    let child_snapshot = f
+        .store
+        .task_prs(&[child_task.id])
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|pr| pr.number == Some(99))
+        .unwrap();
+    assert_eq!(
+        child_snapshot.head_sha.as_deref(),
+        Some(later_child.sha.as_str())
+    );
+    assert_eq!(child_snapshot.state, PrState::Closed);
+    assert_eq!(child_snapshot.base_ref.as_deref(), Some("main"));
+    assert_eq!(
+        f.store
+            .get_etag("GET /repos/acme/web/pulls/99")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("\"child-v2\"")
+    );
+    assert_eq!(
+        f.task(&parent_task).await.delivery_stage,
+        Some(DeliveryStage::Merged)
+    );
+}
+
+#[path = "common/github_pr_stack_follow_task.rs"]
+mod task_follow_tests;

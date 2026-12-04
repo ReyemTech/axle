@@ -45,7 +45,7 @@ use crate::http::{AppState, Shutdown};
 use crate::service::delivery::DeliveryService;
 use crate::service::delivery::auto_complete::{AutoOutcome, Verdict, verdict};
 use crate::service::delivery::github::{CandidatePr, ci_state};
-use crate::store::{InFlight, MAX_PR_FILES, Store};
+use crate::store::{InFlight, MAX_PR_FILES, PrSnapshot, Store};
 
 /// Where the poller's log lines go (stderr in `axl serve`; tests capture them). Lines never
 /// hold the token: they are built from `GhError`'s own words.
@@ -474,7 +474,8 @@ impl Poller {
 
         // Both phases' work is planned together, so neither can starve the other: what a
         // cycle had no room for goes first in the next (see `WorkItem::rank`).
-        let in_flight = self.in_flight().await;
+        let stack_rows = self.in_flight().await;
+        let in_flight = stack_rows.clone();
         st.forget_unfilled(&in_flight);
         let mut active_pages = HashSet::new();
         let mut active_ci = HashSet::new();
@@ -579,6 +580,9 @@ impl Poller {
 
         // Phase 1: PR state. The lists go first: they link a task's unreported stack PRs
         // before any read of a linked PR applies a merge that would finish the task.
+        let mut listed_prs = HashSet::new();
+        let mut retargeted_merged_parents = HashSet::new();
+        let mut retargeted_children = HashMap::new();
         let lists = batch
             .iter()
             .filter(|i| matches!(i.kind, WorkKind::PullList));
@@ -614,14 +618,40 @@ impl Poller {
                         body, etag, key, ..
                     } = got
                     {
-                        let linked: HashSet<i64> = in_flight
+                        listed_prs
+                            .extend(body.iter().map(|pull| (item.repo.to_string(), pull.number)));
+                        let mut linked: HashSet<i64> = stack_rows
+                            .iter()
+                            .filter(|f| f.pr.repo == item.repo.to_string())
+                            .filter_map(|f| f.pr.number)
+                            .collect();
+                        let mut current: HashSet<i64> = in_flight
                             .iter()
                             .filter(|f| f.pr.repo == item.repo.to_string())
                             .filter_map(|f| f.pr.number)
                             .collect();
                         let mut ok = true;
-                        // Unreported PRs of a task's stack are linked first, so a merge read
-                        // below sees them open and does not finish the task without them.
+                        let restack_ok = match self
+                            .notify_rewritten_stacks(
+                                &mut st,
+                                &mut run,
+                                &item.repo,
+                                projects,
+                                &body,
+                                &stack_rows,
+                            )
+                            .await
+                        {
+                            Ok(complete) => complete,
+                            Err(e) => {
+                                ok = false;
+                                (self.log)(format!("stack restack notice failed: {e}"));
+                                false
+                            }
+                        };
+                        // Link previously unreported stack PRs before applying merge state
+                        // from an already linked parent; applying the parent can complete
+                        // its task and remove it from fallback candidates.
                         match self.delivery.link_fallback(&item.repo, &body).await {
                             Ok(found) => self.handle.set_candidates(&item.repo, found),
                             Err(e) => {
@@ -629,13 +659,179 @@ impl Poller {
                                 (self.log)(format!("fallback match failed: {e}"));
                             }
                         }
-                        for pr in body.iter().filter(|p| linked.contains(&p.number)) {
-                            let done =
-                                self.applied(self.delivery.apply_pr(&item.repo, pr, false).await);
-                            if done {
-                                st.head_seen(&item.repo, pr);
+                        // A fallback link writes a PR row during this list pass. Refresh the
+                        // rows so the child participates in retargeting and is not treated as
+                        // an untracked snapshot below. Keep the cycle-start parent snapshot:
+                        // it identifies the branch that was merged and remains useful if a
+                        // retarget read must be retried.
+                        let mut retarget_rows = stack_rows.clone();
+                        let mut rows_refreshed = true;
+                        match self.store.delivery_in_flight().await {
+                            Ok(rows) => {
+                                for row in rows
+                                    .iter()
+                                    .filter(|row| row.pr.repo == item.repo.to_string())
+                                {
+                                    let Some(number) = row.pr.number else {
+                                        continue;
+                                    };
+                                    linked.insert(number);
+                                    current.insert(number);
+                                    if !stack_rows
+                                        .iter()
+                                        .any(|previous| previous.pr.url == row.pr.url)
+                                    {
+                                        retarget_rows.push(row.clone());
+                                    }
+                                }
                             }
-                            ok &= done;
+                            Err(e) => {
+                                rows_refreshed = false;
+                                ok = false;
+                                let repo_key = item.repo.to_string();
+                                run.skip.insert(repo_key.clone());
+                                run.ok_repos.remove(&repo_key);
+                                (self.log)(format!(
+                                    "cannot refresh linked PRs before stack retarget: {e}"
+                                ));
+                            }
+                        }
+                        // The list can fill in a base relationship for newly linked PRs, but
+                        // preserve stored bases on existing rows: a child may already have
+                        // been retargeted by GitHub, and its old base identifies the merged
+                        // parent that still needs to be reported to its owner.
+                        for row in &mut retarget_rows {
+                            let Some(number) = row.pr.number else {
+                                continue;
+                            };
+                            if let Some(pull) = body.iter().find(|pull| pull.number == number)
+                                && pull.state == "open"
+                                && pull.merged_at.is_none()
+                                && !pull.base.ref_.is_empty()
+                                && row.pr.base_ref.is_none()
+                            {
+                                row.pr.base_ref = Some(pull.base.ref_.clone());
+                            }
+                        }
+                        // Retarget merged-parent children before applying the merge. Applying
+                        // a merged parent can complete its task and remove the row needed to
+                        // discover its children on a retry of this list pass.
+                        let mut retarget_ok = rows_refreshed;
+                        let mut list_retargeted_children = HashSet::new();
+                        let mut detached_children = HashSet::new();
+                        let mut stack_pulls = body.clone();
+                        if restack_ok && retarget_ok {
+                            match self
+                                .retarget_merged_children(
+                                    &mut st,
+                                    &mut run,
+                                    &item.repo,
+                                    projects,
+                                    &body,
+                                    &retarget_rows,
+                                )
+                                .await
+                            {
+                                Ok((complete, refreshed_children, detached)) => {
+                                    retarget_ok = complete;
+                                    detached_children.extend(detached.iter().copied());
+                                    list_retargeted_children.extend(detached);
+                                    if complete {
+                                        retargeted_merged_parents.extend(
+                                            body.iter()
+                                                .filter(|pull| pull.merged_at.is_some())
+                                                .map(|pull| (item.repo.to_string(), pull.number)),
+                                        );
+                                    }
+                                    for (number, refreshed) in refreshed_children {
+                                        if let Some(pull) = stack_pulls
+                                            .iter_mut()
+                                            .find(|pull| pull.number == number)
+                                        {
+                                            *pull = refreshed;
+                                        }
+                                        list_retargeted_children.insert(number);
+                                        if let Some(pull) =
+                                            stack_pulls.iter().find(|pull| pull.number == number)
+                                        {
+                                            retargeted_children.insert(
+                                                (item.repo.to_string(), number),
+                                                pull.clone(),
+                                            );
+                                        }
+                                    }
+                                    ok &= complete;
+                                    if !complete {
+                                        // Do not let the later single-PR work item apply a
+                                        // merge from this same list before its failed child
+                                        // retarget read is retried.
+                                        let repo_key = item.repo.to_string();
+                                        run.skip.insert(repo_key.clone());
+                                        run.ok_repos.remove(&repo_key);
+                                    }
+                                }
+                                Err(e) => {
+                                    retarget_ok = false;
+                                    ok = false;
+                                    let repo_key = item.repo.to_string();
+                                    run.skip.insert(repo_key.clone());
+                                    run.ok_repos.remove(&repo_key);
+                                    (self.log)(format!("stack retarget failed: {e}"));
+                                }
+                            }
+                        }
+                        if restack_ok && retarget_ok {
+                            for pr in body.iter().filter(|p| {
+                                linked.contains(&p.number)
+                                    && current.contains(&p.number)
+                                    && !list_retargeted_children.contains(&p.number)
+                            }) {
+                                let done = self
+                                    .applied(self.delivery.apply_pr(&item.repo, pr, false).await);
+                                if done {
+                                    st.head_seen(&item.repo, pr);
+                                }
+                                ok &= done;
+                            }
+                            for pr in body.iter().filter(|p| {
+                                linked.contains(&p.number) && !current.contains(&p.number)
+                            }) {
+                                let snapshot = crate::service::delivery::github::snapshot(
+                                    &item.repo, pr, false,
+                                );
+                                if let Err(e) = self
+                                    .store
+                                    .update_pr_snapshot(&snapshot, self.clock.now())
+                                    .await
+                                {
+                                    ok = false;
+                                    (self.log)(format!(
+                                        "cannot refresh stacked ancestor PR #{}: {e}",
+                                        pr.number
+                                    ));
+                                }
+                            }
+                        }
+                        if restack_ok && retarget_ok {
+                            if let Err(e) = self.sync_stack_parents(&item.repo, &stack_pulls).await
+                            {
+                                ok = false;
+                                (self.log)(format!("stack parent sync failed: {e}"));
+                            }
+                            for row in retarget_rows.iter().filter(|row| {
+                                row.pr
+                                    .number
+                                    .is_some_and(|n| detached_children.contains(&n))
+                            }) {
+                                if let Err(e) = self.store.clear_pr_stack_parent(&row.pr.url).await
+                                {
+                                    ok = false;
+                                    (self.log)(format!(
+                                        "cannot clear handled stack parent for PR #{}: {e}",
+                                        row.pr.number.unwrap_or_default()
+                                    ));
+                                }
+                            }
                         }
                         if ok {
                             st.lists_applied.insert(item.repo.to_string());
@@ -654,14 +850,116 @@ impl Poller {
                         st.fresh_next.insert(fresh_key(&item.repo, &path));
                     }
                     if let Some(Fetched::Fresh {
-                        body, etag, key, ..
+                        body: fetched_body,
+                        etag,
+                        key,
+                        ..
                     }) = self
                         .request::<PullRequest>(&mut st, &mut run, &item.repo, projects, &path)
                         .await
-                        && self.applied(self.delivery.apply_pr(&item.repo, &body, true).await)
                     {
-                        st.head_seen(&item.repo, &body);
-                        self.commit(&key, etag).await;
+                        let mut body = fetched_body;
+                        if let Some(retargeted) =
+                            retargeted_children.get(&(item.repo.to_string(), n))
+                        {
+                            // This Pull read may be newer than the GET used to retarget the
+                            // child. Keep its head and state, carrying over only the base
+                            // that the earlier PATCH changed.
+                            body.base.ref_ = retargeted.base.ref_.clone();
+                        }
+                        let rewritten_parent = stack_rows.iter().any(|parent| {
+                            parent.pr.repo == item.repo.to_string()
+                                && parent.pr.number == Some(n)
+                                && parent.pr.state == PrState::Open
+                                && parent.pr.head_sha.as_deref() != Some(body.head.sha.as_str())
+                                && parent.pr.head_ref.as_deref().is_some_and(|parent_ref| {
+                                    stack_rows.iter().any(|child| {
+                                        child.pr.repo == parent.pr.repo
+                                            && child.pr.state == PrState::Open
+                                            && child.pr.base_ref.as_deref() == Some(parent_ref)
+                                    })
+                                })
+                        });
+                        if body.merged_at.is_some()
+                            && !retargeted_merged_parents.contains(&(item.repo.to_string(), n))
+                        {
+                            let (complete, refreshed_children, _detached_children) = match self
+                                .retarget_merged_children(
+                                    &mut st,
+                                    &mut run,
+                                    &item.repo,
+                                    projects,
+                                    std::slice::from_ref(&body),
+                                    &stack_rows,
+                                )
+                                .await
+                            {
+                                Ok(result) => result,
+                                Err(e) => {
+                                    (self.log)(format!("stack retarget failed: {e}"));
+                                    let repo_key = item.repo.to_string();
+                                    run.skip.insert(repo_key.clone());
+                                    run.ok_repos.remove(&repo_key);
+                                    continue;
+                                }
+                            };
+                            if !complete {
+                                let repo_key = item.repo.to_string();
+                                run.skip.insert(repo_key.clone());
+                                run.ok_repos.remove(&repo_key);
+                                continue;
+                            }
+                            retargeted_merged_parents.insert((item.repo.to_string(), n));
+                            if !refreshed_children.is_empty() {
+                                let mut stack_pulls = vec![body.clone()];
+                                stack_pulls.extend(refreshed_children.into_values());
+                                if let Err(e) =
+                                    self.sync_stack_parents(&item.repo, &stack_pulls).await
+                                {
+                                    (self.log)(format!("stack parent sync failed: {e}"));
+                                    let repo_key = item.repo.to_string();
+                                    run.skip.insert(repo_key.clone());
+                                    run.ok_repos.remove(&repo_key);
+                                    continue;
+                                }
+                            }
+                        }
+                        if rewritten_parent && listed_prs.contains(&(item.repo.to_string(), n)) {
+                            // The list path already compared this parent. If its notice failed,
+                            // keep the stored head stale so the next list read retries it.
+                            continue;
+                        }
+                        if rewritten_parent {
+                            match self
+                                .notify_rewritten_stacks(
+                                    &mut st,
+                                    &mut run,
+                                    &item.repo,
+                                    projects,
+                                    std::slice::from_ref(&body),
+                                    &stack_rows,
+                                )
+                                .await
+                            {
+                                Ok(true) => {
+                                    if self.applied(
+                                        self.delivery.apply_pr(&item.repo, &body, true).await,
+                                    ) {
+                                        st.head_seen(&item.repo, &body);
+                                        self.commit(&key, etag).await;
+                                    }
+                                }
+                                Ok(false) => {}
+                                Err(e) => {
+                                    (self.log)(format!("stack restack notice failed: {e}"));
+                                }
+                            }
+                        } else if self
+                            .applied(self.delivery.apply_pr(&item.repo, &body, true).await)
+                        {
+                            st.head_seen(&item.repo, &body);
+                            self.commit(&key, etag).await;
+                        }
                     }
                 }
                 _ => {}
@@ -1492,6 +1790,528 @@ impl Poller {
         }
     }
 
+    /// Persist cross-task stack parents from the pull list and the rows just refreshed in
+    /// phase one. In-task stacks remain derived from their task's own ordered PR list.
+    async fn sync_stack_parents(
+        &self,
+        repo: &RepoRef,
+        pulls: &[PullRequest],
+    ) -> Result<(), crate::store::StoreError> {
+        let rows = self.store.delivery_in_flight().await?;
+        for child in rows.iter().filter(|f| f.pr.repo == repo.to_string()) {
+            let child_number = child.pr.number;
+            let Some(pull) = pulls.iter().find(|pull| Some(pull.number) == child_number) else {
+                // A list page is only a partial view; absence says nothing about this PR.
+                continue;
+            };
+            let parent = if pull.state == "open" && pull.merged_at.is_none() {
+                rows.iter().find(|candidate| {
+                    candidate.pr.repo == child.pr.repo
+                        && candidate.task.id != child.task.id
+                        && candidate.pr.state == PrState::Open
+                        && !matches!(
+                            candidate.task.status,
+                            TaskStatus::Done | TaskStatus::Cancelled
+                        )
+                        && candidate.pr.head_ref.as_deref() == Some(pull.base.ref_.as_str())
+                        && candidate.pr.number != child_number
+                })
+            } else {
+                None
+            };
+
+            if let (Some(_), Some(parent)) = (child_number, parent) {
+                let Some(parent_number) = parent.pr.number else {
+                    self.store.clear_pr_stack_parent(&child.pr.url).await?;
+                    continue;
+                };
+                self.store
+                    .set_pr_stack_parent(&child.pr.url, parent.task.id, parent_number)
+                    .await?;
+            } else {
+                self.store.clear_pr_stack_parent(&child.pr.url).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Compare changed parent heads only when the old snapshot has known open children. A
+    /// single claimed cursor on the deepest child makes repeated list reads idempotent.
+    async fn notify_rewritten_stacks(
+        &self,
+        st: &mut PollState,
+        run: &mut Run,
+        repo: &RepoRef,
+        projects: &[ProjectId],
+        pulls: &[PullRequest],
+        previous: &[InFlight],
+    ) -> Result<bool, crate::service::delivery::DeliveryError> {
+        let mut complete = true;
+        for parent in previous.iter().filter(|f| {
+            f.pr.repo == repo.to_string()
+                && f.pr.state == PrState::Open
+                && f.pr.head_sha.is_some()
+                && f.pr.head_ref.is_some()
+        }) {
+            let (Some(number), Some(old_head), Some(parent_ref)) = (
+                parent.pr.number,
+                parent.pr.head_sha.as_deref(),
+                parent.pr.head_ref.as_deref(),
+            ) else {
+                continue;
+            };
+            let Some(updated) = pulls.iter().find(|p| p.number == number) else {
+                continue;
+            };
+            if updated.state != "open" || updated.head.sha == old_head {
+                continue;
+            }
+            let children = stack_descendants(previous, parent, parent_ref);
+            if children.is_empty() {
+                continue;
+            }
+            let compare_path = format!("/compare/{old_head}...{}", updated.head.sha);
+            st.fresh_next.insert(fresh_key(repo, &compare_path));
+            let comparison = match self
+                .request::<crate::delivery::github::api::CompareResult>(
+                    st,
+                    run,
+                    repo,
+                    projects,
+                    &compare_path,
+                )
+                .await
+            {
+                Some(Fetched::Fresh { body, .. }) => body,
+                Some(Fetched::NotModified) | None => {
+                    complete = false;
+                    continue;
+                }
+            };
+            if comparison.status == "ahead" && comparison.behind_by == 0 {
+                continue;
+            }
+            let leaves = children
+                .iter()
+                .copied()
+                .filter(|child| {
+                    !children.iter().any(|candidate| {
+                        candidate.pr.url != child.pr.url
+                            && child.pr.head_ref.as_deref().is_some_and(|head_ref| {
+                                candidate.pr.base_ref.as_deref() == Some(head_ref)
+                            })
+                    })
+                })
+                .collect::<Vec<_>>();
+            for leaf in leaves {
+                if leaf.pr.restack_sha.as_deref() == Some(updated.head.sha.as_str()) {
+                    continue;
+                }
+                let current_stack = self.store.task_prs(&[leaf.task.id]).await?;
+                if current_stack.iter().any(|pr| {
+                    pr.url == leaf.pr.url
+                        && pr.restack_sha.as_deref() == Some(updated.head.sha.as_str())
+                }) {
+                    continue;
+                }
+                let chain = stack_chain(previous, parent, parent_ref, leaf);
+                let covered_children = chain.iter().skip(1).copied().collect::<HashSet<_>>();
+                let markers = children
+                    .iter()
+                    .filter(|child| {
+                        child
+                            .pr
+                            .number
+                            .is_some_and(|number| covered_children.contains(&number))
+                    })
+                    .filter_map(|child| {
+                        let child_number = child.pr.number?;
+                        let immediate_parent = previous.iter().find(|candidate| {
+                            candidate.pr.repo == child.pr.repo
+                                && candidate.pr.state == PrState::Open
+                                && candidate.pr.head_ref.as_deref() == child.pr.base_ref.as_deref()
+                        })?;
+                        let parent_number = immediate_parent.pr.number?;
+                        let parent_ref = immediate_parent.pr.head_ref.as_deref()?;
+                        let old_parent_tip = immediate_parent.pr.head_sha.as_deref()?;
+                        let new_parent_tip = pulls
+                            .iter()
+                            .find(|pull| Some(pull.number) == Some(parent_number))
+                            .map_or(old_parent_tip, |pull| pull.head.sha.as_str());
+                        Some(crate::service::delivery::github::RestackMarker {
+                            task_id: child.task.id,
+                            child_number,
+                            parent_number,
+                            parent_ref: parent_ref.to_string(),
+                            old_parent_tip: old_parent_tip.to_string(),
+                            new_parent_tip: new_parent_tip.to_string(),
+                            rewrite_parent_number: number,
+                            rewrite_parent_tip: updated.head.sha.clone(),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let Some(parent_ref) = parent.pr.head_ref.as_deref() else {
+                    continue;
+                };
+                self.delivery
+                    .notify_restack(
+                        &leaf.task,
+                        number,
+                        parent_ref,
+                        old_head,
+                        &updated.head.sha,
+                        &chain,
+                        &markers,
+                    )
+                    .await?;
+                // A busy or unwakeable owner leaves this leaf eligible for a later poll;
+                // only a durable stable-ID event publication advances its cursor.
+                let woke = self
+                    .delivery
+                    .wake_restack_owner(&leaf.task, &updated.head.sha)
+                    .await?;
+                if !woke {
+                    complete = false;
+                    continue;
+                }
+                let claimed = self
+                    .store
+                    .claim_restack(&leaf.pr.url, &updated.head.sha)
+                    .await?;
+                if !claimed {
+                    continue;
+                }
+            }
+        }
+        Ok(complete)
+    }
+
+    /// A merged parent can leave children pointed at a branch GitHub is about to delete.
+    /// Patch each still-stacked open child once, or leave a pasteable command in its task.
+    async fn retarget_merged_children(
+        &self,
+        st: &mut PollState,
+        run: &mut Run,
+        repo: &RepoRef,
+        projects: &[ProjectId],
+        pulls: &[PullRequest],
+        previous: &[InFlight],
+    ) -> Result<
+        (bool, HashMap<i64, PullRequest>, HashSet<i64>),
+        crate::service::delivery::DeliveryError,
+    > {
+        let mut complete = true;
+        let mut refreshed_children = HashMap::new();
+        let mut detached_children = HashSet::new();
+        let merged_parent_refs = previous
+            .iter()
+            .filter(|parent| parent.pr.repo == repo.to_string() && parent.pr.state == PrState::Open)
+            .filter_map(|parent| {
+                let (Some(number), Some(parent_ref)) =
+                    (parent.pr.number, parent.pr.head_ref.as_deref())
+                else {
+                    return None;
+                };
+                pulls
+                    .iter()
+                    .any(|pull| {
+                        pull.number == number
+                            && pull.merged_at.is_some()
+                            && pull.head.ref_ == parent_ref
+                    })
+                    .then(|| parent_ref.to_owned())
+            })
+            .collect::<Vec<_>>();
+        let mut child_reads_remaining = merged_parent_refs
+            .iter()
+            .map(|parent_ref| {
+                previous
+                    .iter()
+                    .filter(|child| {
+                        child.pr.repo == repo.to_string()
+                            && child.pr.state == PrState::Open
+                            && child.pr.number.is_some()
+                            && child.pr.base_ref.as_deref() == Some(parent_ref.as_str())
+                    })
+                    .count()
+            })
+            .sum();
+        for parent in previous
+            .iter()
+            .filter(|f| f.pr.repo == repo.to_string() && f.pr.state == PrState::Open)
+        {
+            let (Some(parent_number), Some(parent_ref)) =
+                (parent.pr.number, parent.pr.head_ref.as_deref())
+            else {
+                continue;
+            };
+            let Some(merged) = pulls.iter().find(|p| p.number == parent_number) else {
+                continue;
+            };
+            let (merge_chain, base) = Self::surviving_merge_chain(pulls, merged);
+            let base = base.as_str();
+            if base.is_empty() {
+                continue;
+            }
+            if merged.merged_at.is_none() || merged.head.ref_ != parent_ref {
+                continue;
+            }
+            let mut children = previous
+                .iter()
+                .filter(|child| {
+                    child.pr.repo == parent.pr.repo
+                        && child.pr.state == PrState::Open
+                        && child.pr.number.is_some()
+                        && child.pr.base_ref.as_deref() == Some(parent_ref)
+                })
+                .collect::<Vec<_>>();
+            children.sort_by_key(|child| {
+                child
+                    .pr
+                    .number
+                    .and_then(|number| st.serviced.get(&format!("pull {repo}#{number}")).copied())
+                    .unwrap_or(OffsetDateTime::UNIX_EPOCH)
+            });
+            let guidance = self
+                .merge_restack_guidance(run, repo, &merge_chain, base, child_reads_remaining)
+                .await;
+            for child in children {
+                let Some(child_number) = child.pr.number else {
+                    continue;
+                };
+                child_reads_remaining = child_reads_remaining.saturating_sub(1);
+                let notice_subject = format!(
+                    "Stacked PR #{child_number} retargeted after parent PR #{parent_number} merged"
+                );
+                let existing_notice = self
+                    .store
+                    .task_thread(child.task.id)
+                    .await?
+                    .into_iter()
+                    .find(|message| message.subject.as_deref() == Some(notice_subject.as_str()));
+                if let Some(notice) = existing_notice {
+                    let automatic_prefix =
+                        format!("Parent PR merged; PR #{child_number} now targets `");
+                    let target = notice
+                        .body
+                        .strip_prefix(&automatic_prefix)
+                        .and_then(|suffix| suffix.split_once('`').map(|(target, _)| target))
+                        .filter(|target| !target.is_empty());
+                    if let Some(target) = target {
+                        if child.pr.base_ref.as_deref() != Some(target) {
+                            let snapshot = PrSnapshot {
+                                repo: child.pr.repo.clone(),
+                                number: child_number,
+                                state: child.pr.state,
+                                title: child.pr.title.clone().unwrap_or_default(),
+                                head_ref: child.pr.head_ref.clone().unwrap_or_default(),
+                                head_sha: child.pr.head_sha.clone().unwrap_or_default(),
+                                base_ref: target.to_owned(),
+                                default_branch: None,
+                                merged_at: child.pr.merged_at,
+                                merge_commit_sha: child.pr.merge_commit_sha.clone(),
+                                mergeable: child.pr.mergeable.clone(),
+                            };
+                            self.store
+                                .update_pr_snapshot(&snapshot, self.clock.now())
+                                .await?;
+                        }
+                        if let Some(mut pull) = pulls
+                            .iter()
+                            .find(|pull| pull.number == child_number)
+                            .cloned()
+                        {
+                            pull.base.ref_ = target.to_owned();
+                            refreshed_children.insert(child_number, pull);
+                        }
+                    } else {
+                        self.store.clear_pr_stack_parent(&child.pr.url).await?;
+                        detached_children.insert(child_number);
+                    }
+                    continue;
+                }
+                if run.left() > 0 {
+                    st.serviced
+                        .insert(format!("pull {repo}#{child_number}"), self.clock.now());
+                }
+                let child_path = format!("/pulls/{child_number}");
+                st.fresh_next.insert(fresh_key(repo, &child_path));
+                let child_fetch = self
+                    .send::<PullRequest>(st, run, repo, projects, &child_path, true)
+                    .await;
+                let mut child_pull = match child_fetch {
+                    Some(Some(Fetched::Fresh { body, .. })) => body,
+                    // A confirmed 404 means the child is gone, so no retarget remains to do.
+                    Some(None) => continue,
+                    // Keep the list pass incomplete on errors, cap deferrals, or an unexpected
+                    // 304. The list ETag must not hide this child from the next cycle.
+                    Some(Some(Fetched::NotModified)) | None => {
+                        st.fresh_next.insert(fresh_key(repo, &child_path));
+                        complete = false;
+                        continue;
+                    }
+                };
+                if child_pull.state != "open" || child_pull.merged_at.is_some() {
+                    continue;
+                }
+                if child_pull.base.ref_ != parent_ref {
+                    if child_pull.base.ref_ == base {
+                        self.delivery
+                            .notify_retarget(
+                                &child.task,
+                                child_number,
+                                parent_number,
+                                base,
+                                false,
+                                &guidance,
+                            )
+                            .await?;
+                        let snapshot =
+                            crate::service::delivery::github::snapshot(repo, &child_pull, false);
+                        self.store
+                            .update_pr_snapshot(&snapshot, self.clock.now())
+                            .await?;
+                        self.store
+                            .clear_pr_stack_parent(&child_pull.html_url)
+                            .await?;
+                        refreshed_children.insert(child_number, child_pull.clone());
+                        continue;
+                    }
+                    let points_at_merged_intermediate = merge_chain
+                        .iter()
+                        .skip(1)
+                        .any(|ancestor| ancestor.head.ref_ == child_pull.base.ref_);
+                    if !points_at_merged_intermediate {
+                        continue;
+                    }
+                }
+                let effective =
+                    crate::service::settings::effective(&*self.store, Some(child.task.project_id))
+                        .await?;
+                let writable = effective.retarget_stacked() && self.client.can_merge(repo).await;
+                let patched = if writable && run.left() > 0 {
+                    run.report.requests += 1;
+                    match self.client.retarget(repo, child_number, base).await {
+                        Ok(()) => true,
+                        Err(e) => {
+                            (self.log)(format!("cannot retarget PR #{child_number}: {e}"));
+                            false
+                        }
+                    }
+                } else {
+                    if writable {
+                        run.report.deferred += 1;
+                    }
+                    false
+                };
+                if patched {
+                    child_pull.base.ref_ = base.to_string();
+                }
+                self.delivery
+                    .notify_retarget(
+                        &child.task,
+                        child_number,
+                        parent_number,
+                        base,
+                        !patched,
+                        &guidance,
+                    )
+                    .await?;
+                if patched {
+                    let snapshot =
+                        crate::service::delivery::github::snapshot(repo, &child_pull, false);
+                    self.store
+                        .update_pr_snapshot(&snapshot, self.clock.now())
+                        .await?;
+                    self.store
+                        .clear_pr_stack_parent(&child_pull.html_url)
+                        .await?;
+                    refreshed_children.insert(child_number, child_pull.clone());
+                } else {
+                    self.store
+                        .clear_pr_stack_parent(&child_pull.html_url)
+                        .await?;
+                    detached_children.insert(child_number);
+                }
+            }
+        }
+        Ok((complete, refreshed_children, detached_children))
+    }
+
+    /// Follow merged PR bases through the same list snapshot so a child of multiple merged
+    /// ancestors lands on the first branch that still exists. Keep the immediate merged
+    /// parent for the rebase cutoff; later ancestors determine only the destination and whether
+    /// the whole chain was merged with true merge commits.
+    fn surviving_merge_chain(
+        pulls: &[PullRequest],
+        merged: &PullRequest,
+    ) -> (Vec<PullRequest>, String) {
+        let mut chain = vec![merged.clone()];
+        let mut base = merged.base.ref_.clone();
+        let mut visited = HashSet::from([merged.head.ref_.clone()]);
+        while let Some(ancestor) = pulls.iter().find(|pull| {
+            pull.merged_at.is_some()
+                && pull.head.ref_ == base
+                && visited.insert(pull.head.ref_.clone())
+        }) {
+            chain.push(ancestor.clone());
+            base.clone_from(&ancestor.base.ref_);
+        }
+        (chain, base)
+    }
+
+    async fn merge_restack_guidance(
+        &self,
+        run: &mut Run,
+        repo: &RepoRef,
+        merge_chain: &[PullRequest],
+        default: &str,
+        reserved_child_reads: usize,
+    ) -> String {
+        let Some(immediate) = merge_chain.first() else {
+            return format!("Restack onto `origin/{default}` with `gh stack rebase`.");
+        };
+        let mut all_merge_commits = !merge_chain.is_empty();
+        let mut confirmed_non_merge = false;
+        let mut chain_verified = !merge_chain.is_empty();
+        for merged in merge_chain {
+            let Some(sha) = merged.merge_commit_sha.as_deref() else {
+                all_merge_commits = false;
+                chain_verified = false;
+                continue;
+            };
+            if run.left() <= reserved_child_reads as u32 {
+                all_merge_commits = false;
+                chain_verified = false;
+                break;
+            }
+            run.report.requests += 1;
+            match self.client.merge_parent_count(repo, sha).await {
+                Ok(parents) if parents > 1 => {}
+                Ok(1) => {
+                    all_merge_commits = false;
+                    confirmed_non_merge = true;
+                }
+                Ok(_) | Err(_) => {
+                    all_merge_commits = false;
+                    chain_verified = false;
+                }
+            }
+        }
+        if chain_verified && all_merge_commits {
+            return "The parent chain was merged with merge commits; no rebase is needed.".into();
+        }
+        let strategy = if chain_verified && confirmed_non_merge {
+            "At least one parent in the merged chain was squash- or rebase-merged. "
+        } else {
+            "Restack "
+        };
+        format!(
+            "{strategy}onto `origin/{default}` with `gh stack rebase`, or `git rebase --onto origin/{default} {}.",
+            immediate.head.sha
+        )
+    }
+
     /// One GET, with its failure handled: the one gate every request passes. `None` after a
     /// failure, or with the cycle's cap spent (the work is then counted as deferred and done
     /// next cycle; a pending unconditional read stays pending).
@@ -1799,6 +2619,81 @@ fn finding_path(id: i64) -> String {
 
 fn finding_key(repo: &RepoRef, id: i64) -> String {
     format!("finding {repo} {id}")
+}
+
+fn stack_descendants<'a>(
+    rows: &'a [InFlight],
+    parent: &InFlight,
+    parent_ref: &str,
+) -> Vec<&'a InFlight> {
+    let mut descendants = Vec::new();
+    let mut seen_refs = HashSet::from([parent_ref.to_string()]);
+    let mut seen_urls = HashSet::new();
+    let mut bases = vec![parent_ref.to_string()];
+    while let Some(base) = bases.pop() {
+        if !seen_refs.insert(base.clone()) && base != parent_ref {
+            continue;
+        }
+        for child in rows.iter().filter(|row| {
+            row.pr.url != parent.pr.url
+                && row.pr.repo == parent.pr.repo
+                && row.pr.state == PrState::Open
+                && row.pr.base_ref.as_deref() == Some(base.as_str())
+        }) {
+            if !seen_urls.insert(child.pr.url.clone()) {
+                continue;
+            }
+            descendants.push(child);
+            if let Some(head_ref) = child.pr.head_ref.as_deref()
+                && !seen_refs.contains(head_ref)
+            {
+                bases.push(head_ref.to_string());
+            }
+        }
+    }
+    descendants
+}
+
+fn stack_chain(
+    rows: &[InFlight],
+    parent: &InFlight,
+    parent_ref: &str,
+    leaf: &InFlight,
+) -> Vec<i64> {
+    let mut chain = parent.pr.number.into_iter().collect::<Vec<_>>();
+    let Some(leaf_number) = leaf.pr.number else {
+        return chain;
+    };
+    let mut path = Vec::new();
+    let mut current = leaf;
+    let mut seen = HashSet::new();
+    loop {
+        let Some(base_ref) = current.pr.base_ref.as_deref() else {
+            return chain;
+        };
+        path.push(current);
+        if base_ref == parent_ref {
+            break;
+        }
+        if !seen.insert(base_ref.to_string()) {
+            return chain;
+        }
+        let Some(next) = rows.iter().find(|row| {
+            row.pr.url != current.pr.url
+                && row.pr.repo == parent.pr.repo
+                && row.pr.state == PrState::Open
+                && row.pr.head_ref.as_deref() == Some(base_ref)
+        }) else {
+            return chain;
+        };
+        current = next;
+    }
+    path.reverse();
+    chain.extend(path.iter().filter_map(|row| row.pr.number));
+    if chain.last() != Some(&leaf_number) {
+        chain.push(leaf_number);
+    }
+    chain
 }
 
 /// What the by-id reads of a PR's open findings returned.

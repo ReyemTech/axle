@@ -348,6 +348,8 @@ pub enum WakeTrigger {
     /// The task's PR started conflicting with its base: sent once per head SHA and conflict
     /// episode, with the conflict note.
     PrConflict,
+    /// The parent of a stacked PR was force-pushed and this task needs to restack.
+    Restack,
     /// Autonomy: the owner was idle holding an unfinished task.
     AutonomyResume,
     /// Autonomy: the oldest open task was routed to an idle session holding nothing.
@@ -380,6 +382,7 @@ text_enum!(WakeTrigger {
     ReviewActivity => "review_activity",
     CiFailing => "ci_failing",
     PrConflict => "pr_conflict",
+    Restack => "restack",
     AutonomyResume => "autonomy_resume",
     AutonomyPickup => "autonomy_pickup",
     AutonomyChain => "autonomy_chain",
@@ -1286,6 +1289,8 @@ pub enum TaskEventKind {
     /// `other_number`; `number` is this PR). Recorded by the GitHub poller when either PR's
     /// files are read or its reservations end; Needs you shows a lasting overlap.
     PrOverlap,
+    /// The parent of a stacked PR was force-pushed; the note carries restack instructions.
+    Restack,
     /// A deploy to an environment other than the project's required one named this task
     /// (payload `environment`, `version`, `url`). It never moves a stage.
     EnvironmentDeployed,
@@ -1349,6 +1354,7 @@ text_enum!(TaskEventKind {
     Reopened => "reopened",
     PrConflict => "pr_conflict",
     PrOverlap => "pr_overlap",
+    Restack => "restack",
     EnvironmentDeployed => "environment_deployed",
     AutonomyNudged => "autonomy_nudged",
     HandedOff => "handed_off",

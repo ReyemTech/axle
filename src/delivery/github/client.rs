@@ -13,7 +13,7 @@ use serde::de::DeserializeOwned;
 use time::OffsetDateTime;
 
 use super::api::{
-    AsyncMergeResponse, ENQUEUE_PULL_REQUEST, GqlEnqueueResponse, GqlError,
+    AsyncMergeResponse, CompareResult, ENQUEUE_PULL_REQUEST, GqlEnqueueResponse, GqlError,
     GqlMergeQueueEntryResponse, GqlMergeQueueResponse, GqlPull, GqlResponse, GqlThreads,
     GqlThreadsResponse, MERGE_QUEUE_ENTRY_QUERY, MERGE_QUEUE_QUERY, MergeQueueEntry, MergeResult,
     REVIEW_STATE_QUERY, REVIEW_THREADS_QUERY,
@@ -292,6 +292,84 @@ impl GithubClient {
     ) -> Result<Fetched<T>, GhError> {
         self.fetch(repo, path_and_query, false, TokenPurpose::Merge)
             .await
+    }
+
+    /// Whether a new parent head descends from its previous head. `ahead` means the old tip
+    /// is still in history; `behind` or `diverged` means the branch was rewritten.
+    pub async fn compare(
+        &self,
+        repo: &RepoRef,
+        old_head: &str,
+        new_head: &str,
+    ) -> Result<CompareResult, GhError> {
+        if !sha_segment(old_head) || !sha_segment(new_head) {
+            return Err(GhError::NotFound);
+        }
+        match self
+            .get_fresh::<CompareResult>(repo, &format!("/compare/{old_head}...{new_head}"))
+            .await?
+        {
+            Fetched::Fresh { body, .. } => Ok(body),
+            Fetched::NotModified => Err(GhError::Unexpected(304)),
+        }
+    }
+
+    /// Change a PR's base with the write-capable credential. `base` is JSON data, never part
+    /// of the URL; redirects are disabled on the shared client.
+    pub async fn retarget(&self, repo: &RepoRef, number: i64, base: &str) -> Result<(), GhError> {
+        if !plain_segment(&repo.owner)
+            || !plain_segment(&repo.name)
+            || number <= 0
+            || base.is_empty()
+            || base.chars().count() > 255
+        {
+            return Err(GhError::NotFound);
+        }
+        let token = self
+            .creds
+            .token_for(repo, TokenPurpose::Merge)
+            .await
+            .map_err(|_| GhError::Credentials)?
+            .ok_or(GhError::NoToken)?;
+        let path = format!("/repos/{}/{}/pulls/{number}", repo.owner, repo.name);
+        let req = self
+            .http
+            .patch(format!("{}{path}", self.api_url))
+            .header(ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header(USER_AGENT, "axle")
+            .header(AUTHORIZATION, format!("Bearer {}", token.expose()))
+            .json(&serde_json::json!({ "base": base }));
+        drop(token);
+        let resp = req.send().await.map_err(|_| GhError::Unreachable)?;
+        self.read_rate(resp.headers());
+        if resp.status().is_success() {
+            return Ok(());
+        }
+        Err(classify(resp.status(), resp.headers(), self.clock.now()))
+    }
+
+    /// Number of parents on GitHub's recorded merge commit: more than one is a merge commit,
+    /// one (or unavailable) is a squash or rebase merge.
+    pub async fn merge_parent_count(
+        &self,
+        repo: &RepoRef,
+        merge_sha: &str,
+    ) -> Result<usize, GhError> {
+        if !sha_segment(merge_sha) {
+            return Err(GhError::NotFound);
+        }
+        let response: serde_json::Value = self
+            .get_fresh(repo, &format!("/commits/{merge_sha}"))
+            .await
+            .and_then(|fetched| match fetched {
+                Fetched::Fresh { body, .. } => Ok(body),
+                Fetched::NotModified => Err(GhError::Unexpected(304)),
+            })?;
+        Ok(response
+            .get("parents")
+            .and_then(serde_json::Value::as_array)
+            .map_or(0, Vec::len))
     }
 
     async fn fetch<T: DeserializeOwned>(
@@ -924,6 +1002,10 @@ fn parse_async_merge(
         }),
         _ => Err(MergeRefused::Gh(GhError::Decode)),
     }
+}
+
+fn sha_segment(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// The GraphQL endpoint next to the REST base: `https://api.github.com/graphql`, and

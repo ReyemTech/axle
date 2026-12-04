@@ -186,7 +186,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 29] = [
+pub static KEYS: [KeySpec; 30] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -273,6 +273,15 @@ pub static KEYS: [KeySpec; 29] = [
                review and no unresolved review threads, or once the pull request is merged \
                (a blocked task too); a later review with new findings before merge sends it \
                back to its agent.",
+        kind: Kind::Bool,
+        per_project: true,
+        enforced: true,
+        default: || json!(true),
+    },
+    KeySpec {
+        key: "delivery.retarget_stacked",
+        label: "Retarget stacked PRs after merge",
+        help: "When a parent PR merges, change an open stacked child to target the parent's base branch if GitHub has not retargeted it already. Requires the write-capable GitHub merge token.",
         kind: Kind::Bool,
         per_project: true,
         enforced: true,
@@ -889,6 +898,13 @@ impl Effective {
     /// `delivery.auto_complete`.
     pub fn auto_complete(&self) -> bool {
         self.value("delivery.auto_complete")
+            .as_bool()
+            .unwrap_or(true)
+    }
+
+    /// `delivery.retarget_stacked`.
+    pub fn retarget_stacked(&self) -> bool {
+        self.value("delivery.retarget_stacked")
             .as_bool()
             .unwrap_or(true)
     }
