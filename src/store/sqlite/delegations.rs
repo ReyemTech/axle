@@ -7,8 +7,8 @@ use time::OffsetDateTime;
 use crate::domain::{DelegationId, SessionId, TaskId};
 use crate::store::{
     DEFAULT_SUBAGENT_TYPE, Delegation, DelegationActivity, DelegationDispatch, DelegationLaunch,
-    DelegationQuery, SessionTool, StallDismissal, StallKind, StoreError, StoreResult, TaskHint,
-    delegation_status, handed_back,
+    DelegationQuery, SessionTool, StoreError, StoreResult, TaskHint, delegation_status,
+    handed_back,
 };
 
 use super::SqliteStore;
@@ -538,44 +538,5 @@ impl SqliteStore {
         .await?;
         tx.commit().await?;
         row.map(|r| delegation_from(&r, now)).transpose()
-    }
-
-    pub(super) async fn dismiss_stall(
-        &self,
-        kind: StallKind,
-        target: uuid::Uuid,
-        now: OffsetDateTime,
-    ) -> StoreResult<()> {
-        let mut tx = self.db.write().await?;
-        sqlx::query(
-            "INSERT INTO stall_dismissals (kind, target_id, dismissed_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT (kind, target_id) DO UPDATE SET dismissed_at = excluded.dismissed_at
-              WHERE excluded.dismissed_at >= stall_dismissals.dismissed_at",
-        )
-        .bind(kind.as_str())
-        .bind(target.to_string())
-        .bind(ts::enc(now))
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
-    pub(super) async fn stall_dismissals(&self) -> StoreResult<Vec<StallDismissal>> {
-        let rows = sqlx::query("SELECT kind, target_id, dismissed_at FROM stall_dismissals")
-            .fetch_all(&mut *self.db.read().await?)
-            .await?;
-        rows.iter()
-            .map(|r| {
-                let kind: String = r.try_get("kind")?;
-                let target: String = r.try_get("target_id")?;
-                let at: String = r.try_get("dismissed_at")?;
-                Ok(StallDismissal {
-                    kind: parse_text(&kind)?,
-                    target: uuid_of(&target)?,
-                    at: ts::dec(&at)?,
-                })
-            })
-            .collect()
     }
 }

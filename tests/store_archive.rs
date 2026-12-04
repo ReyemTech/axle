@@ -528,11 +528,13 @@ async fn seed(raw: &RawDb) {
             ts(30),
             ts(30)
         ),
-        // A stall the human dismissed, on the running delegation and on a task.
+        // A Needs you card the human dismissed, and one snoozed.
         format!(
-            "INSERT INTO stall_dismissals (kind, target_id, dismissed_at) VALUES \
-             ('delegation', '{DG1}', {}), ('task', '{K1}', {})",
+            "INSERT INTO needs_you_hides (card_key, fingerprint, until, created_at) VALUES \
+             ('stalled:delegation:{DG1}', 'before:x', NULL, {}), \
+             ('plan:{K1}', '0011223344556677', {}, {})",
             ts(29),
+            ts(40),
             ts(29)
         ),
         // Tables that never travel.

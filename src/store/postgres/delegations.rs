@@ -8,8 +8,8 @@ use uuid::Uuid;
 use crate::domain::{DelegationId, SessionId, TaskId};
 use crate::store::{
     DEFAULT_SUBAGENT_TYPE, Delegation, DelegationActivity, DelegationDispatch, DelegationLaunch,
-    DelegationQuery, SessionTool, StallDismissal, StallKind, StoreError, StoreResult, TaskHint,
-    delegation_status, handed_back,
+    DelegationQuery, SessionTool, StoreError, StoreResult, TaskHint, delegation_status,
+    handed_back,
 };
 
 use super::PostgresStore;
@@ -576,42 +576,5 @@ impl PostgresStore {
         .await?;
         tx.commit().await?;
         row.map(|r| delegation_from(&r, now)).transpose()
-    }
-
-    pub(super) async fn dismiss_stall(
-        &self,
-        kind: StallKind,
-        target: Uuid,
-        now: OffsetDateTime,
-    ) -> StoreResult<()> {
-        let mut tx = self.db.write().await?;
-        sqlx::query(
-            "INSERT INTO stall_dismissals (kind, target_id, dismissed_at) VALUES ($1, $2, $3)
-             ON CONFLICT (kind, target_id) DO UPDATE SET dismissed_at = excluded.dismissed_at
-              WHERE excluded.dismissed_at >= stall_dismissals.dismissed_at",
-        )
-        .bind(kind.as_str())
-        .bind(target)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
-    pub(super) async fn stall_dismissals(&self) -> StoreResult<Vec<StallDismissal>> {
-        let rows = sqlx::query("SELECT kind, target_id, dismissed_at FROM stall_dismissals")
-            .fetch_all(&mut *self.db.read().await?)
-            .await?;
-        rows.iter()
-            .map(|r| {
-                let kind: String = r.try_get("kind")?;
-                Ok(StallDismissal {
-                    kind: parse_text(&kind)?,
-                    target: r.try_get("target_id")?,
-                    at: r.try_get("dismissed_at")?,
-                })
-            })
-            .collect()
     }
 }

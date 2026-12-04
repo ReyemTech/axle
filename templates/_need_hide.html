@@ -1,0 +1,21 @@
+{# Snooze (a small menu) and Dismiss for one Needs you card. Needs `n`, `token` and `back`. Reply has no Dismiss: its Archive is the inbox's. #}
+<details class="need-snooze">
+  <summary class="button-like" title="Hide it until then, or until its situation changes">Snooze</summary>
+  <form class="need-snooze-menu" method="post" action="/ui/needs/hide">
+    <input type="hidden" name="csrf" value="{{ token }}">
+    <input type="hidden" name="back" value="{{ back }}">
+    <input type="hidden" name="key" value="{{ n.key }}">
+    <input type="hidden" name="fingerprint" value="{{ n.fingerprint }}">
+    <span class="need-snooze-label">Snooze for</span>
+    {% for (v, l) in crate::ui::needs::SNOOZES %}<button type="submit" class="secondary snooze-for" name="for" value="{{ v }}">{{ l }}</button>{% endfor %}
+  </form>
+</details>
+{% if n.need.key() != "reply" %}
+<form method="post" action="/ui/needs/hide">
+  <input type="hidden" name="csrf" value="{{ token }}">
+  <input type="hidden" name="back" value="{{ back }}">
+  <input type="hidden" name="key" value="{{ n.key }}">
+  <input type="hidden" name="fingerprint" value="{{ n.fingerprint }}">
+  <button type="submit" class="link need-dismiss" name="for" value="dismiss" title="Hide it until its situation changes">Dismiss</button>
+</form>
+{% endif %}

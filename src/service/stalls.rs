@@ -1,6 +1,7 @@
 //! Stalled work (docs/superpowers/specs/2026-11-29-delegations-design.md, step 3): an open
 //! delegation or a claimed task with no activity for its project's `work.stall_minutes`.
-//! Computed on each read of Needs you, never stored; only the human's dismissals are.
+//! Computed on each read of Needs you, never stored. The human's snoozes and dismissals of a
+//! stalled card are Needs you hides (`ui::needs`), not this module's.
 //!
 //! - A delegation's activity is its `last_activity_at`. A delegation whose linked task is
 //!   `done` or `cancelled`, or whose task's PR is merged or closed, is finished work, not a
@@ -8,7 +9,7 @@
 //! - A claimed task's is the latest of its owner session's last tool call (an MCP call or a
 //!   hook event), its last event and its last thread post.
 //!
-//! A dismissed stall stays hidden until its target has activity after the dismissal.
+//! Needs you's own history events (a card hidden or restored) are not activity.
 
 use std::collections::{HashMap, HashSet};
 
@@ -39,22 +40,12 @@ pub struct Stall {
     pub minutes: i64,
 }
 
-/// Every stalled delegation and claimed task not dismissed since its last activity, the
-/// longest-quiet first.
+/// Every stalled delegation and claimed task, the longest-quiet first.
 pub async fn stalls(
     store: &dyn Store,
     all: &AllEffective,
     now: OffsetDateTime,
 ) -> StoreResult<Vec<Stall>> {
-    let dismissed: HashMap<(StallKind, uuid::Uuid), OffsetDateTime> = store
-        .stall_dismissals()
-        .await?
-        .into_iter()
-        .map(|d| ((d.kind, d.target), d.at))
-        .collect();
-    let visible = |kind: StallKind, id: uuid::Uuid, since: OffsetDateTime| {
-        dismissed.get(&(kind, id)).is_none_or(|at| since > *at)
-    };
     let limit = |project: Option<ProjectId>| all.get(project).stall_minutes();
     let mut out = Vec::new();
     let mut tasks: HashMap<TaskId, Option<Task>> = HashMap::new();
@@ -93,9 +84,7 @@ pub async fn stalls(
         let project = d.project_id.or(task.as_ref().map(|t| t.project_id));
         let minutes = limit(project);
         let since = d.last_activity_at;
-        if now - since < Duration::minutes(minutes)
-            || !visible(StallKind::Delegation, d.id.as_uuid(), since)
-        {
+        if now - since < Duration::minutes(minutes) {
             continue;
         }
         out.push(Stall {
@@ -118,9 +107,7 @@ pub async fn stalls(
     for t in claimed {
         let minutes = limit(Some(t.project_id));
         let since = task_activity(store, &t).await?;
-        if now - since < Duration::minutes(minutes)
-            || !visible(StallKind::Task, t.id.as_uuid(), since)
-        {
+        if now - since < Duration::minutes(minutes) {
             continue;
         }
         out.push(Stall {
@@ -146,7 +133,13 @@ async fn task_activity(store: &dyn Store, t: &Task) -> StoreResult<OffsetDateTim
     {
         at = at.max(session.last_tool_call_at);
     }
-    if let Some(e) = store.task_events(t.id).await?.last() {
+    if let Some(e) = store
+        .task_events(t.id)
+        .await?
+        .iter()
+        .rev()
+        .find(|e| !e.kind.is_needs_you())
+    {
         at = at.max(e.at);
     }
     if let Some(m) = store.task_thread_page(t.id, None, 1).await?.first() {

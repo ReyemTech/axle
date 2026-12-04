@@ -1201,3 +1201,133 @@ async fn harness_channels_rebuild_keeps_sessions() {
         .await;
     assert!(bogus.is_err(), "unknown channels are still refused");
 }
+
+/// The `needs_you_hides` migration's version.
+const NEEDS_YOU_HIDES: i64 = 202612040432;
+
+/// `needs_you_hides` moves each stall dismissal into a Needs you dismissal of the stalled
+/// card (`stalled:<kind>:<id>`, fingerprint `before:<dismissed_at>`) and drops the old table.
+#[tokio::test]
+async fn needs_you_hides_take_over_stall_dismissals() {
+    let dir = migrations_below("sqlite", NEEDS_YOU_HIDES);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .expect("sqlite");
+    Migrator::new(dir.0.as_path())
+        .await
+        .expect("source")
+        .run(&pool)
+        .await
+        .expect("earlier migrations");
+    let (d, t) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+    sqlx::query(
+        "INSERT INTO stall_dismissals (kind, target_id, dismissed_at) VALUES
+            ('delegation', ?, '2026-12-01T10:00:00.000000Z'),
+            ('task', ?, '2026-12-02T11:30:00.500000Z')",
+    )
+    .bind(d.to_string())
+    .bind(t.to_string())
+    .execute(&pool)
+    .await
+    .expect("dismissals");
+    add_migration(&dir, "sqlite", NEEDS_YOU_HIDES);
+    Migrator::new(dir.0.as_path())
+        .await
+        .expect("source")
+        .run(&pool)
+        .await
+        .expect("needs_you_hides migration");
+    let rows: Vec<(String, String, Option<String>, String)> = sqlx::query_as(
+        "SELECT card_key, fingerprint, until, created_at FROM needs_you_hides ORDER BY card_key",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("hides");
+    assert_eq!(
+        rows,
+        vec![
+            (
+                format!("stalled:delegation:{d}"),
+                "before:2026-12-01T10:00:00.000000Z".to_string(),
+                None,
+                "2026-12-01T10:00:00.000000Z".to_string()
+            ),
+            (
+                format!("stalled:task:{t}"),
+                "before:2026-12-02T11:30:00.500000Z".to_string(),
+                None,
+                "2026-12-02T11:30:00.500000Z".to_string()
+            ),
+        ]
+    );
+    let left: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'stall_dismissals'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("schema");
+    assert_eq!(left, 0, "the old table is gone");
+}
+
+/// `needs_you_hides_take_over_stall_dismissals` on Postgres.
+#[cfg(feature = "pg-tests")]
+#[tokio::test]
+async fn needs_you_hides_take_over_stall_dismissals_postgres() {
+    let schema = common::pg_bare_schema().await;
+    let pool = schema.pool().await;
+    let dir = migrations_below("postgres", NEEDS_YOU_HIDES);
+    let path = dir.0.clone();
+    let outcome = common::catch_body({
+        let pool = pool.clone();
+        async move {
+            Migrator::new(path.as_path())
+                .await
+                .expect("source")
+                .run(&pool)
+                .await
+                .expect("earlier migrations");
+            let t = uuid::Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO stall_dismissals (kind, target_id, dismissed_at)
+                 VALUES ('task', $1, '2026-12-02T11:30:00.5Z')",
+            )
+            .bind(t)
+            .execute(&pool)
+            .await
+            .expect("dismissal");
+            let full = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations/postgres");
+            Migrator::new(full.as_path())
+                .await
+                .expect("source")
+                .run(&pool)
+                .await
+                .expect("needs_you_hides migration");
+            let rows: Vec<(String, String, Option<time::OffsetDateTime>)> =
+                sqlx::query_as("SELECT card_key, fingerprint, until FROM needs_you_hides")
+                    .fetch_all(&pool)
+                    .await
+                    .expect("hides");
+            assert_eq!(
+                rows,
+                vec![(
+                    format!("stalled:task:{t}"),
+                    "before:2026-12-02T11:30:00.500000Z".to_string(),
+                    None
+                )]
+            );
+            let left: Option<String> =
+                sqlx::query_scalar("SELECT to_regclass('stall_dismissals')::text")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("schema");
+            assert_eq!(left, None, "the old table is gone");
+        }
+    })
+    .await;
+    pool.close().await;
+    drop(dir);
+    schema.drop().await;
+    common::resume(outcome);
+}

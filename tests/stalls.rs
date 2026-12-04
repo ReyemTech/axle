@@ -244,30 +244,37 @@ store_matrix!(
     }
 );
 
-store_matrix!(
-    a_dismissed_stall_returns_only_after_new_activity,
-    |store: Arc<dyn Store>| async move {
-        let env = Env::new(store);
-        let a = env.session(PROJECT).await;
-        let d = env.dispatch(&a, "c1").await;
-        env.act(&a, "ag-1").await;
-        env.wait(31, &[&a]).await;
-        assert_eq!(env.stalls().await.len(), 1);
+store_matrix!(needs_you_history_is_not_activity, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session(PROJECT).await;
+    let t = env.claimed(&a).await;
+    env.wait(31, &[]).await;
+    let since = env.stalls().await[0].since;
+    // Hiding the stalled card records an event on the task; the stall stays as it was,
+    // so a dismissal (fingerprint: the last activity) keeps applying.
+    for kind in [
+        axle::domain::TaskEventKind::NeedsYouHidden,
+        axle::domain::TaskEventKind::NeedsYouRestored,
+    ] {
         env.store()
-            .dismiss_stall(StallKind::Delegation, d.id.as_uuid(), env.clock.now())
+            .append_task_event(&axle::domain::TaskEvent {
+                id: uuid::Uuid::now_v7(),
+                task_id: t.id,
+                at: env.clock.now(),
+                actor: axle::domain::Actor::Human,
+                kind,
+                note: None,
+                payload: None,
+            })
             .await
             .unwrap();
-        env.wait(120, &[&a]).await;
-        assert!(env.stalls().await.is_empty(), "dismissed, no new activity");
-        // New activity, then quiet again: it is back.
-        env.act(&a, "ag-1").await;
-        env.wait(31, &[&a]).await;
-        assert_eq!(
-            kinds(&env.stalls().await),
-            vec![(StallKind::Delegation, d.id.as_uuid())]
-        );
     }
-);
+    let got = env.stalls().await;
+    assert_eq!(kinds(&got), vec![(StallKind::Task, t.id.as_uuid())]);
+    assert_eq!(got[0].since, since);
+});
 
 store_matrix!(release_and_redispatch_act_on_stalled_work, |store: Arc<
     dyn Store,

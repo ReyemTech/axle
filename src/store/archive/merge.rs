@@ -231,12 +231,6 @@ pub const REFERENCES: &[(&str, &str, &[&str], RefKind)] = {
         ("session_handoffs", "session_id", &["sessions"], C),
         ("session_handoffs", "to_session_id", &["sessions"], C),
         ("session_handoffs", "task_id", &["tasks"], C),
-        (
-            "stall_dismissals",
-            "target_id",
-            &["delegations", "tasks"],
-            C,
-        ),
         ("messages", "project_id", &["projects"], C),
         ("messages", "from_agent_id", &["agents"], C),
         ("messages", "from_session_id", &["sessions"], C),

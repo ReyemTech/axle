@@ -814,9 +814,8 @@ store_matrix!(
 );
 
 store_matrix!(
-    open_delegations_release_and_stall_dismissals,
+    open_delegations_and_release,
     |store: Arc<dyn Store>| async move {
-        use axle::store::StallKind;
         let env = Env::new(store);
         let a = env.session("mac").await;
         let b = env.session("linux").await;
@@ -861,37 +860,6 @@ store_matrix!(
                 .await
                 .unwrap()
                 .is_none()
-        );
-
-        // Dismissals: one per target, a later one replaces it, an earlier one never does.
-        let t0 = env.clock.now();
-        let task = uuid::Uuid::now_v7();
-        env.store
-            .dismiss_stall(StallKind::Delegation, two.id.as_uuid(), t0)
-            .await
-            .unwrap();
-        env.store
-            .dismiss_stall(StallKind::Task, task, t0)
-            .await
-            .unwrap();
-        env.store
-            .dismiss_stall(StallKind::Task, task, t0 + Duration::minutes(5))
-            .await
-            .unwrap();
-        env.store
-            .dismiss_stall(StallKind::Task, task, t0 + Duration::minutes(1))
-            .await
-            .unwrap();
-        let mut got = env.store.stall_dismissals().await.unwrap();
-        got.sort_by_key(|d| d.kind.as_str());
-        assert_eq!(got.len(), 2);
-        assert_eq!(
-            (got[0].kind, got[0].target, got[0].at),
-            (StallKind::Delegation, two.id.as_uuid(), t0)
-        );
-        assert_eq!(
-            (got[1].kind, got[1].target, got[1].at),
-            (StallKind::Task, task, t0 + Duration::minutes(5))
         );
     }
 );

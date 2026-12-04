@@ -371,6 +371,14 @@
   }, true);
   restoreStrip();
 
+  // The strip's "(N snoozed)" links to /ui/needs#snoozed: open its collapsed lists there.
+  function openSnoozed() {
+    if (window.location.hash !== "#snoozed") return;
+    document.querySelectorAll("#snoozed > details").forEach(function (d) { d.open = true; });
+  }
+  openSnoozed();
+  window.addEventListener("hashchange", openSnoozed);
+
   // Live swaps replace elements: keep the filter, the selection, open subtask lists and the
   // Needs you strip's open state.
   function afterSwap() {

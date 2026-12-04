@@ -656,6 +656,34 @@ impl Store for PausingStore {
         self.inner.ack_done_tasks(ids, now).await
     }
 
+    async fn set_needs_you_hide(
+        &self,
+        hide: &NeedsYouHide,
+        event: Option<&TaskEvent>,
+    ) -> StoreResult<()> {
+        self.before("set_needs_you_hide").await;
+        self.inner.set_needs_you_hide(hide, event).await
+    }
+
+    async fn clear_needs_you_hide(
+        &self,
+        card_key: &str,
+        event: Option<&TaskEvent>,
+    ) -> StoreResult<bool> {
+        self.before("clear_needs_you_hide").await;
+        self.inner.clear_needs_you_hide(card_key, event).await
+    }
+
+    async fn needs_you_hides(&self) -> StoreResult<Vec<NeedsYouHide>> {
+        self.before("needs_you_hides").await;
+        self.inner.needs_you_hides().await
+    }
+
+    async fn prune_needs_you_hides(&self, stale: &[NeedsYouHide]) -> StoreResult<u64> {
+        self.before("prune_needs_you_hides").await;
+        self.inner.prune_needs_you_hides(stale).await
+    }
+
     async fn append_task_event(&self, event: &TaskEvent) -> StoreResult<()> {
         self.before("append_task_event").await;
         self.maybe_fail("append_task_event")?;
@@ -851,6 +879,16 @@ impl Store for PausingStore {
     ) -> StoreResult<Vec<Message>> {
         self.before("human_attention").await;
         self.inner.human_attention(limit, min).await
+    }
+
+    async fn human_attention_split(
+        &self,
+        limit: u32,
+        min: &AttentionThresholds,
+        now: OffsetDateTime,
+    ) -> StoreResult<(Vec<Message>, Vec<Message>)> {
+        self.before("human_attention_split").await;
+        self.inner.human_attention_split(limit, min, now).await
     }
 
     async fn urgent_attention_tasks(&self) -> StoreResult<Vec<TaskId>> {
@@ -1175,21 +1213,6 @@ impl Store for PausingStore {
     ) -> StoreResult<Option<Delegation>> {
         self.before("release_delegation").await;
         self.inner.release_delegation(id, now).await
-    }
-
-    async fn dismiss_stall(
-        &self,
-        kind: StallKind,
-        target: uuid::Uuid,
-        now: OffsetDateTime,
-    ) -> StoreResult<()> {
-        self.before("dismiss_stall").await;
-        self.inner.dismiss_stall(kind, target, now).await
-    }
-
-    async fn stall_dismissals(&self) -> StoreResult<Vec<StallDismissal>> {
-        self.before("stall_dismissals").await;
-        self.inner.stall_dismissals().await
     }
 
     async fn list_settings(&self, scope: SettingScope) -> StoreResult<Vec<StoredSetting>> {

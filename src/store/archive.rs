@@ -215,11 +215,11 @@ pub const TABLES: &[TableSpec] = &[
         "composed_at" => Ts, "saved_at" => Ts, "reset_at" => Ts, "consumed_at" => Ts,
         "updated_at" => Ts,
     ]),
-    // The human's dismissed stalls: `target_id` names a delegation or a task (no foreign key),
-    // so it travels after both.
-    export!("stall_dismissals", key: ["kind", "target_id"], order: "kind, target_id",
-        deferred: [], identity: None, columns: [
-        "kind" => Text, "target_id" => Uuid, "dismissed_at" => Ts,
+    // The human's snoozed and dismissed Needs you cards. `card_key` names its subject by id
+    // in text (no foreign key); a key that no longer names a card is pruned on read.
+    export!("needs_you_hides", key: ["card_key"], order: "card_key", deferred: [],
+        identity: None, columns: [
+        "card_key" => Text, "fingerprint" => Text, "until" => Ts, "created_at" => Ts,
     ]),
     TableSpec {
         name: "messages",

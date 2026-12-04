@@ -12,7 +12,8 @@ fn row_sel(r: &Resolved) -> String {
 
 /// The action paths of the forms inside `css`.
 fn actions(page: &Page, css: &str) -> Vec<String> {
-    let sel = Selector::parse(&format!("{css} form")).unwrap();
+    // Snooze and Dismiss (on every card) aside.
+    let sel = Selector::parse(&format!("{css} form:not([action=\"/ui/needs/hide\"])")).unwrap();
     page.html()
         .select(&sel)
         .filter_map(|f| f.value().attr("action").map(str::to_string))

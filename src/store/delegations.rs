@@ -223,11 +223,3 @@ impl FromStr for StallKind {
         }
     }
 }
-
-/// A stall the human dismissed: hidden until its target has activity after `at`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StallDismissal {
-    pub kind: StallKind,
-    pub target: uuid::Uuid,
-    pub at: OffsetDateTime,
-}

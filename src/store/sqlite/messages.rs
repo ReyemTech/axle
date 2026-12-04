@@ -424,6 +424,30 @@ impl SqliteStore {
         limit: u32,
         min: &AttentionThresholds,
     ) -> StoreResult<Vec<Message>> {
+        self.attention(limit, min, 0, None).await
+    }
+
+    pub(super) async fn human_attention_split(
+        &self,
+        limit: u32,
+        min: &AttentionThresholds,
+        now: OffsetDateTime,
+    ) -> StoreResult<(Vec<Message>, Vec<Message>)> {
+        Ok((
+            self.attention(limit, min, 1, Some(now)).await?,
+            self.attention(limit, min, 2, Some(now)).await?,
+        ))
+    }
+
+    /// `human_attention`; `snoozed` 0 lists every message, 1 those whose Reply card is not
+    /// snoozed at `now`, 2 only those whose card is.
+    async fn attention(
+        &self,
+        limit: u32,
+        min: &AttentionThresholds,
+        snoozed: i64,
+        now: Option<OffsetDateTime>,
+    ) -> StoreResult<Vec<Message>> {
         // `?3` is `AttentionThresholds::to_json`: the message's (live) project's rank, else `*`.
         sqlx::query(concat!(
             "SELECT ",
@@ -443,11 +467,17 @@ impl SqliteStore {
                     OR (",
             pending_messages!(),
             "))
+               AND (?4 = 0 OR (?4 = 2) = EXISTS (
+                        SELECT 1 FROM needs_you_hides h
+                         WHERE h.card_key = 'reply:' || m.id
+                           AND (h.until IS NULL OR h.until > ?5)))
              ORDER BY m.seq LIMIT ?2"
         ))
         .bind(Option::<String>::None)
         .bind(i64::from(limit))
         .bind(min.to_json())
+        .bind(snoozed)
+        .bind(now.map(ts::enc))
         .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
