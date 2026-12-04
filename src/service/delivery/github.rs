@@ -476,7 +476,8 @@ impl DeliveryService {
         Ok(Some(task))
     }
 
-    /// The merge that moves `task` to Merged, once no PR of its stack is open: the last PR
+    /// The merge that moves `task` to Merged, once no PR of its stack is open and none of its
+    /// merged PRs still follows an open parent or sits in a stack closed unmerged: the last PR
     /// merged into `default` (the repo's default branch, when the caller read it), else the
     /// last merged PR whose stack parents carried it into the default branch (see
     /// `landing`), with the merge commit that reached the default branch.
@@ -489,6 +490,24 @@ impl DeliveryService {
         if stack.iter().any(|p| p.state == PrState::Open) {
             return Ok(None);
         }
+        if !stack.iter().any(|p| p.state == PrState::Merged) {
+            return Ok(None);
+        }
+        let known = super::landing::lineage(&*self.store, &stack).await?;
+        let landings: Vec<(&TaskPr, Landing)> = stack
+            .iter()
+            .filter(|p| p.state == PrState::Merged)
+            .map(|p| (p, landing(p, &known)))
+            .collect();
+        // A PR still following an open parent, or merged into a stack a PR closed unmerged,
+        // has not reached the default branch: the task waits (or stalls) until that is
+        // settled, whatever its other PRs did.
+        if landings
+            .iter()
+            .any(|(_, l)| matches!(l, Landing::Follows { .. } | Landing::ParentClosed { .. }))
+        {
+            return Ok(None);
+        }
         if let Some(default) = default
             && let Some(m) = stack
                 .iter()
@@ -497,14 +516,9 @@ impl DeliveryService {
         {
             return Ok(Some(m.clone()));
         }
-        if !stack.iter().any(|p| p.state == PrState::Merged) {
-            return Ok(None);
-        }
-        let known = super::landing::lineage(&*self.store, &stack).await?;
-        Ok(stack
-            .iter()
-            .filter(|p| p.state == PrState::Merged)
-            .filter_map(|p| match landing(p, &known) {
+        Ok(landings
+            .into_iter()
+            .filter_map(|(p, l)| match l {
                 Landing::Default { sha, .. } => Some(TaskPr {
                     merge_commit_sha: sha,
                     ..p.clone()

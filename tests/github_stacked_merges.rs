@@ -447,3 +447,40 @@ async fn a_follower_whose_completion_failed_is_completed_on_the_next_read() {
         axle::domain::TaskStatus::Done
     );
 }
+
+/// A task with one PR merged into main and another merged into a stack whose parent then
+/// closed unmerged does not reach Merged: its later work never landed.
+#[tokio::test]
+async fn a_direct_merge_does_not_hide_a_closed_stack() {
+    let f = fx().await;
+    let _parent = f.claimed("Parent", 101).await;
+    let t = f.claimed("Two PRs", 110).await;
+    f.state
+        .delivery
+        .link_pr(
+            Caller::Agent(&f.owner),
+            t.id,
+            "https://github.com/acme/web/pull/111",
+        )
+        .await
+        .unwrap();
+    f.cycle(&[
+        pull(101, "feat/p", "main"),
+        pull(110, "feat/t1", "main"),
+        pull(111, "feat/t2", "feat/p"),
+    ])
+    .await;
+    f.cycle(&[
+        pull(101, "feat/p", "main"),
+        pull(110, "feat/t1", "main"),
+        merged(111, "feat/t2", "feat/p", 3),
+    ])
+    .await;
+    f.cycle(&[
+        closed(101, "feat/p", "main"),
+        merged(110, "feat/t1", "main", 8),
+        merged(111, "feat/t2", "feat/p", 3),
+    ])
+    .await;
+    assert_eq!(f.task(t.id).await.delivery_stage, Some(DeliveryStage::InPr));
+}
