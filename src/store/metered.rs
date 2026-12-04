@@ -1080,6 +1080,19 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn reconcile_project_delivery(
+        &self,
+        project: ProjectId,
+        now: OffsetDateTime,
+        unblock: Option<UnblockRule>,
+    ) -> StoreResult<StagesApplied> {
+        self.timed(
+            "reconcile_project_delivery",
+            self.inner.reconcile_project_delivery(project, now, unblock),
+        )
+        .await
+    }
+
     async fn link_pr(&self, req: &LinkPrRequest) -> StoreResult<LinkOutcome> {
         self.timed("link_pr", self.inner.link_pr(req)).await
     }

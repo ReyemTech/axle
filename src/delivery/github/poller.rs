@@ -171,6 +171,9 @@ struct PollState {
     /// Repos whose PR list this process has applied (the fallback candidates live only in
     /// memory): until then, and after a restart, the list is read unconditionally.
     lists_applied: HashSet<String>,
+    /// Projects whose current delivery stages have been re-applied once this process, which
+    /// also repairs delivering tasks already parked at their final stage.
+    reconciled_stages: HashSet<ProjectId>,
     /// Per linked PR: the open finding read again by id last, where its round-robin goes on.
     finding_cursor: HashMap<PrId, i64>,
     /// Per linked PR (`pr_key`): the head commit whose changed files this server applied as
@@ -441,6 +444,37 @@ impl Poller {
                 return CycleReport::default();
             }
         };
+        // Re-applying the current stage configuration runs the same guarded child-before-
+        // parent completion path as a settings save. Do it once per process so databases
+        // with a task already at their last stage are repaired without rewriting task history
+        // on every poll cycle.
+        let deliveries: Vec<ProjectDelivery> = match self.store.list_project_delivery().await {
+            Ok(deliveries) => deliveries
+                .into_iter()
+                .filter(|d| !d.stages.is_empty() && !st.reconciled_stages.contains(&d.project_id))
+                .collect(),
+            Err(e) => {
+                (self.log)(format!(
+                    "cannot list delivery settings for reconciliation: {e}"
+                ));
+                Vec::new()
+            }
+        };
+        for delivery in deliveries {
+            match self
+                .delivery
+                .reconcile_final_stages(delivery.project_id)
+                .await
+            {
+                Ok(_) => {
+                    st.reconciled_stages.insert(delivery.project_id);
+                }
+                Err(e) => (self.log)(format!(
+                    "cannot reconcile final delivery stage for {}: {e}",
+                    delivery.project_id
+                )),
+            }
+        }
         if repos.is_empty() {
             return CycleReport::default();
         }
@@ -502,7 +536,11 @@ impl Poller {
             let (Some(repo), Some(n)) = (RepoRef::parse(&f.pr.repo), f.pr.number) else {
                 continue;
             };
-            if f.pr.state == PrState::Open
+            let merged_but_unadvanced = f.pr.state == PrState::Merged
+                && f.task
+                    .delivery_stage
+                    .is_none_or(|stage| stage < DeliveryStage::Merged);
+            if (f.pr.state == PrState::Open || merged_but_unadvanced)
                 && repos.contains_key(&f.pr.repo)
                 && !run.skip.contains(&f.pr.repo)
             {
@@ -844,9 +882,15 @@ impl Poller {
                     if in_flight.iter().any(|f| {
                         Some(f.task.id) == item.task
                             && f.pr.number == Some(n)
-                            && f.pr.head_sha.is_none()
+                            && (f.pr.head_sha.is_none()
+                                || (f.pr.state == PrState::Merged
+                                    && f.task
+                                        .delivery_stage
+                                        .is_none_or(|stage| stage < DeliveryStage::Merged)))
                     }) {
-                        // A row without a snapshot: a `304` would leave it empty.
+                        // A row without a snapshot, or a merge whose stage write may have
+                        // been interrupted after its snapshot committed: a `304` would leave
+                        // it unreconciled.
                         st.fresh_next.insert(fresh_key(&item.repo, &path));
                     }
                     if let Some(Fetched::Fresh {

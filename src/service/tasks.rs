@@ -1587,6 +1587,8 @@ impl TaskService {
     /// A `planning` task renews too, except while its plan waits on the human: that lease
     /// does not run, so renewing it is a successful no-op.
     pub async fn renew(&self, caller: &Resolved, id: TaskId) -> Result<Task, TaskError> {
+        self.recover_lapsed_owner(caller, id, &[TaskStatus::Claimed, TaskStatus::Planning])
+            .await?;
         // A task's TTL never changes after creation, so reading it outside the write is safe.
         let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
         if task.status == TaskStatus::Planning
@@ -1826,6 +1828,17 @@ impl TaskService {
         id: TaskId,
         note: Option<String>,
     ) -> Result<Task, TaskError> {
+        self.recover_lapsed_owner(
+            caller,
+            id,
+            &[
+                TaskStatus::Planning,
+                TaskStatus::Claimed,
+                TaskStatus::Blocked,
+                TaskStatus::Review,
+            ],
+        )
+        .await?;
         let task = self
             .owner_transition(
                 caller,
@@ -2116,6 +2129,12 @@ impl TaskService {
         id: TaskId,
         done: Completion,
     ) -> Result<Task, TaskError> {
+        self.recover_lapsed_owner(
+            caller,
+            id,
+            &[TaskStatus::Claimed, TaskStatus::Blocked, TaskStatus::Review],
+        )
+        .await?;
         let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
         let link = match self.store.get_project(task.project_id).await? {
             Some(project) => {
@@ -3435,6 +3454,32 @@ impl TaskService {
             default_ttl: self.lease_ttl,
             event_id: Uuid::now_v7(),
         }
+    }
+
+    /// Recovers a stale session lease through the same guarded path as an explicit claim.
+    /// This keeps same-agent takeover eligibility, heartbeat checks and the audit event in
+    /// one place; a live sibling session or another agent remains the owner.
+    async fn recover_lapsed_owner(
+        &self,
+        caller: &Resolved,
+        id: TaskId,
+        statuses: &[TaskStatus],
+    ) -> Result<(), TaskError> {
+        let Some(task) = self.store.get_task(id).await? else {
+            return Ok(());
+        };
+        if statuses.contains(&task.status)
+            && task.owner_agent_id == Some(caller.agent.id)
+            && task
+                .owner_session_id
+                .is_some_and(|s| s != caller.session.id)
+        {
+            // A miss is deliberately left for the guarded operation below to explain as
+            // NotOwner / LeaseLost. Claiming is atomic, so the old session can never be
+            // displaced while its heartbeat remains live.
+            let _ = self.claim(caller, id).await?;
+        }
+        Ok(())
     }
 
     fn event(

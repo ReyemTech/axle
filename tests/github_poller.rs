@@ -19,7 +19,7 @@ use axle::http::AppState;
 use axle::service::delivery::github::{Stall, stall};
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{Caller, Completion, NewTask};
-use axle::store::Store;
+use axle::store::{PrSnapshot, Store};
 use common::github_stub::{GithubStub, StubResponse};
 use serde_json::{Value, json};
 use time::macros::datetime;
@@ -353,6 +353,50 @@ async fn merge_into_default_moves_to_merged() {
     assert!(merged_row.signal_id.is_some());
     // Merged PRs get no CI or review reads.
     assert!(!f.stub.paths().iter().any(|p| p.contains("/commits/")));
+}
+
+#[tokio::test]
+async fn stale_merged_snapshot_is_refetched_and_reconciled() {
+    let f = fx(&[
+        DeliveryStage::InPr,
+        DeliveryStage::Merged,
+        DeliveryStage::Released,
+    ])
+    .await;
+    let t = f.delivering(12).await;
+    // The PR snapshot persisted as merged, while the task's delivery stage stayed at In PR.
+    f.store
+        .update_pr_snapshot(
+            &PrSnapshot {
+                repo: "acme/web".into(),
+                number: 12,
+                state: PrState::Merged,
+                title: "Change 12".into(),
+                head_ref: "feat/x".into(),
+                head_sha: "aa1".into(),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: Some(T0),
+                merge_commit_sha: Some("abc123".into()),
+                mergeable: None,
+            },
+            T0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(f.task(&t).await.delivery_stage, Some(DeliveryStage::InPr));
+
+    let merged = pull(12, "feat/x", "aa1", Some("main"));
+    // Simulate an old merge outside the recent PR-list page; the stored merged snapshot must
+    // still be selected for its authoritative single-PR refresh.
+    f.stub.get(LIST, vec![StubResponse::ok(json!([]))]);
+    f.stub.get(&pull_path(12), vec![StubResponse::ok(merged)]);
+    f.poller.cycle().await;
+
+    let now = f.task(&t).await;
+    assert_eq!(now.status, TaskStatus::Delivering);
+    assert_eq!(now.delivery_stage, Some(DeliveryStage::Merged));
+    assert!(f.stub.paths().contains(&pull_path(12)));
 }
 
 #[tokio::test]

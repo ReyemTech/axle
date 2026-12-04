@@ -224,6 +224,16 @@ pub trait Store: Send + Sync {
         token: Option<TokenId>,
         unblock: Option<UnblockRule>,
     ) -> StoreResult<StagesApplied>;
+    /// Recomputes delivering tasks using the project's current stored stages, read and
+    /// protected in the same transaction as completion. Does not update project settings.
+    /// This is for reconciliation after an earlier settings snapshot was enumerated; a
+    /// concurrent settings save is serialized and its latest stage list wins.
+    async fn reconcile_project_delivery(
+        &self,
+        project: ProjectId,
+        now: OffsetDateTime,
+        unblock: Option<UnblockRule>,
+    ) -> StoreResult<StagesApplied>;
 
     // ---- delivery: PR links and completion ----
 

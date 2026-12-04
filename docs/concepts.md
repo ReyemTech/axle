@@ -138,8 +138,19 @@ and any tool call counts as one too. A session with no heartbeat for 90 seconds 
 holder.
 
 A **claim** says who owns a task. It is authoritative: only the owning session can move the
-task forward, and the database enforces it. When the two disagree (a stale session that
-still holds a lease), the claim wins until the lease runs out.
+task forward, and the database enforces it. The exception is same-agent recovery below: a
+different session of that agent can take over once the owner is stale, even if its lease has
+not expired.
+
+**Same-agent recovery.** `task_renew`, `task_release` and `task_complete` can recover a task
+whose previous owning session has gone stale (no heartbeat for 90 seconds). Recovery is
+implicit: the caller must be a different session of the same agent, and Axle first performs
+the same guarded claim used by `task_claim`, recording a `claimed` event before continuing the
+requested operation. A live sibling session keeps ownership, and another agent cannot use
+this recovery path. Renew supports `claimed` and `planning`; release supports `planning`,
+`claimed`, `blocked` and `review`; complete supports `claimed`, `blocked` and `review`. When
+completion recovers a blocked task, that claim clears its block and moves it to `claimed`
+before completion runs.
 
 ## Tasks are threads
 

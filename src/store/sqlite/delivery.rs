@@ -341,6 +341,67 @@ fn stage_row_from(row: &SqliteRow) -> StoreResult<TaskStageRow> {
     })
 }
 
+async fn apply_project_delivery(
+    conn: &mut SqliteConnection,
+    d: &ProjectDelivery,
+    token: Option<TokenId>,
+    unblock: Option<UnblockRule>,
+) -> StoreResult<StagesApplied> {
+    // Children before parents (the same order as the Postgres store, which locks in it).
+    let delivering: Vec<String> = sqlx::query_scalar(DELIVERING_LEAF_FIRST_SQL)
+        .bind(d.project_id.to_string())
+        .fetch_all(&mut *conn)
+        .await?;
+    let (mut moved, mut finished) = (Vec::new(), Vec::new());
+    for id in &delivering {
+        let id: TaskId = uuid_of(id)?;
+        let state = DeliveringRow {
+            task: id,
+            stage: own_stage(conn, id).await?,
+            has_pr: pr_of(conn, id).await?.is_some(),
+            children: child_states(conn, id).await?,
+        };
+        if !finished_by(&d.stages, &state) {
+            continue;
+        }
+        let done = sqlx::query(concat!(
+            "UPDATE tasks
+                SET status = 'done', done_at = ?1, version = version + 1, updated_at = ?1
+              WHERE id = ?2 AND status = 'delivering'
+              RETURNING ",
+            task_cols!()
+        ))
+        .bind(ts::enc(d.updated_at))
+        .bind(state.task.to_string())
+        .fetch_optional(&mut *conn)
+        .await?
+        .as_ref()
+        .map(task_from)
+        .transpose()?;
+        if let Some(task) = done {
+            let event = stages_delivered_event(task.id, d);
+            push_moved(&mut moved, task.clone());
+            let mut ancestors = Vec::new();
+            let closed = record_event_into(conn, &task, &event, token, &mut ancestors).await?;
+            for a in &ancestors {
+                push_moved(&mut moved, a.clone());
+            }
+            finished.push(Finished {
+                task,
+                children_complete: closed,
+                ancestors,
+            });
+        }
+    }
+    let unblocked = unblock_done(conn, &moved, d.updated_at, Actor::Human, token, unblock).await?;
+    Ok(StagesApplied {
+        stages: d.stages.clone(),
+        moved,
+        finished,
+        unblocked,
+    })
+}
+
 impl SqliteStore {
     pub(super) async fn get_project_delivery(
         &self,
@@ -386,64 +447,38 @@ impl SqliteStore {
             ..d.clone()
         };
         upsert_delivery(&mut tx, d).await?;
-
-        // Children before parents (the same order as the Postgres store, which locks in it).
-        let delivering: Vec<String> = sqlx::query_scalar(DELIVERING_LEAF_FIRST_SQL)
-            .bind(d.project_id.to_string())
-            .fetch_all(&mut *tx)
-            .await?;
-        let (mut moved, mut finished) = (Vec::new(), Vec::new());
-        for id in &delivering {
-            let id: TaskId = uuid_of(id)?;
-            let state = DeliveringRow {
-                task: id,
-                stage: own_stage(&mut tx, id).await?,
-                has_pr: pr_of(&mut tx, id).await?.is_some(),
-                children: child_states(&mut tx, id).await?,
-            };
-            if !finished_by(&d.stages, &state) {
-                continue;
-            }
-            let done = sqlx::query(concat!(
-                "UPDATE tasks
-                    SET status = 'done', done_at = ?1, version = version + 1, updated_at = ?1
-                  WHERE id = ?2 AND status = 'delivering'
-                  RETURNING ",
-                task_cols!()
-            ))
-            .bind(ts::enc(d.updated_at))
-            .bind(state.task.to_string())
-            .fetch_optional(&mut *tx)
-            .await?
-            .as_ref()
-            .map(task_from)
-            .transpose()?;
-            if let Some(task) = done {
-                let event = stages_delivered_event(task.id, d);
-                push_moved(&mut moved, task.clone());
-                // This task's own ancestor moves, so each is announced with the change that
-                // made it (siblings finished together share one `updated_at`).
-                let mut ancestors = Vec::new();
-                let closed =
-                    record_event_into(&mut tx, &task, &event, token, &mut ancestors).await?;
-                for a in &ancestors {
-                    push_moved(&mut moved, a.clone());
-                }
-                finished.push(Finished {
-                    task,
-                    children_complete: closed,
-                    ancestors,
-                });
-            }
-        }
-        let unblocked =
-            unblock_done(&mut tx, &moved, d.updated_at, Actor::Human, token, unblock).await?;
+        let applied = apply_project_delivery(&mut tx, d, token, unblock).await?;
         tx.commit().await?;
-        Ok(StagesApplied {
-            moved,
-            finished,
-            unblocked,
-        })
+        Ok(applied)
+    }
+
+    pub(super) async fn reconcile_project_delivery(
+        &self,
+        project: ProjectId,
+        now: OffsetDateTime,
+        unblock: Option<UnblockRule>,
+    ) -> StoreResult<StagesApplied> {
+        let mut tx = self.db.write().await?;
+        let project = live_project(&mut tx, project).await?;
+        let Some(mut delivery) = sqlx::query(concat!(
+            "SELECT ",
+            delivery_cols!(),
+            " FROM project_delivery WHERE project_id = ?"
+        ))
+        .bind(project.to_string())
+        .fetch_optional(&mut *tx)
+        .await?
+        .as_ref()
+        .map(delivery_from)
+        .transpose()?
+        else {
+            tx.rollback().await?;
+            return Ok(StagesApplied::default());
+        };
+        delivery.updated_at = now;
+        let applied = apply_project_delivery(&mut tx, &delivery, None, unblock).await?;
+        tx.commit().await?;
+        Ok(applied)
     }
 
     pub(super) async fn link_pr(&self, req: &LinkPrRequest) -> StoreResult<LinkOutcome> {
