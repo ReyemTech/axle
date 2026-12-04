@@ -975,6 +975,8 @@ button.quick-reply { white-space: normal; height: auto; min-height: 30px; paddin
    in place, into one row per card with its primary action. Nothing else is shown until a
    row's Reply is opened; the full cards are on the Needs you page. */
 .needs-you:has(> .needs-strip:not([open])) { padding-bottom: 0; }
+.needs-you:has(> .needs-quiet) { padding-bottom: 0; }
+.needs-quiet { border-bottom: 0; }
 .needs-strip > summary { cursor: pointer; list-style: none; }
 .needs-strip > summary::-webkit-details-marker { display: none; }
 .needs-strip:not([open]) > .needs-head { border-bottom: 0; }

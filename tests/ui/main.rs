@@ -51,6 +51,9 @@ mod stalls;
 mod tasks;
 mod wake;
 
+#[path = "../common/pausing_store.rs"]
+mod pausing_store;
+
 const SECRET: &str = "test-secret-0123456789";
 const INFRA: &str = "github.com/acme/platform-infra";
 
@@ -62,6 +65,28 @@ struct App {
 }
 
 async fn app_with(configure: impl FnOnce(&mut ServerConfig)) -> App {
+    app_on(configure, |s| s).await
+}
+
+/// `app()` on a `PausingStore`, so a test can hold one store call of a request.
+async fn app_pausing() -> (App, Arc<pausing_store::PausingStore>) {
+    let mut held = None;
+    let app = app_on(
+        |_| {},
+        |s| {
+            let p = pausing_store::PausingStore::new(s);
+            held = Some(p.clone());
+            p
+        },
+    )
+    .await;
+    (app, held.expect("wrapped"))
+}
+
+async fn app_on(
+    configure: impl FnOnce(&mut ServerConfig),
+    wrap: impl FnOnce(Arc<dyn axle::store::Store>) -> Arc<dyn axle::store::Store>,
+) -> App {
     let opts: SqliteConnectOptions = "sqlite::memory:".parse().unwrap();
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
@@ -71,7 +96,9 @@ async fn app_with(configure: impl FnOnce(&mut ServerConfig)) -> App {
         .connect_with(opts.foreign_keys(true))
         .await
         .unwrap();
-    let store = Arc::new(SqliteStore::from_pool(pool.clone()).await.unwrap());
+    let store = wrap(Arc::new(
+        SqliteStore::from_pool(pool.clone()).await.unwrap(),
+    ));
     let clock = Arc::new(TestClock::new(datetime!(2026-11-27 9:00 UTC)));
     let mut config = ServerConfig::from_lookup(|k| match k {
         "DATABASE_URL" => Some("sqlite::memory:".into()),

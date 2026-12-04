@@ -1234,6 +1234,16 @@ pub trait Store: Send + Sync {
         limit: u32,
         min: &AttentionThresholds,
     ) -> StoreResult<Vec<Message>>;
+    /// `human_attention`, split by the human's live snoozes of each message's Reply card
+    /// (`needs_you_hides` key `reply:<id>` whose `until` is after `now`): the messages not
+    /// snoozed, up to `limit`, then the snoozed ones, up to `limit`. Snoozed replies never
+    /// take a place under the limit from the rest.
+    async fn human_attention_split(
+        &self,
+        limit: u32,
+        min: &AttentionThresholds,
+        now: OffsetDateTime,
+    ) -> StoreResult<(Vec<Message>, Vec<Message>)>;
     /// The tasks whose thread holds urgent mail waiting on the human (the same messages
     /// `human_attention` would list, urgent only, with no page limit), each once, by id.
     async fn urgent_attention_tasks(&self) -> StoreResult<Vec<TaskId>>;

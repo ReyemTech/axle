@@ -912,6 +912,19 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn human_attention_split(
+        &self,
+        limit: u32,
+        min: &AttentionThresholds,
+        now: OffsetDateTime,
+    ) -> StoreResult<(Vec<Message>, Vec<Message>)> {
+        self.timed(
+            "human_attention_split",
+            self.inner.human_attention_split(limit, min, now),
+        )
+        .await
+    }
+
     async fn urgent_attention_tasks(&self) -> StoreResult<Vec<TaskId>> {
         self.timed(
             "urgent_attention_tasks",

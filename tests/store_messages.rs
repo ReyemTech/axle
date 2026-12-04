@@ -1207,3 +1207,67 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(
+    snoozed_replies_do_not_take_the_attention_limit,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let agent = env.session(INFRA, "mac").await;
+        let mut ids = Vec::new();
+        for subject in ["one", "two", "three", "four"] {
+            ids.push(
+                env.msgs
+                    .send(
+                        &actor(&agent),
+                        NewMessage {
+                            importance: Importance::High,
+                            ..msg(Address::Human, subject)
+                        },
+                    )
+                    .await
+                    .unwrap()
+                    .id,
+            );
+            env.clock.advance(Duration::seconds(1));
+        }
+        let now = env.clock.now();
+        let hide = |id: MessageId, until: OffsetDateTime| axle::store::NeedsYouHide {
+            card_key: format!("reply:{id}"),
+            fingerprint: "f".into(),
+            until: Some(until),
+            created_at: now,
+        };
+        // The two oldest are snoozed; the third's snooze has ended.
+        for (id, until) in [
+            (ids[0], now + Duration::hours(1)),
+            (ids[1], now + Duration::hours(4)),
+            (ids[2], now),
+        ] {
+            env.store
+                .set_needs_you_hide(&hide(id, until), None)
+                .await
+                .unwrap();
+        }
+        let min = AttentionThresholds::all(Importance::High);
+        let ids_of =
+            |ms: Vec<axle::domain::Message>| ms.into_iter().map(|m| m.id).collect::<Vec<_>>();
+        // With a limit of 2, the snoozed two would have filled it.
+        let (shown, snoozed) = env.store.human_attention_split(2, &min, now).await.unwrap();
+        assert_eq!(ids_of(shown), [ids[2], ids[3]]);
+        assert_eq!(ids_of(snoozed), [ids[0], ids[1]]);
+        // The plain read still lists everything.
+        assert_eq!(
+            ids_of(env.store.human_attention(10, &min).await.unwrap()),
+            ids
+        );
+        // Once a snooze ends, the reply is back among the rest.
+        let later = now + Duration::hours(2);
+        let (shown, snoozed) = env
+            .store
+            .human_attention_split(10, &min, later)
+            .await
+            .unwrap();
+        assert_eq!(ids_of(shown), [ids[0], ids[2], ids[3]]);
+        assert_eq!(ids_of(snoozed), [ids[1]]);
+    }
+);

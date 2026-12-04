@@ -1,4 +1,4 @@
-<section id="needs-you" class="needs-you" aria-label="Needs you"{% if needs.is_empty() %} hidden{% endif %} data-keep-drafts
+<section id="needs-you" class="needs-you" aria-label="Needs you"{% if needs.is_empty() && needs.hidden_len() == 0 %} hidden{% endif %} data-keep-drafts
          hx-get="/ui/needs-you?back={{ back }}" hx-trigger="sse:overview delay:300ms, every 30s, axl:refresh" hx-swap="outerHTML">
 {% if !needs.is_empty() %}
 <details class="needs-strip" data-needs-strip>
@@ -114,5 +114,12 @@
   </ul>
   <p class="need-rows-foot"><a href="/ui/needs">Open the Needs you page</a> <span class="muted">for plan text, replies in full and every action.</span></p>
 </details>
+{% else if needs.hidden_len() > 0 %}
+{# Nothing to show, but cards are hidden: say so, so the human can still reach them. #}
+<div class="needs-head needs-quiet">
+  <h2>Needs you</h2>
+  <span class="muted">nothing waiting</span>
+  <a class="needs-snoozed" href="/ui/needs#snoozed">({{ needs.hidden_len() }} snoozed)</a>
+</div>
 {% endif %}
 </section>

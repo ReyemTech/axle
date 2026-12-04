@@ -1206,6 +1206,15 @@ impl Store for SqliteStore {
         SqliteStore::human_attention(self, limit, min).await
     }
 
+    async fn human_attention_split(
+        &self,
+        limit: u32,
+        min: &crate::store::AttentionThresholds,
+        now: OffsetDateTime,
+    ) -> StoreResult<(Vec<Message>, Vec<Message>)> {
+        SqliteStore::human_attention_split(self, limit, min, now).await
+    }
+
     async fn urgent_attention_tasks(&self) -> StoreResult<Vec<TaskId>> {
         SqliteStore::urgent_attention_tasks(self).await
     }

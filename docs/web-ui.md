@@ -277,7 +277,8 @@ the title (a link), the project, the agent, how long it has waited and one prima
 
 Every row also has **Snooze** and, except a Reply, **Dismiss** (see
 [Snooze and dismiss](#snooze-and-dismiss)). When cards are snoozed or dismissed, the line ends
-with **(N snoozed)**, a link to their list on the Needs you page.
+with **(N snoozed)**, a link to their list on the Needs you page. When every card is hidden, the
+line stays with just that link.
 
 The list shows no plan text and no reply boxes until you open a row's **Reply**. For the rest
 (Request changes, Decline, Release, Archive, the plan itself), use **Open the Needs you page**

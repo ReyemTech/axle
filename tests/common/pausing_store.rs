@@ -881,6 +881,16 @@ impl Store for PausingStore {
         self.inner.human_attention(limit, min).await
     }
 
+    async fn human_attention_split(
+        &self,
+        limit: u32,
+        min: &AttentionThresholds,
+        now: OffsetDateTime,
+    ) -> StoreResult<(Vec<Message>, Vec<Message>)> {
+        self.before("human_attention_split").await;
+        self.inner.human_attention_split(limit, min, now).await
+    }
+
     async fn urgent_attention_tasks(&self) -> StoreResult<Vec<TaskId>> {
         self.before("urgent_attention_tasks").await;
         self.inner.urgent_attention_tasks().await

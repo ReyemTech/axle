@@ -256,11 +256,13 @@ pub struct NeedGroup {
 impl Needs {
     /// Every card, split into shown, snoozed and dismissed by the human's hides. A hide that
     /// no longer hides anything (its card is gone, its situation changed or its snooze ended)
-    /// is pruned here, on read; a hide set meanwhile is kept (`prune_needs_you_hides`).
+    /// is pruned here, on read. The hides are read before the cards are built, and only
+    /// hides made before this read began are pruned, so a hide set while the cards were being
+    /// built (perhaps for a situation newer than this snapshot) is never lost.
     pub(super) async fn load(state: &AppState, labels: &mut Labels<'_>) -> StoreResult<Self> {
-        let cards = needs_you(state, labels).await?;
         let now = state.clock.now();
         let rows = state.store.needs_you_hides().await?;
+        let cards = needs_you(state, labels).await?;
         let by_key: std::collections::HashMap<&str, &crate::store::NeedsYouHide> =
             rows.iter().map(|h| (h.card_key.as_str(), h)).collect();
         let mut used = std::collections::HashSet::new();
@@ -290,7 +292,7 @@ impl Needs {
         }
         let stale: Vec<_> = rows
             .iter()
-            .filter(|h| !used.contains(&h.card_key))
+            .filter(|h| !used.contains(&h.card_key) && h.created_at < now)
             .cloned()
             .collect();
         state.store.prune_needs_you_hides(&stale).await?;
@@ -718,10 +720,12 @@ pub(super) async fn needs_you(
     // A read-only peek: showing the strip must not mark anything delivered. Each message
     // meets its own project's `needs_you.min_importance`, in the store, before the limit.
     let thresholds = all.attention_thresholds();
-    let mut messages = state
+    // Snoozed replies are read apart, so they never crowd the rest out of the limit.
+    let (mut messages, snoozed) = state
         .store
-        .human_attention(MESSAGE_LIMIT, &thresholds)
+        .human_attention_split(MESSAGE_LIMIT, &thresholds, now)
         .await?;
+    messages.extend(snoozed);
     messages.sort_by_key(|m| m.created_at);
     for m in messages {
         let agent = match m.from {

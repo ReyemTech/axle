@@ -1966,3 +1966,85 @@ async fn unsnooze_and_restore_bring_cards_back_now() {
     );
     assert_eq!(notes[3], "Restored in Needs you (Approve plan)");
 }
+
+#[tokio::test]
+async fn the_strip_links_to_hidden_cards_when_all_are_hidden() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    submitted_plan(&app, &a, "Split the bucket").await;
+    let card = hide_fields(&app, &cookie, "plan").await;
+    hide(&app, &cookie, &card, "1h").await;
+    for page in ["/ui/board", "/ui/"] {
+        let board = app.get(page, Some(&cookie)).await;
+        assert!(
+            select_texts(&board, "#needs-you[hidden]").is_empty(),
+            "{page}: the region shows"
+        );
+        assert_eq!(
+            select_texts(&board, "#needs-you .needs-snoozed"),
+            ["(1 snoozed)"],
+            "{page}"
+        );
+        assert_eq!(
+            href_of(&board, "#needs-you .needs-snoozed"),
+            "/ui/needs#snoozed"
+        );
+        // Nothing is counted as waiting.
+        assert!(
+            select_texts(&board, "#needs-you .count").is_empty(),
+            "{page}"
+        );
+        assert!(
+            select_texts(&board, "#needs-you .need-row").is_empty(),
+            "{page}"
+        );
+    }
+    assert_eq!(top_count(&app, &cookie).await, 0);
+}
+
+#[tokio::test]
+async fn a_read_never_prunes_a_hide_set_while_it_built_the_cards() {
+    let (app, pausing) = app_pausing().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let plan = submitted_plan(&app, &a, "Split the bucket").await;
+    let key = format!("plan:{}", plan.id);
+    // Hold the read while it builds the cards (its first task listing), then hide the card
+    // for a situation newer than that snapshot.
+    let mut paused = pausing.pause_at("list_tasks");
+    let read = {
+        let app_router = app.router.clone();
+        let cookie = cookie.clone();
+        tokio::spawn(async move {
+            app_router
+                .oneshot(
+                    Request::get("/ui/needs-you?back=/ui/needs")
+                        .header(header::COOKIE, cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        })
+    };
+    paused.reached().await;
+    let newer = axle::store::NeedsYouHide {
+        card_key: key.clone(),
+        fingerprint: "a-newer-situation".into(),
+        until: None,
+        created_at: app.clock.now(),
+    };
+    app.state
+        .store
+        .set_needs_you_hide(&newer, None)
+        .await
+        .unwrap();
+    paused.resume();
+    assert_eq!(read.await.unwrap(), StatusCode::OK);
+    assert_eq!(
+        app.state.store.needs_you_hides().await.unwrap(),
+        vec![newer]
+    );
+}
