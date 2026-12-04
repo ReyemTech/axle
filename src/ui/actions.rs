@@ -1309,7 +1309,12 @@ pub async fn revoke_token_scope(
 ) -> UiResult<Response> {
     let id = live_token_id(&state, &id).await?;
     let scope = form.scope_id()?;
-    token_scope_response(id, state.auth.ungrant(id, scope).await)
+    match state.auth.ungrant(id, scope).await {
+        Ok(false) => Err(UiError::NotFound(
+            "This token does not have that scope grant.",
+        )),
+        result => token_scope_response(id, result),
+    }
 }
 
 fn token_scope_response(id: TokenId, result: Result<bool, AuthError>) -> UiResult<Response> {
