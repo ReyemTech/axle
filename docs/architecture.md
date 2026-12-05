@@ -238,6 +238,24 @@ An embedder that serves several scopes from one process builds one `AppState` pe
   archive's numbers (`SeqShift`) past the highest any scope has used: `MergeDb::max_of`
   reads the identity sequence as well as the scope's rows. With one scope and an empty
   target the shift is zero.
+- **Offboarding.** `Storage::disable_scope` flips the scope to `disabled`: `scope` and
+  `scope_of_key` answer `None`, `token_scopes` leaves it out and `use_token` refuses in it,
+  so even a handle taken earlier stops authenticating. Its keys, grants, tokens and rows
+  stay, and `enable_scope` undoes it. The last active scope cannot be disabled
+  (`LastActiveScope`; on SQLite, which holds one, always). `disabled_scope` hands out a
+  handle for a final `archive_export`. `purge_scope(scope, batch, now)` then deletes the
+  disabled scope's rows in short transactions of at most `batch` rows, children before
+  parents (`PURGE_ORDER`, self-references nulled first, every statement filtered on
+  `scope_id` as well as by row-level security); the call that finds every table empty
+  removes the scope's keys and grants, revokes the tokens left with no grant, moves the key
+  of a token still granted elsewhere to its oldest other grant, and deletes the `scopes`
+  row (`done`). Purging an active scope is refused (`ScopeActive`). Every scoped table has
+  an index leading with `scope_id`, so each batch and each parent's foreign-key check is an
+  index range.
+- **Stale handles.** Stop a scope's `AppState` (tickers, poller, SSE) before purging it.
+  `use_token` already refuses requests in a disabled scope; a write by a loop still running
+  is deleted by a later purge call, but one that commits after the final call keeps the
+  deleted scope's id. Nothing guards every write against that.
 
 Migrations are embedded and run at every start. `0001`–`0015` are sequential; later ones
 are named `YYYYMMDDHHMM_name.sql` so parallel branches never collide, and sqlx applies a

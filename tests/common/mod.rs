@@ -16,6 +16,7 @@
 //! Bodies run on a multi-threaded runtime inside a spawned task (so they must be `Send`).
 #![allow(dead_code)]
 
+pub mod archive_seed;
 pub mod fake_bin;
 pub mod github_stub;
 
@@ -93,6 +94,22 @@ macro_rules! pg_scope_matrix {
         async fn $name() {
             let (a, b, schema) = crate::common::pg_two_scopes().await;
             let outcome = crate::common::catch_body(($body)(a, b)).await;
+            schema.drop().await;
+            crate::common::resume(outcome);
+        }
+    };
+}
+
+/// Postgres only: the storage of one fresh schema holding two scopes, as `APP_ROLE`:
+/// `pg_storage_matrix!(name, |storage: Arc<dyn Storage>, a: ScopeInfo, b: ScopeInfo| …)`.
+#[allow(unused_macros)]
+macro_rules! pg_storage_matrix {
+    ($name:ident, $body:expr) => {
+        #[cfg(feature = "pg-tests")]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn $name() {
+            let (storage, a, b, schema) = crate::common::pg_two_scopes_storage().await;
+            let outcome = crate::common::catch_body(($body)(storage, a, b)).await;
             schema.drop().await;
             crate::common::resume(outcome);
         }
@@ -474,7 +491,9 @@ pub fn sqlite_backend(file: &TempDb) -> axle::config::Backend {
 
 #[cfg(feature = "pg-tests")]
 #[allow(unused_imports)]
-pub use pg::{APP_ROLE, ensure_role, pg_bare_schema, pg_store, pg_two_scopes};
+pub use pg::{
+    APP_ROLE, ensure_role, pg_bare_schema, pg_store, pg_two_scopes, pg_two_scopes_storage,
+};
 
 #[cfg(feature = "pg-tests")]
 pub mod pg {
@@ -482,8 +501,9 @@ pub mod pg {
     use std::sync::Arc;
 
     use axle::config::{Backend, PgUrls};
+    use axle::domain::{ScopeId, ScopeInfo};
     use axle::store::postgres::PostgresStore;
-    use axle::store::{DEFAULT_SCOPE_NAME, Store, open_storage};
+    use axle::store::{DEFAULT_SCOPE_NAME, Storage, Store, open_storage};
     use sqlx::AssertSqlSafe;
     use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
@@ -538,6 +558,26 @@ pub mod pg {
                 )
                 .await
                 .expect("connect raw test pool")
+        }
+
+        /// Like `pool`, with `axl.scope_id` set to `scope` instead of the default scope.
+        pub async fn pool_in(&self, scope: ScopeId) -> sqlx::PgPool {
+            let scope = scope.to_string();
+            PgPoolOptions::new()
+                .max_connections(2)
+                .after_connect(move |conn, _| {
+                    let scope = scope.clone();
+                    Box::pin(async move {
+                        sqlx::query("SELECT set_config('axl.scope_id', $1, false)")
+                            .bind(scope)
+                            .execute(&mut *conn)
+                            .await?;
+                        Ok(())
+                    })
+                })
+                .connect_with(self.options())
+                .await
+                .expect("connect raw scoped test pool")
         }
 
         /// Connect options on this test's schema.
@@ -643,8 +683,9 @@ pub mod pg {
         (Arc::new(store), schema)
     }
 
-    /// Two scopes of a fresh schema, both served as `APP_ROLE`: the default one and `b`.
-    pub async fn pg_two_scopes() -> (Arc<dyn Store>, Arc<dyn Store>, TestSchema) {
+    /// The storage of a fresh schema served as `APP_ROLE`, holding two scopes: the default
+    /// one (`a`) and `b`.
+    pub async fn pg_two_scopes_storage() -> (Arc<dyn Storage>, ScopeInfo, ScopeInfo, TestSchema) {
         let schema = pg_bare_schema().await;
         let admin = schema.admin_pool().await;
         ensure_role(&admin, APP_ROLE).await;
@@ -659,6 +700,12 @@ pub mod pg {
             .unwrap()
             .expect("the default scope");
         let b = storage.create_scope("b", now).await.expect("scope b");
+        (storage, a, b, schema)
+    }
+
+    /// Two scopes of a fresh schema, both served as `APP_ROLE`: the default one and `b`.
+    pub async fn pg_two_scopes() -> (Arc<dyn Store>, Arc<dyn Store>, TestSchema) {
+        let (storage, a, b, schema) = pg_two_scopes_storage().await;
         let a = storage.scope(a.id).await.unwrap().expect("scope a's store");
         let b = storage.scope(b.id).await.unwrap().expect("scope b's store");
         (a, b, schema)

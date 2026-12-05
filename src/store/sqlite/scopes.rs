@@ -68,8 +68,10 @@ impl ScopeBackend for SqliteStore {
 
     async fn key_scope(&self, kind: ScopeKeyKind, hash: &str) -> StoreResult<Option<ScopeId>> {
         let id: Option<String> = sqlx::query_scalar(
-            "SELECT scope_id FROM scope_keys /* unscoped: pre-scope lookup */
-             WHERE kind = ?1 AND hash = ?2",
+            "SELECT k.scope_id FROM scope_keys k /* unscoped: pre-scope lookup */
+               JOIN scopes s /* unscoped: the scopes */
+                 ON s.id = k.scope_id AND s.state = 'active'
+              WHERE k.kind = ?1 AND k.hash = ?2",
         )
         .bind(kind.as_str())
         .bind(hash)

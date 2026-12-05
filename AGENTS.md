@@ -116,7 +116,10 @@ applied is missing from the source, or when an applied file's checksum changed.
   or a SQLite rebuild of one, carries `scope_id` and recreates both triggers
   (`<table>_scope_required`, `<table>_scope_fixed`); on Postgres it also enables and forces
   row-level security and adds the `axl_scope` policy. `tests/store_scope.rs` and
-  `tests/pg_rls.rs` fail otherwise.
+  `tests/pg_rls.rs` fail otherwise. On Postgres a new scoped table also gets an index whose
+  first column is `scope_id` (a purge and every per-scope scan go through it);
+  `every_scoped_table_has_scope_index` and `purge_order_matches_catalogue` (add the table
+  to `store::PURGE_ORDER`, children before parents) fail otherwise.
 - On Postgres a new foreign key to a scoped table is composite, `(scope_id, col) → parent
   (scope_id, id)`, and the parent has a unique `(scope_id, id)` index; a `SET NULL` action
   names its column (`ON DELETE SET NULL (col)`), or it would null `scope_id` too. Validating

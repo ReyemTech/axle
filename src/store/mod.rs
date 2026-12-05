@@ -52,7 +52,9 @@ pub use metrics::*;
 pub use needs_you::*;
 pub use projects::*;
 pub use reservations::*;
-pub use scopes::{DEFAULT_SCOPE_NAME, Isolation, ScopeKeyKind};
+pub use scopes::{
+    DEFAULT_SCOPE_NAME, Isolation, PURGE_ORDER, PURGE_SELF_REFS, PurgeProgress, ScopeKeyKind,
+};
 pub use signals::*;
 pub use tasks::*;
 pub use untracked::*;
@@ -108,6 +110,12 @@ pub enum StoreError {
     /// `open_store` on a database that holds several scopes.
     #[error("the database holds several scopes; open it with open_storage")]
     SeveralScopes,
+    /// `Storage::disable_scope` on the only active scope.
+    #[error("the last active scope cannot be disabled")]
+    LastActiveScope,
+    /// `Storage::purge_scope` on a scope that is still active.
+    #[error("disable the scope before purging it")]
+    ScopeActive,
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;
@@ -1501,6 +1509,33 @@ pub trait Storage: Send + Sync {
     /// Whether the PostgreSQL runtime role bypasses row-level security; always `Enforced` on
     /// SQLite.
     async fn isolation(&self) -> StoreResult<Isolation>;
+    /// Sets `state = 'disabled'` and `disabled_at = now`. From then on `scope` and
+    /// `scope_of_key` answer `None`, `Store::token_scopes` omits it, and `Store::use_token`
+    /// refuses in it, so a handle taken before stops authenticating too. Keys, grants,
+    /// tokens and rows stay, so it is reversible (`enable_scope`). `LastActiveScope` for the
+    /// last active scope (always so on SQLite, which holds one); `NotFound("scope")` for an
+    /// unknown id; a no-op when already disabled.
+    async fn disable_scope(&self, scope: ScopeId, now: OffsetDateTime) -> StoreResult<()>;
+    /// Back to `active` with `disabled_at` cleared; a no-op when active; `NotFound("scope")`
+    /// for an unknown id.
+    async fn enable_scope(&self, scope: ScopeId) -> StoreResult<()>;
+    /// A handle on a disabled scope, for a final `archive_export` before purging it; `None`
+    /// when the scope is active or missing.
+    async fn disabled_scope(&self, scope: ScopeId) -> StoreResult<Option<Arc<dyn Store>>>;
+    /// Deletes up to `batch` rows of a disabled scope in one short transaction, children
+    /// before parents (`PURGE_ORDER`, self-references nulled first). The call that finds
+    /// every scoped table empty also removes the scope's `scope_keys` and `token_grants`,
+    /// revokes the tokens it leaves with no grant, re-points the `scope_keys` row of a
+    /// token still granted elsewhere to its oldest other grant (an active one first), and
+    /// deletes the `scopes` row: `done`. Call it until `done`. A missing scope is `done`
+    /// (idempotent); `ScopeActive` for an active scope. Stop the scope's loops first: a write
+    /// that commits after the final call keeps the deleted scope's id.
+    async fn purge_scope(
+        &self,
+        scope: ScopeId,
+        batch: u32,
+        now: OffsetDateTime,
+    ) -> StoreResult<PurgeProgress>;
 }
 
 /// Connects to `backend`, runs migrations and returns its storage.

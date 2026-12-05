@@ -145,6 +145,8 @@ impl SqliteStore {
                 SET last_used_at = ?2 WHERE hash = ?3 AND revoked_at IS NULL
                 AND EXISTS (SELECT 1 FROM token_grants g
                              WHERE g.token_id = tokens.id AND g.scope_id = ?1)
+                AND EXISTS (SELECT 1 FROM scopes s /* unscoped: the scopes */
+                             WHERE s.id = ?1 AND s.state = 'active')
              RETURNING id",
         )
         .bind(scope)
