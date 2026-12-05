@@ -1230,3 +1230,60 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(next_due_keeps_later_settle_deadlines, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let first = env.session_of(PA, "a").await;
+    let second = env.session_of(PB, "b").await;
+    let t1 = env.task(PA, "first task", false).await;
+    let t2 = env.task(PB, "second task", false).await;
+    env.claim(&first, t1.id).await;
+    env.claim(&second, t2.id).await;
+    env.busy(&first).await;
+    env.busy(&second).await;
+    env.human_post(t1.id, "look").await;
+    env.human_post(t2.id, "look").await;
+    let timers = env.store.wake_due_at(env.now()).await.unwrap();
+    let flush = |at: OffsetDateTime| {
+        let f = at + axle::service::wake::SETTLED_FLUSH;
+        Some(timers.map_or(f, |t| t.min(f)))
+    };
+
+    // The first turn ends at t=0, the second at t=4: two overlapping settle windows.
+    let first_end = env.now();
+    env.wake
+        .on_turn(first.session.id, TurnState::Idle)
+        .await
+        .unwrap();
+    env.clock.advance(Duration::seconds(4));
+    let second_end = env.now();
+    env.beat(&first).await;
+    env.wake
+        .on_turn(second.session.id, TurnState::Idle)
+        .await
+        .unwrap();
+    assert_eq!(env.wake.next_due().await.unwrap(), flush(first_end));
+
+    // The first flush: its wake goes, the second session's deadline stays.
+    env.clock.advance(Duration::seconds(2));
+    env.beat(&first).await;
+    env.beat(&second).await;
+    env.wake.tick().await.unwrap();
+    assert!(env.pending(&first).await.is_empty(), "first flushed");
+    assert_eq!(env.pending(&second).await.len(), 1, "second still settling");
+    assert_eq!(env.wake.next_due().await.unwrap(), flush(second_end));
+
+    // At its own deadline the second wake goes too.
+    env.clock
+        .advance(second_end + axle::service::wake::SETTLED_FLUSH - env.now());
+    env.beat(&first).await;
+    env.beat(&second).await;
+    env.wake.tick().await.unwrap();
+    assert!(env.pending(&second).await.is_empty(), "second flushed");
+    assert_eq!(
+        env.wake.next_due().await.unwrap(),
+        env.store.wake_due_at(env.now()).await.unwrap()
+    );
+});
