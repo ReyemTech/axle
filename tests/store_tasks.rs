@@ -6,14 +6,14 @@ use std::sync::Arc;
 use axle::clock::{Clock, TestClock};
 use axle::domain::PrLinkedBy;
 use axle::domain::{
-    Actor, Address, Eligibility, Importance, Message, MessageId, MessageKind, Priority, ProjectId,
-    SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskStatus, WaitingOn, WakeAttempt,
-    WakeKind, WakeOutcome, WakeTrigger,
+    Actor, Address, Eligibility, Importance, Message, MessageId, MessageKind, PlanState, Priority,
+    ProjectId, SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskStatus, WaitingOn,
+    WakeAttempt, WakeKind, WakeOutcome, WakeTrigger,
 };
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{
-    BlockInput, Caller, ClaimOutcome, Completion, NewRequest, NewTask, Progress, TaskError,
-    TaskService,
+    BlockInput, Caller, ClaimOutcome, Completion, Created, NewRequest, NewTask, Placement,
+    Progress, TaskError, TaskService, WorkspaceInput,
 };
 use axle::store::{
     InboxFilter, LinkOutcome, LinkPrRequest, NewTaskPr, PriorityOutcome, PriorityRequest,
@@ -3212,3 +3212,216 @@ store_matrix!(
         assert_eq!(next.id, both[0].id);
     }
 );
+
+/// Turns `work.require_plan_default` on for `PROJECT`.
+async fn plans_by_default(env: &Env, by: &Resolved) {
+    axle::service::settings::set(
+        &*env.store,
+        env.clock.now(),
+        axle::settings::SettingScope::Project(project_of(by)),
+        "work.require_plan_default",
+        &serde_json::json!(true),
+    )
+    .await
+    .unwrap();
+}
+
+/// `by` claims a task behind the plan gate, the human approves its plan, and `by` gets going
+/// as every holder does after an approval: a progress post and an explicit workspace.
+async fn approved_and_running(env: &Env, by: &Resolved) -> Task {
+    let x = env
+        .svc
+        .create(
+            Caller::Agent(by),
+            NewTask {
+                project_id: project_of(by),
+                title: "build the api".into(),
+                body: "the whole api".into(),
+                requires_plan: Some(true),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    let planning = claimed(env.svc.claim(by, x.id).await.unwrap());
+    assert_eq!(planning.status, TaskStatus::Planning);
+    let (_, plan) = env
+        .svc
+        .propose_plan(by, x.id, "1. a\n2. b\n3. c".into(), None)
+        .await
+        .unwrap();
+    let approved = env.svc.approve_plan(x.id, plan.id).await.unwrap();
+    assert_eq!(approved.plan_state, PlanState::Approved);
+    assert_eq!(approved.status, TaskStatus::Claimed);
+    assert!(approved.sanctioned);
+    post(env, by, &x).await;
+    env.svc
+        .set_workspace(
+            by,
+            x.id,
+            &WorkspaceInput::new("/work/axle/.worktrees/x", Some("feat/x")).unwrap(),
+        )
+        .await
+        .unwrap();
+    task_of(env, x.id).await
+}
+
+/// A step `by` asks for under `parent`, with `requires_plan` as given.
+async fn step(env: &Env, by: Caller<'_>, parent: &Task, requires_plan: Option<bool>) -> Created {
+    env.svc
+        .create_placed(
+            by,
+            NewTask {
+                project_id: parent.project_id,
+                parent_id: Some(parent.id),
+                title: "a step".into(),
+                requires_plan,
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap()
+}
+
+store_matrix!(
+    approved_plan_parent_takes_step_subtasks_directly,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac", "claude-code").await;
+        let x = approved_and_running(&env, &a).await;
+        for _ in 0..3 {
+            let created = step(&env, Caller::Agent(&a), &x, None).await;
+            assert_eq!(created.placement, Placement::AsAsked);
+            assert_eq!(created.task.parent_id, Some(x.id));
+        }
+        assert_eq!(children_of(&env, x.id).await, 3);
+        assert_eq!(task_of(&env, x.id).await.parent_id, None, "no new parent");
+
+        // A task without an approved plan and with the same own work still wraps.
+        let y = running(&env, &a).await;
+        let created = step(&env, Caller::Agent(&a), &y, None).await;
+        assert!(matches!(created.placement, Placement::NewParent { .. }));
+    }
+);
+
+store_matrix!(
+    step_subtasks_of_approved_plan_skip_the_plan_gate,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac", "claude-code").await;
+        plans_by_default(&env, &a).await;
+        let x = approved_and_running(&env, &a).await;
+        for _ in 0..3 {
+            let child = step(&env, Caller::Agent(&a), &x, None).await.task;
+            for t in [child.clone(), task_of(&env, child.id).await] {
+                assert_eq!(t.status, TaskStatus::Open);
+                assert!(t.sanctioned);
+                assert!(!t.requires_plan);
+            }
+        }
+        // A top-level task still takes the project default.
+        assert!(env.task(&a, Eligibility::default()).await.requires_plan);
+    }
+);
+
+store_matrix!(
+    explicit_requires_plan_true_is_kept_on_a_step,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac", "claude-code").await;
+        let x = approved_and_running(&env, &a).await;
+        let child = step(&env, Caller::Agent(&a), &x, Some(true)).await.task;
+        assert_eq!(child.parent_id, Some(x.id));
+        assert!(child.sanctioned);
+        assert!(child.requires_plan);
+        assert!(task_of(&env, child.id).await.requires_plan);
+    }
+);
+
+store_matrix!(approved_parent_with_its_own_pr_still_wraps, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session("mac", "claude-code").await;
+    plans_by_default(&env, &a).await;
+    let x = approved_and_running(&env, &a).await;
+    link_pr(&env, &a, &x, 3).await;
+    let created = step(&env, Caller::Agent(&a), &x, None).await;
+    let Placement::NewParent { parent, beside } = &created.placement else {
+        panic!("expected a new parent, got {:?}", created.placement);
+    };
+    assert_eq!(beside.id, x.id);
+    // The new parent keeps the approval, so the holder's steps under it are covered.
+    assert!(parent.sanctioned);
+    assert!(!parent.requires_plan);
+    assert!(created.task.sanctioned);
+    assert!(!created.task.requires_plan);
+
+    // A later step asked for under X goes beside it, under the new parent, plan-free too.
+    let later = step(&env, Caller::Agent(&a), &x, None).await;
+    assert_eq!(later.task.parent_id, Some(parent.id));
+    assert!(later.task.sanctioned);
+    assert!(!later.task.requires_plan);
+    let stored = task_of(&env, later.task.id).await;
+    assert!(stored.sanctioned && !stored.requires_plan);
+});
+
+store_matrix!(
+    another_agents_subtask_keeps_the_project_default,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac", "claude-code").await;
+        let b = env.session("linux", "codex").await;
+        plans_by_default(&env, &a).await;
+        let x = approved_and_running(&env, &a).await;
+        for by in [Caller::Agent(&b), Caller::Human] {
+            let child = step(&env, by, &x, None).await.task;
+            assert_eq!(child.parent_id, Some(x.id));
+            assert!(!child.sanctioned);
+            assert!(child.requires_plan);
+            assert!(task_of(&env, child.id).await.requires_plan);
+        }
+    }
+);
+
+store_matrix!(cover_dropped_under_lock_keeps_the_default, |store: Arc<
+    dyn Store,
+>| async move {
+    // The holder reads X while it holds it, then X is released before the insert takes its
+    // lock: the step is written pull-only with the project's plan gate, not plan-free.
+    let paused = PausingStore::new(store);
+    let env = Env::new(paused.clone());
+    let a = env.session("mac", "claude-code").await;
+    plans_by_default(&env, &a).await;
+    let x = approved_and_running(&env, &a).await;
+    let mut hold = paused.pause_at("insert_task");
+    let pending = {
+        let svc = env.svc.clone();
+        let a = a.clone();
+        let x = x.clone();
+        tokio::spawn(async move {
+            svc.create(
+                Caller::Agent(&a),
+                NewTask {
+                    project_id: x.project_id,
+                    parent_id: Some(x.id),
+                    title: "a step".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+        })
+    };
+    hold.reached().await;
+    env.svc.force_release(x.id).await.unwrap();
+    hold.resume();
+    let child = pending.await.unwrap().unwrap();
+    assert_eq!(child.parent_id, Some(x.id));
+    for t in [child.clone(), task_of(&env, child.id).await] {
+        assert!(!t.sanctioned);
+        assert!(
+            t.requires_plan,
+            "the project default, not the step's plan-free value"
+        );
+    }
+});

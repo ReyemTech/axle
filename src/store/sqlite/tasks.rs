@@ -9,7 +9,7 @@ use crate::domain::{
     TokenId,
 };
 use crate::store::{
-    AddProjectsRequest, ClaimAttempt, ClaimRequest, Claimable, Claimant, EditRequest,
+    AddProjectsRequest, ClaimAttempt, ClaimRequest, Claimable, Claimant, Cover, EditRequest,
     InsertParentRequest, MoveRequest, Moved, ParentInserted, PriorityOutcome, PriorityRequest,
     ProjectsAdded, StoreError, StoreResult, TaskFilter, TaskInsert, TaskOrder, TransitionRequest,
     Transitioned, claim_event, edit_payload, eligible, like_pattern, parent_above_rows,
@@ -91,7 +91,9 @@ macro_rules! task_where {
 /// The rule under which the running task `t` takes a new parent above it for a new subtask
 /// (see `Store::insert_parent_above`), on top of being `claimed` or `blocked`: held, no
 /// subtasks, never moved under a new parent, and work of its own (a `message` post by its
-/// owning agent after that agent first claimed it, or a linked pull request).
+/// owning agent after that agent first claimed it, a linked pull request, or a workspace its
+/// holder set). A task whose own plan was approved takes its step subtasks directly unless it
+/// has a linked pull request: after the approval its holder always posts and sets a workspace.
 /// Message and event authors may be folded agents, so they resolve through `merged_into`.
 /// `?1` is the scope.
 macro_rules! parent_above_rule {
@@ -115,7 +117,9 @@ macro_rules! parent_above_rule {
               OR EXISTS (SELECT 1 FROM task_prs p WHERE p.scope_id = ?1 AND p.task_id = t.id)
               OR EXISTS (SELECT 1 FROM task_workspaces w
                           WHERE w.scope_id = ?1 AND w.task_id = t.id AND w.explicit = 1
-                            AND w.pin_session = t.owner_session_id))"
+                            AND w.pin_session = t.owner_session_id))
+         AND (NOT (t.requires_plan = 1 AND t.plan_state = 'approved')
+              OR EXISTS (SELECT 1 FROM task_prs p WHERE p.scope_id = ?1 AND p.task_id = t.id))"
     };
 }
 
@@ -333,7 +337,7 @@ impl SqliteStore {
         &self,
         task: &Task,
         extra_projects: &[ProjectId],
-        cover: Option<SessionId>,
+        cover: Option<Cover>,
         token: Option<TokenId>,
         event: &TaskEvent,
         first_message: &Message,
@@ -360,7 +364,7 @@ impl SqliteStore {
             )
             .bind(in_scope)
             .bind(parent.to_string())
-            .bind(cover.map(|s| s.to_string()))
+            .bind(cover.map(|c| c.session.to_string()))
             .fetch_optional(&mut *tx)
             .await?;
             if row.as_ref().is_some_and(|(status, _)| status == "planning") {
@@ -412,8 +416,15 @@ impl SqliteStore {
         } else if cover.is_some() {
             sanctioned = false;
         }
+        // A child whose cover dropped under the lock needs the plan gate it would have had
+        // without one.
+        let requires_plan = match cover {
+            Some(c) if !sanctioned => c.uncovered_requires_plan,
+            _ => task.requires_plan,
+        };
         let task = Task {
             sanctioned,
+            requires_plan,
             ..task.clone()
         };
         write_task_rows(

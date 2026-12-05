@@ -702,11 +702,12 @@ pub trait Store: Send + Sync {
     /// refused (nothing written, `false`) while its parent is `planning`: the parent's status
     /// is read under the write lock, so the check and the insert are atomic.
     ///
-    /// `cover` is the session the covering rule sanctions a child for: when `Some`, the child
-    /// keeps `task.sanctioned` only if, under the same lock, its parent is still sanctioned,
-    /// past its plan gate and held by that session (`planning`, `claimed`, `blocked` or
-    /// `review`); otherwise it is written pull-only (`sanctioned = false`). The outcome says
-    /// which was written.
+    /// `cover` is the covering rule a child is written under: when `Some`, the child keeps
+    /// `task.sanctioned` and `task.requires_plan` only if, under the same lock, its parent is
+    /// still sanctioned, past its plan gate and held by `cover.session` (`planning`,
+    /// `claimed`, `blocked` or `review`); otherwise it is written pull-only
+    /// (`sanctioned = false`) with `requires_plan = cover.uncovered_requires_plan`. The
+    /// outcome says which was written.
     ///
     /// A child is also refused (`ParentRunning`, nothing written) when, under the same lock,
     /// its parent is `claimed` or `blocked` and either already had a new parent put above it
@@ -718,7 +719,7 @@ pub trait Store: Send + Sync {
         &self,
         task: &Task,
         extra_projects: &[ProjectId],
-        cover: Option<SessionId>,
+        cover: Option<Cover>,
         token: Option<TokenId>,
         event: &TaskEvent,
         first_message: &Message,
@@ -731,8 +732,10 @@ pub trait Store: Send + Sync {
     /// post (kind `message`) by its owning agent after that agent first claimed it, or a pull
     /// request linked to it (a `task_prs` row), or a workspace set with `task_update` while
     /// its current owner session held it (an explicit `task_workspaces` row pinned to that
-    /// session; automatic capture does not count, as every claim records one). A task just
-    /// claimed, with no own work yet, takes a normal subtask.
+    /// session; automatic capture does not count, as every claim records one). A task whose
+    /// own plan was approved (`requires_plan` and `plan_state = 'approved'`) takes its step
+    /// subtasks directly unless a pull request is linked to it: its post and workspace are
+    /// not work of its own. A task just claimed, with no own work yet, takes a normal subtask.
     ///
     /// Then it inserts `req.parent` under `req.previous_parent`, claimed by the task's owner
     /// and session with a lease until `req.parent_lease_until` and with the task's

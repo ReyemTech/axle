@@ -13,7 +13,7 @@ use axle::domain::{
 };
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::store::{
-    AttemptQuery, ClaimRequest, Claimant, LeaseUpdate, Store, TaskFilter, TaskInsert,
+    AttemptQuery, ClaimRequest, Claimant, Cover, LeaseUpdate, Store, TaskFilter, TaskInsert,
     TransitionRequest,
 };
 use time::macros::datetime;
@@ -111,7 +111,17 @@ async fn insert_covered(
         options: Vec::new(),
     };
     store
-        .insert_task(task, &[], cover, None, &event, &first)
+        .insert_task(
+            task,
+            &[],
+            cover.map(|session| Cover {
+                session,
+                uncovered_requires_plan: true,
+            }),
+            None,
+            &event,
+            &first,
+        )
         .await
         .unwrap()
 }
@@ -171,7 +181,9 @@ store_matrix!(covered_child_rechecks_parent_in_insert, |store: Arc<
     dyn Store,
 >| async move {
     // The covering rule is re-checked under the insert's lock: a child built from a
-    // snapshot of a parent its creator no longer holds is written pull-only.
+    // snapshot of a parent its creator no longer holds is written pull-only, and with the
+    // plan gate it would have had without the cover (the step's `requires_plan: false` only
+    // holds while it is covered).
     let clock = TestClock::new(T0);
     let a = agent(&store, &clock).await;
     let b = agent(&store, &clock).await;
@@ -231,6 +243,11 @@ store_matrix!(covered_child_rechecks_parent_in_insert, |store: Arc<
         let got = store.get_task(c.id).await.unwrap().unwrap();
         assert_eq!(
             got.sanctioned, sanctioned,
+            "parent {parent}, cover {cover:?}"
+        );
+        assert_eq!(
+            got.requires_plan,
+            cover.is_some() && !sanctioned,
             "parent {parent}, cover {cover:?}"
         );
     }

@@ -21,7 +21,7 @@ use super::{
     Transitioned, UnblockRule, UsageBatch, UsageFilter, UsageGroup, UsageRow, UsageWritten,
     WorkspaceWrite,
 };
-use super::{ClaimReceiver, ReceiverClaim, ReceiverLease};
+use super::{ClaimReceiver, Cover, ReceiverClaim, ReceiverLease};
 use super::{LiveReservation, PathsDeclaration, PathsDeclared};
 use crate::domain::{
     Actor, Adoption, Agent, AgentId, DeliverySignal, DeliveryVersion, Enrollment, EnrollmentId,
@@ -705,7 +705,7 @@ impl Store for PostgresStore {
         &self,
         task: &Task,
         extra_projects: &[ProjectId],
-        cover: Option<SessionId>,
+        cover: Option<Cover>,
         token: Option<TokenId>,
         event: &TaskEvent,
         first_message: &Message,

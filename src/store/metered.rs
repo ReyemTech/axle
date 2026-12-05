@@ -365,7 +365,7 @@ impl Store for MeteredStore {
         &self,
         task: &Task,
         extra_projects: &[ProjectId],
-        cover: Option<SessionId>,
+        cover: Option<Cover>,
         token: Option<TokenId>,
         event: &TaskEvent,
         first_message: &Message,

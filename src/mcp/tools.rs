@@ -210,7 +210,8 @@ pub struct TaskCreateParams {
     pub from_message: Option<String>,
     /// Require a plan the human approves before work starts (claiming moves the task to
     /// `planning`). Left out, the project's `work.require_plan_default` setting decides
-    /// (off unless the human turned it on).
+    /// (off unless the human turned it on), except that a step you create under a sanctioned
+    /// task you hold, past its plan gate, needs no plan of its own.
     pub requires_plan: Option<bool>,
     #[schemars(description = PRIORITY_DESCRIPTION)]
     pub priority: Option<PriorityParam>,
@@ -567,7 +568,9 @@ impl AxleMcp {
          (child task), participating projects (parent spanning repos), eligibility \
          (harness / host) and from_message (promote a message). A subtask of a running task \
          that has work of its own goes beside it under a new parent (`added_under`, \
-         `placement`)."
+         `placement`); a task whose plan was approved takes its steps directly unless it has \
+         a PR of its own. Steps you create under a sanctioned task you hold need no plan of \
+         their own unless you pass `requires_plan: true`."
     ))]
     async fn task_create(
         &self,

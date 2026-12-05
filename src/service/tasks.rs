@@ -25,7 +25,7 @@ use crate::service::wake::guards::{
 };
 use crate::service::wake::{HELD, RouteOutcome, WakeService, held_origin};
 use crate::store::{
-    AddProjectsRequest, BlockWrite, ClaimRequest, Claimant, CompleteRequest, EditRequest,
+    AddProjectsRequest, BlockWrite, ClaimRequest, Claimant, CompleteRequest, Cover, EditRequest,
     InsertParentRequest, LeaseUpdate, LinkOutcome, LinkPrRequest, LinkedTransition, MoveRequest,
     Moved, NewTaskPr, Overlap, ParentInserted, PathError, PathsDeclaration, PathsDeclared,
     PriorityOutcome, PriorityRequest, RelateRequest, Related, RequestAdmission, RequestInsert,
@@ -274,8 +274,8 @@ impl Inserted {
 struct Above {
     lease_ttl: Option<Duration>,
     reply_to: Option<MessageId>,
-    /// The session the covering rule sanctions the subtask for (re-checked by the store).
-    cover: Option<SessionId>,
+    /// The covering rule the subtask is written under (re-checked by the store).
+    cover: Option<Cover>,
     /// What routes the subtask once it is written.
     trigger: Option<WakeTrigger>,
 }
@@ -1020,12 +1020,17 @@ impl TaskService {
         check_body(&new.body)?;
         check_subject("title", &new.title)?;
         check_eligibility(&new.eligibility)?;
-        if new.requires_plan.is_none() {
-            let default = crate::service::settings::effective(&*self.store, Some(new.project_id))
+        // The plan gate the caller asked for, else the project's default. A step subtask its
+        // parent's holder creates under the covering rule needs no plan of its own (decided
+        // below, once the parent is read); this is the value it falls back to when the store
+        // finds the cover gone under its lock.
+        let asked_plan = new.requires_plan;
+        let uncovered_plan = match asked_plan {
+            Some(v) => v,
+            None => crate::service::settings::effective(&*self.store, Some(new.project_id))
                 .await?
-                .require_plan_default();
-            new.requires_plan = Some(default);
-        }
+                .require_plan_default(),
+        };
         let lease_ttl = match new.lease_ttl {
             Some(d) if d < Duration::SECOND => return Err(TaskError::InvalidLeaseTtl),
             Some(d) => Some(Duration::seconds(d.whole_seconds())),
@@ -1093,6 +1098,10 @@ impl TaskService {
                 }
                 (None, Caller::Agent(_), _) => None,
             };
+            new.requires_plan = Some(match (asked_plan, trigger) {
+                (None, Some(WakeTrigger::ChildOfSanctioned)) => false,
+                _ => uncovered_plan,
+            });
             let now = self.clock.now();
             let (kind, importance) = match &request {
                 Some(r) => (TaskEventKind::RequestCreated, r.importance),
@@ -1123,7 +1132,10 @@ impl TaskService {
             // insert's lock and writes the child pull-only if the parent was released,
             // cancelled or re-gated in between.
             let cover = match (trigger, by) {
-                (Some(WakeTrigger::ChildOfSanctioned), Caller::Agent(r)) => Some(r.session.id),
+                (Some(WakeTrigger::ChildOfSanctioned), Caller::Agent(r)) => Some(Cover {
+                    session: r.session.id,
+                    uncovered_requires_plan: uncovered_plan,
+                }),
                 _ => None,
             };
             let written = match admission {
@@ -1140,8 +1152,11 @@ impl TaskService {
                     .await?
                 {
                     TaskInsert::Inserted { sanctioned } => {
-                        if !sanctioned && cover.is_some() {
+                        if let Some(c) = cover
+                            && !sanctioned
+                        {
                             task.sanctioned = false;
+                            task.requires_plan = c.uncovered_requires_plan;
                             trigger = None;
                         }
                         true
