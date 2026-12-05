@@ -335,7 +335,9 @@ and a missing field leaves the stored value as it is:
 
 A hook's report of the session's turn state: `busy` while the model works, `idle` when it
 waits for input. Going idle lets the wake router place queued work on the session (once it
-has been idle for 5 seconds); going busy marks a delivered wake. Returns 204 with no body.
+has been idle for 5 seconds) and sends its deferred wakes once those 5 seconds have passed;
+going busy marks a delivered wake. Hooks fired inside a subagent send no report. Returns 204
+with no body.
 
 ```sh
 curl -s -X POST http://127.0.0.1:7420/v1/turn \

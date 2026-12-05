@@ -70,6 +70,10 @@ fn wake_event(
 pub const RESERVATION: Duration = Duration::minutes(2);
 /// A session counts as idle once it has reported `idle` for this long.
 pub const IDLE_SETTLE: Duration = Duration::seconds(5);
+/// How long after a turn ends with deferred wakes pending the ticker sends them: the settle
+/// and a second more, so the session has settled by the server's clock too.
+pub const SETTLED_FLUSH: std::time::Duration =
+    std::time::Duration::from_secs(IDLE_SETTLE.whole_seconds().unsigned_abs() + 1);
 /// How often the ticker expires reservations and places queued work.
 pub const TICK: std::time::Duration = std::time::Duration::from_secs(15);
 /// Characters of peer-written title a wake prompt shows (an ellipsis included when cut).
@@ -203,6 +207,10 @@ pub struct WakeService {
     /// Steer reservations: a busy session with an outstanding steer, until when. In memory
     /// (single replica), checked and set under `routing`; at most one per session.
     steers: std::sync::Mutex<std::collections::HashMap<SessionId, OffsetDateTime>>,
+    /// Signalled when a session reports its turn ended with deferred wakes still pending
+    /// (only the settle held them): the ticker sends them once the settle has passed instead
+    /// of at its next regular tick.
+    settled: tokio::sync::Notify,
 }
 
 impl WakeService {
@@ -216,6 +224,7 @@ impl WakeService {
             metrics: Arc::new(crate::metrics::Metrics::new()),
             routing: Mutex::new(()),
             steers: std::sync::Mutex::new(std::collections::HashMap::new()),
+            settled: tokio::sync::Notify::new(),
         }
     }
 
@@ -467,7 +476,8 @@ impl WakeService {
         .await
     }
 
-    /// A peer's post in `task`'s thread (spec "Loop and abuse guards"): wakes the owner
+    /// A post in `task`'s thread by any session but the one holding the task (another agent,
+    /// or another session of the owner's agent) (spec "Loop and abuse guards"): wakes the owner
     /// (`PeerPost`, as [`Self::wake_owner`]) only when the post passes the peer guards. Its
     /// depth is the poster session's held-task depth + 1 and must be within the limit; the
     /// poster's home project must not be in the task's request chain; and the owner session
@@ -483,12 +493,14 @@ impl WakeService {
         let (Some(session), Some(owner)) = (task.owner_session_id, task.owner_agent_id) else {
             return Ok(None);
         };
+        // The holding session's own post is not peer activity. Another session of the same
+        // agent is a different conversation, so its post still wakes the holder.
+        if poster_session == session {
+            return Ok(None);
+        }
         // Compare survivors: either may be an agent a project merge folded away.
         let poster = survivor(&*self.store, poster).await?;
         let owner = survivor(&*self.store, owner).await?;
-        if poster == owner {
-            return Ok(None);
-        }
         let origin = held_origin(&*self.store, poster, poster_session).await?;
         let lineage = guards::lineage_of(origin.as_ref());
         let poster_project = self
@@ -1830,7 +1842,17 @@ impl WakeService {
                 }
             }
             Some(TurnState::Idle) => {
-                self.fire_pending(session).await?;
+                // A turn that just ended is still settling, so its wakes usually stay pending
+                // here: the ticker sends them as soon as the settle has passed. (A heartbeat
+                // repeating an older idle report is not a turn ending.)
+                if self.fire_pending(session).await?.is_none()
+                    && let Some(s) = self.store.get_session(session).await?
+                    && s.turn_state == TurnState::Idle
+                    && s.turn_state_at.is_some_and(|at| at > now - IDLE_SETTLE)
+                    && !self.store.pending_wakes(Some(session)).await?.is_empty()
+                {
+                    self.settled.notify_one();
+                }
                 self.place_queued().await?;
             }
             Some(TurnState::Unknown) => {}
@@ -1885,7 +1907,9 @@ impl WakeService {
         Ok(())
     }
 
-    /// Runs `tick` every `TICK` until `shutdown` fires; a failed tick is logged.
+    /// Runs `tick` every `TICK` until `shutdown` fires; a failed tick is logged. A turn that
+    /// ended with deferred wakes pending also sends them [`SETTLED_FLUSH`] later, so they wait
+    /// only for the settle, not for the next tick.
     pub fn spawn_ticker(self: Arc<Self>, shutdown: Shutdown) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut every = tokio::time::interval(TICK);
@@ -1895,6 +1919,16 @@ impl WakeService {
                     _ = every.tick() => {
                         if let Err(e) = self.tick().await {
                             eprintln!("axl: wake tick failed: {e}");
+                        }
+                    }
+                    () = self.settled.notified() => {
+                        tokio::select! {
+                            () = tokio::time::sleep(SETTLED_FLUSH) => {
+                                if let Err(e) = self.fire_all_pending().await {
+                                    eprintln!("axl: sending settled deferred wakes failed: {e}");
+                                }
+                            }
+                            () = shutdown.wait() => break,
                         }
                     }
                     () = shutdown.wait() => break,

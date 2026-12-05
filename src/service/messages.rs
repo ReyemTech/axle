@@ -491,8 +491,9 @@ impl MessageService {
     ///   or the session that wrote it (`HumanReply`); any other message from the human to an
     ///   agent or a session (`DirectMessage`). Mail to an agent wakes one idle session of it;
     ///   mail to a session wakes that session, which alone can read it.
-    /// - An agent posts in a task another agent owns: the owner, within the peer guards
-    ///   (`WakeService::peer_post`).
+    /// - An agent posts in a task another session holds (another agent's, or another session
+    ///   of its own agent): the owner, within the peer guards (`WakeService::peer_post`). The
+    ///   holding session's own post wakes nobody.
     /// - An agent's `send_message` to another agent or a session of one: one idle session of
     ///   that agent (or the addressed session), within the peer guards
     ///   (`WakeService::peer_message`).

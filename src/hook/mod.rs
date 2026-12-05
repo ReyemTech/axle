@@ -15,9 +15,12 @@
 //!
 //! Every hook but SessionStart and PreCompact also reports the session's turn state (`POST /v1/turn`, best
 //! effort, errors dropped): UserPromptSubmit and PostToolUse report `busy`; Stop reports
-//! `idle` when it does not block, and so does Notification (`idle_prompt`). Each report is
-//! first written to `~/.axl/sessions/<harness-pid>.turn`, which the bridge sends with its
-//! next heartbeat, so a lost report heals.
+//! `idle` when it does not block, and so does Notification (`idle_prompt`). Only the session's
+//! own turn counts: an event fired inside a subagent (`agent_id`), or (Codex) on a thread bound
+//! to another session, reports nothing, so a background subagent never keeps its parent busy
+//! after the parent's Stop. Each report is first written to
+//! `~/.axl/sessions/<harness-pid>.turn`, which the bridge sends with its next heartbeat, so a
+//! lost report heals.
 //!
 //! Every hook but SessionEnd and Notification also sends an activity report
 //! (`POST /v1/activity`, best effort, alongside the event's own requests, errors dropped).
@@ -1592,7 +1595,9 @@ async fn run_mail(
         let input: HookInput =
             serde_json::from_str(stdin).map_err(|e| format!("bad hook input: {e}"))?;
         if input.stop_hook_active {
-            report_idle(harness, home, env_token).await;
+            if !in_subagent(stdin) {
+                report_idle(harness, home, env_token).await;
+            }
             return Ok(None);
         }
     }
@@ -1603,7 +1608,11 @@ async fn run_mail(
         return Ok(None);
     };
     let turn_file = session_file::turn_path(home, pid);
-    let busy = matches!(event, Event::UserPromptSubmit | Event::PostToolUse);
+    // Only the session's own turn moves its turn state: a subagent's tool calls (which go on
+    // after the parent's Stop when it runs in the background) and another thread's events
+    // are not the session working, and a subagent's stop is not its turn ending.
+    let own_turn = !other_turn(harness, stdin, home, pid, &info);
+    let busy = own_turn && matches!(event, Event::UserPromptSubmit | Event::PostToolUse);
     let busy_at = busy.then(|| record_turn(&turn_file, TurnState::Busy));
     let started = std::time::Instant::now();
     let found = token(home, env_token, &info).and_then(|t| Ok((t, client(&info)?)));
@@ -1637,7 +1646,7 @@ async fn run_mail(
     }
     // A stop that does not block ends the turn. The file is the record; the report is sent
     // only when the server answered, in what is left of the budget.
-    if event == Event::Stop && !matches!(result, Ok(Some(_))) {
+    if event == Event::Stop && own_turn && !matches!(result, Ok(Some(_))) {
         let at = record_turn(&turn_file, TurnState::Idle);
         if let (Ok(_), Ok((token, client))) = (&result, &found) {
             let left = network_budget().saturating_sub(started.elapsed());
@@ -1646,6 +1655,37 @@ async fn run_mail(
         }
     }
     result
+}
+
+/// Whether the event fired inside a subagent: Claude Code sets `agent_id` (and `agent_type`)
+/// on every hook a subagent's work fires. An unreadable payload counts as the session's own.
+fn in_subagent(stdin: &str) -> bool {
+    serde_json::from_str::<Value>(stdin).is_ok_and(|v| {
+        v.get("agent_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty())
+    })
+}
+
+/// Whether the event belongs to a turn other than the session's own, so it must not move the
+/// session's turn state: it fired inside a subagent, or (Codex) its thread is bound to another
+/// Axle session than the one this hook found (a sub-agent thread or a sibling session under
+/// the same app-server daemon). A thread bound to no session yet is not evidence either way,
+/// so it still counts as the session's own.
+fn other_turn(harness: Harness, stdin: &str, home: &Path, pid: u32, info: &SessionInfo) -> bool {
+    if in_subagent(stdin) {
+        return true;
+    }
+    if harness != Harness::Codex {
+        return false;
+    }
+    let thread = serde_json::from_str::<Value>(stdin)
+        .ok()
+        .and_then(|v| v["session_id"].as_str().map(str::to_string));
+    thread.is_some_and(|t| {
+        crate::bridge::codex_binding::bound_session(home, pid, &t)
+            .is_some_and(|s| s != info.session_id)
+    })
 }
 
 /// Whether this hook knows which bridge its session is: always for Claude Code (one bridge
