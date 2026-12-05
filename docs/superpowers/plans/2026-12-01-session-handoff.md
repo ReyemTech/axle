@@ -23,7 +23,7 @@
 - **Constants** (`src/service/handoff/rules.rs` unless noted): `COMPOSE_TIMEOUT = 20 min`, `COMPOSE_MAX = 2`, `RESET_CONFIRM = 2 min`, `REKEY_WINDOW = 30 min`, `CONTEXT_FRESH = 10 min`, `BODY_MAX = 32 KiB`, `INJECT_MAX = 12 KiB` (hook), `HERDR_IDLE_WAIT = 30 s` (bridge), `HANDOFF_TICK = 15 s`. Idle is `service::wake::IDLE_SETTLE`.
 - **The driver types only `/clear` and the fixed continue text.** The server never sends text or command lines to type. No reset without a verified pane; any doubt is C.
 - **Hooks fail open** (AGENTS.md): every new hook call sits inside the existing budget, errors become at most one stderr line, SessionStart still prints the rules.
-- Every new store method exists in both backends with identical semantics, a `store_matrix!` test, a one-line delegate in each backend's `mod.rs` and in `tests/common/pausing_store.rs`. Time from `Clock`, never `now()` in SQL. Guarded transitions are one statement whose `WHERE` is the rule.
+- Every new store method exists in both backends with identical semantics, a `store_matrix!` test, a one-line delegate in each backend's `mod.rs`, a timed delegate in `src/store/metered.rs` and one in `tests/common/pausing_store.rs`. Time from `Clock`, never `now()` in SQL. Guarded transitions are one statement whose `WHERE` is the rule.
 - Harness session ids are hashed (SHA-256, first 16 hex, `bridge::natives::hash_native`) before they leave the machine; socket paths never leave it.
 - Tool count goes from 21 to 22 (`tests/mcp_tools.rs:221`, `:2499`). Settings count +5 (`tests/ui_settings.rs`, `tests/mcp_tools.rs`). Settings stay human-written.
 - UI follows `DESIGN.md` / `PRODUCT.md`: a word beside every glyph and colour, CSRF on every POST, strict CSP, both themes.
@@ -67,6 +67,36 @@
 
 ## PR 1 — core: data, store, rules (no behaviour change)
 
+**Status (refreshed 2026-12-05 against `origin/main` 8428535c):** Tasks 1–8 shipped in
+PR #96 (`feat/axl-48d509df-handoff-core`, merged 2026-12-01), commits `79c3549b` (Task 1),
+`8aca6038` (Task 2), `44f94939` (Tasks 3–7), `6fa8f9fd` (Task 8), with `f45f66cf` and
+`e34c6a57` as follow-up fixes. PRs 2–5 also merged (#101, #104, #107, #108). Nothing in
+Tasks 1–8 is left to build; the "As built" notes below record where the shipped code differs
+from the original text, so later readers use the real names.
+
+**Scoped storage (landed after this plan, already covers both tables; no step needed):**
+
+- Columns and SQLite triggers: `migrations/sqlite/202612041835_scope_columns.sql` adds
+  `scope_id NOT NULL` to `session_handoffs` and `session_runtime`, backfills it and creates
+  `session_handoffs_scope_required` / `_scope_fixed` and `session_runtime_scope_required` /
+  `_scope_fixed`. Postgres: `202612041835_scope_columns.sql` (column, default from
+  `axl.scope_id`) and `202612042025_scope_rls.sql` (forced RLS, `axl_scope` policy).
+- Composite foreign keys: `202612050230_scope_fk_swap.sql` / `202612050231_scope_fk_validate.sql`
+  swap all six handoff FKs (`project_id`, `agent_id`, `session_id`, `to_session_id`,
+  `task_id`, `session_runtime.session_id`) to `(scope_id, col)`.
+- Purge: both tables are in `store::PURGE_ORDER` (`src/store/scopes.rs`), and
+  `202612050429_scope_purge_indexes.sql` adds `session_handoffs_scope_id` and
+  `session_runtime_scope_id`.
+- Backends: `src/store/sqlite/handoffs.rs` names `scope_id` on every statement (the
+  SQLite scope filter, `tests/sqlite_scope_lint.rs`); `src/store/postgres/handoffs.rs`
+  relies on the column default and RLS. Isolation is tested in
+  `tests/store_isolation/handoffs.rs` (`pg_scope_matrix!`) and in the offboard purge test
+  (`tests/store_isolation/offboard.rs`); `tests/store_scope.rs` and `tests/pg_rls.rs`
+  check the catalogue.
+- Any **new** handoff table or column from here on follows AGENTS.md "Migration versions":
+  `scope_id` + both triggers (SQLite), forced RLS + `axl_scope` + a `scope_id`-first index
+  (Postgres), composite FKs, a `PURGE_ORDER` entry, an archive decision.
+
 ### Task 0: Spike — does `/clear` keep the bridge?
 
 **Files:**
@@ -89,11 +119,13 @@
 - Produces: `pub struct HandoffId(Uuid)` (as the other ids: `new()` v7, `Display`, `FromStr`, sqlx both backends); `pub enum HandoffState { Requested, Composing, Saved, Resetting, AwaitingClear, Consumed, Cancelled, Expired }` with `pub const LIVE: [HandoffState; 5]` and `fn is_live(self)`; `pub enum HandoffTrigger { Context, TaskDone, Human }`; `pub enum HandoffBy { Axle, Human }`; `pub enum PaneDriver { Herdr, Tmux }`; `TaskEventKind::HandedOff => "handed_off"`; `WakeTrigger::HandoffCompose => "handoff_compose"`, `HandoffContinue => "handoff_continue"`. All via `text_enum!`.
 - `reason()`: compose "Axle needs a session handoff from you before this session is reset"; continue "you are continuing from a session handoff". `human_trigger` false, `steer_ok` false, `new_job` false for both.
 
-- [ ] **Step 1: Write failing tests:** unit `handoff_enums_round_trip` (every variant `as_str`/`from_str`), `handoff_triggers_never_steer`, extend `every_trigger_has_a_reason`; `tests/store_wake.rs` `handoff_triggers_round_trip` (`store_matrix!`: a `sent` row per new trigger inserts and counts).
-- [ ] **Step 2: Run** `cargo test --lib domain wake` and `cargo test --test store_wake`. Expected: FAIL.
-- [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run** again. Expected: PASS.
-- [ ] **Step 5: Commit** `feat(handoff): domain types, wake triggers and the handed_off history kind`.
+- [x] **Step 1: Write failing tests:** unit `handoff_enums_round_trip` (every variant `as_str`/`from_str`), `handoff_triggers_never_steer`, extend `every_trigger_has_a_reason`; `tests/store_wake.rs` `handoff_triggers_round_trip` (`store_matrix!`: a `sent` row per new trigger inserts and counts).
+- [x] **Step 2: Run** `cargo test --lib domain wake` and `cargo test --test store_wake`. Expected: FAIL.
+- [x] **Step 3: Implement.**
+- [x] **Step 4: Run** again. Expected: PASS.
+- [x] **Step 5: Commit** `feat(handoff): domain types, wake triggers and the handed_off history kind`.
+
+**As built** (`79c3549b`): as written. Tests `handoff_enums_round_trip` (`src/domain.rs`) and `handoff_triggers_never_steer` (`src/service/wake/mod.rs`). The handoff wake call in `WakeService` is `wake_handoff` (`40e6a084`; `wake_session` is the new-task wake).
 
 ### Task 2: Settings keys
 
@@ -105,12 +137,14 @@
 - Produces: `pub const HANDOFF_DRIVERS: &[&str] = &["herdr", "tmux", "none"];` and `Effective::handoff(&self) -> HandoffSettings { enabled: bool, context_percent: u32, on_context: bool, on_task_done: bool, driver: Option<PaneDriver> }` (`none` → `None`). All five `enforced: false`, `per_project: true`.
 - Labels: "Session handoff" (On/Off), "Hand off at" ("70% context"), "Hand off when context fills", "Hand off after each finished task (needs herdr or tmux)", "Reset with" ("herdr", "tmux (unverified)", "nothing: I type /clear").
 
-- [ ] **Step 1: Write failing tests:** `handoff_keys_validate` (39 and 91 refused, 40 and 90 accepted; `driver = "screen"` refused with `must be one of herdr, tmux, none`), `handoff_defaults` (false, 70, true, false, Some(Herdr)); bump the pinned counts by 5; `settings_page_labels_handoff`.
-- [ ] **Step 2: Run** `cargo test --lib settings`, `cargo test --test ui_settings`. Expected: FAIL.
-- [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run** the same plus `cargo test --test mcp_tools settings`. Expected: PASS.
-- [ ] **Step 5: Docs:** `configuration.md` rows ("takes effect in a later release").
-- [ ] **Step 6: Commit** `feat(settings): session handoff keys (not enforced yet)`.
+- [x] **Step 1: Write failing tests:** `handoff_keys_validate` (39 and 91 refused, 40 and 90 accepted; `driver = "screen"` refused with `must be one of herdr, tmux, none`), `handoff_defaults` (false, 70, true, false, Some(Herdr)); bump the pinned counts by 5; `settings_page_labels_handoff`.
+- [x] **Step 2: Run** `cargo test --lib settings`, `cargo test --test ui_settings`. Expected: FAIL.
+- [x] **Step 3: Implement.**
+- [x] **Step 4: Run** the same plus `cargo test --test mcp_tools settings`. Expected: PASS.
+- [x] **Step 5: Docs:** `configuration.md` rows ("takes effect in a later release").
+- [x] **Step 6: Commit** `feat(settings): session handoff keys (not enforced yet)`.
+
+**As built** (`8aca6038`): as written; `HandoffSettings` and `Effective::handoff()` in `src/settings.rs`, test `handoff_keys_validate`. Later PRs enforced the keys.
 
 ### Task 3: Migration
 
@@ -121,11 +155,13 @@
 **Interfaces:**
 - Produces: the two tables and indexes exactly as the spec's "Data and migrations" (Postgres: `UUID`, `TIMESTAMPTZ`, `DOUBLE PRECISION`, `BIGINT`, `BOOLEAN` for `driver_usable`; the partial unique index in both).
 
-- [ ] **Step 1: Write the failing test:** `tests/migrations.rs` passes only with both files; add `session_handoffs_live_index` (`store_matrix!`: a second live row for one session violates the index; a `consumed` plus a live row do not).
-- [ ] **Step 2: Run** `cargo test --test migrations`. Expected: FAIL (index test).
-- [ ] **Step 3: Write** both files.
-- [ ] **Step 4: Run** both backends. Expected: PASS.
-- [ ] **Step 5: Commit** `feat(store): session_handoffs and session_runtime tables`.
+- [x] **Step 1: Write the failing test:** `tests/migrations.rs` passes only with both files; add `session_handoffs_live_index` (`store_matrix!`: a second live row for one session violates the index; a `consumed` plus a live row do not).
+- [x] **Step 2: Run** `cargo test --test migrations`. Expected: FAIL (index test).
+- [x] **Step 3: Write** both files.
+- [x] **Step 4: Run** both backends. Expected: PASS.
+- [x] **Step 5: Commit** `feat(store): session_handoffs and session_runtime tables`.
+
+**As built** (`44f94939`): `migrations/{sqlite,postgres}/202612011513_session_handoff.sql`, tables as the spec; test `session_handoffs_live_index` in `tests/store_handoffs.rs`. Later migrations on these tables: `202612011948_context_low.sql` (`session_runtime.context_low_at`) and the scoped-storage ones listed under Status. Never edit `202612011513`; it has shipped.
 
 ### Task 4: Store — handoff rows
 
@@ -145,11 +181,13 @@
   - `pub struct HandoffQuery { agent: Option<AgentId>, session: Option<SessionId>, project: Option<ProjectId>, states: Vec<HandoffState>, limit: u32 }`; `async fn list_handoffs(&self, q: &HandoffQuery) -> StoreResult<Vec<Handoff>>` (newest first)
   - `async fn due_handoffs(&self, composing_before: OffsetDateTime, resetting_before: OffsetDateTime) -> StoreResult<Vec<Handoff>>` (for the ticker)
 
-- [ ] **Step 1: Write failing tests** (`store_matrix!`): `create_one_live_per_session`, `transition_guarded` (every legal edge of the spec's flow passes; `consumed → saved`, `cancelled → composing`, `requested → consumed` refused), `transition_stamps_times`, `list_filters_and_orders`, `due_handoffs_by_age`, `folded_project_reads_survivor`.
-- [ ] **Step 2: Run** `cargo test --test store_handoffs`. Expected: FAIL.
-- [ ] **Step 3: Implement** in both backends, delegates, pausing store.
-- [ ] **Step 4: Run** both backends (`AXL_TEST_PG_URL=… cargo test --features pg-tests --test store_handoffs`). Expected: PASS.
-- [ ] **Step 5: Commit** `feat(store): session handoff rows with guarded transitions`.
+- [x] **Step 1: Write failing tests** (`store_matrix!`): `create_one_live_per_session`, `transition_guarded` (every legal edge of the spec's flow passes; `consumed → saved`, `cancelled → composing`, `requested → consumed` refused), `transition_stamps_times`, `list_filters_and_orders`, `due_handoffs_by_age`, `folded_project_reads_survivor`.
+- [x] **Step 2: Run** `cargo test --test store_handoffs`. Expected: FAIL.
+- [x] **Step 3: Implement** in both backends, delegates, pausing store.
+- [x] **Step 4: Run** both backends (`AXL_TEST_PG_URL=… cargo test --features pg-tests --test store_handoffs`). Expected: PASS.
+- [x] **Step 5: Commit** `feat(store): session handoff rows with guarded transitions`.
+
+**As built** (`44f94939`): `NewHandoff` has no lifetime; edges live in `store::handoffs::handoff_edge_ok`, held statuses in `HELD_STATUSES`, consumable states in `CONSUMABLE`. Each method also has a timed delegate in `src/store/metered.rs` (added by the metrics PR, `30f3201e`). Tests: `create_one_live_per_session`, `transition_guarded`, `due_handoffs_by_age`, `folded_project_reads_survivor` and the rest in `tests/store_handoffs.rs`.
 
 ### Task 5: Store — session runtime
 
@@ -163,11 +201,13 @@
   - `async fn record_runtime(&self, r: &RuntimeReport<'_>) -> StoreResult<()>` (upsert; a context reading older than the stored `context_at` is ignored)
   - `pub struct SessionRuntime { … all columns … }`; `async fn session_runtime(&self, sessions: &[SessionId]) -> StoreResult<Vec<SessionRuntime>>`
 
-- [ ] **Step 1: Write failing tests:** `runtime_upsert_partial` (a context-only report keeps the locator, a locator-only keeps the context), `runtime_context_moves_forward_only`, `runtime_reads_many`.
-- [ ] **Step 2: Run.** Expected: FAIL.
-- [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run** both backends. Expected: PASS.
-- [ ] **Step 5: Commit** `feat(store): per-session runtime (locator and context reading)`.
+- [x] **Step 1: Write failing tests:** `runtime_upsert_partial` (a context-only report keeps the locator, a locator-only keeps the context), `runtime_context_moves_forward_only`, `runtime_reads_many`.
+- [x] **Step 2: Run.** Expected: FAIL.
+- [x] **Step 3: Implement.**
+- [x] **Step 4: Run** both backends. Expected: PASS.
+- [x] **Step 5: Commit** `feat(store): per-session runtime (locator and context reading)`.
+
+**As built** (`44f94939`, `a6ef4e87`): plus `RuntimeReport.context_low_at` / `SessionRuntime.context_low_at` (a new context episode after a low reading) and test `runtime_context_low_keeps_the_latest`.
 
 ### Task 6: Store — re-key and consume
 
@@ -181,11 +221,13 @@
   - `async fn rekey_session(&self, from: SessionId, to: SessionId, handoff: HandoffId, trigger: HandoffTrigger, now: OffsetDateTime) -> StoreResult<Option<RekeyOutcome>>` — one transaction; `None` when the sessions' agents differ; moves exactly the spec's table; appends one `handed_off` event per held task (also when `from == to`, moving nothing else).
   - `async fn consume_handoff(&self, id: HandoffId, to: SessionId, now: OffsetDateTime) -> StoreResult<Option<Handoff>>` — `saved|resetting|awaiting_clear → consumed`, `to_session_id` set, guarded on `consumed_at IS NULL`.
 
-- [ ] **Step 1: Write failing tests:** `rekey_moves_exactly` (a claimed, a blocked, a review and a planning task move; a done and an open one do not; a pinned workspace moves; an `active` delegation moves, a `done` one does not; pending wakes move, a clash keeps `to`'s; unacked session mail moves, acked does not; agent-addressed mail untouched; the reservation copies and clears), `rekey_refuses_other_agent`, `rekey_same_session_noop` (only `handed_off` events), `rekey_delegation_call_clash`, `rekey_match_rules` (pid match; pane match when pid absent; other host, other agent, outside the window, `consumed` all refused), `consume_once`, `lease_untouched_by_rekey` (`lease_expires_at` and `lease_epoch` equal before and after).
-- [ ] **Step 2: Run.** Expected: FAIL.
-- [ ] **Step 3: Implement** in both backends.
-- [ ] **Step 4: Run** both backends. Expected: PASS.
-- [ ] **Step 5: Commit** `feat(store): re-key a session's work and consume a handoff once`.
+- [x] **Step 1: Write failing tests:** `rekey_moves_exactly` (a claimed, a blocked, a review and a planning task move; a done and an open one do not; a pinned workspace moves; an `active` delegation moves, a `done` one does not; pending wakes move, a clash keeps `to`'s; unacked session mail moves, acked does not; agent-addressed mail untouched; the reservation copies and clears), `rekey_refuses_other_agent`, `rekey_same_session_noop` (only `handed_off` events), `rekey_delegation_call_clash`, `rekey_match_rules` (pid match; pane match when pid absent; other host, other agent, outside the window, `consumed` all refused), `consume_once`, `lease_untouched_by_rekey` (`lease_expires_at` and `lease_epoch` equal before and after).
+- [x] **Step 2: Run.** Expected: FAIL.
+- [x] **Step 3: Implement** in both backends.
+- [x] **Step 4: Run** both backends. Expected: PASS.
+- [x] **Step 5: Commit** `feat(store): re-key a session's work and consume a handoff once`.
+
+**As built** (`44f94939`, `e34c6a57`, `f45f66cf`): plus `retarget_handoff(id, from, to, now)` (a bridge that registered after the hook consumed the handoff; guarded on `to_session_id = from`), taskless pending wakes re-key (`rekey_moves_taskless_pending_wakes`), and handoffs follow a host rename. Tests include `rekey_moves_exactly`, `rekey_pending_wake_clash_keeps_new`, `rekey_match_rules`, `consume_once`, `retarget_consumed_only`.
 
 ### Task 7: Archive decisions
 
@@ -195,11 +237,13 @@
 **Interfaces:**
 - `session_handoffs`: `export!(… key: ["id"], order: "created_at, id" …)` with columns typed; references to `projects`, `agents`, `sessions` (twice), `tasks`. `session_runtime`: `Skipped("live session state; the next SessionStart and heartbeat rebuild it")`.
 
-- [ ] **Step 1: Run** `cargo test --test store_archive`. Expected: FAIL (tables without a decision).
-- [ ] **Step 2: Implement.**
-- [ ] **Step 3: Add** `handoff_rows_travel` (`store_matrix!` export/import round trip) and a merge test that a folded project's handoffs follow it.
-- [ ] **Step 4: Run** both. Expected: PASS.
-- [ ] **Step 5: Commit** `feat(archive): session handoffs travel with a move`.
+- [x] **Step 1: Run** `cargo test --test store_archive`. Expected: FAIL (tables without a decision).
+- [x] **Step 2: Implement.**
+- [x] **Step 3: Add** `handoff_rows_travel` (`store_matrix!` export/import round trip) and a merge test that a folded project's handoffs follow it.
+- [x] **Step 4: Run** both. Expected: PASS.
+- [x] **Step 5: Commit** `feat(archive): session handoffs travel with a move`.
+
+**As built** (`44f94939`): in `44f94939`, not a separate commit. `export!("session_handoffs", …)` and the `session_runtime` skip in `src/store/archive.rs`; five references in `src/store/archive/merge.rs`. The seed rows now live in `tests/common/archive_seed.rs`; the archive since gained `scope_id` handling and SeqShift, which already cover these tables.
 
 ### Task 8: Pure rules and texts
 
@@ -216,11 +260,13 @@
   - `pub fn task_done_due(enabled: bool, on_task_done: bool, mode: &Mode, holds_other: bool) -> bool` (false in `Mode::Human`)
 - Produces (`text.rs`): `pub fn compose_text(trigger: HandoffTrigger, percent: Option<f64>, task: Option<&str>) -> String`, `pub const SAVED_DRIVER: &str`, `pub const SAVED_HUMAN: &str`, `pub const NOT_REQUESTED: &str`, `pub const CONTINUE: &str`, `pub fn needs_you_ready(agent: &str, host: &str, pane: Option<&str>) -> String`.
 
-- [ ] **Step 1: Write failing unit tests:** `safe_point_conditions` (one case per `NotSafe`; `at_stop` with busy turn is safe), `mode_choice` (each setting × driver × usable), `context_due_rules` (below threshold, stale reading, disabled, `on_context` off, episode done), `task_done_only_with_driver`, `texts_exact` (each text equals the spec's, `<why>` per trigger: "your context is 72% full", "you finished `axl-1234abcd` and the next task should start clean", "the owner asked for a handoff").
-- [ ] **Step 2: Run** `cargo test --lib handoff`. Expected: FAIL.
-- [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run.** Expected: PASS.
-- [ ] **Step 5: Commit** `feat(handoff): pure rules and texts`. Push PR 1 with the spec and plan.
+- [x] **Step 1: Write failing unit tests:** `safe_point_conditions` (one case per `NotSafe`; `at_stop` with busy turn is safe), `mode_choice` (each setting × driver × usable), `context_due_rules` (below threshold, stale reading, disabled, `on_context` off, episode done), `task_done_only_with_driver`, `texts_exact` (each text equals the spec's, `<why>` per trigger: "your context is 72% full", "you finished `axl-1234abcd` and the next task should start clean", "the owner asked for a handoff").
+- [x] **Step 2: Run** `cargo test --lib handoff`. Expected: FAIL.
+- [x] **Step 3: Implement.**
+- [x] **Step 4: Run.** Expected: PASS.
+- [x] **Step 5: Commit** `feat(handoff): pure rules and texts`. Push PR 1 with the spec and plan.
+
+**As built** (`6fa8f9fd`): plus `CONTINUE_WINDOW` (10 min), `LOADED_SHOWN` (1 day), `text::CONTINUES`, `text::inject_body`, `text::needs_you_loaded`; `needs_you_ready` takes `pane: Option<(PaneDriver, &str)>`. `INJECT_MAX` lives in `rules.rs`, not the hook. Tests `safe_point_conditions`, `mode_choice`, `context_due_rules`, `task_done_only_with_driver`, `texts_exact`, `inject_body_cuts_at_a_line`.
 
 ---
 
