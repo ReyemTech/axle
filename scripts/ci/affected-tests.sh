@@ -60,8 +60,14 @@ if [[ $all == false ]]; then
       # Shared test helpers and fixtures: any binary may use them.
       tests/common/* | tests/fixtures/*) all=true ;;
 
-      # A test file runs its own binary. `tests/ui/` is the one directory binary (`ui`).
-      tests/ui/*) rust 'binary(ui)' ;;
+      # Nightly harness checks (harness-compat.yml): no Rust; the `changes` job shellchecks them.
+      tests/harness/*) ;;
+      # A test file runs its own binary; a directory with a `main.rs` (`tests/ui/`,
+      # `tests/store_isolation/`) is one binary named after the directory.
+      tests/*/*)
+        name=${path#tests/}
+        rust "binary(${name%%/*})"
+        ;;
       tests/untrusted_inputs.rs) rust 'binary(untrusted_inputs)' ;;
       tests/*.rs)
         name=${path#tests/}
@@ -69,8 +75,6 @@ if [[ $all == false ]]; then
         ;;
       tests/helm.sh | deploy/helm/*) helm=true ;;
       tests/smoke.sh | Dockerfile | .dockerignore) docker=true ;;
-      # Nightly harness checks (harness-compat.yml): no Rust; the `changes` job shellchecks them.
-      tests/harness/*) ;;
 
       src/store/* | migrations/*)
         rust 'binary(store_*)' 'binary(migrations)' 'binary(pg_round_trips)'
