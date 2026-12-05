@@ -47,6 +47,19 @@ pub struct Claimant {
     pub host: String,
 }
 
+/// The covering rule a new subtask is written under (see `Store::insert_task`): its parent's
+/// holder creates it under a sanctioned parent past its plan gate, so it is sanctioned and,
+/// unless asked otherwise, needs no plan of its own. The store re-checks the rule under its
+/// lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cover {
+    /// The session the rule sanctions the subtask for (it must hold the parent).
+    pub session: SessionId,
+    /// The subtask's `requires_plan` when the rule no longer holds under the lock: what the
+    /// caller asked for, else the project's `work.require_plan_default`.
+    pub uncovered_requires_plan: bool,
+}
+
 /// What [`Store::insert_task`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskInsert {
@@ -278,8 +291,8 @@ pub struct InsertParentRequest<'a> {
     pub parent_lease_until: OffsetDateTime,
     /// The new subtask (`parent_id` = the new parent).
     pub child: &'a Task,
-    /// The session the covering rule sanctions the subtask for, as in `insert_task`.
-    pub cover: Option<SessionId>,
+    /// The covering rule the subtask is written under, as in `insert_task`.
+    pub cover: Option<Cover>,
     pub token: Option<TokenId>,
     /// The new parent's `created` event.
     pub parent_event: &'a TaskEvent,
@@ -300,7 +313,9 @@ pub struct InsertParentRequest<'a> {
 /// The new parent, the subtask and the parent's `claimed` event of `insert_parent_above`,
 /// completed from the running task `x` as read under the store's lock: the parent is held by
 /// `x`'s owner and session and sits where `x` sits in a request chain; so does the subtask,
-/// which keeps `sanctioned` only if the covering rule still holds for `req.cover`.
+/// which keeps `sanctioned` only if the covering rule still holds for `req.cover` (else it is
+/// written with the cover's `uncovered_requires_plan`). The parent carries `x`'s `sanctioned`,
+/// so the holder's later subtasks under it are covered too.
 pub(crate) fn parent_above_rows(
     req: &InsertParentRequest<'_>,
     x: &Task,
@@ -317,10 +332,14 @@ pub(crate) fn parent_above_rows(
     let mut child = req.child.clone();
     child.request_depth = x.request_depth;
     child.request_chain = x.request_chain.clone();
-    if let Some(session) = req.cover {
-        child.sanctioned &= x.sanctioned
+    if let Some(cover) = req.cover {
+        let covered = x.sanctioned
             && (!x.requires_plan || x.plan_state == PlanState::Approved)
-            && x.owner_session_id == Some(session);
+            && x.owner_session_id == Some(cover.session);
+        if !covered {
+            child.sanctioned = false;
+            child.requires_plan = cover.uncovered_requires_plan;
+        }
     }
     let mut claimed = req.parent_claimed.clone();
     if let (Some(agent), Some(session)) = (x.owner_agent_id, x.owner_session_id) {

@@ -403,7 +403,7 @@ Create an open task. Its body becomes the first message of its thread.
 | `participating_projects` | string array | Extra projects a top-level task spans. |
 | `eligibility` | object | `harness` and/or `host` allowed to claim it. |
 | `from_message` | string | Promote this message to a task; an empty title or body default to the message's. |
-| `requires_plan` | boolean | Require a human-approved plan before work. Left out, the project's `work.require_plan_default` setting decides (off unless the human turned it on); an explicit value always wins. |
+| `requires_plan` | boolean | Require a human-approved plan before work. Left out, the project's `work.require_plan_default` setting decides (off unless the human turned it on), except for a step: a subtask you create under a sanctioned task you hold that is past its plan gate (its plan approved, or no gate) needs no plan of its own. An explicit value always wins. |
 | `priority` | string | How soon this should be worked on: `low`, `normal` (default), `high` or `urgent`. Use this, not a `[P0]`-`[P3]` title prefix. Only the human sets or clears `urgent`: an agent asking for it is refused, see [priority](#priority). |
 
 ```json
@@ -414,7 +414,8 @@ Create an open task. Its body becomes the first message of its thread.
 task that is `claimed` or `blocked`, has no subtasks yet and already has work of its own (a
 progress post by its owner in its thread since claiming it, a pull request linked to it,
 or a `workspace` its holder set with `task_update`; the one recorded automatically at the
-claim does not count), the new task is not put under it: when that subtask finished, the parent would move to
+claim does not count), the new task is not put under it, unless its own plan was approved and
+no pull request is linked to it (see below): when that subtask finished, the parent would move to
 `review` before its own work is done. Instead, in one step, Axle creates a new parent task
 with the running task's title, body and projects, puts it where the running task was (under
 the running task's own parent, if any), moves the running task under it and adds the new
@@ -431,6 +432,15 @@ asked for under it go under the new parent as well. The response then also carri
 |---|---|
 | `added_under` | The id of the parent the subtask was actually put under. |
 | `placement` | What happened, for example `Task <X> was already in progress, so the new subtask <C> was added under a new parent task <P>, next to <X>. …` |
+
+**A task whose plan was approved takes its steps directly.** Once the human approves a
+task's plan, its holder posts progress and sets a workspace, but that is the plan's work, not
+work of its own beside the steps: a subtask asked for under it goes under it, as asked, unless
+a pull request is linked to the task itself (then it goes beside it under a new parent, as
+above). Steps you create there as its holder are sanctioned and, unless you pass
+`requires_plan: true`, need no plan of their own; a subtask another agent or the human adds
+takes the project default. A new parent put above a sanctioned task carries that, so your
+later steps under it are covered too.
 
 A task just claimed, with no work of its own yet, a running task that already has subtasks
 and any open or `review` task take the subtask as asked; a `planning` task refuses it (the

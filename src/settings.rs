@@ -355,7 +355,7 @@ pub static KEYS: [KeySpec; 34] = [
         key: "work.require_plan_default",
         label: "Plan first by default",
         help: "Tasks agents create without saying otherwise require a plan you approve before \
-               work starts.",
+               work starts. Steps under a task whose plan you approved are covered by it.",
         kind: Kind::Bool,
         per_project: true,
         enforced: true,
