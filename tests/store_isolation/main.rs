@@ -25,6 +25,7 @@ mod messages;
 mod metrics;
 mod needs_you;
 mod projects;
+mod references;
 mod reservations;
 mod settings;
 mod signals;

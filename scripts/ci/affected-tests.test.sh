@@ -61,6 +61,8 @@ check "one test file" "true;$UNIT | binary(store_tasks);false;true" tests/store_
 check "untrusted inputs test" "true;$UNIT | binary(untrusted_inputs);false;true" \
   tests/untrusted_inputs.rs
 check "ui test module" "true;$UNIT | binary(ui);false;true" tests/ui/board.rs
+check "directory test module" "true;$UNIT | binary(store_isolation);false;true" \
+  tests/store_isolation/github.rs tests/store_isolation/references.rs
 check "test file plus its area" "true;$UNIT | binary(install_*) | binary(install_core);false;true" \
   src/install/core.rs tests/install_core.rs
 

@@ -500,3 +500,42 @@ store_matrix!(
         }
     }
 );
+
+// Deleting a session nulls the readings' `session_id` and nothing else: on Postgres the
+// composite `(scope_id, session_id)` key names its column (`SET NULL (session_id)`), so the
+// row keeps its scope (a bare SET NULL would null `scope_id`, which is NOT NULL, and the
+// delete would fail). No store path deletes a session, so the test does it raw.
+store_matrix_raw!(
+    set_null_keeps_scope,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let s = session(&store, "mbp", "codex").await;
+        let reading = report(&s, "default", T0, vec![window(300, 40.0)]);
+        assert_eq!(store.record_account_limits(&reading).await.unwrap(), 1);
+        let id = s.session.id;
+        let default_scope = "(SELECT id FROM scopes WHERE name = 'default')";
+        for table in ["session_tools", "session_runtime"] {
+            raw.execute(&format!("DELETE FROM {table} WHERE session_id = '{id}'"))
+                .await;
+        }
+        raw.execute(&format!("DELETE FROM sessions WHERE id = '{id}'"))
+            .await;
+        assert_eq!(
+            raw.count(&format!(
+                "SELECT COUNT(*) FROM account_limits
+                  WHERE session_id IS NULL AND scope_id = {default_scope}"
+            ))
+            .await,
+            1
+        );
+        assert_eq!(
+            raw.count(&format!(
+                "SELECT COUNT(*) FROM session_limit_accounts WHERE session_id = '{id}'"
+            ))
+            .await,
+            0
+        );
+        let rows = store.account_limits(Some("mbp")).await.unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].window.used_percent, 40.0);
+    }
+);

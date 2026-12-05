@@ -1020,7 +1020,9 @@ store_matrix_raw!(
     }
 );
 
-/// `(table, column, referenced table)` for every foreign key in the migrated schema.
+/// `(table, column, referenced table)` for every foreign key in the migrated schema. On
+/// Postgres a reference to a scoped table is `(scope_id, col)`; its `scope_id` names no row
+/// an archive carries, so it is skipped.
 async fn foreign_keys(raw: &RawDb) -> Vec<(String, String, String)> {
     match raw {
         RawDb::Sqlite(pool) => sqlx::query_as(
@@ -1040,7 +1042,8 @@ async fn foreign_keys(raw: &RawDb) -> Vec<(String, String, String)> {
                JOIN information_schema.constraint_column_usage ccu
                  ON ccu.constraint_name = tc.constraint_name
                 AND ccu.table_schema = tc.table_schema
-              WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = current_schema()",
+              WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = current_schema()
+                AND kcu.column_name <> 'scope_id'",
         )
         .fetch_all(pool)
         .await

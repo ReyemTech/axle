@@ -117,6 +117,12 @@ applied is missing from the source, or when an applied file's checksum changed.
   (`<table>_scope_required`, `<table>_scope_fixed`); on Postgres it also enables and forces
   row-level security and adds the `axl_scope` policy. `tests/store_scope.rs` and
   `tests/pg_rls.rs` fail otherwise.
+- On Postgres a new foreign key to a scoped table is composite, `(scope_id, col) → parent
+  (scope_id, id)`, and the parent has a unique `(scope_id, id)` index; a `SET NULL` action
+  names its column (`ON DELETE SET NULL (col)`), or it would null `scope_id` too. Validating
+  one (`ADD` without `NOT VALID`, or `VALIDATE CONSTRAINT`) as an owner under forced
+  row-level security checks only the bound scope's rows: do it as
+  `202612050231_scope_fk_validate.sql` does. `catalogue_fks_are_composite` counts them.
 
 ## Rules
 

@@ -1340,3 +1340,149 @@ async fn needs_you_hides_take_over_stall_dismissals_postgres() {
     schema.drop().await;
     common::resume(outcome);
 }
+
+/// The composite scope foreign keys' versions: parents, swap, validate.
+const SCOPE_FK_PARENTS: i64 = 202612050229;
+const SCOPE_FK_SWAP: i64 = 202612050230;
+const SCOPE_FK_VALIDATE: i64 = 202612050231;
+
+/// A row written before the composite keys that names another scope's parent fails the
+/// validate step, which names the constraint, and the server does not start: the swap is
+/// applied (its keys check new rows), the validate step and nothing after it is. Under a
+/// superuser, and under an owner that row-level security applies to (forced), whose check
+/// would otherwise see only the scope it bound.
+#[cfg(feature = "pg-tests")]
+#[tokio::test]
+async fn validate_reports_cross_scope_row() {
+    validate_reports_cross_scope_row_as(None).await;
+    validate_reports_cross_scope_row_as(Some("axl_test_owner")).await;
+}
+
+#[cfg(feature = "pg-tests")]
+async fn validate_reports_cross_scope_row_as(owner: Option<&str>) {
+    let schema = common::pg_bare_schema().await;
+    let admin = schema.admin_pool().await;
+    let pool = match owner {
+        None => admin.clone(),
+        Some(role) => {
+            common::ensure_role(&admin, role).await;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "ALTER SCHEMA \"{}\" OWNER TO {role}",
+                schema.name()
+            )))
+            .execute(&admin)
+            .await
+            .expect("schema owner");
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(2)
+                .connect_with(schema.options_as(role))
+                .await
+                .expect("connect as the owner")
+        }
+    };
+    let dir = migrations_below("postgres", SCOPE_FK_PARENTS);
+    let path = dir.0.clone();
+    let outcome = common::catch_body({
+        let pool = pool.clone();
+        async move {
+            Migrator::new(path.as_path())
+                .await
+                .expect("source")
+                .run(&pool)
+                .await
+                .expect("earlier migrations");
+            let a: uuid::Uuid = sqlx::query_scalar("SELECT id FROM scopes WHERE name = 'default'")
+                .fetch_one(&pool)
+                .await
+                .expect("default scope");
+            let b = uuid::Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO scopes (id, name, state, created_at)
+                 VALUES ($1, 'b', 'active', '2026-12-04T00:00:00Z')",
+            )
+            .bind(b)
+            .execute(&pool)
+            .await
+            .expect("scope b");
+            let (project, task) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+            // A's project and task, then an event in B on A's task (the single-column key
+            // accepts it).
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("SELECT set_config('axl.scope_id', $1, true)")
+                .bind(a.to_string())
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO projects (id, key, display_name, created_at)
+                 VALUES ($1, 'p', 'p', '2026-12-04T00:00:00Z')",
+            )
+            .bind(project)
+            .execute(&mut *tx)
+            .await
+            .expect("project");
+            sqlx::query(
+                "INSERT INTO tasks (id, project_id, title, status, created_at, updated_at)
+                 VALUES ($1, $2, 't', 'open', '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z')",
+            )
+            .bind(task)
+            .bind(project)
+            .execute(&mut *tx)
+            .await
+            .expect("task");
+            sqlx::query("SELECT set_config('axl.scope_id', $1, true)")
+                .bind(b.to_string())
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO task_events (id, task_id, kind, created_at)
+                 VALUES ($1, $2, 'created', '2026-12-04T00:00:00Z')",
+            )
+            .bind(uuid::Uuid::now_v7())
+            .bind(task)
+            .execute(&mut *tx)
+            .await
+            .expect("B's event on A's task");
+            tx.commit().await.unwrap();
+
+            let full = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations/postgres");
+            let err = Migrator::new(full.as_path())
+                .await
+                .expect("source")
+                .run(&pool)
+                .await
+                .expect_err("validation fails");
+            let text = err.to_string();
+            assert!(
+                matches!(err, sqlx::migrate::MigrateError::ExecuteMigration(_, v)
+                    if v == SCOPE_FK_VALIDATE),
+                "{text}"
+            );
+            assert!(text.contains("task_events_task_id_fkey"), "{text}");
+            let applied: Vec<i64> = sqlx::query_scalar(
+                "SELECT version FROM _sqlx_migrations WHERE version >= $1 ORDER BY 1",
+            )
+            .bind(SCOPE_FK_PARENTS)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(applied, [SCOPE_FK_PARENTS, SCOPE_FK_SWAP]);
+            let valid: bool = sqlx::query_scalar(
+                "SELECT convalidated FROM pg_constraint
+                  WHERE conname = 'task_events_task_id_fkey'
+                    AND connamespace = current_schema()::regnamespace",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert!(!valid, "the swap's key is in place, not yet validated");
+        }
+    })
+    .await;
+    pool.close().await;
+    admin.close().await;
+    drop(dir);
+    schema.drop().await;
+    common::resume(outcome);
+}
