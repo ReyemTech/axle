@@ -159,32 +159,107 @@ pg_storage_matrix!(
 );
 
 pg_storage_matrix!(
-    concurrent_disables_leave_one_active,
+    default_scope_cannot_be_disabled,
     |storage: Arc<dyn Storage>, a: ScopeInfo, b: ScopeInfo| async move {
+        // `a` is `default`, which every storage binds when it opens: with another active
+        // scope it is still refused, alone or raced with a disable of `b`.
+        assert_eq!(a.name, axle::store::DEFAULT_SCOPE_NAME);
+        assert!(matches!(
+            storage.disable_scope(a.id, T0).await,
+            Err(StoreError::DefaultScope)
+        ));
         for _ in 0..5 {
             let (one, two) = tokio::join!(
                 storage.disable_scope(a.id, T0),
                 storage.disable_scope(b.id, T0)
             );
-            let refused = [&one, &two]
-                .iter()
-                .filter(|r| matches!(r, Err(StoreError::LastActiveScope)))
-                .count();
-            assert_eq!(refused, 1, "{one:?} {two:?}");
-            assert!(one.is_ok() || two.is_ok(), "{one:?} {two:?}");
-            let active = storage
+            assert!(matches!(one, Err(StoreError::DefaultScope)), "{one:?}");
+            assert!(two.is_ok(), "{two:?}");
+            let active: Vec<_> = storage
                 .list_scopes(None, 10)
                 .await
                 .unwrap()
                 .into_iter()
                 .filter(|s| s.state == axle::domain::ScopeState::Active)
-                .count();
-            assert_eq!(active, 1);
-            storage.enable_scope(a.id).await.unwrap();
+                .map(|s| s.id)
+                .collect();
+            assert_eq!(active, vec![a.id]);
             storage.enable_scope(b.id).await.unwrap();
         }
+        // So it can never be purged either.
+        assert!(matches!(
+            storage.purge_scope(a.id, 10, T0).await,
+            Err(StoreError::ScopeActive)
+        ));
+        assert!(storage.scope(a.id).await.unwrap().is_some());
     }
 );
+
+/// Holds the token's row lock (as `grant_token_scope` does) and grants it scope A while a
+/// purge of B, the token's only scope so far, runs its final call: the purge waits for the
+/// grant, sees it, and leaves the token alive and resolving in A.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn purge_waits_for_a_grant_in_flight() {
+    let (storage, a, b, schema) = crate::common::pg_two_scopes_storage().await;
+    let admin = schema.admin_pool().await;
+    let outcome = crate::common::catch_body(async move {
+        let b_store = storage.scope(b.id).await.unwrap().unwrap();
+        let token = TokenId::new();
+        b_store
+            .insert_token(token, "moving", "hash-moving", T0)
+            .await
+            .unwrap();
+        storage.disable_scope(b.id, T0).await.unwrap();
+
+        let mut grant = admin.begin().await.unwrap();
+        sqlx::query("SELECT id FROM tokens WHERE id = $1 FOR UPDATE")
+            .bind(token.as_uuid())
+            .fetch_one(&mut *grant)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO token_grants (token_id, scope_id, granted_at) VALUES ($1, $2, $3)",
+        )
+        .bind(token.as_uuid())
+        .bind(a.id.as_uuid())
+        .bind(T0)
+        .execute(&mut *grant)
+        .await
+        .unwrap();
+
+        // B holds no rows, so this is the final call; it blocks on the token's lock.
+        let purge = {
+            let storage = storage.clone();
+            tokio::spawn(async move { storage.purge_scope(b.id, 100, T0).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!purge.is_finished(), "the purge waits for the grant");
+        grant.commit().await.unwrap();
+        let done = purge.await.unwrap().unwrap();
+        assert!(done.done, "{done:?}");
+
+        let revoked: Option<time::OffsetDateTime> =
+            sqlx::query_scalar("SELECT revoked_at FROM tokens WHERE id = $1")
+                .bind(token.as_uuid())
+                .fetch_one(&admin)
+                .await
+                .unwrap();
+        assert_eq!(revoked, None, "granted elsewhere, so not revoked");
+        assert_eq!(
+            of(&storage, ScopeKeyKind::Token, "hash-moving").await,
+            Some(a.id)
+        );
+        let a_store = storage.scope(a.id).await.unwrap().unwrap();
+        assert_eq!(
+            a_store.use_token("hash-moving", T0).await.unwrap(),
+            Some(token)
+        );
+        admin.close().await;
+    })
+    .await;
+    schema.drop().await;
+    crate::common::resume(outcome);
+}
 
 /// Rows with `scope_id = scope` in each of `PURGE_ORDER`'s tables, read as the admin role
 /// (no row-level security).
@@ -236,7 +311,18 @@ async fn purge_scope_empties_every_table() {
     let (storage, a, b, schema) = crate::common::pg_two_scopes_storage().await;
     let admin = schema.admin_pool().await;
     let raw_b = schema.pool_in(b.id).await;
-    let outcome = crate::common::catch_body(purge_body(storage, a, b, admin, raw_b)).await;
+    let backend = schema.backend_as(crate::common::APP_ROLE);
+    let outcome = crate::common::catch_body(async move {
+        purge_body(storage, a.clone(), b, admin, raw_b).await;
+        // The database still opens: `default` (A) is never purged.
+        let reopened = axle::store::open_storage(&backend)
+            .await
+            .expect("reopen after purging B");
+        let scopes = reopened.list_scopes(None, 10).await.unwrap();
+        assert_eq!(scopes.iter().map(|s| s.id).collect::<Vec<_>>(), vec![a.id]);
+        assert!(reopened.scope(a.id).await.unwrap().is_some());
+    })
+    .await;
     schema.drop().await;
     crate::common::resume(outcome);
 }

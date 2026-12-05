@@ -241,8 +241,9 @@ An embedder that serves several scopes from one process builds one `AppState` pe
 - **Offboarding.** `Storage::disable_scope` flips the scope to `disabled`: `scope` and
   `scope_of_key` answer `None`, `token_scopes` leaves it out and `use_token` refuses in it,
   so even a handle taken earlier stops authenticating. Its keys, grants, tokens and rows
-  stay, and `enable_scope` undoes it. The last active scope cannot be disabled
-  (`LastActiveScope`; on SQLite, which holds one, always). `disabled_scope` hands out a
+  stay, and `enable_scope` undoes it. `default` cannot be disabled (`DefaultScope`; on
+  SQLite, which holds only it, always): every storage binds it when it opens, so it is
+  never purged and some scope always stays active (`LastActiveScope` guards the rest). `disabled_scope` hands out a
   handle for a final `archive_export`. `purge_scope(scope, batch, now)` then deletes the
   disabled scope's rows in short transactions of at most `batch` rows, children before
   parents (`PURGE_ORDER`, self-references nulled first, every statement filtered on

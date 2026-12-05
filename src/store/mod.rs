@@ -113,6 +113,9 @@ pub enum StoreError {
     /// `Storage::disable_scope` on the only active scope.
     #[error("the last active scope cannot be disabled")]
     LastActiveScope,
+    /// `Storage::disable_scope` on the `default` scope, which every storage binds at open.
+    #[error("the default scope cannot be disabled")]
+    DefaultScope,
     /// `Storage::purge_scope` on a scope that is still active.
     #[error("disable the scope before purging it")]
     ScopeActive,
@@ -1512,9 +1515,10 @@ pub trait Storage: Send + Sync {
     /// Sets `state = 'disabled'` and `disabled_at = now`. From then on `scope` and
     /// `scope_of_key` answer `None`, `Store::token_scopes` omits it, and `Store::use_token`
     /// refuses in it, so a handle taken before stops authenticating too. Keys, grants,
-    /// tokens and rows stay, so it is reversible (`enable_scope`). `LastActiveScope` for the
-    /// last active scope (always so on SQLite, which holds one); `NotFound("scope")` for an
-    /// unknown id; a no-op when already disabled.
+    /// tokens and rows stay, so it is reversible (`enable_scope`). `DefaultScope` for the
+    /// `default` scope, which `open_storage` binds (so it is never purged either; on SQLite,
+    /// which holds only it, always); `LastActiveScope` for the last active scope;
+    /// `NotFound("scope")` for an unknown id; a no-op when already disabled.
     async fn disable_scope(&self, scope: ScopeId, now: OffsetDateTime) -> StoreResult<()>;
     /// Back to `active` with `disabled_at` cleared; a no-op when active; `NotFound("scope")`
     /// for an unknown id.

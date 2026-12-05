@@ -158,11 +158,12 @@ pub(crate) trait ScopeBackend: Store + 'static {
     async fn insert_scope(&self, _name: &str, _now: OffsetDateTime) -> StoreResult<ScopeInfo> {
         Err(StoreError::SingleScope)
     }
-    /// `Storage::disable_scope`. On a backend that holds one scope, that scope is the last
-    /// active one.
+    /// `Storage::disable_scope`. On a backend that holds one scope, that scope is `default`
+    /// (and the last active one).
     async fn disable_scope_row(&self, scope: ScopeId, _now: OffsetDateTime) -> StoreResult<()> {
         match self.scope_row(scope).await? {
             None => Err(StoreError::NotFound("scope")),
+            Some(s) if s.name == DEFAULT_SCOPE_NAME => Err(StoreError::DefaultScope),
             Some(_) => Err(StoreError::LastActiveScope),
         }
     }

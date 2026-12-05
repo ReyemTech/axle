@@ -533,7 +533,7 @@ async fn sqlite_scope_id_never_changes() {
 }
 
 backend_matrix!(
-    last_active_scope_cannot_be_disabled,
+    default_scope_cannot_be_disabled,
     |backend: Backend| async move {
         let now = datetime!(2026-12-05 9:00 UTC);
         let storage = open_storage(&backend).await.unwrap();
@@ -544,7 +544,7 @@ backend_matrix!(
             .unwrap();
         assert!(matches!(
             storage.disable_scope(default.id, now).await,
-            Err(StoreError::LastActiveScope)
+            Err(StoreError::DefaultScope)
         ));
         assert!(matches!(
             storage.disable_scope(ScopeId::new(), now).await,

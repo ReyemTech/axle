@@ -12,7 +12,8 @@ use super::common::parse_text;
 use crate::domain::{ScopeId, ScopeInfo, ScopeState};
 use crate::store::scopes::ScopeBackend;
 use crate::store::{
-    Isolation, PURGE_ORDER, PURGE_SELF_REFS, PurgeProgress, ScopeKeyKind, StoreError, StoreResult,
+    DEFAULT_SCOPE_NAME, Isolation, PURGE_ORDER, PURGE_SELF_REFS, PurgeProgress, ScopeKeyKind,
+    StoreError, StoreResult,
 };
 
 pub(super) fn scope_from(row: &PgRow) -> StoreResult<ScopeInfo> {
@@ -146,6 +147,16 @@ impl ScopeBackend for PostgresStore {
                 Err(StoreError::NotFound("scope"))
             };
         }
+        // Every storage binds `default` when it opens (`bind_default`): purging it would
+        // leave the database unopenable, so it is never disabled.
+        let name: String = sqlx::query_scalar("SELECT name FROM scopes WHERE id = $1")
+            .bind(scope.as_uuid())
+            .fetch_one(&mut *tx)
+            .await?;
+        if name == DEFAULT_SCOPE_NAME {
+            tx.rollback().await?;
+            return Err(StoreError::DefaultScope);
+        }
         if active.len() == 1 {
             tx.rollback().await?;
             return Err(StoreError::LastActiveScope);
@@ -255,6 +266,17 @@ impl ScopeBackend for PostgresStore {
         }
         // Every scoped table is empty: the scope's keys, grants and row go.
         let deleted = batch - left;
+        // Lock the scope's tokens first, in id order, as `grant_token_scope` and
+        // `revoke_token_scope` do: a grant in flight commits before the statements below
+        // (each a fresh snapshot) decide which tokens are left with no grant.
+        sqlx::query(
+            "SELECT t.id FROM tokens t
+              WHERE t.id IN (SELECT g.token_id FROM token_grants g WHERE g.scope_id = $1)
+              ORDER BY t.id FOR UPDATE OF t",
+        )
+        .bind(scope.as_uuid())
+        .fetch_all(&mut *tx)
+        .await?;
         sqlx::query(
             "WITH taken AS (DELETE FROM token_grants WHERE scope_id = $1 RETURNING token_id)
              UPDATE tokens t SET revoked_at = COALESCE(t.revoked_at, $2)
