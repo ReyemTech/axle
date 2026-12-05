@@ -126,6 +126,8 @@ impl PostgresStore {
             "UPDATE tokens t SET last_used_at = $1 WHERE hash = $2 AND revoked_at IS NULL
                 AND EXISTS (SELECT 1 FROM token_grants g
                              WHERE g.token_id = t.id AND g.scope_id = axl_current_scope())
+                AND EXISTS (SELECT 1 FROM scopes s
+                             WHERE s.id = axl_current_scope() AND s.state = 'active')
              RETURNING id",
         )
         .bind(now)

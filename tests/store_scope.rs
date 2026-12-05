@@ -531,3 +531,55 @@ async fn sqlite_scope_id_never_changes() {
         .unwrap();
     raw.close().await;
 }
+
+backend_matrix!(
+    default_scope_cannot_be_disabled,
+    |backend: Backend| async move {
+        let now = datetime!(2026-12-05 9:00 UTC);
+        let storage = open_storage(&backend).await.unwrap();
+        let default = storage
+            .scope_by_name(DEFAULT_SCOPE_NAME)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            storage.disable_scope(default.id, now).await,
+            Err(StoreError::DefaultScope)
+        ));
+        assert!(matches!(
+            storage.disable_scope(ScopeId::new(), now).await,
+            Err(StoreError::NotFound("scope"))
+        ));
+        let after = storage.scope_by_name(DEFAULT_SCOPE_NAME).await.unwrap();
+        assert_eq!(after, Some(default.clone()), "nothing changed");
+        assert!(storage.scope(default.id).await.unwrap().is_some());
+    }
+);
+
+backend_matrix!(purge_refuses_active_scope, |backend: Backend| async move {
+    let now = datetime!(2026-12-05 9:00 UTC);
+    let storage = open_storage(&backend).await.unwrap();
+    let default = storage
+        .scope_by_name(DEFAULT_SCOPE_NAME)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        storage.purge_scope(default.id, 100, now).await,
+        Err(StoreError::ScopeActive)
+    ));
+    assert_eq!(
+        storage.purge_scope(ScopeId::new(), 100, now).await.unwrap(),
+        axle::store::PurgeProgress {
+            deleted: 0,
+            done: true
+        }
+    );
+    storage.enable_scope(default.id).await.unwrap();
+    assert!(matches!(
+        storage.enable_scope(ScopeId::new()).await,
+        Err(StoreError::NotFound("scope"))
+    ));
+    assert!(storage.disabled_scope(default.id).await.unwrap().is_none());
+    assert!(storage.scope(default.id).await.unwrap().is_some());
+});

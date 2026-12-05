@@ -824,3 +824,96 @@ async fn fk_add_times_out_not_blocks() {
     schema.drop().await;
     common::resume(outcome);
 }
+
+/// `PURGE_ORDER` is exactly the scoped tables, and every foreign key between two of them
+/// has its child first, but for the self-references, which `PURGE_SELF_REFS` names in full.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn purge_order_matches_catalogue() {
+    use axle::store::{PURGE_ORDER, PURGE_SELF_REFS};
+    let (_store, schema) = pg_store().await;
+    let admin = schema.admin_pool().await;
+    let outcome = common::catch_body(async move {
+        let mut scoped: Vec<String> = sqlx::query_scalar(
+            "SELECT c.relname::text FROM pg_class c
+              WHERE c.relnamespace = current_schema()::regnamespace AND c.relkind = 'r'
+              ORDER BY 1",
+        )
+        .fetch_all(&admin)
+        .await
+        .unwrap();
+        scoped.retain(|t| !UNSCOPED.contains(&t.as_str()));
+        let mut order: Vec<String> = PURGE_ORDER.iter().map(|t| t.to_string()).collect();
+        order.sort();
+        assert_eq!(order, scoped, "PURGE_ORDER is the scoped tables");
+
+        let fks: Vec<(String, String, Vec<String>)> = sqlx::query_as(
+            "SELECT c.conrelid::regclass::text, c.confrelid::regclass::text,
+                    ARRAY(SELECT a.attname::text FROM unnest(c.conkey) k(n)
+                            JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.n
+                           WHERE a.attname <> 'scope_id')
+               FROM pg_constraint c
+              WHERE c.contype = 'f' AND c.connamespace = current_schema()::regnamespace",
+        )
+        .fetch_all(&admin)
+        .await
+        .unwrap();
+        let pos = |t: &str| PURGE_ORDER.iter().position(|x| *x == t);
+        let mut self_refs: Vec<(String, String)> = Vec::new();
+        for (child, parent, cols) in fks {
+            let (Some(c), Some(p)) = (pos(&child), pos(&parent)) else {
+                continue;
+            };
+            if c == p {
+                for col in cols {
+                    self_refs.push((child.clone(), col));
+                }
+                continue;
+            }
+            assert!(c < p, "{child} must be purged before {parent}");
+        }
+        self_refs.sort();
+        let mut want: Vec<(String, String)> = PURGE_SELF_REFS
+            .iter()
+            .flat_map(|(t, cols)| cols.iter().map(|c| (t.to_string(), c.to_string())))
+            .collect();
+        want.sort();
+        assert_eq!(
+            self_refs, want,
+            "PURGE_SELF_REFS names every self-reference"
+        );
+        admin.close().await;
+    })
+    .await;
+    schema.drop().await;
+    common::resume(outcome);
+}
+
+/// A purge (and any per-scope scan) finds a scope's rows through an index: every scoped
+/// table has one whose first column is `scope_id`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_scoped_table_has_scope_index() {
+    let (_store, schema) = pg_store().await;
+    let admin = schema.admin_pool().await;
+    let outcome = common::catch_body(async move {
+        let missing: Vec<String> = sqlx::query_scalar(
+            "SELECT c.relname::text FROM pg_class c
+              WHERE c.relnamespace = current_schema()::regnamespace AND c.relkind = 'r'
+                AND EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.oid
+                               AND a.attname = 'scope_id' AND NOT a.attisdropped)
+                AND c.relname NOT IN ('scope_keys', 'token_grants')
+                AND NOT EXISTS (
+                    SELECT 1 FROM pg_index i
+                      JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = i.indkey[0]
+                     WHERE i.indrelid = c.oid AND a.attname = 'scope_id')
+              ORDER BY 1",
+        )
+        .fetch_all(&admin)
+        .await
+        .unwrap();
+        assert!(missing.is_empty(), "no scope_id index: {missing:?}");
+        admin.close().await;
+    })
+    .await;
+    schema.drop().await;
+    common::resume(outcome);
+}

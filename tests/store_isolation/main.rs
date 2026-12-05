@@ -24,6 +24,7 @@ mod links;
 mod messages;
 mod metrics;
 mod needs_you;
+mod offboard;
 mod projects;
 mod references;
 mod reservations;

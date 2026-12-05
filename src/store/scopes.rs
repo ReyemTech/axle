@@ -45,6 +45,77 @@ pub enum Isolation {
     },
 }
 
+/// What one `Storage::purge_scope` call did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PurgeProgress {
+    /// Rows deleted (and self-references nulled) in scoped tables by this call.
+    pub deleted: u64,
+    /// The scope is gone: its rows, keys, grants and `scopes` row.
+    pub done: bool,
+}
+
+/// The order a purge empties the 44 scoped tables in: every table comes before the tables
+/// it references (read from the foreign-key graph; `tests/pg_rls.rs` pins it), so no
+/// delete waits on a child row or fires an `ON DELETE` action.
+pub const PURGE_ORDER: [&str; 44] = [
+    // No scoped table references these.
+    "account_limits",
+    "agent_cursors",
+    "delegations",
+    "delivery_hooks",
+    "delivery_signals",
+    "delivery_versions",
+    "enrollments",
+    "file_reservations",
+    "github_cache",
+    "github_health",
+    "host_aliases",
+    "host_releases",
+    "message_recipients",
+    "needs_you_hides",
+    "outbox",
+    "pending_pr_merges",
+    "pending_wakes",
+    "project_aliases",
+    "project_delivery",
+    "project_wake_settings",
+    "review_findings",
+    "server_settings",
+    "session_handoffs",
+    "session_limit_accounts",
+    "session_runtime",
+    "session_tools",
+    "setting_events",
+    "settings",
+    "task_events",
+    "task_links",
+    "task_projects",
+    "task_stages",
+    "task_workspaces",
+    "untracked_prs",
+    "usage_allocations",
+    "wake_attempts",
+    // Referenced only by the tables above.
+    "messages",
+    "runners",
+    "task_prs",
+    "usage_records",
+    // The core, children first.
+    "tasks",
+    "sessions",
+    "agents",
+    "projects",
+];
+
+/// Self-references a purge nulls (in batches, counted in `deleted`) before deleting the
+/// table's rows, so a row never waits on another row of the same table.
+pub const PURGE_SELF_REFS: [(&str, &[&str]); 4] = [
+    ("messages", &["reply_to"]),
+    ("tasks", &["parent_id", "origin_task_id", "waiting_task_id"]),
+    ("agents", &["merged_into"]),
+    ("projects", &["merged_into"]),
+];
+
 /// The name of the scope every database starts with (created by migration, its id a random
 /// UUIDv7).
 pub const DEFAULT_SCOPE_NAME: &str = "default";
@@ -86,6 +157,37 @@ pub(crate) trait ScopeBackend: Store + 'static {
     /// one scope.
     async fn insert_scope(&self, _name: &str, _now: OffsetDateTime) -> StoreResult<ScopeInfo> {
         Err(StoreError::SingleScope)
+    }
+    /// `Storage::disable_scope`. On a backend that holds one scope, that scope is `default`
+    /// (and the last active one).
+    async fn disable_scope_row(&self, scope: ScopeId, _now: OffsetDateTime) -> StoreResult<()> {
+        match self.scope_row(scope).await? {
+            None => Err(StoreError::NotFound("scope")),
+            Some(s) if s.name == DEFAULT_SCOPE_NAME => Err(StoreError::DefaultScope),
+            Some(_) => Err(StoreError::LastActiveScope),
+        }
+    }
+    /// `Storage::enable_scope`. On a backend that holds one scope, it is always active.
+    async fn enable_scope_row(&self, scope: ScopeId) -> StoreResult<()> {
+        match self.scope_row(scope).await? {
+            None => Err(StoreError::NotFound("scope")),
+            Some(_) => Ok(()),
+        }
+    }
+    /// `Storage::purge_scope`. On a backend that holds one scope, it is always active.
+    async fn purge_batch(
+        &self,
+        scope: ScopeId,
+        _batch: u32,
+        _now: OffsetDateTime,
+    ) -> StoreResult<PurgeProgress> {
+        match self.scope_row(scope).await? {
+            None => Ok(PurgeProgress {
+                deleted: 0,
+                done: true,
+            }),
+            Some(_) => Err(StoreError::ScopeActive),
+        }
     }
 }
 
@@ -149,5 +251,40 @@ impl<S: ScopeBackend> Storage for TableScopes<S> {
 
     async fn isolation(&self) -> StoreResult<Isolation> {
         self.store.isolation().await
+    }
+
+    async fn disable_scope(&self, scope: ScopeId, now: OffsetDateTime) -> StoreResult<()> {
+        self.store.disable_scope_row(scope, now).await
+    }
+
+    async fn enable_scope(&self, scope: ScopeId) -> StoreResult<()> {
+        self.store.enable_scope_row(scope).await
+    }
+
+    async fn disabled_scope(&self, scope: ScopeId) -> StoreResult<Option<Arc<dyn Store>>> {
+        let disabled = self
+            .store
+            .scope_row(scope)
+            .await?
+            .is_some_and(|s| s.state == ScopeState::Disabled);
+        if !disabled {
+            return Ok(None);
+        }
+        if scope == self.store.bound_scope() {
+            return Ok(Some(self.store.clone() as Arc<dyn Store>));
+        }
+        Ok(self
+            .store
+            .rebound(scope)
+            .map(|s| Arc::new(s) as Arc<dyn Store>))
+    }
+
+    async fn purge_scope(
+        &self,
+        scope: ScopeId,
+        batch: u32,
+        now: OffsetDateTime,
+    ) -> StoreResult<PurgeProgress> {
+        self.store.purge_batch(scope, batch, now).await
     }
 }
