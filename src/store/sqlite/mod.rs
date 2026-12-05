@@ -895,6 +895,10 @@ impl Store for SqliteStore {
         SqliteStore::clear_task_reservations(self, task).await
     }
 
+    async fn wake_due_at(&self, now: OffsetDateTime) -> StoreResult<Option<OffsetDateTime>> {
+        SqliteStore::wake_due_at(self, now).await
+    }
+
     async fn expire_reservations(
         &self,
         now: OffsetDateTime,

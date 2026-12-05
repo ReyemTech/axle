@@ -216,6 +216,29 @@ with `format!` (the archive) are reviewed by hand. Two triggers per table abort 
 that leaves `scope_id` empty and any change of it. An archive leaves `scope_id` out: import takes the target
 handle's scope, and the header records the source scope.
 
+### Extension points
+
+An embedder that serves several scopes from one process builds one `AppState` per scope
+(over `Storage::scope`) and uses these instead of the binary's environment and tickers:
+
+- **GitHub credentials.** `AppState::with_github(read, merge)` sets the scope's providers
+  (`GithubCredentials`, asked per repository and purpose): `state.github`, a fresh poller
+  handle, and the **Merge PR** client (`ByPurpose`, only when a merge provider is given).
+  `Poller::from_state` builds the scope's poller over the read provider. The binary calls
+  `with_github` with `AXL_GITHUB_TOKEN` and `AXL_GITHUB_MERGE_TOKEN`.
+- **Scheduling.** `AppState::tick_once` runs one pass of the wake, handoff and autonomy
+  loops `axl serve` runs on timers. `WakeService::next_due` says when the wake loop next has
+  timed work (a receiver lease or reservation end, a task lease expiry, a settled flush);
+  it does not cover work that waits for a free session, so call `tick_once` at
+  `min(next_due, last tick + TICK)`. `Poller::cycle_once(cap)` runs one GitHub cycle under
+  a caller's request cap and reports the budget left (`remaining`) and when the token may
+  be used again (`retry_at`). The handoff bus subscriber stays a task per `AppState`.
+- **Archive sequence numbers.** `messages.seq` and `setting_events.seq` are identities
+  shared by every scope of a Postgres database, so an import (plain or merge) shifts the
+  archive's numbers (`SeqShift`) past the highest any scope has used: `MergeDb::max_of`
+  reads the identity sequence as well as the scope's rows. With one scope and an empty
+  target the shift is zero.
+
 Migrations are embedded and run at every start. `0001`–`0015` are sequential; later ones
 are named `YYYYMMDDHHMM_name.sql` so parallel branches never collide, and sqlx applies a
 pending lower version even after a higher one ran (see `AGENTS.md`, "Migration versions").

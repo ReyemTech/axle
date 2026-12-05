@@ -100,7 +100,9 @@ pub trait MergeDb: Send {
         by: &[(&'static str, Col)],
         values: &ArchiveRow,
     ) -> StoreResult<()>;
-    /// `MAX(col)` of `table`, 0 when it is empty.
+    /// The highest value of `col` any scope has used, 0 when none has: `MAX(col)` of
+    /// `table`, and on Postgres also the column's identity sequence, which every scope
+    /// shares (row-level security hides other scopes' rows, not their numbers).
     async fn max_of(&mut self, table: &'static str, col: &'static str) -> StoreResult<i64>;
     /// Gives `agent` a receipt for every project or task message still due to it (the
     /// store's own "pending" rule), as a project merge does before moving cursors. Returns the
@@ -537,6 +539,41 @@ struct CursorCollapse {
     source: Vec<i64>,
 }
 
+/// How far an import moves the database-wide sequence numbers of the archive's rows, so
+/// they never collide with a number any scope of the target has used: `messages.seq` and
+/// `agent_cursors.acked_seq` by `message`, `setting_events.seq` by `setting`. A merge and a
+/// plain import both apply it; with one scope and an empty target it is zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SeqShift {
+    pub message: i64,
+    pub setting: i64,
+}
+
+impl SeqShift {
+    /// The target's highest used numbers (`MergeDb::max_of`), read on the import's
+    /// transaction under its locks.
+    pub async fn read(db: &mut dyn MergeDb) -> StoreResult<Self> {
+        Ok(Self {
+            message: db.max_of("messages", "seq").await?,
+            setting: db.max_of("setting_events", "seq").await?,
+        })
+    }
+
+    /// Shifts `row`'s sequence column if `table` has one, returning its new value; `None`
+    /// for every other table.
+    pub fn apply(&self, table: &str, row: &mut ArchiveRow) -> StoreResult<Option<i64>> {
+        let (col, by) = match table {
+            "messages" => ("seq", self.message),
+            "agent_cursors" => ("acked_seq", self.message),
+            "setting_events" => ("seq", self.setting),
+            _ => return Ok(None),
+        };
+        let n = field_i64(row, table, col)?.unwrap_or(0) + by;
+        row.insert(col.to_string(), Value::from(n));
+        Ok(Some(n))
+    }
+}
+
 /// The state of one merge.
 pub struct Merger {
     opts: MergeOptions,
@@ -544,8 +581,7 @@ pub struct Merger {
     remap: HashMap<String, String>,
     /// The same remaps with the table each was made in, in order.
     remapped: Vec<(&'static str, String, String)>,
-    message_offset: i64,
-    setting_offset: i64,
+    shift: SeqShift,
     max_setting_seq: i64,
     /// Target ids of the usage records source records folded into.
     folded_usage: HashSet<String>,
@@ -597,15 +633,13 @@ fn rewrite_json(v: &mut Value, remap: &HashMap<String, String>) {
 impl Merger {
     /// Reads the target's sequence maxima, the offsets every source seq moves by.
     pub async fn start(db: &mut dyn MergeDb, opts: MergeOptions) -> StoreResult<Self> {
-        let message_offset = db.max_of("messages", "seq").await?;
-        let setting_offset = db.max_of("setting_events", "seq").await?;
+        let shift = SeqShift::read(db).await?;
         Ok(Self {
             opts,
             remap: HashMap::new(),
             remapped: Vec::new(),
-            message_offset,
-            setting_offset,
-            max_setting_seq: setting_offset,
+            shift,
+            max_setting_seq: shift.setting,
             folded_usage: HashSet::new(),
             skipped_prs: HashSet::new(),
             project_keys: HashMap::new(),
@@ -686,12 +720,6 @@ impl Merger {
                 _ => {}
             }
         }
-    }
-
-    fn shift(row: &mut ArchiveRow, table: &str, col: &str, by: i64) -> StoreResult<i64> {
-        let n = field_i64(row, table, col)?.unwrap_or(0) + by;
-        row.insert(col.to_string(), Value::from(n));
-        Ok(n)
     }
 
     /// Prepares one archive row for the target; see the module docs.
@@ -777,7 +805,7 @@ impl Merger {
             }
             "agent_cursors" => self.cursor(db, row).await?,
             "messages" => {
-                Self::shift(row, table, "seq", self.message_offset)?;
+                self.shift.apply(table, row)?;
                 Step::Insert
             }
             "message_recipients" => self.receipt(db, row).await?,
@@ -808,7 +836,7 @@ impl Merger {
             }
             "settings" => self.setting(db, row).await?,
             "setting_events" => {
-                let seq = Self::shift(row, table, "seq", self.setting_offset)?;
+                let seq = self.shift.apply(table, row)?.unwrap_or_default();
                 self.max_setting_seq = self.max_setting_seq.max(seq);
                 Step::Insert
             }
@@ -1099,7 +1127,7 @@ impl Merger {
     /// message is in (a source cutoff is past every target message, by the shift).
     async fn cursor(&mut self, db: &mut dyn MergeDb, row: &mut ArchiveRow) -> StoreResult<Step> {
         let table = "agent_cursors";
-        let acked = Self::shift(row, table, "acked_seq", self.message_offset)?;
+        let acked = self.shift.apply(table, row)?.unwrap_or_default();
         let (Some(agent), Some(project)) = (s(row, "agent_id"), s(row, "project_id")) else {
             return Ok(Step::Insert);
         };
@@ -1694,8 +1722,8 @@ impl Merger {
             matched: self.matched,
             added: self.added,
             removed: self.removed,
-            message_seq_offset: self.message_offset,
-            setting_seq_offset: self.setting_offset,
+            message_seq_offset: self.shift.message,
+            setting_seq_offset: self.shift.setting,
             notes: self.notes,
             notes_truncated: self.notes_truncated,
         };

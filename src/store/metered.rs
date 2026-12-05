@@ -610,6 +610,10 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn wake_due_at(&self, now: OffsetDateTime) -> StoreResult<Option<OffsetDateTime>> {
+        self.timed("wake_due_at", self.inner.wake_due_at(now)).await
+    }
+
     async fn expire_reservations(
         &self,
         now: OffsetDateTime,

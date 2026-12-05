@@ -1260,3 +1260,137 @@ store_matrix!(wake_attempts_newest_first_filtered, |store: Arc<
         vec![same[1].id, same[0].id]
     );
 });
+
+store_matrix!(
+    wake_due_at_tracks_timers,
+    |store: Arc<dyn Store>| async move {
+        let clock = TestClock::new(T0);
+        let a = agent(&store, &clock).await;
+        let project = a.project.as_ref().unwrap().id;
+        let session = a.session.id;
+        assert_eq!(store.wake_due_at(T0).await.unwrap(), None, "idle");
+
+        // Open, unsanctioned and lapsed tasks add nothing.
+        let mut open = task_in(project, "open", T0);
+        open.sanctioned = true;
+        insert(&store, &open).await;
+        let mut unsanctioned = task_in(project, "unsanctioned", T0);
+        unsanctioned.status = TaskStatus::Claimed;
+        unsanctioned.owner_session_id = Some(session);
+        unsanctioned.owner_agent_id = Some(a.agent.id);
+        unsanctioned.lease_expires_at = Some(T0 + Duration::minutes(1));
+        insert(&store, &unsanctioned).await;
+        let mut lapsed = task_in(project, "lapsed", T0);
+        lapsed.sanctioned = true;
+        lapsed.status = TaskStatus::Claimed;
+        lapsed.owner_session_id = Some(session);
+        lapsed.owner_agent_id = Some(a.agent.id);
+        lapsed.lease_expires_at = Some(T0 - Duration::minutes(1));
+        insert(&store, &lapsed).await;
+        assert_eq!(store.wake_due_at(T0).await.unwrap(), None);
+
+        // A receiver lease alone.
+        let receiver = store
+            .claim_receiver(axle::store::ClaimReceiver {
+                session,
+                receiver: "w1".into(),
+                until: T0 + Duration::minutes(30),
+                replace: false,
+                now: T0,
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(receiver, axle::store::ReceiverClaim::Held { .. }),
+            "{receiver:?}"
+        );
+        assert_eq!(
+            store.wake_due_at(T0).await.unwrap(),
+            Some(T0 + Duration::minutes(30))
+        );
+        assert!(store.release_receiver(session, "w1").await.unwrap());
+        assert_eq!(store.wake_due_at(T0).await.unwrap(), None);
+
+        // A reservation alone.
+        store
+            .report_turn(
+                session,
+                Some(TurnState::Idle),
+                Some(WakeChannel::ClaudeSocket),
+                T0 - Duration::minutes(1),
+            )
+            .await
+            .unwrap();
+        store.touch_heartbeat(session, T0).await.unwrap();
+        let reservation = axle::store::Reservation {
+            session,
+            task: None,
+            now: T0,
+            until: T0 + Duration::minutes(2),
+            live_since: T0 - Duration::seconds(90),
+            idle_before: T0 - Duration::seconds(5),
+            new_job: false,
+            allow_unsanctioned: false,
+        };
+        assert!(store.reserve_session(&reservation).await.unwrap());
+        assert_eq!(
+            store.wake_due_at(T0).await.unwrap(),
+            Some(T0 + Duration::minutes(2))
+        );
+        // Already due is still reported, until a tick clears it.
+        assert_eq!(
+            store.wake_due_at(T0 + Duration::minutes(5)).await.unwrap(),
+            Some(T0 + Duration::minutes(2))
+        );
+        assert!(
+            store
+                .clear_session_reservation(session, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.wake_due_at(T0).await.unwrap(), None);
+
+        // A claimed task's lease alone.
+        let mut claimed = task_in(project, "claimed", T0);
+        claimed.sanctioned = true;
+        claimed.status = TaskStatus::Claimed;
+        claimed.owner_session_id = Some(session);
+        claimed.owner_agent_id = Some(a.agent.id);
+        claimed.lease_expires_at = Some(T0 + Duration::minutes(10));
+        insert(&store, &claimed).await;
+        assert_eq!(
+            store.wake_due_at(T0).await.unwrap(),
+            Some(T0 + Duration::minutes(10))
+        );
+        // Once it lapsed, `tick` places it whenever a session is free: no timer.
+        assert_eq!(
+            store.wake_due_at(T0 + Duration::minutes(10)).await.unwrap(),
+            None
+        );
+
+        // All three: the earliest wins.
+        store
+            .claim_receiver(axle::store::ClaimReceiver {
+                session,
+                receiver: "w1".into(),
+                until: T0 + Duration::minutes(30),
+                replace: false,
+                now: T0,
+            })
+            .await
+            .unwrap();
+        assert!(
+            store
+                .reserve_session(&axle::store::Reservation {
+                    until: T0 + Duration::minutes(4),
+                    ..reservation
+                })
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.wake_due_at(T0).await.unwrap(),
+            Some(T0 + Duration::minutes(4))
+        );
+    }
+);

@@ -1189,3 +1189,44 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(
+    next_due_includes_settled_flush,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let owner = env.session_of(PA, "a").await;
+        let task = env.task(PA, "fix the build", false).await;
+        env.claim(&owner, task.id).await;
+        env.busy(&owner).await;
+        env.human_post(task.id, "plan approved").await;
+        assert_eq!(env.pending(&owner).await.len(), 1);
+        let timers = env.store.wake_due_at(env.now()).await.unwrap();
+        assert_eq!(env.wake.next_due().await.unwrap(), timers, "no flush yet");
+
+        // The turn ends with the wake still held by the settle: the flush is due then.
+        let settled = env.now();
+        env.wake
+            .on_turn(owner.session.id, TurnState::Idle)
+            .await
+            .unwrap();
+        let due = env.wake.next_due().await.unwrap().expect("a flush is due");
+        assert!(
+            due <= settled + axle::service::wake::SETTLED_FLUSH,
+            "{due} after the flush"
+        );
+
+        // A tick before the flush's time keeps it.
+        env.wake.tick().await.unwrap();
+        assert_eq!(env.wake.next_due().await.unwrap(), Some(due));
+
+        // Past the settle, a tick sends it and only the timers are left.
+        env.clock.advance(Duration::seconds(6));
+        env.beat(&owner).await;
+        env.wake.tick().await.unwrap();
+        assert!(env.pending(&owner).await.is_empty());
+        assert_eq!(
+            env.wake.next_due().await.unwrap(),
+            env.store.wake_due_at(env.now()).await.unwrap()
+        );
+    }
+);

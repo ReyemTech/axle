@@ -339,8 +339,10 @@ The poller only reads. **Merge PR** on the task page
 `AXL_GITHUB_MERGE_TOKEN`, so this one can stay read-only. In Kubernetes, put each token in a
 Secret and set `github.tokenSecret.name` (and `github.mergeTokenSecret.name`) in the
 [Helm values](deploy/kubernetes.md#values-summary). The code reaches the token only through one
-credential seam (per repository and purpose), so a GitHub App or OAuth grant can replace it
-later.
+credential seam (`GithubCredentials`, asked per repository and purpose), so a GitHub App or
+OAuth grant can replace it later: an embedder passes its own read and merge providers to
+`AppState::with_github`, and the poller and **Merge PR** use them instead of the tokens
+(see [architecture](architecture.md#extension-points)).
 
 ### What it reads
 

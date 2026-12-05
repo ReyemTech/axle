@@ -53,7 +53,7 @@ impl SourceHealth {
     }
 
     pub async fn of(state: &AppState) -> StoreResult<Self> {
-        Self::load(&*state.store, state.config.github.token.is_some()).await
+        Self::load(&*state.store, state.github.is_some()).await
     }
 
     fn token_problem(&self) -> Option<&GithubHealth> {

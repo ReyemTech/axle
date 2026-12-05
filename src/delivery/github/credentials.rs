@@ -5,6 +5,7 @@
 //! the per-repo, per-purpose lookup of `GithubCredentials::token_for`.
 
 use std::fmt;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use secrecy::{ExposeSecret, SecretString};
@@ -99,6 +100,38 @@ impl GithubCredentials for StaticToken {
     }
 }
 
+/// The read and merge providers of one scope's GitHub source (see `AppState::with_github`).
+/// With no `merge` provider nothing can merge, so **Merge PR** is not offered.
+#[derive(Clone)]
+pub struct GithubProviders {
+    /// What the poller and every read use.
+    pub read: Arc<dyn GithubCredentials>,
+    /// What **Merge PR** uses; `None` turns merging off.
+    pub merge: Option<Arc<dyn GithubCredentials>>,
+}
+
+/// `Read` from the read provider, `Merge` from the merge provider (`None` without one): the
+/// credentials of the client **Merge PR** uses.
+#[derive(Clone)]
+pub struct ByPurpose(pub GithubProviders);
+
+#[async_trait]
+impl GithubCredentials for ByPurpose {
+    async fn token_for(
+        &self,
+        repo: &RepoRef,
+        purpose: TokenPurpose,
+    ) -> Result<Option<SecretToken>, CredentialError> {
+        match purpose {
+            TokenPurpose::Read => self.0.read.token_for(repo, purpose).await,
+            TokenPurpose::Merge => match &self.0.merge {
+                Some(merge) => merge.token_for(repo, purpose).await,
+                None => Ok(None),
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,6 +183,31 @@ mod tests {
             merge: Some(SecretToken::new("w".into())),
             ..read_only
         };
+        let w = both.token_for(&repo, TokenPurpose::Merge).await.unwrap();
+        assert_eq!(w.unwrap().expose(), "w");
+    }
+
+    #[tokio::test]
+    async fn by_purpose_routes_each_purpose() {
+        let repo = RepoRef::parse("acme/web").unwrap();
+        let read: Arc<dyn GithubCredentials> =
+            Arc::new(StaticToken(Some(SecretToken::new("r".into()))));
+        let none = ByPurpose(GithubProviders {
+            read: read.clone(),
+            merge: None,
+        });
+        let r = none.token_for(&repo, TokenPurpose::Read).await.unwrap();
+        assert_eq!(r.unwrap().expose(), "r");
+        assert!(
+            none.token_for(&repo, TokenPurpose::Merge)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let both = ByPurpose(GithubProviders {
+            read,
+            merge: Some(Arc::new(StaticToken(Some(SecretToken::new("w".into()))))),
+        });
         let w = both.token_for(&repo, TokenPurpose::Merge).await.unwrap();
         assert_eq!(w.unwrap().expose(), "w");
     }

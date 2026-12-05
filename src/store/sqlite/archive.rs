@@ -13,10 +13,10 @@ use super::SqliteStore;
 use crate::store::archive::{
     AgentMove, ArchiveFault, ArchiveRow, ArchiveSchema, ArchiveScope, ArchiveSink, ArchiveSnapshot,
     ArchiveSource, Col, Deferred, Exported, HostTask, ImportOutcome, ImportPlan, MergeDb, Merger,
-    Step, adjust_on_import, blocking_rows, check_order, count_delta, exported_tables, field_bool,
-    field_f64, field_i64, field_json, field_str, field_ts, field_uuid, insert_fault, is_null,
-    is_scoped, json_value, replace_values, setting_events_spec, token_in_export, token_select_list,
-    ts_text, verify_counts,
+    SeqShift, Step, adjust_on_import, blocking_rows, check_order, count_delta, exported_tables,
+    field_bool, field_f64, field_i64, field_json, field_str, field_ts, field_uuid, insert_fault,
+    is_null, is_scoped, json_value, replace_values, setting_events_spec, token_in_export,
+    token_select_list, ts_text, verify_counts,
 };
 use crate::store::{StoreError, StoreResult};
 
@@ -593,6 +593,12 @@ impl SqliteStore {
             Some(opts) => Some(Merger::start(&mut MergeConn(&mut tx, in_scope), opts).await?),
             None => None,
         };
+        // A plain import moves the sequence numbers past the target's too (a merge does it
+        // in `Merger::row`); into an empty target the shift is zero.
+        let plain_shift = match merger {
+            Some(_) => SeqShift::default(),
+            None => SeqShift::read(&mut MergeConn(&mut tx, in_scope)).await?,
+        };
         let mut inserted: BTreeMap<String, u64> =
             exported_tables().map(|(t, _)| (t.to_string(), 0)).collect();
         let mut sql: HashMap<&'static str, String> = HashMap::new();
@@ -610,6 +616,9 @@ impl SqliteStore {
                 );
             }
             adjust_on_import(name, &mut row);
+            if plain_shift != SeqShift::default() {
+                plain_shift.apply(name, &mut row)?;
+            }
             if let Some(m) = merger.as_mut()
                 && m.row(&mut MergeConn(&mut tx, in_scope), name, spec, &mut row)
                     .await?
