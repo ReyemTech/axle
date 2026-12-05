@@ -421,6 +421,8 @@ impl MergeDb for MergeConn<'_> {
         Ok(())
     }
 
+    /// A SQLite database holds one scope (`create_scope` is refused), so this scope's
+    /// maximum is the database's.
     async fn max_of(&mut self, table: &'static str, col: &'static str) -> StoreResult<i64> {
         Ok(sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT COALESCE(MAX(\"{col}\"), 0) FROM \"{table}\" WHERE {}",
