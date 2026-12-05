@@ -3,6 +3,7 @@
 //! the harness: the session file is `<its pid>.json`, and killing it is the harness exiting.
 
 use std::future::IntoFuture;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -204,23 +205,24 @@ fn harness(home: &Path, session: SessionId, url: &str) -> Reaped {
     Reaped(child)
 }
 
+fn watch_command(home: &Path, token: &str, session: SessionId, flags: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_axl"));
+    cmd.arg("watch")
+        .args(flags)
+        .args(["--session", &session.to_string()])
+        .env_clear()
+        .env("HOME", home)
+        .env("AXL_TOKEN", token)
+        .env("AXL_WATCH_RENEW_MS", "200")
+        .env("AXL_WATCH_POLL_MS", "100")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+
 fn watch(home: &Path, token: &str, session: SessionId, flags: &[&str]) -> Reaped {
-    Reaped(
-        Command::new(env!("CARGO_BIN_EXE_axl"))
-            .arg("watch")
-            .args(flags)
-            .args(["--session", &session.to_string()])
-            .env_clear()
-            .env("HOME", home)
-            .env("AXL_TOKEN", token)
-            .env("AXL_WATCH_RENEW_MS", "200")
-            .env("AXL_WATCH_POLL_MS", "100")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    )
+    Reaped(watch_command(home, token, session, flags).spawn().unwrap())
 }
 
 #[derive(Debug)]
@@ -413,14 +415,39 @@ async fn watch_releases_on_sighup() {
     let session = srv.register().await;
     let _harness = harness(&home.0, session, &srv.url);
 
-    let mut watcher = watch(&home.0, &srv.token, session, &[]);
+    let mut cmd = watch_command(&home.0, &srv.token, session, &[]);
+    // The lease is visible before the claim response reaches the child and Tokio installs
+    // its SIGHUP handler. Ignore startup signals in this child until Tokio replaces SIG_IGN.
+    // SAFETY: signal is async-signal-safe and the closure changes only the child's disposition.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::signal(libc::SIGHUP, libc::SIG_IGN) == libc::SIG_ERR {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut watcher = Reaped(cmd.spawn().unwrap());
     srv.holder(session, None).await;
     assert_eq!(srv.channel(session).await, WakeChannel::Monitor);
 
+    assert!(running(&mut watcher), "watcher exited before SIGHUP");
     let pid = libc::pid_t::try_from(watcher.0.id()).unwrap();
-    // SAFETY: signals only the watcher child this test started.
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
-    let out = finish(&mut watcher, Duration::from_secs(5)).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while running(&mut watcher) {
+        assert!(
+            Instant::now() < deadline,
+            "the watcher did not handle SIGHUP"
+        );
+        // SAFETY: signals only the watcher child this test started.
+        if unsafe { libc::kill(pid, libc::SIGHUP) } != 0 {
+            let error = std::io::Error::last_os_error();
+            assert!(!running(&mut watcher), "could not send SIGHUP: {error}");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let out = finish(&mut watcher, Duration::ZERO).await;
     assert_eq!(out.code, 0, "{out:?}");
     assert_eq!(srv.state.store.receiver_lease(session).await.unwrap(), None);
     assert_eq!(srv.channel(session).await, WakeChannel::None);
