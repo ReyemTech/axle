@@ -197,7 +197,15 @@ Postgres statements carry no scope filter of their own. `scopes`, `scope_keys`,
 policies do not apply to (superuser, `BYPASSRLS`, or owner of an unforced table) as
 `Bypassed`; `open_storage` then refuses more than one scope (disabled ones too) and `create_scope`
 refuses a second. With `AXL_MIGRATE_DATABASE_URL` the owner migrates and
-`postgres/roles.rs` grants the runtime role (`tests/pg_rls.rs`, `tests/store_isolation/`). On SQLite every statement binds the scope as `?1` (the
+`postgres/roles.rs` grants the runtime role (`tests/pg_rls.rs`, `tests/store_isolation/`).
+Foreign-key checks ignore row-level security, so on Postgres every foreign key to a scoped
+table is composite, `(scope_id, col) → parent (scope_id, id)`, against a unique
+`(scope_id, id)` index on the parent (the `id` primary keys stay): a row naming another
+scope's id is refused with 23503, which stores surface as `StoreError::Database` (services
+resolve ids under row-level security first and answer not-found). A `SET NULL` key names its
+column (`SET NULL (session_id)`), so `scope_id` stays. The 12 keys to the server-level
+`tokens` and `scopes` stay single-column; `catalogue_fks_are_composite` pins the inventory.
+SQLite keeps single-column keys, as it holds one scope. On SQLite every statement binds the scope as `?1` (the
 `ScopedPool` gives it as `scope()`; helpers take it as `in_scope`): inserts write it, and
 every other table reference (each `FROM`, `JOIN` and subquery) filters on
 `scope_id = ?1`, so no statement reads or changes another scope's rows. The other binds are

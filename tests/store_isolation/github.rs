@@ -61,19 +61,20 @@ pg_scope_matrix!(
             .await
             .unwrap()
         );
-        // An unguarded insert that names A's task: until PR 5's composite foreign keys refuse
-        // the reference, B may write a row of its own; A never sees it.
-        let _ =
-            w.b.start_pr_merge(
-                w.task.id,
-                &PendingPrMerge {
-                    pr_url: super::delivery::PR_URL.into(),
-                    uuid: "merge-1".into(),
-                    head_sha: "abc".into(),
-                    method: MergeMethod::Squash,
-                },
-            )
-            .await;
+        // An unguarded insert that names A's task: the composite foreign key refuses it, so
+        // B cannot leave a row that would turn A's own `start_pr_merge` into a no-op.
+        let pending = PendingPrMerge {
+            pr_url: super::delivery::PR_URL.into(),
+            uuid: "merge-1".into(),
+            head_sha: "abc".into(),
+            method: MergeMethod::Squash,
+        };
+        let err = w.b.start_pr_merge(w.task.id, &pending).await.unwrap_err();
+        assert!(
+            matches!(&err, axle::store::StoreError::Database(e)
+                if e.as_database_error().and_then(|d| d.code()).as_deref() == Some("23503")),
+            "{err}"
+        );
         assert!(
             !w.b.clear_pr_stack_parent(super::delivery::PR_URL)
                 .await
@@ -86,5 +87,6 @@ pg_scope_matrix!(
         assert_eq!(w.a.github_health().await.unwrap(), health);
         assert_eq!(w.a.task_pr(w.task.id).await.unwrap(), pr);
         assert!(w.a.pending_pr_merge(w.task.id).await.unwrap().is_none());
+        assert!(w.a.start_pr_merge(w.task.id, &pending).await.unwrap());
     }
 );

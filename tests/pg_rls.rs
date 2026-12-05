@@ -418,6 +418,20 @@ async fn migrate_role_split() {
         .await
         .unwrap();
         assert_eq!(owner, OWNER_ROLE);
+        // The owner validated the composite keys (lifting FORCE only for the check) and every
+        // scoped table is forced again.
+        let (unvalidated, unforced): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM pg_constraint
+                      WHERE contype = 'f' AND NOT convalidated
+                        AND connamespace = current_schema()::regnamespace),
+                    (SELECT count(*) FROM pg_class
+                      WHERE relnamespace = current_schema()::regnamespace AND relkind = 'r'
+                        AND relrowsecurity AND NOT relforcerowsecurity)",
+        )
+        .fetch_one(&admin)
+        .await
+        .unwrap();
+        assert_eq!((unvalidated, unforced), (0, 0));
 
         // The app role cannot lift the policy or record a migration; it may read them.
         for sql in [
@@ -659,6 +673,151 @@ async fn archive_import_never_lowers_sequences() {
         }
         // And B keeps writing.
         seed_seqs(b).await;
+        admin.close().await;
+    })
+    .await;
+    schema.drop().await;
+    common::resume(outcome);
+}
+
+/// The foreign keys to a scoped table: every one is composite (see
+/// `catalogue_fks_are_composite`). A literal, so a new one is a conscious change.
+const COMPOSITE_FKS: usize = 74;
+
+/// The foreign keys that stay single-column: their parent is server-level.
+const SINGLE_COLUMN_FKS: [&str; 12] = [
+    "enrollments_token_id_fkey",
+    "host_aliases_token_id_fkey",
+    "host_releases_token_id_fkey",
+    "messages_token_id_fkey",
+    "sessions_token_id_fkey",
+    "task_events_token_id_fkey",
+    "tasks_token_id_fkey",
+    "token_grants_token_id_fkey",
+    "usage_records_token_id_fkey",
+    "tokens_replaced_by_fkey",
+    "scope_keys_scope_id_fkey",
+    "token_grants_scope_id_fkey",
+];
+
+/// A foreign key's name, child, parent, child and parent columns, `convalidated`, and its
+/// definition.
+type FkRow = (
+    String,
+    String,
+    String,
+    Vec<String>,
+    Vec<String>,
+    bool,
+    String,
+);
+
+/// Foreign-key checks ignore row-level security, so a reference to a scoped table must name
+/// `scope_id` on both sides: then a row can only point at a parent of its own scope.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn catalogue_fks_are_composite() {
+    let (_store, schema) = pg_store().await;
+    let admin = schema.admin_pool().await;
+    let outcome = common::catch_body(async move {
+        let rows: Vec<FkRow> = sqlx::query_as(
+            "SELECT c.conname::text, c.conrelid::regclass::text, c.confrelid::regclass::text,
+                    ARRAY(SELECT a.attname::text FROM unnest(c.conkey) WITH ORDINALITY k(n, i)
+                            JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.n
+                           ORDER BY k.i),
+                    ARRAY(SELECT a.attname::text FROM unnest(c.confkey) WITH ORDINALITY k(n, i)
+                            JOIN pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.n
+                           ORDER BY k.i),
+                    c.convalidated, pg_get_constraintdef(c.oid)
+               FROM pg_constraint c
+              WHERE c.contype = 'f' AND c.connamespace = current_schema()::regnamespace
+              ORDER BY 1",
+        )
+        .fetch_all(&admin)
+        .await
+        .unwrap();
+        let mut composite = 0;
+        let mut single = Vec::new();
+        for (name, child, parent, cols, parent_cols, valid, def) in rows {
+            assert!(valid, "{name} is not validated");
+            if UNSCOPED.contains(&parent.as_str()) {
+                assert_eq!(cols.len(), 1, "{name}: {def}");
+                single.push(name);
+                continue;
+            }
+            composite += 1;
+            assert_eq!(
+                cols.first().map(String::as_str),
+                Some("scope_id"),
+                "{name}: {def}"
+            );
+            assert_eq!(
+                parent_cols.first().map(String::as_str),
+                Some("scope_id"),
+                "{name}: {def}"
+            );
+            assert!(cols.len() >= 2, "{child} → {parent}: {def}");
+            assert_eq!(cols.len(), parent_cols.len(), "{name}: {def}");
+            if name == "account_limits_session_id_fkey" {
+                assert!(def.ends_with("ON DELETE SET NULL (session_id)"), "{def}");
+            }
+            if name == "pending_pr_merges_task_id_pr_url_fkey" {
+                assert_eq!(cols, ["scope_id", "task_id", "pr_url"], "{def}");
+                assert!(def.ends_with("ON DELETE CASCADE"), "{def}");
+            }
+        }
+        assert_eq!(composite, COMPOSITE_FKS);
+        single.sort();
+        let mut want = SINGLE_COLUMN_FKS.map(String::from).to_vec();
+        want.sort();
+        assert_eq!(single, want);
+        admin.close().await;
+    })
+    .await;
+    schema.drop().await;
+    common::resume(outcome);
+}
+
+/// The swap migration's first drop needs ACCESS EXCLUSIVE on `tasks`. Behind an open write
+/// it fails with 55P03 once `lock_timeout` passes, instead of queueing every other statement
+/// on `tasks` behind it; once the write ends, the same SQL succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fk_add_times_out_not_blocks() {
+    let (_store, schema) = pg_store().await;
+    let admin = schema.admin_pool().await;
+    let outcome = common::catch_body(async move {
+        let swap = include_str!("../migrations/postgres/202612050230_scope_fk_swap.sql");
+        assert!(swap.contains("SET LOCAL lock_timeout = '5s';"));
+        let swap = swap.replace(
+            "SET LOCAL lock_timeout = '5s';",
+            "SET LOCAL lock_timeout = '1s';",
+        );
+
+        let mut writer = admin.begin().await.unwrap();
+        exec(&mut writer, "LOCK TABLE tasks IN ROW EXCLUSIVE MODE")
+            .await
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let mut tx = admin.begin().await.unwrap();
+        let err = sqlx::raw_sql(AssertSqlSafe(swap.clone()))
+            .execute(&mut *tx)
+            .await
+            .expect_err("the swap waits on the writer");
+        let waited = started.elapsed();
+        tx.rollback().await.unwrap();
+        assert_eq!(code(&err).as_deref(), Some("55P03"), "{err}");
+        assert!(
+            waited < std::time::Duration::from_secs(4),
+            "waited {waited:?}"
+        );
+
+        writer.rollback().await.unwrap();
+        let mut tx = admin.begin().await.unwrap();
+        sqlx::raw_sql(AssertSqlSafe(swap))
+            .execute(&mut *tx)
+            .await
+            .expect("the swap after the writer ends");
+        tx.rollback().await.unwrap();
         admin.close().await;
     })
     .await;

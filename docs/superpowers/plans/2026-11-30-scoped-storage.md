@@ -601,6 +601,18 @@ migrate before serving, Helm `maxSurge: 0`).
    on unreleased main since #172; v0.1.11 has no scope migrations), validation fails naming
    the constraint and key, and the server does not start; that is the intended outcome.
 
+> **As built.** Stamped `202612050229_scope_fk_parents`, `202612050230_scope_fk_swap`,
+> `202612050231_scope_fk_validate`. `VALIDATE CONSTRAINT` runs its check query as the
+> migrating role under that role's row-level security: an owner under `FORCE` checks only the
+> bound scope's rows (none bound: 42501) and still marks the key valid (verified on PG 16.15).
+> So a role that does not bypass row-level security lifts `FORCE` from child and parent around
+> each `VALIDATE` and restores it in the same transaction (ACCESS EXCLUSIVE until commit); a
+> superuser or `BYPASSRLS` role validates with the weak locks above. `insert_task` with a
+> parent in A and a `waiting_task_id` transition onto A's task are answered by their RLS
+> pre-checks (`ProjectMismatch`, `None`); the 23503 paths tested are `start_pr_merge`,
+> `insert_message`, `insert_task` with A's `origin_task_id` or project, and a raw
+> `waiting_task_id` update.
+
 #### Store and test-harness changes
 
 - **No insert changes.** Every insert takes `scope_id` from the column default

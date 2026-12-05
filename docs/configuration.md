@@ -328,7 +328,7 @@ client below it is told to run [`axl upgrade`](cli.md#axl-upgrade). See
 |---|---|---|
 | SQLite, relative path | `sqlite://./axl.db` | Relative to the server's working directory. |
 | SQLite, absolute path | `sqlite:///var/lib/axle/axl.db` | Three slashes before an absolute path. The file is created if missing; its directory must exist. Runs in WAL mode with one writer. |
-| Postgres | `postgres://axle:password@db.example.com:5432/axle` | `postgresql://` works too. Standard libpq-style query parameters such as `?sslmode=require` are accepted. |
+| Postgres | `postgres://axle:password@db.example.com:5432/axle` | PostgreSQL 15 or later. `postgresql://` works too. Standard libpq-style query parameters such as `?sslmode=require` are accepted. |
 
 The schema is migrated on every start, so `axl migrate` is only needed to migrate without
 starting the server.
@@ -377,6 +377,14 @@ schema, `SELECT, INSERT, UPDATE, DELETE` on its tables, use of its sequences and
 access to `_sqlx_migrations`; it serves as `axle_app` and never migrates with it. Both URLs
 must reach the same database and schema (`search_path`). Do not make `axle_app` a member of
 `axle_owner`: a member can act as the owner and disable the policies.
+
+A row can only reference rows of its own scope: every foreign key to a scoped table includes
+`scope_id`, because Postgres checks foreign keys without row-level security. The migration
+that validates these keys checks every existing row; if one names another scope's row, the
+server does not start and the error names the constraint and the key. Run as an owner that
+row-level security applies to, that migration briefly lifts `FORCE` (never committed) and
+holds exclusive locks on the tables while it scans them; the server migrates before it
+serves, so only other clients of the database wait.
 
 For Helm deployments, store both Postgres URLs in the Kubernetes Secret named by
 `database.existingSecret`. Set `database.urlKey` to the key for the serving role's URL and
