@@ -14,10 +14,10 @@ use super::PostgresStore;
 use crate::store::archive::{
     AgentMove, ArchiveFault, ArchiveRow, ArchiveSchema, ArchiveScope, ArchiveSink, ArchiveSnapshot,
     ArchiveSource, Col, Deferred, Exported, HostTask, ImportOutcome, ImportPlan, MergeDb, Merger,
-    Step, adjust_on_import, blocking_rows, check_order, count_delta, exported_tables, field_bool,
-    field_f64, field_i64, field_json, field_str, field_ts, field_uuid, insert_fault, is_null,
-    is_scoped, json_value, replace_values, setting_events_spec, token_in_export, token_select_list,
-    ts_text, verify_counts,
+    SeqShift, Step, adjust_on_import, blocking_rows, check_order, count_delta, exported_tables,
+    field_bool, field_f64, field_i64, field_json, field_str, field_ts, field_uuid, insert_fault,
+    is_null, is_scoped, json_value, replace_values, setting_events_spec, token_in_export,
+    token_select_list, ts_text, verify_counts,
 };
 use crate::store::{StoreError, StoreResult};
 
@@ -440,8 +440,14 @@ impl MergeDb for MergeConn<'_> {
     }
 
     async fn max_of(&mut self, table: &'static str, col: &'static str) -> StoreResult<i64> {
+        // Row-level security shows only this scope's rows, but the identity sequence is
+        // database-wide: its last value covers every scope's numbers. `lock_for_import` holds
+        // every exported table, so no scope can draw a number while this reads it.
         Ok(sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT COALESCE(MAX(\"{col}\"), 0)::int8 FROM \"{table}\""
+            "SELECT GREATEST(COALESCE(MAX(\"{col}\"), 0),
+                             COALESCE(pg_sequence_last_value(
+                                 pg_get_serial_sequence('{table}', '{col}')::regclass), 0))::int8
+               FROM \"{table}\""
         )))
         .fetch_one(&mut *self.0)
         .await?)
@@ -623,6 +629,12 @@ impl PostgresStore {
             Some(opts) => Some(Merger::start(&mut MergeConn(&mut tx), opts).await?),
             None => None,
         };
+        // A plain import moves the sequence numbers past every scope's too (a merge does it
+        // in `Merger::row`): the identities are database-wide.
+        let plain_shift = match merger {
+            Some(_) => SeqShift::default(),
+            None => SeqShift::read(&mut MergeConn(&mut tx)).await?,
+        };
         let mut inserted: BTreeMap<String, u64> =
             exported_tables().map(|(t, _)| (t.to_string(), 0)).collect();
         let mut sql: HashMap<&'static str, String> = HashMap::new();
@@ -640,6 +652,9 @@ impl PostgresStore {
                 );
             }
             adjust_on_import(name, &mut row);
+            if plain_shift != SeqShift::default() {
+                plain_shift.apply(name, &mut row)?;
+            }
             if let Some(m) = merger.as_mut()
                 && m.row(&mut MergeConn(&mut tx), name, spec, &mut row).await? == Step::Skip
             {

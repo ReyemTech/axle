@@ -948,6 +948,13 @@ pub trait Store: Send + Sync {
         &self,
         now: OffsetDateTime,
     ) -> StoreResult<Vec<(SessionId, Option<TaskId>)>>;
+    /// The earliest timer in this scope the wake ticker acts on: a receiver lease end
+    /// (`receiver_until` of a session with a receiver), a reservation end (`wake_until`), or
+    /// the lease expiry of a sanctioned `claimed`/`planning` task still after `now`. `None`
+    /// when there is none. A receiver lease or reservation may be in the past (already due;
+    /// `tick` clears it); a task lease that lapsed at or before `now` is left out, because
+    /// `tick` already places such a task whenever a session is free.
+    async fn wake_due_at(&self, now: OffsetDateTime) -> StoreResult<Option<OffsetDateTime>>;
     /// Sessions that are live (heartbeat at or after `live_since`), idle since at or before
     /// `idle_before`, wakeable and not reserved at `now`, with their agents: never-woken
     /// first, then least recently woken, then idle the longest. Leases, eligibility and the

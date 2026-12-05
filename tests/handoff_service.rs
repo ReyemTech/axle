@@ -2099,3 +2099,58 @@ store_matrix!(autonomy_sees_a_handoff_in_progress, |store: Arc<
     env.state.handoff.cancel(h.id, "no").await.unwrap();
     assert!(!env.state.handoff.in_progress(a.session.id).await.unwrap());
 });
+
+store_matrix!(
+    tick_once_runs_every_loop,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        // A due handoff: requested while busy, the session now idle.
+        let a = env.session().await;
+        env.busy(&a).await;
+        let h = env.human(&a).await.unwrap();
+        // A reservation that lapses before the pass.
+        let b = env.session_as("studio", "claude-code").await;
+        env.idle(&b).await;
+        env.idle(&a).await;
+        let now = env.now();
+        assert!(
+            env.store()
+                .reserve_session(&axle::store::Reservation {
+                    session: b.session.id,
+                    task: None,
+                    now,
+                    until: now + Duration::seconds(1),
+                    live_since: now - Duration::seconds(90),
+                    idle_before: now - Duration::seconds(5),
+                    new_job: false,
+                    allow_unsanctioned: false,
+                })
+                .await
+                .unwrap()
+        );
+        env.advance(Duration::seconds(2));
+        env.beat(&a).await;
+        env.beat(&b).await;
+        env.wakes();
+
+        env.state.tick_once().await.unwrap();
+
+        let lapsed = env
+            .store()
+            .get_session(b.session.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lapsed.wake_until, None, "the wake pass expired it");
+        assert_eq!(env.get(&h).await.state, HandoffState::Composing);
+        let body = env
+            .state
+            .metrics
+            .scrape(env.store(), env.now(), env.state.config.presence_stale)
+            .await;
+        for l in ["wake", "handoff", "autonomy"] {
+            let series = format!("axl_tick_seconds_count{{loop=\"{l}\"}} 1");
+            assert!(body.lines().any(|x| x == series), "{l}:\n{body}");
+        }
+    }
+);

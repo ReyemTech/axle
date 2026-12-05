@@ -911,6 +911,10 @@ impl Store for PostgresStore {
         PostgresStore::clear_task_reservations(self, task).await
     }
 
+    async fn wake_due_at(&self, now: OffsetDateTime) -> StoreResult<Option<OffsetDateTime>> {
+        PostgresStore::wake_due_at(self, now).await
+    }
+
     async fn expire_reservations(
         &self,
         now: OffsetDateTime,

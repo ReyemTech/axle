@@ -211,6 +211,10 @@ pub struct WakeService {
     /// (only the settle held them): the ticker sends them once the settle has passed instead
     /// of at its next regular tick.
     settled: tokio::sync::Notify,
+    /// Per session whose turn signalled `settled`, when that turn ended, until a tick or
+    /// flush at or after its `SETTLED_FLUSH` has run: what `next_due` reports. One entry per
+    /// session, so a later session's deadline survives the earlier one's flush.
+    settled_at: std::sync::Mutex<std::collections::HashMap<SessionId, OffsetDateTime>>,
 }
 
 impl WakeService {
@@ -225,6 +229,7 @@ impl WakeService {
             routing: Mutex::new(()),
             steers: std::sync::Mutex::new(std::collections::HashMap::new()),
             settled: tokio::sync::Notify::new(),
+            settled_at: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -1851,6 +1856,11 @@ impl WakeService {
                     && s.turn_state_at.is_some_and(|at| at > now - IDLE_SETTLE)
                     && !self.store.pending_wakes(Some(session)).await?.is_empty()
                 {
+                    // Its latest turn end is what counts: an earlier one was followed by a turn.
+                    self.settled_at
+                        .lock()
+                        .expect("settled lock")
+                        .insert(session, now);
                     self.settled.notify_one();
                 }
                 self.place_queued().await?;
@@ -1896,6 +1906,7 @@ impl WakeService {
     pub async fn tick(&self) -> StoreResult<()> {
         let _timer = self.metrics.tick_timer(crate::metrics::TickLoop::Wake);
         let now = self.clock.now();
+        self.settled_flushed(now);
         // Watchers that died without releasing: their `monitor` channel stops counting.
         self.store.expire_receivers(now).await?;
         for (session, task) in self.store.expire_reservations(now).await? {
@@ -1905,6 +1916,38 @@ impl WakeService {
         self.fire_all_pending().await?;
         self.place_queued().await?;
         Ok(())
+    }
+
+    /// Forgets the settled flushes whose time has come at `now`: the caller sends deferred
+    /// wakes right after. Flushes still in the future stay.
+    fn settled_flushed(&self, now: OffsetDateTime) {
+        self.settled_at
+            .lock()
+            .expect("settled lock")
+            .retain(|_, t| *t + SETTLED_FLUSH > now);
+    }
+
+    /// When `tick` next has timed work: the store's earliest timer (`Store::wake_due_at`: a
+    /// receiver lease end, a reservation end, a task lease expiry) or the pending settled
+    /// flush that comes first (a turn's end + [`SETTLED_FLUSH`], per session), whichever is
+    /// first; `None` when neither
+    /// exists. It may be in the past (already due). Work that waits on an event (a session
+    /// going idle, a new task) is routed when the event arrives, and queued tasks with no
+    /// free session are retried by `tick`, so a caller still ticks at least every [`TICK`]:
+    /// sleep until `min(next_due, last_tick + TICK)`.
+    pub async fn next_due(&self) -> StoreResult<Option<OffsetDateTime>> {
+        let timer = self.store.wake_due_at(self.clock.now()).await?;
+        let flush = self
+            .settled_at
+            .lock()
+            .expect("settled lock")
+            .values()
+            .min()
+            .map(|t| *t + SETTLED_FLUSH);
+        Ok(match (timer, flush) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        })
     }
 
     /// Runs `tick` every `TICK` until `shutdown` fires; a failed tick is logged. A turn that
@@ -1924,6 +1967,7 @@ impl WakeService {
                     () = self.settled.notified() => {
                         tokio::select! {
                             () = tokio::time::sleep(SETTLED_FLUSH) => {
+                                self.settled_flushed(self.clock.now());
                                 if let Err(e) = self.fire_all_pending().await {
                                     eprintln!("axl: sending settled deferred wakes failed: {e}");
                                 }

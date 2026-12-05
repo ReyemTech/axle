@@ -68,10 +68,14 @@ pub struct AppState {
     pub hook_limit: Arc<RateLimiter<String>>,
     /// Web UI sessions and login limits.
     pub ui: Arc<UiState>,
+    /// This scope's GitHub credentials (see `with_github`); `None` turns the GitHub source
+    /// off.
+    pub github: Option<crate::delivery::github::credentials::GithubProviders>,
     /// The GitHub poller's handle (Recheck now, link candidates); `None` without a token.
     pub poller: Option<crate::delivery::github::poller::PollerHandle>,
-    /// The client the task page's **Merge PR** uses: set only with both `AXL_GITHUB_TOKEN`
-    /// (it reads the PR again first) and `AXL_GITHUB_MERGE_TOKEN`.
+    /// The client the task page's **Merge PR** uses: set only with both a read provider (it
+    /// reads the PR again first) and a merge provider (`AXL_GITHUB_TOKEN` and
+    /// `AXL_GITHUB_MERGE_TOKEN` in the binary).
     pub merger: Option<Arc<crate::delivery::github::client::GithubClient>>,
     /// Owner grants for the `axl move` admin routes (in memory, like UI sessions).
     pub admin_grants: Arc<admin::AdminGrants>,
@@ -212,7 +216,17 @@ impl AppState {
                 .with_tasks(tasks.clone())
                 .with_metrics(metrics.clone()),
         );
-        Self {
+        let github = config.github.token.clone().map(|read| {
+            use crate::delivery::github::credentials::{GithubCredentials, StaticToken};
+            let read: Arc<dyn GithubCredentials> = Arc::new(StaticToken(Some(read)));
+            let merge = config
+                .github
+                .merge_token
+                .clone()
+                .map(|merge| Arc::new(StaticToken(Some(merge))) as Arc<dyn GithubCredentials>);
+            (read, merge)
+        });
+        let state = Self {
             auth: Arc::new(AuthService::new(store.clone(), clock.clone())),
             messages: Arc::new(
                 MessageService::new(store.clone(), clock.clone())
@@ -254,32 +268,57 @@ impl AppState {
                 config.bind,
                 config.public_url.as_deref(),
             ))),
-            poller: config
-                .github
-                .token
-                .is_some()
-                .then(crate::delivery::github::poller::PollerHandle::new),
-            merger: match (&config.github.token, &config.github.merge_token) {
-                (Some(read), Some(merge)) => Some(Arc::new(
-                    crate::delivery::github::client::GithubClient::new(
-                        config.github.api_url.clone(),
-                        Arc::new(crate::delivery::github::credentials::PurposeTokens {
-                            read: Some(read.clone()),
-                            merge: Some(merge.clone()),
-                        }),
-                        store.clone(),
-                        clock.clone(),
-                    ),
-                )),
-                _ => None,
-            },
+            github: None,
+            poller: None,
+            merger: None,
             admin_grants: Arc::new(admin::AdminGrants::default()),
             receivers: Arc::new(crate::service::receiver::StoreLeases::new(store.clone())),
             metrics,
             config: Arc::new(config),
             store,
             clock,
+        };
+        match github {
+            Some((read, merge)) => state.with_github(read, merge),
+            None => state,
         }
+    }
+
+    /// Replaces the GitHub credentials of this scope's state: sets `github`, a fresh `poller`
+    /// handle, and `merger` (a client over `ByPurpose`) when `merge` is given, else `None`.
+    /// Call it before starting the poller (`Poller::from_state`). `AppState::new` calls it
+    /// with `AXL_GITHUB_TOKEN` (and `AXL_GITHUB_MERGE_TOKEN`) when the token is set.
+    pub fn with_github(
+        mut self,
+        read: Arc<dyn crate::delivery::github::credentials::GithubCredentials>,
+        merge: Option<Arc<dyn crate::delivery::github::credentials::GithubCredentials>>,
+    ) -> Self {
+        use crate::delivery::github::credentials::{ByPurpose, GithubProviders};
+        let providers = GithubProviders { read, merge };
+        self.merger = providers.merge.is_some().then(|| {
+            Arc::new(crate::delivery::github::client::GithubClient::new(
+                self.config.github.api_url.clone(),
+                Arc::new(ByPurpose(providers.clone())),
+                self.store.clone(),
+                self.clock.clone(),
+            ))
+        });
+        self.poller = Some(crate::delivery::github::poller::PollerHandle::new());
+        self.github = Some(providers);
+        self
+    }
+
+    /// One pass of every per-scope loop `axl serve` runs on a timer: wake, handoff and
+    /// autonomy, in that order. Every loop runs even when an earlier one fails; the first
+    /// error is returned. For an embedder that drives a scope's loops itself instead of
+    /// spawning their tickers: call it at `WakeService::next_due`, and at least every
+    /// `service::wake::TICK`. The handoff bus subscriber (`HandoffService::spawn_subscriber`)
+    /// is event-driven, not a timer, so it is not part of this.
+    pub async fn tick_once(&self) -> Result<(), crate::store::StoreError> {
+        let wake = self.wake.tick().await;
+        let handoff = self.handoff.tick().await;
+        let autonomy = self.autonomy.tick().await.map(|_| ());
+        wake.and(handoff).and(autonomy)
     }
 
     /// The owner's "Move tasks and history to it" (see `IdentityService::adopt`). A merge

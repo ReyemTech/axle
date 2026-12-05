@@ -198,6 +198,30 @@ impl SqliteStore {
         Ok(expired)
     }
 
+    pub(super) async fn wake_due_at(
+        &self,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<OffsetDateTime>> {
+        let in_scope = self.db.scope();
+        // Every timestamp column holds fixed-width UTC text, so `MIN` orders it as time.
+        let due: Option<String> = sqlx::query_scalar(
+            "SELECT MIN(t) FROM (
+                 SELECT receiver_until AS t FROM sessions
+                  WHERE scope_id = ?1 AND receiver_id IS NOT NULL
+                 UNION ALL
+                 SELECT wake_until FROM sessions WHERE scope_id = ?1
+                 UNION ALL
+                 SELECT lease_expires_at FROM tasks
+                  WHERE scope_id = ?1 AND sanctioned = 1
+                    AND status IN ('claimed', 'planning') AND lease_expires_at > ?2)",
+        )
+        .bind(in_scope)
+        .bind(ts::enc(now))
+        .fetch_one(&mut *self.db.read().await?)
+        .await?;
+        due.as_deref().map(ts::dec).transpose()
+    }
+
     pub(super) async fn wake_candidates(
         &self,
         live_since: OffsetDateTime,

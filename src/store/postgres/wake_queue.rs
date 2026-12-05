@@ -222,6 +222,25 @@ impl PostgresStore {
             .collect()
     }
 
+    pub(super) async fn wake_due_at(
+        &self,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<OffsetDateTime>> {
+        Ok(sqlx::query_scalar(
+            "SELECT MIN(t) FROM (
+                 SELECT receiver_until AS t FROM sessions WHERE receiver_id IS NOT NULL
+                 UNION ALL
+                 SELECT wake_until FROM sessions
+                 UNION ALL
+                 SELECT lease_expires_at FROM tasks
+                  WHERE sanctioned AND status IN ('claimed', 'planning')
+                    AND lease_expires_at > $1) due",
+        )
+        .bind(now)
+        .fetch_one(&mut *self.db.read().await?)
+        .await?)
+    }
+
     pub(super) async fn list_queued(&self, now: OffsetDateTime) -> StoreResult<Vec<Task>> {
         sqlx::query(concat!(
             "SELECT ",

@@ -9,8 +9,11 @@ use std::sync::{Arc, Mutex};
 use axle::clock::{Clock, TestClock};
 use axle::config::ServerConfig;
 use axle::delivery::github::client::GithubClient;
-use axle::delivery::github::credentials::{SecretToken, StaticToken};
+use axle::delivery::github::credentials::{
+    CredentialError, GithubCredentials, SecretToken, StaticToken, TokenPurpose,
+};
 use axle::delivery::github::poller::{LogSink, Poller};
+use axle::delivery::links::RepoRef;
 use axle::domain::{
     CiState, DeliveryStage, HealthState, Importance, MessageKind, PrLinkedBy, PrState, Project,
     ReviewState, SessionId, Task, TaskEventKind, TaskId, TaskStatus, short_id,
@@ -102,33 +105,74 @@ async fn fx_on(
     env: &[(&str, &str)],
     stages: &[DeliveryStage],
 ) -> Fx {
-    let (store, db) = common::sqlite_store().await;
-    let clock = Arc::new(TestClock::new(T0));
-    let url = stub.url.clone();
+    let client_token = token.to_string();
+    fx_build(
+        stub,
+        Some(token),
+        env,
+        stages,
+        move |state, store, clock, sink| {
+            let client = GithubClient::new(
+                state.config.github.api_url.clone(),
+                Arc::new(StaticToken(Some(SecretToken::new(client_token)))),
+                store,
+                clock,
+            );
+            let poller = Poller::new(&state, client, sink);
+            (state, poller)
+        },
+    )
+    .await
+}
+
+/// A fixture whose state has no `AXL_GITHUB_TOKEN`, then `with_github(read, merge)`; its
+/// poller is `Poller::from_state`.
+async fn fx_providers(
+    read: Arc<dyn GithubCredentials>,
+    merge: Option<Arc<dyn GithubCredentials>>,
+    stages: &[DeliveryStage],
+) -> Fx {
+    let stub = GithubStub::start().await;
+    fx_build(stub, None, &[], stages, move |state, _, _, sink| {
+        let state = state.with_github(read, merge);
+        let poller = Poller::from_state(&state, sink).expect("a provider gives a poller");
+        (state, poller)
+    })
+    .await
+}
+
+fn test_config(url: &str, token: Option<&str>, env: &[(&str, &str)]) -> ServerConfig {
     let env: Vec<(String, String)> = env
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-    let token_s = token.to_string();
-    let config = ServerConfig::from_lookup(|k| match k {
+    let token_s = token.map(str::to_string);
+    let url = url.to_string();
+    ServerConfig::from_lookup(|k| match k {
         "DATABASE_URL" => Some("sqlite::memory:".into()),
         "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
-        "AXL_GITHUB_TOKEN" => Some(token_s.clone()),
+        "AXL_GITHUB_TOKEN" => token_s.clone(),
         "AXL_GITHUB_API_URL" => Some(url.clone()),
         other => env.iter().find(|(n, _)| n == other).map(|(_, v)| v.clone()),
     })
-    .unwrap();
+    .unwrap()
+}
+
+async fn fx_build(
+    stub: GithubStub,
+    token: Option<&str>,
+    env: &[(&str, &str)],
+    stages: &[DeliveryStage],
+    make: impl FnOnce(AppState, Arc<dyn Store>, Arc<dyn Clock>, LogSink) -> (AppState, Poller),
+) -> Fx {
+    let (store, db) = common::sqlite_store().await;
+    let clock = Arc::new(TestClock::new(T0));
+    let config = test_config(&stub.url, token, env);
     let state = AppState::new(store.clone(), clock.clone(), config);
-    let client = GithubClient::new(
-        stub.url.clone(),
-        Arc::new(StaticToken(Some(SecretToken::new(token.into())))),
-        store.clone(),
-        clock.clone(),
-    );
     let logs: Arc<Mutex<Vec<String>>> = Arc::default();
     let sink_logs = logs.clone();
     let sink: LogSink = Arc::new(move |l| sink_logs.lock().unwrap().push(l));
-    let poller = Poller::new(&state, client, sink);
+    let (state, poller) = make(state, store.clone(), clock.clone(), sink);
     let (tok, _) = state.auth.create("test").await.unwrap();
     let owner = IdentityService::resolve(
         &*store,
@@ -2573,4 +2617,168 @@ async fn pr_files_longer_than_one_cycle_finish_across_cycles() {
     assert_eq!(f.pr_paths(&t).await.0.len(), 250, "{:?}", f.stub.paths());
     // Each page was read once: later cycles went on where the cap stopped the last.
     assert_eq!(f.files_reads(12), 3, "{:?}", f.stub.paths());
+}
+
+/// A provider that answers `tok-<purpose>-<repo>` and records every lookup.
+#[derive(Default)]
+struct Recording {
+    asked: Mutex<Vec<(String, TokenPurpose)>>,
+}
+
+#[async_trait::async_trait]
+impl GithubCredentials for Recording {
+    async fn token_for(
+        &self,
+        repo: &RepoRef,
+        purpose: TokenPurpose,
+    ) -> Result<Option<SecretToken>, CredentialError> {
+        self.asked.lock().unwrap().push((repo.to_string(), purpose));
+        let p = match purpose {
+            TokenPurpose::Read => "read",
+            TokenPurpose::Merge => "merge",
+        };
+        Ok(Some(SecretToken::new(format!("tok-{p}-{repo}"))))
+    }
+}
+
+#[tokio::test]
+async fn with_github_replaces_static_tokens() {
+    let read = Arc::new(Recording::default());
+    let f = fx_providers(
+        read.clone(),
+        None,
+        &[DeliveryStage::InPr, DeliveryStage::Merged],
+    )
+    .await;
+    assert!(f.state.config.github.token.is_none());
+    assert!(f.state.github.is_some());
+    assert!(f.state.poller.is_some());
+    assert!(f.state.merger.is_none(), "no merge provider, no Merge PR");
+    f.delivering(12).await;
+    f.quiet(12, "aa1");
+    let report = f.poller.cycle().await;
+    assert!(report.requests > 0, "{report:?}");
+    let reqs = f.stub.requests();
+    assert!(!reqs.is_empty());
+    for r in &reqs {
+        assert_eq!(
+            r.authorization.as_deref(),
+            Some("Bearer tok-read-acme/web"),
+            "{}",
+            r.path_and_query
+        );
+    }
+    assert!(
+        read.asked
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(repo, p)| repo == "acme/web" && *p == TokenPurpose::Read)
+    );
+
+    // With a merge provider the merger asks it, and only it, for merges.
+    let merge = Arc::new(Recording::default());
+    let read2 = Arc::new(Recording::default());
+    let f = fx_providers(read2.clone(), Some(merge.clone()), &[]).await;
+    let merger = f
+        .state
+        .merger
+        .clone()
+        .expect("a merge provider gives a merger");
+    assert!(merger.can_merge(&RepoRef::parse("acme/web").unwrap()).await);
+    let asked = merge.asked.lock().unwrap().clone();
+    assert_eq!(asked, vec![("acme/web".to_string(), TokenPurpose::Merge)]);
+    assert!(
+        read2
+            .asked
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, p)| *p == TokenPurpose::Read)
+    );
+}
+
+#[tokio::test]
+async fn no_github_without_provider() {
+    let (store, _db) = common::sqlite_store().await;
+    let clock = Arc::new(TestClock::new(T0));
+    let state = AppState::new(store, clock, test_config("http://127.0.0.1:9", None, &[]));
+    assert!(state.github.is_none());
+    assert!(state.poller.is_none());
+    assert!(state.merger.is_none());
+    let sink: LogSink = Arc::new(|_| {});
+    assert!(Poller::from_state(&state, sink).is_none());
+}
+
+#[tokio::test]
+async fn cycle_once_respects_cap() {
+    let f = fx(&[DeliveryStage::InPr, DeliveryStage::Merged]).await;
+    f.delivering(12).await;
+    f.delivering(13).await;
+    f.quiet(12, "aa1");
+    f.quiet(13, "aa1");
+    f.stub.get(
+        LIST,
+        vec![StubResponse::ok(json!([
+            pull(12, "feat/x", "aa1", None),
+            pull(13, "feat/y", "aa1", None)
+        ]))],
+    );
+    let none = f.poller.cycle_once(0).await;
+    assert_eq!(none.requests, 0, "{none:?}");
+    assert!(f.stub.requests().is_empty(), "a cap of 0 sends nothing");
+    let report = f.poller.cycle_once(3).await;
+    assert_eq!(report.requests, 3, "{report:?}");
+    assert_eq!(f.stub.requests().len(), 3);
+    assert!(report.deferred > 0, "{report:?}");
+}
+
+#[tokio::test]
+async fn cycle_once_reports_rate() {
+    // A healthy cycle: budget left, usable now.
+    let f = fx(&[DeliveryStage::InPr, DeliveryStage::Merged]).await;
+    f.delivering(12).await;
+    f.quiet(12, "aa1");
+    f.stub.get(
+        LIST,
+        vec![
+            StubResponse::ok(json!([pull(12, "feat/x", "aa1", None)]))
+                .header("x-ratelimit-remaining", "4000")
+                .header(
+                    "x-ratelimit-reset",
+                    &(T0 + time::Duration::hours(1)).unix_timestamp().to_string(),
+                ),
+        ],
+    );
+    let ok = f.poller.cycle_once(u32::MAX).await;
+    assert_eq!(ok.remaining, Some(4000), "{ok:?}");
+    assert_eq!(ok.retry_at, None, "{ok:?}");
+
+    // A primary rate limit: nothing left until the reset.
+    let f = fx(&[DeliveryStage::InPr, DeliveryStage::Merged]).await;
+    f.delivering(12).await;
+    f.quiet(12, "aa1");
+    let reset = T0 + time::Duration::minutes(40);
+    f.stub.get(
+        LIST,
+        vec![StubResponse::rate_limited(reset.unix_timestamp())],
+    );
+    f.stub.get(
+        &pull_path(12),
+        vec![StubResponse::rate_limited(reset.unix_timestamp())],
+    );
+    let limited = f.poller.cycle_once(u32::MAX).await;
+    assert_eq!(limited.remaining, Some(0), "{limited:?}");
+    assert_eq!(limited.retry_at, Some(reset), "{limited:?}");
+
+    // A 502: the backoff's end.
+    let f = fx(&[DeliveryStage::InPr, DeliveryStage::Merged]).await;
+    f.delivering(12).await;
+    f.stub.get(LIST, vec![StubResponse::status(502)]);
+    let failed = f.poller.cycle_once(u32::MAX).await;
+    assert_eq!(
+        failed.retry_at,
+        Some(T0 + time::Duration::minutes(1)),
+        "{failed:?}"
+    );
 }

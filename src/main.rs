@@ -843,27 +843,18 @@ async fn serve(bind: Option<SocketAddr>, trusted_header: Option<String>) -> CliR
 /// Starts the GitHub poller when `AXL_GITHUB_TOKEN` is set. Without one the GitHub source
 /// is off; the UI says so wherever a project with stages would use it.
 fn start_github_poller(state: &AppState) {
-    use axle::delivery::github::client::GithubClient;
-    use axle::delivery::github::credentials::StaticToken;
     use axle::delivery::github::poller::{Poller, stderr_log};
     let github = &state.config.github;
-    let Some(token) = github.token.clone() else {
+    let Some(poller) = Poller::from_state(state, stderr_log()) else {
         eprintln!("axl: GitHub source: off (no AXL_GITHUB_TOKEN)");
         return;
     };
-    let client = GithubClient::new(
-        github.api_url.clone(),
-        Arc::new(StaticToken(Some(token))),
-        state.store.clone(),
-        state.clock.clone(),
-    );
     eprintln!(
         "axl: GitHub source: on, polling {} every {}s",
         github.api_url,
         github.poll.as_secs()
     );
-    let poller = Arc::new(Poller::new(state, client, stderr_log()));
-    tokio::spawn(poller.run(state.shutdown.clone()));
+    tokio::spawn(Arc::new(poller).run(state.shutdown.clone()));
 }
 
 /// Resolves on SIGINT (Ctrl-C) or, on Unix, SIGTERM (what Kubernetes sends).

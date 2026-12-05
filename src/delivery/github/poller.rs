@@ -139,6 +139,12 @@ pub struct CycleReport {
     pub not_modified: u32,
     /// Planned work left for the next cycle.
     pub deferred: u32,
+    /// `x-ratelimit-remaining` after the cycle; `None` before the first reading or once its
+    /// reset has passed.
+    pub remaining: Option<u32>,
+    /// When the token may next be used: the backoff's end, else the rate limit's reset when
+    /// `remaining` is 0; `None` when it is usable now.
+    pub retry_at: Option<OffsetDateTime>,
 }
 
 #[derive(Default)]
@@ -372,6 +378,19 @@ impl Poller {
         }
     }
 
+    /// A poller over `state.github`'s read provider, sharing `state.poller`'s handle; `None`
+    /// when the state has no GitHub provider (the source is off).
+    pub fn from_state(state: &AppState, log: LogSink) -> Option<Self> {
+        let github = state.github.as_ref()?;
+        let client = GithubClient::new(
+            state.config.github.api_url.clone(),
+            github.read.clone(),
+            state.store.clone(),
+            state.clock.clone(),
+        );
+        Some(Self::new(state, client, log))
+    }
+
     pub fn handle(&self) -> PollerHandle {
         self.handle.clone()
     }
@@ -421,17 +440,37 @@ impl Poller {
         Ok(repos)
     }
 
-    /// One cycle (see the module comment), reported in `axl_github_cycle_*`.
+    /// One cycle (see the module comment) under the binary's own cap, reported in
+    /// `axl_github_cycle_*`.
     pub async fn cycle(&self) -> CycleReport {
+        self.cycle_once(u32::MAX).await
+    }
+
+    /// One cycle under `min(cap, cycle_cap(remaining, AXL_GITHUB_MAX_REQUESTS_PER_CYCLE))`
+    /// requests, for an embedder that shares one budget between several scopes' pollers.
+    /// The report says how much budget is left (`remaining`) and when to call again at the
+    /// earliest (`retry_at`).
+    pub async fn cycle_once(&self, cap: u32) -> CycleReport {
         let _timer = self
             .metrics
             .tick_timer(crate::metrics::TickLoop::GithubPoller);
-        let report = self.run_cycle().await;
+        let mut report = self.run_cycle(cap).await;
         self.metrics.github_cycle(report.requests, report.deferred);
+        let now = self.clock.now();
+        let rate = self.client.rate();
+        report.remaining = rate
+            .remaining
+            .filter(|_| rate.reset.is_none_or(|r| r > now));
+        let backoff = self.state.lock().await.backoff.until().filter(|u| *u > now);
+        report.retry_at = backoff.or_else(|| {
+            (report.remaining == Some(0))
+                .then_some(rate.reset)
+                .flatten()
+        });
         report
     }
 
-    async fn run_cycle(&self) -> CycleReport {
+    async fn run_cycle(&self, cap: u32) -> CycleReport {
         let mut st = self.state.lock().await;
         let now = self.clock.now();
         if !st.backoff.ready(now) {
@@ -487,7 +526,7 @@ impl Poller {
                 let remaining = rate
                     .remaining
                     .filter(|_| rate.reset.is_none_or(|r| r > now));
-                cycle_cap(remaining, self.ceiling)
+                cycle_cap(remaining, self.ceiling).min(cap)
             },
             stopped: false,
             ok_repos: HashSet::new(),

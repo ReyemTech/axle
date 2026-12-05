@@ -678,38 +678,348 @@ AGENTS ~50. One PR, no split; it touches no store code.
 
 ### Task 6 (PR 6): `feat(store): extension points for scoped embedders`
 
-**Files:** `src/http/mod.rs` (`AppState::with_github`), `src/main.rs`,
-`src/service/wake/mod.rs` (`next_due`), `src/delivery/github/poller.rs` (`cycle_once`,
-`CycleReport`), `src/store/archive/merge.rs` and both backends' `MergeDb::max_of`,
-`src/store/scopes.rs` and both backends' `scopes.rs` (`disable_scope`, `enable_scope`,
-`purge_scope`, `PurgeProgress`), `docs/architecture.md`.
+> Refreshed 2026-12-05 against main `b9c5f94e` (PR 3a #170, 3b #171, RLS #172, composite FKs
+> #178 merged; #179 in the queue touches `src/store/` tasks code and `store::Cover` only).
+> The index and FK facts below were read from `pg_catalog` after applying every
+> `migrations/postgres` file to a throwaway schema on PG 16.15 (schema dropped). This section
+> supersedes spec §6.1–§6.4 where they differ; the differences are called out.
 
-**Interfaces:**
+#### Inventory: what exists, what is missing, what PRs 3–5 changed
+
+| Item | Today on main | Missing | Changed by PRs 3–5 |
+|---|---|---|---|
+| `AppState::with_github` | No such builder. `AppState::new` (`src/http/mod.rs`) reads `config.github.token`/`merge_token`: `poller` handle when a token is set, `merger` = `GithubClient` over `PurposeTokens` when both are. `start_github_poller` (`src/main.rs`) builds a second client over `StaticToken(read)`. `src/ui/delivery.rs:56` decides "GitHub source on" from `config.github.token`. The seam `GithubCredentials::token_for(repo, purpose)` (`src/delivery/github/credentials.rs`) exists. | The builder, one place that holds the providers, a poller constructor that uses them, and the UI reading that place instead of the config. | Nothing in the store. Per-scope `AppState` (spec §2.1) is what makes a per-scope provider meaningful. |
+| `WakeService::next_due` | `tick()` (`src/service/wake/mod.rs`) = `expire_receivers`, `expire_reservations`, `fire_all_pending`, `place_queued`; `spawn_ticker` runs it every `TICK` (15 s) and flushes deferred wakes `SETTLED_FLUSH` after an in-memory `settled` notify. | `next_due` and the store read it needs. | **Since the spec, `axl serve` runs four loops, not two:** the wake ticker, `HandoffService::spawn_ticker` (+ `spawn_subscriber` on the bus) and `AutonomyService::spawn_ticker`, each with a public `tick()`, and the GitHub poller. An embedder must drive all of them; see `AppState::tick_once` below. |
+| `Poller::cycle_once` / `CycleReport` | `Poller::cycle()` (`src/delivery/github/poller.rs`) runs one cycle under `cycle_cap(remaining/10, AXL_GITHUB_MAX_REQUESTS)`. `CycleReport { requests, not_modified, deferred }`. The backoff (`budget::Backoff::until`) and `client.rate()` (`remaining`, `reset`) are private state. | A caller-supplied cap, and `remaining` / `retry_at` in the report. | None. |
+| `MergeDb::max_of` | Both backends: `MAX(col)` of the table. Postgres: RLS shows only the bound scope's rows. SQLite: filtered by `scope_pred`. | Postgres must clear every scope's `seq`; the plain (non-merge) import applies no offset at all. | **Known gap (PR 4):** `messages.seq` (`GENERATED ALWAYS AS IDENTITY UNIQUE`) and `setting_events.seq` (identity PK) are database-wide. A merge into B while A holds higher `seq` takes offset = B's max and fails with 23505; a plain import into an empty B keeps the source `seq` verbatim and fails the same way whenever A used those numbers. Both fail cleanly (one transaction), but always fail once A has mail. The end-of-import `setval(GREATEST(...))` (Postgres `archive_import`) is already scope-safe. `lock_for_import` takes `EXCLUSIVE` on every exported table and the outbox, database-wide, so no other scope can call `nextval` during an import: reading the sequence there is race-free. |
+| `disable_scope` / `enable_scope` / `purge_scope` / `PurgeProgress` | None. `scopes` already has `state ('active'\|'disabled')` and `disabled_at` (PR 3, `202612041834_scopes.sql`). `Storage::scope` already returns `None` for a disabled scope; `token_scopes` already filters `s.state = 'active'`; `open_storage` already counts disabled scopes for the bypass refusal. `scope_of_key` (`key_scope`) does **not** check state; `use_token` checks only the grant. | The three methods, two error variants, the state checks in `key_scope` and `use_token`, purge order, and indexes that make purge cheap. | **Tokens are server-level (PR 3 owner decision):** a token can be granted several scopes, so the spec's "its tokens are revoked" on disable would cut it off from scopes that stay active. **Composite FKs (PR 5):** a purge must delete children before parents and clear self-references first; FK checks ignore RLS, so every purge statement filters `scope_id = $1` explicitly. **RLS (PR 4):** purge runs on a handle rebound to the disabled scope (`axl.scope_id` = it), so the runtime role sees and deletes exactly that scope's rows; it needs `DELETE`, which PR 4's grants give the runtime role on every table. **No owner role is needed** (no `TRUNCATE`, no DDL, no RLS change). **Indexes:** 22 scoped tables have no index leading with `scope_id`, and 26 composite-FK child columns have no index at all, so a batched `DELETE … WHERE scope_id = $1 LIMIT n` and each parent delete's RI lookup would scan whole shared tables (see the migration). |
+
+#### Design
+
+**6.1 Per-scope credentials.**
 
 ```rust
-impl AppState { pub fn with_github(self, read: Arc<dyn GithubCredentials>,
-                                   merge: Option<Arc<dyn GithubCredentials>>) -> Self; }
-impl WakeService { pub async fn next_due(&self) -> StoreResult<Option<OffsetDateTime>>; }
-impl Poller { pub async fn cycle_once(&self, cap: u32) -> CycleReport; }
-trait Storage { async fn disable_scope(&self, ScopeId, OffsetDateTime) -> StoreResult<()>;
-                async fn enable_scope(&self, ScopeId) -> StoreResult<()>;
-                async fn purge_scope(&self, ScopeId, batch: u32) -> StoreResult<PurgeProgress>; }
+// src/delivery/github/credentials.rs
+/// Read and merge providers for one scope.
+#[derive(Clone)]
+pub struct GithubProviders { pub read: Arc<dyn GithubCredentials>,
+                             pub merge: Option<Arc<dyn GithubCredentials>> }
+/// `Read` from `read`, `Merge` from `merge` (`None` without one): what the merger client uses.
+pub struct ByPurpose(pub GithubProviders);   // impl GithubCredentials
+
+// src/http/mod.rs
+pub struct AppState { …, pub github: Option<GithubProviders>, … }
+impl AppState {
+    /// Replaces the GitHub credentials of this scope's state: sets `github`, a fresh
+    /// `poller` handle, and `merger` (a client over `ByPurpose`) when `merge` is given, else
+    /// `None`. Call before starting the poller.
+    pub fn with_github(self, read: Arc<dyn GithubCredentials>,
+                       merge: Option<Arc<dyn GithubCredentials>>) -> Self;
+}
+
+// src/delivery/github/poller.rs
+impl Poller {
+    /// A poller over `state.github.read`; `None` when the state has no GitHub provider.
+    pub fn from_state(state: &AppState, log: LogSink) -> Option<Self>;
+}
 ```
 
-- [ ] `next_due_tracks_reservations` (store_matrix): earliest reservation expiry or queued
-  wake; `None` when idle.
-- [ ] `cycle_once_respects_cap`: against the GitHub stub, never more than `cap` requests;
-  `remaining` and `retry_at` reported.
-- [ ] `serve_loops_unchanged`: the binary's ticker and poller behave as before (existing
-  poller tests pass).
-- [ ] `merge_offsets_clear_other_scopes` (pg_scope_matrix): import into B while A holds
-  higher `seq` values; no collision, cursors keep their meaning.
-- [ ] `disabled_scope_resolves_nothing` (pg-tests): `scope()` is `None`, `scope_of_key` is
-  `None`, the tokens are revoked.
-- [ ] `purge_scope_empties_every_table` (pg_scope_matrix): repeated calls end `done`; B has
-  no rows in any scoped table; A is unchanged.
-- [ ] `last_active_scope_cannot_be_disabled` (store_matrix).
-- [ ] `purge_refuses_active_scope` (store_matrix).
+`AppState::new` keeps its signature and, when `AXL_GITHUB_TOKEN` is set, ends with
+`with_github(StaticToken(read), merge.map(StaticToken))` so the binary behaves exactly as
+today (merger only with both tokens). `start_github_poller` uses `Poller::from_state` (it
+keeps its log lines). `src/ui/delivery.rs` reads `state.github.is_some()`. Keep the spec's
+two-provider signature (open decision 1).
+
+**6.2 Scheduling.**
+
+```rust
+// src/store/mod.rs (wake_queue area), body in {sqlite,postgres}/wake_queue.rs
+/// The earliest timer in this scope the wake ticker acts on: a receiver lease end
+/// (`sessions.receiver_until`, `receiver_id` set), a reservation end (`wake_until`), or the
+/// lease expiry of a sanctioned `claimed`/`planning` task. `None` when there is none. May be
+/// in the past (already due).
+async fn wake_due_at(&self) -> StoreResult<Option<OffsetDateTime>>;
+
+// src/service/wake/mod.rs
+impl WakeService {
+    /// When `tick` next has timed work: `wake_due_at`, or the pending settled flush
+    /// (`settled_at + SETTLED_FLUSH`, now kept in memory next to the `settled` notify).
+    /// Work that waits on an event (a session going idle, a new task) is routed when the
+    /// event arrives; queued tasks with no free session are retried by `tick`, so a caller
+    /// ticks at least every `TICK` regardless (`min(next_due, last_tick + TICK)`).
+    pub async fn next_due(&self) -> StoreResult<Option<OffsetDateTime>>;
+}
+
+// src/http/mod.rs
+impl AppState {
+    /// One pass of every per-scope loop `axl serve` runs on a timer: wake, handoff,
+    /// autonomy (in that order; the first error is returned after all three ran).
+    pub async fn tick_once(&self) -> StoreResult<()>;
+}
+
+// src/delivery/github/poller.rs
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CycleReport { pub requests: u32, pub not_modified: u32, pub deferred: u32,
+                         /// `x-ratelimit-remaining` after the cycle (`None` once reset passed).
+                         pub remaining: Option<u32>,
+                         /// When the token may next be used: the backoff's end, else the rate
+                         /// limit's reset when `remaining` is 0; `None` when usable now.
+                         pub retry_at: Option<OffsetDateTime> }
+impl Poller {
+    /// One cycle under `min(cap, cycle_cap(remaining, AXL_GITHUB_MAX_REQUESTS))` requests.
+    pub async fn cycle_once(&self, cap: u32) -> CycleReport;
+    pub async fn cycle(&self) -> CycleReport { self.cycle_once(u32::MAX).await } // unchanged
+}
+```
+
+`wake_due_at` is a new `Store` method: trait in `store/mod.rs`, bodies in both
+`wake_queue.rs`, delegates in both `mod.rs`, `src/store/metered.rs`,
+`tests/common/pausing_store.rs`. SQLite statement carries `scope_id = ?1` (the lint).
+`handoff.spawn_subscriber` stays a bus subscriber task per `AppState` (event-driven, no
+timer); documented, not changed.
+
+**6.3 Archive offsets.**
+
+- `MergeDb::max_of` doc becomes "the highest value of `col` any scope has used". Postgres:
+  `SELECT GREATEST(COALESCE(MAX(col), 0), COALESCE(pg_sequence_last_value(
+  pg_get_serial_sequence('<t>', '<col>')::regclass), 0))::int8 FROM <t>` (the runtime role
+  has `USAGE, SELECT` on sequences since PR 4; it runs under `lock_for_import`'s locks).
+  SQLite: unchanged (one scope, so its `MAX` is every scope's).
+- New `pub struct SeqShift { pub message: i64, pub setting: i64 }` in
+  `src/store/archive/merge.rs` with `SeqShift::read(db: &mut dyn MergeDb)` and
+  `apply(&self, table, row)` (shifts `messages.seq`, `agent_cursors.acked_seq`,
+  `setting_events.seq`). `Merger` uses it in place of its two offset fields (report fields
+  unchanged). Both backends' `archive_import` also read and apply it on the **plain** path
+  (`plan.merge == None`), after `adjust_on_import`. With one scope and an empty target the
+  shift is 0, so `axl move` output is unchanged.
+
+**6.4 Offboarding.**
+
+```rust
+// src/store/mod.rs, trait Storage (+ TableScopes in src/store/scopes.rs,
+// ScopeBackend methods in {sqlite,postgres}/scopes.rs). Storage is not metered or paused,
+// so no delegates there.
+/// Sets `state = 'disabled'`, `disabled_at = now`. From then on `scope()` and
+/// `scope_of_key` answer `None`, `token_scopes` omits it, and `use_token` refuses in it,
+/// so a held handle stops authenticating too. Keys, grants, tokens and rows stay, so it is
+/// reversible. `LastActiveScope` for the last active scope; `NotFound("scope")`; a no-op
+/// when already disabled.
+async fn disable_scope(&self, scope: ScopeId, now: OffsetDateTime) -> StoreResult<()>;
+/// Back to `active`, `disabled_at = NULL`; a no-op when active; `NotFound("scope")`.
+async fn enable_scope(&self, scope: ScopeId) -> StoreResult<()>;
+/// A handle on a disabled scope, for a final `archive_export` before purging; `None` when
+/// the scope is active or missing.
+async fn disabled_scope(&self, scope: ScopeId) -> StoreResult<Option<Arc<dyn Store>>>;
+/// Deletes up to `batch` rows of a disabled scope in one short transaction, children
+/// first. When every scoped table is empty, the same call removes the scope's `scope_keys`
+/// and `token_grants`, revokes (`revoked_at = now`) tokens left with no grant, re-points the
+/// `scope_keys` token row of a token still granted elsewhere to its oldest other active
+/// grant, and deletes the `scopes` row: `done`. A missing scope is `done` (idempotent).
+/// `ScopeActive` for an active scope.
+async fn purge_scope(&self, scope: ScopeId, batch: u32, now: OffsetDateTime)
+    -> StoreResult<PurgeProgress>;
+
+// src/store/scopes.rs
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PurgeProgress { pub deleted: u64, pub done: bool }
+/// Child-first delete order of the 44 scoped tables (read from the FK graph after PR 5).
+pub const PURGE_ORDER: [&str; 44] = [
+    // no scoped table references these
+    "account_limits", "agent_cursors", "delegations", "delivery_hooks", "delivery_signals",
+    "delivery_versions", "enrollments", "file_reservations", "github_cache", "github_health",
+    "host_aliases", "host_releases", "message_recipients", "needs_you_hides", "outbox",
+    "pending_pr_merges", "pending_wakes", "project_aliases", "project_delivery",
+    "project_wake_settings", "review_findings", "server_settings", "session_handoffs",
+    "session_limit_accounts", "session_runtime", "session_tools", "setting_events",
+    "settings", "task_events", "task_links", "task_projects", "task_stages",
+    "task_workspaces", "untracked_prs", "usage_allocations", "wake_attempts",
+    "messages", "runners", "task_prs", "usage_records",
+    "tasks", "sessions", "agents", "projects",
+];
+/// Self-references nulled (in batches, counted in `deleted`) before a table's deletes start.
+pub const PURGE_SELF_REFS: [(&str, &[&str]); 4] = [
+    ("messages", &["reply_to"]),
+    ("tasks", &["parent_id", "origin_task_id", "waiting_task_id"]),
+    ("agents", &["merged_into"]), ("projects", &["merged_into"]),
+];
+// StoreError: LastActiveScope ("the last active scope cannot be disabled"),
+//             ScopeActive ("disable the scope before purging it").
+```
+
+Postgres bodies (`src/store/postgres/scopes.rs`):
+
+- `disable_scope`: one transaction: `SELECT id FROM scopes WHERE state = 'active' ORDER BY id
+  FOR UPDATE` (serialises concurrent disables, so two cannot leave zero active), refuse when
+  `scope` is the only one, then the guarded `UPDATE … WHERE id = $1 AND state = 'active'`.
+- `enable_scope`: `UPDATE scopes SET state = 'active', disabled_at = NULL WHERE id = $1`
+  (after a `FOR UPDATE` read, so it waits for a purge batch in flight).
+- `key_scope` (both backends): `JOIN scopes s ON s.id = k.scope_id AND s.state = 'active'`.
+- `use_token` (both backends' `auth.rs`): add `AND EXISTS (SELECT 1 FROM scopes s WHERE
+  s.id = <current scope> AND s.state = 'active')`.
+- `purge_scope`: on `self.rebound(scope)`'s `write()`: `SET LOCAL lock_timeout = '5s'`
+  (contention returns 55P03 as `StoreError::Database`; the caller retries), `SELECT state
+  FROM scopes WHERE id = $1 FOR UPDATE` (serialises purge calls and `enable_scope`), then for
+  each table in `PURGE_ORDER` while budget remains: for a `PURGE_SELF_REFS` table, `UPDATE t
+  SET c… = NULL WHERE ctid IN (SELECT ctid FROM t WHERE scope_id = $1 AND (c1 IS NOT NULL OR
+  …) LIMIT $n)` until none is left; then `DELETE FROM t WHERE ctid IN (SELECT ctid FROM t
+  WHERE scope_id = $1 LIMIT $n)`. Every statement names `scope_id = $1` (RLS is the second
+  wall, and the only one a bypassing role lacks). `account_limits`' `SET NULL (session_id)`
+  and the two `CASCADE`s never fire, since children go first. Then the final step above.
+- SQLite (`src/store/sqlite/scopes.rs`): holds one scope, which is always the last active
+  one, so `disable_scope` returns `LastActiveScope`, `enable_scope` is a no-op,
+  `disabled_scope` is `None`, `purge_scope` returns `ScopeActive` (or `done` for an unknown
+  id). Same errors as Postgres for the same states; no purge SQL (open decision 4).
+
+**Stale handles.** An embedder stops the scope's `AppState` (tickers, poller, SSE) before
+purging. `use_token` already refuses requests in a disabled scope; a write by a loop still
+running is deleted by a later purge call, but one that commits after the final call is left
+with the deleted scope's id. Documented in `docs/architecture.md`; no guard on every write.
+
+#### Migration (1 file pair)
+
+`migrations/{sqlite,postgres}/202612050357_scope_purge_indexes.sql`, stamped after
+`202612050231_scope_fk_validate` (depends only on main). SQLite twin is comment-only (one
+scope; never purged). Postgres: `SET LOCAL lock_timeout = '5s';` then plain `CREATE INDEX`
+(PR 3 decision: `SHARE` lock during the build, before the server serves):
+
+- `(scope_id)` on the 22 scoped tables with no index leading with it: `agent_cursors`,
+  `delivery_hooks`, `delivery_signals`, `delivery_versions`, `file_reservations`,
+  `message_recipients`, `pending_pr_merges`, `pending_wakes`, `project_delivery`,
+  `project_wake_settings`, `review_findings`, `session_handoffs`, `session_limit_accounts`,
+  `session_runtime`, `session_tools`, `task_events`, `task_links`, `task_projects`,
+  `task_stages`, `task_workspaces`, `usage_allocations`, `wake_attempts`; named
+  `<table>_scope_id`. This makes each batch's `ctid` subquery an index range, and, because
+  children are purged first, makes every parent row's RI lookup (`scope_id = $1 AND col =
+  $2`) hit an empty range instead of scanning the shared child table (26 child columns have
+  no index of their own, e.g. `task_events.actor_session_id`, `messages.from_agent_id`).
+- `tasks_origin_task ON tasks (origin_task_id) WHERE origin_task_id IS NOT NULL`: the one
+  unindexed self-reference on a large table (nulled first, so the RI lookup is an empty
+  partial index). `projects.merged_into` is small; left alone.
+
+AGENTS.md "Migration versions": a new scoped table gets an index leading with `scope_id`.
+
+#### Files
+
+`src/delivery/github/credentials.rs`, `src/delivery/github/poller.rs`, `src/http/mod.rs`,
+`src/main.rs`, `src/ui/delivery.rs`, `src/service/wake/mod.rs`, `src/store/mod.rs`,
+`src/store/scopes.rs`, `src/store/metered.rs`, `src/store/{sqlite,postgres}/{mod,scopes,
+wake_queue,auth,archive}.rs`, `src/store/archive/merge.rs`,
+`migrations/{sqlite,postgres}/202612050357_scope_purge_indexes.sql`,
+`tests/common/{mod,pausing_store}.rs`, `tests/github_poller.rs`, `tests/store_wake.rs`,
+`tests/wake_deferred.rs`, `tests/store_scope.rs`, `tests/pg_rls.rs`,
+`tests/store_isolation/{main,archive,offboard}.rs` (`offboard.rs` new), `AGENTS.md`,
+`docs/architecture.md`, `docs/delivery.md` (GitHub credentials seam, one paragraph).
+
+#### Steps
+
+- [ ] Credentials: `GithubProviders`, `ByPurpose`, `AppState.github`, `with_github`,
+  `Poller::from_state`; `AppState::new` and `start_github_poller` go through them;
+  `src/ui/delivery.rs` reads `state.github`.
+- [ ] `with_github_replaces_static_tokens` (`tests/github_poller.rs`): state built with no
+  `AXL_GITHUB_TOKEN`, then `with_github(recording provider, None)`: `Poller::from_state` is
+  `Some`, every stub request carries the provider's per-repo token, `merger` is `None`;
+  with a merge provider `merger` is `Some` and a merge asks it for `TokenPurpose::Merge`.
+- [ ] `no_github_without_provider`: no token, no `with_github`: `github`, `poller`,
+  `merger` and `Poller::from_state` are all `None` (the binary's "source off").
+- [ ] Scheduling: `wake_due_at` (both backends + delegates), `WakeService::next_due` with
+  the in-memory settled time, `AppState::tick_once`, `CycleReport.remaining/retry_at`,
+  `cycle_once(cap)`, `cycle()` delegating.
+- [ ] `wake_due_at_tracks_timers` (store_matrix, `tests/store_wake.rs`): `None` when idle;
+  then each of a receiver lease, a reservation and a claimed task's lease alone is
+  reported; with all three the earliest wins; an `open` or unsanctioned task adds nothing.
+- [ ] `next_due_includes_settled_flush` (`tests/wake_deferred.rs`): after a turn settles with
+  a deferred wake pending, `next_due` ≤ settle time + `SETTLED_FLUSH`; after `tick` it is
+  back to `wake_due_at`.
+- [ ] `cycle_once_respects_cap` (`tests/github_poller.rs`): with more work than `cap`, the
+  stub sees exactly `cap` requests, `deferred > 0`; `cycle_once(0)` sends nothing.
+- [ ] `cycle_once_reports_rate`: stub answers `x-ratelimit-remaining: 0` with a reset:
+  `remaining == Some(0)`, `retry_at == Some(reset)`; after a `502`, `retry_at` is the
+  backoff's end; a healthy cycle reports `retry_at == None`.
+- [ ] `tick_once_runs_every_loop` (`tests/wake_router.rs` or the handoff test file): one
+  call expires a lapsed reservation, advances a due handoff and runs an autonomy pass.
+- [ ] Every existing `github_*`, `wake_*`, `handoff_service`, `autonomy_*` test passes
+  unchanged (the binary's loops are untouched).
+- [ ] Archive: Postgres `max_of`, `SeqShift`, plain-path shift in both backends.
+- [ ] `merge_offsets_clear_other_scopes` (pg_scope_matrix,
+  `tests/store_isolation/archive.rs`): A sends more mail than B; export B, merge it back into
+  B: no 23505, `message_seq_offset` ≥ A's max `seq`, B's agents' unread counts unchanged, A
+  unchanged.
+- [ ] `plain_import_clears_other_scopes` (pg_scope_matrix): A holds mail; export A, import
+  plain into an empty scope (create `c` from the test's storage, or reuse B before it is
+  seeded): `Imported`, every imported `seq` > A's max, cursors' unread counts equal the
+  source's, a new message in the target then gets a fresh `seq`. Make the existing
+  `scope_isolation_archive` import assert `Ok` instead of `let _ =`.
+- [ ] `store_archive` and `store_archive_merge` pass unchanged (shift 0 with one scope). If
+  a `require_empty: false` conflict test relied on a `seq` collision, make it collide on an
+  id instead and say so in the PR.
+- [ ] Offboarding: `Storage` methods, `TableScopes`, `ScopeBackend` methods, the two
+  `StoreError` variants, `PURGE_ORDER`/`PURGE_SELF_REFS`, `key_scope` and `use_token` state
+  checks, both backends; the migration pair.
+- [ ] Harness: `pg_two_scopes_storage() -> (Arc<dyn Storage>, ScopeInfo, ScopeInfo,
+  TestSchema)` (as `APP_ROLE`), `pg_two_scopes` built on it, and
+  `pg_storage_matrix!(name, |storage, a: ScopeInfo, b: ScopeInfo| …)`.
+- [ ] `last_active_scope_cannot_be_disabled` (backend_matrix, `tests/store_scope.rs`):
+  `disable_scope(default)` is `LastActiveScope` on both backends; nothing changed.
+- [ ] `purge_refuses_active_scope` (backend_matrix): `ScopeActive`; an unknown id is `done`;
+  `enable_scope` on the active scope is `Ok`; `disabled_scope` is `None`.
+- [ ] `disabled_scope_resolves_nothing` (pg_storage_matrix, `tests/store_isolation/
+  offboard.rs`): B holds a token (granted B only), a token granted A and B, a pending
+  enrollment and a hook. After `disable_scope(b)`: `scope(b)` and `scope_of_key` for each
+  of B's keys are `None`; `token_scopes` of the shared token lists only A; `use_token` on a
+  handle to B taken before the disable is `None`; A resolves and authenticates as before.
+  After `enable_scope(b)` every answer is back.
+- [ ] `concurrent_disables_leave_one_active` (pg_storage_matrix): `disable_scope(a)` and
+  `disable_scope(b)` raced: one `Ok`, one `LastActiveScope`, one scope active.
+- [ ] `purge_scope_empties_every_table` (pg_storage_matrix): seed B through `World`-style
+  services (tasks with parent, origin and waiting links, messages with `reply_to`, a merged
+  agent and project, a PR with a pending merge, usage, limits, a handoff, settings); seed A
+  the same. Disable B; call `purge_scope(b, 7, now)` until `done`, asserting each call's
+  `deleted` ≤ 7 and that it makes progress. Then (admin pool) no table in `PURGE_ORDER` has
+  a row with B's `scope_id`, no `scope_keys`/`token_grants` row names B, the `scopes` row is
+  gone, the B-only token is revoked, the A+B token still authenticates in A and its
+  `scope_of_key` is A; A's `archive_export` is identical before and after.
+- [ ] `purge_order_matches_catalogue` (pg-tests, `tests/pg_rls.rs`): `PURGE_ORDER` is
+  exactly the scoped tables, and for every FK between two of them the child comes first,
+  except the pairs in `PURGE_SELF_REFS`, which name every self-reference.
+- [ ] `every_scoped_table_has_scope_index` (pg-tests, `tests/pg_rls.rs`): every scoped table
+  has an index whose first column is `scope_id`.
+- [ ] `sqlite_sql_mentions_scope_id` and `every_table_scoped_or_listed` pass (new SQLite
+  statements on `scopes` carry `/* unscoped: the scopes */`).
+- [ ] Docs: `docs/architecture.md` scoping section gains "Extension points" (credentials,
+  `tick_once`/`next_due`/`cycle_once`, archive offsets, disable → export via
+  `disabled_scope` → purge, stale handles); `docs/delivery.md` notes the provider seam;
+  AGENTS.md index rule. No `configuration.md`/`cli.md` change: the binary gains no flag.
+
+**Size.** ~27 files, ~2.1k lines: src ~800 (credentials/AppState/poller ~200, wake ~150,
+archive ~100, offboarding ~350), migration ~60, tests ~1.1k, docs ~80.
+
+#### Open decisions (owner)
+
+1. **`with_github` shape.** A: the spec's `(read, Option<merge>)`, wrapped in `ByPurpose`
+   for the merger. B: one purpose-aware `Arc<dyn GithubCredentials>` (the trait already takes
+   a purpose). *Recommendation: A.* Whether **Merge PR** is offered must be known without an
+   async per-repo call; with B it would always be offered.
+2. **What `next_due` covers.** A: timers only (receiver leases, reservations, task leases,
+   settled flush), caller ticks at least every `TICK`. B: also `now` whenever queued tasks or
+   deferred wakes exist. *Recommendation: A.* With B a scope whose queued task has no free
+   session is due on every call (busy loop); the binary already retries those every `TICK`.
+3. **Disable semantics.** A: state flip only, reversible; resolution stops through state
+   checks (`scope`, `scope_of_key`, `token_scopes`, `use_token`); keys, grants and tokens
+   are cleaned at purge, and only tokens left with no grant are revoked. B: the spec's
+   delete keys and revoke tokens at disable. *Recommendation: A.* Tokens are server-level
+   since PR 3: B would kill tokens granted to scopes that stay active, and `enable_scope`
+   could not undo it.
+4. **Purge on SQLite.** A: refusals only (one scope is always the last active). B: port the
+   purge SQL anyway. *Recommendation: A;* the SQLite purge would be unreachable code.
+5. **Purge indexes.** A: the migration above (22 `(scope_id)` indexes + 1 partial). B: no
+   migration; purge deletes child rows through their parents' ids. *Recommendation: A.* B
+   still leaves every parent delete's RI lookup scanning shared tables on the 26 unindexed
+   child columns, and 22 tables without a `scope_id` index are a cost for any per-scope scan.
+   The price is one more index per write on those tables.
+6. **One PR or two.** A: one PR. B: 6a `feat(store): per-scope credentials, scheduling and
+   archive offsets` (no migration, ~1.1k lines) then 6b `feat(store): disable, enable and
+   purge scopes` (migration, ~1k). *Recommendation: B;* 6a closes the archive gap and has no
+   migration, so it can merge while 6b's purge is reviewed. Both stack on main after #179.
 
 ### Task 7 (PR 7): `feat(cli): switch between servers and scopes`
 
