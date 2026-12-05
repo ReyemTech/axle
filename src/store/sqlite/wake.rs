@@ -649,4 +649,30 @@ impl SqliteStore {
         })
         .transpose()
     }
+
+    pub(super) async fn expire_receivers(
+        &self,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<SessionId>> {
+        let in_scope = self.db.scope();
+        let mut tx = self.db.write().await?;
+        let mut ids = sqlx::query_scalar::<_, String>(
+            "UPDATE sessions SET receiver_id = NULL, receiver_until = NULL,
+                    wake_channel = CASE WHEN wake_channel = 'monitor' THEN 'none'
+                                        ELSE wake_channel END
+              WHERE scope_id = ?1 AND receiver_id IS NOT NULL
+                AND (receiver_until IS NULL OR receiver_until <= ?2)
+              RETURNING id",
+        )
+        .bind(in_scope)
+        .bind(ts::enc(now))
+        .fetch_all(&mut *tx)
+        .await?
+        .iter()
+        .map(|s| uuid_of(s))
+        .collect::<StoreResult<Vec<SessionId>>>()?;
+        tx.commit().await?;
+        ids.sort_by_key(|s| s.as_uuid());
+        Ok(ids)
+    }
 }

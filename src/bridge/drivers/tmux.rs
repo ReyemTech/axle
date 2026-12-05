@@ -14,6 +14,9 @@ use crate::domain::{PaneDriver, TurnState};
 pub struct Tmux {
     pub bin: PathBuf,
     pub pane: String,
+    /// The tmux server's socket path (from `$TMUX`), passed as `-S` so a pane on a named
+    /// (`-L`) or custom (`-S`) server is found; `None` is the default server.
+    pub socket: Option<String>,
     /// The harness process the bridge runs under.
     pub harness_pid: u32,
     /// The hooks' turn file for that process.
@@ -23,6 +26,16 @@ pub struct Tmux {
 }
 
 impl Tmux {
+    /// `args`, after `-S <socket>` when the pane is on a non-default server.
+    fn argv<'a>(&'a self, args: &[&'a str]) -> Vec<&'a str> {
+        let mut out = Vec::with_capacity(args.len() + 2);
+        if let Some(socket) = &self.socket {
+            out.extend(["-S", socket.as_str()]);
+        }
+        out.extend_from_slice(args);
+        out
+    }
+
     /// Whether the hooks' turn file says idle, settled for `IDLE_SETTLE`.
     fn idle_now(&self) -> bool {
         let Some(file) = &self.turn_file else {
@@ -39,7 +52,7 @@ impl Tmux {
     async fn pane_pid(&self) -> Result<u32, String> {
         let (code, out, err) = super::run(
             &self.bin,
-            &["display-message", "-p", "-t", &self.pane, "#{pane_pid}"],
+            &self.argv(&["display-message", "-p", "-t", &self.pane, "#{pane_pid}"]),
             &[],
             self.limit,
         )
@@ -135,7 +148,7 @@ impl Driver for Tmux {
 
     async fn clear(&self) -> ResetOutcome {
         for keys in [&["-l", "/clear"][..], &["Enter"][..]] {
-            let mut args = vec!["send-keys", "-t", self.pane.as_str()];
+            let mut args = self.argv(&["send-keys", "-t", self.pane.as_str()]);
             args.extend_from_slice(keys);
             match super::run(&self.bin, &args, &[], self.limit).await {
                 Ok((0, _, _)) => {}

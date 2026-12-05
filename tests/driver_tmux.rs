@@ -14,6 +14,7 @@ use axle::domain::TurnState;
 const FAKE_TMUX: &str = r#"#!/bin/sh
 d=$(dirname "$0")
 echo "$*" >> "$d/argv.log"
+if [ "$1" = "-S" ]; then shift 2; fi
 case "$1" in
   display-message) cat "$d/pane_pid"; exit 0 ;;
   send-keys) exit 0 ;;
@@ -52,6 +53,7 @@ fn tmux(dir: &Dir, pane_pid: u32, state: TurnState) -> Tmux {
     Tmux {
         bin,
         pane: "%3".into(),
+        socket: None,
         harness_pid: std::process::id(),
         turn_file: Some(turn),
         limit: Duration::from_secs(5),
@@ -90,6 +92,26 @@ async fn tmux_own_pane_clears() {
             "display-message -p -t %3 #{pane_pid}",
             "send-keys -t %3 -l /clear",
             "send-keys -t %3 Enter",
+        ]
+    );
+}
+
+// A pane on a named server (`tmux -L work`) is only reachable on that server.
+#[tokio::test]
+async fn tmux_on_a_named_socket_addresses_that_server() {
+    let dir = Dir::new();
+    let t = Tmux {
+        socket: Some("/tmp/tmux-501/work".into()),
+        ..tmux(&dir, std::os::unix::process::parent_id(), TurnState::Idle)
+    };
+    assert_eq!(run_reset(&t, None, WAIT, &Yes).await, ResetOutcome::Sent);
+    assert_eq!(
+        argv(&dir),
+        [
+            "-S /tmp/tmux-501/work display-message -p -t %3 #{pane_pid}",
+            "-S /tmp/tmux-501/work display-message -p -t %3 #{pane_pid}",
+            "-S /tmp/tmux-501/work send-keys -t %3 -l /clear",
+            "-S /tmp/tmux-501/work send-keys -t %3 Enter",
         ]
     );
 }

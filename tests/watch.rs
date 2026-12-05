@@ -404,6 +404,28 @@ async fn watch_exits_when_parent_gone() {
     assert_eq!(srv.state.store.receiver_lease(session).await.unwrap(), None);
 }
 
+// `tmux kill-server` hangs the pane's processes up: the watcher must give its lease (and
+// the `monitor` channel) up as on Ctrl-C, not leave the session looking wakeable.
+#[tokio::test]
+async fn watch_releases_on_sighup() {
+    let home = TempDir::new();
+    let srv = server().await;
+    let session = srv.register().await;
+    let _harness = harness(&home.0, session, &srv.url);
+
+    let mut watcher = watch(&home.0, &srv.token, session, &[]);
+    srv.holder(session, None).await;
+    assert_eq!(srv.channel(session).await, WakeChannel::Monitor);
+
+    let pid = libc::pid_t::try_from(watcher.0.id()).unwrap();
+    // SAFETY: signals only the watcher child this test started.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
+    let out = finish(&mut watcher, Duration::from_secs(5)).await;
+    assert_eq!(out.code, 0, "{out:?}");
+    assert_eq!(srv.state.store.receiver_lease(session).await.unwrap(), None);
+    assert_eq!(srv.channel(session).await, WakeChannel::None);
+}
+
 #[tokio::test]
 async fn watch_loses_takeover_silently() {
     let home = TempDir::new();

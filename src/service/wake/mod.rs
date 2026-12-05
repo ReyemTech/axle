@@ -80,6 +80,12 @@ pub(crate) const LABEL_CHARS: usize = 200;
 const EVENT_PAGE: u32 = 20;
 /// The wake-log detail and history note of a wake deferred because its session was busy.
 const DEFERRED_BUSY: &str = "busy";
+/// The wake-log detail and history note of a wake deferred because its session has no live
+/// wake channel (none reported, or a `monitor` whose watcher's receiver lease ended).
+const NO_CHANNEL: &str = "session has no wake channel";
+/// The wake-log detail and history note of a wake deferred because its session stopped
+/// heartbeating.
+const OFFLINE: &str = "session offline";
 /// The wake-log detail and history note of a wake deferred by the per-minute session cap.
 const CAP_PER_MINUTE: &str = "session cap: 1 wake per minute";
 /// The wake-log detail and history note of a wake deferred by the per-hour session cap.
@@ -830,12 +836,37 @@ impl WakeService {
         let Some(s) = self.store.get_session(session).await? else {
             return Ok(Some("session gone"));
         };
-        Ok(if s.wake_channel == WakeChannel::None {
-            Some("session has no wake channel")
-        } else if s.last_heartbeat_at < now - self.presence_stale {
-            Some("session offline")
+        Ok(if let Some(why) = self.channel_gap(&s, now).await? {
+            Some(why)
         } else if s.turn_state != TurnState::Idle {
             Some("session turn state unknown")
+        } else {
+            None
+        })
+    }
+
+    /// Why `s` cannot be reached through its wake channel at all at `now`, if it cannot: it
+    /// has none ([`NO_CHANNEL`]; a `monitor` channel counts only while its watcher holds an
+    /// unexpired receiver lease, since a watcher killed with its terminal never released
+    /// it), or it stopped heartbeating ([`OFFLINE`]).
+    async fn channel_gap(
+        &self,
+        s: &Session,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<&'static str>> {
+        let channel = match s.wake_channel {
+            WakeChannel::None => false,
+            WakeChannel::Monitor => self
+                .store
+                .receiver_lease(s.id)
+                .await?
+                .is_some_and(|lease| lease.until > now),
+            _ => true,
+        };
+        Ok(if !channel {
+            Some(NO_CHANNEL)
+        } else if s.last_heartbeat_at < now - self.presence_stale {
+            Some(OFFLINE)
         } else {
             None
         })
@@ -1381,11 +1412,17 @@ impl WakeService {
                 .cmp(&a.last_heartbeat_at)
                 .then_with(|| a.id.as_uuid().cmp(&b.id.as_uuid()))
         });
-        if let Some((_, session)) = sessions
-            .iter()
-            .find(|(_, session)| session.wake_channel != WakeChannel::None)
-            .or_else(|| sessions.first())
-        {
+        // The newest session that can still be reached; else the newest at all. A session
+        // whose harness is gone keeps its last channel (a dead watcher's `monitor` until its
+        // lease is swept), so liveness is checked here, not only the channel.
+        let mut reachable = None;
+        for (_, session) in &sessions {
+            if self.channel_gap(session, now).await?.is_none() {
+                reachable = Some(session);
+                break;
+            }
+        }
+        if let Some(session) = reachable.or_else(|| sessions.first().map(|(_, s)| s)) {
             if from.is_some()
                 && let Some(detail) = self.peer_session_spent(session.id, now).await?
             {
@@ -1401,9 +1438,10 @@ impl WakeService {
                 .await?;
                 return Ok(None);
             }
-            let why = if session.turn_state == TurnState::Idle
-                && session.wake_channel != WakeChannel::None
-            {
+            let why = if let Some(why) = self.channel_gap(session, now).await? {
+                // Not busy: nothing can reach it until it heartbeats with a channel again.
+                why
+            } else if session.turn_state == TurnState::Idle {
                 self.session_cap(session.id, trigger, now)
                     .await?
                     .unwrap_or(DEFERRED_BUSY)
@@ -1830,11 +1868,14 @@ impl WakeService {
         Ok(routed)
     }
 
-    /// Expires lapsed reservations (an `expired` attempt and a `WakeResult` each), sends
+    /// Clears lapsed receiver leases (and their `monitor` channels), expires lapsed
+    /// reservations (an `expired` attempt and a `WakeResult` each), sends
     /// deferred wakes whose sessions are free now, then places queued work.
     pub async fn tick(&self) -> StoreResult<()> {
         let _timer = self.metrics.tick_timer(crate::metrics::TickLoop::Wake);
         let now = self.clock.now();
+        // Watchers that died without releasing: their `monitor` channel stops counting.
+        self.store.expire_receivers(now).await?;
         for (session, task) in self.store.expire_reservations(now).await? {
             self.follow_up(session, task, WakeOutcome::Expired, None, now)
                 .await?;

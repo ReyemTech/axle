@@ -96,19 +96,32 @@ pub struct Locator {
     /// `HERDR_BIN_PATH`.
     #[serde(default)]
     pub bin: Option<PathBuf>,
-    /// `HERDR_SOCKET_PATH`: which herdr server the pane belongs to.
+    /// Which server the pane belongs to: herdr's `HERDR_SOCKET_PATH`, or the tmux socket
+    /// path from `$TMUX` (so a pane on a `-L`/`-S` server is reached on that server).
     #[serde(default)]
     pub socket: Option<String>,
 }
 
 impl Locator {
-    /// The locator in this environment: herdr's pane, else tmux's.
+    /// The locator in this environment: the innermost multiplexer's pane. tmux started
+    /// inside a herdr pane inherits `HERDR_PANE_ID`, but the harness runs in the tmux pane,
+    /// so a tmux client (`$TMUX` and `$TMUX_PANE` both set) wins; else herdr's pane, else a
+    /// bare `$TMUX_PANE`.
     pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Option<Self> {
         let get = |name: &str| {
             env(name)
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
         };
+        let tmux_socket = get("TMUX").and_then(|t| tmux_socket(&t));
+        if let (Some(socket), Some(pane)) = (&tmux_socket, get("TMUX_PANE")) {
+            return Some(Self {
+                driver: PaneDriver::Tmux,
+                pane_id: pane,
+                bin: None,
+                socket: Some(socket.clone()),
+            });
+        }
         if let Some(pane) = get("HERDR_PANE_ID") {
             return Some(Self {
                 driver: PaneDriver::Herdr,
@@ -137,12 +150,23 @@ impl Locator {
             PaneDriver::Tmux => Box::new(tmux::Tmux {
                 bin: PathBuf::from("tmux"),
                 pane: self.pane_id.clone(),
+                socket: self.socket.clone(),
                 harness_pid,
                 turn_file: home.map(|h| crate::bridge::session_file::turn_path(h, harness_pid)),
                 limit: COMMAND_LIMIT,
             }),
         }
     }
+}
+
+/// The server socket path in a `$TMUX` value (`<socket path>,<server pid>,<session>`):
+/// what `tmux -S` takes, so a server started with `-L <name>` or `-S <path>` is the one
+/// addressed. `None` when the value is not of that shape.
+pub fn tmux_socket(tmux: &str) -> Option<String> {
+    // The path itself may hold commas; the last two fields never do.
+    let mut parts = tmux.trim().rsplitn(3, ',');
+    let (_session, _pid, path) = (parts.next()?, parts.next()?, parts.next()?);
+    (!path.is_empty()).then(|| path.to_string())
 }
 
 /// `<home>/.axl/sessions/<harness_pid>.pane.json`.

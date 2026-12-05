@@ -550,4 +550,28 @@ impl PostgresStore {
         })
         .transpose()
     }
+
+    pub(super) async fn expire_receivers(
+        &self,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<SessionId>> {
+        let mut tx = begin(&self.db).await?;
+        let mut ids: Vec<SessionId> = sqlx::query_scalar::<_, uuid::Uuid>(
+            "UPDATE sessions SET receiver_id = NULL, receiver_until = NULL,
+                    wake_channel = CASE WHEN wake_channel = 'monitor' THEN 'none'
+                                        ELSE wake_channel END
+              WHERE receiver_id IS NOT NULL
+                AND (receiver_until IS NULL OR receiver_until <= $1)
+              RETURNING id",
+        )
+        .bind(now)
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .map(Into::into)
+        .collect();
+        tx.commit().await?;
+        ids.sort_by_key(|s| s.as_uuid());
+        Ok(ids)
+    }
 }

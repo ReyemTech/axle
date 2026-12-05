@@ -520,6 +520,11 @@ impl Store for PausingStore {
         self.inner.receiver_lease(session).await
     }
 
+    async fn expire_receivers(&self, now: OffsetDateTime) -> StoreResult<Vec<SessionId>> {
+        self.before("expire_receivers").await;
+        self.inner.expire_receivers(now).await
+    }
+
     async fn find_request(
         &self,
         from: AgentId,

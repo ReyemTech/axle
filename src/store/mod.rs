@@ -857,6 +857,11 @@ pub trait Store: Send + Sync {
     /// `session`'s stored receiver lease, expired or not; `None` when none was ever claimed
     /// or there is no such session.
     async fn receiver_lease(&self, session: SessionId) -> StoreResult<Option<ReceiverLease>>;
+    /// Clears every receiver lease that ended at or before `now`, in one write: a watcher
+    /// that died without releasing (its terminal killed) speaks for nobody. A `monitor` wake
+    /// channel falls back to `none` with it, as on a release, so an expired watcher never
+    /// counts as a way to wake its session. The sessions changed, in id order.
+    async fn expire_receivers(&self, now: OffsetDateTime) -> StoreResult<Vec<SessionId>>;
     /// The newest task in `project` with this dedupe key that `from` created at or after
     /// `since`, whatever its status.
     async fn find_request(

@@ -492,6 +492,11 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn expire_receivers(&self, now: OffsetDateTime) -> StoreResult<Vec<SessionId>> {
+        self.timed("expire_receivers", self.inner.expire_receivers(now))
+            .await
+    }
+
     async fn find_request(
         &self,
         from: AgentId,

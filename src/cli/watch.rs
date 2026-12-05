@@ -490,15 +490,16 @@ pub fn mail_notice(count: usize) -> String {
     format!("[axle] {what} waiting for this session. Read them with fetch_inbox.")
 }
 
-/// Resolves on Ctrl-C or SIGTERM; never, if neither can be listened for.
+/// Resolves on Ctrl-C, SIGTERM or SIGHUP (the terminal went away: `tmux kill-server`, a
+/// closed window); never, if none can be listened for.
 async fn stop_signal() {
     let interrupt = async {
         if tokio::signal::ctrl_c().await.is_err() {
             std::future::pending::<()>().await;
         }
     };
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+    let on = |kind: tokio::signal::unix::SignalKind| async move {
+        match tokio::signal::unix::signal(kind) {
             Ok(mut sig) => {
                 sig.recv().await;
             }
@@ -507,7 +508,8 @@ async fn stop_signal() {
     };
     tokio::select! {
         () = interrupt => {}
-        () = terminate => {}
+        () = on(tokio::signal::unix::SignalKind::terminate()) => {}
+        () = on(tokio::signal::unix::SignalKind::hangup()) => {}
     }
 }
 
