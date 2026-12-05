@@ -7,6 +7,35 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.1.12](https://github.com/ReyemTech/axle/compare/v0.1.11...v0.1.12) - 2026-12-05
+
+### Added
+
+- *(store)* scope offboarding and purge
+- *(store)* per-scope GitHub credentials and scheduling hooks
+- *(store)* composite scope foreign keys on PostgreSQL
+- *(ui)* manage token scope grants
+- *(store)* name the role in the isolation owner check
+- *(store)* forced row-level security on PostgreSQL
+- *(store)* scope filter on every SQLite statement (3b)
+- *(store)* scopes table, default scope and scope_id columns (3a)
+
+### Fixed
+
+- *(store)* never disable the default scope; lock tokens before purge cleanup
+- keep later settle deadlines for next_due
+- keep step subtasks under their plan-approved task
+- stop self-wakes and subagent-held deferred wakes
+- stop waking dead sessions through a lapsed watcher
+- *(store)* export the tokens a scope's rows reference
+- *(ui)* report missing token scope grants
+- *(store)* keep sequences and count disabled scopes under RLS
+- check every PR of a task's stack for a stall
+
+### Other
+
+- *(store)* note why SQLite's archive max_of reads one scope
+
 ## [0.1.11](https://github.com/ReyemTech/axle/compare/v0.1.10...v0.1.11) - 2026-12-04
 
 ### Added
