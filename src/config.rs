@@ -227,19 +227,25 @@ pub enum Backend {
     Postgres(PgUrls),
 }
 
-/// The file a `sqlite:` URL names, or `None` for an in-memory database.
+/// The file a `sqlite:` URL names, read exactly as SQLx opens it (the text after
+/// `sqlite://` or `sqlite:` up to `?`, percent-decoded; no host part), or `None` for an
+/// in-memory database or a URL SQLx would refuse.
 pub fn sqlite_url_file(url: &str) -> Option<std::path::PathBuf> {
-    let (rest, query) = match url.trim().split_once('?') {
-        Some((r, q)) => (r, q),
-        None => (url.trim(), ""),
-    };
-    let path = rest.strip_prefix("sqlite:")?;
-    let path = path.strip_prefix("//").unwrap_or(path);
-    let memory = query.split('&').any(|kv| kv == "mode=memory");
-    if path.is_empty() || path == ":memory:" || memory {
+    let url = url.trim();
+    if !url.starts_with("sqlite:") {
         return None;
     }
-    Some(std::path::PathBuf::from(path))
+    let query = url.split_once('?').map_or("", |(_, q)| q);
+    if url::form_urlencoded::parse(query.as_bytes()).any(|(k, v)| k == "mode" && v == "memory") {
+        return None;
+    }
+    let opts: sqlx::sqlite::SqliteConnectOptions = url.parse().ok()?;
+    let file = opts.get_filename();
+    let text = file.to_string_lossy();
+    if text.is_empty() || text.starts_with("file:sqlx-in-memory") {
+        return None;
+    }
+    Some(file.to_path_buf())
 }
 
 /// Where a PostgreSQL server connects.
@@ -614,6 +620,15 @@ mod tests {
         assert_eq!(f("sqlite::memory:"), None);
         assert_eq!(f("sqlite://x.db?mode=memory&cache=shared"), None);
         assert_eq!(f("postgres://x/y"), None);
+        // As SQLx reads it: no host part, percent-decoded.
+        assert_eq!(
+            f("sqlite://localhost/var/axl.db"),
+            Some(PathBuf::from("localhost/var/axl.db"))
+        );
+        assert_eq!(
+            f("sqlite://my%20dir/a.db"),
+            Some(PathBuf::from("my dir/a.db"))
+        );
     }
     #[test]
     fn postgres_url_selects_postgres() {
