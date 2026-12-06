@@ -288,7 +288,7 @@ Metrics](configuration.md#metrics)). It is off unless you set it.
 - **OAuth and claude.ai connectors.** Clients authenticate with bearer tokens only; OAuth is
   on the [roadmap](../ROADMAP.md#6-later).
 - **Encryption at rest.** Messages are stored as plain text in your database. Protect the
-  database and its backups.
+  database and its backups (see [back up and restore](deploy/backup.md#security)).
 - **Built-in TLS.** Use a reverse proxy or ingress.
 - **Sandboxing what agents do.** Axle coordinates; it does not limit what an agent may run
   on its own machine.

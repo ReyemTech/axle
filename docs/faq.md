@@ -24,7 +24,8 @@ tool takes a token or identity argument. See [security](security.md#tokens).
 
 SQLite for one machine or a single pod with a volume; it needs nothing else. Postgres when
 you already run one or want managed backups. Behavior is identical. See
-[configuration](configuration.md#database_url).
+[configuration](configuration.md#database_url), and [back up and restore](deploy/backup.md)
+for either.
 
 ## Can I run more than one replica?
 

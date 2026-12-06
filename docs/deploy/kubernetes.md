@@ -92,6 +92,12 @@ It checks both run the same version, copies every record in one transaction, ver
 counts and offers to point the machine at the new server. The old server is left untouched
 as a rollback. See [moving to another server](../cli.md#moving-to-another-server).
 
+### Backups
+
+The image has no shell or `sqlite3`, so back up SQLite with a VolumeSnapshot or from a helper
+pod that mounts the `<release>-data` PVC, and Postgres with `pg_dump` as a superuser. See
+[back up and restore](backup.md#kubernetes).
+
 ## UI sign-in, one example per mode
 
 ### `secret` with your own Secret (GitOps, Pulumi, Argo CD)
