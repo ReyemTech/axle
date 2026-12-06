@@ -21,7 +21,7 @@ use sqlx::sqlite::SqliteConnectOptions;
 
 use super::host::{Credential, GrantAsk, HostEnv, owner_credential_for, server_error};
 use crate::client::{AxlDir, ClientError, resolve_host, resolve_server_url};
-use crate::http::backup::SHA256_HEADER;
+use crate::http::backup::{PrivateDir, SHA256_HEADER, restrict};
 use crate::store::BACKUP_USE_PG_DUMP;
 
 const BACKUP_ASK: GrantAsk = GrantAsk {
@@ -136,11 +136,12 @@ pub async fn backup(env: &mut HostEnv<'_>, args: BackupArgs) -> Result<BackupOut
     refuse_existing(&args.path)?;
     let part_file = part_path(&args.path);
     // Creating `.part` claims this backup's ownership of it; only then may it be removed.
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&part_file)
-    {
+    let mut create = std::fs::OpenOptions::new();
+    create.write(true).create_new(true);
+    // The backup holds every message, task and token hash: owner-only from the start.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut create, 0o600);
+    match create.open(&part_file) {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             return Err(usage(format!(
@@ -230,19 +231,22 @@ async fn local(url: &str, part: &Path) -> Result<(u64, String), ClientError> {
         .connect()
         .await
         .map_err(|e| usage(format!("cannot open the database in DATABASE_URL: {e}")))?;
-    // VACUUM INTO refuses any existing file, even the empty `.part` this backup owns, so it
-    // writes a scratch file of its own that then replaces `.part`.
-    let scratch = Part {
-        path: PathBuf::from(format!("{dest}.vacuum-{}", uuid::Uuid::now_v7())),
-        armed: true,
-    };
+    // VACUUM INTO refuses any existing file, even the empty `.part` this backup owns, and
+    // creates its file with the umask, so it writes into a private directory of its own;
+    // the copy is made owner-only, then replaces `.part`.
+    let scratch = PrivateDir::create(PathBuf::from(format!(
+        "{dest}.vacuum-{}",
+        uuid::Uuid::now_v7()
+    )))?;
+    let copy = scratch.file();
     let result = sqlx::query("VACUUM INTO ?1")
-        .bind(scratch.path.to_string_lossy().into_owned())
+        .bind(copy.to_string_lossy().into_owned())
         .execute(&mut conn)
         .await;
     let _ = sqlx::Connection::close(conn).await;
     result.map_err(|e| usage(format!("the backup failed: {e}")))?;
-    std::fs::rename(&scratch.path, part)?;
+    restrict(&copy)?;
+    std::fs::rename(&copy, part)?;
     Ok(sha256_file(part)?)
 }
 

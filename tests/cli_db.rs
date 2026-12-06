@@ -134,6 +134,7 @@ async fn remote_backup_downloads_and_checks_the_copy() {
     assert!(out.contains(&outcome.sha256), "{out}");
     assert!(!part(&path).exists());
     assert_eq!(projects(&path).await, ["github.com/acme/web"]);
+    assert_owner_only(&path);
 }
 
 #[tokio::test]
@@ -168,6 +169,7 @@ async fn local_backup_reads_database_url() {
     assert!(outcome.schema_version > 15);
     assert!(out.contains("Integrity check: ok"), "{out}");
     assert_eq!(projects(&path).await, ["github.com/acme/web"]);
+    assert_owner_only(&path);
     assert!(!part(&path).exists());
 }
 
@@ -291,4 +293,16 @@ fn publish_never_replaces_a_destination_that_appeared() {
     axle::cli::db::publish(&part, &dest).unwrap();
     assert_eq!(std::fs::read(&dest).unwrap(), b"backup");
     assert!(!part.exists());
+}
+
+/// The backup holds every message and token hash: 0600 on Unix.
+fn assert_owner_only(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{}", path.display());
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }

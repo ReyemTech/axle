@@ -175,7 +175,16 @@ async fn a_client_that_goes_away_leaves_no_temp_file() {
     let mut body = res.into_body();
     let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
     assert!(first.len() < size, "the copy must take several chunks");
-    assert_eq!(temps(app.file.path()).len(), 1);
+    let open = temps(app.file.path());
+    assert_eq!(open.len(), 1);
+    #[cfg(unix)]
+    {
+        // Nobody else can open the copy: a 0700 directory holding a 0600 file.
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&open[0]), 0o700);
+        assert_eq!(mode(&open[0].join("backup.db")), 0o600);
+    }
     drop(body);
     assert!(temps(app.file.path()).is_empty(), "temp file left behind");
     // The permit went with it.
@@ -260,8 +269,12 @@ async fn start_sweeps_stale_temp_files_only() {
     let other = PathBuf::from(format!("{}.axl-backup-old.keep", db.display()));
     std::fs::write(&stale, b"x").unwrap();
     std::fs::write(&other, b"x").unwrap();
-    assert_eq!(axle::http::backup::sweep_stale(&backend), 1);
+    let stale_dir = PathBuf::from(format!("{}.axl-backup-dir.tmp", db.display()));
+    std::fs::create_dir(&stale_dir).unwrap();
+    std::fs::write(stale_dir.join("backup.db"), b"x").unwrap();
+    assert_eq!(axle::http::backup::sweep_stale(&backend), 2);
     assert!(!stale.exists());
+    assert!(!stale_dir.exists());
     assert!(other.exists());
     let _ = std::fs::remove_file(&other);
     assert_eq!(

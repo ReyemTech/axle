@@ -1,7 +1,7 @@
 //! `GET /v1/admin/backup`: a consistent copy of the SQLite database, for `axl db backup`.
 //!
-//! The server writes the copy with `VACUUM INTO` to a temp file next to the database
-//! (`<db>.axl-backup-<uuid>.tmp`), then streams it with its size, SHA-256 and schema version
+//! The server writes the copy with `VACUUM INTO` into a private temp directory next to the
+//! database (`<db>.axl-backup-<uuid>.tmp/`, 0700; the copy 0600), then streams it with its size, SHA-256 and schema version
 //! in the headers. The temp file is removed when the response body is dropped: after the last
 //! byte, on an error, or when the client goes away. A crash can still leave one behind, so
 //! `serve` sweeps them at start ([`sweep_stale`]). One backup runs at a time (409 for a
@@ -37,13 +37,44 @@ const TEMP_MARK: &str = ".axl-backup-";
 const TEMP_SUFFIX: &str = ".tmp";
 const CHUNK: usize = 64 * 1024;
 
-/// Removes the temp file it owns when dropped.
-struct TempFile(PathBuf);
+/// A directory only its owner can enter (0700 on Unix), removed with everything in it when
+/// dropped. `VACUUM INTO` creates its file with the process umask (often 0644), so it writes
+/// inside one of these and nobody else can open the copy while it is written; the copy is
+/// then made owner-only ([`restrict`]).
+pub struct PrivateDir(PathBuf);
 
-impl Drop for TempFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+impl PrivateDir {
+    /// Creates `path` (which must not exist) as a private directory.
+    pub fn create(path: PathBuf) -> std::io::Result<Self> {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&path)?;
+        Ok(Self(path))
     }
+
+    /// The backup file's path inside it.
+    pub fn file(&self) -> PathBuf {
+        self.0.join("backup.db")
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Makes `path` readable and writable by its owner only (0600 on Unix; nothing elsewhere).
+pub fn restrict(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 /// The directory and base name temp files use: next to the database file, or the system temp
@@ -65,7 +96,7 @@ fn temp_base(backend: &Backend) -> (PathBuf, String) {
     }
 }
 
-/// A fresh temp path for one backup.
+/// A fresh temp path for one backup (a [`PrivateDir`] holding the copy).
 pub fn temp_path(backend: &Backend) -> PathBuf {
     let (dir, name) = temp_base(backend);
     dir.join(format!(
@@ -92,7 +123,14 @@ pub fn sweep_stale(backend: &Backend) -> usize {
             let n = n.to_string_lossy();
             n.starts_with(&prefix) && n.ends_with(TEMP_SUFFIX)
         })
-        .filter(|e| std::fs::remove_file(e.path()).is_ok())
+        .filter(|e| {
+            let p = e.path();
+            if p.is_dir() {
+                std::fs::remove_dir_all(&p).is_ok()
+            } else {
+                std::fs::remove_file(&p).is_ok()
+            }
+        })
         .count()
 }
 
@@ -149,9 +187,17 @@ pub async fn backup(
             "another backup is running; try again when it has finished",
         );
     };
-    let temp = TempFile(temp_path(&state.config.backend));
-    match state.store.sqlite_backup_into(&temp.0).await {
-        Ok(()) => {}
+    let temp = match PrivateDir::create(temp_path(&state.config.backend)) {
+        Ok(d) => d,
+        Err(e) => return ApiError::internal(e).into_response(),
+    };
+    let copy = temp.file();
+    match state.store.sqlite_backup_into(&copy).await {
+        Ok(()) => {
+            if let Err(e) = restrict(&copy) {
+                return ApiError::internal(e).into_response();
+            }
+        }
         Err(StoreError::Unsupported(why)) => {
             return error(StatusCode::NOT_IMPLEMENTED, "unsupported", why);
         }
@@ -164,13 +210,13 @@ pub async fn backup(
         Ok(s) => s.migrations.last().copied().unwrap_or(0),
         Err(e) => return ApiError::internal(e).into_response(),
     };
-    let path = temp.0.clone();
+    let path = copy.clone();
     let (size, sha) = match tokio::task::spawn_blocking(move || sha256_file(&path)).await {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => return ApiError::internal(e).into_response(),
         Err(e) => return ApiError::internal(e).into_response(),
     };
-    let file = match std::fs::File::open(&temp.0) {
+    let file = match std::fs::File::open(&copy) {
         Ok(f) => f,
         Err(e) => return ApiError::internal(e).into_response(),
     };
