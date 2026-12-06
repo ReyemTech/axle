@@ -104,6 +104,11 @@ kubectl delete -n axle pod/axle-backup
 kubectl scale -n axle deploy/axle --replicas=1
 ```
 
+The commands assume the release `axle` in the namespace `axle`. For any other release name,
+or with `nameOverride`/`fullnameOverride`, replace `deploy/axle` and `claimName: axle-data`
+with the chart's full name (`kubectl get deploy,pvc -n <namespace>` lists both; the install
+notes print the Deployment's name).
+
 The helper pod's `securityContext` matches the chart's default `podSecurityContext` (user,
 group and `fsGroup` 65532), so it can read the database and a restored file stays readable
 by the server. If you changed `podSecurityContext`, use your values instead.
