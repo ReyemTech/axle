@@ -1483,7 +1483,7 @@ impl Poller {
                 continue;
             }
             if let Some((v, complete)) = self.read_verdict(st, run, repos, &repo, n).await {
-                if rounds_wanted(&t, pr) {
+                if rounds_ready(&t, pr) {
                     let mut key = rounds_key(pr);
                     if self.review_round(st, run, &t, pr, &v, &repo).await {
                         rounds_moved = true;
@@ -1585,7 +1585,21 @@ impl Poller {
                 }
                 _ => false,
             },
+            RoundAction::Carry => match (hashed, pr.review_marks.diff_hash.as_deref()) {
+                (Some(Some(hash)), Some(stored)) if hash == stored => {
+                    self.applied_true(self.delivery.set_review_diff(task, pr, head, &hash).await)
+                }
+                _ => false,
+            },
             RoundAction::Cap { rounds } => {
+                // A rebase-only push carries the last review forward; nothing is due.
+                if let (Some(Some(hash)), Some(stored)) =
+                    (&hashed, pr.review_marks.diff_hash.as_deref())
+                    && hash == stored
+                {
+                    return self
+                        .applied_true(self.delivery.set_review_diff(task, pr, head, hash).await);
+                }
                 if v.cap_marker {
                     return self.applied_true(
                         self.delivery
@@ -3040,8 +3054,15 @@ fn verdict_wanted(task: &crate::domain::Task, pr: &crate::domain::TaskPr) -> boo
 }
 
 /// Whether `task`'s PR could need a review round Axle requests (`review_rounds`): open with
-/// a head, the task claimed, CI passing (or none configured) and no change request.
+/// a head, the task claimed, CI passing (or none configured), no change request, and a
+/// commit Codex reviewed already (round 1 is Codex's own; until it, nothing is read).
 fn rounds_wanted(task: &crate::domain::Task, pr: &crate::domain::TaskPr) -> bool {
+    !pr.review_marks.codex_commits.is_empty() && rounds_ready(task, pr)
+}
+
+/// `rounds_wanted` without the Codex round: whether a review state read anyway (for
+/// `delivery.auto_complete`) is worth applying to the PR's review rounds.
+fn rounds_ready(task: &crate::domain::Task, pr: &crate::domain::TaskPr) -> bool {
     pr.state == PrState::Open
         && pr.head_sha.as_deref().is_some_and(hex)
         && task.status == TaskStatus::Claimed

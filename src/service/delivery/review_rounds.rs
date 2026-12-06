@@ -12,7 +12,8 @@
 //!
 //! A rebase-only push changes no patch: the poller hashes each head's changed files with
 //! their hunk headers stripped (`file_digest`, `patch_hash`), and a head whose hash equals
-//! the last reviewed head's carries that review forward (`ReviewMark::Diff`) instead.
+//! the last reviewed head's carries that review forward (`ReviewMark::Diff`) instead,
+//! whether its round was clean or had findings.
 //! Without a merge token nothing is posted: the owner's agent is told to post the request
 //! (one note and wake per head) and Needs you shows "Review round needed".
 //!
@@ -42,6 +43,10 @@ pub enum RoundAction {
     /// Codex reviewed the head, whose patch hash is not stored yet: store it, so a later
     /// rebase-only push can carry this review forward.
     RecordDiff,
+    /// No round is due on the head, but Codex reviewed an earlier one: carry that review
+    /// forward if the head's patch hash equals the stored one (a rebase-only push after a
+    /// clean round, say), otherwise nothing.
+    Carry,
     /// A round is due on the head: carry the last review forward if the head's patch hash
     /// equals the stored one, otherwise request round `rounds`.
     Request {
@@ -84,13 +89,20 @@ pub fn decide(pr: &TaskPr, v: &Verdict, max_rounds: i64) -> RoundAction {
         // Codex has not reviewed anything yet: round 1 is its own.
         return RoundAction::Nothing;
     };
+    if same(marks.diff_head.as_deref(), head) {
+        // Carried forward to this head already.
+        return RoundAction::Nothing;
+    }
     if last.clean
-        || same(marks.diff_head.as_deref(), head)
         || !v.threads_settled()
         || same(marks.requested_head.as_deref(), head)
         || v.request_pending
     {
-        return RoundAction::Nothing;
+        return if marks.diff_hash.is_some() {
+            RoundAction::Carry
+        } else {
+            RoundAction::Nothing
+        };
     }
     let seen: Vec<String> = v.codex_rounds.iter().map(|r| r.sha.clone()).collect();
     let rounds = merge_commits(&marks.codex_commits, &seen).len() as i64;
@@ -418,6 +430,20 @@ mod tests {
             RoundAction::Nothing
         );
         assert_eq!(decide(&p, &v(&[], true), 5), RoundAction::Nothing);
+        // With a reviewed head's patch hash stored, a rebase-only push can still carry it.
+        let hashed = pr(ReviewMarks {
+            diff_head: Some(OLD.into()),
+            diff_hash: Some("h".into()),
+            ..ReviewMarks::default()
+        });
+        assert_eq!(
+            decide(&hashed, &v(&[(OLD, true)], true), 5),
+            RoundAction::Carry
+        );
+        assert_eq!(
+            decide(&hashed, &v(&[(OLD, false)], false), 5),
+            RoundAction::Carry
+        );
         // CI failing, a draft: nothing.
         let mut failing = p.clone();
         failing.ci_state = CiState::Failing;

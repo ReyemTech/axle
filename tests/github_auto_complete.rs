@@ -451,8 +451,8 @@ async fn the_setting_off_leaves_it_claimed() {
     assert_eq!(f.task(&t).await.status, TaskStatus::Claimed);
     assert_eq!(
         f.graphql_reads(),
-        1,
-        "read once for its review rounds, not again while nothing moves"
+        0,
+        "Codex reviewed nothing yet: no review round to read for"
     );
 }
 
@@ -1174,4 +1174,79 @@ async fn a_pending_request_on_the_head_keeps_it_pending() {
     }
     assert_eq!(f.task(&t).await.status, TaskStatus::Delivering);
     assert_eq!(f.posted().len(), 1);
+}
+
+#[tokio::test]
+async fn a_rebase_only_push_after_a_clean_round_still_completes() {
+    let f = stages_fx().await;
+    let t = f.linked().await;
+    f.accept_comments();
+    // Codex reviewed OLD clean while CI was still running on it (so nothing completed).
+    let receipt = |sha: &str| {
+        json!([{ "author": { "__typename": "Bot", "login": "chatgpt-codex-connector" },
+            "body": format!("Codex Review: Didn't find any major issues.\n\nReviewed commit: `{sha}`") }])
+    };
+    f.open_pr(OLD, vec![gql(OLD, json!([]), receipt(OLD), json!([]))]);
+    f.stub.get(
+        FILES,
+        vec![
+            StubResponse::ok(file("@@ -1,2 +1,2 @@ fn a()\n ctx\n-old\n+new")),
+            StubResponse::ok(file("@@ -21,2 +21,2 @@ fn a()\n ctx\n-old\n+new")),
+        ],
+    );
+    // The REST read of the conversation shows the same receipt: Codex's round 1.
+    let conversation = |sha: &str| {
+        StubResponse::ok(json!([{ "id": 40,
+            "user": { "login": "chatgpt-codex-connector[bot]" },
+            "body": format!("Codex Review: Didn't find any major issues.\n\nReviewed commit: `{sha}`") }]))
+    };
+    f.stub.get(
+        "/repos/acme/web/issues/12/comments?per_page=100",
+        vec![conversation(OLD)],
+    );
+    f.auto_complete(false).await;
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    assert_eq!(f.pr(&t).await.review_marks.diff_head.as_deref(), Some(OLD));
+    // Rebased: the same patch at other lines, Codex's clean round still on OLD.
+    f.auto_complete(true).await;
+    f.open_pr(HEAD, vec![gql(HEAD, json!([]), receipt(OLD), json!([]))]);
+    f.stub.get(
+        "/repos/acme/web/issues/12/comments?per_page=100",
+        vec![conversation(OLD)],
+    );
+    f.stub.get(
+        FILES,
+        vec![StubResponse::ok(file(
+            "@@ -21,2 +21,2 @@ fn a()\n ctx\n-old\n+new",
+        ))],
+    );
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    assert!(f.posted().is_empty(), "a clean round asks for nothing");
+    assert_eq!(f.pr(&t).await.review_marks.diff_head.as_deref(), Some(HEAD));
+    assert_eq!(f.task(&t).await.status, TaskStatus::Delivering);
+}
+
+#[tokio::test]
+async fn a_project_without_auto_complete_still_gets_its_rounds() {
+    let f = stages_fx().await;
+    f.auto_complete(false).await;
+    let t = f.linked().await;
+    f.accept_comments();
+    f.open_pr(HEAD, vec![resolved_findings_on(OLD)]);
+    // Codex's review of OLD, as the REST read shows it: a round to follow up.
+    f.stub.get(
+        "/repos/acme/web/pulls/12/reviews?per_page=100",
+        vec![StubResponse::ok(json!([{ "id": 30,
+            "user": { "login": "chatgpt-codex-connector[bot]" },
+            "state": "COMMENTED", "commit_id": OLD }]))],
+    );
+    for _ in 0..4 {
+        f.cycle().await;
+    }
+    assert_eq!(f.posted().len(), 1);
+    assert_eq!(f.task(&t).await.status, TaskStatus::Claimed);
 }

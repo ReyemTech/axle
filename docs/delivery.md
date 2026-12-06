@@ -520,7 +520,7 @@ rules; the server counts and shows what they act on.
   post GitHub refuses gives the claim back for a later cycle. After a clean round nothing
   is requested. The state comes from the GraphQL read auto-complete uses: each cycle for a
   project with `delivery.auto_complete`, otherwise again once the PR moved or every 10
-  minutes, for a `claimed` task with passing CI.
+  minutes, for a `claimed` task with passing CI once Codex reviewed a commit of the PR.
 - **Rebase-only pushes.** Each head's changed files (already read for
   [file reservations](mcp-tools.md#file-reservations)) are hashed with their hunk headers left out. A head
   whose hash equals the last reviewed head's carries that review forward: nothing is
