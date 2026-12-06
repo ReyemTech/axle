@@ -717,7 +717,8 @@ ran against the old server; their history is kept.
 **What does not move:** pending one-time codes and device logins (create new ones), generic
 deploy webhook secrets (rotate each hook on the new server), the GitHub poller's cache and
 health (rebuilt on its next pass), the admin secret, UI sessions and the GitHub token (set
-them on the new server).
+them on the new server). `axl move` is a migration, not a backup: see
+[back up and restore](deploy/backup.md).
 
 | Flag | Meaning |
 |---|---|

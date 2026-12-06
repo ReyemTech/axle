@@ -97,3 +97,5 @@ server runs:
 ```sh
 sqlite3 ~/.axl/axl.db ".backup '$HOME/axl-backup.db'"
 ```
+
+[Back up and restore](backup.md) covers restoring, `VACUUM INTO`, and a restore drill.

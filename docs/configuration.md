@@ -393,7 +393,8 @@ For Helm deployments, store both Postgres URLs in the Kubernetes Secret named by
 Axle uses `DATABASE_URL` for migrations and serving.
 
 SQLite suits one machine or a single pod with a volume. Use Postgres when you already run
-one, or want managed backups.
+one, or want managed backups. [Back up and restore](deploy/backup.md) covers both, including
+why `pg_dump` must run as a superuser or `BYPASSRLS` role.
 
 ## UI sign-in
 

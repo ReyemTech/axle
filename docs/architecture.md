@@ -289,4 +289,6 @@ replicas later; see the [roadmap](../ROADMAP.md#6-later).
 ## Further reading
 
 - [Concepts](concepts.md) for the rules the services enforce.
+- [Back up and restore](deploy/backup.md) for what a database backup, an archive and
+  `axl move` each carry.
 - The [design records](README.md#design-records) for the original reasoning.

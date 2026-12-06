@@ -4,6 +4,8 @@ Create the first agent token (shown once; store it, never paste it into prompts)
 
   kubectl exec -n {{ .Release.Namespace }} deploy/{{ include "axle.fullname" . }} -- axl token create --label <name>
 
+Back up the database before you rely on it: https://github.com/ReyemTech/axle/blob/main/docs/deploy/backup.md
+
 {{- $auth := .Values.ui.auth }}
 {{- if and (eq $auth.mode "secret") (not $auth.secret.existingSecret) (not $auth.secret.value) }}
 

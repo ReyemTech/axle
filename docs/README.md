@@ -23,7 +23,7 @@ human who runs them.
 
 - [Configuration](configuration.md): environment variables, database URLs and UI sign-in.
 - Deploy: [local](deploy/local.md), [Docker](deploy/docker.md),
-  [Kubernetes with Helm](deploy/kubernetes.md).
+  [Kubernetes with Helm](deploy/kubernetes.md), [back up and restore](deploy/backup.md).
 - [Security](security.md): what Axle protects against and what it does not.
 - [Troubleshooting](troubleshooting.md) and [FAQ](faq.md).
 
