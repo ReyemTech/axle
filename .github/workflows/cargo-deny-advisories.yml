@@ -1,0 +1,59 @@
+name: cargo-deny-advisories
+
+# Daily RustSec check of Cargo.lock (deny.toml). A new advisory can land on any day without
+# a commit here, so this runs on a schedule rather than in ci.yml, where it would block
+# unrelated pull requests. On failure it opens an issue, or comments on the open one.
+on:
+  schedule:
+    - cron: "41 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cargo-deny-advisories
+  cancel-in-progress: false
+
+jobs:
+  advisories:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - name: cargo deny check advisories
+        id: deny
+        run: |
+          set -o pipefail
+          cargo deny --color never check advisories 2>&1 | tee deny.txt
+      - name: Open or update the tracking issue
+        if: ${{ failure() && steps.deny.outcome == 'failure' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title="cargo-deny: advisory check failing"
+          {
+            echo "The daily \`cargo deny check advisories\` failed: $RUN_URL"
+            echo
+            echo "Fix it with a \`fix(deps):\` update, or add an ignore with a reason to \`deny.toml\`."
+            echo
+            echo '```'
+            tail -c 60000 deny.txt
+            echo '```'
+          } > body.md
+          number=$(gh issue list -R "$REPO" --state open --search "\"$title\" in:title" \
+            --json number,title --jq "map(select(.title == \"$title\")) | .[0].number // empty")
+          if [[ -n $number ]]; then
+            gh issue comment "$number" -R "$REPO" --body-file body.md
+          else
+            gh issue create -R "$REPO" --title "$title" --body-file body.md
+          fi
