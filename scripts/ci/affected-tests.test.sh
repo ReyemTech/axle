@@ -53,6 +53,8 @@ check "bridge and hook" \
   "true;$UNIT | binary(bridge) | binary(hook*) | binary(adapter*) | binary(driver_*);false;true" \
   src/bridge/mod.rs src/hook/claude.rs
 check "install" "true;$UNIT | binary(install_*);false;true" src/install/codex.rs
+check "served installer script" "true;$UNIT | binary(install_script);false;true" templates/install.sh
+check "release helpers" "true;$UNIT | binary(brew_formula);false;true" scripts/release/brew-post-install.sh
 check "two areas union in first-seen order" \
   "true;$UNIT | binary(install_*) | binary(ui*);false;true" src/install/codex.rs templates/x.html
 

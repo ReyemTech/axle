@@ -173,6 +173,9 @@ struct Run {
     stderr: String,
     /// Lines the stub `axl` appended, one per invocation.
     axl_log: String,
+    /// Every invocation's full arguments, one per line.
+    axl_args: String,
+    stdout: String,
 }
 
 /// Runs the script piped into `sh` (as `curl | sh` does) with `id`, `uname` and a stub `axl`
@@ -189,6 +192,19 @@ fn run_script_failing(
     allow_root: bool,
     args: &[&str],
     fail: &str,
+) -> Run {
+    run_script_with(server_url, uid, os, allow_root, args, fail, &[])
+}
+
+/// As `run_script_failing`, with `files` (path under HOME, contents) written first.
+fn run_script_with(
+    server_url: &str,
+    uid: &str,
+    os: &str,
+    allow_root: bool,
+    args: &[&str],
+    fail: &str,
+    files: &[(&str, &str)],
 ) -> Run {
     use std::io::Write;
     use std::os::unix::process::CommandExt;
@@ -210,11 +226,17 @@ fn run_script_failing(
         "if [ \"$1\" = --version ]; then echo 'axl 99.0.0'; exit 0; fi\n\
          cat >/dev/null\n\
          echo \"$1\" >>\"$HOME/axl.log\"\n\
+         echo \"$*\" >>\"$HOME/axl-args.log\"\n\
          [ \"$1\" = \"$AXL_STUB_FAIL\" ] && exit 1\n\
          exit 0",
     );
     let home = dir.path().join("home");
     std::fs::create_dir(&home).unwrap();
+    for (rel, text) in files {
+        let p = home.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
     // dash (Debian/Ubuntu's /bin/sh) is stricter than macOS sh, so prefer it when present.
     let shell = if Command::new("dash").arg("-c").arg(":").output().is_ok() {
         "dash"
@@ -256,6 +278,8 @@ fn run_script_failing(
         ok: out.status.success(),
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         axl_log: std::fs::read_to_string(home.join("axl.log")).unwrap_or_default(),
+        axl_args: std::fs::read_to_string(home.join("axl-args.log")).unwrap_or_default(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
     }
 }
 
@@ -347,4 +371,108 @@ fn a_failed_install_still_fails_the_script() {
     );
     assert!(!r.ok, "{}", r.stderr);
     assert_eq!(r.axl_log, "install\n", "status ran after a failed install");
+}
+
+/// A machine already set up for this server (an install manifest, and its config names this
+/// server) only refreshes its harness configs; a code, another server or no manifest is a
+/// full install as before.
+#[test]
+fn an_installed_machine_refreshes_instead_of_reinstalling() {
+    let url = "https://axle.example.com";
+    let manifest = (
+        ".axl/install-manifest.json",
+        "{\"version\":1,\"entries\":[]}",
+    );
+    let config = |server: &str| format!("server_url = \"{server}\"\nhost = \"m\"\n");
+    let same = config(url);
+    let r = run_script_with(
+        url,
+        "1000",
+        "Linux",
+        false,
+        &[],
+        "",
+        &[manifest, (".axl/config.toml", &same)],
+    );
+    assert!(r.ok, "{}", r.stderr);
+    assert_eq!(r.axl_args, "install --refresh\nstatus\n", "{}", r.stderr);
+    assert!(r.stdout.contains("already set up"), "{}", r.stdout);
+
+    // A code is intent to enroll: full install.
+    let r = run_script_with(
+        url,
+        "1000",
+        "Linux",
+        false,
+        &["CODE-1"],
+        "",
+        &[manifest, (".axl/config.toml", &same)],
+    );
+    assert!(r.ok, "{}", r.stderr);
+    assert_eq!(
+        r.axl_args,
+        format!("install --server {url} --code CODE-1\nstatus\n")
+    );
+
+    // Set up for another server: full install (which handles the switch).
+    let other = config("https://other.example.com");
+    let r = run_script_with(
+        url,
+        "1000",
+        "Linux",
+        false,
+        &[],
+        "",
+        &[manifest, (".axl/config.toml", &other)],
+    );
+    assert_eq!(r.axl_args, format!("install --server {url}\nstatus\n"));
+
+    // The URL only inside a named server's table, a longer URL, or another selected
+    // server: full install.
+    let lookalikes = [
+        format!("host = \"m\"\n\n[servers.work]\nserver_url = \"{url}\"\n"),
+        format!("server_url = \"{url}.evil\"\n"),
+        format!("xserver_url = \"{url}\"\n"),
+        format!("server_url = \"{url}\"\ncurrent = \"work\"\n"),
+    ];
+    for cfg in &lookalikes {
+        let r = run_script_with(
+            url,
+            "1000",
+            "Linux",
+            false,
+            &[],
+            "",
+            &[manifest, (".axl/config.toml", cfg)],
+        );
+        assert_eq!(
+            r.axl_args,
+            format!("install --server {url}\nstatus\n"),
+            "{cfg}"
+        );
+    }
+
+    // No install record: a new machine.
+    let r = run_script_with(
+        url,
+        "1000",
+        "Linux",
+        false,
+        &[],
+        "",
+        &[(".axl/config.toml", &same)],
+    );
+    assert_eq!(r.axl_args, format!("install --server {url}\nstatus\n"));
+
+    // A failed refresh fails the script, like a failed install.
+    let r = run_script_with(
+        url,
+        "1000",
+        "Linux",
+        false,
+        &[],
+        "install",
+        &[manifest, (".axl/config.toml", &same)],
+    );
+    assert!(!r.ok);
 }

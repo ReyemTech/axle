@@ -82,6 +82,14 @@ if [[ $all == false ]]; then
       src/service/wake/*)
         rust 'binary(wake_*)' 'binary(autonomy_*)' 'binary(hook*)'
         ;;
+      # The served installer script has its own test binary.
+      templates/install.sh)
+        rust 'binary(install_script)'
+        ;;
+      # Release helpers that tests run against fixtures.
+      scripts/release/*)
+        rust 'binary(brew_formula)'
+        ;;
       src/ui/* | templates/* | static/*)
         rust 'binary(ui*)'
         ;;
