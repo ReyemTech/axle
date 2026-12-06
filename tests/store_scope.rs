@@ -375,6 +375,102 @@ store_matrix_raw!(
 );
 
 store_matrix_raw!(
+    listed_token_scopes_batch_token_scopes,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let now = datetime!(2026-12-05 9:00 UTC);
+        let names = |scopes: &[axle::domain::ScopeInfo]| {
+            scopes.iter().map(|s| s.name.clone()).collect::<Vec<_>>()
+        };
+        let [only_default, both, only_second, revoked] = [
+            TokenId::new(),
+            TokenId::new(),
+            TokenId::new(),
+            TokenId::new(),
+        ];
+        for (i, t) in [only_default, both, only_second, revoked]
+            .iter()
+            .enumerate()
+        {
+            store
+                .insert_token(*t, "t", &format!("hash-{i}"), now)
+                .await
+                .unwrap();
+        }
+        assert_eq!(store.listed_token_scopes().await.unwrap().len(), 4);
+
+        // A second scope (written directly: a database serves one today).
+        let second = ScopeId::new();
+        raw.execute(&format!(
+            "INSERT INTO scopes (id, name, state, created_at)
+             VALUES ('{second}', 'second', 'active', '2026-12-05T09:00:00.000000Z')"
+        ))
+        .await;
+        let default: ScopeId = uuid::Uuid::parse_str(&default_scope(&raw).await)
+            .unwrap()
+            .into();
+        store.grant_token_scope(both, second, now).await.unwrap();
+        store
+            .grant_token_scope(only_second, second, now)
+            .await
+            .unwrap();
+        store
+            .revoke_token_scope(only_second, default)
+            .await
+            .unwrap();
+        store.grant_token_scope(revoked, second, now).await.unwrap();
+        store.revoke_token(revoked, now).await.unwrap();
+
+        // Unrevoked tokens granted this handle's scope, each with what `token_scopes` says.
+        let batch = store.listed_token_scopes().await.unwrap();
+        let keys: std::collections::HashSet<_> = batch.keys().copied().collect();
+        assert_eq!(keys, [only_default, both].into());
+        for t in [only_default, both] {
+            assert_eq!(batch[&t], store.token_scopes(t).await.unwrap());
+        }
+        assert_eq!(names(&batch[&both]), ["default", "second"]);
+        assert_eq!(names(&batch[&only_default]), ["default"]);
+
+        // A disabled scope is omitted, as from `token_scopes`.
+        raw.execute("UPDATE scopes SET state = 'disabled' WHERE name = 'second'")
+            .await;
+        let batch = store.listed_token_scopes().await.unwrap();
+        assert_eq!(names(&batch[&both]), ["default"]);
+        assert_eq!(batch[&both], store.token_scopes(both).await.unwrap());
+    }
+);
+
+pg_scope_matrix!(
+    listed_token_scopes_per_handle,
+    |a: Arc<dyn Store>, b: Arc<dyn Store>| async move {
+        let now = datetime!(2026-12-05 9:00 UTC);
+        let names = |scopes: &[axle::domain::ScopeInfo]| {
+            scopes.iter().map(|s| s.name.clone()).collect::<Vec<_>>()
+        };
+        let b_id = b.token_scopes(common::token(&*b).await).await.unwrap()[0].id;
+        let in_a = TokenId::new();
+        let shared = TokenId::new();
+        a.insert_token(in_a, "a", "hash-a", now).await.unwrap();
+        a.insert_token(shared, "shared", "hash-shared", now)
+            .await
+            .unwrap();
+        a.grant_token_scope(shared, b_id, now).await.unwrap();
+
+        // Each handle lists the tokens its scope grants, with all their active scopes.
+        let from_a = a.listed_token_scopes().await.unwrap();
+        assert!(from_a.contains_key(&in_a));
+        assert_eq!(names(&from_a[&shared]), ["b", "default"]);
+        let from_b = b.listed_token_scopes().await.unwrap();
+        assert!(!from_b.contains_key(&in_a), "{from_b:?}");
+        assert_eq!(from_b[&shared], from_a[&shared]);
+        for (store, map) in [(&a, &from_a), (&b, &from_b)] {
+            for (t, scopes) in map {
+                assert_eq!(*scopes, store.token_scopes(*t).await.unwrap());
+            }
+        }
+    }
+);
+
+store_matrix_raw!(
     every_table_scoped_or_listed,
     |_store: Arc<dyn Store>, raw: common::RawDb| async move {
         let tables = if raw.is_sqlite() {

@@ -63,6 +63,7 @@ pub use wake::*;
 pub use wake_queue::*;
 pub use workspace::*;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -155,6 +156,9 @@ pub trait Store: Send + Sync {
     /// The active scopes `token` is granted, by name. A request runs in one of them
     /// (`X-Axl-Scope`, or the only one).
     async fn token_scopes(&self, token: TokenId) -> StoreResult<Vec<ScopeInfo>>;
+    /// `token_scopes` of every unrevoked token `list_tokens` returns, in one read: the
+    /// active scopes each is granted, by name. A token with no active scope is absent.
+    async fn listed_token_scopes(&self) -> StoreResult<HashMap<TokenId, Vec<ScopeInfo>>>;
     /// Grants `token` the scope `scope`: `true` when newly granted, `false` when it already
     /// was. `NotFound` for an unknown token or scope.
     async fn grant_token_scope(

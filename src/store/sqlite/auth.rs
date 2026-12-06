@@ -1,5 +1,7 @@
 //! Tokens and enrollments (one-time codes and the device flow).
 
+use std::collections::HashMap;
+
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqliteConnection};
 use time::{Duration as TimeDuration, OffsetDateTime};
@@ -421,6 +423,30 @@ impl SqliteStore {
         .iter()
         .map(scope_from)
         .collect()
+    }
+
+    pub(super) async fn listed_token_scopes(
+        &self,
+    ) -> StoreResult<HashMap<TokenId, Vec<ScopeInfo>>> {
+        let rows = sqlx::query(
+            "SELECT g.token_id, s.id, s.name, s.state, s.created_at
+               FROM token_grants g /* unscoped: grants */
+               JOIN scopes s ON s.id = g.scope_id
+               JOIN tokens t /* unscoped: server-level */ ON t.id = g.token_id
+              WHERE t.revoked_at IS NULL AND s.state = 'active'
+                AND EXISTS (SELECT 1 FROM token_grants h /* unscoped: grants */
+                             WHERE h.token_id = t.id AND h.scope_id = ?1)
+              ORDER BY g.token_id, s.name",
+        )
+        .bind(self.db.scope())
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        let mut out: HashMap<TokenId, Vec<ScopeInfo>> = HashMap::new();
+        for row in &rows {
+            let token: TokenId = uuid_of(row.try_get("token_id")?)?;
+            out.entry(token).or_default().push(scope_from(row)?);
+        }
+        Ok(out)
     }
 
     pub(super) async fn grant_token_scope(

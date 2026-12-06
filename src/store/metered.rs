@@ -76,6 +76,13 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn listed_token_scopes(
+        &self,
+    ) -> StoreResult<std::collections::HashMap<TokenId, Vec<ScopeInfo>>> {
+        self.timed("listed_token_scopes", self.inner.listed_token_scopes())
+            .await
+    }
+
     async fn grant_token_scope(
         &self,
         token: TokenId,

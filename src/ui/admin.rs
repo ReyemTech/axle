@@ -410,14 +410,15 @@ pub(super) async fn tokens_page(
         .list()
         .await
         .map_err(|e| UiError::Internal(e.to_string()))?;
+    let mut listed_scopes = state
+        .auth
+        .listed_scopes()
+        .await
+        .map_err(|e| UiError::Internal(e.to_string()))?;
     let mut tokens = Vec::with_capacity(listed_tokens.len());
     for t in listed_tokens {
         let scopes = if t.revoked_at.is_none() {
-            state
-                .auth
-                .scopes(t.id)
-                .await
-                .map_err(|e| UiError::Internal(e.to_string()))?
+            listed_scopes.remove(&t.id).unwrap_or_default()
         } else {
             Vec::new()
         };
