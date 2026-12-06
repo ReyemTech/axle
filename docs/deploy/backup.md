@@ -71,10 +71,23 @@ back it up (a built-in `axl db backup` command is planned for this). Until then,
 
 - **A VolumeSnapshot**, if your storage class supports them. A crash-consistent snapshot of
   the volume holds `axl.db` with its `-wal`, which SQLite recovers on the next start.
-- **Scale to 0 and copy the file** from a helper pod that mounts the PVC:
+- **Scale to 0 and copy the files** from a helper pod that mounts the PVC, as below.
+
+The steps assume the release `axle` in the namespace `axle`. For any other release name,
+or with `nameOverride`/`fullnameOverride`, replace `deploy/axle`, `claimName: axle-data` and
+the label values with the chart's names (`kubectl get deploy,pvc -n <namespace>` lists
+them; the install notes print the Deployment's name).
+
+**1. Stop the server and wait until its pod is gone**, then start the helper pod. Where both
+pods could mount the volume on one node, the helper can be ready while the server is still
+shutting down, so never copy or overwrite anything before the wait loop ends:
 
 ```sh
 kubectl scale -n axle deploy/axle --replicas=0
+while kubectl get pods -n axle -o name \
+    -l app.kubernetes.io/name=axle,app.kubernetes.io/instance=axle | grep -q .; do
+  sleep 2
+done
 kubectl apply -n axle -f - <<'EOF'
 apiVersion: v1
 kind: Pod
@@ -99,37 +112,43 @@ spec:
         claimName: axle-data
 EOF
 kubectl wait -n axle --for=condition=Ready pod/axle-backup
-kubectl cp axle/axle-backup:/data/axl.db ./axl-backup.db
-kubectl delete -n axle pod/axle-backup
-kubectl scale -n axle deploy/axle --replicas=1
 ```
-
-The commands assume the release `axle` in the namespace `axle`. For any other release name,
-or with `nameOverride`/`fullnameOverride`, replace `deploy/axle` and `claimName: axle-data`
-with the chart's full name (`kubectl get deploy,pvc -n <namespace>` lists both; the install
-notes print the Deployment's name).
 
 The helper pod's `securityContext` matches the chart's default `podSecurityContext` (user,
 group and `fsGroup` 65532), so it can read the database and a restored file stays readable
 by the server. If you changed `podSecurityContext`, use your values instead.
 
-With the server stopped, `axl.db` is complete once the server has shut down cleanly
-(SQLite folds the WAL in on close). If `/data/axl.db-wal` is still there, committed rows may
-live only in it: copy it too (`kubectl cp axle/axle-backup:/data/axl.db-wal
-./axl-backup.db-wal`) and keep the two files together; `axl.db` alone would lose those rows.
-
-To restore, scale to 0 and start the same pod, then put back every file you saved and drop
-the stale `-shm` (SQLite rebuilds it and replays the WAL on open):
+**2a. To back up**, copy `axl.db` and, when it exists, `axl.db-wal`. After a clean shutdown
+SQLite has folded the WAL into `axl.db` and removed it; if it is still there, committed rows
+may live only in it, and `axl.db` alone would lose them. Keep the two files together:
 
 ```sh
-kubectl exec -n axle axle-backup -- rm -f /data/axl.db-wal /data/axl.db-shm
-kubectl cp ./axl-backup.db axle/axle-backup:/data/axl.db
-# only if you saved one:
-kubectl cp ./axl-backup.db-wal axle/axle-backup:/data/axl.db-wal
+rm -f ./axl-backup.db ./axl-backup.db-wal
+kubectl cp axle/axle-backup:/data/axl.db ./axl-backup.db
+if kubectl exec -n axle axle-backup -- test -e /data/axl.db-wal; then
+  kubectl cp axle/axle-backup:/data/axl.db-wal ./axl-backup.db-wal
+fi
 ```
 
-Then delete the pod and scale back to 1. The PVC carries
-`helm.sh/resource-policy: keep`, so `helm uninstall` leaves it (and the data) in place.
+**2b. To restore**, remove the current files, including the stale `-shm` (SQLite rebuilds it
+and replays a WAL on open), then put back every file you saved:
+
+```sh
+kubectl exec -n axle axle-backup -- rm -f /data/axl.db /data/axl.db-wal /data/axl.db-shm
+kubectl cp ./axl-backup.db axle/axle-backup:/data/axl.db
+if [ -e ./axl-backup.db-wal ]; then
+  kubectl cp ./axl-backup.db-wal axle/axle-backup:/data/axl.db-wal
+fi
+```
+
+**3. Delete the helper and start the server again:**
+
+```sh
+kubectl delete -n axle pod/axle-backup
+kubectl scale -n axle deploy/axle --replicas=1
+```
+
+The PVC carries `helm.sh/resource-policy: keep`, so `helm uninstall` leaves it (and the data) in place.
 
 ## Postgres
 
