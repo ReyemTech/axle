@@ -144,6 +144,14 @@ Run `axl status` first; it names what is wrong and the fix. Common causes:
 - **Already connected to another server**: pass `--force` to `axl install --server URL` (or `axl login`) to switch. A
   `--code` on `axl install` counts as consent.
 
+## Something is off after `axl upgrade`
+
+Running harness sessions keep the `axl` they started with, so restart them after an upgrade.
+`axl upgrade` names the harnesses whose configs changed; when it says "no harness changes",
+restart the sessions anyway to load the new `axl`. If it warned that `axl install --refresh`
+failed, or you upgraded with `--no-install`, `AXL_NO_INSTALL=1` or by hand (`brew upgrade`,
+the installer), run `axl install --refresh` yourself, then restart the sessions it names.
+
 ## Still stuck
 
 Search the [issues](https://github.com/ReyemTech/axle/issues) or open one with the
