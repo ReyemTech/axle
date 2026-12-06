@@ -1098,3 +1098,222 @@ mod priority {
         assert_eq!(task_priority(&app, task.id).await, Priority::Normal);
     }
 }
+
+#[tokio::test]
+async fn mark_done_offered_in_every_live_state() {
+    use axle::domain::TaskStatus;
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let open = app.task(&infra, "Open task", None).await;
+    let held = app.task(&infra, "Held task", None).await;
+    app.claim(&infra, held.id).await;
+    let blocked = app.task(&infra, "Blocked task", None).await;
+    app.claim(&infra, blocked.id).await;
+    app.state
+        .tasks
+        .block(&infra, blocked.id, "stuck")
+        .await
+        .unwrap();
+    let review = app.task(&infra, "Review task", None).await;
+    app.claim(&infra, review.id).await;
+    app.state
+        .tasks
+        .to_review(&infra, review.id, None)
+        .await
+        .unwrap();
+    for t in [&open, &held, &blocked, &review] {
+        let path = format!("/ui/tasks/{}", t.id);
+        let page = app.get(&path, Some(&cookie)).await;
+        assert_eq!(
+            select_texts(
+                &page,
+                &format!("#mark-done form[action='{path}/mark-done'] button")
+            ),
+            ["Mark done"],
+            "{}",
+            t.title
+        );
+        assert_eq!(
+            select_texts(&page, "#mark-done label[for=done-note]").len(),
+            1
+        );
+    }
+    let finished = app.task(&infra, "Finished task", None).await;
+    app.complete(&infra, finished.id).await;
+    let page = app
+        .get(&format!("/ui/tasks/{}", finished.id), Some(&cookie))
+        .await;
+    assert!(select_texts(&page, "#mark-done").is_empty());
+    assert_eq!(
+        app.state
+            .store
+            .get_task(finished.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TaskStatus::Done
+    );
+}
+
+#[tokio::test]
+async fn mark_done_records_the_note_in_history() {
+    use axle::domain::{TaskEventKind, TaskStatus};
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let task = app.task(&infra, "Orphaned review", None).await;
+    app.claim(&infra, task.id).await;
+    app.state
+        .tasks
+        .to_review(&infra, task.id, None)
+        .await
+        .unwrap();
+    let csrf = csrf_for(&app, &cookie).await;
+    let path = format!("/ui/tasks/{}", task.id);
+    let page = app.get(&path, Some(&cookie)).await;
+    // No open subtasks: the browser confirms once, then the post applies.
+    assert_eq!(
+        select_texts(&page, "#mark-done form[data-confirm]").len(),
+        1
+    );
+
+    let r = app
+        .post_form(
+            &format!("{path}/mark-done"),
+            Some(&cookie),
+            &form(&csrf, &[("note", "merged by hand")]),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(r.location.as_deref(), Some(path.as_str()));
+    let t = app.state.store.get_task(task.id).await.unwrap().unwrap();
+    assert_eq!(t.status, TaskStatus::Done);
+    assert_eq!(t.owner_agent_id, None);
+    let last = app
+        .state
+        .store
+        .task_events(task.id)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(last.kind, TaskEventKind::Done);
+    assert_eq!(last.actor, Actor::Human);
+    let page = app.get(&path, Some(&cookie)).await;
+    assert!(
+        page.text()
+            .contains("marked done by the human: merged by hand"),
+        "{}",
+        page.body
+    );
+    assert!(select_texts(&page, "#mark-done").is_empty());
+
+    // A repeat is refused.
+    let r = app
+        .post_form(
+            &format!("{path}/mark-done"),
+            Some(&cookie),
+            &form(&csrf, &[]),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+}
+
+/// A parent with an open, a claimed and a finished subtask, and an open grandchild.
+async fn parent_with_subtasks(app: &App, infra: &Resolved) -> (Task, [Task; 4]) {
+    let parent = app.task(infra, "Parent", None).await;
+    let open = app.task(infra, "Open child", Some(parent.id)).await;
+    let held = app.task(infra, "Held child", Some(parent.id)).await;
+    app.claim(infra, held.id).await;
+    let finished = app.task(infra, "Finished child", Some(parent.id)).await;
+    app.complete(infra, finished.id).await;
+    let grand = app.task(infra, "Grandchild", Some(held.id)).await;
+    (parent, [open, held, finished, grand])
+}
+
+#[tokio::test]
+async fn mark_done_asks_about_open_subtasks() {
+    use axle::domain::TaskStatus;
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let status = |id: TaskId| {
+        let store = app.state.store.clone();
+        async move { store.get_task(id).await.unwrap().unwrap().status }
+    };
+
+    // Only this task.
+    let (parent, [open, held, finished, grand]) = parent_with_subtasks(&app, &infra).await;
+    let path = format!("/ui/tasks/{}", parent.id);
+    let page = app.get(&path, Some(&cookie)).await;
+    // It has open subtasks: the server asks, so no browser confirm.
+    assert!(select_texts(&page, "#mark-done form[data-confirm]").is_empty());
+    assert!(page.text().contains("It has 2 open subtasks"));
+    let ask = app
+        .post_form(
+            &format!("{path}/mark-done"),
+            Some(&cookie),
+            &form(&csrf, &[("note", "superseded")]),
+        )
+        .await;
+    assert_eq!(ask.status, StatusCode::OK, "{}", ask.body);
+    let listed = select_texts(&ask, "[data-open-subtasks] .child-title .peer-text");
+    assert_eq!(listed, ["Open child", "Held child", "Grandchild"]);
+    assert_eq!(
+        select_texts(&ask, ".confirm form button"),
+        [
+            "Mark only this task done",
+            "Mark this task and its 3 open subtasks done"
+        ]
+    );
+    assert_eq!(href_of(&ask, ".confirm a.button-like"), path);
+    assert_eq!(input_value(&ask, ".confirm input[name=note]"), "superseded");
+    assert_eq!(
+        status(parent.id).await,
+        TaskStatus::Open,
+        "asking changes nothing"
+    );
+
+    let r = app
+        .post_form(
+            &format!("{path}/mark-done"),
+            Some(&cookie),
+            &form(&csrf, &[("note", "superseded"), ("scope", "only")]),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(status(parent.id).await, TaskStatus::Done);
+    assert_eq!(status(open.id).await, TaskStatus::Open);
+    assert_eq!(status(held.id).await, TaskStatus::Claimed);
+    assert_eq!(status(grand.id).await, TaskStatus::Open);
+    assert_eq!(status(finished.id).await, TaskStatus::Done);
+
+    // This task and all its open subtasks.
+    let (parent, [open, held, _, grand]) = parent_with_subtasks(&app, &infra).await;
+    let r = app
+        .post_form(
+            &format!("/ui/tasks/{}/mark-done", parent.id),
+            Some(&cookie),
+            &form(&csrf, &[("note", "superseded"), ("scope", "subtree")]),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    for id in [parent.id, open.id, held.id, grand.id] {
+        assert_eq!(status(id).await, TaskStatus::Done);
+        let last = app
+            .state
+            .store
+            .task_events(id)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(
+            last.note.as_deref(),
+            Some("marked done by the human: superseded")
+        );
+    }
+}

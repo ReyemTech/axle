@@ -456,6 +456,54 @@ pub struct Transitioned {
     pub ancestors: Vec<Task>,
 }
 
+/// The statuses a task is still open in: everything but `done` and `cancelled`.
+pub const LIVE_STATUSES: [TaskStatus; 7] = [
+    TaskStatus::Requested,
+    TaskStatus::Open,
+    TaskStatus::Planning,
+    TaskStatus::Claimed,
+    TaskStatus::Blocked,
+    TaskStatus::Review,
+    TaskStatus::Delivering,
+];
+
+/// A request to mark a task and every open task below it `done` in one transaction (see
+/// `Store::mark_done_subtree`).
+#[derive(Debug, Clone)]
+pub struct SubtreeDoneRequest {
+    /// The root's transition (`to` is `done`): its `from` guards the root as read under the
+    /// lock. Each open descendant gets a copy with its own task id and event id, `from`
+    /// [`LIVE_STATUSES`], and the owner cleared unless it is `delivering` (a delivering task
+    /// keeps its owner as the record of who did it, as `mark_delivered` does).
+    pub root: TransitionRequest,
+}
+
+/// What `Store::mark_done_subtree` changed.
+#[derive(Debug, Clone)]
+pub struct SubtreeDone {
+    /// Every transition that applied, descendants before their parents, the root last
+    /// (unless the parent rule already finished it, see `root`).
+    pub transitions: Vec<Transitioned>,
+    /// The root as the change left it.
+    pub root: Task,
+}
+
+/// `req`'s transition rewritten for `task`, a descendant now in `status`.
+pub fn subtree_step(
+    req: &TransitionRequest,
+    task: TaskId,
+    status: TaskStatus,
+) -> TransitionRequest {
+    let mut step = req.clone();
+    step.task = task;
+    step.from = LIVE_STATUSES.to_vec();
+    step.clear_owner = status != TaskStatus::Delivering;
+    step.event.id = uuid::Uuid::now_v7();
+    step.event.task_id = task;
+    step.version = None;
+    step
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TaskFilter {
     pub project: Option<ProjectId>,

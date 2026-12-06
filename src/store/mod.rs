@@ -1055,6 +1055,15 @@ pub trait Store: Send + Sync {
     /// transaction.
     /// `None` when the guard did not match (callers re-read to explain why).
     async fn transition_task(&self, req: &TransitionRequest) -> StoreResult<Option<Transitioned>>;
+    /// `req.root`'s transition (to `done`) for the root and every open descendant, in one
+    /// transaction: applies only if the root's status, read under the lock, is in
+    /// `req.root.from`. Descendants go first, deepest first (each through the same guarded
+    /// change and parent rule as `transition_task`, see `subtree_step`), then the root, all
+    /// with the same note and actor; a descendant the parent rule already finished on the way
+    /// is skipped. Every finished task unblocks its waiters (`req.root.unblock`). `None`
+    /// (nothing written) when the root's guard or any step did not match.
+    async fn mark_done_subtree(&self, req: &SubtreeDoneRequest)
+    -> StoreResult<Option<SubtreeDone>>;
     /// A guarded edit, in one transaction: applies only if the task is not `done` /
     /// `cancelled` and `req.agent` created it or `req.session` holds it (`claimed`, `blocked`
     /// or `review`). Sets the title and/or body (`None` keeps each), bumps `version` /

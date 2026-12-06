@@ -237,6 +237,17 @@ async fn advance_and_mark_done_buttons() {
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
     let t = app.state.store.get_task(task.id).await.unwrap().unwrap();
     assert_eq!(t.status, TaskStatus::Done);
+    // Still the stage-skip path: a `delivered` event, the owner kept.
+    let last = app
+        .state
+        .store
+        .task_events(task.id)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(last.kind, axle::domain::TaskEventKind::Delivered);
+    assert_eq!(t.owner_agent_id, task.owner_agent_id);
 
     // Done: neither button, and a repeat is refused in the panel.
     let page = app.get(&path, Some(&cookie)).await;

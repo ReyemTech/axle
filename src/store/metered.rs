@@ -789,6 +789,14 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn mark_done_subtree(
+        &self,
+        req: &SubtreeDoneRequest,
+    ) -> StoreResult<Option<SubtreeDone>> {
+        self.timed("mark_done_subtree", self.inner.mark_done_subtree(req))
+            .await
+    }
+
     async fn edit_task(&self, req: &EditRequest<'_>) -> StoreResult<Option<Task>> {
         self.timed("edit_task", self.inner.edit_task(req)).await
     }
