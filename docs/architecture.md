@@ -77,7 +77,8 @@ The hook (`Stop` and `SessionEnd`) reads the harness's own session logs on the a
 ### Delegations
 
 Axle records the subagents a session dispatches through its harness (Claude Code's `Agent`
-tool, formerly `Task`) without the agent reporting them, so the record survives a compaction
+tool, formerly `Task`, and Codex's `spawn_agent`; see
+[Codex delegations](harnesses/codex.md#delegations)) without the agent reporting them, so the record survives a compaction
 or restart that kills them. `axl hook` sees every step and sends it in its activity report:
 
 - **PreToolUse** on the Agent tool: the dispatch, with its description, brief (at most

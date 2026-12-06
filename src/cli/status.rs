@@ -596,7 +596,7 @@ fn harness_lines(lines: &mut Vec<StatusLine>, env: &InstallEnv<'_>, dir: &AxlDir
             continue;
         }
         let install_one = format!("axl install --harness {}", h.name());
-        let plan = match plan_for(h, &env.home, &axl, &manifest) {
+        let plan = match plan_for(h, &env.home, &axl, &manifest, env.path_env.as_deref()) {
             Ok(p) => p,
             Err(EditError::NeedsManual { reason, .. }) => {
                 lines.push(line(
@@ -712,12 +712,25 @@ fn usage_lines(
     lines.push(line("usage report", value, None));
 }
 
-fn plan_for(h: Harness, home: &Path, axl: &Path, manifest: &Manifest) -> Result<Plan, EditError> {
+/// `path_env` decides Codex's delegation hooks, as install does (`codex::delegation_hooks`).
+fn plan_for(
+    h: Harness,
+    home: &Path,
+    axl: &Path,
+    manifest: &Manifest,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Result<Plan, EditError> {
     match h {
         Harness::ClaudeCode => {
             claude_code::plan_install(home, axl, manifest, claude_code::MODE).map(|r| r.0)
         }
-        Harness::Codex => codex::plan_install(home, axl, manifest).map(|r| r.0),
+        Harness::Codex => codex::plan_install(
+            home,
+            axl,
+            manifest,
+            codex::delegation_hooks(path_env.and_then(|p| p.to_str())),
+        )
+        .map(|r| r.0),
         Harness::Copilot => copilot::plan_install(home, axl, manifest).map(|r| r.0),
         Harness::Opencode => opencode::plan_install(home, axl, manifest).map(|r| r.0),
         Harness::Qwen => qwen::plan_install(home, axl, manifest).map(|r| r.0),

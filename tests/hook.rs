@@ -3698,3 +3698,138 @@ store_matrix!(
         assert_eq!(ctx.matches("· linux · codex in").count(), 5, "{ctx}");
     }
 );
+
+store_matrix!(
+    codex_subagent_hooks_track_a_delegation_on_the_bound_session,
+    |store: Arc<dyn Store>| async move {
+        use axle::bridge::codex_binding::{bind, mark_bridge};
+        use axle::bridge::session_file::CodexVia;
+        use axle::store::{DelegationQuery, DelegationStatus};
+        let home = TempDir::new();
+        let l = live(store, &home.0).await;
+        // A Codex session under the daemon pid, bound to thread `thr_root`; a second bridge
+        // the shared session file names, bound to another thread.
+        let register = |session: SessionId| {
+            let (server, token) = (l.server.clone(), l.token.clone());
+            async move {
+                reqwest::Client::new()
+                    .post(format!("{server}/v1/register"))
+                    .bearer_auth(&token)
+                    .json(
+                        &json!({"session_id": session, "host": "mac", "harness": "codex",
+                                  "project_key": "github.com/acme/platform-infra"}),
+                    )
+                    .send()
+                    .await
+                    .unwrap();
+            }
+        };
+        let (mine, other) = (SessionId::new(), SessionId::new());
+        register(mine).await;
+        register(other).await;
+        let pid = std::process::id();
+        mark_bridge(&home.0, pid, mine).unwrap();
+        mark_bridge(&home.0, pid, other).unwrap();
+        bind(&home.0, pid, mine, "thr_root", CodexVia::Proxy {}, None);
+        bind(&home.0, pid, other, "thr_other", CodexVia::Proxy {}, None);
+        write_session_for(
+            &home.0,
+            other,
+            &l.server,
+            "github.com/acme/platform-infra",
+            "codex",
+        );
+        let run = |event: &'static str, stdin: Value| {
+            let (h, t) = (home.0.clone(), l.token.clone());
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    hook_envs(
+                        &h,
+                        &[event, "--harness", "codex"],
+                        &stdin.to_string(),
+                        Some(&t),
+                        SLOW_OK,
+                    )
+                })
+                .await
+                .unwrap()
+            }
+        };
+        let list = |session: SessionId| {
+            let store = l.state.store.clone();
+            async move {
+                store
+                    .list_delegations(
+                        &DelegationQuery {
+                            session: Some(session),
+                            ..DelegationQuery::default()
+                        },
+                        time::OffsetDateTime::now_utc(),
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let spawn = json!({"session_id": "thr_root", "hook_event_name": "PreToolUse",
+            "tool_name": "spawn_agent", "tool_use_id": "call_1", "turn_id": "t1",
+            "tool_input": {"message": "Review the store", "task_name": "review_store",
+                           "fork_turns": "none"}});
+        let o = run("pre-tool-use", spawn).await;
+        assert_eq!((o.code, o.stdout.as_str()), (0, ""), "{o:?}");
+        let child = |event: &str, extra: Value| {
+            let mut v = json!({"session_id": "thr_root", "hook_event_name": event,
+                               "agent_id": "thr_child", "agent_type": "default",
+                               "turn_id": "t2"});
+            for (k, x) in extra.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            v
+        };
+        let o = run("subagent-start", child("SubagentStart", json!({}))).await;
+        assert_eq!((o.code, o.stdout.as_str()), (0, ""), "{o:?}");
+        let tool = json!({"tool_name": "Bash", "tool_use_id": "call_2",
+                          "tool_input": {"command": "ls"}, "tool_response": "ok"});
+        run("post-tool-use", child("PostToolUse", tool.clone())).await;
+        let d = list(mine).await.remove(0);
+        assert_eq!(d.description, "review_store");
+        assert_eq!(d.brief, "Review the store");
+        assert_eq!(d.subagent_type.as_deref(), Some("default"));
+        assert_eq!(d.isolation.as_deref(), Some("fork:none"));
+        assert_eq!(d.call_id.as_deref(), Some("call_1"));
+        assert_eq!(d.harness_agent_id.as_deref(), Some("thr_child"));
+        assert_eq!(d.last_tool.as_deref(), Some("Bash"));
+        assert_eq!(d.status, DelegationStatus::Active);
+        // Nothing reached the session the shared file names.
+        assert!(list(other).await.is_empty());
+
+        let o = run(
+            "subagent-stop",
+            child(
+                "SubagentStop",
+                json!({"agent_transcript_path": "/tmp/thr_child.jsonl",
+                       "last_assistant_message": "done", "stop_hook_active": false}),
+            ),
+        )
+        .await;
+        assert_eq!((o.code, o.stdout.as_str()), (0, ""), "{o:?}");
+        let d = list(mine).await.remove(0);
+        assert_eq!(d.status, DelegationStatus::Done);
+        assert_eq!(d.output_path.as_deref(), Some("/tmp/thr_child.jsonl"));
+        // followup_task: no SubagentStart, the child's next tool call reopens it.
+        run("post-tool-use", child("PostToolUse", tool)).await;
+        let d = list(mine).await.remove(0);
+        assert_eq!(d.status, DelegationStatus::Active);
+        assert_eq!(d.finished_at, None);
+
+        // A thread bound to no session: dropped.
+        let o = run(
+            "pre-tool-use",
+            json!({"session_id": "thr_unbound", "tool_name": "spawn_agent",
+                   "tool_use_id": "call_9", "tool_input": {"message": "m", "task_name": "x"}}),
+        )
+        .await;
+        assert_eq!((o.code, o.stdout.as_str()), (0, ""), "{o:?}");
+        assert_eq!(list(mine).await.len(), 1);
+        assert!(list(other).await.is_empty());
+    }
+);

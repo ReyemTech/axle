@@ -512,15 +512,23 @@ struct Planned {
     adopted: Vec<String>,
 }
 
+/// `path_env` is the PATH install was given; Codex's delegation hooks depend on the
+/// `codex` found there (`codex::delegation_hooks`).
 fn plan_for(
     h: Harness,
     home: &Path,
     axl: &Path,
     manifest: &Manifest,
+    path_env: Option<&std::ffi::OsStr>,
 ) -> Result<(Plan, Vec<ManifestEntry>, Vec<String>), EditError> {
     match h {
         Harness::ClaudeCode => claude_code::plan_install(home, axl, manifest, claude_code::MODE),
-        Harness::Codex => codex::plan_install(home, axl, manifest),
+        Harness::Codex => codex::plan_install(
+            home,
+            axl,
+            manifest,
+            codex::delegation_hooks(path_env.and_then(|p| p.to_str())),
+        ),
         Harness::Copilot => copilot::plan_install(home, axl, manifest),
         Harness::Opencode => opencode::plan_install(home, axl, manifest),
         Harness::Qwen => qwen::plan_install(home, axl, manifest),
@@ -559,7 +567,7 @@ fn configure_harnesses(
             });
             continue;
         }
-        match plan_for(h, &env.home, axl, manifest) {
+        match plan_for(h, &env.home, axl, manifest, env.path_env.as_deref()) {
             Ok((plan, entries, adopted)) => planned.push(Planned {
                 harness: h,
                 plan,

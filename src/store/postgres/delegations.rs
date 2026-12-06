@@ -224,7 +224,8 @@ macro_rules! bump {
                                        WHEN $3 OR NOT $6 THEN finished_at ELSE NULL END,
                     finished_by = CASE WHEN $3 THEN 'subagent' WHEN $6 THEN NULL
                                        ELSE finished_by END,
-                    harness_agent_id = $4
+                    harness_agent_id = $4,
+                    output_path = COALESCE($7, output_path)
               WHERE ",
             $where,
             " RETURNING ",
@@ -360,6 +361,8 @@ impl PostgresStore {
         // The handback is the subagent's last call: recording it finishes the delegation,
         // whether or not its stop arrives.
         let finish = a.finish || handed_back(a.tool);
+        // A Codex child working again (`reopen`) opens its delegation like a SubagentStart.
+        let open = a.start || a.reopen;
         // The common case, one statement: the subagent's delegation is already known (a done
         // one only records the activity, unless this is a SubagentStart: a resume). No
         // project, agent or task id is stored, so neither MERGE_LOCK nor TASK_LOCK.
@@ -371,7 +374,8 @@ impl PostgresStore {
             .bind(finish)
             .bind(a.harness_agent_id)
             .bind(a.session.as_uuid())
-            .bind(a.start)
+            .bind(open)
+            .bind(a.output_path)
             .fetch_optional(&mut *tx)
             .await?;
         tx.commit().await?;
@@ -389,7 +393,8 @@ impl PostgresStore {
             .bind(finish)
             .bind(a.harness_agent_id)
             .bind(a.session.as_uuid())
-            .bind(a.start)
+            .bind(open)
+            .bind(a.output_path)
             .fetch_optional(&mut *tx)
             .await?;
         if let Some(row) = row {
@@ -401,7 +406,7 @@ impl PostgresStore {
             "id = (SELECT id FROM delegations
                     WHERE session_id = $5 AND harness_agent_id IS NULL
                       AND status IN ('active', 'lost')
-                      AND ($7::text IS NULL OR COALESCE(subagent_type, $8) = $7::text)
+                      AND ($8::text IS NULL OR COALESCE(subagent_type, $9) = $8::text)
                     ORDER BY created_at, id LIMIT 1 FOR UPDATE)"
         );
         let attached = sqlx::query(attach)
@@ -410,7 +415,8 @@ impl PostgresStore {
             .bind(finish)
             .bind(a.harness_agent_id)
             .bind(a.session.as_uuid())
-            .bind(a.start)
+            .bind(open)
+            .bind(a.output_path)
             .bind(a.agent_type)
             .bind(DEFAULT_SUBAGENT_TYPE)
             .fetch_optional(&mut *tx)
@@ -426,7 +432,8 @@ impl PostgresStore {
                     .bind(finish)
                     .bind(a.harness_agent_id)
                     .bind(a.session.as_uuid())
-                    .bind(a.start)
+                    .bind(open)
+                    .bind(a.output_path)
                     .fetch_optional(&mut *tx)
                     .await?;
                 tx.commit().await?;

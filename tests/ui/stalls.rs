@@ -35,6 +35,8 @@ async fn dispatch(app: &App, by: &Resolved) -> axle::store::Delegation {
             tool: Some("Grep"),
             start: false,
             finish: false,
+            reopen: false,
+            output_path: None,
             now: app.clock.now(),
         })
         .await
@@ -246,6 +248,8 @@ async fn a_migrated_stall_dismissal_holds_until_new_activity() {
             tool: Some("Grep"),
             start: false,
             finish: false,
+            reopen: false,
+            output_path: None,
             now: app.clock.now(),
         })
         .await

@@ -14,7 +14,7 @@
 #    `app-server daemon version`).
 # 3. With AXL_BIN: `axl install --harness codex` in a throwaway HOME, then `codex mcp list`
 #    must list `axle` (it fails on a hook or MCP table Codex rejects), and a live
-#    `codex app-server --listen stdio://` (no login needed) must report the four hooks under
+#    `codex app-server --listen stdio://` (no login needed) must report the seven hooks under
 #    the right events (`hooks/list`) and must recognise every request Axle sends, with
 #    Axle's parameters, answering anything but "unknown method".
 # shellcheck source=lib.sh source-path=SCRIPTDIR
@@ -162,7 +162,7 @@ if start_axl; then
     fi
 
     hooks=$(answer 2)
-    want='["postToolUse","sessionEnd","sessionStart","stop"]'
+    want='["postToolUse","preToolUse","sessionEnd","sessionStart","stop","subagentStart","subagentStop"]'
     got=$(jq -c '[.result.data[]?.hooks[]? | select((.command // "") | test("axl.* hook ")) | .eventName] | unique' <<<"${hooks:-null}" 2>/dev/null || echo null)
     errs=$(jq -c '[.result.data[]? | .errors[]?, .warnings[]?]' <<<"${hooks:-null}" 2>/dev/null || echo null)
     if [[ $got == "$want" && $errs == "[]" ]]; then

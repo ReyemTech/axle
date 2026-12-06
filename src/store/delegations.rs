@@ -159,7 +159,8 @@ pub struct DelegationDispatch<'a> {
 /// (a tool report that lands after the stop); only `start` (SubagentStart: the agent was
 /// resumed with new work) opens it again. A subagent id no delegation of the session has yet
 /// is attached to the session's oldest active dispatch with no subagent id and the same type
-/// (SubagentStart usually arrives before the launch report).
+/// (SubagentStart usually arrives before the launch report). `reopen` (a Codex child's tool
+/// event) opens a `done` one again like `start` does.
 #[derive(Debug, Clone)]
 pub struct DelegationActivity<'a> {
     pub session: SessionId,
@@ -170,7 +171,14 @@ pub struct DelegationActivity<'a> {
     pub tool: Option<&'a str>,
     /// SubagentStart: a `done` delegation of this subagent is open again.
     pub start: bool,
+    /// A Codex child's own tool event: Codex sends no SubagentStart when the parent hands
+    /// a finished child more work (`followup_task`), so the child working again is what
+    /// opens its `done` delegation, exactly as `start` does.
+    pub reopen: bool,
     pub finish: bool,
+    /// Where the subagent's output lives (Codex's SubagentStop `agent_transcript_path`):
+    /// recorded when given, an earlier one kept otherwise.
+    pub output_path: Option<&'a str>,
     pub now: OffsetDateTime,
 }
 

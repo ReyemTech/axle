@@ -54,6 +54,8 @@ async fn the_task_page_lists_delegations_with_status_words() {
             tool: None,
             start: false,
             finish: true,
+            reopen: false,
+            output_path: None,
             now: app.clock.now(),
         })
         .await

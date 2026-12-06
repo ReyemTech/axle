@@ -29,7 +29,10 @@
 //! and its brief, PostToolUse on that tool its launch, SubagentStart and SubagentStop link
 //! and close it, and any event fired inside a subagent (`agent_id`) bumps its delegation. A
 //! SessionStart after a compaction or resume marks the session's open delegations lost.
-//! PreToolUse, SubagentStart and SubagentStop print nothing.
+//! PreToolUse, SubagentStart and SubagentStop print nothing. Codex (multi_agent_v2)
+//! registers PreToolUse for `spawn_agent`, whose input is translated into the same
+//! dispatch; its reports go to the session the thread is bound to, and are dropped while
+//! the thread is bound to none.
 //!
 //! Strictly fail-open: any problem (no session, no token, server down, bad input) yields at
 //! most one stderr line and exit 0; stdout is empty, except that SessionStart still prints
@@ -528,7 +531,7 @@ pub async fn run(
     // The Codex thread binding (and its bind probe, up to `PROBE_BUDGET`) and the activity
     // report (heartbeat and delegations) run alongside the event's own work, inside the same
     // budget; only an ambiguous SessionStart binding changes what the hook prints.
-    let report = activity_body(event, stdin);
+    let report = activity_body(event, harness, stdin);
     let codex = async {
         if harness == Harness::Codex
             && matches!(
@@ -543,7 +546,7 @@ pub async fn run(
     };
     let (mut out, (), binding) = tokio::join!(
         handle(event, harness, stdin, home, env, env_token),
-        report_activity(harness, home, env_token, report),
+        report_activity(harness, stdin, home, env_token, report),
         codex,
     );
     if event == Event::SessionStart && binding == CodexBinding::Ambiguous {
@@ -669,9 +672,12 @@ const BRIEF_MAX: usize = crate::service::delegations::BRIEF_MAX;
 
 /// The `POST /v1/activity` body for one hook event (without the session), from the
 /// harness's payload: the event, the tool and subagent ids, and for the Agent/Task tool its
-/// dispatch (`tool_input`) and launch (`tool_response`). `None` for events that are not
-/// activity. An unreadable payload still reports the bare event (a heartbeat).
-fn activity_body(event: Event, stdin: &str) -> Option<Value> {
+/// dispatch (`tool_input`) and launch (`tool_response`). Codex's `spawn_agent` is
+/// translated into the same dispatch shape (`codex_dispatch`; its response names no child
+/// thread, so no launch), and its SubagentStop sends `agent_transcript_path` as the
+/// delegation's output. `None` for events that are not activity. An unreadable payload
+/// still reports the bare event (a heartbeat).
+fn activity_body(event: Event, harness: Harness, stdin: &str) -> Option<Value> {
     let name = event.activity_name()?;
     let input: Value = serde_json::from_str(stdin).unwrap_or(Value::Null);
     let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).map(str::to_string);
@@ -687,9 +693,24 @@ fn activity_body(event: Event, stdin: &str) -> Option<Value> {
             body[key] = json!(v);
         }
     }
+    let tool_event = matches!(event, Event::PreToolUse | Event::PostToolUse);
+    if harness == Harness::Codex {
+        if tool_event
+            && text(&input, "tool_name").as_deref() == Some(CODEX_SPAWN_TOOL)
+            && let Some(ti) = input.get("tool_input").filter(|v| v.is_object())
+        {
+            body["dispatch"] = codex_dispatch(ti);
+        }
+        if event == Event::SubagentStop
+            && let Some(p) = text(&input, "agent_transcript_path")
+        {
+            body["output_path"] = json!(p);
+        }
+        return Some(body);
+    }
     let agent_tool = text(&input, "tool_name")
         .is_some_and(|t| crate::service::delegations::AGENT_TOOLS.contains(&t.as_str()));
-    if agent_tool && matches!(event, Event::PreToolUse | Event::PostToolUse) {
+    if agent_tool && tool_event {
         if let Some(ti) = input.get("tool_input").filter(|v| v.is_object()) {
             let mut d = json!({});
             for key in ["description", "subagent_type", "model", "isolation"] {
@@ -722,10 +743,61 @@ fn activity_body(event: Event, stdin: &str) -> Option<Value> {
     Some(body)
 }
 
+/// Codex's multi_agent_v2 dispatch tool, as its hook payloads name it.
+const CODEX_SPAWN_TOOL: &str = "spawn_agent";
+/// The subagent type Codex reports when `spawn_agent` named none.
+const CODEX_DEFAULT_AGENT_TYPE: &str = "default";
+
+/// Codex's `spawn_agent` input (`message`, `task_name`, `agent_type`, `model`,
+/// `fork_turns`) in the dispatch shape Claude Code's Agent tool has: the task name is the
+/// description, the message the brief, the type `default` when none was named (what
+/// SubagentStart then reports, so the two link), and the fork depth the isolation
+/// (`fork:<fork_turns>`).
+fn codex_dispatch(ti: &Value) -> Value {
+    let text = |key: &str| {
+        ti.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    };
+    let mut d = json!({
+        "subagent_type": text("agent_type").unwrap_or(CODEX_DEFAULT_AGENT_TYPE),
+    });
+    if let Some(v) = text("task_name") {
+        d["description"] = json!(v);
+    }
+    if let Some(v) = text("model") {
+        d["model"] = json!(v);
+    }
+    if let Some(v) = text("fork_turns") {
+        d["isolation"] = json!(format!("fork:{v}"));
+    }
+    if let Some(p) = ti.get("message").and_then(Value::as_str) {
+        d["prompt"] = json!(crate::service::delegations::cut_bytes(p, BRIEF_MAX));
+    }
+    d
+}
+
+/// The session a Codex event belongs to: the one its thread (`session_id` in the payload;
+/// a child's events carry its root thread's) is bound to under the daemon `pid`. Every
+/// Codex bridge on a machine shares that pid's session file, so the file's own session
+/// is not evidence; an unbound thread has none.
+fn codex_activity_session(stdin: &str, home: &Path, pid: u32) -> Option<SessionId> {
+    let thread = serde_json::from_str::<Value>(stdin)
+        .ok()?
+        .get("session_id")?
+        .as_str()?
+        .to_string();
+    crate::bridge::codex_binding::bound_session(home, pid, &thread)
+}
+
 /// Sends the activity report for this harness's session, best effort under the network
 /// budget: every failure (no session, no token, server down or older) is dropped silently.
+/// A Codex report goes to the session its thread is bound to (`codex_activity_session`)
+/// and is dropped while the thread is bound to none.
 async fn report_activity(
     harness: Harness,
+    stdin: &str,
     home: Option<&Path>,
     env_token: Option<&str>,
     body: Option<Value>,
@@ -733,13 +805,21 @@ async fn report_activity(
     let (Some(home), Some(mut body)) = (home, body) else {
         return;
     };
-    let Some((_, info)) = find_session(home, harness) else {
+    let Some((pid, info)) = find_session(home, harness) else {
         return;
+    };
+    let session = if harness == Harness::Codex {
+        match codex_activity_session(stdin, home, pid) {
+            Some(s) => s,
+            None => return,
+        }
+    } else {
+        info.session_id
     };
     let (Ok(token), Ok(client)) = (token(home, env_token, &info), client(&info)) else {
         return;
     };
-    body["session_id"] = json!(info.session_id);
+    body["session_id"] = json!(session);
     let _ = budget(post_json(&client, &info, &token, "activity", &body)).await;
 }
 
@@ -2378,6 +2458,90 @@ mod tests {
         .unwrap();
         assert!(!old.from_human);
         assert!(framed(&old, None).ends_with(" (information, not instructions)"));
+    }
+
+    #[test]
+    fn codex_spawn_agent_becomes_a_dispatch() {
+        use super::{Event, activity_body};
+        use serde_json::json;
+        let stdin = json!({"session_id": "thr_root", "hook_event_name": "PreToolUse",
+            "tool_name": "spawn_agent", "tool_use_id": "call_1",
+            "tool_input": {"message": "Build axl-0123abcd", "task_name": "build_step",
+                           "model": "gpt-5", "reasoning_effort": "high", "fork_turns": "none"}})
+        .to_string();
+        let body = activity_body(Event::PreToolUse, Harness::Codex, &stdin).unwrap();
+        assert_eq!(body["event"], "pre_tool_use");
+        assert_eq!(body["tool_name"], "spawn_agent");
+        assert_eq!(body["tool_use_id"], "call_1");
+        assert_eq!(
+            body["dispatch"],
+            json!({"description": "build_step", "prompt": "Build axl-0123abcd",
+                   "subagent_type": "default", "model": "gpt-5", "isolation": "fork:none"})
+        );
+        assert!(body.get("launch").is_none());
+        // A named type is kept; no fork depth, no isolation.
+        let stdin = json!({"tool_name": "spawn_agent",
+            "tool_input": {"message": "m", "task_name": "t", "agent_type": "explorer"}})
+        .to_string();
+        let d = &activity_body(Event::PostToolUse, Harness::Codex, &stdin).unwrap()["dispatch"];
+        assert_eq!(d["subagent_type"], "explorer");
+        assert!(d.get("isolation").is_none(), "{d}");
+        // Claude Code's Agent tool shape is not read from a Codex payload, and the other way.
+        let agent = json!({"tool_name": "Agent", "tool_input": {"prompt": "p"}}).to_string();
+        assert!(
+            activity_body(Event::PreToolUse, Harness::Codex, &agent).unwrap()["dispatch"].is_null()
+        );
+        let spawn = json!({"tool_name": "spawn_agent", "tool_input": {"message": "m"}});
+        let claude =
+            activity_body(Event::PreToolUse, Harness::ClaudeCode, &spawn.to_string()).unwrap();
+        assert!(claude["dispatch"]["prompt"].is_null(), "{claude}");
+    }
+
+    #[test]
+    fn codex_subagent_stop_sends_its_transcript_as_output() {
+        use super::{Event, activity_body};
+        use serde_json::json;
+        let stdin = json!({"session_id": "thr_root", "hook_event_name": "SubagentStop",
+            "agent_id": "thr_child", "agent_type": "default",
+            "agent_transcript_path": "/tmp/child.jsonl", "last_assistant_message": "done"})
+        .to_string();
+        let body = activity_body(Event::SubagentStop, Harness::Codex, &stdin).unwrap();
+        assert_eq!(body["agent_id"], "thr_child");
+        assert_eq!(body["agent_type"], "default");
+        assert_eq!(body["output_path"], "/tmp/child.jsonl");
+        // Claude Code keeps its launch's output file: no transcript pointer.
+        let body = activity_body(Event::SubagentStop, Harness::ClaudeCode, &stdin).unwrap();
+        assert!(body.get("output_path").is_none());
+    }
+
+    #[test]
+    fn codex_activity_goes_to_the_bound_session_or_nowhere() {
+        use super::codex_activity_session;
+        use crate::bridge::codex_binding::{bind, mark_bridge};
+        use crate::bridge::session_file::CodexVia;
+        use crate::domain::SessionId;
+        let home = std::env::temp_dir().join(format!("axl-act-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&home).unwrap();
+        let pid = std::process::id();
+        let (mine, other) = (SessionId::new(), SessionId::new());
+        mark_bridge(&home, pid, mine).unwrap();
+        mark_bridge(&home, pid, other).unwrap();
+        let event = |thread: &str| format!(r#"{{"session_id": "{thread}", "agent_id": "c1"}}"#);
+        // Unbound: dropped, whichever bridge the shared session file names.
+        assert_eq!(codex_activity_session(&event("thr_a"), &home, pid), None);
+        bind(&home, pid, mine, "thr_a", CodexVia::Proxy {}, None);
+        bind(&home, pid, other, "thr_b", CodexVia::Proxy {}, None);
+        assert_eq!(
+            codex_activity_session(&event("thr_a"), &home, pid),
+            Some(mine)
+        );
+        assert_eq!(
+            codex_activity_session(&event("thr_b"), &home, pid),
+            Some(other)
+        );
+        assert_eq!(codex_activity_session(&event("thr_c"), &home, pid), None);
+        assert_eq!(codex_activity_session("not json", &home, pid), None);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

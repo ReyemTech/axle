@@ -14,7 +14,10 @@
 //! not register in Codex (user-prompt-submit) is left alone.
 //!
 //! Install also turns on `[features] multi_agent_v2`, so a Codex session can hand claimed
-//! work to a subagent, unless the user already set that key either way.
+//! work to a subagent, unless the user already set that key either way. With a Codex of at
+//! least the adapter's `MINIMUM` on the PATH, it also registers the delegation hooks
+//! (`DELEGATION_EVENTS`: PreToolUse on `spawn_agent`, SubagentStart, SubagentStop), so Axle
+//! tracks those subagents as delegations; an older or missing Codex gets none of them.
 
 use std::path::{Path, PathBuf};
 
@@ -28,13 +31,51 @@ use super::{
 };
 use crate::client::AxlDir;
 
-/// Codex event name, the `axl hook` argument for it and its timeout in seconds.
-const EVENTS: [(&str, &str, i64); 4] = [
-    ("SessionStart", "session-start", HOOK_TIMEOUT_SECS),
-    ("PostToolUse", "post-tool-use", HOOK_TIMEOUT_SECS),
-    ("Stop", "stop", HOOK_TIMEOUT_SECS),
-    ("SessionEnd", "session-end", 3),
+/// One registered Codex hook: the event name, its group's `matcher` (if any), the
+/// `axl hook` argument and the timeout in seconds.
+type HookSpec = (&'static str, Option<&'static str>, &'static str, i64);
+
+/// The hooks every Codex install registers.
+const EVENTS: [HookSpec; 4] = [
+    ("SessionStart", None, "session-start", HOOK_TIMEOUT_SECS),
+    ("PostToolUse", None, "post-tool-use", HOOK_TIMEOUT_SECS),
+    ("Stop", None, "stop", HOOK_TIMEOUT_SECS),
+    ("SessionEnd", None, "session-end", 3),
 ];
+
+/// The delegation hooks (multi_agent_v2 subagents), registered only when `codex --version`
+/// is at least the adapter's `MINIMUM` (see `delegation_hooks`): PreToolUse on
+/// `spawn_agent` records the dispatch, SubagentStart links the child thread to it and
+/// SubagentStop closes it.
+pub const DELEGATION_EVENTS: [HookSpec; 3] = [
+    (
+        "PreToolUse",
+        Some("spawn_agent"),
+        "pre-tool-use",
+        HOOK_TIMEOUT_SECS,
+    ),
+    ("SubagentStart", None, "subagent-start", HOOK_TIMEOUT_SECS),
+    ("SubagentStop", None, "subagent-stop", HOOK_TIMEOUT_SECS),
+];
+
+/// Whether this machine's Codex takes the delegation hooks: the first `codex` on
+/// `path_env` reports a version of at least the adapter's `MINIMUM`. No Codex, or one that
+/// prints no version, is no.
+pub fn delegation_hooks(path_env: Option<&str>) -> bool {
+    use crate::bridge::adapters::codex::{MINIMUM, codex_version, find_codex_in};
+    find_codex_in(path_env)
+        .and_then(|bin| codex_version(&bin))
+        .is_some_and(|v| v >= MINIMUM)
+}
+
+/// The hooks an install registers: `EVENTS`, plus `DELEGATION_EVENTS` when `delegations`.
+fn events(delegations: bool) -> Vec<HookSpec> {
+    let mut out = EVENTS.to_vec();
+    if delegations {
+        out.extend(DELEGATION_EVENTS);
+    }
+    out
+}
 
 const BRIDGE_ARGS: [&str; 3] = ["bridge", "--harness", "codex"];
 const MCP_KEY: &str = "mcp_servers.axle";
@@ -69,12 +110,15 @@ fn hook_command(axl: &str, arg: &str) -> String {
 }
 
 /// The text between the markers in `config.toml`.
-fn hooks_body(axl: &str) -> String {
-    EVENTS
+fn hooks_body(axl: &str, delegations: bool) -> String {
+    events(delegations)
         .iter()
-        .map(|(event, arg, timeout)| {
+        .map(|(event, matcher, arg, timeout)| {
+            let matcher = matcher
+                .map(|m| format!("matcher = {}\n", toml_string(m)))
+                .unwrap_or_default();
             format!(
-                "[[hooks.{event}]]\n[[hooks.{event}.hooks]]\ntype = \"command\"\ncommand = {}\ntimeout = {timeout}\n",
+                "[[hooks.{event}]]\n{matcher}[[hooks.{event}.hooks]]\ntype = \"command\"\ncommand = {}\ntimeout = {timeout}\n",
                 toml_string(&hook_command(axl, arg))
             )
         })
@@ -89,11 +133,11 @@ fn mcp_snippet(axl: &str) -> String {
     )
 }
 
-fn snippet(axl: &str) -> String {
+fn snippet(axl: &str, delegations: bool) -> String {
     format!(
         "{}\n{BLOCK_START}\n{}{BLOCK_END}\n",
         mcp_snippet(axl),
-        hooks_body(axl)
+        hooks_body(axl, delegations)
     )
 }
 
@@ -137,6 +181,8 @@ struct Ctx<'a> {
     entries: Vec<ManifestEntry>,
     adopted: Vec<String>,
     urls: Vec<String>,
+    /// Register `DELEGATION_EVENTS` too.
+    delegations: bool,
 }
 
 impl Ctx<'_> {
@@ -168,17 +214,19 @@ impl Ctx<'_> {
         EditError::NeedsManual {
             file: file.to_path_buf(),
             reason: reason.into(),
-            snippet: snippet(&self.axl),
+            snippet: snippet(&self.axl, self.delegations),
         }
     }
 }
 
 /// Plans an install. Returns the plan, the manifest entries to record, and a description
-/// of each hand-made entry that was adopted.
+/// of each hand-made entry that was adopted. `delegations` (see `delegation_hooks`) also
+/// registers the delegation hooks.
 pub fn plan_install(
     home: &Path,
     axl: &Path,
     manifest: &Manifest,
+    delegations: bool,
 ) -> Result<(Plan, Vec<ManifestEntry>, Vec<String>), EditError> {
     let mut cx = Ctx {
         manifest,
@@ -188,6 +236,7 @@ pub fn plan_install(
         entries: Vec::new(),
         adopted: Vec::new(),
         urls: Vec::new(),
+        delegations,
     };
     plan_config(&mut cx)?;
     plan_agents(&mut cx)?;
@@ -217,7 +266,7 @@ fn plan_config(cx: &mut Ctx) -> Result<(), EditError> {
     edit_multi_agent(cx, &file, &mut doc);
     adopt_hooks(cx, &file, &mut doc)?;
 
-    let body = hooks_body(&cx.axl);
+    let body = hooks_body(&cx.axl, cx.delegations);
     let after = upsert_block(&doc.to_string(), &body).expect("orphan markers checked above");
     // A `hooks` table written in a shape that cannot take more `[[hooks.*]]` entries makes
     // the result invalid; then nothing is changed.
@@ -376,8 +425,9 @@ fn edit_multi_agent(cx: &mut Ctx, file: &Path, doc: &mut DocumentMut) {
     cx.push(file, EntryKind::Added, MULTI_AGENT_KEY, original);
 }
 
-/// Removes every `axl hook <event>` handler (any path) for the managed events, along with
-/// groups and event arrays it empties, and records each event as adopted.
+/// Removes every `axl hook <event>` handler (any path) for the events this install
+/// registers, along with groups and event arrays it empties, and records each event as
+/// adopted.
 fn adopt_hooks(cx: &mut Ctx, file: &Path, doc: &mut DocumentMut) -> Result<(), EditError> {
     match doc.get("hooks") {
         None => return Ok(()),
@@ -386,7 +436,7 @@ fn adopt_hooks(cx: &mut Ctx, file: &Path, doc: &mut DocumentMut) -> Result<(), E
     }
     let hooks = doc["hooks"].as_table_mut().expect("checked above");
     let mut originals: Vec<(String, Vec<Value>)> = Vec::new();
-    for (event, _, _) in EVENTS {
+    for (event, _, _, _) in events(cx.delegations) {
         let Some(groups) = hooks.get_mut(event).and_then(Item::as_array_of_tables_mut) else {
             continue;
         };
