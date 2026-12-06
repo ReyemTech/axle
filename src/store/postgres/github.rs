@@ -489,6 +489,16 @@ impl PostgresStore {
                 .execute(&mut *tx)
                 .await?
             }
+            ReviewMark::CapReached => {
+                sqlx::query(
+                    "UPDATE task_prs SET review_cap_reached = true
+                      WHERE task_id = $1 AND number = $2 AND NOT review_cap_reached",
+                )
+                .bind(task)
+                .bind(w.number)
+                .execute(&mut *tx)
+                .await?
+            }
             ReviewMark::CapNoted => {
                 sqlx::query(
                     "UPDATE task_prs SET review_cap_noted = true

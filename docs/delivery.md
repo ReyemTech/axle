@@ -531,9 +531,10 @@ rules; the server counts and shows what they act on.
   gets a high-importance note "Review round needed on PR #12" and a wake asking it to
   comment `@codex review` itself (once per head), and **Needs you** shows "Review round
   needed" until Codex reviews the head.
-- **The cap.** When a round would be due at `review.max_rounds` rounds, Axle posts one
-  comment on the PR, "Review cap reached (5 of 5 rounds): Axle stops requesting reviews;
-  the owner decides.", and never auto-completes the task: the owner decides.
+- **The cap.** When a round would be due at `review.max_rounds` rounds, Axle stops and
+  never auto-completes the task (with or without a write token): the owner decides. With
+  `AXL_GITHUB_MERGE_TOKEN` it also posts one comment on the PR, "Review cap reached (5 of 5
+  rounds): Axle stops requesting reviews; the owner decides."
 - **Findings.** A review comment that starts a thread and carries Codex's severity badge
   (`![P1 Badge](…)`, P0 to P3) is a finding, kept with its severity, title, file and line.
   It stays open until someone other than its author replies in its thread (answered) or

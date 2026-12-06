@@ -1250,3 +1250,64 @@ async fn a_project_without_auto_complete_still_gets_its_rounds() {
     assert_eq!(f.posted().len(), 1);
     assert_eq!(f.task(&t).await.status, TaskStatus::Claimed);
 }
+
+#[tokio::test]
+async fn the_cap_stops_auto_complete_without_a_write_token_too() {
+    let f = fx_build(&[DeliveryStage::InPr, DeliveryStage::Merged], |s| s, false).await;
+    let t = f.linked().await;
+    f.accept_comments();
+    f.max_rounds(1).await;
+    f.open_pr(HEAD, vec![resolved_findings_on(OLD)]);
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    let pr = f.pr(&t).await;
+    assert!(pr.review_marks.cap_reached, "{:?}", pr.review_marks);
+    assert!(!pr.review_marks.cap_noted, "nothing could be posted");
+    assert!(f.posted().is_empty());
+    // A clean review on the head later does not complete it: the owner decides.
+    f.stub.on("POST", "/graphql", vec![clean()]);
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    assert_eq!(f.task(&t).await.status, TaskStatus::Claimed);
+}
+
+#[tokio::test]
+async fn a_request_for_a_head_the_branch_moved_past_stops_counting() {
+    const NEW: &str = "77aa66bb55cc44dd";
+    let f = stages_fx().await;
+    let t = f.linked().await;
+    f.accept_comments();
+    f.open_pr(HEAD, vec![resolved_findings_on(OLD)]);
+    let codex = |shas: &[&str]| {
+        StubResponse::ok(json!(
+            shas.iter()
+                .enumerate()
+                .map(|(i, sha)| json!({ "id": 30 + i as i64,
+                "user": { "login": "chatgpt-codex-connector[bot]" },
+                "state": "COMMENTED", "commit_id": sha }))
+                .collect::<Vec<_>>()
+        ))
+    };
+    let reviews = "/repos/acme/web/pulls/12/reviews?per_page=100";
+    f.stub.get(reviews, vec![codex(&[OLD])]);
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    assert_eq!(f.posted().len(), 1);
+    assert_eq!(f.pr(&t).await.review_rounds, 2);
+    // The branch moves on before Codex answers, and Codex reviews the new head.
+    let threads = json!([thread(false, "2026-11-28T10:30:00Z")]);
+    f.open_pr(NEW, vec![gql(NEW, codex_review(NEW), json!([]), threads)]);
+    f.stub.get(reviews, vec![codex(&[OLD, NEW])]);
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    let pr = f.pr(&t).await;
+    assert_eq!(
+        pr.review_rounds, 2,
+        "two commits reviewed; the request for {HEAD} is superseded"
+    );
+    assert_eq!(f.posted().len(), 1);
+}

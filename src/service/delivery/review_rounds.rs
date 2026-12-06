@@ -7,8 +7,9 @@
 //! - Codex's last round had findings, and every review thread is resolved (or outdated);
 //! - no request is pending on the head (one Axle claimed, or anyone's after Codex's last
 //!   round);
-//! - the PR has fewer than `review.max_rounds` rounds. At the cap Axle posts one "review cap
-//!   reached" comment instead and never auto-completes the task: the owner decides.
+//! - the PR has fewer than `review.max_rounds` rounds. At the cap Axle marks the PR so it
+//!   never auto-completes (the owner decides) and, with a write token, posts one "review
+//!   cap reached" comment instead.
 //!
 //! A rebase-only push changes no patch: the poller hashes each head's changed files with
 //! their hunk headers stripped (`file_digest`, `patch_hash`), and a head whose hash equals
@@ -221,6 +222,23 @@ impl DeliveryService {
                 Ok(Requested::Failed(e.to_string()))
             }
         }
+    }
+
+    /// A round is due on `task`'s PR `pr` at the cap: marks it, so the PR never auto-completes
+    /// whether or not the cap comment can be posted. Whether it was marked now.
+    pub async fn reach_review_cap(&self, task: &Task, pr: &TaskPr) -> Result<bool, DeliveryError> {
+        let Some(number) = pr.number else {
+            return Ok(false);
+        };
+        Ok(self
+            .store
+            .mark_review(&ReviewMarkWrite {
+                task: task.id,
+                number,
+                mark: ReviewMark::CapReached,
+                note: None,
+            })
+            .await?)
     }
 
     /// The cap is reached on `task`'s PR `pr` (`rounds` of `max` rounds): marks it, then posts

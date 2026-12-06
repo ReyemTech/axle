@@ -1133,6 +1133,9 @@ pub struct ReviewMarks {
     pub requested_head: Option<String>,
     /// The head that needed a round while Axle had no write token (its owner was told).
     pub wanted_head: Option<String>,
+    /// A round was due at `review.max_rounds`: Axle stops, and the PR never auto-completes
+    /// (with or without a write token).
+    pub cap_reached: bool,
     /// The "review cap reached" comment was posted on the PR.
     pub cap_noted: bool,
     /// The head whose patch hash is `diff_hash`: the last reviewed head, or one a review was

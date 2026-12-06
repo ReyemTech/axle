@@ -930,6 +930,17 @@ store_matrix!(
                 .await
                 .unwrap()
         );
+        // Reaching the cap is its own mark, once per PR.
+        for done in [true, false] {
+            assert_eq!(
+                store
+                    .mark_review(&mark(ReviewMark::CapReached, None))
+                    .await
+                    .unwrap(),
+                done
+            );
+        }
+        assert!(pr().await.review_marks.cap_reached);
         // A failed post gives it back, once.
         for (m, done) in [
             (ReviewMark::CapUnnoted, true),

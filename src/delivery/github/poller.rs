@@ -1600,27 +1600,30 @@ impl Poller {
                     return self
                         .applied_true(self.delivery.set_review_diff(task, pr, head, hash).await);
                 }
+                // The stop holds with or without a write token: never auto-complete.
+                let reached = !pr.review_marks.cap_reached
+                    && self.applied_true(self.delivery.reach_review_cap(task, pr).await);
                 if v.cap_marker {
                     return self.applied_true(
                         self.delivery
                             .note_review_cap(None, task, pr, rounds, max)
                             .await,
-                    );
+                    ) || reached;
                 }
                 // Without a merge token the Needs you review-cap card says it.
                 if !self.client.can_merge(repo).await {
-                    return false;
+                    return reached;
                 }
                 if run.left() == 0 {
                     run.report.deferred += 1;
-                    return false;
+                    return reached;
                 }
                 run.report.requests += 1;
                 self.applied_true(
                     self.delivery
                         .note_review_cap(Some(&self.client), task, pr, rounds, max)
                         .await,
-                )
+                ) || reached
             }
             RoundAction::Request { rounds } => {
                 // Wait for the head's changed files: a rebase-only push asks for nothing.
@@ -3088,13 +3091,14 @@ fn verdict_key(pr: &crate::domain::TaskPr) -> String {
 fn rounds_key(pr: &crate::domain::TaskPr) -> String {
     let m = &pr.review_marks;
     format!(
-        "{} {} {} {} {} {} {}",
+        "{} {} {} {} {} {} {} {}",
         verdict_read_key(pr),
         pr.ci_state.as_str(),
         m.codex_commits.len(),
         m.requested_head.as_deref().unwrap_or_default(),
         m.wanted_head.as_deref().unwrap_or_default(),
         m.diff_head.as_deref().unwrap_or_default(),
+        m.cap_reached,
         m.cap_noted
     )
 }

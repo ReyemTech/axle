@@ -521,6 +521,17 @@ impl SqliteStore {
                 .execute(&mut *tx)
                 .await?
             }
+            ReviewMark::CapReached => {
+                sqlx::query(
+                    "UPDATE task_prs SET review_cap_reached = 1
+                      WHERE scope_id = ?1 AND task_id = ?2 AND number = ?3 AND review_cap_reached = 0",
+                )
+                .bind(in_scope)
+                .bind(&task)
+                .bind(w.number)
+                .execute(&mut *tx)
+                .await?
+            }
             ReviewMark::CapNoted => {
                 sqlx::query(
                     "UPDATE task_prs SET review_cap_noted = 1

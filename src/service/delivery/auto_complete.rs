@@ -360,6 +360,7 @@ fn pr_clean(pr: &TaskPr, v: Option<&Verdict>) -> bool {
         && v.open
         && pr.ci_state == CiState::Passing
         && pr.mergeable.as_deref() != Some("dirty")
+        && !pr.review_marks.cap_reached
         && !pr.review_marks.cap_noted
         && Verdict {
             reviewed_on_head: reviewed_on_head(pr, v),

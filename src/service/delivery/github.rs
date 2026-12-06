@@ -946,11 +946,14 @@ impl DeliveryService {
             conversation.unwrap_or_default(),
         );
         let known = merge_commits(&pr.review_marks.codex_commits, &seen);
-        let pending = pr
-            .review_marks
-            .requested_head
-            .as_deref()
-            .is_some_and(|h| !sha_listed(&known, h));
+        // Only a request for the current head is pending: one for a head the branch has
+        // moved past is superseded (Codex reviews the new head, or Axle asks again for it).
+        let pending = pr.review_marks.requested_head.as_deref().is_some_and(|h| {
+            pr.head_sha
+                .as_deref()
+                .is_some_and(|head| head.eq_ignore_ascii_case(h))
+                && !sha_listed(&known, h)
+        });
         let new_commits = known.len() > pr.review_marks.codex_commits.len();
         let rounds = (reviews.is_some() || conversation.is_some())
             .then(|| known.len() as i64 + i64::from(pending));

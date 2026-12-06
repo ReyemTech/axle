@@ -128,6 +128,8 @@ pub enum ReviewMark {
     /// `head` needed a round while Axle had no write token: only once per head, while the
     /// PR is open at `head`.
     Wanted { head: String },
+    /// A round was due at the cap: the PR never auto-completes. Once per PR.
+    CapReached,
     /// The "review cap reached" comment is posted: once per PR.
     CapNoted,
     /// Gives back `CapNoted` (the post failed), so a later cycle tries again.
