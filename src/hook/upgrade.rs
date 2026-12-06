@@ -111,7 +111,9 @@ pub fn refresh_after_upgrade(home: &Path, path_env: Option<std::ffi::OsString>) 
         login_hooks: crate::cli::LoginHooks::default(),
         now: time::OffsetDateTime::now_utc(),
     };
-    crate::cli::install::refresh(&mut env, false).is_ok_and(|r| !r.changed().is_empty())
+    // No `codex --version` probe: it can take seconds, and the hook has fewer. Codex keeps
+    // the delegation hooks its config has. Every write is atomic (temp file and rename).
+    crate::cli::install::refresh_with(&mut env, false, false).is_ok_and(|r| !r.changed().is_empty())
 }
 
 /// The server's advertised version, from `GET <server>/healthz`; `None` on any failure.

@@ -2,6 +2,8 @@
 //! the refresh after a binary upgrade, "outdated" against the server and the latest release,
 //! once per session, and fail-open within the hook's budget.
 
+mod common;
+
 use std::future::IntoFuture;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -316,4 +318,31 @@ async fn a_manifest_without_a_stamp_is_refreshed_but_a_newer_one_is_not() {
     let h = home.path().to_path_buf();
     let (ctx, _) = blocking(move || session_start(&h, "{}", &[])).await;
     assert!(ctx.contains("Axle updated its hooks"), "{ctx}");
+}
+
+/// A slow `codex` on PATH (its `--version` takes 10 s) must not hold the hook: the refresh
+/// keeps the delegation hooks the config has and never runs `codex`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_refresh_never_waits_for_a_slow_codex() {
+    let home = TempHome::new();
+    install_codex_with_old_binary(home.path());
+    stamp(home.path(), Some("0.0.1"));
+    let fake = home.path().join("fakebin");
+    common::fake_bin::fake_bin(
+        &fake,
+        "codex",
+        "#!/bin/sh\ntouch \"$(dirname \"$0\")/codex-ran\"\nsleep 10\necho 'codex-cli 99.0.0'\n",
+    );
+    let path = format!("{}:/usr/bin:/bin", fake.display());
+    let h = home.path().to_path_buf();
+    let (ctx, took) = blocking(move || session_start(&h, "{}", &[("PATH", &path)])).await;
+    assert!(ctx.contains("Axle updated its hooks"), "{ctx}");
+    assert!(took < Duration::from_secs(4), "{took:?}");
+    assert!(!fake.join("codex-ran").exists(), "the hook ran codex");
+    let config = std::fs::read_to_string(home.path().join(".codex/config.toml")).unwrap();
+    assert!(config.contains(env!("CARGO_BIN_EXE_axl")), "{config}");
+    assert!(
+        !config.contains("[[hooks.SubagentStart]]"),
+        "kept the installed (no delegation) choice: {config}"
+    );
 }

@@ -1140,25 +1140,22 @@ async fn upgrade_notices(
     let session = find_session(home, harness);
     let refresh_home = home.to_path_buf();
     let path_env = env("PATH").map(std::ffi::OsString::from);
-    let work = async {
-        tokio::join!(
-            async {
-                tokio::task::spawn_blocking(move || {
-                    upgrade::refresh_after_upgrade(&refresh_home, path_env)
-                })
-                .await
-                .unwrap_or(false)
-            },
-            crate::latest_release::latest(home, env),
-            async {
-                let (_, info) = session.as_ref()?;
-                upgrade::server_version(&client(info).ok()?, info).await
-            },
-        )
+    // The refresh starts no process and touches only local files, so it is awaited whole
+    // (never left running when the hook exits); only the network checks are under the
+    // budget.
+    let refresh = async {
+        tokio::task::spawn_blocking(move || upgrade::refresh_after_upgrade(&refresh_home, path_env))
+            .await
+            .unwrap_or(false)
     };
-    let Ok((refreshed, latest, server)) = budget(work).await else {
-        return Vec::new();
-    };
+    let network = budget(async {
+        tokio::join!(crate::latest_release::latest(home, env), async {
+            let (_, info) = session.as_ref()?;
+            upgrade::server_version(&client(info).ok()?, info).await
+        })
+    });
+    let (refreshed, network) = tokio::join!(refresh, network);
+    let (latest, server) = network.unwrap_or((None, None));
     let found = upgrade::Found {
         refreshed,
         outdated: upgrade::outdated_target(

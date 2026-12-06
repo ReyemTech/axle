@@ -227,7 +227,7 @@ pub async fn install(
     }
 
     let axl = axl_path(&env.current_exe, env.path_env.as_deref());
-    let rows = configure_harnesses(env, &dir, &axl, &args, &mut manifest, false)?;
+    let rows = configure_harnesses(env, &dir, &axl, &args, &mut manifest, false, None)?;
     if rows
         .iter()
         .any(|row| row.harness == Harness::Opencode && row.outcome != Outcome::NotFound)
@@ -285,6 +285,17 @@ impl RefreshReport {
 /// (whatever `env.interactive` says), and does nothing when nothing is installed. Run by
 /// `axl upgrade` through the upgraded binary, so harness configs match the new axl.
 pub fn refresh(env: &mut InstallEnv<'_>, dry_run: bool) -> Result<RefreshReport, ClientError> {
+    refresh_with(env, dry_run, true)
+}
+
+/// `refresh`. Without `probe_codex` it starts no process: Codex keeps the delegation hooks
+/// its config already has instead of asking `codex --version` (which may take seconds), so
+/// a SessionStart hook can run it inside its budget.
+pub fn refresh_with(
+    env: &mut InstallEnv<'_>,
+    dry_run: bool,
+    probe_codex: bool,
+) -> Result<RefreshReport, ClientError> {
     let dir = AxlDir::new(&env.home);
     let mut manifest = Manifest::load(&dir).map_err(|e| usage(e.to_string()))?;
     let recorded = manifest.harnesses();
@@ -311,7 +322,8 @@ pub fn refresh(env: &mut InstallEnv<'_>, dry_run: bool) -> Result<RefreshReport,
         codex_remote_control: false,
     };
     let axl = axl_path(&env.current_exe, env.path_env.as_deref());
-    let rows = configure_harnesses(env, &dir, &axl, &args, &mut manifest, true)?;
+    let delegations = (!probe_codex).then(|| codex::installed_delegations(&env.home));
+    let rows = configure_harnesses(env, &dir, &axl, &args, &mut manifest, true, delegations)?;
     let report = RefreshReport { rows: Some(rows) };
     let names = |hs: &[Harness]| {
         hs.iter()
@@ -634,6 +646,7 @@ fn plan_for(
     axl: &Path,
     manifest: &Manifest,
     path_env: Option<&std::ffi::OsStr>,
+    codex_delegations: Option<bool>,
 ) -> Result<(Plan, Vec<ManifestEntry>, Vec<String>), EditError> {
     match h {
         Harness::ClaudeCode => claude_code::plan_install(home, axl, manifest, claude_code::MODE),
@@ -641,7 +654,8 @@ fn plan_for(
             home,
             axl,
             manifest,
-            codex::delegation_hooks(path_env.and_then(|p| p.to_str())),
+            codex_delegations
+                .unwrap_or_else(|| codex::delegation_hooks(path_env.and_then(|p| p.to_str()))),
         ),
         Harness::Copilot => copilot::plan_install(home, axl, manifest),
         Harness::Opencode => opencode::plan_install(home, axl, manifest),
@@ -714,6 +728,8 @@ fn changes_something(plan: &Plan) -> bool {
 
 /// Steps 2 and 3: detect, plan each harness, merge, then print (dry run) or apply.
 /// `refresh` (`axl install --refresh`) skips the Codex remote-control step, which can ask.
+/// `codex_delegations` decides Codex's delegation hooks without probing `codex` (`None`:
+/// probe).
 fn configure_harnesses(
     env: &mut InstallEnv<'_>,
     dir: &AxlDir,
@@ -721,6 +737,7 @@ fn configure_harnesses(
     args: &InstallArgs,
     manifest: &mut Manifest,
     refresh: bool,
+    codex_delegations: Option<bool>,
 ) -> Result<Vec<HarnessRow>, ClientError> {
     let mut rows = Vec::new();
     let mut planned: Vec<Planned> = Vec::new();
@@ -738,8 +755,16 @@ fn configure_harnesses(
             Vec::new()
         };
         let plan = if recorded.is_empty() {
-            h.detect(&env.home, env.path_env.as_deref())
-                .then(|| plan_for(h, &env.home, axl, manifest, env.path_env.as_deref()))
+            h.detect(&env.home, env.path_env.as_deref()).then(|| {
+                plan_for(
+                    h,
+                    &env.home,
+                    axl,
+                    manifest,
+                    env.path_env.as_deref(),
+                    codex_delegations,
+                )
+            })
         } else {
             plan_dirs(h, &recorded, axl, manifest)
         };
