@@ -344,6 +344,15 @@ jobs:
           pattern: artifacts-*
           path: Formula/
           merge-multiple: true
+      # Hand edit: this release's scripts/release/brew-post-install.sh, which adds
+      # `post_install` (`axl install --refresh`) and `caveats` to the formula (dist 0.34 has
+      # no option for either). Checked out beside the tap; only the formula is committed.
+      - name: Fetch the formula post-install script
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          path: .axle-release
+          sparse-checkout: scripts/release
       # This is extra complex because you can make your Formula name not match your app name
       # so we need to find releases with a *.rb file, and publish with that filename.
       - name: Commit formula files
@@ -355,6 +364,9 @@ jobs:
             filename=$(echo "$release" | jq '.artifacts[] | select(endswith(".rb"))' --raw-output)
             name=$(echo "$filename" | sed "s/\.rb$//")
             version=$(echo "$release" | jq .app_version --raw-output)
+
+            # Hand edit: post_install and caveats (see the step above).
+            sh .axle-release/scripts/release/brew-post-install.sh "Formula/${filename}"
 
             export PATH="/home/linuxbrew/.linuxbrew/bin:$PATH"
             brew update

@@ -40,6 +40,11 @@ own: at session start, Axle tells the agent when this `axl` is older than the se
 latest release (checked at most once a day), and the agent asks you before running
 `axl upgrade --yes`. After a `brew upgrade` or installer run behind Axle's back, the next
 session start refreshes the harness configs and asks you to restart the session.
+Homebrew also runs `axl install --refresh` after each install or upgrade (its caveats say
+so; it never fails the install, and does nothing on a machine `axl install` has not set up),
+and the shell installer ends by saying to run `axl install --refresh`, or `axl install` on a
+new machine. Running a server's `/install.sh` again on a machine already set up for that
+server only refreshes the harness configs.
 
 ## 2. Connect this machine
 

@@ -85,6 +85,18 @@ file):
   gets it from `cargo-dist-url-override`);
 - `steps.cargo-cyclonedx.outputs.paths` in the global upload step: dist 0.34.0 writes
   `.output.paths`, which is always empty, so the SBOM would silently miss the release.
+- in `publish-homebrew-formula`, the "Fetch the formula post-install script" step (a sparse
+  checkout of this release's `scripts/release/` into `.axle-release`) and the
+  `sh .axle-release/scripts/release/brew-post-install.sh "Formula/${filename}"` line before
+  `brew style`: it adds `post_install` (`axl install --refresh`, rescued so a failure never
+  fails `brew install`) and `caveats` to the formula, which dist 0.34 cannot. The script is
+  idempotent and leaves a formula that already defines either alone; `tests/brew_formula.rs`
+  runs it on `tests/fixtures/homebrew/axle.rb` (and `ruby -c` when Ruby is installed).
+
+The shell installer is not patched: changing dist's generated script would break its
+published checksum. `install-success-msg` in `dist-workspace.toml` tells the user to run
+`axl install --refresh` (or `axl install` on a new machine), and the SessionStart hook
+refreshes the configs anyway once the binary changed underneath.
 
 Pull requests run `dist plan` to catch breakage early. The arm64 Linux binary builds natively
 on `ubuntu-22.04-arm`, so aws-lc-rs needs no cross toolchain. Both Linux binaries build on

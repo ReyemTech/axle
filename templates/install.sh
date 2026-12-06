@@ -58,6 +58,18 @@ is_loopback_host() {
   esac
 }
 
+# Succeeds when config file $1 selects exactly this server: a top-level (before any table)
+# `server_url` line equal to SERVER_URL, and no `current` naming another server.
+connected_here() {
+  [ -f "$1" ] || return 1
+  awk -v want="server_url = \"$SERVER_URL\"" '
+    /^[[:space:]]*\[/ { exit }
+    $0 == want { found = 1 }
+    /^current[[:space:]]*=/ && $0 != "current = \"default\"" { other = 1 }
+    END { exit !(found && !other) }
+  ' "$1"
+}
+
 # Everything runs inside main so sh has read the whole script before the first command.
 main() {
   AXL=
@@ -98,8 +110,15 @@ main() {
       ;;
   esac
 
+  # A machine already set up for this server only needs its harness configs refreshed for
+  # this axl (`--refresh` never logs in or asks). A code, another server or no install
+  # record means a full install, as on a new machine.
+  axl_dir="${HOME:-}/.axl"
   if [ -n "${1:-}" ]; then
     axl install --server '{{ server_url }}' --code "$1"
+  elif [ -f "$axl_dir/install-manifest.json" ] && connected_here "$axl_dir/config.toml"; then
+    echo "This machine is already set up for $SERVER_URL; refreshing its harness configs."
+    axl install --refresh
   else
     axl install --server '{{ server_url }}'
   fi

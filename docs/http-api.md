@@ -268,6 +268,11 @@ argument:
 curl -fsSL https://axle.example.com/install.sh | sh -s -- ABCDE-FGHJK
 ```
 
+Without a code, on a machine already set up for this server (`~/.axl/install-manifest.json`
+exists and `~/.axl/config.toml` names this server), it runs `axl install --refresh` instead,
+which only re-applies the harness configs for the installed `axl`. A code, another server or
+no install record gets the full `axl install`.
+
 It refuses to run as root unless `AXL_ALLOW_ROOT=1`, and asks before sending a token over
 plain `http://` to a non-loopback host.
 
