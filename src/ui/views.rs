@@ -457,10 +457,21 @@ pub struct PrChip {
     pub merged: Option<(String, Option<String>)>,
     /// "PR closed unmerged" or "merged into release/1.4".
     pub stalled: Option<String>,
+    /// Another PR of the task's stack that is stuck (`stack_stall`), when the current one
+    /// is not.
+    pub stack_stalled: Option<StackStall>,
     /// "follows #12": merged into a stack parent's branch, waiting for that parent.
     pub follows: Option<String>,
     /// What stalls the project's GitHub source ("GitHub token rejected").
     pub source: Option<String>,
+}
+
+/// A stuck PR of a task's stack other than the one its card shows: its number, link, and
+/// "PR #30: stack closed at #20".
+pub struct StackStall {
+    pub number: i64,
+    pub url: String,
+    pub text: String,
 }
 
 /// A running lease: seconds left out of its full length, and the same in words.
@@ -782,12 +793,9 @@ pub async fn card_fragment(
     card.overlaps = marks.of(task.id);
     card.nudge = marks.nudge(task.id);
     card.compact = compact(&state, &headers).await;
-    card.ship = ship_tag_one(&state, &task).await?;
-    card.ship_chips =
-        super::signals::ShipChips::of(&*state.store, task.id, task.delivery_stage, ctx.now).await?;
-    super::signals::SubtaskVersions::of(&*state.store, &[task.id])
-        .await?
-        .apply(task.id, &mut card.ship_chips);
+    // The same delivery decoration as the board and the live frame: PR chips (a stuck
+    // stacked PR's too), ship chips, the stage word and the ship tag.
+    decorate_one(&state, &mut card, &task).await?;
     if card.compact {
         card.urgent = state.store.urgent_attention_tasks().await?.contains(&id);
         card.show_project = q.filtered.is_none();
@@ -1478,12 +1486,13 @@ struct ShippingCtx<'a> {
 /// The delivery decoration of a single live card, as the board gives it: PR chip, and for a
 /// delivering task its stage word and "waiting for".
 async fn decorate_one(state: &AppState, card: &mut CardView, task: &Task) -> StoreResult<()> {
-    if let Some(pr) = state.store.task_pr(task.id).await? {
+    // The whole stack, so a stuck stacked PR keeps its chip on a live refresh.
+    let stack = state.store.task_prs(&[task.id]).await?;
+    if !stack.is_empty() {
         let health = super::delivery::SourceHealth::of(state).await?;
-        let known =
-            super::delivery::merged_lineage(&*state.store, std::slice::from_ref(&pr)).await?;
+        let known = super::delivery::merged_lineage(&*state.store, &stack).await?;
         card.pr = super::delivery::pr_chip(
-            &pr,
+            &stack,
             task.delivery_stage,
             state.clock.now(),
             health.problem(task.project_id),
@@ -1790,11 +1799,14 @@ impl StageBoard {
         if ids.is_empty() {
             return Ok(());
         }
-        // A card shows its task's current PR (`current_pr`).
-        let prs: HashMap<TaskId, _> =
-            crate::store::current_by_task(&self.store.task_prs(&ids).await?);
-        let current: Vec<_> = prs.values().cloned().collect();
-        let known = super::delivery::merged_lineage(&*self.store, &current).await?;
+        // A card shows its task's current PR (`current_pr`), and a stall reads its whole
+        // stack (`stack_stall`).
+        let rows = self.store.task_prs(&ids).await?;
+        let known = super::delivery::merged_lineage(&*self.store, &rows).await?;
+        let mut stacks: HashMap<TaskId, Vec<crate::domain::TaskPr>> = HashMap::new();
+        for p in rows {
+            stacks.entry(p.task_id).or_default().push(p);
+        }
         let subtasks = super::signals::SubtaskVersions::of(&*self.store, &ids).await?;
         for c in cards {
             let Ok(id) = c.id.parse::<TaskId>() else {
@@ -1803,9 +1815,9 @@ impl StageBoard {
             c.ship_chips =
                 super::signals::ShipChips::of(&*self.store, id, c.delivery_stage, self.now).await?;
             subtasks.apply(id, &mut c.ship_chips);
-            if let Some(pr) = prs.get(&id) {
+            if let Some(stack) = stacks.get(&id) {
                 c.pr = super::delivery::pr_chip(
-                    pr,
+                    stack,
                     c.delivery_stage,
                     self.now,
                     self.health.problem(c.project_id),

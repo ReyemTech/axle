@@ -1366,3 +1366,134 @@ mod priority {
         assert!(!tasks.iter().any(|t| t.title == "bad"));
     }
 }
+
+/// The stalled chips with a link on task `id`'s card in `page` (not the GitHub source's):
+/// `(text, href)`.
+fn stalled_chips(page: &Page, id: TaskId) -> Vec<(String, Option<String>)> {
+    let sel = Selector::parse(&format!("#task-{id} a[data-chip=\"stalled\"]")).unwrap();
+    page.html()
+        .select(&sel)
+        .map(|c| {
+            (
+                c.text().collect::<String>().trim().to_string(),
+                c.value().attr("href").map(str::to_string),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_stuck_stacked_pr_gets_its_own_chip_on_the_card() {
+    use super::needs::{claimed_with, pr_read};
+    let app = app().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let project = app
+        .state
+        .store
+        .get_project(a.agent.project_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    app.state
+        .delivery
+        .set_stages(
+            &project,
+            vec![
+                axle::domain::DeliveryStage::InPr,
+                axle::domain::DeliveryStage::Merged,
+            ],
+        )
+        .await
+        .unwrap();
+    let _parent = claimed_with(&app, &a, "Parent", 20).await;
+    // #30 stacks on the parent's branch; #31, linked after it, merges straight into main and
+    // so is the task's current PR.
+    let two = claimed_with(&app, &a, "Two PRs", 30).await;
+    app.state
+        .delivery
+        .link_pr(
+            Caller::Agent(&a),
+            two.id,
+            "https://github.com/acme/web-app/pull/31",
+        )
+        .await
+        .unwrap();
+    app.state
+        .tasks
+        .complete(
+            &a,
+            two.id,
+            Completion {
+                summary: "done".into(),
+                ..Completion::default()
+            },
+        )
+        .await
+        .unwrap();
+    pr_read(&app, 30, "feat/t1", "feat/p", Some(1)).await;
+    pr_read(&app, 31, "feat/t2", "main", Some(2)).await;
+    app.state
+        .store
+        .update_pr_snapshot(
+            &axle::store::PrSnapshot {
+                repo: "acme/web-app".into(),
+                number: 20,
+                state: axle::domain::PrState::Closed,
+                title: "PR 20".into(),
+                head_ref: "feat/p".into(),
+                head_sha: "20aa".into(),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: None,
+                merge_commit_sha: None,
+                mergeable: None,
+            },
+            axle::clock::Clock::now(&*app.clock),
+        )
+        .await
+        .unwrap();
+    let cookie = app.login().await;
+    let stuck = vec![(
+        "PR #30: stack closed at #20".to_string(),
+        Some("https://github.com/acme/web-app/pull/30".to_string()),
+    )];
+    // The card keeps its current PR chip and adds one for the stuck PR, linking to it.
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&board, &format!("#task-{} .pr-chip", two.id)),
+        ["PR #31"]
+    );
+    assert_eq!(stalled_chips(&board, two.id), stuck);
+    // The live single-card refresh shows the same.
+    let card = app
+        .get(&format!("/ui/tasks/{}/card", two.id), Some(&cookie))
+        .await;
+    assert_eq!(
+        select_texts(&card, &format!("#task-{} .pr-chip", two.id)),
+        ["PR #31"]
+    );
+    assert_eq!(stalled_chips(&card, two.id), stuck);
+    // Past Merged, the stack no longer holds the task back: no chip.
+    app.state
+        .store
+        .advance_stage(&axle::store::StageMove {
+            task: two.id,
+            to: axle::domain::DeliveryStage::Merged,
+            implied: vec![],
+            signal_id: None,
+            detail: None,
+            actor: Actor::Human,
+            token: None,
+            now: axle::clock::Clock::now(&*app.clock),
+            unblock: None,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert!(stalled_chips(&board, two.id).is_empty(), "{}", board.body);
+    let card = app
+        .get(&format!("/ui/tasks/{}/card", two.id), Some(&cookie))
+        .await;
+    assert!(stalled_chips(&card, two.id).is_empty(), "{}", card.body);
+}

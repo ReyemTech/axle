@@ -65,7 +65,8 @@ on, the card adds, as labelled chips: `CI passing`, `CI failing`, `CI pending` o
 (while the task is in PR or earlier, each linking to the PR's checks), `merged 2h ago`
 (linking to the merge commit), `PR closed unmerged`, `merged into <branch>` or
 `stack closed at #12`, `follows #12` (merged into a stack parent's branch, waiting for that
-parent to merge), and
+parent to merge), `PR #30: stack closed at #20` (another PR of the task's stack is stuck,
+linking to that PR; the current PR's chip stays as it is), and
 `stalled · GitHub token rejected` when the project's GitHub source is unhealthy. A task a
 [generic signal](delivery.md#released-and-deployed-generic-signals) moved shows its version
 (`v1.4.2`, linking to the release) and `deployed production 20m ago` (linking to the

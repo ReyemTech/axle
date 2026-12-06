@@ -13,7 +13,7 @@ async fn claimed_with_pr(app: &App, by: &Resolved, title: &str) -> Task {
 }
 
 /// A claimed, human-created task in `by`'s project with GitHub PR `n` linked.
-async fn claimed_with(app: &App, by: &Resolved, title: &str, n: i64) -> Task {
+pub(super) async fn claimed_with(app: &App, by: &Resolved, title: &str, n: i64) -> Task {
     let task = app
         .state
         .tasks
@@ -775,7 +775,7 @@ async fn an_overlap_ends_when_a_task_is_cancelled_with_its_pr_open() {
 /// What the GitHub source records for `task`'s PR `n`: head `head` onto `base`, merged at
 /// `merged` minutes past the hour when `Some`, else open. The task's stage is not moved (as
 /// when Axle has not caught up with the merge yet).
-async fn pr_read(app: &App, n: i64, head: &str, base: &str, merged: Option<i64>) {
+pub(super) async fn pr_read(app: &App, n: i64, head: &str, base: &str, merged: Option<i64>) {
     app.state
         .store
         .update_pr_snapshot(
