@@ -146,6 +146,8 @@ impl Env {
                 tool,
                 start,
                 finish,
+                reopen: false,
+                output_path: None,
                 now: self.clock.now(),
             })
             .await
@@ -1243,5 +1245,81 @@ store_matrix!(
             rows.iter().find(|d| d.id == guessed.id).unwrap().status,
             DelegationStatus::Lost
         );
+    }
+);
+
+store_matrix!(
+    codex_child_work_reopens_a_stopped_delegation_and_keeps_its_transcript,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac").await;
+        let report = |agent: &'static str,
+                      tool: Option<&'static str>,
+                      start: bool,
+                      reopen: bool,
+                      finish: bool,
+                      output_path: Option<&'static str>| {
+            let (store, now, session) = (env.store.clone(), env.clock.now(), a.session.id);
+            async move {
+                store
+                    .delegation_activity(&DelegationActivity {
+                        session,
+                        harness_agent_id: agent,
+                        agent_type: Some("default"),
+                        tool,
+                        start,
+                        reopen,
+                        finish,
+                        output_path,
+                        now,
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+        // spawn_agent (type `default`), SubagentStart links the child thread.
+        env.dispatch(&a, Some("call_1"), "build it", Some("default"), None)
+            .await;
+        let d = report("thr_child", None, true, false, false, None).await;
+        assert_eq!(d.harness_agent_id.as_deref(), Some("thr_child"));
+        assert_eq!(d.output_path, None);
+        // SubagentStop records the transcript and closes it.
+        env.clock.advance(Duration::minutes(1));
+        let d = report(
+            "thr_child",
+            None,
+            false,
+            false,
+            true,
+            Some("/tmp/child.jsonl"),
+        )
+        .await;
+        assert_eq!(d.status, DelegationStatus::Done);
+        assert_eq!(d.output_path.as_deref(), Some("/tmp/child.jsonl"));
+        // A late report without `reopen` (Claude Code's rule) leaves it done.
+        let d = report("thr_child", Some("Bash"), false, false, false, None).await;
+        assert_eq!(d.status, DelegationStatus::Done);
+        // followup_task: no SubagentStart, but the child's own tool call reopens it; the
+        // transcript stays.
+        env.clock.advance(Duration::minutes(1));
+        let d = report("thr_child", Some("Bash"), false, true, false, None).await;
+        assert_eq!(d.status, DelegationStatus::Active);
+        assert_eq!(d.finished_at, None);
+        assert_eq!(d.last_tool.as_deref(), Some("Bash"));
+        assert_eq!(d.output_path.as_deref(), Some("/tmp/child.jsonl"));
+        // Its next stop closes it again, with the newer transcript.
+        let d = report(
+            "thr_child",
+            None,
+            false,
+            false,
+            true,
+            Some("/tmp/child-2.jsonl"),
+        )
+        .await;
+        assert_eq!(d.status, DelegationStatus::Done);
+        assert_eq!(d.output_path.as_deref(), Some("/tmp/child-2.jsonl"));
+        assert_eq!(env.of_session(&a).await.len(), 1);
     }
 );

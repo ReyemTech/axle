@@ -217,7 +217,8 @@ macro_rules! bump {
                                        WHEN ?4 OR NOT ?7 THEN finished_at ELSE NULL END,
                     finished_by = CASE WHEN ?4 THEN 'subagent' WHEN ?7 THEN NULL
                                        ELSE finished_by END,
-                    harness_agent_id = ?5
+                    harness_agent_id = ?5,
+                    output_path = COALESCE(?8, output_path)
               WHERE scope_id = ?1 AND ",
             $where,
             " RETURNING ",
@@ -346,6 +347,8 @@ impl SqliteStore {
         // The handback is the subagent's last call: recording it finishes the delegation,
         // whether or not its stop arrives.
         let finish = a.finish || handed_back(a.tool);
+        // A Codex child working again (`reopen`) opens its delegation like a SubagentStart.
+        let open = a.start || a.reopen;
         // The common case, one statement: the subagent's delegation is already known. A done
         // one only records the activity, unless this is a SubagentStart (a resume).
         let now = ts::enc(a.now);
@@ -358,7 +361,8 @@ impl SqliteStore {
             .bind(finish)
             .bind(a.harness_agent_id)
             .bind(a.session.to_string())
-            .bind(a.start)
+            .bind(open)
+            .bind(a.output_path)
             .fetch_optional(&mut *tx)
             .await?;
         tx.commit().await?;
@@ -377,7 +381,8 @@ impl SqliteStore {
             .bind(finish)
             .bind(a.harness_agent_id)
             .bind(a.session.to_string())
-            .bind(a.start)
+            .bind(open)
+            .bind(a.output_path)
             .fetch_optional(&mut *tx)
             .await?;
         if let Some(row) = row {
@@ -389,7 +394,7 @@ impl SqliteStore {
             "id = (SELECT id FROM delegations
                     WHERE scope_id = ?1 AND session_id = ?6 AND harness_agent_id IS NULL
                       AND status IN ('active', 'lost')
-                      AND (?8 IS NULL OR COALESCE(subagent_type, ?9) = ?8)
+                      AND (?9 IS NULL OR COALESCE(subagent_type, ?10) = ?9)
                     ORDER BY created_at, id LIMIT 1)"
         );
         let attached = sqlx::query(attach)
@@ -399,7 +404,8 @@ impl SqliteStore {
             .bind(finish)
             .bind(a.harness_agent_id)
             .bind(a.session.to_string())
-            .bind(a.start)
+            .bind(open)
+            .bind(a.output_path)
             .bind(a.agent_type)
             .bind(DEFAULT_SUBAGENT_TYPE)
             .fetch_optional(&mut *tx)
@@ -417,7 +423,8 @@ impl SqliteStore {
                     .bind(finish)
                     .bind(a.harness_agent_id)
                     .bind(a.session.to_string())
-                    .bind(a.start)
+                    .bind(open)
+                    .bind(a.output_path)
                     .fetch_optional(&mut *tx)
                     .await?;
                 tx.commit().await?;

@@ -13,8 +13,12 @@ Run it with no `--harness` to configure every harness it finds. In `~/.codex/con
 adds:
 
 - the `[mcp_servers.axle]` bridge;
-- a hooks block for `SessionStart`, `PostToolUse` and `Stop`, each running
-  `axl hook <event> --harness codex`, between `# >>> axle >>>` and `# <<< axle <<<` markers;
+- a hooks block for `SessionStart`, `PostToolUse`, `Stop` and `SessionEnd`, each running
+  `axl hook <event> --harness codex`, between `# >>> axle >>>` and `# <<< axle <<<` markers.
+  When the `codex` on your PATH reports version 0.147.0 or later, the block also has the
+  [delegation](#delegations) hooks: `PreToolUse` (matcher `spawn_agent`), `SubagentStart`
+  and `SubagentStop`. With an older Codex, or none on the PATH, install leaves them out;
+  re-run install after upgrading Codex to add them;
 - `multi_agent_v2 = true` under `[features]`, so a session can hand claimed work to a
   subagent in the task's own worktree. If you already set `features.multi_agent_v2` yourself,
   to `true` or `false`, install leaves it as it is and records nothing;
@@ -55,8 +59,31 @@ Start Codex in a repository and ask it to call `whoami`. The agent shows up as
 - Token usage, reported on `Stop` and `SessionEnd` (below).
 - Subagents for claimed work: the Axle rules ask for `spawn_agent` (multi-agent v2) in a
   worktree of the task's own. `spawn_agent` takes no working directory, so the agent creates
-  the worktree and tells the subagent to run every command there. Axle does not yet show a
-  Codex subagent under its task.
+  the worktree and tells the subagent to run every command there. Axle tracks each one as a
+  [delegation](#delegations).
+
+## Delegations
+
+With the delegation hooks installed (Codex 0.147.0 or later), Axle records the subagents a
+Codex session starts with `spawn_agent`, as it does Claude Code's (see
+[architecture: delegations](../architecture.md#delegations)). They show on the task page,
+in the resume block and through `delegation_list` / `delegation_get`.
+
+- `PreToolUse` on `spawn_agent` records the dispatch: the `task_name` is its description,
+  the `message` its brief, `agent_type` its type (`default` when none was given), `model`
+  its model, and `fork_turns` its isolation (`fork:none`, `fork:all` or `fork:<n>`).
+- `SubagentStart` links the child thread (`agent_id`) to the session's oldest open dispatch
+  of the same type. Tool calls inside the child (they carry `agent_id`) update its last
+  activity and tool.
+- `SubagentStop` marks it done and records the child's transcript
+  (`agent_transcript_path`) as its output.
+- Codex sends no `SubagentStart` when the parent gives a finished child more work
+  (`followup_task`), so the child's next tool call opens its delegation again.
+
+Codex runs every thread under one app-server daemon, so a hook cannot tell sessions apart by
+process. Each report goes to the Axle session the thread is bound to (child threads report
+under their root thread); a report from a thread bound to no session yet is dropped. The
+hooks print nothing and never block Codex.
 
 ## Waking an idle session
 

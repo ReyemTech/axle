@@ -517,8 +517,8 @@ The task page shows, top to bottom:
 - **Related**: [linked tasks](concepts.md#related-tasks), each with the link in words
   (*follow-up of*, *duplicated by*, …), the other task's project, title and status, and
   **Unlink**, which removes it from both tasks.
-- **Delegations**: the subagents dispatched for this task, newest first, as Axle recorded
-  them from the agent's hooks. Each shows a status chip whose word is the status
+- **Delegations**: the subagents dispatched for this task (Claude Code's `Agent` tool,
+  Codex's `spawn_agent`), newest first, as Axle recorded them from the agent's hooks. Each shows a status chip whose word is the status
   (**active**, **quiet** after 5 minutes without activity, **done**, **lost** when its session
   compacted or restarted before it finished; the outline only echoes the word), the
   description and output path (the dispatching agent's words, shown as text), its type,

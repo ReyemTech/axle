@@ -46,6 +46,8 @@ pg_scope_matrix!(
                 tool: Some("Read"),
                 start: true,
                 finish: true,
+                reopen: false,
+                output_path: None,
                 now: T0,
             })
             .await

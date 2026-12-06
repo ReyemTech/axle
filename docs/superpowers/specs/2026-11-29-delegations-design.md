@@ -182,3 +182,24 @@ alongside the event's own requests, inside the same budget, every error dropped.
 - **Cost.** One store read for open delegations, one for claimed tasks, and per claimed task
   its session, events and newest post. Needs you already reads per task for other cards; the
   counts here are the number of claimed tasks.
+
+## Addendum (2026-12-05): Codex subagents
+
+Codex (multi_agent_v2) gets the same record, through its own hooks, added by `axl install`
+only when `codex --version` is at least the adapter's `MINIMUM` (0.147.0): `PreToolUse`
+with matcher `spawn_agent`, `SubagentStart` and `SubagentStop`.
+
+- `axl hook --harness codex` translates `spawn_agent`'s input into the dispatch shape:
+  `task_name` → description, `message` → brief, `agent_type` (else `default`, what
+  SubagentStart reports) → subagent type, `model`, and `fork_turns` → isolation
+  `fork:<fork_turns>`. Its response names no child thread, so there is no launch report:
+  SubagentStart links the child by type, as for Claude Code.
+- SubagentStop's `agent_transcript_path` is sent as `output_path` and stored on the row
+  (COALESCE: a report without one keeps it). No migration: `output_path` already existed.
+- Codex sends no SubagentStart on `followup_task`, so a Codex child's own tool event
+  (`DelegationActivity::reopen`, set by the service for a `codex` agent) opens a `done`
+  delegation like SubagentStart does. Claude Code keeps its rule: late tool reports leave a
+  done delegation done.
+- Every Codex thread runs under one daemon pid, so the activity report goes to the session
+  the payload's thread (`session_id`, the root thread for a child) is bound to
+  (`codex_binding::bound_session`), and is dropped while it is bound to none.

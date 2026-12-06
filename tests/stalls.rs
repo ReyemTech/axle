@@ -120,6 +120,8 @@ impl Env {
                 tool: Some("Read"),
                 start: false,
                 finish: false,
+                reopen: false,
+                output_path: None,
                 now: self.clock.now(),
             })
             .await

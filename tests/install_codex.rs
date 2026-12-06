@@ -1,8 +1,10 @@
+mod common;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use axle::client::AxlDir;
-use axle::install::codex::{multi_agent_status, plan_install, plan_uninstall};
+use axle::install::codex::{delegation_hooks, multi_agent_status, plan_install, plan_uninstall};
 use axle::install::{EditError, Manifest, Plan, apply, render_diff};
 use time::macros::datetime;
 
@@ -92,7 +94,7 @@ fn install_with(
     axl: &str,
     manifest: &mut Manifest,
 ) -> Result<(Plan, Vec<String>), EditError> {
-    let (plan, entries, adopted) = plan_install(home, Path::new(axl), manifest)?;
+    let (plan, entries, adopted) = plan_install(home, Path::new(axl), manifest, false)?;
     apply(&plan, datetime!(2026-11-27 12:00:00 UTC)).unwrap();
     for e in entries {
         manifest.record(e);
@@ -308,7 +310,7 @@ fn hooks_block_written() {
 
     // Idempotent: a re-run changes nothing and adds no note.
     let before = tree(home.path());
-    let (plan, entries, adopted) = plan_install(home.path(), Path::new(AXL), &m).unwrap();
+    let (plan, entries, adopted) = plan_install(home.path(), Path::new(AXL), &m, false).unwrap();
     assert_eq!(render_diff(&plan), "");
     assert!(plan.notes.is_empty(), "{:?}", plan.notes);
     assert!(adopted.is_empty());
@@ -339,7 +341,8 @@ fn rerun_produces_empty_plan() {
             continue;
         };
         let before = tree(home.path());
-        let (plan, entries, adopted) = plan_install(home.path(), Path::new(AXL), &m).unwrap();
+        let (plan, entries, adopted) =
+            plan_install(home.path(), Path::new(AXL), &m, false).unwrap();
         assert_eq!(render_diff(&plan), "", "{case}");
         assert!(adopted.is_empty(), "{case}: {adopted:?}");
         for e in entries {
@@ -361,7 +364,8 @@ fn moved_binary_is_rewritten_in_place() {
     assert!(!cfg.contains(AXL), "old path left behind:\n{cfg}");
     assert_eq!(cfg.matches("/usr/local/bin/axl").count(), 5);
     assert!(cfg.trim_end().ends_with(END), "block stayed last:\n{cfg}");
-    let (again, _, _) = plan_install(home.path(), Path::new("/usr/local/bin/axl"), &m).unwrap();
+    let (again, _, _) =
+        plan_install(home.path(), Path::new("/usr/local/bin/axl"), &m, false).unwrap();
     assert_eq!(render_diff(&again), "");
 }
 
@@ -454,7 +458,8 @@ fn hooks_shape_conflicts_need_a_manual_step() {
         let home = Temp::new();
         std::fs::create_dir_all(home.path().join(".codex")).unwrap();
         std::fs::write(home.path().join(".codex/config.toml"), text).unwrap();
-        let err = plan_install(home.path(), Path::new(AXL), &Manifest::default()).unwrap_err();
+        let err =
+            plan_install(home.path(), Path::new(AXL), &Manifest::default(), false).unwrap_err();
         match err {
             EditError::NeedsManual { file, snippet, .. } => {
                 assert!(file.ends_with(".codex/config.toml"), "{text:?}");
@@ -479,7 +484,8 @@ fn orphan_marker_needs_a_manual_step() {
         };
         let _ = other;
         std::fs::write(home.path().join(".codex").join(file), &text).unwrap();
-        let err = plan_install(home.path(), Path::new(AXL), &Manifest::default()).unwrap_err();
+        let err =
+            plan_install(home.path(), Path::new(AXL), &Manifest::default(), false).unwrap_err();
         let EditError::NeedsManual { reason, .. } = err else {
             panic!("{file}")
         };
@@ -572,7 +578,7 @@ fn multi_agent_v2_set_by_the_user_is_left_alone() {
         assert_eq!(ma_entries(&m), 0, "nothing recorded for {value}");
         assert_eq!(multi_agent_status(home.path(), &m), status);
         // A second run still records nothing.
-        let (_, entries, _) = plan_install(home.path(), Path::new(AXL), &m).unwrap();
+        let (_, entries, _) = plan_install(home.path(), Path::new(AXL), &m, false).unwrap();
         assert!(entries.iter().all(|e| e.key != MA_KEY));
         let plan = plan_uninstall(home.path(), &m).unwrap();
         apply(&plan, datetime!(2026-11-27 12:10:00 UTC)).unwrap();
@@ -590,4 +596,113 @@ fn multi_agent_v2_status_without_config() {
         multi_agent_status(home.path(), &Manifest::default()),
         "not set"
     );
+}
+
+// ---- Delegation hooks (multi_agent_v2 subagents), behind the Codex version gate.
+
+fn install_delegations(home: &Path, manifest: &mut Manifest) -> (Plan, Vec<String>) {
+    let (plan, entries, adopted) = plan_install(home, Path::new(AXL), manifest, true).unwrap();
+    apply(&plan, datetime!(2026-11-27 12:00:00 UTC)).unwrap();
+    for e in entries {
+        manifest.record(e);
+    }
+    (plan, adopted)
+}
+
+#[test]
+fn delegation_hooks_written_and_removed() {
+    let home = home_for("unrelated");
+    let mut m = Manifest::default();
+    install_delegations(home.path(), &mut m);
+    let v = parsed(&config(home.path()));
+    for (event, arg, matcher) in [
+        ("PreToolUse", "pre-tool-use", Some("spawn_agent")),
+        ("SubagentStart", "subagent-start", None),
+        ("SubagentStop", "subagent-stop", None),
+    ] {
+        let groups = v["hooks"][event].as_array().unwrap();
+        assert_eq!(groups.len(), 1, "{event}");
+        assert_eq!(groups[0].get("matcher").and_then(|m| m.as_str()), matcher);
+        let h = &groups[0]["hooks"].as_array().unwrap()[0];
+        assert_eq!(
+            h["command"].as_str().unwrap(),
+            format!("{AXL} hook {arg} --harness codex")
+        );
+        assert_eq!(h["timeout"].as_integer(), Some(10), "{event}");
+    }
+    assert_eq!(v["hooks"].as_table().unwrap().len(), 7);
+
+    // Idempotent.
+    let (plan, _, adopted) = plan_install(home.path(), Path::new(AXL), &m, true).unwrap();
+    assert_eq!(render_diff(&plan), "");
+    assert!(adopted.is_empty());
+
+    // A Codex that no longer qualifies: the plan drops them again.
+    let (plan, entries, _) = plan_install(home.path(), Path::new(AXL), &m, false).unwrap();
+    apply(&plan, datetime!(2026-11-27 12:02:00 UTC)).unwrap();
+    for e in entries {
+        m.record(e);
+    }
+    let v = parsed(&config(home.path()));
+    assert_eq!(v["hooks"].as_table().unwrap().len(), 4);
+    install_delegations(home.path(), &mut m);
+
+    // Uninstall restores the original byte for byte.
+    let plan = plan_uninstall(home.path(), &m).unwrap();
+    apply(&plan, datetime!(2026-11-27 12:10:00 UTC)).unwrap();
+    assert_eq!(tree(home.path()), tree(&fixture("unrelated")));
+}
+
+#[test]
+fn handmade_delegation_hooks_are_adopted() {
+    let home = Temp::new();
+    std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+    std::fs::write(
+        home.path().join(".codex/config.toml"),
+        "model = \"o3\"\n\n[[hooks.SubagentStart]]\n[[hooks.SubagentStart.hooks]]\ntype = \"command\"\ncommand = \"/old/axl hook subagent-start\"\n\n[[hooks.PreToolUse]]\nmatcher = \"Bash\"\n[[hooks.PreToolUse.hooks]]\ntype = \"command\"\ncommand = \"my-guard\"\n",
+    )
+    .unwrap();
+    let mut m = Manifest::default();
+    let (_, adopted) = install_delegations(home.path(), &mut m);
+    assert!(
+        adopted
+            .iter()
+            .any(|a| a.starts_with("hooks.SubagentStart (/old/axl hook")),
+        "{adopted:?}"
+    );
+    let v = parsed(&config(home.path()));
+    let starts = v["hooks"]["SubagentStart"].as_array().unwrap();
+    assert_eq!(starts.len(), 1);
+    assert_eq!(
+        starts[0]["hooks"][0]["command"].as_str().unwrap(),
+        format!("{AXL} hook subagent-start --harness codex")
+    );
+    // The user's own PreToolUse guard stays beside Axle's spawn_agent group.
+    let pre = v["hooks"]["PreToolUse"].as_array().unwrap();
+    assert_eq!(pre.len(), 2, "{pre:?}");
+    assert!(
+        pre.iter()
+            .any(|g| g["hooks"][0]["command"].as_str() == Some("my-guard"))
+    );
+}
+
+#[test]
+fn delegation_hooks_need_a_new_enough_codex() {
+    let dir = Temp::new();
+    let bin = dir.path().join("bin");
+    let path = bin.to_str().unwrap().to_string();
+    // No codex on the PATH.
+    std::fs::create_dir_all(&bin).unwrap();
+    assert!(!delegation_hooks(Some(&path)));
+    assert!(!delegation_hooks(None));
+    for (version, want) in [
+        ("codex-cli 0.146.9", false),
+        ("codex-cli 0.147.0", true),
+        ("codex-cli 0.174.1", true),
+        ("not a version", false),
+    ] {
+        let _ = std::fs::remove_file(bin.join("codex"));
+        common::fake_bin::fake_bin(&bin, "codex", &format!("#!/bin/sh\necho '{version}'\n"));
+        assert_eq!(delegation_hooks(Some(&path)), want, "{version}");
+    }
 }

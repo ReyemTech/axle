@@ -24,8 +24,14 @@ pub const PATH_MAX: usize = 1000;
 /// At most this many task ids are taken from one brief.
 pub const HINTS_MAX: usize = 10;
 
-/// The harness tools that dispatch a subagent (Claude Code's `Agent`, formerly `Task`).
-pub const AGENT_TOOLS: [&str; 2] = ["Agent", "Task"];
+/// The harness tools that dispatch a subagent: Claude Code's `Agent` (formerly `Task`) and
+/// Codex's `spawn_agent` (multi_agent_v2; `axl hook` translates its input into the
+/// dispatch shape).
+pub const AGENT_TOOLS: [&str; 3] = ["Agent", "Task", "spawn_agent"];
+
+/// The harness name of a Codex session (`X-Axl-Harness`). A Codex child's own tool event
+/// reopens its finished delegation (`DelegationActivity::reopen`).
+pub const CODEX_HARNESS: &str = "codex";
 
 /// The tool a Claude Code subagent ends its run with, handing its report back. Its
 /// PostToolUse (fired inside the subagent) finishes the delegation like SubagentStop: the
@@ -99,6 +105,10 @@ pub struct HookActivity {
     pub dispatch: Option<DispatchInput>,
     #[serde(default)]
     pub launch: Option<LaunchInput>,
+    /// Where a finished subagent's output lives (Codex's SubagentStop
+    /// `agent_transcript_path`).
+    #[serde(default)]
+    pub output_path: Option<String>,
 }
 
 pub struct DelegationService;
@@ -108,7 +118,8 @@ impl DelegationService {
     /// itself is the caller's): a compaction or resume marks open ones `lost`, an Agent tool
     /// call records its dispatch and launch, and a subagent's own event bumps its delegation
     /// (SubagentStop and the PostToolUse of `SubagentHandback` close it, SubagentStart opens
-    /// a closed one again; SubagentStart carries no brief, so the task link stays).
+    /// a closed one again, and so does a Codex child's own tool call, since Codex sends no
+    /// SubagentStart for a follow-up; SubagentStart carries no brief, so the task link stays).
     pub async fn record(
         store: &dyn Store,
         clock: &dyn Clock,
@@ -177,6 +188,10 @@ impl DelegationService {
         if let Some(agent_id) = label(a.agent_id.as_deref(), LABEL_MAX) {
             let tool = label(a.tool_name.as_deref(), LABEL_MAX);
             let agent_type = label(a.agent_type.as_deref(), LABEL_MAX);
+            let output = label(a.output_path.as_deref(), PATH_MAX);
+            let finish = a.event == HookEvent::SubagentStop
+                || (a.event == HookEvent::PostToolUse && tool.as_deref() == Some(HANDBACK_TOOL));
+            let tool_event = matches!(a.event, HookEvent::PreToolUse | HookEvent::PostToolUse);
             store
                 .delegation_activity(&DelegationActivity {
                     session,
@@ -184,9 +199,9 @@ impl DelegationService {
                     agent_type: agent_type.as_deref(),
                     tool: tool.as_deref(),
                     start: a.event == HookEvent::SubagentStart,
-                    finish: a.event == HookEvent::SubagentStop
-                        || (a.event == HookEvent::PostToolUse
-                            && tool.as_deref() == Some(HANDBACK_TOOL)),
+                    reopen: r.agent.harness == CODEX_HARNESS && tool_event && !finish,
+                    finish,
+                    output_path: output.as_deref(),
                     now,
                 })
                 .await?;
