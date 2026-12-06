@@ -7,6 +7,64 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.1.12](https://github.com/ReyemTech/axle/compare/v0.1.11...v0.1.12) - 2026-12-06
+
+### Added
+
+- *(release)* Homebrew and the installers run axl install --refresh
+- *(hook)* notice an outdated axl and refresh hooks after an upgrade
+- *(cli)* axl upgrade refreshes the install; axl install --refresh
+- *(cli)* axl db backup with a streaming server download
+- *(hook)* track Codex subagent delegations
+- *(delivery)* Axle requests Codex review rounds and notes the cap
+- *(ui)* hint where token scope IDs come from
+- *(ui)* mark any live task done as the human
+- *(ui)* show a stuck stacked PR on the board card
+- *(store)* scope offboarding and purge
+- *(store)* per-scope GitHub credentials and scheduling hooks
+- *(store)* composite scope foreign keys on PostgreSQL
+- *(ui)* manage token scope grants
+- *(store)* name the role in the isolation owner check
+- *(store)* forced row-level security on PostgreSQL
+- *(store)* scope filter on every SQLite statement (3b)
+- *(store)* scopes table, default scope and scope_id columns (3a)
+
+### Fixed
+
+- *(cli)* write backups owner-only
+- *(hook)* keep the hook's refresh inside its budget
+- *(cli)* refresh every recorded Copilot and DeepSeek directory
+- *(cli)* own the backup's .part before cleaning it and publish without replacing
+- *(cli)* refresh Copilot and DeepSeek in their recorded directories
+- *(delivery)* wait for the head's patch hash before recording the review cap
+- *(cli)* read the backup's SQLite path exactly as SQLx opens it
+- *(delivery)* stop at the review cap without a write token, and retire superseded review requests
+- *(delivery)* treat any file without a patch as unhashable
+- *(delivery)* read review rounds only for PRs Codex reviewed, and carry a clean review over a rebase-only push
+- *(delivery)* never carry a review over a file GitHub sends no patch for
+- *(delivery)* give back the review-cap mark when its comment fails
+- *(delivery)* reconcile waiting tasks with published releases
+- *(store)* never disable the default scope; lock tokens before purge cleanup
+- keep later settle deadlines for next_due
+- keep step subtasks under their plan-approved task
+- stop self-wakes and subagent-held deferred wakes
+- stop waking dead sessions through a lapsed watcher
+- *(store)* export the tokens a scope's rows reference
+- *(ui)* report missing token scope grants
+- *(store)* keep sequences and count disabled scopes under RLS
+- check every PR of a task's stack for a stall
+
+### Other
+
+- Merge pull request #197 from ReyemTech/feat/axl-dc36655d-upgrade-detect
+- Merge pull request #195 from ReyemTech/feat/axl-dc36655d-upgrade-flow
+- Merge pull request #196 from ReyemTech/feat/axl-394d2c42-db-backup
+- Merge pull request #190 from ReyemTech/feat/axl-a2938f9b-review-rounds
+- *(ui)* batch token scope lookups on the Tokens page
+- move off yanked sha2 0.11.2 and pin-project-lite 0.2.18
+- *(delivery)* skip re-reading a merged stacked child while its parent is open
+- *(store)* note why SQLite's archive max_of reads one scope
+
 ## [0.1.11](https://github.com/ReyemTech/axle/compare/v0.1.10...v0.1.11) - 2026-12-04
 
 ### Added
