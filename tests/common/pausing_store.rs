@@ -1344,6 +1344,11 @@ impl Store for PausingStore {
         self.inner.record_review(w).await
     }
 
+    async fn mark_review(&self, w: &ReviewMarkWrite) -> StoreResult<bool> {
+        self.before("mark_review").await;
+        self.inner.mark_review(w).await
+    }
+
     async fn review_findings(&self, task: TaskId) -> StoreResult<Vec<ReviewFinding>> {
         self.before("review_findings").await;
         self.inner.review_findings(task).await

@@ -103,6 +103,9 @@ pub struct ReviewWrite {
     pub rounds: Option<i64>,
     /// The PR's `owner/name`, which findings are recorded under.
     pub repo: String,
+    /// Commits this read says Codex reviewed (a review's commit, a receipt in the
+    /// conversation): added to the PR's `codex_commits`, each once.
+    pub codex_commits: Vec<String>,
     /// New review comments with a severity badge (one already recorded is left alone).
     pub findings: Vec<NewFinding>,
     /// Findings that are settled now: `(comment id, state)`. Only an open finding moves.
@@ -110,6 +113,36 @@ pub struct ReviewWrite {
     /// The thread note with the new reviews and comments, if there are any to tell.
     pub note: Option<Message>,
     pub now: OffsetDateTime,
+}
+
+/// One of the marks Axle keeps on a linked PR to request review rounds itself (see
+/// `Store::mark_review`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewMark {
+    /// Claims `head` for a `@codex review` Axle is about to post: only while the PR is open
+    /// at `head` and no request was claimed for it. `review_rounds` becomes at least `rounds`.
+    Request { head: String, rounds: i64 },
+    /// Gives back the claim on `head` (the post failed): `review_rounds` goes back to
+    /// `rounds`, the count before the claim.
+    Unrequest { head: String, rounds: i64 },
+    /// `head` needed a round while Axle had no write token: only once per head, while the
+    /// PR is open at `head`.
+    Wanted { head: String },
+    /// The "review cap reached" comment is posted: once per PR.
+    CapNoted,
+    /// The patch hash of `head` (the last reviewed head, or one a review is carried forward
+    /// to): only while the PR is open at `head` and the stored one differs.
+    Diff { head: String, hash: String },
+}
+
+/// A guarded write of one `ReviewMark` on `task`'s linked PR `number`, with the thread note
+/// to post if it applies.
+#[derive(Debug, Clone)]
+pub struct ReviewMarkWrite {
+    pub task: TaskId,
+    pub number: i64,
+    pub mark: ReviewMark,
+    pub note: Option<Message>,
 }
 
 /// A review comment with a severity badge, to record (see `ReviewWrite::findings`).

@@ -208,8 +208,8 @@ the [Settings page](web-ui.md#settings). A change applies on the next call.
 `source` is `default` (the built-in value), `user` (the owner's default) or `project` (an
 override for this project). Every key is always present. `enforced: false` marks keys the
 server stores but does not act on yet. Read the settings at session start. Some keys are
-applied by agents: stop requesting reviews at `review.max_rounds` (each `@codex review`
-comment is a round) and tell the human; fix findings at or above `review.blocking_severity`
+applied by agents (Axle itself requests review rounds up to `review.max_rounds`, so agents do
+not post `@codex review`): fix findings at or above `review.blocking_severity`
 before merge and file the rest as follow-up subtasks; run at most `work.max_parallel_builds`
 builds at once. The server counts the rounds and sorts the findings for the human
 ([review rounds and findings](delivery.md#review-rounds-and-findings)). The keys and their values

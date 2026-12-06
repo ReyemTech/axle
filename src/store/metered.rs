@@ -1420,6 +1420,10 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn mark_review(&self, w: &ReviewMarkWrite) -> StoreResult<bool> {
+        self.timed("mark_review", self.inner.mark_review(w)).await
+    }
+
     async fn review_findings(&self, task: TaskId) -> StoreResult<Vec<ReviewFinding>> {
         self.timed("review_findings", self.inner.review_findings(task))
             .await

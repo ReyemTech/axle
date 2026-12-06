@@ -240,8 +240,9 @@ pub static KEYS: [KeySpec; 34] = [
     KeySpec {
         key: "review.max_rounds",
         label: "Review rounds cap",
-        help: "Most review rounds (@codex review requests) on one pull request; at the cap \
-               agents stop asking and the task goes to Needs you.",
+        help: "Most Codex review rounds on one pull request (each commit Codex reviewed; Axle \
+               posts @codex review for each round after the first). At the cap Axle stops \
+               asking, never auto-completes the task, and it goes to Needs you.",
         kind: Kind::Int { min: 1, max: 20 },
         per_project: true,
         enforced: true,

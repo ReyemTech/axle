@@ -5,12 +5,12 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::domain::{
-    CiState, GithubHealth, HealthState, Message, ProjectDelivery, ProjectId, ReviewFinding, Task,
-    TaskEvent, TaskId, TaskPr,
+    CiState, GithubHealth, HealthState, Message, ProjectDelivery, ProjectId, ReviewFinding,
+    ReviewMarks, Task, TaskEvent, TaskId, TaskPr, merge_commits,
 };
 use crate::store::{
     CiWrite, CiWritten, FINDING_TEXT_MAX, InFlight, PR_TITLE_MAX, PendingPrMerge, PrSnapshot,
-    ReviewWrite, StoreResult, cap_chars, ci_changed_event,
+    ReviewMark, ReviewMarkWrite, ReviewWrite, StoreResult, cap_chars, ci_changed_event,
 };
 
 use super::PostgresStore;
@@ -354,17 +354,34 @@ impl PostgresStore {
             tx.rollback().await?;
             return Ok(false);
         }
-        let linked: Option<String> =
-            sqlx::query_scalar("SELECT repo FROM task_prs WHERE task_id = $1 AND number = $2")
-                .bind(w.task.as_uuid())
-                .bind(w.number)
-                .fetch_optional(&mut *tx)
-                .await?;
-        let Some(repo) = linked.filter(|r| *r == w.repo) else {
+        let linked: Option<(String, String)> = sqlx::query_as(
+            "SELECT repo, codex_commits FROM task_prs WHERE task_id = $1 AND number = $2",
+        )
+        .bind(w.task.as_uuid())
+        .bind(w.number)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((repo, codex)) = linked.filter(|(r, _)| *r == w.repo) else {
             tx.rollback().await?;
             return Ok(false);
         };
-        let mut moved = sqlx::query(
+        let known = ReviewMarks::parse_codex(&codex);
+        let merged = merge_commits(&known, &w.codex_commits);
+        let mut moved = 0;
+        if merged != known {
+            moved += sqlx::query(
+                "UPDATE task_prs SET codex_commits = $1
+                  WHERE task_id = $2 AND number = $3 AND codex_commits = $4",
+            )
+            .bind(merged.join(" "))
+            .bind(w.task.as_uuid())
+            .bind(w.number)
+            .bind(&codex)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
+        moved += sqlx::query(
             "UPDATE task_prs
                 SET review_state = $1,
                     review_comment_cursor = GREATEST(review_comment_cursor, $2),
@@ -420,6 +437,85 @@ impl PostgresStore {
             .rows_affected();
         }
         if moved == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        if let Some(note) = &w.note {
+            insert_message(&mut tx, note, None).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    pub(super) async fn mark_review(&self, w: &ReviewMarkWrite) -> StoreResult<bool> {
+        let mut tx = begin(&self.db).await?;
+        let task = w.task.as_uuid();
+        let done = match &w.mark {
+            ReviewMark::Request { head, rounds } => {
+                sqlx::query(
+                    "UPDATE task_prs SET review_requested_head = $3,
+                            review_rounds = GREATEST(review_rounds, $4)
+                      WHERE task_id = $1 AND number = $2 AND state = 'open' AND head_sha = $3
+                        AND review_requested_head IS DISTINCT FROM $3",
+                )
+                .bind(task)
+                .bind(w.number)
+                .bind(head)
+                .bind(rounds)
+                .execute(&mut *tx)
+                .await?
+            }
+            ReviewMark::Unrequest { head, rounds } => {
+                sqlx::query(
+                    "UPDATE task_prs SET review_requested_head = NULL, review_rounds = $4
+                      WHERE task_id = $1 AND number = $2 AND review_requested_head = $3",
+                )
+                .bind(task)
+                .bind(w.number)
+                .bind(head)
+                .bind(rounds)
+                .execute(&mut *tx)
+                .await?
+            }
+            ReviewMark::Wanted { head } => {
+                sqlx::query(
+                    "UPDATE task_prs SET review_wanted_head = $3
+                      WHERE task_id = $1 AND number = $2 AND state = 'open' AND head_sha = $3
+                        AND review_wanted_head IS DISTINCT FROM $3",
+                )
+                .bind(task)
+                .bind(w.number)
+                .bind(head)
+                .execute(&mut *tx)
+                .await?
+            }
+            ReviewMark::CapNoted => {
+                sqlx::query(
+                    "UPDATE task_prs SET review_cap_noted = true
+                      WHERE task_id = $1 AND number = $2 AND NOT review_cap_noted",
+                )
+                .bind(task)
+                .bind(w.number)
+                .execute(&mut *tx)
+                .await?
+            }
+            ReviewMark::Diff { head, hash } => {
+                sqlx::query(
+                    "UPDATE task_prs SET review_diff_head = $3, review_diff_hash = $4
+                      WHERE task_id = $1 AND number = $2 AND state = 'open' AND head_sha = $3
+                        AND (review_diff_head IS DISTINCT FROM $3
+                             OR review_diff_hash IS DISTINCT FROM $4)",
+                )
+                .bind(task)
+                .bind(w.number)
+                .bind(head)
+                .bind(hash)
+                .execute(&mut *tx)
+                .await?
+            }
+        }
+        .rows_affected();
+        if done != 1 {
             tx.rollback().await?;
             return Ok(false);
         }

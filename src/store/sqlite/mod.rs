@@ -19,10 +19,10 @@ use super::{
     InsertParentRequest, LinkOutcome, LinkPrRequest, LinkedTransition, MessageReceipt, MoveRequest,
     Moved, NewEnrollment, NewToken, ParentInserted, PollOutcome, PrSnapshot, Priced, Pricer,
     PriorityOutcome, PriorityRequest, ProjectsAdded, Recipient, RelateRequest, Related, RepriceRow,
-    RequestAdmission, RequestInsert, Reservation, ReviewWrite, SignalInsert, StageMove, StageMoved,
-    StagesApplied, Store, StoreResult, StoredUsage, TaskFilter, TaskInsert, TransitionRequest,
-    Transitioned, UnblockRule, UsageBatch, UsageFilter, UsageGroup, UsageRow, UsageWritten,
-    WorkspaceWrite,
+    RequestAdmission, RequestInsert, Reservation, ReviewMarkWrite, ReviewWrite, SignalInsert,
+    StageMove, StageMoved, StagesApplied, Store, StoreResult, StoredUsage, TaskFilter, TaskInsert,
+    TransitionRequest, Transitioned, UnblockRule, UsageBatch, UsageFilter, UsageGroup, UsageRow,
+    UsageWritten, WorkspaceWrite,
 };
 use super::{ClaimReceiver, Cover, ReceiverClaim, ReceiverLease};
 use super::{LiveReservation, PathsDeclaration, PathsDeclared};
@@ -531,6 +531,10 @@ impl Store for SqliteStore {
 
     async fn record_review(&self, w: &ReviewWrite) -> StoreResult<bool> {
         SqliteStore::record_review(self, w).await
+    }
+
+    async fn mark_review(&self, w: &ReviewMarkWrite) -> StoreResult<bool> {
+        SqliteStore::mark_review(self, w).await
     }
 
     async fn review_findings(

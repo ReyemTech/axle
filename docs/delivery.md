@@ -468,10 +468,14 @@ the poller finishes work its agent left `claimed`:
   `delivering`, with a `done` event whose summary links its PRs, and delivery tracking going
   on as usual), once all of these hold on **every open PR** of its stack, each on its
   **current head** (merged PRs count as done, closed unmerged ones are ignored): CI is `passing`; the
-  head was reviewed (a review left on that commit by someone other than the PR's author, or
-  a bot's review receipt for it in the conversation, such as Codex's "Reviewed commit"
-  comment); no reviewer's latest decision is a change request; every review thread is
-  resolved, outdated ones included; and the PR is open, not a draft and not conflicting.
+  head was reviewed (a review left on that commit by someone other than the PR's author, a
+  bot's receipt for a clean round on it in the conversation, such as Codex's "Reviewed
+  commit" comment, or a review [carried forward](#review-rounds-and-findings) to it after a
+  rebase-only push; Codex's summary counts only when its round had no findings, and a
+  review request still unanswered on the head keeps it pending); no reviewer's latest
+  decision is a change request; every review thread is resolved, outdated ones included;
+  the PR is open, not a draft and not conflicting; and the PR has not stopped at the
+  review cap.
   The thread gets "Auto-completed: review clean, CI green". A new push resets everything:
   the new head needs its own CI and review. An open PR whose review state the cycle had no
   room to read keeps the task `claimed` until a cycle reads them all.
@@ -495,17 +499,39 @@ setting off; there is no "CI alone" mode.
 
 ### Review rounds and findings
 
-The [`review.max_rounds`](web-ui.md#settings) and
-[`review.blocking_severity`](web-ui.md#settings) settings are applied by agents through the
-installed rules; the server counts and shows what they act on.
+Axle requests Codex review rounds itself; agents do not post `@codex review`.
+[`review.blocking_severity`](web-ui.md#settings) is applied by agents through the installed
+rules; the server counts and shows what they act on.
 
-- **Rounds.** Each comment on the PR's conversation with a line that starts with
-  `@codex review` is one review round. Comments by bots (a login ending in `[bot]`) do not
-  count, since Codex quotes the words in its own help text. The count is taken from every
-  read and never goes down; a PR linked again starts from zero. When an open PR's rounds
-  reach its project's `review.max_rounds`, the task shows in **Needs you** as "Review cap
-  reached" until the setting is raised above the count, the PR closes or merges, or the task
-  ends. The task page's status line shows "2 of 5 review rounds".
+- **Rounds.** A round is one commit Codex reviewed: the commit of one of its reviews, or one
+  its receipt or summary in the conversation names. A request Axle posted that Codex has
+  not answered yet counts as one more. The count never goes down; a PR linked again starts
+  from zero. When an open PR's rounds reach its project's `review.max_rounds`, the task
+  shows in **Needs you** as "Review cap reached" until the setting is raised above the
+  count, the PR closes or merges, or the task ends. The task page's status line shows "2 of
+  5 review rounds".
+- **Requests.** Codex reviews round 1 by itself when a PR opens. For each later round the
+  poller posts `@codex review` on the PR with `AXL_GITHUB_MERGE_TOKEN`, once per head, when
+  the task is `claimed`, the PR is open and not a draft, CI is not failing, the head is past
+  every commit Codex reviewed, Codex's last round had findings and every review thread is
+  resolved (or outdated), no request is pending (Axle's for this head, or anyone's posted
+  after Codex's last round), and the PR has fewer than `review.max_rounds` rounds. The head
+  is claimed in the database before the comment goes out, so a lost race posts nothing; a
+  post GitHub refuses gives the claim back for a later cycle. After a clean round nothing
+  is requested. The state comes from the GraphQL read auto-complete uses: each cycle for a
+  project with `delivery.auto_complete`, otherwise again once the PR moved or every 10
+  minutes, for a `claimed` task with passing CI.
+- **Rebase-only pushes.** Each head's changed files (already read for
+  [file reservations](mcp-tools.md#file-reservations)) are hashed with their hunk headers left out. A head
+  whose hash equals the last reviewed head's carries that review forward: nothing is
+  requested, and the head counts as reviewed for auto-complete.
+- **No write token.** Without `AXL_GITHUB_MERGE_TOKEN` nothing is posted: the owner's agent
+  gets a high-importance note "Review round needed on PR #12" and a wake asking it to
+  comment `@codex review` itself (once per head), and **Needs you** shows "Review round
+  needed" until Codex reviews the head.
+- **The cap.** When a round would be due at `review.max_rounds` rounds, Axle posts one
+  comment on the PR, "Review cap reached (5 of 5 rounds): Axle stops requesting reviews;
+  the owner decides.", and never auto-completes the task: the owner decides.
 - **Findings.** A review comment that starts a thread and carries Codex's severity badge
   (`![P1 Badge](…)`, P0 to P3) is a finding, kept with its severity, title, file and line.
   It stays open until someone other than its author replies in its thread (answered) or

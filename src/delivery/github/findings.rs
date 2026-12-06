@@ -1,9 +1,10 @@
 //! Review rounds and findings, read from what the poller already fetches: a round is one
-//! `@codex review` comment on the PR's conversation, a finding is a review comment that
-//! carries Codex's severity badge (`![P1 Badge](https://img.shields.io/badge/P1-orange…)`).
-//! Pure text rules; the poller and `DeliveryService` apply them.
+//! commit Codex reviewed (its review on the commit, or its receipt in the conversation), a
+//! finding is a review comment that carries Codex's severity badge
+//! (`![P1 Badge](https://img.shields.io/badge/P1-orange…)`). Pure text rules; the poller and
+//! `DeliveryService` apply them.
 
-use super::api::{IssueComment, ReviewComment, User};
+use super::api::{IssueComment, Review, ReviewComment, User};
 use crate::domain::{FindingState, Severity};
 use crate::store::NewFinding;
 
@@ -29,13 +30,31 @@ pub fn is_review_request(body: &str) -> bool {
     })
 }
 
-/// The review rounds on a PR: its conversation comments that ask for a review, not counting
-/// bots (Codex itself quotes the request in its help text).
-pub fn review_rounds(comments: &[IssueComment]) -> i64 {
-    comments
+/// Whether `login` is Codex's (`chatgpt-codex-connector`, with or without `[bot]`).
+pub fn is_codex(login: &str) -> bool {
+    login.to_ascii_lowercase().contains("codex")
+}
+
+/// The commits Codex reviewed by what one read holds: the commit of each of its reviews, and
+/// each commit a bot's receipt or summary in the conversation names. Lowercase, as given (a
+/// receipt may name a prefix); `store::merge_commits` folds them into the stored ones.
+pub fn codex_commits(reviews: &[Review], conversation: &[IssueComment]) -> Vec<String> {
+    let mut out: Vec<String> = reviews
         .iter()
-        .filter(|c| !is_bot(&c.user) && is_review_request(&c.body))
-        .count() as i64
+        .filter(|r| r.state != "PENDING")
+        .filter(|r| r.user.as_ref().is_some_and(|u| is_codex(&u.login)))
+        .filter_map(|r| r.commit_id.as_deref())
+        .filter(|sha| !sha.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    for c in conversation.iter().filter(|c| is_bot(&c.user)) {
+        out.extend(
+            crate::service::delivery::auto_complete::receipts(&c.body)
+                .into_iter()
+                .map(|r| r.sha),
+        );
+    }
+    out
 }
 
 /// The severity badge of a review comment: the first `![P<n> Badge]` image or
@@ -189,19 +208,41 @@ mod tests {
     }
 
     #[test]
-    fn rounds_skip_bots() {
+    fn codex_commits_come_from_its_reviews_and_bot_receipts() {
+        let review = |login: &str, state: &str, sha: Option<&str>| Review {
+            id: 1,
+            user: user(login),
+            state: state.into(),
+            body: None,
+            html_url: None,
+            commit_id: sha.map(str::to_string),
+        };
         let c = |login: &str, body: &str| IssueComment {
             id: 1,
             user: user(login),
             body: body.into(),
         };
-        let comments = [
-            c("mario", "@codex review"),
-            c("chatgpt-codex-connector[bot]", "@codex review"),
-            c("mario", "looks good"),
-            c("agent", "@codex review"),
+        let reviews = [
+            review(
+                "chatgpt-codex-connector[bot]",
+                "COMMENTED",
+                Some("AAAA1111"),
+            ),
+            review("chatgpt-codex-connector[bot]", "PENDING", Some("cccc3333")),
+            review("mario", "APPROVED", Some("dddd4444")),
         ];
-        assert_eq!(review_rounds(&comments), 2);
+        let conversation = [
+            c(
+                "chatgpt-codex-connector[bot]",
+                "Codex Review: Didn't find any major issues.\n\nReviewed commit: `bbbb2222`",
+            ),
+            c("mario", "Reviewed commit: `eeee5555`"),
+            c("mario", "@codex review"),
+        ];
+        assert_eq!(
+            codex_commits(&reviews, &conversation),
+            ["aaaa1111", "bbbb2222"]
+        );
     }
 
     #[test]
