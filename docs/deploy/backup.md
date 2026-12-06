@@ -104,6 +104,10 @@ kubectl delete -n axle pod/axle-backup
 kubectl scale -n axle deploy/axle --replicas=1
 ```
 
+The helper pod's `securityContext` matches the chart's default `podSecurityContext` (user,
+group and `fsGroup` 65532), so it can read the database and a restored file stays readable
+by the server. If you changed `podSecurityContext`, use your values instead.
+
 With the server stopped, the file is complete once the server has shut down cleanly
 (SQLite folds the WAL in on close); if `axl.db-wal` is still there, copy it too and keep the
 two together. To restore, use the same pod: `kubectl cp ./axl-backup.db
