@@ -3583,6 +3583,8 @@ store_matrix!(
         let c2 = child_of(&env, &parent).await;
         let c3 = child_of(&env, &parent).await;
         let g = child_of(&env, &c1).await;
+        // An open task under a finished one is still open, and is closed too.
+        let g3 = child_of(&env, &c3).await;
         claimed(env.svc.claim(&worker, c1.id).await.unwrap());
         claimed(env.svc.claim(&worker, c2.id).await.unwrap());
         env.svc.to_review(&worker, c2.id, None).await.unwrap();
@@ -3596,7 +3598,7 @@ store_matrix!(
         let open = env.svc.open_descendants(parent.id).await.unwrap();
         assert_eq!(
             sorted(open.iter().map(|t| t.id).collect()),
-            sorted(vec![c1.id, c2.id, g.id])
+            sorted(vec![c1.id, c2.id, g.id, g3.id])
         );
 
         let root = env
@@ -3610,7 +3612,7 @@ store_matrix!(
             .unwrap();
         assert_eq!(root.status, TaskStatus::Done);
         let note = "marked done by the human: all landed";
-        for id in [g.id, c1.id, c2.id, parent.id] {
+        for id in [g.id, c1.id, c2.id, g3.id, parent.id] {
             assert_human_done(&env, id, note).await;
         }
         // Children were closed before their parents.
@@ -3625,12 +3627,13 @@ store_matrix!(
         let c1_done = done_at(env.svc.get(c1.id).await.unwrap().events);
         let p_done = done_at(env.svc.get(parent.id).await.unwrap().events);
         assert!(g_done < c1_done && c1_done < p_done);
-        // A finished child is left alone.
-        assert_eq!(kinds(&env, &c3).await, c3_events);
-        assert_eq!(
-            task_of(&env, c3.id).await.owner_agent_id,
-            Some(worker.agent.id)
-        );
+        // A finished child is left alone: it only hears of its child, and stays done.
+        let mut c3_after = kinds(&env, &c3).await;
+        assert_eq!(c3_after.pop(), Some(TaskEventKind::ChildDone));
+        assert_eq!(c3_after, c3_events);
+        let c3_now = task_of(&env, c3.id).await;
+        assert_eq!(c3_now.status, TaskStatus::Done);
+        assert_eq!(c3_now.owner_agent_id, Some(worker.agent.id));
         // Outside the subtree, nothing moved: the top still has an open child.
         assert_eq!(task_of(&env, sibling.id).await.status, TaskStatus::Open);
         assert_eq!(task_of(&env, top.id).await.status, TaskStatus::Open);
