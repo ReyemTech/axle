@@ -279,6 +279,33 @@ Metrics](configuration.md#metrics)). It is off unless you set it.
   monitoring namespace. The Helm chart puts it on its own `ClusterIP` Service, never on the
   main Service, so a `LoadBalancer` or `NodePort` `service.type` does not expose it.
 
+## Verifying a release
+
+Every release archive and every container image carries signed build provenance: a GitHub
+artifact attestation (SLSA provenance, signed through Sigstore) that says which workflow run
+of `ReyemTech/axle` built it from which commit. Check it with the GitHub CLI:
+
+```sh
+# A release archive (download it from the releases page first)
+gh attestation verify axle-mcp-x86_64-unknown-linux-gnu.tar.xz -R ReyemTech/axle
+
+# The container image, by tag or digest
+gh attestation verify oci://ghcr.io/reyemtech/axle:X.Y.Z -R ReyemTech/axle
+```
+
+- **SBOM.** Each GitHub Release has a CycloneDX SBOM of the crate's dependencies,
+  `axle-mcp.cdx.xml`. The image index also holds BuildKit's SBOM and provenance:
+  `docker buildx imagetools inspect ghcr.io/reyemtech/axle:X.Y.Z --format '{{ json .SBOM }}'`.
+- **Audit an installed binary.** Release binaries are built with `cargo auditable`, so the
+  exact dependency list is embedded in `axl` itself. `cargo audit bin "$(which axl)"`
+  (from [cargo-audit](https://crates.io/crates/cargo-audit)) checks it against the RustSec
+  database without the source tree.
+- **Checksums.** Each archive has a `.sha256` file, and `sha256.sum` lists them all.
+
+Dependencies are checked with [cargo-deny](https://embarkstudios.github.io/cargo-deny/)
+(`deny.toml`: advisories, licenses, sources) on every pull request that changes them, and the
+advisories once a day. See [releasing.md](releasing.md) for the workflows.
+
 ## Out of scope
 
 - **Multiple humans or roles.** There is one owner. Every signed-in UI user is "the human".
