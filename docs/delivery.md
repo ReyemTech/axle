@@ -675,10 +675,10 @@ project (the merge commit comes from it).
   and `api` the prefix `api-v*`, and a `web-v2.0.0` release never moves an `api` task.
 - Only releases published (or tags committed) after the oldest waiting task merged count, so
   turning the source on does not replay the repository's history. Each counts once: its
-  delivery id (`github:release:<id>`, `github:tag:<name>`) goes into the signal log. A task
-  whose merge Axle records only later (its PR read waited for room under the cap, or an
-  already merged PR was linked late) is still checked against the releases already applied,
-  and moves with one that contains it.
+  delivery id (`github:release:<id>`, `github:tag:<name>`) goes into the signal log. The
+  poller also checks already recorded GitHub releases in the current list for waiting merges
+  it has yet to verify, including merges Axle discovered late. A task whose version was
+  recorded before its stage advanced can finish the transition on a later poll.
 
 A release moves each waiting task whose merge commit it **contains**, records the version
 with those tasks (a later deploy of that version moves them), and logs a `released` signal
@@ -731,7 +731,9 @@ waiting task. Compares are never conditional. A release or deployment whose comp
 cuts short moves the tasks it could check, and the rest are checked against it next cycle,
 each with its own compare (the compare against the previous release is not repeated). A list
 is read in full again whenever the set of projects reading it, or their sources or prefixes,
-changes. A release whose compares are cut short stays in hand until it is finished, even
+changes. A release list is also read in full when a task starts waiting or its merge commit
+or date changes. The poller reuses negative compare results for unchanged merges during the
+same server run. A release whose compares are cut short stays in hand until it is finished, even
 if newer releases push it off the 20-entry list (until a server restart). A
 `404` on any of these reads skips only that read; it never marks the repository as
 inaccessible.

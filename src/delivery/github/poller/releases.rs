@@ -9,10 +9,9 @@
 //! oldest waiting task merged (so a first poll does not replay the repo's history). When the
 //! cycle's cap cuts its compares short, the tasks it did check are applied without the
 //! delivery id, so the release stays new and the rest are checked against it next cycle; the
-//! attempt that leaves nothing unchecked carries the id. A release already applied is checked
-//! again only for tasks Axle recorded at their stage after it (a PR read the cap deferred, a
-//! merged PR linked late, a task another release just moved), and what it contains of them is
-//! applied without an id.
+//! attempt that leaves nothing unchecked carries the id. A published release already applied
+//! is reconciled with eligible merges whose containment is still unknown, and with any tasks
+//! in the version that still need to advance. Reconciliation applies without a delivery id.
 //!
 //! Tasks at Released that still wait for Deployed are checked against every new release too,
 //! each with its own compare, and recorded in its version when it contains them (they do not
@@ -46,6 +45,12 @@ pub(super) const TAGS_PATH: &str = "/tags?per_page=50";
 /// the oldest waiting merge still counts (committer dates are set by whoever committed).
 const TAG_SLACK: time::Duration = time::Duration::days(1);
 
+type MergeKey = (TaskId, String, OffsetDateTime);
+
+fn merge_key(waiting: &Waiting) -> MergeKey {
+    (waiting.task, waiting.merge_sha.clone(), waiting.merged_at)
+}
+
 /// What phase 3 remembers between cycles (in memory; a restart only costs requests).
 #[derive(Default)]
 pub(in crate::delivery::github) struct StageState {
@@ -57,10 +62,11 @@ pub(in crate::delivery::github) struct StageState {
     pub(super) release_shas: HashMap<String, String>,
     /// Per commit (`"<repo> <sha>"`): its committer date (tags).
     pub(super) commit_dates: HashMap<String, OffsetDateTime>,
-    /// Per project and delivery id: the tasks found not contained, not compared again while
-    /// that release or deployment is retried, nor (releases) when a late merge is checked
-    /// against it. A release's entry goes once it drops off the list.
+    /// Per project and deployment: the tasks found not contained while it is retried.
     pub(super) checked: HashMap<String, HashSet<TaskId>>,
+    /// Per project and release or tag: the merges found not contained. A corrected merge
+    /// SHA or date gets a new check. An entry goes once its release drops off the list.
+    excluded_merges: HashMap<String, HashSet<MergeKey>>,
     /// Per project and delivery id: the range compare against the previous release was
     /// answered, so a retry goes straight to the compares per task.
     pub(super) range_read: HashSet<String>,
@@ -255,22 +261,27 @@ pub(super) fn projects_sig(projects: &[(&ProjectDelivery, Vec<Waiting>)]) -> Str
     parts.join(" ")
 }
 
-/// `projects_sig` for a release or tag list, with each project's tasks at Released still
-/// waiting for Deployed: one that reaches Released outside this list (a generic report, an
-/// Advance stage) must be checked against the releases already applied, so its arrival
-/// reads the list in full rather than taking a `304`.
+/// Includes the merge SHA and date of each waiting task. A corrected merge or a task that
+/// reaches Released outside this list must see the full list of published releases.
 fn release_sig(
     projects: &[(&ProjectDelivery, Vec<Waiting>)],
     released: &HashMap<ProjectId, Vec<Waiting>>,
 ) -> String {
-    let mut tasks: Vec<String> = projects
+    let mut merges: Vec<_> = projects
         .iter()
-        .flat_map(|(d, _)| released.get(&d.project_id).into_iter().flatten())
-        .map(|x| x.task.to_string())
+        .flat_map(|(d, waiting)| {
+            waiting.iter().map(|x| (x, false)).chain(
+                released
+                    .get(&d.project_id)
+                    .into_iter()
+                    .flatten()
+                    .map(|x| (x, true)),
+            )
+        })
+        .map(|(x, released)| format!("{}:{}:{}:{released}", x.task, x.merge_sha, x.merged_at))
         .collect();
-    tasks.sort();
-    tasks.dedup();
-    format!("{} released:{}", projects_sig(projects), tasks.join(","))
+    merges.sort();
+    format!("{} {}", projects_sig(projects), merges.join(","))
 }
 
 /// Phase 3's work: per repo, one release, tag and deployment read for the projects with
@@ -360,6 +371,41 @@ struct Candidate {
     url: Option<String>,
     /// When it was published (releases); a task merged after it is not in it.
     at: Option<OffsetDateTime>,
+}
+
+/// Tasks to reconcile with an already settled release.
+#[derive(Default)]
+struct Reconciliation {
+    compare: Vec<Waiting>,
+    recorded: Vec<TaskId>,
+}
+
+impl Reconciliation {
+    fn is_empty(&self) -> bool {
+        self.compare.is_empty() && self.recorded.is_empty()
+    }
+}
+
+fn recorded_waiting(
+    waiting: &[Waiting],
+    recorded: &[TaskId],
+    at: Option<OffsetDateTime>,
+) -> Vec<TaskId> {
+    waiting
+        .iter()
+        .filter(|x| at.is_none_or(|t| x.merged_at <= t))
+        .filter(|x| recorded.contains(&x.task))
+        .map(|x| x.task)
+        .collect()
+}
+
+fn exclude_merges(st: &mut PollState, key: String, waiting: &[Waiting], excluded: &[TaskId]) {
+    st.stages.excluded_merges.entry(key).or_default().extend(
+        waiting
+            .iter()
+            .filter(|x| excluded.contains(&x.task))
+            .map(merge_key),
+    );
 }
 
 /// What reading one entry's commit (or date) found.
@@ -577,7 +623,7 @@ impl Poller {
                     None
                 }
                 Ok(true) => match self
-                    .late_tasks(st, d, &delivery_id, &r.tag_name, waiting, Some(at))
+                    .reconciliation(st, d, &delivery_id, &r.tag_name, waiting, Some(at))
                     .await
                 {
                     Ok(late) if late.is_empty() => {
@@ -635,13 +681,11 @@ impl Poller {
         true
     }
 
-    /// The tasks a release already applied (`delivery_id` in the log) was never checked
-    /// for: waiting for Released, or at Released and waiting for Deployed, recorded at that
-    /// stage after the release was (a PR read the cap deferred, a merged PR linked late, a
-    /// task an older release just reconciled), merged before it was published (`at`), and
-    /// neither in its version nor found not contained since. `Err` when the store cannot
-    /// say.
-    async fn late_tasks(
+    /// A settled delivery id deduplicates the signal, not containment for individual
+    /// merges. Check eligible waiting merges absent from the version and the negative
+    /// cache. A task already in the version may still need its Released transition if a
+    /// prior attempt stopped after recording the version.
+    async fn reconciliation(
         &self,
         st: &PollState,
         d: &ProjectDelivery,
@@ -649,34 +693,41 @@ impl Poller {
         version: &str,
         waiting: &[Waiting],
         at: Option<OffsetDateTime>,
-    ) -> Result<Vec<Waiting>, ()> {
+    ) -> Result<Reconciliation, ()> {
         let v = match self.store.get_version(d.project_id, version).await {
             Ok(Some(v)) => v,
-            Ok(None) => return Ok(Vec::new()),
+            Ok(None) => return Ok(Reconciliation::default()),
             Err(e) => {
                 (self.log)(format!("cannot read released versions: {e}"));
                 return Err(());
             }
         };
-        let checked = st
+        let excluded = st
             .stages
-            .checked
+            .excluded_merges
             .get(&format!("{} {delivery_id}", d.project_id));
         let released = st.stages.released.get(&d.project_id);
-        Ok(waiting
+        let compare = waiting
             .iter()
             .chain(released.into_iter().flatten())
-            .filter(|x| x.recorded_at >= v.released_at)
-            .filter(|x| at.is_none_or(|t| x.merged_at <= t))
+            // Releases have a publication date. For an already applied tag (no date
+            // from the list), keep the existing cutoff at its recorded version.
+            .filter(|x| match at {
+                Some(published) => x.merged_at <= published,
+                None => x.recorded_at >= v.released_at,
+            })
             .filter(|x| !v.task_ids.contains(&x.task))
-            .filter(|x| checked.is_none_or(|c| !c.contains(&x.task)))
+            .filter(|x| excluded.is_none_or(|keys| !keys.contains(&merge_key(x))))
             .cloned()
-            .collect())
+            .collect();
+        Ok(Reconciliation {
+            compare,
+            recorded: recorded_waiting(waiting, &v.task_ids, at),
+        })
     }
 
-    /// Checks `late` (see `late_tasks`) against a release already applied, one compare each,
-    /// and applies what it contains without a delivery id (the release's own is settled);
-    /// `true` once none is left unchecked.
+    /// Applies a settled release's remaining transitions without duplicating its delivery
+    /// id. Returns `true` when all eligible merges have been checked.
     #[allow(clippy::too_many_arguments)]
     async fn reconcile(
         &self,
@@ -685,10 +736,10 @@ impl Poller {
         w: &RepoWork,
         d: &ProjectDelivery,
         waiting: &mut Vec<Waiting>,
-        late: &[Waiting],
+        late: &Reconciliation,
         c: Candidate,
     ) -> bool {
-        let found = contained(
+        let mut found = contained(
             &mut Gate {
                 poller: self,
                 st,
@@ -696,17 +747,19 @@ impl Poller {
                 repo: &w.repo,
                 projects: &w.projects,
             },
-            late,
+            &late.compare,
             None,
             &c.sha,
             c.at,
         )
         .await;
-        st.stages
-            .checked
-            .entry(format!("{} {}", d.project_id, c.delivery_id))
-            .or_default()
-            .extend(found.not_contained.iter().copied());
+        exclude_merges(
+            st,
+            format!("{} {}", d.project_id, c.delivery_id),
+            &late.compare,
+            &found.not_contained,
+        );
+        found.contained.extend(&late.recorded);
         if !found.contained.is_empty() {
             let signal = ReleaseSignal {
                 project: d.project_id,
@@ -738,7 +791,7 @@ impl Poller {
         let start = format!("{} {prefix}", d.project_id);
         let keep: HashSet<String> = listed.map(|id| format!("{start}{id}")).collect();
         st.stages
-            .checked
+            .excluded_merges
             .retain(|k, _| !k.starts_with(&start) || keep.contains(k));
     }
 
@@ -765,7 +818,7 @@ impl Poller {
         };
         let mut eligible: Vec<(&Tag, OffsetDateTime)> = Vec::new();
         // Tags already applied, with the waiting tasks they were never checked for.
-        let mut late_tags: Vec<(&Tag, Vec<Waiting>)> = Vec::new();
+        let mut late_tags: Vec<(&Tag, Reconciliation)> = Vec::new();
         self.forget_checked(st, d, "github:tag:", list.iter().map(|t| t.name.clone()));
         for t in list {
             if !tag_matches(d.tag_pattern.as_deref(), &t.name)
@@ -778,7 +831,7 @@ impl Poller {
             match self.store.signal_seen(d.project_id, &delivery_id).await {
                 Ok(true) => {
                     match self
-                        .late_tasks(st, d, &delivery_id, &t.name, waiting, None)
+                        .reconciliation(st, d, &delivery_id, &t.name, waiting, None)
                         .await
                     {
                         Ok(late) if late.is_empty() => {}
@@ -829,18 +882,17 @@ impl Poller {
             url: None,
             at: None,
         };
-        for (t, late) in late_tags {
-            let late: Vec<Waiting> = late
-                .into_iter()
-                .filter(|x| {
-                    waiting.iter().any(|y| y.task == x.task)
-                        || st
-                            .stages
-                            .released
-                            .get(&d.project_id)
-                            .is_some_and(|r| r.iter().any(|y| y.task == x.task))
-                })
-                .collect();
+        for (t, mut late) in late_tags {
+            let still_waiting = |task| waiting.iter().any(|y| y.task == task);
+            late.compare.retain(|x| {
+                still_waiting(x.task)
+                    || st
+                        .stages
+                        .released
+                        .get(&d.project_id)
+                        .is_some_and(|r| r.iter().any(|y| y.task == x.task))
+            });
+            late.recorded.retain(|task| still_waiting(*task));
             if !late.is_empty()
                 && !self
                     .reconcile(st, run, w, d, waiting, &late, candidate(t))
@@ -893,14 +945,9 @@ impl Poller {
         c: Candidate,
     ) -> bool {
         let checked_key = format!("{} {}", d.project_id, c.delivery_id);
-        let checked = st
-            .stages
-            .checked
-            .get(&checked_key)
-            .cloned()
-            .unwrap_or_default();
-        // Tasks waiting for Released, and those at Released still waiting for Deployed that
-        // this version does not record yet (a retry recorded some already).
+        let excluded = st.stages.excluded_merges.get(&checked_key);
+        // A previous attempt can have recorded membership without advancing the task.
+        // Only the merges whose membership is unknown need compares.
         let recorded = match self.store.get_version(d.project_id, &c.version).await {
             Ok(v) => v.map(|v| v.task_ids).unwrap_or_default(),
             Err(e) => {
@@ -911,7 +958,8 @@ impl Poller {
         let todo: Vec<Waiting> = waiting
             .iter()
             .chain(st.stages.released.get(&d.project_id).into_iter().flatten())
-            .filter(|x| !checked.contains(&x.task) && !recorded.contains(&x.task))
+            .filter(|x| !recorded.contains(&x.task))
+            .filter(|x| excluded.is_none_or(|keys| !keys.contains(&merge_key(x))))
             .cloned()
             .collect();
         // Once the range compare was answered for this release, a retry only compares the
@@ -935,7 +983,7 @@ impl Poller {
                 }
             }
         };
-        let found = contained(
+        let mut found = contained(
             &mut Gate {
                 poller: self,
                 st,
@@ -949,11 +997,10 @@ impl Poller {
             c.at,
         )
         .await;
-        st.stages
-            .checked
-            .entry(checked_key.clone())
-            .or_default()
-            .extend(found.not_contained.iter().copied());
+        exclude_merges(st, checked_key.clone(), &todo, &found.not_contained);
+        found
+            .contained
+            .extend(recorded_waiting(waiting, &recorded, c.at));
         if found.range_read {
             st.stages.range_read.insert(checked_key.clone());
         }

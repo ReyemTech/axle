@@ -13,13 +13,13 @@ use axle::delivery::github::client::GithubClient;
 use axle::delivery::github::credentials::{SecretToken, StaticToken};
 use axle::delivery::github::poller::{LogSink, Poller};
 use axle::domain::{
-    DeliverySignal, DeliveryStage, DeliveryVersion, DeploySource, Project, ReleaseSource,
+    DeliverySignal, DeliveryStage, DeliveryVersion, DeploySource, PrState, Project, ReleaseSource,
     SessionId, SignalKind, SignalOutcome, SignalSource, Task, TaskEventKind, TaskStatus,
 };
 use axle::http::AppState;
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{Caller, Completion, NewTask};
-use axle::store::Store;
+use axle::store::{PrSnapshot, Store};
 use common::github_stub::{GithubStub, StubResponse, fixtures};
 use serde_json::{Value, json};
 use time::macros::datetime;
@@ -1130,6 +1130,193 @@ async fn a_merge_recorded_after_a_release_is_checked_against_it() {
     assert_eq!(s[0].delivery_id, None);
     assert_eq!(s[0].outcome, SignalOutcome::Applied);
     assert_eq!(s[1].delivery_id.as_deref(), Some("github:release:7"));
+}
+
+async fn set_merged_snapshot(f: &Fx, n: i64, sha: &str) {
+    f.store
+        .update_pr_snapshot(
+            &PrSnapshot {
+                repo: f.repo.clone(),
+                number: n,
+                state: PrState::Merged,
+                title: format!("Change {n}"),
+                head_ref: format!("feat/{n}"),
+                head_sha: format!("{n:04x}"),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: Some(datetime!(2026-11-28 09:55 UTC)),
+                merge_commit_sha: Some(sha.into()),
+                mergeable: None,
+            },
+            f.clock.now(),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_settled_release_reconciles_merges_recorded_before_and_after_it() {
+    let f = fx().await;
+    f.state
+        .delivery
+        .set_stages(&f.project, STAGES[..3].to_vec())
+        .await
+        .unwrap();
+    let a = f.merged(12, "a1a1").await;
+    let b = merged_task(&f.state, &f.owner, &f.project, &f.repo, 13).await;
+    set_merged_snapshot(&f, 13, "b2b2").await;
+    assert_eq!(f.stage(&b).await, Some(DeliveryStage::InPr));
+    f.clock.advance(time::Duration::hours(2));
+    // The release was previously processed without either task. A's recorded merge
+    // predates the signal, and B's merged PR snapshot never advanced its task.
+    f.state
+        .delivery
+        .apply_release(axle::delivery::signal::ReleaseSignal {
+            project: f.project.id,
+            version: "v2.0.0".into(),
+            sha: Some("f0f0".into()),
+            url: None,
+            tasks: Vec::new(),
+            merge_shas: Vec::new(),
+            source: SignalSource::Github,
+            delivery_id: Some("github:release:7".into()),
+        })
+        .await
+        .unwrap();
+    f.script_list();
+    f.stub.get(
+        &f.p("/pulls/13"),
+        vec![StubResponse::ok(merged_pull(&f.repo, 13, "b2b2"))],
+    );
+    f.release_list(vec![fixtures::release(7, "v2.0.0", false, false)]);
+    f.commit("v2.0.0", "f0f0", "2026-11-28T10:59:00Z");
+    f.compare("a1a1", "f0f0", "ahead", &[], 4);
+    f.compare("b2b2", "f0f0", "ahead", &[], 3);
+
+    let paths = f.cycle().await;
+    assert!(paths.contains(&f.p("/pulls/13")), "{paths:?}");
+    for t in [&a, &b] {
+        let task = f.task(t).await;
+        assert_eq!(task.status, TaskStatus::Done, "{task:?} {paths:?}");
+        assert!(task.done_at.is_some());
+        let stages = f.store.task_stages(t.id).await.unwrap();
+        assert_eq!(
+            stages.iter().map(|s| s.stage).collect::<Vec<_>>(),
+            STAGES[..3]
+        );
+        assert!(!stages[1].implied, "{stages:?}");
+        assert!(!stages[2].implied, "{stages:?}");
+    }
+    let v = f.version("v2.0.0").await.unwrap();
+    assert!(v.task_ids.contains(&a.id) && v.task_ids.contains(&b.id));
+    let signals = f.signals().await;
+    assert_eq!(signals.len(), 2, "{signals:?}");
+    assert_eq!(signals[0].delivery_id, None);
+    assert_eq!(signals[1].delivery_id.as_deref(), Some("github:release:7"));
+    assert_eq!(count(&f.cycle().await, "/compare/"), 0);
+    assert_eq!(f.signals().await, signals);
+}
+
+#[tokio::test]
+async fn a_corrected_merge_commit_rechecks_an_unchanged_release_list() {
+    let f = fx().await;
+    let t = merged_task(&f.state, &f.owner, &f.project, &f.repo, 12).await;
+    set_merged_snapshot(&f, 12, "a1a1").await;
+    // A manual merge stage has no pinned SHA. The poller follows the PR snapshot.
+    f.state.delivery.advance(t.id).await.unwrap();
+    f.script_list();
+    f.stub.get(
+        &f.p("/releases?per_page=20"),
+        vec![
+            StubResponse::ok(json!([fixtures::release(7, "v2.0.0", false, false)]))
+                .etag("\"r1\"")
+                .conditional(),
+        ],
+    );
+    f.commit("v2.0.0", "f0f0", "2026-11-28T10:59:00Z");
+    f.compare("a1a1", "f0f0", "behind", &[], 0);
+    let before = f.cycle().await;
+    assert_eq!(count(&before, "/compare/a1a1...f0f0"), 1, "{before:?}");
+    assert_eq!(f.stage(&t).await, Some(DeliveryStage::Merged));
+
+    set_merged_snapshot(&f, 12, "b2b2").await;
+    f.compare("b2b2", "f0f0", "ahead", &[], 3);
+    let after = f.cycle().await;
+    assert_eq!(count(&after, "/compare/b2b2...f0f0"), 1, "{after:?}");
+    assert_eq!(f.stage(&t).await, Some(DeliveryStage::Released));
+    assert_eq!(f.version("v2.0.0").await.unwrap().task_ids, [t.id]);
+    assert_eq!(count(&f.cycle().await, "/compare/"), 0);
+}
+
+#[tokio::test]
+async fn a_recorded_version_finishes_a_task_left_at_merged() {
+    let f = fx().await;
+    let t = f.merged(12, "a1a1").await;
+    // A release poll wrote its version, then was interrupted before the task moved.
+    f.store
+        .record_version(&DeliveryVersion {
+            project_id: f.project.id,
+            version: "v2.0.0".into(),
+            commit_sha: Some("f0f0".into()),
+            url: None,
+            released_at: f.clock.now(),
+            task_ids: vec![t.id],
+        })
+        .await
+        .unwrap();
+    f.script_list();
+    f.release_list(vec![fixtures::release(7, "v2.0.0", false, false)]);
+    f.commit("v2.0.0", "f0f0", "2026-11-28T10:59:00Z");
+
+    let paths = f.cycle().await;
+    assert_eq!(count(&paths, "/compare/"), 0, "{paths:?}");
+    assert_eq!(f.stage(&t).await, Some(DeliveryStage::Released));
+    assert_eq!(f.version("v2.0.0").await.unwrap().task_ids, [t.id]);
+    assert_eq!(f.signals().await.len(), 1);
+    assert_eq!(count(&f.cycle().await, "/compare/"), 0);
+    assert_eq!(f.signals().await.len(), 1);
+}
+
+#[tokio::test]
+async fn startup_finishes_a_delivering_task_at_its_final_release_stage() {
+    let f = fx().await;
+    f.state
+        .delivery
+        .set_stages(&f.project, STAGES[..3].to_vec())
+        .await
+        .unwrap();
+    let t = merged_task(&f.state, &f.owner, &f.project, &f.repo, 12).await;
+    let db = common::RawDb::sqlite(&f._db).await;
+    db.execute(&format!(
+        "UPDATE tasks SET delivery_stage = 'released' WHERE id = '{}'",
+        t.id
+    ))
+    .await;
+    db.execute(&format!(
+        "INSERT INTO task_stages (task_id, stage, reached_at)
+         VALUES ('{}', 'released', '2026-11-28T09:30:00.000000Z')",
+        t.id
+    ))
+    .await;
+    assert_eq!(f.task(&t).await.status, TaskStatus::Delivering);
+    assert_eq!(f.stage(&t).await, Some(DeliveryStage::Released));
+    f.script_list();
+
+    for _ in 0..2 {
+        assert_eq!(count(&f.cycle().await, "/releases"), 0);
+        let task = f.task(&t).await;
+        assert_eq!(task.status, TaskStatus::Done);
+        assert_eq!(task.delivery_stage, Some(DeliveryStage::Released));
+        assert!(task.done_at.is_some());
+        let events = f.store.task_events(t.id).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.kind == TaskEventKind::Delivered)
+                .count(),
+            1
+        );
+    }
 }
 
 /// A task the release was already found not to contain is not compared again when the
