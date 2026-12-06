@@ -653,18 +653,47 @@ fn plan_for(
     }
 }
 
-/// The config directory an earlier install of `h` wrote to, for the harnesses whose
-/// directory the environment decides (`$COPILOT_HOME`, `$DSH_HOME`); `None` for the rest,
-/// whose paths depend only on the home directory.
-fn recorded_dir(h: Harness, manifest: &Manifest) -> Option<PathBuf> {
+/// The config directories earlier installs of `h` wrote to, for the harnesses whose
+/// directory the environment decides (`$COPILOT_HOME`, `$DSH_HOME`), so possibly several;
+/// empty for the rest, whose paths depend only on the home directory.
+fn recorded_dirs(h: Harness, manifest: &Manifest) -> Vec<PathBuf> {
     match h {
-        Harness::Copilot => copilot::recorded_dir(manifest),
-        Harness::Deepseek => deepseek::recorded_dir(manifest),
-        _ => None,
+        Harness::Copilot => copilot::recorded_dirs(manifest),
+        Harness::Deepseek => deepseek::recorded_dirs(manifest),
+        _ => Vec::new(),
     }
 }
 
-/// `plan_for` in an explicit config directory (`recorded_dir`).
+/// `plan_in` for each of `dirs` that still exists, merged into one plan: `None` when none
+/// does (the harness is gone from this machine).
+#[allow(clippy::type_complexity)]
+fn plan_dirs(
+    h: Harness,
+    dirs: &[PathBuf],
+    axl: &Path,
+    manifest: &Manifest,
+) -> Option<Result<(Plan, Vec<ManifestEntry>, Vec<String>), EditError>> {
+    let mut merged: Option<(Plan, Vec<ManifestEntry>, Vec<String>)> = None;
+    for dir in dirs.iter().filter(|d| d.is_dir()) {
+        let (plan, entries, adopted) = match plan_in(h, dir, axl, manifest) {
+            Ok(p) => p,
+            Err(e) => return Some(Err(e)),
+        };
+        let m = merged.get_or_insert_with(Default::default);
+        m.0.edits.extend(plan.edits);
+        m.0.links.extend(plan.links);
+        for n in plan.notes {
+            if !m.0.notes.contains(&n) {
+                m.0.notes.push(n);
+            }
+        }
+        m.1.extend(entries);
+        m.2.extend(adopted);
+    }
+    merged.map(Ok)
+}
+
+/// `plan_for` in an explicit config directory (`recorded_dirs`).
 fn plan_in(
     h: Harness,
     dir: &Path,
@@ -703,22 +732,24 @@ fn configure_harnesses(
         // A refresh goes to the directory the manifest recorded for a harness whose
         // directory comes from the environment (`$COPILOT_HOME`, `$DSH_HOME`), never to
         // wherever the current environment points.
-        let recorded = refresh.then(|| recorded_dir(h, manifest)).flatten();
-        let found = match &recorded {
-            Some(dir) => dir.is_dir(),
-            None => h.detect(&env.home, env.path_env.as_deref()),
+        let recorded = if refresh {
+            recorded_dirs(h, manifest)
+        } else {
+            Vec::new()
         };
-        if !found {
+        let plan = if recorded.is_empty() {
+            h.detect(&env.home, env.path_env.as_deref())
+                .then(|| plan_for(h, &env.home, axl, manifest, env.path_env.as_deref()))
+        } else {
+            plan_dirs(h, &recorded, axl, manifest)
+        };
+        let Some(plan) = plan else {
             rows.push(HarnessRow {
                 harness: h,
                 outcome: Outcome::NotFound,
                 next_step: None,
             });
             continue;
-        }
-        let plan = match &recorded {
-            Some(dir) => plan_in(h, dir, axl, manifest),
-            None => plan_for(h, &env.home, axl, manifest, env.path_env.as_deref()),
         };
         match plan {
             Ok((plan, entries, adopted)) => planned.push(Planned {

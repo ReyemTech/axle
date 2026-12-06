@@ -403,3 +403,61 @@ fn refresh_uses_the_recorded_dirs_not_the_current_env() {
     assert!(out.contains("no harness config changed"), "{out}");
     assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0, "{out}");
 }
+
+/// Installs under two `$COPILOT_HOME` (and `$DSH_HOME`) values leave two recorded
+/// directories each; a refresh updates all of them, not just the first.
+#[test]
+fn refresh_updates_every_recorded_dir() {
+    let home = TempHome::new();
+    let dir = AxlDir::new(home.path());
+    save_config(
+        &dir,
+        &ClientConfig {
+            server_url: Some("http://127.0.0.1:9".into()),
+            ..ClientConfig::default()
+        },
+    )
+    .unwrap();
+    write_token(&dir, "axl_not-a-real-token").unwrap();
+    let old = home.path().join("old").join("axl");
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    if std::fs::hard_link(env!("CARGO_BIN_EXE_axl"), &old).is_err() {
+        std::fs::copy(env!("CARGO_BIN_EXE_axl"), &old).unwrap();
+    }
+    let mut files = Vec::new();
+    for n in ["one", "two"] {
+        let copilot = home.path().join(format!("copilot-{n}"));
+        let dsh = home.path().join(format!("dsh-{n}"));
+        std::fs::create_dir_all(&copilot).unwrap();
+        std::fs::create_dir_all(&dsh).unwrap();
+        axl_at(
+            &old,
+            &home,
+            &["install", "--harness", "copilot", "--harness", "deepseek"],
+            &[("COPILOT_HOME", copilot.clone()), ("DSH_HOME", dsh.clone())],
+        );
+        files.push(copilot.join("mcp-config.json"));
+        files.push(dsh.join("cordis.patch.yml"));
+    }
+    let new = PathBuf::from(env!("CARGO_BIN_EXE_axl"));
+    let out = axl_at(&new, &home, &["install", "--refresh"], &[]);
+    assert!(
+        out.contains(&format!("{RESTART_PREFIX}Copilot CLI, DeepSeek")),
+        "{out}"
+    );
+    for f in &files {
+        let text = std::fs::read_to_string(f).unwrap();
+        assert!(
+            text.contains(&*new.to_string_lossy()),
+            "{}: {text}",
+            f.display()
+        );
+        assert!(
+            !text.contains(&*old.to_string_lossy()),
+            "{}: {text}",
+            f.display()
+        );
+    }
+    let out = axl_at(&new, &home, &["install", "--refresh"], &[]);
+    assert!(out.contains("no harness config changed"), "{out}");
+}

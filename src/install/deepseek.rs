@@ -39,18 +39,26 @@ pub fn home_dir(home: &Path) -> PathBuf {
     dsh_home(home, std::env::var("DSH_HOME").ok().as_deref())
 }
 
-/// The `$DSH_HOME` an earlier install wrote to, from the manifest (the folder of its recorded
-/// `cordis.patch.yml` or `AGENTS.md`), whatever `$DSH_HOME` says now.
-pub fn recorded_dir(manifest: &Manifest) -> Option<PathBuf> {
-    let file = |name: &str| {
-        manifest
-            .entries
-            .iter()
-            .filter(|e| e.harness == Harness::Deepseek)
-            .find(|e| e.file.file_name().is_some_and(|n| n == name))
-            .and_then(|e| e.file.parent().map(Path::to_path_buf))
-    };
-    file("cordis.patch.yml").or_else(|| file("AGENTS.md"))
+/// Every `$DSH_HOME` an earlier install wrote to, from the manifest (the folders of its
+/// recorded `cordis.patch.yml` and `AGENTS.md`), whatever `$DSH_HOME` says now.
+pub fn recorded_dirs(manifest: &Manifest) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for e in manifest
+        .entries
+        .iter()
+        .filter(|e| e.harness == Harness::Deepseek)
+    {
+        let known = e
+            .file
+            .file_name()
+            .is_some_and(|n| n == "cordis.patch.yml" || n == "AGENTS.md");
+        if let Some(dir) = e.file.parent().filter(|_| known)
+            && !dirs.iter().any(|d| d == dir)
+        {
+            dirs.push(dir.to_path_buf());
+        }
+    }
+    dirs
 }
 
 fn body(axl: &str) -> String {
