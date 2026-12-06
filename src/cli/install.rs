@@ -227,7 +227,7 @@ pub async fn install(
     }
 
     let axl = axl_path(&env.current_exe, env.path_env.as_deref());
-    let rows = configure_harnesses(env, &dir, &axl, &args, &mut manifest)?;
+    let rows = configure_harnesses(env, &dir, &axl, &args, &mut manifest, false)?;
     if rows
         .iter()
         .any(|row| row.harness == Harness::Opencode && row.outcome != Outcome::NotFound)
@@ -241,6 +241,120 @@ pub async fn install(
         rows,
         server_warning,
     })
+}
+
+/// The line `axl install --refresh` prints when harness configs changed, followed by their
+/// display names joined with ", ". `axl upgrade` reads it back from the new binary's output.
+pub const RESTART_PREFIX: &str = "Restart these harness sessions: ";
+
+/// What `axl install --refresh` found: `None` when nothing is installed (no manifest or no
+/// harness entries), else one row per recorded harness.
+#[derive(Debug)]
+pub struct RefreshReport {
+    pub rows: Option<Vec<HarnessRow>>,
+}
+
+impl RefreshReport {
+    /// The harnesses whose configs this run changed (or, on a dry run, would change).
+    pub fn changed(&self) -> Vec<Harness> {
+        self.rows
+            .iter()
+            .flatten()
+            .filter(|r| r.outcome == Outcome::Configured)
+            .map(|r| r.harness)
+            .collect()
+    }
+
+    /// 1 when a recorded harness needs a manual step, else 0 (including "nothing installed").
+    pub fn exit_code(&self) -> ExitCode {
+        let manual = self
+            .rows
+            .iter()
+            .flatten()
+            .any(|r| matches!(r.outcome, Outcome::NeedsManual(_)));
+        if manual {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+/// `axl install --refresh`: re-applies this axl's config to the harnesses the manifest
+/// already records, and nothing else. It never logs in, never sets up local mode, never asks
+/// (whatever `env.interactive` says), and does nothing when nothing is installed. Run by
+/// `axl upgrade` through the upgraded binary, so harness configs match the new axl.
+pub fn refresh(env: &mut InstallEnv<'_>, dry_run: bool) -> Result<RefreshReport, ClientError> {
+    let dir = AxlDir::new(&env.home);
+    let mut manifest = Manifest::load(&dir).map_err(|e| usage(e.to_string()))?;
+    let recorded = manifest.harnesses();
+    if recorded.is_empty() {
+        let _ = writeln!(
+            env.out,
+            "Nothing installed: {} records no harness, so there is nothing to refresh. \
+             Run `axl install` to set this machine up.",
+            dir.manifest_path().display()
+        );
+        return Ok(RefreshReport { rows: None });
+    }
+    env.interactive = false;
+    let args = InstallArgs {
+        server: None,
+        code: None,
+        harness: recorded,
+        local: false,
+        dry_run,
+        yes: true,
+        force: false,
+        port: None,
+        host: None,
+        codex_remote_control: false,
+    };
+    let axl = axl_path(&env.current_exe, env.path_env.as_deref());
+    let rows = configure_harnesses(env, &dir, &axl, &args, &mut manifest, true)?;
+    let report = RefreshReport { rows: Some(rows) };
+    let names = |hs: &[Harness]| {
+        hs.iter()
+            .map(|h| display_name(*h))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let rows = report.rows.as_deref().unwrap_or_default();
+    for r in rows {
+        if r.outcome == Outcome::NotFound {
+            let _ = writeln!(
+                env.out,
+                "{}: recorded in the manifest but not found on this machine; skipped.",
+                display_name(r.harness)
+            );
+        }
+    }
+    let version = crate::version::VERSION;
+    let changed = report.changed();
+    if dry_run {
+        if changed.is_empty() {
+            let _ = writeln!(env.out, "Dry run: no harness config would change.");
+        } else {
+            let _ = writeln!(
+                env.out,
+                "Dry run: nothing was written. Would update: {}",
+                names(&changed)
+            );
+        }
+    } else if changed.is_empty() {
+        let _ = writeln!(
+            env.out,
+            "Refreshed for axl {version}: no harness config changed."
+        );
+    } else {
+        let _ = writeln!(
+            env.out,
+            "Refreshed for axl {version}: updated {}.",
+            names(&changed)
+        );
+        let _ = writeln!(env.out, "{RESTART_PREFIX}{}", names(&changed));
+    }
+    Ok(report)
 }
 
 /// Step 1. Returns a warning for the summary when the configured server is unreachable.
@@ -539,18 +653,74 @@ fn plan_for(
     }
 }
 
+/// The config directories earlier installs of `h` wrote to, for the harnesses whose
+/// directory the environment decides (`$COPILOT_HOME`, `$DSH_HOME`), so possibly several;
+/// empty for the rest, whose paths depend only on the home directory.
+fn recorded_dirs(h: Harness, manifest: &Manifest) -> Vec<PathBuf> {
+    match h {
+        Harness::Copilot => copilot::recorded_dirs(manifest),
+        Harness::Deepseek => deepseek::recorded_dirs(manifest),
+        _ => Vec::new(),
+    }
+}
+
+/// `plan_in` for each of `dirs` that still exists, merged into one plan: `None` when none
+/// does (the harness is gone from this machine).
+#[allow(clippy::type_complexity)]
+fn plan_dirs(
+    h: Harness,
+    dirs: &[PathBuf],
+    axl: &Path,
+    manifest: &Manifest,
+) -> Option<Result<(Plan, Vec<ManifestEntry>, Vec<String>), EditError>> {
+    let mut merged: Option<(Plan, Vec<ManifestEntry>, Vec<String>)> = None;
+    for dir in dirs.iter().filter(|d| d.is_dir()) {
+        let (plan, entries, adopted) = match plan_in(h, dir, axl, manifest) {
+            Ok(p) => p,
+            Err(e) => return Some(Err(e)),
+        };
+        let m = merged.get_or_insert_with(Default::default);
+        m.0.edits.extend(plan.edits);
+        m.0.links.extend(plan.links);
+        for n in plan.notes {
+            if !m.0.notes.contains(&n) {
+                m.0.notes.push(n);
+            }
+        }
+        m.1.extend(entries);
+        m.2.extend(adopted);
+    }
+    merged.map(Ok)
+}
+
+/// `plan_for` in an explicit config directory (`recorded_dirs`).
+fn plan_in(
+    h: Harness,
+    dir: &Path,
+    axl: &Path,
+    manifest: &Manifest,
+) -> Result<(Plan, Vec<ManifestEntry>, Vec<String>), EditError> {
+    match h {
+        Harness::Copilot => copilot::plan_install_in(dir, axl, manifest),
+        Harness::Deepseek => deepseek::plan_install_in(dir, axl, manifest),
+        other => unreachable!("{other:?} has no recorded directory"),
+    }
+}
+
 fn changes_something(plan: &Plan) -> bool {
     plan.edits.iter().any(|e| e.before != e.after)
         || plan.links.iter().any(|l| l.target != l.before)
 }
 
 /// Steps 2 and 3: detect, plan each harness, merge, then print (dry run) or apply.
+/// `refresh` (`axl install --refresh`) skips the Codex remote-control step, which can ask.
 fn configure_harnesses(
     env: &mut InstallEnv<'_>,
     dir: &AxlDir,
     axl: &Path,
     args: &InstallArgs,
     manifest: &mut Manifest,
+    refresh: bool,
 ) -> Result<Vec<HarnessRow>, ClientError> {
     let mut rows = Vec::new();
     let mut planned: Vec<Planned> = Vec::new();
@@ -559,15 +729,29 @@ fn configure_harnesses(
         if !args.harness.is_empty() && !args.harness.contains(&h) {
             continue;
         }
-        if !h.detect(&env.home, env.path_env.as_deref()) {
+        // A refresh goes to the directory the manifest recorded for a harness whose
+        // directory comes from the environment (`$COPILOT_HOME`, `$DSH_HOME`), never to
+        // wherever the current environment points.
+        let recorded = if refresh {
+            recorded_dirs(h, manifest)
+        } else {
+            Vec::new()
+        };
+        let plan = if recorded.is_empty() {
+            h.detect(&env.home, env.path_env.as_deref())
+                .then(|| plan_for(h, &env.home, axl, manifest, env.path_env.as_deref()))
+        } else {
+            plan_dirs(h, &recorded, axl, manifest)
+        };
+        let Some(plan) = plan else {
             rows.push(HarnessRow {
                 harness: h,
                 outcome: Outcome::NotFound,
                 next_step: None,
             });
             continue;
-        }
-        match plan_for(h, &env.home, axl, manifest, env.path_env.as_deref()) {
+        };
+        match plan {
             Ok((plan, entries, adopted)) => planned.push(Planned {
                 harness: h,
                 plan,
@@ -630,7 +814,7 @@ fn configure_harnesses(
         dir.ensure()?;
         apply_and_record(&planned, dir, manifest, env.now)?;
     }
-    if planned.iter().any(|p| p.harness == Harness::Codex) {
+    if !refresh && planned.iter().any(|p| p.harness == Harness::Codex) {
         codex_remote_control(env, dir, args, manifest)?;
     }
 
@@ -743,8 +927,11 @@ fn apply_and_record(
             manifest.record(e.clone());
         }
     }
-    if manifest.entries.len() != before {
+    // Also when only the stamp is stale, so `installed_by` names the axl that last ran.
+    if manifest.entries.len() != before || (!manifest.entries.is_empty() && manifest.stale_stamp())
+    {
         manifest.save(dir)?;
+        manifest.installed_by = Some(crate::version::VERSION.to_string());
     }
     match failure {
         None => Ok(()),

@@ -48,6 +48,29 @@ pub fn home_dir(home: &Path) -> PathBuf {
     copilot_home(home, std::env::var("COPILOT_HOME").ok().as_deref())
 }
 
+/// Every Copilot directory an earlier install wrote to, from the manifest (the folders of
+/// its recorded `mcp-config.json` and instructions files), whatever `$COPILOT_HOME` says
+/// now. Installs under different `$COPILOT_HOME` values leave several.
+pub fn recorded_dirs(manifest: &Manifest) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for e in manifest
+        .entries
+        .iter()
+        .filter(|e| e.harness == Harness::Copilot)
+    {
+        let known = e
+            .file
+            .file_name()
+            .is_some_and(|n| n == "mcp-config.json" || n == "copilot-instructions.md");
+        if let Some(dir) = e.file.parent().filter(|_| known)
+            && !dirs.iter().any(|d| d == dir)
+        {
+            dirs.push(dir.to_path_buf());
+        }
+    }
+    dirs
+}
+
 pub fn mcp_config_path(dir: &Path) -> PathBuf {
     dir.join("mcp-config.json")
 }

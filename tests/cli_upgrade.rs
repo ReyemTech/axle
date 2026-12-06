@@ -266,6 +266,23 @@ impl Prompt for FixedPrompt {
 struct Recorder {
     ran: RefCell<Vec<Vec<String>>>,
     ok: bool,
+    /// What the new binary's `install --refresh` returns (`None`: it cannot be run).
+    refresh: Option<(bool, String)>,
+    captured: RefCell<Vec<Vec<String>>>,
+}
+
+impl Recorder {
+    fn new(ok: bool) -> Self {
+        Self {
+            ran: RefCell::new(Vec::new()),
+            ok,
+            refresh: Some((
+                true,
+                "Refreshed for axl 9.9.9: no harness config changed.\n".into(),
+            )),
+            captured: RefCell::new(Vec::new()),
+        }
+    }
 }
 
 impl CommandRunner for Recorder {
@@ -273,7 +290,15 @@ impl CommandRunner for Recorder {
         self.ran.borrow_mut().push(argv.to_vec());
         Ok(self.ok)
     }
+    fn capture(&self, argv: &[String]) -> io::Result<(bool, String)> {
+        self.captured.borrow_mut().push(argv.to_vec());
+        self.refresh
+            .clone()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such file"))
+    }
 }
+
+const NEW_AXL: &str = "/new/prefix/bin/axl";
 
 struct FakeService {
     state: ServiceState,
@@ -331,10 +356,7 @@ fn run(
         answer,
         asked: RefCell::new(0),
     };
-    let runner = Recorder {
-        ran: RefCell::new(Vec::new()),
-        ok: runner_ok,
-    };
+    let runner = Recorder::new(runner_ok);
     let restarts = Arc::new(AtomicUsize::new(0));
     let for_service = restarts.clone();
     let factory = move || -> Result<Box<dyn ServiceControl>, NoServiceManager> {
@@ -360,7 +382,15 @@ fn run(
             },
         )),
     };
-    let outcome = upgrade(&mut env, UpgradeArgs { yes }).unwrap();
+    let outcome = upgrade(
+        &mut env,
+        UpgradeArgs {
+            yes,
+            no_install: false,
+            new_axl: PathBuf::from(NEW_AXL),
+        },
+    )
+    .unwrap();
     Run {
         outcome,
         out: String::from_utf8(out).unwrap(),
@@ -423,10 +453,7 @@ fn an_unsupported_service_manager_is_left_alone_after_upgrade() {
         answer: 0,
         asked: RefCell::new(0),
     };
-    let runner = Recorder {
-        ran: RefCell::new(Vec::new()),
-        ok: true,
-    };
+    let runner = Recorder::new(true);
     let service = || {
         Err(NoServiceManager {
             home: PathBuf::from("/tmp/axl-test-home"),
@@ -444,7 +471,15 @@ fn an_unsupported_service_manager_is_left_alone_after_upgrade() {
         server: None,
     };
     assert_eq!(
-        upgrade(&mut env, UpgradeArgs { yes: true }).unwrap(),
+        upgrade(
+            &mut env,
+            UpgradeArgs {
+                yes: true,
+                no_install: false,
+                new_axl: PathBuf::from(NEW_AXL),
+            },
+        )
+        .unwrap(),
         UpgradeOutcome::Upgraded
     );
     let text = String::from_utf8(out).unwrap();
@@ -614,4 +649,213 @@ fn a_failed_installer_download_fails_the_upgrade() {
         stderr.contains("downloading the installer failed"),
         "{stderr}"
     );
+}
+
+/// Runs `axl upgrade --yes` (Homebrew) with `refresh` as the new binary's reply.
+fn upgrade_with_refresh(
+    refresh: Option<(bool, String)>,
+    no_install: bool,
+) -> (Recorder, UpgradeOutcome, String) {
+    let prompt = FixedPrompt {
+        answer: 0,
+        asked: RefCell::new(0),
+    };
+    let runner = Recorder {
+        refresh,
+        ..Recorder::new(true)
+    };
+    let service = || {
+        Err(NoServiceManager {
+            home: PathBuf::from("/tmp/axl-test-home"),
+            port: 7420,
+        })
+    };
+    let mut out = Vec::new();
+    let outcome = {
+        let mut env = UpgradeEnv {
+            method: InstallMethod::Homebrew,
+            interactive: false,
+            prompt: &prompt,
+            out: &mut out,
+            runner: &runner,
+            service: &service,
+            server: None,
+        };
+        upgrade(
+            &mut env,
+            UpgradeArgs {
+                yes: true,
+                no_install,
+                new_axl: PathBuf::from(NEW_AXL),
+            },
+        )
+        .unwrap()
+    };
+    (runner, outcome, String::from_utf8(out).unwrap())
+}
+
+#[test]
+fn upgrade_runs_the_new_binarys_refresh_and_names_changed_harnesses() {
+    let reply = format!(
+        "Refreshed for axl 9.9.9: updated Claude Code, Codex.\n{}Claude Code, Codex\n",
+        axle::cli::install::RESTART_PREFIX
+    );
+    let (runner, outcome, out) = upgrade_with_refresh(Some((true, reply)), false);
+    assert_eq!(outcome, UpgradeOutcome::Upgraded);
+    // The upgrade first, then the new binary (not this process) with install --refresh.
+    assert_eq!(runner.ran.borrow()[0][0], "brew");
+    assert_eq!(
+        *runner.captured.borrow(),
+        vec![vec![
+            NEW_AXL.to_string(),
+            "install".into(),
+            "--refresh".into()
+        ]]
+    );
+    assert!(out.contains("updated Claude Code, Codex"), "{out}");
+    assert!(
+        out.contains("Restart these harness sessions to load the new axl: Claude Code, Codex."),
+        "{out}"
+    );
+    let last = out.lines().last().unwrap();
+    assert!(
+        last.contains("Restart these harness sessions"),
+        "ends with it: {out}"
+    );
+}
+
+#[test]
+fn upgrade_without_harness_changes_still_says_to_restart() {
+    let (runner, outcome, out) = upgrade_with_refresh(
+        Some((
+            true,
+            "Refreshed for axl 9.9.9: no harness config changed.\n".into(),
+        )),
+        false,
+    );
+    assert_eq!(outcome, UpgradeOutcome::Upgraded);
+    assert_eq!(runner.captured.borrow().len(), 1);
+    assert!(
+        out.contains("No harness changes; restart sessions to pick up the new axl."),
+        "{out}"
+    );
+    // Nothing installed is the same: no harness changed.
+    let (_, _, out) = upgrade_with_refresh(Some((true, "Nothing installed: x\n".into())), false);
+    assert!(out.contains("No harness changes"), "{out}");
+}
+
+#[test]
+fn no_install_skips_the_refresh() {
+    let (runner, outcome, out) = upgrade_with_refresh(None, true);
+    assert_eq!(outcome, UpgradeOutcome::Upgraded);
+    assert!(runner.captured.borrow().is_empty());
+    assert!(out.contains("Skipped `axl install --refresh`"), "{out}");
+    assert!(out.contains("Restart sessions"), "{out}");
+}
+
+#[test]
+fn a_failed_refresh_is_a_warning_not_a_failed_upgrade() {
+    let (_, outcome, out) =
+        upgrade_with_refresh(Some((false, "Codex: manual step needed\n".into())), false);
+    assert_eq!(outcome, UpgradeOutcome::Upgraded);
+    assert!(out.contains("Upgraded."), "{out}");
+    assert!(out.contains("warning:"), "{out}");
+    assert!(out.contains("Codex: manual step needed"), "{out}");
+    // The new binary is missing altogether.
+    let (_, outcome, out) = upgrade_with_refresh(None, false);
+    assert_eq!(outcome, UpgradeOutcome::Upgraded);
+    assert!(out.contains("warning: could not run"), "{out}");
+    assert!(out.contains("axl install --refresh"), "{out}");
+}
+
+#[test]
+fn axl_no_install_values() {
+    use axle::cli::upgrade::no_install_env;
+    for (v, want) in [
+        (None, false),
+        (Some(""), false),
+        (Some("0"), false),
+        (Some("false"), false),
+        (Some("1"), true),
+        (Some("yes"), true),
+    ] {
+        let env = move |k: &str| {
+            (k == "AXL_NO_INSTALL")
+                .then(|| v.map(String::from))
+                .flatten()
+        };
+        assert_eq!(no_install_env(&env), want, "{v:?}");
+    }
+}
+
+/// `axl upgrade --yes` end to end for a shell-installer install: the real binary sits in a
+/// temp `$CARGO_HOME/bin` next to a dist receipt; a fake `curl` hands back an "installer"
+/// that swaps that `axl` for a fake new one recording its arguments. The new one, not the
+/// old process, must run `install --refresh`, unless `--no-install` or `AXL_NO_INSTALL=1`.
+#[test]
+fn upgrade_execs_the_new_binary_for_the_refresh() {
+    for mode in ["refresh", "flag", "env"] {
+        let home = TempHome::new();
+        let bin = home.0.join(".cargo").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let axl = bin.join("axl");
+        if std::fs::hard_link(env!("CARGO_BIN_EXE_axl"), &axl).is_err() {
+            std::fs::copy(env!("CARGO_BIN_EXE_axl"), &axl).unwrap();
+        }
+        let receipt = home.0.join(".config").join("axle-mcp");
+        std::fs::create_dir_all(&receipt).unwrap();
+        std::fs::write(receipt.join("axle-mcp-receipt.json"), "{}").unwrap();
+        let fake = home.0.join("fakebin");
+        // The new axl: records its arguments next to the link it runs as, and reports a
+        // Codex change.
+        let newbin = home.0.join("newbin");
+        common::fake_bin::fake_bin(
+            &newbin,
+            "axl",
+            "#!/bin/sh\necho \"$@\" >> \"$(dirname \"$0\")/new-axl-args\"\necho 'Refreshed for axl 99.0.0: updated Codex.'\necho 'Restart these harness sessions: Codex'\n",
+        );
+        // The installer: replace ~/.cargo/bin/axl with the new one ($AXL_TEST_NEW names it).
+        common::fake_bin::fake_bin(
+            &fake,
+            "curl",
+            "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = -o ]; then out=$2; shift; fi\n  shift\ndone\nprintf 'rm -f \"$HOME/.cargo/bin/axl\" && ln -s \"$AXL_TEST_NEW\" \"$HOME/.cargo/bin/axl\"\\n' > \"$out\"\n",
+        );
+        let mut cmd = Command::new(&axl);
+        cmd.args(["upgrade", "--yes"])
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", fake.display()))
+            .env("HOME", &home.0)
+            .env("TMPDIR", &home.0)
+            .env("AXL_TEST_NEW", newbin.join("axl"))
+            .env("AXL_SERVER_URL", "http://127.0.0.1:9");
+        match mode {
+            "flag" => {
+                cmd.arg("--no-install");
+            }
+            "env" => {
+                cmd.env("AXL_NO_INSTALL", "1");
+            }
+            _ => {}
+        }
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{mode}: {stdout}\n{stderr}");
+        assert!(stdout.contains("Upgraded."), "{mode}: {stdout}");
+        // `$0` is the swapped-in `~/.cargo/bin/axl` link, so the record lands there.
+        let recorded = std::fs::read_to_string(bin.join("new-axl-args")).ok();
+        if mode == "refresh" {
+            assert_eq!(recorded.as_deref(), Some("install --refresh\n"), "{stdout}");
+            assert!(
+                stdout.contains("Restart these harness sessions to load the new axl: Codex."),
+                "{stdout}"
+            );
+        } else {
+            assert_eq!(recorded, None, "{mode}: refresh ran: {stdout}");
+            assert!(
+                stdout.contains("Skipped `axl install --refresh`"),
+                "{mode}: {stdout}"
+            );
+        }
+    }
 }

@@ -260,6 +260,7 @@ axl_github_rate_limit_remaining < 500
 | `AXL_OPENCODE_BIN` | first `opencode` on `PATH` | The `opencode` binary the bridge runs to wake OpenCode chats. See [OpenCode: waking an idle session](harnesses/opencode.md#waking-an-idle-session). |
 | `AXL_OPENCODE_SERVER` | unset | Passed as `opencode api --server <url>` when waking OpenCode chats. |
 | `AXL_HOST` | `host` in `~/.axl/config.toml`, else the system host name | This machine's name, the host part of every agent label. Read by the bridge and every `axl` command. See [machine names](cli.md#machine-names). |
+| `AXL_NO_INSTALL` | unset | Set to `1` (anything but empty, `0`, `false` or `no`) to stop [`axl upgrade`](cli.md#axl-upgrade) from running `axl install --refresh` with the new binary, like `--no-install`. |
 | `AXL_DELIVERY_URL` | unset | The full URL of a project's [delivery webhook](delivery.md#signed-webhook) (`https://…/hooks/delivery/<id>`). With `AXL_DELIVERY_SECRET`, `axl report` sends a signed webhook instead of using the agent token; set one without the other and `axl report` fails naming the missing one. |
 | `AXL_DELIVERY_SECRET` | unset | That webhook's signing secret (`axd_…`), shown once in the project's Delivery panel. Keep it in your CI's secret store. |
 

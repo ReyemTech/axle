@@ -174,6 +174,17 @@ enum Command {
         /// sessions. `axl uninstall` turns it off again
         #[arg(long)]
         codex_remote_control: bool,
+        /// Only re-apply this axl's config to the harnesses `axl install` already set up
+        /// (as recorded in ~/.axl/install-manifest.json). Never logs in, never starts a local
+        /// server, never asks; does nothing when nothing is installed. `axl upgrade` runs it
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "server", "code", "local", "port", "harness", "force", "host", "git_guard",
+                "statusline", "codex_remote_control",
+            ]
+        )]
+        refresh: bool,
     },
     /// Undo `axl install`: remove what it added to each harness (optionally also the local
     /// service and this machine's token)
@@ -218,6 +229,10 @@ enum Command {
         /// Run the upgrade command without asking
         #[arg(long)]
         yes: bool,
+        /// Do not run `axl install --refresh` with the new axl afterwards (also
+        /// AXL_NO_INSTALL=1)
+        #[arg(long)]
+        no_install: bool,
     },
     /// Run database migrations (needs DATABASE_URL)
     Migrate,
@@ -583,7 +598,11 @@ async fn main() -> ExitCode {
             git_guard,
             statusline,
             codex_remote_control,
+            refresh,
         } => {
+            if refresh {
+                return install_refresh(dry_run);
+            }
             if git_guard {
                 return install_git_guard(dry_run);
             }
@@ -627,7 +646,7 @@ async fn main() -> ExitCode {
             .await;
         }
         Command::Status => return status().await,
-        Command::Upgrade { yes } => return upgrade(yes).await,
+        Command::Upgrade { yes, no_install } => return upgrade(yes, no_install).await,
         Command::Logout { revoke } => logout(revoke).await,
         Command::Service { command } => service(command),
         Command::Migrate => migrate().await,
@@ -1164,6 +1183,37 @@ async fn install(args: axle::cli::InstallArgs) -> ExitCode {
     }
 }
 
+fn install_refresh(dry_run: bool) -> ExitCode {
+    let run = || {
+        let home = home_dir()?;
+        let service =
+            || -> Result<Box<dyn axle::daemon::ServiceControl>, axle::daemon::NoServiceManager> {
+                unreachable!("install --refresh never touches the service")
+            };
+        let mut stdout = std::io::stdout();
+        let mut env = axle::cli::InstallEnv {
+            home,
+            path_env: std::env::var_os("PATH"),
+            current_exe: std::env::current_exe()?,
+            interactive: false,
+            prompt: &axle::cli::TerminalPrompt,
+            out: &mut stdout,
+            service: &service,
+            login_hooks: axle::cli::LoginHooks::default(),
+            now: time::OffsetDateTime::now_utc(),
+        };
+        let report = axle::cli::install::refresh(&mut env, dry_run)?;
+        Ok::<_, Box<dyn std::error::Error>>(report.exit_code())
+    };
+    match run() {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("axl: {}", axle::cli::install::redact(&e.to_string()));
+            ExitCode::FAILURE
+        }
+    }
+}
+
 async fn move_data(args: axle::cli::move_cmd::MoveArgs) -> ExitCode {
     use std::io::IsTerminal;
     let run = async {
@@ -1245,7 +1295,7 @@ async fn status() -> ExitCode {
     }
 }
 
-async fn upgrade(yes: bool) -> ExitCode {
+async fn upgrade(yes: bool, no_install: bool) -> ExitCode {
     use axle::cli::upgrade::{
         SystemCommandRunner, UpgradeArgs, UpgradeEnv, UpgradeOutcome, detect, server_versions,
     };
@@ -1255,6 +1305,11 @@ async fn upgrade(yes: bool) -> ExitCode {
         let exe = std::env::current_exe()?;
         let exe = exe.canonicalize().unwrap_or(exe);
         let method = detect(&exe, &home, &|k| std::env::var(k).ok());
+        // Where the upgraded axl will be: a Cellar path maps to `<prefix>/bin/axl` (brew
+        // deletes the old Cellar directory); the installer and cargo replace the file in place.
+        let new_axl = axle::install::axl_path(&exe, std::env::var_os("PATH").as_deref());
+        let no_install =
+            no_install || axle::cli::upgrade::no_install_env(&|k| std::env::var(k).ok());
         let url = configured_server()?;
         let server = server_versions(&url).await.map(|v| (url, v));
         let service_home = home.clone();
@@ -1272,7 +1327,11 @@ async fn upgrade(yes: bool) -> ExitCode {
         };
         Ok::<_, Box<dyn std::error::Error>>(axle::cli::upgrade::upgrade(
             &mut env,
-            UpgradeArgs { yes },
+            UpgradeArgs {
+                yes,
+                no_install,
+                new_axl,
+            },
         )?)
     };
     match run.await {

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use super::Harness;
 use super::fsutil::write_atomic;
 use crate::client::AxlDir;
+use crate::version::VERSION;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -56,6 +57,10 @@ pub struct StatuslineEntry {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Manifest {
     pub version: u32,
+    /// The axl version that last wrote this file (`save` stamps it). Absent in manifests
+    /// written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_by: Option<String>,
     pub entries: Vec<ManifestEntry>,
     /// Git guards, one per hook file. Absent in manifests written before step 3.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -69,6 +74,7 @@ impl Default for Manifest {
     fn default() -> Self {
         Self {
             version: 1,
+            installed_by: None,
             entries: Vec::new(),
             git_guards: Vec::new(),
             statusline: None,
@@ -112,9 +118,17 @@ impl Manifest {
         Ok(m)
     }
 
+    /// Writes the manifest, stamped with this axl's version as `installed_by`.
     pub fn save(&self, dir: &AxlDir) -> io::Result<()> {
         dir.ensure()?;
-        let text = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
+        let stamped = Manifest {
+            version: self.version,
+            installed_by: Some(VERSION.to_string()),
+            entries: self.entries.clone(),
+            git_guards: self.git_guards.clone(),
+            statusline: self.statusline.clone(),
+        };
+        let text = serde_json::to_string_pretty(&stamped).map_err(io::Error::other)?;
         write_atomic(&dir.manifest_path(), text.as_bytes(), 0o600)
     }
 
@@ -133,6 +147,19 @@ impl Manifest {
 }
 
 impl Manifest {
+    /// The harnesses with at least one recorded entry, in `Harness::ALL` order.
+    pub fn harnesses(&self) -> Vec<Harness> {
+        Harness::ALL
+            .into_iter()
+            .filter(|h| self.entries.iter().any(|e| e.harness == *h))
+            .collect()
+    }
+
+    /// True when the file on disk was written by another axl version (or before the stamp).
+    pub fn stale_stamp(&self) -> bool {
+        self.installed_by.as_deref() != Some(VERSION)
+    }
+
     /// Drops every entry recorded for `harness`; returns how many there were.
     pub fn remove_harness(&mut self, harness: Harness) -> usize {
         let before = self.entries.len();

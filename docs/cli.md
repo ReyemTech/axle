@@ -29,6 +29,7 @@ set up a machine. This page covers the setup commands and the server and token c
 
 ```sh
 axl install [--server URL] [--code CODE] [--harness NAME]... [--local] [--port PORT] [--host NAME] [--force] [--dry-run] [--yes] [--codex-remote-control]
+axl install --refresh [--dry-run]
 ```
 
 Sets up this machine in one step: gets a token (logging in first when there is none), then
@@ -48,6 +49,7 @@ adds the bridge, hooks and a short instructions block to each harness it finds.
 | `--codex-remote-control` | Turn on remote control for Codex's app-server daemon (`codex app-server daemon enable-remote-control`) without asking, so Axle can [wake idle Codex sessions](harnesses/codex.md#waking-an-idle-session). Without it, an interactive terminal is asked; `--yes` alone never turns it on. `axl uninstall` turns it off again. |
 | `--git-guard` | Only install the [git pre-commit guard](#git-pre-commit-guard) in the current repository; no server or harness step runs. Works with `--dry-run`. |
 | `--statusline` | Only set up the [Claude Code statusline reader](#claude-code-statusline-reader) (opt-in); no server or harness step runs. Works with `--dry-run`. |
+| `--refresh` | Only re-apply this `axl`'s config to the harnesses `axl install` already set up (see [refreshing an install](#refreshing-an-install)). Works with `--dry-run`. |
 
 With no server configured and no `--server`, an interactive terminal is asked "Run Axle on
 this machine, or connect to a server?". A non-interactive run starts the local service
@@ -84,6 +86,31 @@ Before it edits a file, `axl install` saves a copy as `<file>.axl-backup-<UTC ti
 and records every change in `~/.axl/install-manifest.json`, which `axl uninstall` reads.
 Running it again is safe: it changes only what differs. Use `--dry-run` to see the diff
 first.
+
+### Refreshing an install
+
+`axl install --refresh` re-applies this `axl`'s bridge, hooks and instructions to the
+harnesses recorded in `~/.axl/install-manifest.json`, with the same config paths, and to no
+other harness. Copilot and DeepSeek are refreshed in the directories install wrote to, even
+when `$COPILOT_HOME` or `$DSH_HOME` now says something else. It never logs in, never starts a local server, never asks a question and needs
+no terminal, so scripts can run it. With no manifest, or one that records no harness, it
+prints "Nothing installed" and exits 0. The git guard, the statusline reader and Codex remote
+control are left as they are.
+
+It says whether anything changed. When something did, the last line names the harnesses to
+restart:
+
+```text
+Refreshed for axl 0.2.0: updated Claude Code, Codex.
+Restart these harness sessions: Claude Code, Codex
+```
+
+A second run reports `no harness config changed`. A recorded harness that is no longer on
+this machine is skipped and named; one whose config needs a manual step makes the command
+exit 1. [`axl upgrade`](#axl-upgrade) runs it with the new binary after every upgrade.
+
+The manifest records which `axl` version last wrote it (`installed_by`). Manifests from
+before that field load as before and gain it on the next write.
 
 ### Git pre-commit guard
 
@@ -363,7 +390,7 @@ For Cursor's user-level MCP server, hooks and always-applied rule, see the
 ## `axl upgrade`
 
 ```sh
-axl upgrade [--yes]
+axl upgrade [--yes] [--no-install]
 ```
 
 Works out how this `axl` was installed, prints the matching upgrade command, and asks before
@@ -379,6 +406,7 @@ running it:
 | Flag | Meaning |
 |---|---|
 | `--yes` | Run the command without asking. Without a terminal and without `--yes`, it only prints the command. |
+| `--no-install` | Do not run `axl install --refresh` after the upgrade. `AXL_NO_INSTALL=1` does the same. |
 
 For the shell installer, `axl upgrade` downloads the installer to a temporary file first. A
 failed or empty download stops it, unlike `curl … | sh`, which reports success when the
@@ -389,8 +417,20 @@ It also shows the configured server's version and the oldest client it accepts, 
 server answers. After a successful upgrade, `axl upgrade` restarts this machine's managed
 background service when it is running. A stopped or uninstalled service is left alone. If the
 restart fails, the package upgrade remains successful and the output gives `axl service
-restart` as the recovery command. Running harness sessions keep the old `axl` until they
-restart.
+restart` as the recovery command.
+
+After a successful upgrade, `axl upgrade` runs the new binary's
+[`axl install --refresh`](#refreshing-an-install) (the upgraded `axl` at the same path, or
+Homebrew's `<prefix>/bin/axl`; never the old process's own code), so harness configs match the
+new version. It never runs a full `axl install`. Then it ends with what to restart:
+
+- harness configs changed: `Harness configs changed. Restart these harness sessions to load
+  the new axl: Claude Code, Codex.`
+- nothing changed: `No harness changes; restart sessions to pick up the new axl.`
+
+Running harness sessions keep the old `axl` until they restart either way. A refresh that
+fails or cannot start is a warning, not a failed upgrade: fix what it reports, then run
+`axl install --refresh`. `--no-install` or `AXL_NO_INSTALL=1` skips the refresh.
 
 ### Version notices
 

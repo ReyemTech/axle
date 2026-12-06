@@ -3,13 +3,14 @@
 //! The check asks the server's `/healthz` for `X-Axl-Server-Version` / `X-Axl-Min-Client`:
 //! a client below the minimum fails, an older or newer one gets a one-line notice, anything
 //! unknown is silent. `axl upgrade` works out how this binary was installed and prints (and,
-//! when asked, runs) the matching upgrade command.
+//! when asked, runs) the matching upgrade command, then runs the upgraded binary's
+//! `axl install --refresh` so harness configs match the new axl.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::install::Prompt;
+use super::install::{Prompt, RESTART_PREFIX};
 use crate::client::ClientError;
 use crate::daemon::{NoServiceManager, ServiceControl, ServiceState};
 use crate::version::{self, Compat, ServerVersions, VERSION};
@@ -150,6 +151,18 @@ pub fn detect(exe: &Path, home: &Path, env: &dyn Fn(&str) -> Option<String>) -> 
 /// Runs the upgrade command with the terminal attached; whether it succeeded.
 pub trait CommandRunner {
     fn run(&self, argv: &[String]) -> io::Result<bool>;
+    /// Runs `argv` with stdout captured (stderr and stdin stay attached): whether it
+    /// succeeded, and what it printed.
+    fn capture(&self, argv: &[String]) -> io::Result<(bool, String)>;
+}
+
+/// True when `AXL_NO_INSTALL` asks `axl upgrade` to skip `axl install --refresh`: set to
+/// anything but empty, `0`, `false` or `no`.
+pub fn no_install_env(env: &dyn Fn(&str) -> Option<String>) -> bool {
+    env("AXL_NO_INSTALL").is_some_and(|v| {
+        let v = v.trim().to_ascii_lowercase();
+        !matches!(v.as_str(), "" | "0" | "false" | "no")
+    })
 }
 
 pub struct SystemCommandRunner;
@@ -164,11 +177,41 @@ impl CommandRunner for SystemCommandRunner {
             .status()?
             .success())
     }
+
+    fn capture(&self, argv: &[String]) -> io::Result<(bool, String)> {
+        let (prog, args) = argv
+            .split_first()
+            .ok_or_else(|| io::Error::other("empty command"))?;
+        let out = std::process::Command::new(prog)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::inherit())
+            .output()?;
+        Ok((
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        ))
+    }
 }
 
 pub struct UpgradeArgs {
     /// Run the command without asking.
     pub yes: bool,
+    /// Skip `axl install --refresh` after the upgrade (`--no-install`, `AXL_NO_INSTALL=1`).
+    pub no_install: bool,
+    /// Where the upgraded `axl` is, to run its `install --refresh` (never this process's
+    /// own code: the new binary writes the new config).
+    pub new_axl: PathBuf,
+}
+
+/// How the post-upgrade `axl install --refresh` went.
+#[derive(Debug, PartialEq, Eq)]
+enum Refresh {
+    /// Ran; these harnesses (display names) changed.
+    Changed(Vec<String>),
+    Skipped,
+    /// Did not finish; these harnesses had changed before it stopped.
+    Failed(Vec<String>),
 }
 
 pub struct UpgradeEnv<'a> {
@@ -260,10 +303,12 @@ pub fn upgrade(env: &mut UpgradeEnv<'_>, args: UpgradeArgs) -> io::Result<Upgrad
             return Ok(UpgradeOutcome::Failed);
         }
     }
-    writeln!(
-        env.out,
-        "Upgraded. Running harness sessions keep the old axl until they restart."
-    )?;
+    writeln!(env.out, "Upgraded.")?;
+    let refresh = if args.no_install {
+        Refresh::Skipped
+    } else {
+        refresh(env, &args.new_axl)?
+    };
     let service = (env.service)()
         .ok()
         .filter(|ctl| ctl.status().ok() == Some(ServiceState::Running));
@@ -276,7 +321,81 @@ pub fn upgrade(env: &mut UpgradeEnv<'_>, args: UpgradeArgs) -> io::Result<Upgrad
             )?,
         }
     }
+    match refresh {
+        Refresh::Changed(names) if !names.is_empty() => writeln!(
+            env.out,
+            "Harness configs changed. Restart these harness sessions to load the new axl: {}.",
+            names.join(", ")
+        )?,
+        Refresh::Changed(_) => writeln!(
+            env.out,
+            "No harness changes; restart sessions to pick up the new axl."
+        )?,
+        Refresh::Skipped => writeln!(
+            env.out,
+            "Skipped `axl install --refresh` (--no-install or AXL_NO_INSTALL); run it to update \
+             harness configs. Restart sessions to pick up the new axl."
+        )?,
+        Refresh::Failed(names) if !names.is_empty() => writeln!(
+            env.out,
+            "Restart these harness sessions to load the new axl: {}; restart the rest once \
+             harness configs are refreshed.",
+            names.join(", ")
+        )?,
+        Refresh::Failed(_) => writeln!(
+            env.out,
+            "Restart sessions to pick up the new axl once harness configs are refreshed."
+        )?,
+    }
     Ok(UpgradeOutcome::Upgraded)
+}
+
+/// Runs the upgraded binary's `install --refresh`, echoing what it prints except the restart
+/// line, which `upgrade` turns into its own closing message. A failure is a warning: the
+/// upgrade itself succeeded.
+fn refresh(env: &mut UpgradeEnv<'_>, new_axl: &Path) -> io::Result<Refresh> {
+    let argv = vec![
+        new_axl.to_string_lossy().into_owned(),
+        "install".to_string(),
+        "--refresh".to_string(),
+    ];
+    writeln!(
+        env.out,
+        "Refreshing harness configs with the new axl ({} install --refresh):",
+        new_axl.display()
+    )?;
+    env.out.flush()?;
+    let (ok, text) = match env.runner.capture(&argv) {
+        Ok(r) => r,
+        Err(e) => {
+            writeln!(
+                env.out,
+                "warning: could not run {} ({e}); run `axl install --refresh` yourself.",
+                new_axl.display()
+            )?;
+            return Ok(Refresh::Failed(Vec::new()));
+        }
+    };
+    let mut names = Vec::new();
+    for line in text.lines() {
+        match line.strip_prefix(RESTART_PREFIX) {
+            Some(list) => names.extend(
+                list.split(',')
+                    .map(|n| n.trim().to_string())
+                    .filter(|n| !n.is_empty()),
+            ),
+            None => writeln!(env.out, "  {line}")?,
+        }
+    }
+    if !ok {
+        writeln!(
+            env.out,
+            "warning: `axl install --refresh` did not finish cleanly (see above); the upgrade \
+             itself succeeded. Fix what it reports, then run `axl install --refresh`."
+        )?;
+        return Ok(Refresh::Failed(names));
+    }
+    Ok(Refresh::Changed(names))
 }
 
 #[cfg(test)]
