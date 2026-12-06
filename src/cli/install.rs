@@ -653,6 +653,31 @@ fn plan_for(
     }
 }
 
+/// The config directory an earlier install of `h` wrote to, for the harnesses whose
+/// directory the environment decides (`$COPILOT_HOME`, `$DSH_HOME`); `None` for the rest,
+/// whose paths depend only on the home directory.
+fn recorded_dir(h: Harness, manifest: &Manifest) -> Option<PathBuf> {
+    match h {
+        Harness::Copilot => copilot::recorded_dir(manifest),
+        Harness::Deepseek => deepseek::recorded_dir(manifest),
+        _ => None,
+    }
+}
+
+/// `plan_for` in an explicit config directory (`recorded_dir`).
+fn plan_in(
+    h: Harness,
+    dir: &Path,
+    axl: &Path,
+    manifest: &Manifest,
+) -> Result<(Plan, Vec<ManifestEntry>, Vec<String>), EditError> {
+    match h {
+        Harness::Copilot => copilot::plan_install_in(dir, axl, manifest),
+        Harness::Deepseek => deepseek::plan_install_in(dir, axl, manifest),
+        other => unreachable!("{other:?} has no recorded directory"),
+    }
+}
+
 fn changes_something(plan: &Plan) -> bool {
     plan.edits.iter().any(|e| e.before != e.after)
         || plan.links.iter().any(|l| l.target != l.before)
@@ -675,7 +700,15 @@ fn configure_harnesses(
         if !args.harness.is_empty() && !args.harness.contains(&h) {
             continue;
         }
-        if !h.detect(&env.home, env.path_env.as_deref()) {
+        // A refresh goes to the directory the manifest recorded for a harness whose
+        // directory comes from the environment (`$COPILOT_HOME`, `$DSH_HOME`), never to
+        // wherever the current environment points.
+        let recorded = refresh.then(|| recorded_dir(h, manifest)).flatten();
+        let found = match &recorded {
+            Some(dir) => dir.is_dir(),
+            None => h.detect(&env.home, env.path_env.as_deref()),
+        };
+        if !found {
             rows.push(HarnessRow {
                 harness: h,
                 outcome: Outcome::NotFound,
@@ -683,7 +716,11 @@ fn configure_harnesses(
             });
             continue;
         }
-        match plan_for(h, &env.home, axl, manifest, env.path_env.as_deref()) {
+        let plan = match &recorded {
+            Some(dir) => plan_in(h, dir, axl, manifest),
+            None => plan_for(h, &env.home, axl, manifest, env.path_env.as_deref()),
+        };
+        match plan {
             Ok((plan, entries, adopted)) => planned.push(Planned {
                 harness: h,
                 plan,

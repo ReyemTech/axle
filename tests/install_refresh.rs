@@ -299,3 +299,107 @@ fn refresh_conflicts_with_server_options() {
     }
     assert!(snapshot(home.path()).is_empty());
 }
+
+/// Runs the real binary at `exe` with a temp `HOME`, a configured (unreachable) server and
+/// token already in place, and `envs`.
+fn axl_at(exe: &Path, home: &TempHome, args: &[&str], envs: &[(&str, PathBuf)]) -> String {
+    let out = Command::new(exe)
+        .args(args)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", home.path())
+        .envs(envs.iter().map(|(k, v)| (*k, v.as_os_str())))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "{args:?}: {stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    stdout
+}
+
+/// Copilot and DeepSeek take their directory from `$COPILOT_HOME` / `$DSH_HOME`. A refresh
+/// from a shell where those differ (here: unset) still updates the directories install
+/// wrote to, and creates nothing at the defaults.
+#[test]
+fn refresh_uses_the_recorded_dirs_not_the_current_env() {
+    let home = TempHome::new();
+    let dir = AxlDir::new(home.path());
+    save_config(
+        &dir,
+        &ClientConfig {
+            server_url: Some("http://127.0.0.1:9".into()),
+            ..ClientConfig::default()
+        },
+    )
+    .unwrap();
+    write_token(&dir, "axl_not-a-real-token").unwrap();
+    let copilot = home.path().join("custom-copilot");
+    let dsh = home.path().join("custom-dsh");
+    std::fs::create_dir_all(&copilot).unwrap();
+    std::fs::create_dir_all(&dsh).unwrap();
+    // Install with an "old" axl at another path, under the custom directories.
+    let old = home.path().join("old").join("axl");
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    if std::fs::hard_link(env!("CARGO_BIN_EXE_axl"), &old).is_err() {
+        std::fs::copy(env!("CARGO_BIN_EXE_axl"), &old).unwrap();
+    }
+    let custom = [("COPILOT_HOME", copilot.clone()), ("DSH_HOME", dsh.clone())];
+    axl_at(
+        &old,
+        &home,
+        &["install", "--harness", "copilot", "--harness", "deepseek"],
+        &custom,
+    );
+    let copilot_mcp = copilot.join("mcp-config.json");
+    let dsh_patch = dsh.join("cordis.patch.yml");
+    for f in [&copilot_mcp, &dsh_patch] {
+        let text = std::fs::read_to_string(f).unwrap();
+        assert!(
+            text.contains(&*old.to_string_lossy()),
+            "{}: {text}",
+            f.display()
+        );
+    }
+
+    // Refresh from the new binary, with neither variable set.
+    let new = PathBuf::from(env!("CARGO_BIN_EXE_axl"));
+    let out = axl_at(&new, &home, &["install", "--refresh"], &[]);
+    assert!(
+        out.contains(&format!("{RESTART_PREFIX}Copilot CLI, DeepSeek")),
+        "{out}"
+    );
+    for f in [&copilot_mcp, &dsh_patch] {
+        let text = std::fs::read_to_string(f).unwrap();
+        assert!(
+            text.contains(&*new.to_string_lossy()),
+            "{}: {text}",
+            f.display()
+        );
+        assert!(
+            !text.contains(&*old.to_string_lossy()),
+            "{}: {text}",
+            f.display()
+        );
+    }
+    assert!(!home.path().join(".copilot").exists(), "{out}");
+    assert!(!home.path().join(".dsh").exists(), "{out}");
+
+    // A different value at refresh time is ignored the same way.
+    let elsewhere = home.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let out = axl_at(
+        &new,
+        &home,
+        &["install", "--refresh"],
+        &[
+            ("COPILOT_HOME", elsewhere.clone()),
+            ("DSH_HOME", elsewhere.clone()),
+        ],
+    );
+    assert!(out.contains("no harness config changed"), "{out}");
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0, "{out}");
+}

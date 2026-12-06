@@ -90,7 +90,8 @@ first.
 
 `axl install --refresh` re-applies this `axl`'s bridge, hooks and instructions to the
 harnesses recorded in `~/.axl/install-manifest.json`, with the same config paths, and to no
-other harness. It never logs in, never starts a local server, never asks a question and needs
+other harness. Copilot and DeepSeek are refreshed in the directories install wrote to, even
+when `$COPILOT_HOME` or `$DSH_HOME` now says something else. It never logs in, never starts a local server, never asks a question and needs
 no terminal, so scripts can run it. With no manifest, or one that records no harness, it
 prints "Nothing installed" and exits 0. The git guard, the statusline reader and Codex remote
 control are left as they are.

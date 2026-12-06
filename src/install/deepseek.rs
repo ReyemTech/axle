@@ -39,6 +39,20 @@ pub fn home_dir(home: &Path) -> PathBuf {
     dsh_home(home, std::env::var("DSH_HOME").ok().as_deref())
 }
 
+/// The `$DSH_HOME` an earlier install wrote to, from the manifest (the folder of its recorded
+/// `cordis.patch.yml` or `AGENTS.md`), whatever `$DSH_HOME` says now.
+pub fn recorded_dir(manifest: &Manifest) -> Option<PathBuf> {
+    let file = |name: &str| {
+        manifest
+            .entries
+            .iter()
+            .filter(|e| e.harness == Harness::Deepseek)
+            .find(|e| e.file.file_name().is_some_and(|n| n == name))
+            .and_then(|e| e.file.parent().map(Path::to_path_buf))
+    };
+    file("cordis.patch.yml").or_else(|| file("AGENTS.md"))
+}
+
 fn body(axl: &str) -> String {
     format!(
         "- insert:\n    - id: {ROW_ID}\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: axle\n        transport: stdio\n        command: {}\n        args:\n          - bridge\n          - --harness\n          - deepseek\n        cwd: !!js process.cwd()\n",
