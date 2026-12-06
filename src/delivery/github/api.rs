@@ -122,9 +122,6 @@ pub struct PrFile {
     /// The file's unified diff hunks; GitHub leaves it out for a binary or very large file.
     #[serde(default)]
     pub patch: Option<String>,
-    /// Lines added plus lines removed.
-    #[serde(default)]
-    pub changes: Option<i64>,
 }
 
 /// `GET /repos/{o}/{r}/pulls/{n}/comments` (review comments on the diff).

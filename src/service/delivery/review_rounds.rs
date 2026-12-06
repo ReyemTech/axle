@@ -119,10 +119,11 @@ pub fn decide(pr: &TaskPr, v: &Verdict, max_rounds: i64) -> RoundAction {
 
 /// One changed file's part of a head's patch hash: its names, status and patch with every
 /// hunk header (`@@ … @@`, whose line numbers move on a rebase) and `index` line left out.
-/// Empty when GitHub left out the patch of a file with changes (binary or too large): what
-/// changed is unknown, so the head has no hash (`patch_hash`).
+/// Empty when GitHub left out the file's patch, whatever the reason (binary, too large, a
+/// diff cut at GitHub's limits, even a pure rename): what changed is unknown, so the head
+/// has no hash (`patch_hash`) and always gets its round.
 pub fn file_digest(f: &PrFile) -> String {
-    if f.patch.is_none() && f.changes != Some(0) {
+    if f.patch.is_none() {
         return String::new();
     }
     let mut h = Sha256::new();
@@ -523,7 +524,6 @@ mod tests {
             previous_filename: None,
             status: Some("modified".into()),
             patch: Some(patch.into()),
-            changes: Some(2),
         };
         let a = [
             file("src/a.rs", "@@ -1,3 +1,4 @@ fn a()\n context\n-old\n+new"),
@@ -545,8 +545,9 @@ mod tests {
         let mut binary = a.clone();
         binary[1].patch = None;
         assert_eq!(hash(&binary), None);
-        // A pure rename has no patch and no changes: still hashed.
-        binary[1].changes = Some(0);
-        assert!(hash(&binary).is_some());
+        // Nor does a rename without a patch: what changed is unknown.
+        binary[1].status = Some("renamed".into());
+        binary[1].previous_filename = Some("src/old.rs".into());
+        assert_eq!(hash(&binary), None);
     }
 }

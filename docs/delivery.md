@@ -525,7 +525,7 @@ rules; the server counts and shows what they act on.
   [file reservations](mcp-tools.md#file-reservations)) are hashed with their hunk headers left out. A head
   whose hash equals the last reviewed head's carries that review forward: nothing is
   requested, and the head counts as reviewed for auto-complete. A head with a file GitHub
-  sends no patch for (binary or too large), or with more files than Axle reads, has no hash
+  sends no patch for (binary, too large, cut at GitHub's limits, or a rename), or with more files than Axle reads, has no hash
   and always gets its round.
 - **No write token.** Without `AXL_GITHUB_MERGE_TOKEN` nothing is posted: the owner's agent
   gets a high-importance note "Review round needed on PR #12" and a wake asking it to
