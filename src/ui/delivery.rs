@@ -9,7 +9,7 @@ use axum::extract::State;
 use axum::response::Response;
 use time::OffsetDateTime;
 
-use super::views::{PrChip, UiResult};
+use super::views::{PrChip, StackStall, UiResult};
 use super::views::{ago, html};
 use crate::delivery::github::client::hhmm;
 use crate::delivery::github::poller::TOKEN_SCOPE;
@@ -18,7 +18,7 @@ use crate::domain::{
     ReviewState, Severity, TaskPr,
 };
 use crate::http::AppState;
-use crate::service::delivery::github::{Stall, stall};
+use crate::service::delivery::github::{Stall, stack_stall};
 use crate::service::delivery::landing::{Landing, landing};
 use crate::store::{Store, StoreResult};
 
@@ -160,14 +160,18 @@ pub struct CiChip {
     pub href: String,
 }
 
-/// The PR chip of a card, with what GitHub said of it. `stage` is the task's furthest stage.
+/// The PR chip of a card, with what GitHub said of it: its task's current PR (`current_pr`)
+/// out of `stack`, the task's `task_prs` rows. `stage` is the task's furthest stage and
+/// `known` the stack's `landing::lineage`. A stall reads the whole stack (`stack_stall`):
+/// another PR of the stack that is stuck gets its own chip (`stack_stalled`).
 pub fn pr_chip(
-    pr: &TaskPr,
+    stack: &[TaskPr],
     stage: Option<DeliveryStage>,
     now: OffsetDateTime,
     problem: Option<String>,
     known: &[TaskPr],
 ) -> Option<PrChip> {
+    let pr = crate::store::current_pr(stack)?;
     let number = pr.number?;
     let before_merge = stage.is_none_or(|s| s <= DeliveryStage::InPr);
     // Only once GitHub has been read: without the source, "no CI" would be a guess.
@@ -196,11 +200,23 @@ pub fn pr_chip(
                 .map(|sha| format!("https://github.com/{}/commit/{sha}", pr.repo));
             (format!("merged {}", ago(now, at)), href)
         });
-    let stalled = stall(pr, stage, known).map(|s| match s {
+    let words = |s: Stall| match s {
         Stall::ClosedUnmerged => "PR closed unmerged".to_string(),
         Stall::ParentClosed { closed, .. } => format!("stack closed at #{closed}"),
         Stall::MergedInto(b) => format!("merged into {b}"),
-    });
+    };
+    let (stalled, stack_stalled) = match stack_stall(stack, stage, known) {
+        Some((p, s)) if p.url == pr.url => (Some(words(s)), None),
+        Some((p, s)) => (
+            None,
+            p.number.map(|n| StackStall {
+                number: n,
+                url: p.url.clone(),
+                text: format!("PR #{n}: {}", words(s)),
+            }),
+        ),
+        None => (None, None),
+    };
     let follows = match landing(pr, known) {
         Landing::Follows { parent, .. } if stage.is_none_or(|s| s < DeliveryStage::Merged) => {
             Some(format!("follows #{parent}"))
@@ -213,6 +229,7 @@ pub fn pr_chip(
         ci,
         merged,
         stalled,
+        stack_stalled,
         follows,
         source: problem.filter(|_| stage.is_none_or(|s| s < DeliveryStage::Deployed)),
     })
