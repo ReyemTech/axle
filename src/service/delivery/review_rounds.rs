@@ -107,7 +107,12 @@ pub fn decide(pr: &TaskPr, v: &Verdict, max_rounds: i64) -> RoundAction {
 
 /// One changed file's part of a head's patch hash: its names, status and patch with every
 /// hunk header (`@@ … @@`, whose line numbers move on a rebase) and `index` line left out.
+/// Empty when GitHub left out the patch of a file with changes (binary or too large): what
+/// changed is unknown, so the head has no hash (`patch_hash`).
 pub fn file_digest(f: &PrFile) -> String {
+    if f.patch.is_none() && f.changes != Some(0) {
+        return String::new();
+    }
     let mut h = Sha256::new();
     for part in [
         f.filename.as_str(),
@@ -127,8 +132,12 @@ pub fn file_digest(f: &PrFile) -> String {
     hex(&h.finalize())
 }
 
-/// A head's patch hash from its files' digests (in any order).
-pub fn patch_hash(digests: &[String]) -> String {
+/// A head's patch hash from its files' digests (in any order); `None` when one file's
+/// patch is unknown, so no review is ever carried forward over it.
+pub fn patch_hash(digests: &[String]) -> Option<String> {
+    if digests.iter().any(String::is_empty) {
+        return None;
+    }
     let mut sorted: Vec<&String> = digests.iter().collect();
     sorted.sort();
     let mut h = Sha256::new();
@@ -136,7 +145,7 @@ pub fn patch_hash(digests: &[String]) -> String {
         h.update(d.as_bytes());
         h.update(b"\n");
     }
-    hex(&h.finalize())
+    Some(hex(&h.finalize()))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -488,6 +497,7 @@ mod tests {
             previous_filename: None,
             status: Some("modified".into()),
             patch: Some(patch.into()),
+            changes: Some(2),
         };
         let a = [
             file("src/a.rs", "@@ -1,3 +1,4 @@ fn a()\n context\n-old\n+new"),
@@ -504,5 +514,13 @@ mod tests {
         let hash = |fs: &[PrFile]| patch_hash(&fs.iter().map(file_digest).collect::<Vec<_>>());
         assert_eq!(hash(&a), hash(&rebased));
         assert_ne!(hash(&a), hash(&changed));
+        assert!(hash(&a).is_some());
+        // A binary or very large file GitHub sends no patch for: no hash at all.
+        let mut binary = a.clone();
+        binary[1].patch = None;
+        assert_eq!(hash(&binary), None);
+        // A pure rename has no patch and no changes: still hashed.
+        binary[1].changes = Some(0);
+        assert!(hash(&binary).is_some());
     }
 }

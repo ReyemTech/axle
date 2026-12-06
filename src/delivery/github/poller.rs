@@ -211,9 +211,9 @@ struct PollState {
     /// Release, tag and deployment state (see `releases` and `deploys`).
     stages: releases::StageState,
     /// Per linked PR (`pr_key`): a head and its patch hash (`review_rounds::patch_hash`),
-    /// from the changed-files read; `None` when the list was cut short. A review round is
-    /// requested only once the head's hash is known, so a rebase-only push can carry the
-    /// last review forward instead.
+    /// from the changed-files read; `None` when the list was cut short or a patch is
+    /// unknown. A review round is requested only once the head's hash is known, so a
+    /// rebase-only push can carry the last review forward instead.
     diff_hashes: HashMap<String, (String, Option<String>)>,
     /// Per linked PR of a claimed task: `rounds_key` and when its review state was last read
     /// for its review rounds, so a project without `delivery.auto_complete` reads it again
@@ -1984,8 +1984,7 @@ impl Poller {
             match more {
                 Some(p) => page = Some(p),
                 None => {
-                    let hash = review_rounds::patch_hash(&digests);
-                    return Some((names, false, Some(hash)));
+                    return Some((names, false, review_rounds::patch_hash(&digests)));
                 }
             }
         }
