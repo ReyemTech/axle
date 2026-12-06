@@ -1409,6 +1409,10 @@ impl Store for PostgresStore {
         PostgresStore::archive_schema(self).await
     }
 
+    async fn sqlite_backup_into(&self, dest: &std::path::Path) -> StoreResult<()> {
+        PostgresStore::sqlite_backup_into(self, dest).await
+    }
+
     async fn archive_counts(&self) -> StoreResult<std::collections::BTreeMap<String, u64>> {
         PostgresStore::archive_counts(self).await
     }

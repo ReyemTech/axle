@@ -9,7 +9,7 @@ with sealed webhook secrets it cannot open and a UI nobody can sign in to.
 
 | Backend | Back up with | Restore |
 |---|---|---|
-| SQLite | `sqlite3 .backup` or `VACUUM INTO`, while the server runs | Stop the server, put the file in place, start |
+| SQLite | `axl db backup <file>`, `sqlite3 .backup` or `VACUUM INTO`, while the server runs | Stop the server, put the file in place, start |
 | Postgres | `pg_dump -Fc` as a superuser or `BYPASSRLS` role | `pg_restore` into an empty database, start |
 
 [Archive export](#archive-export-a-logical-snapshot) and [`axl move`](#axl-move-is-a-migration-not-a-backup)
@@ -19,8 +19,20 @@ copy records between running servers; neither replaces a database backup.
 
 The database runs in WAL mode: recent writes sit in `axl.db-wal` until they are folded into
 `axl.db`. Copying `axl.db` alone while the server runs can miss them, and copying the
-`-wal` or `-shm` file on its own is useless. Use SQLite's own online backup instead; both
-commands below are safe while the server is serving and produce one self-contained file:
+`-wal` or `-shm` file on its own is useless. Use an online backup instead. The easy path is
+[`axl db backup`](../cli.md#axl-db-backup), from any machine that can reach the server:
+
+```sh
+AXL_ADMIN_SECRET=… axl db backup ~/axl-backup-$(date +%F).db
+```
+
+It downloads a consistent copy from the running server (`GET /v1/admin/backup`), checks its
+SHA-256 and `PRAGMA integrity_check`, and prints its size and schema version. Without
+`AXL_ADMIN_SECRET` it asks you to approve in the browser instead. On the server's own machine,
+`DATABASE_URL=sqlite://… axl db backup <file>` copies the file directly, without the server.
+
+SQLite's own tools do the same; both commands below are safe while the server is serving
+and produce one self-contained file:
 
 ```sh
 sqlite3 ~/.axl/axl.db ".backup '$HOME/axl-backup.db'"
@@ -45,8 +57,9 @@ axl service start
 
 ### Docker
 
-The image is distroless (no shell, no `sqlite3`). Run the backup from the host against the
-volume, or from a throwaway container that mounts it:
+The image is distroless (no shell, no `sqlite3`). `axl db backup` against the published
+port is the simplest backup. Otherwise run it from the host against the volume, or from a
+throwaway container that mounts it:
 
 ```sh
 docker run --rm -v axle-data:/data -v "$PWD":/backup alpine:3.20 \
@@ -67,7 +80,16 @@ docker start axle
 
 The chart keeps the database on a PVC named `<release>-data` (`axle-data` for the release
 `axle`), mounted at `/data`. The pod has no shell or `sqlite3`, so `kubectl exec` cannot
-back it up (a built-in `axl db backup` command is planned for this). Until then, two ways:
+back it up. Use `axl db backup` through the ingress, or through a port-forward when the
+server is not exposed; it needs no downtime:
+
+```sh
+kubectl port-forward -n axle deploy/axle 7420:7420 &
+AXL_SERVER_URL=http://127.0.0.1:7420 AXL_ADMIN_SECRET=… axl db backup ./axl-backup-$(date +%F).db
+```
+
+Restoring still needs the server stopped, so use the helper pod below (step 2b) with the
+backup as `axl-backup.db` and no `-wal` file. The alternatives for backing up:
 
 - **A VolumeSnapshot**, if your storage class supports them. A crash-consistent snapshot of
   the volume holds `axl.db` with its `-wal`, which SQLite recovers on the next start.

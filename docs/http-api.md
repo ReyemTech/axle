@@ -136,7 +136,8 @@ hooks.
 
 ## Moving data: `/v1/admin/*`
 
-The routes `axl move` uses ([moving to another server](cli.md#moving-to-another-server)).
+The routes `axl move`, `axl db backup` and `axl host rename` use ([moving to another
+server](cli.md#moving-to-another-server)).
 They never accept an agent token (403 `owner required: an agent token cannot export or
 import…`). A request is the owner's when it carries `X-Axl-Admin-Secret: <AXL_ADMIN_SECRET>`
 (only when the secret is set) or `Authorization: Bearer axlo_…`, an owner grant. Responses
@@ -144,10 +145,11 @@ are `Cache-Control: no-store`.
 
 | Route | What it does |
 |---|---|
-| `POST /v1/admin/grant/start` `{"host","purpose"}` | No auth, per-IP limited like enrollment. `purpose` is `move` (the default) or `host-rename`; a `host-rename` grant opens only `/v1/admin/host/rename`. Returns `device_code`, `user_code`, `verify_url` (`/ui/move-grant`), `interval`, `expires_in` (600). |
+| `POST /v1/admin/grant/start` `{"host","purpose"}` | No auth, per-IP limited like enrollment. `purpose` is `move` (the default), `host-rename` or `backup`; a `host-rename` grant opens only `/v1/admin/host/rename`, a `backup` grant only `/v1/admin/backup`. Returns `device_code`, `user_code`, `verify_url` (`/ui/move-grant`), `interval`, `expires_in` (600). |
 | `POST /v1/admin/grant/poll` `{"device_code"}` | `{"grant":"axlo_…"}` once the owner approved at `verify_url` (handed out once, valid one hour); otherwise 400 `authorization_pending`, `denied` or `expired`. |
 | `GET /v1/admin/info` | `axle_version`, `format_version`, `backend`, `migrations`, `counts` per table, `empty`, `blocking` (the tables that make it not empty), and `import_modes` (`["fresh","merge"]`; a server without it cannot merge). |
 | `GET /v1/admin/export` | The whole server as `application/x-ndjson`, streamed from one snapshot. |
+| `GET /v1/admin/backup` | SQLite only: a consistent copy of the database file (`VACUUM INTO` a private temp directory next to it, owner-only, removed when the download ends or the client goes away), as `application/vnd.sqlite3` with `Content-Length`, `X-Axl-Backup-Sha256` (hex) and `X-Axl-Schema-Version` (the highest migration). Per-IP limited like enrollment; one backup at a time (409 `backup_running`); 501 `unsupported` on PostgreSQL (use `pg_dump`). Accepts a `backup` or `move` grant, or the admin secret. `axl db backup` uses it. |
 | `POST /v1/admin/host/rename` `{"token","host","reclaim"}` | Renames the machine whose agent token is `token` to `host` ([machine names](cli.md#machine-names)): 200 `{"host","agents","shared","local_projects","released","released_to"}`; 409 `host_taken` (another machine uses the name). With `"reclaim":true` (`axl host rename --reclaim`), a reservation left by another machine's rename is released first (`released` agents, which led to `released_to`); a name another machine actively uses is still 409, and 409 `reclaim_refused` (nothing changed) when the renamed machine would lose its route to a local project; 404 for a token that is not live; 400 `invalid_host`. Accepts a `host-rename` or `move` grant, or the admin secret. |
 | `POST /v1/admin/import` | Loads an export into an empty server in one transaction: 200 `{"mode":"fresh","imported":{table: n},"manifest_counts":{table: n},"verified":"before_commit"}` (the counts are checked in the transaction, before it commits); 409 `not_empty`, `version_mismatch` or `conflict` (a row clashes on a key; the table and key are named); 400 `invalid_archive` (malformed or truncated). On any error nothing is written. |
 | `POST /v1/admin/import?merge=true[&dry_run=true]` | Merges an export into a server that may hold data ([merging](cli.md#merging-into-a-server-that-has-data)), in one transaction; `dry_run=true` runs it and rolls it back. 200 `{"mode":"merge","dry_run","imported","matched","added","manifest_counts","verified":"before_commit","message_seq_offset","setting_seq_offset","notes":[{"table","key","action","detail"}],"notes_truncated"}`: `imported[t] + matched[t]` is the archive's count for each table, `added` the history rows the merge wrote, `action` is `matched`, `kept_target` or `took_source`. 400 for `dry_run` without `merge` or an unknown parameter; otherwise the same errors as above, minus `not_empty`. |

@@ -2,6 +2,7 @@
 //! endpoint and the web UI.
 
 pub mod admin;
+pub mod backup;
 pub mod delivery;
 pub mod enroll;
 pub mod install_script;
@@ -79,6 +80,9 @@ pub struct AppState {
     pub merger: Option<Arc<crate::delivery::github::client::GithubClient>>,
     /// Owner grants for the `axl move` admin routes (in memory, like UI sessions).
     pub admin_grants: Arc<admin::AdminGrants>,
+    /// One `GET /v1/admin/backup` at a time: its single permit is held until the download
+    /// ends.
+    pub backup_lock: Arc<tokio::sync::Semaphore>,
     /// Receiver leases for `axl watch`, stored on the session row.
     pub receivers: Arc<dyn crate::service::receiver::ReceiverLeases>,
     /// Prometheus metrics, served by `metrics_router` on `AXL_METRICS_BIND`.
@@ -272,6 +276,7 @@ impl AppState {
             poller: None,
             merger: None,
             admin_grants: Arc::new(admin::AdminGrants::default()),
+            backup_lock: Arc::new(tokio::sync::Semaphore::new(1)),
             receivers: Arc::new(crate::service::receiver::StoreLeases::new(store.clone())),
             metrics,
             config: Arc::new(config),

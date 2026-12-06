@@ -221,6 +221,11 @@ enum Command {
     },
     /// Run database migrations (needs DATABASE_URL)
     Migrate,
+    /// The database: back it up
+    Db {
+        #[command(subcommand)]
+        command: DbCommand,
+    },
     /// This machine's name: the host part of every agent label
     Host {
         #[command(subcommand)]
@@ -283,6 +288,20 @@ enum Command {
         /// With --merge: show what the merge would do, and write nothing
         #[arg(long, requires = "merge")]
         dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum DbCommand {
+    /// Write a consistent copy of the SQLite database to PATH: from DATABASE_URL when it is
+    /// set, else downloaded from the current server as the owner (AXL_ADMIN_SECRET, or an
+    /// approval in the browser). Never overwrites PATH
+    Backup {
+        /// Where to write the backup (must not exist)
+        path: std::path::PathBuf,
+        /// Print the owner-approval URL instead of opening a browser
+        #[arg(long)]
+        no_browser: bool,
     },
 }
 
@@ -612,6 +631,7 @@ async fn main() -> ExitCode {
         Command::Logout { revoke } => logout(revoke).await,
         Command::Service { command } => service(command),
         Command::Migrate => migrate().await,
+        Command::Db { command } => db(command).await,
         Command::Token { command } => token(command).await,
         Command::Project { command } => project(command),
         Command::Server { command } => server_cmd(command),
@@ -786,6 +806,10 @@ async fn serve(bind: Option<SocketAddr>, trusted_header: Option<String>) -> CliR
             .unwrap_or_default()
     );
     let storage = axle::store::open_storage(&config.backend).await?;
+    let swept = axle::http::backup::sweep_stale(&config.backend);
+    if swept > 0 {
+        eprintln!("axl: removed {swept} unfinished backup file(s) next to the database");
+    }
     if let axle::store::Isolation::Bypassed { role } = storage.isolation().await? {
         eprintln!(
             "axl: warning: the PostgreSQL role {role} bypasses row-level security (a superuser, BYPASSRLS, or \
@@ -930,6 +954,31 @@ async fn login(args: axle::cli::LoginArgs) -> CliResult {
     )
     .await?;
     Ok(())
+}
+
+async fn db(command: DbCommand) -> CliResult {
+    let home = home_dir()?;
+    match command {
+        DbCommand::Backup { path, no_browser } => {
+            let mut stdout = std::io::stdout();
+            let mut env = axle::cli::host::HostEnv {
+                home,
+                out: &mut stdout,
+                hooks: &axle::cli::host::SystemHostHooks,
+            };
+            axle::cli::db::backup(
+                &mut env,
+                axle::cli::db::BackupArgs {
+                    path,
+                    database_url: std::env::var("DATABASE_URL").ok(),
+                    server_url: std::env::var("AXL_SERVER_URL").ok(),
+                    no_browser,
+                },
+            )
+            .await?;
+            Ok(())
+        }
+    }
 }
 
 async fn host(command: HostCommand) -> CliResult {

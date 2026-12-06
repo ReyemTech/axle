@@ -227,6 +227,27 @@ pub enum Backend {
     Postgres(PgUrls),
 }
 
+/// The file a `sqlite:` URL names, read exactly as SQLx opens it (the text after
+/// `sqlite://` or `sqlite:` up to `?`, percent-decoded; no host part), or `None` for an
+/// in-memory database or a URL SQLx would refuse.
+pub fn sqlite_url_file(url: &str) -> Option<std::path::PathBuf> {
+    let url = url.trim();
+    if !url.starts_with("sqlite:") {
+        return None;
+    }
+    let query = url.split_once('?').map_or("", |(_, q)| q);
+    if url::form_urlencoded::parse(query.as_bytes()).any(|(k, v)| k == "mode" && v == "memory") {
+        return None;
+    }
+    let opts: sqlx::sqlite::SqliteConnectOptions = url.parse().ok()?;
+    let file = opts.get_filename();
+    let text = file.to_string_lossy();
+    if text.is_empty() || text.starts_with("file:sqlx-in-memory") {
+        return None;
+    }
+    Some(file.to_path_buf())
+}
+
 /// Where a PostgreSQL server connects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgUrls {
@@ -248,6 +269,15 @@ impl PgUrls {
 }
 
 impl Backend {
+    /// The database file of a SQLite URL (`sqlite://./axl.db?mode=rwc` is `./axl.db`);
+    /// `None` for PostgreSQL and for an in-memory database.
+    pub fn sqlite_file(&self) -> Option<std::path::PathBuf> {
+        match self {
+            Backend::Sqlite(url) => sqlite_url_file(url),
+            Backend::Postgres(_) => None,
+        }
+    }
+
     pub fn from_url(url: &str) -> Result<Backend, ConfigError> {
         let scheme = url.split_once(':').map_or(url, |(s, _)| s);
         match scheme {
@@ -576,6 +606,29 @@ mod tests {
             Backend::from_url("sqlite://./axl.db").unwrap(),
             Backend::Sqlite(_)
         ));
+    }
+    #[test]
+    fn sqlite_url_names_its_file() {
+        use std::path::PathBuf;
+        let f = |u: &str| sqlite_url_file(u);
+        assert_eq!(f("sqlite://./axl.db"), Some(PathBuf::from("./axl.db")));
+        assert_eq!(
+            f("sqlite:///data/axl.db?mode=rwc"),
+            Some(PathBuf::from("/data/axl.db"))
+        );
+        assert_eq!(f("sqlite:axl.db"), Some(PathBuf::from("axl.db")));
+        assert_eq!(f("sqlite::memory:"), None);
+        assert_eq!(f("sqlite://x.db?mode=memory&cache=shared"), None);
+        assert_eq!(f("postgres://x/y"), None);
+        // As SQLx reads it: no host part, percent-decoded.
+        assert_eq!(
+            f("sqlite://localhost/var/axl.db"),
+            Some(PathBuf::from("localhost/var/axl.db"))
+        );
+        assert_eq!(
+            f("sqlite://my%20dir/a.db"),
+            Some(PathBuf::from("my dir/a.db"))
+        );
     }
     #[test]
     fn postgres_url_selects_postgres() {

@@ -19,6 +19,8 @@ pub struct GrantRequestCard {
     pub id: String,
     /// An `axl host rename` request rather than `axl move`.
     pub rename: bool,
+    /// An `axl db backup` request.
+    pub backup: bool,
     pub host: String,
     pub ip: Option<String>,
     pub requested: Stamp,
@@ -92,8 +94,8 @@ pub async fn lookup(
     let Some(card) = state.admin_grants.lookup(&form.user_code, now) else {
         let view = View {
             error: Some(
-                "No pending request with that code. Check the code axl move or axl host \
-                 rename shows, and that it has not expired."
+                "No pending request with that code. Check the code axl move, axl db backup \
+                 or axl host rename shows, and that it has not expired."
                     .to_string(),
             ),
             ..View::default()
@@ -105,6 +107,7 @@ pub async fn lookup(
         request: Some(GrantRequestCard {
             id: card.id.to_string(),
             rename: card.purpose == crate::http::admin::GrantPurpose::HostRename,
+            backup: card.purpose == crate::http::admin::GrantPurpose::Backup,
             host: card.host,
             ip: card.ip,
             requested: Stamp::new(now, card.created_at),

@@ -531,6 +531,20 @@ impl SqliteStore {
         })
     }
 
+    pub(super) async fn sqlite_backup_into(&self, dest: &std::path::Path) -> StoreResult<()> {
+        let dest = dest.to_str().ok_or_else(|| {
+            StoreError::Corrupt(format!("backup path {} is not UTF-8", dest.display()))
+        })?;
+        // Autocommit: VACUUM cannot run inside a transaction. It reads one snapshot (WAL), so
+        // writers carry on while it copies.
+        let mut c = self.db.read().await?;
+        sqlx::query("VACUUM INTO ?1")
+            .bind(dest)
+            .execute(&mut *c)
+            .await?;
+        Ok(())
+    }
+
     pub(super) async fn archive_counts(&self) -> StoreResult<BTreeMap<String, u64>> {
         let mut c = self.db.read().await?;
         counts(&mut c, self.db.scope()).await

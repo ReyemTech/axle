@@ -1393,6 +1393,10 @@ impl Store for SqliteStore {
         SqliteStore::archive_schema(self).await
     }
 
+    async fn sqlite_backup_into(&self, dest: &std::path::Path) -> StoreResult<()> {
+        SqliteStore::sqlite_backup_into(self, dest).await
+    }
+
     async fn archive_counts(&self) -> StoreResult<std::collections::BTreeMap<String, u64>> {
         SqliteStore::archive_counts(self).await
     }
