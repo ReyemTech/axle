@@ -45,6 +45,7 @@ use crate::http::{AppState, Shutdown};
 use crate::service::delivery::DeliveryService;
 use crate::service::delivery::auto_complete::{AutoOutcome, Verdict, verdict};
 use crate::service::delivery::github::{CandidatePr, ci_state};
+use crate::service::delivery::landing::{Landing, landing};
 use crate::store::{InFlight, MAX_PR_FILES, PrSnapshot, Store};
 
 /// Where the poller's log lines go (stderr in `axl serve`; tests capture them). Lines never
@@ -571,14 +572,20 @@ impl Poller {
         // Task items first: on a tie, a deferred PR goes before the repo's list again. Every
         // open PR of a task's stack is planned on its own.
         let mut items = Vec::new();
+        // The PRs in flight, for `landing`: a merged PR whose stack waits on one of them.
+        let known: Vec<crate::domain::TaskPr> = in_flight.iter().map(|f| f.pr.clone()).collect();
         for f in &in_flight {
             let (Some(repo), Some(n)) = (RepoRef::parse(&f.pr.repo), f.pr.number) else {
                 continue;
             };
+            // A PR merged into the branch of a parent still open (and in flight, so its own
+            // read is planned here) is not read again: its stage waits on that parent, and
+            // the parent's merge settles it (`settle_followers`).
             let merged_but_unadvanced = f.pr.state == PrState::Merged
                 && f.task
                     .delivery_stage
-                    .is_none_or(|stage| stage < DeliveryStage::Merged);
+                    .is_none_or(|stage| stage < DeliveryStage::Merged)
+                && !matches!(landing(&f.pr, &known), Landing::Follows { .. });
             if (f.pr.state == PrState::Open || merged_but_unadvanced)
                 && repos.contains_key(&f.pr.repo)
                 && !run.skip.contains(&f.pr.repo)

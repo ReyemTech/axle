@@ -533,3 +533,124 @@ async fn the_latest_landing_is_the_delivery_merge() {
     );
     assert_eq!(f.merged_sha(t.id).await.as_deref(), Some("m101"));
 }
+
+const CHILD_READ: &str = "/repos/acme/web/pulls/102";
+
+impl Fx {
+    /// Whether the last cycle read PR #102 on its own.
+    fn read_child(&self) -> bool {
+        self.stub.paths().iter().any(|p| p == CHILD_READ)
+    }
+}
+
+/// A child merged into an open parent's branch is not read again while the parent stays
+/// open; the parent's merge still moves it to Merged.
+#[tokio::test]
+async fn a_follower_is_not_read_while_its_parent_is_open() {
+    let f = fx().await;
+    let parent = f.claimed("Parent", 101).await;
+    let child = f.claimed("Child", 102).await;
+    f.cycle(&[pull(101, "feat/p", "main"), pull(102, "feat/c", "feat/p")])
+        .await;
+    let follows = [
+        pull(101, "feat/p", "main"),
+        merged(102, "feat/c", "feat/p", 5),
+    ];
+    f.cycle(&follows).await;
+    assert_eq!(f.pr(child.id).await.state, PrState::Merged);
+
+    for _ in 0..2 {
+        f.stub.clear();
+        f.cycle(&follows).await;
+        assert!(!f.read_child(), "{:?}", f.stub.paths());
+        assert!(
+            f.stub
+                .paths()
+                .iter()
+                .any(|p| p == "/repos/acme/web/pulls/101"),
+            "{:?}",
+            f.stub.paths()
+        );
+    }
+    assert_eq!(
+        f.task(child.id).await.delivery_stage,
+        Some(DeliveryStage::InPr)
+    );
+
+    f.cycle(&[
+        merged(101, "feat/p", "main", 10),
+        merged(102, "feat/c", "feat/p", 5),
+    ])
+    .await;
+    assert_eq!(
+        f.task(parent.id).await.delivery_stage,
+        Some(DeliveryStage::Merged)
+    );
+    assert_eq!(
+        f.task(child.id).await.delivery_stage,
+        Some(DeliveryStage::Merged)
+    );
+    assert_eq!(f.merged_sha(child.id).await.as_deref(), Some("m101"));
+}
+
+/// Once the parent closes unmerged, the child is read again and still shows its stall.
+#[tokio::test]
+async fn a_follower_of_a_closed_parent_is_read_again() {
+    let f = fx().await;
+    let _parent = f.claimed("Parent", 101).await;
+    let child = f.claimed("Child", 102).await;
+    f.cycle(&[pull(101, "feat/p", "main"), pull(102, "feat/c", "feat/p")])
+        .await;
+    f.cycle(&[
+        pull(101, "feat/p", "main"),
+        merged(102, "feat/c", "feat/p", 5),
+    ])
+    .await;
+    let closed_parent = [
+        closed(101, "feat/p", "main"),
+        merged(102, "feat/c", "feat/p", 5),
+    ];
+    f.cycle(&closed_parent).await;
+    f.stub.clear();
+    f.cycle(&closed_parent).await;
+    assert!(f.read_child(), "{:?}", f.stub.paths());
+    assert_eq!(
+        f.task(child.id).await.delivery_stage,
+        Some(DeliveryStage::InPr)
+    );
+    assert_eq!(
+        f.stall_and_note(child.id).await.0,
+        Some(Stall::ParentClosed {
+            parent: 101,
+            closed: 101
+        })
+    );
+}
+
+/// A child merged into the branch of a PR no task tracks is read every cycle, as before.
+#[tokio::test]
+async fn a_child_of_an_untracked_parent_is_still_read() {
+    let f = fx().await;
+    let _other = f.claimed("Other", 110).await;
+    let child = f.claimed("Child", 102).await;
+    f.cycle(&[
+        pull(101, "feat/p", "main"),
+        pull(102, "feat/c", "feat/p"),
+        pull(110, "feat/o", "main"),
+    ])
+    .await;
+    let prs = [
+        pull(101, "feat/p", "main"),
+        merged(102, "feat/c", "feat/p", 5),
+        pull(110, "feat/o", "main"),
+    ];
+    f.cycle(&prs).await;
+    assert_eq!(f.pr(child.id).await.state, PrState::Merged);
+    f.stub.clear();
+    f.cycle(&prs).await;
+    assert!(f.read_child(), "{:?}", f.stub.paths());
+    assert_eq!(
+        f.task(child.id).await.delivery_stage,
+        Some(DeliveryStage::InPr)
+    );
+}
