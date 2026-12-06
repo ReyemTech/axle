@@ -130,6 +130,8 @@ pub enum ReviewMark {
     Wanted { head: String },
     /// The "review cap reached" comment is posted: once per PR.
     CapNoted,
+    /// Gives back `CapNoted` (the post failed), so a later cycle tries again.
+    CapUnnoted,
     /// The patch hash of `head` (the last reviewed head, or one a review is carried forward
     /// to): only while the PR is open at `head` and the stored one differs.
     Diff { head: String, hash: String },

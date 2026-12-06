@@ -203,7 +203,8 @@ impl DeliveryService {
 
     /// The cap is reached on `task`'s PR `pr` (`rounds` of `max` rounds): marks it, then posts
     /// the cap comment with `client` (`None`: the comment is on the PR already, only the mark
-    /// is written). `false` when it was marked before.
+    /// is written). A post that fails gives the mark back for a later cycle. Whether the PR
+    /// is marked now (`false` when it was marked before, or the post failed).
     pub async fn note_review_cap(
         &self,
         client: Option<&GithubClient>,
@@ -231,6 +232,15 @@ impl DeliveryService {
             );
             if let Err(e) = client.post_comment(&repo, number, &body).await {
                 eprintln!("axl: github: cannot post the review-cap note on PR #{number}: {e}");
+                self.store
+                    .mark_review(&ReviewMarkWrite {
+                        task: task.id,
+                        number,
+                        mark: ReviewMark::CapUnnoted,
+                        note: None,
+                    })
+                    .await?;
+                return Ok(false);
             }
         }
         Ok(marked)

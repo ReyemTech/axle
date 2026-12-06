@@ -930,6 +930,14 @@ store_matrix!(
                 .await
                 .unwrap()
         );
+        // A failed post gives it back, once.
+        for (m, done) in [
+            (ReviewMark::CapUnnoted, true),
+            (ReviewMark::CapUnnoted, false),
+            (ReviewMark::CapNoted, true),
+        ] {
+            assert_eq!(store.mark_review(&mark(m, None)).await.unwrap(), done);
+        }
 
         // The patch hash: only for the current head, written when it changes.
         let diff = |head: &str, hash: &str| ReviewMark::Diff {

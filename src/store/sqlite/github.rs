@@ -532,6 +532,17 @@ impl SqliteStore {
                 .execute(&mut *tx)
                 .await?
             }
+            ReviewMark::CapUnnoted => {
+                sqlx::query(
+                    "UPDATE task_prs SET review_cap_noted = 0
+                      WHERE scope_id = ?1 AND task_id = ?2 AND number = ?3 AND review_cap_noted = 1",
+                )
+                .bind(in_scope)
+                .bind(&task)
+                .bind(w.number)
+                .execute(&mut *tx)
+                .await?
+            }
             ReviewMark::Diff { head, hash } => {
                 sqlx::query(
                     "UPDATE task_prs SET review_diff_head = ?4, review_diff_hash = ?5

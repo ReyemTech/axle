@@ -499,6 +499,16 @@ impl PostgresStore {
                 .execute(&mut *tx)
                 .await?
             }
+            ReviewMark::CapUnnoted => {
+                sqlx::query(
+                    "UPDATE task_prs SET review_cap_noted = false
+                      WHERE task_id = $1 AND number = $2 AND review_cap_noted",
+                )
+                .bind(task)
+                .bind(w.number)
+                .execute(&mut *tx)
+                .await?
+            }
             ReviewMark::Diff { head, hash } => {
                 sqlx::query(
                     "UPDATE task_prs SET review_diff_head = $3, review_diff_hash = $4
