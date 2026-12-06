@@ -555,6 +555,10 @@ async fn migrations(c: &mut PgConnection) -> StoreResult<Vec<i64>> {
 }
 
 impl PostgresStore {
+    pub(super) async fn sqlite_backup_into(&self, _dest: &std::path::Path) -> StoreResult<()> {
+        Err(StoreError::Unsupported(crate::store::BACKUP_USE_PG_DUMP))
+    }
+
     pub(super) async fn archive_schema(&self) -> StoreResult<ArchiveSchema> {
         let mut c = self.db.read().await?;
         let rows: Vec<(String, String)> = sqlx::query_as(

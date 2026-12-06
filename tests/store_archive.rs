@@ -1178,3 +1178,49 @@ async fn referenced_token_travels(
 }
 
 pair_matrix!(referenced_token_travels_pairs, referenced_token_travels);
+
+// `sqlite_backup_into`: SQLite writes one self-contained copy (and refuses to overwrite it);
+// PostgreSQL refuses with `Unsupported`, pointing at pg_dump, and writes nothing.
+store_matrix_raw!(
+    sqlite_backup_into_copies_or_refuses,
+    |store: Arc<dyn Store>, raw: RawDb| async move {
+        store
+            .upsert_project(
+                "github.com/acme/backup",
+                "Backup",
+                datetime!(2026-11-27 9:00 UTC),
+            )
+            .await
+            .unwrap();
+        let dest = std::env::temp_dir().join(format!("axle-backup-{}.db", uuid::Uuid::now_v7()));
+        let result = store.sqlite_backup_into(&dest).await;
+        if !raw.is_sqlite() {
+            match result {
+                Err(StoreError::Unsupported(why)) => assert!(why.contains("pg_dump"), "{why}"),
+                other => panic!("expected Unsupported, got {other:?}"),
+            }
+            assert!(!dest.exists());
+            return;
+        }
+        result.unwrap();
+        let copy = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect(&format!("sqlite://{}?mode=ro", dest.display()))
+            .await
+            .unwrap();
+        let ok: String = sqlx::query_scalar("PRAGMA integrity_check")
+            .fetch_one(&copy)
+            .await
+            .unwrap();
+        assert_eq!(ok, "ok");
+        let keys: Vec<String> = sqlx::query_scalar("SELECT key FROM projects")
+            .fetch_all(&copy)
+            .await
+            .unwrap();
+        assert_eq!(keys, ["github.com/acme/backup"]);
+        copy.close().await;
+        // VACUUM INTO never overwrites.
+        assert!(store.sqlite_backup_into(&dest).await.is_err());
+        let _ = std::fs::remove_file(&dest);
+    }
+);

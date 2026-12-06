@@ -227,6 +227,21 @@ pub enum Backend {
     Postgres(PgUrls),
 }
 
+/// The file a `sqlite:` URL names, or `None` for an in-memory database.
+pub fn sqlite_url_file(url: &str) -> Option<std::path::PathBuf> {
+    let (rest, query) = match url.trim().split_once('?') {
+        Some((r, q)) => (r, q),
+        None => (url.trim(), ""),
+    };
+    let path = rest.strip_prefix("sqlite:")?;
+    let path = path.strip_prefix("//").unwrap_or(path);
+    let memory = query.split('&').any(|kv| kv == "mode=memory");
+    if path.is_empty() || path == ":memory:" || memory {
+        return None;
+    }
+    Some(std::path::PathBuf::from(path))
+}
+
 /// Where a PostgreSQL server connects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgUrls {
@@ -248,6 +263,15 @@ impl PgUrls {
 }
 
 impl Backend {
+    /// The database file of a SQLite URL (`sqlite://./axl.db?mode=rwc` is `./axl.db`);
+    /// `None` for PostgreSQL and for an in-memory database.
+    pub fn sqlite_file(&self) -> Option<std::path::PathBuf> {
+        match self {
+            Backend::Sqlite(url) => sqlite_url_file(url),
+            Backend::Postgres(_) => None,
+        }
+    }
+
     pub fn from_url(url: &str) -> Result<Backend, ConfigError> {
         let scheme = url.split_once(':').map_or(url, |(s, _)| s);
         match scheme {
@@ -576,6 +600,20 @@ mod tests {
             Backend::from_url("sqlite://./axl.db").unwrap(),
             Backend::Sqlite(_)
         ));
+    }
+    #[test]
+    fn sqlite_url_names_its_file() {
+        use std::path::PathBuf;
+        let f = |u: &str| sqlite_url_file(u);
+        assert_eq!(f("sqlite://./axl.db"), Some(PathBuf::from("./axl.db")));
+        assert_eq!(
+            f("sqlite:///data/axl.db?mode=rwc"),
+            Some(PathBuf::from("/data/axl.db"))
+        );
+        assert_eq!(f("sqlite:axl.db"), Some(PathBuf::from("axl.db")));
+        assert_eq!(f("sqlite::memory:"), None);
+        assert_eq!(f("sqlite://x.db?mode=memory&cache=shared"), None);
+        assert_eq!(f("postgres://x/y"), None);
     }
     #[test]
     fn postgres_url_selects_postgres() {

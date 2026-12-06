@@ -20,6 +20,7 @@ set up a machine. This page covers the setup commands and the server and token c
 | [`axl report`](#axl-report) | Tell Axle a version was released or deployed |
 | [`axl watch`](#axl-watch) | Wait for this session's next wake and print it (monitor harnesses) |
 | [`axl gemini`](#axl-gemini) | Start a Gemini CLI session with Axle setup |
+| [`axl db backup`](#axl-db-backup) | Write a consistent copy of a SQLite server's database to a file |
 | [`axl move`](#moving-to-another-server) | Move all Axle data to another server |
 | [`axl serve`](#server-and-tokens) | Run the server in the foreground |
 | [`axl token`](#server-and-tokens) | Create, list and revoke tokens, and grant them scopes, by hand |
@@ -472,6 +473,32 @@ name. A machine installed before machine names existed has no `host` saved; it k
 system host name, so its agents keep their identity, until you rename it. `axl status`
 suggests a rename when that name is a generic one such as `Mac` or `MacBook-Pro`. Names use
 letters, digits and `. _ : @ -`, at most 64 bytes; anything else becomes `-`.
+
+## `axl db backup`
+
+```sh
+axl db backup <path> [--no-browser]
+```
+
+Writes a consistent, self-contained copy of a SQLite server's database to `<path>`, safe
+while the server runs ([back up and restore](deploy/backup.md)). It never overwrites:
+an existing `<path>` is refused, so give each backup a new name (a date stamp works).
+
+- **Without `DATABASE_URL`** it downloads the backup from the current server (`axl --server
+  <name>`, `AXL_SERVER_URL`, or the one `axl server use` chose) through
+  [`GET /v1/admin/backup`](http-api.md#moving-data-v1admin). That needs the owner, never an
+  agent token: `AXL_ADMIN_SECRET` when it is set in your shell, otherwise the CLI prints a
+  code and opens the approval page (the one `axl move` uses) for a `backup` grant. This
+  works the same for a server on this machine, in Docker or in Kubernetes.
+- **With `DATABASE_URL`** set to a `sqlite:` URL it copies that database file directly
+  (`VACUUM INTO`), without a server and without running migrations.
+
+The copy is written to `<path>.part`, checked against the server's size and SHA-256, and
+renamed to `<path>` only when complete; on any failure nothing is left behind. The finished
+file is then opened and checked with `PRAGMA integrity_check`, and the command prints its
+size, SHA-256 and schema version (the highest migration it holds). A PostgreSQL server
+answers 501 and a PostgreSQL `DATABASE_URL` is refused: back those up with `pg_dump` as a
+superuser ([Postgres backups](deploy/backup.md#postgres)).
 
 ## `axl project`
 

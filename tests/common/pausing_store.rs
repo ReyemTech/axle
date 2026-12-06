@@ -1098,6 +1098,11 @@ impl Store for PausingStore {
         self.inner.archive_schema().await
     }
 
+    async fn sqlite_backup_into(&self, dest: &std::path::Path) -> StoreResult<()> {
+        self.before("sqlite_backup_into").await;
+        self.inner.sqlite_backup_into(dest).await
+    }
+
     async fn archive_counts(&self) -> StoreResult<std::collections::BTreeMap<String, u64>> {
         self.before("archive_counts").await;
         self.inner.archive_counts().await

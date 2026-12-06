@@ -1132,6 +1132,11 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn sqlite_backup_into(&self, dest: &std::path::Path) -> StoreResult<()> {
+        self.timed("sqlite_backup_into", self.inner.sqlite_backup_into(dest))
+            .await
+    }
+
     async fn archive_counts(&self) -> StoreResult<std::collections::BTreeMap<String, u64>> {
         self.timed("archive_counts", self.inner.archive_counts())
             .await

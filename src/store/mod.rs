@@ -120,9 +120,16 @@ pub enum StoreError {
     /// `Storage::purge_scope` on a scope that is still active.
     #[error("disable the scope before purging it")]
     ScopeActive,
+    /// The backend cannot do this (`Store::sqlite_backup_into` on PostgreSQL).
+    #[error("{0}")]
+    Unsupported(&'static str),
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;
+
+/// Why a PostgreSQL database is not backed up by Axle itself.
+pub const BACKUP_USE_PG_DUMP: &str =
+    "a PostgreSQL database is backed up with pg_dump as a superuser; see docs/deploy/backup.md";
 
 /// A stored count or limit as `u32`.
 fn to_u32(n: i64) -> StoreResult<u32> {
@@ -1488,6 +1495,10 @@ pub trait Store: Send + Sync {
 
     /// The applied migration versions and every table with its columns.
     async fn archive_schema(&self) -> StoreResult<archive::ArchiveSchema>;
+    /// SQLite: writes a consistent, compacted copy of the whole database file to `dest`
+    /// (`VACUUM INTO`), safe while the server writes. `dest` must not exist. On PostgreSQL
+    /// `StoreError::Unsupported` ([`BACKUP_USE_PG_DUMP`]): back it up with `pg_dump`.
+    async fn sqlite_backup_into(&self, dest: &std::path::Path) -> StoreResult<()>;
     /// Rows per exported table.
     async fn archive_counts(&self) -> StoreResult<std::collections::BTreeMap<String, u64>>;
     /// Writes one consistent snapshot to `sink`: its counts, then every exported row in

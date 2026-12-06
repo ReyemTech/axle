@@ -115,6 +115,11 @@ never holds the admin secret, UI sessions, the GitHub token, webhook secrets or 
 enrollment codes. Import only loads into an empty server and refuses any key clash, so it
 cannot overwrite data.
 
+`/v1/admin/backup` (`axl db backup`) returns the whole SQLite database file, sealed webhook
+secrets included, so it takes the same owner credentials (or a `backup` grant, which opens
+only it). It runs one at a time, and its temp file next to the database is removed when the
+download ends or breaks off.
+
 ## Web UI
 
 UI routes use a server-side session in an `axl_ui_<suffix>` cookie (`HttpOnly`,

@@ -68,12 +68,12 @@ fn usage(msg: impl Into<String>) -> ClientError {
     ClientError::Usage(msg.into())
 }
 
-enum Credential {
+pub(crate) enum Credential {
     Grant(String),
     Secret(String),
 }
 
-fn http() -> Result<reqwest::Client, ClientError> {
+pub(crate) fn http() -> Result<reqwest::Client, ClientError> {
     reqwest::Client::builder()
         .default_headers(crate::version::client_headers())
         .redirect(reqwest::redirect::Policy::none())
@@ -105,14 +105,14 @@ async fn post(
     Ok((status, body))
 }
 
-fn text(body: &Value, key: &str) -> String {
+pub(crate) fn text(body: &Value, key: &str) -> String {
     body.get(key)
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string()
 }
 
-fn server_error(status: reqwest::StatusCode, body: &Value) -> ClientError {
+pub(crate) fn server_error(status: reqwest::StatusCode, body: &Value) -> ClientError {
     let detail = text(body, "detail");
     let error = text(body, "error");
     let msg = match (detail.is_empty(), error.is_empty()) {
@@ -123,6 +123,25 @@ fn server_error(status: reqwest::StatusCode, body: &Value) -> ClientError {
     ClientError::Server(msg)
 }
 
+/// What an owner grant is for, as the CLI asks for and describes it.
+pub(crate) struct GrantAsk {
+    /// The grant purpose the server knows (`host-rename`, `backup`).
+    pub purpose: &'static str,
+    /// What to approve, e.g. `this rename`.
+    pub what: &'static str,
+    /// The command to run again, e.g. `axl host rename`.
+    pub rerun: &'static str,
+    /// The noun for a denial, e.g. `rename` ("the rename was denied").
+    pub noun: &'static str,
+}
+
+const RENAME_ASK: GrantAsk = GrantAsk {
+    purpose: "host-rename",
+    what: "this rename",
+    rerun: "axl host rename",
+    noun: "rename",
+};
+
 async fn owner_credential(
     env: &mut HostEnv<'_>,
     client: &reqwest::Client,
@@ -130,13 +149,26 @@ async fn owner_credential(
     host: &str,
     no_browser: bool,
 ) -> Result<Credential, ClientError> {
+    owner_credential_for(env, client, base, host, no_browser, &RENAME_ASK).await
+}
+
+/// The owner credential for `ask`: `AXL_ADMIN_SECRET` when set, else an owner grant the user
+/// approves in the browser.
+pub(crate) async fn owner_credential_for(
+    env: &mut HostEnv<'_>,
+    client: &reqwest::Client,
+    base: &str,
+    host: &str,
+    no_browser: bool,
+    ask: &GrantAsk,
+) -> Result<Credential, ClientError> {
     if let Some(secret) = env.hooks.admin_secret() {
         return Ok(Credential::Secret(secret));
     }
     let (status, body) = post(
         client,
         &format!("{base}/v1/admin/grant/start"),
-        json!({ "host": host, "purpose": "host-rename" }),
+        json!({ "host": host, "purpose": ask.purpose }),
         None,
     )
     .await?;
@@ -156,8 +188,9 @@ async fn owner_credential(
     });
     let _ = writeln!(
         env.out,
-        "Approve this rename as the owner of {base}: open {verify_url} and enter the code \
-         {user_code}"
+        "Approve {} as the owner of {base}: open {verify_url} and enter the code \
+         {user_code}",
+        ask.what
     );
     let _ = env.out.flush();
     env.hooks.approve(&verify_url, &user_code, no_browser);
@@ -165,7 +198,10 @@ async fn owner_credential(
     loop {
         tokio::time::sleep(interval).await;
         if Instant::now() >= deadline {
-            return Err(usage("the approval timed out; run axl host rename again"));
+            return Err(usage(format!(
+                "the approval timed out; run {} again",
+                ask.rerun
+            )));
         }
         let (status, body) = post(
             client,
@@ -182,8 +218,13 @@ async fn owner_credential(
         }
         match text(&body, "error").as_str() {
             "authorization_pending" => continue,
-            "denied" => return Err(usage("the rename was denied")),
-            "expired" => return Err(usage("the approval expired; run axl host rename again")),
+            "denied" => return Err(usage(format!("the {} was denied", ask.noun))),
+            "expired" => {
+                return Err(usage(format!(
+                    "the approval expired; run {} again",
+                    ask.rerun
+                )));
+            }
             _ => return Err(server_error(status, &body)),
         }
     }

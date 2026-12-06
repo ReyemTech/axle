@@ -8,11 +8,14 @@
 //!   browser approval `axl login` uses, approved at `/ui/move-grant` by whoever can sign in
 //!   to the UI.
 //!
+//! - `GET /v1/admin/backup`: a copy of the SQLite database file (`super::backup`), for
+//!   `axl db backup`;
 //! - `POST /v1/admin/host/rename`: renames one machine's agents to a new host name
 //!   (`docs/superpowers/specs/2026-11-29-machine-names-design.md`), for `axl host rename`.
 //!
 //! A grant carries its purpose: a `move` grant opens every owner route, a `host-rename`
-//! grant only the rename (it cannot export or import).
+//! grant only the rename and a `backup` grant only the backup (neither can export or
+//! import).
 //!
 //! Owner auth is never an agent token. A request is the owner's when it carries a live
 //! owner grant (`Authorization: Bearer axlo_…`) or the server's admin secret
@@ -120,14 +123,17 @@ pub enum GrantPurpose {
     Move,
     /// `axl host rename`: rename one machine's agents, nothing else.
     HostRename,
+    /// `axl db backup`: download a copy of the database (`GET /v1/admin/backup`), nothing
+    /// else.
+    Backup,
 }
 
 impl GrantPurpose {
     fn parse(raw: &str) -> Self {
-        if raw.trim() == "host-rename" {
-            Self::HostRename
-        } else {
-            Self::Move
+        match raw.trim() {
+            "host-rename" => Self::HostRename,
+            "backup" => Self::Backup,
+            _ => Self::Move,
         }
     }
 }
@@ -325,12 +331,19 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route_layer(middleware::from_fn_with_state(state.clone(), require_owner));
     let rename = Router::new()
         .route("/admin/host/rename", post(host_rename))
-        .route_layer(middleware::from_fn_with_state(state, require_rename_owner));
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_rename_owner,
+        ));
+    let backup = Router::new()
+        .route("/admin/backup", get(super::backup::backup))
+        .route_layer(middleware::from_fn_with_state(state, require_backup_owner));
     Router::new()
         .route("/admin/grant/start", post(grant_start))
         .route("/admin/grant/poll", post(grant_poll))
         .merge(owner)
         .merge(rename)
+        .merge(backup)
         .layer(middleware::map_response(no_store))
 }
 
@@ -359,6 +372,21 @@ pub async fn require_rename_owner(
         req,
         next,
         &[GrantPurpose::Move, GrantPurpose::HostRename],
+    )
+    .await
+}
+
+/// As `require_owner`, also accepting a `backup` grant.
+pub async fn require_backup_owner(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    owner_gate(
+        &state,
+        req,
+        next,
+        &[GrantPurpose::Move, GrantPurpose::Backup],
     )
     .await
 }
