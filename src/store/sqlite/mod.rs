@@ -147,6 +147,12 @@ impl Store for SqliteStore {
         SqliteStore::token_scopes(self, token).await
     }
 
+    async fn listed_token_scopes(
+        &self,
+    ) -> StoreResult<std::collections::HashMap<TokenId, Vec<ScopeInfo>>> {
+        SqliteStore::listed_token_scopes(self).await
+    }
+
     async fn grant_token_scope(
         &self,
         token: TokenId,

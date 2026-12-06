@@ -21,7 +21,7 @@ pub struct PausingStore {
     armed: Mutex<Option<Armed>>,
     /// A method whose next call fails (see `fail_once`); only selected methods check it.
     failing: Mutex<Option<&'static str>>,
-    /// A scope `token_scopes` adds to every token's grants (see `add_token_scope`).
+    /// A scope `token_scopes` and `listed_token_scopes` add to every token's grants (see `add_token_scope`).
     extra_scope: Mutex<Option<ScopeInfo>>,
 }
 
@@ -67,7 +67,7 @@ impl PausingStore {
         *self.failing.lock().unwrap() = Some(method);
     }
 
-    /// Makes `token_scopes` report `scope` as granted to every token too, so a SQLite test
+    /// Makes `token_scopes` and `listed_token_scopes` report `scope` as granted to every token too, so a SQLite test
     /// (one scope only) can render a token with several grants.
     pub fn add_token_scope(&self, scope: ScopeInfo) {
         *self.extra_scope.lock().unwrap() = Some(scope);
@@ -153,6 +153,19 @@ impl Store for PausingStore {
             scopes.push(extra);
         }
         Ok(scopes)
+    }
+
+    async fn listed_token_scopes(
+        &self,
+    ) -> StoreResult<std::collections::HashMap<TokenId, Vec<ScopeInfo>>> {
+        self.before("listed_token_scopes").await;
+        let mut map = self.inner.listed_token_scopes().await?;
+        if let Some(extra) = self.extra_scope.lock().unwrap().clone() {
+            for scopes in map.values_mut() {
+                scopes.push(extra.clone());
+            }
+        }
+        Ok(map)
     }
 
     async fn grant_token_scope(

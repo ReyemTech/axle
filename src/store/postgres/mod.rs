@@ -163,6 +163,12 @@ impl Store for PostgresStore {
         PostgresStore::token_scopes(self, token).await
     }
 
+    async fn listed_token_scopes(
+        &self,
+    ) -> StoreResult<std::collections::HashMap<TokenId, Vec<ScopeInfo>>> {
+        PostgresStore::listed_token_scopes(self).await
+    }
+
     async fn grant_token_scope(
         &self,
         token: TokenId,

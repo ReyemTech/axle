@@ -1,5 +1,7 @@
 //! Tokens and enrollments (one-time codes and the device flow).
 
+use std::collections::HashMap;
+
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, Row};
 use time::{Duration, OffsetDateTime};
@@ -373,6 +375,30 @@ impl PostgresStore {
         .iter()
         .map(scope_from)
         .collect()
+    }
+
+    pub(super) async fn listed_token_scopes(
+        &self,
+    ) -> StoreResult<HashMap<TokenId, Vec<ScopeInfo>>> {
+        // `token_grants` has no row-level security: the EXISTS is the scope boundary.
+        let rows = sqlx::query(
+            "SELECT g.token_id, s.id, s.name, s.state, s.created_at
+               FROM token_grants g
+               JOIN scopes s ON s.id = g.scope_id
+               JOIN tokens t ON t.id = g.token_id
+              WHERE t.revoked_at IS NULL AND s.state = 'active'
+                AND EXISTS (SELECT 1 FROM token_grants h
+                             WHERE h.token_id = t.id AND h.scope_id = axl_current_scope())
+              ORDER BY g.token_id, s.name",
+        )
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        let mut out: HashMap<TokenId, Vec<ScopeInfo>> = HashMap::new();
+        for row in &rows {
+            let token: TokenId = row.try_get::<Uuid, _>("token_id")?.into();
+            out.entry(token).or_default().push(scope_from(row)?);
+        }
+        Ok(out)
     }
 
     pub(super) async fn grant_token_scope(

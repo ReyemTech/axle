@@ -79,6 +79,14 @@ impl AuthService {
         Ok(self.store.token_scopes(id).await?)
     }
 
+    /// The active scopes of every unrevoked token `list` returns, in one read; a token with
+    /// none is absent.
+    pub async fn listed_scopes(
+        &self,
+    ) -> Result<std::collections::HashMap<TokenId, Vec<ScopeInfo>>, AuthError> {
+        Ok(self.store.listed_token_scopes().await?)
+    }
+
     /// Grants the token `scope`; `false` when it already had it.
     pub async fn grant(&self, id: TokenId, scope: ScopeId) -> Result<bool, AuthError> {
         Ok(self
