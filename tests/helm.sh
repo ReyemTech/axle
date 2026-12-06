@@ -80,11 +80,13 @@ expect "$(env_val AXL_UI_AUTH --set ui.auth.mode=none)" none "none mode"
 expect "$(has_env AXL_ADMIN_SECRET --set ui.auth.mode=none)" 0 "no admin secret in none mode"
 expect "$(has_env AXL_TRUSTED_HEADER --set ui.auth.mode=none)" 0 "no trusted header in none mode"
 expect "$(count Secret -f "$S" --set ui.auth.mode=none)" 0 "no Secret in none mode"
-# (output captured first: `grep -q` closing the pipe early would trip pipefail)
-notes() { helm install t "$CHART" --dry-run=client -f "$S" "$@" 2>/dev/null; }
+# Capture each dry run in a standalone assignment so errexit preserves Helm's status.
+notes() { helm install t "$CHART" --dry-run=client -f "$S" "$@"; }
 has() { [[ "$1" == *"$2"* ]]; }
-has "$(notes --set ui.auth.mode=none)" "WARNING: ui.auth.mode=none" || fail "none mode warning missing from NOTES"
-if has "$(notes)" WARNING; then fail "secret mode printed a warning"; fi
+notes_output="$(notes --set ui.auth.mode=none)"
+has "$notes_output" "WARNING: ui.auth.mode=none" || fail "none mode warning missing from NOTES"
+notes_output="$(notes)"
+if has "$notes_output" WARNING; then fail "secret mode printed a warning"; fi
 
 # trustedHeader: the header, no secret, no Secret; warns without an ingress
 TH=(--set ui.auth.mode=trustedHeader --set ui.auth.trustedHeader.name=X-Auth-Request-Email)
@@ -92,8 +94,10 @@ expect "$(env_val AXL_UI_AUTH "${TH[@]}")" trusted-header "trustedHeader mode"
 expect "$(env_val AXL_TRUSTED_HEADER "${TH[@]}")" X-Auth-Request-Email "trusted header name"
 expect "$(has_env AXL_ADMIN_SECRET "${TH[@]}")" 0 "no admin secret in trustedHeader mode"
 expect "$(count Secret -f "$S" "${TH[@]}")" 0 "no Secret in trustedHeader mode"
-has "$(notes "${TH[@]}")" "WARNING: ui.auth.mode=trustedHeader without an ingress" || fail "trustedHeader warning missing"
-if has "$(notes "${TH[@]}" --set ingress.enabled=true --set 'ingress.hosts[0].host=a.example.com')" WARNING; then
+notes_output="$(notes "${TH[@]}")"
+has "$notes_output" "WARNING: ui.auth.mode=trustedHeader without an ingress" || fail "trustedHeader warning missing"
+notes_output="$(notes "${TH[@]}" --set ingress.enabled=true --set 'ingress.hosts[0].host=a.example.com')"
+if has "$notes_output" WARNING; then
   fail "trustedHeader behind an ingress printed a warning"
 fi
 
