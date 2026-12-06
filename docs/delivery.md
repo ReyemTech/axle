@@ -411,6 +411,10 @@ request.
   Merged too, with the parent's merge commit, and on through Released and Deployed like any
   other merge. A longer chain is followed to its root. A child merged into a parent's branch
   after that parent already merged is "merged into" that branch (the commits stayed there).
+  While the parent (or the open PR its chain waits on) is open and in flight, the poller
+  does not read the merged child again: the parent's own read, when it sees the merge,
+  moves the child. A child whose parent closed unmerged, is not tracked or belongs to a
+  closed task is read every cycle as before.
 - **Stalls.** A PR closed without merging, merged into an unrelated branch (`release/1.4`),
   or merged into a stack whose parent PR was then closed unmerged, leaves the task in In PR
   with a chip "PR closed unmerged", "merged into release/1.4" or "stack closed at #12" and a
