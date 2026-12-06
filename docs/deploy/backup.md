@@ -113,11 +113,22 @@ The helper pod's `securityContext` matches the chart's default `podSecurityConte
 group and `fsGroup` 65532), so it can read the database and a restored file stays readable
 by the server. If you changed `podSecurityContext`, use your values instead.
 
-With the server stopped, the file is complete once the server has shut down cleanly
-(SQLite folds the WAL in on close); if `axl.db-wal` is still there, copy it too and keep the
-two together. To restore, use the same pod: `kubectl cp ./axl-backup.db
-axle/axle-backup:/data/axl.db`, remove `/data/axl.db-wal` and `/data/axl.db-shm` with
-`kubectl exec`, delete the pod and scale back to 1. The PVC carries
+With the server stopped, `axl.db` is complete once the server has shut down cleanly
+(SQLite folds the WAL in on close). If `/data/axl.db-wal` is still there, committed rows may
+live only in it: copy it too (`kubectl cp axle/axle-backup:/data/axl.db-wal
+./axl-backup.db-wal`) and keep the two files together; `axl.db` alone would lose those rows.
+
+To restore, scale to 0 and start the same pod, then put back every file you saved and drop
+the stale `-shm` (SQLite rebuilds it and replays the WAL on open):
+
+```sh
+kubectl exec -n axle axle-backup -- rm -f /data/axl.db-wal /data/axl.db-shm
+kubectl cp ./axl-backup.db axle/axle-backup:/data/axl.db
+# only if you saved one:
+kubectl cp ./axl-backup.db-wal axle/axle-backup:/data/axl.db-wal
+```
+
+Then delete the pod and scale back to 1. The PVC carries
 `helm.sh/resource-policy: keep`, so `helm uninstall` leaves it (and the data) in place.
 
 ## Postgres
