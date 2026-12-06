@@ -34,7 +34,11 @@ AXL_TEST_PG_URL=postgres://postgres:x@localhost:5432/postgres cargo test --featu
 bash tests/helm.sh     # Helm chart: lint, render and assert every mode (needs helm)
 bash tests/smoke.sh    # Docker image end to end (needs docker)
 bash scripts/ci/affected-tests.test.sh   # CI path map
+cargo deny check       # dependencies: advisories, licenses, sources (needs cargo-deny)
 ```
+
+CI runs `cargo deny check` (`deny.toml`) when a pull request changes `Cargo.toml`,
+`Cargo.lock` or `deny.toml`. Add an exception to `deny.toml` only with a reason next to it.
 
 ## Merging
 
@@ -54,13 +58,16 @@ rules, so renaming or sharding a job never leaves a required check waiting.
 
 ### What runs where
 
-| Event | Lint, build, tests | Helm | Docker smoke |
-|---|---|---|---|
-| Pull request | Test binaries its paths affect, plus all unit tests | If the chart changed | If code or the image changed |
-| Pull request, docs only | Nothing (`ci-ok` passes) | No | No |
-| Pull request labelled `ci:full` | Everything | Yes | Yes |
-| Merge queue | Everything | Yes | Yes |
-| Push to `main` | Everything | Yes | Yes |
+| Event | Lint, build, tests | Helm | Docker smoke | cargo-deny (`supply-chain`) |
+|---|---|---|---|---|
+| Pull request | Test binaries its paths affect, plus all unit tests | If the chart changed | If code or the image changed | If `Cargo.toml`, `Cargo.lock` or `deny.toml` changed |
+| Pull request, docs only | Nothing (`ci-ok` passes) | No | No | No |
+| Pull request labelled `ci:full` | Everything | Yes | Yes | Yes |
+| Merge queue | Everything | Yes | Yes | No |
+| Push to `main` | Everything | Yes | Yes | No |
+
+The merge queue and `main` skip cargo-deny so a new advisory never blocks unrelated work;
+`cargo-deny-advisories.yml` checks advisories daily and opens an issue when one appears.
 
 `scripts/ci/affected-tests.sh` holds the path map, in one place:
 

@@ -18,7 +18,8 @@ Every channel installs the same `axl` binary (macOS and Linux, x86_64 and arm64)
 | Helm | `oci://ghcr.io/reyemtech/charts/axle` (see [Kubernetes](deploy/kubernetes.md)) |
 
 Release archives on the [releases page](https://github.com/ReyemTech/axle/releases) ship
-`.sha256` checksums. The binary channels serve tagged releases; if none is published yet,
+`.sha256` checksums, a CycloneDX SBOM and signed build provenance; see
+[Verifying a release](security.md#verifying-a-release). The binary channels serve tagged releases; if none is published yet,
 build from source:
 
 ```sh

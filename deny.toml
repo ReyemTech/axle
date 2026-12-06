@@ -1,0 +1,45 @@
+# cargo-deny (https://embarkstudios.github.io/cargo-deny/). CI runs `cargo deny check` when
+# Cargo.toml, Cargo.lock or this file change (`supply-chain` in ci.yml), and
+# `cargo deny check advisories` every day (cargo-deny-advisories.yml). Add an exception only
+# with a reason next to it.
+
+[graph]
+# The release targets (dist-workspace.toml); dependencies for other platforms do not ship.
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+]
+all-features = true
+
+[advisories]
+# Unmaintained crates are reported, but only for direct dependencies we can replace.
+unmaintained = "workspace"
+yanked = "deny"
+ignore = []
+
+[licenses]
+confidence-threshold = 0.9
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CDLA-Permissive-2.0",
+]
+
+# The allow-list is for dependencies. Axle itself is source-available under Elastic-2.0.
+exceptions = [{ crate = "axle-mcp", allow = ["Elastic-2.0"] }]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

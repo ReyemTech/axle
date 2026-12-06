@@ -36,6 +36,7 @@ jobs:
       filter: ${{ steps.affected.outputs.filter }}
       helm: ${{ steps.affected.outputs.helm }}
       docker: ${{ steps.affected.outputs.docker }}
+      deps: ${{ steps.affected.outputs.deps }}
     steps:
       - uses: actions/checkout@v4
       - name: Test the path map
@@ -50,9 +51,14 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
         run: |
+          # `deps` (cargo-deny) runs only on pull requests that change the dependency set,
+          # so a fresh advisory never blocks unrelated work: the daily
+          # cargo-deny-advisories.yml reports those. The queue and main skip it; the PR
+          # run already checked the same Cargo.lock.
           if [[ $EVENT != pull_request ]]; then
             echo "$EVENT: full run"
             scripts/ci/affected-tests.sh --all | tee -a "$GITHUB_OUTPUT"
+            echo "deps=false" | tee -a "$GITHUB_OUTPUT"
             exit 0
           fi
           # Labels are read live, not from the event, so adding `ci:full` and re-running
@@ -61,6 +67,7 @@ jobs:
           if grep -qx 'ci:full' <<<"$labels"; then
             echo "ci:full label: full run"
             scripts/ci/affected-tests.sh --all | tee -a "$GITHUB_OUTPUT"
+            echo "deps=true" | tee -a "$GITHUB_OUTPUT"
             exit 0
           fi
           # Changed files of the PR against its base, with the old name of renamed files.
@@ -69,6 +76,11 @@ jobs:
           echo "Changed paths:"
           sed 's/^/  /' changed.txt
           scripts/ci/affected-tests.sh < changed.txt | tee -a "$GITHUB_OUTPUT"
+          if grep -qxE 'Cargo\.toml|Cargo\.lock|deny\.toml' changed.txt; then
+            echo "deps=true" | tee -a "$GITHUB_OUTPUT"
+          else
+            echo "deps=false" | tee -a "$GITHUB_OUTPUT"
+          fi
 
   # Lints run beside the tests: clippy only type-checks, so it cannot reuse the test build
   # anyway, and in its own job it is off the critical path.
@@ -218,11 +230,23 @@ jobs:
         env:
           AXL_SMOKE_IMAGE: axle-smoke:ci
 
+  # cargo-deny (deny.toml): advisories, licenses, bans and sources, on pull requests that
+  # change Cargo.toml, Cargo.lock or deny.toml (see `deps` above).
+  supply-chain:
+    needs: changes
+    if: ${{ needs.changes.outputs.deps == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+
   # The single required check. Passes when every job above succeeded or was skipped; fails
   # when any failed or was cancelled. Add new jobs to `needs`, never to the branch rules.
   ci-ok:
     if: ${{ always() }}
-    needs: [changes, lint, build-tests, test, helm, smoke]
+    needs: [changes, lint, build-tests, test, helm, smoke, supply-chain]
     runs-on: ubuntu-latest
     steps:
       - name: Check every job
