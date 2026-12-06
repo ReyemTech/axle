@@ -3,10 +3,22 @@ name: docker
 # Runs after the dist "Release" workflow succeeded for a v* tag, and packages the Linux
 # binaries it published (Dockerfile.release). Nothing compiles here, and a failed release
 # leaves no image behind.
+#
+# Each pushed image carries a BuildKit SBOM and SLSA provenance (mode=max) in its index, plus
+# a GitHub artifact attestation for the GHCR digest (`gh attestation verify oci://...`, see
+# docs/security.md). A manual run rebuilds an existing release tag and pushes only
+# `ghcr.io/<owner>/axle:test-<sha>`, to check this pipeline without moving the version or
+# `latest` tags, the ECR mirror or the chart.
 on:
   workflow_run:
     workflows: [Release]
     types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to rebuild (vX.Y.Z); pushes only :test-<sha>"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -15,22 +27,27 @@ jobs:
   release:
     runs-on: ubuntu-latest
     if: >-
-      ${{ github.event.workflow_run.conclusion == 'success'
+      ${{ (github.event_name == 'workflow_dispatch' && startsWith(inputs.tag, 'v'))
+      || (github.event.workflow_run.conclusion == 'success'
       && github.event.workflow_run.event == 'push'
-      && startsWith(github.event.workflow_run.head_branch, 'v') }}
+      && startsWith(github.event.workflow_run.head_branch, 'v')) }}
     permissions:
       contents: read
       packages: write
-      id-token: write # GitHub OIDC for the optional ECR push
+      id-token: write # GitHub OIDC: the optional ECR push and the attestation signature
+      attestations: write
+    env:
+      # The release tag either way; a manual run names an existing one.
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.workflow_run.head_branch }}
+      TEST_RUN: ${{ github.event_name == 'workflow_dispatch' }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.event.workflow_run.head_sha }}
 
       - name: Resolve version and owner
         id: meta
         env:
-          TAG: ${{ github.event.workflow_run.head_branch }}
           ECR_REGISTRY: ${{ vars.ECR_REGISTRY }}
           ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
         run: |
@@ -41,6 +58,14 @@ jobs:
             exit 1
           fi
           owner="$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          if [ "$TEST_RUN" = "true" ]; then
+            {
+              echo "version=$version"
+              echo "owner=$owner"
+              echo "tags=ghcr.io/${owner}/axle:test-$(git rev-parse --short=12 HEAD)"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           {
             echo "version=$version"
             echo "owner=$owner"
@@ -57,7 +82,6 @@ jobs:
       - name: Download the released Linux binaries
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.workflow_run.head_branch }}
         run: |
           set -euo pipefail
           for pair in amd64:x86_64-unknown-linux-gnu arm64:aarch64-unknown-linux-gnu; do
@@ -80,24 +104,28 @@ jobs:
 
       # Optional Amazon ECR push: a no-op until the owner sets vars.ECR_REGISTRY.
       - name: Configure AWS credentials (OIDC)
-        if: ${{ vars.ECR_REGISTRY != '' }}
+        if: ${{ vars.ECR_REGISTRY != '' && env.TEST_RUN != 'true' }}
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
 
       - name: Log in to Amazon ECR
-        if: ${{ vars.ECR_REGISTRY != '' }}
+        if: ${{ vars.ECR_REGISTRY != '' && env.TEST_RUN != 'true' }}
         uses: aws-actions/amazon-ecr-login@v2
         with:
           registry-type: ${{ vars.ECR_REGISTRY_TYPE || 'private' }}
 
       - uses: docker/build-push-action@v6
+        id: build
         with:
           context: .
           file: Dockerfile.release
           platforms: linux/amd64,linux/arm64
           push: true
+          # BuildKit attestations, stored in the image index next to the platform images.
+          sbom: true
+          provenance: mode=max
           tags: ${{ steps.meta.outputs.tags }}
           labels: |
             org.opencontainers.image.title=axle
@@ -113,9 +141,19 @@ jobs:
             index:org.opencontainers.image.source=https://github.com/ReyemTech/axle
             index:org.opencontainers.image.licenses=Elastic-2.0
 
+      # Signed SLSA provenance for the GHCR digest, also pushed to GHCR as a referrer.
+      # ECR tags share the digest, but the attestation is published for GHCR only.
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ghcr.io/${{ steps.meta.outputs.owner }}/axle
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
       - uses: azure/setup-helm@v4
+        if: ${{ env.TEST_RUN != 'true' }}
 
       - name: Package and push chart
+        if: ${{ env.TEST_RUN != 'true' }}
         env:
           OWNER: ${{ steps.meta.outputs.owner }}
           VERSION: ${{ steps.meta.outputs.version }}
