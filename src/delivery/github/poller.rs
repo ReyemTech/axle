@@ -1592,6 +1592,11 @@ impl Poller {
                 _ => false,
             },
             RoundAction::Cap { rounds } => {
+                // Wait for the head's changed files: a rebase-only push may carry the last
+                // review forward, and the cap is final.
+                if hashed.is_none() {
+                    return false;
+                }
                 // A rebase-only push carries the last review forward; nothing is due.
                 if let (Some(Some(hash)), Some(stored)) =
                     (&hashed, pr.review_marks.diff_hash.as_deref())

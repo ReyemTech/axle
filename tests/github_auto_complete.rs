@@ -1311,3 +1311,50 @@ async fn a_request_for_a_head_the_branch_moved_past_stops_counting() {
     );
     assert_eq!(f.posted().len(), 1);
 }
+
+#[tokio::test]
+async fn at_the_cap_a_rebase_only_push_waits_for_its_files_and_carries_forward() {
+    let f = stages_fx().await;
+    let t = f.linked().await;
+    f.accept_comments();
+    f.max_rounds(1).await;
+    // Codex reviewed OLD (round 1 of 1) with a finding still open: its hash is recorded.
+    let open = gql(
+        OLD,
+        codex_review(OLD),
+        json!([]),
+        json!([thread(false, "2026-11-28T09:30:00Z")]),
+    );
+    f.open_pr(OLD, vec![open]);
+    f.stub.get(
+        FILES,
+        vec![StubResponse::ok(file(
+            "@@ -1,2 +1,2 @@ fn a()\n ctx\n-old\n+new",
+        ))],
+    );
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    assert_eq!(f.pr(&t).await.review_marks.diff_head.as_deref(), Some(OLD));
+    // Rebased, thread resolved; the first read of the new head's files fails, so its
+    // verdict arrives before its patch hash.
+    f.open_pr(HEAD, vec![resolved_findings_on(OLD)]);
+    f.stub.get(
+        FILES,
+        vec![
+            StubResponse::json(422, json!({ "message": "try again" })),
+            StubResponse::ok(file("@@ -31,2 +31,2 @@ fn a()\n ctx\n-old\n+new")),
+        ],
+    );
+    for _ in 0..4 {
+        f.cycle().await;
+    }
+    let pr = f.pr(&t).await;
+    assert!(!pr.review_marks.cap_reached, "{:?}", pr.review_marks);
+    assert!(
+        f.posted().is_empty(),
+        "no cap comment for a rebase-only push"
+    );
+    assert_eq!(pr.review_marks.diff_head.as_deref(), Some(HEAD));
+    assert_eq!(f.task(&t).await.status, TaskStatus::Delivering);
+}
