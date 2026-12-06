@@ -154,7 +154,8 @@ No parameters.
   "unread": 0,
   "wake": { "channel": "claude-socket", "turn_state": "idle" },
   "settings": { "review.max_rounds": { "value": 5, "source": "default", "enforced": true }, "…": "…" },
-  "review_local": { "allowed": true, "reason": "Codex has headroom", "reviewer": "codex" }
+  "review_local": { "allowed": true, "reason": "Codex has headroom", "reviewer": "codex" },
+  "client": { "version": "0.1.11", "latest": "0.2.0", "outdated": true, "upgrade_command": "axl upgrade --yes" }
 }
 ```
 
@@ -178,6 +179,14 @@ auto` the other vendor is used only when your machine has a usable reading for i
 limit; otherwise your own vendor, which a missing reading does not hold. With both at the
 limit, `allowed` is false and `reason` names both. Give the reason in the PR body when you
 skip the review.
+
+`client` is added by the local bridge (`axl bridge`), not the server, because only the
+machine knows which `axl` runs: `version` is the bridge's own version, `latest` the latest
+release from the machine's cache (`~/.axl/cache/latest-release.json`, refreshed at most daily
+by the SessionStart hook; `null` until it is known), `outdated` whether `latest` is newer
+than `version`, and `upgrade_command` what to run. When `outdated` is true, ask the user
+whether to upgrade; only after a yes, run `axl upgrade --yes`, then ask them to restart the
+session. A `whoami` that does not go through the bridge has no `client`.
 
 A `whoami` call whose `_meta` has `"axl/bind": true` and a `threadId` is the Codex hook's
 bind probe ([Which thread is whose](harnesses/codex.md)): the local bridge answers it with

@@ -1,0 +1,224 @@
+//! SessionStart's upgrade notices (fail-open, inside the hook's budget):
+//!
+//! - **Refreshed**: the install manifest was last written by an older axl (Homebrew or the
+//!   installer replaced the binary underneath), so the hook runs `axl install --refresh` in
+//!   process: this binary is the new one. When a harness config changed, the agent is told
+//!   to ask the user to restart the session. A manifest written by a newer axl is left alone,
+//!   so a stale binary never rewrites configs backwards.
+//! - **Outdated**: this axl is older than the session's server (`X-Axl-Server-Version`) or
+//!   than the latest release (`latest_release`, cached a day). The agent is told to ask the
+//!   user, and to run only `axl upgrade --yes`, only after a yes.
+//!
+//! Each notice is shown at most once per session (`<pid>.<session>.notices` next to the
+//! session file). Without a session file, only a fresh start shows them.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use crate::bridge::session_file::{self, SessionInfo};
+use crate::version::VERSION;
+
+/// The refresh notice, naming the version this axl is.
+pub fn refreshed_text(version: &str) -> String {
+    format!(
+        "Axle updated its hooks after an upgrade to v{version}; ask the user to restart this \
+         session."
+    )
+}
+
+/// The outdated notice: this axl `version` is older than `target`.
+pub fn outdated_text(version: &str, target: &str) -> String {
+    format!(
+        "axl {version} is older than {target}. Ask the user whether to upgrade; only if they \
+         say yes, run `{}` in your shell, then ask them to restart this session.",
+        crate::latest_release::UPGRADE_COMMAND
+    )
+}
+
+/// Where the notices this session was shown are recorded.
+pub fn notices_path(session_file: &Path, session: crate::domain::SessionId) -> PathBuf {
+    session_file.with_extension(format!("{session}.notices"))
+}
+
+/// The newest of `server` and `latest` when it is newer than `current`.
+pub fn outdated_target(
+    current: &str,
+    server: Option<&str>,
+    latest: Option<&str>,
+) -> Option<String> {
+    use crate::version::Version;
+    [server, latest]
+        .into_iter()
+        .flatten()
+        .filter_map(|v| Version::parse(v).map(|p| (p, v)))
+        .filter(|(p, _)| Version::parse(current).is_some_and(|c| *p > c))
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, raw)| raw.trim().trim_start_matches('v').to_string())
+}
+
+/// Whether the manifest under `home` was written by an axl older than this one (or before
+/// `installed_by` existed) and records a harness: then a refresh is due.
+pub fn refresh_due(home: &Path) -> bool {
+    let Ok(m) = crate::install::Manifest::load(&crate::client::AxlDir::new(home)) else {
+        return false;
+    };
+    if m.harnesses().is_empty() {
+        return false;
+    }
+    match m.installed_by.as_deref() {
+        None => true,
+        Some(by) => crate::latest_release::newer(VERSION, by),
+    }
+}
+
+/// Never answers: the refresh never asks.
+struct NoPrompt;
+
+impl crate::cli::Prompt for NoPrompt {
+    fn choose(&self, _: &str, _: &[&str]) -> std::io::Result<usize> {
+        Err(std::io::Error::other("the hook never asks"))
+    }
+    fn ask(&self, _: &str) -> std::io::Result<String> {
+        Err(std::io::Error::other("the hook never asks"))
+    }
+}
+
+/// Runs `axl install --refresh` in process when it is due: whether a harness config changed.
+/// Every failure is `false`.
+pub fn refresh_after_upgrade(home: &Path, path_env: Option<std::ffi::OsString>) -> bool {
+    if !refresh_due(home) {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let service_home = home.to_path_buf();
+    let service = move || -> Result<Box<dyn crate::daemon::ServiceControl>, crate::daemon::NoServiceManager> {
+        Err(crate::daemon::NoServiceManager {
+            home: service_home.clone(),
+            port: crate::daemon::DEFAULT_PORT,
+        })
+    };
+    let mut out = Vec::new();
+    let mut env = crate::cli::InstallEnv {
+        home: home.to_path_buf(),
+        path_env,
+        current_exe: exe,
+        interactive: false,
+        prompt: &NoPrompt,
+        out: &mut out,
+        service: &service,
+        login_hooks: crate::cli::LoginHooks::default(),
+        now: time::OffsetDateTime::now_utc(),
+    };
+    // No `codex --version` probe: it can take seconds, and the hook has fewer. Codex keeps
+    // the delegation hooks its config has. Every write is atomic (temp file and rename).
+    crate::cli::install::refresh_with(&mut env, false, false).is_ok_and(|r| !r.changed().is_empty())
+}
+
+/// The server's advertised version, from `GET <server>/healthz`; `None` on any failure.
+pub async fn server_version(client: &reqwest::Client, info: &SessionInfo) -> Option<String> {
+    let url = format!("{}/healthz", info.server_url.trim_end_matches('/'));
+    let res = client.get(url).send().await.ok()?;
+    crate::version::ServerVersions::from_headers(res.headers()).map(|v| v.version)
+}
+
+/// What was found, before the once-per-session filter.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Found {
+    pub refreshed: bool,
+    pub outdated: Option<String>,
+}
+
+/// The notices to inject: `found` minus those already recorded in `record` (then recorded
+/// there). Without a record, `fresh_start` decides. Each notice comes with its key.
+pub fn select(found: &Found, record: Option<&Path>, fresh_start: bool) -> Vec<String> {
+    let mut picked: Vec<(String, String)> = Vec::new();
+    if found.refreshed {
+        picked.push((format!("refreshed {VERSION}"), refreshed_text(VERSION)));
+    }
+    if let Some(target) = &found.outdated {
+        picked.push((format!("outdated {target}"), outdated_text(VERSION, target)));
+    }
+    let Some(path) = record else {
+        return if fresh_start {
+            picked.into_iter().map(|(_, t)| t).collect()
+        } else {
+            Vec::new()
+        };
+    };
+    let mut seen: BTreeSet<String> = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    picked.retain(|(key, _)| !seen.contains(key));
+    if picked.is_empty() {
+        return Vec::new();
+    }
+    seen.extend(picked.iter().map(|(k, _)| k.clone()));
+    // Unrecorded means it would show again on every start: leave it out instead.
+    if session_file::write_private_json(path, &seen).is_err() {
+        return Vec::new();
+    }
+    picked.into_iter().map(|(_, t)| t).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_is_the_newest_newer_version() {
+        assert_eq!(
+            outdated_target("0.1.0", Some("0.2.0"), Some("0.3.0")).as_deref(),
+            Some("0.3.0")
+        );
+        assert_eq!(
+            outdated_target("0.1.0", Some("v0.4.0"), Some("0.3.0")).as_deref(),
+            Some("0.4.0")
+        );
+        assert_eq!(outdated_target("0.5.0", Some("0.2.0"), Some("0.3.0")), None);
+        assert_eq!(outdated_target("0.1.0", None, Some("junk")), None);
+        assert_eq!(outdated_target("0.1.0", None, None), None);
+    }
+
+    #[test]
+    fn texts_name_the_command_and_the_restart() {
+        let t = outdated_text("0.1.0", "0.2.0");
+        assert!(t.contains("axl 0.1.0 is older than 0.2.0"), "{t}");
+        assert!(
+            t.contains("only if they say yes, run `axl upgrade --yes`"),
+            "{t}"
+        );
+        assert!(t.contains("restart this session"), "{t}");
+        assert!(refreshed_text("0.2.0").contains("upgrade to v0.2.0"));
+    }
+
+    #[test]
+    fn each_notice_once_per_record() {
+        let dir = std::env::temp_dir().join(format!("axl-notices-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = dir.join("1.x.notices");
+        let both = Found {
+            refreshed: true,
+            outdated: Some("9.0.0".into()),
+        };
+        assert_eq!(select(&both, Some(&record), false).len(), 2);
+        assert!(
+            select(&both, Some(&record), true).is_empty(),
+            "already shown"
+        );
+        // A newer target is a new notice.
+        let newer = Found {
+            refreshed: true,
+            outdated: Some("9.1.0".into()),
+        };
+        let again = select(&newer, Some(&record), false);
+        assert_eq!(again.len(), 1);
+        assert!(again[0].contains("9.1.0"));
+        // No record: only a fresh start shows them.
+        assert_eq!(select(&both, None, true).len(), 2);
+        assert!(select(&both, None, false).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

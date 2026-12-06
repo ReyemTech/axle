@@ -3730,6 +3730,17 @@ fn instructions_line_present() {
     assert!(axle::install::INSTRUCTIONS.contains(rule));
 }
 
+#[test]
+fn upgrade_rule_present() {
+    let rule = "When Axle says axl is outdated, ask the user whether to upgrade; only after a \
+                yes, run `axl upgrade --yes` (nothing else), then ask them to restart the \
+                session.";
+    assert!(axle::mcp::INSTRUCTIONS.contains(rule));
+    assert!(axle::install::INSTRUCTIONS.contains(rule));
+    let docs = include_str!("../docs/harnesses/claude-code.md");
+    assert!(docs.contains(rule), "docs/harnesses/claude-code.md");
+}
+
 // ---------------------------------------------------------------- task priority
 
 const URGENT_REFUSED: &str =

@@ -152,6 +152,20 @@ restart the sessions anyway to load the new `axl`. If it warned that `axl instal
 failed, or you upgraded with `--no-install`, `AXL_NO_INSTALL=1` or by hand (`brew upgrade`,
 the installer), run `axl install --refresh` yourself, then restart the sessions it names.
 
+## The agent keeps saying axl is outdated
+
+At session start Axle compares this `axl` with the server's version and with the latest
+release on GitHub (one `HEAD` on `releases/latest`, cached a day in
+`~/.axl/cache/latest-release.json`), and tells the agent once per session. The agent should
+ask you; say yes and it runs `axl upgrade --yes`, then restart the session. To stop the
+network check (an air-gapped machine), set `AXL_RELEASES_URL=off` in the harness's
+environment; the server comparison still applies. An offline machine is never blocked: the
+check gives up after 1.5 s and retries an hour later.
+
+If a session start says "Axle updated its hooks after an upgrade", the binary was upgraded
+underneath (Homebrew, the installer) and the hook ran `axl install --refresh` for you: restart
+the session it names.
+
 ## Still stuck
 
 Search the [issues](https://github.com/ReyemTech/axle/issues) or open one with the

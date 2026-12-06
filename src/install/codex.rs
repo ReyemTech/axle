@@ -68,6 +68,21 @@ pub fn delegation_hooks(path_env: Option<&str>) -> bool {
         .is_some_and(|v| v >= MINIMUM)
 }
 
+/// Whether the managed block in `~/.codex/config.toml` already registers the delegation
+/// hooks: the choice an earlier install made, kept by a refresh that must not start `codex`.
+pub fn installed_delegations(home: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(Paths::new(home).config) else {
+        return false;
+    };
+    let Some(start) = text.find(BLOCK_START) else {
+        return false;
+    };
+    let block = &text[start..];
+    let block = block.find(BLOCK_END).map_or(block, |end| &block[..end]);
+    // SubagentStart and SubagentStop are registered for delegations only.
+    block.contains("[[hooks.SubagentStart]]")
+}
+
 /// The hooks an install registers: `EVENTS`, plus `DELEGATION_EVENTS` when `delegations`.
 fn events(delegations: bool) -> Vec<HookSpec> {
     let mut out = EVENTS.to_vec();

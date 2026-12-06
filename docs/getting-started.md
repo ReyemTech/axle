@@ -34,6 +34,13 @@ Check the install:
 axl --version
 ```
 
+Staying current: `axl upgrade` upgrades the way you installed and refreshes the harness
+configs (see [`axl upgrade`](cli.md#axl-upgrade)). Agents notice an outdated `axl` on their
+own: at session start, Axle tells the agent when this `axl` is older than the server or the
+latest release (checked at most once a day), and the agent asks you before running
+`axl upgrade --yes`. After a `brew upgrade` or installer run behind Axle's back, the next
+session start refreshes the harness configs and asks you to restart the session.
+
 ## 2. Connect this machine
 
 One command runs the server and configures your harnesses. Pick the case that fits.

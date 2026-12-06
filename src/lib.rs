@@ -17,6 +17,7 @@ pub mod events;
 pub mod hook;
 pub mod http;
 pub mod install;
+pub mod latest_release;
 pub mod mcp;
 pub mod metrics;
 pub mod service;
