@@ -241,3 +241,54 @@ async fn a_server_error_is_reported_and_keeps_nothing() {
     assert!(!path.exists());
     assert!(!part(&path).exists());
 }
+
+// Two backups to one path at once: exactly one wins, and the loser removes nothing of the
+// winner's (its `.part` or the finished file).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_backups_to_one_path_never_clobber_each_other() {
+    let (_store, _db, url) = seeded_db().await;
+    for round in 0..10 {
+        let dir = TempDir::new();
+        let path = dir.0.join(format!("race-{round}.db"));
+        let args = || BackupArgs {
+            path: path.clone(),
+            database_url: Some(url.clone()),
+            server_url: None,
+            no_browser: true,
+        };
+        let ((a, _), (b, _)) = tokio::join!(run(&dir.0, args()), run(&dir.0, args()));
+        assert!(
+            a.is_ok() != b.is_ok(),
+            "exactly one must win: {a:?} / {b:?}"
+        );
+        assert_eq!(projects(&path).await, ["github.com/acme/web"]);
+        assert!(!part(&path).exists());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .filter(|n| n != path.file_name().unwrap())
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+}
+
+// A destination that appears between the check and the publish is never replaced.
+#[test]
+fn publish_never_replaces_a_destination_that_appeared() {
+    let dir = TempDir::new();
+    let part = dir.0.join("x.db.part");
+    let dest = dir.0.join("x.db");
+    std::fs::write(&part, b"backup").unwrap();
+    std::fs::write(&dest, b"someone else's").unwrap();
+    let err = axle::cli::db::publish(&part, &dest)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("will not overwrite"), "{err}");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"someone else's");
+    // Without a clash it publishes and the part is gone.
+    std::fs::remove_file(&dest).unwrap();
+    axle::cli::db::publish(&part, &dest).unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"backup");
+    assert!(!part.exists());
+}

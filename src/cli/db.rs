@@ -135,11 +135,20 @@ async fn check_copy(path: &Path) -> Result<i64, ClientError> {
 pub async fn backup(env: &mut HostEnv<'_>, args: BackupArgs) -> Result<BackupOutcome, ClientError> {
     refuse_existing(&args.path)?;
     let part_file = part_path(&args.path);
-    if part_file.exists() {
-        return Err(usage(format!(
-            "{} exists, perhaps from a backup that is still running; remove it if not",
-            part_file.display()
-        )));
+    // Creating `.part` claims this backup's ownership of it; only then may it be removed.
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part_file)
+    {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(usage(format!(
+                "{} exists, perhaps from a backup that is still running; remove it if not",
+                part_file.display()
+            )));
+        }
+        Err(e) => return Err(e.into()),
     }
     let mut part = Part {
         path: part_file,
@@ -155,9 +164,7 @@ pub async fn backup(env: &mut HostEnv<'_>, args: BackupArgs) -> Result<BackupOut
         None => remote(env, &args, &part.path).await?,
     };
     let schema_version = check_copy(&part.path).await?;
-    // Checked again: another process may have created it meanwhile.
-    refuse_existing(&args.path)?;
-    std::fs::rename(&part.path, &args.path)?;
+    publish(&part.path, &args.path)?;
     part.armed = false;
     let _ = writeln!(
         env.out,
@@ -171,6 +178,28 @@ pub async fn backup(env: &mut HostEnv<'_>, args: BackupArgs) -> Result<BackupOut
         sha256,
         schema_version,
     })
+}
+
+/// Moves the finished `part` to `dest` without ever replacing a `dest` that appeared
+/// meanwhile: a hard link (which fails when `dest` exists), then `part` is removed. On a
+/// file system without hard links it falls back to a checked rename. `part` stays in place
+/// on failure; the caller removes it.
+pub fn publish(part: &Path, dest: &Path) -> Result<(), ClientError> {
+    match std::fs::hard_link(part, dest) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(part);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            refuse_existing(dest)?;
+            Err(e.into())
+        }
+        Err(_) => {
+            refuse_existing(dest)?;
+            std::fs::rename(part, dest)?;
+            Ok(())
+        }
+    }
 }
 
 /// `VACUUM INTO` from the database at `url` (no migrations run, nothing is created).
@@ -201,12 +230,19 @@ async fn local(url: &str, part: &Path) -> Result<(u64, String), ClientError> {
         .connect()
         .await
         .map_err(|e| usage(format!("cannot open the database in DATABASE_URL: {e}")))?;
-    sqlx::query("VACUUM INTO ?1")
-        .bind(dest)
+    // VACUUM INTO refuses any existing file, even the empty `.part` this backup owns, so it
+    // writes a scratch file of its own that then replaces `.part`.
+    let scratch = Part {
+        path: PathBuf::from(format!("{dest}.vacuum-{}", uuid::Uuid::now_v7())),
+        armed: true,
+    };
+    let result = sqlx::query("VACUUM INTO ?1")
+        .bind(scratch.path.to_string_lossy().into_owned())
         .execute(&mut conn)
-        .await
-        .map_err(|e| usage(format!("the backup failed: {e}")))?;
+        .await;
     let _ = sqlx::Connection::close(conn).await;
+    result.map_err(|e| usage(format!("the backup failed: {e}")))?;
+    std::fs::rename(&scratch.path, part)?;
     Ok(sha256_file(part)?)
 }
 
@@ -262,9 +298,10 @@ async fn remote(
         .map(|s| s.to_ascii_lowercase())
         .ok_or_else(|| ClientError::Server(format!("the server sent no {SHA256_HEADER}")))?;
     let want_size: Option<u64> = header("content-length").and_then(|v| v.parse().ok());
+    // `.part` was created (and is owned) by `backup`.
     let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .create_new(true)
+        .truncate(true)
         .open(part)?;
     let mut hasher = Sha256::new();
     let mut size = 0u64;
