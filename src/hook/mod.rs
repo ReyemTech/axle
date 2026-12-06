@@ -7,7 +7,9 @@
 //! to the output budget (`budget`: Claude Code cuts hook output over ~10,000 characters). When the session resumes (`source` is `compact`, `resume` or
 //! `clear`), the status line becomes a resume block instead: `POST /v1/resume` records the
 //! session's workspace, renews its leases and returns, per held task, where its work lives
-//! and its last post. PreCompact (Claude Code) only records the workspace
+//! and its last post. SessionStart also adds the upgrade notices (`upgrade`): a refresh of
+//! the harness configs after the binary was upgraded underneath, and "this axl is older than
+//! the server or the latest release", each once per session. PreCompact (Claude Code) only records the workspace
 //! (`POST /v1/workspace`), so it is fresh when the context is summarised; it prints nothing
 //! and never blocks compaction. PostToolUse reminds a session once when it edits or runs a
 //! shell command without holding a task (a reminder, never a block). Stop also reports the
@@ -59,6 +61,7 @@ pub mod format;
 pub mod guard;
 pub mod nudge;
 pub mod rewake;
+pub mod upgrade;
 
 /// The whole HTTP exchange (connect included) gives up after this.
 pub const HTTP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -1084,11 +1087,15 @@ async fn session_start(
     let input = StartInput::read(stdin);
     let full_rules = !matches!(input.source.as_deref(), Some("compact" | "resume"));
     let locator = crate::bridge::drivers::Locator::from_env(&|k| env(k));
-    let (extra, mut stderr) =
-        match session_start_extra(harness, &input, locator, home, env_token).await {
-            Ok(found) => found,
-            Err(e) => (StartExtra::default(), Some(e)),
-        };
+    let (found, notices) = tokio::join!(
+        session_start_extra(harness, &input, locator, home, env_token),
+        upgrade_notices(harness, &input, home, env),
+    );
+    let (mut extra, mut stderr) = match found {
+        Ok(found) => found,
+        Err(e) => (StartExtra::default(), Some(e)),
+    };
+    extra.upgrade = notices;
     let mut room = budget::room(Event::SessionStart.name(), &[("additionalContext", "")]);
     // Room for the line `run` adds when a Codex thread cannot be tied to one bridge.
     if harness == Harness::Codex {
@@ -1117,6 +1124,55 @@ async fn session_start(
     }
 }
 
+/// The upgrade notices (`upgrade`): a refresh when the install manifest is from an older axl,
+/// and "this axl is outdated" against the session's server and the latest release, all
+/// concurrently under the network budget. Each is shown once per session; anything that
+/// fails or runs out of time is silence.
+async fn upgrade_notices(
+    harness: Harness,
+    input: &StartInput,
+    home: Option<&Path>,
+    env: &(dyn Fn(&str) -> Option<String> + Sync),
+) -> Vec<String> {
+    let Some(home) = home else {
+        return Vec::new();
+    };
+    let session = find_session(home, harness);
+    let refresh_home = home.to_path_buf();
+    let path_env = env("PATH").map(std::ffi::OsString::from);
+    let work = async {
+        tokio::join!(
+            async {
+                tokio::task::spawn_blocking(move || {
+                    upgrade::refresh_after_upgrade(&refresh_home, path_env)
+                })
+                .await
+                .unwrap_or(false)
+            },
+            crate::latest_release::latest(home, env),
+            async {
+                let (_, info) = session.as_ref()?;
+                upgrade::server_version(&client(info).ok()?, info).await
+            },
+        )
+    };
+    let Ok((refreshed, latest, server)) = budget(work).await else {
+        return Vec::new();
+    };
+    let found = upgrade::Found {
+        refreshed,
+        outdated: upgrade::outdated_target(
+            crate::version::VERSION,
+            server.as_deref(),
+            latest.as_deref(),
+        ),
+    };
+    let record = session
+        .as_ref()
+        .map(|(pid, info)| upgrade::notices_path(&session_file::path(home, *pid), info.session_id));
+    upgrade::select(&found, record.as_deref(), !input.resuming())
+}
+
 /// What a compaction or resume gets instead of the whole rules: they are still in the
 /// session's Axle instructions.
 pub const RULES_POINTER: &str = "Axle rules: unchanged since this session started, so not repeated here.\n\
@@ -1132,6 +1188,8 @@ struct StartExtra {
     handoff: Option<ResumeHandoff>,
     held: Option<HeldView>,
     adopt: Option<String>,
+    /// The upgrade notices (`upgrade`), each at most once per session.
+    upgrade: Vec<String>,
     /// Unread mail, oldest first, as the server sent it.
     mail: Vec<Item>,
     /// Where the mail shown is recorded; `None` without a session.
@@ -1145,7 +1203,8 @@ enum HeldView {
 }
 
 /// The SessionStart context in `room` escaped bytes, and the mail it lists. Filled in
-/// priority order: the adopt notice and the human's own messages (with the mail count),
+/// priority order: the adopt notice, the upgrade notices and the human's own messages (with
+/// the mail count),
 /// then the rules (whole on a fresh start or `/clear`, else `RULES_POINTER`), the session
 /// handoff (cut to fit, keeping `HANDOFF_RESERVE`), the held tasks (whole entries), and the
 /// rest of the mail. Shown in the order rules, handoff, tasks, notice, mail.
@@ -1161,6 +1220,11 @@ fn compose_start<'a>(
         .adopt
         .as_ref()
         .filter(|a| take(&mut left, json_len(a) + PART_SEP));
+    let upgrade: Vec<&String> = x
+        .upgrade
+        .iter()
+        .filter(|n| take(&mut left, json_len(n) + PART_SEP))
+        .collect();
     let picked = ordered(mail.iter().collect());
     // The human's messages and the count line come first; the rest of the mail last.
     let human = budget::fit_mail(&picked, 0, left).map_or(0, |(t, _)| json_len(&t) + PART_SEP);
@@ -1182,6 +1246,7 @@ fn compose_start<'a>(
     parts.extend(handoff);
     parts.extend(held);
     parts.extend(adopt.cloned());
+    parts.extend(upgrade.into_iter().cloned());
     let shown = match mail {
         Some((text, shown)) => {
             parts.push(text);
@@ -2301,6 +2366,28 @@ fn write_seen(path: &PathBuf, seen: &[String]) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn upgrade_notices_take_priority_over_the_rules() {
+        use super::budget::{PART_SEP, json_len};
+        use super::{RULES_POINTER, StartExtra, compose_start, upgrade};
+        let notice = upgrade::outdated_text("0.1.0", "0.2.0");
+        let x = StartExtra {
+            upgrade: vec![notice.clone()],
+            ..StartExtra::default()
+        };
+        // Room for everything: the full rules, then the notice.
+        let (ctx, _) = compose_start(true, &x, &[], 100_000);
+        assert!(ctx.starts_with("## Axle"), "{ctx}");
+        assert!(ctx.ends_with(&notice), "{ctx}");
+        // Room for the notice and the pointer only: the full rules give way first.
+        let room = json_len(&notice) + json_len(RULES_POINTER) + 2 * PART_SEP;
+        let (ctx, _) = compose_start(true, &x, &[], room);
+        assert_eq!(ctx, format!("{RULES_POINTER}\n\n{notice}"));
+        // Room for the notice alone: it stays.
+        let (ctx, _) = compose_start(true, &x, &[], json_len(&notice) + PART_SEP);
+        assert_eq!(ctx, notice);
+    }
     use super::{Harness, Item, SessionProject, adopt_line, clean, framed};
 
     #[test]

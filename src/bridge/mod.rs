@@ -1132,6 +1132,29 @@ fn bridge_too_old_text(server_url: &str, min_client: &str) -> String {
     )
 }
 
+/// `whoami`'s answer with `client` added: this bridge's axl version, the cached latest
+/// release, whether this axl is outdated and the command to upgrade it
+/// (`latest_release::client_view`). Added here, like the identity headers, because only the
+/// machine knows which axl runs; the cache is read, never the network. An error, or an
+/// answer that is not a JSON object, passes through unchanged.
+pub fn with_client_view(mut result: CallToolResult, home: Option<&Path>) -> CallToolResult {
+    if result.is_error == Some(true) {
+        return result;
+    }
+    let Some(ContentBlock::Text(text)) = result.content.first_mut() else {
+        return result;
+    };
+    let Ok(serde_json::Value::Object(mut map)) = serde_json::from_str(&text.text) else {
+        return result;
+    };
+    map.insert(
+        "client".to_string(),
+        crate::latest_release::client_view(home),
+    );
+    text.text = serde_json::Value::Object(map).to_string();
+    result
+}
+
 fn unavailable(reason: &str) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(format!("{UNAVAILABLE}: {reason}"))])
 }
@@ -1195,7 +1218,10 @@ impl ServerHandler for Bridge {
             && self.forget_native(session).await
         {
             session = self.session_for(&meta).await;
-            result = self.call_as(session, request).await;
+            result = self.call_as(session, request.clone()).await;
+        }
+        if request.name == codex_binding::PROBE_TOOL {
+            result = with_client_view(result, self.inner.config.home.as_deref());
         }
         Ok(result.into())
     }

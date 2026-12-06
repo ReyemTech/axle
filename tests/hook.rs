@@ -86,6 +86,8 @@ fn hook_envs(
         .args(args)
         .env_clear()
         .env("HOME", home)
+        // Never the real release check: tests that want it pass a local stub URL.
+        .env("AXL_RELEASES_URL", "off")
         .envs(envs.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -141,6 +143,7 @@ fn raw(home: &Path, args: &[&str]) -> Out {
         .args(args)
         .env_clear()
         .env("HOME", home)
+        .env("AXL_RELEASES_URL", "off")
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -284,11 +287,24 @@ async fn a_too_old_client_stays_fail_open_and_names_axl_upgrade() {
         assert_eq!(o.stderr.lines().count(), 1, "{event}: {:?}", o.stderr);
         assert!(o.stderr.contains("axl upgrade"), "{event}: {:?}", o.stderr);
         if event == "session-start" {
-            rules_only(&o, "SessionStart");
+            // The rules, then (once per session) the notice to ask the user about upgrading.
+            let v: Value = serde_json::from_str(&o.stdout).unwrap();
+            let ctx = v["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap();
+            let rules = axle::install::INSTRUCTIONS.trim_end();
+            let notice = axle::hook::upgrade::outdated_text(axle::version::VERSION, "99.0.0");
+            assert_eq!(ctx, format!("{rules}\n\n{notice}"));
         } else {
             assert_eq!(o.stdout, "", "{event}: no notice in hook output");
         }
     }
+    // A second start in the same session: the rules alone.
+    let h = home.0.clone();
+    let o = tokio::task::spawn_blocking(move || hook(&h, "session-start", "{}", Some("tok")))
+        .await
+        .unwrap();
+    rules_only(&o, "SessionStart");
 }
 
 #[test]

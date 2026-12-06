@@ -457,7 +457,10 @@ pub struct TaskCompleteParams {
 impl AxleMcp {
     #[tool(description = described!(
         "Who you are: project, agent, session, the tasks you hold, your unread count and \
-         the settings that apply to your project. Call it after a restart or compaction."
+         the settings that apply to your project. Call it after a restart or compaction. \
+         Through the local bridge it also has `client` (this axl's version, the latest \
+         release, `outdated`, `upgrade_command`): when outdated, ask the user before running \
+         `axl upgrade --yes`."
     ))]
     async fn whoami(&self, Extension(parts): Extension<Parts>) -> CallToolResult {
         let me = me!(self, parts);
