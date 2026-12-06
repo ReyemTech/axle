@@ -742,7 +742,7 @@ meanwhile its sessions land on the renamed agents anyway.
 
 Active tokens with more than one scope grant list their scopes in the row. To add a grant,
 enter a scope ID and select **Grant scope**. Run `axl scope list` with a token that has the
-scope to find its ID. Select **Revoke scope** beside a scope to remove that grant. If you
+scope to find its ID; a hint beside the **Scope ID** field says so too. Select **Revoke scope** beside a scope to remove that grant. If you
 remove the scope for this Tokens page, the token leaves the list. To remove all access,
 use **Revoke** on the token itself.
 
