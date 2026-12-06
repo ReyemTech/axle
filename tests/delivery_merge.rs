@@ -411,6 +411,7 @@ async fn blocking_findings_the_setting_and_the_token_are_checked_again() {
                 review_cursor: 0,
                 rounds: None,
                 repo: "acme/web".into(),
+                codex_commits: vec![],
                 findings: vec![NewFinding {
                     comment_id: 5,
                     severity: Severity::P1,
@@ -1269,6 +1270,7 @@ async fn merge_picks_the_bottom_open_pr_of_the_stack() {
                 review_cursor: 0,
                 rounds: None,
                 repo: "acme/web".into(),
+                codex_commits: vec![],
                 findings: vec![NewFinding {
                     comment_id: 9,
                     severity: Severity::P1,

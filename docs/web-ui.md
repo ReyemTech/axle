@@ -374,12 +374,16 @@ A card is one of:
   task is done or cancelled, or they stop sharing files; a PR closed and reopened, or replaced by another PR, starts a new
   count. No message is sent for an
   overlap.
-- **Review cap reached**: an open task whose open PR has as many review rounds (`@codex review`
-  comments, counted by the [GitHub source](delivery.md#review-rounds-and-findings)) as its
+- **Review cap reached**: an open task whose open PR has as many review rounds (commits Codex
+  reviewed, counted by the [GitHub source](delivery.md#review-rounds-and-findings)) as its
   project's [`review.max_rounds`](#settings), or more: "5 of 5 review rounds on PR #12", with
-  **Open the PR** and a link to the task. Agents stop requesting reviews at the cap. The card
+  **Open the PR** and a link to the task. Axle stops requesting reviews at the cap and never
+  auto-completes the task. The card
   shows once per PR and goes away when you raise the setting above the count, the PR closes
   or merges, or the task ends.
+- **Review round needed**: a review round is due on an open PR under the cap and Axle has no
+  write token (`AXL_GITHUB_MERGE_TOKEN`) to post `@codex review`; its agent was told to post
+  it. With **Open the PR** and a link to the task; it goes away once Codex reviews the head.
 - **Handoff ready**: a session saved its [session handoff](concepts.md#session-handoff) and
   waits for you to type `/clear` in it ("Handoff ready — type /clear in claude-code on mac",
   with the herdr or tmux pane when known). **Cancel handoff** keeps the session as it is.
@@ -784,7 +788,7 @@ that project's row on **Projects**, where they are set.
 | `ui.board_column_cap` | 4 to 50, default 12 | Cards a board column shows before **Show N more** (not the Done column, which has its own limit, nor the delivery stage columns, which show every card; the Shipping column is capped). A project's value applies on its filtered board. |
 | `ui.board_delivery_layout` | single, stages | Work in delivery on the board: one **Shipping** column whose cards are tagged with what they wait on (single), or one column per delivery stage (stages). A project's value applies on its filtered board. |
 | `ui.usage_display` | both, tokens, cost; currency USD | What a task page's usage line shows. Prices are in US dollars, the only currency for now. |
-| `review.max_rounds` | 1 to 20, default 5 | Review rounds (`@codex review` comments) on one pull request. At the cap agents stop requesting reviews and tell you, and the task shows in Needs you as "Review cap reached" until you raise it above the count. |
+| `review.max_rounds` | 1 to 20, default 5 | Codex review rounds (commits Codex reviewed) on one pull request; Axle posts `@codex review` for each round after the first. At the cap Axle stops requesting reviews, posts one note on the PR, never auto-completes the task, and the task shows in Needs you as "Review cap reached" until you raise it above the count. |
 | `review.blocking_severity` | P2, P1, P3 | Review findings at this severity or worse (P1 is worse than P2) must be fixed before merge; agents file the rest as follow-up subtasks. The task page splits a PR's open findings into blocking and not blocking by it. |
 | `review.local` | on, off (default on) | Review locally before pushing: agents review their own diff before each push of a pull request branch and fix what it finds, when the reviewer's subscription has headroom. |
 | `review.local_rounds` | 1 to 5, default 2 | Most local review rounds before a push; agents stop early once a round finds nothing at the blocking severity or worse. They do not count toward `review.max_rounds`. |

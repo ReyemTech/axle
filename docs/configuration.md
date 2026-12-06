@@ -24,7 +24,7 @@ variables.
 | `AXL_WAKE_MAX_DEPTH` | `2` | Longest chain of work requests: a request raised while working on a request counts one deeper. A request past the limit, or one that would loop back to a project already in its chain, is refused. A positive whole number. |
 | `AXL_PRICES_FILE` | unset | A TOML file of API prices merged over the built-in table (see [Prices](#prices)). A file that cannot be read or parsed stops the server at start. Blank means unset. |
 | `AXL_GITHUB_TOKEN` | unset | A read-only, fine-grained GitHub token for the [GitHub delivery source](delivery.md#github). Unset or blank: the source is off, and projects with delivery stages show "GitHub token missing". It is never logged, returned or shown. A new token needs a restart. |
-| `AXL_GITHUB_MERGE_TOKEN` | unset | A second fine-grained token, with Contents and Pull requests read and write, used for **Merge PR** and, when `delivery.retarget_stacked` is on, retargeting stacked child PRs after their parent merges ([stacked pull requests](delivery.md#stacked-pull-requests)). Needs `AXL_GITHUB_TOKEN` too. Unset or blank: no UI merges and the poller gives a manual retarget command. Never logged, returned or shown. A new token needs a restart. |
+| `AXL_GITHUB_MERGE_TOKEN` | unset | A second fine-grained token, with Contents and Pull requests read and write, used for **Merge PR**, for posting `@codex review` requests and the review-cap note on PRs ([review rounds](delivery.md#review-rounds-and-findings)), and, when `delivery.retarget_stacked` is on, retargeting stacked child PRs after their parent merges ([stacked pull requests](delivery.md#stacked-pull-requests)). Needs `AXL_GITHUB_TOKEN` too. Unset or blank: no UI merges, no review requests (agents are asked to post them) and the poller gives a manual retarget command. Never logged, returned or shown. A new token needs a restart. |
 | `AXL_GITHUB_POLL_SECS` | `90` | Seconds between GitHub poll cycles. At least `30`. |
 | `AXL_GITHUB_MAX_REQUESTS_PER_CYCLE` | `100` | The most GitHub requests one cycle makes, `2` to `100` (one CI read is two requests, so a lower value would never read CI; startup refuses it). The poller also stays under a tenth of GitHub's last reported remaining budget; this only lowers the ceiling. |
 | `AXL_GITHUB_API_URL` | `https://api.github.com` | The GitHub API base. Must be `https://`, except for a loopback host (a test stub). The token is sent only here. |
@@ -62,8 +62,8 @@ window resets; a reading older than 15 minutes, or past its reset, counts as no 
 [harness limits](concepts.md#harness-limits-and-autonomys-gate)).
 
 **Local review before pushing** (per project, all enforced): agents review their own diff
-locally before each push of a pull request branch and fix what it finds, so `@codex review`
-on GitHub becomes a final check. Local rounds do not count toward `review.max_rounds`.
+locally before each push of a pull request branch and fix what it finds, so the review rounds Axle
+requests on GitHub become a final check. Local rounds do not count toward `review.max_rounds`.
 
 | Key | Values | Default | What it does |
 |---|---|---|---|

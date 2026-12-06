@@ -710,7 +710,8 @@ macro_rules! pr_cols {
          state, merged_at, merge_commit_sha, ci_state, ci_failing, checked_at, mergeable,
          review_state, review_comment_cursor, review_cursor, review_rounds,
          linked_at, stacked_on_task, stacked_on_number, restack_sha, default_branch,
-         ci_failing_since, closed_at"
+         ci_failing_since, closed_at, codex_commits, review_requested_head, review_wanted_head,
+         review_cap_reached, review_cap_noted, review_diff_head, review_diff_hash"
     };
 }
 
@@ -743,6 +744,17 @@ pub(super) fn pr_from(row: &SqliteRow) -> StoreResult<TaskPr> {
         review_comment_cursor: row.try_get("review_comment_cursor")?,
         review_cursor: row.try_get("review_cursor")?,
         review_rounds: row.try_get("review_rounds")?,
+        review_marks: crate::domain::ReviewMarks {
+            codex_commits: crate::domain::ReviewMarks::parse_codex(
+                row.try_get::<&str, _>("codex_commits")?,
+            ),
+            requested_head: row.try_get("review_requested_head")?,
+            wanted_head: row.try_get("review_wanted_head")?,
+            cap_reached: row.try_get::<bool, _>("review_cap_reached")?,
+            cap_noted: row.try_get::<bool, _>("review_cap_noted")?,
+            diff_head: row.try_get("review_diff_head")?,
+            diff_hash: row.try_get("review_diff_hash")?,
+        },
         linked_at: ts::dec(row.try_get("linked_at")?)?,
         position: 1,
         of: 1,

@@ -214,6 +214,7 @@ pub(crate) mod tests {
             review_comment_cursor: 0,
             review_cursor: 0,
             review_rounds: 0,
+            review_marks: Default::default(),
             linked_at: T0,
             position: 1,
             of: 1,

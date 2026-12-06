@@ -686,6 +686,7 @@ mod stack_tests {
             review_comment_cursor: 0,
             review_cursor: 0,
             review_rounds: 0,
+            review_marks: Default::default(),
             linked_at: datetime!(2026-12-02 10:00 UTC) + time::Duration::minutes(minute.into()),
             position: 0,
             of: 0,

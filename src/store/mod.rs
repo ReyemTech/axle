@@ -562,6 +562,11 @@ pub trait Store: Send + Sync {
     /// rewritten), then posts `w.note`. `false` (nothing written) otherwise, so the same
     /// reviews are never posted twice.
     async fn record_review(&self, w: &ReviewWrite) -> StoreResult<bool>;
+    /// Writes one review-round mark (`w.mark`, see `ReviewMark`) on `w.task`'s linked PR
+    /// `w.number`, as a single guarded statement whose `WHERE` is the rule, then posts
+    /// `w.note` in the same transaction. `false` (nothing written, no note) when the guard
+    /// does not hold, so of two racing writers exactly one wins.
+    async fn mark_review(&self, w: &ReviewMarkWrite) -> StoreResult<bool>;
     /// The review findings of `task`'s linked PR (those left on another PR it was linked to
     /// before are not), oldest first.
     async fn review_findings(&self, task: TaskId)

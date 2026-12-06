@@ -1096,8 +1096,11 @@ pub struct TaskPr {
     pub review_comment_cursor: i64,
     /// The newest review id already posted to the task's thread.
     pub review_cursor: i64,
-    /// Review rounds requested on the PR: its `@codex review` comments.
+    /// Review rounds on the PR: the distinct commits Codex reviewed, plus one for a request
+    /// Axle posted that Codex has not answered yet. Never goes down.
     pub review_rounds: i64,
+    /// What Axle keeps to request review rounds itself (see `ReviewMarks`).
+    pub review_marks: ReviewMarks,
     /// When the PR was linked: the tiebreak of the stack order.
     pub linked_at: OffsetDateTime,
     /// The PR's place in its task's stack (1-based), computed on read by `stack_order`.
@@ -1118,6 +1121,74 @@ pub struct TaskPr {
     /// When Axle first saw the PR leave `open` (GitHub's `merged_at` for a merge); cleared on
     /// a reopen. The start of a "PR closed unmerged" or "Merged elsewhere" card.
     pub closed_at: Option<OffsetDateTime>,
+}
+
+/// What Axle keeps on a linked PR to request Codex review rounds itself
+/// (`service::delivery::review_rounds`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewMarks {
+    /// The commits Codex reviewed, lowercase, oldest seen first (a receipt may give a prefix).
+    pub codex_commits: Vec<String>,
+    /// The head Axle posted `@codex review` for.
+    pub requested_head: Option<String>,
+    /// The head that needed a round while Axle had no write token (its owner was told).
+    pub wanted_head: Option<String>,
+    /// A round was due at `review.max_rounds`: Axle stops, and the PR never auto-completes
+    /// (with or without a write token).
+    pub cap_reached: bool,
+    /// The "review cap reached" comment was posted on the PR.
+    pub cap_noted: bool,
+    /// The head whose patch hash is `diff_hash`: the last reviewed head, or one a review was
+    /// carried forward to after a rebase-only push.
+    pub diff_head: Option<String>,
+    pub diff_hash: Option<String>,
+}
+
+impl ReviewMarks {
+    /// Whether Codex reviewed `sha` (a stored prefix of it counts, and the other way round).
+    pub fn codex_reviewed(&self, sha: &str) -> bool {
+        sha_listed(&self.codex_commits, sha)
+    }
+
+    /// `codex_commits` as stored: space-separated.
+    pub fn codex_text(&self) -> String {
+        self.codex_commits.join(" ")
+    }
+
+    /// `codex_commits` from its stored text.
+    pub fn parse_codex(text: &str) -> Vec<String> {
+        text.split_whitespace().map(str::to_string).collect()
+    }
+}
+
+/// Whether `sha` is in `list`, a prefix of either side matching (receipts may give 7+ chars).
+pub fn sha_listed(list: &[String], sha: &str) -> bool {
+    let sha = sha.to_ascii_lowercase();
+    !sha.is_empty()
+        && list
+            .iter()
+            .any(|c| !c.is_empty() && (c.starts_with(&sha) || sha.starts_with(c.as_str())))
+}
+
+/// `known` with `more` added: each new commit once (a prefix of a known one, or the other way
+/// round, is the same commit; the longer spelling is kept), in the order first seen.
+pub fn merge_commits(known: &[String], more: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for sha in known.iter().chain(more) {
+        let sha = sha.to_ascii_lowercase();
+        if sha.is_empty() {
+            continue;
+        }
+        match out
+            .iter_mut()
+            .find(|c| c.starts_with(&sha) || sha.starts_with(c.as_str()))
+        {
+            Some(c) if sha.len() > c.len() => *c = sha,
+            Some(_) => {}
+            None => out.push(sha),
+        }
+    }
+    out
 }
 
 /// A review comment on a linked PR that carries a severity badge (see `Severity`).

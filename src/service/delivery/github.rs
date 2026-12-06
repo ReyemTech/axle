@@ -11,13 +11,14 @@ use super::{DeliveryError, DeliveryService, signal_kind};
 use crate::delivery::github::api::{
     CheckRuns, CombinedStatus, IssueComment, PullRequest, Review, ReviewComment,
 };
-use crate::delivery::github::findings::{findings, only_author_replies, review_rounds};
+use crate::delivery::github::findings::{codex_commits, findings, only_author_replies};
 use crate::delivery::links::{RepoRef, find_short_ids};
 use crate::delivery::stages::implied_between;
 use crate::domain::{
     Actor, Address, CiState, DeliverySignal, DeliveryStage, FindingState, HealthState, Importance,
     Message, MessageId, MessageKind, PrLinkedBy, PrState, ReviewState, SignalOutcome, SignalSource,
-    Task, TaskEvent, TaskEventKind, TaskId, TaskPr, TaskStatus, WakeTrigger, short_id,
+    Task, TaskEvent, TaskEventKind, TaskId, TaskPr, TaskStatus, WakeTrigger, merge_commits,
+    sha_listed, short_id,
 };
 use crate::events::Event;
 use crate::mcp::defuse;
@@ -938,7 +939,24 @@ impl DeliveryService {
         let Some(number) = pr.number else {
             return Ok(false);
         };
-        let rounds = conversation.map(review_rounds);
+        // Rounds: the distinct commits Codex reviewed, plus a request Axle posted for a head it
+        // has not reviewed yet.
+        let seen = codex_commits(
+            reviews.unwrap_or_default(),
+            conversation.unwrap_or_default(),
+        );
+        let known = merge_commits(&pr.review_marks.codex_commits, &seen);
+        // Only a request for the current head is pending: one for a head the branch has
+        // moved past is superseded (Codex reviews the new head, or Axle asks again for it).
+        let pending = pr.review_marks.requested_head.as_deref().is_some_and(|h| {
+            pr.head_sha
+                .as_deref()
+                .is_some_and(|head| head.eq_ignore_ascii_case(h))
+                && !sha_listed(&known, h)
+        });
+        let new_commits = known.len() > pr.review_marks.codex_commits.len();
+        let rounds = (reviews.is_some() || conversation.is_some())
+            .then(|| known.len() as i64 + i64::from(pending));
         let (findings, settled) = match comments {
             Some(comments) => {
                 let known = self.store.review_findings(task.id).await?;
@@ -963,7 +981,7 @@ impl DeliveryService {
             }
             None => (Vec::new(), Vec::new()),
         };
-        let more_rounds = rounds.is_some_and(|r| r > pr.review_rounds);
+        let more_rounds = new_commits || rounds.is_some_and(|r| r > pr.review_rounds);
         let state = reviews.map_or(pr.review_state, review_state);
         let new_reviews: Vec<&Review> = reviews
             .unwrap_or_default()
@@ -1059,6 +1077,7 @@ impl DeliveryService {
                 review_cursor,
                 rounds,
                 repo: pr.repo.clone(),
+                codex_commits: seen,
                 findings,
                 settled,
                 note: note.clone(),
@@ -1136,6 +1155,7 @@ impl DeliveryService {
                 review_cursor: pr.review_cursor,
                 rounds: None,
                 repo: pr.repo.clone(),
+                codex_commits: Vec::new(),
                 findings: Vec::new(),
                 settled,
                 note: None,
@@ -1407,6 +1427,7 @@ mod tests {
             state: state.into(),
             body: None,
             html_url: None,
+            commit_id: None,
         }
     }
 

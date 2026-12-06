@@ -15,7 +15,9 @@ use axle::domain::{
 use axle::service::delivery::DeliveryService;
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{Caller, Completion, NewTask, TaskService};
-use axle::store::{CiWrite, NewFinding, PrSnapshot, ReviewWrite, Store};
+use axle::store::{
+    CiWrite, NewFinding, PrSnapshot, ReviewMark, ReviewMarkWrite, ReviewWrite, Store,
+};
 use time::macros::datetime;
 
 const T0: time::OffsetDateTime = datetime!(2026-11-28 10:00 UTC);
@@ -508,6 +510,7 @@ store_matrix!(
             review_cursor: reviews,
             rounds: None,
             repo: "acme/web".into(),
+            codex_commits: vec![],
             findings: Vec::new(),
             settled: Vec::new(),
             note: note.then(|| g.note(t.id, "review")),
@@ -576,6 +579,7 @@ store_matrix!(
             review_cursor: 0,
             rounds,
             repo: "acme/web".into(),
+            codex_commits: vec![],
             findings,
             settled,
             note: None,
@@ -670,6 +674,7 @@ store_matrix!(findings_and_rounds_follow_the_linked_pr, |store: Arc<
                 review_cursor: 0,
                 rounds: Some(4),
                 repo: "acme/web".into(),
+                codex_commits: vec![],
                 findings: vec![finding(7, Severity::P2)],
                 settled: Vec::new(),
                 note: None,
@@ -727,6 +732,7 @@ store_matrix!(
             review_cursor: 0,
             rounds: Some(1),
             repo: "acme/web".into(),
+            codex_commits: vec![],
             findings: Vec::new(),
             settled: Vec::new(),
             note: None,
@@ -797,3 +803,198 @@ store_matrix!(health_since_kept, |store: Arc<dyn Store>| async move {
     let h = store.github_health().await.unwrap();
     assert_eq!((h[0].since, h[0].last_ok_at), (T2, Some(T2)));
 });
+
+store_matrix!(
+    review_marks_are_guarded_writes,
+    |store: Arc<dyn Store>| async move {
+        let g = Gx::new(store.clone(), "github.com/acme/web").await;
+        let t = g.linked(12).await;
+        store
+            .update_pr_snapshot(&g.snap(12, "aa11"), T1)
+            .await
+            .unwrap();
+        let mark = |mark: ReviewMark, note: Option<Message>| ReviewMarkWrite {
+            task: t.id,
+            number: 12,
+            mark,
+            note,
+        };
+        let pr = || async { store.task_pr(t.id).await.unwrap().unwrap() };
+
+        // Codex's reviewed commits fold in once each, a prefix and its full spelling as one.
+        let write = |commits: &[&str]| ReviewWrite {
+            task: t.id,
+            number: 12,
+            review_state: ReviewState::None,
+            comment_cursor: 0,
+            review_cursor: 0,
+            rounds: Some(commits.len() as i64),
+            repo: "acme/web".into(),
+            codex_commits: commits.iter().map(|c| c.to_string()).collect(),
+            findings: vec![],
+            settled: vec![],
+            note: None,
+            now: T1,
+        };
+        assert!(store.record_review(&write(&["0ff1ce0"])).await.unwrap());
+        assert!(
+            store
+                .record_review(&write(&["0ff1ce0123", "beef000"]))
+                .await
+                .unwrap()
+        );
+        assert!(!store.record_review(&write(&["0FF1CE0"])).await.unwrap());
+        assert_eq!(
+            pr().await.review_marks.codex_commits,
+            ["0ff1ce0123", "beef000"]
+        );
+
+        // A request claims the head once; a head the PR is not at is never claimed.
+        let request = |head: &str, rounds| ReviewMark::Request {
+            head: head.into(),
+            rounds,
+        };
+        assert!(
+            !store
+                .mark_review(&mark(request("bb22", 3), None))
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .mark_review(&mark(request("aa11", 3), None))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .mark_review(&mark(request("aa11", 3), None))
+                .await
+                .unwrap(),
+            "a lost race posts nothing"
+        );
+        let now = pr().await;
+        assert_eq!(now.review_marks.requested_head.as_deref(), Some("aa11"));
+        assert_eq!(now.review_rounds, 3, "the pending request counts");
+        // A failed post gives the claim back, with the count from before it.
+        let back = ReviewMark::Unrequest {
+            head: "aa11".into(),
+            rounds: 2,
+        };
+        assert!(store.mark_review(&mark(back.clone(), None)).await.unwrap());
+        assert!(!store.mark_review(&mark(back, None)).await.unwrap());
+        let now = pr().await;
+        assert_eq!(now.review_marks.requested_head, None);
+        assert_eq!(now.review_rounds, 2);
+
+        // No write token: one note per head.
+        let wanted = || ReviewMark::Wanted {
+            head: "aa11".into(),
+        };
+        let note = g.note(t.id, "post @codex review yourself");
+        assert!(
+            store
+                .mark_review(&mark(wanted(), Some(note.clone())))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .mark_review(&mark(wanted(), Some(g.note(t.id, "again"))))
+                .await
+                .unwrap()
+        );
+        let thread = store.task_thread(t.id).await.unwrap();
+        assert_eq!(
+            thread
+                .iter()
+                .filter(|m| m.body.contains("yourself"))
+                .count(),
+            1
+        );
+        assert!(
+            thread.iter().all(|m| m.body != "again"),
+            "a lost guard posts no note"
+        );
+
+        // The cap note, once per PR.
+        assert!(
+            store
+                .mark_review(&mark(ReviewMark::CapNoted, None))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .mark_review(&mark(ReviewMark::CapNoted, None))
+                .await
+                .unwrap()
+        );
+        // Reaching the cap is its own mark, once per PR.
+        for done in [true, false] {
+            assert_eq!(
+                store
+                    .mark_review(&mark(ReviewMark::CapReached, None))
+                    .await
+                    .unwrap(),
+                done
+            );
+        }
+        assert!(pr().await.review_marks.cap_reached);
+        // A failed post gives it back, once.
+        for (m, done) in [
+            (ReviewMark::CapUnnoted, true),
+            (ReviewMark::CapUnnoted, false),
+            (ReviewMark::CapNoted, true),
+        ] {
+            assert_eq!(store.mark_review(&mark(m, None)).await.unwrap(), done);
+        }
+
+        // The patch hash: only for the current head, written when it changes.
+        let diff = |head: &str, hash: &str| ReviewMark::Diff {
+            head: head.into(),
+            hash: hash.into(),
+        };
+        assert!(
+            !store
+                .mark_review(&mark(diff("bb22", "h1"), None))
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .mark_review(&mark(diff("aa11", "h1"), None))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .mark_review(&mark(diff("aa11", "h1"), None))
+                .await
+                .unwrap()
+        );
+        let now = pr().await;
+        assert!(now.review_marks.cap_noted);
+        assert_eq!(now.review_marks.wanted_head.as_deref(), Some("aa11"));
+        assert_eq!(
+            (
+                now.review_marks.diff_head.as_deref(),
+                now.review_marks.diff_hash.as_deref()
+            ),
+            (Some("aa11"), Some("h1"))
+        );
+        // Another task's PR of the same number is never touched.
+        let other = g.linked(13).await;
+        assert!(
+            !store
+                .mark_review(&ReviewMarkWrite {
+                    task: other.id,
+                    number: 12,
+                    mark: ReviewMark::CapNoted,
+                    note: None,
+                })
+                .await
+                .unwrap()
+        );
+    }
+);

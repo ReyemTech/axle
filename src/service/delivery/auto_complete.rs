@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use super::{DeliveryError, DeliveryService};
 use crate::delivery::github::api::{GqlPull, parse_time};
+use crate::delivery::github::findings::{is_codex, is_review_request};
 use crate::domain::{
     Actor, CiState, DeliveryStage, PrState, Task, TaskEvent, TaskEventKind, TaskPr, TaskStatus,
     WakeTrigger,
@@ -38,13 +39,33 @@ pub struct Verdict {
     pub draft: bool,
     /// GitHub says the PR conflicts with its base (`UNKNOWN` is not a conflict).
     pub conflicting: bool,
-    /// A review on the head by someone other than the PR's author, or a bot's receipt for it.
+    /// A review on the head by someone other than the PR's author, or a bot's receipt for a
+    /// clean round on it (a carried-forward review is the caller's, see `pr_clean`).
     pub reviewed_on_head: bool,
+    /// Codex's review rounds as this read shows them, oldest first.
+    pub codex_rounds: Vec<CodexRound>,
+    /// Someone (not a bot) asked for a review after Codex's last round: Codex has not
+    /// answered yet.
+    pub request_pending: bool,
+    /// Axle's "review cap reached" comment is in the conversation.
+    pub cap_marker: bool,
     /// A reviewer's latest decision is `CHANGES_REQUESTED`.
     pub changes_requested: bool,
     /// Every thread was read (no further page).
     pub threads_complete: bool,
     pub threads: Vec<ThreadSeen>,
+}
+
+/// One commit Codex reviewed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexRound {
+    /// Lowercase; a receipt may give a prefix.
+    pub sha: String,
+    /// No findings: a receipt, or a summary with no Codex review comments on the commit.
+    pub clean: bool,
+    /// When it was posted (the latest, for a commit with several); `None` when GitHub did
+    /// not say.
+    pub at: Option<OffsetDateTime>,
 }
 
 /// One review thread.
@@ -67,6 +88,24 @@ impl Verdict {
             && !self.changes_requested
             && self.threads_complete
             && self.threads.iter().all(|t| t.resolved)
+    }
+
+    /// Codex's last round, if any.
+    pub fn last_round(&self) -> Option<&CodexRound> {
+        self.codex_rounds.last()
+    }
+
+    /// Whether Codex reviewed `sha` (a prefix on either side matches).
+    pub fn codex_reviewed(&self, sha: &str) -> bool {
+        let sha = sha.to_ascii_lowercase();
+        self.codex_rounds
+            .iter()
+            .any(|r| r.sha.starts_with(&sha) || sha.starts_with(r.sha.as_str()))
+    }
+
+    /// Every thread was read and each is resolved or no longer on the diff.
+    pub fn threads_settled(&self) -> bool {
+        self.threads_complete && self.threads.iter().all(|t| t.resolved || t.outdated)
     }
 
     /// The unresolved threads still on the diff that were opened after `since`.
@@ -92,14 +131,32 @@ pub fn verdict(p: &GqlPull) -> Verdict {
                 .as_ref()
                 .is_some_and(|c| c.oid.eq_ignore_ascii_case(&head))
     });
-    let reviewed_by_receipt = p.comments.nodes.iter().any(|c| {
+    let rounds = codex_rounds(p);
+    let reviewed_by_receipt = rounds
+        .iter()
+        .any(|r| r.clean && head.starts_with(r.sha.as_str()));
+    let last_at = rounds.iter().filter_map(|r| r.at).max();
+    let is_bot = |c: &crate::delivery::github::api::GqlComment| {
         c.author
             .as_ref()
             .is_some_and(|a| a.typename.as_deref() == Some("Bot"))
-            && receipt_commits(&c.body)
-                .iter()
-                .any(|sha| head.starts_with(sha.as_str()))
-    });
+    };
+    let request_pending = p
+        .comments
+        .nodes
+        .iter()
+        .rev()
+        .find(|c| !is_bot(c) && is_review_request(&c.body))
+        .is_some_and(|c| match (parse_time(c.created_at.as_deref()), last_at) {
+            (_, None) => rounds.is_empty(),
+            (Some(asked), Some(last)) => asked > last,
+            (None, Some(_)) => false,
+        });
+    let cap_marker = p
+        .comments
+        .nodes
+        .iter()
+        .any(|c| c.body.contains(super::review_rounds::CAP_MARKER));
     let mut latest: HashMap<&str, &str> = HashMap::new();
     for r in &p.reviews.nodes {
         if let Some(who) = r.author.as_ref().map(|a| a.login.as_str())
@@ -131,6 +188,9 @@ pub fn verdict(p: &GqlPull) -> Verdict {
         draft: p.is_draft,
         conflicting: p.mergeable.as_deref() == Some("CONFLICTING"),
         reviewed_on_head: reviewed_by_review || reviewed_by_receipt,
+        codex_rounds: rounds,
+        request_pending,
+        cap_marker,
         changes_requested: latest.values().any(|s| *s == "CHANGES_REQUESTED"),
         threads_complete: !p.review_threads.page_info.has_next_page
             && threads.len() as i64 >= p.review_threads.total_count,
@@ -138,11 +198,83 @@ pub fn verdict(p: &GqlPull) -> Verdict {
     }
 }
 
-/// The commits a review bot's conversation comment says it reviewed, lowercased: Codex's
-/// receipt (`Reviewed commit: `<sha or prefix>``) and its summary's machine-readable state
+/// Codex's rounds on `p`, oldest first: each commit one of its reviews was left on (clean
+/// when the review holds no comments), and each commit a bot's receipt names (clean) or its
+/// summary names (clean when it says `has_any_findings: false`, or, when it does not say,
+/// unless a Codex review with comments is on that commit). A commit
+/// seen more than once is one round, clean only if every sighting is.
+pub fn codex_rounds(p: &GqlPull) -> Vec<CodexRound> {
+    let mut seen: Vec<CodexRound> = Vec::new();
+    let mut add = |sha: String, clean: bool, at: Option<OffsetDateTime>| match seen
+        .iter_mut()
+        .find(|r| r.sha.starts_with(&sha) || sha.starts_with(r.sha.as_str()))
+    {
+        Some(r) => {
+            r.clean &= clean;
+            r.at = r.at.max(at);
+            if sha.len() > r.sha.len() {
+                r.sha = sha;
+            }
+        }
+        None => seen.push(CodexRound { sha, clean, at }),
+    };
+    let findings_on = |sha: &str| {
+        p.reviews.nodes.iter().any(|r| {
+            r.author.as_ref().is_some_and(|a| is_codex(&a.login))
+                && r.comments.as_ref().is_none_or(|c| c.total_count > 0)
+                && r.commit.as_ref().is_some_and(|c| {
+                    let oid = c.oid.to_ascii_lowercase();
+                    oid.starts_with(sha) || sha.starts_with(oid.as_str())
+                })
+        })
+    };
+    for r in &p.reviews.nodes {
+        if r.state == "PENDING" || !r.author.as_ref().is_some_and(|a| is_codex(&a.login)) {
+            continue;
+        }
+        if let Some(c) = &r.commit {
+            let clean = r.comments.as_ref().is_some_and(|c| c.total_count == 0);
+            add(
+                c.oid.to_ascii_lowercase(),
+                clean,
+                parse_time(r.submitted_at.as_deref()),
+            );
+        }
+    }
+    for c in &p.comments.nodes {
+        if !c
+            .author
+            .as_ref()
+            .is_some_and(|a| a.typename.as_deref() == Some("Bot"))
+        {
+            continue;
+        }
+        for r in receipts(&c.body) {
+            let clean = !r.summary || r.findings.map_or_else(|| !findings_on(&r.sha), |f| !f);
+            add(r.sha, clean, parse_time(c.created_at.as_deref()));
+        }
+    }
+    seen.sort_by_key(|r| r.at);
+    seen
+}
+
+/// A commit a review bot's conversation comment says it reviewed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Receipt {
+    /// Lowercase; may be a prefix (7 characters or more).
+    pub sha: String,
+    /// From the summary's machine-readable state, which Codex writes for every completed
+    /// round, findings or not; a plain receipt is written for a clean round only.
+    pub summary: bool,
+    /// The summary's `has_any_findings`, when it says.
+    pub findings: Option<bool>,
+}
+
+/// The commits a review bot's conversation comment says it reviewed: Codex's receipt
+/// (`Reviewed commit: `<sha or prefix>``) and its summary's machine-readable state
 /// (`codex-review-state:v1 {"code_review": {"commit_sha": …, "status": "completed"}}`). A
 /// prefix shorter than 7 characters, or anything not hex, is ignored.
-pub fn receipt_commits(body: &str) -> Vec<String> {
+pub fn receipts(body: &str) -> Vec<Receipt> {
     let sha = |s: &str| {
         let s = s.trim().to_ascii_lowercase();
         (s.len() >= 7 && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_hexdigit())).then_some(s)
@@ -157,7 +289,11 @@ pub fn receipt_commits(body: &str) -> Vec<String> {
             && let Some(len) = rest[open + 1..].find('`')
             && let Some(s) = sha(&rest[open + 1..open + 1 + len])
         {
-            out.push(s);
+            out.push(Receipt {
+                sha: s,
+                summary: false,
+                findings: None,
+            });
         }
     }
     if let Some(i) = body.find("codex-review-state:v1") {
@@ -170,11 +306,20 @@ pub fn receipt_commits(body: &str) -> Vec<String> {
             if review["status"] == "completed"
                 && let Some(s) = review["commit_sha"].as_str().and_then(sha)
             {
-                out.push(s);
+                out.push(Receipt {
+                    sha: s,
+                    summary: true,
+                    findings: review["has_any_findings"].as_bool(),
+                });
             }
         }
     }
     out
+}
+
+/// The commits of `receipts(body)`.
+pub fn receipt_commits(body: &str) -> Vec<String> {
+    receipts(body).into_iter().map(|r| r.sha).collect()
 }
 
 /// Where a task's stack of PRs stands (see `stack_verdict`).
@@ -188,19 +333,40 @@ pub enum StackVerdict {
     Pending(Option<i64>),
 }
 
+/// Whether `pr`'s head counts as reviewed by `v` (read on that head): a review or a clean
+/// round's receipt on it, or a review Axle carried forward to it after a rebase-only push
+/// (`ReviewMarks::diff_head`), and no review request on it still unanswered (one Axle
+/// posted, or anyone's after Codex's last round).
+pub fn reviewed_on_head(pr: &TaskPr, v: &Verdict) -> bool {
+    let head = v.head_sha.as_str();
+    let marks = &pr.review_marks;
+    let same = |h: &Option<String>| h.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(head));
+    let pending = (same(&marks.requested_head) && !v.codex_reviewed(head)) || v.request_pending;
+    !pending && (v.reviewed_on_head || same(&marks.diff_head))
+}
+
 /// Whether the open PR `pr` is clean by `v`: read on the head whose CI Axle read, CI
-/// passing, not seen conflicting by the last single read, and clean by its review state.
+/// passing, not seen conflicting by the last single read, reviewed on that head
+/// (`reviewed_on_head`), not stopped at the review cap, and clean by its review state.
 fn pr_clean(pr: &TaskPr, v: Option<&Verdict>) -> bool {
     let Some(v) = v else {
         return false;
     };
-    pr.head_sha
+    let on_head = pr
+        .head_sha
         .as_deref()
-        .is_some_and(|h| v.head_sha.eq_ignore_ascii_case(h))
+        .is_some_and(|h| v.head_sha.eq_ignore_ascii_case(h));
+    on_head
         && v.open
         && pr.ci_state == CiState::Passing
         && pr.mergeable.as_deref() != Some("dirty")
-        && v.clean()
+        && !pr.review_marks.cap_reached
+        && !pr.review_marks.cap_noted
+        && Verdict {
+            reviewed_on_head: reviewed_on_head(pr, v),
+            ..v.clone()
+        }
+        .clean()
 }
 
 /// The task-level rule over each linked PR (in stack order) and its review state as read
@@ -714,6 +880,50 @@ mod tests {
     }
 
     #[test]
+    fn a_summary_counts_only_for_a_clean_round() {
+        let summary = |findings: &str| {
+            format!(
+                "<!-- codex-review-state:v1 {{\"code_review\":{{\"commit_sha\":\"{HEAD}\",\
+                 \"has_any_findings\":{findings},\"status\":\"completed\"}}}} -->"
+            )
+        };
+        let bot = |body: String| {
+            json!([{ "author": { "__typename": "Bot", "login": "chatgpt-codex-connector" },
+                     "body": body }])
+        };
+        let v = verdict(&pull(json!([]), bot(summary("true")), json!([]), false));
+        assert!(
+            !v.reviewed_on_head,
+            "a round with findings is not a clean receipt"
+        );
+        assert_eq!(v.codex_rounds.len(), 1);
+        assert!(!v.codex_rounds[0].clean);
+        let v = verdict(&pull(json!([]), bot(summary("false")), json!([]), false));
+        assert!(v.reviewed_on_head && v.codex_rounds[0].clean);
+    }
+
+    #[test]
+    fn a_request_after_codex_last_round_is_pending() {
+        let comments = json!([
+            { "author": { "__typename": "Bot", "login": "chatgpt-codex-connector" },
+              "body": "Reviewed commit: `e2c79055aaaa`", "createdAt": "2026-11-30T04:00:00Z" },
+            { "author": { "__typename": "User", "login": "mario" },
+              "body": "@codex review", "createdAt": "2026-11-30T05:00:00Z" }
+        ]);
+        let v = verdict(&pull(json!([]), comments.clone(), json!([]), false));
+        assert!(v.request_pending);
+        assert_eq!(v.last_round().map(|r| r.sha.as_str()), Some("e2c79055aaaa"));
+        // Answered: a later round.
+        let mut answered = comments.as_array().unwrap().clone();
+        answered.push(
+            json!({ "author": { "__typename": "Bot", "login": "chatgpt-codex-connector" },
+            "body": format!("Reviewed commit: `{HEAD}`"), "createdAt": "2026-11-30T06:00:00Z" }),
+        );
+        let v = verdict(&pull(json!([]), json!(answered), json!([]), false));
+        assert!(!v.request_pending && v.reviewed_on_head);
+    }
+
+    #[test]
     fn unresolved_threads_and_change_requests_block() {
         let reviewed = json!([review("codex", "COMMENTED", HEAD)]);
         let open = verdict(&pull(
@@ -793,6 +1003,7 @@ mod tests {
             review_comment_cursor: 0,
             review_cursor: 0,
             review_rounds: 0,
+            review_marks: Default::default(),
             linked_at: time::macros::datetime!(2026-11-28 10:00 UTC),
             position: 1,
             of: 1,

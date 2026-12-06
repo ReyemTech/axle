@@ -253,6 +253,7 @@ async fn reviewed(
                 review_cursor: 0,
                 rounds: Some(rounds),
                 repo: "acme/web".into(),
+                codex_commits: vec![],
                 findings: findings
                     .iter()
                     .map(|(id, s)| NewFinding {
@@ -392,6 +393,71 @@ async fn review_cap_shows_in_needs_you_until_the_cap_is_raised() {
     let board = app.get("/ui/needs", Some(&cookie)).await;
     assert_eq!(needs(&board).len(), 1);
     assert!(needs(&board)[0].contains("5 of 3 review rounds"));
+}
+
+#[tokio::test]
+async fn a_review_round_without_a_write_token_shows_in_needs_you() {
+    use axle::store::{ReviewMark, ReviewMarkWrite};
+    let app = with_token().await;
+    let cookie = app.login().await;
+    let (_agent, task) = linked(&app).await;
+    read_by_github(&app, &task, "change", CiState::Passing).await;
+    let needs = |page: &Page| texts(page, "article[data-need=review-round]");
+    reviewed(&app, &task, 1, &[], vec![]).await;
+    let board = app.get("/ui/needs", Some(&cookie)).await;
+    assert!(needs(&board).is_empty());
+
+    assert!(
+        app.state
+            .store
+            .mark_review(&ReviewMarkWrite {
+                task: task.id,
+                number: 12,
+                mark: ReviewMark::Wanted { head: "aa1".into() },
+                note: None,
+            })
+            .await
+            .unwrap()
+    );
+    let board = app.get("/ui/needs", Some(&cookie)).await;
+    let cards = needs(&board);
+    assert_eq!(cards.len(), 1, "{}", board.body);
+    assert!(cards[0].contains("Review round needed"));
+    assert!(cards[0].contains("Review round 2 of 5 needed on PR #12 at aa1"));
+    assert!(cards[0].contains("no write token"));
+    let html = board.html();
+    let link = Selector::parse("article[data-need=review-round] a.button-like").unwrap();
+    assert_eq!(
+        html.select(&link)
+            .next()
+            .and_then(|a| a.value().attr("href")),
+        Some(PR)
+    );
+
+    // Once Codex reviews the head, the card goes away.
+    use axle::store::ReviewWrite;
+    assert!(
+        app.state
+            .store
+            .record_review(&ReviewWrite {
+                task: task.id,
+                number: 12,
+                review_state: axle::domain::ReviewState::Commented,
+                comment_cursor: 0,
+                review_cursor: 0,
+                rounds: Some(2),
+                repo: "acme/web".into(),
+                codex_commits: vec!["aa1".into()],
+                findings: vec![],
+                settled: vec![],
+                note: None,
+                now: app.clock.now(),
+            })
+            .await
+            .unwrap()
+    );
+    let board = app.get("/ui/needs", Some(&cookie)).await;
+    assert!(needs(&board).is_empty(), "{}", board.body);
 }
 
 async fn with_merge_token() -> App {

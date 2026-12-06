@@ -100,6 +100,15 @@ async fn fx_on(
     stages: &[DeliveryStage],
     wrap: impl FnOnce(Arc<dyn Store>) -> Arc<dyn Store>,
 ) -> Fx {
+    fx_build(stages, wrap, true).await
+}
+
+/// `fx` with a read token only (`merge: false`): Axle cannot post on PRs.
+async fn fx_build(
+    stages: &[DeliveryStage],
+    wrap: impl FnOnce(Arc<dyn Store>) -> Arc<dyn Store>,
+    merge: bool,
+) -> Fx {
     let stub = GithubStub::start().await;
     let (store, db) = common::sqlite_store().await;
     let store = wrap(store);
@@ -114,12 +123,15 @@ async fn fx_on(
     })
     .unwrap();
     let state = AppState::new(store.clone(), clock.clone(), config);
-    let client = GithubClient::new(
-        stub.url.clone(),
-        Arc::new(StaticToken(Some(SecretToken::new("t0k".into())))),
-        store.clone(),
-        clock.clone(),
-    );
+    let creds: Arc<dyn axle::delivery::github::credentials::GithubCredentials> = if merge {
+        Arc::new(StaticToken(Some(SecretToken::new("t0k".into()))))
+    } else {
+        Arc::new(axle::delivery::github::credentials::PurposeTokens {
+            read: Some(SecretToken::new("t0k".into())),
+            merge: None,
+        })
+    };
+    let client = GithubClient::new(stub.url.clone(), creds, store.clone(), clock.clone());
     let sink: LogSink = Arc::new(|_| {});
     let poller = Arc::new(Poller::new(&state, client, sink));
     let (tok, _) = state.auth.create("test").await.unwrap();
@@ -437,7 +449,11 @@ async fn the_setting_off_leaves_it_claimed() {
         f.cycle().await;
     }
     assert_eq!(f.task(&t).await.status, TaskStatus::Claimed);
-    assert_eq!(f.graphql_reads(), 0);
+    assert_eq!(
+        f.graphql_reads(),
+        0,
+        "Codex reviewed nothing yet: no review round to read for"
+    );
 }
 
 /// Makes the owner's session wakeable: heartbeating and idle for the last 10 s.
@@ -881,4 +897,464 @@ async fn a_merge_completion_that_loses_a_race_is_tried_again() {
     assert_eq!(now.status, TaskStatus::Done, "completed on a fresh read");
     assert_eq!(now.title, "task 12, renamed");
     assert_eq!(f.count(&t, MERGED).await, 1);
+}
+
+// Review rounds Axle requests itself (`service::delivery::review_rounds`).
+
+const COMMENTS: &str = "/repos/acme/web/issues/12/comments";
+const FILES: &str = "/repos/acme/web/pulls/12/files?per_page=100";
+
+/// A Codex review with findings on `sha`, every thread resolved.
+fn resolved_findings_on(sha: &str) -> StubResponse {
+    gql(
+        HEAD,
+        codex_review(sha),
+        json!([]),
+        json!([thread(true, "2026-11-28T09:30:00Z")]),
+    )
+}
+
+impl Fx {
+    /// The comments Axle posted on PR #12.
+    fn posted(&self) -> Vec<String> {
+        self.stub
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "POST" && r.path_and_query == COMMENTS)
+            .map(|r| r.body)
+            .collect()
+    }
+
+    fn accept_comments(&self) {
+        self.stub.on(
+            "POST",
+            COMMENTS,
+            vec![StubResponse::json(201, json!({ "id": 1 }))],
+        );
+    }
+
+    async fn pr(&self, t: &Task) -> axle::domain::TaskPr {
+        self.store.task_pr(t.id).await.unwrap().unwrap()
+    }
+
+    async fn max_rounds(&self, n: i64) {
+        axle::service::settings::set(
+            &*self.store,
+            self.clock.now(),
+            SettingScope::Project(self.project.id),
+            "review.max_rounds",
+            &json!(n),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+fn file(patch: &str) -> Value {
+    json!([{ "filename": "src/a.rs", "status": "modified", "patch": patch }])
+}
+
+#[tokio::test]
+async fn a_round_is_requested_once_per_head_after_resolved_findings() {
+    let f = stages_fx().await;
+    let t = f.linked().await;
+    f.accept_comments();
+    f.open_pr(HEAD, vec![resolved_findings_on(OLD)]);
+    for _ in 0..4 {
+        f.cycle().await;
+    }
+    let posted = f.posted();
+    assert_eq!(posted.len(), 1, "{posted:?}");
+    assert!(posted[0].contains("@codex review"));
+    assert!(posted[0].contains("axl:review-request"));
+    let pr = f.pr(&t).await;
+    assert_eq!(pr.review_marks.requested_head.as_deref(), Some(HEAD));
+    assert_eq!(
+        pr.review_rounds, 2,
+        "Codex's round on the old head and the pending one"
+    );
+    // The old head's review never completes the task, nor does the pending request.
+    assert_eq!(f.task(&t).await.status, TaskStatus::Claimed);
+}
+
+#[tokio::test]
+async fn no_round_is_requested_while_findings_are_unresolved_or_after_a_clean_round() {
+    let f = stages_fx().await;
+    let t = f.linked().await;
+    f.accept_comments();
+    let open = gql(
+        HEAD,
+        codex_review(OLD),
+        json!([]),
+        json!([thread(false, "2026-11-28T09:30:00Z")]),
+    );
+    f.open_pr(HEAD, vec![open]);
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    assert!(f.posted().is_empty(), "the findings are not resolved yet");
+    let receipt = json!([{ "author": { "__typename": "Bot", "login": "chatgpt-codex-connector" },
+        "body": format!("Codex Review: Didn't find any major issues.\n\nReviewed commit: `{OLD}`") }]);
+    f.stub.on(
+        "POST",
+        "/graphql",
+        vec![gql(HEAD, json!([]), receipt, json!([]))],
+    );
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    assert!(f.posted().is_empty(), "the last round was clean");
+    assert_eq!(f.task(&t).await.status, TaskStatus::Claimed);
+}
+
+#[tokio::test]
+async fn no_round_is_requested_while_ci_fails() {
+    let f = stages_fx().await;
+    let t = f.linked().await;
+    f.accept_comments();
+    f.open_pr(HEAD, vec![resolved_findings_on(OLD)]);
+    f.stub.get(
+        &format!("/repos/acme/web/commits/{HEAD}/check-runs?per_page=100"),
+        vec![StubResponse::ok(json!({ "check_runs": [
+            { "name": "test", "status": "completed", "conclusion": "failure" }
+        ]}))],
+    );
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    assert!(f.posted().is_empty());
+    assert_eq!(f.pr(&t).await.review_marks.requested_head, None);
+}
+
+#[tokio::test]
+async fn without_a_write_token_the_agent_is_told_once_per_head() {
+    let f = fx_build(&[DeliveryStage::InPr, DeliveryStage::Merged], |s| s, false).await;
+    let t = f.linked().await;
+    f.accept_comments();
+    f.open_pr(HEAD, vec![resolved_findings_on(OLD)]);
+    for _ in 0..4 {
+        f.cycle().await;
+    }
+    assert!(
+        f.posted().is_empty(),
+        "nothing is posted without the merge token"
+    );
+    assert_eq!(f.count(&t, "Review round needed on PR #12").await, 1);
+    let pr = f.pr(&t).await;
+    assert_eq!(pr.review_marks.wanted_head.as_deref(), Some(HEAD));
+    assert_eq!(pr.review_marks.requested_head, None);
+}
+
+#[tokio::test]
+async fn at_the_cap_one_note_is_posted_and_the_task_never_auto_completes() {
+    let f = stages_fx().await;
+    let t = f.linked().await;
+    f.accept_comments();
+    f.max_rounds(1).await;
+    f.open_pr(HEAD, vec![resolved_findings_on(OLD)]);
+    for _ in 0..4 {
+        f.cycle().await;
+    }
+    let posted = f.posted();
+    assert_eq!(posted.len(), 1, "{posted:?}");
+    assert!(
+        posted[0].contains(
+            "Review cap reached (1 of 1 rounds): Axle stops requesting reviews; the owner decides."
+        ),
+        "{}",
+        posted[0]
+    );
+    assert!(posted[0].contains("axl:review-cap"));
+    assert!(f.pr(&t).await.review_marks.cap_noted);
+    // A clean review on the head later does not complete it: the owner decides.
+    f.stub.on("POST", "/graphql", vec![clean()]);
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    assert_eq!(f.task(&t).await.status, TaskStatus::Claimed);
+    assert_eq!(f.posted().len(), 1);
+}
+
+#[tokio::test]
+async fn a_rebase_only_push_carries_the_review_forward() {
+    let f = stages_fx().await;
+    let t = f.linked().await;
+    f.accept_comments();
+    // Codex reviewed OLD with a finding still open: its patch hash is recorded.
+    let findings = gql(
+        OLD,
+        codex_review(OLD),
+        json!([]),
+        json!([thread(false, "2026-11-28T09:30:00Z")]),
+    );
+    f.open_pr(OLD, vec![findings]);
+    f.stub.get(
+        FILES,
+        vec![
+            StubResponse::ok(file("@@ -1,2 +1,2 @@ fn a()\n ctx\n-old\n+new")),
+            StubResponse::ok(file("@@ -11,2 +11,2 @@ fn a()\n ctx\n-old\n+new")),
+        ],
+    );
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    assert_eq!(f.pr(&t).await.review_marks.diff_head.as_deref(), Some(OLD));
+    assert_eq!(f.task(&t).await.status, TaskStatus::Claimed);
+    // Rebased onto a new base: the same patch at other lines, the thread resolved.
+    let reviewed_old = gql(
+        HEAD,
+        codex_review(OLD),
+        json!([]),
+        json!([thread(true, "2026-11-28T09:30:00Z")]),
+    );
+    f.open_pr(HEAD, vec![reviewed_old]);
+    f.stub.get(
+        FILES,
+        vec![StubResponse::ok(file(
+            "@@ -11,2 +11,2 @@ fn a()\n ctx\n-old\n+new",
+        ))],
+    );
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    assert!(f.posted().is_empty(), "a rebase-only push asks for nothing");
+    assert_eq!(f.pr(&t).await.review_marks.diff_head.as_deref(), Some(HEAD));
+    assert_eq!(
+        f.task(&t).await.status,
+        TaskStatus::Delivering,
+        "the carried review counts on the new head"
+    );
+}
+
+#[tokio::test]
+async fn a_pending_request_on_the_head_keeps_it_pending() {
+    let f = stages_fx().await;
+    let t = f.linked().await;
+    f.accept_comments();
+    f.open_pr(HEAD, vec![resolved_findings_on(OLD)]);
+    for _ in 0..2 {
+        f.cycle().await;
+    }
+    assert_eq!(f.posted().len(), 1);
+    // A human approves the head before Codex answers: still pending.
+    let approved = json!([
+        { "state": "COMMENTED", "author": { "login": "chatgpt-codex-connector" },
+          "commit": { "oid": OLD } },
+        { "state": "APPROVED", "author": { "login": "mario" }, "commit": { "oid": HEAD } }
+    ]);
+    f.stub.on(
+        "POST",
+        "/graphql",
+        vec![gql(
+            HEAD,
+            approved,
+            json!([]),
+            json!([thread(true, "2026-11-28T09:30:00Z")]),
+        )],
+    );
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    assert_eq!(f.task(&t).await.status, TaskStatus::Claimed);
+    // Codex answers the request with a clean receipt for the head: complete.
+    let receipt = json!([{ "author": { "__typename": "Bot", "login": "chatgpt-codex-connector" },
+        "body": format!("Codex Review: Didn't find any major issues.\n\nReviewed commit: `{HEAD}`") }]);
+    f.stub.on(
+        "POST",
+        "/graphql",
+        vec![gql(
+            HEAD,
+            codex_review(OLD),
+            receipt,
+            json!([thread(true, "2026-11-28T09:30:00Z")]),
+        )],
+    );
+    for _ in 0..2 {
+        f.cycle().await;
+    }
+    assert_eq!(f.task(&t).await.status, TaskStatus::Delivering);
+    assert_eq!(f.posted().len(), 1);
+}
+
+#[tokio::test]
+async fn a_rebase_only_push_after_a_clean_round_still_completes() {
+    let f = stages_fx().await;
+    let t = f.linked().await;
+    f.accept_comments();
+    // Codex reviewed OLD clean while CI was still running on it (so nothing completed).
+    let receipt = |sha: &str| {
+        json!([{ "author": { "__typename": "Bot", "login": "chatgpt-codex-connector" },
+            "body": format!("Codex Review: Didn't find any major issues.\n\nReviewed commit: `{sha}`") }])
+    };
+    f.open_pr(OLD, vec![gql(OLD, json!([]), receipt(OLD), json!([]))]);
+    f.stub.get(
+        FILES,
+        vec![
+            StubResponse::ok(file("@@ -1,2 +1,2 @@ fn a()\n ctx\n-old\n+new")),
+            StubResponse::ok(file("@@ -21,2 +21,2 @@ fn a()\n ctx\n-old\n+new")),
+        ],
+    );
+    // The REST read of the conversation shows the same receipt: Codex's round 1.
+    let conversation = |sha: &str| {
+        StubResponse::ok(json!([{ "id": 40,
+            "user": { "login": "chatgpt-codex-connector[bot]" },
+            "body": format!("Codex Review: Didn't find any major issues.\n\nReviewed commit: `{sha}`") }]))
+    };
+    f.stub.get(
+        "/repos/acme/web/issues/12/comments?per_page=100",
+        vec![conversation(OLD)],
+    );
+    f.auto_complete(false).await;
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    assert_eq!(f.pr(&t).await.review_marks.diff_head.as_deref(), Some(OLD));
+    // Rebased: the same patch at other lines, Codex's clean round still on OLD.
+    f.auto_complete(true).await;
+    f.open_pr(HEAD, vec![gql(HEAD, json!([]), receipt(OLD), json!([]))]);
+    f.stub.get(
+        "/repos/acme/web/issues/12/comments?per_page=100",
+        vec![conversation(OLD)],
+    );
+    f.stub.get(
+        FILES,
+        vec![StubResponse::ok(file(
+            "@@ -21,2 +21,2 @@ fn a()\n ctx\n-old\n+new",
+        ))],
+    );
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    assert!(f.posted().is_empty(), "a clean round asks for nothing");
+    assert_eq!(f.pr(&t).await.review_marks.diff_head.as_deref(), Some(HEAD));
+    assert_eq!(f.task(&t).await.status, TaskStatus::Delivering);
+}
+
+#[tokio::test]
+async fn a_project_without_auto_complete_still_gets_its_rounds() {
+    let f = stages_fx().await;
+    f.auto_complete(false).await;
+    let t = f.linked().await;
+    f.accept_comments();
+    f.open_pr(HEAD, vec![resolved_findings_on(OLD)]);
+    // Codex's review of OLD, as the REST read shows it: a round to follow up.
+    f.stub.get(
+        "/repos/acme/web/pulls/12/reviews?per_page=100",
+        vec![StubResponse::ok(json!([{ "id": 30,
+            "user": { "login": "chatgpt-codex-connector[bot]" },
+            "state": "COMMENTED", "commit_id": OLD }]))],
+    );
+    for _ in 0..4 {
+        f.cycle().await;
+    }
+    assert_eq!(f.posted().len(), 1);
+    assert_eq!(f.task(&t).await.status, TaskStatus::Claimed);
+}
+
+#[tokio::test]
+async fn the_cap_stops_auto_complete_without_a_write_token_too() {
+    let f = fx_build(&[DeliveryStage::InPr, DeliveryStage::Merged], |s| s, false).await;
+    let t = f.linked().await;
+    f.accept_comments();
+    f.max_rounds(1).await;
+    f.open_pr(HEAD, vec![resolved_findings_on(OLD)]);
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    let pr = f.pr(&t).await;
+    assert!(pr.review_marks.cap_reached, "{:?}", pr.review_marks);
+    assert!(!pr.review_marks.cap_noted, "nothing could be posted");
+    assert!(f.posted().is_empty());
+    // A clean review on the head later does not complete it: the owner decides.
+    f.stub.on("POST", "/graphql", vec![clean()]);
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    assert_eq!(f.task(&t).await.status, TaskStatus::Claimed);
+}
+
+#[tokio::test]
+async fn a_request_for_a_head_the_branch_moved_past_stops_counting() {
+    const NEW: &str = "77aa66bb55cc44dd";
+    let f = stages_fx().await;
+    let t = f.linked().await;
+    f.accept_comments();
+    f.open_pr(HEAD, vec![resolved_findings_on(OLD)]);
+    let codex = |shas: &[&str]| {
+        StubResponse::ok(json!(
+            shas.iter()
+                .enumerate()
+                .map(|(i, sha)| json!({ "id": 30 + i as i64,
+                "user": { "login": "chatgpt-codex-connector[bot]" },
+                "state": "COMMENTED", "commit_id": sha }))
+                .collect::<Vec<_>>()
+        ))
+    };
+    let reviews = "/repos/acme/web/pulls/12/reviews?per_page=100";
+    f.stub.get(reviews, vec![codex(&[OLD])]);
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    assert_eq!(f.posted().len(), 1);
+    assert_eq!(f.pr(&t).await.review_rounds, 2);
+    // The branch moves on before Codex answers, and Codex reviews the new head.
+    let threads = json!([thread(false, "2026-11-28T10:30:00Z")]);
+    f.open_pr(NEW, vec![gql(NEW, codex_review(NEW), json!([]), threads)]);
+    f.stub.get(reviews, vec![codex(&[OLD, NEW])]);
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    let pr = f.pr(&t).await;
+    assert_eq!(
+        pr.review_rounds, 2,
+        "two commits reviewed; the request for {HEAD} is superseded"
+    );
+    assert_eq!(f.posted().len(), 1);
+}
+
+#[tokio::test]
+async fn at_the_cap_a_rebase_only_push_waits_for_its_files_and_carries_forward() {
+    let f = stages_fx().await;
+    let t = f.linked().await;
+    f.accept_comments();
+    f.max_rounds(1).await;
+    // Codex reviewed OLD (round 1 of 1) with a finding still open: its hash is recorded.
+    let open = gql(
+        OLD,
+        codex_review(OLD),
+        json!([]),
+        json!([thread(false, "2026-11-28T09:30:00Z")]),
+    );
+    f.open_pr(OLD, vec![open]);
+    f.stub.get(
+        FILES,
+        vec![StubResponse::ok(file(
+            "@@ -1,2 +1,2 @@ fn a()\n ctx\n-old\n+new",
+        ))],
+    );
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    assert_eq!(f.pr(&t).await.review_marks.diff_head.as_deref(), Some(OLD));
+    // Rebased, thread resolved; the first read of the new head's files fails, so its
+    // verdict arrives before its patch hash.
+    f.open_pr(HEAD, vec![resolved_findings_on(OLD)]);
+    f.stub.get(
+        FILES,
+        vec![
+            StubResponse::json(422, json!({ "message": "try again" })),
+            StubResponse::ok(file("@@ -31,2 +31,2 @@ fn a()\n ctx\n-old\n+new")),
+        ],
+    );
+    for _ in 0..4 {
+        f.cycle().await;
+    }
+    let pr = f.pr(&t).await;
+    assert!(!pr.review_marks.cap_reached, "{:?}", pr.review_marks);
+    assert!(
+        f.posted().is_empty(),
+        "no cap comment for a rebase-only push"
+    );
+    assert_eq!(pr.review_marks.diff_head.as_deref(), Some(HEAD));
+    assert_eq!(f.task(&t).await.status, TaskStatus::Delivering);
 }

@@ -102,6 +102,9 @@ pub struct Review {
     pub state: String,
     #[serde(default)]
     pub body: Option<String>,
+    /// The commit the review was left on.
+    #[serde(default)]
+    pub commit_id: Option<String>,
     #[serde(default)]
     pub html_url: Option<String>,
 }
@@ -113,6 +116,12 @@ pub struct PrFile {
     pub filename: String,
     #[serde(default)]
     pub previous_filename: Option<String>,
+    /// `added`, `removed`, `modified`, `renamed`, …
+    #[serde(default)]
+    pub status: Option<String>,
+    /// The file's unified diff hunks; GitHub leaves it out for a binary or very large file.
+    #[serde(default)]
+    pub patch: Option<String>,
 }
 
 /// `GET /repos/{o}/{r}/pulls/{n}/comments` (review comments on the diff).
@@ -215,8 +224,10 @@ pub const REVIEW_STATE_QUERY: &str = "query($owner: String!, $name: String!, $nu
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       state isDraft mergeable headRefOid author { login }
-      reviews(last: 100) { nodes { state author { login } commit { oid } } }
-      comments(last: 50) { nodes { author { __typename login } body } }
+      reviews(last: 100) {
+        nodes { state author { login } commit { oid } submittedAt comments { totalCount } }
+      }
+      comments(last: 50) { nodes { author { __typename login } body createdAt } }
       reviewThreads(first: 100) {
         totalCount pageInfo { hasNextPage endCursor }
         nodes { isResolved isOutdated comments(first: 1) { nodes { createdAt } } }
@@ -426,6 +437,17 @@ pub struct GqlReview {
     pub author: Option<GqlActor>,
     /// The commit the review was left on.
     pub commit: Option<GqlCommit>,
+    #[serde(default, rename = "submittedAt")]
+    pub submitted_at: Option<String>,
+    /// How many review comments it holds (`None` when GitHub left it out).
+    #[serde(default)]
+    pub comments: Option<GqlCount>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GqlCount {
+    pub total_count: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -439,6 +461,8 @@ pub struct GqlComment {
     pub author: Option<GqlActor>,
     #[serde(default)]
     pub body: String,
+    #[serde(default, rename = "createdAt")]
+    pub created_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

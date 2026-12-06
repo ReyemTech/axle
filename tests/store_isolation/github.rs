@@ -53,6 +53,7 @@ pg_scope_matrix!(
                 review_cursor: 1,
                 rounds: Some(1),
                 repo: "acme/isolated".into(),
+                codex_commits: vec![],
                 findings: vec![],
                 settled: vec![],
                 note: None,

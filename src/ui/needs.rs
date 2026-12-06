@@ -76,6 +76,8 @@ pub enum Need {
     PrOverlap,
     /// An open PR reached its project's `review.max_rounds`.
     ReviewCap,
+    /// A review round is due on an open PR and Axle has no write token to request it.
+    ReviewRound,
     /// Autonomy nudged the holder K times without progress and blocked the task on the
     /// human (replaces its "Blocked on you" card).
     NoProgress,
@@ -98,7 +100,8 @@ impl Need {
             | Need::Reply
             | Need::HandoffReady
             | Need::HandoffLoaded
-            | Need::ReviewCap => Class::Decision,
+            | Need::ReviewCap
+            | Need::ReviewRound => Class::Decision,
             Need::CiFailing
             | Need::PrClosedUnmerged
             | Need::MergedElsewhere
@@ -122,6 +125,7 @@ impl Need {
             Need::PrConflict => "pr-conflict",
             Need::PrOverlap => "pr-overlap",
             Need::ReviewCap => "review-cap",
+            Need::ReviewRound => "review-round",
             Need::NoProgress => "no-progress",
             Need::Stalled => "stalled",
             Need::HandoffReady => "handoff-ready",
@@ -142,6 +146,7 @@ impl Need {
             Need::PrConflict => "PR conflict",
             Need::PrOverlap => "PR overlap",
             Need::ReviewCap => "Review cap reached",
+            Need::ReviewRound => "Review round needed",
             Need::NoProgress => "No progress",
             Need::Stalled => "Stalled",
             Need::HandoffReady => "Handoff ready",
@@ -164,6 +169,7 @@ impl Need {
             Need::PrConflict => ("PR conflict", "PR conflicts"),
             Need::PrOverlap => ("PR overlap", "PR overlaps"),
             Need::ReviewCap => ("review cap reached", "review caps reached"),
+            Need::ReviewRound => ("review round needed", "review rounds needed"),
             Need::NoProgress => ("no progress", "no progress"),
             Need::Stalled => ("stalled", "stalled"),
             Need::HandoffReady => ("handoff ready", "handoffs ready"),
@@ -1343,7 +1349,8 @@ async fn overlap_needs(
 /// "Review cap reached" cards: open tasks whose open PR has as many review rounds as its
 /// project's `review.max_rounds`, or more. Derived on each read, so a card shows once per PR
 /// and goes away when the cap is raised above the count, the PR closes or merges, or the
-/// task ends. Oldest first.
+/// task ends. Oldest first. Then "Review round needed" cards: open PRs under the cap whose
+/// head needs a round Axle could not request (no write token), until Codex reviews it.
 async fn review_cap_needs(
     state: &AppState,
     labels: &mut Labels<'_>,
@@ -1351,6 +1358,7 @@ async fn review_cap_needs(
     now: OffsetDateTime,
 ) -> StoreResult<Vec<NeedCard>> {
     let mut capped = Vec::new();
+    let mut wanted = Vec::new();
     for pr in state.store.reviewed_open_prs().await? {
         let Some(task) = state.store.get_task(pr.task_id).await? else {
             continue;
@@ -1359,11 +1367,21 @@ async fn review_cap_needs(
             continue;
         }
         let cap = all.get(Some(task.project_id)).review_max_rounds();
+        let at = pr.checked_at.unwrap_or(task.updated_at);
         if pr.review_rounds >= cap {
-            let at = pr.checked_at.unwrap_or(task.updated_at);
             capped.push((task, pr, cap, at));
+        } else if let Some(head) = pr.head_sha.as_deref()
+            && pr
+                .review_marks
+                .wanted_head
+                .as_deref()
+                .is_some_and(|w| w.eq_ignore_ascii_case(head))
+            && !pr.review_marks.codex_reviewed(head)
+        {
+            wanted.push((task, pr, cap, at));
         }
     }
+    wanted.sort_by_key(|(t, _, _, at)| (*at, t.id));
     capped.sort_by_key(|(t, _, _, at)| (*at, t.id));
     let mut cards = Vec::with_capacity(capped.len());
     for (t, pr, cap, at) in capped {
@@ -1402,6 +1420,51 @@ async fn review_cap_needs(
             handoff_id: None,
             key: format!("review-cap:{}", t.id),
             fingerprint: fingerprint(&[&number.to_string(), &pr.review_rounds.to_string()]),
+            about: Some(t.id),
+            also_unblocks: Vec::new(),
+            subject: None,
+            priority: Some(t.priority),
+        });
+    }
+    for (t, pr, cap, at) in wanted {
+        let number = pr.number.unwrap_or_default();
+        let head = pr.head_sha.clone().unwrap_or_default();
+        let short = &head[..head.len().min(7)];
+        cards.push(NeedCard {
+            need: Need::ReviewRound,
+            class: Need::ReviewRound.class(),
+            aspect: "review",
+            title: t.title.clone(),
+            href: format!("/ui/tasks/{}", t.id),
+            project: Some(labels.project(t.project_id)),
+            agent: match t.owner_agent_id {
+                Some(a) => Some(labels.agent_label(a).await?),
+                None => None,
+            },
+            task_title: None,
+            preview: Some(format!(
+                "Review round {} of {cap} needed on PR #{number} at {short}: no write token, \
+                 so Axle cannot post @codex review",
+                pr.review_rounds + 1
+            )),
+            plan_html: None,
+            waited: waited(now, at),
+            since: at.format(&Rfc3339).unwrap_or_default(),
+            task_id: None,
+            plan_id: None,
+            message_id: None,
+            importance: "high",
+            options: Vec::new(),
+            reply: None,
+            reply_task: None,
+            request_head: None,
+            request_version: None,
+            pr_url: Some(pr.url.clone()),
+            autonomy_project: None,
+            stall: None,
+            handoff_id: None,
+            key: format!("review-round:{}", t.id),
+            fingerprint: fingerprint(&[&number.to_string(), &head]),
             about: Some(t.id),
             also_unblocks: Vec::new(),
             subject: None,
@@ -1938,7 +2001,7 @@ mod tests {
         }
     }
 
-    const DECISIONS: [Need; 8] = [
+    const DECISIONS: [Need; 9] = [
         Need::ApprovePlan,
         Need::WorkRequest,
         Need::BlockedOnYou,
@@ -1947,6 +2010,7 @@ mod tests {
         Need::HandoffReady,
         Need::HandoffLoaded,
         Need::ReviewCap,
+        Need::ReviewRound,
     ];
     const PROBLEMS: [Need; 7] = [
         Need::CiFailing,

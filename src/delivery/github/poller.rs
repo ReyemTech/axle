@@ -46,6 +46,7 @@ use crate::service::delivery::DeliveryService;
 use crate::service::delivery::auto_complete::{AutoOutcome, Verdict, verdict};
 use crate::service::delivery::github::{CandidatePr, ci_state};
 use crate::service::delivery::landing::{Landing, landing};
+use crate::service::delivery::review_rounds::{self, Requested, RoundAction, decide};
 use crate::store::{InFlight, MAX_PR_FILES, PrSnapshot, Store};
 
 /// Where the poller's log lines go (stderr in `axl serve`; tests capture them). Lines never
@@ -209,6 +210,16 @@ struct PollState {
     pr_authors: HashMap<String, String>,
     /// Release, tag and deployment state (see `releases` and `deploys`).
     stages: releases::StageState,
+    /// Per linked PR (`pr_key`): a head and its patch hash (`review_rounds::patch_hash`),
+    /// from the changed-files read; `None` when the list was cut short or a patch is
+    /// unknown. A review round is requested only once the head's hash is known, so a
+    /// rebase-only push can carry the last review forward instead.
+    diff_hashes: HashMap<String, (String, Option<String>)>,
+    /// Per linked PR of a claimed task: `rounds_key` and when its review state was last read
+    /// for its review rounds, so a project without `delivery.auto_complete` reads it again
+    /// only once something moved, or after `VERDICT_READ_TTL` (thread resolution leaves no
+    /// trace in the REST reads).
+    rounds_seen: HashMap<PrId, (String, OffsetDateTime)>,
 }
 
 struct PartialPages {
@@ -259,6 +270,8 @@ impl CachedCiReads {
 struct FilesPartial {
     sha: String,
     names: Vec<String>,
+    /// Each file's part of the head's patch hash (`review_rounds::file_digest`).
+    digests: Vec<String>,
     next_page: u32,
 }
 
@@ -634,6 +647,8 @@ impl Poller {
             &st.ci_applied,
             &st.verdicts_seen,
             &auto,
+            &st.rounds_seen,
+            now,
         ));
         // Phase 3's work: releases, tags and deployments for tasks waiting on them.
         items.extend(releases::stage_work(&in_flight, &repos, &run.skip, &first));
@@ -658,6 +673,16 @@ impl Poller {
             .retain(|p, _| in_flight.iter().any(|f| pr_id(f) == Some(*p)));
         st.verdict_reads
             .retain(|p, _| in_flight.iter().any(|f| pr_id(f) == Some(*p)));
+        st.rounds_seen
+            .retain(|p, _| in_flight.iter().any(|f| pr_id(f) == Some(*p)));
+        st.diff_hashes.retain(|k, _| {
+            in_flight.iter().any(|f| {
+                f.pr.state == PrState::Open
+                    && RepoRef::parse(&f.pr.repo)
+                        .zip(f.pr.number)
+                        .is_some_and(|(r, n)| pr_key(&r, n) == *k)
+            })
+        });
         let (batch, deferred) = plan(items, run.left());
         run.report.deferred += deferred;
         let chosen: HashSet<String> = batch.iter().map(work_key).collect();
@@ -1107,6 +1132,8 @@ impl Poller {
             &st.ci_applied,
             &st.verdicts_seen,
             &auto,
+            &st.rounds_seen,
+            now,
         )
         .into_iter()
         .filter(|i| chosen.contains(&work_key(i)))
@@ -1281,9 +1308,11 @@ impl Poller {
                     let sha = row.and_then(|f| f.pr.head_sha.clone()).filter(|s| hex(s));
                     if let Some(sha) = sha
                         && st.files_applied.get(&pr_key(&item.repo, *n)) != Some(&sha)
-                        && let Some((names, cut)) =
+                        && let Some((names, cut, hash)) =
                             self.pr_files(st, run, &item.repo, projects, *n, &sha).await
                     {
+                        st.diff_hashes
+                            .insert(pr_key(&item.repo, *n), (sha.clone(), hash));
                         files.insert(id, (sha, names, cut));
                     }
                 }
@@ -1427,18 +1456,19 @@ impl Poller {
         ) else {
             return;
         };
-        match self.delivery.auto_complete_on(&t).await {
-            Ok(true) => {}
-            Ok(false) => return,
+        let auto = match self.delivery.auto_complete_on(&t).await {
+            Ok(on) => on,
             Err(e) => {
                 (self.log)(format!("cannot read settings: {e}"));
                 return;
             }
-        }
+        };
         let mut reads: Vec<(crate::domain::TaskPr, Option<Verdict>)> =
             stack.into_iter().map(|p| (p, None)).collect();
         // The PRs read in full, with the state they were read at.
         let mut complete_reads: Vec<(i64, String)> = Vec::new();
+        // A review-round mark was written: the rows are read again before the verdict.
+        let mut rounds_moved = false;
         for (pr, read) in &mut reads {
             if run.stopped {
                 return;
@@ -1449,10 +1479,23 @@ impl Poller {
             let Some(repo) = RepoRef::parse(&pr.repo) else {
                 continue;
             };
-            if run.skip.contains(&pr.repo) || !verdict_wanted(&t, pr) {
+            if run.skip.contains(&pr.repo) || !(verdict_wanted(&t, pr) || rounds_wanted(&t, pr)) {
                 continue;
             }
             if let Some((v, complete)) = self.read_verdict(st, run, repos, &repo, n).await {
+                if rounds_ready(&t, pr) {
+                    let mut key = rounds_key(pr);
+                    if self.review_round(st, run, &t, pr, &v, &repo).await {
+                        rounds_moved = true;
+                        // Its own mark is not a reason to read the PR again.
+                        if let Ok(fresh) = self.store.task_prs(&[task]).await
+                            && let Some(now) = fresh.iter().find(|p| p.url == pr.url)
+                        {
+                            key = rounds_key(now);
+                        }
+                    }
+                    st.rounds_seen.insert((task, n), (key, self.clock.now()));
+                }
                 if complete {
                     complete_reads.push((n, verdict_key(pr)));
                     st.verdict_reads.insert(
@@ -1461,6 +1504,16 @@ impl Poller {
                     );
                 }
                 *read = Some(v);
+            }
+        }
+        if !auto {
+            return;
+        }
+        if rounds_moved && let Ok(fresh) = self.store.task_prs(&[task]).await {
+            for (pr, _) in &mut reads {
+                if let Some(now) = fresh.iter().find(|p| p.url == pr.url) {
+                    *pr = now.clone();
+                }
             }
         }
         // A claimed task's PRs not read this cycle (the cap) count with their last complete
@@ -1490,6 +1543,144 @@ impl Poller {
                 }
             }
             Err(e) => (self.log)(format!("cannot apply a GitHub result: {e}")),
+        }
+    }
+
+    /// The next review round of `task`'s PR `pr` by `v`, its review state just read
+    /// (`review_rounds::decide`): records a reviewed head's patch hash, carries the last
+    /// review forward to a rebase-only head, requests the round (one comment under the cap)
+    /// or, without a merge token, tells the owner's agent to; at the cap, posts the cap note
+    /// once. Whether a mark was written.
+    async fn review_round(
+        &self,
+        st: &mut PollState,
+        run: &mut Run,
+        task: &crate::domain::Task,
+        pr: &crate::domain::TaskPr,
+        v: &Verdict,
+        repo: &RepoRef,
+    ) -> bool {
+        let (Some(n), Some(head)) = (pr.number, pr.head_sha.as_deref()) else {
+            return false;
+        };
+        let max =
+            match crate::service::settings::effective(&*self.store, Some(task.project_id)).await {
+                Ok(e) => e.review_max_rounds(),
+                Err(e) => {
+                    (self.log)(format!("cannot read settings: {e}"));
+                    return false;
+                }
+            };
+        // The head's patch hash, once its changed files were read (`None` inside: cut short).
+        let hashed = st
+            .diff_hashes
+            .get(&pr_key(repo, n))
+            .filter(|(h, _)| h.eq_ignore_ascii_case(head))
+            .map(|(_, hash)| hash.clone());
+        match decide(pr, v, max) {
+            RoundAction::Nothing => false,
+            RoundAction::RecordDiff => match hashed {
+                Some(Some(hash)) => {
+                    self.applied_true(self.delivery.set_review_diff(task, pr, head, &hash).await)
+                }
+                _ => false,
+            },
+            RoundAction::Carry => match (hashed, pr.review_marks.diff_hash.as_deref()) {
+                (Some(Some(hash)), Some(stored)) if hash == stored => {
+                    self.applied_true(self.delivery.set_review_diff(task, pr, head, &hash).await)
+                }
+                _ => false,
+            },
+            RoundAction::Cap { rounds } => {
+                // Wait for the head's changed files: a rebase-only push may carry the last
+                // review forward, and the cap is final.
+                if hashed.is_none() {
+                    return false;
+                }
+                // A rebase-only push carries the last review forward; nothing is due.
+                if let (Some(Some(hash)), Some(stored)) =
+                    (&hashed, pr.review_marks.diff_hash.as_deref())
+                    && hash == stored
+                {
+                    return self
+                        .applied_true(self.delivery.set_review_diff(task, pr, head, hash).await);
+                }
+                // The stop holds with or without a write token: never auto-complete.
+                let reached = !pr.review_marks.cap_reached
+                    && self.applied_true(self.delivery.reach_review_cap(task, pr).await);
+                if v.cap_marker {
+                    return self.applied_true(
+                        self.delivery
+                            .note_review_cap(None, task, pr, rounds, max)
+                            .await,
+                    ) || reached;
+                }
+                // Without a merge token the Needs you review-cap card says it.
+                if !self.client.can_merge(repo).await {
+                    return reached;
+                }
+                if run.left() == 0 {
+                    run.report.deferred += 1;
+                    return reached;
+                }
+                run.report.requests += 1;
+                self.applied_true(
+                    self.delivery
+                        .note_review_cap(Some(&self.client), task, pr, rounds, max)
+                        .await,
+                ) || reached
+            }
+            RoundAction::Request { rounds } => {
+                // Wait for the head's changed files: a rebase-only push asks for nothing.
+                let Some(hash) = hashed else {
+                    return false;
+                };
+                if let (Some(hash), Some(stored)) = (&hash, pr.review_marks.diff_hash.as_deref())
+                    && hash == stored
+                {
+                    return self
+                        .applied_true(self.delivery.set_review_diff(task, pr, head, hash).await);
+                }
+                if !self.client.can_merge(repo).await {
+                    return self.applied_true(
+                        self.delivery
+                            .review_round_wanted(task, pr, head, rounds, max)
+                            .await,
+                    );
+                }
+                if run.left() == 0 {
+                    run.report.deferred += 1;
+                    return false;
+                }
+                run.report.requests += 1;
+                match self
+                    .delivery
+                    .request_round(&self.client, task, pr, head, rounds)
+                    .await
+                {
+                    Ok(Requested::Posted) => true,
+                    Ok(Requested::Lost) => false,
+                    Ok(Requested::Failed(e)) => {
+                        (self.log)(format!("cannot request a review round on PR #{n}: {e}"));
+                        false
+                    }
+                    Err(e) => {
+                        (self.log)(format!("cannot apply a GitHub result: {e}"));
+                        false
+                    }
+                }
+            }
+        }
+    }
+
+    /// `applied` for a write that says whether it changed anything.
+    fn applied_true(&self, r: Result<bool, crate::service::delivery::DeliveryError>) -> bool {
+        match r {
+            Ok(changed) => changed,
+            Err(e) => {
+                (self.log)(format!("cannot apply a GitHub result: {e}"));
+                false
+            }
         }
     }
 
@@ -1764,13 +1955,13 @@ impl Poller {
         projects: &[ProjectId],
         n: i64,
         sha: &str,
-    ) -> Option<(Vec<String>, bool)> {
+    ) -> Option<(Vec<String>, bool, Option<String>)> {
         let base = files_path(n);
         let key = pr_key(repo, n);
         // Progress kept for another head says nothing of this one.
-        let (mut names, mut page) = match st.files_partial.remove(&key) {
-            Some(p) if p.sha == sha => (p.names, Some(p.next_page)),
-            _ => (Vec::new(), None),
+        let (mut names, mut digests, mut page) = match st.files_partial.remove(&key) {
+            Some(p) if p.sha == sha => (p.names, p.digests, Some(p.next_page)),
+            _ => (Vec::new(), Vec::new(), None),
         };
         loop {
             let path = match page {
@@ -1785,6 +1976,7 @@ impl Poller {
                         FilesPartial {
                             sha: sha.to_string(),
                             names,
+                            digests,
                             next_page: p,
                         },
                     );
@@ -1802,17 +1994,20 @@ impl Poller {
                 return None;
             };
             for f in body {
+                digests.push(review_rounds::file_digest(&f));
                 names.push(f.filename);
                 names.extend(f.previous_filename);
             }
             let more = next_page.filter(|p| page.is_none_or(|c| *p > c));
             if names.len() > MAX_PR_FILES || (names.len() == MAX_PR_FILES && more.is_some()) {
                 names.truncate(MAX_PR_FILES);
-                return Some((names, true));
+                return Some((names, true, None));
             }
             match more {
                 Some(p) => page = Some(p),
-                None => return Some((names, false)),
+                None => {
+                    return Some((names, false, review_rounds::patch_hash(&digests)));
+                }
             }
         }
     }
@@ -2866,6 +3061,23 @@ fn verdict_wanted(task: &crate::domain::Task, pr: &crate::domain::TaskPr) -> boo
     }
 }
 
+/// Whether `task`'s PR could need a review round Axle requests (`review_rounds`): open with
+/// a head, the task claimed, CI passing (or none configured), no change request, and a
+/// commit Codex reviewed already (round 1 is Codex's own; until it, nothing is read).
+fn rounds_wanted(task: &crate::domain::Task, pr: &crate::domain::TaskPr) -> bool {
+    !pr.review_marks.codex_commits.is_empty() && rounds_ready(task, pr)
+}
+
+/// `rounds_wanted` without the Codex round: whether a review state read anyway (for
+/// `delivery.auto_complete`) is worth applying to the PR's review rounds.
+fn rounds_ready(task: &crate::domain::Task, pr: &crate::domain::TaskPr) -> bool {
+    pr.state == PrState::Open
+        && pr.head_sha.as_deref().is_some_and(hex)
+        && task.status == TaskStatus::Claimed
+        && matches!(pr.ci_state, CiState::Passing | CiState::None)
+        && pr.review_state != ReviewState::ChangesRequested
+}
+
 /// Review-thread pages one verdict reads at most (100 threads each).
 const MAX_THREAD_PAGES: u32 = 10;
 
@@ -2876,6 +3088,23 @@ fn verdict_key(pr: &crate::domain::TaskPr) -> String {
         pr.head_sha.as_deref().unwrap_or_default(),
         pr.review_cursor,
         pr.review_comment_cursor
+    )
+}
+
+/// A claimed task's PR as `PollState::rounds_seen` remembers it: `verdict_read_key`, its CI
+/// word and its review-round marks.
+fn rounds_key(pr: &crate::domain::TaskPr) -> String {
+    let m = &pr.review_marks;
+    format!(
+        "{} {} {} {} {} {} {} {}",
+        verdict_read_key(pr),
+        pr.ci_state.as_str(),
+        m.codex_commits.len(),
+        m.requested_head.as_deref().unwrap_or_default(),
+        m.wanted_head.as_deref().unwrap_or_default(),
+        m.diff_head.as_deref().unwrap_or_default(),
+        m.cap_reached,
+        m.cap_noted
     )
 }
 
@@ -2952,6 +3181,8 @@ fn review_work(
     ci_applied: &HashMap<String, String>,
     verdicts_seen: &HashMap<PrId, String>,
     auto: &HashSet<ProjectId>,
+    rounds_seen: &HashMap<PrId, (String, OffsetDateTime)>,
+    now: OffsetDateTime,
 ) -> Vec<WorkItem> {
     // Claimed tasks whose every open PR could complete them: only then is any of their
     // review states worth reading (an unread or unready PR keeps the stack pending).
@@ -3007,13 +3238,19 @@ fn review_work(
         // The review state for `delivery.auto_complete`: every cycle for a claimed task
         // whose open PRs all have green CI (resolving a thread leaves no trace in the REST
         // reads), and for a delivering one only after new review activity on this PR.
-        if auto.contains(&f.task.project_id)
+        let for_auto = auto.contains(&f.task.project_id)
             && verdict_wanted(&f.task, &f.pr)
             && match f.task.status {
                 TaskStatus::Claimed => !unready.contains(&f.task.id),
                 _ => verdicts_seen.get(&id) != Some(&verdict_key(&f.pr)),
-            }
-        {
+            };
+        // And for its review rounds (`review_rounds`): see `rounds_wanted`, once
+        // anything moved since its last read, or that read is `VERDICT_READ_TTL` old.
+        let for_rounds = rounds_wanted(&f.task, &f.pr)
+            && rounds_seen
+                .get(&id)
+                .is_none_or(|(key, at)| *key != rounds_key(&f.pr) || now - *at > VERDICT_READ_TTL);
+        if for_auto || for_rounds {
             items.push(item(WorkKind::Verdict(n)));
         }
     }
@@ -3063,6 +3300,7 @@ mod tests {
             review_comment_cursor: 3,
             review_cursor: 2,
             review_rounds: 1,
+            review_marks: Default::default(),
             linked_at: t0,
             position: 1,
             of: 2,
@@ -3081,6 +3319,9 @@ mod tests {
             changes_requested: false,
             threads_complete: true,
             threads: Vec::new(),
+            codex_rounds: Vec::new(),
+            request_pending: false,
+            cap_marker: false,
         };
         let entry = (verdict_read_key(&pr), v.clone(), t0);
         let minutes = |m: i64| t0 + time::Duration::minutes(m);

@@ -349,6 +349,46 @@ impl GithubClient {
         Err(classify(resp.status(), resp.headers(), self.clock.now()))
     }
 
+    /// Comment on a PR's conversation (`POST /repos/{o}/{r}/issues/{n}/comments`) with the
+    /// write-capable credential: Axle's `@codex review` requests and its review-cap note.
+    /// `body` is JSON data, never part of the URL.
+    pub async fn post_comment(
+        &self,
+        repo: &RepoRef,
+        number: i64,
+        body: &str,
+    ) -> Result<(), GhError> {
+        if !plain_segment(&repo.owner) || !plain_segment(&repo.name) || number <= 0 {
+            return Err(GhError::NotFound);
+        }
+        let token = self
+            .creds
+            .token_for(repo, TokenPurpose::Merge)
+            .await
+            .map_err(|_| GhError::Credentials)?
+            .ok_or(GhError::NoToken)?;
+        let path = format!(
+            "/repos/{}/{}/issues/{number}/comments",
+            repo.owner, repo.name
+        );
+        let req = self
+            .http
+            .post(format!("{}{path}", self.api_url))
+            .header(ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header(USER_AGENT, "axle")
+            .header(AUTHORIZATION, format!("Bearer {}", token.expose()))
+            .json(&serde_json::json!({ "body": body }));
+        drop(token);
+        let resp = req.send().await.map_err(|_| GhError::Unreachable)?;
+        self.read_rate(resp.headers());
+        if resp.status().is_success() {
+            self.count(crate::metrics::GithubResult::Sent);
+            return Ok(());
+        }
+        Err(classify(resp.status(), resp.headers(), self.clock.now()))
+    }
+
     /// Number of parents on GitHub's recorded merge commit: more than one is a merge commit,
     /// one (or unavailable) is a squash or rebase merge.
     pub async fn merge_parent_count(

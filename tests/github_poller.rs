@@ -2120,6 +2120,13 @@ async fn review_rounds_and_findings_are_counted_from_what_is_read() {
     let reply = json!({ "id": 8, "user": {"login": "agent"}, "body": "Fixed in abc123",
                         "path": "src/a.rs", "line": 3, "in_reply_to_id": 5 });
     let quoted = ask(2, bot, "Try \"@codex review\" again.");
+    let receipt = |id: i64, sha: &str| {
+        ask(
+            id,
+            bot,
+            &format!("Codex Review: Didn't find any major issues.\n\nReviewed commit: `{sha}`"),
+        )
+    };
     f.stub.get(
         &conversation_path(12),
         vec![
@@ -2127,9 +2134,17 @@ async fn review_rounds_and_findings_are_counted_from_what_is_read() {
             StubResponse::ok(json!([
                 ask(1, "agent", "@codex review"),
                 quoted,
+                receipt(4, "0ff1ce0"),
                 ask(3, "agent", "Fixed both.\n@codex review"),
+                ask(9, "agent", "Reviewed commit: `beef000`"),
             ])),
         ],
+    );
+    // Codex's review (its findings) on the first commit.
+    f.stub.get(
+        &reviews_path(12),
+        vec![StubResponse::ok(json!([{ "id": 30, "user": {"login": bot},
+            "state": "COMMENTED", "commit_id": "AAAA1111" }]))],
     );
     f.stub.get(
         &comments_path(12),
@@ -2146,7 +2161,7 @@ async fn review_rounds_and_findings_are_counted_from_what_is_read() {
     let pr = f.store.task_pr(t.id).await.unwrap().unwrap();
     assert_eq!(
         pr.review_rounds, 1,
-        "a bot quoting the words is not a round"
+        "Codex's review is round 1; requests and a bot quoting the words are not rounds"
     );
     let found = f.store.review_findings(t.id).await.unwrap();
     assert_eq!(
@@ -2163,7 +2178,11 @@ async fn review_rounds_and_findings_are_counted_from_what_is_read() {
 
     f.poller.cycle().await;
     let pr = f.store.task_pr(t.id).await.unwrap().unwrap();
-    assert_eq!(pr.review_rounds, 2);
+    assert_eq!(
+        pr.review_rounds, 2,
+        "a bot's receipt for another commit, not a user's"
+    );
+    assert_eq!(pr.review_marks.codex_commits, ["aaaa1111", "0ff1ce0"]);
     let found = f.store.review_findings(t.id).await.unwrap();
     assert_eq!(found[0].state, FindingState::Answered, "the agent replied");
     assert_eq!(found[1].state, FindingState::Open);
