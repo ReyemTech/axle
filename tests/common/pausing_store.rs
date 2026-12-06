@@ -21,6 +21,8 @@ pub struct PausingStore {
     armed: Mutex<Option<Armed>>,
     /// A method whose next call fails (see `fail_once`); only selected methods check it.
     failing: Mutex<Option<&'static str>>,
+    /// A scope `token_scopes` adds to every token's grants (see `add_token_scope`).
+    extra_scope: Mutex<Option<ScopeInfo>>,
 }
 
 struct Armed {
@@ -55,6 +57,7 @@ impl PausingStore {
             inner,
             armed: Mutex::new(None),
             failing: Mutex::new(None),
+            extra_scope: Mutex::new(None),
         })
     }
 
@@ -62,6 +65,12 @@ impl PausingStore {
     /// store. Only `record_version` and `metrics_counts` check it.
     pub fn fail_once(&self, method: &'static str) {
         *self.failing.lock().unwrap() = Some(method);
+    }
+
+    /// Makes `token_scopes` report `scope` as granted to every token too, so a SQLite test
+    /// (one scope only) can render a token with several grants.
+    pub fn add_token_scope(&self, scope: ScopeInfo) {
+        *self.extra_scope.lock().unwrap() = Some(scope);
     }
 
     fn maybe_fail(&self, method: &'static str) -> StoreResult<()> {
@@ -139,7 +148,11 @@ impl Store for PausingStore {
 
     async fn token_scopes(&self, token: TokenId) -> StoreResult<Vec<ScopeInfo>> {
         self.before("token_scopes").await;
-        self.inner.token_scopes(token).await
+        let mut scopes = self.inner.token_scopes(token).await?;
+        if let Some(extra) = self.extra_scope.lock().unwrap().clone() {
+            scopes.push(extra);
+        }
+        Ok(scopes)
     }
 
     async fn grant_token_scope(

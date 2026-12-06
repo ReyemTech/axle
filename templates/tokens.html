@@ -69,8 +69,9 @@
       <form class="button-row" method="post" action="/ui/tokens/{{ t.id }}/scopes/grant">
         <input type="hidden" name="csrf" value="{{ token }}">
         <label for="grant-scope-{{ t.id }}">Scope ID</label>
-        <input id="grant-scope-{{ t.id }}" name="scope_id" type="text" autocomplete="off" spellcheck="false" required>
+        <input id="grant-scope-{{ t.id }}" name="scope_id" type="text" autocomplete="off" spellcheck="false" required aria-describedby="grant-scope-hint-{{ t.id }}">
         <button type="submit">Grant scope</button>
+        <span class="muted" id="grant-scope-hint-{{ t.id }}">Find the ID with <code>axl scope list</code>, run with a token that already has that scope.</span>
       </form>
     </div>
     {% endif %}{% endif %}

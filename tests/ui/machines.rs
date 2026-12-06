@@ -60,3 +60,41 @@ async fn tokens_page_warns_when_two_tokens_share_a_host_and_renames_one() {
     assert_eq!(clash.status, StatusCode::CONFLICT, "{}", clash.body);
     assert!(clash.text().contains("already uses the host name Mac"));
 }
+
+#[tokio::test]
+async fn scope_id_field_says_where_scope_ids_come_from() {
+    let (app, store) = app_pausing().await;
+    let cookie = app.login().await;
+    let agent = app.agent(WEB_APP, "Mac", "claude-code").await;
+    // SQLite holds one scope, so report a second grant for the token to show its controls.
+    store.add_token_scope(axle::domain::ScopeInfo {
+        id: axle::domain::ScopeId::new(),
+        name: "staging".into(),
+        state: axle::domain::ScopeState::Active,
+        created_at: time::macros::datetime!(2026-11-27 9:00 UTC),
+    });
+
+    let page = app.get("/ui/tokens", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    let id = agent.session.token_id;
+    let html = page.html();
+    let input = Selector::parse(&format!("#grant-scope-{id}")).unwrap();
+    let input = html.select(&input).next().expect("the Scope ID field");
+    let hint_id = format!("grant-scope-hint-{id}");
+    assert_eq!(
+        input.value().attr("aria-describedby"),
+        Some(hint_id.as_str())
+    );
+    let hint = Selector::parse(&format!("#{hint_id}")).unwrap();
+    let hint: String = html
+        .select(&hint)
+        .next()
+        .expect("the hint")
+        .text()
+        .collect();
+    assert!(hint.contains("axl scope list"), "{hint}");
+    assert!(
+        hint.contains("a token that already has that scope"),
+        "{hint}"
+    );
+}
