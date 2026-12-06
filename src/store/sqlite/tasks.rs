@@ -11,15 +11,16 @@ use crate::domain::{
 use crate::store::{
     AddProjectsRequest, ClaimAttempt, ClaimRequest, Claimable, Claimant, Cover, EditRequest,
     InsertParentRequest, MoveRequest, Moved, ParentInserted, PriorityOutcome, PriorityRequest,
-    ProjectsAdded, StoreError, StoreResult, TaskFilter, TaskInsert, TaskOrder, TransitionRequest,
-    Transitioned, claim_event, edit_payload, eligible, like_pattern, parent_above_rows,
-    priority_note, priority_payload, projects_added_note, projects_added_payload,
+    ProjectsAdded, StoreError, StoreResult, SubtreeDone, SubtreeDoneRequest, TaskFilter,
+    TaskInsert, TaskOrder, TransitionRequest, Transitioned, claim_event, edit_payload, eligible,
+    like_pattern, parent_above_rows, priority_note, priority_payload, projects_added_note,
+    projects_added_payload, subtree_step,
 };
 
 use super::SqliteStore;
 use super::common::{
     insert_event, insert_message, insert_task_row, live_agent, live_project, live_task, opt_uuid,
-    parse_text, record_event, task_from, transition_in, ts, uuid_of, write_task_rows,
+    parse_text, record_event, task_from, task_locked, transition_in, ts, uuid_of, write_task_rows,
 };
 
 /// `req` with its claimant's agent and home project resolved.
@@ -953,6 +954,67 @@ impl SqliteStore {
         let done = transition_in(&mut tx, in_scope, req, None).await?;
         tx.commit().await?;
         Ok(done)
+    }
+
+    pub(super) async fn mark_done_subtree(
+        &self,
+        req: &SubtreeDoneRequest,
+    ) -> StoreResult<Option<SubtreeDone>> {
+        let in_scope = self.db.scope();
+        let root = req.root.task;
+        let mut tx = self.db.write().await?;
+        let Some(current) = task_locked(&mut tx, in_scope, root).await? else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        if !req.root.from.contains(&current.status) {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        // Every descendant, deepest first (a task's depth is its longest path from the root).
+        let below: Vec<String> = sqlx::query_scalar(
+            "WITH RECURSIVE sub(id, depth) AS (
+                 SELECT id, 1 FROM tasks WHERE scope_id = ?1 AND parent_id = ?2
+                 UNION ALL
+                 SELECT t.id, s.depth + 1 FROM tasks t JOIN sub s ON t.parent_id = s.id
+                  WHERE t.scope_id = ?1)
+             SELECT s.id FROM sub s JOIN tasks t ON t.scope_id = ?1 AND t.id = s.id
+              GROUP BY s.id, t.created_at
+              ORDER BY MAX(s.depth) DESC, t.created_at, s.id",
+        )
+        .bind(in_scope)
+        .bind(root.to_string())
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut transitions = Vec::new();
+        let mut order = below
+            .iter()
+            .map(|i| uuid_of(i))
+            .collect::<StoreResult<Vec<TaskId>>>()?;
+        order.push(root);
+        for id in order {
+            let Some(task) = task_locked(&mut tx, in_scope, id).await? else {
+                continue;
+            };
+            // The parent rule can finish a task on the way (a delivering or Axle-made parent).
+            if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
+                continue;
+            }
+            let step = subtree_step(&req.root, id, task.status);
+            match transition_in(&mut tx, in_scope, &step, None).await? {
+                Some(t) => transitions.push(t),
+                None => {
+                    tx.rollback().await?;
+                    return Ok(None);
+                }
+            }
+        }
+        let Some(root) = task_locked(&mut tx, in_scope, root).await? else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        tx.commit().await?;
+        Ok(Some(SubtreeDone { transitions, root }))
     }
 
     pub(super) async fn edit_task(&self, req: &EditRequest<'_>) -> StoreResult<Option<Task>> {

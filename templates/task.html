@@ -402,6 +402,18 @@
     <p class="hint">Agents and autonomy pick higher priority work first. Only you can set or clear urgent.</p>
   </section>
   {% endif %}
+  {% if task.can_mark_done %}
+  <section class="panel" id="mark-done">
+    <h2 class="panel-title">Mark done</h2>
+    <form class="stack" method="post" action="/ui/tasks/{{ task.id }}/mark-done"{% if open_children == 0 %} data-confirm="Mark this task done{% if let Some(o) = task.owner %} and take it away from {{ o }}{% endif %}?"{% endif %}>
+      <input type="hidden" name="csrf" value="{{ token }}">
+      <label for="done-note">Note <span class="muted">(optional, kept in the history)</span></label>
+      <textarea id="done-note" name="note" rows="2"></textarea>
+      <button type="submit" class="secondary">Mark done</button>
+    </form>
+    <p class="hint">{% if open_children > 0 %}It has {{ open_children }} open {% if open_children == 1 %}subtask{% else %}subtasks{% endif %}: next you choose whether to mark them done too.{% else %}Records the task as done by you, also when no live agent holds it.{% endif %}</p>
+  </section>
+  {% endif %}
   {% if task.can_release || task.can_cancel %}
   <section class="panel">
     <h2 class="panel-title">Take over</h2>

@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}Mark done · {{ title }}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <p class="crumb"><a href="/ui/tasks/{{ id }}"><span class="crumb-label">Back to the task</span></a></p>
+  <h1 class="page-title">Mark done: <span class="peer-text">{{ title }}</span></h1>
+  <p class="muted"><span class="project" data-line="{{ project.line }}" title="{{ project.key }}">{{ project.name }}</span></p>
+</div>
+<section class="panel confirm" aria-labelledby="confirm-title">
+  <h2 class="panel-title" id="confirm-title">This task has {{ open.len() }} open {% if open.len() == 1 %}subtask{% else %}subtasks{% endif %}</h2>
+  <ul class="child-list" data-open-subtasks>
+  {% for c in open %}
+    <li class="child" data-status="{{ c.status }}">
+      <span class="station" data-status="{{ c.status }}" title="{{ c.status }}" aria-hidden="true"></span>
+      <a class="child-title" href="/ui/tasks/{{ c.id }}"><span class="project" data-line="{{ c.project.line }}" title="{{ c.project.key }}">{{ c.project.name }}</span> <span class="peer-text">{{ c.title }}</span></a>
+      <span class="child-owner"><span class="child-state">{{ c.status }}</span>{% if let Some(o) = c.owner %} · held by {{ o }}{% endif %}</span>
+    </li>
+  {% endfor %}
+  </ul>
+  {% if !note.is_empty() %}<p><span class="muted">Your note</span> {{ note }}</p>{% endif %}
+  <p class="muted">Marking only this task done leaves its subtasks open with their owners. Marking them all done records each one as done by you, with the same note, and takes it away from its owner.</p>
+  <div class="button-row">
+    <form method="post" action="/ui/tasks/{{ id }}/mark-done">
+      {% if let Some(token) = csrf %}<input type="hidden" name="csrf" value="{{ token }}">{% endif %}
+      <input type="hidden" name="note" value="{{ note }}">
+      <input type="hidden" name="scope" value="only">
+      <button type="submit" class="secondary">Mark only this task done</button>
+    </form>
+    <form method="post" action="/ui/tasks/{{ id }}/mark-done">
+      {% if let Some(token) = csrf %}<input type="hidden" name="csrf" value="{{ token }}">{% endif %}
+      <input type="hidden" name="note" value="{{ note }}">
+      <input type="hidden" name="scope" value="subtree">
+      <button type="submit">Mark this task and its {{ open.len() }} open {% if open.len() == 1 %}subtask{% else %}subtasks{% endif %} done</button>
+    </form>
+    <a class="button-like" href="/ui/tasks/{{ id }}">Cancel</a>
+  </div>
+</section>
+{% endblock %}

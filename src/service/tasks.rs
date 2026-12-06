@@ -29,9 +29,9 @@ use crate::store::{
     InsertParentRequest, LeaseUpdate, LinkOutcome, LinkPrRequest, LinkedTransition, MoveRequest,
     Moved, NewTaskPr, Overlap, ParentInserted, PathError, PathsDeclaration, PathsDeclared,
     PriorityOutcome, PriorityRequest, RelateRequest, Related, RequestAdmission, RequestInsert,
-    ReservationSource, Store, StoreError, TaskFilter, TaskInsert, TransitionRequest, Transitioned,
-    UnblockRule, WorkspaceWrite, claim_event, normalize_paths, overlaps_except, overlaps_with,
-    paths_of, pr_file_globs, source_paths, stackable_branch,
+    ReservationSource, Store, StoreError, SubtreeDoneRequest, TaskFilter, TaskInsert,
+    TransitionRequest, Transitioned, UnblockRule, WorkspaceWrite, claim_event, normalize_paths,
+    overlaps_except, overlaps_with, paths_of, pr_file_globs, source_paths, stackable_branch,
 };
 
 /// A task's live reservations (see `TaskService::reservations`).
@@ -707,6 +707,27 @@ const CANCELLABLE: [TaskStatus; 7] = [
     TaskStatus::Review,
     TaskStatus::Delivering,
 ];
+
+/// The statuses the human's **Mark done** applies to outside delivery (see
+/// `TaskService::mark_done_by_human`).
+pub const HUMAN_DONE_FROM: [TaskStatus; 4] = [
+    TaskStatus::Open,
+    TaskStatus::Claimed,
+    TaskStatus::Blocked,
+    TaskStatus::Review,
+];
+
+/// The note of the `done` event the human's **Mark done** records.
+const HUMAN_DONE_NOTE: &str = "marked done by the human";
+
+/// What the human's **Mark done** closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoneScope {
+    /// Only the task; its open subtasks stay open.
+    Only,
+    /// The task and every open task below it.
+    WithOpenSubtree,
+}
 
 /// Every plan state but `Submitted`: the states in which a planning lease runs.
 const LEASED_PLAN_STATES: [PlanState; 4] = [
@@ -2738,6 +2759,91 @@ impl TaskService {
             None,
         )
         .await
+    }
+
+    /// Human only: records task `id` as `done` from `open`, `claimed`, `blocked` or `review`
+    /// (a `delivering` task goes through `DeliveryService::mark_done`). The owner and lease are
+    /// cleared and one `done` event "marked done by the human" (with `note` when given) is
+    /// recorded; tasks waiting on it unblock and the parent rule runs, as for `complete`.
+    /// `WithOpenSubtree` also marks every open task below it done with the same note, in the
+    /// same transaction, deepest first (see `Store::mark_done_subtree`); `Only` leaves them
+    /// open. A `done` or `cancelled` task is refused.
+    pub async fn mark_done_by_human(
+        &self,
+        id: TaskId,
+        note: Option<String>,
+        scope: DoneScope,
+    ) -> Result<Task, TaskError> {
+        let note = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+        if let Some(n) = &note {
+            check_body(n)?;
+        }
+        let mut req = self.unowned_request(
+            id,
+            Actor::Human,
+            None,
+            &HUMAN_DONE_FROM,
+            TaskStatus::Done,
+            true,
+            TaskEventKind::Done,
+            None,
+        );
+        req.event.note = Some(match &note {
+            Some(n) => format!("{HUMAN_DONE_NOTE}: {n}"),
+            None => HUMAN_DONE_NOTE.to_string(),
+        });
+        match scope {
+            DoneScope::Only => {
+                if let Some(done) = self.store.transition_task(&req).await? {
+                    self.after_transition(&done, &req.event, None).await;
+                    return Ok(done.task);
+                }
+            }
+            DoneScope::WithOpenSubtree => {
+                let sub = SubtreeDoneRequest { root: req };
+                if let Some(done) = self.store.mark_done_subtree(&sub).await? {
+                    for t in &done.transitions {
+                        self.after_transition(t, &sub.root.event, None).await;
+                    }
+                    return Ok(done.root);
+                }
+            }
+        }
+        let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
+        Err(match task.status {
+            TaskStatus::Done | TaskStatus::Cancelled => TaskError::Closed(task.status),
+            from => TaskError::InvalidTransition {
+                from,
+                to: TaskStatus::Done,
+            },
+        })
+    }
+
+    /// The open tasks below `id` (not `done` or `cancelled`), parents before their children:
+    /// what `mark_done_by_human` with `WithOpenSubtree` would also close.
+    pub async fn open_descendants(&self, id: TaskId) -> Result<Vec<Task>, TaskError> {
+        let mut open = Vec::new();
+        let mut queue = std::collections::VecDeque::from([id]);
+        let mut seen = std::collections::HashSet::from([id]);
+        while let Some(parent) = queue.pop_front() {
+            let kids = self
+                .store
+                .list_tasks(&TaskFilter {
+                    parent: Some(parent),
+                    ..TaskFilter::default()
+                })
+                .await?;
+            for kid in kids {
+                if !seen.insert(kid.id) {
+                    continue;
+                }
+                queue.push_back(kid.id);
+                if !matches!(kid.status, TaskStatus::Done | TaskStatus::Cancelled) {
+                    open.push(kid);
+                }
+            }
+        }
+        Ok(open)
     }
 
     /// Human only: takes the task away from its owner and reopens it. A sanctioned task is

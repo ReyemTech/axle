@@ -289,6 +289,9 @@ pub struct TaskView {
     pub eligibility: Option<String>,
     pub can_release: bool,
     pub can_cancel: bool,
+    /// `open`, `claimed`, `blocked` or `review`: the human can mark it done (a `delivering`
+    /// task has its own **Mark done** in the Delivery panel).
+    pub can_mark_done: bool,
     /// What the task's sessions used, when anything was reported.
     pub usage: Option<UsageLine>,
     /// Where the task's work lives, when a session reported it or it was set.
@@ -657,6 +660,8 @@ struct TaskPage {
     /// Whether this is an earlier page of the thread.
     thread_paged: bool,
     children: Vec<ChildLink>,
+    /// Subtasks not `done` or `cancelled`: **Mark done** asks whether to close them too.
+    open_children: usize,
     related: Vec<RelatedLink>,
     /// The task's live declared paths (advisory file reservations), agent-written.
     paths: Vec<String>,
@@ -962,6 +967,7 @@ pub(super) async fn render_task_page(
                 | TaskStatus::Delivering
         ),
         can_cancel: !matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled),
+        can_mark_done: crate::service::tasks::HUMAN_DONE_FROM.contains(&task.status),
         priority: task.priority.as_str(),
         can_set_priority: open,
         usage: usage_line(state, id, task.project_id).await?,
@@ -1044,6 +1050,10 @@ pub(super) async fn render_task_page(
             }
         }
     }
+    let open_children = kids
+        .iter()
+        .filter(|c| !matches!(c.status, TaskStatus::Done | TaskStatus::Cancelled))
+        .count();
     let mut children = Vec::with_capacity(kids.len());
     for c in kids {
         let owner = match c.owner_agent_id {
@@ -1197,6 +1207,7 @@ pub(super) async fn render_task_page(
         earlier,
         thread_paged: thread_before.is_some(),
         children,
+        open_children,
         related,
         paths: reserved.declared,
         pr_paths: reserved.pr_paths,
@@ -1235,4 +1246,61 @@ mod tests {
         assert_eq!(s.ago, "5m ago");
         assert!(s.iso.starts_with("2026-11-27T09:00:00"));
     }
+}
+
+/// The server-rendered confirm step of **Mark done** on a task with open subtasks: lists them
+/// and offers marking only the task done, or the task and all of them.
+#[derive(Template)]
+#[template(path = "mark_done.html")]
+struct MarkDonePage {
+    csrf: Option<String>,
+    logout: bool,
+    notice: Option<&'static str>,
+    pulse: Option<Pulse>,
+    nav: &'static str,
+    id: String,
+    title: String,
+    project: ProjectLabel,
+    /// The note typed on the task page, carried to either choice.
+    note: String,
+    /// The open tasks below it, parents before their children.
+    open: Vec<ChildLink>,
+}
+
+pub(super) async fn render_mark_done_confirm(
+    state: &AppState,
+    session: SessionCtx,
+    task: &Task,
+    open: Vec<Task>,
+    note: String,
+) -> UiResult<Response> {
+    let store = &*state.store;
+    let mut labels = Labels::load(store).await?;
+    let mut rows = Vec::with_capacity(open.len());
+    for c in open {
+        let owner = match c.owner_agent_id {
+            Some(a) => Some(labels.agent_label(a).await?),
+            None => None,
+        };
+        rows.push(ChildLink {
+            id: c.id.to_string(),
+            status: c.status.as_str(),
+            project: labels.project(c.project_id),
+            release: None,
+            title: c.title,
+            owner,
+        });
+    }
+    html(&MarkDonePage {
+        logout: session.logout,
+        notice: session.notice,
+        csrf: Some(session.csrf),
+        pulse: Some(pulse_counts(state).await?),
+        nav: "board",
+        id: task.id.to_string(),
+        title: task.title.clone(),
+        project: labels.project(task.project_id),
+        note,
+        open: rows,
+    })
 }

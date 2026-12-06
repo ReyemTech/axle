@@ -548,6 +548,16 @@ On the side:
   press **Set priority**. You may set or clear urgent; agents cannot. The change shows in
   the history as *priority changed* "priority changed from normal to urgent". **Add a
   subtask** has the same Priority choice (normal selected).
+- **Mark done** (an `open`, `claimed`, `blocked` or `review` task): records the task as done
+  by you, with an optional note, also when its owner's session is gone or no one ever
+  claimed it. The owner and lease are cleared; the history shows *done* "marked done by the
+  human: <your note>". Tasks waiting on it unblock and its parent rolls up as when an agent
+  completes it. Without open subtasks the browser asks once. With open subtasks (any task
+  below it not done or cancelled) a confirm page lists them and offers **Mark only this
+  task done** (they stay open with their owners) or **Mark this task and its N open
+  subtasks done** (each is recorded done by you with the same note, deepest first, all or
+  nothing; a delivering subtask keeps its owner), plus **Cancel**. A delivering task has its
+  own **Mark done** in the Delivery panel, which skips the remaining stages.
 - **Take over**: **Force release** (back to `open`, also offered while delivering) and
   **Cancel task**. Both ask for confirmation.
 - **Projects**: the lead and participating projects, and **Add project** for a top-level

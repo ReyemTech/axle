@@ -23,6 +23,7 @@ use super::{
 };
 use super::{ClaimReceiver, Cover, ReceiverClaim, ReceiverLease};
 use super::{LiveReservation, PathsDeclaration, PathsDeclared};
+use super::{SubtreeDone, SubtreeDoneRequest};
 use crate::domain::{
     Actor, Adoption, Agent, AgentId, DeliverySignal, DeliveryVersion, Enrollment, EnrollmentId,
     GithubHealth, HealthState, Importance, InboxItem, Message, MessageId, Project, ProjectDelivery,
@@ -1044,6 +1045,13 @@ impl Store for PostgresStore {
 
     async fn transition_task(&self, req: &TransitionRequest) -> StoreResult<Option<Transitioned>> {
         PostgresStore::transition_task(self, req).await
+    }
+
+    async fn mark_done_subtree(
+        &self,
+        req: &SubtreeDoneRequest,
+    ) -> StoreResult<Option<SubtreeDone>> {
+        PostgresStore::mark_done_subtree(self, req).await
     }
 
     async fn edit_task(&self, req: &EditRequest<'_>) -> StoreResult<Option<Task>> {

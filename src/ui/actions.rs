@@ -22,7 +22,7 @@ use crate::http::AppState;
 use crate::service::auth::AuthError;
 use crate::service::delivery::DeliveryError;
 use crate::service::messages::{MessageError, NewMessage};
-use crate::service::tasks::{Caller, NewTask, TaskError};
+use crate::service::tasks::{Caller, DoneScope, NewTask, TaskError};
 use crate::store::StoreError;
 
 fn see_other(to: &str) -> Response {
@@ -786,14 +786,60 @@ pub async fn merge_pr(
     Ok((StatusCode::CONFLICT, page).into_response())
 }
 
+#[derive(Deserialize)]
+pub struct MarkDoneForm {
+    /// Recorded with the `done` event (not for a `delivering` task).
+    #[serde(default)]
+    note: String,
+    /// `only` or `subtree`; empty asks first when the task has open subtasks.
+    #[serde(default)]
+    scope: String,
+}
+
+/// `POST /ui/tasks/{id}/mark-done`: an `open`, `claimed`, `blocked` or `review` task is
+/// recorded done by the human (`TaskService::mark_done_by_human`); any other goes to
+/// `DeliveryService::mark_done` (a `delivering` task skips its remaining stages). Without a `scope`, a task with open subtasks gets the
+/// confirm page that asks whether they are marked done too.
 pub async fn mark_done(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
     Path(id): Path<String>,
+    Form(form): Form<MarkDoneForm>,
 ) -> UiResult<Response> {
     let id = task_id(&id)?;
-    let result = state.delivery.mark_done(id).await;
-    delivery_outcome(&state, session, id, result).await
+    let task = state
+        .store
+        .get_task(id)
+        .await?
+        .ok_or(UiError::NotFound("No such task."))?;
+    // Delivering skips its stages; a state the human path does not take (done, cancelled,
+    // planning, requested) gets that path's refusal in the Delivery panel, as before.
+    if !crate::service::tasks::HUMAN_DONE_FROM.contains(&task.status) {
+        let result = state.delivery.mark_done(id).await;
+        return delivery_outcome(&state, session, id, result).await;
+    }
+    let scope = match form.scope.as_str() {
+        "only" => DoneScope::Only,
+        "subtree" => DoneScope::WithOpenSubtree,
+        "" => {
+            let open = state.tasks.open_descendants(id).await.map_err(task_error)?;
+            if !open.is_empty() {
+                return super::task_page::render_mark_done_confirm(
+                    &state, session, &task, open, form.note,
+                )
+                .await;
+            }
+            DoneScope::Only
+        }
+        _ => return Err(UiError::Invalid("Unknown scope.".into())),
+    };
+    let note = Some(form.note).filter(|n| !n.trim().is_empty());
+    state
+        .tasks
+        .mark_done_by_human(id, note, scope)
+        .await
+        .map_err(task_error)?;
+    Ok(see_other(&format!("/ui/tasks/{id}")))
 }
 
 // ---------------------------------------------------------------- ack

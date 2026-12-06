@@ -12,8 +12,8 @@ use axle::domain::{
 };
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{
-    BlockInput, Caller, ClaimOutcome, Completion, Created, NewRequest, NewTask, Placement,
-    Progress, TaskError, TaskService, WorkspaceInput,
+    BlockInput, Caller, ClaimOutcome, Completion, Created, DoneScope, NewRequest, NewTask,
+    Placement, Progress, TaskError, TaskService, WorkspaceInput,
 };
 use axle::store::{
     InboxFilter, LinkOutcome, LinkPrRequest, NewTaskPr, PriorityOutcome, PriorityRequest,
@@ -3424,4 +3424,273 @@ store_matrix!(cover_dropped_under_lock_keeps_the_default, |store: Arc<
             "the project default, not the step's plan-free value"
         );
     }
+});
+
+/// The last event of task `id`.
+async fn last_event(env: &Env, id: TaskId) -> TaskEvent {
+    env.svc.get(id).await.unwrap().events.pop().unwrap()
+}
+
+/// Asserts `id` was recorded done by the human with `note`, its owner and lease cleared.
+async fn assert_human_done(env: &Env, id: TaskId, note: &str) {
+    let t = task_of(env, id).await;
+    assert_eq!(t.status, TaskStatus::Done, "{id}");
+    assert_eq!(t.owner_session_id, None);
+    assert_eq!(t.owner_agent_id, None);
+    assert_eq!(t.lease_expires_at, None);
+    assert!(t.done_at.is_some());
+    let e = last_event(env, id).await;
+    assert_eq!(e.kind, TaskEventKind::Done);
+    assert_eq!(e.actor, Actor::Human);
+    assert_eq!(e.note.as_deref(), Some(note));
+}
+
+store_matrix!(human_marks_done_from_each_live_state, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session("mac", "claude-code").await;
+    let open = env.task(&a, Eligibility::default()).await;
+    let held = env.task(&a, Eligibility::default()).await;
+    claimed(env.svc.claim(&a, held.id).await.unwrap());
+    let blocked = env.task(&a, Eligibility::default()).await;
+    claimed(env.svc.claim(&a, blocked.id).await.unwrap());
+    env.svc.block(&a, blocked.id, "stuck").await.unwrap();
+    let review = env.task(&a, Eligibility::default()).await;
+    claimed(env.svc.claim(&a, review.id).await.unwrap());
+    env.svc.to_review(&a, review.id, None).await.unwrap();
+
+    for t in [&open, &held, &blocked, &review] {
+        let done = env
+            .svc
+            .mark_done_by_human(t.id, Some("  shipped by hand ".into()), DoneScope::Only)
+            .await
+            .unwrap();
+        assert_eq!(done.status, TaskStatus::Done);
+        assert_human_done(&env, t.id, "marked done by the human: shipped by hand").await;
+        assert_eq!(task_of(&env, t.id).await.block, None);
+    }
+    // Without a note the event says only who did it.
+    let plain = env.task(&a, Eligibility::default()).await;
+    env.svc
+        .mark_done_by_human(plain.id, Some("   ".into()), DoneScope::WithOpenSubtree)
+        .await
+        .unwrap();
+    assert_human_done(&env, plain.id, "marked done by the human").await;
+});
+
+store_matrix!(human_mark_done_refuses_closed_tasks, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session("mac", "claude-code").await;
+    let finished = env.task(&a, Eligibility::default()).await;
+    claimed(env.svc.claim(&a, finished.id).await.unwrap());
+    env.svc.complete(&a, finished.id, done("ok")).await.unwrap();
+    let cancelled = env.task(&a, Eligibility::default()).await;
+    env.svc.cancel(Caller::Human, cancelled.id).await.unwrap();
+    for scope in [DoneScope::Only, DoneScope::WithOpenSubtree] {
+        assert!(matches!(
+            env.svc.mark_done_by_human(finished.id, None, scope).await,
+            Err(TaskError::Closed(TaskStatus::Done))
+        ));
+        assert!(matches!(
+            env.svc.mark_done_by_human(cancelled.id, None, scope).await,
+            Err(TaskError::Closed(TaskStatus::Cancelled))
+        ));
+    }
+    assert_eq!(
+        kinds(&env, &cancelled).await.last(),
+        Some(&TaskEventKind::Cancelled)
+    );
+    assert!(matches!(
+        env.svc
+            .mark_done_by_human(TaskId::new(), None, DoneScope::Only)
+            .await,
+        Err(TaskError::NotFound)
+    ));
+});
+
+store_matrix!(human_mark_done_unblocks_dependents, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session("mac", "claude-code").await;
+    let p = env.task(&a, Eligibility::default()).await;
+    let w = env.task(&a, Eligibility::default()).await;
+    claimed(env.svc.claim(&a, w.id).await.unwrap());
+    env.svc
+        .block_with(
+            &a,
+            w.id,
+            BlockInput {
+                reason: Some("needs the api".into()),
+                waiting_on: Some(WaitingOn::Task(p.id)),
+                unblock: None,
+            },
+        )
+        .await
+        .unwrap();
+    env.svc
+        .mark_done_by_human(p.id, None, DoneScope::Only)
+        .await
+        .unwrap();
+    let w = task_of(&env, w.id).await;
+    assert_eq!(w.status, TaskStatus::Claimed);
+    assert_eq!(w.owner_session_id, Some(a.session.id));
+    assert_eq!(w.block, None);
+    assert_eq!(last_event(&env, w.id).await.kind, TaskEventKind::Unblocked);
+});
+
+store_matrix!(
+    human_mark_done_of_last_child_rolls_up_parent,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let coordinator = env.session("mac", "claude-code").await;
+        let worker = env.session("linux", "codex").await;
+        let parent = env.task(&coordinator, Eligibility::default()).await;
+        claimed(env.svc.claim(&coordinator, parent.id).await.unwrap());
+        let c1 = child_of(&env, &parent).await;
+        let c2 = child_of(&env, &parent).await;
+        claimed(env.svc.claim(&worker, c1.id).await.unwrap());
+        env.svc.complete(&worker, c1.id, done("one")).await.unwrap();
+        claimed(env.svc.claim(&worker, c2.id).await.unwrap());
+        // The worker's session is gone; the human closes the child for it.
+        env.svc
+            .mark_done_by_human(c2.id, None, DoneScope::Only)
+            .await
+            .unwrap();
+        assert_human_done(&env, c2.id, "marked done by the human").await;
+        assert_eq!(task_of(&env, parent.id).await.status, TaskStatus::Review);
+        assert_eq!(
+            kinds(&env, &parent).await.last(),
+            Some(&TaskEventKind::ChildrenComplete)
+        );
+    }
+);
+
+store_matrix!(
+    human_mark_done_with_open_subtree_closes_every_open_descendant,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let coordinator = env.session("mac", "claude-code").await;
+        let worker = env.session("linux", "codex").await;
+        let top = env.task(&coordinator, Eligibility::default()).await;
+        let parent = child_of(&env, &top).await;
+        let sibling = child_of(&env, &top).await;
+        claimed(env.svc.claim(&coordinator, parent.id).await.unwrap());
+        let c1 = child_of(&env, &parent).await;
+        let c2 = child_of(&env, &parent).await;
+        let c3 = child_of(&env, &parent).await;
+        let g = child_of(&env, &c1).await;
+        claimed(env.svc.claim(&worker, c1.id).await.unwrap());
+        claimed(env.svc.claim(&worker, c2.id).await.unwrap());
+        env.svc.to_review(&worker, c2.id, None).await.unwrap();
+        claimed(env.svc.claim(&worker, c3.id).await.unwrap());
+        env.svc
+            .complete(&worker, c3.id, done("three"))
+            .await
+            .unwrap();
+        let c3_events = kinds(&env, &c3).await;
+
+        let open = env.svc.open_descendants(parent.id).await.unwrap();
+        assert_eq!(
+            sorted(open.iter().map(|t| t.id).collect()),
+            sorted(vec![c1.id, c2.id, g.id])
+        );
+
+        let root = env
+            .svc
+            .mark_done_by_human(
+                parent.id,
+                Some("all landed".into()),
+                DoneScope::WithOpenSubtree,
+            )
+            .await
+            .unwrap();
+        assert_eq!(root.status, TaskStatus::Done);
+        let note = "marked done by the human: all landed";
+        for id in [g.id, c1.id, c2.id, parent.id] {
+            assert_human_done(&env, id, note).await;
+        }
+        // Children were closed before their parents.
+        let done_at = |events: Vec<TaskEvent>| {
+            events
+                .iter()
+                .find(|e| e.kind == TaskEventKind::Done && e.actor == Actor::Human)
+                .map(|e| e.id)
+                .unwrap()
+        };
+        let g_done = done_at(env.svc.get(g.id).await.unwrap().events);
+        let c1_done = done_at(env.svc.get(c1.id).await.unwrap().events);
+        let p_done = done_at(env.svc.get(parent.id).await.unwrap().events);
+        assert!(g_done < c1_done && c1_done < p_done);
+        // A finished child is left alone.
+        assert_eq!(kinds(&env, &c3).await, c3_events);
+        assert_eq!(
+            task_of(&env, c3.id).await.owner_agent_id,
+            Some(worker.agent.id)
+        );
+        // Outside the subtree, nothing moved: the top still has an open child.
+        assert_eq!(task_of(&env, sibling.id).await.status, TaskStatus::Open);
+        assert_eq!(task_of(&env, top.id).await.status, TaskStatus::Open);
+        assert!(
+            env.svc
+                .open_descendants(parent.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+);
+
+store_matrix!(human_mark_done_only_leaves_open_children, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let coordinator = env.session("mac", "claude-code").await;
+    let worker = env.session("linux", "codex").await;
+    let top = env.task(&coordinator, Eligibility::default()).await;
+    claimed(env.svc.claim(&coordinator, top.id).await.unwrap());
+    let parent = child_of(&env, &top).await;
+    let sibling = child_of(&env, &top).await;
+    let c1 = child_of(&env, &parent).await;
+    let c2 = child_of(&env, &parent).await;
+    claimed(env.svc.claim(&worker, c2.id).await.unwrap());
+
+    env.svc
+        .mark_done_by_human(parent.id, None, DoneScope::Only)
+        .await
+        .unwrap();
+    assert_human_done(&env, parent.id, "marked done by the human").await;
+    assert_eq!(task_of(&env, c1.id).await.status, TaskStatus::Open);
+    let c2 = task_of(&env, c2.id).await;
+    assert_eq!(c2.status, TaskStatus::Claimed);
+    assert_eq!(c2.owner_session_id, Some(worker.session.id));
+    // The top still has an open child (the sibling), so it does not roll up.
+    let top_now = task_of(&env, top.id).await;
+    assert_eq!(top_now.status, TaskStatus::Claimed);
+    assert!(
+        !kinds(&env, &top)
+            .await
+            .contains(&TaskEventKind::ChildrenComplete)
+    );
+    // Closing the last sibling then rolls the top up, once.
+    env.svc
+        .mark_done_by_human(sibling.id, None, DoneScope::Only)
+        .await
+        .unwrap();
+    assert_eq!(task_of(&env, top.id).await.status, TaskStatus::Review);
+    // A child finishing under the done parent leaves the parent done.
+    claimed(env.svc.claim(&worker, c1.id).await.unwrap());
+    env.svc
+        .complete(&worker, c1.id, done("late"))
+        .await
+        .unwrap();
+    assert_eq!(task_of(&env, parent.id).await.status, TaskStatus::Done);
+    assert!(
+        !kinds(&env, &parent)
+            .await
+            .contains(&TaskEventKind::ChildrenComplete)
+    );
 });

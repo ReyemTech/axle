@@ -768,6 +768,14 @@ impl Store for PausingStore {
         self.inner.transition_task(req).await
     }
 
+    async fn mark_done_subtree(
+        &self,
+        req: &SubtreeDoneRequest,
+    ) -> StoreResult<Option<SubtreeDone>> {
+        self.before("mark_done_subtree").await;
+        self.inner.mark_done_subtree(req).await
+    }
+
     async fn edit_task(&self, req: &EditRequest<'_>) -> StoreResult<Option<Task>> {
         self.before("edit_task").await;
         self.inner.edit_task(req).await
