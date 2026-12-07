@@ -880,6 +880,7 @@ no trailing `/` or `.`, no `..` or `//`),
 ancestor: …`, `waiting on task <id> would make a cycle: …`,
 `the task to wait on does not exist`,
 `not the owner of this task`, `cannot move a <from> task to <to>`,
+`the task is done` / `the task is cancelled` (a status change on a closed task),
 `child tasks belong to one project` (for `add_projects` on a child),
 `pr must be a pull request in <host>/<owner>/<repo>`, `PR #<n> is already linked to task <id>`,
 `this task was already merged via #<n>; open a new task for follow-up work`, the plan gate error
@@ -942,7 +943,8 @@ or another agent cannot take over this way.
 | `id` | string, required | Task id. |
 
 Returns the task object. Errors: `not the owner of this task`,
-`lease lost: another session now owns this task`.
+`lease lost: another session now owns this task`,
+`the task is done` / `the task is cancelled` (also when it closed while the call ran).
 
 ### `task_release`
 
@@ -959,7 +961,9 @@ or another agent cannot take over this way.
 | `id` | string, required | Task id. |
 | `note` | string | Optional, recorded in the history. |
 
-Returns the task object.
+Returns the task object. Errors: `not the owner of this task`,
+`lease lost: another session now owns this task`,
+`the task is done` / `the task is cancelled` (also when it closed while the call ran).
 
 ### `task_complete`
 
@@ -988,7 +992,7 @@ Returns the task object with `status: "done"`, or `"delivering"` when the projec
 [delivery stages](delivery.md) on and a PR is linked; the result then adds a `next_step`,
 `Delivery is tracked by Axle; this task moves to done when it reaches <Last stage label>. Nothing more to do.`
 `task_complete` never contacts GitHub. Errors: `a summary is required`,
-`not the owner of this task`, and while `planning`:
+`not the owner of this task`, `the task is done` / `the task is cancelled` (also when it closed while the call ran), and while `planning`:
 `the plan is not approved yet: write a spec or plan, submit it with task_propose_plan and wait for the human's approval`.
 
 ## Delegations
