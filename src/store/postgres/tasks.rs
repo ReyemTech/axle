@@ -652,7 +652,7 @@ impl PostgresStore {
     ) -> StoreResult<Vec<ProjectId>> {
         let (_, cutoffs) = done_visibility.done_parts(rfc3339);
         let cutoffs = cutoffs.expect("board done visibility has auto-ack cutoffs");
-        sqlx::query_scalar::<_, Uuid>(
+        let ids = sqlx::query_scalar::<_, Uuid>(
             "WITH visible AS (
                  SELECT id, parent_id, project_id FROM tasks WHERE
                      (status IN ('open', 'requested', 'claimed', 'planning') AND parent_id IS NULL)
@@ -672,10 +672,8 @@ impl PostgresStore {
         )
         .bind(cutoffs)
         .fetch_all(&mut *self.db.read().await?)
-        .await?
-        .into_iter()
-        .map(Into::into)
-        .collect()
+        .await?;
+        Ok(ids.into_iter().map(ProjectId::from).collect())
     }
 
     pub(super) async fn list_tasks(&self, filter: &TaskFilter) -> StoreResult<Vec<Task>> {
