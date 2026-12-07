@@ -64,6 +64,8 @@ decide what to run without asking (for example, auto-approve read-only tools):
   kind `duplicate` cancels the task, `unrelate` removes links, and an edit replaces the
   title, body or declared paths (the previous values stay in the task's history).
 - `idempotentHint`: repeating the call with the same arguments has no further effect.
+  `task_renew` is not: each call moves the lease deadline to now plus the lease time and
+  records another `renewed` event.
 - `openWorldHint`: always `false`. Every tool works only on Axle's own data.
 
 | Tool | `readOnlyHint` | `destructiveHint` | `idempotentHint` | `openWorldHint` |
@@ -84,7 +86,7 @@ decide what to run without asking (for example, auto-approve read-only tools):
 | `task_post` | no | no | no | no |
 | `task_update` | no | yes | no | no |
 | `task_propose_plan` | no | no | no | no |
-| `task_renew` | no | no | yes | no |
+| `task_renew` | no | no | no | no |
 | `task_release` | no | no | no | no |
 | `task_complete` | no | no | no | no |
 | `delegation_list` | yes | no | yes | no |
