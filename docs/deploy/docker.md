@@ -6,6 +6,9 @@ running as a non-root user (uid 65532). Its entrypoint is `axl` and its default 
 
 Tags: `latest` and the release version (for example `0.1.0`).
 
+How many agents one server carries, per database, and what to tune: [supported
+scale](../configuration.md#supported-scale).
+
 ## SQLite
 
 ```sh
